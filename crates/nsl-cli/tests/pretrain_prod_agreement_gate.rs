@@ -186,6 +186,15 @@ struct ProdPair {
     /// storage plan exists only on the source-AD step, so a bf16 recipe must
     /// REFUSE to build under the tape, naming --source-ad.
     precision_bf16: bool,
+    /// The `param_dtype=` the train header declares, or `None` for f32
+    /// parameters. Pinned like `precision_bf16`, and for the same reason: the
+    /// storage changes how every weight matrix is held and stepped, and the
+    /// header line is the only place the source shows it. Without it the
+    /// recipe builds green and runs with f32 parameters at a higher peak
+    /// (`"bf16-split"`: about 1.8 GiB at 1B). It also takes a few flags out of
+    /// the recipe's reach (`--optim-state-offload` among them, the 1B
+    /// header's smaller-card escape), which the header must say.
+    param_dtype: Option<&'static str>,
 }
 
 const PAIRS: &[ProdPair] = &[
@@ -204,6 +213,7 @@ const PAIRS: &[ProdPair] = &[
         same_stream_split: false,
         two_phase_clip: true,
         precision_bf16: false,
+        param_dtype: None,
     },
     ProdPair {
         dir: "coder500m",
@@ -225,8 +235,8 @@ const PAIRS: &[ProdPair] = &[
         ],
         shuffle: Some(true),
         // The 1B line since 2026-11-22: full block recompute alone ran at half
-        // its speed on the recipe's 0.11 toolchain (README, "Production
-        // pretraining").
+        // its speed on 0.11, the recipe's toolchain until 2026-11-29 (README,
+        // "Production pretraining").
         run_line_flags: &[
             "--checkpoint-blocks",
             "--checkpoint-selective",
@@ -237,6 +247,7 @@ const PAIRS: &[ProdPair] = &[
         same_stream_split: true,
         two_phase_clip: true,
         precision_bf16: true,
+        param_dtype: Some("bf16-split"),
     },
     // Item 6: the 1B recipe trains on the v2 corpus and scores on its TWO
     // held-out sets (stack_val repository-disjoint, web_val file-disjoint) —
@@ -279,6 +290,7 @@ const PAIRS: &[ProdPair] = &[
         same_stream_split: false,
         two_phase_clip: true,
         precision_bf16: true,
+        param_dtype: Some("bf16-split"),
     },
 ];
 
@@ -854,35 +866,82 @@ fn pretrain_prod_builds_under_both_ad_modes() {
     }
 }
 
+/// The recipe's one `train(` header line. The tests below read the header's
+/// keys from this line itself, so a mention in a comment does not count.
+fn train_header(pair: &ProdPair) -> String {
+    let prod =
+        std::fs::read_to_string(repo_root().join(format!("models/{}/pretrain_prod.nsl", pair.dir)))
+            .unwrap();
+    let headers: Vec<&str> = prod.lines().filter(|l| l.starts_with("train(")).collect();
+    assert_eq!(
+        headers.len(),
+        1,
+        "{}: expected one train header, found {headers:?}",
+        pair.dir
+    );
+    headers[0].to_string()
+}
+
 /// The train header declares `precision="bf16"` exactly where the table says.
 ///
 /// The precision changes the arithmetic of every step, and nothing else in
 /// the source shows it: removing the kwarg builds green and trains in f32
-/// storage at a lower speed and a higher peak. Checked on the header line
-/// itself, so a mention in a comment does not count.
+/// storage at a lower speed and a higher peak.
 #[test]
 fn the_train_header_declares_the_tabled_precision() {
-    let root = repo_root();
     for pair in PAIRS {
-        let prod =
-            std::fs::read_to_string(root.join(format!("models/{}/pretrain_prod.nsl", pair.dir)))
-                .unwrap();
-        let headers: Vec<&str> = prod.lines().filter(|l| l.starts_with("train(")).collect();
+        let header = train_header(pair);
+        let declared = header.contains("precision=\"bf16\"");
         assert_eq!(
-            headers.len(),
-            1,
-            "{}: expected one train header, found {headers:?}",
+            declared,
+            pair.precision_bf16,
+            "{}: the train header {} precision=\"bf16\" but the table says \
+             precision_bf16 = {}\n{header}",
+            pair.dir,
+            if declared {
+                "declares"
+            } else {
+                "does not declare"
+            },
+            pair.precision_bf16,
+        );
+    }
+}
+
+/// The train header declares exactly the tabled `param_dtype=`, and no
+/// other.
+///
+/// Like the precision, the parameter storage shows nowhere else in the
+/// source: without the key the recipe builds green and trains with f32
+/// parameters at a higher peak, and another value changes how every update
+/// is applied.
+#[test]
+fn the_train_header_declares_the_tabled_param_dtype() {
+    for pair in PAIRS {
+        let header = train_header(pair);
+        let keys = header.matches("param_dtype=").count();
+        assert!(
+            keys <= 1,
+            "{}: the train header names param_dtype= {keys} times\n{header}",
             pair.dir
         );
-        let declared = headers[0].contains("precision=\"bf16\"");
+        let declared = header
+            .split_once("param_dtype=\"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(value, _)| value);
+        // A spelling the parse above cannot read (spaces around `=`, no
+        // quotes) must not pass as "no key" on a `None` row.
+        assert!(
+            declared.is_some() || !header.contains("param_dtype"),
+            "{}: the train header names param_dtype in a form this gate cannot \
+             read (write it as param_dtype=\"<value>\")\n{header}",
+            pair.dir
+        );
         assert_eq!(
-            declared, pair.precision_bf16,
-            "{}: the train header {} precision=\"bf16\" but the table says \
-             precision_bf16 = {}\n{}",
-            pair.dir,
-            if declared { "declares" } else { "does not declare" },
-            pair.precision_bf16,
-            headers[0]
+            declared, pair.param_dtype,
+            "{}: the train header declares param_dtype {declared:?} but the \
+             table says {:?}\n{header}",
+            pair.dir, pair.param_dtype,
         );
     }
 }

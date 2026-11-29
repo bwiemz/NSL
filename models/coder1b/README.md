@@ -125,17 +125,33 @@ engaged.
 
 ## Running
 
-**Toolchain.** This directory is pinned to the `0.11` toolchain channel
+**Toolchain.** This directory is pinned to the `0.12` toolchain channel
 (`nsl-toolchain.toml`, NSL V2 plan 0.1): production runs stay on a release
 toolchain while `main` moves. `nsl run` / `nsl build` on a file here hands the
-invocation over to `~/.nsl/toolchains/0.11/bin/nsl` (install it once with
-`scripts/install-toolchain.sh 0.11 origin/release/0.11`); a toolchain of
-another channel refuses when that is not installed. `0.11` is the first
-channel with bf16 activation storage, which `pretrain_prod.nsl` declares
-(`precision = "bf16"`: 1.215x tok/s over the bf16 GEMM mode and 2.94 GiB
-less allocator peak at 1B; see the recipe header's flag taxonomy).
-`--ignore-toolchain-pin` runs on the invoked toolchain instead — for gates
-and experiments, not production runs.
+invocation over to `~/.nsl/toolchains/0.12/bin/nsl` (install it once with
+`scripts/install-toolchain.sh 0.12 origin/release/0.12`); a toolchain of
+another channel refuses when that is not installed. `0.12` is the first
+channel with bf16-split parameter storage, which `pretrain_prod.nsl` declares
+next to bf16 activation storage (`param_dtype = "bf16-split"`,
+`precision = "bf16"`); `0.11` refuses that key. Measured with
+`tools/perfcheck` at this recipe's geometry and run line, 3 interleaved
+rounds (2026-11-29):
+
+| channel, parameters | tok/s | allocator peak | driver peak |
+| --- | --- | --- | --- |
+| 0.11, f32 | 13,486 | 23.66 GiB | 24.57 GiB |
+| 0.12, f32 | 16,400 | 22.80 GiB | 23.29 GiB |
+| 0.12, `param_dtype = "bf16-split"` (the recipe) | 16,655 (1.234x paired over 0.11, 1.231-1.261) | 20.99 GiB | 21.86 GiB |
+
+The full epoch is then about 15.7 days resident. The split holds each weight
+matrix as its bf16 image plus a 16-bit remainder, together the exact f32
+master (see the recipe header's flag taxonomy for what it changes and what
+it refuses). It does not compose with `--optim-state-offload`, the escape
+hatch for cards smaller than ~24 GB, and it is an arithmetic key of the
+execution fingerprint, so a chain cannot switch to offload midway: on such a
+card, start the chain without `param_dtype=`. `--ignore-toolchain-pin` runs
+on the invoked toolchain instead — for gates and experiments, not production
+runs.
 
 **The production recipe.** It must run from `models/coder1b/` — its corpus
 paths and `from model import ...` are relative to that directory — so the `cd`
