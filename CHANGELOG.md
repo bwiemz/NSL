@@ -2178,6 +2178,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **Build: nsl-codegen no longer rebuilds whenever another feature set of nsl-runtime is built.**
+  - `crates/nsl-codegen/build.rs` watched `target/<profile>/libnsl_runtime.a` (`rerun-if-changed`). That file is the uplifted copy, which cargo rewrites from whichever build last had nsl-runtime as a root (`--workspace`, `-p nsl-runtime`), each with its own features, and which is absent until such a build runs.
+  - So alternating two feature sets in one target directory made nsl-codegen stale every time. A missing file made it stale on every build. Everything that links nsl-codegen relinked behind it: nsl-cli and the integration-test binaries.
+  - `scripts/gpu-cert.sh` does exactly that, a workspace build with the unified features and then per-target runs with each package's own features. On the 0.12 certification lane, jobs estimated at about 14 minutes ran 44-95, most of it rebuilding an already-built tree.
+  - The script now reruns on `build.rs` only. The watch bought nothing: the crate bakes in only the path, and `linker.rs` finds and checks the archive when `nsl` links a program, so a rebuilt runtime is seen without rebuilding nsl-codegen.
+  - Checked both ways on a built tree: with the old script, touching the uplifted archive or deleting it recompiled nsl-codegen and nsl-cli; with the new one, neither recompiles anything.
 - **CUDA graphs: a region containing a dropout forward now captures.**
   - Before, `--cuda-graphs` never captured a region holding a dropout forward (`nsl_dropout_key_f32`, or `nsl_dropout_f32` under `NSL_DROPOUT_REGEN=0`).
     - The kernel took its counter base by value, and the base advances by every dropout's length each step.
