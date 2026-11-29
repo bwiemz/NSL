@@ -53,16 +53,18 @@ test for the FASE roadmap shipped in items #1-#6 of
 
 ## Production pretraining
 
-**Toolchain.** This directory is pinned to the `0.11` toolchain channel
+**Toolchain.** This directory is pinned to the `0.12` toolchain channel
 (`nsl-toolchain.toml`, NSL V2 plan 0.1): production runs stay on a release
 toolchain while `main` moves. `nsl run` / `nsl build` on a file here hands the
-invocation over to `~/.nsl/toolchains/0.11/bin/nsl` (install it once with
-`scripts/install-toolchain.sh 0.11 origin/release/0.11`); a toolchain of
-another channel refuses when that is not installed. `0.11` is the first
-channel with bf16 activation storage, which `pretrain_prod.nsl` declares
-(`precision = "bf16"`: 1.17x tok/s over the bf16 GEMM mode and 0.94 GiB
-less peak at this size; held-out loss over 5 seeds no worse than TF32's,
-`models/benchmarks/BF16_STORAGE_CONVERGENCE_2026_11.md`).
+invocation over to `~/.nsl/toolchains/0.12/bin/nsl` (install it once with
+`scripts/install-toolchain.sh 0.12 origin/release/0.12`); a toolchain of
+another channel refuses when that is not installed. `0.12` is the first
+channel with bf16-split parameter storage, which `pretrain_prod.nsl` declares
+next to bf16 activation storage (`param_dtype = "bf16-split"`,
+`precision = "bf16"`; see the table below). `0.11` refuses that key.
+Activation storage came with `0.11`: 1.17x tok/s over the bf16 GEMM mode and
+0.94 GiB less peak at this size, with held-out loss over 5 seeds no worse
+than TF32's (`models/benchmarks/BF16_STORAGE_CONVERGENCE_2026_11.md`).
 `--ignore-toolchain-pin` runs on the invoked toolchain instead — for gates
 and experiments, not production runs.
 
@@ -73,10 +75,39 @@ nsl run --source-ad --checkpoint-blocks --checkpoint-selective \
     --fuse-rmsnorm-backward --fuse-wgrad-accum pretrain_prod.nsl
 ```
 
+**Channel 0.12 and bf16-split parameters** (2026-11-29). `tools/perfcheck`
+at this geometry and run line with dropout 0.1, 3 interleaved rounds:
+
+| channel, parameters | tok/s | allocator peak | reserved | driver peak |
+| --- | --- | --- | --- | --- |
+| 0.11, f32 | 22,474 | 12.88 GiB | 13.84 GiB | 14.22 GiB |
+| 0.12, f32 | 29,336 | 11.55 GiB | 12.21 GiB | 12.60 GiB |
+| 0.12, `param_dtype = "bf16-split"` (the recipe) | 30,570 (1.360x paired over 0.11, 1.352-1.365) | 10.71 GiB | 11.16 GiB | 11.78 GiB |
+
+- **What the split is.** Each weight matrix is held as its bf16 image, which
+  the bf16 GEMMs read directly, plus a 16-bit remainder; the two together are
+  the exact f32 master, so AdamW still steps f32 values and a checkpoint is the
+  same f32 `.nslm`. Gains and the embedding stay f32. The image rounds to
+  nearest with ties toward truncation, where the cast it replaces rounds ties
+  to even, so only an exact tie can differ (about one value in 2^17; PR #877).
+  Its own share above is the 0.84 GiB of bf16 weight copies the GEMMs no
+  longer cast into, at no cost in speed: per-update medians 0.536 s against
+  0.539 s. The f32 arm's lower tok/s is mostly a few stalled updates (within-run
+  CV up to 0.10).
+- **What it refuses.** It needs `precision = "bf16"` and the fused
+  multi-tensor AdamW step on one device with resident optimizer state, so
+  `--optim-state-offload`, `--zero-stage`, `--devices > 1`,
+  `--training-reference`, `@pipeline`, `NSL_MXFP8_GEMMS=1` and a callback that
+  reads the model are compile errors.
+- **Resume.** It is an arithmetic key of the execution fingerprint
+  (`pdt=bf16split`): a checkpoint written before 2026-11-29 does not resume
+  under this file.
+
 **The run line is the 1B recipe's** (since 2026-11-22). Until then it was
 `--source-ad --checkpoint-blocks`, which runs at half the speed. Measured on
-this directory's `0.11` toolchain (`nsl build` here handed over to
-`~/.nsl/toolchains/0.11`, release/0.11 at 6445d66a) with the recipe itself —
+`0.11`, this directory's toolchain until 2026-11-29 (`nsl build` here handed
+over to `~/.nsl/toolchains/0.11`, release/0.11 at 6445d66a), with the recipe
+itself —
 batch 2 × 1024, accumulation 8, dropout 0.1; only its corpus paths and its
 `on_step` callback changed, to stop at micro-step 480 (and, in the runs the
 losses below come from, to print every step) — 3 interleaved rounds, 40
@@ -117,7 +148,7 @@ row (weights 2.07 + optim m, v and m_partial 2.06 each).
 - **Dropout is not re-drawn.** Replaying a dropout in the backward would draw a
   different mask. Neither recompute policy replays a draw: on 0.11 CCR
   force-saves every dropout mask and output (`crates/nsl-codegen/src/ccr.rs`;
-  on `main` the unit test `dropout_is_not_recomputed_under_the_selective_policy`
+  on `0.12` and `main` the unit test `dropout_is_not_recomputed_under_the_selective_policy`
   holds the selective policy to it). On 0.11, with the run-to-run
   nondeterminism pinned (`NSL_EMBEDDING_BWD_CPU=1`, `--no-bf16-lt-tune`), the
   first 48 micro-step losses of this line are bit-identical to the same flags

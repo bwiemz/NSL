@@ -3744,6 +3744,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+<!-- recipes-0.12 (2026-11-29): production recipes move to channel 0.12 with bf16-split parameters. -->
+- **Production recipes: channel `0.12` and bf16-split parameters.**
+  - `models/coder500m` and `models/coder1b` are pinned to the new channel `0.12` (`release/0.12`, cut from `main` at d2c49db1: the GPU certification lane at 68b9efc8 passed every gate it runs, and #897/#898's gates and every dropout gate were re-run on top). Both `pretrain_prod.nsl` headers add `param_dtype = "bf16-split"` next to `precision = "bf16"`; `0.11` refuses that key. The pin covers each whole directory, so the other programs there also hand over to `0.12`; they declare no `param_dtype`, so only their speed changes. `coder7b` and `coder-rl` stay on `0.10-lts`.
+  - Measured with `tools/perfcheck` at each recipe's geometry and run line (3 interleaved rounds): Coder-1B 16,655 tok/s against 13,486 on `0.11`, 1.234x paired, for 2.67 GiB less allocator peak (20.99 against 23.66 GiB). Coder-500M (dropout 0.1) 30,570 against 22,474, 1.360x paired, for 2.17 GiB less (10.71 against 12.88 GiB). The 1B epoch estimate falls from about 19 days to about 16.
+  - The split's own share, against f32 parameters on `0.12`: -1.81 GiB at 1B and -0.84 GiB at 500M (the bf16 weight copies the GEMMs no longer cast into), at no cost in speed (per-update medians 0.984 s against 0.991 s at 1B, 0.536 s against 0.539 s at 500M).
+  - `param_dtype` is an arithmetic key of the execution fingerprint, so a checkpoint from the previous recipes does not resume under these. It refuses `--optim-state-offload`, the 1B header's escape hatch for cards smaller than ~24 GB: a chain that may need offload must start without `param_dtype=`. The headers say so.
+  - `pretrain_prod_agreement_gate` has a `param_dtype` column, and its new test requires each train header to declare exactly the tabled value. Dropping the key, or changing its value, fails the test.
+
 <!-- det-tc (2026-11-25): --deterministic takes the tensor-core attention backward. -->
 - **`--deterministic` takes the tensor-core attention backward wherever it applies.**
   - Before: every flash-attention backward under `--deterministic` went to the CPU reference, because the phase-2 kernels add dQ with cross-CTA atomics. That cost about 36x per step at Coder-50M. It also made `--deterministic` with `precision="bf16"` fail unless `NSL_FLASH_BWD_CPU=0` was set, because the reference reads no bf16.

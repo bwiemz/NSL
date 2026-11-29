@@ -69,9 +69,9 @@
 #           --fuse-rmsnorm-backward --fuse-wgrad-accum pretrain_prod.nsl
 #
 # THE LINE IS THE 1B RECIPE'S, since 2026-11-22. It was --source-ad
-# --checkpoint-blocks, which runs at half the speed. Measured on this
-# directory's 0.11 toolchain at this file's step (batch 2 x 1024, accumulation
-# 8, dropout 0.1) over a same-size slice of another corpus with the same
+# --checkpoint-blocks, which runs at half the speed. Measured on 0.11, this
+# directory's toolchain until 2026-11-29, at this file's step (batch 2 x 1024,
+# accumulation 8, dropout 0.1) over a same-size slice of another corpus with the same
 # tokenizer, 3 interleaved rounds, 40 updates timed after the first 20:
 #   line                              tok/s     alloc peak   driver peak
 #   --source-ad --checkpoint-blocks   11,340    11.28 GiB    12.50 GiB
@@ -112,7 +112,7 @@
 # DROPOUT UNDER RECOMPUTE. A replayed dropout would draw a different mask and
 # differentiate values the forward never produced. Neither recompute policy
 # replays a draw: on 0.11 CCR force-saves every dropout mask and output
-# (nsl-codegen ccr.rs; on main the unit test
+# (nsl-codegen ccr.rs; on 0.12 and main the unit test
 # dropout_is_not_recomputed_under_the_selective_policy holds the selective
 # policy to it). Checked on 0.11 with the run-to-run nondeterminism pinned
 # (NSL_EMBEDDING_BWD_CPU=1, --no-bf16-lt-tune): 48 micro-steps of this line
@@ -133,6 +133,28 @@
 # shipped it. Its held-out loss at this geometry over 5 seeds x 4,000 updates
 # is no worse than TF32's or the bf16 GEMM mode's:
 # models/benchmarks/BF16_STORAGE_CONVERGENCE_2026_11.md.
+#
+# PARAMETERS AND CHANNEL 0.12 (2026-11-29): `param_dtype = "bf16-split"` in
+# the train header holds each weight matrix as its bf16 image, which the bf16
+# GEMMs read directly, plus a 16-bit remainder; the two together are the exact
+# f32 master, so AdamW still steps f32 values and a checkpoint is the same f32
+# .nslm (gains and the embedding stay f32). The image rounds to nearest with
+# ties toward truncation where the cast it replaces rounds ties to even, so
+# only an exact tie can differ (about one value in 2^17; PR #877). It needs
+# channel 0.12 (0.11 refuses the key), it is part of the execution fingerprint
+# (`pdt=bf16split`: a resume across the change is refused), and it refuses
+# --optim-state-offload, --zero-stage, --devices > 1, @pipeline,
+# NSL_MXFP8_GEMMS=1 and a callback that reads the model. Measured with
+# tools/perfcheck at this geometry, the RUN line above and dropout 0.1, 3
+# interleaved rounds, 2026-11-29:
+#   channel, parameters          tok/s     alloc peak   driver peak
+#   0.11, f32                    22,474    12.88 GiB    14.22 GiB
+#   0.12, f32                    29,336    11.55 GiB    12.60 GiB
+#   0.12, bf16-split (this file) 30,570    10.71 GiB    11.78 GiB
+# 1.360x paired over 0.11 (1.352-1.365) for 2.17 GiB less allocator peak. The
+# split's own share is -0.84 GiB at no cost in speed (per-update medians
+# 0.536 s against 0.539 s; the f32 arm's lower tok/s is mostly a few stalled
+# updates, within-run CV up to 0.10).
 #
 # Source AD is the production path (fused LCE/SDPA only exist there). The
 # flag line is the 1B recipe's; the 50M recipe is small enough to run bare,
@@ -178,7 +200,7 @@ print("LOSS_STREAM_BEGIN")
 # does not use the `let ls = logits.shape` spelling that pretrain_cert.nsl,
 # which has no fusion, is free to use.
 @fused_lm_ce(enabled=true, vocab_size=49152, hidden_size=1280, batch_size=2, seq_len=1024)
-train(model=m, epochs=1, grad_accumulation=8, schedule_unit="optimizer_step", grad_clip=1.0, precision="bf16", checkpoint_save="checkpoints/pretrain_prod_state.nslm", checkpoint_every=100):
+train(model=m, epochs=1, grad_accumulation=8, schedule_unit="optimizer_step", grad_clip=1.0, precision="bf16", param_dtype="bf16-split", checkpoint_save="checkpoints/pretrain_prod_state.nslm", checkpoint_every=100):
     optimizer: AdamW(lr=0.00015, weight_decay=0.1, beta1=0.9, beta2=0.95, eps=1e-8)
     scheduler: warmup_cosine(warmup_steps=50, total_steps=512, min_lr=0.00003)
     step(batch):
