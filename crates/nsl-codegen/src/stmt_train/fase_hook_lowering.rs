@@ -146,7 +146,7 @@ impl Compiler<'_> {
                         ));
                     }
                     let scale_val = b.ins().f64const(accum_scale);
-                    // `NSL_MXFP8_GEMMS=1`: every fused weight gradient reads a
+                    // `gemm_dtype="mxfp8"`: every fused weight gradient reads a
                     // parameter's operands, so all of them go MXFP8.
                     let wgrad = if c.mx_wgrad {
                         "nsl_tensor_wgrad_accum_mx"

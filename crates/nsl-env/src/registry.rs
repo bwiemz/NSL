@@ -1119,7 +1119,7 @@ pub static REGISTRY: &[EnvVar] = &[
         "off",
         Behavior,
         Compile,
-        "Experimental: under precision=\"bf16\", parameter GEMMs (fwd, dgrad, fused wgrad) in MXFP8: E4M3 + a UE8M0 scale per 32 along K. Needs CC 10.0+."
+        "Stand-in for train gemm_dtype=\"mxfp8\" on precision=\"bf16\" blocks that omit gemm_dtype= (A/B an unchanged source): parameter GEMMs in MXFP8. CC 10.0+."
     ),
     var!(
         "NSL_NCCL_LIB_DIR",

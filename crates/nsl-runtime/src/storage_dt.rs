@@ -69,6 +69,46 @@ pub fn activation_storage() -> u16 {
     ACTIVATION_STORAGE.load(Ordering::Relaxed)
 }
 
+/// `main` declared MXFP8 projection GEMMs (`gemm_dtype="mxfp8"`).
+static MXFP8_DECLARED: AtomicBool = AtomicBool::new(false);
+
+/// Declare the program's projection-GEMM operand format
+/// (`nsl_abi::wire::gemm_dtype`). Compiled `main` calls it, beside the
+/// matmul configuration, only for a program whose train blocks run their
+/// projection GEMMs in MXFP8. From then on a device that cannot run MXFP8
+/// stops the run at the first such GEMM: the program's execution fingerprint
+/// records MXFP8, and declining to bf16 would train other arithmetic under
+/// that record. (A shape outside the MXFP8 contract still declines, per
+/// GEMM, and is counted.)
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_set_gemm_dtype(code: i64) {
+    use nsl_abi::wire::gemm_dtype as wire;
+    match code {
+        wire::BF16 => MXFP8_DECLARED.store(false, Ordering::Relaxed),
+        wire::MXFP8 => {
+            MXFP8_DECLARED.store(true, Ordering::Relaxed);
+            crate::nsl_log!(
+                INFO,
+                "nsl-matmul",
+                "[nsl-matmul] projection GEMMs: MXFP8 (train gemm_dtype=\"mxfp8\": every GEMM that reads a \
+                 weight matrix, forward, input and weight gradient, multiplies E4M3 operands with a UE8M0 \
+                 scale per 32 elements along K and accumulates f32; the LM head and attention stay bf16)"
+            );
+        }
+        _ => crate::fatal::die(
+            crate::fatal::Fatal::Unsupported,
+            &format!("nsl_set_gemm_dtype: unknown GEMM operand format {code}"),
+        ),
+    }
+}
+
+/// Whether `main` declared MXFP8 projection GEMMs (read by the device
+/// route, `cuda::mx_route`).
+#[cfg(feature = "cuda")]
+pub(crate) fn mxfp8_declared() -> bool {
+    MXFP8_DECLARED.load(Ordering::Relaxed)
+}
+
 pub(crate) fn refuse_tape(op: &str) {
     if crate::autodiff::is_recording() {
         crate::fatal::die(

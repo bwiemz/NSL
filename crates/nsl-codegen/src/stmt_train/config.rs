@@ -48,6 +48,9 @@ pub(crate) struct TrainConfigSection {
     /// `param_dtype=` when it is not f32 (admitted): the weight matrices
     /// the step's GEMMs read are stored bf16 (`param_storage`).
     pub(crate) param_dtype: Option<nsl_semantic::train_config::ParamDtype>,
+    /// `gemm_dtype="mxfp8"` (or the build's `NSL_MXFP8_GEMMS=1`), admitted:
+    /// the step's projection GEMMs run in MXFP8.
+    pub(crate) gemm_mxfp8: bool,
 }
 
 impl Compiler<'_> {
@@ -115,6 +118,7 @@ impl Compiler<'_> {
         if let Some(pd) = param_dtype {
             self.admit_param_storage(pd, precision_bf16)?;
         }
+        let gemm_mxfp8 = self.admit_gemm_dtype(cfg.gemm_dtype, precision_bf16, param_dtype)?;
 
         // P5 item 19: arm the cuda-graph runtime (its enable() re-checks the
         // runtime-only incompatibilities: NSL_CUDA_SYNC, kernel profiler,
@@ -157,7 +161,60 @@ impl Compiler<'_> {
             schedule_in_optimizer_steps,
             precision_bf16,
             param_dtype,
+            gemm_mxfp8,
         })
+    }
+
+    /// Whether this block's projection GEMMs run in MXFP8 (`gemm_dtype=`, or
+    /// the build's `NSL_MXFP8_GEMMS=1` when the block does not say). The
+    /// program-level resolution (`resolve_program_precision`) already refused
+    /// every combination below for a top-level block, and refused a program
+    /// that records MXFP8 and has any other train or distill block (a
+    /// function's block compiles before that resolution, so only the
+    /// resolution can see it). This is the backstop: a block must agree with
+    /// the program's format both ways, because `main` records and declares
+    /// it.
+    fn admit_gemm_dtype(
+        &self,
+        key: Option<nsl_semantic::train_config::GemmDtype>,
+        precision_bf16: bool,
+        param_dtype: Option<nsl_semantic::train_config::ParamDtype>,
+    ) -> Result<bool, CodegenError> {
+        let mx = crate::stmt_train::storage_plan::block_gemm_mxfp8(
+            key,
+            crate::stmt_train::storage_plan::mxfp8_env(),
+        )
+        .map_err(CodegenError::new)?;
+        if self.gemm_mxfp8 && !mx {
+            return Err(CodegenError::new(
+                "this program runs its projection GEMMs in MXFP8, but this train block does not: the format \
+                 is recorded per program (its execution fingerprint), so every train block must agree. Write \
+                 precision=\"bf16\", gemm_dtype=\"mxfp8\" on this block, or drop gemm_dtype= from the program",
+            ));
+        }
+        if key.is_none() && !mx {
+            return Ok(false);
+        }
+        if !precision_bf16 {
+            return Err(CodegenError::new(
+                crate::stmt_train::storage_plan::gemm_dtype_needs_bf16(key),
+            ));
+        }
+        if !mx {
+            return Ok(false);
+        }
+        if let Some(pd) = param_dtype {
+            return Err(CodegenError::new(
+                crate::stmt_train::storage_plan::mxfp8_with_param_dtype(pd, key),
+            ));
+        }
+        if !self.gemm_mxfp8 {
+            return Err(CodegenError::new(
+                "gemm_dtype=\"mxfp8\" is supported on a top-level train block only: the program's execution \
+                 fingerprint records it, and `main` declares it to the runtime, before `main` runs",
+            ));
+        }
+        Ok(true)
     }
 
     /// The compositions `param_dtype=` admits (design `srbf16-design.md`

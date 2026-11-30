@@ -8,6 +8,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+<!-- FP8 phase 4 (2026-11-29): the train() key gemm_dtype="mxfp8" replaces the build variable as the way to ask. -->
+- **`train(..., precision="bf16", gemm_dtype="mxfp8")` runs the projection GEMMs in MXFP8, declared in source and recorded in the execution fingerprint.**
+  - Why: a recipe can now ask for MXFP8. Until now the only switch was `NSL_MXFP8_GEMMS=1` in the build shell, which a recipe cannot carry and no record captured. A checkpoint written by an MXFP8 build resumed into a bf16 build, or the reverse, without a word.
+  - It gates on MXFP8's 500M convergence campaign, which passed. `nsl-audit/research/work/PERF-FP8-CONV` was pre-registered before its first run. It compared MXFP8 with bf16 GEMMs on channel 0.12 over five seeds, using held-out loss at 1k, 2k, 3k and 4k updates. Every mark passed: mean ≤ 2 SE and ≤ the bf16 arm's seed range.
+    - The point estimate is above zero at every mark: +0.011 nats at 4k, about 0.4% of the loss.
+  - What runs is #895's route, unchanged: every GEMM that reads a weight matrix (forward, input gradient, fused weight gradient) on E4M3 operands with a UE8M0 scale per 32 along K. The LM head and attention stay bf16.
+  - `gemm_dtype="bf16"` is the default. Every train block of a program must agree, and the key works on a top-level block only, as `param_dtype=` does.
+  - The fingerprint gains the arithmetic key `gemm=mxfp8`. A resume across it is refused. A bf16 build emits no key, so it still agrees with every older checkpoint.
+  - Compiled `main` declares the format to the runtime (`nsl_set_gemm_dtype`, banner `[nsl-matmul] projection GEMMs: MXFP8`).
+    - On a GPU below compute capability 10.0 the run now stops at the first projection GEMM. Before, it multiplied bf16 under a record that says MXFP8.
+    - A shape outside the MXFP8 contract still declines to bf16 per GEMM, counted in `[mxfp8]`. So does a GEMM on host tensors, which no GPU check applies to.
+  - Compile errors:
+    - without `precision="bf16"`, for either value;
+    - any value other than `"bf16"` or `"mxfp8"`;
+    - two train blocks that disagree;
+    - an MXFP8 program that also has a train block inside a function, or a distill block. Neither can run MXFP8, because `precision="bf16"` is top-level only. A function's block also compiles before the program's format is resolved, so a check in the block itself could not catch it. (`precision="bf16"` has the same gap for `act=bf16`, and it is left open here.)
+    - a step whose plan has no GEMM that reads a weight matrix;
+    - beside `param_dtype=`. That pair would save nothing: under MXFP8 the GEMMs read MXFP8 images of the f32 weights, and the cast cache never allocates the bf16 copy `param_dtype=` removes. A bf16-split matrix costs 4 bytes per element, like an f32 one.
+  - `NSL_MXFP8_GEMMS=1` stays, as a build-time stand-in for the key on blocks that do not write it, so one source can be A/B'd. It compiles the same program, fingerprint included. Against a block that says `gemm_dtype="bf16"` it is a compile error.
+  - Verified:
+    - `mxfp8_gemm_gate` CPU builds: the key plans the fixture's 28 projection GEMMs MXFP8 and writes `,gemm=mxfp8` into the program; the variable does the same; `gemm_dtype="bf16"` and the default do neither; every refusal above is a compile error naming what to drop. The nested-block refusal has a control: the same program without the key builds.
+    - `mxfp8_gemm_gate` GPU: 112 forward, 112 input-gradient and 112 weight-gradient GEMMs in MXFP8, 0 declines, and the banner. Under `--deterministic`, a key run and a variable run give the same losses, weights and counts, bit for bit. `mx_route_gpu` (7) still passes with the reordered guards.
+    - Unit tests: the fingerprint classification (`a_gemm_dtype_change_refuses_a_resume`), the key/variable decision, and the header contract.
+    - Not exercised: the stop on a pre-Blackwell GPU, since this machine has none.
+  - The production recipes do not use it yet. They are pinned to channel 0.12, which predates the key, and they store bf16-split parameters, which the key refuses.
+
 <!-- FP8 phase 2 (2026-11-24): NSL_MXFP8_GEMMS=1 routes the parameter GEMMs to MXFP8. -->
 - **`NSL_MXFP8_GEMMS=1` (experimental, compile time) runs the GEMMs that read a parameter in MXFP8.**
   - Under `precision="bf16"` the compiler lowers these GEMMs in MXFP8 instead of bf16 (`storage_plan::mx_projection_gemms`):

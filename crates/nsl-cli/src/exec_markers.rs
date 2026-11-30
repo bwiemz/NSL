@@ -369,9 +369,21 @@ pub const EXEC_MARKERS: &[ExecMarker] = &[
             "crates/nsl-runtime/src/args.rs",
             "crates/nsl-codegen/src/stmt_train/storage_plan.rs",
         ],
-        "the MXFP8 parameter GEMMs (NSL_MXFP8_GEMMS=1): how many the compiler lowered, and at \
+        "the MXFP8 parameter GEMMs (train gemm_dtype=\"mxfp8\"): how many the compiler lowered, and at \
          exit (NSL_BF16_LT_COUNTER=1) the forward, input-gradient and weight-gradient GEMMs \
          run, declines, and weight images quantized against reused",
+    ),
+    m(
+        "[nsl-matmul]",
+        &[
+            "crates/nsl-runtime/src/storage_dt.rs",
+            "crates/nsl-runtime/src/param_storage.rs",
+            "crates/nsl-runtime/src/matmul_config.rs",
+        ],
+        "the runtime's arithmetic banners, printed by compiled `main` as it declares the \
+         program's: activation storage (train precision=\"bf16\"), parameter storage \
+         (param_dtype=), projection GEMMs (gemm_dtype=\"mxfp8\"), and an ignored \
+         NSL_MATMUL_BF16",
     ),
     m(
         "[accum]",

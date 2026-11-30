@@ -225,7 +225,8 @@ anything outside it is an error with the key named. For the `train(...)`
 header:
 
 - `TRAIN_CONFIG_KEYS` = `model, epochs, grad_accumulation, grad_clip,
-  checkpoint_save, checkpoint_every, checkpoint_load`. A unit test pins that
+  checkpoint_save, checkpoint_every, checkpoint_load, schedule_unit,
+  precision, param_dtype, gemm_dtype`. A unit test pins that
   the "expected …" label in the unknown-key diagnostic lists every key.
 - `resolve_train_config(train: &TrainBlock, resolve_sym, purpose) ->
   Result<ResolvedTrainConfig, Vec<Diagnostic>>` walks `train.config`:

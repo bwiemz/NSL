@@ -46,11 +46,12 @@ pub const TRAIN_CONFIG_KEYS: &[&str] = &[
     "schedule_unit",
     "precision",
     "param_dtype",
+    "gemm_dtype",
 ];
 
 const EXPECTED_KEYS_LABEL: &str = "expected model=, epochs=, grad_accumulation=, \
      grad_clip=, checkpoint_save=, checkpoint_every=, checkpoint_load=, schedule_unit=, \
-     precision=, or param_dtype=";
+     precision=, param_dtype=, or gemm_dtype=";
 
 /// How a train block stores its activations (`precision=`).
 ///
@@ -120,6 +121,33 @@ impl ParamDtype {
     /// The test-only modes (the f32 master kept whole).
     pub fn is_test_only(self) -> bool {
         matches!(self, ParamDtype::Bf16Master | ParamDtype::Bf16MasterTz)
+    }
+}
+
+/// The operand format of the GEMMs that read a weight matrix
+/// (`gemm_dtype=`), under `precision="bf16"`.
+///
+/// `Bf16` (the default) multiplies bf16 operands. `Mxfp8` runs the
+/// projection GEMMs (every GEMM whose right operand is a parameter or its
+/// transpose: the forward `x @ W`, the input gradient `g @ W^T`, and the
+/// fused weight gradient) with both operands quantized to E4M3 and one
+/// UE8M0 scale per 32 elements along K, accumulating in f32 (compute
+/// capability 10.0 or newer). The LM head and attention stay bf16. A GEMM
+/// whose shape is outside the MXFP8 contract (K or N not a multiple of 32)
+/// takes the bf16 path and is counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GemmDtype {
+    Bf16,
+    Mxfp8,
+}
+
+impl GemmDtype {
+    /// The spelling accepted in source.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GemmDtype::Bf16 => "bf16",
+            GemmDtype::Mxfp8 => "mxfp8",
+        }
     }
 }
 
@@ -213,6 +241,9 @@ pub struct ResolvedTrainConfig {
     pub precision: Option<Precision>,
     /// `Some` when `param_dtype=` was written; `None` is f32 parameters.
     pub param_dtype: Option<ParamDtype>,
+    /// `Some` when `gemm_dtype=` was written; `None` is bf16 operands under
+    /// `precision="bf16"` (and the GEMMs `--matmul-mode` picks otherwise).
+    pub gemm_dtype: Option<GemmDtype>,
 }
 
 /// Who is asking. Distill lowering synthesizes a `TrainBlock` whose model
@@ -285,6 +316,7 @@ pub fn resolve_train_config(
     let mut schedule_unit: Option<ScheduleUnit> = None;
     let mut precision: Option<Precision> = None;
     let mut param_dtype: Option<ParamDtype> = None;
+    let mut gemm_dtype: Option<GemmDtype> = None;
 
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Spans for the pairing diagnostics below, so the label lands on the
@@ -470,6 +502,17 @@ pub fn resolve_train_config(
                     .with_label(arg.span, "expected \"f32\" or \"bf16-split\""),
                 ),
             },
+            "gemm_dtype" => match &arg.value.kind {
+                ExprKind::StringLiteral(s) if s == "bf16" => gemm_dtype = Some(GemmDtype::Bf16),
+                ExprKind::StringLiteral(s) if s == "mxfp8" => gemm_dtype = Some(GemmDtype::Mxfp8),
+                _ => diags.push(
+                    Diagnostic::error(
+                        "train 'gemm_dtype' must be \"bf16\" or \"mxfp8\" (a string literal): the operand \
+                         format of the GEMMs that read a weight matrix, under precision=\"bf16\"",
+                    )
+                    .with_label(arg.span, "expected \"bf16\" or \"mxfp8\""),
+                ),
+            },
             other => diags.push(
                 Diagnostic::error(format!("unknown train config key '{other}'"))
                     .with_label(arg.span, EXPECTED_KEYS_LABEL),
@@ -528,6 +571,7 @@ pub fn resolve_train_config(
             schedule_unit,
             precision,
             param_dtype,
+            gemm_dtype,
         })
     } else {
         Err(diags)

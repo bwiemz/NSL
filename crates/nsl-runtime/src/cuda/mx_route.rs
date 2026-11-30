@@ -50,6 +50,25 @@ fn decline<T>(v: T) -> T {
     v
 }
 
+/// Operands on a device without MXFP8 (compute capability below 10.0; the
+/// caller has checked they are on a device): a decline, unless
+/// the program declared MXFP8 GEMMs (`nsl_set_gemm_dtype`), whose run stops
+/// here rather than train bf16 under a fingerprint that records MXFP8.
+fn unsupported_device<T>(v: T) -> T {
+    if crate::storage_dt::mxfp8_declared() {
+        let sm = super::context::current().sm_version();
+        crate::fatal::die(
+            crate::fatal::Fatal::Unsupported,
+            &format!(
+                "this program runs its projection GEMMs in MXFP8 (train gemm_dtype=\"mxfp8\", or a build \
+                 with NSL_MXFP8_GEMMS=1), which needs compute capability 10.0 or newer; this GPU is \
+                 sm_{sm}. Build it without gemm_dtype=\"mxfp8\" (bf16 GEMMs) to train on this GPU"
+            ),
+        );
+    }
+    decline(v)
+}
+
 /// A quantized operand: scratch (freed on drop, after the GEMM is enqueued:
 /// the single-stream invariant `Bf16Scratch` documents) or a borrowed weight
 /// image.
@@ -197,16 +216,22 @@ fn new_tensor(shape: &[i64], tag: u16, device: u8) -> (i64, u64) {
 /// contract. `a` contiguous `[.., k]`; `b` a contiguous `[k, n]` weight or
 /// the transposed view of a contiguous `[n, k]` one.
 fn product(a_ptr: i64, b_ptr: i64, out_tag: u16, acc: Option<i64>) -> Option<i64> {
-    if super::graph_capture::enabled() || !super::mx_quant::supported() {
-        return decline(None);
-    }
     let (a, b) = (
         NslTensor::from_ptr_ref(a_ptr),
         NslTensor::from_ptr_ref(b_ptr),
     );
-    if a.device == 0
-        || a.device != b.device
-        || a.ndim < 2
+    // Host operands decline before the device is asked: the device check is
+    // about the GPU the GEMM would run on, and a host GEMM runs on none.
+    if a.device == 0 || a.device != b.device {
+        return decline(None);
+    }
+    if !super::mx_quant::supported() {
+        return unsupported_device(None);
+    }
+    if super::graph_capture::enabled() {
+        return decline(None);
+    }
+    if a.ndim < 2
         || b.ndim != 2
         || a.len == 0
         || b.len == 0
@@ -324,7 +349,10 @@ pub(crate) fn wgrad_accum(
     d_out: u64,
     scale: f32,
 ) -> bool {
-    if super::graph_capture::enabled() || !super::mx_quant::supported() {
+    if !super::mx_quant::supported() {
+        return unsupported_device(false);
+    }
+    if super::graph_capture::enabled() {
         return decline(false);
     }
     let (m, x, g) = (

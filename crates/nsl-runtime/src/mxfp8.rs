@@ -93,7 +93,7 @@ pub fn stats() -> (u64, u64, u64) {
 }
 
 /// `[forward, input gradient, summed input gradient, weight gradient,
-/// declined]` projection GEMMs routed through MXFP8 (`NSL_MXFP8_GEMMS=1`)
+/// declined]` projection GEMMs routed through MXFP8 (`gemm_dtype="mxfp8"`)
 /// so far.
 pub fn route_counts() -> [u64; 5] {
     crate::cuda::mx_route::counts()

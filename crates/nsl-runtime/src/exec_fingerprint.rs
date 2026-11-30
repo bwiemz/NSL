@@ -107,6 +107,11 @@ const ARITHMETIC_KEYS: &[&str] = &[
     // when not f32, so an f32 build and every older checkpoint agree by both
     // lacking it.
     "pdt",
+    // `gemm_dtype="mxfp8"` (or a build with `NSL_MXFP8_GEMMS=1`): the
+    // projection GEMMs multiply E4M3 operands where a bf16 build multiplies
+    // bf16 ones. Emitted only when MXFP8 (`gemm=mxfp8`), so a bf16 build and
+    // every older checkpoint agree by both lacking it.
+    "gemm",
 ];
 
 /// Keys that move bytes without changing the value computed.
@@ -305,6 +310,29 @@ mod tests {
         assert!(
             !super::PLACEMENT_KEYS.contains(&"pdt"),
             "pdt must not merely warn"
+        );
+    }
+
+    /// The projection-GEMM format is arithmetic: a resume from an MXFP8
+    /// checkpoint into a bf16 build refuses, and the reverse; two bf16 builds
+    /// (no key on either side) and two MXFP8 builds agree.
+    #[test]
+    fn a_gemm_dtype_change_refuses_a_resume() {
+        let bf16 = "ad=source,ws=1,act=bf16";
+        let mx = "ad=source,ws=1,act=bf16,gemm=mxfp8";
+        for (saved, live) in [(mx, bf16), (bf16, mx)] {
+            let d = super::arithmetic_diff(saved, live);
+            assert!(
+                d.iter().any(|f| f.key == "gemm"),
+                "{saved} -> {live}: {d:?}"
+            );
+        }
+        for fp in [bf16, mx] {
+            assert!(super::arithmetic_diff(fp, fp).is_empty(), "{fp}");
+        }
+        assert!(
+            !super::PLACEMENT_KEYS.contains(&"gemm"),
+            "gemm must not merely warn"
         );
     }
 

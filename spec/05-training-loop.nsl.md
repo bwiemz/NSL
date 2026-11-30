@@ -17,10 +17,13 @@ train_config    ::= config_entry (',' config_entry)*
 config_entry    ::= train_key '=' expression
 train_key       ::= 'model' | 'epochs' | 'grad_accumulation' | 'grad_clip'
                   | 'checkpoint_save' | 'checkpoint_every' | 'checkpoint_load'
+                  | 'schedule_unit' | 'precision' | 'param_dtype' | 'gemm_dtype'
 (* Values are constrained beyond this grammar: epochs, grad_accumulation and
    checkpoint_every must be positive integer LITERALS (a variable or config
    reference is a compile error), grad_clip a positive number, and
-   checkpoint_save/checkpoint_every must appear together. *)
+   checkpoint_save/checkpoint_every must appear together. schedule_unit,
+   precision, param_dtype and gemm_dtype are string literals; see "Storage and
+   GEMM arithmetic" below. *)
 train_body      ::= (train_stmt NEWLINE)*
 train_stmt      ::= 'data' ':' data_config
                    | 'optimizer' ':' optim_config
@@ -43,6 +46,28 @@ distribute_ann  ::= 'distribute' '(' dist_config ')'
 dist_config     ::= 'strategy' '=' dist_strategy (',' dist_params)*
 dist_strategy   ::= 'ddp' | 'fsdp' | 'pipeline' | 'tensor_parallel' | 'zero3'
 ```
+
+## Storage and GEMM arithmetic
+
+Three header keys choose how a source-AD train step stores and multiplies.
+Each is arithmetic: it is recorded in the execution fingerprint, so a resume
+under a different value aborts. Every train block of a program must agree.
+
+- `precision="bf16"` stores the planned activations and activation gradients
+  bf16 (rounded once from f32 arithmetic) and runs the GEMMs on bf16 operands.
+  Parameters, gradients and optimizer state stay f32. The default is `"f32"`.
+- `param_dtype="bf16-split"` (needs `precision="bf16"`) stores each weight
+  matrix that only GEMMs read as its bf16 image beside the f32 master's low
+  16 bits, instead of an f32 parameter plus a bf16 copy for the GEMMs.
+- `gemm_dtype="mxfp8"` (needs `precision="bf16"`, compute capability 10.0 or
+  newer) runs every GEMM that reads a weight matrix (the forward, the input
+  gradient and the fused weight gradient) on E4M3 operands with one UE8M0
+  scale per 32 elements along K, accumulating in f32. The LM head and
+  attention stay bf16. On a GPU without MXFP8 the run stops instead of
+  multiplying bf16 under a fingerprint that says MXFP8. It is refused beside
+  `param_dtype=`, which would save nothing: under MXFP8 the GEMMs read MXFP8
+  images of the f32 weights, not the bf16 copy `param_dtype=` removes. The
+  default is `"bf16"`.
 
 ## Checkpointing and resume (shipped, item 8 — 2026-08-19)
 

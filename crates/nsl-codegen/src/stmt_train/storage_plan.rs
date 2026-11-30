@@ -172,11 +172,77 @@ fn rope_grad_bf16_enabled() -> bool {
     std::env::var("NSL_ROPE_BWD_BF16").ok().as_deref() != Some("0")
 }
 
-/// `NSL_MXFP8_GEMMS=1`: the GEMMs that read a parameter run in MXFP8
-/// (E4M3 operands, one UE8M0 scale per 32 elements along K). Experimental:
-/// off by default until its convergence is measured.
-fn mxfp8_requested() -> bool {
+/// `NSL_MXFP8_GEMMS=1` at build time: every `precision="bf16"` train block
+/// that does not write `gemm_dtype=` runs its projection GEMMs in MXFP8, as
+/// if it wrote `gemm_dtype="mxfp8"` (the same plan, fingerprint and runtime
+/// declaration). It exists to A/B an unchanged source; a program that means
+/// MXFP8 says so in its train header.
+pub(crate) fn mxfp8_env() -> bool {
     std::env::var("NSL_MXFP8_GEMMS").ok().as_deref() == Some("1")
+}
+
+/// Whether a train block runs its projection GEMMs in MXFP8, from its
+/// `gemm_dtype=` (`key`) and the build's `NSL_MXFP8_GEMMS=1` (`env`): the
+/// key when written, the variable otherwise. A block that writes
+/// `gemm_dtype="bf16"` under the variable is a contradiction, refused rather
+/// than settled by precedence.
+pub(crate) fn block_gemm_mxfp8(
+    key: Option<nsl_semantic::train_config::GemmDtype>,
+    env: bool,
+) -> Result<bool, String> {
+    use nsl_semantic::train_config::GemmDtype;
+    match key {
+        Some(GemmDtype::Mxfp8) => Ok(true),
+        Some(GemmDtype::Bf16) if env => Err(
+            "NSL_MXFP8_GEMMS=1 is set, but this train block says gemm_dtype=\"bf16\": unset \
+             NSL_MXFP8_GEMMS or drop gemm_dtype="
+                .to_string(),
+        ),
+        Some(GemmDtype::Bf16) => Ok(false),
+        None => Ok(env),
+    }
+}
+
+/// How the diagnostics name the request: the key, or the variable that
+/// stood in for it.
+fn mxfp8_source(key: Option<nsl_semantic::train_config::GemmDtype>) -> String {
+    match key {
+        Some(g) => format!("gemm_dtype=\"{}\"", g.as_str()),
+        None => "NSL_MXFP8_GEMMS=1".to_string(),
+    }
+}
+
+/// The refusal of `gemm_dtype=` (or `NSL_MXFP8_GEMMS=1`) on a step that is
+/// not `precision="bf16"`.
+pub(crate) fn gemm_dtype_needs_bf16(key: Option<nsl_semantic::train_config::GemmDtype>) -> String {
+    let what = mxfp8_source(key);
+    let drop = if key.is_some() {
+        "drop gemm_dtype="
+    } else {
+        "unset NSL_MXFP8_GEMMS"
+    };
+    format!(
+        "{what} requires precision=\"bf16\": the GEMM operand format is chosen within the bf16 storage \
+         plan, and an f32 step's GEMMs follow --matmul-mode. Add precision=\"bf16\" or {drop}"
+    )
+}
+
+/// The refusal of MXFP8 GEMMs beside `param_dtype=`. The two would not
+/// fight, they would just save nothing: `param_dtype=` removes the bf16 copy
+/// of each weight matrix the GEMMs read, and the MXFP8 GEMMs read MXFP8
+/// images of the f32 weights instead (the cast cache never allocates the
+/// bf16 copy), so a stored matrix costs 4 bytes per element either way.
+pub(crate) fn mxfp8_with_param_dtype(
+    pd: nsl_semantic::train_config::ParamDtype,
+    key: Option<nsl_semantic::train_config::GemmDtype>,
+) -> String {
+    format!(
+        "{} does not compose with param_dtype=\"{}\", and would save nothing if it did: param_dtype= \
+         removes the bf16 copy of each weight matrix the GEMMs read, but the MXFP8 GEMMs read MXFP8 \
+         images of the f32 weights, so under MXFP8 there is no bf16 copy to remove. Drop param_dtype=",
+        mxfp8_source(key),
+        pd.as_str()
+    )
 }
 
 /// The planned GEMMs (`out`) that read a parameter: `x @ W` and
@@ -841,6 +907,8 @@ pub(crate) struct StoragePlanInputs<'a> {
     pub(crate) precision_bf16: bool,
     /// The train block's `param_dtype=`, when not f32 (admitted already).
     pub(crate) param_dtype: Option<nsl_semantic::train_config::ParamDtype>,
+    /// The train block's projection GEMMs run in MXFP8 (admitted already).
+    pub(crate) gemm_mxfp8: bool,
     /// The train block's parameter list, in list order (`param_list`).
     pub(crate) param_paths: &'a [String],
 }
@@ -860,23 +928,13 @@ impl Compiler<'_> {
             effective_primal,
             precision_bf16,
             param_dtype,
+            gemm_mxfp8,
             param_paths,
         } = inputs;
         if !precision_bf16 {
-            if mxfp8_requested() {
-                return Err(crate::CodegenError::new(
-                    "NSL_MXFP8_GEMMS=1 routes the projection GEMMs of a precision=\"bf16\" train step \
-                     to MXFP8; this step is not precision=\"bf16\". Set precision=\"bf16\" or unset \
-                     NSL_MXFP8_GEMMS",
-                ));
-            }
+            // `admit_gemm_dtype` refused MXFP8 on an f32 step.
+            debug_assert!(!gemm_mxfp8, "MXFP8 GEMMs admitted on an f32 step");
             return Ok(Vec::new());
-        }
-        if mxfp8_requested() && param_dtype.is_some() {
-            return Err(crate::CodegenError::new(
-                "NSL_MXFP8_GEMMS=1 does not compose with param_dtype= yet: the MXFP8 weight images \
-                 are quantized from f32 master weights. Drop param_dtype= or unset NSL_MXFP8_GEMMS",
-            ));
         }
         let empty = HashMap::new();
         let clones = ccr_plan.as_ref().map_or(&empty, |p| &p.recompute_clones);
@@ -958,13 +1016,21 @@ impl Compiler<'_> {
             );
         }
         self.storage_param_gemm = planned.param_gemm;
-        if mxfp8_requested() {
+        if gemm_mxfp8 {
             let mx = mx_projection_gemms(effective_primal, adjoint, &planned.out);
+            if mx.is_empty() {
+                // Like an empty bf16 plan: the fingerprint (`gemm=mxfp8`) and
+                // the runtime declaration would describe GEMMs that do not run.
+                return Err(crate::CodegenError::new(
+                    "MXFP8 GEMMs were asked for (gemm_dtype=\"mxfp8\" or NSL_MXFP8_GEMMS=1), but this \
+                     train step's bf16 storage plan has no GEMM that reads a weight matrix (x @ W, or \
+                     g @ W^T in the backward): nothing would run in MXFP8. Drop gemm_dtype=",
+                ));
+            }
             nsl_log::nsl_log!(
                 INFO,
                 "mxfp8",
-                "[mxfp8] {} parameter GEMM(s) and every fused weight gradient lowered MXFP8 \
-                 (NSL_MXFP8_GEMMS=1)",
+                "[mxfp8] {} parameter GEMM(s) and every fused weight gradient lowered MXFP8",
                 mx.len()
             );
             self.mx_gemm = mx;
@@ -973,6 +1039,30 @@ impl Compiler<'_> {
         self.storage_out = planned.out;
         Ok(indices)
     }
+}
+
+/// Every train and distill block of the program, at any depth (inside
+/// functions, models and decorators too).
+fn count_train_and_distill_blocks(stmts: &[nsl_ast::stmt::Stmt]) -> usize {
+    use nsl_ast::stmt::{Stmt, StmtKind};
+    use nsl_ast::visitor::{Visitor, walk_stmt};
+    struct Count(usize);
+    impl Visitor for Count {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if matches!(
+                stmt.kind,
+                StmtKind::TrainBlock(_) | StmtKind::DistillBlock(_)
+            ) {
+                self.0 += 1;
+            }
+            walk_stmt(self, stmt);
+        }
+    }
+    let mut c = Count(0);
+    for s in stmts {
+        c.visit_stmt(s);
+    }
+    c.0
 }
 
 /// The train blocks `main` runs directly (through decorators).
@@ -1071,6 +1161,27 @@ impl Compiler<'_> {
             }
             self.param_storage = Some(pd);
         }
+        // `gemm_dtype=` (or `NSL_MXFP8_GEMMS=1`) is arithmetic and is
+        // declared to the runtime by `main`: decided per program, like the
+        // parameter storage. Each block's own compile re-checks it
+        // (`admit_gemm_dtype`).
+        // A block whose config does not resolve is left to its own compile,
+        // which reports why: read as the default it would draw a wrong
+        // complaint here (an f32 step under NSL_MXFP8_GEMMS=1).
+        let env_mx = mxfp8_env();
+        let mut gemm_mx = Vec::with_capacity(configs.len());
+        for ((c, &p), &pd) in configs.iter().zip(&precisions).zip(&param_dtypes) {
+            let Some(c) = c else { continue };
+            let key = c.gemm_dtype;
+            let mx = block_gemm_mxfp8(key, env_mx).map_err(crate::CodegenError::new)?;
+            if (key.is_some() || mx) && p != Precision::Bf16 {
+                return Err(crate::CodegenError::new(gemm_dtype_needs_bf16(key)));
+            }
+            if mx && pd != ParamDtype::F32 {
+                return Err(crate::CodegenError::new(mxfp8_with_param_dtype(pd, key)));
+            }
+            gemm_mx.push(mx);
+        }
         if !precisions.contains(&Precision::Bf16) {
             return Ok(());
         }
@@ -1081,6 +1192,32 @@ impl Compiler<'_> {
                  agree. Write precision=\"bf16\" on each, or on none",
             ));
         }
+        // Checked after the precision agreement, so that a bf16 block beside
+        // an f32 one is told about the precision, not the GEMM format.
+        let any_mx = gemm_mx.iter().any(|&mx| mx);
+        if any_mx && gemm_mx.iter().any(|&mx| !mx) {
+            return Err(crate::CodegenError::new(
+                "one train block runs its projection GEMMs in MXFP8 and another in bf16: the GEMM \
+                 format is recorded per program (its execution fingerprint), so every train block of a \
+                 program must agree. Write gemm_dtype=\"mxfp8\" on each, or on none",
+            ));
+        }
+        // Every other train block (inside a function) and every distill
+        // block runs f32 storage (precision="bf16" is top-level only), so
+        // none of them can run MXFP8 GEMMs, and a function's block compiles
+        // before this resolution, where no block-level check could see the
+        // program's format. Under a program that records MXFP8 each would
+        // train other arithmetic under that record.
+        if any_mx && count_train_and_distill_blocks(stmts) > blocks.len() {
+            return Err(crate::CodegenError::new(
+                "this program runs its projection GEMMs in MXFP8 (gemm_dtype=\"mxfp8\", or \
+                 NSL_MXFP8_GEMMS=1), and it also has a train block inside a function, or a distill \
+                 block, which cannot (precision=\"bf16\" is supported on top-level train blocks only): \
+                 the format is recorded per program, so that block would train bf16 or f32 GEMMs under a \
+                 record that says MXFP8. Move the block to the top level, or drop gemm_dtype=",
+            ));
+        }
+        self.gemm_mxfp8 = any_mx;
         let mm = &mut self.compile_options.matmul;
         if mm.mode_explicit && mm.mode != crate::MatmulMode::Bf16 {
             return Err(crate::CodegenError::new(format!(
@@ -1110,6 +1247,28 @@ impl Compiler<'_> {
 mod tests {
     use super::*;
     use crate::wengert::NormEps;
+
+    /// The key decides when written, the build variable otherwise, and a
+    /// written "bf16" under the variable is refused rather than settled by
+    /// precedence.
+    #[test]
+    fn the_gemm_key_decides_and_the_variable_fills_in() {
+        use nsl_semantic::train_config::GemmDtype;
+        for env in [false, true] {
+            assert_eq!(block_gemm_mxfp8(Some(GemmDtype::Mxfp8), env), Ok(true));
+            assert_eq!(block_gemm_mxfp8(None, env), Ok(env));
+        }
+        assert_eq!(block_gemm_mxfp8(Some(GemmDtype::Bf16), false), Ok(false));
+        let e = block_gemm_mxfp8(Some(GemmDtype::Bf16), true).unwrap_err();
+        assert!(e.contains("NSL_MXFP8_GEMMS=1 is set"), "{e}");
+        // The diagnostics name what the user wrote.
+        assert!(
+            gemm_dtype_needs_bf16(Some(GemmDtype::Mxfp8))
+                .starts_with("gemm_dtype=\"mxfp8\" requires")
+        );
+        assert!(gemm_dtype_needs_bf16(None).starts_with("NSL_MXFP8_GEMMS=1 requires"));
+        assert!(gemm_dtype_needs_bf16(None).ends_with("unset NSL_MXFP8_GEMMS"));
+    }
 
     fn op(result: VarId, op: PrimalOp, inputs: &[VarId]) -> WengertOp {
         WengertOp { id: result, result, op, inputs: inputs.to_vec(), saved_for_backward: false, checkpointed: false }

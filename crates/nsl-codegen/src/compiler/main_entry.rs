@@ -140,6 +140,12 @@ impl Compiler<'_> {
                 {
                     fp.push_str(key);
                 }
+                // `gemm_dtype="mxfp8"` (or `NSL_MXFP8_GEMMS=1`): the
+                // projection GEMMs' operand format is arithmetic. Emitted only
+                // when MXFP8, like `act`.
+                if self.gemm_mxfp8 {
+                    fp.push_str(",gemm=mxfp8");
+                }
                 // What the program was specialized on, when it was: emitted
                 // only then, like the layer-prune keys, so that a build with
                 // no value-dependent rewrite and an older checkpoint agree by
@@ -226,6 +232,14 @@ impl Compiler<'_> {
                 {
                     let code = builder.ins().iconst(cl_types::I64, code);
                     self.compile_call_by_name(&mut builder, "nsl_set_param_storage", &[code])?;
+                }
+                // MXFP8 projection GEMMs: the banner, and the runtime's
+                // refusal to decline them to bf16 on a device without MXFP8.
+                if self.gemm_mxfp8 {
+                    let code = builder
+                        .ins()
+                        .iconst(cl_types::I64, nsl_abi::wire::gemm_dtype::MXFP8);
+                    self.compile_call_by_name(&mut builder, "nsl_set_gemm_dtype", &[code])?;
                 }
             }
 
