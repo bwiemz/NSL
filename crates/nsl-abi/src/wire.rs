@@ -149,6 +149,18 @@ pub mod param_storage {
     pub const SPLIT: i64 = 3;
 }
 
+/// The argument of `nsl_set_gemm_dtype`: the operand format of the
+/// projection GEMMs a train block's `gemm_dtype=` declares
+/// (`nsl_runtime::storage_dt`). Codegen emits these values and the runtime
+/// decodes them; a value either side does not know is a fatal error at run
+/// time.
+pub mod gemm_dtype {
+    /// bf16 operands (the default): `main` declares nothing.
+    pub const BF16: i64 = 0;
+    /// MXFP8: E4M3 operands with one UE8M0 scale per 32 elements along K.
+    pub const MXFP8: i64 = 1;
+}
+
 /// Allocation-surface tags: the wire values of `nsl_gpu_set_alloc_surface`
 /// / `nsl_gpu_get_alloc_surface`. The runtime's `SurfaceTag` enum takes its
 /// discriminants from these; codegen's train-block brackets emit them.

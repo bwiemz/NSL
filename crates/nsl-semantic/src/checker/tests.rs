@@ -2993,7 +2993,7 @@ fn train_valid_full_header_produces_no_config_errors() {
     // contract must not fire (the cpkd guard-test pattern: pin the error's
     // ABSENCE on valid programs).
     let errs = train_config_errors(
-        r#"train(model = m, epochs = 2, grad_accumulation = 4, grad_clip = 1.0, checkpoint_save = "ck.nslm", checkpoint_every = 5, checkpoint_load = "ck.nslm"):"#,
+        r#"train(model = m, epochs = 2, grad_accumulation = 4, grad_clip = 1.0, checkpoint_save = "ck.nslm", checkpoint_every = 5, checkpoint_load = "ck.nslm", schedule_unit = "optimizer_step", precision = "bf16", param_dtype = "f32", gemm_dtype = "mxfp8"):"#,
     );
     let config_errs: Vec<_> = errs
         .iter()
@@ -3040,6 +3040,33 @@ fn train_param_dtype_accepts_split_and_refuses_the_reserved_sr_spelling() {
             .any(|m| m.contains("train 'param_dtype' must be \"f32\" or \"bf16-split\"")),
         "{bad:?}"
     );
+}
+
+/// `gemm_dtype=`: "bf16" and "mxfp8" are accepted; anything else (an FP8
+/// format the GEMMs do not run, a misspelling, a non-literal) is refused with
+/// the accepted values. That the key needs `precision="bf16"` is a codegen
+/// rule (the program-level resolution), not a header rule.
+#[test]
+fn train_gemm_dtype_accepts_bf16_and_mxfp8_only() {
+    for ok in ["bf16", "mxfp8"] {
+        let errs = train_config_errors(&format!(
+            r#"train(model = m, precision = "bf16", gemm_dtype = "{ok}"):"#
+        ));
+        assert!(
+            !errs.iter().any(|m| m.contains("gemm_dtype")),
+            "{ok}: {errs:?}"
+        );
+    }
+    for bad in [r#""fp8""#, r#""e4m3""#, r#""MXFP8""#, "8"] {
+        let errs = train_config_errors(&format!(
+            r#"train(model = m, precision = "bf16", gemm_dtype = {bad}):"#
+        ));
+        assert!(
+            errs.iter()
+                .any(|m| m.contains("train 'gemm_dtype' must be \"bf16\" or \"mxfp8\"")),
+            "{bad}: {errs:?}"
+        );
+    }
 }
 
 /// A minimal distill program with `{header}` spliced as the distill header.

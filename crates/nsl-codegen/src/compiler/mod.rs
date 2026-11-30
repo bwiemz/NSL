@@ -1002,12 +1002,12 @@ pub struct Compiler<'a> {
     /// bf16-stored parameter (`nsl_tensor_matmul_pdt`, the eager bf16 matmul
     /// mode's per-shape rule). Keyed and cleared like `storage_out`.
     pub(crate) storage_param_gemm: std::collections::HashSet<crate::wengert::VarId>,
-    /// `NSL_MXFP8_GEMMS=1`: the planned GEMMs of the train block being
+    /// `gemm_dtype="mxfp8"`: the planned GEMMs of the train block being
     /// lowered that read a parameter (`x @ W`, `g @ W^T`), lowered as MXFP8
     /// GEMMs (`nsl_tensor_matmul_mx`, route 4 of `nsl_tensor_matmul_acc`).
     /// Keyed and cleared like `storage_out`.
     pub(crate) mx_gemm: std::collections::HashSet<crate::wengert::VarId>,
-    /// `NSL_MXFP8_GEMMS=1` for the train block being lowered: its fused
+    /// `gemm_dtype="mxfp8"` for the train block being lowered: its fused
     /// weight gradients call `nsl_tensor_wgrad_accum_mx`.
     pub(crate) mx_wgrad: bool,
     /// Round-2 item 6: the RMSNorm outputs a grouped residual-add + RMSNorm launch
@@ -1033,6 +1033,11 @@ pub struct Compiler<'a> {
     /// `precision="bf16"` (resolved before `main` is emitted, because the
     /// program's matmul mode and execution fingerprint follow from it).
     pub activation_bf16: bool,
+    /// Some top-level train block of this program runs its projection GEMMs
+    /// in MXFP8 (`gemm_dtype="mxfp8"`, or the build's `NSL_MXFP8_GEMMS=1`;
+    /// resolved before `main` is emitted, because the execution fingerprint
+    /// records it and `main` declares it to the runtime).
+    pub(crate) gemm_mxfp8: bool,
 
     /// Item 17 phase 3a: the packing-metadata `(segment_ids, doc_starts)`
     /// device pointers as Cranelift variables of the TRAIN-STEP function.
@@ -1376,6 +1381,7 @@ impl<'a> Compiler<'a> {
             norm_bwd_fused: 0,
             param_storage: None,
             activation_bf16: false,
+            gemm_mxfp8: false,
             packing_meta_vars: None,
             active_distill_context: None,
             pca_user_strategies: options.analysis.pca_user_strategies.clone(),

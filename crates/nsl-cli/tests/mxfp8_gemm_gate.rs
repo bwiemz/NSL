@@ -1,4 +1,6 @@
-//! `NSL_MXFP8_GEMMS=1`: the GEMMs that read a parameter run in MXFP8.
+//! `train(..., precision="bf16", gemm_dtype="mxfp8")`: the GEMMs that read a
+//! parameter run in MXFP8. `NSL_MXFP8_GEMMS=1` at build time does the same for
+//! a train block that does not write `gemm_dtype=`.
 //!
 //! The fixture (`fixtures/attn_layout.nsl`, two pre-norm blocks of
 //! grouped-query attention and a SwiGLU MLP under a tied LM head) trains on
@@ -7,13 +9,20 @@
 //! (q, k, v, o, gate, up, down), so every micro-batch runs 14 forward
 //! projections, 14 input gradients and 14 weight gradients.
 //!
-//! - every one of them runs MXFP8 (the runtime's `[mxfp8]` counts), none
-//!   declines, and a parameter's two weight images are quantized once per
-//!   optimizer step and reused by the other micro-batch;
-//! - two runs under `--deterministic` give the same loss stream and weights,
-//!   bit for bit;
-//! - the losses stay within MXFP8 distance of the bf16 run;
-//! - without the variable nothing runs MXFP8.
+//! * **CPU builds:** the key plans the 28 projection GEMMs of the two blocks
+//!   (14 forward, 14 input gradients) MXFP8, records `gemm=mxfp8` in the
+//!   program's execution fingerprint and declares it to the runtime; the
+//!   build variable compiles the same program; a bf16 build does none of it.
+//!   Every combination the key refuses is a compile error naming what to drop.
+//! * **GPU** (`#[ignore]`):
+//!   - every projection GEMM runs MXFP8 (the runtime's `[mxfp8]` counts), none
+//!     declines, and a parameter's two weight images are quantized once per
+//!     optimizer step and reused by the other micro-batch;
+//!   - two runs under `--deterministic` give the same loss stream and weights,
+//!     bit for bit, and so does a run built with the variable instead of the
+//!     key;
+//!   - the losses stay within MXFP8 distance of the bf16 run;
+//!   - without the key or the variable nothing runs MXFP8.
 
 use std::process::Command;
 
@@ -39,7 +48,22 @@ struct Out {
     stderr: String,
 }
 
-fn run(tag: &str, mx: bool, deterministic: bool) -> Out {
+/// How a run asks for MXFP8 GEMMs.
+#[derive(Clone, Copy, PartialEq)]
+enum Mx {
+    /// Not at all: bf16 GEMMs.
+    Off,
+    /// `gemm_dtype="mxfp8"` in the train header.
+    Key,
+    /// `NSL_MXFP8_GEMMS=1` in the build environment, the header unchanged.
+    Env,
+}
+
+const KEY: &str = r#", gemm_dtype="mxfp8""#;
+
+/// The fixture with `precision="bf16"` and `header` spliced into its train
+/// header.
+fn source(header: &str) -> String {
     let root = repo_root();
     let src = std::fs::read_to_string(root.join("crates/nsl-cli/tests/fixtures/attn_layout.nsl"))
         .expect("attn_layout fixture missing")
@@ -51,10 +75,25 @@ fn run(tag: &str, mx: bool, deterministic: bool) -> Out {
         .replace("# GPU_PLACEMENT", "m.to(cuda)")
         .replace(
             "grad_accumulation=2):",
-            "grad_accumulation=2, precision=\"bf16\"):",
+            &format!("grad_accumulation=2, precision=\"bf16\"{header}):"),
         );
-    let tmp = std::env::temp_dir().join(format!("nsl_mxfp8_{tag}_{}", std::process::id()));
-    std::fs::create_dir_all(&tmp).unwrap();
+    assert!(
+        src.contains(&format!("precision=\"bf16\"{header}):")),
+        "fixture edit did not apply"
+    );
+    src
+}
+
+fn tmp_dir(tag: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("nsl_mxfp8_{tag}_{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn run(tag: &str, mx: Mx, deterministic: bool) -> Out {
+    let root = repo_root();
+    let src = source(if mx == Mx::Key { KEY } else { "" });
+    let tmp = tmp_dir(tag);
     let prog = tmp.join("p.nsl");
     std::fs::write(&prog, &src).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_nsl"));
@@ -71,7 +110,7 @@ fn run(tag: &str, mx: bool, deterministic: bool) -> Out {
         .env("NSL_STDLIB_PATH", root.join("stdlib"))
         .env("NSL_BF16_LT_COUNTER", "1")
         .env_remove("NSL_MXFP8_GEMMS");
-    if mx {
+    if mx == Mx::Env {
         cmd.env("NSL_MXFP8_GEMMS", "1");
     }
     let o = cmd.output().expect("spawn nsl run");
@@ -156,7 +195,7 @@ fn mx_counts(o: &Out) -> std::collections::HashMap<String, u64> {
 #[test]
 #[ignore = "requires CUDA GPU"]
 fn every_projection_gemm_runs_mxfp8_and_stays_near_bf16() {
-    let mx = run("mx", true, false);
+    let mx = run("mx", Mx::Key, false);
     let c = mx_counts(&mx);
     eprintln!("[mxfp8_gemm_gate] counts: {c:?}");
     // 8 micro-batches x 2 blocks x 7 projections.
@@ -175,7 +214,18 @@ fn every_projection_gemm_runs_mxfp8_and_stays_near_bf16() {
         mx.stderr
     );
 
-    let bf = run("bf16", false, false);
+    assert!(
+        mx.stderr.contains("[nsl-matmul] projection GEMMs: MXFP8"),
+        "no runtime declaration banner:\n{}",
+        mx.stderr
+    );
+
+    let bf = run("bf16", Mx::Off, false);
+    assert!(
+        !bf.stderr.contains("projection GEMMs: MXFP8"),
+        "the bf16 run declared MXFP8:\n{}",
+        bf.stderr
+    );
     let cb = mx_counts(&bf);
     assert_eq!(
         cb["fwd"] + cb["dgrad"] + cb["dgrad-acc"] + cb["wgrad"],
@@ -198,7 +248,7 @@ fn every_projection_gemm_runs_mxfp8_and_stays_near_bf16() {
 #[test]
 #[ignore = "requires CUDA GPU"]
 fn mxfp8_training_is_bit_reproducible_under_deterministic() {
-    let (a, b) = (run("det_a", true, true), run("det_b", true, true));
+    let (a, b) = (run("det_a", Mx::Key, true), run("det_b", Mx::Key, true));
     assert_eq!(
         losses(&a),
         losses(&b),
@@ -212,4 +262,224 @@ fn mxfp8_training_is_bit_reproducible_under_deterministic() {
     let c = mx_counts(&a);
     assert_eq!(c["declined"], 0, "{c:?}");
     assert_eq!(c["fwd"], 112, "{c:?}");
+    // The build variable compiles the same program as the key.
+    let e = run("det_env", Mx::Env, true);
+    assert_eq!(
+        losses(&a),
+        losses(&e),
+        "the key and NSL_MXFP8_GEMMS=1 train different loss streams"
+    );
+    assert_eq!(
+        weights(&a),
+        weights(&e),
+        "the key and NSL_MXFP8_GEMMS=1 train different weights"
+    );
+    assert_eq!(
+        mx_counts(&e),
+        c,
+        "the key and the variable ran different GEMMs"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// CPU builds
+// ---------------------------------------------------------------------------
+
+struct Built {
+    ok: bool,
+    out: String,
+    /// The object file's bytes (empty when the build failed).
+    obj: Vec<u8>,
+}
+
+/// `nsl build --emit-obj` of `src` on the production flag line.
+fn build(tag: &str, src: &str, env: &[(&str, &str)]) -> Built {
+    let root = repo_root();
+    let tmp = tmp_dir(tag);
+    let prog = tmp.join("p.nsl");
+    let obj = tmp.join("p.o");
+    std::fs::write(&prog, src).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nsl"));
+    cmd.arg("build")
+        .args(PROD)
+        .arg(&prog)
+        .args(["--emit-obj", "-o"])
+        .arg(&obj)
+        .current_dir(&tmp)
+        .env("NSL_STDLIB_PATH", root.join("stdlib"))
+        .env_remove("NSL_MXFP8_GEMMS")
+        .env_remove("NSL_MATMUL_BF16");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let o = cmd.output().expect("spawn nsl build");
+    let out = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    // A program that imports modules gets one object per module in a
+    // scratch directory, each path printed (`-o` does not apply); read them
+    // all, then remove that directory.
+    let written: Vec<std::path::PathBuf> = out
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("Wrote "))
+        .map(|p| std::path::PathBuf::from(p.trim()))
+        .filter(|p| p.extension().is_some_and(|e| e == "o"))
+        .collect();
+    let mut bytes = std::fs::read(&obj).unwrap_or_default();
+    for p in &written {
+        bytes.extend(std::fs::read(p).unwrap_or_default());
+    }
+    if let Some(dir) = written.first().and_then(|p| p.parent())
+        && dir
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("nsl_build_"))
+    {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    if o.status.success() {
+        assert!(
+            !bytes.is_empty(),
+            "{tag}: the build wrote no object:\n{out}"
+        );
+    }
+    Built {
+        ok: o.status.success(),
+        out,
+        obj: bytes,
+    }
+}
+
+fn has(hay: &[u8], needle: &str) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+/// The compile-time `[mxfp8] N parameter GEMM(s) ...` count, if printed.
+fn planned(out: &str) -> Option<u64> {
+    out.lines()
+        .find_map(|l| l.split("[mxfp8] ").nth(1))
+        .and_then(|rest| rest.split_once(" parameter GEMM(s)"))
+        .map(|(n, _)| n.trim().parse().unwrap_or_else(|_| panic!("{out}")))
+}
+
+#[test]
+fn the_key_plans_every_projection_mxfp8_and_records_it() {
+    let key = build("plan_key", &source(KEY), &[]);
+    assert!(key.ok, "gemm_dtype=\"mxfp8\" build failed:\n{}", key.out);
+    // 2 blocks x 7 projections, forward and input gradient.
+    assert_eq!(planned(&key.out), Some(28), "{}", key.out);
+    // (Every object declares the whole runtime ABI, so whether `main` calls
+    // `nsl_set_gemm_dtype` is checked by its banner in the GPU run.)
+    assert!(
+        has(&key.obj, ",gemm=mxfp8"),
+        "the fingerprint does not record MXFP8"
+    );
+
+    let env = build("plan_env", &source(""), &[("NSL_MXFP8_GEMMS", "1")]);
+    assert!(env.ok, "NSL_MXFP8_GEMMS=1 build failed:\n{}", env.out);
+    assert_eq!(planned(&env.out), Some(28), "{}", env.out);
+    assert!(
+        has(&env.obj, ",gemm=mxfp8"),
+        "the variable's fingerprint does not record MXFP8"
+    );
+
+    for (tag, header) in [
+        ("plan_bf16", ""),
+        ("plan_bf16_key", r#", gemm_dtype="bf16""#),
+    ] {
+        let bf = build(tag, &source(header), &[]);
+        assert!(bf.ok, "{tag} failed:\n{}", bf.out);
+        assert_eq!(planned(&bf.out), None, "{tag}: {}", bf.out);
+        // `,gemm=`: the fingerprint also has `lce_gemm=`.
+        assert!(
+            !has(&bf.obj, ",gemm="),
+            "{tag}: a bf16 build records a GEMM format"
+        );
+    }
+}
+
+#[test]
+fn gemm_dtype_refusals_are_compile_errors() {
+    let expect = |b: Built, needle: &str, what: &str| {
+        assert!(!b.ok, "{what} built:\n{}", b.out);
+        assert!(
+            b.out.contains(needle),
+            "{what}: expected `{needle}` in:\n{}",
+            b.out
+        );
+    };
+    let f32_step = |header: &str| source(header).replace(r#", precision="bf16""#, "");
+    expect(
+        build("no_precision", &f32_step(KEY), &[]),
+        "gemm_dtype=\"mxfp8\" requires precision=\"bf16\"",
+        "the key on an f32 step",
+    );
+    expect(
+        build(
+            "no_precision_bf16",
+            &f32_step(r#", gemm_dtype="bf16""#),
+            &[],
+        ),
+        "gemm_dtype=\"bf16\" requires precision=\"bf16\"",
+        "gemm_dtype=\"bf16\" on an f32 step",
+    );
+    expect(
+        build(
+            "no_precision_env",
+            &f32_step(""),
+            &[("NSL_MXFP8_GEMMS", "1")],
+        ),
+        "NSL_MXFP8_GEMMS=1 requires precision=\"bf16\"",
+        "the variable on an f32 step",
+    );
+    expect(
+        build(
+            "contradiction",
+            &source(r#", gemm_dtype="bf16""#),
+            &[("NSL_MXFP8_GEMMS", "1")],
+        ),
+        "NSL_MXFP8_GEMMS=1 is set, but this train block says gemm_dtype=\"bf16\"",
+        "the variable against gemm_dtype=\"bf16\"",
+    );
+    expect(
+        build(
+            "split",
+            &source(r#", param_dtype="bf16-split", gemm_dtype="mxfp8""#),
+            &[],
+        ),
+        "does not compose with param_dtype=\"bf16-split\", and would save nothing",
+        "the key with bf16-split",
+    );
+    expect(
+        build(
+            "split_env",
+            &source(r#", param_dtype="bf16-split""#),
+            &[("NSL_MXFP8_GEMMS", "1")],
+        ),
+        "NSL_MXFP8_GEMMS=1 does not compose with param_dtype=\"bf16-split\"",
+        "the variable with bf16-split",
+    );
+    expect(
+        build("bad_value", &source(r#", gemm_dtype="fp8""#), &[]),
+        "train 'gemm_dtype' must be \"bf16\" or \"mxfp8\"",
+        "gemm_dtype=\"fp8\"",
+    );
+    // Two train blocks that disagree: the format is recorded per program.
+    let one = source(KEY);
+    let header = format!("train(model=m, epochs=1, grad_accumulation=2, precision=\"bf16\"{KEY}):");
+    let start = one.find(&header).expect("train header");
+    let end = one.find("print(\"LOSS_STREAM_END\")").expect("stream end");
+    let second = one[start..end].replace(KEY, "");
+    let two = one.replacen(
+        "print(\"LOSS_STREAM_END\")",
+        &format!("{second}print(\"LOSS_STREAM_END\")"),
+        1,
+    );
+    expect(
+        build("disagree", &two, &[]),
+        "one train block runs its projection GEMMs in MXFP8 and another in bf16",
+        "two blocks that disagree",
+    );
 }

@@ -471,6 +471,7 @@ impl Compiler<'_> {
             schedule_in_optimizer_steps,
             precision_bf16,
             param_dtype,
+            gemm_mxfp8,
         } = self.extract_train_config(builder, train)?;
 
         // ── 2. Resolve the optimizer/scheduler/callbacks contract ───────
@@ -1877,6 +1878,7 @@ impl Compiler<'_> {
                         effective_primal: &effective_primal,
                         precision_bf16,
                         param_dtype,
+                        gemm_mxfp8,
                         param_paths: &param_paths,
                     },
                 )?;
