@@ -374,6 +374,18 @@ pub const EXEC_MARKERS: &[ExecMarker] = &[
          run, declines, and weight images quantized against reused",
     ),
     m(
+        "[nsl-matmul]",
+        &[
+            "crates/nsl-runtime/src/storage_dt.rs",
+            "crates/nsl-runtime/src/param_storage.rs",
+            "crates/nsl-runtime/src/matmul_config.rs",
+        ],
+        "the runtime's arithmetic banners, printed by compiled `main` as it declares the \
+         program's: activation storage (train precision=\"bf16\"), parameter storage \
+         (param_dtype=), projection GEMMs (gemm_dtype=\"mxfp8\"), and an ignored \
+         NSL_MATMUL_BF16",
+    ),
+    m(
         "[accum]",
         &["crates/nsl-runtime/src/args.rs"],
         "the fresh gradient accumulators at exit (NSL_ACCUM_COUNTER=1): marked fresh by the \
