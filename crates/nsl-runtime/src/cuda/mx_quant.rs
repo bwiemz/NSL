@@ -187,7 +187,8 @@ pub(crate) fn quant_both(
     check_buffers("mx_quant both", src, src_bf16, rows_data, rows_scales);
     clear_padding(cols_scales, c, r);
     clear_padding(rows_scales, r, c);
-    let (mut src, mut qc, mut sc, mut qr, mut sr) = (src, cols_data, cols_scales, rows_data, rows_scales);
+    let (mut src, mut qc, mut sc, mut qr, mut sr) =
+        (src, cols_data, cols_scales, rows_data, rows_scales);
     let (mut rr, mut cc) = (r as u32, c as u32);
     let mut sf_c = sf_inner(r) as u32;
     let mut sf_r = sf_inner(c) as u32;

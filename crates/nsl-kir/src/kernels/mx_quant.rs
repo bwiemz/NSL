@@ -425,7 +425,11 @@ fn build_rows(src: Storage) -> KernelIR {
 fn build_cols_t(src: Storage, rows_too: bool) -> KernelIR {
     use AddressSpace::{Global, Shared};
     use KirType::{F32, U32, U64};
-    let kind = if rows_too { MxQuant::Both } else { MxQuant::ColsT };
+    let kind = if rows_too {
+        MxQuant::Both
+    } else {
+        MxQuant::ColsT
+    };
     let mut b = KirBuilder::new(kind.kernel_name(src));
     let srcp = b.add_param("src", src.ptr(), Global);
     let q = b.add_param("q", word_ptr(), Global);

@@ -29,7 +29,9 @@
 //!       -- --include-ignored --test-threads=1
 #![cfg(feature = "cuda")]
 
-use nsl_runtime::mxfp8::{MX_BLOCK, gemm, quant_both, quant_cols_t, quant_rows, reference, scale_bytes, stats};
+use nsl_runtime::mxfp8::{
+    MX_BLOCK, gemm, quant_both, quant_cols_t, quant_rows, reference, scale_bytes, stats,
+};
 use nsl_runtime::{
     nsl_cuda_init, nsl_test_cuda_alloc, nsl_test_cuda_d2h, nsl_test_cuda_free, nsl_test_cuda_h2d,
 };

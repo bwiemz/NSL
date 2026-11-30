@@ -157,7 +157,9 @@ fn plan_mx_sharing(
             read(f.g, COLS);
             continue;
         }
-        if !compiler.mx_gemm.contains(&op.result) || compiler.storage_param_gemm.contains(&op.result) {
+        if !compiler.mx_gemm.contains(&op.result)
+            || compiler.storage_param_gemm.contains(&op.result)
+        {
             continue;
         }
         let Some(&storage) = compiler.storage_out.get(&op.result) else {
@@ -177,7 +179,16 @@ fn plan_mx_sharing(
     let shared: HashMap<VarId, MxShare> = reads
         .into_iter()
         .filter(|&(_, (_, n))| n >= 2)
-        .map(|(v, (mask, n))| (v, MxShare { mask, remaining: n, handle: None }))
+        .map(|(v, (mask, n))| {
+            (
+                v,
+                MxShare {
+                    mask,
+                    remaining: n,
+                    handle: None,
+                },
+            )
+        })
         .collect();
     if !shared.is_empty() {
         let reads: usize = shared.values().map(|s| s.remaining).sum();
@@ -215,7 +226,11 @@ fn mx_share_take(
 }
 
 /// One reader of `v` was lowered: after the last, free its handle.
-fn mx_share_done(compiler: &mut Compiler, builder: &mut FunctionBuilder, v: VarId) -> Result<(), CodegenError> {
+fn mx_share_done(
+    compiler: &mut Compiler,
+    builder: &mut FunctionBuilder,
+    v: VarId,
+) -> Result<(), CodegenError> {
     let Some(share) = compiler.mx_share.get_mut(&v) else {
         return Ok(());
     };
@@ -647,8 +662,17 @@ fn compile_wengert_ops_range_inner(
     };
     // MXFP8 GEMMs: a value several of this range's GEMMs read is quantized
     // once (`plan_mx_sharing`).
-    debug_assert!(compiler.mx_share.is_empty(), "a lowering range began inside another");
-    compiler.mx_share = plan_mx_sharing(compiler, wengert, range.clone(), &wgrad_plan, on_param_grad.is_some());
+    debug_assert!(
+        compiler.mx_share.is_empty(),
+        "a lowering range began inside another"
+    );
+    compiler.mx_share = plan_mx_sharing(
+        compiler,
+        wengert,
+        range.clone(),
+        &wgrad_plan,
+        on_param_grad.is_some(),
+    );
     for (rel_i, op) in wengert.ops[range].iter().enumerate() {
         let abs_i = range_start + rel_i;
         // Item 7: the transpose and batched matmul of a fused weight-gradient
@@ -2418,8 +2442,18 @@ fn lower_storage_op(
         // activation from the range's shared operand when it has one.
         PrimalOp::Matmul if compiler.mx_gemm.contains(&op.result) => {
             let r = match mx_share_take(compiler, builder, op.inputs[0], inputs[0])? {
-                Some(h) => call(compiler, builder, "nsl_tensor_matmul_mx_h", &[inputs[0], inputs[1], dt, h])?,
-                None => call(compiler, builder, "nsl_tensor_matmul_mx", &[inputs[0], inputs[1], dt])?,
+                Some(h) => call(
+                    compiler,
+                    builder,
+                    "nsl_tensor_matmul_mx_h",
+                    &[inputs[0], inputs[1], dt, h],
+                )?,
+                None => call(
+                    compiler,
+                    builder,
+                    "nsl_tensor_matmul_mx",
+                    &[inputs[0], inputs[1], dt],
+                )?,
             };
             mx_share_done(compiler, builder, op.inputs[0])?;
             Ok(r)
