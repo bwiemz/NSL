@@ -168,8 +168,12 @@ impl Compiler<'_> {
     /// Whether this block's projection GEMMs run in MXFP8 (`gemm_dtype=`, or
     /// the build's `NSL_MXFP8_GEMMS=1` when the block does not say). The
     /// program-level resolution (`resolve_program_precision`) already refused
-    /// every combination below for a top-level block; this is the check for
-    /// a block it did not see (inside a function) and the backstop.
+    /// every combination below for a top-level block, and refused a program
+    /// that records MXFP8 and has any other train or distill block (a
+    /// function's block compiles before that resolution, so only the
+    /// resolution can see it). This is the backstop: a block must agree with
+    /// the program's format both ways, because `main` records and declares
+    /// it.
     fn admit_gemm_dtype(
         &self,
         key: Option<nsl_semantic::train_config::GemmDtype>,
@@ -181,6 +185,13 @@ impl Compiler<'_> {
             crate::stmt_train::storage_plan::mxfp8_env(),
         )
         .map_err(CodegenError::new)?;
+        if self.gemm_mxfp8 && !mx {
+            return Err(CodegenError::new(
+                "this program runs its projection GEMMs in MXFP8, but this train block does not: the format \
+                 is recorded per program (its execution fingerprint), so every train block must agree. Write \
+                 precision=\"bf16\", gemm_dtype=\"mxfp8\" on this block, or drop gemm_dtype= from the program",
+            ));
+        }
         if key.is_none() && !mx {
             return Ok(false);
         }

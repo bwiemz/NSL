@@ -482,4 +482,41 @@ fn gemm_dtype_refusals_are_compile_errors() {
         "one train block runs its projection GEMMs in MXFP8 and another in bf16",
         "two blocks that disagree",
     );
+    // A train block inside a function compiles before the program-level
+    // resolution and runs f32 storage (a nested `precision="bf16"` is
+    // refused): under a program that records MXFP8 it is refused, because it
+    // would train other arithmetic under that record.
+    let nested_block: String = format!(
+        "let m = Probe()\n{}",
+        second.replace(r#", precision="bf16""#, "")
+    )
+    .lines()
+    .map(|l| {
+        if l.is_empty() {
+            String::new()
+        } else {
+            format!("    {l}")
+        }
+    })
+    .collect::<Vec<_>>()
+    .join("\n");
+    let nested = one.replacen(
+        "print(\"LOSS_STREAM_END\")",
+        &format!("fn more_training():\n{nested_block}\n\nprint(\"LOSS_STREAM_END\")"),
+        1,
+    );
+    // The same program without the key builds: the refusal is about MXFP8.
+    let nested_bf16 = nested.replace(KEY, "");
+    assert_ne!(nested_bf16, nested, "fixture edit did not apply");
+    let ok = build("nested_bf16", &nested_bf16, &[]);
+    assert!(
+        ok.ok,
+        "the nested-block program without MXFP8 failed:\n{}",
+        ok.out
+    );
+    expect(
+        build("nested", &nested, &[]),
+        "and it also has a train block inside a function, or a distill block, which cannot",
+        "a function's train block without the key",
+    );
 }

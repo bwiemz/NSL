@@ -18,17 +18,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - The fingerprint gains the arithmetic key `gemm=mxfp8`. A resume across it is refused. A bf16 build emits no key, so it still agrees with every older checkpoint.
   - Compiled `main` declares the format to the runtime (`nsl_set_gemm_dtype`, banner `[nsl-matmul] projection GEMMs: MXFP8`).
     - On a GPU below compute capability 10.0 the run now stops at the first projection GEMM. Before, it multiplied bf16 under a record that says MXFP8.
-    - A shape outside the MXFP8 contract still declines to bf16 per GEMM, counted in `[mxfp8]`.
+    - A shape outside the MXFP8 contract still declines to bf16 per GEMM, counted in `[mxfp8]`. So does a GEMM on host tensors, which no GPU check applies to.
   - Compile errors:
     - without `precision="bf16"`, for either value;
     - any value other than `"bf16"` or `"mxfp8"`;
     - two train blocks that disagree;
+    - an MXFP8 program that also has a train block inside a function, or a distill block. Neither can run MXFP8, because `precision="bf16"` is top-level only. A function's block also compiles before the program's format is resolved, so a check in the block itself could not catch it. (`precision="bf16"` has the same gap for `act=bf16`, and it is left open here.)
     - a step whose plan has no GEMM that reads a weight matrix;
     - beside `param_dtype=`. That pair would save nothing: under MXFP8 the GEMMs read MXFP8 images of the f32 weights, and the cast cache never allocates the bf16 copy `param_dtype=` removes. A bf16-split matrix costs 4 bytes per element, like an f32 one.
   - `NSL_MXFP8_GEMMS=1` stays, as a build-time stand-in for the key on blocks that do not write it, so one source can be A/B'd. It compiles the same program, fingerprint included. Against a block that says `gemm_dtype="bf16"` it is a compile error.
   - Verified:
-    - `mxfp8_gemm_gate` CPU builds: the key plans the fixture's 28 projection GEMMs MXFP8 and writes `,gemm=mxfp8` into the program; the variable does the same; `gemm_dtype="bf16"` and the default do neither; every refusal above is a compile error naming what to drop.
-    - `mxfp8_gemm_gate` GPU: 112 forward, 112 input-gradient and 112 weight-gradient GEMMs in MXFP8, 0 declines, and the banner. Under `--deterministic`, a key run and a variable run give the same losses, weights and counts, bit for bit.
+    - `mxfp8_gemm_gate` CPU builds: the key plans the fixture's 28 projection GEMMs MXFP8 and writes `,gemm=mxfp8` into the program; the variable does the same; `gemm_dtype="bf16"` and the default do neither; every refusal above is a compile error naming what to drop. The nested-block refusal has a control: the same program without the key builds.
+    - `mxfp8_gemm_gate` GPU: 112 forward, 112 input-gradient and 112 weight-gradient GEMMs in MXFP8, 0 declines, and the banner. Under `--deterministic`, a key run and a variable run give the same losses, weights and counts, bit for bit. `mx_route_gpu` (7) still passes with the reordered guards.
     - Unit tests: the fingerprint classification (`a_gemm_dtype_change_refuses_a_resume`), the key/variable decision, and the header contract.
     - Not exercised: the stop on a pre-Blackwell GPU, since this machine has none.
   - The production recipes do not use it yet. They are pinned to channel 0.12, which predates the key, and they store bf16-split parameters, which the key refuses.

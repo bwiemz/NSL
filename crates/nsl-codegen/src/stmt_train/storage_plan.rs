@@ -1041,6 +1041,30 @@ impl Compiler<'_> {
     }
 }
 
+/// Every train and distill block of the program, at any depth (inside
+/// functions, models and decorators too).
+fn count_train_and_distill_blocks(stmts: &[nsl_ast::stmt::Stmt]) -> usize {
+    use nsl_ast::stmt::{Stmt, StmtKind};
+    use nsl_ast::visitor::{Visitor, walk_stmt};
+    struct Count(usize);
+    impl Visitor for Count {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if matches!(
+                stmt.kind,
+                StmtKind::TrainBlock(_) | StmtKind::DistillBlock(_)
+            ) {
+                self.0 += 1;
+            }
+            walk_stmt(self, stmt);
+        }
+    }
+    let mut c = Count(0);
+    for s in stmts {
+        c.visit_stmt(s);
+    }
+    c.0
+}
+
 /// The train blocks `main` runs directly (through decorators).
 fn top_level_train_blocks<'a>(stmts: &'a [nsl_ast::stmt::Stmt], out: &mut Vec<&'a nsl_ast::block::TrainBlock>) {
     fn visit<'a>(s: &'a nsl_ast::stmt::Stmt, out: &mut Vec<&'a nsl_ast::block::TrainBlock>) {
@@ -1141,32 +1165,23 @@ impl Compiler<'_> {
         // declared to the runtime by `main`: decided per program, like the
         // parameter storage. Each block's own compile re-checks it
         // (`admit_gemm_dtype`).
+        // A block whose config does not resolve is left to its own compile,
+        // which reports why: read as the default it would draw a wrong
+        // complaint here (an f32 step under NSL_MXFP8_GEMMS=1).
         let env_mx = mxfp8_env();
         let mut gemm_mx = Vec::with_capacity(configs.len());
-        for c in &configs {
-            let key = c.as_ref().and_then(|c| c.gemm_dtype);
-            gemm_mx.push((
-                key,
-                block_gemm_mxfp8(key, env_mx).map_err(crate::CodegenError::new)?,
-            ));
-        }
-        for ((&(key, mx), &p), &pd) in gemm_mx.iter().zip(&precisions).zip(&param_dtypes) {
+        for ((c, &p), &pd) in configs.iter().zip(&precisions).zip(&param_dtypes) {
+            let Some(c) = c else { continue };
+            let key = c.gemm_dtype;
+            let mx = block_gemm_mxfp8(key, env_mx).map_err(crate::CodegenError::new)?;
             if (key.is_some() || mx) && p != Precision::Bf16 {
                 return Err(crate::CodegenError::new(gemm_dtype_needs_bf16(key)));
             }
             if mx && pd != ParamDtype::F32 {
                 return Err(crate::CodegenError::new(mxfp8_with_param_dtype(pd, key)));
             }
+            gemm_mx.push(mx);
         }
-        let any_mx = gemm_mx.iter().any(|&(_, mx)| mx);
-        if any_mx && gemm_mx.iter().any(|&(_, mx)| !mx) {
-            return Err(crate::CodegenError::new(
-                "one train block runs its projection GEMMs in MXFP8 and another in bf16: the GEMM \
-                 format is recorded per program (its execution fingerprint), so every train block of a \
-                 program must agree. Write gemm_dtype=\"mxfp8\" on each, or on none",
-            ));
-        }
-        self.gemm_mxfp8 = any_mx;
         if !precisions.contains(&Precision::Bf16) {
             return Ok(());
         }
@@ -1177,6 +1192,32 @@ impl Compiler<'_> {
                  agree. Write precision=\"bf16\" on each, or on none",
             ));
         }
+        // Checked after the precision agreement, so that a bf16 block beside
+        // an f32 one is told about the precision, not the GEMM format.
+        let any_mx = gemm_mx.iter().any(|&mx| mx);
+        if any_mx && gemm_mx.iter().any(|&mx| !mx) {
+            return Err(crate::CodegenError::new(
+                "one train block runs its projection GEMMs in MXFP8 and another in bf16: the GEMM \
+                 format is recorded per program (its execution fingerprint), so every train block of a \
+                 program must agree. Write gemm_dtype=\"mxfp8\" on each, or on none",
+            ));
+        }
+        // Every other train block (inside a function) and every distill
+        // block runs f32 storage (precision="bf16" is top-level only), so
+        // none of them can run MXFP8 GEMMs, and a function's block compiles
+        // before this resolution, where no block-level check could see the
+        // program's format. Under a program that records MXFP8 each would
+        // train other arithmetic under that record.
+        if any_mx && count_train_and_distill_blocks(stmts) > blocks.len() {
+            return Err(crate::CodegenError::new(
+                "this program runs its projection GEMMs in MXFP8 (gemm_dtype=\"mxfp8\", or \
+                 NSL_MXFP8_GEMMS=1), and it also has a train block inside a function, or a distill \
+                 block, which cannot (precision=\"bf16\" is supported on top-level train blocks only): \
+                 the format is recorded per program, so that block would train bf16 or f32 GEMMs under a \
+                 record that says MXFP8. Move the block to the top level, or drop gemm_dtype=",
+            ));
+        }
+        self.gemm_mxfp8 = any_mx;
         let mm = &mut self.compile_options.matmul;
         if mm.mode_explicit && mm.mode != crate::MatmulMode::Bf16 {
             return Err(crate::CodegenError::new(format!(
