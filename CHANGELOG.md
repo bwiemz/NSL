@@ -8,6 +8,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+<!-- FP8 phase 3 (2026-11-30): each value the MXFP8 GEMMs read is quantized once. -->
+- **MXFP8 GEMMs quantize each value once: 1.035x at Coder-1B and Coder-500M.**
+  - Why: under `gemm_dtype="mxfp8"`, every GEMM quantized its own operands. At 1B that cost 92.8 ms of a 774 ms update, with the quantizers already at DRAM bandwidth (780-900 GB/s), so only fewer reads could save time. Several readers re-quantized the same value:
+    - q, k and v read one attention input, and gate and up read one MLP input, in the forward and again in their weight gradients;
+    - every projection's output gradient was read by its input gradient (blocks along rows) and by its weight gradient (blocks along columns);
+    - every weight's two images, one per direction, were each made by their own read of the f32 weight.
+  - A new KIR kernel, `nsl_mx_quant_both_{f32,bf16}`, writes both quantizations of a tensor from one read. The eight lanes that load a tile row hold exactly one row block, so they quantize it before the tile is transposed. It writes the bytes of the two single-direction kernels (`mx_quant_gpu`, against the host reference).
+  - Weights: when the weight-image cache hands out a stale image while the other direction's image exists and is stale too (after every optimizer step), it marks both valid and the dual kernel fills them.
+  - Activations and gradients: codegen plans, per lowering range, the values that more than one MXFP8 operand read touches (`wengert_lower::plan_mx_sharing`). Each is quantized once into a handle (`nsl_mx_operand_new`, both directions from one read when both are needed) at its first reader, passed to the `_h` entry points, and freed after its last reader. Any handle still live when the range ends is freed then. A reader uses a handle only when it describes its exact operand. Otherwise it quantizes for itself, counted as `shared-missed`. A handle never outlives its range, so no quantized copy is held across the forward.
+  - The same bytes as before: the `mxfp8_gemm_gate` GPU run with `NSL_MX_SHARED_QUANT=0` (build) and `NSL_MX_DUAL_QUANT=0` (run) trains bit-identical losses and weights, runs the same GEMMs and quantizes as many weight images. With both on, it serves every planned read (`shared-missed=0`). The planned counts are pinned per range (2 values / 5 reads per block forward; 18 / 38 for the fixture's backward).
+  - Measured (perfcheck `nsl_bf16s_mx` against the new control arm `nsl_bf16s_mx_plain`, the same toolchain, 4 interleaved rounds, `nsl-audit/research/work/PERF-MXQ`):
+
+    | size | tok/s, quantized once | tok/s, per GEMM | per-round ratio | median |
+    |---|---:|---:|---|---:|
+    | Coder-1B | 22,197-22,298 | 21,460-21,514 | 1.034-1.036 | 1.035x |
+    | Coder-500M (dropout 0.1) | 37,416-37,866 | 36,168-36,722 | 1.019-1.038 | 1.035x |
+
+    - nsys at 1B: the quantizers take 64.0 ms per update instead of 92.8, in 1,072 launches instead of 2,016.
+    - Memory is unchanged: +0.01 GiB allocated at 1B.
+  - `[mxfp8]` at exit gains `shared-made=`, `shared-used=` and `shared-missed=`, and `weight-images ... paired=`.
+
 <!-- FP8 phase 4 (2026-11-29): the train() key gemm_dtype="mxfp8" replaces the build variable as the way to ask. -->
 - **`train(..., precision="bf16", gemm_dtype="mxfp8")` runs the projection GEMMs in MXFP8, declared in source and recorded in the execution fingerprint.**
   - Why: a recipe can now ask for MXFP8. Until now the only switch was `NSL_MXFP8_GEMMS=1` in the build shell, which a recipe cannot carry and no record captured. A checkpoint written by an MXFP8 build resumed into a bf16 build, or the reverse, without a word.
