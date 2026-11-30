@@ -197,6 +197,19 @@ static EVICTIONS: AtomicU64 = AtomicU64::new(0);
 /// parameter, direction and optimizer step once warm).
 static MX_HITS: AtomicU64 = AtomicU64::new(0);
 static MX_REQUANTS: AtomicU64 = AtomicU64::new(0);
+/// Quantizations of an image that rode along with the other direction's
+/// (one read of the weight for both; counted in `MX_REQUANTS` too).
+static MX_PAIRED: AtomicU64 = AtomicU64::new(0);
+
+/// `NSL_MX_DUAL_QUANT=0`: never pair a weight's two MXFP8 images (each
+/// direction quantized by its own read, the behavior before pairing), nor a
+/// shared operand's two (`mx_route::shared_new`). The bytes are the same
+/// either way; the switch exists to time the difference and to check that it
+/// is none.
+pub(crate) fn mx_pairing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NSL_MX_DUAL_QUANT").ok().as_deref() != Some("0"))
+}
 
 /// `NSL_MATMUL_BF16_CAST_CACHE=0` kills the cache (fresh scratch every GEMM,
 /// the pre-cache behavior). Same read-once discipline as the mode resolvers.
@@ -406,11 +419,25 @@ pub(crate) fn evict(data: u64) {
     }
 }
 
+/// What [`acquire_mx`] hands out.
+pub(crate) struct MxAcquired {
+    /// The image for the direction asked for: E4M3 data and block scales.
+    pub(crate) data: u64,
+    pub(crate) scales: u64,
+    /// The image was stale (or new): quantize into it at once.
+    pub(crate) needs_quant: bool,
+    /// With `needs_quant`, when the other direction's image exists and is
+    /// stale too (after every optimizer step, once both have been used):
+    /// that image's `(data, scales)`, already marked valid, to fill from the
+    /// same read of the weight (`mx_quant::quant_both`).
+    pub(crate) other: Option<(u64, u64)>,
+}
+
 /// The MXFP8 image of the registered parameter at `data` (`elems` f32
-/// elements) for direction `orient`: `Some((data, scales, needs_quant))`.
-/// `data_bytes` / `scale_bytes` size a first allocation. As [`acquire`], the
-/// entry is marked valid on the `needs_quant` hand-off, so the caller must
-/// launch the quantizer into the image at once. `None`: not a registered
+/// elements) for direction `orient`. `data_bytes` / `scale_bytes` size a
+/// first allocation. As [`acquire`], the entry is marked valid on the
+/// `needs_quant` hand-off, so the caller must launch the quantizer into the
+/// image (and into `other`, when given) at once. `None`: not a registered
 /// parameter (or allocation failed); quantize into scratch.
 pub(crate) fn acquire_mx(
     data: u64,
@@ -418,14 +445,14 @@ pub(crate) fn acquire_mx(
     orient: MxOrient,
     data_bytes: usize,
     scale_bytes: usize,
-) -> Option<(u64, u64, bool)> {
+) -> Option<MxAcquired> {
     if !ACTIVE.load(Ordering::Acquire) {
         return None;
     }
     let o = orient as usize;
     enum Probe {
         Miss,
-        Ready(u64, u64, bool),
+        Ready(MxAcquired),
         NeedsImage,
     }
     match with_images(|map| {
@@ -439,17 +466,35 @@ pub(crate) fn acquire_mx(
         if m.data != 0 {
             let needs = !m.valid;
             m.valid = true;
-            if needs {
-                MX_REQUANTS.fetch_add(1, Ordering::Relaxed);
-            } else {
+            let (d, s) = (m.data, m.scales);
+            if !needs {
                 MX_HITS.fetch_add(1, Ordering::Relaxed);
+                return Probe::Ready(MxAcquired {
+                    data: d,
+                    scales: s,
+                    needs_quant: false,
+                    other: None,
+                });
             }
-            return Probe::Ready(m.data, m.scales, needs);
+            MX_REQUANTS.fetch_add(1, Ordering::Relaxed);
+            let other = &mut e.mx[1 - o];
+            let other = (mx_pairing() && other.data != 0 && !other.valid).then(|| {
+                other.valid = true;
+                MX_REQUANTS.fetch_add(1, Ordering::Relaxed);
+                MX_PAIRED.fetch_add(1, Ordering::Relaxed);
+                (other.data, other.scales)
+            });
+            return Probe::Ready(MxAcquired {
+                data: d,
+                scales: s,
+                needs_quant: true,
+                other,
+            });
         }
         Probe::NeedsImage
     }) {
         Probe::Miss => return None,
-        Probe::Ready(d, s, needs) => return Some((d, s, needs)),
+        Probe::Ready(a) => return Some(a),
         Probe::NeedsImage => {}
     }
     // Allocate without the lock (see `acquire`), then install if the entry
@@ -475,12 +520,22 @@ pub(crate) fn acquire_mx(
     });
     if install {
         MX_REQUANTS.fetch_add(1, Ordering::Relaxed);
-        Some((d, s, true))
+        Some(MxAcquired {
+            data: d,
+            scales: s,
+            needs_quant: true,
+            other: None,
+        })
     } else {
         super::inner::free_managed(d as *mut std::ffi::c_void);
         super::inner::free_managed(s as *mut std::ffi::c_void);
         None
     }
+}
+
+/// MXFP8 image quantizations that shared a read with the other direction's.
+pub(crate) fn mx_paired() -> u64 {
+    MX_PAIRED.load(Ordering::Relaxed)
 }
 
 /// (MXFP8 image hits, quantizations).

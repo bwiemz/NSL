@@ -100,6 +100,151 @@ fn describe_producer_chain(
     }
 }
 
+/// A value a lowering range reads as an MXFP8 operand more than once
+/// ([`plan_mx_sharing`]): the operands to quantize (`mask`, bits of
+/// `nsl_mx_operand_new`), the readers not yet lowered, and the handle once
+/// the first reader made it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MxShare {
+    mask: i64,
+    remaining: usize,
+    handle: Option<Value>,
+}
+
+/// `NSL_MX_SHARED_QUANT=0` at build time: every MXFP8 GEMM quantizes its own
+/// operands, as before sharing. The bytes are the same either way.
+fn mx_sharing_enabled() -> bool {
+    std::env::var("NSL_MX_SHARED_QUANT").ok().as_deref() != Some("0")
+}
+
+/// The values the ops of `range` read as MXFP8 operands more than once, with
+/// the operands each needs: the activation of a planned MXFP8 GEMM (`x @ W`,
+/// `g @ W^T`, alone or summed: row blocks) and the two operands of a fused
+/// weight gradient under MXFP8 (column blocks). In a transformer block these
+/// are the attention input the q, k and v projections share, the MLP input
+/// gate and up share (forward rows, weight-gradient columns), and every
+/// projection's output gradient (input-gradient rows and weight-gradient
+/// columns, both from one read). Readers in other ranges are not counted: a
+/// handle never outlives the range that made it.
+fn plan_mx_sharing(
+    compiler: &Compiler,
+    wengert: &WengertList,
+    range: std::ops::Range<usize>,
+    wgrad_plan: &crate::wgrad_fusion::WgradFusionPlan,
+    hooks: bool,
+) -> HashMap<VarId, MxShare> {
+    use crate::stmt_train::storage_plan::Storage;
+    const ROWS: i64 = 1;
+    const COLS: i64 = 2;
+    if (compiler.mx_gemm.is_empty() && !compiler.mx_wgrad) || !mx_sharing_enabled() {
+        return HashMap::new();
+    }
+    let mut reads: HashMap<VarId, (i64, usize)> = HashMap::new();
+    let mut read = |v: VarId, side: i64| {
+        let e = reads.entry(v).or_insert((0, 0));
+        e.0 |= side;
+        e.1 += 1;
+    };
+    for op in &wengert.ops[range] {
+        if wgrad_plan.suppressed.contains(&op.result) {
+            continue;
+        }
+        if hooks
+            && compiler.mx_wgrad
+            && let Some(f) = wgrad_plan.by_reduce_result.get(&op.result)
+        {
+            read(f.x, COLS);
+            read(f.g, COLS);
+            continue;
+        }
+        if !compiler.mx_gemm.contains(&op.result)
+            || compiler.storage_param_gemm.contains(&op.result)
+        {
+            continue;
+        }
+        let Some(&storage) = compiler.storage_out.get(&op.result) else {
+            continue;
+        };
+        // Exactly the readers `lower_storage_op` lowers MXFP8: a planned
+        // matmul, and a summed input gradient on route 4 (a bf16 sum is route 3).
+        let mx_reader = match &op.op {
+            PrimalOp::Matmul => true,
+            PrimalOp::Passthrough(name) if name == "matmul_acc" => storage != Storage::Bf16,
+            _ => false,
+        };
+        if mx_reader && let Some(&a) = op.inputs.first() {
+            read(a, ROWS);
+        }
+    }
+    let shared: HashMap<VarId, MxShare> = reads
+        .into_iter()
+        .filter(|&(_, (_, n))| n >= 2)
+        .map(|(v, (mask, n))| {
+            (
+                v,
+                MxShare {
+                    mask,
+                    remaining: n,
+                    handle: None,
+                },
+            )
+        })
+        .collect();
+    if !shared.is_empty() {
+        let reads: usize = shared.values().map(|s| s.remaining).sum();
+        nsl_log::nsl_log!(
+            INFO,
+            "mxfp8",
+            "[mxfp8] shared operands: {} value(s) quantized once for {} GEMM operand reads",
+            shared.len(),
+            reads
+        );
+    }
+    shared
+}
+
+/// The handle of `v`'s shared MXFP8 operands (`val` its tensor), made here at
+/// its first reader; `None` when `v` is not shared in this range.
+fn mx_share_take(
+    compiler: &mut Compiler,
+    builder: &mut FunctionBuilder,
+    v: VarId,
+    val: Value,
+) -> Result<Option<Value>, CodegenError> {
+    let Some(share) = compiler.mx_share.get(&v).copied() else {
+        return Ok(None);
+    };
+    if let Some(h) = share.handle {
+        return Ok(Some(h));
+    }
+    let mask = builder.ins().iconst(cl_types::I64, share.mask);
+    let h = call(compiler, builder, "nsl_mx_operand_new", &[val, mask])?;
+    if let Some(s) = compiler.mx_share.get_mut(&v) {
+        s.handle = Some(h);
+    }
+    Ok(Some(h))
+}
+
+/// One reader of `v` was lowered: after the last, free its handle.
+fn mx_share_done(
+    compiler: &mut Compiler,
+    builder: &mut FunctionBuilder,
+    v: VarId,
+) -> Result<(), CodegenError> {
+    let Some(share) = compiler.mx_share.get_mut(&v) else {
+        return Ok(());
+    };
+    share.remaining = share.remaining.saturating_sub(1);
+    if share.remaining == 0 {
+        let handle = share.handle;
+        compiler.mx_share.remove(&v);
+        if let Some(h) = handle {
+            call(compiler, builder, "nsl_mx_operand_free", &[h])?;
+        }
+    }
+    Ok(())
+}
+
 /// Lower a WengertList to Cranelift IR by dispatching each PrimalOp to its runtime FFI call.
 ///
 /// `primal_vars` maps VarIds from the forward pass to their Cranelift Values (i64 tensor pointers).
@@ -120,7 +265,15 @@ pub enum ParamGradSource {
     /// `m_partial += scale * (x^T @ g)`. No gradient tensor exists, so there
     /// is nothing here for the hook to free — `x` and `g` remain owned by the
     /// normal end-of-backward cleanup.
-    FusedWgrad { x: Value, g: Value },
+    FusedWgrad {
+        x: Value,
+        g: Value,
+        /// Under MXFP8 GEMMs, `x`'s and `g`'s quantized operands when the
+        /// range quantized them once for several readers
+        /// (`plan_mx_sharing`); `None`: the GEMM quantizes them itself.
+        hx: Option<Value>,
+        hg: Option<Value>,
+    },
     /// The gradient's contributions were already added into `m_partial`,
     /// scaled, where they were computed (a tied embedding, see
     /// [`crate::tied_embed_fusion`]). There is no tensor and nothing to add
@@ -507,6 +660,19 @@ fn compile_wengert_ops_range_inner(
         Some(g) => g.clone(),
         None => add_rmsnorm_groups(wengert, range.clone()),
     };
+    // MXFP8 GEMMs: a value several of this range's GEMMs read is quantized
+    // once (`plan_mx_sharing`).
+    debug_assert!(
+        compiler.mx_share.is_empty(),
+        "a lowering range began inside another"
+    );
+    compiler.mx_share = plan_mx_sharing(
+        compiler,
+        wengert,
+        range.clone(),
+        &wgrad_plan,
+        on_param_grad.is_some(),
+    );
     for (rel_i, op) in wengert.ops[range].iter().enumerate() {
         let abs_i = range_start + rel_i;
         // Item 7: the transpose and batched matmul of a fused weight-gradient
@@ -572,16 +738,28 @@ fn compile_wengert_ops_range_inner(
                         op.result, missing, chain
                     )));
                 };
+                let (hx, hg) = if compiler.mx_wgrad {
+                    (
+                        mx_share_take(compiler, builder, fusion.x, x)?,
+                        mx_share_take(compiler, builder, fusion.g, g)?,
+                    )
+                } else {
+                    (None, None)
+                };
                 cb(
                     compiler,
                     op.result,
-                    ParamGradSource::FusedWgrad { x, g },
+                    ParamGradSource::FusedWgrad { x, g, hx, hg },
                     // Never "still needed": the plan requires zero later
                     // readers of this param adjoint, and no tensor was
                     // materialized for one to read.
                     false,
                     builder,
                 )?;
+                if compiler.mx_wgrad {
+                    mx_share_done(compiler, builder, fusion.x)?;
+                    mx_share_done(compiler, builder, fusion.g)?;
+                }
                 hook_freed_param_vars.insert(op.result);
             }
             continue;
@@ -952,6 +1130,13 @@ fn compile_wengert_ops_range_inner(
              reached in the same lowering range; please report this (NSL_FUSE_ADD_RMSNORM=0 avoids it)",
             compiler.add_norm_stash.keys().collect::<Vec<_>>()
         )));
+    }
+    // A shared operand whose last reader was not lowered (it declined, or its
+    // hook had nothing to fold) is still live: free it here.
+    for (_, share) in std::mem::take(&mut compiler.mx_share) {
+        if let Some(h) = share.handle {
+            call(compiler, builder, "nsl_mx_operand_free", &[h])?;
+        }
     }
     if let Some(id) = graph_region_id {
         let idv = builder.ins().iconst(cl_types::I64, id);
@@ -2253,13 +2438,26 @@ fn lower_storage_op(
             "nsl_tensor_matmul_pdt",
             &[inputs[0], inputs[1]],
         ),
-        // `gemm_dtype="mxfp8"`: a GEMM reading a parameter, in MXFP8.
-        PrimalOp::Matmul if compiler.mx_gemm.contains(&op.result) => call(
-            compiler,
-            builder,
-            "nsl_tensor_matmul_mx",
-            &[inputs[0], inputs[1], dt],
-        ),
+        // `gemm_dtype="mxfp8"`: a GEMM reading a parameter, in MXFP8, its
+        // activation from the range's shared operand when it has one.
+        PrimalOp::Matmul if compiler.mx_gemm.contains(&op.result) => {
+            let r = match mx_share_take(compiler, builder, op.inputs[0], inputs[0])? {
+                Some(h) => call(
+                    compiler,
+                    builder,
+                    "nsl_tensor_matmul_mx_h",
+                    &[inputs[0], inputs[1], dt, h],
+                )?,
+                None => call(
+                    compiler,
+                    builder,
+                    "nsl_tensor_matmul_mx",
+                    &[inputs[0], inputs[1], dt],
+                )?,
+            };
+            mx_share_done(compiler, builder, op.inputs[0])?;
+            Ok(r)
+        }
         PrimalOp::Matmul => call(
             compiler,
             builder,
@@ -2331,6 +2529,18 @@ fn lower_storage_op(
                 _ if compiler.mx_gemm.contains(&op.result) => 4,
                 _ => 1,
             };
+            if route == 4
+                && let Some(h) = mx_share_take(compiler, builder, op.inputs[0], inputs[0])?
+            {
+                let r = call(
+                    compiler,
+                    builder,
+                    "nsl_tensor_matmul_acc_mx_h",
+                    &[inputs[0], inputs[1], inputs[2], h],
+                )?;
+                mx_share_done(compiler, builder, op.inputs[0])?;
+                return Ok(r);
+            }
             let route = builder.ins().iconst(cl_types::I64, route);
             call(
                 compiler,

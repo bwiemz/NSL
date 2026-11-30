@@ -12,6 +12,7 @@
 //! |---|---|---|---|
 //! | `nsl_mx_quant_rows_{f32,bf16}` | `[rows, k]` | `[rows, k]` | each row |
 //! | `nsl_mx_quant_cols_t_{f32,bf16}` | `[r, c]` | `[c, r]` (the transpose) | each column of the input |
+//! | `nsl_mx_quant_both_{f32,bf16}` | `[r, c]` | both of the above, from one read | each row and each column |
 //!
 //! ## The scale rule
 //!
@@ -49,6 +50,13 @@
 //!   (coalesced) into shared memory with a 33-float pitch, then each thread
 //!   reads four consecutive tile rows of one tile column and writes four
 //!   consecutive bytes of one output row. Grid `(c / 32, r / 32)`.
+//! - `Both`: `ColsT`'s CTA and tile. The eight lanes that load one tile row
+//!   hold exactly one 32-element block of that input row, so before the
+//!   barrier they also quantize it as `Rows` would and store it. One read of
+//!   the input yields both operands of a tensor that feeds GEMMs with K
+//!   along either side (a weight's forward and input-gradient images, a
+//!   gradient's input-gradient and weight-gradient operands), byte for byte
+//!   what the two kernels write.
 //!
 //! ## The scale layout
 //!
@@ -84,10 +92,12 @@ pub enum MxQuant {
     Rows,
     /// Along each column of the input; the output is the transpose.
     ColsT,
+    /// Both of the above from one read of the input (`r % 32 == c % 32 == 0`).
+    Both,
 }
 
 impl MxQuant {
-    pub const ALL: [MxQuant; 2] = [MxQuant::Rows, MxQuant::ColsT];
+    pub const ALL: [MxQuant; 3] = [MxQuant::Rows, MxQuant::ColsT, MxQuant::Both];
 
     /// The `.visible .entry` name. Pinned: the runtime launches by it.
     pub fn kernel_name(self, src: Storage) -> &'static str {
@@ -96,6 +106,8 @@ impl MxQuant {
             (MxQuant::Rows, Storage::Bf16) => "nsl_mx_quant_rows_bf16",
             (MxQuant::ColsT, Storage::F32) => "nsl_mx_quant_cols_t_f32",
             (MxQuant::ColsT, Storage::Bf16) => "nsl_mx_quant_cols_t_bf16",
+            (MxQuant::Both, Storage::F32) => "nsl_mx_quant_both_f32",
+            (MxQuant::Both, Storage::Bf16) => "nsl_mx_quant_both_bf16",
         }
     }
 }
@@ -397,23 +409,41 @@ fn build_rows(src: Storage) -> KernelIR {
 /// `nsl_mx_quant_cols_t_*(src, q, s, r, c, sf_inner)`: input `[r, c]`,
 /// output `[c, r]`, `r % 32 == c % 32 == 0`, grid `(c / 32, r / 32)`.
 ///
+/// `nsl_mx_quant_both_*(src, q, s, r, c, sf_inner, qr, sr, sf_rows)`: the
+/// same, plus the `Rows` operand of the input (`qr [r, c]`, `sr` with
+/// `sf_rows = sf_inner(c)`), quantized from the loaded registers.
+///
 /// ```text
-/// load:  t = tid; tile[t / 8][4(t % 8) ..] = src[(r0 + t / 8) · c + c0 + 4(t % 8) ..]
+/// load:  t = tid; x = src[(r0 + t / 8) · c + c0 + 4(t % 8) ..]; tile[t / 8][4(t % 8) ..] = x
+///        (Both: qr[((r0 + t / 8) · c + c0 + 4(t % 8)) / 4] = quantize(x);
+///         leader: sr[scale_offset(r0 + t / 8, c0 / 32)] = byte)
 ///        barrier
 /// quant: oc = t / 8; or = 4(t % 8); x = tile[or .. or+4][oc]
 ///        q[((c0 + oc) · r + r0 + or) / 4] = packed
 ///        leader: s[scale_offset(c0 + oc, r0 / 32)] = byte
 /// ```
-fn build_cols_t(src: Storage) -> KernelIR {
+fn build_cols_t(src: Storage, rows_too: bool) -> KernelIR {
     use AddressSpace::{Global, Shared};
     use KirType::{F32, U32, U64};
-    let mut b = KirBuilder::new(MxQuant::ColsT.kernel_name(src));
+    let kind = if rows_too {
+        MxQuant::Both
+    } else {
+        MxQuant::ColsT
+    };
+    let mut b = KirBuilder::new(kind.kernel_name(src));
     let srcp = b.add_param("src", src.ptr(), Global);
     let q = b.add_param("q", word_ptr(), Global);
     let s = b.add_param("s", byte_ptr(), Global);
     let r = b.add_param("r", U32, Global);
     let c = b.add_param("c", U32, Global);
     let sf = b.add_param("sf_inner", U32, Global);
+    let rows_out = rows_too.then(|| {
+        (
+            b.add_param("qr", word_ptr(), Global),
+            b.add_param("sr", byte_ptr(), Global),
+            b.add_param("sf_rows", U32, Global),
+        )
+    });
     let pitch = MX_TILE + 1;
     b.set_smem_layout(SmemLayout {
         regions: vec![SmemRegion {
@@ -468,6 +498,19 @@ fn build_cols_t(src: Storage) -> KernelIR {
         b.emit(KirOp::PtrOffset(addr, tile, si));
         b.emit(KirOp::Store(addr, xj, Shared));
     }
+    if let Some((qr, sr, sf_rows)) = rows_out {
+        // The group's eight lanes hold input row `row`, columns c0 .. c0 + 32:
+        // one `Rows` block, K block `c0 / 32 = bx`. Every lane reaches the
+        // shuffles; only the leader's scale store branches, and every lane
+        // meets again before the barrier.
+        let (byte_r, packed_r) = quantize_group(&mut b, x);
+        let word_r = op2(&mut b, U64, KirOp::Shr, at, c2);
+        store_word(&mut b, qr, word_r, packed_r);
+        let idx_r = scale_index(&mut b, row, bx, sf_rows);
+        let rejoin = b.new_block();
+        store_scale_then(&mut b, sr, idx_r, byte_r, rejoin);
+        b.set_block(rejoin);
+    }
     b.emit(KirOp::Barrier);
 
     // Quantize: tile column `hi`, tile rows lo4 .. lo4 + 4.
@@ -508,7 +551,8 @@ fn build_cols_t(src: Storage) -> KernelIR {
 pub fn build(q: MxQuant, src: Storage) -> KernelIR {
     match q {
         MxQuant::Rows => build_rows(src),
-        MxQuant::ColsT => build_cols_t(src),
+        MxQuant::ColsT => build_cols_t(src, false),
+        MxQuant::Both => build_cols_t(src, true),
     }
 }
 
@@ -669,12 +713,18 @@ mod tests {
                     text.contains(&format!(".visible .entry {}", q.kernel_name(src))),
                     "{text}"
                 );
+                // One quantized group per output: Both writes two.
+                let groups = if q == MxQuant::Both { 2 } else { 1 };
                 assert_eq!(
                     text.matches("cvt.rn.satfinite.e4m3x2.f32").count(),
-                    2,
+                    2 * groups,
                     "{text}"
                 );
-                assert_eq!(text.matches("shfl.sync.bfly.b32").count(), 3, "{text}");
+                assert_eq!(
+                    text.matches("shfl.sync.bfly.b32").count(),
+                    3 * groups,
+                    "{text}"
+                );
             }
         }
     }

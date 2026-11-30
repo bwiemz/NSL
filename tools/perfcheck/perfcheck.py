@@ -339,6 +339,19 @@ def arm(name: str) -> Arm:
             (("NSL_MXFP8_GEMMS", "1"),),
             train_args=PRECISION_BF16,
         ),
+        # `nsl_bf16s_mx` quantizing every operand for its own GEMM, as before a
+        # value several GEMMs read was quantized once (`NSL_MX_SHARED_QUANT=0`,
+        # compile time) and a weight's two images came from one read
+        # (`NSL_MX_DUAL_QUANT=0`, run time). The same bytes: a timing control.
+        "nsl_bf16s_mx_plain": Arm(
+            name,
+            "nsl",
+            "bf16",
+            tuple(PROD_FLAGS),
+            (("NSL_MXFP8_GEMMS", "1"), ("NSL_MX_SHARED_QUANT", "0")),
+            (("NSL_MX_DUAL_QUANT", "0"),),
+            train_args=PRECISION_BF16,
+        ),
         "nsl_bf16split": Arm(name, "nsl", "bf16", tuple(PROD_FLAGS), train_args=PARAM_SPLIT),
         "nsl_bf16master": Arm(
             name,
@@ -1227,7 +1240,7 @@ def phase_split(r: dict[str, Any]) -> dict[str, float] | None:
 
 REPORT_ORDER = [
     "nsl_tf32", "nsl_tf32_nodrain", "nsl_tf32_blocks", "nsl_tf32_compress",
-    "nsl_bf16", "nsl_bf16s", "nsl_bf16s_mx", "nsl_bf16split", "nsl_bf16splitm1", "nsl_bf16master",
+    "nsl_bf16", "nsl_bf16s", "nsl_bf16s_mx", "nsl_bf16s_mx_plain", "nsl_bf16split", "nsl_bf16splitm1", "nsl_bf16master",
     "nsl_bf16_nodrain", "nsl_bf16_blocks", "nsl_bf16_compress",
     "torch_tf32_eager_sel", "torch_tf32_eager_blocks", "torch_tf32_eager_none",
     "torch_bf16_eager_sel", "torch_bf16_eager_blocks", "torch_bf16_eager_none",
@@ -1318,6 +1331,7 @@ PAIRS = [
     ("nsl_bf16", "nsl_tf32"),
     ("nsl_bf16s", "nsl_bf16"),
     ("nsl_bf16s_mx", "nsl_bf16s"),
+    ("nsl_bf16s_mx", "nsl_bf16s_mx_plain"),
     ("nsl_bf16split", "nsl_bf16s"),
     ("nsl_bf16master", "nsl_bf16s"),
     ("nsl_bf16splitm1", "nsl_bf16s"),

@@ -14,8 +14,13 @@ use super::inner;
 
 /// `(ptx, name)` of one quantizer, both NUL-terminated, built once.
 fn module(q: MxQuant, src: Storage) -> (&'static str, &'static CStr) {
-    static MODULES: [OnceLock<(String, CString)>; 4] = [const { OnceLock::new() }; 4];
-    let at = 2 * usize::from(q == MxQuant::ColsT) + usize::from(src == Storage::Bf16);
+    static MODULES: [OnceLock<(String, CString)>; 6] = [const { OnceLock::new() }; 6];
+    let kind = match q {
+        MxQuant::Rows => 0,
+        MxQuant::ColsT => 1,
+        MxQuant::Both => 2,
+    };
+    let at = 2 * kind + usize::from(src == Storage::Bf16);
     let (p, n) = MODULES[at].get_or_init(|| {
         (
             String::from_utf8(nsl_kir::kernels::mx_quant::ptx(q, src)).expect("PTX must be ASCII"),
@@ -109,26 +114,32 @@ pub(crate) fn quant_rows(src: u64, src_bf16: bool, rows: usize, k: usize, data: 
     launch(MxQuant::Rows, storage(src_bf16), [grid, 1, 1], &args);
 }
 
+/// The transposing kernels' shape contract (`what` names the caller).
+fn check_tiles(what: &str, r: usize, c: usize) {
+    let tile = MX_TILE as usize;
+    assert!(
+        r.is_multiple_of(tile) && c.is_multiple_of(tile),
+        "{what}: [{r}, {c}] is not a multiple of {tile}"
+    );
+    assert!(
+        r / tile <= 65_535,
+        "{what}: {r} rows exceed the grid's y extent"
+    );
+    assert!(
+        u32::try_from(r).is_ok() && u32::try_from(c).is_ok(),
+        "{what}: [{r}, {c}]"
+    );
+}
+
 /// Quantize the transpose of row-major `[r, c]`, blocks along each column,
 /// into `data` (`[c, r]`, `r · c` bytes) and `scales`
 /// (`scale_bytes(c, r)`).
 pub(crate) fn quant_cols_t(src: u64, src_bf16: bool, r: usize, c: usize, data: u64, scales: u64) {
-    let tile = MX_TILE as usize;
-    assert!(
-        r.is_multiple_of(tile) && c.is_multiple_of(tile),
-        "mx_quant cols_t: [{r}, {c}] is not a multiple of {tile}"
-    );
-    assert!(
-        r / tile <= 65_535,
-        "mx_quant cols_t: {r} rows exceed the grid's y extent"
-    );
-    assert!(
-        u32::try_from(r).is_ok() && u32::try_from(c).is_ok(),
-        "mx_quant cols_t: [{r}, {c}]"
-    );
+    check_tiles("mx_quant cols_t", r, c);
     if r == 0 || c == 0 {
         return;
     }
+    let tile = MX_TILE as usize;
     check_buffers("mx_quant cols_t", src, src_bf16, data, scales);
     clear_padding(scales, c, r);
     let (mut src, mut data, mut scales) = (src, data, scales);
@@ -146,6 +157,57 @@ pub(crate) fn quant_cols_t(src: u64, src_bf16: bool, r: usize, c: usize, data: u
     ];
     launch(
         MxQuant::ColsT,
+        storage(src_bf16),
+        [(c / tile) as i64, (r / tile) as i64, 1],
+        &args,
+    );
+}
+
+/// Both operands of row-major `[r, c]` from one read: the transpose with
+/// blocks along each column into `cols_data` / `cols_scales` (what
+/// [`quant_cols_t`] writes) and the input's layout with blocks along each row
+/// into `rows_data` / `rows_scales` (what [`quant_rows`] writes), byte for
+/// byte. `r` and `c` multiples of 32.
+#[allow(clippy::too_many_arguments)] // two output operands of two buffers each, plus the source and its shape
+pub(crate) fn quant_both(
+    src: u64,
+    src_bf16: bool,
+    r: usize,
+    c: usize,
+    cols_data: u64,
+    cols_scales: u64,
+    rows_data: u64,
+    rows_scales: u64,
+) {
+    check_tiles("mx_quant both", r, c);
+    if r == 0 || c == 0 {
+        return;
+    }
+    check_buffers("mx_quant both", src, src_bf16, cols_data, cols_scales);
+    check_buffers("mx_quant both", src, src_bf16, rows_data, rows_scales);
+    clear_padding(cols_scales, c, r);
+    clear_padding(rows_scales, r, c);
+    let (mut src, mut qc, mut sc, mut qr, mut sr) =
+        (src, cols_data, cols_scales, rows_data, rows_scales);
+    let (mut rr, mut cc) = (r as u32, c as u32);
+    let mut sf_c = sf_inner(r) as u32;
+    let mut sf_r = sf_inner(c) as u32;
+    let p64 = |p: &mut u64| p as *mut u64 as *mut c_void;
+    let p32 = |p: &mut u32| p as *mut u32 as *mut c_void;
+    let args = [
+        p64(&mut src),
+        p64(&mut qc),
+        p64(&mut sc),
+        p32(&mut rr),
+        p32(&mut cc),
+        p32(&mut sf_c),
+        p64(&mut qr),
+        p64(&mut sr),
+        p32(&mut sf_r),
+    ];
+    let tile = MX_TILE as usize;
+    launch(
+        MxQuant::Both,
         storage(src_bf16),
         [(c / tile) as i64, (r / tile) as i64, 1],
         &args,

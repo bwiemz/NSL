@@ -1276,6 +1276,22 @@ pub extern "C" fn nsl_wgrad_fallback_count() -> i64 {
 /// outside the MXFP8 contract takes [`nsl_tensor_wgrad_accum`].
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_wgrad_accum_mx(m_ptr: i64, x_ptr: i64, g_ptr: i64, s: f64) {
+    nsl_tensor_wgrad_accum_mx_h(m_ptr, x_ptr, g_ptr, s, 0, 0)
+}
+
+/// [`nsl_tensor_wgrad_accum_mx`] with `x`'s and `g`'s column-blocked
+/// operands read from the handles `hx` / `hg` (`nsl_mx_operand_new`, `0`:
+/// none) when they hold exactly those operands.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_tensor_wgrad_accum_mx_h(
+    m_ptr: i64,
+    x_ptr: i64,
+    g_ptr: i64,
+    s: f64,
+    hx: i64,
+    hg: i64,
+) {
+    let _ = (hx, hg);
     #[cfg(feature = "cuda")]
     {
         let (m, x, g) = (
@@ -1307,6 +1323,8 @@ pub extern "C" fn nsl_tensor_wgrad_accum_mx(m_ptr: i64, x_ptr: i64, g_ptr: i64, 
                     ms[0] as u64,
                     ms[1] as u64,
                     s as f32,
+                    hx,
+                    hg,
                 )
             {
                 WGRAD_FUSED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

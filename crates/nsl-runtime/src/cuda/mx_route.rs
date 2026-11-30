@@ -38,6 +38,16 @@ static DGRAD: AtomicU64 = AtomicU64::new(0);
 static DGRAD_ACC: AtomicU64 = AtomicU64::new(0);
 static WGRAD: AtomicU64 = AtomicU64::new(0);
 static DECLINED: AtomicU64 = AtomicU64::new(0);
+/// Shared operands made (`nsl_mx_operand_new`), operand reads served from
+/// one, and reads handed one that did not describe their operand.
+static SHARED_MADE: AtomicU64 = AtomicU64::new(0);
+static SHARED_USED: AtomicU64 = AtomicU64::new(0);
+static SHARED_MISSED: AtomicU64 = AtomicU64::new(0);
+
+/// `[made, used, missed]` shared operands so far.
+pub(crate) fn shared_counts() -> [u64; 3] {
+    [&SHARED_MADE, &SHARED_USED, &SHARED_MISSED].map(|c| c.load(Ordering::Relaxed))
+}
 
 /// `[forward, input gradient, summed input gradient, weight gradient,
 /// declined]` MXFP8 projection GEMMs so far.
@@ -115,12 +125,191 @@ fn quantize(t: &NslTensor, r: usize, c: usize, orient: MxOrient, into: &MxOp) {
     }
 }
 
+/// Both directions of the contiguous `[r, c]` weight `w` from one read:
+/// `this` along `orient`, `other` (`(data, scales)`) along the other one.
+/// Byte for byte what two [`quantize`] calls write; it falls back to them
+/// where the dual kernel's grid does not reach.
+fn quantize_pair(
+    w: &NslTensor,
+    r: usize,
+    c: usize,
+    orient: MxOrient,
+    this: &MxOp,
+    other: (u64, u64),
+) {
+    let other = MxOp {
+        data: other.0,
+        scales: other.1,
+        owned: false,
+    };
+    let tile = nsl_kir::kernels::mx_quant::MX_TILE as usize;
+    if !(r.is_multiple_of(tile) && c.is_multiple_of(tile) && r / tile <= 65_535) {
+        let flip = match orient {
+            MxOrient::Rows => MxOrient::ColsT,
+            MxOrient::ColsT => MxOrient::Rows,
+        };
+        quantize(w, r, c, orient, this);
+        quantize(w, r, c, flip, &other);
+        return;
+    }
+    let (rows, cols) = match orient {
+        MxOrient::Rows => (this, &other),
+        MxOrient::ColsT => (&other, this),
+    };
+    super::mx_quant::quant_both(
+        w.data as u64,
+        w.dtype == DTYPE_BF16,
+        r,
+        c,
+        cols.data,
+        cols.scales,
+        rows.data,
+        rows.scales,
+    );
+}
+
 /// `(outer, k)` of the quantized operand of a `[r, c]` tensor.
 fn operand_dims(r: usize, c: usize, orient: MxOrient) -> (usize, usize) {
     match orient {
         MxOrient::Rows => (r, c),
         MxOrient::ColsT => (c, r),
     }
+}
+
+/// A tensor quantized once for every MXFP8 GEMM that reads it
+/// (`nsl_mx_operand_new`): the contiguous tensor viewed as `[r, c]`, `c` its
+/// last dimension, with its `Rows` operand (the forward's or the input
+/// gradient's activation) and/or its `ColsT` operand (the weight gradient's).
+/// Codegen makes one for a value that several of a step's MXFP8 GEMMs read,
+/// before the first and frees it after the last; a read is served from it
+/// only when it describes the read's exact operand.
+pub(crate) struct Shared {
+    src: u64,
+    len: i64,
+    dtype: u16,
+    r: usize,
+    c: usize,
+    rows: Option<MxOp>,
+    cols: Option<MxOp>,
+}
+
+/// `mask` bits of `nsl_mx_operand_new`.
+pub(crate) const SHARE_ROWS: i64 = 1;
+pub(crate) const SHARE_COLS: i64 = 2;
+
+/// The operands `mask` asks for of the tensor at `t_ptr`, quantized now (one
+/// read for both when both are asked for and `NSL_MX_DUAL_QUANT` is on), as a
+/// handle; `0` when the tensor or the device is outside the contract, and
+/// each reader then quantizes for itself as before.
+pub(crate) fn shared_new(t_ptr: i64, mask: i64) -> i64 {
+    if t_ptr == 0 || !super::mx_quant::supported() || super::graph_capture::enabled() {
+        return 0;
+    }
+    let t = NslTensor::from_ptr_ref(t_ptr);
+    if t.device == 0 || t.ndim < 2 || t.len <= 0 || !t.is_contiguous() || !storage_dtype(t) {
+        return 0;
+    }
+    let c = unsafe { *t.shape.add(t.ndim as usize - 1) };
+    if c <= 0 || t.len % c != 0 {
+        return 0;
+    }
+    let (r, c) = ((t.len / c) as usize, c as usize);
+    let tile = nsl_kir::kernels::mx_quant::MX_TILE as usize;
+    let rows_ok = mask & SHARE_ROWS != 0
+        && c.is_multiple_of(32)
+        && c <= i32::MAX as usize
+        && r <= i32::MAX as usize
+        && u32::try_from(r * c / 4).is_ok();
+    let cols_ok = mask & SHARE_COLS != 0
+        && r.is_multiple_of(tile)
+        && c.is_multiple_of(tile)
+        && r / tile <= 65_535
+        && r <= i32::MAX as usize
+        && c <= i32::MAX as usize;
+    if !rows_ok && !cols_ok {
+        return 0;
+    }
+    super::inner::set_oom_context("mx_operand");
+    let rows = rows_ok.then(|| scratch(r * c, scale_bytes(r, c)));
+    let cols = cols_ok.then(|| scratch(r * c, scale_bytes(c, r)));
+    match (&rows, &cols) {
+        (Some(ro), Some(co)) if super::bf16_cast_cache::mx_pairing() => {
+            super::mx_quant::quant_both(
+                t.data as u64,
+                t.dtype == DTYPE_BF16,
+                r,
+                c,
+                co.data,
+                co.scales,
+                ro.data,
+                ro.scales,
+            );
+        }
+        _ => {
+            if let Some(ro) = &rows {
+                quantize(t, r, c, MxOrient::Rows, ro);
+            }
+            if let Some(co) = &cols {
+                quantize(t, r, c, MxOrient::ColsT, co);
+            }
+        }
+    }
+    SHARED_MADE.fetch_add(1, Ordering::Relaxed);
+    Box::into_raw(Box::new(Shared {
+        src: t.data as u64,
+        len: t.len,
+        dtype: t.dtype,
+        r,
+        c,
+        rows,
+        cols,
+    })) as i64
+}
+
+/// Free a handle of [`shared_new`] (`0` is a no-op). Its buffers go back
+/// after the GEMMs that read them were enqueued: the single-stream invariant
+/// `Bf16Scratch` documents.
+pub(crate) fn shared_free(h: i64) {
+    if h != 0 {
+        // SAFETY: `h` came from `shared_new` and is freed once (codegen emits
+        // one free per handle, after its last reader).
+        drop(unsafe { Box::from_raw(h as *mut Shared) });
+    }
+}
+
+/// The operand of the contiguous `[r, c]` tensor `t` along `orient`: borrowed
+/// from the handle `h` when it holds exactly that, else quantized into
+/// scratch.
+fn activation_or_shared(t: &NslTensor, r: usize, c: usize, orient: MxOrient, h: i64) -> MxOp {
+    if h != 0 {
+        // SAFETY: a live handle of `shared_new` (codegen frees it only after
+        // its last reader).
+        let s = unsafe { &*(h as *const Shared) };
+        let image = match orient {
+            MxOrient::Rows => s.rows.as_ref(),
+            MxOrient::ColsT => s.cols.as_ref(),
+        };
+        match image {
+            Some(img)
+                if s.src == t.data as u64
+                    && s.len == t.len
+                    && s.dtype == t.dtype
+                    && s.r == r
+                    && s.c == c =>
+            {
+                SHARED_USED.fetch_add(1, Ordering::Relaxed);
+                return MxOp {
+                    data: img.data,
+                    scales: img.scales,
+                    owned: false,
+                };
+            }
+            _ => {
+                SHARED_MISSED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    activation(t, r, c, orient)
 }
 
 /// A transient operand: the contiguous `[r, c]` tensor `t` quantized into scratch.
@@ -138,17 +327,19 @@ fn weight(w: &NslTensor, r: usize, c: usize, orient: MxOrient) -> MxOp {
     let (outer, k) = operand_dims(r, c, orient);
     let sbytes = scale_bytes(outer, k);
     if w.dtype == DTYPE_F32
-        && let Some((data, scales, needs)) =
-            bf16_cast_cache::acquire_mx(w.data as u64, r * c, orient, r * c, sbytes)
+        && let Some(a) = bf16_cast_cache::acquire_mx(w.data as u64, r * c, orient, r * c, sbytes)
     {
         let op = MxOp {
-            data,
-            scales,
+            data: a.data,
+            scales: a.scales,
             owned: false,
         };
-        // `acquire_mx` marked the image valid: quantize at once.
-        if needs {
-            quantize(w, r, c, orient, &op);
+        // `acquire_mx` marked the image (and `other`) valid: quantize at once.
+        if a.needs_quant {
+            match a.other {
+                Some(other) => quantize_pair(w, r, c, orient, &op, other),
+                None => quantize(w, r, c, orient, &op),
+            }
         }
         return op;
     }
@@ -215,7 +406,7 @@ fn new_tensor(shape: &[i64], tag: u16, device: u8) -> (i64, u64) {
 /// `out_tag`, as one MXFP8 GEMM; `None` (nothing written) outside the
 /// contract. `a` contiguous `[.., k]`; `b` a contiguous `[k, n]` weight or
 /// the transposed view of a contiguous `[n, k]` one.
-fn product(a_ptr: i64, b_ptr: i64, out_tag: u16, acc: Option<i64>) -> Option<i64> {
+fn product(a_ptr: i64, b_ptr: i64, out_tag: u16, acc: Option<i64>, h: i64) -> Option<i64> {
     let (a, b) = (
         NslTensor::from_ptr_ref(a_ptr),
         NslTensor::from_ptr_ref(b_ptr),
@@ -284,7 +475,7 @@ fn product(a_ptr: i64, b_ptr: i64, out_tag: u16, acc: Option<i64>) -> Option<i64
     } else {
         weight(b, k, n, MxOrient::ColsT)
     };
-    let x = activation(a, m, k, MxOrient::Rows);
+    let x = activation_or_shared(a, m, k, MxOrient::Rows, h);
     let (out_ptr, out_data) = new_tensor(&out_shape, out_tag, a.device);
     let (beta, c) = match acc {
         Some(c) => (1.0, c),
@@ -325,21 +516,23 @@ fn product(a_ptr: i64, b_ptr: i64, out_tag: u16, acc: Option<i64>) -> Option<i64
     Some(out_ptr)
 }
 
-/// `a @ b` stored `out_tag` as an MXFP8 GEMM (`nsl_tensor_matmul_mx`).
-pub(crate) fn matmul(a_ptr: i64, b_ptr: i64, out_tag: u16) -> Option<i64> {
-    product(a_ptr, b_ptr, out_tag, None)
+/// `a @ b` stored `out_tag` as an MXFP8 GEMM (`nsl_tensor_matmul_mx`), its
+/// activation operand from the handle `h` when that holds it (`0`: none).
+pub(crate) fn matmul(a_ptr: i64, b_ptr: i64, out_tag: u16, h: i64) -> Option<i64> {
+    product(a_ptr, b_ptr, out_tag, None, h)
 }
 
 /// `c + a @ b` into a new f32 tensor shaped like `c`, as one MXFP8 GEMM with
 /// `c` added in its epilogue (`nsl_tensor_matmul_acc` route 4).
-pub(crate) fn matmul_acc(a_ptr: i64, b_ptr: i64, c_ptr: i64) -> Option<i64> {
-    product(a_ptr, b_ptr, DTYPE_F32, Some(c_ptr))
+pub(crate) fn matmul_acc(a_ptr: i64, b_ptr: i64, c_ptr: i64, h: i64) -> Option<i64> {
+    product(a_ptr, b_ptr, DTYPE_F32, Some(c_ptr), h)
 }
 
 /// `m += scale · x^T g` for f32 `m [d_in, d_out]`, `x [N, d_in]` and
 /// `g [N, d_out]` contiguous (f32 or bf16) as one MXFP8 GEMM; `false`
 /// (nothing written, the accumulator's fresh mark untouched) outside the
 /// contract.
+#[allow(clippy::too_many_arguments)] // the GEMM's three tensors, its shape, its scale and the operands' two handles
 pub(crate) fn wgrad_accum(
     m_ptr: i64,
     x_ptr: i64,
@@ -348,6 +541,8 @@ pub(crate) fn wgrad_accum(
     d_in: u64,
     d_out: u64,
     scale: f32,
+    hx: i64,
+    hg: i64,
 ) -> bool {
     if !super::mx_quant::supported() {
         return unsupported_device(false);
@@ -372,8 +567,8 @@ pub(crate) fn wgrad_accum(
     }
     let (n, di, dout) = (n as usize, di as usize, dout as usize);
     super::inner::set_oom_context("wgrad_accum_mx");
-    let gt = activation(g, n, dout, MxOrient::ColsT);
-    let xt = activation(x, n, di, MxOrient::ColsT);
+    let gt = activation_or_shared(g, n, dout, MxOrient::ColsT, hg);
+    let xt = activation_or_shared(x, n, di, MxOrient::ColsT, hx);
     // A fresh accumulator is zero in value: overwrite it (`crate::accum_fresh`).
     let claimed = crate::accum_fresh::claim(m_ptr);
     let beta = if claimed { 0.0 } else { 1.0 };
