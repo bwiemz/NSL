@@ -431,11 +431,76 @@ pub extern "C" fn nsl_tensor_matmul_mx(a: i64, b: i64, out_dtype: i64) -> i64 {
     check_operand(NAME, a);
     check_operand(NAME, b);
     #[cfg(feature = "cuda")]
-    if let Some(c) = crate::cuda::mx_route::matmul(a, b, tag) {
+    if let Some(c) = crate::cuda::mx_route::matmul(a, b, tag, 0) {
         return c;
     }
     let _ = tag;
     nsl_tensor_matmul_dt(a, b, out_dtype)
+}
+
+/// A tensor quantized once for the several MXFP8 GEMMs of a step that read
+/// it: `mask` 1 = its row-blocked operand (the activation of a forward or
+/// input-gradient GEMM), 2 = its column-blocked one (an operand of a weight
+/// gradient), 3 = both, from one read. Returns a handle for the `_h` entry
+/// points, or `0` when the tensor or the device is outside the MXFP8
+/// contract (each GEMM then quantizes for itself, as without a handle).
+/// Codegen frees it with [`nsl_mx_operand_free`] after its last reader. The
+/// bytes are what each GEMM would quantize itself.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_mx_operand_new(t: i64, mask: i64) -> i64 {
+    #[cfg(feature = "cuda")]
+    {
+        crate::cuda::mx_route::shared_new(t, mask)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (t, mask);
+        0
+    }
+}
+
+/// Free a handle of [`nsl_mx_operand_new`]; `0` is a no-op.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_mx_operand_free(h: i64) {
+    #[cfg(feature = "cuda")]
+    crate::cuda::mx_route::shared_free(h);
+    #[cfg(not(feature = "cuda"))]
+    let _ = h;
+}
+
+/// [`nsl_tensor_matmul_mx`] with `a`'s operand read from the handle `h`
+/// (`nsl_mx_operand_new`) when it holds exactly that operand.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_tensor_matmul_mx_h(a: i64, b: i64, out_dtype: i64, h: i64) -> i64 {
+    const NAME: &str = "nsl_tensor_matmul_mx_h";
+    refuse_tape(NAME);
+    let tag = out_tag(NAME, out_dtype);
+    check_operand(NAME, a);
+    check_operand(NAME, b);
+    #[cfg(feature = "cuda")]
+    if let Some(c) = crate::cuda::mx_route::matmul(a, b, tag, h) {
+        return c;
+    }
+    let _ = (tag, h);
+    nsl_tensor_matmul_dt(a, b, out_dtype)
+}
+
+/// [`nsl_tensor_matmul_acc`]'s route 4 (`c + a @ b` as one MXFP8 GEMM) with
+/// `a`'s operand read from the handle `h` when it holds exactly that
+/// operand; route 1 when the GEMM is outside the MXFP8 contract.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_tensor_matmul_acc_mx_h(a: i64, b: i64, c: i64, h: i64) -> i64 {
+    const NAME: &str = "nsl_tensor_matmul_acc_mx_h";
+    refuse_tape(NAME);
+    check_operand(NAME, a);
+    check_operand(NAME, b);
+    #[cfg(feature = "cuda")]
+    if let Some(d) = crate::cuda::mx_route::matmul_acc(a, b, c, h) {
+        ACC_FUSED.fetch_add(1, Ordering::Relaxed);
+        return d;
+    }
+    let _ = h;
+    nsl_tensor_matmul_acc(a, b, c, 1)
 }
 
 /// [`nsl_tensor_matmul_pdt`] calls that took f32 operands (the eager rule
@@ -572,7 +637,7 @@ pub extern "C" fn nsl_tensor_matmul_acc(a: i64, b: i64, c: i64, route: i64) -> i
         refuse_tape(NAME);
         check_operand(NAME, a);
         check_operand(NAME, b);
-        if let Some(d) = crate::cuda::mx_route::matmul_acc(a, b, c) {
+        if let Some(d) = crate::cuda::mx_route::matmul_acc(a, b, c, 0) {
             ACC_FUSED.fetch_add(1, Ordering::Relaxed);
             return d;
         }

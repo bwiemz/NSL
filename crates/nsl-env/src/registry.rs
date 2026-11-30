@@ -1131,6 +1131,15 @@ pub static REGISTRY: &[EnvVar] = &[
         "Kill switch for quantizing a weight's two MXFP8 images (forward, input gradient) from one read; the bytes are the same."
     ),
     var!(
+        "NSL_MX_SHARED_QUANT",
+        Bool,
+        "0 disables; anything else or unset = on",
+        "on",
+        Perf,
+        Compile,
+        "Kill switch for quantizing a value several MXFP8 GEMMs of a step read once (shared inputs, gradients); the bytes are the same."
+    ),
+    var!(
         "NSL_NCCL_LIB_DIR",
         Path,
         "directory path (not validated)",

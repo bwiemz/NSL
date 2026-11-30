@@ -123,7 +123,7 @@ impl Compiler<'_> {
             // this is unreachable by construction, so the cost is
             // zero and the value is that it stays that way.
             let grad_ptr = match grad_src {
-                crate::wengert_lower::ParamGradSource::FusedWgrad { x, g } => {
+                crate::wengert_lower::ParamGradSource::FusedWgrad { x, g, hx, hg } => {
                     if c.compile_options.diagnostics.grad_integrity {
                         return Err(CodegenError::new(
                             "internal: --fuse-wgrad-accum reached lowering with \
@@ -147,7 +147,18 @@ impl Compiler<'_> {
                     }
                     let scale_val = b.ins().f64const(accum_scale);
                     // `gemm_dtype="mxfp8"`: every fused weight gradient reads a
-                    // parameter's operands, so all of them go MXFP8.
+                    // parameter's operands, so all of them go MXFP8, reading `x`
+                    // and `g` from the range's shared operands when it made them.
+                    if c.mx_wgrad && (hx.is_some() || hg.is_some()) {
+                        let none = b.ins().iconst(cranelift_codegen::ir::types::I64, 0);
+                        let (hx, hg) = (hx.unwrap_or(none), hg.unwrap_or(none));
+                        c.compile_call_by_name(
+                            b,
+                            "nsl_tensor_wgrad_accum_mx_h",
+                            &[m_partial, x, g, scale_val, hx, hg],
+                        )?;
+                        return Ok(());
+                    }
                     let wgrad = if c.mx_wgrad {
                         "nsl_tensor_wgrad_accum_mx"
                     } else {

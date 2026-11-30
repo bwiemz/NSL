@@ -202,10 +202,11 @@ static MX_REQUANTS: AtomicU64 = AtomicU64::new(0);
 static MX_PAIRED: AtomicU64 = AtomicU64::new(0);
 
 /// `NSL_MX_DUAL_QUANT=0`: never pair a weight's two MXFP8 images (each
-/// direction quantized by its own read, the behavior before pairing). The
-/// bytes are the same either way; the switch exists to time the difference
-/// and to check that it is none.
-fn mx_pairing() -> bool {
+/// direction quantized by its own read, the behavior before pairing), nor a
+/// shared operand's two (`mx_route::shared_new`). The bytes are the same
+/// either way; the switch exists to time the difference and to check that it
+/// is none.
+pub(crate) fn mx_pairing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NSL_MX_DUAL_QUANT").ok().as_deref() != Some("0"))
 }

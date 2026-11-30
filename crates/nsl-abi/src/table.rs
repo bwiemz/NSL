@@ -382,6 +382,7 @@ macro_rules! for_each_runtime_fn {
             // and the upstream gradient; the transpose is folded into the GEMM.
             [abi_tensor] nsl_tensor_wgrad_accum(i64, i64, i64, f64) -> () = tensor::arithmetic::nsl_tensor_wgrad_accum;
             [abi_tensor] nsl_tensor_wgrad_accum_mx(i64, i64, i64, f64) -> () = tensor::arithmetic::nsl_tensor_wgrad_accum_mx;
+            [abi_tensor] nsl_tensor_wgrad_accum_mx_h(i64, i64, i64, f64, i64, i64) -> () = tensor::arithmetic::nsl_tensor_wgrad_accum_mx_h;
             // WRGA B.3 Task 4: fused LoRA/IA³ adapter matmul FFIs.
             // LoRA args: (x_ptr, w_ptr, a_ptr, b_ptr, scale_f64, kernel_handle_i64).
             // The scale is f64 at the FFI boundary because NSL FloatLiteral is f64;
@@ -609,6 +610,13 @@ macro_rules! for_each_runtime_fn {
             // `gemm_dtype=`: compiled `main` declares MXFP8 projection GEMMs (banner, and a
             // device without MXFP8 stops the run instead of declining to bf16).
             [abi_tensor] nsl_set_gemm_dtype(i64) -> () = storage_dt::nsl_set_gemm_dtype;
+            // A value several MXFP8 GEMMs of a step read, quantized once: codegen makes the
+            // handle before the first reader (mask 1 rows, 2 columns, 3 both), passes it to
+            // each `_h` reader and frees it after the last; 0 means "quantize yourself".
+            [abi_tensor] nsl_mx_operand_new(i64, i64) -> i64 = storage_dt::nsl_mx_operand_new;
+            [abi_tensor] nsl_mx_operand_free(i64) -> () = storage_dt::nsl_mx_operand_free;
+            [abi_tensor] nsl_tensor_matmul_mx_h(i64, i64, i64, i64) -> i64 = storage_dt::nsl_tensor_matmul_mx_h;
+            [abi_tensor] nsl_tensor_matmul_acc_mx_h(i64, i64, i64, i64) -> i64 = storage_dt::nsl_tensor_matmul_acc_mx_h;
             // A GEMM planned only because it reads a bf16-stored parameter (`param_dtype=`):
             // the eager bf16 matmul mode's per-shape rule, over the parameter's exact f32 value
             // where that rule picks f32 operands.
@@ -1434,6 +1442,6 @@ mod tests {
     fn table_is_the_recorded_size() {
         // The count is pinned so a row dropped by a bad merge is noticed; move
         // it with a row that is deliberately added or removed.
-        assert_eq!(RUNTIME_ABI.len(), 697);
+        assert_eq!(RUNTIME_ABI.len(), 702);
     }
 }

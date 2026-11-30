@@ -1010,6 +1010,11 @@ pub struct Compiler<'a> {
     /// `gemm_dtype="mxfp8"` for the train block being lowered: its fused
     /// weight gradients call `nsl_tensor_wgrad_accum_mx`.
     pub(crate) mx_wgrad: bool,
+    /// The values the lowering range in progress reads as MXFP8 operands more
+    /// than once, each quantized once (`nsl_mx_operand_new`) at its first
+    /// reader and freed after its last (`wengert_lower::plan_mx_sharing`).
+    /// Empty outside a range.
+    pub(crate) mx_share: HashMap<crate::wengert::VarId, crate::wengert_lower::MxShare>,
     /// Round-2 item 6: the RMSNorm outputs a grouped residual-add + RMSNorm launch
     /// (`wengert_lower::add_rmsnorm_groups`) produced at its Add, keyed by the norm op's
     /// result VarId and taken when that op is reached. Empty outside a lowering (a range
@@ -1375,6 +1380,7 @@ impl<'a> Compiler<'a> {
             storage_param_gemm: std::collections::HashSet::new(),
             mx_gemm: std::collections::HashSet::new(),
             mx_wgrad: false,
+            mx_share: HashMap::new(),
             add_norm_stash: HashMap::new(),
             add_norm_groups: None,
             add_norm_fused: (0, 0),

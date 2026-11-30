@@ -20,8 +20,10 @@
 //!     optimizer step and reused by the other micro-batch;
 //!   - two runs under `--deterministic` give the same loss stream and weights,
 //!     bit for bit, and so does a run built with the variable instead of the
-//!     key, and a run that quantizes each weight image by its own read
-//!     (`NSL_MX_DUAL_QUANT=0`) instead of pairing a weight's two;
+//!     key, and a run that quantizes every operand for its own GEMM
+//!     (`NSL_MX_DUAL_QUANT=0 NSL_MX_SHARED_QUANT=0`) instead of once per
+//!     value (a weight's two images, a gradient's two operands, an input
+//!     q, k and v share), which serves every shared read and misses none;
 //!   - the losses stay within MXFP8 distance of the bf16 run;
 //!   - without the key or the variable nothing runs MXFP8.
 
@@ -116,7 +118,8 @@ fn run_with(tag: &str, mx: Mx, deterministic: bool, extra: &[(&str, &str)]) -> O
         .env("NSL_STDLIB_PATH", root.join("stdlib"))
         .env("NSL_BF16_LT_COUNTER", "1")
         .env_remove("NSL_MXFP8_GEMMS")
-        .env_remove("NSL_MX_DUAL_QUANT");
+        .env_remove("NSL_MX_DUAL_QUANT")
+        .env_remove("NSL_MX_SHARED_QUANT");
     if mx == Mx::Env {
         cmd.env("NSL_MXFP8_GEMMS", "1");
     }
@@ -289,23 +292,41 @@ fn mxfp8_training_is_bit_reproducible_under_deterministic() {
         c,
         "the key and the variable ran different GEMMs"
     );
-    // A weight's two images from one read (`NSL_MX_DUAL_QUANT`, on by
-    // default) are the bytes two reads write: the same run with the pairing
-    // off trains the same bits, quantizes as many images, and pairs none.
+    // Quantizing less often writes the same bytes: a weight's two images
+    // from one read (`NSL_MX_DUAL_QUANT`), and a value several GEMMs read
+    // quantized once for all of them, both operands from one read
+    // (`NSL_MX_SHARED_QUANT`). The same run with both off trains the same
+    // bits, runs the same GEMMs and quantizes as many weight images.
     assert!(c["img-paired"] > 0, "no weight image was paired: {c:?}");
-    let u = run_with("det_unpaired", Mx::Key, true, &[("NSL_MX_DUAL_QUANT", "0")]);
+    assert!(c["shared-made"] > 0, "no operand was shared: {c:?}");
+    assert!(
+        c["shared-used"] > c["shared-made"],
+        "a shared operand served one read or none: {c:?}"
+    );
+    assert_eq!(
+        c["shared-missed"], 0,
+        "a shared operand did not fit its read: {c:?}"
+    );
+    let u = run_with(
+        "det_plain",
+        Mx::Key,
+        true,
+        &[("NSL_MX_DUAL_QUANT", "0"), ("NSL_MX_SHARED_QUANT", "0")],
+    );
     assert_eq!(
         losses(&a),
         losses(&u),
-        "pairing the weight images changed the loss stream"
+        "quantizing once changed the loss stream"
     );
     assert_eq!(
         weights(&a),
         weights(&u),
-        "pairing the weight images changed the trained weights"
+        "quantizing once changed the trained weights"
     );
     let cu = mx_counts(&u);
-    assert_eq!(cu["img-paired"], 0, "{cu:?}");
+    for k in ["img-paired", "shared-made", "shared-used", "shared-missed"] {
+        assert_eq!(cu[k], 0, "{k} with both switches off: {cu:?}");
+    }
     for k in [
         "fwd",
         "dgrad",
@@ -314,7 +335,7 @@ fn mxfp8_training_is_bit_reproducible_under_deterministic() {
         "declined",
         "img-quantized",
     ] {
-        assert_eq!(c[k], cu[k], "{k}: paired {c:?} vs unpaired {cu:?}");
+        assert_eq!(c[k], cu[k], "{k}: {c:?} vs plain {cu:?}");
     }
     assert_eq!(
         c["img-reused"],
@@ -349,6 +370,7 @@ fn build(tag: &str, src: &str, env: &[(&str, &str)]) -> Built {
         .arg(&obj)
         .current_dir(&tmp)
         .env("NSL_STDLIB_PATH", root.join("stdlib"))
+        .env_remove("NSL_MX_SHARED_QUANT")
         .env_remove("NSL_MXFP8_GEMMS")
         .env_remove("NSL_MATMUL_BF16");
     for (k, v) in env {
@@ -412,6 +434,34 @@ fn the_key_plans_every_projection_mxfp8_and_records_it() {
     assert!(key.ok, "gemm_dtype=\"mxfp8\" build failed:\n{}", key.out);
     // 2 blocks x 7 projections, forward and input gradient.
     assert_eq!(planned(&key.out), Some(28), "{}", key.out);
+    // Per block, the forward shares q/k/v's input (3 reads) and gate/up's (2);
+    // the backward shares every projection's output gradient (input and
+    // weight gradient) and those two inputs again (weight gradients).
+    let shared: Vec<&str> = key
+        .out
+        .lines()
+        .filter(|l| l.contains("[mxfp8] shared operands:"))
+        .collect();
+    assert!(
+        shared
+            .iter()
+            .any(|l| l.contains("2 value(s) quantized once for 5 GEMM operand reads"))
+            && shared
+                .iter()
+                .any(|l| l.contains("18 value(s) quantized once for 38 GEMM operand reads")),
+        "{shared:?}"
+    );
+    let unshared = build(
+        "plan_unshared",
+        &source(KEY),
+        &[("NSL_MX_SHARED_QUANT", "0")],
+    );
+    assert!(unshared.ok, "{}", unshared.out);
+    assert!(
+        !unshared.out.contains("shared operands"),
+        "NSL_MX_SHARED_QUANT=0 still shared:\n{}",
+        unshared.out
+    );
     // (Every object declares the whole runtime ABI, so whether `main` calls
     // `nsl_set_gemm_dtype` is checked by its banner in the GPU run.)
     assert!(
