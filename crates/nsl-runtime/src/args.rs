@@ -546,6 +546,7 @@ extern "C" fn nsl_bf16_lt_atexit() {
     // against reused.
     let [mx_fwd, mx_dgrad, mx_dgrad_acc, mx_wgrad, mx_declined] = crate::cuda::mx_route::counts();
     let (mx_img_hits, mx_img_quants) = crate::cuda::bf16_cast_cache::mx_stats();
+    let mx_img_paired = crate::cuda::bf16_cast_cache::mx_paired();
     let (mx_issued, mx_tuned, mx_lt_declined) = crate::cuda::lt_matmul::mx_stats();
     let report = format!(
         "[bf16-lt] issued={issued} tuned={tuned} fallbacks={fallbacks}\n\
@@ -553,7 +554,7 @@ extern "C" fn nsl_bf16_lt_atexit() {
          [dgrad-acc] one-gemm={acc_gemm} decomposed={acc_decomposed}\n\
          [add-rmsnorm] fused={norm_fused} pairs={norm_pairs}\n\
          [mxfp8] fwd={mx_fwd} dgrad={mx_dgrad} dgrad-acc={mx_dgrad_acc} wgrad={mx_wgrad} \
-         declined={mx_declined} weight-images quantized={mx_img_quants} reused={mx_img_hits} \
+         declined={mx_declined} weight-images quantized={mx_img_quants} reused={mx_img_hits} paired={mx_img_paired} \
          lt issued={mx_issued} tuned={mx_tuned} declined={mx_lt_declined}\n"
     );
     use std::io::Write;

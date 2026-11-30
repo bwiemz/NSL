@@ -115,6 +115,49 @@ fn quantize(t: &NslTensor, r: usize, c: usize, orient: MxOrient, into: &MxOp) {
     }
 }
 
+/// Both directions of the contiguous `[r, c]` weight `w` from one read:
+/// `this` along `orient`, `other` (`(data, scales)`) along the other one.
+/// Byte for byte what two [`quantize`] calls write; it falls back to them
+/// where the dual kernel's grid does not reach.
+fn quantize_pair(
+    w: &NslTensor,
+    r: usize,
+    c: usize,
+    orient: MxOrient,
+    this: &MxOp,
+    other: (u64, u64),
+) {
+    let other = MxOp {
+        data: other.0,
+        scales: other.1,
+        owned: false,
+    };
+    let tile = nsl_kir::kernels::mx_quant::MX_TILE as usize;
+    if !(r.is_multiple_of(tile) && c.is_multiple_of(tile) && r / tile <= 65_535) {
+        let flip = match orient {
+            MxOrient::Rows => MxOrient::ColsT,
+            MxOrient::ColsT => MxOrient::Rows,
+        };
+        quantize(w, r, c, orient, this);
+        quantize(w, r, c, flip, &other);
+        return;
+    }
+    let (rows, cols) = match orient {
+        MxOrient::Rows => (this, &other),
+        MxOrient::ColsT => (&other, this),
+    };
+    super::mx_quant::quant_both(
+        w.data as u64,
+        w.dtype == DTYPE_BF16,
+        r,
+        c,
+        cols.data,
+        cols.scales,
+        rows.data,
+        rows.scales,
+    );
+}
+
 /// `(outer, k)` of the quantized operand of a `[r, c]` tensor.
 fn operand_dims(r: usize, c: usize, orient: MxOrient) -> (usize, usize) {
     match orient {
@@ -138,17 +181,19 @@ fn weight(w: &NslTensor, r: usize, c: usize, orient: MxOrient) -> MxOp {
     let (outer, k) = operand_dims(r, c, orient);
     let sbytes = scale_bytes(outer, k);
     if w.dtype == DTYPE_F32
-        && let Some((data, scales, needs)) =
-            bf16_cast_cache::acquire_mx(w.data as u64, r * c, orient, r * c, sbytes)
+        && let Some(a) = bf16_cast_cache::acquire_mx(w.data as u64, r * c, orient, r * c, sbytes)
     {
         let op = MxOp {
-            data,
-            scales,
+            data: a.data,
+            scales: a.scales,
             owned: false,
         };
-        // `acquire_mx` marked the image valid: quantize at once.
-        if needs {
-            quantize(w, r, c, orient, &op);
+        // `acquire_mx` marked the image (and `other`) valid: quantize at once.
+        if a.needs_quant {
+            match a.other {
+                Some(other) => quantize_pair(w, r, c, orient, &op, other),
+                None => quantize(w, r, c, orient, &op),
+            }
         }
         return op;
     }

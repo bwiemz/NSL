@@ -388,7 +388,9 @@ fn registered_weights_are_quantized_once_per_step_and_follow_every_write() {
     if !ready() {
         return;
     }
-    use nsl_runtime::mxfp8::{note_param_stepped_for_test, weight_image_counts};
+    use nsl_runtime::mxfp8::{
+        note_param_stepped_for_test, weight_image_counts, weight_image_pairs,
+    };
     let (m, k, n) = (64, 96, 128);
     let xv = values(m * k, 14);
     let mut wv = values(k * n, 16);
@@ -452,15 +454,46 @@ fn registered_weights_are_quantized_once_per_step_and_follow_every_write() {
         "the input-gradient image is the entry's second"
     );
 
-    // An optimizer step: the next forward quantizes again.
+    // An optimizer step: the next forward quantizes again, and since both
+    // images exist and are stale it fills the input gradient's from the same
+    // read (`NSL_MX_DUAL_QUANT`, on unless set to 0 for this process).
+    let paired = std::env::var("NSL_MX_DUAL_QUANT").ok().as_deref() != Some("0");
+    let p2 = weight_image_pairs();
     note_param_stepped_for_test(w);
     check_fwd(&wv, "after a step");
     let (h3, q3) = weight_image_counts();
+    let want = if paired { (0, 2) } else { (0, 1) };
     assert_eq!(
         (h3 - h2, q3 - q2),
-        (0, 1),
-        "a stepped parameter's image was reused"
+        want,
+        "a stepped parameter's image was reused, or its pair was not filled"
     );
+    assert_eq!(weight_image_pairs() - p2, u64::from(paired));
+    // The input gradient after the step reads that image: a hit when it was
+    // paired, and either way the product of the reference operands.
+    let dx = nsl_tensor_matmul_mx(g, wt, DTYPE_F32);
+    let got = download(dx, m * k);
+    for i in 0..m {
+        for j in 0..k {
+            let (want, mag) = dot(&wr, &gq, n, j, i);
+            close(
+                &format!("dx after a step [{i},{j}]"),
+                got[i * k + j],
+                want,
+                mag,
+                1e-5,
+            );
+        }
+    }
+    nsl_tensor_free(dx);
+    let (h3b, q3b) = weight_image_counts();
+    let want = if paired { (1, 0) } else { (0, 1) };
+    assert_eq!(
+        (h3b - h3, q3b - q3),
+        want,
+        "the input-gradient image after a step"
+    );
+    let (h3, q3) = (h3b, q3b);
 
     // A write to the weight drops its images; the product follows the new bytes.
     for v in wv.iter_mut() {

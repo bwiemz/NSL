@@ -20,7 +20,8 @@
 //!     optimizer step and reused by the other micro-batch;
 //!   - two runs under `--deterministic` give the same loss stream and weights,
 //!     bit for bit, and so does a run built with the variable instead of the
-//!     key;
+//!     key, and a run that quantizes each weight image by its own read
+//!     (`NSL_MX_DUAL_QUANT=0`) instead of pairing a weight's two;
 //!   - the losses stay within MXFP8 distance of the bf16 run;
 //!   - without the key or the variable nothing runs MXFP8.
 
@@ -91,6 +92,11 @@ fn tmp_dir(tag: &str) -> std::path::PathBuf {
 }
 
 fn run(tag: &str, mx: Mx, deterministic: bool) -> Out {
+    run_with(tag, mx, deterministic, &[])
+}
+
+/// [`run`] with extra environment for the run (`extra`).
+fn run_with(tag: &str, mx: Mx, deterministic: bool, extra: &[(&str, &str)]) -> Out {
     let root = repo_root();
     let src = source(if mx == Mx::Key { KEY } else { "" });
     let tmp = tmp_dir(tag);
@@ -109,9 +115,13 @@ fn run(tag: &str, mx: Mx, deterministic: bool) -> Out {
         .current_dir(&tmp)
         .env("NSL_STDLIB_PATH", root.join("stdlib"))
         .env("NSL_BF16_LT_COUNTER", "1")
-        .env_remove("NSL_MXFP8_GEMMS");
+        .env_remove("NSL_MXFP8_GEMMS")
+        .env_remove("NSL_MX_DUAL_QUANT");
     if mx == Mx::Env {
         cmd.env("NSL_MXFP8_GEMMS", "1");
+    }
+    for (k, v) in extra {
+        cmd.env(k, v);
     }
     let o = cmd.output().expect("spawn nsl run");
     let _ = std::fs::remove_dir_all(&tmp);
@@ -278,6 +288,38 @@ fn mxfp8_training_is_bit_reproducible_under_deterministic() {
         mx_counts(&e),
         c,
         "the key and the variable ran different GEMMs"
+    );
+    // A weight's two images from one read (`NSL_MX_DUAL_QUANT`, on by
+    // default) are the bytes two reads write: the same run with the pairing
+    // off trains the same bits, quantizes as many images, and pairs none.
+    assert!(c["img-paired"] > 0, "no weight image was paired: {c:?}");
+    let u = run_with("det_unpaired", Mx::Key, true, &[("NSL_MX_DUAL_QUANT", "0")]);
+    assert_eq!(
+        losses(&a),
+        losses(&u),
+        "pairing the weight images changed the loss stream"
+    );
+    assert_eq!(
+        weights(&a),
+        weights(&u),
+        "pairing the weight images changed the trained weights"
+    );
+    let cu = mx_counts(&u);
+    assert_eq!(cu["img-paired"], 0, "{cu:?}");
+    for k in [
+        "fwd",
+        "dgrad",
+        "dgrad-acc",
+        "wgrad",
+        "declined",
+        "img-quantized",
+    ] {
+        assert_eq!(c[k], cu[k], "{k}: paired {c:?} vs unpaired {cu:?}");
+    }
+    assert_eq!(
+        c["img-reused"],
+        cu["img-reused"] + c["img-paired"],
+        "every paired image is one reuse that would have been a quantization"
     );
 }
 

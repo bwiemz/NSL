@@ -39,6 +39,33 @@ pub fn quant_cols_t(src: u64, src_bf16: bool, r: usize, c: usize, data: u64, sca
     crate::cuda::mx_quant::quant_cols_t(src, src_bf16, r, c, data, scales);
 }
 
+/// Both operands of row-major `[r, c]` (`r`, `c` multiples of 32) from one
+/// read: [`quant_cols_t`]'s into `cols_data` / `cols_scales` and
+/// [`quant_rows`]'s (with `k = c`) into `rows_data` / `rows_scales`, the same
+/// bytes the two would write.
+#[allow(clippy::too_many_arguments)] // two output operands of two buffers each, plus the source and its shape
+pub fn quant_both(
+    src: u64,
+    src_bf16: bool,
+    r: usize,
+    c: usize,
+    cols_data: u64,
+    cols_scales: u64,
+    rows_data: u64,
+    rows_scales: u64,
+) {
+    crate::cuda::mx_quant::quant_both(
+        src,
+        src_bf16,
+        r,
+        c,
+        cols_data,
+        cols_scales,
+        rows_data,
+        rows_scales,
+    );
+}
+
 /// `D = alpha · A^T B + beta · C`, column-major `[m, n]` with leading
 /// dimension `ldc`, bf16 or f32 (`c_bf16`), in place in `c`. `a` is `m`
 /// rows of `k` E4M3 bytes, `b` is `n` rows. Returns `false` (nothing
@@ -107,6 +134,13 @@ pub fn route_counts() -> [u64; 5] {
 pub fn note_param_stepped_for_test(t: i64) {
     let t = crate::tensor::NslTensor::from_ptr_ref(t);
     crate::cuda::bf16_cast_cache::note_param_stepped(t.data as u64, t.len as usize);
+}
+
+/// Weight-image quantizations that shared one read with the other
+/// direction's (`NSL_MX_DUAL_QUANT`), so far; counted in
+/// [`weight_image_counts`]'s quantized too.
+pub fn weight_image_pairs() -> u64 {
+    crate::cuda::bf16_cast_cache::mx_paired()
 }
 
 /// `(weight images reused, weight images quantized)` so far.

@@ -1122,6 +1122,15 @@ pub static REGISTRY: &[EnvVar] = &[
         "Stand-in for train gemm_dtype=\"mxfp8\" on precision=\"bf16\" blocks that omit gemm_dtype= (A/B an unchanged source): parameter GEMMs in MXFP8. CC 10.0+."
     ),
     var!(
+        "NSL_MX_DUAL_QUANT",
+        Bool,
+        "0 disables; anything else or unset = on",
+        "on",
+        Perf,
+        Runtime,
+        "Kill switch for quantizing a weight's two MXFP8 images (forward, input gradient) from one read; the bytes are the same."
+    ),
+    var!(
         "NSL_NCCL_LIB_DIR",
         Path,
         "directory path (not validated)",

@@ -20,12 +20,16 @@
 //!    turns NaN while the others stay finite.
 //! 4. One production shape (the 1B gate+up weight gradient) against sampled
 //!    reference elements.
+//! 5. The dual quantizer (`quant_both`) writes both of the above operands'
+//!    reference bytes from one read: the transposed and the row-wise data and
+//!    scales (padding included), f32 and bf16, ragged and production shapes,
+//!    non-finite blocks.
 //!
 //!   cargo test -p nsl-runtime --features cuda --test mx_quant_gpu \
 //!       -- --include-ignored --test-threads=1
 #![cfg(feature = "cuda")]
 
-use nsl_runtime::mxfp8::{MX_BLOCK, gemm, quant_cols_t, quant_rows, reference, scale_bytes, stats};
+use nsl_runtime::mxfp8::{MX_BLOCK, gemm, quant_both, quant_cols_t, quant_rows, reference, scale_bytes, stats};
 use nsl_runtime::{
     nsl_cuda_init, nsl_test_cuda_alloc, nsl_test_cuda_d2h, nsl_test_cuda_free, nsl_test_cuda_h2d,
 };
@@ -260,6 +264,55 @@ fn the_transposing_quantizer_writes_the_reference_bytes() {
                 (&want_d, &want_s),
                 c,
                 r,
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA GPU"]
+fn the_dual_quantizer_writes_both_reference_operands() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !cuda_available() {
+        return;
+    }
+    let mut rng = Rng(0x5eed_0005);
+    for (r, c) in [(32, 32), (64, 96), (160, 3520), (2048, 160), (4096, 2048)] {
+        for bf16 in [false, true] {
+            let mut x = spread(r, c, false, &mut rng, true);
+            x[5 * c + 1] = f32::NAN;
+            x[(r - 1) * c + c - 3] = f32::INFINITY;
+            let (src, seen) = upload(&x, bf16);
+            let (cd, cs) = (Dev::new(r * c), Dev::new(scale_bytes(c, r)));
+            let (rd, rs) = (Dev::new(r * c), Dev::new(scale_bytes(r, c)));
+            cs.fill(0xab);
+            rs.fill(0xcd);
+            quant_both(
+                src.ptr(),
+                bf16,
+                r,
+                c,
+                cd.ptr(),
+                cs.ptr(),
+                rd.ptr(),
+                rs.ptr(),
+            );
+            let tag = format!("both [{r}, {c}] bf16={bf16}");
+            let (want_cd, want_cs) = reference::quant_cols_t(&seen, r, c);
+            assert_same(
+                &format!("{tag} cols_t"),
+                (&cd.read(), &cs.read()),
+                (&want_cd, &want_cs),
+                c,
+                r,
+            );
+            let (want_rd, want_rs) = reference::quant_rows(&seen, r, c);
+            assert_same(
+                &format!("{tag} rows"),
+                (&rd.read(), &rs.read()),
+                (&want_rd, &want_rs),
+                r,
+                c,
             );
         }
     }
