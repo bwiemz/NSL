@@ -43,9 +43,12 @@ fn every_cargo_spawn_goes_through_the_helper() {
         rust_files(&entry.path(), &mut files);
     }
     assert!(files.len() > 500, "found only {} Rust files", files.len());
-    // Spelled in pieces so this file does not match itself.
+    // The cargo binary by any route: `env!("CARGO")` (exactly, not
+    // `CARGO_MANIFEST_DIR`) catches a spawn rustfmt wrapped over lines or one
+    // that goes through a variable. Spelled in pieces so this file does not
+    // match itself.
     let spawns = [
-        concat!("Command::new(env!(", "\"CARGO\"))"),
+        concat!("env!(", "\"CARGO\")"),
         concat!("Command::new(", "\"cargo\")"),
     ];
     let mut offenders = Vec::new();
@@ -55,14 +58,20 @@ fn every_cargo_spawn_goes_through_the_helper() {
         }
         let text = std::fs::read_to_string(file).unwrap_or_default();
         for (i, line) in text.lines().enumerate() {
-            if spawns.iter().any(|s| line.contains(s)) {
-                offenders.push(format!("{}:{}", file.strip_prefix(&root).unwrap().display(), i + 1));
+            let code = !line.trim_start().starts_with("//");
+            if code && spawns.iter().any(|s| line.contains(s)) {
+                offenders.push(format!(
+                    "{}:{}",
+                    file.strip_prefix(&root).unwrap().display(),
+                    i + 1
+                ));
             }
         }
     }
     assert!(
         offenders.is_empty(),
-        "these spawn cargo with the test's own package variables; use \
+        "these reach the cargo binary outside the helper, so a spawn would \
+         carry the test's own package variables; use \
          `nested_cargo::command()` (#[path = \"support/nested_cargo.rs\"] mod \
          nested_cargo;) instead:\n{}",
         offenders.join("\n")
@@ -81,7 +90,10 @@ fn the_helper_removes_the_package_variables_and_keeps_the_rest() {
         "CARGO_BIN_EXE_nsl",
         "OUT_DIR",
     ] {
-        assert!(nested_cargo::describes_the_package_under_test(name), "{name}");
+        assert!(
+            nested_cargo::describes_the_package_under_test(name),
+            "{name}"
+        );
     }
     // Cargo's own configuration and the toolchain must pass through.
     for name in [
@@ -94,7 +106,10 @@ fn the_helper_removes_the_package_variables_and_keeps_the_rest() {
         "RUSTUP_TOOLCHAIN",
         "NSL_STDLIB_PATH",
     ] {
-        assert!(!nested_cargo::describes_the_package_under_test(name), "{name}");
+        assert!(
+            !nested_cargo::describes_the_package_under_test(name),
+            "{name}"
+        );
     }
     // `cargo test` really sets them on this process, so the helper has work to do.
     assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
@@ -105,6 +120,9 @@ fn the_helper_removes_the_package_variables_and_keeps_the_rest() {
         .map(|(k, _)| k.to_string_lossy().into_owned())
         .collect();
     assert!(removed.iter().any(|k| k == "CARGO_PKG_NAME"), "{removed:?}");
-    assert!(removed.iter().any(|k| k == "CARGO_MANIFEST_DIR"), "{removed:?}");
+    assert!(
+        removed.iter().any(|k| k == "CARGO_MANIFEST_DIR"),
+        "{removed:?}"
+    );
     assert!(!removed.iter().any(|k| k == "CARGO_HOME"), "{removed:?}");
 }
