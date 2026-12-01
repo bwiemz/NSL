@@ -134,27 +134,28 @@
 # is no worse than TF32's or the bf16 GEMM mode's:
 # models/benchmarks/BF16_STORAGE_CONVERGENCE_2026_11.md.
 #
-# PARAMETERS AND CHANNEL 0.12 (2026-11-29): `param_dtype = "bf16-split"` in
-# the train header holds each weight matrix as its bf16 image, which the bf16
-# GEMMs read directly, plus a 16-bit remainder; the two together are the exact
-# f32 master, so AdamW still steps f32 values and a checkpoint is the same f32
-# .nslm (gains and the embedding stay f32). The image rounds to nearest with
-# ties toward truncation where the cast it replaces rounds ties to even, so
-# only an exact tie can differ (about one value in 2^17; PR #877). It needs
-# channel 0.12 (0.11 refuses the key), it is part of the execution fingerprint
-# (`pdt=bf16split`: a resume across the change is refused), and it refuses
-# --optim-state-offload, --zero-stage, --devices > 1, @pipeline,
-# NSL_MXFP8_GEMMS=1 and a callback that reads the model. Measured with
+# GEMMS, FIRST MOMENT AND CHANNEL 0.13 (2026-12-01): `gemm_dtype = "mxfp8"` in
+# the train header runs every GEMM that reads a weight matrix (forward, input
+# gradient, fused weight gradient) on E4M3 operands with one UE8M0 scale per
+# 32 elements along K; the LM head and attention stay bf16, and each value
+# several GEMMs read is quantized once. `first_moment_dtype = "bf16"` on AdamW
+# stores the first moment in bf16 (f32 arithmetic inside the fused step).
+# Both passed pre-registered 500M convergence campaigns at this geometry (5
+# seeds x 4,000 updates; MXFP8 against bf16 GEMMs +0.011 nats at 4k, the bf16
+# first moment under MXFP8 -0.002). Both are execution-fingerprint keys
+# (`gemm=mxfp8`, `m1=bf16`: a resume across either is refused); they need
+# channel 0.13 (0.12 refuses `gemm_dtype`) and compute capability 10.0, and
+# the first moment refuses --optim-state-offload. 0.12's
+# `param_dtype = "bf16-split"` is gone: no MXFP8 GEMM reads the bf16 image it
+# keeps, so the pair saves nothing and is refused. Measured with
 # tools/perfcheck at this geometry, the RUN line above and dropout 0.1, 3
-# interleaved rounds, 2026-11-29:
-#   channel, parameters          tok/s     alloc peak   driver peak
-#   0.11, f32                    22,474    12.88 GiB    14.22 GiB
-#   0.12, f32                    29,336    11.55 GiB    12.60 GiB
-#   0.12, bf16-split (this file) 30,570    10.71 GiB    11.78 GiB
-# 1.360x paired over 0.11 (1.352-1.365) for 2.17 GiB less allocator peak. The
-# split's own share is -0.84 GiB at no cost in speed (per-update medians
-# 0.536 s against 0.539 s; the f32 arm's lower tok/s is mostly a few stalled
-# updates, within-run CV up to 0.10).
+# interleaved rounds, 2026-12-01 (PERF-REL013):
+#   channel, recipe                      tok/s           alloc peak   driver peak
+#   0.12, bf16-split                     29,747-30,124   10.71 GiB    11.78 GiB
+#   0.13, mxfp8 + bf16 m1 (this file)    33,525-36,661   10.75 GiB    11.54 GiB
+# 1.217x tok/s paired (1.127-1.222; per-update medians 1.218x). Round 0's
+# 0.13 run had a few slow updates (within-run CV 0.12); rounds 1-2 ran at CV
+# <= 0.003. Earlier: 0.11 f32 22,474 tok/s, 0.12 f32 29,336 (2026-11-29).
 #
 # Source AD is the production path (fused LCE/SDPA only exist there). The
 # flag line is the 1B recipe's; the 50M recipe is small enough to run bare,
@@ -200,8 +201,8 @@ print("LOSS_STREAM_BEGIN")
 # does not use the `let ls = logits.shape` spelling that pretrain_cert.nsl,
 # which has no fusion, is free to use.
 @fused_lm_ce(enabled=true, vocab_size=49152, hidden_size=1280, batch_size=2, seq_len=1024)
-train(model=m, epochs=1, grad_accumulation=8, schedule_unit="optimizer_step", grad_clip=1.0, precision="bf16", param_dtype="bf16-split", checkpoint_save="checkpoints/pretrain_prod_state.nslm", checkpoint_every=100):
-    optimizer: AdamW(lr=0.00015, weight_decay=0.1, beta1=0.9, beta2=0.95, eps=1e-8)
+train(model=m, epochs=1, grad_accumulation=8, schedule_unit="optimizer_step", grad_clip=1.0, precision="bf16", gemm_dtype="mxfp8", checkpoint_save="checkpoints/pretrain_prod_state.nslm", checkpoint_every=100):
+    optimizer: AdamW(lr=0.00015, weight_decay=0.1, beta1=0.9, beta2=0.95, eps=1e-8, first_moment_dtype="bf16")
     scheduler: warmup_cosine(warmup_steps=50, total_steps=512, min_lr=0.00003)
     step(batch):
         let logits = m.forward_train(batch.input_ids, true)

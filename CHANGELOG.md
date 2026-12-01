@@ -53,7 +53,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
     - `mxfp8_gemm_gate` GPU: 112 forward, 112 input-gradient and 112 weight-gradient GEMMs in MXFP8, 0 declines, and the banner. Under `--deterministic`, a key run and a variable run give the same losses, weights and counts, bit for bit. `mx_route_gpu` (7) still passes with the reordered guards.
     - Unit tests: the fingerprint classification (`a_gemm_dtype_change_refuses_a_resume`), the key/variable decision, and the header contract.
     - Not exercised: the stop on a pre-Blackwell GPU, since this machine has none.
-  - The production recipes do not use it yet. They are pinned to channel 0.12, which predates the key, and they store bf16-split parameters, which the key refuses.
+  - The production recipes adopted it on channel 0.13, dropping bf16-split parameters, which the key refuses (see Changed, recipes-0.13).
 
 <!-- FP8 phase 2 (2026-11-24): NSL_MXFP8_GEMMS=1 routes the parameter GEMMs to MXFP8. -->
 - **`NSL_MXFP8_GEMMS=1` (experimental, compile time) runs the GEMMs that read a parameter in MXFP8.**
@@ -3796,6 +3796,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   restored to their pre-700bfaa8 structural assertions now that R7 is retired.
 
 ### Changed
+
+<!-- recipes-0.13 (2026-12-01): production recipes move to channel 0.13 with MXFP8 GEMMs and a bf16 first moment. -->
+- **The production recipes move to channel 0.13, with MXFP8 GEMMs and a bf16 first moment: 1.33x at Coder-1B, 1.22x at Coder-500M, at no more memory.**
+  - `models/coder500m` and `models/coder1b` pin `0.13` (release/0.13 at e6f339bd). Their train headers declare `gemm_dtype="mxfp8"` next to `precision="bf16"`, and their AdamW declares `first_moment_dtype="bf16"`. `param_dtype="bf16-split"` leaves: no MXFP8 GEMM reads the bf16 image it keeps, so the pair saves nothing and is refused.
+  - Both changes gated on pre-registered 500M convergence campaigns (5 seeds x 4,000 updates, held-out loss at 1k-4k):
+    - MXFP8 against bf16 GEMMs passed at every mark (+0.011 nats at 4k).
+    - The bf16 first moment under MXFP8 passed at every mark (-0.002 nats at 4k).
+  - Channel 0.13's GPU certification lane (575 gates at 5e4790d2): 570 PASS, the 4 nccl gates NOTFOUND as always, and one FAIL that predates the channel. That FAIL is a weight-streaming prefetch race the release/0.12 binary shares, fixed by #906. No recipe streams weights.
+  - Measured with `tools/perfcheck` at each recipe's geometry and run line, through the toolchain hand-over, 3 interleaved rounds against the 0.12 recipes (`nsl-audit/research/work/PERF-REL013`, every run's contamination check clean):
+
+    | size | 0.12, bf16-split | 0.13, mxfp8 + bf16 m1 | paired | allocator peak | driver peak |
+    |---|---:|---:|---:|---:|---:|
+    | Coder-1B | 16,191-16,221 tok/s | 20,329-21,581 tok/s | 1.329x (1.256-1.330) | 20.99 -> 20.87 GiB | 21.86 -> 21.56 GiB |
+    | Coder-500M (dropout 0.1) | 29,747-30,124 tok/s | 33,525-36,661 tok/s | 1.217x (1.127-1.222) | 10.71 -> 10.75 GiB | 11.78 -> 11.54 GiB |
+
+    - Per-update medians give 1.328x and 1.218x.
+    - Round 0's 0.13 runs had a few slow updates (within-run CV 0.19 / 0.12); rounds 1-2 ran at CV <= 0.003.
+    - The 1B epoch becomes about 12.2 days resident instead of 16.
+  - Resuming: `gemm=mxfp8` and `m1=bf16` are arithmetic fingerprint keys, so a checkpoint from the 0.12 recipe does not resume; the recipes start a new chain, as the precision and parameter-storage changes did.
+  - The 1B header's smaller-card escape is now to drop `first_moment_dtype=`: the bf16 first moment refuses `--optim-state-offload` and MXFP8 does not.
+  - `pretrain_prod_agreement_gate` gains `gemm_dtype` and `first_moment_dtype` columns with header tests; `param_dtype` is now `None` for both recipes. The tests fail when a header drops or changes either key, or spells it in a form the gate cannot read.
+  - `tools/perfcheck` gains the arm `nsl_mxm1`, the 0.13 recipe posture declared in the program, with its MXFP8 banner checked.
 
 <!-- recipes-0.12 (2026-11-29): production recipes move to channel 0.12 with bf16-split parameters. -->
 - **Production recipes: channel `0.12` and bf16-split parameters.**

@@ -1,16 +1,17 @@
 # Toolchain pin (NSL V2 plan, Phase 0 item 0.1).
 #
 # Production runs of this model stay on a release toolchain while `main`
-# moves: `release/0.12` (cut 2026-11 from a main commit whose GPU
+# moves: `release/0.13` (cut 2026-12 from a main commit whose GPU
 # certification lane was run; correctness-only backports). It is the first
-# channel with bf16-split parameter storage, which this model's
-# pretrain_prod.nsl declares (`param_dtype = "bf16-split"`); 0.11 refuses
-# that key, and 0.10-lts cannot build the recipe's `precision = "bf16"`.
+# channel with the `gemm_dtype` train key, which this model's
+# pretrain_prod.nsl declares (`gemm_dtype = "mxfp8"`); 0.12 refuses that
+# key, 0.11 refuses the 0.12 recipe's `param_dtype`, and 0.10-lts cannot
+# build `precision = "bf16"`.
 # `nsl run` / `nsl build` on any file in or below this directory reads this
 # pin. A toolchain of another channel hands the whole invocation over to
-# ~/.nsl/toolchains/0.12/bin/nsl (install it with
-# `scripts/install-toolchain.sh 0.12 origin/release/0.12`), or refuses when
+# ~/.nsl/toolchains/0.13/bin/nsl (install it with
+# `scripts/install-toolchain.sh 0.13 origin/release/0.13`), or refuses when
 # that is not installed. `--ignore-toolchain-pin` runs on the invoked
 # toolchain anyway. `nsl --version` prints which channel a binary is.
 [toolchain]
-channel = "0.12"
+channel = "0.13"

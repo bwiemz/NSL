@@ -33,11 +33,12 @@
 #   optimizer steps   = ceil(5,516,582 / accum(4))       = 1,379,146
 #   warmup            = 2,048 optimizer steps            (~0.15%)
 #   tokens/opt step   = 2 * 2048 * 4                     = 16,384
-#   checkpoints       = every 2,000 opt steps            (~33 min at 16,655 tok/s)
-#   wall estimate     = 22.6B / 16,655 tok/s             = ~15.7 days resident
-#   (16,655 tok/s: tools/perfcheck at this geometry and flag line on the 0.12
-#   toolchain, 2026-11-29; 13,486 on 0.11 in the same rounds; the Aug 2026
-#   posture bench measured 6,568 under the bf16 GEMM mode alone)
+#   checkpoints       = every 2,000 opt steps            (~25 min at 21,500 tok/s)
+#   wall estimate     = 22.6B / 21,500 tok/s             = ~12.2 days resident
+#   (21,500 tok/s: tools/perfcheck at this geometry and flag line on the 0.13
+#   toolchain, 2026-12-01, rounds 1-2 at 21,581 / 21,512; the 0.12 recipe
+#   measured 16,191-16,221 in the same rounds, 0.11 13,486, and the Aug 2026
+#   posture bench 6,568 under the bf16 GEMM mode alone)
 #
 # The effective batch (16,384 tokens/update) is unchanged from the toy-era
 # schedule and from the 500M recipe — deliberately, because it is the
@@ -48,8 +49,8 @@
 #
 # TOKEN BUDGET — 22.6B train tokens against ~1.07B parameters is ~21
 # tokens/param: Chinchilla-ish, the first genuinely-sized budget in this
-# repo. The full epoch is ~16 DAYS of resident single-GPU wall clock at
-# 16,655 tok/s (~89 days at the rate this line first quoted), which is why it
+# repo. The full epoch is ~12 DAYS of resident single-GPU wall clock at
+# 21,500 tok/s (~89 days at the rate this line first quoted), which is why it
 # is NOT run casually: pretrain_pilot.nsl (item 6) is the 98.3M-token pilot
 # that validates the data path, scheduler, checkpointing and held-out curves
 # (~9.5 h at the rate of its day), and a 1-2B intermediate run comes between
@@ -160,7 +161,9 @@
 # aborts on a missing file rather than silently starting over. (Until 2026-11
 # the header carried it, so a fresh start aborted; the precision change began
 # a new checkpoint chain in any case, since `act=bf16` refuses older ones, and
-# so did param_dtype="bf16-split" (2026-11-29, `pdt=bf16split`).)
+# so did param_dtype="bf16-split" (2026-11-29, `pdt=bf16split`), and so do
+# channel 0.13's gemm_dtype="mxfp8" and first_moment_dtype="bf16" (2026-12-01,
+# `gemm=mxfp8`, `m1=bf16`).)
 #
 # USE THE SAME FLAG SET AND CONFIG on the resume — and this IS now enforced:
 # #519's execution fingerprint refuses arithmetic compile-flag drift (dropping
@@ -176,7 +179,7 @@
 # At 1B a checkpoint pair is 4.30 GB of theta
 # plus an 8.59 GB `.optim` sidecar (m and v for 146 parameters) — measured, not
 # estimated — so checkpoint_every=2000 optimizer steps rewrites 12.9 GB about
-# 689 times over the full epoch (~33 min cadence at 16,655 tok/s). Budget the disk: `checkpoints/` is gitignored except for
+# 689 times over the full epoch (~25 min cadence at 21,500 tok/s). Budget the disk: `checkpoints/` is gitignored except for
 # its `.gitkeep`, and the runtime does NOT create the directory (it does
 # File::create and aborts), which is why that placeholder is tracked.
 #
@@ -236,32 +239,39 @@
 #                           --param-dtype bf16-sr, --checkpoint-compress,
 #                           --transient-arena, --cpdt full and a WGGO moment
 #                           plan (none of them in this line).
-#   param_dtype="bf16-split" ALSO IN THE TRAIN HEADER (2026-11-29, channel
-#                           0.12). Each weight matrix is held as its bf16
-#                           image, which the bf16 GEMMs read directly, plus a
-#                           16-bit remainder; the two together are the exact
-#                           f32 master, so AdamW still steps f32 values and a
-#                           checkpoint is the same f32 .nslm. Gains and the
-#                           embedding stay f32. The image rounds to nearest
-#                           with ties toward truncation, where the cast it
-#                           replaces rounds ties to even, so only an exact tie
-#                           can differ (about one value in 2^17): a
-#                           deterministic 50M run matches f32 parameters cast
-#                           under the same tie rule bit for bit (PR #877).
-#                           In the rounds that gave the tok/s above: 20.99 GiB
-#                           allocator / 21.86 GiB driver peak against 22.80 /
-#                           23.29 without it
-#                           (-1.81 GiB, the bf16 weight copies the GEMMs used
-#                           to cast into), and no slower: 16,655 against
-#                           16,400 tok/s, per-update medians 0.984 s against
-#                           0.991 s. It is part of the execution fingerprint
-#                           (`pdt=bf16split`), so a resume across the change
-#                           is refused. It needs precision="bf16" and the fused
-#                           multi-tensor AdamW step on one device with resident
-#                           optimizer state, so it refuses
-#                           --optim-state-offload, --zero-stage, --devices > 1,
-#                           --training-reference, @pipeline, NSL_MXFP8_GEMMS=1
-#                           and a callback that reads the model.
+#   gemm_dtype="mxfp8"      ALSO IN THE TRAIN HEADER (2026-12-01, channel
+#                           0.13). Every GEMM that reads a weight matrix
+#                           (forward, input gradient, fused weight gradient)
+#                           runs on E4M3 operands with one UE8M0 scale per 32
+#                           elements along K, through cublasLt; the LM head and
+#                           attention stay bf16. Each value several GEMMs read
+#                           is quantized once (#902). Its 500M convergence
+#                           campaign (5 seeds x 4,000 updates against bf16
+#                           GEMMs) passed at every mark; the point estimate is
+#                           +0.011 nats at 4k, about 0.4% of the loss. Part of
+#                           the execution fingerprint (`gemm=mxfp8`); a resume
+#                           across it is refused. Needs compute capability 10.0
+#                           or newer: an older device stops the run instead of
+#                           training bf16.
+#   first_moment_dtype="bf16" ON THE OPTIMIZER (2026-12-01): AdamW's first
+#                           moment is stored bf16 (rounded to nearest even, f32
+#                           arithmetic inside the fused step); v, the master
+#                           weights and the gradients stay f32. Under MXFP8 its
+#                           5-seed 500M campaign passed at every mark (-0.002
+#                           nats at 4k). Fingerprint key `m1=bf16`. It refuses
+#                           --optim-state-offload (see below).
+#                           Measured together with tools/perfcheck at this
+#                           geometry and flag line, 3 interleaved rounds against
+#                           the 0.12 recipe (bf16-split parameters):
+#                           1.329x tok/s (1.256-1.330; per-update medians
+#                           0.759-0.764 s against 1.010-1.012 s, 1.328x), at
+#                           20.87 GiB allocator / 21.56 GiB driver peak against
+#                           20.99 / 21.86 (driver: MXFP8 alone was 1.64 GiB
+#                           over bf16-split on 0.12; the bf16 first moment
+#                           returns 2.00 GiB).
+#                           (0.12's param_dtype="bf16-split" is gone from the
+#                           header: no MXFP8 GEMM reads the bf16 image it keeps,
+#                           so the pair saves nothing and is refused.)
 #   NSL_MATMUL_BF16=1       SUPERSEDED by precision="bf16", which sets it; kept
 #                           here for its record. ACQUITTED by a three-arm matched
 #                           pair (2026-08-31): from ONE checkpoint on identical
@@ -314,12 +324,14 @@
 #                           remains the correct escape hatch for cards
 #                           smaller than ~24 GB; the checkpoint's execution
 #                           fingerprint treats it as a placement change
-#                           (warn, not refuse) on resume. Under
-#                           param_dtype="bf16-split" it is a compile error:
-#                           offloading means dropping param_dtype= as well,
-#                           and that key IS arithmetic, so a chain cannot move
-#                           to offload midway. On a card that may need it,
-#                           start the chain without param_dtype=.
+#                           (warn, not refuse) on resume. With
+#                           first_moment_dtype="bf16" it is a compile error
+#                           (the offload staging is f32); gemm_dtype="mxfp8"
+#                           composes with it. Offloading means dropping
+#                           first_moment_dtype= as well, and that key IS
+#                           arithmetic (`m1=bf16`), so a chain cannot move to
+#                           offload midway. On a card that may need it, start
+#                           the chain without first_moment_dtype=.
 #   --checkpoint-blocks     REQUIRED, measured. Activation recomputation.
 #                           Dropping it OOMs at step 0 (`Requested 67108864`,
 #                           `VRAM free: 252.2 MB / 31.39 GB`, allocation #1296,
@@ -409,8 +421,8 @@ print("LOSS_STREAM_BEGIN")
 # the absence of a `[fused-lce] forward route=` line, and the PEAK_* block
 # below.
 @fused_lm_ce(enabled=true, vocab_size=49152, hidden_size=2048, batch_size=2, seq_len=2048)
-train(model=m, epochs=1, grad_accumulation=4, schedule_unit="optimizer_step", grad_clip=1.0, precision="bf16", param_dtype="bf16-split", checkpoint_save="checkpoints/pretrain_prod_state.nslm", checkpoint_every=2000):
-    optimizer: AdamW(lr=0.000015, weight_decay=0.1, beta1=0.9, beta2=0.95, eps=1e-8)
+train(model=m, epochs=1, grad_accumulation=4, schedule_unit="optimizer_step", grad_clip=1.0, precision="bf16", gemm_dtype="mxfp8", checkpoint_save="checkpoints/pretrain_prod_state.nslm", checkpoint_every=2000):
+    optimizer: AdamW(lr=0.000015, weight_decay=0.1, beta1=0.9, beta2=0.95, eps=1e-8, first_moment_dtype="bf16")
     scheduler: warmup_cosine(warmup_steps=2048, total_steps=1379146, min_lr=0.0000045)
     step(batch):
         let logits = m.forward_train(batch.input_ids, true)
