@@ -1617,6 +1617,15 @@ pub static REGISTRY: &[EnvVar] = &[
         "Test harness only: makes transfer_preserves_dtype_gpu's re-exec'd child upload an f64 tensor, which must abort (C5 step 2b)."
     ),
     var!(
+        "NSL_TEST_KERNEL_LAG_US",
+        Int,
+        "integer microseconds; unset or 0 = off",
+        "off",
+        Test,
+        Runtime,
+        "Test hook: stall the compute stream this long before each kernel launch, so the device lags the host as on a shared GPU."
+    ),
+    var!(
         "NSL_TF32_DISPATCH_EXPECT_COPIED",
         Bool,
         "1 = expect the strided-copy arm, 0 = expect OP_T; anything else panics",
