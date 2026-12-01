@@ -92,7 +92,12 @@ fn async_writeback_requires_stream_arena() {
 
 // ── GPU: repeated bit-exact parity + real async writebacks ────────────────
 
-fn run_gpu(fixture: &str, tag: &str, extra: &[&str]) -> (String, Vec<u8>, i64) {
+fn run_gpu_env(
+    fixture: &str,
+    tag: &str,
+    extra: &[&str],
+    env: &[(&str, &str)],
+) -> (String, Vec<u8>, i64) {
     let root = repo_root();
     let tmp = std::env::temp_dir().join(format!("nsl_awb_{tag}_{}", std::process::id()));
     std::fs::create_dir_all(&tmp).unwrap();
@@ -108,7 +113,9 @@ fn run_gpu(fixture: &str, tag: &str, extra: &[&str]) -> (String, Vec<u8>, i64) {
 
     let mut flags: Vec<&str> = BASE_FLAGS.to_vec();
     flags.extend_from_slice(extra);
-    let output = nested_cargo::command()
+    let mut cmd = nested_cargo::command();
+    cmd.envs(env.iter().copied());
+    let output = cmd
         .args(["run", "-q", "--features", "cuda", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args(["-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
@@ -145,8 +152,12 @@ fn run_gpu(fixture: &str, tag: &str, extra: &[&str]) -> (String, Vec<u8>, i64) {
 }
 
 fn assert_asyncwb_bit_exact(fixture: &str, tag: &str, extra: &[&str]) {
+    assert_asyncwb_bit_exact_env(fixture, tag, extra, &[]);
+}
+
+fn assert_asyncwb_bit_exact_env(fixture: &str, tag: &str, extra: &[&str], env: &[(&str, &str)]) {
     // Synchronous arena reference.
-    let (sync_loss, sync_ckpt, sync_wb) = run_gpu(fixture, &format!("{tag}_sync"), &[]);
+    let (sync_loss, sync_ckpt, sync_wb) = run_gpu_env(fixture, &format!("{tag}_sync"), &[], env);
     assert!(!sync_loss.is_empty(), "[{tag}] empty sync loss");
     assert_eq!(sync_wb, 0, "[{tag}] sync path must not async-writeback");
 
@@ -156,7 +167,7 @@ fn assert_asyncwb_bit_exact(fixture: &str, tag: &str, extra: &[&str]) {
     let mut async_flags = vec!["--stream-async-writeback"];
     async_flags.extend_from_slice(extra);
     for i in 0..4 {
-        let (loss, ckpt, wb) = run_gpu(fixture, &format!("{tag}_awb{i}"), &async_flags);
+        let (loss, ckpt, wb) = run_gpu_env(fixture, &format!("{tag}_awb{i}"), &async_flags, env);
         assert_eq!(loss, sync_loss, "[{tag}] run {i}: loss not bit-exact vs sync");
         assert_eq!(ckpt, sync_ckpt, "[{tag}] run {i}: checkpoint not bit-exact vs sync");
         assert!(wb >= 0, "[{tag}] missing async_wb counter");
@@ -183,6 +194,26 @@ fn asyncwb_bit_exact_packed_gqa_gpu() {
 #[ignore = "requires CUDA GPU"]
 fn asyncwb_plus_prefetch_bit_exact_ffn_gpu() {
     assert_asyncwb_bit_exact("csla_layerwise_ffn.nsl", "ffn_full", &["--stream-prefetch"]);
+}
+
+/// The full schedule with the device held behind the host
+/// (`NSL_TEST_KERNEL_LAG_US`: every kernel launch stalls the compute stream),
+/// as on a GPU another process shares. The backward's first prefetch fills a
+/// newly allocated arena slot, and the caching allocator hands out blocks
+/// whose previous owner's kernels may still be queued; the prefetch must wait
+/// for them. Before it did, every async run here lost its first update (the
+/// queued kernels overwrote the prefetched weights), as
+/// `asyncwb_plus_prefetch_bit_exact_ffn_gpu` did on a shared device in the
+/// 0.13 certification lane.
+#[test]
+#[ignore = "requires CUDA GPU"]
+fn asyncwb_plus_prefetch_bit_exact_ffn_lagging_device_gpu() {
+    assert_asyncwb_bit_exact_env(
+        "csla_layerwise_ffn.nsl",
+        "ffn_lag",
+        &["--stream-prefetch"],
+        &[("NSL_TEST_KERNEL_LAG_US", "200")],
+    );
 }
 
 #[test]
