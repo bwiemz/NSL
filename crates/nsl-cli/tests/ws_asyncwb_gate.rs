@@ -13,8 +13,10 @@
 //!
 //! GPU: `cargo test -p nsl-cli --features cuda --test ws_asyncwb_gate -- --ignored`
 
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -48,7 +50,7 @@ fn async_writeback_diagnostic_reports_active() {
     std::fs::write(&prog, fixture_src("csla_layerwise_ffn.nsl")).unwrap();
     let out = tmp.join("prog.out");
 
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args(["-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "build"])
@@ -74,7 +76,7 @@ fn async_writeback_diagnostic_reports_active() {
 #[test]
 fn async_writeback_requires_stream_arena() {
     let root = repo_root();
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args(["-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "build", "--stream-async-writeback", "x.nsl"])
@@ -111,7 +113,7 @@ fn run_gpu_env(
 
     let mut flags: Vec<&str> = BASE_FLAGS.to_vec();
     flags.extend_from_slice(extra);
-    let mut cmd = Command::new(env!("CARGO"));
+    let mut cmd = nested_cargo::command();
     cmd.envs(env.iter().copied());
     let output = cmd
         .args(["run", "-q", "--features", "cuda", "--manifest-path"])

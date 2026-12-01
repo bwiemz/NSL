@@ -17,7 +17,9 @@
 //! and `.clone()` now always emits a real copy unless `--linear-types`
 //! ownership lowering has actually proven no borrows/sharing exist.
 
-use std::process::Command;
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 
 fn workspace_root() -> std::path::PathBuf {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
@@ -48,7 +50,7 @@ fn e2e_clone_of_model_field_alias_does_not_corrupt_weight() {
     let file = dir.join("fixture.nsl");
     std::fs::write(&file, FIXTURE).expect("write fixture");
 
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args([

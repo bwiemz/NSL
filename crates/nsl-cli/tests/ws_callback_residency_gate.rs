@@ -12,8 +12,10 @@
 //!
 //! GPU: `cargo test -p nsl-cli --features cuda --test ws_callback_residency_gate -- --ignored`
 
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -41,7 +43,7 @@ fn build_only(source: &str, tag: &str) -> (bool, String) {
     std::fs::write(&prog, source).unwrap();
     let out = tmp.join("prog.out");
 
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args([
@@ -189,7 +191,7 @@ fn callback_model_read_runs_on_gpu_without_crash() {
     let prog = tmp.join("prog.nsl");
     std::fs::write(&prog, &src).unwrap();
 
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "--features", "cuda", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args([

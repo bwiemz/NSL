@@ -13,8 +13,10 @@
 //! and the PR #347 backward variant-table path). These pins guard the verdict
 //! and its chatter-free discipline.
 
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 use std::path::PathBuf;
-use std::process::Command;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -33,7 +35,7 @@ fn build_stderr(source: &str, tag: &str, wggo: Option<&str>) -> String {
     let prog = tmp.join("prog.nsl");
     std::fs::write(&prog, source).unwrap();
 
-    let mut cmd = Command::new(env!("CARGO"));
+    let mut cmd = nested_cargo::command();
     cmd.args(["run", "-q", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args(["-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "build", "--source-ad"]);

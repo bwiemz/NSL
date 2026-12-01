@@ -1,7 +1,9 @@
 //! Integration tests for `nsl check --training-report`.
 
+#[path = "../../nsl-cli/tests/support/nested_cargo.rs"]
+mod nested_cargo;
+
 use std::path::PathBuf;
-use std::process::Command;
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -26,7 +28,7 @@ fn run_check_with_report(
     let cargo_toml = root.join("Cargo.toml");
     let stdlib_path = root.join("stdlib");
 
-    let mut cmd = Command::new(env!("CARGO"));
+    let mut cmd = nested_cargo::command();
     cmd.args(["run", "-q", "--manifest-path"])
         .arg(&cargo_toml)
         .args(["-p", "nsl-cli"]);
@@ -257,7 +259,7 @@ fn no_flag_produces_no_report_stdout() {
     let cargo_toml = root.join("Cargo.toml");
     let stdlib_path = root.join("stdlib");
 
-    let mut cmd = Command::new(env!("CARGO"));
+    let mut cmd = nested_cargo::command();
     cmd.args(["run", "-q", "--manifest-path"])
         .arg(&cargo_toml)
         .args(["-p", "nsl-cli"]);

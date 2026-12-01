@@ -12,8 +12,10 @@
 //!
 //! GPU: `cargo test -p nsl-cli --features cuda --test ws_prefetch_gate -- --ignored`
 
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -47,7 +49,7 @@ fn calibration_activates_and_certificate_discharges() {
     std::fs::write(&prog, fixture_src("csla_layerwise_ffn.nsl")).unwrap();
     let out = tmp.join("prog.out");
 
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args(["-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "build"])
@@ -94,7 +96,7 @@ fn run_gpu(fixture: &str, tag: &str, prefetch: bool) -> (String, Vec<u8>, i64) {
     if prefetch {
         flags.push("--stream-prefetch");
     }
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "--features", "cuda", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args(["-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])

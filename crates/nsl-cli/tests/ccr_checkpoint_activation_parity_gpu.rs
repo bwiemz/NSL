@@ -16,7 +16,9 @@
 //! which still catches the clobber (a mutated pre-activation diverges O(1e-1),
 //! far outside tolerance).
 
-use std::process::Command;
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 
 fn repo_root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -59,7 +61,7 @@ fn run(save_path: &std::path::Path, checkpoint_blocks: bool, tag: &str) -> Out {
         std::env::temp_dir().join(format!("nsl_ccr_act_gpu_{tag}_{}.nsl", std::process::id()));
     std::fs::write(&src_path, program).unwrap();
 
-    let mut cmd = Command::new(env!("CARGO"));
+    let mut cmd = nested_cargo::command();
     cmd.args(["run", "-q", "--features", "cuda", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run", "--source-ad"]);
     if checkpoint_blocks {
         cmd.arg("--checkpoint-blocks");

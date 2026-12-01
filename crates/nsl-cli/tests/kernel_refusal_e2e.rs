@@ -7,7 +7,9 @@
 //! compile phase — no GPU required (the compile error fires before any
 //! CUDA launch).
 
-use std::process::Command;
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 
 fn workspace_root() -> std::path::PathBuf {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
@@ -24,7 +26,7 @@ fn workspace_root() -> std::path::PathBuf {
 fn run_expect_compile_error(example: &str) -> String {
     let root = workspace_root();
     let example_path = root.join(format!("examples/{}.nsl", example));
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
         .arg(&example_path)
         .current_dir(&root)

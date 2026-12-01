@@ -23,9 +23,11 @@
 //! the test is skipped on non-test-hooks builds, keeping the default test run clean.
 #![cfg(feature = "test-hooks")]
 
+#[path = "../../nsl-cli/tests/support/nested_cargo.rs"]
+mod nested_cargo;
+
 use libloading::{Library, Symbol};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Workspace root: CARGO_MANIFEST_DIR/../../..
 fn workspace_root() -> PathBuf {
@@ -174,7 +176,7 @@ fn build_fixture(source_ad: bool, out_dir: &Path) -> PathBuf {
     };
     let out_path = out_dir.join(&lib_name);
 
-    let mut cmd = Command::new(env!("CARGO"));
+    let mut cmd = nested_cargo::command();
     cmd.args(["run", "-q", "--manifest-path"])
         .arg(&cargo_toml)
         .args(["-p", "nsl-cli"])

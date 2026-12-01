@@ -20,8 +20,10 @@
 //! Run: cargo test -p nsl-cli --features cuda --test long_run_drift_gpu_gate \
 //!        -- --ignored --test-threads=1
 
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 use std::path::PathBuf;
-use std::process::Command;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -43,7 +45,7 @@ struct RunOutput {
 fn run(tag: &str, checkpoint: bool) -> RunOutput {
     let root = repo_root();
     let fixture = root.join("crates/nsl-cli/tests/fixtures/long_run_drift.nsl");
-    let mut cmd = Command::new(env!("CARGO"));
+    let mut cmd = nested_cargo::command();
     cmd.args(["run", "-q", "--features", "cuda", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args(["-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run", "--source-ad", "--deterministic"]);

@@ -31,6 +31,9 @@
 //! unrelated — so the blocks fixtures iterate with
 //! `for block in self.blocks:` and run under --source-ad.
 
+#[path = "../../nsl-cli/tests/support/nested_cargo.rs"]
+mod nested_cargo;
+
 mod common {
     include!("common/mod.rs");
 }
@@ -67,7 +70,7 @@ fn nsl_run(
     fused_override: Option<&str>,
 ) -> String {
     let root = workspace_root();
-    let mut cmd = std::process::Command::new(env!("CARGO"));
+    let mut cmd = nested_cargo::command();
     cmd.args(["run", "-q", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args(["-p", "nsl-cli"]);
