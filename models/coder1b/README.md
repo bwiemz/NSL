@@ -100,9 +100,9 @@ directions, against a ~1548 MiB run-to-run spread on that same quantity.
 the resident posture now fits and is faster, and neither flag is
 interchangeable with the endurance benchmark's `--layerwise-accum` (which
 refuses `grad_clip` outright). The recipe prints `PEAK_OPTIM_M` /
-`PEAK_OPTIM_V` / `PEAK_M_PARTIAL` at the end of every run: resident, each
-must read ~4.0 GiB — zeros would mean the offload escape hatch silently
-engaged.
+`PEAK_OPTIM_V` / `PEAK_M_PARTIAL` at the end of every run: resident, they
+read ~2.0 / ~4.0 / ~4.0 GiB (the first moment is bf16 since 2026-12-01) —
+zeros would mean the offload escape hatch silently engaged.
 
 ## Files
 

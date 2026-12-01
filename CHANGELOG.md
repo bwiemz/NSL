@@ -3798,7 +3798,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 ### Changed
 
 <!-- recipes-0.13 (2026-12-01): production recipes move to channel 0.13 with MXFP8 GEMMs and a bf16 first moment. -->
-- **The production recipes move to channel 0.13, with MXFP8 GEMMs and a bf16 first moment: 1.33x at Coder-1B, 1.22x at Coder-500M, at no more memory.**
+- **The production recipes move to channel 0.13, with MXFP8 GEMMs and a bf16 first moment: 1.33x at Coder-1B, 1.22x at Coder-500M, at about the same memory.**
   - `models/coder500m` and `models/coder1b` pin `0.13` (release/0.13 at e6f339bd). Their train headers declare `gemm_dtype="mxfp8"` next to `precision="bf16"`, and their AdamW declares `first_moment_dtype="bf16"`. `param_dtype="bf16-split"` leaves: no MXFP8 GEMM reads the bf16 image it keeps, so the pair saves nothing and is refused.
   - Both changes gated on pre-registered 500M convergence campaigns (5 seeds x 4,000 updates, held-out loss at 1k-4k):
     - MXFP8 against bf16 GEMMs passed at every mark (+0.011 nats at 4k).

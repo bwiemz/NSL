@@ -176,10 +176,13 @@
 # on one arm — see PROD1B_VALIDATION_2026_08_19.md EC4, which is also explicit
 # about what that single agreement does NOT establish.
 #
-# At 1B a checkpoint pair is 4.30 GB of theta
-# plus an 8.59 GB `.optim` sidecar (m and v for 146 parameters) — measured, not
-# estimated — so checkpoint_every=2000 optimizer steps rewrites 12.9 GB about
-# 689 times over the full epoch (~25 min cadence at 21,500 tok/s). Budget the disk: `checkpoints/` is gitignored except for
+# At 1B a checkpoint pair was measured at 4.30 GB of theta
+# plus an 8.59 GB `.optim` sidecar (m and v for 146 parameters, both f32). Since
+# 2026-12-01 the sidecar writes the bf16 first moment as its bf16 bytes
+# (checkpoint.rs), so it is about 6.44 GB and the pair about 10.7 GB (derived
+# from the format, not yet measured); checkpoint_every=2000 optimizer steps
+# rewrites that about 689 times over the full epoch (~25 min cadence at
+# 21,500 tok/s). Budget the disk: `checkpoints/` is gitignored except for
 # its `.gitkeep`, and the runtime does NOT create the directory (it does
 # File::create and aborts), which is why that placeholder is tracked.
 #
@@ -266,9 +269,9 @@
 #                           1.329x tok/s (1.256-1.330; per-update medians
 #                           0.759-0.764 s against 1.010-1.012 s, 1.328x), at
 #                           20.87 GiB allocator / 21.56 GiB driver peak against
-#                           20.99 / 21.86 (driver: MXFP8 alone was 1.64 GiB
-#                           over bf16-split on 0.12; the bf16 first moment
-#                           returns 2.00 GiB).
+#                           20.99 / 21.86. At the peak, optim_m reads 2.00 GiB
+#                           (4.00 with an f32 moment) and activations 6.86 GiB
+#                           (4.97 under bf16-split).
 #                           (0.12's param_dtype="bf16-split" is gone from the
 #                           header: no MXFP8 GEMM reads the bf16 image it keeps,
 #                           so the pair saves nothing and is refused.)
@@ -441,9 +444,10 @@ print("LOSS_STREAM_END")
 # The at-peak decomposition, not the step-boundary [gpu-mem] sample: those
 # print where the activation surface is 0, and reading one as "the peak" is a
 # mistake this repo has made twice. Surfaces: 1 weights, 2 optim_m, 3 optim_v,
-# 4 m_partial, 6 activations. RESIDENT posture (item 6): 2/3/4 must each read
-# ~4.0 GiB at the peak — device-resident moments are the +30% throughput this
-# run line buys, and 2/3/4 reading 0 would mean the offload escape hatch
+# 4 m_partial, 6 activations. RESIDENT posture (item 6): 3/4 must each read
+# ~4.0 GiB at the peak and 2 ~2.0 GiB (the first moment is bf16; measured
+# 2.00 / 4.00 / 4.00, 2026-12-01) — device-resident moments are the +30%
+# throughput this run line buys, and 2/3/4 reading 0 would mean the offload escape hatch
 # silently engaged. (Under --optim-state-offload the expectation inverts.)
 print("PEAK_BYTES")
 print(gpu_peak_bytes())

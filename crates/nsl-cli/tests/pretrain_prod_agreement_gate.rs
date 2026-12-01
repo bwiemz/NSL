@@ -1426,7 +1426,7 @@ fn documented_flags(prod: &str, dir: &str) -> Vec<String> {
 /// models/benchmarks/PROD1B_VALIDATION_2026_08_19.md (offload era, EC6) and
 /// models/benchmarks/RESIDENT_1B_THROUGHPUT_2026_08_25.md (resident), and it
 /// is the recipe's own printed `PEAK_OPTIM_M` / `PEAK_OPTIM_V` /
-/// `PEAK_M_PARTIAL` witness — resident, each must read ~4.0 GiB — that keeps
+/// `PEAK_M_PARTIAL` witness — resident, ~2.0 / ~4.0 / ~4.0 GiB (bf16 m) — that keeps
 /// it honest run to run.
 #[test]
 fn the_flag_set_each_header_documents_is_the_one_that_builds() {
