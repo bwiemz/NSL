@@ -31,8 +31,10 @@
 //! stops matching the pattern turns this gate green while testing nothing:
 //! flag-on would simply BE flag-off.
 
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -133,7 +135,7 @@ fn build_src(src: &str, stem: &str, extra: &[&str]) -> Run {
     std::fs::create_dir_all(&tmp).expect("mkdir fixture dir");
     let fixture = tmp.join(format!("{stem}.nsl"));
     std::fs::write(&fixture, src).expect("write fixture");
-    let out = Command::new(env!("CARGO"))
+    let out = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args(["--", "build"])
@@ -154,7 +156,7 @@ fn build_src(src: &str, stem: &str, extra: &[&str]) -> Run {
 
 fn run(fixture: &Path, cuda: bool, extra: &[&str]) -> Run {
     let root = repo_root();
-    let mut cmd = Command::new(env!("CARGO"));
+    let mut cmd = nested_cargo::command();
     cmd.args(["run", "-q", "-p", "nsl-cli"]);
     if cuda {
         cmd.args(["--features", "cuda"]);
@@ -809,7 +811,7 @@ fn the_shipped_pretraining_script_declines_the_wgrad_fusion_without_failing() {
     // `-o` into a temp dir: `nsl build` with no `-o` derives its output path
     // from the SOURCE stem, which drops a multi-MB object into the repo.
     let out = tmp.path().join("pretrain_cert.o");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--manifest-path"])
         .arg(repo_root().join("Cargo.toml"))
         .args(["--", "build", "pretrain_cert.nsl", "--pretrain-optimized", "--emit-obj", "-o"])
@@ -857,7 +859,7 @@ fn an_explicitly_typed_flag_refuses_where_the_bundle_only_warns() {
 
     let build = |extra: &[&str], stem: &str| {
         let out = tmp.path().join(format!("{stem}.o"));
-        let output = Command::new(env!("CARGO"))
+        let output = nested_cargo::command()
             .args(["run", "-q", "-p", "nsl-cli", "--manifest-path"])
             .arg(repo_root().join("Cargo.toml"))
             .args(["--", "build", "pretrain_cert.nsl", "--pretrain-optimized"])
@@ -1243,7 +1245,7 @@ fn fuse_wgrad_accum_requires_source_ad() {
     // the tape-AD path (which has no FASE accumulate hook to fold into).
     let f = write_fixture("nsl_wgrad_accum_gate_nosad.nsl", false, true);
     let root = repo_root();
-    let out = Command::new(env!("CARGO"))
+    let out = nested_cargo::command()
         .args([
             "run",
             "-q",
@@ -1287,7 +1289,7 @@ fn incompatible_compositions_are_refused() {
         ),
     ];
     for (extra, why) in cases {
-        let mut cmd = Command::new(env!("CARGO"));
+        let mut cmd = nested_cargo::command();
         cmd.args(["run", "-q", "-p", "nsl-cli", "--manifest-path"])
             .arg(root.join("Cargo.toml"))
             .args(["--", "run", "--source-ad", "--fuse-wgrad-accum"])
@@ -1378,7 +1380,7 @@ fn gpu_fused_wgrad_matches_the_unfused_chain_within_f32_tolerance() {
 fn elementwise_fusion_does_not_break_wgrad_adjacency() {
     fn run_env(fixture: &Path, extra: &[&str], ew_off: bool) -> Run {
         let root = repo_root();
-        let mut cmd = Command::new(env!("CARGO"));
+        let mut cmd = nested_cargo::command();
         cmd.args(["run", "-q", "-p", "nsl-cli", "--manifest-path"])
             .arg(root.join("Cargo.toml"))
             .args(["--", "run", "--source-ad"])

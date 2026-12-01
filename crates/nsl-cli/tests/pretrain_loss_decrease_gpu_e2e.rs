@@ -27,6 +27,9 @@
 
 #![cfg(feature = "cuda")]
 
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -89,7 +92,7 @@ fn run_program_with_env(source: &str, tag: &str, extra_env: &[(&str, &str)]) -> 
     // copy the model next to the scaled program.
     std::fs::copy(root.join("models/coder-rl/model.nsl"), tmp.join("model.nsl")).unwrap();
 
-    let mut cmd = Command::new(env!("CARGO"));
+    let mut cmd = nested_cargo::command();
     cmd.args(["run", "-q", "--features", "cuda", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args(["-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run", "--source-ad"])

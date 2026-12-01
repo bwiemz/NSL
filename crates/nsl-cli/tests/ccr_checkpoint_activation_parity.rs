@@ -21,7 +21,9 @@
 //! corrupted gradient in a one-step run) — the saved model bytes are the
 //! gate.
 
-use std::process::Command;
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 
 fn repo_root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -44,7 +46,7 @@ fn run(save_path: &std::path::Path, checkpoint_blocks: bool, tag: &str) -> (bool
     let src_path = std::env::temp_dir().join(format!("nsl_ccr_act_{tag}_{}.nsl", std::process::id()));
     std::fs::write(&src_path, program).unwrap();
 
-    let mut cmd = Command::new(env!("CARGO"));
+    let mut cmd = nested_cargo::command();
     cmd.args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run", "--source-ad"]);
     if checkpoint_blocks {
         cmd.arg("--checkpoint-blocks");

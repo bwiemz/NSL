@@ -17,7 +17,9 @@
 //! — that a genuinely-unresolvable live adjoint is still a hard compile error —
 //! lives in tests/grad_integrity_unresolved_input.rs.)
 
-use std::process::Command;
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 
 fn repo_root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -43,7 +45,7 @@ fn run(fixture: &str, extra_args: &[&str], envs: &[(&str, &str)]) -> Run {
 fn run_ad(fixture: &str, source_ad: bool, extra_args: &[&str], envs: &[(&str, &str)]) -> Run {
     let root = repo_root();
     let path = root.join("crates/nsl-cli/tests/fixtures").join(fixture);
-    let mut cmd = Command::new(env!("CARGO"));
+    let mut cmd = nested_cargo::command();
     cmd.args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"]);
     if source_ad {
         cmd.arg("--source-ad");

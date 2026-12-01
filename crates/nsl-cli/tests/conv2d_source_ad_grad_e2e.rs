@@ -12,7 +12,9 @@
 //! dInput=[[1,2,1],[2,4,2],[1,2,1]]), so a pass proves the gradients are
 //! numerically correct end to end.
 
-use std::process::Command;
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 
 fn workspace_root() -> std::path::PathBuf {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
@@ -28,7 +30,7 @@ fn workspace_root() -> std::path::PathBuf {
 fn e2e_conv2d_source_ad_gradients() {
     let root = workspace_root();
     let example = root.join("examples/conv2d_source_ad_grad.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run", "--source-ad"])
         .arg(&example)
         .current_dir(&root)

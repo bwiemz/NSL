@@ -1,6 +1,9 @@
 //! End-to-end smoke tests for NSL examples.
 //! Compiles and runs .nsl files, compares stdout against expected baselines.
 
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 use std::process::Command;
 
 /// Truncate floating-point numbers in text to 6 decimal places.
@@ -121,7 +124,7 @@ fn workspace_root() -> std::path::PathBuf {
 fn run_example(name: &str) -> String {
     let root = workspace_root();
     let example_path = root.join(format!("examples/{}.nsl", name));
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
         .arg(&example_path)
         .current_dir(&root)
@@ -140,7 +143,7 @@ fn run_example(name: &str) -> String {
 fn run_example_with_run_args(name: &str, run_args: &[&str]) -> String {
     let root = workspace_root();
     let example_path = root.join(format!("examples/{}.nsl", name));
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
         .args(run_args)
         .arg(&example_path)
@@ -254,7 +257,7 @@ fn e2e_m15_conditional_alias_cleanup() {
 fn e2e_m12_grad_source_ad_fallback() {
     let root = workspace_root();
     let example_path = root.join("examples/m12_grad_source_ad_fallback.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run", "--source-ad"])
         .arg(&example_path)
         .current_dir(&root)
@@ -286,7 +289,7 @@ fn e2e_m12_grad_source_ad_fallback() {
 fn e2e_m12_grad_source_ad_unresolved_target_fallback() {
     let root = workspace_root();
     let example_path = root.join("examples/m12_grad_source_ad_unresolved_target_fallback.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run", "--source-ad"])
         .arg(&example_path)
         .current_dir(&root)
@@ -368,7 +371,7 @@ fn e2e_if_expr_tensor_mixed_cleanup() {
 fn e2e_if_expr_missing_else_validation_error() {
     let root = workspace_root();
     let example_path = root.join("examples/m5_if_expr_missing_else.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
         .arg(&example_path)
         .current_dir(&root)
@@ -395,7 +398,7 @@ fn e2e_if_expr_missing_else_validation_error() {
 fn e2e_if_expr_non_value_branch_validation_error() {
     let root = workspace_root();
     let example_path = root.join("examples/m5_if_expr_non_value_branch.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
         .arg(&example_path)
         .current_dir(&root)
@@ -422,7 +425,7 @@ fn e2e_if_expr_non_value_branch_validation_error() {
 fn e2e_if_expr_branch_type_mismatch_validation_error() {
     let root = workspace_root();
     let example_path = root.join("examples/m5_if_expr_branch_type_mismatch.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
         .arg(&example_path)
         .current_dir(&root)
@@ -449,7 +452,7 @@ fn e2e_if_expr_branch_type_mismatch_validation_error() {
 fn e2e_if_expr_shadowing_validation_error() {
     let root = workspace_root();
     let example_path = root.join("examples/m5_if_expr_shadowing_validation_error.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
         .arg(&example_path)
         .current_dir(&root)
@@ -471,7 +474,7 @@ fn e2e_if_expr_shadowing_validation_error() {
 fn e2e_if_expr_lambda_validation_error() {
     let root = workspace_root();
     let example_path = root.join("examples/m5_if_expr_lambda_validation_error.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
         .arg(&example_path)
         .current_dir(&root)
@@ -503,7 +506,7 @@ fn e2e_tokenizer_dataset_defs_valid() {
 fn e2e_tokenizer_validation_error() {
     let root = workspace_root();
     let example_path = root.join("examples/m5_tokenizer_validation_error.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
         .arg(&example_path)
         .current_dir(&root)
@@ -525,7 +528,7 @@ fn e2e_tokenizer_validation_error() {
 fn e2e_dataset_validation_error() {
     let root = workspace_root();
     let example_path = root.join("examples/m5_dataset_validation_error.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
         .arg(&example_path)
         .current_dir(&root)
@@ -547,7 +550,7 @@ fn e2e_dataset_validation_error() {
 fn e2e_user_defined_generic_instantiation_check() {
     let root = workspace_root();
     let example_path = root.join("examples/m5_generic_instantiation_check.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "check"])
         .arg(&example_path)
         .current_dir(&root)
@@ -570,7 +573,7 @@ fn e2e_user_defined_generic_instantiation_check() {
 fn e2e_user_defined_generic_instantiation_arity_error() {
     let root = workspace_root();
     let example_path = root.join("examples/m5_generic_instantiation_arity_error.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "check"])
         .arg(&example_path)
         .current_dir(&root)
@@ -592,7 +595,7 @@ fn e2e_user_defined_generic_instantiation_arity_error() {
 fn e2e_trait_definition_check() {
     let root = workspace_root();
     let example_path = root.join("examples/m5_trait_definition_check.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "check"])
         .arg(&example_path)
         .current_dir(&root)
@@ -615,7 +618,7 @@ fn e2e_trait_definition_check() {
 fn e2e_trait_definition_error() {
     let root = workspace_root();
     let example_path = root.join("examples/m5_trait_definition_error.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "check"])
         .arg(&example_path)
         .current_dir(&root)
@@ -637,7 +640,7 @@ fn e2e_trait_definition_error() {
 fn e2e_if_expr_dataloader_validation_error() {
     let root = workspace_root();
     let example_path = root.join("examples/m5_if_expr_dataloader_rejected.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
         .arg(&example_path)
         .current_dir(&root)
@@ -659,7 +662,7 @@ fn e2e_if_expr_dataloader_validation_error() {
 fn e2e_dataloader_loop_exit_values() {
     let root = workspace_root();
     let example_path = root.join("examples/m5_dataloader_loop_exit_values.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
         .arg(&example_path)
         .current_dir(&root)
@@ -691,7 +694,7 @@ fn e2e_dataloader_loop_exit_values() {
 fn e2e_if_expr_linear_types_check() {
     let root = workspace_root();
     let example_path = root.join("examples/m5_if_expr_linear_types_valid.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "check"])
         .arg(&example_path)
         .arg("--linear-types")
@@ -759,7 +762,7 @@ fn e2e_m24_standalone_embedded() {
     let exe_path = tmp.path().join(exe_name);
 
     // 1. Build standalone with embedded weights (default auto mode, small file)
-    let build_output = Command::new(env!("CARGO"))
+    let build_output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "build", "--standalone"])
         .arg("-w")
         .arg(&weights_path)
@@ -828,7 +831,7 @@ fn e2e_m24_standalone_sidecar() {
     let sidecar_path = tmp.path().join("m24_sidecar.nslweights");
 
     // 1. Build standalone with sidecar weights (--embed-weights=never)
-    let build_output = Command::new(env!("CARGO"))
+    let build_output = nested_cargo::command()
         .args([
             "run",
             "-q",
@@ -925,7 +928,7 @@ fn e2e_m25_profiling() {
     };
     let exe_path = tmp.path().join(exe_name);
 
-    let build_output = Command::new(env!("CARGO"))
+    let build_output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "build", "-o"])
         .arg(&exe_path)
         .arg(&example_path)
@@ -1137,7 +1140,7 @@ fn e2e_m32_moe_basic() {
 fn e2e_m32_moe_validation_error() {
     let root = workspace_root();
     let example_path = root.join("examples/m32_moe_validation_error.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
         .arg(&example_path)
         .current_dir(&root)
@@ -1169,7 +1172,7 @@ fn e2e_m33_speculative_basic() {
 fn e2e_m33_speculative_validation_error() {
     let root = workspace_root();
     let example_path = root.join("examples/m33_vocab_mismatch.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
         .arg(&example_path)
         .current_dir(&root)
@@ -1196,7 +1199,7 @@ fn e2e_m33_speculative_decode() {
 fn e2e_m33_speculative_serve_decode() {
     let root = workspace_root();
     let example_path = root.join("examples/m33_speculative_serve_decode.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
         .arg(&example_path)
         .env("NSL_ROLE", "2")
@@ -1231,7 +1234,7 @@ fn e2e_m34_cp_basic() {
 fn e2e_m34_cp_validation_error() {
     let root = workspace_root();
     let example_path = root.join("examples/m34_cp_validation_error.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
         .arg(&example_path)
         .current_dir(&root)
@@ -1263,7 +1266,7 @@ fn e2e_m35_fp8_basic() {
 fn e2e_m35_fp8_validation_error() {
     let root = workspace_root();
     let example_path = root.join("examples/m35_fp8_validation_error.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
         .arg(&example_path)
         .current_dir(&root)
@@ -1298,7 +1301,7 @@ fn e2e_m36_slab_basic() {
 fn e2e_m37_perf_budget_validation_error() {
     let root = workspace_root();
     let example_path = root.join("examples/m37_perf_budget_error.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
         .arg(&example_path)
         .current_dir(&root)
@@ -1329,7 +1332,7 @@ fn e2e_m38_shared_basic() {
 fn e2e_m38_shared_validation_error() {
     let root = workspace_root();
     let example_path = root.join("examples/m38_shared_validation_error.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
         .arg(&example_path)
         .current_dir(&root)
@@ -1355,7 +1358,7 @@ fn e2e_m38_shared_validation_error() {
 fn e2e_m39_vmap_validation_error() {
     let root = workspace_root();
     let example_path = root.join("examples/m39_vmap_validation_error.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
         .arg(&example_path)
         .current_dir(&root)
@@ -1437,7 +1440,7 @@ fn e2e_convert_nslm_to_safetensors() {
 
     // Run nsl convert
     let root = workspace_root();
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "convert"])
         .arg(&nslm_path)
         .arg(&st_path)
@@ -1507,7 +1510,7 @@ fn e2e_convert_safetensors_to_nslm() {
 
     // Run nsl convert
     let root = workspace_root();
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "convert"])
         .arg(&st_path)
         .arg(&nslm_path)
@@ -1566,7 +1569,7 @@ fn e2e_convert_nslm_safetensors_round_trip() {
     let root = workspace_root();
 
     // Step 1: nslm → safetensors
-    let out1 = Command::new(env!("CARGO"))
+    let out1 = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "convert"])
         .arg(&nslm_orig)
         .arg(&st_mid)
@@ -1580,7 +1583,7 @@ fn e2e_convert_nslm_safetensors_round_trip() {
     );
 
     // Step 2: safetensors → nslm
-    let out2 = Command::new(env!("CARGO"))
+    let out2 = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "convert"])
         .arg(&st_mid)
         .arg(&nslm_final)

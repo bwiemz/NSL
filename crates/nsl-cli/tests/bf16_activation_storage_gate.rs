@@ -21,8 +21,10 @@
 //!   program with f32 storage and bf16 GEMMs (`--matmul-mode bf16`) to the
 //!   bf16 rounding of the activations.
 
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 use std::path::PathBuf;
-use std::process::Command;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf()
@@ -91,7 +93,7 @@ fn nsl(args: &[&str], src: &str, stem: &str, cuda: bool, env: &[(&str, &str)]) -
     std::fs::create_dir_all(&tmp).expect("mkdir fixture dir");
     let fixture = tmp.join(format!("{stem}.nsl"));
     std::fs::write(&fixture, src).expect("write fixture");
-    let mut cmd = Command::new(env!("CARGO"));
+    let mut cmd = nested_cargo::command();
     cmd.args(["run", "-q", "-p", "nsl-cli"]);
     if cuda {
         cmd.args(["--features", "cuda"]);
