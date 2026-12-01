@@ -1035,29 +1035,29 @@ fn upload_pack_inner(pw_list_ptr: i64, prefetch: bool) {
         let host = table.get(&ptr).unwrap().host;
         unsafe { std::ptr::copy_nonoverlapping(host, host_stage.add(off), bytes) };
     }
+    // A prefetch passes `free_ev` so its copy waits for the compute-stream
+    // kernels that may still use `dev`: those of the caching-allocator
+    // block's previous owner (a new slot) or of the slot's previous occupant
+    // (a writeback-free release). Without it, on a new slot, the queued
+    // kernels overwrote the freshly prefetched weights whenever the device
+    // ran behind the host (the 0.13 lane's lost bit-exactness). A synchronous
+    // upload goes through the legacy stream, which the blocking compute
+    // stream orders it after: the event is covered and only needs returning.
     if prefetch {
-        // `free_ev` orders the copy after the compute-stream kernels that may
-        // still use `dev`: those of the caching-allocator block's previous
-        // owner (a new slot) or of the slot's previous occupant (a
-        // writeback-free release). Without it, on a new slot, the queued
-        // kernels overwrote the freshly prefetched weights whenever the
-        // device ran behind the host (the 0.13 lane's lost bit-exactness).
         let ev = crate::cuda::inner::prefetch_htod_on_transfer(
             dev,
             host_stage as *const c_void,
             total,
             free_ev,
         );
+        note_ws_h2d(total);
         arena_set_pending_event(slot_idx, ev);
         WS_PREFETCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     } else {
-        // A synchronous upload goes through the legacy stream, which the
-        // blocking compute stream orders it after: the release event is
-        // covered and only needs returning.
         crate::cuda::inner::pool_event_retire(free_ev);
         crate::cuda::inner::memcpy_htod(dev, host_stage as *const c_void, total);
+        note_ws_h2d(total);
     }
-    note_ws_h2d(total);
 
     // Point each param at its arena offset (non-owning view).
     for &(ptr, off, _bytes) in &layout {
