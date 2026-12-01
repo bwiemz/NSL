@@ -193,8 +193,24 @@ struct ProdPair {
     /// recipe builds green and runs with f32 parameters at a higher peak
     /// (`"bf16-split"`: about 1.8 GiB at 1B). It also takes a few flags out of
     /// the recipe's reach (`--optim-state-offload` among them, the 1B
-    /// header's smaller-card escape), which the header must say.
+    /// header's smaller-card escape), which the header must say. `None` on
+    /// every row since channel 0.13: under `gemm_dtype="mxfp8"` no GEMM reads
+    /// the bf16 image the split stores, so the pair saves nothing and is
+    /// refused.
     param_dtype: Option<&'static str>,
+    /// The `gemm_dtype=` the train header declares, or `None` for the GEMMs
+    /// the precision implies (bf16 operands under `precision="bf16"`).
+    /// `"mxfp8"` runs every parameter GEMM and fused weight gradient on E4M3
+    /// operands with one scale per 32 elements, 1.28x at 1B over bf16-split.
+    /// It is an arithmetic fingerprint key (`gemm=mxfp8`): without it the
+    /// recipe builds green and trains on bf16 GEMMs, and a resume across the
+    /// change is refused.
+    gemm_dtype: Option<&'static str>,
+    /// The `first_moment_dtype=` the optimizer line declares, or `None` for
+    /// an f32 first moment. `"bf16"` holds AdamW's first moment in bf16, about
+    /// 2 GiB less at 1B. Also an arithmetic fingerprint key (`m1=bf16`), and
+    /// it refuses `--optim-state-offload`, which the 1B header must say.
+    first_moment_dtype: Option<&'static str>,
 }
 
 const PAIRS: &[ProdPair] = &[
@@ -214,6 +230,8 @@ const PAIRS: &[ProdPair] = &[
         two_phase_clip: true,
         precision_bf16: false,
         param_dtype: None,
+        gemm_dtype: None,
+        first_moment_dtype: None,
     },
     ProdPair {
         dir: "coder500m",
@@ -247,7 +265,9 @@ const PAIRS: &[ProdPair] = &[
         same_stream_split: true,
         two_phase_clip: true,
         precision_bf16: true,
-        param_dtype: Some("bf16-split"),
+        param_dtype: None,
+        gemm_dtype: Some("mxfp8"),
+        first_moment_dtype: Some("bf16"),
     },
     // Item 6: the 1B recipe trains on the v2 corpus and scores on its TWO
     // held-out sets (stack_val repository-disjoint, web_val file-disjoint) —
@@ -290,7 +310,9 @@ const PAIRS: &[ProdPair] = &[
         same_stream_split: false,
         two_phase_clip: true,
         precision_bf16: true,
-        param_dtype: Some("bf16-split"),
+        param_dtype: None,
+        gemm_dtype: Some("mxfp8"),
+        first_moment_dtype: Some("bf16"),
     },
 ];
 
@@ -908,40 +930,98 @@ fn the_train_header_declares_the_tabled_precision() {
     }
 }
 
+/// The recipe's one `optimizer:` line, read like [`train_header`].
+fn optimizer_line(pair: &ProdPair) -> String {
+    let prod =
+        std::fs::read_to_string(repo_root().join(format!("models/{}/pretrain_prod.nsl", pair.dir)))
+            .unwrap();
+    let lines: Vec<&str> = prod
+        .lines()
+        .filter(|l| l.trim_start().starts_with("optimizer:"))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "{}: expected one optimizer line, found {lines:?}",
+        pair.dir
+    );
+    lines[0].to_string()
+}
+
+/// The value `key="<value>"` declares on `line`, or `None` when the line
+/// does not name `key`. Panics when the line names the key twice, or in a
+/// spelling this parse cannot read (spaces around `=`, no quotes): such a
+/// line must not pass as "no key" on a `None` row.
+fn declared_value<'a>(dir: &str, what: &str, line: &'a str, key: &str) -> Option<&'a str> {
+    let keys = line.matches(&format!("{key}=")).count();
+    assert!(
+        keys <= 1,
+        "{dir}: the {what} names {key}= {keys} times\n{line}"
+    );
+    let declared = line
+        .split_once(&format!("{key}=\""))
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(value, _)| value);
+    assert!(
+        declared.is_some() || !line.contains(key),
+        "{dir}: the {what} names {key} in a form this gate cannot read (write \
+         it as {key}=\"<value>\")\n{line}"
+    );
+    declared
+}
+
 /// The train header declares exactly the tabled `param_dtype=`, and no
 /// other.
 ///
 /// Like the precision, the parameter storage shows nowhere else in the
-/// source: without the key the recipe builds green and trains with f32
-/// parameters at a higher peak, and another value changes how every update
-/// is applied.
+/// source: a missing or different key builds green and changes how every
+/// weight matrix is held and stepped.
 #[test]
 fn the_train_header_declares_the_tabled_param_dtype() {
     for pair in PAIRS {
         let header = train_header(pair);
-        let keys = header.matches("param_dtype=").count();
-        assert!(
-            keys <= 1,
-            "{}: the train header names param_dtype= {keys} times\n{header}",
-            pair.dir
-        );
-        let declared = header
-            .split_once("param_dtype=\"")
-            .and_then(|(_, rest)| rest.split_once('"'))
-            .map(|(value, _)| value);
-        // A spelling the parse above cannot read (spaces around `=`, no
-        // quotes) must not pass as "no key" on a `None` row.
-        assert!(
-            declared.is_some() || !header.contains("param_dtype"),
-            "{}: the train header names param_dtype in a form this gate cannot \
-             read (write it as param_dtype=\"<value>\")\n{header}",
-            pair.dir
-        );
+        let declared = declared_value(pair.dir, "train header", &header, "param_dtype");
         assert_eq!(
             declared, pair.param_dtype,
             "{}: the train header declares param_dtype {declared:?} but the \
              table says {:?}\n{header}",
             pair.dir, pair.param_dtype,
+        );
+    }
+}
+
+/// The train header declares exactly the tabled `gemm_dtype=`.
+///
+/// Dropping `gemm_dtype="mxfp8"` builds green and trains every GEMM on bf16
+/// operands at about 0.78x the speed; nothing else in the source shows it.
+#[test]
+fn the_train_header_declares_the_tabled_gemm_dtype() {
+    for pair in PAIRS {
+        let header = train_header(pair);
+        let declared = declared_value(pair.dir, "train header", &header, "gemm_dtype");
+        assert_eq!(
+            declared, pair.gemm_dtype,
+            "{}: the train header declares gemm_dtype {declared:?} but the \
+             table says {:?}\n{header}",
+            pair.dir, pair.gemm_dtype,
+        );
+    }
+}
+
+/// The optimizer line declares exactly the tabled `first_moment_dtype=`.
+///
+/// Dropping it builds green and holds the first moment in f32, about 2 GiB
+/// more at 1B, which the 1B posture on a 32 GB card was sized without.
+#[test]
+fn the_optimizer_declares_the_tabled_first_moment_dtype() {
+    for pair in PAIRS {
+        let line = optimizer_line(pair);
+        let declared = declared_value(pair.dir, "optimizer line", &line, "first_moment_dtype");
+        assert_eq!(
+            declared, pair.first_moment_dtype,
+            "{}: the optimizer line declares first_moment_dtype {declared:?} \
+             but the table says {:?}\n{line}",
+            pair.dir, pair.first_moment_dtype,
         );
     }
 }
@@ -1346,7 +1426,7 @@ fn documented_flags(prod: &str, dir: &str) -> Vec<String> {
 /// models/benchmarks/PROD1B_VALIDATION_2026_08_19.md (offload era, EC6) and
 /// models/benchmarks/RESIDENT_1B_THROUGHPUT_2026_08_25.md (resident), and it
 /// is the recipe's own printed `PEAK_OPTIM_M` / `PEAK_OPTIM_V` /
-/// `PEAK_M_PARTIAL` witness — resident, each must read ~4.0 GiB — that keeps
+/// `PEAK_M_PARTIAL` witness — resident, ~2.0 / ~4.0 / ~4.0 GiB (bf16 m) — that keeps
 /// it honest run to run.
 #[test]
 fn the_flag_set_each_header_documents_is_the_one_that_builds() {

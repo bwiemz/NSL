@@ -38,7 +38,9 @@ binary under NSL_TC_ATTENTION=0 (the attention kernels before the tensor-core on
 `nsl_<tf32|bf16>_<suffix>` for each MEMORY_ARMS suffix: one memory option on top of
 PROD_FLAGS, or on the nearest flag set it accepts (see MEMORY_ARMS); likewise each
 OPTIM_ARMS suffix, an optimizer argument in the program instead of a flag
-(`nsl_bf16_m1bf16`: `first_moment_dtype="bf16"`). `<nsl arm>_drop01`: that arm with the
+(`nsl_bf16_m1bf16`: `first_moment_dtype="bf16"`). `nsl_mxm1`: the 500M/1B recipe
+posture from channel 0.13, `precision="bf16", gemm_dtype="mxfp8"` in the train header
+and `first_moment_dtype="bf16"` on AdamW (the MXFP8 banner is checked). `<nsl arm>_drop01`: that arm with the
 copied model's dropout set to 0.1 (the 500M recipe's value; the 1B recipe has none), a
 different program, for measuring dropout's own cost at a size whose recipe does not
 use it. `torch_<tf32|bf16>_<eager|compile>_
@@ -157,6 +159,10 @@ PRECISION_BF16 = ', precision="bf16"'
 PARAM_SPLIT = PRECISION_BF16 + ', param_dtype="bf16-split"'
 PARAM_MASTER = PRECISION_BF16 + ', param_dtype="bf16-master"'
 PARAM_BANNER = "parameter storage: "
+# MXFP8 projection GEMMs declared in the train header (`nsl_mxm1`, channel 0.13+).
+GEMM_MXFP8 = ', gemm_dtype="mxfp8"'
+# What `main` prints once it declares MXFP8 GEMMs, by the key or NSL_MXFP8_GEMMS=1.
+MX_BANNER = "[nsl-matmul] projection GEMMs: MXFP8"
 # `<nsl arm>_drop01`: the arm with the copied model's dropout set to this value.
 DROPOUT_SUFFIX = "_drop01"
 DROPOUT_ARM_P = "0.1"
@@ -298,6 +304,12 @@ def param_banner(train_args: str) -> str | None:
     return None if m is None else PARAM_BANNER + m.group(1)
 
 
+def declares_mxfp8(a: Arm) -> bool:
+    """Whether the arm's binary runs its projection GEMMs in MXFP8: by the train key
+    or by NSL_MXFP8_GEMMS=1 at build time. Either way its runtime prints MX_BANNER."""
+    return GEMM_MXFP8 in a.train_args or ("NSL_MXFP8_GEMMS", "1") in a.build_env
+
+
 def params_converted(err: str, mode: str) -> int:
     """How many parameters the run converted to `mode` storage, from the runtime's
     `[param-storage] N parameters stored <mode>` line (0 when there is none). The
@@ -369,6 +381,16 @@ def arm(name: str) -> Arm:
             "bf16",
             tuple(PROD_FLAGS),
             train_args=PARAM_SPLIT,
+            optim_args='first_moment_dtype="bf16"',
+        ),
+        # The recipe posture from channel 0.13: MXFP8 GEMMs and the bf16 first moment,
+        # both declared in the program (no environment), f32 parameters.
+        "nsl_mxm1": Arm(
+            name,
+            "nsl",
+            "bf16",
+            tuple(PROD_FLAGS),
+            train_args=PRECISION_BF16 + GEMM_MXFP8,
             optim_args='first_moment_dtype="bf16"',
         ),
         "nsl_tf32_nodrain": Arm(name, "nsl", "tf32", tuple(PROD_FLAGS), (), NO_DRAIN),
@@ -828,6 +850,12 @@ def run_nsl_arm(
     elif param_banner(a.train_args) is None and PARAM_BANNER in err:
         row["status"] = "error"
         row["error"] = "an f32-parameter arm printed the parameter-storage banner"
+    elif declares_mxfp8(a) and MX_BANNER not in err:
+        row["status"] = "error"
+        row["error"] = f"MXFP8 arm: the runtime did not print `{MX_BANNER}`"
+    elif not declares_mxfp8(a) and MX_BANNER in err:
+        row["status"] = "error"
+        row["error"] = "a bf16-GEMM arm printed the MXFP8 banner"
     elif a.precision == "tf32" and TF32_BANNER not in err:
         row["status"] = "error"
         row["error"] = "tf32 arm: the runtime did not print its TF32 math-mode banner"
@@ -1241,7 +1269,7 @@ def phase_split(r: dict[str, Any]) -> dict[str, float] | None:
 REPORT_ORDER = [
     "nsl_tf32", "nsl_tf32_nodrain", "nsl_tf32_blocks", "nsl_tf32_compress",
     "nsl_bf16", "nsl_bf16s", "nsl_bf16s_mx", "nsl_bf16s_mx_plain", "nsl_bf16split", "nsl_bf16splitm1", "nsl_bf16master",
-    "nsl_bf16_nodrain", "nsl_bf16_blocks", "nsl_bf16_compress",
+    "nsl_mxm1", "nsl_bf16_nodrain", "nsl_bf16_blocks", "nsl_bf16_compress",
     "torch_tf32_eager_sel", "torch_tf32_eager_blocks", "torch_tf32_eager_none",
     "torch_bf16_eager_sel", "torch_bf16_eager_blocks", "torch_bf16_eager_none",
     "torch_bf16_compile_sel", "torch_bf16_compile_blocks", "torch_bf16_compile_none",
@@ -1335,10 +1363,14 @@ PAIRS = [
     ("nsl_bf16split", "nsl_bf16s"),
     ("nsl_bf16master", "nsl_bf16s"),
     ("nsl_bf16splitm1", "nsl_bf16s"),
+    ("nsl_mxm1", "nsl_bf16split"),
+    ("nsl_mxm1", "nsl_bf16s_mx"),
     ("torch_bf16_compile_sel", "nsl_bf16s"),
     ("torch_bf16_eager_sel", "nsl_bf16s"),
     ("torch_bf16_compile_sel", "nsl_bf16splitm1"),
     ("torch_bf16_eager_sel", "nsl_bf16splitm1"),
+    ("torch_bf16_compile_sel", "nsl_mxm1"),
+    ("torch_bf16_eager_sel", "nsl_mxm1"),
     ("torch_bf16_eager_sel", "torch_tf32_eager_sel"),
     ("torch_bf16_compile_sel", "torch_bf16_eager_sel"),
     ("nsl_tf32", "nsl_tf32_blocks"),

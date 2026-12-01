@@ -238,6 +238,32 @@ class Arms(unittest.TestCase):
         )
         self.assertIn('grad_clip=1.0, precision="bf16"):', header)
 
+    def test_the_mxfp8_recipe_arm_declares_both_keys_in_the_program(self) -> None:
+        a = pc.arm("nsl_mxm1")
+        # No environment: the program itself carries the GEMM dtype and the moment.
+        self.assertEqual((a.flags, a.build_env, a.env), (tuple(pc.PROD_FLAGS), (), ()))
+        self.assertEqual(a.train_args, ', precision="bf16", gemm_dtype="mxfp8"')
+        self.assertEqual(a.optim_args, 'first_moment_dtype="bf16"')
+        shape = pc.read_shape("1b", None, None, None)
+        text = pc.program_text(
+            shape,
+            24,
+            Path("/t.bin"),
+            grad_clip=True,
+            train_args=a.train_args,
+            optim_args=a.optim_args,
+        )
+        self.assertIn('grad_clip=1.0, precision="bf16", gemm_dtype="mxfp8"):', text)
+        self.assertIn('eps=1e-8, first_moment_dtype="bf16")\n', text)
+        # The banner check covers the key and the build variable, and nothing else.
+        self.assertTrue(pc.declares_mxfp8(a))
+        self.assertTrue(pc.declares_mxfp8(pc.arm("nsl_bf16s_mx")))
+        self.assertTrue(pc.declares_mxfp8(pc.arm("nsl_bf16s_mx_plain")))
+        for other in ("nsl_bf16s", "nsl_bf16split", "nsl_bf16splitm1", "nsl_tf32"):
+            self.assertFalse(pc.declares_mxfp8(pc.arm(other)), other)
+        keys = {pc.flag_key(pc.arm(n).build_key) for n in ("nsl_mxm1", "nsl_bf16s_mx")}
+        self.assertEqual(len(keys), 2, "a different program: its own build")
+
     def test_torch_arm_names(self) -> None:
         a = pc.arm("torch_bf16_compile_sel")
         self.assertEqual(

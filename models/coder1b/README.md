@@ -100,9 +100,9 @@ directions, against a ~1548 MiB run-to-run spread on that same quantity.
 the resident posture now fits and is faster, and neither flag is
 interchangeable with the endurance benchmark's `--layerwise-accum` (which
 refuses `grad_clip` outright). The recipe prints `PEAK_OPTIM_M` /
-`PEAK_OPTIM_V` / `PEAK_M_PARTIAL` at the end of every run: resident, each
-must read ~4.0 GiB — zeros would mean the offload escape hatch silently
-engaged.
+`PEAK_OPTIM_V` / `PEAK_M_PARTIAL` at the end of every run: resident, they
+read ~2.0 / ~4.0 / ~4.0 GiB (the first moment is bf16 since 2026-12-01) —
+zeros would mean the offload escape hatch silently engaged.
 
 ## Files
 
@@ -125,33 +125,42 @@ engaged.
 
 ## Running
 
-**Toolchain.** This directory is pinned to the `0.12` toolchain channel
+**Toolchain.** This directory is pinned to the `0.13` toolchain channel
 (`nsl-toolchain.toml`, NSL V2 plan 0.1): production runs stay on a release
 toolchain while `main` moves. `nsl run` / `nsl build` on a file here hands the
-invocation over to `~/.nsl/toolchains/0.12/bin/nsl` (install it once with
-`scripts/install-toolchain.sh 0.12 origin/release/0.12`); a toolchain of
-another channel refuses when that is not installed. `0.12` is the first
-channel with bf16-split parameter storage, which `pretrain_prod.nsl` declares
-next to bf16 activation storage (`param_dtype = "bf16-split"`,
-`precision = "bf16"`); `0.11` refuses that key. Measured with
+invocation over to `~/.nsl/toolchains/0.13/bin/nsl` (install it once with
+`scripts/install-toolchain.sh 0.13 origin/release/0.13`); a toolchain of
+another channel refuses when that is not installed. `0.13` is the first
+channel with the `gemm_dtype` train key: `pretrain_prod.nsl` declares MXFP8
+GEMMs next to bf16 activation storage (`gemm_dtype = "mxfp8"`,
+`precision = "bf16"`) and a bf16 first moment on AdamW
+(`first_moment_dtype = "bf16"`); `0.12` refuses `gemm_dtype`. Measured with
 `tools/perfcheck` at this recipe's geometry and run line, 3 interleaved
-rounds (2026-11-29):
+rounds (2026-12-01, `nsl-audit/research/work/PERF-REL013`):
 
-| channel, parameters | tok/s | allocator peak | driver peak |
+| channel, recipe | tok/s | allocator peak | driver peak |
 | --- | --- | --- | --- |
-| 0.11, f32 | 13,486 | 23.66 GiB | 24.57 GiB |
-| 0.12, f32 | 16,400 | 22.80 GiB | 23.29 GiB |
-| 0.12, `param_dtype = "bf16-split"` (the recipe) | 16,655 (1.234x paired over 0.11, 1.231-1.261) | 20.99 GiB | 21.86 GiB |
+| 0.12, `param_dtype = "bf16-split"` | 16,191-16,221 | 20.99 GiB | 21.86 GiB |
+| 0.13, `gemm_dtype = "mxfp8"` + `first_moment_dtype = "bf16"` (the recipe) | 20,329-21,581 (1.329x paired, 1.256-1.330; per-update medians 0.759-0.764 s against 1.010-1.012 s, 1.328x) | 20.87 GiB | 21.56 GiB |
 
-The full epoch is then about 15.7 days resident. The split holds each weight
-matrix as its bf16 image plus a 16-bit remainder, together the exact f32
-master (see the recipe header's flag taxonomy for what it changes and what
-it refuses). It does not compose with `--optim-state-offload`, the escape
-hatch for cards smaller than ~24 GB, and it is an arithmetic key of the
-execution fingerprint, so a chain cannot switch to offload midway: on such a
-card, start the chain without `param_dtype=`. `--ignore-toolchain-pin` runs
-on the invoked toolchain instead — for gates and experiments, not production
-runs.
+Earlier (2026-11-29, same harness): 0.11 f32 13,486 tok/s at 23.66 / 24.57 GiB;
+0.12 f32 16,400 at 22.80 / 23.29 GiB.
+
+The full epoch is then about 12.2 days resident. MXFP8 runs every GEMM that
+reads a weight matrix on E4M3 operands with a scale per 32 elements (the LM
+head and attention stay bf16); its 5-seed 500M convergence campaign passed,
+and so did the bf16 first moment's under it (see the recipe header's flag
+taxonomy). Round 0's 0.13 run had one 1.37 s update in its timed window
+(contamination checks clean); its per-update median matches rounds 1-2.
+`gemm=mxfp8` and `m1=bf16` are arithmetic keys of the execution fingerprint,
+so a 0.12-recipe checkpoint does not resume under this file. The bf16 first
+moment does not compose with `--optim-state-offload`, the escape hatch for
+cards smaller than ~24 GB (MXFP8 does), so a chain cannot switch to offload
+midway: on such a card, start the chain without `first_moment_dtype=`.
+0.12's `param_dtype = "bf16-split"` left the header: no MXFP8 GEMM reads the
+bf16 image it keeps, so the pair saves nothing and is refused.
+`--ignore-toolchain-pin` runs on the invoked toolchain instead — for gates
+and experiments, not production runs.
 
 **The production recipe.** It must run from `models/coder1b/` — its corpus
 paths and `from model import ...` are relative to that directory — so the `cd`

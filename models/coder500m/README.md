@@ -53,15 +53,16 @@ test for the FASE roadmap shipped in items #1-#6 of
 
 ## Production pretraining
 
-**Toolchain.** This directory is pinned to the `0.12` toolchain channel
+**Toolchain.** This directory is pinned to the `0.13` toolchain channel
 (`nsl-toolchain.toml`, NSL V2 plan 0.1): production runs stay on a release
 toolchain while `main` moves. `nsl run` / `nsl build` on a file here hands the
-invocation over to `~/.nsl/toolchains/0.12/bin/nsl` (install it once with
-`scripts/install-toolchain.sh 0.12 origin/release/0.12`); a toolchain of
-another channel refuses when that is not installed. `0.12` is the first
-channel with bf16-split parameter storage, which `pretrain_prod.nsl` declares
-next to bf16 activation storage (`param_dtype = "bf16-split"`,
-`precision = "bf16"`; see the table below). `0.11` refuses that key.
+invocation over to `~/.nsl/toolchains/0.13/bin/nsl` (install it once with
+`scripts/install-toolchain.sh 0.13 origin/release/0.13`); a toolchain of
+another channel refuses when that is not installed. `0.13` is the first
+channel with the `gemm_dtype` train key, and `pretrain_prod.nsl` declares
+MXFP8 GEMMs next to bf16 activation storage (`gemm_dtype = "mxfp8"`,
+`precision = "bf16"`) and a bf16 first moment on AdamW
+(`first_moment_dtype = "bf16"`); see below. `0.12` refuses `gemm_dtype`.
 Activation storage came with `0.11`: 1.17x tok/s over the bf16 GEMM mode and
 0.94 GiB less peak at this size, with held-out loss over 5 seeds no worse
 than TF32's (`models/benchmarks/BF16_STORAGE_CONVERGENCE_2026_11.md`).
@@ -75,7 +76,35 @@ nsl run --source-ad --checkpoint-blocks --checkpoint-selective \
     --fuse-rmsnorm-backward --fuse-wgrad-accum pretrain_prod.nsl
 ```
 
-**Channel 0.12 and bf16-split parameters** (2026-11-29). `tools/perfcheck`
+**Channel 0.13: MXFP8 GEMMs and the bf16 first moment** (2026-12-01).
+`tools/perfcheck` at this geometry and run line with dropout 0.1, 3
+interleaved rounds against the 0.12 recipe (`nsl-audit/research/work/PERF-REL013`):
+
+| channel, recipe | tok/s | allocator peak | driver peak |
+| --- | --- | --- | --- |
+| 0.12, `param_dtype = "bf16-split"` | 29,747-30,124 | 10.71 GiB | 11.78 GiB |
+| 0.13, `gemm_dtype = "mxfp8"` + `first_moment_dtype = "bf16"` (the recipe) | 33,525-36,661 (1.217x paired, 1.127-1.222; per-update medians 1.218x) | 10.75 GiB | 11.54 GiB |
+
+- **What MXFP8 is.** Every GEMM that reads a weight matrix (forward, input
+  gradient, fused weight gradient) runs on E4M3 operands with one UE8M0 scale
+  per 32 elements along K, through cublasLt; the LM head and attention stay
+  bf16. Each value several GEMMs read is quantized once (#902). Its 500M
+  convergence campaign (5 seeds x 4,000 updates against bf16 GEMMs,
+  pre-registered) passed at every mark: +0.011 nats at 4k, about 0.4% of the
+  loss. It needs compute capability 10.0; an older device stops the run.
+- **The first moment.** AdamW's m is stored in bf16 (rounded to nearest even,
+  f32 arithmetic inside the fused step); v, the master weights and the
+  gradients stay f32. Under MXFP8 its 5-seed campaign passed at every mark
+  (-0.002 nats at 4k). It refuses `--optim-state-offload`; MXFP8 does not.
+- **Why bf16-split left.** No MXFP8 GEMM reads the bf16 image the split keeps,
+  so the pair saves nothing, and it is refused.
+- **Resume.** `gemm=mxfp8` and `m1=bf16` are arithmetic keys of the execution
+  fingerprint: a checkpoint written under the 0.12 recipe does not resume
+  under this file.
+- Round 0's 0.13 run had a few slow updates (within-run CV 0.12, contamination
+  checks clean); rounds 1-2 ran at CV <= 0.003.
+
+**Channel 0.12 and bf16-split parameters** (2026-11-29, the recipe until 2026-12-01). `tools/perfcheck`
 at this geometry and run line with dropout 0.1, 3 interleaved rounds:
 
 | channel, parameters | tok/s | allocator peak | reserved | driver peak |
