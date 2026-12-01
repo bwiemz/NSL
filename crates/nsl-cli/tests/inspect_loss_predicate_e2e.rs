@@ -10,7 +10,9 @@
 //! completed step's loss: with 3 epochs and a constant loss of 4.0, a
 //! `loss > 0.5` condition fires on steps 1 and 2 → exactly 2 dump files.
 
-use std::process::Command;
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 
 fn workspace_root() -> std::path::PathBuf {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
@@ -60,7 +62,7 @@ fn run_with_condition(cond: &str) -> usize {
     std::fs::write(&file, src).expect("write fixture");
 
     let manifest = root.join("Cargo.toml");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "--manifest-path"])
         .arg(&manifest)
         .args(["-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run", "--inspect"])

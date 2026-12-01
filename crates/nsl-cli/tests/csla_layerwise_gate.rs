@@ -25,8 +25,10 @@
 //!   - GPU twins (#[ignore]) + the packed-GQA composition (per-micro-batch
 //!     packing-metadata re-install on the replay path).
 
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -97,7 +99,7 @@ fn run_program_env(
     let prog = tmp.join("csla_gate.nsl");
     std::fs::write(&prog, source).unwrap();
 
-    let mut cmd = Command::new(env!("CARGO"));
+    let mut cmd = nested_cargo::command();
     cmd.arg("run").arg("-q");
     if cuda {
         cmd.args(["--features", "cuda"]);
@@ -1413,7 +1415,7 @@ fn csla_mpartial_surface_shrinks_gpu() {
         std::fs::create_dir_all(&dir).unwrap();
         let prog = dir.join("surface.nsl");
         std::fs::write(&prog, src).unwrap();
-        let out = Command::new(env!("CARGO"))
+        let out = nested_cargo::command()
             .args(["run", "-q", "--features", "cuda"])
             .arg("--manifest-path")
             .arg(root.join("Cargo.toml"))
@@ -1522,7 +1524,7 @@ fn csla_refusals() {
         program("csla_layerwise_ffn.nsl", false, &tmp.join("nosad.nslm"), &[]),
     )
     .unwrap();
-    let out = Command::new(env!("CARGO"))
+    let out = nested_cargo::command()
         .arg("run")
         .arg("-q")
         .arg("--manifest-path")

@@ -17,6 +17,9 @@
 //!    must match the fused-op fixture's, cross-validating the decomposed
 //!    adjoint chain against the FlashAttentionBackwardExtract reference.
 
+#[path = "../../nsl-cli/tests/support/nested_cargo.rs"]
+mod nested_cargo;
+
 mod common {
     include!("common/mod.rs");
 }
@@ -44,7 +47,7 @@ fn workspace_root() -> PathBuf {
 /// Run `nsl run <fixture> [extra...]` in `workdir`; return (stdout, stderr).
 fn nsl_run(fixture: &Path, workdir: &Path, extra: &[&str]) -> (String, String) {
     let root = workspace_root();
-    let mut cmd = std::process::Command::new(env!("CARGO"));
+    let mut cmd = nested_cargo::command();
     cmd.args(["run", "-q", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args(["-p", "nsl-cli"]);

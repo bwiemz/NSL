@@ -21,8 +21,10 @@
 //!   cargo test -p nsl-cli --features cuda --test stream_migration_gpu_gate \
 //!     -- --ignored --nocapture --test-threads=1
 
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 use std::path::PathBuf;
-use std::process::Command;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -76,7 +78,7 @@ print(sum(m.w_norm))
 
 fn run(fixture: &std::path::Path, legacy: bool) -> (String, bool, String) {
     let root = repo_root();
-    let mut cmd = Command::new(env!("CARGO"));
+    let mut cmd = nested_cargo::command();
     cmd.args(["run", "-q", "--features", "cuda", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args([

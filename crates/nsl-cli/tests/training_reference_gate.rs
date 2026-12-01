@@ -14,7 +14,9 @@
 //!      optimized path (here bit-exact, since FASE≡AdamW), so it is a valid
 //!      comparison baseline rather than a different computation.
 
-use std::process::Command;
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 
 fn repo_root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -28,7 +30,7 @@ fn repo_root() -> std::path::PathBuf {
 fn run(fixture: &str, reference: bool) -> (bool, String, String) {
     let root = repo_root();
     let path = root.join("crates/nsl-cli/tests/fixtures").join(fixture);
-    let mut cmd = Command::new(env!("CARGO"));
+    let mut cmd = nested_cargo::command();
     cmd.args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run", "--source-ad"]);
     if reference {
         cmd.arg("--training-reference");

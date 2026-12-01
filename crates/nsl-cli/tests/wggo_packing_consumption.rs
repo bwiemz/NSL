@@ -11,8 +11,10 @@
 //! `run_pca_per_doc_gate.rs` for the same pattern and its rationale); the
 //! `[pca]` verdicts print during train-block planning, before that point.
 
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 use std::path::PathBuf;
-use std::process::Command;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -30,7 +32,7 @@ fn run_wggo(source: &str, tag: &str) -> String {
     let fixture = tmp.join("prog.nsl");
     std::fs::write(&fixture, source).unwrap();
 
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args(["-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run", "--source-ad", "--wggo", "greedy"])

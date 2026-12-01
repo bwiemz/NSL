@@ -2225,6 +2225,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **Tests that run a nested `cargo` no longer rebuild the workspace, twice.**
+  - 46 test files (40 in nsl-cli, 6 in nsl-codegen) spawned `Command::new(env!("CARGO"))`, mostly `cargo run -p nsl-cli`. The nested cargo inherited the package variables `cargo test` sets on a test process: `CARGO_PKG_NAME`, `CARGO_MANIFEST_DIR`, `CARGO_PKG_VERSION_*` and, for nsl-codegen, `OUT_DIR`.
+  - The build scripts of ring, libc, anyhow, thiserror and proc-macro2 declare `rerun-if-env-changed` on those, and cargo compares them against its own environment. So the nested cargo re-ran them ("the env variable CARGO_PKG_NAME changed") and rebuilt everything above: ring → rustls → ureq → hf_hub → nsl-runtime → nsl-codegen → nsl-cli. The next plain `cargo`, without the variables, rebuilt it all again.
+  - Found on the channel 0.13 GPU certification lane. A job on a fully prebuilt tree spent 20+ minutes compiling, and it was the second cause, after the build.rs watch below, of 0.12's 44–95 minute jobs.
+  - Every spawn now goes through `crates/nsl-cli/tests/support/nested_cargo.rs`, which removes those variables. Cargo sets them itself for every compiler, build script and program it runs, so the nested build and the program it runs still see them. In a two-crate reproduction, the nested build through the helper is `Fresh` and the plain spawn is `Dirty`.
+  - `nested_cargo_env_gate` fails on any `Command::new(env!("CARGO"))` or `Command::new("cargo")` outside the helper, and pins which variables the helper removes and which it keeps (`CARGO_HOME`, `CARGO_TARGET_DIR`, `CARGO_PROFILE_*`, `RUSTFLAGS`).
+
 - **Build: nsl-codegen no longer rebuilds whenever another feature set of nsl-runtime is built.**
   - `crates/nsl-codegen/build.rs` watched `target/<profile>/libnsl_runtime.a` (`rerun-if-changed`). That file is the uplifted copy, which cargo rewrites from whichever build last had nsl-runtime as a root (`--workspace`, `-p nsl-runtime`), each with its own features, and which is absent until such a build runs.
   - So alternating two feature sets in one target directory made nsl-codegen stale every time. A missing file made it stale on every build. Everything that links nsl-codegen relinked behind it: nsl-cli and the integration-test binaries.

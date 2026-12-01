@@ -8,7 +8,9 @@
 //! writes and compound assigns (+=, -=, *=, /=) work, verified by the
 //! self-checking fixture (assert_eq aborts on mismatch).
 
-use std::process::Command;
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 
 fn workspace_root() -> std::path::PathBuf {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
@@ -24,7 +26,7 @@ fn workspace_root() -> std::path::PathBuf {
 fn e2e_multidim_tensor_subscript() {
     let root = workspace_root();
     let example = root.join("examples/multidim_tensor_subscript.nsl");
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
         .arg(&example)
         .current_dir(&root)

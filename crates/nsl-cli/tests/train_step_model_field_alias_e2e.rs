@@ -12,7 +12,9 @@
 //! This matters in particular for `@inspect(w, ...)`-style weight probing,
 //! which is documented usage and requires exactly this binding shape.
 
-use std::process::Command;
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 
 fn workspace_root() -> std::path::PathBuf {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
@@ -55,7 +57,7 @@ fn e2e_model_field_alias_survives_step_cleanup() {
     let file = dir.join("fixture.nsl");
     std::fs::write(&file, FIXTURE).expect("write fixture");
 
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args(["-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
