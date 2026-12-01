@@ -2225,6 +2225,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **Weight streaming: the first prefetch into a new arena slot no longer races the kernels of the memory's previous owner.**
+  - Under `--weight-stream --stream-arena --stream-prefetch`, the backward's first prefetch fills an arena slot allocated on the spot. `alloc_managed` hands out a caching-allocator block that the compute stream freed, and that block's previous owner may still have kernels queued. That is safe for compute-stream work, which runs after them, but the prefetch's HtoD runs on the non-blocking transfer stream.
+  - Whenever the device ran behind the host, the queued kernels wrote their activations over the freshly prefetched weights. The layer then trained on those values: after one optimizer step its `norm_f` held values near -1.9 to 2.7 where the synchronous run had 1.0 ± 0.002, and the loss diverged from the third micro-step.
+  - Found on the channel 0.13 certification lane. `ws_asyncwb_gate::asyncwb_plus_prefetch_bit_exact_ffn_gpu` failed while another process used the GPU.
+    - The release/0.12 binary fails the same way, with the same wrong checkpoint. Earlier lanes passed because the GPU was quiet. No production recipe streams weights.
+  - How it was pinned down, all outside cargo on the same fixture:
+    - Prefetch alone fails under a matmul co-tenant; async writeback alone does not.
+    - `CUDA_LAUNCH_BLOCKING=1` makes every run bit-exact.
+    - After one step, only the pack prefetched into the new slot differs from the synchronous run.
+  - A new slot now records a compute-stream event when it is created, and its first prefetch makes the transfer stream wait for it before the copy.
+  - A slot released by a writeback-free (forward) evict records one too. No current schedule needs that event: the backward's first prefetch into such a slot re-uploads the same pack. It closes the same hazard for a schedule that prefetches another pack there.
+  - A synchronous upload is already ordered after the compute stream by the legacy stream, so it only returns the event. Teardown waits on outstanding events before freeing a slot. If a slot's last fill was itself a prefetch, the CPU gather into its pinned stage first waits on the event.
+  - Measured with frozen runtimes (each binary beside its own `lib/libnsl_runtime.a`), four async runs per cell:
+    - With the events disabled: 0 of 16 bit-exact, at 50 µs and 200 µs launch lag, under the co-tenant, and with async writeback added.
+    - With the fix: 20 of 20, including async writeback under both the co-tenant and the lag.
+    - The new-slot event alone: 8 of 8. The release event alone: 0 of 8.
+  - `NSL_TEST_KERNEL_LAG_US` (test hook) stalls the compute stream before every `kernel_launch` with a host callback, so the device runs behind the host on every run. The new `asyncwb_plus_prefetch_bit_exact_ffn_lagging_device_gpu` sets it to 200.
+
 - **Build: nsl-codegen no longer rebuilds whenever another feature set of nsl-runtime is built.**
   - `crates/nsl-codegen/build.rs` watched `target/<profile>/libnsl_runtime.a` (`rerun-if-changed`). That file is the uplifted copy, which cargo rewrites from whichever build last had nsl-runtime as a root (`--workspace`, `-p nsl-runtime`), each with its own features, and which is absent until such a build runs.
   - So alternating two feature sets in one target directory made nsl-codegen stale every time. A missing file made it stale on every build. Everything that links nsl-codegen relinked behind it: nsl-cli and the integration-test binaries.

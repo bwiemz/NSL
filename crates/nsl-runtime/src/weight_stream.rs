@@ -598,7 +598,7 @@ pub extern "C" fn nsl_weight_stream_evict(tensor_ptr: i64, writeback: i64) {
             // device/host buffers are pooled for reuse, not freed here.
             let slot = m.arena_slot as usize;
             m.arena_slot = -1;
-            arena_release_ref(slot);
+            arena_release_ref(slot, writeback != 0);
         } else {
             crate::cuda::inner::free_managed(t.data);
         }
@@ -681,6 +681,19 @@ struct ArenaSlot {
     /// source) and `host_stage` (copy destination) are both busy until the
     /// drain, so `arena_acquire` must not hand the slot to a new pack.
     wb_pending: bool,
+    /// A compute-stream event marking the last point at which compute-stream
+    /// kernels may still use `dev` for something other than the fill about
+    /// to come, 0 when nothing is pending. Recorded when the slot is created
+    /// (the caching allocator's block may still be in use by its previous
+    /// owner's queued kernels) and when it is released WITHOUT a
+    /// synchronizing copy (an evict with `writeback == 0`, whose readers may
+    /// still be queued). The next fill must not overwrite `dev` before it: a
+    /// prefetch makes its transfer stream wait for it, a synchronous upload
+    /// is ordered after it by the legacy stream (see `upload_pack_inner`).
+    free_event: u64,
+    /// The slot's current or last fill was an async prefetch, whose HtoD reads
+    /// `host_stage` until the compute stream has consumed it.
+    filled_async: bool,
 }
 #[cfg(feature = "cuda")]
 unsafe impl Send for ArenaSlot {}
@@ -711,10 +724,19 @@ fn align_up(x: usize, a: usize) -> usize {
 /// sync. An ASYNC writeback (`evict_pack_async`) instead marks the slot
 /// `wb_pending` until its drain scatters the stage into the mirrors — such a
 /// slot is simply not a reuse candidate here (the pool grows by one instead;
-/// steady state is bounded by the writeback-queue cap). A free candidate must
+/// steady state is bounded by the writeback-queue cap). A slot released
+/// WITHOUT a writeback (a forward slice's read-only evict) synchronized
+/// nothing: kernels reading it may still be queued. It is a reuse candidate
+/// all the same, and carries the release's compute-stream event
+/// (`ArenaSlot::free_event`) that its next fill orders itself after (see
+/// `upload_pack_inner`); a NEW slot carries one too, for its block's previous
+/// owner. Today only a new slot's first prefetch needs it (the backward's
+/// first prefetch into a writeback-free slot re-uploads the same pack, the
+/// same bytes); the release event closes the same hazard for a schedule that
+/// prefetches another pack into such a slot. A free candidate must
 /// additionally have NO un-awaited prefetch event; we assert it so a future
-/// regression (writeback=0 reuse, prefetch depth > 1) fails LOUDLY instead of
-/// silently reading a half-overwritten host buffer.
+/// regression (prefetch depth > 1) fails LOUDLY instead of silently reading a
+/// half-overwritten host buffer.
 #[cfg(feature = "cuda")]
 fn arena_acquire(bytes: usize, live: usize) -> (usize, *mut c_void, *mut u8) {
     let mut pool = ARENA_POOL.lock().unwrap();
@@ -737,6 +759,15 @@ fn arena_acquire(bytes: usize, live: usize) -> (usize, *mut c_void, *mut u8) {
     crate::cuda::inner::ensure_context();
     let dev = crate::cuda::inner::alloc_managed(cap);
     let host_stage = crate::tensor::alloc_host_state_buffer(cap);
+    // The caching allocator hands back a block the compute stream freed,
+    // whose last kernels may still be queued: safe for compute-stream work,
+    // which runs after them, but not for a prefetch on the transfer stream.
+    // The new slot starts with the compute stream's current point as its
+    // release event, so a first fill by prefetch waits for those kernels
+    // exactly as a reused slot's does. (The backward's first prefetch into a
+    // new slot is what lost the 0.13 lane's bit-exactness: the queued kernels
+    // of the block's previous owner overwrote the freshly prefetched weights.)
+    let free_event = crate::cuda::inner::record_compute_event();
     pool.push(ArenaSlot {
         dev,
         host_stage,
@@ -744,6 +775,8 @@ fn arena_acquire(bytes: usize, live: usize) -> (usize, *mut c_void, *mut u8) {
         live,
         pending_event: 0,
         wb_pending: false,
+        free_event,
+        filled_async: false,
     });
     (pool.len() - 1, dev, host_stage)
 }
@@ -756,19 +789,40 @@ fn arena_slot_bufs(slot: usize) -> (*mut c_void, *mut u8) {
     (s.dev, s.host_stage)
 }
 
-/// Drop `count` references from a slot; buffers persist for reuse.
+/// Drop `count` references from a slot; buffers persist for reuse. `synced`:
+/// the release came with a synchronizing copy (a writeback DtoH), so no
+/// kernel can still be reading the slot. Without one, the release records a
+/// compute-stream event that the slot's next fill orders itself after
+/// (`ArenaSlot::free_event`).
 #[cfg(feature = "cuda")]
-fn arena_release_pack(slot: usize, count: usize) {
+fn arena_release_pack(slot: usize, count: usize, synced: bool) {
+    let ev = if synced {
+        0
+    } else {
+        crate::cuda::inner::record_compute_event()
+    };
     let mut pool = ARENA_POOL.lock().unwrap();
-    if let Some(s) = pool.get_mut(slot) {
-        s.live = s.live.saturating_sub(count);
+    match pool.get_mut(slot) {
+        Some(s) => {
+            s.live = s.live.saturating_sub(count);
+            if ev != 0 {
+                // A later event on the same stream covers the earlier one.
+                let old = std::mem::replace(&mut s.free_event, ev);
+                drop(pool);
+                crate::cuda::inner::pool_event_retire(old);
+            }
+        }
+        None => {
+            drop(pool);
+            crate::cuda::inner::pool_event_retire(ev);
+        }
     }
 }
 
 /// Drop ONE reference (the defensive single-param `evict` path).
 #[cfg(feature = "cuda")]
-fn arena_release_ref(slot: usize) {
-    arena_release_pack(slot, 1);
+fn arena_release_ref(slot: usize, synced: bool) {
+    arena_release_pack(slot, 1, synced);
 }
 
 /// Free every slot's device + pinned-host buffer and clear the pool. Called
@@ -794,6 +848,9 @@ fn arena_teardown() {
     let mut pool = ARENA_POOL.lock().unwrap();
     for s in pool.drain(..) {
         crate::cuda::inner::ensure_context();
+        // A slot released without a writeback may still be read by queued
+        // kernels: let them finish before its buffer goes back.
+        crate::cuda::inner::pool_event_synchronize(s.free_event);
         crate::cuda::inner::free_managed(s.dev);
         if crate::cuda::inner::is_pinned(s.host_stage as *mut c_void) {
             crate::cuda::inner::free_pinned(s.host_stage as *mut c_void);
@@ -959,6 +1016,17 @@ fn upload_pack_inner(pw_list_ptr: i64, prefetch: bool) {
     // predicate would never match it again — one leaked device buffer AND
     // pinned host staging buffer per upload of a partially-pinned pack.
     let (slot_idx, dev, host_stage) = arena_acquire(total, layout.len());
+    let (mut free_ev, last_fill_async) = arena_take_free_event(slot_idx, prefetch);
+    if free_ev != 0 && last_fill_async {
+        // The slot was released without a writeback after an async prefetch
+        // filled it. That HtoD reads `host_stage` and is only known complete
+        // once the compute stream passed the release, so the CPU gather below
+        // must wait for it. No schedule emits this today (forward slices,
+        // the only writeback-free releases, upload synchronously); it is
+        // closed rather than assumed.
+        crate::cuda::inner::pool_event_synchronize(free_ev);
+        free_ev = 0;
+    }
 
     // Gather each mirror into the contiguous pinned host buffer, then ONE HtoD
     // for the whole pack — synchronous for `upload_pack`, async (overlapping
@@ -967,15 +1035,29 @@ fn upload_pack_inner(pw_list_ptr: i64, prefetch: bool) {
         let host = table.get(&ptr).unwrap().host;
         unsafe { std::ptr::copy_nonoverlapping(host, host_stage.add(off), bytes) };
     }
+    // A prefetch passes `free_ev` so its copy waits for the compute-stream
+    // kernels that may still use `dev`: those of the caching-allocator
+    // block's previous owner (a new slot) or of the slot's previous occupant
+    // (a writeback-free release). Without it, on a new slot, the queued
+    // kernels overwrote the freshly prefetched weights whenever the device
+    // ran behind the host (the 0.13 lane's lost bit-exactness). A synchronous
+    // upload goes through the legacy stream, which the blocking compute
+    // stream orders it after: the event is covered and only needs returning.
     if prefetch {
-        let ev =
-            crate::cuda::inner::prefetch_htod_on_transfer(dev, host_stage as *const c_void, total);
+        let ev = crate::cuda::inner::prefetch_htod_on_transfer(
+            dev,
+            host_stage as *const c_void,
+            total,
+            free_ev,
+        );
+        note_ws_h2d(total);
         arena_set_pending_event(slot_idx, ev);
         WS_PREFETCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     } else {
+        crate::cuda::inner::pool_event_retire(free_ev);
         crate::cuda::inner::memcpy_htod(dev, host_stage as *const c_void, total);
+        note_ws_h2d(total);
     }
-    note_ws_h2d(total);
 
     // Point each param at its arena offset (non-owning view).
     for &(ptr, off, _bytes) in &layout {
@@ -1063,6 +1145,20 @@ pub extern "C" fn nsl_weight_stream_await_pack(pw_list_ptr: i64) {
     #[cfg(not(feature = "cuda"))]
     {
         let _ = pw_list_ptr;
+    }
+}
+
+/// Take a slot's release event (0 = none) and whether its last fill was an
+/// async prefetch, and record whether the fill now starting is one.
+#[cfg(feature = "cuda")]
+fn arena_take_free_event(slot: usize, prefetch: bool) -> (u64, bool) {
+    let mut pool = ARENA_POOL.lock().unwrap();
+    match pool.get_mut(slot) {
+        Some(s) => {
+            let last = std::mem::replace(&mut s.filled_async, prefetch);
+            (std::mem::replace(&mut s.free_event, 0), last)
+        }
+        None => (0, false),
     }
 }
 
@@ -1185,7 +1281,7 @@ pub extern "C" fn nsl_weight_stream_evict_pack(pw_list_ptr: i64, writeback: i64)
                 WS_EVICTS_WB.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        arena_release_pack(slot as usize, regions.len());
+        arena_release_pack(slot as usize, regions.len(), writeback != 0);
         WS_PACK_EVICTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     #[cfg(not(feature = "cuda"))]

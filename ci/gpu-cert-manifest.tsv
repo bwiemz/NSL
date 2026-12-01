@@ -236,6 +236,7 @@ crates/nsl-cli/tests/ws_arena_gate.rs	arena_bit_exact_packed_gqa_gpu	gpu	require
 crates/nsl-cli/tests/ws_asyncwb_gate.rs	asyncwb_bit_exact_ffn_gpu	gpu	requires CUDA GPU
 crates/nsl-cli/tests/ws_asyncwb_gate.rs	asyncwb_bit_exact_packed_gqa_gpu	gpu	requires CUDA GPU
 crates/nsl-cli/tests/ws_asyncwb_gate.rs	asyncwb_plus_prefetch_bit_exact_ffn_gpu	gpu	requires CUDA GPU
+crates/nsl-cli/tests/ws_asyncwb_gate.rs	asyncwb_plus_prefetch_bit_exact_ffn_lagging_device_gpu	gpu	requires CUDA GPU
 crates/nsl-cli/tests/ws_asyncwb_gate.rs	asyncwb_plus_prefetch_bit_exact_packed_gqa_gpu	gpu	requires CUDA GPU
 crates/nsl-cli/tests/ws_callback_residency_gate.rs	callback_model_read_runs_on_gpu_without_crash	gpu	requires CUDA GPU
 crates/nsl-cli/tests/ws_prefetch_gate.rs	prefetch_bit_exact_ffn_gpu	gpu	requires CUDA GPU
