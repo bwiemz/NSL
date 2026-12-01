@@ -1491,19 +1491,25 @@ pub(crate) mod inner {
     /// the legacy NULL stream's implicit barrier and the event discipline
     /// below is what makes the copy safe in either mode.
     ///
-    /// CADENCE assume/guarantee: ASSUME (1) `dst_device` has no other pending
-    /// writer and (2) `src_host` is not re-written until this copy completes —
-    /// both hold because the caller only prefetches into an arena slot freed by
-    /// a SYNCHRONOUS writeback evict, whose DtoH drains this HtoD before the
-    /// slot's `dst_device`/`src_host` (host_stage) can be reused (see
-    /// `weight_stream::arena_acquire`'s LOAD-BEARING note). GUARANTEE the
-    /// returned event, waited on the compute stream, orders this copy before
-    /// every later compute-stream read of `dst_device`.
+    /// CADENCE assume/guarantee: ASSUME (1) no compute-stream kernel still
+    /// reads `dst_device` once the copy may start, (2) `dst_device` has no
+    /// other pending writer and (3) `src_host` is not re-written until this
+    /// copy completes. (2) and (3) hold because the caller only prefetches into
+    /// a quiescent arena slot (`weight_stream::arena_acquire`'s LOAD-BEARING
+    /// note). (1) holds for a slot freed by a synchronous writeback evict (its
+    /// DtoH synchronized the compute stream) or a drained async one; a slot
+    /// freed WITHOUT a writeback synchronized nothing, so the caller passes
+    /// that release's compute-stream event as `after` (0 = none) and the copy
+    /// waits for it on its own stream: the kernels that read the slot's
+    /// previous occupant finish first, and later compute still overlaps.
+    /// GUARANTEE the returned event, waited on the compute stream, orders this
+    /// copy before every later compute-stream read of `dst_device`.
     #[must_use]
     pub(crate) fn prefetch_htod_on_transfer(
         dst_device: *mut c_void,
         src_host: *const c_void,
         size_bytes: usize,
+        after: u64,
     ) -> u64 {
         let ctx = super::context::current();
         ctx.activate();
@@ -1526,6 +1532,12 @@ pub(crate) mod inner {
             Some(l) => l.stream(),
             None => transfer_stream(),
         };
+        if after != 0 {
+            // The wait is enqueued before the copy, so recycling the event
+            // right away is safe (`StreamPool::recycle`).
+            ctx.streams.wait(stream, after as CUevent);
+            ctx.streams.recycle(after as CUevent);
+        }
         crate::host_profile::record_h2d(size_bytes);
         unsafe {
             let result =
@@ -1610,6 +1622,86 @@ pub(crate) mod inner {
             let r = cuEventRecord(ev, stream);
             assert_eq!(r, CUresult::CUDA_SUCCESS, "cuEventRecord (writeback) failed: {:?}", r);
             ev as u64
+        }
+    }
+
+    /// A pooled event recorded on the compute stream: the point after every
+    /// kernel launched so far. A weight-stream slot released without a
+    /// synchronizing copy keeps one, so the next writer of the slot can order
+    /// itself after the kernels that read it (see `prefetch_htod_on_transfer`).
+    /// Hand it to `prefetch_htod_on_transfer`, `pool_event_synchronize` or
+    /// `pool_event_retire`; dropping it leaks one driver event.
+    #[must_use]
+    pub(crate) fn record_compute_event() -> u64 {
+        let ctx = super::context::current();
+        ctx.activate();
+        ctx.streams.record(current_stream()) as u64
+    }
+
+    /// Host-block until the pooled event `ev` completes, then return it to the
+    /// pool. 0 is a no-op.
+    pub(crate) fn pool_event_synchronize(ev: u64) {
+        if ev == 0 {
+            return;
+        }
+        let ctx = super::context::current();
+        ctx.activate();
+        unsafe {
+            let r = cuEventSynchronize(ev as CUevent);
+            assert_eq!(
+                r,
+                CUresult::CUDA_SUCCESS,
+                "cuEventSynchronize (pooled) failed: {:?}",
+                r
+            );
+        }
+        ctx.streams.recycle(ev as CUevent);
+    }
+
+    /// Return the pooled compute-stream event `ev` without waiting for it, for
+    /// when the work it marks is already ordered by other means. A compute
+    /// stream wait on its own earlier event is satisfied by stream order, and
+    /// enqueuing that wait is what `StreamPool::recycle` asks before reuse.
+    pub(crate) fn pool_event_retire(ev: u64) {
+        if ev == 0 {
+            return;
+        }
+        let ctx = super::context::current();
+        ctx.activate();
+        ctx.streams.wait(current_stream(), ev as CUevent);
+        ctx.streams.recycle(ev as CUevent);
+    }
+
+    /// Test hook (`NSL_TEST_KERNEL_LAG_US`): before every kernel `kernel_launch`
+    /// issues, stall the compute stream that many microseconds with a host
+    /// callback. The host thread keeps issuing work, so the device falls
+    /// steadily behind it, as it does when another process shares the GPU,
+    /// and a missing cross-stream ordering shows up on every run instead of
+    /// only under load. Unset or 0: one cached load per launch and nothing
+    /// enqueued. Never inside a CUDA-graph region (a host node would change
+    /// what is captured).
+    fn test_kernel_lag() {
+        static LAG_US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let us = *LAG_US.get_or_init(|| {
+            std::env::var("NSL_TEST_KERNEL_LAG_US")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0)
+        });
+        if us == 0 || super::graph_capture::in_region() {
+            return;
+        }
+        unsafe extern "C" fn sleep_us(us: *mut c_void) {
+            std::thread::sleep(std::time::Duration::from_micros(us as u64));
+        }
+        unsafe {
+            let r = cuLaunchHostFunc(current_stream(), Some(sleep_us), us as *mut c_void);
+            assert_eq!(
+                r,
+                CUresult::CUDA_SUCCESS,
+                "cuLaunchHostFunc (test lag) failed: {:?}",
+                r
+            );
         }
     }
 
@@ -2138,6 +2230,7 @@ pub(crate) mod inner {
             vec_args.extend_from_slice(args);
             vec_args.as_mut_ptr()
         };
+        test_kernel_lag();
         let res = unsafe {
             cuLaunchKernel(
                 func,

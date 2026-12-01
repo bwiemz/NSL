@@ -236,6 +236,7 @@ crates/nsl-cli/tests/ws_arena_gate.rs	arena_bit_exact_packed_gqa_gpu	gpu	require
 crates/nsl-cli/tests/ws_asyncwb_gate.rs	asyncwb_bit_exact_ffn_gpu	gpu	requires CUDA GPU
 crates/nsl-cli/tests/ws_asyncwb_gate.rs	asyncwb_bit_exact_packed_gqa_gpu	gpu	requires CUDA GPU
 crates/nsl-cli/tests/ws_asyncwb_gate.rs	asyncwb_plus_prefetch_bit_exact_ffn_gpu	gpu	requires CUDA GPU
+crates/nsl-cli/tests/ws_asyncwb_gate.rs	asyncwb_plus_prefetch_bit_exact_ffn_lagging_device_gpu	gpu	requires CUDA GPU
 crates/nsl-cli/tests/ws_asyncwb_gate.rs	asyncwb_plus_prefetch_bit_exact_packed_gqa_gpu	gpu	requires CUDA GPU
 crates/nsl-cli/tests/ws_callback_residency_gate.rs	callback_model_read_runs_on_gpu_without_crash	gpu	requires CUDA GPU
 crates/nsl-cli/tests/ws_prefetch_gate.rs	prefetch_bit_exact_ffn_gpu	gpu	requires CUDA GPU
@@ -606,6 +607,7 @@ crates/nsl-runtime/tests/matmul_transposed_operand.rs	the_op_t_tradeoff_is_remea
 crates/nsl-runtime/tests/mul_scalar_gpu.rs	mul_scalar_inplace_gpu_matches_cpu_reference	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/mx_quant_gpu.rs	the_row_quantizer_writes_the_reference_bytes	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/mx_quant_gpu.rs	the_transposing_quantizer_writes_the_reference_bytes	gpu	requires CUDA GPU
+crates/nsl-runtime/tests/mx_quant_gpu.rs	the_dual_quantizer_writes_both_reference_operands	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/mx_quant_gpu.rs	the_gemm_is_the_product_of_the_dequantized_operands	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/mx_quant_gpu.rs	the_weight_gradient_arrangement_multiplies_two_transposed_quantizations	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/mx_quant_gpu.rs	the_1b_gate_up_weight_gradient_shape_runs_on_mxfp8	gpu	requires CUDA GPU
