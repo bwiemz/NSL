@@ -10,8 +10,10 @@
 //!
 //! GPU: `cargo test -p nsl-cli --features cuda --test ws_arena_gate -- --ignored`
 
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -54,7 +56,7 @@ fn build_only(source: &str, tag: &str, arena: bool) -> (bool, String) {
     if arena {
         args.push("--stream-arena");
     }
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(&args)
         .arg(&prog)
         .arg("-o")
@@ -129,7 +131,7 @@ fn run_gpu(fixture: &str, tag: &str, arena: bool) -> GpuRun {
     if arena {
         extra.push("--stream-arena");
     }
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "--features", "cuda", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args(["-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])

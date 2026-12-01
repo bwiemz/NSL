@@ -10,7 +10,9 @@
 //! free_if_valid and only leaked, which is why the non-train fixture alone
 //! missed it).
 
-use std::process::Command;
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 
 fn workspace_root() -> std::path::PathBuf {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
@@ -57,7 +59,7 @@ fn e2e_tuple_passthrough_in_train_step_no_double_free() {
     let file = dir.join("fixture.nsl");
     std::fs::write(&file, FIXTURE).expect("write fixture");
 
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args(["-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])

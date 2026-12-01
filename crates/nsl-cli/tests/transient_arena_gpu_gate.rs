@@ -22,6 +22,9 @@
 //!   cargo test -p nsl-cli --features cuda --test transient_arena_gpu_gate \
 //!     -- --ignored --test-threads=1
 
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -39,7 +42,7 @@ fn repo_root() -> PathBuf {
 fn run(arena_report: bool) -> (String, String, bool) {
     let root = repo_root();
     let fixture = root.join("crates/nsl-cli/tests/fixtures/long_run_drift.nsl");
-    let mut cmd = Command::new(env!("CARGO"));
+    let mut cmd = nested_cargo::command();
     cmd.args(["run", "-q", "--features", "cuda", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args([

@@ -31,8 +31,10 @@
 //!   reported consumed through the Stage-C channel:
 //!   `-> fused segment-masked flash kernel (Stage C plain family)`.
 
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -102,7 +104,7 @@ fn run_program(source: &str, tag: &str, cuda: bool, extra_env: &[(&str, &str)], 
     let prog = tmp.join("stage_c.nsl");
     std::fs::write(&prog, source).unwrap();
 
-    let mut cmd = Command::new(env!("CARGO"));
+    let mut cmd = nested_cargo::command();
     cmd.arg("run").arg("-q");
     if cuda {
         cmd.args(["--features", "cuda"]);
@@ -276,7 +278,7 @@ fn position_reset_changes_packed_training_on_cpu() {
 
 #[cfg(feature = "cuda")]
 fn gpu_present() -> bool {
-    Command::new("nvidia-smi")
+    std::process::Command::new("nvidia-smi")
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)

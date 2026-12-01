@@ -7,7 +7,9 @@
 //! train program died with "failed to define main: ... Verifier errors"
 //! (with the detail swallowed by Display formatting, also fixed).
 
-use std::process::Command;
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 
 fn workspace_root() -> std::path::PathBuf {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
@@ -49,7 +51,7 @@ fn e2e_monitor_on_train_program_compiles_and_runs() {
     let file = dir.join("fixture.nsl");
     std::fs::write(&file, FIXTURE).expect("write fixture");
 
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args(["-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run", "--monitor"])

@@ -5,8 +5,10 @@
 //! the clap-level `--tape-ad` conflict, and that a bundled invocation drives a
 //! real program end-to-end (the bundle must never wedge a working program).
 
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 use std::path::PathBuf;
-use std::process::Command;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -33,7 +35,7 @@ fn run_nsl(args: &[&str], program: &str, tag: &str) -> (bool, String, String) {
     let prog = tmp.join("prog.nsl");
     std::fs::write(&prog, program).unwrap();
 
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args(["-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])

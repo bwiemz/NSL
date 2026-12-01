@@ -15,8 +15,10 @@
 //!     with packing_requires_packed_dataset noise),
 //!   - and the loss actually decreases.
 
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 use std::path::PathBuf;
-use std::process::Command;
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -34,7 +36,7 @@ fn packed_pretrain_trains_and_consumes_the_wggo_plan() {
     assert!(fixture.exists(), "fixture missing: {}", fixture.display());
     let tmp = tempfile::TempDir::new().unwrap();
 
-    let out = Command::new(env!("CARGO"))
+    let out = nested_cargo::command()
         .args(["run", "-q", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args(["-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])

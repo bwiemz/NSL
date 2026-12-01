@@ -4,6 +4,9 @@
 //! reads the saved `.nslm` checkpoint, and compares the final `w` tensor against
 //! an exact Rust SGD reference.
 
+#[path = "../../nsl-cli/tests/support/nested_cargo.rs"]
+mod nested_cargo;
+
 mod common {
     include!("common/mod.rs");
 }
@@ -56,7 +59,7 @@ fn nsl_run_with_args(fixture: &Path, workdir: &Path, extra: &[&str]) {
     let cargo_toml = root.join("Cargo.toml");
     let stdlib_path = root.join("stdlib");
 
-    let mut cmd = std::process::Command::new(env!("CARGO"));
+    let mut cmd = nested_cargo::command();
     cmd.args(["run", "-q", "--manifest-path"])
         .arg(&cargo_toml)
         .args(["-p", "nsl-cli"]);

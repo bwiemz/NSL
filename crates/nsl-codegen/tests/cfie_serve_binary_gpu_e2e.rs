@@ -42,6 +42,9 @@
 
 #![cfg(feature = "cuda")]
 
+#[path = "../../nsl-cli/tests/support/nested_cargo.rs"]
+mod nested_cargo;
+
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::path::PathBuf;
@@ -550,7 +553,7 @@ fn serve_program(weights: &std::path::Path, tokenizer: &std::path::Path) -> Stri
 /// then selects the cuda-fingerprinted nsl_runtime staticlib).
 fn build_serve_binary(prog: &std::path::Path, exe: &std::path::Path) -> std::process::Output {
     let root = workspace_root();
-    Command::new(env!("CARGO"))
+    nested_cargo::command()
         .args(["run", "-q", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args(["-p", "nsl-cli", "--features", "cuda", "--"])

@@ -24,12 +24,14 @@
 //! registered fragment is what makes the assertion mean something, and the
 //! control run is what proves the fixture reaches the refusal at all.
 
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 use nsl_cli::feature_rules::{
     clap_rules, flag_to_field, source_rules, Enforcement, RuleKind, FEATURE_RULES,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::process::Command;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -666,7 +668,7 @@ struct FireCase {
 
 fn run_nsl(fixture: &std::path::Path, extra: &[&str]) -> (bool, String) {
     let root = repo_root();
-    let mut cmd = Command::new(env!("CARGO"));
+    let mut cmd = nested_cargo::command();
     cmd.args(["run", "-q", "-p", "nsl-cli"]);
     // Exercise the binary built with the SAME feature set as this test.
     // Without this, a `--features cuda` run silently drives the default build.

@@ -12,6 +12,9 @@
 //! AdamW (which steps by `lr * sign(grad)`), at 2e-3: a dx or dgamma off by
 //! any positive factor, or wrong the same way in every lowering, passed.
 
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 use std::process::Command;
 
 fn repo_root() -> std::path::PathBuf {
@@ -30,7 +33,7 @@ fn run(source_ad: bool) -> String {
 fn run_args(extra: &[&str]) -> String {
     let root = repo_root();
     let path = root.join("crates/nsl-cli/tests/fixtures/rmsnorm_dx_parity.nsl");
-    let mut cmd = Command::new(env!("CARGO"));
+    let mut cmd = nested_cargo::command();
     cmd.args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"]);
     cmd.args(extra);
     cmd.arg(&path)

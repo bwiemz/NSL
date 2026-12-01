@@ -19,8 +19,10 @@
 //! unit tests in `wggo_prepass.rs` — the ILP's mode choice for any given
 //! fixture is an implementation detail this file deliberately doesn't pin.
 
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 use std::path::PathBuf;
-use std::process::Command;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -44,7 +46,7 @@ fn run_nsl_env(source: &str, tag: &str, wggo: Option<&str>, envs: &[(&str, &str)
     let prog = tmp.join("prog.nsl");
     std::fs::write(&prog, source).unwrap();
 
-    let mut cmd = Command::new(env!("CARGO"));
+    let mut cmd = nested_cargo::command();
     cmd.args(["run", "-q", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args(["-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run", "--source-ad"]);
@@ -238,7 +240,7 @@ fn wggo_off_with_calibration_data_is_chatter_free() {
     let calib = tmp.join("calib.bin");
     std::fs::write(&calib, [0u8; 128]).unwrap();
 
-    let output = Command::new(env!("CARGO"))
+    let output = nested_cargo::command()
         .args(["run", "-q", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args(["-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "build", "--source-ad", "--wggo", "off"])

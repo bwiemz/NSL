@@ -27,6 +27,9 @@
 //! sha256) is a local evidence run — see models/tokenizers/README.md — not a
 //! CI gate: it needs the 45 GB local bins.
 
+#[path = "support/nested_cargo.rs"]
+mod nested_cargo;
+
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -141,7 +144,7 @@ fn tokbench_pretokenize_matches_the_crate_and_guards_the_u16_cast() {
     // "rebuildable from the tree" property this gate pins. That drift has
     // already happened once (nsl-runtime gained rand_chacha; the lock
     // lagged until 30df30fd). --locked makes it a loud red instead.
-    let status = Command::new("cargo")
+    let status = nested_cargo::command()
         .args(["build", "--locked", "--release", "--manifest-path"])
         .arg(&manifest)
         .env("CARGO_TARGET_DIR", &target)
