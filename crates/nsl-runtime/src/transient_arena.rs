@@ -521,24 +521,6 @@ pub extern "C" fn nsl_arena_destroy() {
     }
 }
 
-/// `(binds, placements, guard_failures)` — for gates that need to prove the
-/// arena actually did something.
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_arena_stats(out_binds: *mut i64, out_placements: *mut i64,
-                                  out_guard_failures: *mut i64) {
-    unsafe {
-        if !out_binds.is_null() {
-            *out_binds = BINDS.load(SeqCst) as i64;
-        }
-        if !out_placements.is_null() {
-            *out_placements = PLACEMENTS.load(SeqCst) as i64;
-        }
-        if !out_guard_failures.is_null() {
-            *out_guard_failures = GUARD_FAILURES.load(SeqCst) as i64;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

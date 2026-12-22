@@ -1,6 +1,5 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
 
 use crate::list::NslList;
 use crate::tensor::{
@@ -120,40 +119,20 @@ pub enum TapeOp {
         saved_v: i64,
     },
     /// An in-place write into a tensor: `y[i, j] = v` and its compound forms
-    /// (`nsl_tensor_set`, `nsl_tensor_set_compound`, `nsl_tensor_set_element`)
-    /// and `nsl_tensor_slice_assign`. The written tensor keeps its storage
+    /// (`nsl_tensor_set`, `nsl_tensor_set_compound`). The written tensor keeps its storage
     /// but takes a new tape id, `out`; ops recorded before the write keep the
     /// old one, `a` (see [`record_index_write`]). Backward: the gradient of
     /// `a` is `out`'s with the elements of `region` multiplied by `keep`, the
     /// derivative of the stored value with respect to the element it
     /// replaced (0 for `=`, so the written elements get none; 1 for `+=` and
-    /// `-=`; `v` for `*= v`; `1/v` for `/= v`), and `src`, when it is a
-    /// tensor on the tape, gets `out`'s gradient over `region`. Fields are
-    /// tape ids already: nothing is saved.
+    /// `-=`; `v` for `*= v`; `1/v` for `/= v`). `a` and `out` are tape ids
+    /// already: nothing is saved.
     IndexWrite {
         a: i64,
         out: i64,
         /// Per dimension of `a`, the written range `[start, end)`.
         region: Vec<(i64, i64)>,
         keep: f64,
-        /// Tape id of the tensor whose elements were written, in row-major
-        /// order of `region`; 0 for a scalar value.
-        src: i64,
-        src_shape: Vec<i64>,
-        src_dtype: u16,
-        src_device: u8,
-    },
-    /// Gradient checkpointing: re-run the forward function during backward
-    /// instead of saving intermediate activations.
-    Checkpoint {
-        /// Function pointer to re-execute: extern "C" fn(i64, ...) -> i64
-        fn_ptr: usize,
-        /// All arguments to the function (tensor ptrs + non-tensor ptrs)
-        all_args: Vec<i64>,
-        /// Indices into `all_args` that are tensor pointers (need refcount management)
-        tensor_arg_indices: Vec<usize>,
-        /// Output tensor pointer (key for grad_map lookup in backward)
-        output: i64,
     },
 }
 
@@ -291,7 +270,6 @@ impl TapeOp {
             TapeOp::Stack { .. } => "Stack",
             TapeOp::FlashAttention { .. } => "FlashAttention",
             TapeOp::IndexWrite { .. } => "IndexWrite",
-            TapeOp::Checkpoint { .. } => "Checkpoint",
         }
     }
 
@@ -341,7 +319,6 @@ impl TapeOp {
                 *q = tape.get_or_assign_id(*q); *k = tape.get_or_assign_id(*k); *v = tape.get_or_assign_id(*v);
                 // out stays raw pointer — backward reads tape_id from tensor
             }
-            TapeOp::Checkpoint { output, .. } => { *output = tape.get_or_assign_id(*output); }
             // Built with ids by `record_index_write`, never through
             // `maybe_record`: its `a` is the id the tensor had BEFORE the
             // write, which a pointer could not name.
@@ -525,8 +502,8 @@ fn tape_op_trace(op: &TapeOp) -> String {
         TapeOp::MeanReduce { a, out, dim, .. } => format!("MeanReduce a={a} out={out} dim={dim}"),
         TapeOp::Transpose { a, out, .. } => format!("Transpose a={a} out={out}"),
         TapeOp::Reshape { a, out, .. } => format!("Reshape a={a} out={out}"),
-        TapeOp::IndexWrite { a, out, keep, src, .. } => {
-            format!("IndexWrite a={a} out={out} keep={keep} src={src}")
+        TapeOp::IndexWrite { a, out, keep, .. } => {
+            format!("IndexWrite a={a} out={out} keep={keep}")
         }
         _ => op.variant_name().to_string(),
     }
@@ -687,13 +664,6 @@ fn for_each_saved_ref(op: &TapeOp, mut f: impl FnMut(i64)) {
             f(*out);
             f(*logsumexp);
         }
-        TapeOp::Checkpoint { all_args, tensor_arg_indices, .. } => {
-            for &idx in tensor_arg_indices {
-                if idx < all_args.len() {
-                    f(all_args[idx]);
-                }
-            }
-        }
         // Identity-only fields (tape ids after assign_ids): nothing saved.
         TapeOp::Add { .. }
         | TapeOp::Sub { .. }
@@ -732,8 +702,7 @@ pub(crate) fn release_tape_op_refs(ops: &[TapeOp]) {
 /// Record an in-place write into `target_ptr` on the tape, BEFORE the
 /// caller stores anything: `region` is the written range per dimension of
 /// the target, `keep` the derivative of each stored value with respect to
-/// the element it replaces (see [`TapeOp::IndexWrite`]), `src_ptr` the
-/// tensor whose elements are stored (0 for a scalar). A no-op while the
+/// the element it replaces (see [`TapeOp::IndexWrite`]). A no-op while the
 /// tape is not recording.
 ///
 /// The write mutates storage the tape may already depend on, so it is
@@ -743,15 +712,15 @@ pub(crate) fn release_tape_op_refs(ops: &[TapeOp]) {
 /// needed for gradient computation has been modified by an inplace
 /// operation"). This covers `+=` as well.
 ///
-/// Otherwise, unless the write leaves every gradient unchanged (`keep` 1
-/// and a scalar value), the target takes a fresh tape id and an
+/// Otherwise, unless the write leaves every gradient unchanged (`keep` 1),
+/// the target takes a fresh tape id and an
 /// [`TapeOp::IndexWrite`] links it to the old one. Ops recorded before the
 /// write keep the old id, so the gradient they send back skips the write,
 /// and ops after it use the new one, whose gradient the write's backward
 /// passes on with the overwritten elements zeroed. Other views of the same
 /// storage keep the old id; using one later is refused by
 /// [`Tape::refuse_stale_alias`].
-pub(crate) fn record_index_write(target_ptr: i64, region: &[(usize, usize)], keep: f64, src_ptr: i64) {
+pub(crate) fn record_index_write(target_ptr: i64, region: &[(usize, usize)], keep: f64) {
     if !is_recording() {
         return;
     }
@@ -772,16 +741,11 @@ pub(crate) fn record_index_write(target_ptr: i64, region: &[(usize, usize)], kee
                 std::process::abort();
             }
         }
-        let src_id = if src_ptr != 0 && NslTensor::from_ptr_ref(src_ptr).tape_id != 0 {
-            tape.get_or_assign_id(src_ptr)
-        } else {
-            0
-        };
         // A tensor the tape has never seen has no gradient path into it, and
         // a `+=`/`-=` of a scalar passes every gradient through unchanged:
         // neither needs a new version.
         let seen = NslTensor::from_ptr_ref(target_ptr).tape_id != 0;
-        if src_id == 0 && (!seen || keep == 1.0) {
+        if !seen || keep == 1.0 {
             return;
         }
         let a = tape.get_or_assign_id(target_ptr);
@@ -789,21 +753,11 @@ pub(crate) fn record_index_write(target_ptr: i64, region: &[(usize, usize)], kee
         tape.next_id += 1;
         NslTensor::from_ptr(target_ptr).tape_id = out;
         tape.written_storage.insert(owner, out);
-        let (src_shape, src_dtype, src_device) = if src_id != 0 {
-            let s = NslTensor::from_ptr_ref(src_ptr);
-            (tape_shape(s).to_vec(), s.dtype, s.device)
-        } else {
-            (Vec::new(), 0, 0)
-        };
         let op = TapeOp::IndexWrite {
             a,
             out,
             region: region.iter().map(|&(s, e)| (s as i64, e as i64)).collect(),
             keep,
-            src: src_id,
-            src_shape,
-            src_dtype,
-            src_device,
         };
         if crate::tensor::tensor_trace_on() {
             crate::nsl_log!(INFO, "tape-trace", "[tape-trace] record {}", tape_op_trace(&op));
@@ -860,41 +814,3 @@ pub extern "C" fn nsl_tape_resume() {
     });
 }
 
-/// Record a gradient checkpoint on the tape.
-/// Instead of saving intermediate activations, we save the function pointer and args
-/// so the forward can be re-executed during backward.
-///
-/// `fn_ptr`: raw function pointer (as i64)
-/// `args_list`: NslList of all arguments (tensor ptrs and non-tensor i64 values)
-/// `tensor_mask`: bitmask where bit i indicates args_list[i] is a tensor pointer
-/// `output`: the output tensor pointer from the forward call
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_checkpoint_record(fn_ptr: i64, args_list: i64, tensor_mask: i64, output: i64) {
-    if !is_recording() { return; }
-
-    let list = NslList::from_ptr(args_list);
-    let num_args = list.len as usize;
-
-    let mut all_args = Vec::with_capacity(num_args);
-    let mut tensor_arg_indices = Vec::new();
-
-    for i in 0..num_args {
-        let arg = unsafe { *list.data.add(i) };
-        all_args.push(arg);
-        // Check bitmask to see if this arg is a tensor
-        if (tensor_mask >> i) & 1 == 1 {
-            tensor_arg_indices.push(i);
-            // Bump refcount on tensor args so they survive until backward
-            if arg != 0 {
-                NslTensor::from_ptr(arg).refcount.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-    }
-
-    maybe_record(TapeOp::Checkpoint {
-        fn_ptr: fn_ptr as usize,
-        all_args,
-        tensor_arg_indices,
-        output,
-    });
-}

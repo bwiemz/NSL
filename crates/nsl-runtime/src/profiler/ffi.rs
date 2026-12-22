@@ -100,32 +100,6 @@ pub extern "C" fn nsl_profile_kernel_end(kernel_id: u32) {
     ensure_collector(&mut guard).end(kernel_id, event);
 }
 
-/// Flush aggregates as pretty-printed JSON to the given path.
-/// Returns 0 on success, non-zero on error (bad path / IO failure).
-/// `path_ptr`/`path_len` use UTF-8 bytes; caller is responsible for liveness.
-///
-/// # Safety
-/// Caller must ensure `(path_ptr, path_len)` is a valid UTF-8 slice they own
-/// for the duration of the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nsl_profile_flush(path_ptr: *const u8, path_len: usize) -> i32 {
-    if path_ptr.is_null() {
-        return 1;
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(path_ptr, path_len) };
-    let s = match std::str::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(_) => return 2,
-    };
-    let path = std::path::Path::new(s);
-    let mut guard = COLLECTOR.lock().unwrap();
-    let c = ensure_collector(&mut guard);
-    match c.flush_to(path) {
-        Ok(_) => 0,
-        Err(_) => 3,
-    }
-}
-
 // Silence unused-import warning under cuda feature (NanoClock only used in
 // non-cuda branch of ensure_collector).
 #[cfg(feature = "cuda")]

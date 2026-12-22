@@ -131,15 +131,6 @@ pub fn profiler_peak() -> usize {
     PROFILER.peak_blocks.load(Ordering::Relaxed)
 }
 
-/// Return the current utilization ratio (current_blocks / total_blocks).
-pub fn profiler_utilization() -> f64 {
-    let total = PROFILER.total_blocks.load(Ordering::Relaxed);
-    if total == 0 {
-        return 0.0;
-    }
-    PROFILER.current_blocks.load(Ordering::Relaxed) as f64 / total as f64
-}
-
 // ── FFI exports ──────────────────────────────────────────────────────────────
 
 /// Start the profiler, resetting all counters and events.
@@ -403,17 +394,4 @@ mod tests {
         assert_eq!(PROFILER.total_frees.load(Ordering::Relaxed), 0);
     }
 
-    #[test]
-    fn test_profiler_utilization() {
-        let _g = lock_and_reset();
-        nsl_profiler_start(4);
-
-        assert_eq!(profiler_utilization(), 0.0);
-        profiler_record_alloc(0, 1);
-        assert!((profiler_utilization() - 0.25).abs() < 1e-9);
-        profiler_record_alloc(1, 1);
-        assert!((profiler_utilization() - 0.50).abs() < 1e-9);
-
-        nsl_profiler_stop();
-    }
 }

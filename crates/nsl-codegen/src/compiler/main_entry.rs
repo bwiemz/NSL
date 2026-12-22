@@ -259,6 +259,10 @@ impl Compiler<'_> {
                 self.compile_call_by_name(&mut builder, "nsl_rng_seed", &[seed])?;
             }
 
+            if self.compile_options.diagnostics.trace_ops {
+                self.compile_call_by_name(&mut builder, "nsl_trace_init", &[])?;
+            }
+
             // Register custom dtypes before user code runs
             self.emit_dtype_registration(&mut builder, stmts)?;
 
@@ -299,6 +303,9 @@ impl Compiler<'_> {
                 // M36: Destroy GPU memory slab before exit
                 if slab_ptr_var.is_some() {
                     let _ = self.compile_call_by_name(&mut builder, "nsl_gpu_slab_destroy", &[]);
+                }
+                if self.compile_options.diagnostics.trace_ops {
+                    self.compile_call_by_name(&mut builder, "nsl_trace_flush", &[])?;
                 }
                 let zero = builder.ins().iconst(cl_types::I32, 0);
                 builder.ins().return_(&[zero]);

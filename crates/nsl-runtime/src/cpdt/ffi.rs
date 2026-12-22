@@ -10,9 +10,7 @@
 //! The tensor returned by each call is freshly allocated and owned by
 //! the caller.
 
-use crate::tensor::arithmetic::{nsl_tensor_add, nsl_tensor_mul_scalar};
-use crate::tensor::fbip_flags::RELINQUISH_B;
-use crate::tensor::nsl_tensor_free;
+use crate::tensor::arithmetic::nsl_tensor_mul_scalar;
 
 // ---------------------------------------------------------------------------
 // AllGather
@@ -63,69 +61,6 @@ pub extern "C" fn nsl_cpdt_reducescatter(
     nsl_tensor_mul_scalar(tensor_ptr, 1.0, 0)
 }
 
-/// All-reduce (reduce followed by broadcast).  Returns a fresh tensor.
-///
-/// # Safety
-/// See [`nsl_cpdt_allgather`].
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_cpdt_allreduce(tensor_ptr: i64, _group_size: i64, _inter_node: i64) -> i64 {
-    if tensor_ptr == 0 {
-        return 0;
-    }
-    nsl_tensor_mul_scalar(tensor_ptr, 1.0, 0)
-}
-
-/// All-to-all dispatch (MoE routing).  Every GPU contributes the same
-/// number of bytes and receives the same number back.  On a single
-/// GPU this is a straight identity.
-///
-/// # Safety
-/// See [`nsl_cpdt_allgather`].
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_cpdt_alltoall(tensor_ptr: i64, _group_size: i64) -> i64 {
-    if tensor_ptr == 0 {
-        return 0;
-    }
-    nsl_tensor_mul_scalar(tensor_ptr, 1.0, 0)
-}
-
-/// Compose an allgather + local add: the forward path for ZeRO-3 when
-/// the gathered params are accumulated into a residual stream.
-///
-/// # Safety
-/// See [`nsl_cpdt_allgather`].
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_cpdt_allgather_add(
-    shard_ptr: i64,
-    residual_ptr: i64,
-    group_size: i64,
-    inter_node: i64,
-) -> i64 {
-    if shard_ptr == 0 || residual_ptr == 0 {
-        return 0;
-    }
-    let gathered = nsl_cpdt_allgather(shard_ptr, group_size, inter_node);
-    if gathered == 0 {
-        return 0;
-    }
-    // Sum with residual; RELINQUISH_B frees `gathered` inside the add while
-    // leaving the caller's `residual` untouched. (Was RELINQUISH_A, which
-    // consumed/mutated the residual and leaked `gathered` — the flag names
-    // the operand POSITION, and residual is operand A here.)
-    nsl_tensor_add(residual_ptr, gathered, RELINQUISH_B)
-}
-
-/// Free a tensor returned by any of the `nsl_cpdt_*` functions.
-///
-/// # Safety
-/// Pointer must be `0` or have been returned by one of these calls.
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_cpdt_result_free(tensor_ptr: i64) {
-    if tensor_ptr != 0 {
-        nsl_tensor_free(tensor_ptr);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -138,13 +73,6 @@ mod tests {
     fn null_inputs_return_null() {
         assert_eq!(nsl_cpdt_allgather(0, 8, 0), 0);
         assert_eq!(nsl_cpdt_reducescatter(0, 8, 0), 0);
-        assert_eq!(nsl_cpdt_allreduce(0, 8, 0), 0);
-        assert_eq!(nsl_cpdt_alltoall(0, 8), 0);
-        assert_eq!(nsl_cpdt_allgather_add(0, 0, 8, 0), 0);
     }
 
-    #[test]
-    fn free_null_is_safe() {
-        nsl_cpdt_result_free(0);
-    }
 }

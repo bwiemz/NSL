@@ -5,8 +5,7 @@ use nsl_ast::Symbol;
 use nsl_errors::Diagnostic;
 
 /// Why `@fp8_compute(calibrate = true)` is refused: codegen reads only the
-/// decorator's presence, so the flag was accepted and dropped, and
-/// `nsl_fp8_update_calibration` has no caller.
+/// decorator's presence, so the flag was accepted and dropped.
 pub const FP8_CALIBRATE_REFUSAL: &str = "the flag was never read: FP8 scales are computed per call \
      from the tensor's own absmax, and no calibration pass exists. Remove the argument";
 

@@ -66,8 +66,8 @@ Core inference milestones shipped in v0.2.0, with later auditing showing M30-M31
 |-----------|---------|--------|-------|
 | M32 | Mixture of Experts | Functional | @moe decorator, router, dispatch, aux loss, expert parallel FFI (all-to-all stub) |
 | M33 | Speculative Decoding | Functional | DraftModelRunner (524 LOC), Lookahead n-gram decoding, rejection sampling (greedy + stochastic), tree attention masks; EAGLE-2/Medusa tree-method plumbing remains partial |
-| M34 | Ring Attention | Functional | @context_parallel extraction, ring comm basic |
-| M35 | FP8 compute; 4-bit weight routines | Partial | FP8 E4M3/E5M2 (`@fp8_compute`, H100 MMA PTX) is reachable from NSL. The 4-bit routines are runtime library code that no NSL program reaches: the one named AWQ is per-group round-to-nearest with no activation-aware scaling, and GPTQ (act-order, blocked updates, Cholesky factor of the inverse Hessian) is tested against a NumPy reference. `@quantize` is refused in every form: its one accepted dtype, `awq4`, drove a calibration pass whose output nothing read, and that pass is deleted |
+| M34 | Ring Attention | Not implemented | `@context_parallel` is accepted and warns that nothing is distributed; the single-process ring simulation had no caller and was removed |
+| M35 | FP8 compute | Partial | FP8 E4M3/E5M2 (`@fp8_compute`, H100 MMA PTX) is reachable from NSL. The 4-bit weight routines (GPTQ, and a round-to-nearest packer named AWQ) were library code no NSL program reached and were removed. `@quantize` is refused in every form: its one accepted dtype, `awq4`, drove a calibration pass whose output nothing read, and that pass is deleted |
 
 ### Compiler Analysis (M36-M40) — FUNCTIONAL TO PRODUCTION
 
@@ -84,7 +84,7 @@ Core inference milestones shipped in v0.2.0, with later auditing showing M30-M31
 | Milestone | Feature | Status | Notes |
 |-----------|---------|--------|-------|
 | M41 | Disaggregated Inference | Functional | Router, KV transfer (KVXF format), **real prefill/decode worker loops**, NVLink/TCP transport backends, auto-detection, CUDA IPC GPU-direct, PCI bus scan; RDMA backend currently falls back to TCP until ibverbs is wired |
-| M42 | KV Compression | Library only | INT8/INT4/FP8 block quantizers exist as runtime routines. The paged KV cache stores K and V uncompressed and calls none of them; `@kv_compress` is refused. The H2O and sliding-window eviction managers had no caller and were removed |
+| M42 | KV Compression | Removed | The block quantizers and the H2O and sliding-window eviction managers had no caller. The paged KV cache stores K and V uncompressed; `@kv_compress` is refused |
 | M43 | Pipeline Parallelism | **Functional** | Config parsed, 1F1B/GPipe schedules, SharedMemPipeline backend with mailbox pattern, condvar signaling |
 | M44 | Constrained Decoding | Functional | Thompson NFA → DFA → Hopcroft minimize, token alignment, logit masking |
 
@@ -113,7 +113,7 @@ Core inference milestones shipped in v0.2.0, with later auditing showing M30-M31
 
 | Milestone | Feature | Status | Notes |
 |-----------|---------|--------|-------|
-| M56-M61 | Multi-Agent, FPGA, Elastic, Topology, Exabyte, Cluster Debug | Mixed | M58 elastic fault-tolerance runtime pieces and M60 distributed data-streaming modules are present; the rest remain not started or partial |
+| M56-M61 | Multi-Agent, FPGA, Elastic, Topology, Exabyte, Cluster Debug | Mixed | The M58 elastic fault-tolerance and M60 data-streaming runtime modules had no caller and were removed; the rest remain not started or partial |
 | M62 | Legacy Interop (C API / PyTorch FFI) | **Production** | NslTensorDesc, dtype mapping, **real model_forward** (calls compiled function), DLPack v0.8 with **two output-ownership models** (item 7, 2026-08-18): `nsl_model_call_into` (caller-alloc, capacity-checked) + `nsl_model_call_alloc`/`_dlpack` (ownership transfer, deleter releases exactly once) + `nsl_model_get_export_signature` introspection. Before item 7 the DLPack output path refused every tensor-returning export |
 
 ---

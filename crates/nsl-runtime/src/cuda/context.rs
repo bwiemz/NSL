@@ -35,9 +35,9 @@
 //! (Step 2's [`StreamPool`] carries the *registry slot* index, which is the
 //! key into the per-thread table — still not the CUDA ordinal.)
 //!
-//! **Step 2 adds [`StreamPool`].** The three named streams (compute, transfer,
-//! inspect) and the five device-pointer workspaces were `thread_local!` cells
-//! scattered across `cuda/mod.rs`, `inspect/stream.rs` and `muon_batch.rs`.
+//! **Step 2 adds [`StreamPool`].** The named streams (compute, transfer)
+//! and the five device-pointer workspaces were `thread_local!` cells
+//! scattered across `cuda/mod.rs` and `muon_batch.rs`.
 //! They are thread-affine for a correctness reason that has not changed — two
 //! blocking streams do not synchronise with each other, so the thread that
 //! launched work is the only one that may record ordering events against it —
@@ -139,7 +139,7 @@ pub(crate) struct CudaContext {
     pub(crate) device: CUdevice,
     /// The retained primary context. Made current by [`CudaContext::activate`].
     primary: CUcontext,
-    /// Roadmap A4 step 2: the three named streams (per thread), the shared
+    /// Roadmap A4 step 2: the named streams (per thread), the shared
     /// lease free list and the completion-event pool.
     pub(crate) streams: StreamPool,
     /// Was `CudaState`'s `module_cache` + `func_cache`.
@@ -392,8 +392,6 @@ pub(crate) struct ThreadSlot {
     compute: Cell<usize>,
     /// Was `cuda::mod`'s `TRANSFER_STREAM` — `CU_STREAM_NON_BLOCKING`.
     transfer: Cell<usize>,
-    /// Was `inspect::stream`'s `INSPECT_STREAM` — blocking, debug copies.
-    inspect: Cell<usize>,
     /// Was `WS`, `SR_WS`, `CE_SCRATCH`, `MUON_STATS_BUF` and `muon_batch`'s
     /// `WS_CACHE`, keyed by the workspace's own type so no workspace type has
     /// to be named here. See [`CudaContext::with_workspace`].
@@ -446,7 +444,6 @@ impl ThreadSlot {
         Self {
             compute: Cell::new(0),
             transfer: Cell::new(0),
-            inspect: Cell::new(0),
             workspaces: RefCell::new(HashMap::new()),
             capture: CaptureState::default(),
             placement: Placement::new(),
@@ -476,7 +473,7 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
-/// Streams that are *not* one of the three named ones: a shared free list of
+/// Streams that are *not* one of the named ones: a shared free list of
 /// non-blocking streams handed out as [`StreamLease`]s, plus a pool of
 /// recycled completion events for [`StreamPool::record`].
 ///
@@ -622,12 +619,6 @@ impl StreamPool {
         })
     }
 
-    /// Lazily create and return this (thread, device)'s inspect stream — the
-    /// debug-copy stream the emitted inspect hooks issue on.
-    pub(crate) fn inspect(&self, activate: impl FnOnce()) -> CUstream {
-        self.with_slot(|s| named(&s.inspect, 0, "inspect stream", activate))
-    }
-
     /// Borrow a non-blocking stream for a bounded piece of work.
     ///
     /// Reuses an idle one when the free list has it, so a steady-state
@@ -729,7 +720,7 @@ impl StreamPool {
     }
 }
 
-/// Shared body of [`StreamPool::compute`] / `transfer` / `inspect`: read the
+/// Shared body of [`StreamPool::compute`] / `transfer`: read the
 /// cell, create the stream on a miss.
 ///
 /// `activate` runs ONLY on the miss, because that is when a live context is
@@ -1040,7 +1031,7 @@ mod tests {
     /// whole reason `with_slot` / `with_workspace` live on `StreamPool`
     /// rather than behind `CudaContext`'s driver handles: CPU CI can run
     /// them. A `StreamPool` touches the driver only in `lease`, `record`,
-    /// `wait` and the three named-stream accessors — none of which these
+    /// `wait` and the named-stream accessors — none of which these
     /// tests call.
     fn test_pool(slot: usize) -> StreamPool {
         StreamPool::new(slot)

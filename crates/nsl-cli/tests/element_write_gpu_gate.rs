@@ -6,7 +6,7 @@
 //! weights (`nsl-runtime/src/cuda/bf16_cast_cache.rs`). A write that changed
 //! the f32 weights without evicting that copy would feed every later matmul
 //! the old values. The element writes evict nothing because they never reach
-//! device memory: `nsl_tensor_set` (and `_set_element`, `_slice_assign`)
+//! device memory: `nsl_tensor_set` (and `_set_compound`)
 //! refuse a GPU tensor before writing. This holds that with the cache warm:
 //! after two training steps, `m.w[0, 0] = 100.0` stops the program with the
 //! reason, and nothing computed after it is printed.

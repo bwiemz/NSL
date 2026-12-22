@@ -4,19 +4,17 @@
 //!
 //! Pre-fix, single-GPU training with `grad_accumulation > 1` and any
 //! optimizer that FASE plans as `FullBuffer` (lion / muon / soap /
-//! unknown) was SILENTLY WRONG: the micro-batch loop calls
-//! `nsl_grad_accumulate_add(accum_buf, grad, n)` whose return code is
-//! discarded by codegen, and the pre-fix runtime returned -1 for any
-//! GPU-resident tensor. Accumulation buffers stayed zero, the optimizer
+//! unknown) was SILENTLY WRONG: the micro-batch loop called a host-only
+//! accumulate function whose return code codegen discarded, and which
+//! returned -1 for any GPU-resident tensor. Accumulation buffers stayed zero, the optimizer
 //! stepped on zero gradients, loss printed normally — and params never
 //! moved. This test drives the full CLI pipeline (parse -> semantic ->
 //! codegen -> link -> spawn -> CUDA -> accumulate -> SOAP step ->
 //! writeback) and hard-asserts the trainable param actually changes.
 //!
-//! With the zero.rs fix (nsl_grad_accumulate_add migrates + delegates to
-//! the GPU-safe nsl_tensor_add_inplace; nsl_grad_zero device-memsets),
-//! the GPU run converges to the same value as the CPU reference run of
-//! the identical script (verified manually: 4.0 -> 3.93921 on both).
+//! The loop now accumulates through the FASE accumulate kernel, and
+//! `nsl_grad_zero` memsets device memory: the GPU run converges to the same
+//! value as the CPU run of the identical script (4.0 -> 3.93921 on both).
 //!
 //! # Why SOAP and not Lion
 //!
@@ -173,16 +171,15 @@ fn gpu_grad_accumulation_full_buffer_updates_params() {
     assert!(after.is_finite(), "AFTER_w = {after} is not finite");
 
     // The load-bearing assertion. Pre-fix this fails with delta == 0:
-    // nsl_grad_accumulate_add returned -1 (discarded) for GPU tensors,
-    // the FullBuffer accumulator stayed zero, and SOAP stepped on zero
+    // the accumulate call returned -1 (discarded) for GPU tensors, the
+    // FullBuffer accumulator stayed zero, and SOAP stepped on zero
     // gradients — silent frozen-params training.
     assert!(
         delta.abs() > 1e-6,
         "[zero-grad-accum-e2e] param frozen: sum(w) {before} -> {after} \
          after 4 micro-batches (accumulation=2) of nonzero-gradient MSE \
          training. The GPU FullBuffer accumulate chain \
-         (nsl_grad_accumulate_add / nsl_grad_zero in \
-         crates/nsl-runtime/src/zero.rs) is silently dropping gradients \
+         (the FASE accumulate call and nsl_grad_zero) is silently dropping gradients \
          again.\n\nstdout:\n{stdout}\n\nstderr:\n{stderr}"
     );
 }

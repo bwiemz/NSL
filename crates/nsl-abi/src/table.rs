@@ -124,7 +124,6 @@ macro_rules! for_each_runtime_fn {
             // Memory
             [memory] nsl_alloc(i64) -> i64 = memory::nsl_alloc;
             [memory] nsl_free(i64) -> () = memory::nsl_free;
-            [memory] nsl_closure_free(i64) -> () = memory::nsl_closure_free;
 
             // ── io (was builtins/io.rs) ──
             // Print
@@ -289,15 +288,11 @@ macro_rules! for_each_runtime_fn {
             [tensor] nsl_tensor_to_str(i64) -> i64 = tensor::nsl_tensor_to_str;
             // Tensor memory
             [tensor] nsl_tensor_clone(i64) -> i64 = tensor::nsl_tensor_clone;
-            [tensor] nsl_tensor_clone_if_valid(i64) -> i64 = tensor::nsl_tensor_clone_if_valid;
             [tensor] nsl_tensor_clone_traced(i64) -> i64 = tensor::nsl_tensor_clone_traced;
             [tensor] nsl_tensor_free(i64) -> () = tensor::nsl_tensor_free;
             [tensor] nsl_tensor_free_if_valid(i64) -> () = tensor::nsl_tensor_free_if_valid;
             [tensor] nsl_tensor_free_transient(i64) -> () = tensor::nsl_tensor_free_transient;
             [tensor] nsl_tensor_retain(i64) -> () = tensor::nsl_tensor_retain;
-            [tensor] nsl_tensor_release(i64) -> () = tensor::nsl_tensor_release;
-            [tensor] nsl_tensor_scope_begin() -> () = tensor::nsl_tensor_scope_begin;
-            [tensor] nsl_tensor_scope_end(i64) -> () = tensor::nsl_tensor_scope_end;
             // Element-wise tensor ops (M14)
             [tensor] nsl_tensor_exp(i64) -> i64 = tensor::activation::nsl_tensor_exp;
             [tensor] nsl_tensor_log(i64) -> i64 = tensor::activation::nsl_tensor_log;
@@ -365,8 +360,6 @@ macro_rules! for_each_runtime_fn {
             [tensor] nsl_tensor_cumsum(i64, i64) -> i64 = sampling::nsl_tensor_cumsum;
             [tensor] nsl_tensor_lt_scalar(i64, f64) -> i64 = sampling::nsl_tensor_lt_scalar;
             // Tensor mutation (M19)
-            [tensor] nsl_tensor_set_element(i64, i64, i64, f64) -> () = tensor::nsl_tensor_set_element;
-            [tensor] nsl_tensor_slice_assign(i64, i64, i64, i64) -> () = tensor::nsl_tensor_slice_assign;
             // BatchNorm + AvgPool2d (proper implementations replacing approximations)
             [tensor] nsl_tensor_batchnorm(i64, i64, i64, f64, i64) -> i64 = tensor::ad_ops::nsl_tensor_batchnorm;
             [tensor] nsl_tensor_avgpool2d(i64, i64, i64, i64, i64) -> i64 = tensor::ad_ops::nsl_tensor_avgpool2d;
@@ -402,7 +395,6 @@ macro_rules! for_each_runtime_fn {
             // Fused elementwise operations (M31 fusion lowering)
             [abi_tensor] nsl_fused_elementwise_2(i64, i64, i64, i64) -> i64 = cpu::nsl_fused_elementwise_2;
             [abi_tensor] nsl_fused_elementwise_1(i64, i64, i64) -> i64 = cpu::nsl_fused_elementwise_1;
-            [abi_tensor] nsl_fused_matmul_epilogue(i64, i64, i64, i64, i64) -> i64 = cpu::nsl_fused_matmul_epilogue;
             // FBIP Phase 2: unconditional in-place variants (compiler-guaranteed single-use)
             [abi_tensor] nsl_tensor_relu_inplace(i64) -> i64 = tensor::activation::nsl_tensor_relu_inplace;
             [abi_tensor] nsl_tensor_exp_inplace(i64) -> i64 = tensor::activation::nsl_tensor_exp_inplace;
@@ -659,7 +651,6 @@ macro_rules! for_each_runtime_fn {
             // 1 = Tier-B tile-skip) — NSL-callable as sdpa_fused_launch_count(v).
             [abi_tensor] nsl_sdpa_fused_launch_count(i64) -> i64 = flash_attention::nsl_sdpa_fused_launch_count;
             // --- M39b: vmap runtime ---
-            [abi_tensor] nsl_vmap_check_batch(i64, i64, i64) -> i64 = vmap_runtime::nsl_vmap_check_batch;
 
             // ── training (was runtime_abi/training.rs) ──
             // Training mode
@@ -675,7 +666,6 @@ macro_rules! for_each_runtime_fn {
             [training] nsl_tape_pause() -> () = autodiff::nsl_tape_pause;
             [training] nsl_tape_resume() -> () = autodiff::nsl_tape_resume;
             // Gradient checkpointing
-            [training] nsl_checkpoint_record(i64, i64, i64, i64) -> () = autodiff::nsl_checkpoint_record;
             // Gradient clipping (M14)
             [training] nsl_clip_grad_norm(i64, f64) -> () = tensor::nsl_clip_grad_norm;
             // Collect all tensor params from a model struct (recursive, magic-probed)
@@ -747,7 +737,6 @@ macro_rules! for_each_runtime_fn {
             [training] nsl_dataloader_identity(i64) -> i64 = dataloader::nsl_dataloader_identity;
             [training] nsl_dataloader_resume_to(i64, i64, i64) -> () = dataloader::nsl_dataloader_resume_to;
             // Packing efficiency (M19)
-            [training] nsl_packing_efficiency(i64) -> f64 = packing::nsl_packing_efficiency;
             // CFTP §4.4 G3 (Sprint 4): fused linear-CE FFI signatures.
             // Sprint v3-2 added trailing `dtype_tag` (0=F32 sentinel preserves
             // pre-v3-2 ABI; 1=F16). Sprint v4-1 extended the sentinel space
@@ -794,16 +783,10 @@ macro_rules! for_each_runtime_fn {
             [training] nsl_fused_kl_ce_forward(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = fused_kl_ce::nsl_fused_kl_ce_forward;
             [training] nsl_fused_kl_ce_backward(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = fused_kl_ce::nsl_fused_kl_ce_backward;
             // --- M40b: Backward context for source-to-source AD (handle-based) ---
-            [training] nsl_backward_ctx_new(i64) -> i64 = backward_context::nsl_backward_ctx_new;
-            [training] nsl_backward_ctx_save(i64, i64, i64) -> i64 = backward_context::nsl_backward_ctx_save;
-            [training] nsl_backward_ctx_load(i64, i64) -> i64 = backward_context::nsl_backward_ctx_load;
-            [training] nsl_backward_ctx_free(i64) -> i64 = backward_context::nsl_backward_ctx_free;
             // --- M43: Gradient accumulation (ABI-fixed) ---
-            [training] nsl_grad_accumulate_add(i64, i64, i64) -> i64 = zero::nsl_grad_accumulate_add;
             // (dst, src, num_elems)
             [training] nsl_grad_zero(i64, i64) -> i64 = zero::nsl_grad_zero;
             // (grad_ptr, num_elems)
-            [training] nsl_grad_all_reduce(i64, i64) -> i64 = zero::nsl_grad_all_reduce;
             // Item 4 (2026-08-25): the resolved train/optimizer/scheduler record,
             // installed at TRAIN-BLOCK entry (per block, not per program — a module
             // can hold several train blocks). Joins the .optim sidecar as checkpoint
@@ -991,10 +974,10 @@ macro_rules! for_each_runtime_fn {
             // --- M43: ZeRO optimizer (ABI-fixed: match runtime signatures exactly) ---
             [distributed] nsl_zero_init(i64, i64) -> i64 = zero::nsl_zero_init;
             // (stage, world_size)
-            [distributed] nsl_zero_partition(i64) -> i64 = zero::nsl_zero_partition;
             // (num_params)
             [distributed] nsl_zero_partition_bytes(i64, i64) -> i64 = zero::nsl_zero_partition_bytes;
             // (param_list, num_params)
+            [distributed] nsl_zero_destroy() -> i64 = zero::nsl_zero_destroy;
             [distributed] nsl_zero_reduce_grads(i64, i64) -> i64 = zero::nsl_zero_reduce_grads;
             // (grad_ptr, num_elems)
             [distributed] nsl_zero_step() -> i64 = zero::nsl_zero_step;
@@ -1003,7 +986,6 @@ macro_rules! for_each_runtime_fn {
             // its owner rank (idx % world_size) so all ranks hold the full model.
             [distributed] nsl_zero_sync_params(i64, i64) -> i64 = zero::nsl_zero_sync_params;
             // (param_list, num_params)
-            [distributed] nsl_zero_destroy() -> i64 = zero::nsl_zero_destroy;
             [distributed] nsl_zero_owns_param(i64) -> i64 = zero::nsl_zero_owns_param;
             // (param_idx) -> 1 if owned
             // (accum_list, num_params) -> NslList of owned indices; zeroes non-owners'
@@ -1057,14 +1039,7 @@ macro_rules! for_each_runtime_fn {
             // Standalone weight provider and arg parser (M24)
             [inference] nsl_standalone_init_embedded(i64, i64) -> () = weight_provider::nsl_standalone_init_embedded;
             [inference] nsl_standalone_init_sidecar(i64, i64) -> () = weight_provider::nsl_standalone_init_sidecar;
-            [inference] nsl_standalone_has_weights() -> i64 = weight_provider::nsl_standalone_has_weights;
             [inference] nsl_standalone_args_init(i64, i64) -> () = weight_provider::nsl_standalone_args_init;
-            [inference] nsl_standalone_arg_str(i64, i64) -> i64 = weight_provider::nsl_standalone_arg_str;
-            [inference] nsl_standalone_arg_str_default(i64, i64, i64, i64) -> i64 = weight_provider::nsl_standalone_arg_str_default;
-            [inference] nsl_standalone_arg_int(i64, i64) -> i64 = weight_provider::nsl_standalone_arg_int;
-            [inference] nsl_standalone_arg_int_default(i64, i64, i64) -> i64 = weight_provider::nsl_standalone_arg_int_default;
-            [inference] nsl_standalone_arg_float(i64, i64) -> i64 = weight_provider::nsl_standalone_arg_float;
-            [inference] nsl_standalone_arg_float_default(i64, i64, i64) -> i64 = weight_provider::nsl_standalone_arg_float_default;
             [inference] nsl_standalone_args_finish() -> () = weight_provider::nsl_standalone_args_finish;
             // Paged KV-cache (M25)
             [inference] nsl_kv_cache_init(i64, i64, i64, i64, i64) -> i64 = paged_kv::manager::nsl_kv_cache_init;
@@ -1081,24 +1056,14 @@ macro_rules! for_each_runtime_fn {
             [inference] nsl_kv_cache_destroy(i64) -> () = paged_kv::manager::nsl_kv_cache_destroy;
             // M29: Serving engine
             [inference] nsl_serve_init(i64, i64, i64, i64) -> i64 = serving::ffi::nsl_serve_init;
-            [inference] nsl_serve_enqueue(i64, i64, i64, f64, f64) -> i64 = serving::ffi::nsl_serve_enqueue;
-            [inference] nsl_serve_step() -> i64 = serving::ffi::nsl_serve_step;
-            [inference] nsl_serve_record_token(i64, i64) -> i64 = serving::ffi::nsl_serve_record_token;
-            [inference] nsl_serve_drain_completed() -> i64 = serving::ffi::nsl_serve_drain_completed;
-            [inference] nsl_serve_has_work() -> i64 = serving::ffi::nsl_serve_has_work;
-            [inference] nsl_serve_completed_count() -> i64 = serving::ffi::nsl_serve_completed_count;
-            [inference] nsl_serve_preempt(i64) -> i64 = serving::ffi::nsl_serve_preempt;
             [inference] nsl_serve_destroy() -> i64 = serving::ffi::nsl_serve_destroy;
             // --- CFIE: grammar-table lookup (host-side; tests only) ---
-            [inference] nsl_cfie_grammar_transition(i64, i64, i64, i64, i64) -> i64 = cfie::ffi::nsl_cfie_grammar_transition;
             // --- CFIE: KV sequence-slot free-list ---
             [inference] nsl_cfie_kv_slots_init(i64, i64) -> i64 = cfie::ffi::nsl_cfie_kv_slots_init;
             [inference] nsl_cfie_kv_slot_acquire() -> i64 = cfie::ffi::nsl_cfie_kv_slot_acquire;
             [inference] nsl_cfie_kv_slot_release(i64) -> i64 = cfie::ffi::nsl_cfie_kv_slot_release;
             [inference] nsl_cfie_kv_slot_advance(i64, i64) -> i64 = cfie::ffi::nsl_cfie_kv_slot_advance;
             [inference] nsl_cfie_kv_slot_rollback(i64, i64) -> i64 = cfie::ffi::nsl_cfie_kv_slot_rollback;
-            [inference] nsl_cfie_kv_slots_active() -> i64 = cfie::ffi::nsl_cfie_kv_slots_active;
-            [inference] nsl_cfie_kv_attach_device(i64, i64) -> i64 = cfie::ffi::nsl_cfie_kv_attach_device;
             // --- CFIE: compiled-engine registration/lifecycle + launch FFIs.
             // All params/returns i64.  Kernel kinds: 1=fused_sample,
             // 2=decode_block, 6=draft decode_block, 7=draft_sample. ---
@@ -1146,12 +1111,8 @@ macro_rules! for_each_runtime_fn {
             [inference] nsl_cfie_launch_draft_sample(i64, i64, i64, i64) -> i64 = cfie::engine::nsl_cfie_launch_draft_sample;
             [inference] nsl_cfie_speculative_generate(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = cfie::engine::nsl_cfie_speculative_generate;
             // --- M32: MoE runtime functions ---
-            [inference] nsl_moe_route(i64, i64, i64, i64, i64, i64) -> i64 = moe::ffi::nsl_moe_route;
             [inference] nsl_moe_scatter(i64, i64, i64, i64, i64, i64) -> i64 = moe::ffi::nsl_moe_scatter;
-            [inference] nsl_expert_parallel_matmul(i64, i64, i64, i64, i64, i64, i64) -> i64 = moe::ffi::nsl_expert_parallel_matmul;
             [inference] nsl_moe_gather(i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = moe::ffi::nsl_moe_gather;
-            [inference] nsl_moe_all_to_all(i64, i64, i64, i64, i64, i64, i64) -> i64 = moe::ffi::nsl_moe_all_to_all;
-            [inference] nsl_moe_aux_loss(i64, i64, i64, i64, i64, i64) -> i64 = moe::ffi::nsl_moe_aux_loss;
             [inference] nsl_moe_dispatch_full(i64, i64, i64, i64, i64) -> i64 = moe::ffi::nsl_moe_dispatch_full;
             // CPDT Part III v1 production-forward (M32 gap closure): same as v1
             // plus `experts_ptr`, `hidden_dim`, `intermediate_dim` (3 extra i64
@@ -1177,26 +1138,9 @@ macro_rules! for_each_runtime_fn {
             // `[total_tokens, hidden_dim]`. See nsl-runtime/src/moe/ffi.rs.
             [inference] nsl_moe_dispatch_full_v4(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = moe::ffi::nsl_moe_dispatch_full_v4;
             // --- M33: Speculative decoding runtime functions ---
-            [inference] nsl_speculative_draft(i64, i64, i64, i64, i64, i64, i64) -> i64 = speculative::ffi::nsl_speculative_draft;
-            [inference] nsl_speculative_verify(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = speculative::ffi::nsl_speculative_verify;
-            [inference] nsl_speculative_build_tree(i64, i64, i64, i64, i64) -> i64 = speculative::ffi::nsl_speculative_build_tree;
-            [inference] nsl_speculative_verify_tree(i64, i64, i64, i64, i64, i64) -> i64 = speculative::ffi::nsl_speculative_verify_tree;
-            [inference] nsl_page_branch(i64, i64) -> i64 = speculative::ffi::nsl_page_branch;
-            [inference] nsl_page_cow_copy(i64, i64, i64) -> i64 = speculative::ffi::nsl_page_cow_copy;
-            [inference] nsl_tree_attention(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = speculative::ffi::nsl_tree_attention;
-            [inference] nsl_speculative_cleanup(i64, i64) -> i64 = speculative::ffi::nsl_speculative_cleanup;
             [inference] nsl_speculative_decode_step(i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = speculative::ffi::nsl_speculative_decode_step;
             // --- M44: Constrained decoding (grammar FSM) ---
-            [inference] nsl_grammar_init(i64, i64, i64) -> i64 = grammar::nsl_grammar_init;
-            [inference] nsl_grammar_step(i64, i64) -> i64 = grammar::nsl_grammar_step;
-            [inference] nsl_grammar_apply_mask(i64, i64) -> i64 = grammar::nsl_grammar_apply_mask;
-            [inference] nsl_grammar_is_accept(i64) -> i64 = grammar::nsl_grammar_is_accept;
-            [inference] nsl_grammar_start_state() -> i64 = grammar::nsl_grammar_start_state;
-            [inference] nsl_grammar_destroy() -> i64 = grammar::nsl_grammar_destroy;
             // M44b: Constrained decoding serve integration
-            [inference] nsl_serve_apply_grammar(i64, i64) -> i64 = serving::ffi::nsl_serve_apply_grammar;
-            [inference] nsl_serve_advance_grammar(i64, i64) -> i64 = serving::ffi::nsl_serve_advance_grammar;
-            [inference] nsl_serve_set_grammar(i64, i64) -> i64 = serving::ffi::nsl_serve_set_grammar;
 
             // ── quantization (was runtime_abi/quantization.rs) ──
             // CPDT §3.2: INT8 blockwise quantization (the headline 4× memory result)
@@ -1207,7 +1151,6 @@ macro_rules! for_each_runtime_fn {
             [quantization] nsl_qtensor_dequantize(i64) -> i64 = quantize::nsl_qtensor_dequantize;
             [quantization] nsl_qtensor_matmul_mixed(i64, i64) -> i64 = quantize::nsl_qtensor_matmul_mixed;
             [quantization] nsl_qtensor_free(i64) -> () = quantize::nsl_qtensor_free;
-            [quantization] nsl_qtensor_addref(i64) -> () = quantize::nsl_qtensor_addref;
             [quantization] nsl_qtensor_release(i64) -> () = quantize::nsl_qtensor_release;
             [quantization] nsl_qtensor_dtype(i64) -> i64 = quantize::nsl_qtensor_dtype;
             [quantization] nsl_qtensor_shape(i64) -> i64 = quantize::nsl_qtensor_shape;
@@ -1217,36 +1160,17 @@ macro_rules! for_each_runtime_fn {
             [quantization] nsl_tensor_to_custom_dtype(i64, i64) -> i64 = tensor::nsl_tensor_to_custom_dtype;
             [quantization] nsl_tensor_from_custom_dtype(i64) -> i64 = tensor::nsl_tensor_from_custom_dtype;
             // M42b: Quantized FlashAttention (KV-cache in INT8/FP8)
-            [quantization] nsl_flash_attention_quantized(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = flash_attention::nsl_flash_attention_quantized;
             [quantization] nsl_rope_cache_write(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = flash_attention::nsl_rope_cache_write;
             // --- M35: FP8 compute ---
             [quantization] nsl_fp8_cast(i64, i64, f64) -> i64 = fp8::nsl_fp8_cast;
-            [quantization] nsl_fp8_matmul(i64, i64, f64, f64) -> i64 = fp8::nsl_fp8_matmul;
             [quantization] nsl_fp8_matmul_training(i64, i64, i8) -> i64 = fp8::nsl_fp8_matmul_training;
-            [quantization] nsl_fp8_compute_scale(i64, i64) -> f64 = fp8::nsl_fp8_compute_scale;
             [quantization] nsl_fp8_quantize_e5m2(i64, f64) -> i64 = fp8::nsl_fp8_quantize_e5m2;
-            [quantization] nsl_fp8_gradient_scale(i64) -> f64 = fp8::nsl_fp8_gradient_scale;
-            [quantization] nsl_fp8_cache_e5m2_ptx(i64, i64) -> () = fp8::nsl_fp8_cache_e5m2_ptx;
-            [quantization] nsl_fp8_update_calibration(i64, i64, f64) -> f64 = fp8::nsl_fp8_update_calibration;
             // --- M35: 4-bit packed weight, per-group round-to-nearest (named AWQ; see awq.rs) ---
-            [quantization] nsl_awq_quantize(i64, i64, i64) -> i64 = awq::nsl_awq_quantize;
-            [quantization] nsl_awq_matmul(i64, i64, i64) -> i64 = awq::nsl_awq_matmul;
-            [quantization] nsl_awq_free(i64) -> () = awq::nsl_awq_free;
             // --- M35: GPTQ quantization ---
-            [quantization] nsl_gptq_quantize(i64, i64, i64, i64) -> i64 = gptq::nsl_gptq_quantize;
-            [quantization] nsl_gptq_quantize_ext(i64, i64, i64, i64, i64, i64, i64) -> i64 = gptq::nsl_gptq_quantize_ext;
-            [quantization] nsl_gptq_matmul(i64, i64, i64, i64) -> i64 = gptq::nsl_gptq_matmul;
-            [quantization] nsl_gptq_free(i64) -> () = gptq::nsl_gptq_free;
-            [quantization] nsl_gptq_hessian_init(i64) -> i64 = gptq::nsl_gptq_hessian_init;
-            [quantization] nsl_gptq_hessian_add_batch(i64) -> i64 = gptq::nsl_gptq_hessian_add_batch;
-            [quantization] nsl_gptq_hessian_finalize() -> i64 = gptq::nsl_gptq_hessian_finalize;
             // --- M42: KV-cache compression ---
-            [quantization] nsl_kv_quantize_and_store(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = kv_compress::ffi::nsl_kv_quantize_and_store;
-            [quantization] nsl_kv_compress_ratio(i64, i64, i64, i64) -> i64 = kv_compress::ffi::nsl_kv_compress_ratio;
 
             // ── diagnostics (was runtime_abi/diagnostics.rs) ──
             // Training diagnostics (temporary)
-            [diagnostics] nsl_debug_train_step(i64, i64, i64) -> () = tensor::nsl_debug_train_step;
             [diagnostics] nsl_debug_gpu_mem(i64) -> () = tensor::nsl_debug_gpu_mem;
             [diagnostics] nsl_gpu_drain_cache() -> () = tensor::nsl_gpu_drain_cache;
             [diagnostics] nsl_gpu_set_persistent_pool() -> () = tensor::nsl_gpu_set_persistent_pool;
@@ -1263,8 +1187,6 @@ macro_rules! for_each_runtime_fn {
             [diagnostics] nsl_gpu_surface_peak_bytes(i8) -> i64 = tensor::nsl_gpu_surface_peak_bytes;
             [diagnostics] nsl_gpu_surface_at_peak_bytes(i8) -> i64 = tensor::nsl_gpu_surface_at_peak_bytes;
             [diagnostics] nsl_gpu_reset_mem_stats() -> () = tensor::nsl_gpu_reset_mem_stats;
-            [diagnostics] nsl_gpu_set_alloc_identity(i32, i64) -> () = tensor::nsl_gpu_set_alloc_identity;
-            [diagnostics] nsl_gpu_clear_alloc_identity() -> () = tensor::nsl_gpu_clear_alloc_identity;
             [diagnostics] nsl_debug_gpu_alloc_summary(i64) -> () = tensor::nsl_debug_gpu_alloc_summary;
             // Health monitor FFI (dev-tools phase 4)
             [diagnostics] nsl_health_record_loss(f64, i64) -> () = health::ffi::nsl_health_record_loss;
@@ -1313,12 +1235,8 @@ macro_rules! for_each_runtime_fn {
             [diagnostics] nsl_set_exec_fingerprint(i64, i64) -> i64 = exec_fingerprint::nsl_set_exec_fingerprint;
             // --- M45: Tensor debugger trace ---
             [diagnostics] nsl_trace_init() -> i64 = tensor_trace::nsl_trace_init;
-            [diagnostics] nsl_trace_record_op(i64, i64, i64, i64) -> i64 = tensor_trace::nsl_trace_record_op;
-            [diagnostics] nsl_trace_suppress() -> i64 = tensor_trace::nsl_trace_suppress;
-            [diagnostics] nsl_trace_unsuppress() -> i64 = tensor_trace::nsl_trace_unsuppress;
-            [diagnostics] nsl_trace_breakpoint() -> i64 = tensor_trace::nsl_trace_breakpoint;
             [diagnostics] nsl_trace_flush() -> i64 = tensor_trace::nsl_trace_flush;
-            [diagnostics] nsl_trace_destroy() -> i64 = tensor_trace::nsl_trace_destroy;
+            [diagnostics] nsl_trace_record_op(i64, i64, i64, i64) -> i64 = tensor_trace::nsl_trace_record_op;
             [diagnostics] nsl_trace_nan_warning(i64, i64) -> i64 = tensor_trace::nsl_trace_nan_warning;
 
             // ── abi_memory (was runtime_abi/memory.rs) ──
@@ -1338,7 +1256,6 @@ macro_rules! for_each_runtime_fn {
             [abi_memory] nsl_gpu_slab_init(i64) -> i64 = slab::nsl_gpu_slab_init;
             [abi_memory] nsl_slab_offset(i64, i64) -> i64 = slab::nsl_slab_offset;
             [abi_memory] nsl_gpu_slab_destroy() -> () = slab::nsl_gpu_slab_destroy;
-            [abi_memory] nsl_gpu_slab_active() -> i64 = slab::nsl_gpu_slab_active;
             [abi_memory] nsl_tensor_from_slab(i64, i64, i64, i64) -> i64 = tensor::nsl_tensor_from_slab;
             // P5 item 19: opportunistic per-region CUDA graph capture/replay
             [abi_memory] nsl_cuda_graphs_enable(i64) -> () = cuda::graph_capture::nsl_cuda_graphs_enable;
@@ -1381,15 +1298,7 @@ macro_rules! for_each_runtime_fn {
             // ONNX export (M18b Tasks 9-10)
             [interop] nsl_onnx_export(i64, i64, i64) -> () = onnx::nsl_onnx_export [interop];
             // --- M48: Multimodal primitives ---
-            [interop] nsl_patch_embed(i64, i64, i64) -> i64 = multimodal::nsl_patch_embed;
-            [interop] nsl_mel_spectrogram(i64, i64, i64, i64) -> i64 = multimodal::nsl_mel_spectrogram;
             // Explicit-sample-rate variant; the 4-arg form assumes 16 kHz.
-            [interop] nsl_mel_spectrogram_sr(i64, i64, i64, i64, i64) -> i64 = multimodal::nsl_mel_spectrogram_sr;
-            [interop] nsl_cross_attention(i64, i64, i64, i64) -> i64 = multimodal::nsl_cross_attention;
-            [interop] nsl_image_resize(i64, i64, i64) -> i64 = multimodal::nsl_image_resize;
-            [interop] nsl_image_normalize(i64, i64, i64) -> i64 = multimodal::nsl_image_normalize;
-            [interop] nsl_stft(i64, i64, i64) -> i64 = multimodal::nsl_stft;
-            [interop] nsl_audio_resample(i64, i64, i64) -> i64 = multimodal::nsl_audio_resample;
             // --- M62: Legacy Interop — DLPack bridge + C API ---
             [interop] nsl_dlpack_export(i64) -> i64 = dlpack::nsl_dlpack_export;
             [interop] nsl_dlpack_import(i64) -> i64 = dlpack::nsl_dlpack_import;
@@ -1442,6 +1351,6 @@ mod tests {
     fn table_is_the_recorded_size() {
         // The count is pinned so a row dropped by a bad merge is noticed; move
         // it with a row that is deliberately added or removed.
-        assert_eq!(RUNTIME_ABI.len(), 702);
+        assert_eq!(RUNTIME_ABI.len(), 611);
     }
 }

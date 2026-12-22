@@ -270,7 +270,7 @@ The **compatibility contract** — what is promised not to break across
 versions — is narrower than the CI gate: it is the **Stable** tier in
 [`STATUS.md`](STATUS.md) (frontend, semantic analysis, CPU codegen/runtime,
 fusion, DataLoader, core CLI). Beta and Experimental subsystems (`experimental::*`
-in `nsl-codegen`/`nsl-runtime` — CEP, CFIE, CSHA, WGGO, WRGA, …) are
+in `nsl-codegen` — CEP, CFIE, CSHA, WGGO, WRGA, …) are
 exercised by CI but may change shape between releases. See each crate's
 `ARCHITECTURE.md` for the stable-vs-experimental module boundary.
 

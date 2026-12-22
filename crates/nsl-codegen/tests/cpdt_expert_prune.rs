@@ -8,7 +8,6 @@ use nsl_codegen::weight_aware::{WeightDType, WeightEntry};
 
 use nsl_runtime::moe::router::route_topk;
 use nsl_runtime::moe::dispatch::{gather_tokens, scatter_tokens};
-use nsl_runtime::moe::ffi::nsl_expert_parallel_matmul;
 
 const D: usize = 4; // d_model = hidden = inter
 const N: usize = 4; // experts
@@ -70,27 +69,22 @@ fn matmul_logits(tokens: &[f32], router: &[f32], n_experts: usize) -> Vec<f32> {
     logits
 }
 
-/// Run the real granular MoE forward (route -> scatter -> expert matmul ->
-/// gather) for `n_experts` with the given packed expert weights. top_k=1.
+/// Run the granular MoE forward (the runtime's route, scatter and gather
+/// around a plain per-expert matmul) for `n_experts` with the given packed expert weights. top_k=1.
 fn moe_forward(tokens: &[f32], router: &[f32], experts: &[f32], n_experts: usize) -> Vec<f32> {
     let logits = matmul_logits(tokens, router, n_experts);
     let routing = route_topk(&logits, T, n_experts, 1, CAP as f64);
     let scattered = scatter_tokens(tokens, &routing.sorted_token_indices, D);
     let total_assigned = routing.total_assigned as usize;
     let mut expert_out = vec![0.0f32; total_assigned * D];
-    // Real expert GEMM via the granular runtime op. The op is exposed as a safe
-    // `extern "C" fn` (not `unsafe fn`), so no `unsafe` block is needed even
-    // though it takes raw `i64` pointers — the buffers above outlive the call.
-    let rc = nsl_expert_parallel_matmul(
-        scattered.as_ptr() as i64,
-        experts.as_ptr() as i64,
-        routing.expert_boundaries.as_ptr() as i64,
-        expert_out.as_mut_ptr() as i64,
-        n_experts as i64,
-        D as i64,
-        D as i64,
-    );
-    assert_eq!(rc, 0);
+    for (e, w) in experts.chunks_exact(D * D).enumerate() {
+        let rows = routing.expert_boundaries[e] as usize..routing.expert_boundaries[e + 1] as usize;
+        for t in rows {
+            for j in 0..D {
+                expert_out[t * D + j] = (0..D).map(|k| scattered[t * D + k] * w[k * D + j]).sum();
+            }
+        }
+    }
     // top_k=1 -> gating weight is exactly 1.0 per assignment.
     let gw = vec![1.0f32; total_assigned];
     gather_tokens(&expert_out, &routing.sorted_token_indices, &gw, T, 1, D)

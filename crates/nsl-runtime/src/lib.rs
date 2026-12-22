@@ -34,14 +34,7 @@
 //!
 //! Fuzz / property tests for the boundary live in `src/fuzz.rs` (cfg(test)).
 //!
-//! ## Module organization
-//!
-//! Modules are declared at the crate root (keeping `nsl_runtime::foo` paths
-//! stable) and are also grouped under subsystem facade namespaces — see the
-//! [`builtins`], [`training`], [`quantization`], [`attention`], [`dataio`],
-//! [`inference`], [`distributed`], [`finetune`], [`observability`], [`ffi`],
-//! and [`experimental`] modules at the end of this file, plus the feature-gated
-//! [`interop`] facade. See `ARCHITECTURE.md` for details.
+//! `ARCHITECTURE.md` lists the modules by subsystem.
 
 // Clippy lints we accept as-is at the crate level:
 //
@@ -137,12 +130,6 @@ pub use fused_kl_ce::{nsl_fused_kl_ce_backward, nsl_fused_kl_ce_forward};
 #[cfg(feature = "cuda")]
 pub use cuda::tier_b1_prepass::{csha_tier_b1_prepass_w_ptx, csha_tier_b1_prepass_x_ptx};
 
-// Test-only re-export: the KV-cache E4M3 dequant module, run on the CTA
-// interpreter by `tests/fp8_e4m3_dequant_interp.rs` (no GPU needed).
-#[doc(hidden)]
-#[cfg(all(feature = "cuda", feature = "test-hooks"))]
-pub use cuda::fused_kernels::dequant_fp8_e4m3_f32_ptx;
-
 // Test-only re-export: SM version query for dispatcher tests.
 #[cfg(feature = "test-hooks")]
 pub use cuda::test_detect_sm_version;
@@ -194,7 +181,6 @@ pub mod tokenizer_bpe;
 pub mod tokenizer_fast;
 pub mod quantize;
 pub mod fp8;
-pub mod awq;
 pub mod fase_bc;
 pub mod fase_step;
 pub mod accum_fresh;
@@ -240,8 +226,8 @@ pub mod weight_stream;
 /// Item 3: cross-checks the compiled ParameterPlan against the three
 /// residency tables (`weight_stream` / `zero` / `sr_bf16`) at run time.
 pub mod param_plan;
-pub use awq::{nsl_calib_write_sidecar, AwqProjectionDescriptor, WggoLayerDescriptor};
-pub mod gptq;
+pub mod calibration_sidecar;
+pub use calibration_sidecar::{nsl_calib_write_sidecar, AwqProjectionDescriptor, WggoLayerDescriptor};
 
 // Calibration-data loader: .bin and .safetensors dispatch (unconditional)
 pub mod calibration_data;
@@ -294,27 +280,17 @@ pub mod serving;
 pub mod tensor_parallel;
 pub mod moe;
 pub mod speculative;
-pub mod context_parallel;
 pub mod slab;
 pub mod disaggregated;
-pub mod elastic;
-pub mod kv_compress;
-pub mod grammar;
-pub mod token_alignment;
 pub mod grad_context;
-pub mod vmap_runtime;
-pub mod backward_context;
 pub mod pipeline;
-pub mod data;
 pub mod zero;
 pub mod tensor_trace;
-pub mod trace_diff;
 pub mod deterministic_ops;
 pub mod matmul_config;
 pub mod env_record;
 pub mod exec_fingerprint;
 pub mod train_config_record;
-pub mod multimodal;
 pub mod cfie;
 pub mod cpdt;
 
@@ -333,98 +309,3 @@ pub mod c_api;
 
 #[cfg(test)]
 mod fuzz;
-
-// ===========================================================================
-// Subsystem facade namespaces
-//
-// These re-export the modules above under architecture-oriented namespaces so
-// the FFI/runtime surface is navigable. The crate-root paths remain available
-// for backward compatibility; new code is encouraged to import via the facades.
-// `cpu`/`cuda` are intentionally excluded (kept `pub(crate)` to avoid leaking
-// the device driver API).
-// ===========================================================================
-
-// Facade names are chosen to avoid colliding with real crate-root modules
-// (`autodiff`, `data`, `serving`) and with the `core` extern-prelude
-// crate.
-
-/// Language builtins and the base runtime: scalars, strings, containers,
-/// tensors, memory, and process I/O.
-pub mod builtins {
-    pub use crate::{
-        args, assert, dict, file_io, hof, io, list, math, memory, power, print,
-        range, slab, string, string_ops, tensor,
-    };
-}
-
-/// Automatic differentiation and training-time runtime support.
-pub mod training {
-    pub use crate::{
-        autodiff, backward_context, checkpoint, fused_linear_ce, grad_context,
-        vmap_runtime, zero,
-    };
-}
-
-/// Quantization and reduced-precision execution.
-pub mod quantization {
-    pub use crate::{awq, fase_bc, fp8, gptq, packing, quantize};
-}
-
-/// Attention runtime kernels.
-pub mod attention {
-    pub use crate::{flash_attention, pca_rope_runtime, pca_tier_b_runtime};
-}
-
-/// Data loading, tokenization, sampling, and calibration ingest.
-pub mod dataio {
-    pub use crate::{
-        calibration_data, data, data_source, dataloader, grammar, sampling,
-        token_alignment, tokenizer,
-    };
-}
-
-/// Inference serving: paged KV cache, speculative decoding, disaggregation,
-/// elasticity, and KV compression.
-pub mod inference {
-    pub use crate::{
-        disaggregated, elastic, kv_compress, paged_kv, serving, speculative,
-    };
-}
-
-/// Distributed execution and parallelism strategies.
-pub mod distributed {
-    pub use crate::{context_parallel, moe, pipeline, tensor_parallel};
-}
-
-/// Parameter-efficient fine-tuning adapters (LoRA / IA³ / gated-LoRA).
-pub mod finetune {
-    pub use crate::fused_adapter;
-}
-
-/// Observability: profiling, tensor tracing, health monitoring, and
-/// deterministic-op verification.
-pub mod observability {
-    pub use crate::{
-        deterministic_ops, health, inspect, kernel_profiler, profiler, profiling,
-        tensor_trace, trace_diff,
-    };
-}
-
-/// Foreign-function / framework interop that is always compiled in: the DLPack
-/// bridge, the legacy C API, and weight provisioning.
-pub mod ffi {
-    pub use crate::{c_api, dlpack, weight_provider};
-}
-
-/// Optional framework interop (enabled with the `interop` feature):
-/// safetensors, Hugging Face, ONNX, and weight-map bridges.
-#[cfg(feature = "interop")]
-pub mod interop {
-    pub use crate::{huggingface, onnx, onnx_proto, safetensors_io, trace, weight_map};
-}
-
-/// Experimental research subsystems. **APIs here are unstable** and may change
-/// or be removed between releases.
-pub mod experimental {
-    pub use crate::{cfie, cpdt, multimodal};
-}

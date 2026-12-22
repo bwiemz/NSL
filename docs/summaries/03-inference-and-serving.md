@@ -61,19 +61,10 @@ serve inference_server:
         return model.generate(request.tokens, max_new_tokens=256)
 ```
 
-The `serve` block is a declarative DSL for building inference servers:
-
-- **Request scheduler**: Manages incoming request queue with priority
-- **Chunked prefill**: Processes long prompts in chunks interleaved with decode steps
-- **Iteration-level batching**: Adds/removes sequences from the batch at each decode step
-- **Preemption**: Evicts low-priority sequences when memory pressure exceeds watermark
-- **Ragged tensors**: Handles variable-length sequences within a single batch (no padding waste)
+The `serve` block declares an inference server: the model and its weights, the KV-cache layout, the sampler, and the endpoints.
 
 ### Serving Runtime
-Located in `nsl-runtime/src/serving/`:
-- Request lifecycle management (queued → running → completed/preempted)
-- Scheduling policies (FCFS with priority)
-- Batch assembly from heterogeneous sequence lengths
+`nsl-runtime/src/serving/` only marks the server as started and stopped. There is no request queue, scheduler or batcher: a CFIE serve block answers one sequence at a time (`src/cfie/`).
 
 ---
 
@@ -126,20 +117,8 @@ Implementation:
 ## Ring Attention / Context Parallelism (M34)
 
 **Codegen**: `context_parallel.rs`
-**Runtime**: `context_parallel/`
 
-Distributes long sequences across multiple GPUs using ring communication:
-
-```
-@context_parallel(ring_size=4)
-fn long_context_attention(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
-    ...
-```
-
-- **Ring topology**: Each GPU holds a chunk of the sequence; KV blocks rotate around the ring
-- **Double buffering**: Overlaps communication with computation (send current KV while computing with received KV)
-- **Causal masking**: Handles causal attention across sequence chunks
-- **CPU fallback**: Simulates ring communication for testing without multi-GPU
+`@context_parallel(ring_size=N)` is accepted and does nothing: a program runs on one device, and the forward is plain attention. A ring size of 2 or more warns that nothing is distributed. A single-process simulation of the ring used to sit in the runtime with no caller; it was removed.
 
 ---
 
@@ -192,41 +171,21 @@ Separates prefill and decode phases onto different hardware:
 
 ## KV-Cache Compression (M42)
 
-**Runtime**: `kv_compress/`
-
-Reduces KV-cache memory footprint:
-
-| Scheme | Description |
-|--------|-------------|
-| INT8 per-head | Quantize KV to INT8 with per-head scale factors |
-| INT8 per-token | Quantize with per-token scale factors |
-| INT4 per-group | 4-bit quantization with group scaling |
-| FP8 | 8-bit floating point (E4M3) |
-
-These are block quantizers in the runtime library. The paged KV cache stores K and V uncompressed and calls none of them, and `@kv_compress` is a refused decorator. The H2O and sliding-window eviction managers that used to be listed here had no caller and were removed.
+Not implemented: the paged KV cache stores K and V uncompressed, and `@kv_compress` is a refused decorator. The block quantizers and eviction managers that used to be listed here had no caller and were removed.
 
 ---
 
 ## Constrained Decoding / Structured Generation (M44)
 
 **Codegen**: `grammar_compiler.rs`
-**Runtime**: `grammar.rs`
 
-Compiles grammar specifications into finite state machines for constrained token generation:
+Compiles grammar specifications into finite state machines for constrained token generation. No generation driver steps one yet, and a serve block's `grammar:` section is refused at compile time.
 
 **Compilation pipeline**:
 1. Grammar (BNF or regex) → NFA (Thompson construction)
 2. NFA → DFA (subset construction with epsilon closure)
 3. DFA → Minimized DFA (Hopcroft's algorithm)
 4. Minimized DFA → Token-level FSM (per-state bitmask for logit masking)
-
-**Runtime execution**:
-- CSR-compressed DFA stored in `GrammarFSM`
-- Binary search on sorted token transitions for O(log n) stepping
-- Per-state bitmasks for efficient logit masking during sampling
-- `is_valid_token()` and `step()` for integration with generation loop
-
-This enables guaranteed-valid JSON, SQL, code, or any grammar-conformant output at near-zero overhead (compiled FSM, not interpreted regex).
 
 ---
 

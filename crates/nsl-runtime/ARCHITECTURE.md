@@ -28,27 +28,28 @@ in `src/lib.rs`), and individual modules document deviations:
 
 Boundary fuzz/property tests live in `src/fuzz.rs` (`cfg(test)`).
 
-## Subsystem facades
+## Subsystems
 
-Modules are declared at the crate root (keeping `nsl_runtime::foo` paths stable)
-and re-surfaced through facade namespaces in `lib.rs`. Facade names avoid
-colliding with the real `autodiff`/`data`/`serving` modules and with the
-`core` extern-prelude crate.
+Every module is declared at the crate root (`nsl_runtime::foo`). By subsystem:
 
-| Facade | Responsibility | Representative modules |
-|--------|----------------|------------------------|
-| `builtins` | Language builtins / base runtime | `tensor`, `string`, `list`, `dict`, `math`, `memory`, `io`, `slab` |
-| `training` | Autodiff & training support | `autodiff`, `grad_context`, `backward_context`, `checkpoint`, `zero`, `vmap_runtime` |
-| `quantization` | Reduced precision | `awq`, `gptq`, `fp8`, `quantize`, `packing`, `fase_bc` |
-| `attention` | Attention kernels | `flash_attention`, `pca_rope_runtime`, `pca_tier_b_runtime` |
-| `dataio` | Data loading & tokenization | `dataloader`, `data`, `data_source`, `tokenizer`, `sampling`, `grammar`, `calibration_data` |
-| `inference` | Serving runtime | `serving`, `paged_kv`, `kv_compress`, `speculative`, `disaggregated`, `elastic` |
-| `distributed` | Parallelism | `tensor_parallel`, `context_parallel`, `pipeline`, `moe` |
-| `finetune` | PEFT adapters | `fused_adapter` |
-| `observability` | Profiling / tracing / health | `profiler`, `profiling`, `kernel_profiler`, `tensor_trace`, `trace_diff`, `health`, `inspect`, `deterministic_ops` |
-| `ffi` | Always-on interop | `c_api`, `dlpack`, `weight_provider` |
-| `interop` (`feature = "interop"`) | Optional framework bridges | `safetensors_io`, `huggingface`, `onnx`, `onnx_proto`, `weight_map`, `trace` |
-| `experimental` | Research subsystems (**unstable**) | `cfie`, `cpdt`, `sparse`, `multimodal` |
+| Subsystem | Modules |
+|-----------|---------|
+| Language builtins / base runtime | `tensor`, `string`, `list`, `dict`, `math`, `memory`, `io`, `slab` |
+| Autodiff and training | `autodiff`, `grad_context`, `checkpoint`, `zero`, `fase_step`, `fase_bc`, `muon` |
+| Reduced precision | `fp8`, `mxfp8`, `quantize`, `packing`, `sr_bf16` |
+| Attention | `flash_attention`, `sdpa_gqa`, `pca_rope_runtime`, `pca_tier_b_runtime` |
+| Data and tokenization | `dataloader`, `data_source`, `tokenizer`, `sampling`, `calibration_data` |
+| Serving | `cfie`, `serving`, `paged_kv`, `speculative`, `disaggregated` |
+| Parallelism | `tensor_parallel`, `pipeline`, `moe` |
+| PEFT adapters | `fused_adapter` |
+| Profiling, tracing, health | `profiler`, `profiling`, `kernel_profiler`, `tensor_trace`, `health`, `inspect` |
+| Always-on interop | `c_api`, `dlpack`, `weight_provider` |
+| Framework bridges (`feature = "interop"`) | `safetensors_io`, `huggingface`, `onnx`, `onnx_proto`, `weight_map`, `trace` |
+
+A runtime function exists for one of three callers: code the compiler emits
+(a row in `nsl-abi`'s table), a C host (`c_api`, `dlpack`), or the `nsl`
+binary. One with none of them is dead; it can only be reached by its own
+tests, and is better deleted.
 
 ## Feature flags
 
@@ -58,10 +59,3 @@ colliding with the real `autodiff`/`data`/`serving` modules and with the
 - `onnx-rt-op` — ONNX Runtime custom-op registration surface.
 - `cuda` — the CUDA driver backend.
 - `test-hooks` — test-only introspection re-exports.
-
-## Why modules stay at the crate root
-
-As with `nsl-codegen`, the modules keep their root paths to avoid rewriting the
-large body of `nsl_runtime::foo` references across the workspace and tests. The
-facades supply the subsystem structure; physical relocation can follow once
-consumers migrate.

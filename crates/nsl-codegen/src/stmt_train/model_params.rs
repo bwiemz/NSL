@@ -219,8 +219,7 @@ impl Compiler<'_> {
             // P4 item 13: BYTE-balanced ownership — the runtime reads each
             // param's byte size from param_list (identical on every rank) and
             // partitions by greedy LPT, so per-rank optimizer work and moment
-            // memory track ~1/N in bytes rather than tensor count. Replaces
-            // the index round-robin `nsl_zero_partition`.
+            // memory track ~1/N in bytes rather than tensor count.
             let part_rc = self.compile_call_by_name(
                 builder,
                 "nsl_zero_partition_bytes",

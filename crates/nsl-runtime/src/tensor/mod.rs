@@ -107,18 +107,6 @@ pub extern "C" fn nsl_set_inplace_suppressed(on: i64) {
     });
 }
 
-/// Print FBIP statistics. Called at program exit when NSL_FBIP_TRACE=1.
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_fbip_report() {
-    let reuse = FBIP_REUSE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
-    let alloc = FBIP_ALLOC_COUNT.load(std::sync::atomic::Ordering::Relaxed);
-    let total = reuse + alloc;
-    if total > 0 {
-        let pct = (reuse as f64 / total as f64) * 100.0;
-        crate::nsl_log!(INFO, "tensor", "FBIP: {reuse}/{total} operations reused in-place ({pct:.1}%)");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Tensor scope — lightweight arena for training loops
 // ---------------------------------------------------------------------------
@@ -131,14 +119,6 @@ thread_local! {
     static TENSOR_SCOPE: Cell<*mut Vec<i64>> = const { Cell::new(std::ptr::null_mut()) };
 }
 
-/// Begin a new tensor scope. All tensors allocated after this call will be
-/// tracked and eligible for cleanup when `nsl_tensor_scope_end` is called.
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_tensor_scope_begin() {
-    let list = Box::new(Vec::<i64>::with_capacity(256));
-    TENSOR_SCOPE.with(|s| s.set(Box::into_raw(list)));
-}
-
 /// Register a newly-allocated tensor with the active scope (if any).
 #[inline]
 pub(crate) fn scope_track(tensor_ptr: i64) {
@@ -148,41 +128,6 @@ pub(crate) fn scope_track(tensor_ptr: i64) {
             unsafe { (*ptr).push(tensor_ptr) };
         }
     });
-}
-
-/// End the current tensor scope. Frees all tracked tensors that have
-/// refcount == 1 (i.e., no one else holds a reference).
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_tensor_scope_end(keep: i64) {
-    let list_ptr = TENSOR_SCOPE.with(|s| {
-        let p = s.get();
-        s.set(std::ptr::null_mut()); // disable tracking before freeing
-        p
-    });
-    if list_ptr.is_null() {
-        crate::nsl_log!(WARN, "scope", "[scope] WARNING: scope_end called with no active scope!");
-        return;
-    }
-    let list = unsafe { *Box::from_raw(list_ptr) };
-    let total = list.len();
-    let mut freed = 0usize;
-    let mut kept = 0usize;
-    for ptr in list {
-        if ptr == 0 || ptr == keep {
-            continue;
-        }
-        let tensor = NslTensor::from_ptr(ptr);
-        let rc = tensor.refcount.load(Ordering::SeqCst);
-        if rc <= 1 {
-            nsl_tensor_free(ptr);
-            freed += 1;
-        } else {
-            kept += 1;
-        }
-    }
-    if std::env::var("NSL_SCOPE_TRACE").map(|v| v == "1").unwrap_or(false) {
-        crate::nsl_log!(INFO, "scope", "[scope] tracked={total}, freed={freed}, kept={kept} (refcount>1)");
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -582,8 +527,8 @@ impl NslTensor {
     /// Null, plausibility, then magic — in that order, because each step is
     /// what makes the next one's memory access defined.
     ///
-    /// The plausibility test is the same pair `nsl_tensor_free_if_valid` and
-    /// `nsl_tensor_clone_if_valid` apply before their own raw magic probes:
+    /// The plausibility test is the pair `nsl_tensor_free_if_valid` applies
+    /// before its own raw magic probe:
     /// below the first page nothing can be mapped, and an `NslTensor` begins
     /// with `u32` + `*mut c_void`, so its address is always 8-aligned. A
     /// handle failing either is not a tensor whatever the memory says, and
@@ -638,78 +583,6 @@ impl NslTensor {
     pub(crate) fn data_f32(&self) -> *mut f32 {
         assert_eq!(self.dtype, 1, "data_f32() called on non-f32 tensor (dtype={})", self.dtype);
         self.data as *mut f32
-    }
-
-    /// Raw pointer to the tensor's u16 storage (bits) for f16/bf16 tensors.
-    /// Callers must convert through `f16_bits_to_f32` / `bf16_bits_to_f32`
-    /// (or the `half` crate if available) before doing math.
-    // The dtype-accessor family. `data_f32`/`data_f64` have callers; these
-    // three are the same contract for the remaining dtypes and are kept so the
-    // set is complete and each carries its own dtype assertion.
-    #[allow(dead_code)]
-    #[inline]
-    pub(crate) fn data_f16_bits(&self) -> *mut u16 {
-        assert!(
-            self.dtype == DTYPE_FP16 || self.dtype == DTYPE_BF16,
-            "data_f16_bits() called on non-16-bit-float tensor (dtype={})",
-            self.dtype,
-        );
-        self.data as *mut u16
-    }
-
-    // same dtype-accessor family as `data_f16_bits` above
-    #[allow(dead_code)]
-    /// Decode the tensor's raw storage into an owned `Vec<f64>` regardless of dtype.
-    /// Handles f64, f32, f16, bf16, i32, and u16 token buffers. The returned vec
-    /// always has exactly `self.len` elements in row-major order. Intended for
-    /// callers (optimizers, CPU ops) that need to consume numeric values without
-    /// hard-asserting a specific storage dtype.
-    pub(crate) fn as_f64_owned(&self) -> Vec<f64> {
-        let len = self.len as usize;
-        let mut out = Vec::with_capacity(len);
-        match self.dtype {
-            DTYPE_F64 => {
-                let p = self.data as *const f64;
-                for i in 0..len {
-                    out.push(unsafe { *p.add(i) });
-                }
-            }
-            DTYPE_F32 => {
-                let p = self.data as *const f32;
-                for i in 0..len {
-                    out.push(unsafe { *p.add(i) as f64 });
-                }
-            }
-            DTYPE_FP16 => {
-                let p = self.data as *const u16;
-                for i in 0..len {
-                    out.push(f16_bits_to_f32(unsafe { *p.add(i) }) as f64);
-                }
-            }
-            DTYPE_BF16 => {
-                let p = self.data as *const u16;
-                for i in 0..len {
-                    out.push(bf16_bits_to_f32(unsafe { *p.add(i) }) as f64);
-                }
-            }
-            DTYPE_U16_TOKEN => {
-                let p = self.data as *const u16;
-                for i in 0..len {
-                    out.push(unsafe { *p.add(i) as f64 });
-                }
-            }
-            DTYPE_I32 => {
-                let p = self.data as *const i32;
-                for i in 0..len {
-                    out.push(unsafe { *p.add(i) as f64 });
-                }
-            }
-            _ => crate::fatal::die(crate::fatal::Fatal::UnsupportedDtype, &format!(
-                "as_f64_owned() unsupported for dtype {} (len={})",
-                self.dtype, self.len
-            )),
-        }
-        out
     }
 
     // same dtype-accessor family as `data_f16_bits` above
@@ -1193,8 +1066,7 @@ pub extern "C" fn nsl_tensor_set_compound(tensor_ptr: i64, indices_list: i64, va
     tensor_set_impl(tensor_ptr, indices_list, value, keep);
 }
 
-/// Every host-side element write (`nsl_tensor_set`, `_set_compound`,
-/// `_set_element`, `_slice_assign`) stops here on a device tensor, before
+/// Every host-side element write (`nsl_tensor_set`, `_set_compound`) stops here on a device tensor, before
 /// it changes anything. Writing device memory host-side would corrupt it,
 /// and it is also what keeps the BF16 matmul mode's cached weight images
 /// (`cuda::bf16_cast_cache`) fresh: a parameter those images copy lives on
@@ -1236,7 +1108,7 @@ fn tensor_set_impl(tensor_ptr: i64, indices_list: i64, value: f64, keep: f64) {
         region.push((idx as usize, idx as usize + 1));
     }
 
-    autodiff::record_index_write(tensor_ptr, &region, keep, 0);
+    autodiff::record_index_write(tensor_ptr, &region, keep);
     NslTensor::from_ptr_ref(tensor_ptr).write_scalar_from_f64(offset, value);
 }
 
@@ -1510,20 +1382,6 @@ pub extern "C" fn nsl_tensor_retain(tensor_ptr: i64) {
     }
 }
 
-/// Decrement refcount without freeing (paired with nsl_tensor_retain).
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_tensor_release(tensor_ptr: i64) {
-    if tensor_ptr == 0 { return; }
-    let tensor = NslTensor::from_ptr(tensor_ptr);
-    let prev = tensor.refcount.fetch_sub(1, Ordering::SeqCst);
-    if tensor_trace_on() {
-        crate::nsl_log!(INFO, "tensor-trace", 
-            "[tensor-trace] release t={:#x} data={:p} rc_pre={}",
-            tensor_ptr, tensor.data, prev
-        );
-    }
-}
-
 /// Free a HOST (device==0) tensor's data buffer, routing PINNED buffers
 /// (optimizer-state offload, P0.2) to `cuMemFreeHost` via the pinned
 /// registry. Everything else takes the plain heap free. Pinned buffers
@@ -1755,27 +1613,6 @@ pub extern "C" fn nsl_tensor_clone_traced(tensor_ptr: i64) -> i64 {
         });
     }
     out
-}
-
-/// Safe version of nsl_tensor_clone that returns the original i64 when the input
-/// is not a valid tensor pointer.
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_tensor_clone_if_valid(ptr: i64) -> i64 {
-    if ptr == 0 {
-        return 0;
-    }
-    if (ptr as u64) < 0x10000 {
-        return ptr;
-    }
-    if !(ptr as usize).is_multiple_of(8) {
-        return ptr;
-    }
-    let magic = unsafe { *(ptr as *const u32) };
-    if magic == TENSOR_MAGIC {
-        nsl_tensor_clone(ptr)
-    } else {
-        ptr
-    }
 }
 
 // === In-place mutation ops (NOT taped -- used outside grad blocks) ===
@@ -5087,154 +4924,6 @@ fn collect_params_recursive(base: usize, num_slots: usize, result: i64, depth: u
 }
 
 // ---------------------------------------------------------------------------
-// Slice assignment primitives (M19 data pipeline)
-// ---------------------------------------------------------------------------
-
-#[repr(C)]
-pub struct NslSliceDim {
-    pub is_scalar: u8,
-    pub start: i64,
-    pub end: i64,
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_tensor_set_element(
-    tensor_ptr: i64, indices_ptr: i64, num_indices: i64, value: f64,
-) {
-    let tensor = NslTensor::from_ptr(tensor_ptr);
-    refuse_host_write_to_device(tensor);
-    let ndim = tensor.ndim as usize;
-    let n = num_indices as usize;
-
-    if n != ndim {
-        crate::nsl_log!(ERROR, "nsl", "nsl: set_element: expected {} indices, got {}", ndim, n);
-        std::process::abort();
-    }
-
-    let strides = crate::cpu::get_strides_vec(tensor);
-    let mut offset: usize = 0;
-    let mut region = Vec::with_capacity(ndim);
-    for (d, &stride) in strides.iter().enumerate().take(ndim) {
-        let idx = unsafe { *(indices_ptr as *const i64).add(d) } as usize;
-        let dim_size = unsafe { *tensor.shape.add(d) } as usize;
-        if idx >= dim_size {
-            crate::nsl_log!(ERROR, "nsl", "nsl: set_element: index {} out of bounds for dim {} (size {})", idx, d, dim_size);
-            std::process::abort();
-        }
-        offset += idx * stride;
-        region.push((idx, idx + 1));
-    }
-
-    autodiff::record_index_write(tensor_ptr, &region, 0.0, 0);
-    NslTensor::from_ptr_ref(tensor_ptr).write_scalar_from_f64(offset, value);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_tensor_slice_assign(
-    target_ptr: i64, src_ptr: i64, dims_ptr: i64, num_dims: i64,
-) {
-    let target = NslTensor::from_ptr(target_ptr);
-    refuse_host_write_to_device(target);
-    let ndim = num_dims as usize;
-    if ndim != target.ndim as usize {
-        crate::nsl_log!(ERROR, "nsl", "nsl: slice_assign: expected {} dims, got {}",
-            target.ndim,
-            ndim,
-        );
-        std::process::abort();
-    }
-    let dims = unsafe { std::slice::from_raw_parts(dims_ptr as *const NslSliceDim, ndim) };
-    let target_strides = crate::cpu::get_strides_vec(target);
-    let target_shape = crate::cpu::get_shape_vec(target);
-
-    let src_cpu_ptr = if NslTensor::from_ptr(src_ptr).device > 0 {
-        nsl_tensor_to_device(src_ptr, 0)
-    } else {
-        src_ptr
-    };
-
-    let src_work_ptr = if NslTensor::from_ptr(src_cpu_ptr).is_contiguous() {
-        src_cpu_ptr
-    } else {
-        nsl_tensor_contiguous(src_cpu_ptr)
-    };
-    let src = NslTensor::from_ptr(src_work_ptr);
-
-    let normalize_index = |raw: i64, dim_size: usize, allow_endpoint: bool| -> usize {
-        let dim_i64 = dim_size as i64;
-        let normalized = if raw < 0 { dim_i64 + raw } else { raw };
-        let upper = if allow_endpoint { dim_i64 } else { dim_i64 - 1 };
-        if normalized < 0 || normalized > upper {
-            crate::nsl_log!(ERROR, "nsl", "nsl: slice_assign: index {} out of bounds for dim of size {}",
-                raw,
-                dim_size,
-            );
-            std::process::abort();
-        }
-        normalized as usize
-    };
-
-    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(ndim);
-    for d in 0..ndim {
-        let dim_size = target_shape[d] as usize;
-        if dims[d].is_scalar != 0 {
-            let idx = normalize_index(dims[d].start, dim_size, false);
-            ranges.push((idx, idx + 1));
-        } else {
-            let start = normalize_index(dims[d].start, dim_size, true);
-            let end = normalize_index(dims[d].end, dim_size, true);
-            ranges.push((start, end));
-        }
-    }
-
-    let selected_len: usize = ranges.iter().map(|(start, end)| end.saturating_sub(*start)).product();
-    if selected_len != src.len as usize {
-        crate::nsl_log!(ERROR, "nsl", "nsl: slice_assign: source length {} does not match target slice length {}",
-            src.len,
-            selected_len,
-        );
-        std::process::abort();
-    }
-
-    // The source is identified by the caller's handle: the CPU and
-    // row-major copies above are private scratch.
-    autodiff::record_index_write(target_ptr, &ranges, 0.0, src_ptr);
-    let target = NslTensor::from_ptr(target_ptr);
-    let src = NslTensor::from_ptr(src_work_ptr);
-
-    let mut src_flat = 0usize;
-
-    #[allow(clippy::too_many_arguments)]
-    fn recurse(
-        depth: usize, ndim: usize, ranges: &[(usize, usize)],
-        target: &NslTensor, src: &NslTensor, target_strides: &[usize],
-        target_offset: usize, src_flat: &mut usize,
-    ) {
-        if depth == ndim {
-            if *src_flat < src.len as usize {
-                let val = src.read_scalar_as_f64(*src_flat);
-                target.write_scalar_from_f64(target_offset, val);
-                *src_flat += 1;
-            }
-            return;
-        }
-        let (start, end) = ranges[depth];
-        for i in start..end {
-            recurse(depth + 1, ndim, ranges, target, src, target_strides, target_offset + i * target_strides[depth], src_flat);
-        }
-    }
-
-    recurse(0, ndim, &ranges, target, src, &target_strides, 0, &mut src_flat);
-
-    if src_work_ptr != src_cpu_ptr {
-        nsl_tensor_free(src_work_ptr);
-    }
-    if src_cpu_ptr != src_ptr {
-        nsl_tensor_free(src_cpu_ptr);
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Custom dtype pack/unpack conversion FFI
 // ---------------------------------------------------------------------------
 
@@ -5893,18 +5582,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_set_element() {
-        let shape = crate::list::nsl_list_new();
-        crate::list::nsl_list_push(shape, 2);
-        crate::list::nsl_list_push(shape, 3);
-        let t = nsl_tensor_zeros(shape);
-        let indices: [i64; 2] = [1, 2];
-        nsl_tensor_set_element(t, indices.as_ptr() as i64, 2, 42.0);
-        let tensor = NslTensor::from_ptr(t);
-        assert_eq!(unsafe { *tensor.data_f32().add(5) }, 42.0_f32);
-    }
-
     /// Gap I.3 (A+F): `nsl_tensor_zeros_f16_on` must return a tensor whose
     /// storage is actually f16 (dtype=2, element_size=2). Regression pin:
     /// the Tier C fused backward writes dq/dk/dv/dwq/dwk/dwv via
@@ -5956,92 +5633,6 @@ mod tests {
         let tensor = NslTensor::from_ptr(t);
         assert_eq!(tensor.data_owner, 0);
         nsl_tensor_free(t);
-    }
-
-    #[test]
-    fn test_slice_assign() {
-        let shape = crate::list::nsl_list_new();
-        crate::list::nsl_list_push(shape, 2);
-        crate::list::nsl_list_push(shape, 4);
-        let target = nsl_tensor_zeros(shape);
-
-        let src_shape = crate::list::nsl_list_new();
-        crate::list::nsl_list_push(src_shape, 3);
-        let src = nsl_tensor_zeros(src_shape);
-        let s = NslTensor::from_ptr(src);
-        unsafe {
-            *s.data_f32().add(0) = 10.0_f32;
-            *s.data_f32().add(1) = 20.0_f32;
-            *s.data_f32().add(2) = 30.0_f32;
-        }
-
-        let dims = [
-            NslSliceDim { is_scalar: 1, start: 0, end: 0 },
-            NslSliceDim { is_scalar: 0, start: 0, end: 3 },
-        ];
-        nsl_tensor_slice_assign(target, src, dims.as_ptr() as i64, 2);
-
-        let t = NslTensor::from_ptr(target);
-        assert_eq!(unsafe { *t.data_f32().add(0) }, 10.0_f32);
-        assert_eq!(unsafe { *t.data_f32().add(1) }, 20.0_f32);
-        assert_eq!(unsafe { *t.data_f32().add(2) }, 30.0_f32);
-        assert_eq!(unsafe { *t.data_f32().add(3) }, 0.0_f32);
-        assert_eq!(unsafe { *t.data_f32().add(4) }, 0.0_f32);
-    }
-
-    /// A slice write is on the tape. With `x = [[1, 2, 3], [4, 5, 6]]` and
-    /// `v = [0.5, -1]`: `t = x * 2`, `t[1, 0:2] = v * 3`,
-    /// `loss = sum(t * c)` for `c = x`'s values. PyTorch 2.15 (the same
-    /// program, `loss.backward()`): loss 91, dx = [[2, 4, 6], [0, 0, 12]]
-    /// (the overwritten elements get nothing), dv = [12, 15] (3 * c[1, 0:2]).
-    /// Unrecorded, dx was 2c everywhere and dv zero.
-    #[test]
-    fn slice_assign_routes_the_source_gradient() {
-        let mk = |rows: i64, cols: i64, vals: &[f64]| {
-            let shape = crate::list::nsl_list_new();
-            crate::list::nsl_list_push(shape, rows);
-            crate::list::nsl_list_push(shape, cols);
-            let p = creation::tensor_from_shape_list_f64(shape, 0.0);
-            crate::list::nsl_list_free(shape);
-            let t = NslTensor::from_ptr_ref(p);
-            for (i, v) in vals.iter().enumerate() {
-                t.write_scalar_from_f64(i, *v);
-            }
-            p
-        };
-        let values = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
-        let x = mk(2, 3, &values);
-        let c = mk(2, 3, &values);
-        let v = make_f64_tensor(&[0.5, -1.0]);
-        let params = crate::list::nsl_list_new();
-        crate::list::nsl_list_push(params, x);
-        crate::list::nsl_list_push(params, v);
-        crate::autodiff::nsl_tape_start(params);
-        let t = nsl_tensor_mul_scalar(x, 2.0, 0);
-        let s = nsl_tensor_mul_scalar(v, 3.0, 0);
-        let dims = [
-            NslSliceDim { is_scalar: 1, start: 1, end: 0 },
-            NslSliceDim { is_scalar: 0, start: 0, end: 2 },
-        ];
-        nsl_tensor_slice_assign(t, s, dims.as_ptr() as i64, 2);
-        let tc = nsl_tensor_mul(t, c, 0);
-        let loss = nsl_tensor_sum(tc);
-        assert_eq!(nsl_tensor_item(loss), 91.0);
-        let grads = crate::autodiff::nsl_tape_backward(loss, params);
-        crate::autodiff::nsl_tape_stop();
-        let read = |p: i64| {
-            let t = NslTensor::from_ptr_ref(p);
-            (0..t.len as usize).map(|i| t.read_scalar_as_f64(i)).collect::<Vec<f64>>()
-        };
-        let gx = crate::list::nsl_list_get(grads, 0);
-        let gv = crate::list::nsl_list_get(grads, 1);
-        assert_eq!(read(gx), vec![2.0, 4.0, 6.0, 0.0, 0.0, 12.0], "dloss/dx");
-        assert_eq!(read(gv), vec![12.0, 15.0], "dloss/dv");
-        for p in [gx, gv, loss, tc, s, t, v, c, x] {
-            nsl_tensor_free(p);
-        }
-        crate::list::nsl_list_free(grads);
-        crate::list::nsl_list_free(params);
     }
 
     #[test]
@@ -6928,43 +6519,6 @@ mod tests {
 // Training diagnostics (temporary — remove after flat-loss bug is resolved)
 // ---------------------------------------------------------------------------
 
-/// Debug: print gradient and parameter norms for the first N params.
-/// Called from codegen before the optimizer step loop.
-/// param_list, grads_list: NslList of tensor pointers. step: current global step.
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_debug_train_step(
-    param_list: i64,
-    grads_list: i64,
-    step: i64,
-) {
-    let n_params = crate::list::nsl_list_len(param_list);
-    let n_grads = crate::list::nsl_list_len(grads_list);
-    if step != 0 { return; } // only print on first step
-
-    crate::nsl_log!(INFO, "debug", "[debug] step={} params={} grads={}", step, n_params, n_grads);
-
-    let show = n_params.min(n_grads);
-    for i in 0..show {
-        let p_ptr = crate::list::nsl_list_get(param_list, i);
-        let g_ptr = crate::list::nsl_list_get(grads_list, i);
-
-        let p = NslTensor::from_ptr(p_ptr);
-        let g = NslTensor::from_ptr(g_ptr);
-
-        let p_norm = tensor_l2_norm(p);
-        let g_norm = tensor_l2_norm(g);
-        let p_device = p.device;
-        let g_device = g.device;
-        let p_len = p.len;
-        let g_len = g.len;
-
-        crate::nsl_log!(INFO, "tensor", 
-            "  [{}] param: len={} dev={} norm={:.6}  grad: len={} dev={} norm={:.6}",
-            i, p_len, p_device, p_norm, g_len, g_device, g_norm,
-        );
-    }
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_l2_norm(t: i64) -> f64 {
     let tensor = NslTensor::from_ptr(t);
@@ -7072,24 +6626,6 @@ pub extern "C" fn nsl_gpu_get_alloc_surface() -> u8 {
     {
         0
     }
-}
-
-/// A1: set the stable `(op_id, tensor_id)` allocation identity for
-/// subsequent GPU allocations (arena / CUDA-graph attribution hook). No-op
-/// in non-CUDA builds.
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_gpu_set_alloc_identity(op_id: u32, tensor_id: u64) {
-    #[cfg(feature = "cuda")]
-    crate::cuda::caching_allocator::set_alloc_identity(op_id, tensor_id);
-    #[cfg(not(feature = "cuda"))]
-    let _ = (op_id, tensor_id);
-}
-
-/// A1: clear the allocation identity set by `nsl_gpu_set_alloc_identity`.
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_gpu_clear_alloc_identity() {
-    #[cfg(feature = "cuda")]
-    crate::cuda::caching_allocator::clear_alloc_identity();
 }
 
 /// A1: global peak allocated device bytes across every surface and every
@@ -7341,7 +6877,6 @@ pub extern "C" fn nsl_debug_gpu_mem(step: i64) {
                         ("external_direct_bytes", crate::events::u(ext.direct_bytes as u64)),
                         ("external_persistent_bytes", crate::events::u(ext.persistent_bytes as u64)),
                         ("external_count", crate::events::u(ext.total_count as u64)),
-                        ("external_identified", crate::events::u(ext.identified_count as u64)),
                         ("deferred_free_pending", crate::events::u(pending as u64)),
                     ],
                 );
@@ -7381,16 +6916,15 @@ pub extern "C" fn nsl_debug_gpu_mem(step: i64) {
             }
             crate::nsl_log!(INFO, "tensor", "{}", surface_line);
             // A1: external (non-pooled) allocation breakdown — async /
-            // direct-device / identity coverage. Only when any exist.
+            // direct-device. Only when any exist.
             if ext.total_count > 0 {
                 crate::nsl_log!(INFO, "gpu-mem", 
                     "[gpu-mem]    external: async={}MB direct={}MB persistent={}MB \
-                     ({} allocs, {} with op/tensor identity)",
+                     ({} allocs)",
                     ext.async_bytes / (1024 * 1024),
                     ext.direct_bytes / (1024 * 1024),
                     ext.persistent_bytes / (1024 * 1024),
                     ext.total_count,
-                    ext.identified_count,
                 );
             }
             // p3-remainder: raw `alloc_device` buffers (CSHA backward saves,
@@ -7423,20 +6957,10 @@ mod alloc_surface_ffi_tests {
         super::nsl_gpu_set_alloc_surface(0);
     }
 
-    /// A1: identity setter/clearer round-trips through the thread-local and
-    /// the numeric getters return sane values without panicking (they lock
+    /// A1: the numeric getters return sane values without panicking (they lock
     /// the global allocator and read — safe with no GPU present).
     #[test]
-    fn alloc_identity_and_numeric_getters() {
-        super::nsl_gpu_set_alloc_identity(7, 99);
-        let (op, ten) = crate::cuda::caching_allocator::get_alloc_identity();
-        assert_eq!(op, Some(7));
-        assert_eq!(ten, Some(99));
-        super::nsl_gpu_clear_alloc_identity();
-        let (op, ten) = crate::cuda::caching_allocator::get_alloc_identity();
-        assert_eq!(op, None);
-        assert_eq!(ten, None);
-
+    fn allocator_numeric_getters() {
         // Getters are non-negative and never panic (empty global allocator).
         assert!(super::nsl_gpu_peak_allocated_bytes() >= 0);
         assert!(super::nsl_gpu_cumulative_alloc_count() >= 0);

@@ -447,11 +447,8 @@ impl Compiler<'_> {
                     .store(MemFlagsData::trusted(), slot_val, closure_ptr, offset);
             }
 
-            // NOTE: nsl_closure_free is now implemented in the runtime (memory.rs).
-            // Closures are freed when the scope containing them ends, via the
-            // scope-teardown logic in nsl_tensor_scope_end. For closures that escape
-            // their defining scope (returned from functions), the caller is responsible
-            // for calling nsl_closure_free.
+            // Nothing frees a closure: it lives until the program exits, so one
+            // built in a loop costs `16 + 8 * captures` bytes per iteration.
 
             // Record how many captures this closure has (keyed by a sentinel -- caller will
             // transfer this to the variable that receives the closure result).

@@ -1132,7 +1132,7 @@ pub const EVENT_SCHEMAS: &[EventSchema] = &[
             "cache_hits", "cache_misses", "splits", "coalesces", "surfaces",
             "external_async_bytes", "external_direct_bytes",
             "external_persistent_bytes", "external_count",
-            "external_identified", "deferred_free_pending",
+            "deferred_free_pending",
         ],
     },
 ];

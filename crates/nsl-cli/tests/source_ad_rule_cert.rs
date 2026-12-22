@@ -1594,11 +1594,7 @@ fn tape_claim_problems(name: &str, recorded: &BTreeSet<String>) -> Vec<String> {
                  no {op} (it recorded {recorded:?})"
             ));
         }
-        if matches!(
-            status,
-            TapeCertStatus::GpuOnly(_) | TapeCertStatus::Unreachable(_)
-        ) && recorded.contains(op)
-        {
+        if matches!(status, TapeCertStatus::GpuOnly(_)) && recorded.contains(op) {
             problems.push(format!(
                 "Tape: the tape run recorded {op}, which tape_cert_status calls {status:?}"
             ));

@@ -1366,7 +1366,8 @@ pub(crate) struct RunArgs {
         #[arg(long)]
         pub(crate) training_reference: bool,
 
-        /// M45: Enable tensor operation tracing (writes .nsl.trace binary)
+        /// Record every tensor operation to `trace.nsltrace` for `nsl debug`, and
+        /// warn at the first NaN/Inf
         #[arg(long)]
         pub(crate) trace_ops: bool,
 

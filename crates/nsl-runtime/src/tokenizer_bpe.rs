@@ -47,7 +47,6 @@
 //!   byte is unrepresentable merely because the training corpus lacked it.
 //!   Un-seeded, a byte absent from training is silently dropped at encode time.
 
-use std::collections::HashMap;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -593,34 +592,6 @@ pub fn train_from_file(path: &str, spec: &TrainSpec) -> Result<Tokenizer, String
     assemble(&trained, spec)
 }
 
-/// Build a tokenizer whose ids are byte values, with a decoder attached.
-pub fn byte_level_identity() -> Tokenizer {
-    let mut vocab: ahash::AHashMap<String, u32> = ahash::AHashMap::new();
-    let mut chars: Vec<char> = ByteLevel::alphabet().into_iter().collect();
-    chars.sort_unstable();
-    for (id, c) in chars.into_iter().enumerate() {
-        vocab.insert(c.to_string(), id as u32);
-    }
-    let model = BPE::builder()
-        .vocab_and_merges(vocab, Vec::new())
-        .build()
-        .expect("byte alphabet is a valid BPE model");
-    let mut tokenizer = Tokenizer::new(tokenizers::ModelWrapper::BPE(model));
-    tokenizer.with_pre_tokenizer(Some(PreTokenizerKind::Line.pre_tokenizer()));
-    tokenizer.with_decoder(Some(DecoderWrapper::ByteLevel(ByteLevel::default())));
-    tokenizer
-}
-
-/// Number of distinct byte-level characters the vocabulary covers. A tokenizer
-/// missing any of the 256 silently drops those bytes at encode time.
-pub fn byte_coverage(tokenizer: &Tokenizer) -> usize {
-    let vocab: HashMap<String, u32> = tokenizer.get_vocab(true).into_iter().collect();
-    ByteLevel::alphabet()
-        .into_iter()
-        .filter(|c| vocab.contains_key(&c.to_string()))
-        .count()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,7 +662,9 @@ fn backward(self, g: Tensor) -> Tensor:
             transition: 400,
             ..TrainSpec::default()
         });
-        assert_eq!(byte_coverage(&tok), 256);
+        let vocab = tok.get_vocab(true);
+        let missing = ByteLevel::alphabet().into_iter().filter(|c| !vocab.contains_key(&c.to_string())).count();
+        assert_eq!(missing, 0);
 
         let exotic = "\u{1F600}\u{0}\u{7f}\u{80}";
         let enc = tok.encode(exotic, false).expect("encode");

@@ -2225,6 +2225,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Codebase audit (2026-12): the runtime half. -->
+- **`nsl run --trace-ops` records a trace again, and `nsl debug` reads it.** Nothing started the recorder, so a traced run recorded nothing, wrote no file and never warned.
+  - A traced run now writes `trace.nsltrace` when the program ends, and warns at the first operation whose output is NaN or infinite. What follows is mostly its consequence, so it is not repeated.
+  - `nsl debug trace.nsltrace --find-nan` names the operation (`div`) where it printed a number. `--diff` reports a trace that went NaN where the other did not; it called the two identical.
+
 - **Weight streaming: the first prefetch into a new arena slot no longer races the kernels of the memory's previous owner.**
   - Under `--weight-stream --stream-arena --stream-prefetch`, the backward's first prefetch fills an arena slot allocated on the spot. `alloc_managed` hands out a caching-allocator block that the compute stream freed, and that block's previous owner may still have kernels queued. That is safe for compute-stream work, which runs after them, but the prefetch's HtoD runs on the non-blocking transfer stream.
   - Whenever the device ran behind the host, the queued kernels wrote their activations over the freshly prefetched weights. The layer then trained on those values: after one optimizer step its `norm_f` held values near -1.9 to 2.7 where the synchronous run had 1.0 ± 0.002, and the loss diverged from the third micro-step.
@@ -4624,6 +4629,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   fields.
 
 ### Removed
+
+<!-- Codebase audit (2026-12): the runtime half. -->
+- **Runtime functions that nothing could call: about 15,700 lines of `nsl-runtime` and 91 rows of the runtime ABI (702 to 611).**
+  - Each was unreachable from all three callers a runtime function has: code the compiler emits, the C API, and the `nsl` binary. Their own unit tests were the only users.
+  - Whole modules: the GPTQ quantizer and the round-to-nearest packer named AWQ, the KV-cache block quantizers, the elastic / fault-tolerance and sharded-data modules, the multimodal and `vmap` functions, the ring-attention simulation, the draft-tree and lookahead decoders, the request scheduler behind a serve block (a serve block answers one sequence at a time, as before), the runtime grammar stepper, and the backward-context slot table.
+  - Also the tape's `Checkpoint` operation, the fused FP8 dequantize kernels, and the allocator's per-allocation op and tensor ids, which nothing set.
+  - No NSL program and no C API symbol changes. A program that asked for one of these by decorator was already refused or warned, and still is; `@context_parallel` with a ring of 2 or more now says ring attention is not implemented instead of pointing at the simulation.
+  - The code is in the history at `968e394`.
 
 - **CEP.**
   - `cep_importance::{head_frobenius, weight_l1, score_head, score_ffn}`, `cep_slice::ffn_survivors_by_magnitude`, and the test `cep_g18_e2e_binary_claim`.

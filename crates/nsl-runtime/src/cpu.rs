@@ -615,117 +615,6 @@ pub extern "C" fn nsl_fused_elementwise_1(
     }
 }
 
-/// Fused matmul + epilogue: matmul(A, B) then apply bias+activation in one pass.
-/// Eliminates the intermediate matmul result tensor and the bias-add tensor.
-///
-/// `epilogue_ops` is an NslList of op codes to apply after each output element.
-/// `bias_ptr` is 0 if no bias (pure matmul + activation).
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_fused_matmul_epilogue(
-    a_ptr: i64,
-    b_ptr: i64,
-    bias_ptr: i64,
-    epilogue_ops_ptr: i64,
-    num_epilogue_ops: i64,
-) -> i64 {
-    let a = NslTensor::from_ptr_ref(a_ptr);
-    let b = NslTensor::from_ptr_ref(b_ptr);
-
-    let epilogue_ops: Vec<i64> = if num_epilogue_ops > 0 && epilogue_ops_ptr != 0 {
-        let list = crate::list::NslList::from_ptr(epilogue_ops_ptr);
-        (0..num_epilogue_ops as usize)
-            .map(|i| unsafe { *list.data.add(i) })
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    // The fused loop below reads `a` [M,K], `b` [K,N] and `bias` [N] as flat
-    // host f32 arrays. It used to do so whatever the tensors were: a device
-    // pointer, an f64 buffer, a strided view or a batched (3D+) operand was
-    // misread, and a K mismatch read past `b`. Anything the loop cannot read
-    // correctly runs as matmul, bias add and the epilogue ops unfused.
-    let f32_host_2d = |t: &NslTensor| t.ndim == 2 && t.device == 0 && t.dtype == crate::tensor::DTYPE_F32 && t.is_contiguous();
-    let bias_ok = bias_ptr == 0 || {
-        let bt = NslTensor::from_ptr_ref(bias_ptr);
-        bt.device == 0 && bt.dtype == crate::tensor::DTYPE_F32 && bt.is_contiguous() && bt.ndim == 1 && b.ndim >= 1
-            && bt.len == unsafe { *b.shape.add(b.ndim as usize - 1) }
-    };
-    if !(f32_host_2d(a) && f32_host_2d(b) && bias_ok && unsafe { *a.shape.add(1) == *b.shape }) {
-        let product = crate::tensor::nsl_tensor_matmul(a_ptr, b_ptr, 0);
-        let biased = if bias_ptr != 0 {
-            let r = crate::tensor::nsl_tensor_add(product, bias_ptr, 0);
-            crate::tensor::nsl_tensor_free(product);
-            r
-        } else {
-            product
-        };
-        let out = fused_chain_unfused(biased, None, &epilogue_ops);
-        crate::tensor::nsl_tensor_free(biased);
-        return out;
-    }
-
-    let m = unsafe { *a.shape } as usize;
-    let k = unsafe { *a.shape.add(1) } as usize;
-    let n = unsafe { *b.shape.add(1) } as usize;
-
-    let has_bias = bias_ptr != 0;
-    let bias_data: *const f32 = if has_bias {
-        let bt = NslTensor::from_ptr_ref(bias_ptr);
-        bt.data as *const f32
-    } else {
-        std::ptr::null()
-    };
-
-    // Output shape: [M, N]
-    let out_shape = checked_alloc(2 * std::mem::size_of::<i64>()) as *mut i64;
-    unsafe {
-        *out_shape.add(0) = m as i64;
-        *out_shape.add(1) = n as i64;
-    }
-    let out_strides = NslTensor::compute_strides(out_shape, 2);
-    let out_len = (m * n) as i64;
-
-    // f32 path (most common for training)
-    let buf = checked_alloc_zeroed(m * n * std::mem::size_of::<f32>()) as *mut f32;
-
-    // Tiled matmul with fused epilogue
-    let a_data = a.data as *const f32;
-    let b_data = b.data as *const f32;
-
-    for i in 0..m {
-        for j in 0..n {
-            let mut acc = 0.0_f32;
-            for kk in 0..k {
-                acc += unsafe { *a_data.add(i * k + kk) * *b_data.add(kk * n + j) };
-            }
-
-            // Fused epilogue: bias then activation, all in registers
-            if has_bias {
-                acc += unsafe { *bias_data.add(j) };
-            }
-            for &op in &epilogue_ops {
-                acc = apply_fused_op_f32(op, acc, 0.0);
-            }
-
-            unsafe { *buf.add(i * n + j) = acc };
-        }
-    }
-
-    let result = Box::new(NslTensor::new(
-        buf as *mut c_void,
-        out_shape,
-        out_strides,
-        2,
-        out_len,
-        0,
-        1,
-        1,
-        0,
-    ));
-    NslTensor::publish(result)
-}
-
 // ---------------------------------------------------------------------------
 // Cache-tiled matrix multiply
 // ---------------------------------------------------------------------------
@@ -1056,8 +945,7 @@ mod matmul_tests {
     }
 }
 
-/// The fused CPU kernels (`nsl_fused_elementwise_{1,2}`,
-/// `nsl_fused_matmul_epilogue`) read their operands as flat host arrays.
+/// The fused CPU kernels (`nsl_fused_elementwise_{1,2}`) read their operands as flat host arrays.
 /// Whenever that would misread memory they now run the chain through the
 /// unfused ops, and those are the reference here: the fallback must produce
 /// exactly the unfused result (same tag, shape and bytes). Each case below
@@ -1190,49 +1078,4 @@ mod fused_guard_tests {
         nsl_tensor_free(b);
     }
 
-    /// f64 operands were read as f32 by the epilogue loop.
-    #[test]
-    fn a_non_f32_matmul_epilogue_runs_unfused() {
-        let a = filled(&[2, 3], DTYPE_F64, vals);
-        let b = filled(&[3, 4], DTYPE_F64, |i| vals(i + 11));
-        let bias = filled(&[4], DTYPE_F64, |i| 0.5 - i as f64);
-        let l = ops(&[FUSED_OP_RELU]);
-        let got = nsl_fused_matmul_epilogue(a, b, bias, l, 1);
-        nsl_list_free(l);
-        let m = nsl_tensor_matmul(a, b, 0);
-        let s = nsl_tensor_add(m, bias, 0);
-        let want = nsl_tensor_relu(s);
-        assert_eq!(contents(got), contents(want));
-        for t in [got, want, s, m, bias, b, a] {
-            nsl_tensor_free(t);
-        }
-    }
-
-    /// The f32 fast paths are unchanged: same-shape contiguous f32 operands
-    /// still run the fused loops.
-    #[test]
-    fn the_f32_fast_paths_still_fuse() {
-        let a = filled(&[6], DTYPE_F32, vals);
-        let b = filled(&[6], DTYPE_F32, |i| vals(i + 3));
-        let got = fused2(a, b, &[FUSED_OP_SUB, FUSED_OP_TANH]);
-        let (dtype, shape, bits) = contents(got);
-        assert_eq!((dtype, shape), (DTYPE_F32, vec![6]));
-        for (i, &g) in bits.iter().enumerate() {
-            let want = (vals(i) as f32 - vals(i + 3) as f32).tanh();
-            assert_eq!(f32::from_bits(g as u32), want, "element {i}");
-        }
-        let a2 = filled(&[2, 3], DTYPE_F32, vals);
-        let b2 = filled(&[3, 2], DTYPE_F32, |i| vals(i + 5));
-        let got2 = nsl_fused_matmul_epilogue(a2, b2, 0, 0, 0);
-        let want2 = nsl_tensor_matmul(a2, b2, 0);
-        let ((dg, sg, bg), (dw, sw, bw)) = (contents(got2), contents(want2));
-        assert_eq!((dg, sg), (dw, sw));
-        for (g, w) in bg.iter().zip(&bw) {
-            let (g, w) = (f32::from_bits(*g as u32), f32::from_bits(*w as u32));
-            assert!((g - w).abs() <= 1e-5 * w.abs().max(1.0), "{g} vs {w}");
-        }
-        for t in [got, got2, want2, a, b, a2, b2] {
-            nsl_tensor_free(t);
-        }
-    }
 }

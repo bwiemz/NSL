@@ -474,7 +474,6 @@ crates/nsl-runtime/src/attention_tc.rs	tc_backward_layout_times	diagnostic	diagn
 crates/nsl-runtime/src/attention_tc.rs	tc_forward_matches_f64_reference	gpu	requires a CUDA GPU; run with --features cuda -- --ignored
 crates/nsl-runtime/src/c_api/mod.rs	zz_tensor_to_desc_null_child	helper	child process — driven by nsl_tensor_to_desc_null_ptr_does_not_deref
 crates/nsl-runtime/src/cuda/storage_kernels.rs	swiglu_kernel_timing	diagnostic	diagnostic: times the fused SwiGLU kernels on the GPU
-crates/nsl-runtime/src/data/gds.rs	mmap_fallback_h2d_copies_bytes_to_device	gpu	requires CUDA GPU
 crates/nsl-runtime/src/fase_step.rs	unaligned_parameter_lengths_are_numerically_correct	gpu	requires CUDA GPU
 crates/nsl-runtime/src/fase_step.rs	flat_grid_multi_adamw_step_at_coder50m_shapes	gpu	requires CUDA GPU
 crates/nsl-runtime/src/fase_step.rs	the_gpu_launches_with_a_bf16_first_moment_match_the_cpu_twin	gpu	requires CUDA GPU
@@ -518,12 +517,8 @@ crates/nsl-runtime/tests/dlpack_unsupported_dtype_refusal.rs	zz_dlpack_refusal_c
 crates/nsl-runtime/tests/embedding_iota_positions_gpu.rs	repeat_arange_gather_uploads_nothing	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/embedding_iota_positions_gpu.rs	longer_prefixes_grow_the_device_positions	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/embedding_iota_positions_gpu.rs	other_index_vectors_gather_what_they_name	gpu	requires CUDA GPU
-crates/nsl-runtime/tests/fp8_dispatcher.rs	cuda_feature_required	cpu-stub	FP8 dispatcher tests require the cuda feature + sm_89+
 crates/nsl-runtime/tests/fp8_gpu_device_guard.rs	fp8_cast_of_a_gpu_tensor_matches_the_cpu_run	gpu	requires CUDA GPU
-crates/nsl-runtime/tests/fp8_gpu_device_guard.rs	fp8_scale_probes_of_gpu_tensors_match_the_cpu_run	gpu	requires CUDA GPU
-crates/nsl-runtime/tests/fp8_gpu_device_guard.rs	fp8_e5m2_backward_with_gpu_view_operands_matches_the_cpu_run	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/fp8_gpu_device_guard.rs	tape_fp8_training_backward_on_gpu_matches_the_cpu_run	gpu	requires CUDA GPU
-crates/nsl-runtime/tests/fp8_gpu_device_guard.rs	block_quantizers_on_gpu_tensors_match_the_cpu_run	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/fused_ew_fallback.rs	gpu_fast_path_matches_hand_sequenced_and_counts	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/gpu_dtype_refusal.rs	both_producers_yield_a_real_device_resident_bf16_tensor	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/gpu_dtype_refusal.rs	contiguous_refuses_a_transposed_f16_device_view	gpu	requires CUDA GPU; re-execs this test binary to observe the abort
@@ -625,7 +620,6 @@ crates/nsl-runtime/tests/precision_cast_gpu_dispatch.rs	gpu_to_bf16_size_sweep	g
 crates/nsl-runtime/tests/precision_cast_gpu_dispatch.rs	gpu_to_f32_same_dtype_is_copy	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/precision_cast_gpu_dispatch.rs	gpu_moment_envelope_fp16_round_trip	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/quantize_gpu_device.rs	qtensor_quantize_stages_a_gpu_tensor_and_reads_a_gpu_view_through_its_strides	gpu	requires CUDA GPU
-crates/nsl-runtime/tests/quantize_gpu_device.rs	the_4bit_packers_stage_a_gpu_view	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/rmsnorm_backward_fused_gpu.rs	the_fused_backward_is_both_kernels_bit_for_bit_on_tails	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/rmsnorm_backward_fused_gpu.rs	the_fused_backward_is_both_kernels_bit_for_bit_at_the_recipe_shapes	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/rmsnorm_backward_fused_gpu.rs	rmsnorm_backward_kernel_times	diagnostic	diagnostic: run under nsys
@@ -649,8 +643,5 @@ crates/nsl-runtime/tests/transfer_preserves_dtype_gpu.rs	a_transposed_f32_device
 crates/nsl-runtime/tests/transfer_preserves_dtype_gpu.rs	an_f64_upload_is_refused	gpu	requires CUDA GPU (re-execs this binary)
 crates/nsl-runtime/tests/wgrad_accum_fused.rs	fused_wgrad_matches_decomposed_chain_and_cpu	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/wgrad_accum_fused.rs	fused_wgrad_comparison_is_sensitive	gpu	requires CUDA GPU
-crates/nsl-runtime/tests/zero_grad_gpu.rs	gpu_dst_gpu_src_accumulate_matches_cpu_reference	gpu	requires CUDA GPU
-crates/nsl-runtime/tests/zero_grad_gpu.rs	gpu_dst_cpu_f64_src_accumulate	gpu	requires CUDA GPU
-crates/nsl-runtime/tests/zero_grad_gpu.rs	cpu_f64_dst_gpu_f32_src_accumulate	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/zero_grad_gpu.rs	grad_zero_gpu_clears_buffer	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/zero_grad_gpu.rs	zero_reduce_grads_refuses_gpu_tensor_without_cuda_aware_backend	gpu	requires CUDA GPU

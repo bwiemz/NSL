@@ -7,9 +7,7 @@
 //! transition table but a valid-token BITSET derived from it:
 //! `[num_states]` rows of `ceil(vocab / 8)` bytes, where bit
 //! `(state, token)` is 1 iff the DFA has a live (non-REJECT)
-//! transition from `state` on `token` -- the same predicate the
-//! runtime's `nsl_cfie_grammar_transition` host simulator answers with
-//! `!= -1`.  Bit order matches the sampler's mask hook in
+//! transition from `state` on `token`.  Bit order matches the sampler's mask hook in
 //! `cfie_sample_ptx`: byte `state * row_bytes + token / 8`, bit
 //! `token & 7` (LSB first).
 //!
@@ -129,10 +127,8 @@ mod tests {
 
     #[test]
     fn bit_set_exactly_where_transition_table_accepts() {
-        // Round-trip against the runtime FFI's semantics: the runtime's
-        // nsl_cfie_grammar_transition returns -1 exactly when the table
-        // cell is the REJECT sentinel -- the same predicate is_valid()
-        // answers here.
+        // A bit is set exactly when the table cell is not the REJECT
+        // sentinel, which is what is_valid() answers.
         let dfa = sequence_dfa(&[5, 7, 3], 10);
         let bytes = mask_bytes(&dfa);
         let row = mask_row_bytes(&dfa);

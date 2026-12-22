@@ -196,6 +196,12 @@ tests that are *not* part of the green-build contract (see README → Benchmarks
   could construct a value of the type. A `Sparse<...>` annotation and the
   `@layout` decorator are refused with the tag. The weight-aware sparsity
   report (`--weights`, `--sparse-threshold`) stays.
+- **Runtime library routines no program could reach** (GPTQ and the packer
+  named AWQ, the KV-cache block quantizers, the elastic / fault-tolerance and
+  sharded-data modules, the multimodal and `vmap` runtime functions, the ring
+  attention simulation, the draft-tree and lookahead decoders, the request
+  scheduler) — **Removed** in 2026-12: neither the compiler, the C API nor the
+  `nsl` binary called them. They are in the history at `968e394`.
 - **Distributed** — tensor / pipeline / context parallelism, MoE serving.
 - **Inference serving** — speculative decoding, paged KV, disaggregated serving.
 - **Non-CUDA GPU backends** (M47: AMDGPU/ROCm, Metal, WGSL/WebGPU KIR printers)

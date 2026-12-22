@@ -1572,32 +1572,9 @@ impl Compiler<'_> {
 
             // M34: `@context_parallel` decorator (ring attention).
             //
-            // History: v2.19 fixed the multi-model lookup; v2.20 generalized
-            // the helper; v2.21 fixed the F64/I64 scale mismatch; v2.22
-            // deleted the buggy ring-attention FFI chain (bugs #2/#3) and
-            // fell everything through to naive attention with a blanket
-            // "M34 in progress" warning.
-            //
-            // M34 v1 (this cycle): the runtime layer at
-            // `crates/nsl-runtime/src/context_parallel/` now composes
-            // partition → online-softmax → gather end-to-end in
-            // `run_ring_attention_full` with matrix regression tests
-            // (2/4/8-way ring, causal + non-causal, 3/6/8/16-token
-            // sequences). What's still deferred is the multi-device
-            // send/recv (NCCL / IPC / process coordination) that would
-            // give the ring wall-clock benefit — until that lands, single
-            // node = naive attention wall-clock, and there's no point
-            // rewiring codegen against a runtime FFI whose distribution
-            // slots would all be no-ops.
-            //
-            // Warning policy:
-            //   ring_size == 1: SEMANTIC IDENTITY — no warning. The user
-            //     explicitly asked for a 1-rank ring, which is just
-            //     attention. The decorator carries planning intent but
-            //     doesn't need to nag at compile time.
-            //   ring_size >= 2: emit a warning that names the real gap —
-            //     "multi-device distribution deferred" — so users know the
-            //     forward is correct but not sharded across GPUs.
+            // There is no ring: a program runs on one device and this call
+            // falls through to the naive attention path. `ring_size == 1` is
+            // plain attention, so only a larger ring warns.
             let cp_config = crate::moe::resolve_decorator_config_for_call_site(
                 self.current_method_model_name.as_deref(),
                 &self.features.context_parallel_configs,
@@ -1608,17 +1585,10 @@ impl Compiler<'_> {
                 && cp_info.ring_size >= 2
             {
                 nsl_log::nsl_log!(WARN, "nsl", 
-                    "[nsl] warning: @context_parallel(ring_size={}) — single-device ring math is verified in the runtime (crates/nsl-runtime/src/context_parallel/attention.rs::run_ring_attention_full), but multi-device distribution (send/recv, NCCL) is deferred; forward runs correctly on this device without sharding K/V across ranks.",
+                    "[nsl] warning: @context_parallel(ring_size={}) — ring attention is not implemented: there is no multi-device distribution (send/recv, NCCL). The forward runs on this device without sharding K/V across ranks.",
                     cp_info.ring_size
                 );
             }
-            // Fall through to the naive path below either way. Do NOT
-            // emit any ring-attention FFI chain — none exists at the
-            // runtime FFI boundary yet (the v2.22-era stubs were
-            // deleted in M34 v1). When real distribution lands, the
-            // fresh FFI shape gets wired in here and this branch
-            // stops falling through.
-
             // Naive path: softmax(apply_causal_mask((Q @ K.T) * scale)) @ V,
             // on K/V expanded to Q's head count when they are grouped (the
             // expansion is recorded on a live tape like the ops `nsl.nn.gqa`
@@ -2867,14 +2837,13 @@ impl Compiler<'_> {
         if func_name == "generate" {
             let Some(serve_gen) = self.bus.cfie_serve_gen() else {
                 // OUTSIDE a CFIE serve context there is no bound model to
-                // drive.  Refuse cleanly rather than enqueue into the dead
-                // M29 `nsl_serve_enqueue` path (the pre-Cycle-11 bug that
-                // passed the model handle as `prompt_len`).
+                // drive.  Refuse cleanly: the request queue it once fell
+                // back to had no engine behind it.
                 return Err(CodegenError::new(
                     "generate() is only supported inside a CFIE-active serve \
                      block (its model is bound at serve init from --weights / \
                      the serve `weights:` key). Add CFIE serve config (e.g. \
-                     `kv_layout: \"static\"`) or use the runtime serve loop.",
+                     `kv_layout: \"static\"`).",
                 ));
             };
             if let Some(why) = serve_gen.refusal.as_deref() {

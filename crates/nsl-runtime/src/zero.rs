@@ -30,22 +30,6 @@ impl ZeROStage {
     }
 }
 
-/// Partition parameters across data-parallel ranks using round-robin.
-/// Returns a vec of vec where `partitions[rank]` contains the parameter indices
-/// assigned to that rank.
-///
-/// Index-blind fallback: with real models the parameter BYTE sizes span four
-/// orders of magnitude (embedding vs bias), so round-robin can pile the heavy
-/// tensors onto one rank — prefer [`partition_params_balanced`], which the
-/// codegen-emitted `nsl_zero_partition_bytes` uses.
-pub fn partition_params(num_params: usize, world_size: usize) -> Vec<Vec<usize>> {
-    let mut partitions = vec![Vec::new(); world_size];
-    for i in 0..num_params {
-        partitions[i % world_size].push(i);
-    }
-    partitions
-}
-
 /// P4 item 13: BYTE-BALANCED ownership. Greedy LPT (longest-processing-time):
 /// visit params by (bytes DESC, index ASC) and assign each to the currently
 /// lightest rank (ties → lowest rank). Classic bound: max rank load ≤ 4/3 of
@@ -234,7 +218,8 @@ struct ZeROContext {
     stage: ZeROStage,
     rank: usize,
     world_size: usize,
-    /// Which parameter indices this rank owns (populated by nsl_zero_partition).
+    /// Which parameter indices this rank owns (populated by
+    /// `nsl_zero_partition_bytes`).
     owned_params: Vec<usize>,
     /// P4 item 13: param index → owning rank, for EVERY param. The broadcast
     /// root in `nsl_zero_sync_params` MUST come from here (not `i % ws`) so
@@ -477,35 +462,6 @@ pub extern "C" fn nsl_zero_init(stage: i64, world_size: i64) -> i64 {
         host_backend,
     });
     0
-}
-
-/// Partition parameters for ZeRO. Uses round-robin partitioning (index-blind
-/// fallback — codegen emits `nsl_zero_partition_bytes` instead).
-/// Returns the number of parameters this rank owns, or -1 on error.
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_zero_partition(num_params: i64) -> i64 {
-    let mut guard = ZERO_CTX.lock().unwrap();
-    let Some(ctx) = guard.as_mut() else {
-        return -1;
-    };
-
-    let partitions = partition_params(num_params as usize, ctx.world_size);
-    let my_rank = ctx.rank.min(partitions.len() - 1);
-    let my_params = partitions[my_rank].clone();
-    let count = my_params.len() as i64;
-
-    ctx.owner_of = owners_from_partition(&partitions, num_params as usize);
-    ctx.owned_params = my_params;
-    ctx.num_params = num_params as usize;
-
-    // L6: round-robin plans depend only on (num_params, ws) — hash them
-    // anyway so a ws/param-count divergence still refuses.
-    let sizes = vec![0u64; num_params.max(0) as usize];
-    if !verify_plan_across_ranks(ctx, &sizes) {
-        return -1;
-    }
-
-    count
 }
 
 /// P4 item 13: BYTE-BALANCED partition. Reads each parameter's byte size from
@@ -1877,134 +1833,6 @@ pub extern "C" fn nsl_zero_destroy() -> i64 {
 // Gradient accumulation FFI
 // ---------------------------------------------------------------------------
 
-/// Accumulate gradients: dst += src element-wise.
-/// Both `dst_ptr` and `src_ptr` are pointers to NslTensor.
-/// `num_elems` is the number of elements to accumulate (must match tensor lengths).
-///
-/// Matched CPU f64/f64 and f32/f32 pairs take the original inline loops
-/// (byte-identical fast path). CPU dtype mismatches convert element-wise
-/// with proper casts. Any pair with a GPU-resident side — including the
-/// live single-GPU FullBuffer path (GPU accum buffer += tape gradient,
-/// reached by `grad_accumulation > 1` with lion/muon/soap) — migrates
-/// `src` to `dst`'s device via `nsl_tensor_to_device_like` (owned ref).
-/// A GPU `dst` then delegates to the GPU-safe `nsl_tensor_add_inplace`; a
-/// CPU `dst` re-enters the CPU arms, since the migrated gradient keeps its
-/// f32 tag.
-///
-/// Non-f32/f64 dtypes refuse loudly with -1: the previous fallback promoted
-/// both pointers to f64 blindly, which read out of bounds whenever `src`
-/// was narrower than 8 bytes per element.
-/// Returns 0 on success, -1 on error.
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_grad_accumulate_add(
-    dst_ptr: i64,
-    src_ptr: i64,
-    num_elems: i64,
-) -> i64 {
-    if dst_ptr == 0 || src_ptr == 0 {
-        return -1;
-    }
-
-    let dst = NslTensor::from_ptr_ref(dst_ptr);
-    let src = NslTensor::from_ptr_ref(src_ptr);
-    let n = num_elems as usize;
-
-    if dst.dtype > 1 || src.dtype > 1 {
-        crate::nsl_log!(WARN, "nsl", "nsl: nsl_grad_accumulate_add: unsupported gradient dtype pair \
-             (dst={}, src={}); only f64 (0) and f32 (1) are supported",
-            dst.dtype, src.dtype
-        );
-        return -1;
-    }
-
-    if dst.device == 0 && src.device == 0 {
-        match (dst.dtype, src.dtype) {
-            (0, 0) => {
-                // f64 += f64
-                let d = dst.data as *mut f64;
-                let s = src.data as *const f64;
-                for i in 0..n {
-                    unsafe { *d.add(i) += *s.add(i); }
-                }
-            }
-            (1, 1) => {
-                // f32 += f32
-                let d = dst.data as *mut f32;
-                let s = src.data as *const f32;
-                for i in 0..n {
-                    unsafe { *d.add(i) += *s.add(i); }
-                }
-            }
-            (0, 1) => {
-                // f64 += f32: element-wise upcast.
-                let d = dst.data as *mut f64;
-                let s = src.data as *const f32;
-                for i in 0..n {
-                    unsafe { *d.add(i) += *s.add(i) as f64; }
-                }
-            }
-            (1, 0) => {
-                // f32 += f64: element-wise downcast.
-                let d = dst.data as *mut f32;
-                let s = src.data as *const f64;
-                for i in 0..n {
-                    unsafe { *d.add(i) += *s.add(i) as f32; }
-                }
-            }
-            _ => unreachable!("dtypes > 1 rejected above"),
-        }
-        return 0;
-    }
-
-    // At least one side is GPU-resident. The delegated nsl_tensor_add_inplace
-    // always adds dst.len elements, so a partial `num_elems < dst.len` request
-    // (honored by the CPU arms above) cannot be expressed here — refuse it
-    // rather than silently over-adding.
-    if n != dst.len as usize {
-        crate::nsl_log!(WARN, "nsl", "nsl: nsl_grad_accumulate_add: partial accumulation \
-             (num_elems={} != dst len={}) is not supported on the GPU path; \
-             refusing",
-            n, dst.len
-        );
-        return -1;
-    }
-
-    // Migrate src to dst's device —
-    // nsl_tensor_to_device_like returns an OWNED ref (refcount++ when the
-    // devices already match, a fresh tensor otherwise) that must be freed
-    // exactly once below (FBIP ownership, see stmt_fase.rs accumulate arm).
-    let migrated = crate::tensor::nsl_grad_migrate_like(src_ptr, dst_ptr);
-    if migrated == 0 {
-        return -1;
-    }
-    // A CPU destination: both operands are on the host now, so take the CPU
-    // arms above, which convert per element. The download keeps the GPU
-    // gradient's f32 tag (C5 step 2a), so a CPU f64 accumulator beside it is a
-    // mixed pair, not a mismatch; the equality check below would refuse it,
-    // and codegen discards the -1, dropping the gradient.
-    if dst.device == 0 {
-        let rc = nsl_grad_accumulate_add(dst_ptr, migrated, num_elems);
-        crate::tensor::nsl_tensor_free(migrated);
-        return rc;
-    }
-    // A GPU destination: `nsl_grad_migrate_like` converted an f64 host source
-    // to the accumulator's f32 before the (byte-copy) upload, so the delegated
-    // nsl_tensor_add_inplace sees two f32 device operands.
-    let mig = NslTensor::from_ptr_ref(migrated);
-    if mig.dtype != dst.dtype || mig.len != dst.len {
-        crate::nsl_log!(WARN, "nsl", "nsl: nsl_grad_accumulate_add: post-migration mismatch \
-             (dst dtype={} len={}, migrated src dtype={} len={}); refusing",
-            dst.dtype, dst.len, mig.dtype, mig.len
-        );
-        crate::tensor::nsl_tensor_free(migrated);
-        return -1;
-    }
-    crate::tensor::nsl_tensor_add_inplace(dst_ptr, migrated);
-    crate::tensor::nsl_tensor_free(migrated);
-
-    0
-}
-
 /// Zero out gradient buffer. `grad_ptr` is a pointer to NslTensor.
 /// `num_elems` is the number of elements to zero.
 ///
@@ -2058,27 +1886,6 @@ pub extern "C" fn nsl_grad_zero(grad_ptr: i64, num_elems: i64) -> i64 {
         std::ptr::write_bytes(tensor.data as *mut u8, 0, total_bytes);
     }
 
-    0
-}
-
-/// All-reduce gradients across all DP ranks (legacy API, wraps nsl_zero_reduce_grads).
-/// `grad_ptr` is a single gradient tensor pointer, `num_elems` is element count.
-///
-/// NOTE: never-emitted scaffolding — no codegen path or stdlib function
-/// references this symbol today. It intentionally performs no arithmetic:
-/// a single-process all-reduce is the identity, and real multi-process
-/// NCCL collectives are M43b work (see nsl_zero_reduce_grads).
-/// Returns 0 on success.
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_grad_all_reduce(_grad_ptr: i64, _num_elems: i64) -> i64 {
-    // Single-process: no-op (gradient is already the full gradient).
-    // Multi-process would call all_reduce_sum on this single tensor.
-    let guard = ZERO_CTX.lock().unwrap();
-    if let Some(ctx) = guard.as_ref()
-        && ctx.world_size <= 1
-    {
-        return 0;
-    }
     0
 }
 
@@ -3918,22 +3725,6 @@ mod tests {
         assert_eq!(ZeROStage::from_i64(-1), None);
     }
 
-    #[test]
-    fn test_partition_params_round_robin() {
-        let parts = partition_params(10, 3);
-        assert_eq!(parts.len(), 3);
-        // Rank 0: params 0, 3, 6, 9
-        assert_eq!(parts[0], vec![0, 3, 6, 9]);
-        // Rank 1: params 1, 4, 7
-        assert_eq!(parts[1], vec![1, 4, 7]);
-        // Rank 2: params 2, 5, 8
-        assert_eq!(parts[2], vec![2, 5, 8]);
-
-        // All params accounted for
-        let total: usize = parts.iter().map(|p| p.len()).sum();
-        assert_eq!(total, 10);
-    }
-
     // ── P4 item 13: byte-balanced ownership ──────────────────────────────
 
     #[test]
@@ -4027,6 +3818,17 @@ mod tests {
         }
     }
 
+    /// Partition `n` parameters of no size.
+    fn partition_empty_params(n: i64) -> i64 {
+        let params = crate::list::nsl_list_new();
+        for _ in 0..n {
+            crate::list::nsl_list_push(params, 0);
+        }
+        let owned = nsl_zero_partition_bytes(params, n);
+        crate::list::nsl_list_free(params);
+        owned
+    }
+
     #[test]
     fn test_zero_ffi_lifecycle() {
         let _serial = zero_serial_lock();
@@ -4045,8 +3847,7 @@ mod tests {
         // Double init fails
         assert_eq!(nsl_zero_init(1, 1), -1);
 
-        let owned = nsl_zero_partition(10);
-        assert_eq!(owned, 10);
+        assert_eq!(partition_empty_params(10), 10);
         assert_eq!(nsl_zero_owns_param(0), 1);
         assert_eq!(nsl_zero_owns_param(9), 1);
 
@@ -4103,52 +3904,12 @@ mod tests {
     }
 
     #[test]
-    fn test_grad_accumulate_add() {
-        let mut dst_data = vec![1.0f64, 2.0, 3.0, 4.0];
-        let src_data = vec![10.0f64, 20.0, 30.0, 40.0];
-        let shape = vec![4i64];
-        let strides = vec![1i64];
-
-        let mut dst_tensor = NslTensor {
-            magic: crate::tensor::TENSOR_MAGIC,
-            data: dst_data.as_mut_ptr() as *mut c_void,
-            shape: shape.as_ptr() as *mut i64,
-            strides: strides.as_ptr() as *mut i64,
-            ndim: 1,
-            len: 4,
-            refcount: std::sync::atomic::AtomicI64::new(1),
-            device: 0,
-            dtype: 0,
-            owns_data: 0,
-            data_owner: 0,
-            slab_managed: 0,
-            tape_id: 0,
-        };
-
-        let mut src_tensor = NslTensor {
-            magic: crate::tensor::TENSOR_MAGIC,
-            data: src_data.as_ptr() as *mut c_void,
-            shape: shape.as_ptr() as *mut i64,
-            strides: strides.as_ptr() as *mut i64,
-            ndim: 1,
-            len: 4,
-            refcount: std::sync::atomic::AtomicI64::new(1),
-            device: 0,
-            dtype: 0,
-            owns_data: 0,
-            data_owner: 0,
-            slab_managed: 0,
-            tape_id: 0,
-        };
-
-        let dst_ptr = &mut dst_tensor as *mut NslTensor as i64;
-        let src_ptr = &mut src_tensor as *mut NslTensor as i64;
-        assert_eq!(nsl_grad_accumulate_add(dst_ptr, src_ptr, 4), 0);
-        assert_eq!(dst_data, vec![11.0, 22.0, 33.0, 44.0]);
+    fn test_grad_zero_null_refuses() {
+        assert_eq!(nsl_grad_zero(0, 4), -1);
     }
 
     /// Build a borrowed (owns_data=0) CPU test tensor over caller-owned
-    /// buffers. Used by the mixed-dtype accumulate tests below.
+    /// buffers.
     fn borrowed_cpu_tensor(
         data: *mut c_void,
         shape: *mut i64,
@@ -4171,105 +3932,6 @@ mod tests {
             slab_managed: 0,
             tape_id: 0,
         }
-    }
-
-    /// f64 dst += f32 src. The pre-fix code promoted BOTH pointers to f64,
-    /// reading 8 bytes per element out of the 4-byte-per-element f32 src —
-    /// an out-of-bounds read producing garbage sums. Now converts properly.
-    #[test]
-    fn test_grad_accumulate_add_f64_dst_f32_src_converts() {
-        let mut dst_data = vec![1.0f64, 2.0, 3.0, 4.0];
-        let mut src_data = vec![0.5f32, 1.5, 2.5, 3.5];
-        let mut shape = vec![4i64];
-        let mut strides = vec![1i64];
-
-        let mut dst_tensor = borrowed_cpu_tensor(
-            dst_data.as_mut_ptr() as *mut c_void,
-            shape.as_mut_ptr(),
-            strides.as_mut_ptr(),
-            4,
-            0,
-        );
-        let mut src_tensor = borrowed_cpu_tensor(
-            src_data.as_mut_ptr() as *mut c_void,
-            shape.as_mut_ptr(),
-            strides.as_mut_ptr(),
-            4,
-            1,
-        );
-
-        let dst_ptr = &mut dst_tensor as *mut NslTensor as i64;
-        let src_ptr = &mut src_tensor as *mut NslTensor as i64;
-        assert_eq!(nsl_grad_accumulate_add(dst_ptr, src_ptr, 4), 0);
-        assert_eq!(dst_data, vec![1.5, 3.5, 5.5, 7.5]);
-        // src untouched
-        assert_eq!(src_data, vec![0.5, 1.5, 2.5, 3.5]);
-    }
-
-    /// f32 dst += f64 src (tape-AD gradients are CPU f64; an f32 accum
-    /// buffer must receive a downcast add, not a reinterpretation).
-    #[test]
-    fn test_grad_accumulate_add_f32_dst_f64_src_converts() {
-        let mut dst_data = vec![1.0f32, 2.0, 3.0, 4.0];
-        let mut src_data = vec![10.0f64, 20.0, 30.0, 40.0];
-        let mut shape = vec![4i64];
-        let mut strides = vec![1i64];
-
-        let mut dst_tensor = borrowed_cpu_tensor(
-            dst_data.as_mut_ptr() as *mut c_void,
-            shape.as_mut_ptr(),
-            strides.as_mut_ptr(),
-            4,
-            1,
-        );
-        let mut src_tensor = borrowed_cpu_tensor(
-            src_data.as_mut_ptr() as *mut c_void,
-            shape.as_mut_ptr(),
-            strides.as_mut_ptr(),
-            4,
-            0,
-        );
-
-        let dst_ptr = &mut dst_tensor as *mut NslTensor as i64;
-        let src_ptr = &mut src_tensor as *mut NslTensor as i64;
-        assert_eq!(nsl_grad_accumulate_add(dst_ptr, src_ptr, 4), 0);
-        assert_eq!(dst_data, vec![11.0f32, 22.0, 33.0, 44.0]);
-    }
-
-    /// Non-f32/f64 dtypes must refuse (-1) and leave the buffers untouched
-    /// instead of taking the old unsound promote-to-f64 arm.
-    #[test]
-    fn test_grad_accumulate_add_unsupported_dtype_refuses() {
-        let mut dst_data = vec![0x3C00u16, 0x4000, 0x4200, 0x4400]; // f16 bits
-        let mut src_data = vec![10.0f64, 20.0, 30.0, 40.0];
-        let mut shape = vec![4i64];
-        let mut strides = vec![1i64];
-
-        let mut dst_tensor = borrowed_cpu_tensor(
-            dst_data.as_mut_ptr() as *mut c_void,
-            shape.as_mut_ptr(),
-            strides.as_mut_ptr(),
-            4,
-            2, // f16
-        );
-        let mut src_tensor = borrowed_cpu_tensor(
-            src_data.as_mut_ptr() as *mut c_void,
-            shape.as_mut_ptr(),
-            strides.as_mut_ptr(),
-            4,
-            0,
-        );
-
-        let dst_ptr = &mut dst_tensor as *mut NslTensor as i64;
-        let src_ptr = &mut src_tensor as *mut NslTensor as i64;
-        assert_eq!(nsl_grad_accumulate_add(dst_ptr, src_ptr, 4), -1);
-        assert_eq!(dst_data, vec![0x3C00, 0x4000, 0x4200, 0x4400]);
-    }
-
-    #[test]
-    fn test_grad_accumulate_add_null_refuses() {
-        assert_eq!(nsl_grad_accumulate_add(0, 0, 4), -1);
-        assert_eq!(nsl_grad_zero(0, 4), -1);
     }
 
     #[test]
@@ -4301,8 +3963,7 @@ mod tests {
         }
 
         assert_eq!(nsl_zero_init(1, 1), 0);
-        let owned = nsl_zero_partition(5);
-        assert_eq!(owned, 5); // Single rank owns all params
+        assert_eq!(partition_empty_params(5), 5); // Single rank owns all params
 
         // All params owned
         for i in 0..5 {
