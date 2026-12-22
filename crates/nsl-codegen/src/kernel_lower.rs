@@ -825,13 +825,7 @@ fn lower_assign(
     value: &Expr,
     interner: &Interner,
 ) -> Result<(), CodegenError> {
-    let bin = match op {
-        AssignOp::Assign => None,
-        AssignOp::AddAssign => Some(BinOp::Add),
-        AssignOp::SubAssign => Some(BinOp::Sub),
-        AssignOp::MulAssign => Some(BinOp::Mul),
-        AssignOp::DivAssign => Some(BinOp::Div),
-    };
+    let bin = op.binary();
     match &target.kind {
         ExprKind::Ident(sym) => {
             let name = interner.resolve(sym.0).unwrap_or("_").to_string();

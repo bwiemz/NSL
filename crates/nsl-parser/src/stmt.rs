@@ -425,6 +425,8 @@ fn parse_expr_or_assign(p: &mut Parser) -> Stmt {
         TokenKind::MinusEq => Some(AssignOp::SubAssign),
         TokenKind::StarEq => Some(AssignOp::MulAssign),
         TokenKind::SlashEq => Some(AssignOp::DivAssign),
+        TokenKind::DoubleSlashEq => Some(AssignOp::FloorDivAssign),
+        TokenKind::PercentEq => Some(AssignOp::ModAssign),
         _ => None,
     };
 

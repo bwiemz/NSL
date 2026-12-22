@@ -2225,6 +2225,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Base-language audit (2026-12-22): what the core language compiles, checks and prints. -->
+- **The base language does what it says: loops, containers, strings, `match`, functions as values.**
+  - Why: an audit of the language outside tensors and training found programs that compiled and then printed the wrong thing or crashed. Containers hold untyped 64-bit slots, and much of the compiler took every slot for an int.
+  - Fixed (each compiled before, and gave a wrong answer, a crash or a link error):
+    - floats and strings in lists, dicts, tuples, `zip`, `enumerate` and `sorted`: they printed as bit patterns, compared as pointers and sorted as ints;
+    - `==` on strings, lists, tuples and dicts compares contents; `<` orders strings; `in` works on lists, tuples, dicts and strings;
+    - `len("abc")` and `sum([1, 2])` crashed. `len`, `sum`, `mean`, `min` and `max` now take the containers they make sense for, and `min`/`max`/`abs` have types the checker knows;
+    - `match` compares strings by contents, supports `|`, guards, negative literals and enum variants with or without the enum's name, and refuses a misspelled variant, which used to bind the value and match everything;
+    - a program with only definitions did not link. It now runs its `fn main()` if it has one, and `main` can be called like any function;
+    - a program with an import and a function named `write`, `malloc` or the like replaced the C library's, and exited without a word. The entry module's functions are local symbols now;
+    - strings are indexed, sliced and measured in characters. `s[i]` could split one.
+  - Refused at compile time, where the result had no meaning: mixed element types, swapped or missing struct fields, `x /= 2` on an int, ordering two tensors or two lists, `is`, a non-tensor passed to a parameter without a type, too many arguments to such a function.
+  - New: `%=` and `//=`, chained comparisons (`0 < x <= 1`), `_` as a throwaway name, `print` with several values, `map`/`filter` over any element type without annotating the lambda, lambda parameters typed by the function they are passed to, `##` comments after code.
+  - A `for` over a range counts instead of building a list, and dicts keep insertion order. A loop of 100M iterations: 0.74 s and 765 MB before, 0.07 s and 13 MB after (4-core cloud VM).
+  - `spec/01-syntax-fundamentals.nsl.md` described features the compiler never had (generic functions, default parameters, `if … then … else`, `while let`, struct destructuring, list methods). Its examples are rewritten, and `the_spec_examples_run` compiles and runs them.
+  - Ten runtime functions with no remaining caller are gone; `nsl_runtime::value` reads, prints and compares containers by their static type.
+
 - **Weight streaming: the first prefetch into a new arena slot no longer races the kernels of the memory's previous owner.**
   - Under `--weight-stream --stream-arena --stream-prefetch`, the backward's first prefetch fills an arena slot allocated on the spot. `alloc_managed` hands out a caching-allocator block that the compute stream freed, and that block's previous owner may still have kernels queued. That is safe for compute-stream work, which runs after them, but the prefetch's HtoD runs on the non-blocking transfer stream.
   - Whenever the device ran behind the host, the queued kernels wrote their activations over the freshly prefetched weights. The layer then trained on those values: after one optimizer step its `norm_f` held values near -1.9 to 2.7 where the synchronous run had 1.0 ± 0.002, and the loss diverged from the third micro-step.

@@ -52,7 +52,10 @@ impl Compiler<'_> {
             .cloned()
             .collect();
 
-        if top_level.is_empty() {
+        // A program of definitions only runs its `fn main()`, if it has one.
+        // A library has no program to run.
+        let runs_main_fn = top_level.is_empty();
+        if runs_main_fn && self.compile_options.export.shared_lib {
             return Ok(());
         }
 
@@ -282,6 +285,14 @@ impl Compiler<'_> {
 
             for stmt in &top_level {
                 self.compile_stmt(&mut builder, &mut state, stmt)?;
+            }
+            if runs_main_fn && let Some((_, sig)) = self.registry.functions.get("main") {
+                if !sig.params.is_empty() {
+                    return Err(CodegenError::new(
+                        "nothing calls `fn main`: the program has no other statements, and `main` takes arguments",
+                    ));
+                }
+                self.compile_call_by_name(&mut builder, "main", &[])?;
             }
 
             let current = state.current_block.unwrap_or(entry);

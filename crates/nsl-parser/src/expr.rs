@@ -1,5 +1,5 @@
 use nsl_ast::expr::*;
-use nsl_ast::operator::UnaryOp;
+use nsl_ast::operator::{BinOp, UnaryOp};
 use nsl_errors::Diagnostic;
 use nsl_lexer::TokenKind;
 
@@ -103,19 +103,9 @@ fn parse_expr_bp_nested(p: &mut Parser, min_bp: u8) -> Expr {
             }
             let op_kind = p.peek().clone();
             if let Some(op) = pratt::token_to_binop(&op_kind) {
-                let start = lhs.span;
                 p.advance();
                 let rhs = parse_expr_bp(p, r_bp);
-                let span = start.merge(rhs.span);
-                lhs = Expr {
-                    kind: ExprKind::BinaryOp {
-                        left: Box::new(lhs),
-                        op,
-                        right: Box::new(rhs),
-                    },
-                    span,
-                    id: p.next_node_id(),
-                };
+                lhs = parse_comparison_chain(p, lhs, op, rhs);
                 continue;
             }
         }
@@ -124,6 +114,95 @@ fn parse_expr_bp_nested(p: &mut Parser, min_bp: u8) -> Expr {
     }
 
     lhs
+}
+
+fn binary(p: &mut Parser, left: Expr, op: BinOp, right: Expr) -> Expr {
+    Expr {
+        span: left.span.merge(right.span),
+        kind: ExprKind::BinaryOp {
+            left: Box::new(left),
+            op,
+            right: Box::new(right),
+        },
+        id: p.next_node_id(),
+    }
+}
+
+/// `lhs op rhs`, where `a < b < c` is `a < b and b < c`.
+fn parse_comparison_chain(p: &mut Parser, lhs: Expr, op: BinOp, rhs: Expr) -> Expr {
+    let Some(middle) = chained_operand(&lhs).filter(|_| op.is_comparison()) else {
+        return binary(p, lhs, op, rhs);
+    };
+    let Some(middle) = duplicate(p, middle) else {
+        p.diagnostics.push(
+            Diagnostic::error("the middle of a chained comparison must be a simple value")
+                .with_label(middle.span, "it is compared twice: bind it to a name first"),
+        );
+        return binary(p, lhs, op, rhs);
+    };
+    let next = binary(p, middle, op, rhs);
+    binary(p, lhs, BinOp::And, next)
+}
+
+/// The operand a comparison following `lhs` shares with it, when `lhs` is a
+/// comparison or a chain of them. `(a < b) < c` is not a chain. An `and` can
+/// only be the left side of a comparison when a chain built it, as `and`
+/// binds more loosely.
+fn chained_operand(lhs: &Expr) -> Option<&Expr> {
+    match &lhs.kind {
+        ExprKind::BinaryOp { op, right, .. } if op.is_comparison() => Some(right),
+        ExprKind::BinaryOp { op: BinOp::And, right, .. } => chained_operand(right),
+        _ => None,
+    }
+}
+
+/// A copy, with node ids of its own, of an expression that is cheap and free
+/// of side effects to evaluate twice; `None` for any other.
+fn duplicate(p: &mut Parser, expr: &Expr) -> Option<Expr> {
+    let mut copy = |e: &Expr| duplicate(p, e).map(Box::new);
+    let kind = match &expr.kind {
+        ExprKind::IntLiteral(_)
+        | ExprKind::FloatLiteral(_)
+        | ExprKind::StringLiteral(_)
+        | ExprKind::BoolLiteral(_)
+        | ExprKind::NoneLiteral
+        | ExprKind::Ident(_)
+        | ExprKind::SelfRef => expr.kind.clone(),
+        ExprKind::Paren(inner) => ExprKind::Paren(copy(inner)?),
+        ExprKind::UnaryOp { op, operand } => ExprKind::UnaryOp {
+            op: *op,
+            operand: copy(operand)?,
+        },
+        // Arithmetic only: a chain inside a chain would double at each level.
+        ExprKind::BinaryOp { left, op, right }
+            if !op.is_comparison() && !matches!(op, BinOp::And | BinOp::Or) =>
+        {
+            ExprKind::BinaryOp {
+            left: copy(left)?,
+            op: *op,
+            right: copy(right)?,
+            }
+        }
+        ExprKind::MemberAccess { object, member } => ExprKind::MemberAccess {
+            object: copy(object)?,
+            member: *member,
+        },
+        ExprKind::Subscript { object, index } => {
+            let SubscriptKind::Index(i) = index.as_ref() else {
+                return None;
+            };
+            ExprKind::Subscript {
+                object: copy(object)?,
+                index: Box::new(SubscriptKind::Index(*copy(i)?)),
+            }
+        }
+        _ => return None,
+    };
+    Some(Expr {
+        kind,
+        span: expr.span,
+        id: p.next_node_id(),
+    })
 }
 
 fn parse_prefix_or_atom(p: &mut Parser) -> Expr {

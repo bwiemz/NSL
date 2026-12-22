@@ -2,6 +2,8 @@ use crate::token::TokenKind;
 
 pub fn lookup_keyword(s: &str) -> Option<TokenKind> {
     match s {
+        "_" => Some(TokenKind::Underscore),
+
         // Variable declarations
         "let" => Some(TokenKind::Let),
         "const" => Some(TokenKind::Const),

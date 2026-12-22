@@ -38,38 +38,7 @@ impl<'a> TypeChecker<'a> {
                 body,
             } => {
                 let iter_ty = self.check_expr(iterable);
-                let elem_ty = match &iter_ty {
-                    Type::List(elem) => *elem.clone(),
-                    Type::Dict(key, _val) => *key.clone(),
-                    Type::Str => Type::Str,
-                    Type::Tuple(elems) => {
-                        // Iterating over a tuple: element type is union or first element
-                        elems.first().cloned().unwrap_or(Type::Unknown)
-                    }
-                    // The element is the model the array was declared
-                    // with, fields and methods included, exactly as
-                    // `blocks[i]` resolves it. A bare `Type::Model` with no
-                    // fields left `block.w` (and everything built on it)
-                    // untyped inside the loop, so `print(block.w.sum())`
-                    // printed the tensor's handle as an integer.
-                    Type::FixedModelArray { element_model, .. } => {
-                        let scope_ty = self
-                            .scopes
-                            .lookup(self.current_scope, *element_model)
-                            .map(|(_, info)| info.ty.clone());
-                        match scope_ty {
-                            Some(ty @ Type::Model { .. }) => ty,
-                            _ => Type::Model {
-                                name: *element_model,
-                                type_params: Vec::new(),
-                                type_args: Vec::new(),
-                                fields: Vec::new(),
-                                methods: Vec::new(),
-                            },
-                        }
-                    }
-                    _ => Type::Unknown,
-                };
+                let elem_ty = self.iterated_type(&iter_ty, iterable.span);
                 let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Loop);
                 let prev = self.current_scope;
                 self.current_scope = scope;
@@ -108,7 +77,7 @@ impl<'a> TypeChecker<'a> {
                     let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Block);
                     let prev = self.current_scope;
                     self.current_scope = scope;
-                    self.declare_pattern(&arm.pattern, &subject_ty);
+                    self.check_match_pattern(&arm.pattern, &subject_ty, false);
                     if let Some(guard) = &arm.guard {
                         self.check_expr(guard);
                     }
@@ -126,8 +95,12 @@ impl<'a> TypeChecker<'a> {
                     );
                 }
                 if let Some(expr) = expr {
-                    let ty = self.check_expr(expr);
-                    if let Some(expected) = &self.current_return_type
+                    let mut ty = self.check_expr(expr);
+                    let expected = self.current_return_type.clone();
+                    if let Some(expected) = &expected {
+                        ty = self.adapt_literal(expr, ty, expected);
+                    }
+                    if let Some(expected) = &expected
                         && !is_assignable(&ty, expected)
                     {
                         self.diagnostics.push(
@@ -182,6 +155,8 @@ impl<'a> TypeChecker<'a> {
 
                 // Check type compatibility
                 if *op == AssignOp::Assign {
+                    self.learn_element_type(target, &value_ty);
+                    let value_ty = self.adapt_literal(value, value_ty, &target_ty);
                     if !is_assignable(&value_ty, &target_ty) && !target_ty.is_indeterminate() {
                         self.diagnostics.push(
                             Diagnostic::error(format!(
@@ -192,35 +167,7 @@ impl<'a> TypeChecker<'a> {
                         );
                     }
                 } else {
-                    // Compound assignment (+=, -=, *=, /=): both sides must be numeric
-                    let is_numeric = |ty: &Type| matches!(ty,
-                        Type::Int | Type::Int64 | Type::Int32 | Type::Int16 | Type::Int8
-                        | Type::Uint8 | Type::Float | Type::F64 | Type::F32
-                        | Type::Tensor { .. } | Type::Unknown
-                    );
-                    if (!is_numeric(&target_ty) || !is_numeric(&value_ty))
-                        && !target_ty.is_indeterminate() && !value_ty.is_indeterminate() {
-                            self.diagnostics.push(
-                                Diagnostic::error(format!(
-                                    "invalid operand types for compound assignment: {} and {}",
-                                    display_type(&target_ty), display_type(&value_ty)
-                                ))
-                                .with_label(value.span, "invalid type for compound assignment"),
-                            );
-                    }
-                    // A tensor `+=` is the tensor op: one dtype (C5 step 4).
-                    if let (Some((_, td, _)), Some((_, vd, _))) =
-                        (target_ty.as_tensor_parts(), value_ty.as_tensor_parts())
-                    {
-                        let bin = match op {
-                            AssignOp::AddAssign => BinOp::Add,
-                            AssignOp::SubAssign => BinOp::Sub,
-                            AssignOp::MulAssign => BinOp::Mul,
-                            // `Assign` took the branch above.
-                            AssignOp::DivAssign | AssignOp::Assign => BinOp::Div,
-                        };
-                        self.check_same_dtype(bin, *td, *vd, value.span);
-                    }
+                    self.check_compound_assign(&target_ty, *op, &value_ty, value.span);
                 }
             }
             StmtKind::Import(_) | StmtKind::FromImport(_) => {

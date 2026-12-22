@@ -94,6 +94,7 @@ pub mod ownership_expr;
 pub mod schema_convert;
 pub mod standalone;
 pub mod stdlib_loader;
+pub mod iteration;
 pub mod stmt;
 pub mod stmt_admission;
 pub mod stmt_assign;
@@ -2424,10 +2425,7 @@ pub fn compile_and_calibrate(
         compiler.collect_models(&parsed.module.stmts)?;
         compiler.declare_runtime_functions()?;
         compiler.declare_imported_functions(&imported_fns)?;
-        compiler.declare_user_functions_with_linkage(
-            &parsed.module.stmts,
-            cranelift_module::Linkage::Export,
-        )?;
+        compiler.declare_user_functions(&parsed.module.stmts)?;
         let vmap_results = compiler.apply_vmap_transforms(&parsed.module);
         compiler.register_batched_functions(&vmap_results);
         compiler.compile_datatype_defs(&parsed.module.stmts)?;

@@ -230,8 +230,8 @@ Module {
                     TypeExpr {
                         kind: Tensor {
                             shape: [
-                                Symbolic(`_`),
-                                Symbolic(`_`),
+                                Wildcard,
+                                Wildcard,
                             ],
                             dtype: `fp32`,
                             device: None,
@@ -464,7 +464,7 @@ Module {
                 },
                 type_ann: Some(
                     TypeExpr {
-                        kind: Named(`_`),
+                        kind: Wildcard,
                         span: 16:9-16:10,
                     },
                 ),

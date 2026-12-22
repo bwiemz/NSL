@@ -152,22 +152,13 @@ macro_rules! for_each_runtime_fn {
             [scalar] nsl_str_to_float(i64) -> f64 = string::nsl_str_to_float;
             [scalar] nsl_str_len(i64) -> i64 = string::nsl_str_len;
             // Math
-            [scalar] nsl_sqrt(f64) -> f64 = math::nsl_sqrt;
             [scalar] nsl_log(f64) -> f64 = math::nsl_log;
             [scalar] nsl_exp(f64) -> f64 = math::nsl_exp;
             [scalar] nsl_sin(f64) -> f64 = math::nsl_sin;
             [scalar] nsl_cos(f64) -> f64 = math::nsl_cos;
-            [scalar] nsl_abs_float(f64) -> f64 = math::nsl_abs_float;
-            [scalar] nsl_abs_int(i64) -> i64 = math::nsl_abs_int;
-            [scalar] nsl_min_int(i64, i64) -> i64 = math::nsl_min_int;
-            [scalar] nsl_max_int(i64, i64) -> i64 = math::nsl_max_int;
-            [scalar] nsl_min_float(f64, f64) -> f64 = math::nsl_min_float;
-            [scalar] nsl_max_float(f64, f64) -> f64 = math::nsl_max_float;
             // Assert & Exit
             [scalar] nsl_assert(i8, i64) -> () = assert::nsl_assert;
             [scalar] nsl_exit(i64) -> () = assert::nsl_exit;
-            // Scalar math (M14)
-            [scalar] nsl_floor(f64) -> f64 = math::nsl_floor;
             // Assert functions (M15 test framework)
             [scalar] nsl_assert_eq_int(i64, i64, i64, i64) -> () = assert::nsl_assert_eq_int;
             [scalar] nsl_assert_eq_float(f64, f64, i64, i64) -> () = assert::nsl_assert_eq_float;
@@ -180,7 +171,7 @@ macro_rules! for_each_runtime_fn {
             [collections] nsl_list_get(i64, i64) -> i64 = list::nsl_list_get;
             [collections] nsl_list_len(i64) -> i64 = list::nsl_list_len;
             [collections] nsl_list_set(i64, i64, i64) -> () = list::nsl_list_set;
-            [collections] nsl_list_contains(i64, i64) -> i8 = list::nsl_list_contains;
+            [collections] nsl_list_contains(i64, i64, i64) -> i8 = value::nsl_list_contains;
             [collections] nsl_list_free(i64) -> () = list::nsl_list_free;
             // String
             [collections] nsl_str_concat(i64, i64) -> i64 = string::nsl_str_concat;
@@ -219,11 +210,12 @@ macro_rules! for_each_runtime_fn {
             // pointer is invoked as fn(i64)->i64, but a bool-returning NSL fn
             // compiles to an I8 return whose upper register bits are undefined —
             // the runtime masks to the low byte when this flag is set (hof.rs).
-            [collections] nsl_map(i64, i64, i64) -> i64 = hof::nsl_map;
-            [collections] nsl_filter(i64, i64, i64) -> i64 = hof::nsl_filter;
             [collections] nsl_enumerate(i64) -> i64 = hof::nsl_enumerate;
             [collections] nsl_zip(i64, i64) -> i64 = hof::nsl_zip;
-            [collections] nsl_sorted(i64) -> i64 = hof::nsl_sorted;
+            [collections] nsl_sorted(i64, i64) -> i64 = value::nsl_sorted;
+            [collections] nsl_value_to_str(i64, i64) -> i64 = value::nsl_value_to_str;
+            [collections] nsl_value_eq(i64, i64, i64) -> i8 = value::nsl_value_eq;
+            [collections] nsl_str_cmp(i64, i64) -> i64 = value::nsl_str_cmp;
             [collections] nsl_reversed(i64) -> i64 = hof::nsl_reversed;
             // String deallocation (M15)
             [collections] nsl_string_free(i64) -> () = string::nsl_string_free;
@@ -1442,6 +1434,6 @@ mod tests {
     fn table_is_the_recorded_size() {
         // The count is pinned so a row dropped by a bad merge is noticed; move
         // it with a row that is deliberately added or removed.
-        assert_eq!(RUNTIME_ABI.len(), 702);
+        assert_eq!(RUNTIME_ABI.len(), 695);
     }
 }

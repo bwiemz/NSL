@@ -24,10 +24,21 @@ impl<'a> TypeChecker<'a> {
                 {
                     return Type::Error;
                 }
+                self.check_comparable(&lty, op, &rty, span);
                 Type::Bool
             }
             BinOp::And | BinOp::Or => Type::Bool,
-            BinOp::Is | BinOp::In => Type::Bool,
+            BinOp::In => {
+                self.check_membership(&lty, &rty, span);
+                Type::Bool
+            }
+            BinOp::Is => {
+                self.diagnostics.push(
+                    Diagnostic::error("NSL has no `is` operator")
+                        .with_label(span, "use `==`, which compares by value"),
+                );
+                Type::Bool
+            }
             BinOp::BitOr | BinOp::BitAnd => self.check_bitwise(&lty, &rty, op, span),
         }
     }
@@ -163,8 +174,8 @@ impl<'a> TypeChecker<'a> {
             _ => {
                 self.diagnostics.push(
                     Diagnostic::error(format!(
-                        "unsupported operand types for {:?}: {} and {}",
-                        op, display_type(lty), display_type(rty)
+                        "unsupported operand types for `{}`: {} and {}",
+                        binop_symbol(op), display_type(lty), display_type(rty)
                     ))
                     .with_label(span, "type error"),
                 );
@@ -337,8 +348,15 @@ impl<'a> TypeChecker<'a> {
                 let names = self
                     .call_param_names
                     .get(&key)
-                    .or_else(|| self.import_param_names.direct.get(&key));
-                (names.cloned(), *sym)
+                    .or_else(|| self.import_param_names.direct.get(&key))
+                    .cloned();
+                let fields = || match self.type_map.get(&callee.id) {
+                    Some(Type::Struct { fields, .. }) => {
+                        Some(fields.iter().map(|(name, _)| *name).collect())
+                    }
+                    _ => None,
+                };
+                (names.or_else(fields), *sym)
             }
             ExprKind::MemberAccess { object, member } => match self.type_map.get(&object.id) {
                 Some(Type::Model { name, .. }) => {
@@ -450,13 +468,58 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Check argument `i` of a call against the parameter it is passed to.
+    fn check_argument(&mut self, i: usize, arg: &Arg, ty: &Type, param: &Type) {
+        let ty = self.adapt_literal(&arg.value, ty.clone(), param);
+        if is_assignable(&ty, param) {
+            return;
+        }
+        let label = if is_float_scalar(&ty) && dtype_rank(param).0 == 1 {
+            float_where_int_hint(&arg.value)
+        } else {
+            "type mismatch"
+        };
+        self.diagnostics.push(
+            Diagnostic::error(format!(
+                "argument {}: expected {}, got {}",
+                i + 1,
+                self.describe(param),
+                self.describe(&ty)
+            ))
+            .with_label(arg.span, label),
+        );
+    }
+
+    /// Does `sym` name a builtin here, not a declaration of the program's own?
+    fn names_builtin(&self, sym: Symbol) -> bool {
+        self.scopes
+            .lookup(self.current_scope, sym)
+            .is_none_or(|(_, info)| info.is_builtin)
+    }
+
     pub(crate) fn check_call(&mut self, callee: &Expr, args: &[Arg], span: Span) -> Type {
         let callee_ty = self.check_expr(callee);
 
-        // Check each argument
-        let arg_types: Vec<Type> = args.iter().map(|a| self.check_expr(&a.value)).collect();
+        let arg_types: Vec<Type> = if matches!(callee.kind, ExprKind::Ident(sym) if self.names_builtin(sym)
+            && matches!(self.resolve_name(sym).as_str(), "map" | "filter"))
+        {
+            self.check_map_arguments(args, span)
+        } else {
+            let wanted: &[Type] = match &callee_ty {
+                Type::Function { params, .. } => params,
+                _ => &[],
+            };
+            args.iter().enumerate().map(|(i, a)| self.check_expr_as(&a.value, wanted.get(i))).collect()
+        };
         self.check_named_argument_order(callee, args);
         self.check_kl_ce_literals(callee, args);
+
+        if let (ExprKind::MemberAccess { object, member }, [arg]) = (&callee.kind, args)
+            && let Some(Type::List(elem)) = self.type_map.get(&object.id).cloned()
+            && matches!(self.resolve_name(*member).as_str(), "append" | "push")
+        {
+            self.check_append(object, &elem, arg, &arg_types[0]);
+        }
 
         // C5 step 5: moving a tensor, or a model holding one, to a device
         // that cannot hold its dtype is a compile error, not the runtime
@@ -522,13 +585,14 @@ impl<'a> TypeChecker<'a> {
             // synthesized glob imports carry DUMMY spans and would be
             // mislabeled as builtins. The generic Function-type path
             // below types user calls from the resolved declaration.
-            let user_declared = self
-                .scopes
-                .lookup(self.current_scope, *sym)
-                .map(|(_, info)| !info.is_builtin)
-                .unwrap_or(false);
+            let user_declared = !self.names_builtin(*sym);
             if !user_declared {
             let name = self.interner.resolve(sym.0).unwrap_or("").to_string();
+            if matches!(name.as_str(), "len" | "abs" | "min" | "max" | "sum" | "mean")
+                && let Some(ty) = self.check_reduction(&name, &arg_types, span)
+            {
+                return ty;
+            }
             if name == "enumerate"
                 && let Some(Type::List(elem_ty)) = arg_types.first()
             {
@@ -544,6 +608,17 @@ impl<'a> TypeChecker<'a> {
                     _ => Type::Unknown,
                 };
                 return Type::List(Box::new(Type::Tuple(vec![a, b])));
+            }
+
+            if matches!(name.as_str(), "sorted" | "reversed" | "filter")
+                && let Some(list @ Type::List(_)) = arg_types.last()
+            {
+                return list.clone();
+            }
+            if name == "map"
+                && let Some(Type::Function { ret, .. }) = arg_types.first()
+            {
+                return Type::List(ret.clone());
             }
 
             // `range` takes ints. Its parameters are typed `Unknown` (it is
@@ -691,8 +766,10 @@ impl<'a> TypeChecker<'a> {
 
         match &callee_ty {
             Type::Function { params, ret, effect } => {
-                // Check arity (allow flexible arity if params has Unknown — variadic builtins)
-                let is_variadic = params.iter().any(|p| matches!(p, Type::Unknown));
+                // A builtin with an untyped parameter may take any number of
+                // arguments; a function of the program takes what it declares.
+                let own = matches!(callee.kind, ExprKind::Ident(sym) if !self.names_builtin(sym));
+                let is_variadic = !own && params.iter().any(|p| matches!(p, Type::Unknown));
                 if arg_types.len() > params.len() && !is_variadic {
                     self.diagnostics.push(
                         Diagnostic::error(format!(
@@ -724,21 +801,9 @@ impl<'a> TypeChecker<'a> {
                 for (i, (arg_ty, param_ty)) in
                     arg_types.iter().zip(params.iter()).enumerate()
                 {
-                    if !is_assignable(arg_ty, param_ty) {
-                        let label = if is_float_scalar(arg_ty) && dtype_rank(param_ty).0 == 1 {
-                            float_where_int_hint(&args[i].value)
-                        } else {
-                            "type mismatch"
-                        };
-                        self.diagnostics.push(
-                            Diagnostic::error(format!(
-                                "argument {}: expected {}, got {}",
-                                i + 1,
-                                display_type(param_ty),
-                                display_type(arg_ty)
-                            ))
-                            .with_label(args[i].span, label),
-                        );
+                    self.check_argument(i, &args[i], arg_ty, param_ty);
+                    if own && matches!(param_ty, Type::Unknown) {
+                        self.check_untyped_argument(i, &args[i], arg_ty);
                     }
 
                     // Unify effect variables: if param is fn(...) | E and arg is fn(...) | {concrete}
@@ -781,7 +846,24 @@ impl<'a> TypeChecker<'a> {
                 }
                 callee_ty.clone()
             }
-            Type::Struct { .. } => callee_ty.clone(),
+            // `Point(x = 1, y = 2)`: one argument per field, in order.
+            Type::Struct { fields, .. } => {
+                if args.len() != fields.len() {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "{} has {} fields, but {} were given",
+                            self.describe(&callee_ty),
+                            fields.len(),
+                            args.len()
+                        ))
+                        .with_label(span, "wrong number of fields"),
+                    );
+                }
+                for (i, (arg, (_, field_ty))) in args.iter().zip(fields).enumerate() {
+                    self.check_argument(i, arg, &arg_types[i], field_ty);
+                }
+                callee_ty.clone()
+            }
             Type::Error => Type::Error,
             Type::Unknown => Type::Unknown,
             _ => {
@@ -987,6 +1069,22 @@ impl<'a> TypeChecker<'a> {
                     Type::Error
                 }
             }
+            Type::Enum { variants, .. } => match variants.iter().find(|(name, _)| *name == member) {
+                Some((_, fields)) if !fields.is_empty() => Type::Function {
+                    params: fields.clone(),
+                    ret: Box::new(obj_ty.clone()),
+                    effect: Effect::Inferred,
+                },
+                Some(_) => obj_ty.clone(),
+                None => {
+                    let name = self.resolve_name(member);
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("`{}` has no variant `{name}`", self.describe(&obj_ty)))
+                            .with_label(span, "unknown variant"),
+                    );
+                    Type::Error
+                }
+            },
             Type::Model { fields, methods, .. } => {
                 if let Some((_, field_ty)) = fields.iter().find(|(name, _)| *name == member) {
                     return field_ty.clone();

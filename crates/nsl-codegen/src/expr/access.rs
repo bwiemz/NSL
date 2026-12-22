@@ -318,6 +318,7 @@ impl Compiler<'_> {
         state: &mut FuncState,
         object: &Expr,
         index: &SubscriptKind,
+        full_expr: &Expr,
     ) -> Result<Value, CodegenError> {
         let obj_val = self.compile_expr(builder, state, object)?;
         match index {
@@ -339,7 +340,16 @@ impl Compiler<'_> {
                             self.set_ownership(builder, state, cloned, Ownership::Owned);
                             return Ok(cloned);
                         }
-                        Ok(value)
+                        Ok(self.read_slot(builder, value, value_ty))
+                    }
+                    Type::Str => {
+                        // One character; `s[-1]` is the last, whose end is
+                        // the end of the string rather than position 0.
+                        let last = builder.ins().icmp_imm_s(IntCC::Equal, idx_val, -1);
+                        let next = builder.ins().iadd_imm_s(idx_val, 1);
+                        let open = builder.ins().iconst(cl_types::I64, i64::MIN);
+                        let end = builder.ins().select(last, open, next);
+                        self.compile_call_by_name(builder, "nsl_str_slice", &[obj_val, idx_val, end, open])
                     }
                     Type::FixedModelArray { size, .. } => {
                         // `blocks[i]` on a `[Block; N]` field. The array is
@@ -388,10 +398,15 @@ impl Compiler<'_> {
                                  defaulting to list access"
                             );
                         }
-                        let fid = self.registry.runtime_fns["nsl_list_get"].0;
-                        let fref = self.module.declare_func_in_func(fid, builder.func);
-                        let call = builder.ins().call(fref, &[obj_val, idx_val]);
-                        Ok(builder.inst_results(call)[0])
+                        let elem_ty = match &obj_type {
+                            Type::List(elem) => elem.as_ref().clone(),
+                            // The checker resolved which element this is.
+                            Type::Tuple(_) => self.node_type(full_expr.id).clone(),
+                            _ => Type::Unknown,
+                        };
+                        let slot =
+                            self.compile_call_by_name(builder, "nsl_list_get", &[obj_val, idx_val])?;
+                        Ok(self.read_slot(builder, slot, &elem_ty))
                     }
                 }
             }

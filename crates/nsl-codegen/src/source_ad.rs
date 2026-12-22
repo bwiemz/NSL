@@ -4960,6 +4960,8 @@ impl<'a> WengertExtractor<'a> {
                     AssignOp::SubAssign => Some(PrimalOp::Sub),
                     AssignOp::MulAssign => Some(PrimalOp::Mul),
                     AssignOp::DivAssign => Some(PrimalOp::Div),
+                    // Neither has a derivative rule: the tape decides.
+                    AssignOp::FloorDivAssign | AssignOp::ModAssign => return false,
                 };
                 let Some(primal) = primal else {
                     let Some(var) = self.extract_expr(value) else {

@@ -161,8 +161,21 @@ impl<'a> Lexer<'a> {
                     if self.cursor.peek() == Some(' ') {
                         self.cursor.advance();
                     }
-                    let text = self.cursor.eat_while(|c| c != '\n');
-                    self.push_token(TokenKind::DocComment(text.to_string()), start);
+                    let text = self.cursor.eat_while(|c| c != '\n').to_string();
+                    // After code on the same line it documents nothing and
+                    // reads as a plain comment.
+                    let own_line = matches!(
+                        self.tokens.last().map(|t| &t.kind),
+                        None | Some(
+                            TokenKind::Newline
+                                | TokenKind::Indent
+                                | TokenKind::Dedent
+                                | TokenKind::DocComment(_)
+                        )
+                    );
+                    if own_line {
+                        self.push_token(TokenKind::DocComment(text), start);
+                    }
                 } else if self.cursor.peek_at(1) == Some('[') {
                     // Attribute: #[cfg(...)]
                     // For now, skip the whole line as we don't handle attributes in the lexer
@@ -254,7 +267,12 @@ impl<'a> Lexer<'a> {
             '/' => {
                 self.cursor.advance();
                 if self.cursor.eat('/') {
-                    self.push_token(TokenKind::DoubleSlash, start);
+                    let kind = if self.cursor.eat('=') {
+                        TokenKind::DoubleSlashEq
+                    } else {
+                        TokenKind::DoubleSlash
+                    };
+                    self.push_token(kind, start);
                 } else if self.cursor.eat('=') {
                     self.push_token(TokenKind::SlashEq, start);
                 } else {
@@ -263,7 +281,11 @@ impl<'a> Lexer<'a> {
             }
             '%' => {
                 self.cursor.advance();
-                self.push_token(TokenKind::Percent, start);
+                if self.cursor.eat('=') {
+                    self.push_token(TokenKind::PercentEq, start);
+                } else {
+                    self.push_token(TokenKind::Percent, start);
+                }
             }
             '@' => {
                 self.cursor.advance();

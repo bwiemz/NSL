@@ -338,26 +338,23 @@ impl Compiler<'_> {
                             );
                         }
 
-                        let cl_type = if let Some(expr) = value {
-                            let nsl_ty = self.node_type(expr.id).clone();
-                            // When the semantic pass returns Error/Unknown, fall back
-                            // to the actual Cranelift type of the compiled Value so
-                            // that variable declaration never mismatches the init_val
-                            // type.
-                            if matches!(
-                                nsl_ty,
-                                nsl_semantic::types::Type::Unknown
-                                    | nsl_semantic::types::Type::Error
-                            ) {
-                                builder.func.dfg.value_type(init_val)
-                            } else {
-                                nsl_type_to_cl(&nsl_ty)
-                            }
-                        } else {
-                            cl_types::I64
+                        // The checker recorded the declared type; `let x: float = 3`
+                        // holds a float, whatever the type of its initializer.
+                        let declared = match (self.node_type(pattern.id), value) {
+                            (Type::Unknown | Type::Error, Some(expr)) => self.node_type(expr.id),
+                            (ty, _) => ty,
+                        }
+                        .clone();
+                        let init_val = match declared {
+                            Type::Unknown | Type::Error => init_val,
+                            _ => self.coerce(builder, init_val, nsl_type_to_cl(&declared)),
                         };
+                        let cl_type = builder.func.dfg.value_type(init_val);
 
-                        if let Some((var, _)) = state.variables.get(&sym).copied() {
+                        // A redeclaration reuses the name's slot, unless the
+                        // new value does not fit it.
+                        let slot = state.variables.get(&sym).filter(|(_, ty)| *ty == cl_type);
+                        if let Some((var, _)) = slot.copied() {
                             if state.dataloader_symbols.contains(&sym) {
                                 return Err(CodegenError::new(format!(
                                     "redeclaring DataLoader handle '{}' is unsupported; use a fresh symbol instead",
@@ -395,9 +392,7 @@ impl Compiler<'_> {
 
                         // Record semantic type for step-variable cleanup
                         if let Some(expr) = value {
-                            state
-                                .variable_types
-                                .insert(sym, self.node_type(expr.id).clone());
+                            state.variable_types.insert(sym, declared);
                             // Function-valued binding (lambda, fn alias,
                             // call returning a fn): register scoped
                             // liveness for the shadow-dispatch guard.
@@ -497,12 +492,7 @@ impl Compiler<'_> {
                             if let Some(ref pat) = field.pattern {
                                 match &pat.kind {
                                     PatternKind::Ident(sym) => {
-                                        let var = builder.declare_var(cl_types::I64);
-                                        builder.def_var(var, field_val);
-                                        state.variables.insert(*sym, (var, cl_types::I64));
-                                        if let Some(field_ty) = field_ty.clone() {
-                                            state.variable_types.insert(*sym, field_ty);
-                                        }
+                                        self.bind_slot(builder, state, *sym, field_val, field_ty);
                                     }
                                     PatternKind::Tuple(nested) | PatternKind::List(nested) => {
                                         self.compile_destructure_patterns(
@@ -522,12 +512,7 @@ impl Compiler<'_> {
                                     }
                                 }
                             } else {
-                                let var = builder.declare_var(cl_types::I64);
-                                builder.def_var(var, field_val);
-                                state.variables.insert(field.name, (var, cl_types::I64));
-                                if let Some(field_ty) = field_ty {
-                                    state.variable_types.insert(field.name, field_ty);
-                                }
+                                self.bind_slot(builder, state, field.name, field_val, field_ty);
                             }
                         }
                         // Review F2 on 67b9ba13 — same statement-end drain as
@@ -536,6 +521,11 @@ impl Compiler<'_> {
                         // struct value itself is kept defensively.
                         self.free_tensor_temporaries(builder, state, Some(struct_val));
                         self.free_linear_consumes(builder, state, Some(struct_val));
+                    }
+                    PatternKind::Wildcard => {
+                        if let Some(expr) = value {
+                            self.compile_discarded_expr(builder, state, expr)?;
+                        }
                     }
                     _ => {
                         return Err(CodegenError::new(
@@ -679,6 +669,10 @@ impl Compiler<'_> {
                             );
                         }
                     }
+                    if let [ret] = builder.func.signature.returns.as_slice() {
+                        let to = ret.value_type;
+                        val = self.coerce(builder, val, to);
+                    }
                     builder.ins().return_(&[val]);
                 } else {
                     // Bare `return`: same local sweep as the implicit path.
@@ -696,16 +690,7 @@ impl Compiler<'_> {
                 }
             }
 
-            StmtKind::Expr(expr) => {
-                // compile_nested_expr so a discarded owning result (bare
-                // `user_fn(x)`, `y.sum()`) registers as a temporary and the
-                // sweep below frees it.
-                let _ = self.compile_nested_expr(builder, state, expr)?;
-                // Free all tensor temporaries from this expression (none are kept)
-                self.free_tensor_temporaries(builder, state, None);
-                // M38b: Free linear tensors consumed during this expression statement
-                self.free_linear_consumes(builder, state, None);
-            }
+            StmtKind::Expr(expr) => self.compile_discarded_expr(builder, state, expr)?,
 
             StmtKind::If {
                 condition,
@@ -1040,6 +1025,24 @@ impl Compiler<'_> {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// Evaluate an expression whose value nobody keeps: an expression
+    /// statement, or `let _ = ...`.
+    fn compile_discarded_expr(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        expr: &nsl_ast::expr::Expr,
+    ) -> Result<(), CodegenError> {
+        // compile_nested_expr so a discarded owning result (bare
+        // `user_fn(x)`, `y.sum()`) registers as a temporary and the
+        // sweep below frees it.
+        self.compile_nested_expr(builder, state, expr)?;
+        self.free_tensor_temporaries(builder, state, None);
+        // M38b: Free linear tensors consumed during this expression statement
+        self.free_linear_consumes(builder, state, None);
         Ok(())
     }
 

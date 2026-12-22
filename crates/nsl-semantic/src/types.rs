@@ -379,8 +379,9 @@ pub fn is_assignable(source: &Type, target: &Type) -> bool {
         // checker will catch actual consumption attempts.
         return is_assignable(source_inner, target);
     }
-    // Safe widening: int -> float
-    if matches!(source, Type::Int) && matches!(target, Type::Float) {
+    // Widening: any int to any float, and within a family to a wider type.
+    let ((sf, sr), (tf, tr)) = (dtype_rank(source), dtype_rank(target));
+    if (sf, tf) == (1, 2) || (sf != 0 && sf == tf && sr <= tr) {
         return true;
     }
     // Generic float is compatible with specific float types (narrowing)
@@ -401,9 +402,11 @@ pub fn is_assignable(source: &Type, target: &Type) -> bool {
     {
         return true;
     }
-    // List covariance: List<A> assignable to List<B> if A assignable to B
+    // List covariance, where the elements are stored alike: a list of ints is
+    // not a list of floats. (A literal is: see `TypeChecker::adapt_literal`.)
     if let (Type::List(src_elem), Type::List(tgt_elem)) = (source, target) {
-        return is_assignable(src_elem, tgt_elem);
+        return is_assignable(src_elem, tgt_elem)
+            && (dtype_rank(src_elem).0, dtype_rank(tgt_elem).0) != (1, 2);
     }
     // NoneType -> Optional<T>
     if matches!(source, Type::NoneType) && matches!(target, Type::Optional(_)) {
@@ -633,6 +636,10 @@ pub fn display_type(ty: &Type) -> String {
         Type::NoneType => "None".into(),
         Type::FixedModelArray { size, .. } => format!("[model; {}]", size),
         Type::Borrow(inner) => format!("&{}", display_type(inner)),
+        // Their names are symbols, which only an interner can resolve.
+        Type::Struct { .. } => "struct".into(),
+        Type::Enum { .. } => "enum".into(),
+        Type::Model { .. } => "model".into(),
         _ => format!("{:?}", ty),
     }
 }

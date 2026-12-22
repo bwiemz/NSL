@@ -118,6 +118,19 @@ impl ScopeMap {
         None
     }
 
+    /// The variable `name` of the function whose nested block `scope` is, if
+    /// a block around `scope` declares one.
+    pub fn enclosing_local(&self, scope: ScopeId, name: Symbol) -> Option<&SymbolInfo> {
+        let mut current = &self.scopes[scope.0 as usize];
+        while matches!(current.kind, ScopeKind::Block | ScopeKind::Loop) {
+            current = &self.scopes[current.parent?.0 as usize];
+            if let Some(info) = current.symbols.get(&name) {
+                return (!info.is_builtin).then_some(info);
+            }
+        }
+        None
+    }
+
     /// Mutable lookup for marking used, etc.
     pub fn lookup_mut(&mut self, scope: ScopeId, name: Symbol) -> Option<&mut SymbolInfo> {
         let mut current = Some(scope);

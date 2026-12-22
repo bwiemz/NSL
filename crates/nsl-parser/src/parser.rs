@@ -216,6 +216,7 @@ impl<'a> Parser<'a> {
             TokenKind::True => Some("true"),
             TokenKind::False => Some("false"),
             TokenKind::None => Some("none"),
+            TokenKind::Underscore => Some("_"),
             _ => Option::None,
         };
 

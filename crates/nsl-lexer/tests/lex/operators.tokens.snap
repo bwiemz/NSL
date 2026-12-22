@@ -50,7 +50,7 @@ tokens:
 8:5-8:6      Colon
 8:7-8:8      Semicolon
 8:8-9:1      Newline
-9:1-9:2      Ident(_)
+9:1-9:2      Underscore
 9:3-9:5      Ident(_x)
 9:6-9:8      Ident(x_)
 9:9-9:11     Ident(__)

@@ -15,7 +15,7 @@ types at compile time. Keywords read like natural English, making ML code self-d
 program        ::= (statement NEWLINE)*
 statement      ::= declaration | assignment | expression | control_flow | block_stmt
 declaration    ::= ('let' | 'const') IDENT (':' type)? '=' expression
-assignment     ::= lvalue '=' expression
+assignment     ::= lvalue ('=' | '+=' | '-=' | '*=' | '/=' | '//=' | '%=') expression
 lvalue         ::= IDENT | IDENT '[' expression ']' | IDENT '.' IDENT
 type           ::= primitive_type | tensor_type | function_type | generic_type | union_type
 primitive_type ::= 'int' | 'float' | 'bool' | 'str' | 'void' | 'f32' | 'f64'
@@ -33,8 +33,8 @@ control_flow   ::= if_stmt | for_stmt | while_stmt | match_stmt
 if_stmt        ::= 'if' expression ':' INDENT block DEDENT ('elif' expression ':' INDENT block DEDENT)* ('else' ':' INDENT block DEDENT)?
 for_stmt       ::= 'for' pattern 'in' expression ':' INDENT block DEDENT
 while_stmt     ::= 'while' expression ':' INDENT block DEDENT
-match_stmt     ::= 'match' expression ':' INDENT (pattern_arm NEWLINE)+ DEDENT
-pattern_arm    ::= 'case' pattern (':' 'if' expression)? '=>' expression
+match_stmt     ::= 'match' expression ':' INDENT pattern_arm+ DEDENT
+pattern_arm    ::= 'case' pattern ('|' pattern)* ('if' expression)? ':' INDENT block DEDENT
 
 block_stmt     ::= fn_def | model_def | train_def | kernel_def
 fn_def         ::= 'fn' IDENT '(' param_list? ')' ('->' type)? ':' INDENT block DEDENT
@@ -43,10 +43,12 @@ param          ::= IDENT (':' type)? ('=' expression)?
 
 expression     ::= pipe_expr | lambda_expr | binary_expr | unary_expr | call_expr | literal
 pipe_expr      ::= expression '|>' expression
-lambda_expr    ::= '|' param_list? '|' expression
+lambda_expr    ::= '|' (IDENT (':' type)? (',' IDENT (':' type)?)*)? '|' expression
 call_expr      ::= expression '(' arg_list? ')'
 binary_expr    ::= expression BINOP expression
-BINOP          ::= '+' | '-' | '*' | '/' | '//' | '%' | '**' | '@' | '==' | '!=' | '<' | '>' | '<=' | '>=' | 'and' | 'or'
+comparison     ::= expression (CMP expression)+
+CMP            ::= '==' | '!=' | '<' | '>' | '<=' | '>=' | 'in'
+BINOP          ::= '+' | '-' | '*' | '/' | '//' | '%' | '**' | '@' | 'and' | 'or'
 ```
 
 ## Lexical Rules
@@ -69,6 +71,9 @@ pub priv mut ref yield async await
 
 ## 10 Annotated Syntax Examples
 
+Examples 1 to 7 and 9 are complete programs, run by the test
+`the_spec_examples_run` in `crates/nsl-cli/tests/language.rs`.
+
 ### Example 1: Variable Declaration & Type Inference
 
 ```nsl
@@ -77,13 +82,13 @@ pub priv mut ref yield async await
 
 let x = 42                      # inferred as int
 let name = "NeuralScript"       # inferred as str
-let ratio = 3.14                # inferred as f64
+let ratio = 3.14                # inferred as float (64-bit)
 const MAX_SEQ = 2048            # inferred as int, immutable
 const PI: f32 = 3.14159         # explicit type annotation
 
 # Multiple assignment via destructuring
-let (a, b, c) = (1, 2, 3)      # tuple destructuring
-let {width, height} = config    # struct destructuring
+let (a, b, c) = (1, 2.5, "x")   # tuple destructuring
+let [head, *rest] = [1, 2, 3]   # list destructuring
 
 # Mutable vs immutable semantics
 let counter = 0
@@ -101,36 +106,47 @@ still take literals.)
 
 `/` is true division, as in Python 3: `7 / 2` is `3.5`, a float even when both
 operands are ints. `//` is floor division (`-7 // 2` is `-4`) and `%` takes the
-divisor's sign, for every integer width. Where an int is required (a
-`range` bound, an index, a shape dimension, an `int` parameter) a float is a
-type error that asks for `//`; a list literal with a float element is a list
-of floats, so `[n / 2, 4]` is not a shape.
+divisor's sign, for every integer width. An int becomes a float wherever a
+float is wanted: `let x: float = 3`, an argument, a `return`. Where an int is
+required (a `range` bound, an index, a shape dimension, an `int` parameter) a
+float is a type error that asks for `//`; a list literal with a float element
+is a list of floats, so `[n / 2, 4]` is not a shape. `x op= y` means `x = x op
+y`, so `n /= 2` is an error for an int `n`.
+
+Comparisons chain: `0 < x <= 1` is `0 < x and x <= 1`. The middle of a chain
+must be a literal, a name or a field of one, which can be read twice. Numbers
+and strings are ordered. Strings, lists, tuples and dicts compare by contents
+with `==`, and only with their own type. `in` looks for a value in a list or
+tuple, a key in a dict, or a substring in a str. A number other than zero, and
+a string or container that is not empty, count as true.
+
+A list holds one type of element and a dict maps strings to one type of value.
+Ints and floats in one list are all floats; other mixtures are errors. Dicts
+keep insertion order. Strings are indexed, sliced and measured in characters.
+`len`, `sum`, `mean`, `min`, `max` and `sorted` take a list.
 
 ### Example 2: Function Definition with Type Annotations
 
 ```nsl
-# Functions use 'fn' keyword. Return type inferred or annotated with '->'
-# Parameters can have defaults. All types are checked at compile time.
+# Functions use 'fn' keyword. All types are checked at compile time.
 
 fn add(a: int, b: int) -> int:
     return a + b
 
-# Type inference on return — compiler infers -> f64
-fn sigmoid(x: f64):
-    return 1.0 / (1.0 + (-x).exp())
+fn sigmoid(x: float) -> float:
+    return 1.0 / (1.0 + exp(-x))
 
-# Generic function — the compiler monomorphizes at call sites
-fn identity<T>(value: T) -> T:
-    return value
-
-# Default parameters and named arguments
-fn create_layer(in_features: int, out_features: int, bias: bool = true) -> Linear:
-    return Linear(in_features, out_features, bias=bias)
-
-# Variadic arguments with typed spread
-fn concat_all(*tensors: Tensor<[_, _], fp32>) -> Tensor<[_, _], fp32>:
-    return nsl.cat(tensors, dim=0)
+# Named arguments are written in the order the parameters are declared
+print(add(a = 1, b = 2))
 ```
+
+A parameter without a type annotation is a tensor. Passing it a number, a
+string or a container is an error that asks for the annotation. A function
+without `->` returns nothing. Default parameter values, generic functions
+(`fn f<T>`) and variadic parameters are not supported.
+
+The statements outside functions are the program. A program without any runs
+its `fn main()`, if it has one.
 
 ### Example 3: For Loops and Iteration
 
@@ -143,46 +159,54 @@ for i in 0..100:
 for i in 0..=99:
     print(f"step {i}")
 
-# Iterating over collections with index
+# Every second number, and backwards
+for i in range(0, 100, 2):
+    print(f"even: {i}")
+for i in range(10, 0, -1):
+    print(i)
+
+# A list, with or without the position
 let names = ["alice", "bob", "charlie"]
-for (idx, name) in names.enumerate():
+for name in names:
+    print(name)
+for (idx, name) in enumerate(names):
     print(f"{idx}: {name}")
 
-# Iterating over a dataset (lazy streaming)
-for batch in dataloader:
-    let (inputs, targets) = batch
-    # process batch...
+# Two lists side by side
+for (x, y) in zip([1, 2], [0.5, 1.5]):
+    print(x * y)
 
-# Loop with step
-for i in (0..100).step(2):
-    print(f"even: {i}")
+# A dict gives its keys, in insertion order; a string its characters
+let ages = {"ann": 3, "bo": 4}
+for who in ages:
+    print(who, ages[who])
 
-# Parallel iteration (syntactic sugar for zip)
-for (x, y) in zip(inputs, labels):
-    let loss = criterion(x, y)
+# List comprehension
+let squares = [x * x for x in 0..10 if x % 2 == 0]
 ```
+
+A range in a `for` loop or a comprehension is counted, not stored: `for i in
+0..1000000000` allocates nothing.
 
 ### Example 4: While Loop and Break/Continue
 
 ```nsl
-# Standard while loop
-let mut loss = 1.0
-let mut epoch = 0
+let loss = 1.0
+let epoch = 0
 while loss > 0.01:
-    loss = train_step(epoch)
+    loss /= 2
     epoch += 1
     if epoch > 1000:
         print("early stopping")
         break
-
-# While-let pattern for option unwrapping
-while let Some(batch) = dataloader.next():
-    process(batch)
 ```
 
 ### Example 5: If/Elif/Else and Ternary
 
 ```nsl
+const MAX_SEQ = 2048
+let batch_size = 32
+
 # Standard conditional
 if batch_size > 64:
     print("large batch")
@@ -191,8 +215,12 @@ elif batch_size > 16:
 else:
     print("small batch")
 
-# If as an expression (ternary equivalent)
-let lr = if warmup then base_lr * step / warmup_steps else base_lr
+# If as an expression: each branch is a block whose last line is its value
+let (step, warmup_steps, base_lr) = (10, 100, 0.001)
+let lr = if step < warmup_steps:
+    base_lr * step / warmup_steps
+else:
+    base_lr
 
 # Guard clauses
 fn validate_shape(t: Tensor<[_, _], fp32>) -> bool:
@@ -206,61 +234,59 @@ fn validate_shape(t: Tensor<[_, _], fp32>) -> bool:
 ### Example 6: Pattern Matching
 
 ```nsl
-# Pattern matching with 'match' — exhaustiveness checked at compile time
+enum Activation:
+    Relu
+    Gelu
+    Silu
 
-match optimizer:
-    case Adam(lr, betas):
-        print(f"Adam with lr={lr}")
-    case SGD(lr, momentum):
-        print(f"SGD with lr={lr}")
-    case _:
-        print("unknown optimizer")
+fn describe(act: Activation) -> str:
+    match act:
+        case Activation.Relu:
+            return "piecewise linear"
+        case Gelu:                  # the enum's name can be left out
+            return "smooth"
+        case _:
+            return "something else"
 
-# Pattern matching on tensor shapes (compile-time shape dispatch)
-fn apply_norm(x: Tensor) -> Tensor:
-    match x.rank:
-        case 2 => LayerNorm(x)         # [batch, features]
-        case 3 => RMSNorm(x, dim=-1)   # [batch, seq, features]
-        case 4 => BatchNorm2d(x)        # [batch, C, H, W]
-        case _ => panic("unsupported rank")
-
-# Pattern matching with guards
-match loss.item():
-    case v: if v.is_nan()  => panic("NaN loss detected!")
-    case v: if v < 0.001   => print("converged")
-    case v: if v > 100.0   => print("diverging, reducing lr")
-    case v                  => print(f"loss: {v}")
+fn size(n: int) -> str:
+    match n:
+        case 0:
+            return "none"
+        case 1 | 2:                 # either value
+            return "few"
+        case k if k < 0:            # binds the value, with a guard
+            return "negative"
+        case _:
+            return "many"
 ```
+
+A pattern is a literal, an enum variant, a name (which binds the value), `_`,
+or alternatives of these. Arms are tried in order. A name that is not a variant
+of the enum being matched is an error, not a catch-all.
 
 ### Example 7: Closures and First-Class Functions
 
 ```nsl
 # Lambda syntax uses |params| body
-let double = |x| x * 2
-let add = |a, b| a + b
-
-# Multi-line closures
-let transform = |batch| {
-    let normed = normalize(batch)
-    let augmented = augment(normed)
-    return augmented
-}
+let double = |x: int| x * 2
+let add = |a: int, b: int| a + b
 
 # Functions are first-class values
 fn apply(f: (int) -> int, x: int) -> int:
     return f(x)
 
-let result = apply(double, 21)   # result = 42
+let result = apply(double, 21)          # 42
+let same = apply(|x| x * 2, 21)         # x is an int: `apply` says so
 
-# Closures capture by reference (with move semantics for tensors)
+# A lambda copies the variables it uses when it is made
 let scale = 0.1
-let scale_fn = |x| x * scale    # captures 'scale' from outer scope
-
-# Higher-order functions on collections
-let squared = [1, 2, 3, 4].map(|x| x ** 2)        # [1, 4, 9, 16]
-let evens = (0..100).filter(|x| x % 2 == 0)        # lazy iterator
-let total = losses.reduce(|acc, x| acc + x, 0.0)    # fold/reduce
+let scaled = map(|x| x * scale, [1.0, 2.0])      # [0.1, 0.2]
+let evens = filter(|x| x % 2 == 0, [1, 2, 3, 4]) # [2, 4]
 ```
+
+A lambda's body is one expression. Its parameters take their types from the
+function they are passed to, from the list in `map` and `filter`, or from an
+annotation (`let f: (int) -> int = |x| x + 1`).
 
 ### Example 8: Pipe Operator for ML Chains
 
@@ -287,34 +313,25 @@ let preprocessed = raw_text
     |> to_device(cuda)
 ```
 
-### Example 9: Destructuring and Structs
+### Example 9: Structs and Enums
 
 ```nsl
 # Struct definition
 struct TrainConfig:
-    lr: f64 = 3e-4
-    batch_size: int = 32
-    epochs: int = 10
-    warmup_ratio: f64 = 0.1
+    lr: float
+    batch_size: int
 
-# Struct instantiation and destructuring
-let config = TrainConfig(lr=1e-4, epochs=5)
-let {lr, batch_size, ..rest} = config    # destructure with rest
+# Every field is given, in order; the names are optional
+let config = TrainConfig(lr = 1e-4, batch_size = 32)
+config.batch_size = 64
+print(config.lr, config.batch_size)
 
-# Enum types (algebraic data types)
-enum Activation:
-    ReLU
-    GELU
-    SiLU
-    Custom(fn: (Tensor) -> Tensor)
-
-# Destructure enum in match
-fn apply_activation(act: Activation, x: Tensor) -> Tensor:
-    match act:
-        case Activation.ReLU       => relu(x)
-        case Activation.GELU       => gelu(x)
-        case Activation.SiLU       => silu(x)
-        case Activation.Custom(f)  => f(x)
+# Enums name a fixed set of values
+enum Schedule:
+    Constant
+    Cosine
+let schedule = Schedule.Cosine
+print(schedule == Schedule.Constant)    # false
 ```
 
 ### Example 10: Modules, Imports, and Visibility

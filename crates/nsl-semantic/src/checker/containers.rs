@@ -1,0 +1,540 @@
+//! Rules for comparing values and for what lists, tuples and dicts hold.
+//!
+//! A container slot does not record what it stores, so its static type is
+//! all the generated code has to go on. These rules keep that type true.
+
+use super::*;
+use nsl_ast::expr::SubscriptKind;
+use nsl_ast::operator::{AssignOp, UnaryOp};
+
+/// Types that compare with one another.
+#[derive(PartialEq)]
+enum Family {
+    Number,
+    Text,
+    Tensor,
+    List,
+    Tuple,
+    Dict,
+    Enum(Symbol),
+    Other,
+}
+
+fn family(ty: &Type) -> Family {
+    match ty.strip_borrow() {
+        Type::Bool => Family::Number,
+        Type::Str => Family::Text,
+        Type::List(_) => Family::List,
+        Type::Tuple(_) => Family::Tuple,
+        Type::Dict(..) => Family::Dict,
+        Type::Enum { name, .. } => Family::Enum(*name),
+        t if dtype_rank(t).0 > 0 => Family::Number,
+        t if t.is_tensor() => Family::Tensor,
+        _ => Family::Other,
+    }
+}
+
+/// Can a `value` be stored where `slot` is held? Tensors of any shape and
+/// dtype can: a slot holds the handle, not the elements.
+fn fits(value: &Type, slot: &Type) -> bool {
+    (value.is_tensor() && slot.is_tensor()) || is_assignable(value, slot)
+}
+
+fn int_literal(expr: &Expr) -> Option<i64> {
+    match &expr.kind {
+        ExprKind::IntLiteral(n) => Some(*n),
+        ExprKind::UnaryOp { op: UnaryOp::Neg, operand } => int_literal(operand).map(|n| -n),
+        ExprKind::Paren(inner) => int_literal(inner),
+        _ => None,
+    }
+}
+
+impl TypeChecker<'_> {
+    fn error(&mut self, message: impl Into<String>, span: Span, label: impl Into<String>) {
+        self.diagnostics.push(Diagnostic::error(message.into()).with_label(span, label.into()));
+    }
+
+    /// `ty` as an error message names it.
+    pub(crate) fn describe(&self, ty: &Type) -> String {
+        match ty {
+            Type::Struct { name, .. } | Type::Enum { name, .. } | Type::Model { name, .. } => {
+                self.resolve_name(*name)
+            }
+            Type::List(elem) => format!("list<{}>", self.describe(elem)),
+            _ => display_type(ty),
+        }
+    }
+
+    /// Refuse a comparison that has no meaning. Values of unrelated types
+    /// were compared by their bits, a struct by its address.
+    pub(crate) fn check_comparable(&mut self, lty: &Type, op: BinOp, rty: &Type, span: Span) {
+        let none = |t: &Type| matches!(t, Type::NoneType | Type::Optional(_));
+        if none(lty) || none(rty) {
+            return;
+        }
+        let (l, r) = (family(lty), family(rty));
+        let ordering = !matches!(op, BinOp::Eq | BinOp::NotEq);
+        let ok = match (&l, &r) {
+            (Family::Tensor, _) | (_, Family::Tensor) => {
+                self.error(
+                    format!("`{}` cannot compare tensors", super::ops::binop_symbol(op)),
+                    span,
+                    "take a number first: `t.item()` for a tensor of one element",
+                );
+                return;
+            }
+            (Family::Other, _) => false,
+            (Family::Number | Family::Text, _) => l == r,
+            _ => l == r && !ordering && (is_assignable(lty, rty) || is_assignable(rty, lty)),
+        };
+        if !ok {
+            self.error(
+                format!(
+                    "`{}` cannot compare {} and {}",
+                    super::ops::binop_symbol(op),
+                    self.describe(lty),
+                    self.describe(rty)
+                ),
+                span,
+                if l == Family::Other && l == r {
+                    "compare the fields that matter"
+                } else if l == r && ordering {
+                    "these have no order"
+                } else {
+                    "different types"
+                },
+            );
+        }
+    }
+
+    pub(crate) fn check_membership(&mut self, needle: &Type, haystack: &Type, span: Span) {
+        let ok = match haystack.strip_borrow() {
+            Type::Str | Type::Dict(..) => matches!(needle, Type::Str),
+            Type::List(elem) => fits(needle, elem),
+            Type::Tuple(elems) => elems.iter().all(|e| fits(needle, e)),
+            _ => false,
+        };
+        if !ok {
+            self.error(
+                format!("`in` cannot look for {} in {}", self.describe(needle), self.describe(haystack)),
+                span,
+                "a list holds elements of its type; a str contains strs; a dict has str keys",
+            );
+        }
+    }
+
+    /// `target op= value` is `target = target op value`, so the result must
+    /// be something the target can hold.
+    pub(crate) fn check_compound_assign(
+        &mut self,
+        target: &Type,
+        op: AssignOp,
+        value: &Type,
+        span: Span,
+    ) {
+        let Some(bin) = op.binary() else { return };
+        if target.is_indeterminate() || value.is_indeterminate() {
+            return;
+        }
+        let result = self.check_arithmetic(target, value, bin, span);
+        if target.is_tensor() || is_assignable(&result, target) {
+            return;
+        }
+        self.error(
+            format!(
+                "`{}=` gives {}, but the target is {}",
+                super::ops::binop_symbol(bin),
+                self.describe(&result),
+                self.describe(target)
+            ),
+            span,
+            if bin == BinOp::Div {
+                "`/` is true division; use `//=` for integer division"
+            } else {
+                "convert the value, or declare the target with the wider type"
+            },
+        );
+    }
+
+    /// A `let` in an `if` or loop body assigns the function's variable of
+    /// that name when there is one, so it must keep that variable's type:
+    /// code after the block still reads it.
+    pub(crate) fn refuse_retyping_outer(&mut self, name: Symbol, ty: &Type, span: Span) {
+        let Some(outer) = self.scopes.enclosing_local(self.current_scope, name) else { return };
+        let outer = outer.ty.clone();
+        if outer.is_indeterminate()
+            || ty.is_indeterminate()
+            || (fits(ty, &outer) && fits(&outer, ty))
+        {
+            return;
+        }
+        let name = self.resolve_name(name);
+        self.error(
+            format!(
+                "`{name}` is {} outside this block and cannot become {} in it",
+                self.describe(&outer),
+                self.describe(ty)
+            ),
+            span,
+            "use another name",
+        );
+    }
+
+    /// The type of one element of `ty` in a `for` loop or comprehension.
+    pub(crate) fn iterated_type(&mut self, ty: &Type, span: Span) -> Type {
+        match ty.strip_borrow() {
+            Type::List(elem) => elem.as_ref().clone(),
+            Type::Dict(key, _) => key.as_ref().clone(),
+            Type::Str => Type::Str,
+            Type::Tuple(elems) => {
+                let first = elems.first().cloned().unwrap_or(Type::Unknown);
+                if elems.iter().any(|e| family(e) != family(&first) || !fits(e, &first)) {
+                    self.error(
+                        format!("cannot loop over {}: its elements have different types", self.describe(ty)),
+                        span,
+                        "unpack it instead: `let (a, b) = ...`",
+                    );
+                    return Type::Error;
+                }
+                first
+            }
+            // The element is the model the array was declared with, fields
+            // and methods included, exactly as `blocks[i]` resolves it.
+            Type::FixedModelArray { element_model, .. } => self.element_model_type(*element_model),
+            Type::Int | Type::Float | Type::Bool => {
+                self.error(
+                    format!("cannot loop over {}", self.describe(ty)),
+                    span,
+                    "use `0..n` or `range(n)` to count",
+                );
+                Type::Error
+            }
+            _ => Type::Unknown,
+        }
+    }
+
+    /// The model type an array of `name` holds.
+    pub(crate) fn element_model_type(&self, name: Symbol) -> Type {
+        match self.scopes.lookup(self.current_scope, name).map(|(_, info)| info.ty.clone()) {
+            Some(ty @ Type::Model { .. }) => ty,
+            _ => Type::Model {
+                name,
+                type_params: Vec::new(),
+                type_args: Vec::new(),
+                fields: Vec::new(),
+                methods: Vec::new(),
+            },
+        }
+    }
+
+    /// `tuple[index]`. A tuple of mixed types is only indexable by a literal:
+    /// nothing else says which element's type the result has.
+    pub(crate) fn tuple_element(&mut self, elems: &[Type], index: &SubscriptKind, span: Span) -> Type {
+        let SubscriptKind::Index(index) = index else { return Type::Unknown };
+        let Some(first) = elems.first() else { return Type::Unknown };
+        if let Some(i) = int_literal(index) {
+            let at = if i < 0 { i + elems.len() as i64 } else { i };
+            if let Some(ty) = usize::try_from(at).ok().and_then(|at| elems.get(at)) {
+                return ty.clone();
+            }
+            self.error(
+                format!("index {i} is out of range for a tuple of {}", elems.len()),
+                span,
+                "no such element",
+            );
+            return Type::Error;
+        }
+        if elems.iter().all(|e| e == first) {
+            return first.clone();
+        }
+        self.error(
+            "a tuple whose elements have different types needs a literal index",
+            span,
+            "which element this is, and so its type, is not known here",
+        );
+        Type::Error
+    }
+
+    /// The type all of `types` share, for a list or dict literal. Ints and
+    /// floats together are floats, as arithmetic would join them.
+    ///
+    /// Elements of unrelated types make the container's element type unknown,
+    /// which is fine for handles. A float among them is an error: a slot read
+    /// back without its type would show the float's bits.
+    pub(crate) fn common_element<'e>(
+        &mut self,
+        exprs: impl Iterator<Item = &'e Expr>,
+        types: &[Type],
+        what: &str,
+    ) -> Type {
+        let mut common = types[0].clone();
+        for (expr, ty) in exprs.zip(types).skip(1) {
+            if fits(ty, &common) && !common.is_indeterminate() {
+                continue;
+            }
+            if fits(&common, ty) && !ty.is_indeterminate() && !common.is_indeterminate() {
+                common = ty.clone();
+                continue;
+            }
+            if is_float_scalar(ty) && dtype_rank(&common).0 == 1 {
+                common = ty.clone();
+                continue;
+            }
+            if !common.is_indeterminate()
+                && !ty.is_indeterminate()
+                && types.iter().any(is_float_scalar)
+            {
+                self.error(
+                    format!("{what} have different types: {} and {}", self.describe(&common), self.describe(ty)),
+                    expr.span,
+                    "every element must have the same type",
+                );
+                return Type::Error;
+            }
+            common = Type::Unknown;
+        }
+        common
+    }
+
+    /// The type of `expr`, checked as `ty`, where a `target` is wanted. A
+    /// literal of ints makes a container of floats if that is the target;
+    /// a container that already exists cannot change what it holds.
+    pub(crate) fn adapt_literal(&mut self, expr: &Expr, ty: Type, target: &Type) -> Type {
+        let mut fits_as = |parts: Vec<(&Expr, &Type)>| {
+            parts.into_iter().all(|(part, target)| {
+                let ty = self.type_map.get(&part.id).cloned().unwrap_or(Type::Unknown);
+                is_assignable(&self.adapt_literal(part, ty, target), target)
+            })
+        };
+        let target = target.strip_borrow();
+        let fits = match (&expr.kind, target) {
+            (ExprKind::Paren(inner), _) => {
+                let ty = self.adapt_literal(inner, ty, target);
+                self.type_map.insert(expr.id, ty.clone());
+                return ty;
+            }
+            (ExprKind::ListLiteral(items), Type::List(elem)) if !elem.is_indeterminate() => {
+                fits_as(items.iter().map(|item| (item, elem.as_ref())).collect())
+            }
+            (ExprKind::DictLiteral(entries), Type::Dict(_, elem)) if !elem.is_indeterminate() => {
+                fits_as(entries.iter().map(|(_, value)| (value, elem.as_ref())).collect())
+            }
+            (ExprKind::TupleLiteral(items), Type::Tuple(elems)) if items.len() == elems.len() => {
+                fits_as(items.iter().zip(elems).collect())
+            }
+            _ => false,
+        };
+        if !fits {
+            return ty;
+        }
+        self.type_map.insert(expr.id, target.clone());
+        target.clone()
+    }
+
+    /// `[]` and `{}` have no element type until something is stored. The
+    /// first value stored through a name decides it; later ones must fit.
+    pub(crate) fn learn_element_type(&mut self, target: &Expr, value: &Type) {
+        let ExprKind::Subscript { object, .. } = &target.kind else { return };
+        self.learn_container_type(object, value);
+    }
+
+    pub(crate) fn learn_container_type(&mut self, container: &Expr, value: &Type) {
+        let ExprKind::Ident(name) = &container.kind else { return };
+        if value.is_indeterminate() {
+            return;
+        }
+        let Some(info) = self.scopes.lookup_mut(self.current_scope, *name) else { return };
+        match &mut info.ty {
+            Type::List(elem) if elem.is_indeterminate() => **elem = value.clone(),
+            Type::Dict(key, elem) if elem.is_indeterminate() && key.is_indeterminate() => {
+                **key = Type::Str;
+                **elem = value.clone();
+            }
+            _ => {}
+        }
+    }
+
+    /// The arguments of `map(f, xs)` and `filter(f, xs)`: the list first, as
+    /// its element type is what `f` takes.
+    pub(crate) fn check_map_arguments(&mut self, args: &[Arg], span: Span) -> Vec<Type> {
+        let [function, list] = args else {
+            self.error(
+                format!("this takes exactly 2 arguments, not {}", args.len()),
+                span,
+                "a function, then a list",
+            );
+            return args.iter().map(|a| self.check_expr(&a.value)).collect();
+        };
+        let list_ty = self.check_expr(&list.value);
+        let elem = self.iterated_type(&list_ty, list.span);
+        let wanted = Type::Function {
+            params: vec![elem.clone()],
+            ret: Box::new(Type::Unknown),
+            effect: Effect::Inferred,
+        };
+        let function_ty = self.check_expr_as(&function.value, Some(&wanted));
+        if let Type::Function { params, .. } = &function_ty {
+            match params.as_slice() {
+                [Type::Unknown] if elem.is_indeterminate() => self.error(
+                    "this function's parameter has no known type",
+                    function.span,
+                    "annotate it: `|x: int| ...`",
+                ),
+                [param] if is_assignable(&elem, param) => {}
+                [param] => self.error(
+                    format!(
+                        "the list holds {}, but the function takes {}",
+                        self.describe(&elem),
+                        self.describe(param)
+                    ),
+                    function.span,
+                    "called once with each element",
+                ),
+                _ => self.error(
+                    format!("the function must take 1 argument, not {}", params.len()),
+                    function.span,
+                    "called once with each element",
+                ),
+            }
+        }
+        vec![function_ty, list_ty]
+    }
+
+    /// An argument for a parameter with no type annotation, whose body was
+    /// compiled for a tensor.
+    pub(crate) fn check_untyped_argument(&mut self, i: usize, arg: &Arg, ty: &Type) {
+        if !matches!(family(ty), Family::Tensor | Family::Other) {
+            self.error(
+                format!(
+                    "argument {} is {}, but the function's parameter has no type",
+                    i + 1,
+                    self.describe(ty)
+                ),
+                arg.span,
+                format!("annotate the parameter: `x: {}`", self.describe(ty)),
+            );
+        }
+    }
+
+    /// The result of a builtin that reduces numbers, a list or a string to
+    /// one value, or None where the tensor rules decide.
+    pub(crate) fn check_reduction(&mut self, name: &str, args: &[Type], span: Span) -> Option<Type> {
+        let first = args.first()?.strip_borrow().clone();
+        if args.iter().any(Type::is_indeterminate) {
+            return None;
+        }
+        let number = |t: &Type| family(t) == Family::Number;
+        let whole = |t: &Type| if matches!(t, Type::Bool) { Type::Int } else { t.clone() };
+        let refuse = |this: &mut Self, message: String, label: &str| {
+            this.error(message, span, label);
+            Some(Type::Error)
+        };
+        let described = self.describe(&first);
+        match (name, args) {
+            ("len", [_]) => match first {
+                Type::Str | Type::List(_) | Type::Dict(..) | Type::Tuple(_) | Type::FixedModelArray { .. } => {
+                    Some(Type::Int)
+                }
+                _ if first.is_tensor() => {
+                    refuse(self, format!("{described} has no `len`"), "a tensor's sizes are in `x.shape`")
+                }
+                _ => refuse(self, format!("{described} has no `len`"), "takes a str, list, tuple or dict"),
+            },
+            ("abs", [_]) if number(&first) => Some(whole(&first)),
+            ("sum" | "mean" | "min" | "max", [_]) => match &first {
+                Type::List(elem) if elem.is_indeterminate() => None,
+                Type::List(elem) if number(elem) => {
+                    Some(if name == "mean" { Type::Float } else { whole(elem) })
+                }
+                Type::List(elem) if matches!(name, "min" | "max") && matches!(**elem, Type::Str) => Some(Type::Str),
+                _ if first.is_tensor() && matches!(name, "sum" | "mean") => None,
+                _ => refuse(self, format!("`{name}` cannot reduce {described}"), "takes a list of numbers"),
+            },
+            ("min" | "max", [_, rest @ ..]) => {
+                if !args.iter().all(number) {
+                    return refuse(self, format!("`{name}` compares numbers"), "one of these is not a number");
+                }
+                Some(rest.iter().fold(whole(&first), |wide, t| {
+                    if dtype_rank(&wide) >= dtype_rank(t) { wide } else { whole(t) }
+                }))
+            }
+            _ => None,
+        }
+    }
+
+    /// `list.append(value)`.
+    pub(crate) fn check_append(&mut self, list: &Expr, elem: &Type, arg: &Arg, value: &Type) {
+        let value = &self.adapt_literal(&arg.value, value.clone(), elem);
+        if elem.is_indeterminate() {
+            self.learn_container_type(list, value);
+        } else if !fits(value, elem) {
+            self.error(
+                format!("cannot append {} to a list of {}", self.describe(value), self.describe(elem)),
+                arg.span,
+                "wrong element type",
+            );
+        }
+    }
+
+    /// Check a `case` pattern against its subject's type and declare what it
+    /// binds. `alternative` is true inside `a | b`, which binds nothing.
+    pub(crate) fn check_match_pattern(&mut self, pattern: &Pattern, subject: &Type, alternative: bool) {
+        let variants = match subject.strip_borrow() {
+            Type::Enum { name, variants, .. } => {
+                Some((self.resolve_name(*name), variants.iter().map(|v| v.0).collect::<Vec<_>>()))
+            }
+            _ => None,
+        };
+        match &pattern.kind {
+            PatternKind::Wildcard => {}
+            PatternKind::Ident(name) => match &variants {
+                Some((_, variants)) if variants.contains(name) => {}
+                // It used to bind the subject, so a misspelled variant
+                // accepted every value.
+                Some((owner, variants)) => {
+                    let all: Vec<String> = variants.iter().map(|v| self.resolve_name(*v)).collect();
+                    let name = self.resolve_name(*name);
+                    self.error(
+                        format!("`{owner}` has no variant `{name}`"),
+                        pattern.span,
+                        format!("one of {}, or `_` for any other", all.join(", ")),
+                    );
+                }
+                None if alternative && !subject.is_indeterminate() => {
+                    self.error("a name cannot be one of several alternatives", pattern.span, "it accepts everything");
+                }
+                None => self.declare_pattern(pattern, subject),
+            },
+            PatternKind::Literal(literal) => {
+                let ty = self.check_expr(literal);
+                if !subject.is_indeterminate() && !ty.is_indeterminate() {
+                    self.check_comparable(subject, BinOp::Eq, &ty, pattern.span);
+                }
+            }
+            PatternKind::Constructor { path, args } => {
+                if !args.is_empty() {
+                    self.error(
+                        "a pattern cannot unpack a variant's values yet",
+                        pattern.span,
+                        "match the variant by name alone",
+                    );
+                } else if let (Some((owner, variants)), Some(name)) = (&variants, path.last())
+                    && !variants.contains(name)
+                {
+                    let name = self.resolve_name(*name);
+                    self.error(format!("`{owner}` has no variant `{name}`"), pattern.span, "unknown variant");
+                }
+            }
+            PatternKind::Or(patterns) => {
+                for p in patterns {
+                    self.check_match_pattern(p, subject, true);
+                }
+            }
+            _ => self.error(
+                "this pattern is not supported in `case`",
+                pattern.span,
+                "use a literal, an enum variant, a name or `_`",
+            ),
+        }
+    }
+}

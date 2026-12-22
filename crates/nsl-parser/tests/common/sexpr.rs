@@ -604,6 +604,8 @@ impl Printer<'_> {
                     AssignOp::SubAssign => "-=",
                     AssignOp::MulAssign => "*=",
                     AssignOp::DivAssign => "/=",
+                    AssignOp::FloorDivAssign => "//=",
+                    AssignOp::ModAssign => "%=",
                 };
                 node(head, &[self.expr(target), self.expr(value)])
             }
