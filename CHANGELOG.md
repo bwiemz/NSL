@@ -2233,6 +2233,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
     - `==` on strings, lists, tuples and dicts compares contents; `<` orders strings; `in` works on lists, tuples, dicts and strings;
     - `len("abc")` and `sum([1, 2])` crashed. `len`, `sum`, `mean`, `min` and `max` now take the containers they make sense for, and `min`/`max`/`abs` have types the checker knows;
     - `match` compares strings by contents, supports `|`, guards, negative literals and enum variants with or without the enum's name, and refuses a misspelled variant, which used to bind the value and match everything;
+    - a function defined in a block changed the type of an outer function or builtin of the same name for the rest of the file;
     - a program with only definitions did not link. It now runs its `fn main()` if it has one, and `main` can be called like any function;
     - a program with an import and a function named `write`, `malloc` or the like replaced the C library's, and exited without a word. The entry module's functions are local symbols now;
     - strings are indexed, sliced and measured in characters. `s[i]` could split one.

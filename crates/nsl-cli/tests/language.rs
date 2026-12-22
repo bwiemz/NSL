@@ -250,6 +250,8 @@ fn parameters_take_their_types_from_use() {
             ("let g: (float) -> float = |x| x / 2\nprint(g(3))", "1.5"),
             ("let k = 1\nlet add_k = |x: int| x + k\nk = 100\nprint(add_k(1))", "2"),
             ("print(map(double, [1, 2]), filter(|x| x > 1, [1, 2]))", "[2, 4] [2]"),
+            ("if true:\n    fn double(x: float) -> float:\n        return x + 0.5\n    print(double(1.0))\nprint(double(3))", "1.5\n6"),
+            ("if true:\n    fn sum(x: int) -> int:\n        return x + 1\n    print(sum(1))\nprint(sum([1, 2]))", "2\n3"),
         ],
     );
     refused(&[

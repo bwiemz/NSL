@@ -142,12 +142,9 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn check_fn_def(&mut self, fn_def: &FnDef) {
         let fn_ty = self.build_fn_type(fn_def);
 
-        // Update the pre-declared symbol with the resolved type
-        if let Some(info) = self.scopes.lookup_mut(self.current_scope, fn_def.name) {
-            info.ty = fn_ty.clone();
-        } else {
-            self.declare_symbol(fn_def.name, fn_ty.clone(), fn_def.span, true, false);
-        }
+        // Resolves a pre-declared module function; shadows an outer name (or a
+        // builtin) in a block.
+        self.declare_symbol(fn_def.name, fn_ty.clone(), fn_def.span, true, false);
 
         // Push function scope
         let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Function);
