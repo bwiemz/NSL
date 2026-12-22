@@ -11,25 +11,6 @@
 //! [`compile`], [`compile_module`], [`compile_entry`], [`CompileOptions`],
 //! [`CodegenError`], and the `compile_*_returning_plan` family.
 //!
-//! For navigating internals, the modules are also surfaced through subsystem
-//! **facade namespaces** that mirror the architecture:
-//!
-//! - [`core`] — the compilation pipeline itself (compiler driver, statement /
-//!   expression lowering, linker, C-export/header emission, ownership).
-//! - [`gpu`] — the CUDA/PTX backend and kernel lowering.
-//! - [`training`] — autodiff (tape + source-to-source), Wengert lists, `vmap`.
-//! - [`quantization`] — FP8, BitNet, AWQ/PCA precision tiering, weight analysis.
-//! - [`distributed`] — tensor / context / pipeline parallelism, MoE, CPDT.
-//! - [`analysis`] — cost model, autotuning, fusion, memory planning,
-//!   FlashAttention codegen.
-//! - [`experimental`] — research subsystems (CEP, CFIE, CSHA, WGGO, WRGA,
-//!   FASE, speculative, multimodal). These APIs
-//!   are **not stable** and may change or be removed between releases.
-//!
-//! These facades re-export the same modules that remain available at the crate
-//! root for backward compatibility; they exist to make the crate navigable and
-//! to flag which subsystems are experimental.
-//!
 //! See `ARCHITECTURE.md` in this crate for a fuller description.
 
 // Clippy style-lint churn new in 1.95+ that's not worth per-site fixes here:
@@ -64,11 +45,7 @@
 // ===========================================================================
 // Module declarations
 //
-// Every module is declared at the crate root (this keeps internal `crate::foo`
-// paths and existing `nsl_codegen::foo` consumers stable). They are grouped
-// below by subsystem for navigability, and re-surfaced through the facade
-// namespaces (`core`, `gpu`, `training`, `quantization`, `distributed`,
-// `analysis`, `experimental`) defined at the end of this file.
+// Every module is declared at the crate root, grouped below by subsystem.
 // ===========================================================================
 
 // --- Core compilation pipeline -------------------------------------------
@@ -87,11 +64,9 @@ pub mod ew_chain_ptx;
 pub mod expr;
 pub mod ffi_ownership;
 pub mod func;
-pub mod grammar_compiler;
 pub mod linker;
 pub mod ownership;
 pub mod ownership_expr;
-pub mod schema_convert;
 pub mod standalone;
 pub mod stdlib_loader;
 pub mod stmt;
@@ -138,7 +113,6 @@ pub mod lce_grad_in_forward;
 
 // --- Quantization & precision --------------------------------------------
 pub mod bitnet;
-pub mod fp8;
 pub mod pca_activation;
 pub mod pca_detect;
 pub mod pca_per_doc;
@@ -166,7 +140,6 @@ pub mod cpdt_tier_apply;
 pub mod cpdt_zero;
 pub mod moe;
 pub mod moe_hf_pack;
-pub mod moe_kernels;
 pub mod param_roles;
 pub mod pipeline;
 pub mod tensor_parallel;
@@ -213,8 +186,6 @@ pub mod cep_weights;
 pub mod cfie;
 pub mod cfie_decode_attention;
 pub mod cfie_fused_sample;
-pub mod cfie_grammar;
-pub mod cfie_grammar_ptx;
 pub mod cfie_kv_plan;
 pub mod cfie_kv_quant;
 pub mod cfie_persistent;
@@ -235,7 +206,6 @@ pub mod csha_specialize;
 pub mod fase;
 pub mod fase_codegen_table;
 pub mod fase_optimizer;
-pub mod multimodal;
 pub mod speculative;
 pub mod wggo;
 pub mod wggo_apply;
@@ -274,83 +244,6 @@ pub mod wrga_prescan;
 pub mod wrga_prune;
 pub mod wrga_roofline;
 pub mod wrga_spectral;
-
-// ===========================================================================
-// Subsystem facade namespaces
-//
-// These re-export the modules above under architecture-oriented namespaces so
-// the crate is navigable without touching the (backward-compatible) crate-root
-// paths. New code is encouraged to import through these facades.
-// ===========================================================================
-
-/// Core compilation pipeline: the compiler driver, statement/expression
-/// lowering, linking, C-export/header emission, and ownership analysis.
-pub mod core {
-    pub use crate::{
-        builtins, c_header, c_wrapper, compiler, context, dynamic_shapes,
-        error, expr, ffi_ownership, func, grammar_compiler, linker, ownership,
-        ownership_expr, schema_convert, standalone, stdlib_loader, stmt, stmt_csla,
-        stmt_fase, stmt_train, types, use_count,
-    };
-}
-
-/// GPU code generation: the CUDA/PTX backend and kernel lowering.
-pub mod gpu {
-    pub use crate::{
-        backend_ptx, gpu_specs, gpu_target, kernel_ir, kernel_lower, kernel_skeleton,
-        matmul_mma, ptx_metadata, ptxas_validation,
-    };
-}
-
-/// Automatic differentiation and training-time codegen.
-pub mod training {
-    pub use crate::{ad_rules, source_ad, training_report, vmap, wengert, wengert_lower};
-}
-
-/// Quantization and reduced-precision execution.
-pub mod quantization {
-    pub use crate::{
-        bitnet, fp8, pca_activation, pca_detect, pca_per_doc, pca_rope, pca_segment, pca_tier_b,
-        pca_tile_config, pca_tilerange, weight_aware,
-    };
-}
-
-/// Distributed execution and parallelism strategies.
-pub mod distributed {
-    pub use crate::{
-        context_parallel, cpdt, cpdt_comm, cpdt_expert, cpdt_joint, cpdt_optim,
-        cpdt_precision_exec, cpdt_sensitivity, cpdt_tier_apply, cpdt_zero, moe,
-        moe_kernels, pipeline, tensor_parallel,
-    };
-}
-
-/// Cost modeling, fusion, memory planning, and other analysis passes.
-pub mod analysis {
-    pub use crate::{
-        autotune, cost_model, flash_attention,
-        flash_attention_selector, flash_attention_v2, fused_linear_ce, fusion,
-        fusion_report, inspect, memory_planner, profiling, serve,
-    };
-}
-
-/// Experimental research subsystems. **APIs here are unstable** and may change
-/// or be removed between releases.
-pub mod experimental {
-    pub use crate::{
-        cep, cep_extract, cep_importance, cep_oracle, cep_rewrite, cep_search,
-        cep_emit_source, cep_slice, cep_weights, cfie, cfie_fused_sample, cfie_grammar, cfie_kv_plan,
-        cfie_kv_quant, cfie_persistent, cfie_speculative, csha, csha_apply,
-        csha_boundary, csha_patterns, csha_pipeline, csha_specialize, fase,
-        fase_codegen_table, fase_optimizer, multimodal,
-        speculative, wggo, wggo_apply,
-        wggo_conflicts, wggo_cost, wggo_dp, wggo_graph,
-        wggo_ilp, wggo_overrides, wggo_prune, wggo_schedule, wggo_weight_analysis,
-        wggo_weight_analysis_cache, wggo_weight_analysis_nslweights, wrga,
-        wrga_adapter_init, wrga_adapter_inject, wrga_adapter_rewrite,
-        wrga_fused_ptx, wrga_fusion, wrga_kernel_helpers, wrga_memory,
-        wrga_prescan, wrga_prune, wrga_roofline, wrga_spectral,
-    };
-}
 
 /// Binary-internal modules re-exposed at the library level so integration
 /// tests can reach them without the source code living twice. The actual
@@ -2221,7 +2114,6 @@ impl Default for CompileOptions {
 #[cfg(test)]
 mod exec_fingerprint_tests {
     use super::*;
-
 
     /// #583 broke `NSL_MATMUL_BF16=1` and nothing caught it until a GPU gate
     /// ran: the env fallback lived in the RUNTIME, where codegen's

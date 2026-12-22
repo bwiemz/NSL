@@ -88,7 +88,6 @@ pub(crate) fn run_check(file: &PathBuf, dump_tokens: bool, dump_ast: bool, dump_
     }
 }
 
-
 /// Paper §9.3: parse the `--wrga-ablate=<flags>` value into a `WrgaAblation`.
 ///
 /// Tokens: `wengert | roofline | spectral | fusion | memory | all | none`,
@@ -506,19 +505,16 @@ pub(crate) fn dispatch(args: crate::args::CheckArgs) {
                 let (tokens, _) = nsl_lexer::tokenize(&source, det_file_id, &mut det_interner);
                 let parse_result = nsl_parser::parse(&tokens, &mut det_interner);
 
-                let mut checker = nsl_semantic::determinism::DeterminismChecker::new(
-                    nsl_semantic::determinism::DeterminismMode::Global,
-                );
-                checker.scan_module(&parse_result.module, &det_interner);
+                let found = nsl_semantic::determinism::scan_module(&parse_result.module, &det_interner);
 
-                let errors: Vec<_> = checker.diagnostics.iter()
+                let errors: Vec<_> = found.iter()
                     .filter(|d| d.level == nsl_errors::Level::Error)
                     .collect();
-                let warnings: Vec<_> = checker.diagnostics.iter()
+                let warnings: Vec<_> = found.iter()
                     .filter(|d| d.level == nsl_errors::Level::Warning)
                     .collect();
 
-                if checker.diagnostics.is_empty() {
+                if found.is_empty() {
                     nsl_log::nsl_log!(INFO, "cli", "note: --deterministic: no non-deterministic ops detected");
                 } else {
                     nsl_log::nsl_log!(ERROR, "cli", 
@@ -526,7 +522,7 @@ pub(crate) fn dispatch(args: crate::args::CheckArgs) {
                         warnings.len(),
                         errors.len()
                     );
-                    for diag in &checker.diagnostics {
+                    for diag in &found {
                         det_source_map.emit_diagnostic(diag);
                     }
                     if !errors.is_empty() {

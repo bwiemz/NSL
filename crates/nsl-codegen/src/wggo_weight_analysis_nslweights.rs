@@ -139,16 +139,6 @@ impl NslWeightsCheckpoint {
         Ok(Self { tensors, shapes })
     }
 
-    /// Number of parameters stored.
-    pub fn len(&self) -> usize {
-        self.tensors.len()
-    }
-
-    /// Whether the checkpoint has no parameters.
-    pub fn is_empty(&self) -> bool {
-        self.tensors.is_empty()
-    }
-
     /// Every tensor as `(name, f32 data)`, sorted by name — the
     /// whole-checkpoint view `--wggo-layer-prune-fraction` ranks layers
     /// from (the [`WeightProvider`] trait only answers lookups by name).
@@ -427,7 +417,6 @@ mod tests {
             .collect();
         let blob = build_blob(&[("blocks.0.attn.wq", "f32", vec![2, 2], data)]);
         let ck = NslWeightsCheckpoint::from_bytes(&blob).expect("parse");
-        assert_eq!(ck.len(), 1);
         let w = ck.get("blocks.0.attn.wq").expect("present");
         assert_eq!(w, &[1.0, 2.0, 3.0, 4.0]);
         assert_eq!(ck.shape("blocks.0.attn.wq"), Some([2u64, 2].as_slice()));
@@ -519,7 +508,7 @@ mod tests {
         use crate::wengert::{PrimalOp, WengertList, WengertOp};
         use crate::wggo_cost::LayerShape;
         use crate::wggo_graph::build as build_graph;
-        use crate::wggo_weight_analysis::{analyze, AnalysisConfig};
+        use crate::wggo_weight_analysis::{analyze_layers, AnalysisConfig, HeadLayout};
         use std::collections::HashMap;
 
         // 4 heads, head_dim=4, d_model=16 → Wq shape [16, 16]; boost head 2.
@@ -559,7 +548,8 @@ mod tests {
             n_kv_heads: 4,
             dtype_bytes: 2,
         };
-        let rep = analyze(&g, &shape, 4, &ck, &AnalysisConfig::default()).unwrap();
+        let layouts = vec![Some(HeadLayout::nominal(&shape, 4)); g.layers.len()];
+        let rep = analyze_layers(&g, &layouts, &ck, &AnalysisConfig::default()).unwrap();
         let idx = g
             .layers
             .iter()

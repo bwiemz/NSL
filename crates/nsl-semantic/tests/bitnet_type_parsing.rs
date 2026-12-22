@@ -205,14 +205,6 @@ fn parses_tensor_with_ternary_unpacked_dtype() {
 }
 
 #[test]
-fn dtype_byte_width_for_ternary_is_one() {
-    // Both packed and unpacked ternary occupy one storage byte per atom (packed
-    // = 4 trits/byte but the atom is still 1 byte; unpacked = 1 trit per i8).
-    assert_eq!(DType::TernaryPacked.byte_width(), 1);
-    assert_eq!(DType::TernaryUnpacked.byte_width(), 1);
-}
-
-#[test]
 fn display_type_for_ternary_variants() {
     use nsl_semantic::types::display_type;
     assert_eq!(display_type(&Type::TernaryPacked), "ternary");

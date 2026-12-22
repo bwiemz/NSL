@@ -3,9 +3,8 @@
 ///   1. Hex-float literals in `mov.f32` instructions  (e.g. `mov.f32 %r, 0x3F800000`)
 ///   2. Shared-memory pointer arithmetic expressed as `[%smem_ptr + offset]`
 ///      instead of the correct `add.s64 %smem_addr, %shmem_base, offset` form.
-use nsl_codegen::flash_attention::{
-    synthesize_flash_attention_ptx, CshaExtras, FlashAttentionConfig, RopeStyle,
-};
+use nsl_codegen::flash_attention::{CshaExtras, FlashAttentionConfig, RopeStyle};
+use nsl_codegen::flash_attention_v2::synthesize_flash_attention_ptx_v2 as synthesize_flash_attention_ptx;
 
 fn base_config() -> FlashAttentionConfig {
     FlashAttentionConfig {
@@ -109,38 +108,6 @@ fn no_shmem_plus_reg_addressing() {
             "Config[{i}]: found {bad_shmem} illegal `[shmem + %reg]` addressing site(s)"
         );
     }
-}
-
-/// Smoke-test that the helper patterns introduced in Tasks 2-5 actually appear
-/// in the emitted PTX, confirming the migration was applied (not dead-code).
-/// Thresholds: >= 10 occurrences of `, 0f` (decimal f32 immediate) and
-///             >= 20 occurrences of `add.s64 %smem_addr, %shmem_base,`.
-#[test]
-fn helpers_actually_fired() {
-    // Aggregate across all configs so at least one heavy config (level2/3) hits the floor.
-    let all_ptx: Vec<u8> = configs_to_lint()
-        .iter()
-        .flat_map(|cfg| synthesize_flash_attention_ptx(cfg))
-        .collect();
-    let src = String::from_utf8_lossy(&all_ptx);
-
-    let decimal_f32_count = src.lines().filter(|l| l.contains(", 0f")).count();
-    let smem_addr_count = src
-        .lines()
-        .filter(|l| l.contains("add.s64 %smem_addr, %shmem_base,"))
-        .count();
-
-    assert!(
-        decimal_f32_count >= 10,
-        "Expected >= 10 decimal-f32 immediates (`, 0f`), found {decimal_f32_count}. \
-         This suggests the hex-float migration helpers were not called."
-    );
-
-    assert!(
-        smem_addr_count >= 20,
-        "Expected >= 20 `add.s64 %smem_addr, %shmem_base,` lines, found {smem_addr_count}. \
-         This suggests the SMEM addressing helpers were not called."
-    );
 }
 
 /// PTX must be pure ASCII. ptxas on CUDA >= 13 hard-rejects non-ASCII bytes

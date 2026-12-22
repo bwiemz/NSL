@@ -862,11 +862,6 @@ fn collect_object_imports(bytes: &[u8], out: &mut std::collections::BTreeSet<Str
     }
 }
 
-/// M62a: Link multiple object files into a shared library (.so/.dylib/.dll).
-pub fn link_shared(obj_paths: &[PathBuf], output_path: &Path) -> Result<(), CodegenError> {
-    link_shared_with_exports(obj_paths, output_path, &[])
-}
-
 /// M62 Task 6: like [`link_shared`] but also forces the named symbols into
 /// the export table.  On MSVC, Cranelift's `Linkage::Export` is not enough —
 /// `link.exe /DLL` still needs an explicit `/EXPORT:<sym>` to expose the

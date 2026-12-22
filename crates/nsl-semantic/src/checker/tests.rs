@@ -358,7 +358,7 @@ fn unknown_shape_does_not_skip_the_dtype_check() {
     let t = |shape: Shape, dtype| Type::Tensor { shape, dtype, device: Device::Cpu };
     let known = || Shape { dims: vec![Dim::Concrete(3)] };
     assert!(!is_assignable(&t(Shape::unknown(), DType::F64), &t(known(), DType::F32)));
-    assert!(!is_assignable(&t(known(), DType::F32), &t(Shape::scalar(), DType::F64)));
+    assert!(!is_assignable(&t(known(), DType::F32), &t(Shape::unknown(), DType::F64)));
     assert!(is_assignable(&t(Shape::unknown(), DType::F32), &t(known(), DType::F32)));
     assert!(is_assignable(&t(known(), DType::F64), &t(Shape::unknown(), DType::Unknown)));
     assert!(is_assignable(&t(known(), DType::Unknown), &t(known(), DType::F32)));
@@ -1806,49 +1806,6 @@ let x: int = 42
 }
 
 // -----------------------------------------------------------------------
-// @wggo_target placement validation tests (WGGO Phase 2 Task 1)
-// -----------------------------------------------------------------------
-
-// -----------------------------------------------------------------------
-// WGGO Phase 2 Task 2: @wggo_target required-arguments validation
-// -----------------------------------------------------------------------
-// The @wggo_target decorator requires exactly five named arguments:
-//   w_q, w_k, w_v, w_o, head_dim
-// Missing any is a semantic-check error. These tests exercise the
-// `ModelMember::Method` arm in `checker/model.rs` (the canonical case)
-// since the standalone-fn arm in `checker/stmt.rs` always emits the
-// placement diagnostic for the non-`forward` case but otherwise mirrors
-// the same validate path.
-
-// -----------------------------------------------------------------------
-// WGGO Phase 2 Task 3: @wggo_target argument-expression validation
-//
-// Each of the five required arguments (w_q, w_k, w_v, w_o, head_dim) must
-// be a `self.<field>` reference. Any other expression shape (literal,
-// bare identifier, complex expression, etc.) emits a diagnostic of the
-// form:
-//   @wggo_target argument 'NAME' must be a self.<field> reference; got KIND
-// -----------------------------------------------------------------------
-
-// -------------------------------------------------------------------------
-// WGGO Phase 2 Task 4: @wggo_target field-existence + field-type validation
-//
-// Each `@wggo_target` argument that passes Tasks 1-3 (placement,
-// required-args, self.<field>) must reference a field that:
-//   - exists in the enclosing model's `LayerDecl` member list, AND
-//   - has the right type (Tensor for w_q/w_k/w_v/w_o; int for head_dim)
-//
-// Diagnostic shapes:
-//   @wggo_target field reference 'self.<F>' not found in model '<M>'
-//   @wggo_target argument '<ARG>' must reference a Tensor field; got <KIND>
-//   @wggo_target argument 'head_dim' must reference an int field; got <KIND>
-// -------------------------------------------------------------------------
-
-// -------------------------------------------------------------------------
-// Fast-follow coverage gaps from PR #132 review
-// -------------------------------------------------------------------------
-
-// -----------------------------------------------------------------------
 // CFTP §4.3 G2 Strategy 3 (Item 4): @pca decorator collection tests
 // -----------------------------------------------------------------------
 
@@ -3016,7 +2973,7 @@ fn unknown_shape_does_not_skip_the_device_check() {
     let t = |shape: Shape, device| Type::Tensor { shape, dtype: DType::F32, device };
     let known = || Shape { dims: vec![Dim::Concrete(3)] };
     assert!(!is_assignable(&t(Shape::unknown(), Device::Cpu), &t(known(), Device::Cuda(None))));
-    assert!(!is_assignable(&t(known(), Device::Cuda(None)), &t(Shape::scalar(), Device::Cpu)));
+    assert!(!is_assignable(&t(known(), Device::Cuda(None)), &t(Shape::unknown(), Device::Cpu)));
     assert!(is_assignable(&t(Shape::unknown(), Device::Unknown), &t(known(), Device::Cuda(None))));
     assert!(is_assignable(&t(known(), Device::Cuda(None)), &t(Shape::unknown(), Device::Unknown)));
 }

@@ -32,23 +32,6 @@ use nsl_ast::expr::ExprKind;
 use nsl_ast::Symbol;
 use nsl_errors::Diagnostic;
 
-/// The complete accepted key set. A key added here must be consumed by
-/// codegen in the same change — an accepted-but-ignored key is exactly
-/// what this module exists to prevent.
-pub const TRAIN_CONFIG_KEYS: &[&str] = &[
-    "model",
-    "epochs",
-    "grad_accumulation",
-    "grad_clip",
-    "checkpoint_save",
-    "checkpoint_every",
-    "checkpoint_load",
-    "schedule_unit",
-    "precision",
-    "param_dtype",
-    "gemm_dtype",
-];
-
 const EXPECTED_KEYS_LABEL: &str = "expected model=, epochs=, grad_accumulation=, \
      grad_clip=, checkpoint_save=, checkpoint_every=, checkpoint_load=, schedule_unit=, \
      precision=, param_dtype=, or gemm_dtype=";
@@ -65,16 +48,6 @@ const EXPECTED_KEYS_LABEL: &str = "expected model=, epochs=, grad_accumulation=,
 pub enum Precision {
     F32,
     Bf16,
-}
-
-impl Precision {
-    /// The spelling accepted in source.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Precision::F32 => "f32",
-            Precision::Bf16 => "bf16",
-        }
-    }
 }
 
 /// How a train block stores the weight matrices its GEMMs read
@@ -176,14 +149,6 @@ impl ScheduleUnit {
     /// The unit a train header means: what it wrote, or optimizer steps.
     pub fn resolve(written: Option<ScheduleUnit>) -> ScheduleUnit {
         written.unwrap_or(ScheduleUnit::OptimizerStep)
-    }
-
-    /// The spelling accepted in source.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ScheduleUnit::MicroBatch => "micro_batch",
-            ScheduleUnit::OptimizerStep => "optimizer_step",
-        }
     }
 }
 
@@ -608,13 +573,17 @@ mod tests {
         assert_eq!(schedule_unit_warning(4, None, false), None);
     }
 
-    /// TRAIN_CONFIG_KEYS ↔ EXPECTED_KEYS_LABEL drift guard. (The third copy
-    /// — the resolver's match arms — is pinned by the checker-level
+    /// The label names every key. (The resolver's match arms are pinned by the checker-level
     /// `train_valid_full_header_produces_no_config_errors` test, which
     /// writes every key from source and asserts no unknown-key error.)
     #[test]
     fn the_expected_keys_label_lists_every_accepted_key() {
-        for key in TRAIN_CONFIG_KEYS {
+        let keys = [
+            "model", "epochs", "grad_accumulation", "grad_clip", "checkpoint_save",
+            "checkpoint_every", "checkpoint_load", "schedule_unit", "precision",
+            "param_dtype", "gemm_dtype",
+        ];
+        for key in keys {
             assert!(
                 EXPECTED_KEYS_LABEL.contains(&format!("{key}=")),
                 "EXPECTED_KEYS_LABEL is missing '{key}=' — the unknown-key \

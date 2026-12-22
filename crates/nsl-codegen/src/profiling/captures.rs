@@ -163,7 +163,7 @@ fn concrete_dim(dim: &nsl_semantic::types::Dim) -> Option<i64> {
         Dim::Concrete(n) => Some(*n),
         Dim::Named { size, .. } => concrete_dim(size),
         Dim::Bounded { upper_bound, .. } => Some(*upper_bound),
-        Dim::Symbolic(_) | Dim::Computed(_) | Dim::Wildcard => None,
+        Dim::Symbolic(_) | Dim::Wildcard => None,
     }
 }
 

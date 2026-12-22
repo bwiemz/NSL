@@ -3,9 +3,8 @@
 //! When sequences are packed, the CSHA kernels can reset RoPE positions at
 //! each document boundary from a per-row `doc_starts` table held in shared
 //! memory, instead of reading a `position_ids` tensor. This module holds
-//! the table's compile-time bound ([`MAX_NUM_DOCS`]), the PTX that loads it
-//! ([`emit_doc_starts_smem_load`]) and the Cranelift helpers that pass its
-//! pointer (or the "no reset" sentinel) at a call site.
+//! the table's compile-time bound ([`MAX_NUM_DOCS`]) and the PTX that loads it
+//! ([`emit_doc_starts_smem_load`]).
 //!
 //! No program reaches the table today: the route that would feed it from a
 //! `DataLoader` is refused at compile time, and the working packed route
@@ -13,10 +12,6 @@
 //! tensor. With RoPE the reset changes nothing measurable in any case,
 //! because RoPE scores depend only on the distance between two positions
 //! of the same document.
-
-use cranelift_codegen::ir::{types, InstBuilder, Value};
-use cranelift_frontend::FunctionBuilder;
-use cranelift_module::{DataId, Module};
 
 /// PCA §4.3 — RoPE position-reset compile-time bound.
 ///
@@ -49,13 +44,6 @@ const _: () = assert!(
     (MAX_NUM_DOCS + 1) * 4 + 16384 + 16384 < 48 * 1024,
     "Tier B + Tier A + RoPE-reset SMEM joint bake must fit sm_75 limit"
 );
-
-/// Construct a sentinel-zero `doc_starts_ptr` Value at a Cranelift call site.
-/// Identity-position semantics (matches pre-spec behavior).
-#[inline]
-pub fn doc_starts_disabled_sentinel(builder: &mut FunctionBuilder<'_>) -> Value {
-    builder.ins().iconst(types::I64, 0)
-}
 
 /// Emit the CTA-prologue PTX that loads ONE ROW's slice of `doc_starts`
 /// from HBM into SMEM. Each CTA owns one (batch_idx, head_idx) element;
@@ -140,22 +128,6 @@ pub fn emit_doc_starts_smem_load(ptx: &mut String) {
     ptx.push_str("    bar.sync 0;\n");
 }
 
-/// Construct an enabled `doc_starts_ptr` Value pointing at a device tensor.
-///
-/// The caller MUST ensure `data_id` was declared with element type `i32`.
-/// This helper does NOT type-check the data — passing a `DataId` for a
-/// different element type will silently corrupt loads downstream. See
-/// the spec's §2 for the producer-side i32 invariant.
-#[inline]
-pub fn doc_starts_enabled<M: Module>(
-    builder: &mut FunctionBuilder<'_>,
-    module: &mut M,
-    data_id: DataId,
-) -> Value {
-    let gv = module.declare_data_in_func(data_id, builder.func);
-    builder.ins().symbol_value(types::I64, gv)
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -172,39 +144,5 @@ mod tests {
     #[test]
     fn doc_starts_smem_size_bytes_is_1028() {
         assert_eq!((MAX_NUM_DOCS + 1) * 4, 1028);
-    }
-
-    #[test]
-    fn doc_starts_disabled_sentinel_is_zero_constant() {
-        use cranelift_codegen::ir::Function;
-        use cranelift_codegen::ir::Signature;
-        use cranelift_codegen::ir::UserFuncName;
-        use cranelift_codegen::isa::CallConv;
-        use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-
-        let mut fn_ctx = FunctionBuilderContext::new();
-        let sig = Signature::new(CallConv::SystemV);
-        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
-        let mut builder = FunctionBuilder::new(&mut func, &mut fn_ctx);
-        let block = builder.create_block();
-        builder.switch_to_block(block);
-
-        let v = doc_starts_disabled_sentinel(&mut builder);
-        // The returned Value should be the result of an iconst(I64, 0).
-        let inst = builder.func.dfg.value_def(v).unwrap_inst();
-        let opcode = builder.func.dfg.insts[inst].opcode();
-        assert_eq!(opcode.to_string(), "iconst");
-
-        // Verify value == 0 (the spec's identity-position sentinel value).
-        let inst_data = builder.func.dfg.insts[inst];
-        match inst_data {
-            cranelift_codegen::ir::InstructionData::UnaryImm { imm, .. } => {
-                assert_eq!(imm.bits(), 0, "sentinel must be value 0, got {}", imm.bits());
-            }
-            other => panic!("expected UnaryImm for iconst, got {:?}", other),
-        }
-        // Verify type is I64.
-        let result_type = builder.func.dfg.value_type(v);
-        assert_eq!(result_type, types::I64, "sentinel must be I64");
     }
 }

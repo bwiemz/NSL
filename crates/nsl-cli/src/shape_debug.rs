@@ -231,7 +231,6 @@ fn format_shape_brief(shape: &Shape) -> String {
                 _ => "?".to_string(),
             },
             Dim::Bounded { upper_bound, .. } => format!("<={}", upper_bound),
-            Dim::Computed(_) => "?".to_string(),
             Dim::Wildcard => "*".to_string(),
         })
         .collect();

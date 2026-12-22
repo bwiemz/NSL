@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::wggo_cost::LayerShape;
 use crate::wggo_graph::OptGraph;
-use crate::wggo_ilp::{HeadImportance, LayerIlpConstraints};
+use crate::wggo_ilp::LayerIlpConstraints;
 
 /// Interface for whatever weight source the caller has.
 ///
@@ -232,31 +232,6 @@ pub fn analyze_layers(
     Ok(report)
 }
 
-/// [`analyze_layers`] with one nominal shape for every layer. For callers
-/// that size the model themselves (unit tests, tools); the compile pipeline
-/// passes each layer's own layout.
-pub fn analyze(
-    graph: &OptGraph,
-    layer_shape: &LayerShape,
-    num_heads: usize,
-    weights: &dyn WeightProvider,
-    config: &AnalysisConfig,
-) -> Result<WeightAnalysisReport, WeightShapeMismatch> {
-    let layouts = vec![Some(HeadLayout::nominal(layer_shape, num_heads)); graph.layers.len()];
-    analyze_layers(graph, &layouts, weights, config)
-}
-
-/// Score one layer's Q heads from a nominal shape. See
-/// [`score_layer_checked`].
-pub fn score_layer(
-    layer_name: &str,
-    layer_shape: &LayerShape,
-    num_heads: usize,
-    w: &dyn WeightProvider,
-) -> Result<Vec<f64>, WeightShapeMismatch> {
-    score_layer_checked(layer_name, &HeadLayout::nominal(layer_shape, num_heads), w)
-}
-
 /// Fetch a tensor and check it has the shape the layer's layout gives it.
 fn checked_tensor<'a>(
     w: &'a dyn WeightProvider,
@@ -328,31 +303,6 @@ pub fn score_layer_checked(
     }
 
     Ok(scores)
-}
-
-/// Per-layer entry point for the magnitude scorer, suitable for Phase 2
-/// scorer impls that call this layer-by-layer rather than driving
-/// [`analyze`] over the full graph.
-///
-/// Derives `num_heads` from `shape.d_model / shape.head_dim`, computes
-/// magnitude-based raw scores via [`score_layer`], normalises them, and
-/// wraps the result in a [`HeadImportance`].  Falls back to uniform
-/// scores when all weights are absent or all-zero (same semantics as the
-/// `any_signal` path in [`analyze`]).
-pub fn score_layer_magnitude(
-    layer_key: &str,
-    shape: &LayerShape,
-    provider: &dyn WeightProvider,
-) -> HeadImportance {
-    let num_heads = (shape.d_model / shape.head_dim.max(1)).max(1) as usize;
-    // A tensor of another shape contributes nothing here; the pipeline's
-    // own pass over the same source (`analyze_layers`) is what reports it.
-    let raw = score_layer(layer_key, shape, num_heads, provider)
-        .unwrap_or_else(|_| vec![0.0; num_heads]);
-    let normalised = normalise(raw, num_heads);
-    HeadImportance {
-        per_head: normalised.iter().map(|&v| v as f32).collect(),
-    }
 }
 
 /// Normalise `scores` so they sum to `num_heads` (making thresholds
@@ -545,49 +495,12 @@ mod tests {
     }
 
     #[test]
-    fn null_provider_yields_equal_scores() {
-        let g = single_block_graph();
-        let rep = analyze(&g, &shape(4), 4, &NullWeightProvider, &AnalysisConfig::default()).unwrap();
-        assert_eq!(rep.per_layer.len(), g.layers.len());
-        assert_eq!(rep.layers_without_weights, g.layers.len() as u32);
-        for imp in &rep.per_layer {
-            assert_eq!(imp.head_scores.len(), 4);
-            for &s in &imp.head_scores {
-                assert!((s - 1.0).abs() < 1e-12);
-            }
-        }
-    }
-
-    #[test]
     fn graph_contains_blocks_0_layer() {
         // Guardrail: the rest of the tests assume the graph builder
         // produces a "blocks.0" layer.  If this ever changes the other
         // tests will fail silently-looking ways — catch it here.
         let g = single_block_graph();
         assert!(g.layers.iter().any(|l| l.name == "blocks.0"));
-    }
-
-    #[test]
-    fn magnitude_analyzer_picks_high_norm_heads() {
-        // 4 Q heads, 4 KV heads (no grouping), head_dim=4, d_model=16.
-        // Wq shape [16, 16]; head h occupies columns [4h..4h+4).
-        // Set head 2's columns to 10×; other columns = 1.
-        let mut wq = vec![1.0f32; 16 * 16];
-        for row in 0..16 {
-            for col in 8..12 {
-                wq[row * 16 + col] = 10.0;
-            }
-        }
-        let mut prov = MapProvider::default();
-        prov.insert("blocks.0.attn.wq", vec![16, 16], wq);
-
-        let g = single_block_graph();
-        let rep = analyze(&g, &shape(4), 4, &prov, &AnalysisConfig::default()).unwrap();
-        let s = find_layer_scores(&g, &rep, "blocks.0");
-        // Head 2 must dominate.
-        assert!(s[2] > s[0]);
-        assert!(s[2] > s[1]);
-        assert!(s[2] > s[3]);
     }
 
     #[test]
@@ -612,20 +525,63 @@ mod tests {
         assert!((t - expected).abs() < 1e-9, "got {t}");
     }
 
+    /// Every layer with the one nominal shape.
+    fn analyze(
+        graph: &OptGraph,
+        shape: &LayerShape,
+        num_heads: usize,
+        weights: &dyn WeightProvider,
+        config: &AnalysisConfig,
+    ) -> Result<WeightAnalysisReport, WeightShapeMismatch> {
+        let layouts = vec![Some(HeadLayout::nominal(shape, num_heads)); graph.layers.len()];
+        analyze_layers(graph, &layouts, weights, config)
+    }
+
+    fn score_layer(
+        name: &str,
+        shape: &LayerShape,
+        num_heads: usize,
+        w: &dyn WeightProvider,
+    ) -> Result<Vec<f64>, WeightShapeMismatch> {
+        score_layer_checked(name, &HeadLayout::nominal(shape, num_heads), w)
+    }
+
     #[test]
-    fn analyzer_zero_scores_when_all_zero_weights() {
+    fn default_threshold_fills_when_caller_leaves_zero() {
+        // Non-zero normalised scores → default_min_retained > 0.
+        let mut wq = vec![1.0f32; 16 * 16];
+        for row in 0..16 {
+            for col in 8..12 {
+                wq[row * 16 + col] = 10.0;
+            }
+        }
         let mut prov = MapProvider::default();
-        prov.insert("blocks.0.attn.wq", vec![16, 16], vec![0.0f32; 256]);
+        prov.insert("blocks.0.attn.wq", vec![16, 16], wq);
         let g = single_block_graph();
         let rep = analyze(&g, &shape(4), 4, &prov, &AnalysisConfig::default()).unwrap();
-        // Zero weights in "blocks.0" + absent weights in "other"
-        // → both layers count as without_weights, both fall back to
-        // uniform scores.
-        assert_eq!(rep.layers_without_weights, g.layers.len() as u32);
-        let s = find_layer_scores(&g, &rep, "blocks.0");
-        for &v in s {
-            assert!((v - 1.0).abs() < 1e-12);
-        }
+        let mut cons = vec![LayerIlpConstraints {
+            num_heads: 4,
+            min_retained_importance: 0.0,
+            ..Default::default()
+        }];
+        rep.apply_to(&mut cons);
+        assert!(cons[0].min_retained_importance > 0.0);
+        assert_eq!(cons[0].min_retained_importance, rep.per_layer[0].default_min_retained);
+    }
+
+    #[test]
+    fn caller_override_wins_over_default_threshold() {
+        let g = single_block_graph();
+        let rep = analyze(&g, &shape(4), 4, &NullWeightProvider, &AnalysisConfig::default()).unwrap();
+        let mut cons = vec![LayerIlpConstraints {
+            num_heads: 4,
+            min_retained_importance: 42.0, // explicit override
+            ..Default::default()
+        }];
+        rep.apply_to(&mut cons);
+        // head_importance is overwritten, min_retained_importance is not.
+        assert_eq!(cons[0].head_importance.len(), 4);
+        assert_eq!(cons[0].min_retained_importance, 42.0);
     }
 
     #[test]
@@ -658,50 +614,26 @@ mod tests {
     }
 
     #[test]
-    fn caller_override_wins_over_default_threshold() {
-        let g = single_block_graph();
-        let rep = analyze(&g, &shape(4), 4, &NullWeightProvider, &AnalysisConfig::default()).unwrap();
-        let mut cons = vec![LayerIlpConstraints {
-            num_heads: 4,
-            min_retained_importance: 42.0, // explicit override
-            ..Default::default()
-        }];
-        rep.apply_to(&mut cons);
-        // head_importance is overwritten, min_retained_importance is not.
-        assert_eq!(cons[0].head_importance.len(), 4);
-        assert_eq!(cons[0].min_retained_importance, 42.0);
-    }
-
-    #[test]
-    fn default_threshold_fills_when_caller_leaves_zero() {
-        // Non-zero normalised scores → default_min_retained > 0.
-        let mut wq = vec![1.0f32; 16 * 16];
-        for row in 0..16 {
-            for col in 8..12 {
-                wq[row * 16 + col] = 10.0;
-            }
-        }
+    fn analyzer_zero_scores_when_all_zero_weights() {
         let mut prov = MapProvider::default();
-        prov.insert("blocks.0.attn.wq", vec![16, 16], wq);
+        prov.insert("blocks.0.attn.wq", vec![16, 16], vec![0.0f32; 256]);
         let g = single_block_graph();
         let rep = analyze(&g, &shape(4), 4, &prov, &AnalysisConfig::default()).unwrap();
-        let mut cons = vec![LayerIlpConstraints {
-            num_heads: 4,
-            min_retained_importance: 0.0,
-            ..Default::default()
-        }];
-        rep.apply_to(&mut cons);
-        assert!(cons[0].min_retained_importance > 0.0);
-        assert_eq!(cons[0].min_retained_importance, rep.per_layer[0].default_min_retained);
+        // Zero weights in "blocks.0" + absent weights in "other"
+        // → both layers count as without_weights, both fall back to
+        // uniform scores.
+        assert_eq!(rep.layers_without_weights, g.layers.len() as u32);
+        let s = find_layer_scores(&g, &rep, "blocks.0");
+        for &v in s {
+            assert!((v - 1.0).abs() < 1e-12);
+        }
     }
 
-    /// Scores from a weights file are evidence about precision, not a
-    /// request to prune: the structural axes open only with a prune
-    /// fraction above zero. The default fraction used to be 0.25, so any
-    /// weights file, including freshly initialised weights whose scores
-    /// differ by noise, pruned a quarter of the heads.
     #[test]
-    fn a_weights_file_alone_does_not_open_head_pruning() {
+    fn magnitude_analyzer_picks_high_norm_heads() {
+        // 4 Q heads, 4 KV heads (no grouping), head_dim=4, d_model=16.
+        // Wq shape [16, 16]; head h occupies columns [4h..4h+4).
+        // Set head 2's columns to 10×; other columns = 1.
         let mut wq = vec![1.0f32; 16 * 16];
         for row in 0..16 {
             for col in 8..12 {
@@ -710,30 +642,48 @@ mod tests {
         }
         let mut prov = MapProvider::default();
         prov.insert("blocks.0.attn.wq", vec![16, 16], wq);
+
         let g = single_block_graph();
-        let idx = g.layers.iter().position(|l| l.name == "blocks.0").unwrap();
-        assert_eq!(AnalysisConfig::default().default_prune_fraction, 0.0);
+        let rep = analyze(&g, &shape(4), 4, &prov, &AnalysisConfig::default()).unwrap();
+        let s = find_layer_scores(&g, &rep, "blocks.0");
+        // Head 2 must dominate.
+        assert!(s[2] > s[0]);
+        assert!(s[2] > s[1]);
+        assert!(s[2] > s[3]);
+    }
 
-        let apply = |fraction: f64| {
-            let cfg = AnalysisConfig { default_prune_fraction: fraction };
-            let rep = analyze(&g, &shape(4), 4, &prov, &cfg).unwrap();
-            let mut cons = vec![
-                LayerIlpConstraints { num_heads: 4, ..Default::default() };
-                g.layers.len()
-            ];
-            rep.apply_to(&mut cons);
-            (rep, cons.swap_remove(idx))
+    #[test]
+    fn null_provider_yields_equal_scores() {
+        let g = single_block_graph();
+        let rep = analyze(&g, &shape(4), 4, &NullWeightProvider, &AnalysisConfig::default()).unwrap();
+        assert_eq!(rep.per_layer.len(), g.layers.len());
+        assert_eq!(rep.layers_without_weights, g.layers.len() as u32);
+        for imp in &rep.per_layer {
+            assert_eq!(imp.head_scores.len(), 4);
+            for &s in &imp.head_scores {
+                assert!((s - 1.0).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn analysis_config_clamps_prune_fraction() {
+        // Out-of-range prune_fraction shouldn't panic or produce NaN.
+        let mut wq = vec![1.0f32; 16 * 16];
+        for row in 0..16 {
+            for col in 8..12 {
+                wq[row * 16 + col] = 5.0;
+            }
+        }
+        let mut prov = MapProvider::default();
+        prov.insert("blocks.0.attn.wq", vec![16, 16], wq);
+        let g = single_block_graph();
+        let bad = AnalysisConfig {
+            default_prune_fraction: 2.0, // clamped to 0.9
         };
-
-        let (rep, c) = apply(0.0);
-        assert!(rep.per_layer[idx].has_signal);
-        assert!(c.sensitivity_informed, "the scores are still evidence");
-        assert!(!c.importance_informed, "no fraction given: keep-all only");
-        // With nothing prunable the threshold is the whole: 4 heads' worth.
-        assert!((c.min_retained_importance - 4.0).abs() < 1e-9);
-
-        let (_, c) = apply(0.25);
-        assert!(c.importance_informed, "an explicit fraction opens pruning");
+        let rep = analyze(&g, &shape(4), 4, &prov, &bad).unwrap();
+        assert!(rep.per_layer[0].default_min_retained.is_finite());
+        assert!(rep.per_layer[0].default_min_retained >= 0.0);
     }
 
     /// A tensor of another model's shape is an error, not eight scores
@@ -775,38 +725,44 @@ mod tests {
         assert!(score_layer("blocks.0", &nominal, 8, &small).is_err());
     }
 
+    /// Scores from a weights file are evidence about precision, not a
+    /// request to prune: the structural axes open only with a prune
+    /// fraction above zero. The default fraction used to be 0.25, so any
+    /// weights file, including freshly initialised weights whose scores
+    /// differ by noise, pruned a quarter of the heads.
     #[test]
-    fn score_layer_magnitude_with_null_provider_yields_uniform_scores() {
-        let s = shape(4); // n_kv_heads=4, d_model=16, head_dim=4 → n_heads=4
-        let hi = score_layer_magnitude("layer.0", &s, &NullWeightProvider);
-        let n_heads = (s.d_model / s.head_dim) as usize;
-        assert_eq!(hi.per_head.len(), n_heads);
-        // All uniform (null provider → no signal → normalise to 1.0 each).
-        let first = hi.per_head[0];
-        assert!(
-            hi.per_head.iter().all(|&v| (v - first).abs() < 1e-6),
-            "expected uniform scores, got {:?}",
-            hi.per_head
-        );
-    }
-
-    #[test]
-    fn analysis_config_clamps_prune_fraction() {
-        // Out-of-range prune_fraction shouldn't panic or produce NaN.
+    fn a_weights_file_alone_does_not_open_head_pruning() {
         let mut wq = vec![1.0f32; 16 * 16];
         for row in 0..16 {
             for col in 8..12 {
-                wq[row * 16 + col] = 5.0;
+                wq[row * 16 + col] = 10.0;
             }
         }
         let mut prov = MapProvider::default();
         prov.insert("blocks.0.attn.wq", vec![16, 16], wq);
         let g = single_block_graph();
-        let bad = AnalysisConfig {
-            default_prune_fraction: 2.0, // clamped to 0.9
+        let idx = g.layers.iter().position(|l| l.name == "blocks.0").unwrap();
+        assert_eq!(AnalysisConfig::default().default_prune_fraction, 0.0);
+
+        let apply = |fraction: f64| {
+            let cfg = AnalysisConfig { default_prune_fraction: fraction };
+            let rep = analyze(&g, &shape(4), 4, &prov, &cfg).unwrap();
+            let mut cons = vec![
+                LayerIlpConstraints { num_heads: 4, ..Default::default() };
+                g.layers.len()
+            ];
+            rep.apply_to(&mut cons);
+            (rep, cons.swap_remove(idx))
         };
-        let rep = analyze(&g, &shape(4), 4, &prov, &bad).unwrap();
-        assert!(rep.per_layer[0].default_min_retained.is_finite());
-        assert!(rep.per_layer[0].default_min_retained >= 0.0);
+
+        let (rep, c) = apply(0.0);
+        assert!(rep.per_layer[idx].has_signal);
+        assert!(c.sensitivity_informed, "the scores are still evidence");
+        assert!(!c.importance_informed, "no fraction given: keep-all only");
+        // With nothing prunable the threshold is the whole: 4 heads' worth.
+        assert!((c.min_retained_importance - 4.0).abs() < 1e-9);
+
+        let (_, c) = apply(0.25);
+        assert!(c.importance_informed, "an explicit fraction opens pruning");
     }
 }

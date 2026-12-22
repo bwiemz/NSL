@@ -281,16 +281,6 @@ pub fn stmts_contain_masked_sdpa(
     )
 }
 
-/// PCA Stage C: does any statement call the PACKED attention builtin
-/// specifically? Distinguishes the fused segment-masked consumption channel
-/// from Stage B's decomposed one in the `[pca]` per-layer verdicts.
-pub fn stmts_contain_packed_sdpa(
-    stmts: &[nsl_ast::stmt::Stmt],
-    interner: &nsl_lexer::Interner,
-) -> bool {
-    stmts_contain_any_call(stmts, interner, &["scaled_dot_product_attention_packed"])
-}
-
 fn stmts_contain_any_call(
     stmts: &[nsl_ast::stmt::Stmt],
     interner: &nsl_lexer::Interner,
@@ -333,20 +323,6 @@ fn stmts_contain_any_call(
         walk_stmt(&mut f, st);
     }
     f.found
-}
-
-/// Companion to [`stmts_contain_packed_sdpa`] for model method bodies
-/// (e.g. the stdlib GQA's `forward_packed`).
-pub fn fn_bodies_contain_packed_sdpa<'a>(
-    bodies: impl Iterator<Item = &'a nsl_ast::decl::FnDef>,
-    interner: &nsl_lexer::Interner,
-) -> bool {
-    for def in bodies {
-        if stmts_contain_packed_sdpa(&def.body.stmts, interner) {
-            return true;
-        }
-    }
-    false
 }
 
 /// Pre-plan every train block in `stmts`. `Err` is a compile failure raised

@@ -73,24 +73,19 @@ pub static KNOWN_DECORATORS: &[KnownDecorator] = &[
     k("inspect", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("no_fuse", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("no_trace", "crates/nsl-semantic/src/checker/stmt.rs"),
-    k("paged_kv", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("pca", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("pure", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("shape_assert", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("shared", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("test", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("trace_breakpoint", "crates/nsl-semantic/src/checker/stmt.rs"),
-    k("tree_mask", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("vmap", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("wrga", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("quantize", "crates/nsl-semantic/src/checker/stmt.rs"),
     // --- validated in nsl-semantic/src/checker/model.rs ---
     k("context_parallel", "crates/nsl-semantic/src/checker/model.rs"),
     k("fp8_compute", "crates/nsl-semantic/src/checker/model.rs"),
-    k("grammar", "crates/nsl-semantic/src/checker/model.rs"),
-    k("medusa", "crates/nsl-semantic/src/checker/model.rs"),
     k("moe", "crates/nsl-semantic/src/checker/model.rs"),
-    k("multimodal", "crates/nsl-semantic/src/checker/model.rs"),
     k("perf_budget", "crates/nsl-semantic/src/checker/model.rs"),
     k("pipeline", "crates/nsl-semantic/src/checker/model.rs"),
     k("shard", "crates/nsl-semantic/src/checker/model.rs"),
@@ -207,6 +202,40 @@ pub static UNIMPLEMENTED_DECORATORS: &[(&str, &str)] = &[
         "@layout was removed with general sparse tensors (M50): its validator \
          was never dispatched, so the decorator had no effect; the code is \
          preserved at tag `attic/sparse-tensors-2026-11`. Remove the decorator",
+    ),
+    // ---- validated, then read by nothing (removed 2026-12) -----------
+    (
+        "grammar",
+        "@grammar is not implemented: its arguments were validated and then \
+         dropped, and generation was never constrained by the grammar. Remove \
+         the decorator",
+    ),
+    (
+        "medusa",
+        "@medusa is not implemented: no Medusa head is built or trained, and \
+         the decorator's arguments were validated and then dropped. For \
+         speculative decoding use a draft model in the serve block's \
+         `speculative:` section. Remove the decorator",
+    ),
+    (
+        "multimodal",
+        "@multimodal is not implemented: its arguments were validated and \
+         then dropped, and no image or audio encoder was generated. Remove \
+         the decorator",
+    ),
+    // ---- accepted, then ignored by the kernel that runs (2026-12) -----
+    (
+        "tree_mask",
+        "@tree_mask is not implemented: the attention kernel that is emitted \
+         has no ancestor check, so the decorator renamed the kernel and \
+         every token still attended across branches. Remove the decorator",
+    ),
+    (
+        "paged_kv",
+        "@paged_kv is not implemented: the attention kernel that is emitted \
+         reads contiguous keys and values, and on a model the decorator \
+         allocated a cache that nothing used. Call the `kv_cache_*` \
+         functions to manage a paged cache directly. Remove the decorator",
     ),
     // ---- removed with the calibration harness (2026-12) --------------
     (

@@ -57,7 +57,6 @@ fn run_profile_pre_pass(
         csha_configs: Vec::new(),
         weight_index_map: std::collections::HashMap::new(),
         checkpoint_policies: std::collections::HashMap::new(),
-        paged_kv_models: std::collections::HashSet::new(),
         fused_ce_configs: Vec::new(),
         fused_kl_ce_configs: Vec::new(),
         pca_configs: Vec::new(),
@@ -969,7 +968,6 @@ pub fn compile_module_with_imports_best_effort_plans(
     let result = pre_finalize.and_then(|()| compiler.finalize());
     (result, plan, cfie_plan)
 }
-
 
 /// Compile the entry module with imported functions from other modules.
 /// Own functions use Linkage::Export, imported functions use Linkage::Import.

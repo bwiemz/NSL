@@ -20,13 +20,6 @@ pub enum Granularity {
 }
 
 impl Granularity {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Granularity::Head => "head",
-            Granularity::Ffn => "ffn",
-            Granularity::HeadAndFfn => "head+ffn",
-        }
-    }
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "head" | "heads" => Some(Granularity::Head),
@@ -272,14 +265,6 @@ pub enum NasObjective {
 }
 
 impl NasObjective {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            NasObjective::ParamEfficiency => "param_efficiency",
-            NasObjective::MinLatency => "min_latency",
-            NasObjective::MinMemory => "min_memory",
-            NasObjective::MinParams => "min_params",
-        }
-    }
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "param_efficiency" | "maximize param_efficiency" | "params_per_us" => {
@@ -398,23 +383,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn granularity_parse_roundtrip() {
-        for g in [Granularity::Head, Granularity::Ffn, Granularity::HeadAndFfn] {
-            assert_eq!(Granularity::parse(g.as_str()), Some(g));
+    fn granularity_names() {
+        for (text, want) in [
+            ("head", Granularity::Head),
+            ("ffn", Granularity::Ffn),
+            ("head+ffn", Granularity::HeadAndFfn),
+        ] {
+            assert_eq!(Granularity::parse(text), Some(want));
         }
         assert_eq!(Granularity::parse("heads"), Some(Granularity::Head));
         assert!(Granularity::parse("bogus").is_none());
     }
 
     #[test]
-    fn nas_objective_parse_roundtrip() {
-        for o in [
-            NasObjective::ParamEfficiency,
-            NasObjective::MinLatency,
-            NasObjective::MinMemory,
-            NasObjective::MinParams,
+    fn nas_objective_names() {
+        for (text, want) in [
+            ("param_efficiency", NasObjective::ParamEfficiency),
+            ("min_latency", NasObjective::MinLatency),
+            ("min_memory", NasObjective::MinMemory),
+            ("min_params", NasObjective::MinParams),
         ] {
-            assert_eq!(NasObjective::parse(o.as_str()), Some(o));
+            assert_eq!(NasObjective::parse(text), Some(want));
         }
         assert!(NasObjective::parse("bogus").is_none());
     }

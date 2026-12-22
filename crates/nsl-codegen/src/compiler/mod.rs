@@ -200,7 +200,6 @@ pub struct ModelMetadata {
     pub model_field_types: HashMap<String, HashMap<String, String>>,
     pub model_var_types: HashMap<Symbol, String>,
     pub imported_model_names: HashSet<String>,
-    pub paged_kv_configs: HashMap<String, (i64, i64, i64, i64, i64)>,
     /// Model method AST bodies for source AD inlining: model_type_name -> method_name -> FnDef
     pub model_method_bodies: HashMap<String, HashMap<String, nsl_ast::decl::FnDef>>,
     /// B.2.1 Task 5.5: shape strings (`Tensor<[d0, d1], dtype>`, the two
@@ -264,7 +263,6 @@ impl ModelMetadata {
             model_field_types: HashMap::new(),
             model_var_types: HashMap::new(),
             imported_model_names: HashSet::new(),
-            paged_kv_configs: HashMap::new(),
             model_method_bodies: HashMap::new(),
             model_tensor_field_shapes: HashMap::new(),
             model_field_ranks: HashMap::new(),
@@ -520,8 +518,6 @@ pub struct FeatureConfigs {
     pub moe_configs: HashMap<String, crate::moe::MoeInfo>,
     /// M33: Speculative decoding configs — "ModelName.layer_name" → SpeculativeInfo
     pub speculative_configs: HashMap<String, crate::speculative::SpeculativeInfo>,
-    /// M44: Compiled grammar FSMs from @grammar decorators and generate() schema= args.
-    pub grammar_configs: HashMap<String, GrammarInfo>,
 
     // ── Quantization & Precision (M35) ───────────────────────────────
     /// M35: Functions with @fp8_compute decorator
@@ -618,7 +614,6 @@ impl FeatureConfigs {
             program_first_moment_bf16: false,
             moe_configs: HashMap::new(),
             speculative_configs: HashMap::new(),
-            grammar_configs: HashMap::new(),
             fp8_compute_fns: HashSet::new(),
             fp8_compute_methods: HashSet::new(),
             export_functions: Vec::new(),
@@ -1204,12 +1199,6 @@ pub struct Compiler<'a> {
     pub weight_index_map: HashMap<NodeId, usize>,
 }
 
-/// M44: Codegen-side grammar configuration.
-pub struct GrammarInfo {
-    pub start_rule: String,
-    pub grammar_source: String, // "json_schema", "bnf", "regex"
-}
-
 /// Mangle a function name with a module prefix for unique Cranelift symbols.
 /// If prefix is empty, returns the name unchanged.
 pub(crate) fn mangle_name(prefix: &str, name: &str) -> String {
@@ -1577,14 +1566,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// Returns a mutable borrow of the Compiler-owned FusionPlan when profiling
-    /// is active. Fusion passes should call this and thread the borrow into
-    /// apply_epilogue_fusion / apply_reduction_fusion so that mutations land
-    /// in the same instance that fusion_constituents reads.
-    pub fn profile_fusion_plan_mut(&mut self) -> Option<&mut crate::wrga_fusion::FusionPlan> {
-        self.fusion_plan_for_profile.as_mut()
-    }
-
     /// WRGA B.3 Task 4: the CUDA SM `--target` pins (e.g. `cuda_sm80` →
     /// `Some(80)`).  Returns `None` for `cpu` and for plain `cuda`, where no
     /// SM is pinned.  The fused-adapter AST rewrite requires sm >= 80 before
@@ -1611,11 +1592,6 @@ impl<'a> Compiler<'a> {
 
     // CompileOptions is now threaded through the compilation pipeline.
     // fusion_report_enabled is set from compile_options in each public compile function.
-
-    /// Enable fusion report collection (called when --fusion-report or @fuse_graph is present).
-    pub fn enable_fusion_report(&mut self) {
-        self.fusion.report_enabled = true;
-    }
 
     /// Resolve a type name (from AST annotation) to a Cranelift type.
     pub(crate) fn resolve_type_name_to_cl(&self, sym: Symbol) -> cl_types::Type {

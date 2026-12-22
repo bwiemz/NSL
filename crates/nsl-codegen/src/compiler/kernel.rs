@@ -1408,20 +1408,12 @@ impl Compiler<'_> {
 
         // Extract variant flags from sibling decorators
         let mut causal = true; // default
-        let mut paged = false;
-        let mut paged_block_size: i64 = 16; // default @paged_kv block_size
         // In-kernel RoPE is never requested from here: `@rope` is refused
         // (see its UNIMPLEMENTED_DECORATORS row) because no launch passes
         // the kernel cos/sin tables.
         let rope_q = false;
         let rope_style = crate::flash_attention::RopeStyle::HalfSplit;
         let mut gqa_group_size: u32 = 1;
-        // Paper §4 tree-mask: bare `@tree_mask` decorator flips `config.tree_mask`,
-        // which in turn (a) gates the PTX-side DFS-enter/DFS-exit ancestor check
-        // shipped in M33 and (b) appends a variant tag to the kernel name so the
-        // runtime dispatch picks the tree_mask kernel. v1 is a bare decorator;
-        // any args are rejected (mirrors `@paged_kv` block_size validation).
-        let mut tree_mask = false;
         // Paper §4.3: attention sinks. Number of always-attended initial
         // tokens for streaming attention with rolling KV cache. v0 API
         // surface (Sprint 2 cycle-4): the decorator + config field are
@@ -1488,30 +1480,12 @@ impl Compiler<'_> {
                         }
                     }
                 }
-                "paged_kv" => {
-                    paged = true;
-                    // Extract block_size from @paged_kv args (default 16)
-                    if let Some(ref args) = deco.args {
-                        for arg in args {
-                            let aname = arg
-                                .name
-                                .as_ref()
-                                .and_then(|s| self.interner.resolve(s.0))
-                                .unwrap_or("");
-                            if aname == "block_size"
-                                && let ExprKind::IntLiteral(v) = arg.value.kind
-                            {
-                                paged_block_size = v;
-                            }
-                        }
-                    }
-                }
-                // The checker refuses @rope first; this keeps a library caller
-                // that skips the checker from getting attention without RoPE.
-                "rope" => {
+                // The checker refuses these first; this keeps a library caller
+                // that skips the checker from getting a kernel without them.
+                "rope" | "paged_kv" | "tree_mask" => {
                     return Err(CodegenError::new(
-                        nsl_semantic::decorator_registry::unimplemented_refusal("rope")
-                            .expect("@rope has an UNIMPLEMENTED_DECORATORS row"),
+                        nsl_semantic::decorator_registry::unimplemented_refusal(&dname)
+                            .expect("refused decorators have an UNIMPLEMENTED_DECORATORS row"),
                     ));
                 }
                 "gqa" => {
@@ -1529,21 +1503,6 @@ impl Compiler<'_> {
                             }
                         }
                     }
-                }
-                "tree_mask" => {
-                    // Paper §4 v1: bare decorator only. Reject any args
-                    // (positional or named) with a clear error so future args
-                    // (e.g. a max-depth budget) require an explicit spec
-                    // update + extraction-site change rather than silently
-                    // being ignored.
-                    if let Some(ref args) = deco.args
-                        && !args.is_empty()
-                    {
-                        return Err(CodegenError::new(
-                            "@tree_mask takes no arguments in v1 (bare decorator only)".to_string(),
-                        ));
-                    }
-                    tree_mask = true;
                 }
                 "attention_sink" => {
                     // Sprint 2 cycle-4 paper §4.3 API-surface landing.
@@ -1591,7 +1550,7 @@ impl Compiler<'_> {
         // When @autotune(block_q=[32, 64, 128], block_kv=[32, 64]) is present
         // alongside @flash_attention, we generate |block_q| x |block_kv| PTX
         // variants. Each variant's shared memory is validated against the 48KB
-        // sm_52 limit. When paged, block_kv must be a multiple of block_size.
+        // sm_52 limit.
         // The "primary" context uses the middle-value fallback (or the single
         // default when @autotune is absent).
 
@@ -1698,11 +1657,11 @@ impl Compiler<'_> {
                     block_kv: bkv,
                     head_dim: default_head_dim,
                     causal,
-                    paged,
+                    paged: false,
                     rope_q,
                     rope_style,
                     gqa_group_size,
-                    tree_mask,
+                    tree_mask: false,
                     num_sink_tokens,
                     gpu_sm: parse_gpu_sm_from_target(&self.compile_options.target)?,
                     segment_masked: false,
@@ -1723,14 +1682,6 @@ impl Compiler<'_> {
                     return Err(CodegenError::new(format!(
                         "@autotune variant (block_q={}, block_kv={}) requires {}KB shared memory, exceeds 48KB limit for sm_52",
                         test_config.block_q, test_config.block_kv, shmem / 1024
-                    )));
-                }
-
-                // Paged block_kv alignment validation
-                if paged && bkv % paged_block_size != 0 {
-                    return Err(CodegenError::new(format!(
-                        "@autotune block_kv={} is not a multiple of @paged_kv block_size={}",
-                        bkv, paged_block_size
                     )));
                 }
 
@@ -1782,11 +1733,11 @@ impl Compiler<'_> {
                 block_kv: primary_bkv,
                 head_dim: default_head_dim,
                 causal,
-                paged,
+                paged: false,
                 rope_q,
                 rope_style,
                 gqa_group_size,
-                tree_mask,
+                tree_mask: false,
                 num_sink_tokens,
                 gpu_sm: parse_gpu_sm_from_target(&self.compile_options.target)?,
                 segment_masked: false,
@@ -1900,11 +1851,11 @@ impl Compiler<'_> {
                 block_kv: 64,
                 head_dim: default_head_dim,
                 causal,
-                paged,
+                paged: false,
                 rope_q,
                 rope_style,
                 gqa_group_size,
-                tree_mask,
+                tree_mask: false,
                 num_sink_tokens,
                 gpu_sm: parse_gpu_sm_from_target(&self.compile_options.target)?,
                 segment_masked: false,

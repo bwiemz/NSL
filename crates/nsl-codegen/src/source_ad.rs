@@ -1851,19 +1851,6 @@ impl AdjointGenerator {
     pub fn adjoint_of(&self, primal_var: VarId) -> Option<VarId> {
         self.adjoint_vars.get(&primal_var).copied()
     }
-
-    /// Return the VarId of the loss seed (the adjoint of `primal.output`).
-    ///
-    /// This is the VarId that `generate()` assigns `PrimalOp::Constant(1.0)` to.
-    /// Callers that hold an upstream loss gradient (e.g. `dy_handle` from the
-    /// L2 backward wrapper — spec §4.2) can pre-populate this VarId in their
-    /// `primal_vars` map before calling `compile_wengert_ops`, so the lowerer's
-    /// pre-mapped-constant check skips the hardcoded 1.0 and uses the real gradient.
-    ///
-    /// Returns `None` if `generate()` has not yet been called.
-    pub fn loss_seed_var_id(&self, primal_output: VarId) -> Option<VarId> {
-        self.adjoint_vars.get(&primal_output).copied()
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2643,7 +2630,6 @@ mod const_config_field_tests {
 mod backward_live_tests {
     use super::*;
     use crate::wengert::{PrimalOp, WengertOp};
-    use std::collections::BTreeSet;
 
     fn mk(id: u32, result: u32, op: PrimalOp, inputs: Vec<u32>) -> WengertOp {
         WengertOp {
@@ -3828,11 +3814,6 @@ impl<'a> WengertExtractor<'a> {
     /// The `fused_kl_ce(...)` calls this extraction lowered (see the field).
     pub fn kl_ce_calls(&self) -> &[KlCeCall] {
         &self.kl_ce_calls
-    }
-
-    /// Names of the free functions this extraction inlined.
-    pub fn inlined_user_fns(&self) -> impl Iterator<Item = &str> {
-        self.inlined_user_fns.iter().map(String::as_str)
     }
 
     fn alloc_var(&mut self) -> VarId {
@@ -7998,30 +7979,9 @@ impl<'a> WengertExtractor<'a> {
         self.list.var_types.insert(p.fused_result_var, ty);
     }
 
-    /// Check if the computation graph is static (no dynamic control flow).
-    pub fn is_static_graph(&self) -> bool {
-        self.is_static
-    }
-
-    /// Get the parameter VarIds (for gradient computation targets).
-    pub fn param_vars(&self) -> Vec<VarId> {
-        self.param_symbols
-            .iter()
-            .filter_map(|sym| self.symbol_to_var.get(sym).copied())
-            .collect()
-    }
-
     /// Get the symbol-to-VarId mapping for resolving primal vars to Cranelift Values.
     pub fn symbol_var_map(&self) -> &HashMap<nsl_ast::Symbol, VarId> {
         &self.symbol_to_var
-    }
-
-    /// Get VarIds for model parameters (unordered).
-    pub fn param_var_ids(&self) -> Vec<(nsl_ast::Symbol, VarId)> {
-        self.param_symbols
-            .iter()
-            .filter_map(|sym| self.symbol_to_var.get(sym).map(|vid| (*sym, *vid)))
-            .collect()
     }
 
     /// Get the next available VarId (for AdjointGenerator::new start_var).
@@ -9121,29 +9081,9 @@ mod tests {
             ext.register_input(x_sym);
             ext
         };
-
-        assert!(extractor.is_static_graph());
         let list = extractor.finalize();
         assert!(list.is_some());
         assert_eq!(list.unwrap().ops.len(), 1);
-    }
-
-    #[test]
-    fn extract_registers_params_and_inputs() {
-        let mut interner = Interner::new();
-        let x_sym = nsl_ast::Symbol(interner.get_or_intern("x"));
-        let w_sym = nsl_ast::Symbol(interner.get_or_intern("W"));
-
-        let extractor = {
-            let mut ext = WengertExtractor::new(&interner);
-            ext.register_input(x_sym);
-            ext.register_param(w_sym);
-            ext
-        };
-
-        let params = extractor.param_vars();
-        assert_eq!(params.len(), 1);
-        assert!(extractor.is_static_graph());
     }
 
     #[test]
@@ -9228,7 +9168,6 @@ mod tests {
 
         let result = extractor.extract_stmts(&[while_stmt]);
         assert!(!result);
-        assert!(!extractor.is_static_graph());
     }
 
     #[test]
@@ -9409,10 +9348,6 @@ mod tests {
 
         let result = extractor.extract_stmts(&[if_stmt]);
         assert!(result, "Source AD should accept simple if/else");
-        assert!(
-            extractor.is_static_graph(),
-            "If/else should not make graph dynamic"
-        );
 
         let list = extractor.finalize();
         assert!(list.is_some(), "Should produce a valid WengertList");
@@ -9438,7 +9373,6 @@ mod tests {
         };
 
         assert!(!extractor.extract_stmts(&[while_stmt]));
-        assert!(!extractor.is_static_graph());
     }
 
     #[test]
@@ -9753,7 +9687,6 @@ mod tests {
 
         let result = extractor.extract_stmts(&[outer_if]);
         assert!(result, "Nested if/else should be extractable");
-        assert!(extractor.is_static_graph());
 
         let list = extractor.finalize().expect("Should produce WengertList");
 
@@ -9868,7 +9801,6 @@ mod tests {
 
         let result = extractor.extract_stmts(&[let_y, if_stmt, return_y]);
         assert!(result, "If-without-else should be extractable");
-        assert!(extractor.is_static_graph());
 
         let list = extractor.finalize().expect("Should produce WengertList");
 
@@ -9971,7 +9903,6 @@ mod tests {
 
         let result = extractor.extract_stmts(&[if_stmt]);
         assert!(result, "elif should be desugared and extractable");
-        assert!(extractor.is_static_graph());
 
         let list = extractor.finalize().expect("Should produce WengertList");
 
@@ -10133,7 +10064,6 @@ mod tests {
 
         let ok = extractor.extract_stmts(&[if_stmt]);
         assert!(ok, "Leaky ReLU if/else should be extractable by source AD");
-        assert!(extractor.is_static_graph(), "Should remain static graph");
 
         let primal = extractor.finalize().expect("Should produce WengertList");
 

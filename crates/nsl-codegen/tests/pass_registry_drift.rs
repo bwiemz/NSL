@@ -648,7 +648,6 @@ const NOT_A_PASS: &[(&str, &str)] = &[
     ("expr", "expression lowering"),
     ("ffi_ownership", "FFI ownership annotations"),
     ("flash_attention", "attention kernel emitter + selector"),
-    ("fp8", "FP8 dtype support"),
     ("func", "function lowering"),
     ("fused_linear_ce", "fused loss kernel emitter"),
     (
@@ -669,7 +668,6 @@ const NOT_A_PASS: &[(&str, &str)] = &[
     ("fusion", "elementwise fusion (M31) - graph/report/driver"),
     ("gpu_spec", "GPU capability tables"),
     ("gpu_target", "GPU target selection"),
-    ("grammar_compiler", "CFIE grammar compilation"),
     (
         "ctor_fold",
         "item 5: constant-folds constructor arguments into model-field dims \
@@ -703,7 +701,6 @@ const NOT_A_PASS: &[(&str, &str)] = &[
     ),
     ("matmul_mma", "tensor-core matmul emitter"),
     ("moe", "mixture-of-experts kernels and HF packing"),
-    ("multimodal", "multimodal input support"),
     ("param_roles", "Parameter role classification (Muon routing + weight-decay groups)"),
     ("ownership", "ownership infrastructure"),
     (
@@ -732,7 +729,6 @@ const NOT_A_PASS: &[(&str, &str)] = &[
     ("profiling", "dev-tools capture"),
     ("ptx_metadata", "PTX metadata"),
     ("ptxas_validation", "ptxas syntax validation"),
-    ("schema_convert", "schema conversion"),
     ("serve", "serving entry point"),
     ("source_ad", "the source-AD extractor - produces the WengertList passes consume"),
     ("speculative", "speculative decoding support"),

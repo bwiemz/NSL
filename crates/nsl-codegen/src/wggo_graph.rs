@@ -31,19 +31,6 @@ pub enum LayerRole {
     Other,
 }
 
-impl LayerRole {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            LayerRole::Attention => "attention",
-            LayerRole::Ffn => "ffn",
-            LayerRole::Block => "block",
-            LayerRole::Embedding => "embedding",
-            LayerRole::LmHead => "lm_head",
-            LayerRole::Other => "other",
-        }
-    }
-}
-
 /// Coarse descriptor for one transformer layer.
 ///
 /// Carries the information Level-1 DP and Level-2 ILP need:
@@ -67,20 +54,6 @@ pub struct OptGraph {
     pub layers: Vec<Layer>,
     /// Total number of Wengert ops grouped into layers (for reporting).
     pub total_ops: u32,
-}
-
-impl OptGraph {
-    pub fn num_layers(&self) -> usize {
-        self.layers.len()
-    }
-
-    pub fn layer(&self, idx: usize) -> Option<&Layer> {
-        self.layers.get(idx)
-    }
-
-    pub fn ops_grouped(&self) -> u32 {
-        self.layers.iter().map(|l| l.op_indices.len() as u32).sum()
-    }
 }
 
 /// Extract the "layer prefix" from a parameter / op name.
@@ -426,15 +399,6 @@ mod tests {
             var_types: HashMap::new(),
         };
         let g = build(&empty);
-        assert_eq!(g.num_layers(), 0);
         assert_eq!(g.total_ops, 0);
-    }
-
-    #[test]
-    fn ops_grouped_equals_total_ops_when_layers_cover_graph() {
-        let w = two_block_mlp();
-        let g = build(&w);
-        // Every op must be assigned to exactly one layer.
-        assert_eq!(g.ops_grouped(), g.total_ops);
     }
 }

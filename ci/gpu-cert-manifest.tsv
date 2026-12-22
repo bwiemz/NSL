@@ -272,7 +272,6 @@ crates/nsl-codegen/tests/cfie_decode_block_gpu_parity.rs	decode_step_pos_mismatc
 crates/nsl-codegen/tests/cfie_fused_sample_gpu_parity.rs	fused_sample_greedy_argmax_matches_cpu_exactly	gpu	requires CUDA GPU
 crates/nsl-codegen/tests/cfie_fused_sample_gpu_parity.rs	fused_sample_top_k_stochastic_matches_cpu_exactly	gpu	requires CUDA GPU
 crates/nsl-codegen/tests/cfie_fused_sample_gpu_parity.rs	fused_sample_top_k_top_p_nucleus_matches_cpu_exactly	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/cfie_fused_sample_gpu_parity.rs	fused_sample_grammar_mask_binds_global_and_constrains_tokens	gpu	requires CUDA GPU
 crates/nsl-codegen/tests/cfie_generate_gpu_e2e.rs	generate_token_sequence_matches_cpu_reference	gpu	requires CUDA GPU
 crates/nsl-codegen/tests/cfie_generate_gpu_e2e.rs	eos_mid_generation_stops_early	gpu	requires CUDA GPU
 crates/nsl-codegen/tests/cfie_generate_gpu_e2e.rs	out_cap_smaller_than_generated_clamps_without_overrun	gpu	requires CUDA GPU

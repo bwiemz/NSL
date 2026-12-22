@@ -327,24 +327,6 @@ fn live_sets(
     (backward_live, activation_live)
 }
 
-/// Convenience: walk a Wengert list and return the set of `Param(name)` VarIds
-/// whose name matches any pattern in `patterns`.
-///
-/// Patterns follow a minimal glob syntax: a trailing `*` is a prefix match,
-/// otherwise exact match.  This is the same shape used by `@freeze(exclude=[...])`
-/// and `@adapter(target=[...])`.
-pub fn param_ids_matching(list: &WengertList, patterns: &[&str]) -> BTreeSet<VarId> {
-    let mut out = BTreeSet::new();
-    for op in &list.ops {
-        if let PrimalOp::Param(name) = &op.op
-            && patterns.iter().any(|p| glob_match(p, name))
-        {
-            out.insert(op.result);
-        }
-    }
-    out
-}
-
 /// Tiny glob: supports `*` (match any suffix) and exact equality.
 pub fn glob_match(pattern: &str, candidate: &str) -> bool {
     if let Some(prefix) = pattern.strip_suffix('*') {
@@ -475,17 +457,6 @@ mod tests {
         assert!(!glob_match("blocks.6.*", "blocks.7.wq"));
         assert!(glob_match("norm.weight", "norm.weight"));
         assert!(!glob_match("norm.weight", "norm.bias"));
-    }
-
-    #[test]
-    fn param_ids_matching_collects_patterns() {
-        let (list, _) = two_layer();
-        let ids = param_ids_matching(&list, &["w2"]);
-        assert_eq!(ids.len(), 1);
-        assert!(ids.contains(&2));
-
-        let ids = param_ids_matching(&list, &["w*"]);
-        assert_eq!(ids.len(), 2);
     }
 
     #[test]
