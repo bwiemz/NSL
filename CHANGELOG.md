@@ -2225,6 +2225,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Codebase audit (2026-12-22): two memory bugs that an optimised runtime exposed. -->
+- **An optimised runtime catches a tensor that is used after it was freed.** Freeing a tensor overwrites the marker in its first word, and every handle check reads that marker. In a release build the optimiser removed the write, because the memory was about to be freed. On Windows a freed tensor therefore still looked alive: using it went unnoticed, and a second free of it corrupted the heap. On Linux the allocator overwrites that word itself, which hid the problem. The write is volatile now, also for the gradient context of the C API.
+- **With `-w`, `let z = x @ m.w` no longer makes `z` and `x` one tensor that is freed twice.** When the weight is the identity the compiler drops the matmul, and it handed out `x` itself as the result. Reassigning `z` freed `x`, and the next use of `x` aborted with "invalid tensor handle". The result is a copy now.
+
 - **Weight streaming: the first prefetch into a new arena slot no longer races the kernels of the memory's previous owner.**
   - Under `--weight-stream --stream-arena --stream-prefetch`, the backward's first prefetch fills an arena slot allocated on the spot. `alloc_managed` hands out a caching-allocator block that the compute stream freed, and that block's previous owner may still have kernels queued. That is safe for compute-stream work, which runs after them, but the prefetch's HtoD runs on the non-blocking transfer stream.
   - Whenever the device ran behind the host, the queued kernels wrote their activations over the freshly prefetched weights. The layer then trained on those values: after one optimizer step its `norm_f` held values near -1.9 to 2.7 where the synchronous run had 1.0 ± 0.002, and the loss diverged from the third micro-step.
