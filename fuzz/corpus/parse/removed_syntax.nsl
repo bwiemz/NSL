@@ -1,0 +1,18 @@
+# Syntax that was parsed and never did anything: each is one error that says
+# so, and the statements around it still reach the AST.
+let a = 1
+pub fn visible():
+    pass
+tokenizer tok(vocab_size=128):
+    padding:
+        side = left
+trait Display:
+    fn render(self) -> str
+struct Box<T>:
+    value: int
+let b: int | str = 1
+async fn later():
+    pass
+fn gen():
+    yield 1
+let z = 2

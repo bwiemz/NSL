@@ -2,15 +2,13 @@
 source: crates/nsl-parser/tests/goldens.rs
 input_file: crates/nsl-parser/tests/parse/err_three_independent.nsl
 ---
-diagnostics: 4
+diagnostics: 3
   parse error: expected newline or end of statement, found identifier
     --> 6:11-6:12 here
   parse error: expected :, found newline
     --> 8:9-9:1 expected :
-  parse error: expected pattern, found Mut
-    --> 11:5-11:8 expected pattern
-  parse error: expected newline or end of statement, found identifier
-    --> 11:9-11:10 here
+  parse error: `let` variables are mutable already
+    --> 11:5-11:8 remove `mut`
 
 ast:
 Module {
@@ -137,13 +135,18 @@ Module {
             kind: VarDecl {
                 is_const: false,
                 pattern: Pattern {
-                    kind: Wildcard,
-                    span: 11:5-11:8,
+                    kind: Ident(`e`),
+                    span: 11:9-11:10,
                 },
                 type_ann: None,
-                value: None,
+                value: Some(
+                    Expr {
+                        kind: IntLiteral(5),
+                        span: 11:13-11:14,
+                    },
+                ),
             },
-            span: 11:1-11:8,
+            span: 11:1-11:14,
         },
         Stmt {
             kind: VarDecl {

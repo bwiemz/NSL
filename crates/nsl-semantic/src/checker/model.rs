@@ -7,11 +7,6 @@ impl<'a> TypeChecker<'a> {
         let prev = self.current_scope;
         self.current_scope = scope;
 
-        for tp in &model_def.type_params {
-            self.declare_symbol(tp.name, Type::TypeVar(tp.name), tp.span, true, false);
-        }
-        self.check_type_param_bounds(&model_def.type_params);
-
         // Declare constructor params
         for param in &model_def.params {
             let param_ty = param
@@ -60,63 +55,6 @@ impl<'a> TypeChecker<'a> {
                                 .resolve(deco.name[0].0)
                                 .unwrap_or("")
                                 .to_string();
-                            // M30: @shard decorator validation
-                            if dname == "shard"
-                                && let Some(ref args) = deco.args
-                            {
-                                for arg in args {
-                                    if let Some(ref name_sym) = arg.name {
-                                        let aname = self
-                                            .interner
-                                            .resolve(name_sym.0)
-                                            .unwrap_or("")
-                                            .to_string();
-                                        match aname.as_str() {
-                                            "dim" => {
-                                                if let ExprKind::IntLiteral(n) =
-                                                    &arg.value.kind
-                                                {
-                                                    if *n < 0 {
-                                                        self.diagnostics.push(
-                                                            Diagnostic::error(
-                                                                "@shard: dim must be a non-negative integer"
-                                                                    .to_string(),
-                                                            )
-                                                            .with_label(
-                                                                arg.span,
-                                                                "must be >= 0",
-                                                            ),
-                                                        );
-                                                    }
-                                                } else {
-                                                    self.diagnostics.push(
-                                                        Diagnostic::error(
-                                                            "@shard: dim must be an integer literal"
-                                                                .to_string(),
-                                                        )
-                                                        .with_label(
-                                                            arg.span,
-                                                            "expected integer",
-                                                        ),
-                                                    );
-                                                }
-                                            }
-                                            _ => {
-                                                self.diagnostics.push(
-                                                    Diagnostic::error(format!(
-                                                        "@shard: unknown argument '{}'",
-                                                        aname
-                                                    ))
-                                                    .with_label(
-                                                        arg.span,
-                                                        "unknown argument",
-                                                    ),
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                            }
                             // M32: @moe decorator validation
                             if dname == "moe" {
                                 let resolve = |s: nsl_ast::Symbol| -> String {
@@ -182,20 +120,6 @@ impl<'a> TypeChecker<'a> {
                                         .to_string()
                                 };
                                 crate::fp8::validate_fp8_compute_decorator(
-                                    deco,
-                                    &resolve,
-                                    &mut self.diagnostics,
-                                );
-                            }
-                            // M37: @perf_budget decorator validation
-                            if dname == "perf_budget" {
-                                let resolve = |s: nsl_ast::Symbol| -> String {
-                                    self.interner
-                                        .resolve(s.0)
-                                        .unwrap_or("")
-                                        .to_string()
-                                };
-                                crate::perf_budget::validate_perf_budget_decorator(
                                     deco,
                                     &resolve,
                                     &mut self.diagnostics,
@@ -284,48 +208,6 @@ impl<'a> TypeChecker<'a> {
                                         .to_string()
                                 };
                                 crate::pipeline::validate_pipeline_decorator(
-                                    deco,
-                                    &resolve,
-                                    &mut self.diagnostics,
-                                );
-                            }
-                            // M44: @grammar decorator validation
-                            if dname == "grammar" {
-                                let resolve = |s: nsl_ast::Symbol| -> String {
-                                    self.interner
-                                        .resolve(s.0)
-                                        .unwrap_or("")
-                                        .to_string()
-                                };
-                                crate::grammar::validate_grammar_decorator(
-                                    deco,
-                                    &resolve,
-                                    &mut self.diagnostics,
-                                );
-                            }
-                            // M48: @multimodal decorator validation
-                            if dname == "multimodal" {
-                                let resolve = |s: nsl_ast::Symbol| -> String {
-                                    self.interner
-                                        .resolve(s.0)
-                                        .unwrap_or("")
-                                        .to_string()
-                                };
-                                crate::multimodal::validate_multimodal_decorator(
-                                    deco,
-                                    &resolve,
-                                    &mut self.diagnostics,
-                                );
-                            }
-                            // M47: @target decorator validation
-                            if dname == "target" {
-                                let resolve = |s: nsl_ast::Symbol| -> String {
-                                    self.interner
-                                        .resolve(s.0)
-                                        .unwrap_or("")
-                                        .to_string()
-                                };
-                                crate::target::validate_target_decorator(
                                     deco,
                                     &resolve,
                                     &mut self.diagnostics,
@@ -460,8 +342,6 @@ impl<'a> TypeChecker<'a> {
         // Build complete self type with all fields and methods
         let complete_self_type = Type::Model {
             name: model_def.name,
-            type_params: model_def.type_params.iter().map(|tp| tp.name).collect(),
-            type_args: Vec::new(),
             fields: fields.clone(),
             methods: methods.clone(),
         };
@@ -508,8 +388,6 @@ impl<'a> TypeChecker<'a> {
         // Build and register the model type
         let model_ty = Type::Model {
             name: model_def.name,
-            type_params: model_def.type_params.iter().map(|tp| tp.name).collect(),
-            type_args: Vec::new(),
             fields,
             methods,
         };

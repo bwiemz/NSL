@@ -76,11 +76,10 @@ fn statement_then(what: &'static str, units: usize) -> Vec<&'static str> {
     levels
 }
 
-/// `cycle` per repetition, then the innermost `pass` — a statement holding
-/// an expression.
+/// `cycle` per repetition, then the innermost `pass`.
 fn repeated_then_pass(cycle: &[&'static str], units: usize) -> Vec<&'static str> {
     let mut levels: Vec<&'static str> = cycle.iter().copied().cycle().take(cycle.len() * units).collect();
-    levels.extend(["statement", "expression"]);
+    levels.push("statement");
     levels
 }
 
@@ -112,6 +111,11 @@ fn shapes() -> Vec<Shape> {
             levels: |n| statement_then("expression", n),
         },
         Shape {
+            name: "conditionals",
+            source: |n| format!("let x = {}1\n", "a if c else ".repeat(n)),
+            levels: |n| statement_then("expression", n),
+        },
+        Shape {
             name: "f-strings",
             source: |n| format!("let x = {}1{}\n", "f\"{".repeat(n), "}\"".repeat(n)),
             levels: |n| statement_then("expression", n),
@@ -131,16 +135,9 @@ fn shapes() -> Vec<Shape> {
             source: |n| format!("let {}a{} = 1\n", "(".repeat(n), ")".repeat(n)),
             levels: |n| statement_then("pattern", n),
         },
-        // Statement-level recursion. `pub` and `train:` bodies re-enter
-        // the statement parser without a block in between; a nested
-        // `if`/`match` costs a statement and a block per level; a nested
-        // `pub fn` costs the `pub` statement, the `fn` statement and its
-        // block.
-        Shape {
-            name: "pub prefixes",
-            source: |n| format!("{}pass\n", "pub ".repeat(n)),
-            levels: |n| repeated_then_pass(&["statement"], n),
-        },
+        // Statement-level recursion. `train:` bodies re-enter the
+        // statement parser without a block in between; a nested
+        // `if`/`match`/`fn` costs a statement and a block per level.
         Shape {
             name: "train bodies",
             source: |n| indented(n, "train:"),
@@ -157,9 +154,9 @@ fn shapes() -> Vec<Shape> {
             levels: |n| repeated_then_pass(&["statement", "block"], n),
         },
         Shape {
-            name: "pub fn bodies",
-            source: |n| indented(n, "pub fn f():"),
-            levels: |n| repeated_then_pass(&["statement", "statement", "block"], n),
+            name: "fn bodies",
+            source: |n| indented(n, "fn f():"),
+            levels: |n| repeated_then_pass(&["statement", "block"], n),
         },
     ]
 }
@@ -167,7 +164,7 @@ fn shapes() -> Vec<Shape> {
 /// The most repetitions of `shape` that nest no deeper than the limit.
 ///
 /// A shape whose repetition costs more than one level (a nested `if` is
-/// two, a nested `pub fn` three) may not land exactly on the limit; it
+/// two) may not land exactly on the limit; it
 /// lands within one repetition of it, which is what the tests need.
 fn units_at_the_limit(shape: &Shape) -> usize {
     let mut units = 0;

@@ -119,10 +119,8 @@ fn describe_expr_kind(expr: &nsl_ast::expr::Expr) -> &'static str {
         ExprKind::BlockExpr(_) => "block expression",
         ExprKind::ListComp { .. } => "list comprehension",
         ExprKind::IfExpr { .. } => "if expression",
-        ExprKind::MatchExpr { .. } => "match expression",
         ExprKind::Range { .. } => "range expression",
         ExprKind::Paren(_) => "parenthesized expression",
-        ExprKind::Await(_) => "await expression",
         ExprKind::Error => "invalid expression",
     }
 }
@@ -208,7 +206,6 @@ fn type_expr_summary(
         TypeExprKind::Buffer { .. } => "Buffer".to_string(),
         TypeExprKind::Generic { name, .. } => format!("generic:{}", resolve_sym(*name)),
         TypeExprKind::Function { .. } => "function type".to_string(),
-        TypeExprKind::Union(_) => "union type".to_string(),
         TypeExprKind::Tuple(_) => "tuple type".to_string(),
         TypeExprKind::Wildcard => "wildcard".to_string(),
         TypeExprKind::FixedArray { .. } => "fixed array".to_string(),

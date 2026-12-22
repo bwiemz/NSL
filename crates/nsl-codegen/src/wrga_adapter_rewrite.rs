@@ -1051,7 +1051,6 @@ pub fn rewrite_expr(mut expr: Expr, ctx: &mut RewriteContext<'_>) -> Expr {
                 .collect(),
         ),
         ExprKind::Paren(inner) => ExprKind::Paren(Box::new(rewrite_expr(*inner, ctx))),
-        ExprKind::Await(inner) => ExprKind::Await(Box::new(rewrite_expr(*inner, ctx))),
         ExprKind::IfExpr { condition, then_expr, else_expr } => ExprKind::IfExpr {
             condition: Box::new(rewrite_expr(*condition, ctx)),
             then_expr: Box::new(rewrite_expr(*then_expr, ctx)),
@@ -1071,18 +1070,6 @@ pub fn rewrite_expr(mut expr: Expr, ctx: &mut RewriteContext<'_>) -> Expr {
                     pattern: g.pattern,
                     iterable: rewrite_expr(g.iterable, ctx),
                     conditions: g.conditions.into_iter().map(|c| rewrite_expr(c, ctx)).collect(),
-                })
-                .collect(),
-        },
-        ExprKind::MatchExpr { subject, arms } => ExprKind::MatchExpr {
-            subject: Box::new(rewrite_expr(*subject, ctx)),
-            arms: arms
-                .into_iter()
-                .map(|a| MatchArm {
-                    pattern: a.pattern,
-                    guard: a.guard.map(|g| rewrite_expr(g, ctx)),
-                    body: rewrite_block(a.body, ctx),
-                    span: a.span,
                 })
                 .collect(),
         },
@@ -1146,7 +1133,6 @@ pub fn rewrite_stmt(stmt: Stmt, ctx: &mut RewriteContext<'_>) -> Stmt {
     let kind = match stmt.kind {
         StmtKind::Expr(e) => StmtKind::Expr(rewrite_expr(e, ctx)),
         StmtKind::Return(opt) => StmtKind::Return(opt.map(|e| rewrite_expr(e, ctx))),
-        StmtKind::Yield(opt) => StmtKind::Yield(opt.map(|e| rewrite_expr(e, ctx))),
         StmtKind::VarDecl { is_const, pattern, type_ann, value } => StmtKind::VarDecl {
             is_const,
             pattern,

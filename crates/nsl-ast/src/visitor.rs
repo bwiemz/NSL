@@ -1,3 +1,4 @@
+use crate::block::TrainSection;
 use crate::expr::{Expr, ExprKind, FStringPart, SubscriptKind};
 use crate::pattern::{Pattern, PatternKind};
 use crate::stmt::{Block, Stmt, StmtKind};
@@ -54,20 +55,6 @@ pub fn walk_pattern(v: &mut impl Visitor, pat: &Pattern) {
             for p in args {
                 v.visit_pattern(p);
             }
-        }
-        PatternKind::Struct { fields, .. } => {
-            for f in fields {
-                if let Some(p) = &f.pattern {
-                    v.visit_pattern(p);
-                }
-            }
-        }
-        PatternKind::Guarded { pattern, guard } => {
-            v.visit_pattern(pattern);
-            v.visit_expr(guard);
-        }
-        PatternKind::Typed { pattern, .. } => {
-            v.visit_pattern(pattern);
         }
         PatternKind::Literal(e) => {
             v.visit_expr(e);
@@ -157,7 +144,7 @@ pub fn walk_stmt(v: &mut impl Visitor, stmt: &Stmt) {
                 v.visit_block(&arm.body);
             }
         }
-        StmtKind::Return(Some(e)) | StmtKind::Yield(Some(e)) => {
+        StmtKind::Return(Some(e)) => {
             v.visit_expr(e);
         }
         StmtKind::Assign { target, value, .. } => {
@@ -178,59 +165,13 @@ pub fn walk_stmt(v: &mut impl Visitor, stmt: &Stmt) {
             v.visit_stmt(stmt);
         }
         StmtKind::TrainBlock(train) => {
-            use crate::block::TrainSection;
             for section in &train.sections {
-                match section {
-                    TrainSection::Data(stmts) => {
-                        for s in stmts {
-                            v.visit_stmt(s);
-                        }
-                    }
-                    TrainSection::Optimizer(e)
-                    | TrainSection::Scheduler(e)
-                    | TrainSection::Distribute(e) => {
-                        v.visit_expr(e);
-                    }
-                    TrainSection::Step { body, .. } | TrainSection::Eval { body, .. } => {
-                        v.visit_block(body);
-                    }
-                    TrainSection::Callbacks(cbs) => {
-                        for cb in cbs {
-                            v.visit_block(&cb.body);
-                        }
-                    }
-                    TrainSection::Stmt(s) => {
-                        v.visit_stmt(s);
-                    }
-                }
+                walk_train_section(v, section);
             }
         }
         StmtKind::DistillBlock(distill) => {
-            use crate::block::TrainSection;
             for section in &distill.sections {
-                match section {
-                    TrainSection::Data(stmts) => {
-                        for s in stmts {
-                            v.visit_stmt(s);
-                        }
-                    }
-                    TrainSection::Optimizer(e)
-                    | TrainSection::Scheduler(e)
-                    | TrainSection::Distribute(e) => {
-                        v.visit_expr(e);
-                    }
-                    TrainSection::Step { body, .. } | TrainSection::Eval { body, .. } => {
-                        v.visit_block(body);
-                    }
-                    TrainSection::Callbacks(cbs) => {
-                        for cb in cbs {
-                            v.visit_block(&cb.body);
-                        }
-                    }
-                    TrainSection::Stmt(s) => {
-                        v.visit_stmt(s);
-                    }
-                }
+                walk_train_section(v, section);
             }
         }
         StmtKind::GradBlock(g) => {
@@ -247,24 +188,6 @@ pub fn walk_stmt(v: &mut impl Visitor, stmt: &Stmt) {
                 }
             }
             v.visit_block(&k.body);
-        }
-        StmtKind::TokenizerDef(t) => {
-            for arg in &t.config {
-                v.visit_expr(&arg.value);
-            }
-            for item in &t.body {
-                match item {
-                    crate::block::TokenizerStmt::SpecialTokens { entries, .. }
-                    | crate::block::TokenizerStmt::Padding { entries, .. }
-                    | crate::block::TokenizerStmt::Truncation { entries, .. } => {
-                        for entry in entries {
-                            v.visit_expr(&entry.value);
-                        }
-                    }
-                    crate::block::TokenizerStmt::Normalize { .. }
-                    | crate::block::TokenizerStmt::PreTokenize { .. } => {}
-                }
-            }
         }
         StmtKind::DatasetDef(d) => {
             v.visit_expr(&d.source);
@@ -286,17 +209,27 @@ pub fn walk_stmt(v: &mut impl Visitor, stmt: &Stmt) {
                 }
             }
         }
-        StmtKind::TraitDef(t) => {
-            for method in &t.methods {
-                for param in &method.params {
-                    if let Some(default) = &param.default {
-                        v.visit_expr(default);
-                    }
-                }
-                v.visit_block(&method.body);
+        _ => {}
+    }
+}
+
+fn walk_train_section(v: &mut impl Visitor, section: &TrainSection) {
+    match section {
+        TrainSection::Data(stmts) => {
+            for s in stmts {
+                v.visit_stmt(s);
             }
         }
-        _ => {}
+        TrainSection::Optimizer(e) | TrainSection::Scheduler(e) | TrainSection::Distribute(e) => {
+            v.visit_expr(e);
+        }
+        TrainSection::Step { body, .. } | TrainSection::Eval { body, .. } => v.visit_block(body),
+        TrainSection::Callbacks(cbs) => {
+            for cb in cbs {
+                v.visit_block(&cb.body);
+            }
+        }
+        TrainSection::Stmt(s) => v.visit_stmt(s),
     }
 }
 
@@ -354,19 +287,6 @@ pub fn walk_expr(v: &mut impl Visitor, expr: &Expr) {
         }
         ExprKind::Paren(inner) => {
             v.visit_expr(inner);
-        }
-        ExprKind::Await(inner) => {
-            v.visit_expr(inner);
-        }
-        ExprKind::MatchExpr { subject, arms } => {
-            v.visit_expr(subject);
-            for arm in arms {
-                v.visit_pattern(&arm.pattern);
-                if let Some(guard) = &arm.guard {
-                    v.visit_expr(guard);
-                }
-                v.visit_block(&arm.body);
-            }
         }
         ExprKind::ListComp { element, generators } => {
             v.visit_expr(element);

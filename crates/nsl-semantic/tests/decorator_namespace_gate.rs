@@ -72,7 +72,7 @@ fn every_checker_validated_name_is_registered() {
     for name in &found {
         // Names consumed by the checkers but parsed into dedicated AST nodes
         // (never `Decorator`) do not need namespace rows.
-        if ["pack", "unpack", "backward", "endpoint"].contains(&name.as_str()) {
+        if ["pack", "unpack", "endpoint"].contains(&name.as_str()) {
             continue;
         }
         assert!(
@@ -132,7 +132,7 @@ fn analyze_enforces_the_closed_namespace() {
     );
 }
 
-/// Three decorators that used to pass the checker and then do nothing, each
+/// Decorators that used to pass the checker and then do nothing, each
 /// written where a program would write it. Every one is now an error that
 /// names the decorator and says it is not implemented, including the
 /// spellings the old validators accepted.
@@ -171,6 +171,26 @@ fn accepted_and_ignored_decorators_are_refused_where_they_are_written() {
         let ours: Vec<&String> = e.iter().filter(|m| m.contains(&format!("@{name} is not implemented"))).collect();
         assert_eq!(ours.len(), 1, "{deco}: {e:?}");
         assert!(ours[0].contains("Remove the decorator"), "{deco}: {ours:?}");
+    }
+
+    for (deco, name) in [
+        ("@target(cuda)", "target"),
+        ("@shared", "shared"),
+        ("@shard(dim=0)", "shard"),
+        ("@fuse_graph", "fuse_graph"),
+        ("@no_fuse", "no_fuse"),
+        ("@perf_budget(max_tflops=1.0)", "perf_budget"),
+        ("@grammar(schema=\"s.json\")", "grammar"),
+        ("@multimodal", "multimodal"),
+        ("@no_trace", "no_trace"),
+        ("@trace_breakpoint", "trace_breakpoint"),
+        ("@shape_assert(\"a == b\")", "shape_assert"),
+    ] {
+        for source in [field(deco), format!("{deco}\nfn f() -> int:\n    return 1\n")] {
+            let e = errors(&source);
+            assert_eq!(e.len(), 1, "{source}: {e:?}");
+            assert!(e[0].contains(&format!("@{name} had no effect")), "{source}: {e:?}");
+        }
     }
 
     let e = errors("@fp4_compute(block_size=16, hadamard=true)\nfn f(x: Tensor, w: Tensor) -> Tensor:\n    return x @ w\n");

@@ -271,20 +271,9 @@ fn scan_expr_for_weight_ref(expr: &Expr, interner: &Interner) -> Option<PathBuf>
         } => scan_expr_for_weight_ref(condition, interner)
             .or_else(|| scan_expr_for_weight_ref(then_expr, interner))
             .or_else(|| scan_expr_for_weight_ref(else_expr, interner)),
-        ExprKind::MatchExpr { subject, arms } => {
-            if let Some(p) = scan_expr_for_weight_ref(subject, interner) {
-                return Some(p);
-            }
-            for arm in arms {
-                if let Some(p) = scan_block_for_weight_ref(&arm.body, interner) {
-                    return Some(p);
-                }
-            }
-            None
-        }
         ExprKind::Pipe { left, right } => scan_expr_for_weight_ref(left, interner)
             .or_else(|| scan_expr_for_weight_ref(right, interner)),
-        ExprKind::Paren(inner) | ExprKind::Await(inner) => {
+        ExprKind::Paren(inner) => {
             scan_expr_for_weight_ref(inner, interner)
         }
         ExprKind::Lambda { body, .. } => scan_expr_for_weight_ref(body, interner),

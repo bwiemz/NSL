@@ -169,7 +169,6 @@ pub mod moe_hf_pack;
 pub mod moe_kernels;
 pub mod param_roles;
 pub mod pipeline;
-pub mod tensor_parallel;
 
 // --- Cost model, fusion & analysis ---------------------------------------
 pub mod autotune;
@@ -322,7 +321,7 @@ pub mod distributed {
     pub use crate::{
         context_parallel, cpdt, cpdt_comm, cpdt_expert, cpdt_joint, cpdt_optim,
         cpdt_precision_exec, cpdt_sensitivity, cpdt_tier_apply, cpdt_zero, moe,
-        moe_kernels, pipeline, tensor_parallel,
+        moe_kernels, pipeline,
     };
 }
 

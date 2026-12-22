@@ -14,3 +14,4 @@ let m = 1..10
 let n = 7.method()
 let o = -3
 let p = 1.0e+2
+2. .5 2.x 2..3 x.5

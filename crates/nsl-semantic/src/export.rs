@@ -164,7 +164,7 @@ fn resolve_self_field_accesses_in_stmt(
     weight_index_map: &mut WeightIndexMap,
 ) {
     match &stmt.kind {
-        StmtKind::Return(Some(e)) | StmtKind::Yield(Some(e)) | StmtKind::Expr(e) => {
+        StmtKind::Return(Some(e)) | StmtKind::Expr(e) => {
             resolve_self_field_accesses_in_expr(
                 e, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
@@ -276,9 +276,7 @@ fn resolve_self_field_accesses_in_expr(
                 right, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
         }
-        ExprKind::UnaryOp { operand, .. }
-        | ExprKind::Paren(operand)
-        | ExprKind::Await(operand) => {
+        ExprKind::UnaryOp { operand, .. } | ExprKind::Paren(operand) => {
             resolve_self_field_accesses_in_expr(
                 operand, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
@@ -369,21 +367,6 @@ fn resolve_self_field_accesses_in_expr(
                         cond, interner, weight_fields, all_fields, diagnostics, weight_index_map,
                     );
                 }
-            }
-        }
-        ExprKind::MatchExpr { subject, arms } => {
-            resolve_self_field_accesses_in_expr(
-                subject, interner, weight_fields, all_fields, diagnostics, weight_index_map,
-            );
-            for arm in arms {
-                if let Some(guard) = &arm.guard {
-                    resolve_self_field_accesses_in_expr(
-                        guard, interner, weight_fields, all_fields, diagnostics, weight_index_map,
-                    );
-                }
-                resolve_self_field_accesses(
-                    &arm.body, interner, weight_fields, all_fields, diagnostics, weight_index_map,
-                );
             }
         }
         ExprKind::Range { start, end, .. } => {
@@ -482,7 +465,7 @@ fn validate_stmt(stmt: &Stmt, interner: &Interner, diagnostics: &mut Vec<Diagnos
     };
 
     // Top-level @export fn — never a model method.
-    validate_fn_signature(fn_def, interner, export_occurrences[0], false, diagnostics);
+    validate_fn_signature(fn_def, interner, diagnostics);
 }
 
 fn validate_export_args(
@@ -552,22 +535,8 @@ fn validate_export_args(
 fn validate_fn_signature(
     fn_def: &FnDef,
     interner: &Interner,
-    export_decorator: &Decorator,
-    is_model_method_with_self: bool,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    // No generic type parameters — C ABI requires monomorphised types.
-    if !fn_def.type_params.is_empty() {
-        diagnostics.push(
-            Diagnostic::error(
-                "@export function cannot have generic type parameters — \
-                 C ABI requires monomorphized types"
-                    .to_string(),
-            )
-            .with_label(export_decorator.span, "generic @export"),
-        );
-    }
-
     for param in &fn_def.params {
         validate_param(param, interner, diagnostics);
     }
@@ -599,8 +568,7 @@ fn validate_fn_signature(
 
     // Warn if the body references model weights — these are silently absent
     // at C-ABI call time because @export functions use compile-time-baked weights.
-    // Model methods with `self` are exempt: the weight-loading PR makes those work.
-    check_no_model_weight_access(fn_def, interner, diagnostics, is_model_method_with_self);
+    check_no_model_weight_access(fn_def, interner, diagnostics);
 }
 
 fn validate_param(param: &Param, interner: &Interner, diagnostics: &mut Vec<Diagnostic>) {
@@ -655,13 +623,7 @@ fn check_no_model_weight_access(
     fn_def: &FnDef,
     interner: &Interner,
     diagnostics: &mut Vec<Diagnostic>,
-    is_model_method_with_self: bool,
 ) {
-    // Model methods with `self` are weight-loading-aware — skip the warning.
-    if is_model_method_with_self {
-        return;
-    }
-
     let fn_name = interner.resolve(fn_def.name.0).unwrap_or("<unknown>");
 
     // Build the set of "suspect" parameter names: self + Named-typed params.
@@ -740,7 +702,7 @@ fn find_weight_access_in_stmt(
     has_self_param: bool,
 ) -> Option<nsl_ast::Span> {
     match &stmt.kind {
-        StmtKind::Return(Some(expr)) | StmtKind::Yield(Some(expr)) | StmtKind::Expr(expr) => {
+        StmtKind::Return(Some(expr)) | StmtKind::Expr(expr) => {
             find_weight_access_in_expr(expr, suspects, has_self_param)
         }
         StmtKind::VarDecl { value: Some(expr), .. } => {
@@ -811,7 +773,7 @@ fn find_weight_access_in_expr(
             find_weight_access_in_expr(left, suspects, has_self_param)
                 .or_else(|| find_weight_access_in_expr(right, suspects, has_self_param))
         }
-        ExprKind::UnaryOp { operand, .. } | ExprKind::Paren(operand) | ExprKind::Await(operand) => {
+        ExprKind::UnaryOp { operand, .. } | ExprKind::Paren(operand) => {
             find_weight_access_in_expr(operand, suspects, has_self_param)
         }
         ExprKind::Pipe { left, right } => {
@@ -888,24 +850,6 @@ fn find_weight_access_in_expr(
                         {
                             return Some(s);
                         }
-                    }
-                }
-                None
-            })
-        }
-        ExprKind::MatchExpr { subject, arms } => {
-            find_weight_access_in_expr(subject, suspects, has_self_param).or_else(|| {
-                for arm in arms {
-                    if let Some(guard) = &arm.guard
-                        && let Some(s) =
-                            find_weight_access_in_expr(guard, suspects, has_self_param)
-                    {
-                        return Some(s);
-                    }
-                    if let Some(s) =
-                        find_weight_access_in_block(&arm.body, suspects, has_self_param)
-                    {
-                        return Some(s);
                     }
                 }
                 None

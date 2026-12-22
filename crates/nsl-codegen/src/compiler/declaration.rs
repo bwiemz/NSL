@@ -644,8 +644,6 @@ impl Compiler<'_> {
                     let fn_suffix = match method.kind {
                         DatatypeMethodKind::Pack => "pack",
                         DatatypeMethodKind::Unpack => "unpack",
-                        DatatypeMethodKind::BackwardPack => "backward_pack",
-                        DatatypeMethodKind::Arithmetic => "arithmetic",
                     };
 
                     let fn_name = format!("__nsl_dtype_{}_{}", dtype_name, fn_suffix);
@@ -686,37 +684,6 @@ impl Compiler<'_> {
                             sig.params.push(AbiParam::new(cl_types::I64)); // ptr to packed
                             sig.params.push(AbiParam::new(cl_types::I64)); // block size
                             sig.params.push(AbiParam::new(cl_types::I64)); // ptr to output
-                        }
-                        _ => {
-                            // BackwardPack, Arithmetic — use AST annotations as before
-                            for param in &method.params {
-                                let cl_type = if let Some(ref type_ann) = param.type_ann {
-                                    match &type_ann.kind {
-                                        TypeExprKind::Named(sym) => {
-                                            self.resolve_type_name_to_cl(*sym)
-                                        }
-                                        _ => cl_types::I64,
-                                    }
-                                } else {
-                                    cl_types::I64
-                                };
-                                sig.params.push(AbiParam::new(cl_type));
-                            }
-                            if let Some(ref ret_type) = method.return_type {
-                                match &ret_type.kind {
-                                    TypeExprKind::Named(sym) => {
-                                        let rname = self.resolve_sym(*sym);
-                                        if rname != "void" {
-                                            sig.returns.push(AbiParam::new(
-                                                self.resolve_type_name_to_cl(*sym),
-                                            ));
-                                        }
-                                    }
-                                    _ => {
-                                        sig.returns.push(AbiParam::new(cl_types::I64));
-                                    }
-                                }
-                            }
                         }
                     }
 

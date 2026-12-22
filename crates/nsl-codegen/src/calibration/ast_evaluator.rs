@@ -366,10 +366,8 @@ fn describe_expr_kind(kind: &ExprKind) -> &'static str {
         ExprKind::BlockExpr(_) => "block expression",
         ExprKind::ListComp { .. } => "list comprehension",
         ExprKind::IfExpr { .. } => "if expression",
-        ExprKind::MatchExpr { .. } => "match expression",
         ExprKind::Range { .. } => "range",
         ExprKind::Paren(_) => "parenthesized expression",
-        ExprKind::Await(_) => "await expression",
         ExprKind::Error => "parse error expression",
     }
 }

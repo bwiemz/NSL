@@ -42,9 +42,6 @@ pub enum StmtKind {
     /// enum definitions
     EnumDef(EnumDef),
 
-    /// trait definitions
-    TraitDef(TraitDef),
-
     /// if cond: ... elif cond: ... else: ...
     If {
         condition: Expr,
@@ -82,7 +79,6 @@ pub enum StmtKind {
     Break,
     Continue,
     Return(Option<Expr>),
-    Yield(Option<Expr>),
 
     /// lvalue op= expr
     Assign {
@@ -111,9 +107,6 @@ pub enum StmtKind {
 
     /// kernel Name(params): ...
     KernelDef(KernelDef),
-
-    /// tokenizer Name(config): ...
-    TokenizerDef(TokenizerDef),
 
     /// dataset Name("id"): ...
     DatasetDef(DatasetDef),

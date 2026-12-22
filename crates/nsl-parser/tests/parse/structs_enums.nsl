@@ -1,0 +1,16 @@
+# struct and enum declarations.
+struct TrainConfig:
+    lr: f64 = 3e-4
+    batch_size: int = 32
+    epochs: int
+
+enum Activation:
+    ReLU
+    GELU
+    Custom((Tensor) -> Tensor)
+
+enum Shape:
+    Circle(f32)
+    Rect(f32, f32)
+
+let cfg = TrainConfig(lr=1e-4, epochs=5)

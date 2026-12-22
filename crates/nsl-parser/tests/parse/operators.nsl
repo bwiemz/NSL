@@ -13,4 +13,6 @@ let piped = input |> embed |> norm(eps=1e-5) |> head
 let chained = a.b.c(1).d[2](3)
 let paren = (a + b) * c
 let unary_chain = not not -x
-let await_it = await fetch()
+let missing = x not in items
+let chosen = a if x > 0 else b if y else c
+let half = .5 * 2.

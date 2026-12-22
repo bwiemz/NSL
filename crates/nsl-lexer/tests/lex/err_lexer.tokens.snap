@@ -2,10 +2,10 @@
 source: crates/nsl-lexer/tests/goldens.rs
 input_file: crates/nsl-lexer/tests/lex/err_lexer.nsl
 ---
-diagnostics: 8
+diagnostics: 9
   error: tabs are not allowed; use 4 spaces for indentation
     --> 2:1-2:2 tab character here
-  error: unexpected character '!'; did you mean 'not'?
+  error: unexpected character: '!'; did you mean 'not'?
     --> 3:11-3:12 here
   error: unexpected character: '$'
     --> 4:9-4:10 here
@@ -19,6 +19,8 @@ diagnostics: 8
     --> 8:9-8:11 here
   error: dedent does not match any outer indentation level (got 4, stack: [0])
     --> 11:5-11:5 invalid indentation
+  error: unexpected character: '\'
+    --> 13:10-13:11 here
 
 tokens:
 1:1-1:4      Let
@@ -51,17 +53,17 @@ tokens:
 6:1-6:4      Let
 6:5-6:6      Ident(e)
 6:7-6:8      Eq
-6:9-6:11     Error("invalid hex literal")
+6:9-6:11     Error("expected hex digits after '0x'")
 6:11-7:1     Newline
 7:1-7:4      Let
 7:5-7:6      Ident(f)
 7:7-7:8      Eq
-7:9-7:11     Error("invalid binary literal")
+7:9-7:11     Error("expected binary digits after '0b'")
 7:11-8:1     Newline
 8:1-8:4      Let
 8:5-8:6      Ident(g)
 8:7-8:8      Eq
-8:9-8:11     Error("invalid octal literal")
+8:9-8:11     Error("expected octal digits after '0o'")
 8:11-9:1     Newline
 9:1-9:3      Fn
 9:4-9:5      Ident(h)
@@ -85,4 +87,11 @@ tokens:
 12:7-12:8    Eq
 12:9-12:10   IntLiteral(3)
 12:10-13:1   Newline
-13:1-13:1    Eof
+13:1-13:4    Let
+13:5-13:6    Ident(j)
+13:7-13:8    Eq
+13:9-13:10   Ident(a)
+13:10-13:11  Error("unexpected '\\'")
+13:11-13:12  Ident(b)
+13:12-14:1   Newline
+14:1-14:1    Eof

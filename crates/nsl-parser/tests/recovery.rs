@@ -80,24 +80,21 @@ fn three_independent_errors_are_all_reported_and_neighbours_survive() {
     let p = parse_fixture("err_three_independent.nsl");
     assert!(p.lex_diags.is_empty(), "lexer: {:?}", p.lex_diags);
 
-    // One diagnostic per error, plus the one follow-up the `let mut` line
-    // earns (the parser reports the stray identifier after the failed
-    // pattern before it resynchronises). Every line with an error is
-    // named; no error is dropped and no clean line is blamed.
+    // One diagnostic per error: no error is dropped and no clean line is
+    // blamed.
     assert_eq!(
         p.parse_summary(),
         vec![
             ("expected newline or end of statement, found identifier".to_string(), 6),
             ("expected :, found newline".to_string(), 8),
-            ("expected pattern, found Mut".to_string(), 11),
-            ("expected newline or end of statement, found identifier".to_string(), 11),
+            ("`let` variables are mutable already".to_string(), 11),
         ]
     );
     assert!(p.parse_diags.iter().all(|d| d.level == Level::Error));
 
     // Every top-level statement is still there, in order: the erroring
     // lines become a truncated `let b`, an `if` whose body is attached,
-    // and a placeholder `let` — none of them swallow a neighbour.
+    // and an ordinary `let e` — none of them swallow a neighbour.
     let names: Vec<String> = p.stmts.iter().map(|s| p.let_name(s)).collect();
     assert_eq!(
         names,
@@ -107,7 +104,7 @@ fn three_independent_errors_are_all_reported_and_neighbours_survive() {
             "c",
             "<If>",
             "d",
-            "<let with Wildcard pattern>",
+            "e",
             "f",
         ]
     );

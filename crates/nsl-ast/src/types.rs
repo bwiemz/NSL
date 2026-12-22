@@ -48,15 +48,11 @@ pub enum TypeExprKind {
         dtype: Symbol,
     },
 
-    /// (A, B) -> C | E
+    /// (A, B) -> C
     Function {
         params: Vec<TypeExpr>,
         ret: Box<TypeExpr>,
-        effect: Option<crate::decl::EffectExpr>,
     },
-
-    /// A | B
-    Union(Vec<TypeExpr>),
 
     /// (A, B, C)
     Tuple(Vec<TypeExpr>),

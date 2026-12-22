@@ -82,40 +82,40 @@ Line counts are `wc -l` at the time of writing.
 
 | Module (`crates/nsl-semantic/src/`) | Lines | Responsibility |
 |---|---|---|
-| `lib.rs` | 310 | Driver: `analyze`, `analyze_with_imports`, `AnalysisResult`, `FunctionOwnershipInfo`, `ImportTypes`; decorator-namespace walk. |
-| `checker/mod.rs` | 489 | `TypeChecker` struct, `TypeMap`, `check_module`, `collect_top_level_decls`, scope/symbol helpers, pattern binding. |
-| `checker/stmt.rs` | 1543 | `check_stmt`: statement dispatch and the big `StmtKind::Decorated` arm that validates ~34 decorator names by `dname == "..."`. |
-| `checker/expr.rs` | 601 | `check_expr`: literal/ident/call/subscript/lambda/match typing; the single `type_map.insert(expr.id, ty)` site. |
-| `checker/ops.rs` | 705 | Binary/unary ops, `check_call` (builtin special cases, reshape proof, arity/assignability), `check_member_access` (tensor/str/list method table). |
-| `checker/decl.rs` | 358 | `check_fn_def`, struct/enum/trait defs, `check_import`/`check_from_import`; registers each fn with the `EffectChecker`. |
-| `checker/model.rs` | 511 | `check_model_def`: two-pass field/method collection, `self` typing, member-level decorators (`@shard`, `@moe`, `@pipeline`, …). |
-| `checker/block.rs` | 1114 | `check_train_block`, `check_distill_block`, `check_serve_block`, `check_tokenizer_def`, `check_dataset_def`; `DATA_SECTION_KEYS`. |
-| `checker/tests.rs` | 3157 | Unit tests written against source snippets (see Tests and gates). |
-| `types.rs` | 833 | `Type`, `Dim`, `DimExpr`, `Shape`, `DType`, `Device`, `Effect`; `is_assignable`, `wider_dtype`, `display_type`. |
+| `lib.rs` | 329 | Driver: `analyze`, `analyze_with_imports`, `AnalysisResult`, `FunctionOwnershipInfo`, `ImportTypes`; decorator-namespace walk. |
+| `checker/mod.rs` | 589 | `TypeChecker` struct, `TypeMap`, `check_module`, `collect_top_level_decls`, scope/symbol helpers, pattern binding. |
+| `checker/stmt.rs` | 1474 | `check_stmt`: statement dispatch and the big `StmtKind::Decorated` arm that validates ~34 decorator names by `dname == "..."`. |
+| `checker/expr.rs` | 546 | `check_expr`: literal/ident/call/subscript/lambda/match typing; the single `type_map.insert(expr.id, ty)` site. |
+| `checker/ops.rs` | 1204 | Binary/unary ops, `check_call` (builtin special cases, reshape proof, arity/assignability), `check_member_access` (tensor/str/list method table). |
+| `checker/decl.rs` | 310 | `check_fn_def`, struct/enum defs, `check_import`/`check_from_import`; registers each fn with the `EffectChecker`. |
+| `checker/model.rs` | 448 | `check_model_def`: two-pass field/method collection, `self` typing, member-level decorators (`@moe`, `@pipeline`, …). |
+| `checker/block.rs` | 1045 | `check_train_block`, `check_distill_block`, `check_serve_block`, `check_dataset_def`; `DATA_SECTION_KEYS`. |
+| `checker/tests.rs` | 3547 | Unit tests written against source snippets (see Tests and gates). |
+| `types.rs` | 761 | `Type`, `Dim`, `DimExpr`, `Shape`, `DType`, `Device`; `is_assignable`, `wider_dtype`, `display_type`. |
 | `scope.rs` | 255 | `ScopeMap` arena, `ScopeId`, `Scope`, `ScopeKind`, `SymbolInfo`. |
-| `resolve.rs` | 755 | `TypeResolver`: syntactic `TypeExpr` → semantic `Type`, generic instantiation, dtype/device/shape/effect resolution. |
-| `builtins.rs` | 1362 | `register_builtins`: the root-scope table of builtin functions and their `Type::Function` signatures. |
-| `shapes.rs` | 422 | `check_elementwise` (broadcasting), `check_matmul`, `unify_dim`, `fmt_shape`/`fmt_dim`. |
+| `resolve.rs` | 360 | `TypeResolver`: syntactic `TypeExpr` → semantic `Type`: names, `list`/`dict`/`Optional`, dtypes, devices, shapes. |
+| `builtins.rs` | 1263 | `register_builtins`: the root-scope table of builtin functions and their `Type::Function` signatures. |
+| `shapes.rs` | 468 | `check_elementwise` (broadcasting), `check_matmul`, `unify_dim`, `fmt_shape`/`fmt_dim`. |
 | `shape_algebra.rs` | 1162 | `ShapeAlgebraSolver`: symbolic `DimExpr` equality/divisibility/bound proofs (Fourier–Motzkin), `ProofFailure`. |
-| `train_config.rs` | 359 | The `train(...)` header contract: `TRAIN_CONFIG_KEYS`, `resolve_train_config`, `ResolvedTrainConfig`, `TrainConfigPurpose`. |
-| `optim_config.rs` | 1387 | The `optimizer:`/`scheduler:`/`callbacks:` section contract: `OptimizerKind`, `ResolvedOptimizer`, `ResolvedScheduler`, `resolve_optim_config`, `VALID_ROLES`, `CALLBACK_NAMES`. |
-| `decorator_registry.rs` | 256 | `KNOWN_DECORATORS`, `UNIMPLEMENTED_DECORATORS`, `find`, `unimplemented_refusal`, `suggest`. |
-| `effects.rs` | 804 | `EffectSet` bitset, `classify_builtin_effects`, `EffectChecker` (register → propagate → validate), `CheckpointPolicy`. |
+| `train_config.rs` | 625 | The `train(...)` header contract: `TRAIN_CONFIG_KEYS`, `resolve_train_config`, `ResolvedTrainConfig`, `TrainConfigPurpose`. |
+| `optim_config.rs` | 1567 | The `optimizer:`/`scheduler:`/`callbacks:` section contract: `OptimizerKind`, `ResolvedOptimizer`, `ResolvedScheduler`, `resolve_optim_config`, `VALID_ROLES`, `CALLBACK_NAMES`. |
+| `decorator_registry.rs` | 443 | `KNOWN_DECORATORS`, `UNIMPLEMENTED_DECORATORS`, `find`, `unimplemented_refusal`, `suggest`. |
+| `effects.rs` | 655 | `EffectSet` bitset, `classify_builtin_effects`, `EffectChecker` (register → propagate → validate), `CheckpointPolicy`. |
 | `ownership.rs` | 900 | `OwnershipChecker`: per-binding `OwnershipState`, consume/use/borrow rules, branch symmetry, loop handling. |
-| `ownership_walker.rs` | 392 | `analyze_ownership`: AST walk that drives `OwnershipChecker` per fn body; emits `FunctionOwnershipInfo`. |
+| `ownership_walker.rs` | 377 | `analyze_ownership`: AST walk that drives `OwnershipChecker` per fn body; emits `FunctionOwnershipInfo`. |
 | `ownership_autodiff.rs` | 253 | `classify_backward_access`: which tape ops need inputs/outputs alive for backward. |
-| `export.rs` | 1318 | `@export` validation (C-ABI subset), `WeightIndexMap`. |
+| `export.rs` | 1323 | `@export` validation (C-ABI subset), `WeightIndexMap`. |
 | `determinism.rs` | 344 | `DeterminismChecker`: non-deterministic op classification, RNG state tracking (CLI-driven). |
 | `nan_analysis.rs` | 594 | `NanAnalyzer`: `log`/`sqrt`/division risk walk (CLI-driven). |
-| `cftp.rs` | 510 | `@fase`, `@pca`, `@fused_lm_ce` validators and their config structs. |
+| `cftp.rs` | 536 | `@fase`, `@pca`, `@fused_lm_ce` validators and their config structs. |
 | `cpkd.rs` | 219 | `@fused_kl_ce` on `distill` blocks. |
 | `csha.rs` | 190 | `@csha(level=, target=, disable=)` → `CshaConfig`. |
-| `wrga.rs` | 662 | `@wrga`, `@freeze`, `@adapter` validators; `validate_wrga_custom_adapters`. |
-| `cep.rs` | 600 | `@cep_prune`, `@cep_search` validators. |
+| `wrga.rs` | 707 | `@wrga`, `@freeze`, `@adapter` validators; `validate_wrga_custom_adapters`. |
+| `cep.rs` | 619 | `@cep_prune`, `@cep_search` validators. |
 | `cpdt.rs` | 380 | `@cpdt(mode=, cluster=, …)` validator. |
-| `wggo.rs` | 431 | `@wggo`, `@wggo_target` validators. |
-| `cfie.rs` | 568 | `@cfie` serve-block config. |
-| `moe.rs`, `pipeline.rs`, `speculative.rs`, `context_parallel.rs`, `fp8.rs`, `perf_budget.rs`, `grammar.rs`, `multimodal.rs`, `target.rs`, `vmap.rs`, `inspect.rs` | 24–491 each | One `validate_<name>_decorator` per model- or statement-level decorator. (`@kv_compress`, `@sparse` and `@layout` had validators here; all three decorators are refused and the validators are gone.) |
+| `wggo.rs` | 342 | `@wggo`, `@wggo_target` validators. |
+| `cfie.rs` | 615 | `@cfie` serve-block config. |
+| `moe.rs`, `pipeline.rs`, `speculative.rs`, `context_parallel.rs`, `fp8.rs`, `vmap.rs`, `inspect.rs` | 57–320 each | One `validate_<name>_decorator` per model- or statement-level decorator. (`@kv_compress`, `@sparse` and `@layout` had validators here; all three decorators are refused and the validators are gone.) |
 
 `benches/analyze.rs` benchmarks `analyze` over `examples/*.nsl`
 (`cargo bench -p nsl-semantic`).
@@ -131,19 +131,17 @@ is syntactic and never escapes `resolve.rs`. Variants worth knowing:
   `F32`, `F64`, `Fp16`, `Bf16`, `Fp8E4m3`, `Fp8E5m2`, `Int4`..`Int64`,
   `Uint8`, `TernaryPacked`, `TernaryUnpacked`. `dtype_rank` puts these in
   (family, rank) order so `is_assignable` only widens within a family.
-- Compound `List`, `Dict`, `Tuple`, `Optional`, `Union`, `NoneType`.
+- Compound `List`, `Dict`, `Tuple`, `Optional`, `NoneType`.
 - Tensor family: `Tensor { shape, dtype, device }`, `Param { shape, dtype }`,
   `Buffer { shape, dtype }`, `Sparse { shape, dtype, format }`,
   `QuantizedTensor`. `Type::is_tensor` and `as_tensor_parts` see through
   `Borrow` and normalise `Param`/`Buffer` to (shape, dtype, `Device::Unknown`).
-- Nominal: `Struct`, `Enum`, `Trait`, `Model { fields, methods, .. }`,
+- Nominal: `Struct`, `Enum`, `Model { fields, methods, .. }`,
   `FixedModelArray { element_model, size }`.
-- `Function { params, ret, effect: Effect }` — a param of `Type::Unknown`
+- `Function { params, ret }` — a param of `Type::Unknown`
   marks the function variadic for arity purposes (`check_call`).
 - `Module { exports }` for `import nsl.math as math`.
 - `Borrow(Box<Type>)` for `&T`.
-- `TypeVar(Symbol)` for generics (tracked, not instantiated except through
-  `resolve_generic`'s substitution of user struct/enum/trait/model params).
 - `Unknown` (inference gave up; propagates silently) and `Error` (already
   reported; poison). `is_indeterminate` covers both and every checker path
   bails out on it so one root error does not cascade.
@@ -187,8 +185,8 @@ tried first and mislabelled the loader's synthesized glob imports (they
 carry `Span::DUMMY` too).
 
 The checker is two-pass at the top level (`collect_top_level_decls`:
-imports first, then every fn/model/struct/enum/trait/tokenizer/dataset/
-datatype pre-declared, recursing through `StmtKind::Decorated`) so
+imports first, then every fn/model/struct/enum/dataset/datatype
+pre-declared, recursing through `StmtKind::Decorated`) so
 forward references work, and two-pass again inside `check_model_def` so
 method bodies see a complete `self`.
 
@@ -212,11 +210,11 @@ check treats rank 0 as "skip validation". Bare `Tensor` in a type
 annotation resolves to `Tensor { Shape::unknown(), DType::Unknown,
 Device::Unknown }`.
 
-### Effects (`types.rs`, `effects.rs`)
+### Effects (`effects.rs`)
 
-`Effect` on a function type is `Concrete(EffectSet) | Var(Symbol) |
-Union | Inferred`. `EffectSet` is a `u8` bitset with `PURE`, `IO`, `RANDOM`,
-`MUTATION`, `COMMUNICATION`. Section "Ownership / effects" covers the pass.
+`EffectSet` is a `u8` bitset with `PURE`, `IO`, `RANDOM`, `MUTATION`,
+`COMMUNICATION`, inferred per function from the call graph; a function type
+does not carry one. Section "Ownership / effects" covers the pass.
 
 ### Training Configuration Contract (`train_config.rs`, `optim_config.rs`)
 
@@ -273,10 +271,10 @@ There are three layers:
 
 1. **Name membership** — `decorator_registry.rs`. `KNOWN_DECORATORS` is a
    static table of `KnownDecorator { name, read_by }` where `read_by` is the
-   repo path of the consumer. `UNIMPLEMENTED_DECORATORS` lists names the
-   documentation advertises that have no implementation (`layout`,
-   `tie_weights`, `custom_vjp`, `broadcast`, `mac_array`, `unchecked`,
-   `torch`) with a per-name refusal message. `lib.rs` walks every decorator
+   repo path of the consumer. `UNIMPLEMENTED_DECORATORS` lists names that
+   were documented or accepted and have no implementation (`tie_weights`,
+   `custom_vjp`, `shard`, `shared`, `target`, …) with a per-name refusal
+   message. `lib.rs` walks every decorator
    in the module (including member-level ones the generic visitor skips) and
    emits `unknown decorator @x on <host>; did you mean @y?` (Levenshtein
    distance <= 2 via `suggest`) or the typed refusal.
@@ -375,10 +373,9 @@ scopes up to `ROOT`; `ExprKind::Ident` misses produce ``undefined variable
 `x` `` and `Type::Error`. Type names resolve in `TypeResolver::resolve_named`:
 the builtin dtype/primitive spellings (`int`, `f32`, `bf16`, `i64`, `ternary`,
 bare `Tensor`/`Param`/`Buffer`) are matched first, then the scope is
-consulted for user structs/enums/traits/models/type variables, else
-``undefined type `X` ``. `resolve_generic` handles `list<T>`, `dict<K,V>`,
-`Optional<T>` and instantiates user generic types by substituting the
-declared `type_params`.
+consulted for user structs/enums/models, else
+``undefined type `X` ``. `resolve_generic` handles `list<T>`, `dict<K,V>` and
+`Optional<T>`; type arguments on a user type are an error.
 
 Cross-module resolution is the CLI's job. `nsl-semantic` receives an
 `ImportTypes = HashMap<Symbol, Type>` and `check_import`/`check_from_import`
@@ -441,10 +438,9 @@ refusal.
 Only runs when `analyze_with_imports(.., linear_types = true)`, i.e.
 `nsl check --linear-types` / `nsl run --linear-types`. `analyze_ownership`
 walks each top-level `FnDef`, registers tensor-typed parameters and
-let-bindings with an `OwnershipChecker` (`register_binding`; `@shared`
-let-bindings are refcounted and may be used many times), and translates
-uses into `consume` / `use_binding` / `register_borrow` / `release_borrow`
-calls. `OwnershipState` tracks consumed/shared/borrowed; `snapshot` /
+let-bindings with an `OwnershipChecker` (`register_binding`), and translates
+uses into `consume` / `register_borrow` / `release_borrow` calls.
+`OwnershipState` tracks owned/consumed/borrowed; `snapshot` /
 `restore` plus `check_branch_symmetry` / `check_multi_branch_symmetry`
 enforce that every `if`/`match` arm consumes the same set; `enter_loop` /
 `exit_loop` catch consumption inside a loop body; `check_unconsumed` flags
@@ -597,8 +593,7 @@ under `cargo clippy -D warnings`, so bench code must stay lint-clean.
 
 ### A new builtin function or tensor method signature
 
-1. Free function: add a `def("name", Type::Function { params, ret, effect:
-   Effect::Inferred })` entry in `builtins::register_builtins`
+1. Free function: add a `def("name", Type::Function { params, ret })` entry in `builtins::register_builtins`
    (`builtins.rs`). Use `Type::Unknown` in `params` if arity must be
    flexible. If the result type depends on the arguments (shape from a list
    literal, "returns the tensor it was given"), add a by-name case inside

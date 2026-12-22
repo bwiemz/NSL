@@ -1,18 +1,15 @@
-# Function definitions: annotations, defaults, generics, visibility,
-# decorators, nested functions and lambdas.
+# Function definitions: annotations, defaults, decorators,
+# nested functions and lambdas.
 fn add(a: int, b: int) -> int:
     return a + b
 
 fn sigmoid(x: f64):
     return 1.0 / (1.0 + (-x).exp())
 
-fn identity<T>(value: T) -> T:
-    return value
-
 fn make(in_features: int, out_features: int, bias: bool = true) -> Linear:
     return Linear(in_features, out_features, bias=bias)
 
-pub fn outer(x: int) -> int:
+fn outer(x: int) -> int:
     fn inner(y: int) -> int:
         return y * 2
     return inner(x)

@@ -181,7 +181,7 @@ impl<'a> WalkCtx<'a> {
                     self.walk_expr(&a.value);
                 }
             }
-            ExprKind::Paren(e) | ExprKind::Await(e) => self.walk_expr(e),
+            ExprKind::Paren(e) => self.walk_expr(e),
             ExprKind::IfExpr { condition, then_expr, else_expr } => {
                 self.walk_expr(condition);
                 self.walk_expr(then_expr);
