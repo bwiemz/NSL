@@ -318,6 +318,66 @@ pub fn link_multi(obj_paths: &[PathBuf], output_path: &Path) -> Result<(), Codeg
     }
 }
 
+/// The system libraries the runtime archive needs on Linux. (TLS is rustls,
+/// compiled into the archive, so OpenSSL is not among them.)
+fn add_unix_runtime_libs(cmd: &mut Command) {
+    if cfg!(target_os = "linux") {
+        cmd.args(["-lm", "-lpthread", "-ldl"]);
+    }
+}
+
+/// Keep only what the program reaches.
+///
+/// The runtime archive holds every operator, the tokenizer, the HTTP client
+/// and their debug info; a program uses a sliver of it. Section garbage
+/// collection drops the rest and `strip-debug` drops the archive's debug
+/// info, while keeping the symbol names that backtraces and profilers read.
+/// `hello.nsl` goes from 25.5 MB to 0.8 MB, and writing less is also most of
+/// what makes the link faster. In a shared library every exported symbol is
+/// a root, so its C API stays whole.
+///
+/// Windows is left alone: `link.exe` already discards unreferenced sections
+/// by default, and the MinGW attempt is a probe that falls back to it.
+fn add_size_flags(cmd: &mut Command) {
+    if cfg!(target_os = "linux") {
+        cmd.args(["-Wl,--gc-sections", "-Wl,--strip-debug"]);
+    } else if cfg!(target_os = "macos") {
+        cmd.args(["-Wl,-dead_strip", "-Wl,-S"]);
+    }
+}
+
+/// Is LLVM's linker on the PATH? On Linux it links an NSL program 3-4x
+/// faster than GNU `ld`, and the link is nearly all of `nsl build`'s time.
+fn have_lld() -> bool {
+    cfg!(target_os = "linux")
+        && std::env::var_os("PATH")
+            .is_some_and(|path| std::env::split_paths(&path).any(|d| d.join("ld.lld").is_file()))
+}
+
+/// Run a prepared `gcc`/`cc`/`clang` link, through lld when it is installed.
+///
+/// lld is an accelerator, never a requirement: if that attempt fails for any
+/// reason its output is dropped and the same command runs with the compiler's
+/// default linker, whose diagnostics are the ones the user sees.
+fn run_cc_link(mut cmd: Command, cc: &str) -> Result<(), CodegenError> {
+    if have_lld() {
+        let mut fast = Command::new(cmd.get_program());
+        fast.args(cmd.get_args()).arg("-fuse-ld=lld");
+        if fast.output().is_ok_and(|out| out.status.success()) {
+            return Ok(());
+        }
+    }
+    let status = cmd
+        .status()
+        .map_err(|e| CodegenError::new(format!("failed to run linker '{cc}': {e}")))?;
+    if !status.success() {
+        return Err(CodegenError::new(format!(
+            "linker '{cc}' failed (exit: {status})"
+        )));
+    }
+    Ok(())
+}
+
 /// Link using gcc/cc/clang (MinGW on Windows, standard on Unix).
 fn link_gcc_multi(
     obj_paths: &[PathBuf],
@@ -352,17 +412,15 @@ fn link_gcc_multi(
         ]);
     }
 
+    add_unix_runtime_libs(&mut cmd);
+    add_size_flags(&mut cmd);
     if cfg!(target_os = "linux") {
-        cmd.arg("-lm");
-        cmd.arg("-lpthread");
-        cmd.arg("-ldl");
-        // nsl-runtime (with `interop`) pulls in `hf-hub` → `native-tls` →
-        // `openssl-sys`. Cargo threads the resulting `-lssl -lcrypto` link
-        // args into its own test binaries, but `nsl build`'s standalone
-        // linker invocation does not see them — so NSL-built binaries fail
-        // to resolve `SSL_CTX_ctrl` etc. unless we add them here.
-        cmd.arg("-lssl");
-        cmd.arg("-lcrypto");
+        // Cranelift emits absolute 64-bit addresses for calls into the
+        // runtime. In a position-independent executable each one is a text
+        // relocation: the linker warned about it on every build, the loader
+        // had to write to `.text` at startup, and lld refused outright. A
+        // fixed-address executable resolves them at link time.
+        cmd.arg("-no-pie");
     }
 
     // macOS: inject platform version since Cranelift object files lack
@@ -418,17 +476,7 @@ fn link_gcc_multi(
     }
     add_nccl_link_args(&mut cmd);
 
-    let status = cmd
-        .status()
-        .map_err(|e| CodegenError::new(format!("failed to run linker '{cc}': {e}")))?;
-
-    if !status.success() {
-        return Err(CodegenError::new(format!(
-            "linker '{cc}' failed (exit: {status})"
-        )));
-    }
-
-    Ok(())
+    run_cc_link(cmd, &cc)
 }
 
 /// Is a failed link.exe invocation a TRANSIENT output-file lock (retryable)
@@ -1223,13 +1271,9 @@ fn link_shared_gcc(
     }
     cmd.arg(runtime_lib);
 
+    add_unix_runtime_libs(&mut cmd);
+    add_size_flags(&mut cmd);
     if cfg!(target_os = "linux") {
-        cmd.arg("-lm");
-        cmd.arg("-lpthread");
-        cmd.arg("-ldl");
-        // native-tls → openssl-sys (see `link_gcc_multi` comment).
-        cmd.arg("-lssl");
-        cmd.arg("-lcrypto");
         // Set SONAME so the dynamic linker can identify the library
         if let Some(filename) = output_path.file_name() {
             cmd.arg(format!("-Wl,-soname,{}", filename.to_string_lossy()));
@@ -1304,17 +1348,7 @@ fn link_shared_gcc(
         }
     }
 
-    let status = cmd
-        .status()
-        .map_err(|e| CodegenError::new(format!("failed to run linker '{cc}': {e}")))?;
-
-    if !status.success() {
-        return Err(CodegenError::new(format!(
-            "linker '{cc}' failed (exit: {status})"
-        )));
-    }
-
-    Ok(())
+    run_cc_link(cmd, &cc)
 }
 
 /// M62 Task 6: cheap probe — does any of the given object files contain
