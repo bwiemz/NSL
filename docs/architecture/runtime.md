@@ -574,8 +574,8 @@ encoder token for token.
 `peek_shape(path)` read either the NSL-native `.bin` (magic `NSLB`; its
 header is `nsl_abi::wire::calibration_bin`, shared with the compiler's
 compile-time geometry peek) or a
-safetensors archive with a `calibration` tensor, for the calibration
-harness.
+safetensors archive with a `calibration` tensor. The compiler's calibration
+harness was the reader; it is gone, and nothing generated calls these.
 
 ## Serving and interop
 

@@ -1484,7 +1484,7 @@ impl Compiler<'_> {
                 // that skips the checker from getting a kernel without them.
                 "rope" | "paged_kv" | "tree_mask" => {
                     return Err(CodegenError::new(
-                        nsl_semantic::decorator_registry::unimplemented_refusal(&dname)
+                        nsl_semantic::decorator_registry::unimplemented_refusal(dname)
                             .expect("refused decorators have an UNIMPLEMENTED_DECORATORS row"),
                     ));
                 }

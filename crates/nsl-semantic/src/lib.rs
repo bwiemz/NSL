@@ -34,7 +34,7 @@ pub mod types;
 pub mod vmap;
 pub mod wrga;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use nsl_ast::{Module, Symbol};
 use nsl_errors::Diagnostic;

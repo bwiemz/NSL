@@ -4625,6 +4625,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Removed
 
+<!-- Codebase audit (2026-12): compiler code that no program, flag or decorator could reach. -->
+- **Compiler code no program could reach: 31,000 lines of source and 9,000 of tests.** Preserved at commit `968e394`.
+  - How it was found: the CLI and the compiler crates were compiled as one program with every `allow(dead_code)` removed, once for the CPU build and once with `cuda`, so rustc itself reported what nothing calls. Code used only by its own unit tests was removed with those tests.
+  - The calibration harness (`nsl_codegen::calibration`, `compile_and_calibrate`), WGGO's gradient scorer, and the flags `--calibration-data`, `--calibrate`, `--calibration-samples`, `--calibration-batch-size`, `--calibration-timeout` and `--wggo-importance`. Every one of these flags was refused, or had only one value that worked. Every compile kept a second copy of the syntax tree for this harness; that copy is gone too.
+  - The v1 forward attention emitter and its MMA/WGMMA variants (`flash_attention.rs`, 8,660 to 4,795 lines). Programs use the v2 emitter.
+  - Grammar-constrained decoding, medusa, the hand-written MoE kernels, the multimodal and FP8 codegen modules, and the symbolic shape solver.
+- **Six decorators are compile errors instead of being ignored.**
+  - `@tree_mask` and `@paged_kv` on an attention kernel changed only the kernel's name. The kernel computed ordinary causal attention, so the result was wrong with no message. The tests did not catch it because they checked the unused v1 emitter.
+  - `@paged_kv` on a model allocated a cache that nothing read.
+  - `@grammar`, `@medusa`, `@multimodal` and `@wggo_target` configured the code removed above.
+- **`nsl check` no longer warns about valid reshapes.** It printed `reshape may be invalid`, with no source location, for most reshapes with a named dimension. It now reports `reshape changes the number of elements: A to B`, at the call, and only when that is certain.
+- **The `@deterministic` error no longer suggests an `rng: Rng` parameter.** NSL has no `Rng` type. It says to pass the random tensor in as an argument.
+
 - **CEP.**
   - `cep_importance::{head_frobenius, weight_l1, score_head, score_ffn}`, `cep_slice::ffn_survivors_by_magnitude`, and the test `cep_g18_e2e_binary_claim`.
 - **CFIE.**

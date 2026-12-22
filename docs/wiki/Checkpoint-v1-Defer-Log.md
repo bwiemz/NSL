@@ -157,6 +157,9 @@ substring; the smoke-set carve-out becomes meaningful only when cycle
 
 ### R9 full call-graph propagation
 
+> Closed: `@paged_kv` is a compile error now (it allocated a cache nothing
+> read), so there is no paged model for a `@checkpoint` function to reach.
+
 Cycle 10 ships R9 as a **wire-up-time** flag on `CheckpointExtras`
 (`paged_kv_collision: bool`). When the wire-up site (`loader.rs`)
 sees a `@checkpoint` fn whose enclosing model is in
