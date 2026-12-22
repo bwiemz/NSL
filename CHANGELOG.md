@@ -2225,6 +2225,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- ONNX export (2026-12-22): no file `to_onnx` wrote could be read by another program. -->
+- **`to_onnx` writes files other programs can read, and refuses a model it cannot represent.** `to_onnx(model, x, "m.onnx")` runs the model once on `x` and writes the operations it ran.
+  - No exported file could be loaded: three field numbers of the ONNX format were wrong (`node`, `name`, `raw_data`), so ONNX Runtime reported a corrupt file. The only tests read the files back through the same definitions.
+  - A model with more than one layer crashed the program. The trace named each value by its address without keeping the tensor alive, so a freed value was read later, or two values got one name. The trace now holds what it names.
+  - The result of an operation the trace does not know (`gelu`, `sum`, `x[0:2]`, ...) was written as a constant: the file loaded, and answered every input with what the example input gave. The program now stops with exit code 19 and names the operation that needed the value. The same goes for a number read out of a computed tensor (`x.mean().item()`, `x[0, 1]`), for random values, and for writing into a weight inside `forward`. Values the program states (`zeros`, `arange`, a scalar, a mask filled element by element) are written as constants.
+  - Now recorded: `bias_add` (every `Linear` layer), a tensor with a scalar, and copies. `transpose`, `unsqueeze`, `reshape`, `expand` and `cat` carry the axes or shape ONNX requires, and inputs and outputs have their real shapes.
+  - A file that cannot be written ends the program; it was logged and the program went on.
+  - A CI test exports a model that uses every supported operation and compares ONNX Runtime's results with NSL's on two inputs.
+
 - **Weight streaming: the first prefetch into a new arena slot no longer races the kernels of the memory's previous owner.**
   - Under `--weight-stream --stream-arena --stream-prefetch`, the backward's first prefetch fills an arena slot allocated on the spot. `alloc_managed` hands out a caching-allocator block that the compute stream freed, and that block's previous owner may still have kernels queued. That is safe for compute-stream work, which runs after them, but the prefetch's HtoD runs on the non-blocking transfer stream.
   - Whenever the device ran behind the host, the queued kernels wrote their activations over the freshly prefetched weights. The layer then trained on those values: after one optimizer step its `norm_f` held values near -1.9 to 2.7 where the synchronous run had 1.0 ± 0.002, and the loss diverged from the third micro-step.

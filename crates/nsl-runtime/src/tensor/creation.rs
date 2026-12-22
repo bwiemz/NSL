@@ -7,6 +7,15 @@ use crate::memory::{checked_alloc, checked_alloc_zeroed};
 
 use super::NslTensor;
 
+/// `ptr`, which a running `to_onnx` may write into the file as a constant.
+/// The random creation functions do not use it: their values must not be
+/// frozen.
+pub(crate) fn constant(ptr: i64) -> i64 {
+    #[cfg(feature = "interop")]
+    crate::trace::record_constant(ptr);
+    ptr
+}
+
 /// Helper: create a tensor from a shape list, filling data with a given value (f32, dtype=1).
 pub(crate) fn tensor_from_shape_list(shape_list: i64, fill: f64) -> i64 {
     let list = NslList::from_ptr(shape_list);
@@ -178,17 +187,17 @@ pub(crate) fn create_scalar_tensor_dtype(value: f64, dtype: u16) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_zeros(shape_list: i64) -> i64 {
-    tensor_from_shape_list(shape_list, 0.0)
+    constant(tensor_from_shape_list(shape_list, 0.0))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_ones(shape_list: i64) -> i64 {
-    tensor_from_shape_list(shape_list, 1.0)
+    constant(tensor_from_shape_list(shape_list, 1.0))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_full(shape_list: i64, value: f64) -> i64 {
-    tensor_from_shape_list(shape_list, value)
+    constant(tensor_from_shape_list(shape_list, value))
 }
 
 #[unsafe(no_mangle)]
@@ -268,7 +277,7 @@ pub extern "C" fn nsl_tensor_arange(start: f64, stop: f64, step: f64) -> i64 {
         1,
         0,
     ));
-    NslTensor::publish(tensor)
+    constant(NslTensor::publish(tensor))
 }
 
 // === Creation in a chosen dtype (C5 step 3) ===
@@ -295,7 +304,7 @@ fn creation_dtype(dtype: i64, what: &str) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_zeros_dtype(shape_list: i64, dtype: i64) -> i64 {
     if creation_dtype(dtype, "nsl_tensor_zeros_dtype") {
-        tensor_from_shape_list_f64(shape_list, 0.0)
+        constant(tensor_from_shape_list_f64(shape_list, 0.0))
     } else {
         nsl_tensor_zeros(shape_list)
     }
@@ -304,7 +313,7 @@ pub extern "C" fn nsl_tensor_zeros_dtype(shape_list: i64, dtype: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_ones_dtype(shape_list: i64, dtype: i64) -> i64 {
     if creation_dtype(dtype, "nsl_tensor_ones_dtype") {
-        tensor_from_shape_list_f64(shape_list, 1.0)
+        constant(tensor_from_shape_list_f64(shape_list, 1.0))
     } else {
         nsl_tensor_ones(shape_list)
     }
@@ -313,7 +322,7 @@ pub extern "C" fn nsl_tensor_ones_dtype(shape_list: i64, dtype: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_full_dtype(shape_list: i64, value: f64, dtype: i64) -> i64 {
     if creation_dtype(dtype, "nsl_tensor_full_dtype") {
-        tensor_from_shape_list_f64(shape_list, value)
+        constant(tensor_from_shape_list_f64(shape_list, value))
     } else {
         nsl_tensor_full(shape_list, value)
     }
@@ -371,7 +380,7 @@ pub extern "C" fn nsl_tensor_arange_dtype(start: f64, stop: f64, step: f64, dtyp
     for i in 0..len {
         unsafe { *t.data_f64().add(i) = start + (i as f64) * step };
     }
-    out
+    constant(out)
 }
 
 /// Create a tensor from a raw f64 slice and shape array.

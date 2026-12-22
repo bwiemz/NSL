@@ -437,9 +437,9 @@ fn fused_chain_unfused(a_ptr: i64, b_ptr: Option<i64>, ops: &[i64]) -> i64 {
 /// `sum(tanh(sigmoid(u)))` fused the two activations, and under tape AD the
 /// gradient of every parameter behind them was exactly zero, with the loss
 /// itself correct. Only the runtime knows whether a tape is live, so the
-/// decision is made here.
+/// decision is made here. The same holds for the trace `to_onnx` records.
 fn fused_chain_needs_tape() -> bool {
-    crate::autodiff::is_recording()
+    crate::autodiff::is_recording() || crate::tensor::is_tracing()
 }
 
 /// Fused elementwise binary op: applies op_chain to `a op[0] b`, then unary ops.

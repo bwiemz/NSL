@@ -99,11 +99,7 @@ pub extern "C" fn nsl_tensor_exp(tensor_ptr: i64) -> i64 {
         });
     }
     #[cfg(feature = "interop")]
-    if crate::trace::is_tracing() {
-        let rt = NslTensor::from_ptr(result);
-        let shape: Vec<i64> = (0..rt.ndim as usize).map(|d| unsafe { *rt.shape.add(d) }).collect();
-        crate::trace::record_op(crate::trace::OpType::Exp, vec![tensor_ptr], result, shape, rt.dtype, vec![]);
-    }
+    crate::trace::record(crate::trace::OpType::Exp, &[tensor_ptr], result, vec![]);
     result
 }
 
@@ -195,11 +191,7 @@ pub extern "C" fn nsl_tensor_log(tensor_ptr: i64) -> i64 {
         });
     }
     #[cfg(feature = "interop")]
-    if crate::trace::is_tracing() {
-        let rt = NslTensor::from_ptr(result);
-        let shape: Vec<i64> = (0..rt.ndim as usize).map(|d| unsafe { *rt.shape.add(d) }).collect();
-        crate::trace::record_op(crate::trace::OpType::Log, vec![tensor_ptr], result, shape, rt.dtype, vec![]);
-    }
+    crate::trace::record(crate::trace::OpType::Log, &[tensor_ptr], result, vec![]);
     result
 }
 
@@ -291,11 +283,7 @@ pub extern "C" fn nsl_tensor_sqrt(tensor_ptr: i64) -> i64 {
         });
     }
     #[cfg(feature = "interop")]
-    if crate::trace::is_tracing() {
-        let rt = NslTensor::from_ptr(result);
-        let shape: Vec<i64> = (0..rt.ndim as usize).map(|d| unsafe { *rt.shape.add(d) }).collect();
-        crate::trace::record_op(crate::trace::OpType::Sqrt, vec![tensor_ptr], result, shape, rt.dtype, vec![]);
-    }
+    crate::trace::record(crate::trace::OpType::Sqrt, &[tensor_ptr], result, vec![]);
     result
 }
 
@@ -745,11 +733,7 @@ pub extern "C" fn nsl_tensor_relu(tensor_ptr: i64) -> i64 {
         });
     }
     #[cfg(feature = "interop")]
-    if crate::trace::is_tracing() {
-        let rt = NslTensor::from_ptr(result);
-        let shape: Vec<i64> = (0..rt.ndim as usize).map(|d| unsafe { *rt.shape.add(d) }).collect();
-        crate::trace::record_op(crate::trace::OpType::Relu, vec![tensor_ptr], result, shape, rt.dtype, vec![]);
-    }
+    crate::trace::record(crate::trace::OpType::Relu, &[tensor_ptr], result, vec![]);
     result
 }
 
@@ -1625,11 +1609,7 @@ pub extern "C" fn nsl_tensor_sigmoid(tensor_ptr: i64) -> i64 {
         });
     }
     #[cfg(feature = "interop")]
-    if crate::trace::is_tracing() {
-        let rt = NslTensor::from_ptr(result);
-        let shape: Vec<i64> = (0..rt.ndim as usize).map(|d| unsafe { *rt.shape.add(d) }).collect();
-        crate::trace::record_op(crate::trace::OpType::Sigmoid, vec![tensor_ptr], result, shape, rt.dtype, vec![]);
-    }
+    crate::trace::record(crate::trace::OpType::Sigmoid, &[tensor_ptr], result, vec![]);
     result
 }
 
@@ -1723,11 +1703,7 @@ pub extern "C" fn nsl_tensor_tanh_act(tensor_ptr: i64) -> i64 {
         });
     }
     #[cfg(feature = "interop")]
-    if crate::trace::is_tracing() {
-        let rt = NslTensor::from_ptr(result);
-        let shape: Vec<i64> = (0..rt.ndim as usize).map(|d| unsafe { *rt.shape.add(d) }).collect();
-        crate::trace::record_op(crate::trace::OpType::Tanh, vec![tensor_ptr], result, shape, rt.dtype, vec![]);
-    }
+    crate::trace::record(crate::trace::OpType::Tanh, &[tensor_ptr], result, vec![]);
     result
 }
 
