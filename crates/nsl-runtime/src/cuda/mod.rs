@@ -27,9 +27,6 @@ pub(crate) mod precision_cast_kernels;
 #[cfg(feature = "cuda")]
 pub(crate) mod strided_copy;
 #[cfg(feature = "cuda")]
-pub(crate) mod tier_b1_prepass;
-
-#[cfg(feature = "cuda")]
 pub(crate) mod caching_allocator;
 
 #[cfg(feature = "cuda")]
@@ -925,10 +922,9 @@ pub(crate) mod inner {
     // ------------------------------------------------------------------
     // Stream-ordered deferred free (Milestone C · p3-remainder)
     //
-    // A raw `alloc_device` buffer (CSHA backward activations, Tier B.1
-    // x-scratch) must be physically returned to the driver via
-    // `cuMemFree_v2` — routing it through the caching allocator would keep
-    // it pooled and defeat the memory-reduction campaign's VRAM profile. But
+    // A raw `alloc_device` buffer (CSHA backward activations) must be
+    // physically returned to the driver via `cuMemFree_v2` — routing it
+    // through the caching allocator would keep it pooled and defeat the memory-reduction campaign's VRAM profile. But
     // a raw `cuMemFree` is NOT stream-ordered: it must not run until the
     // kernels reading the buffer have finished. The previous code guaranteed
     // that with a blocking `cuCtxSynchronize` before every free — a device-
@@ -984,18 +980,10 @@ pub(crate) mod inner {
             .sum()
     }
 
-    /// Stream-ordered deferred free of a single raw `alloc_device` buffer.
-    pub(crate) fn defer_free_device(ptr: *mut c_void) {
-        if ptr.is_null() {
-            return;
-        }
-        defer_free_device_batch(&[ptr]);
-    }
-
     /// Stream-ordered deferred free of one or more raw `alloc_device` buffers
     /// that share a lifetime (all consumed by the same preceding kernels).
     /// A single event guards the whole group.
-    pub(crate) fn defer_free_device_batch(ptrs: &[*mut c_void]) {
+    pub(crate) fn defer_free_device(ptrs: &[*mut c_void]) {
         // cuda-graphs: inside a region the completion event must NOT be
         // recorded yet — during replay the consuming kernels are not on the
         // stream until the region-end graph launch, so an event recorded now
@@ -10932,7 +10920,7 @@ mod tests {
     /// declared.
     ///
     /// The four precision casts (roadmap A2 step 7), the strided run copy,
-    /// the Tier B.1 pre-passes, the binary, unary and scalar-operand
+    /// the binary, unary and scalar-operand
     /// elementwise kernels, the scaled accumulate, Muon's inverse-norm
     /// scale and the activation-backward kernels (step 11) moved to
     /// `nsl_kir::kernels`,
@@ -10948,8 +10936,6 @@ mod tests {
             all.push((kind.kernel_name(), ptx, true));
         }
         all.push(("strided_copy::run_module", super::strided_copy::run_module(), true));
-        all.push(("csha_tier_b1_prepass_x", super::tier_b1_prepass::csha_tier_b1_prepass_x_ptx(), true));
-        all.push(("csha_tier_b1_prepass_w", super::tier_b1_prepass::csha_tier_b1_prepass_w_ptx(), true));
         all.push(("nsl_add_f32", super::kernels::add_f32_ptx(), true));
         all.push(("nsl_sub_f32", super::kernels::sub_f32_ptx(), true));
         all.push(("nsl_mul_f32", super::kernels::mul_f32_ptx(), true));
@@ -11258,7 +11244,6 @@ mod tests {
     fn sibling_module_ptx_constants_are_registered() {
         let sources: &[(&str, &str)] = &[
             ("strided_copy.rs", include_str!("strided_copy.rs")),
-            ("tier_b1_prepass.rs", include_str!("tier_b1_prepass.rs")),
             (
                 "precision_cast_kernels.rs",
                 include_str!("precision_cast_kernels.rs"),
@@ -11487,7 +11472,7 @@ DONE:
         for _ in 0..ITERS {
             let ptr = inner::alloc_device(BUF_BYTES);
             assert!(!ptr.is_null(), "alloc_device returned null");
-            inner::defer_free_device(ptr);
+            inner::defer_free_device(&[ptr]);
         }
         // Force every deferred free to complete, then measure.
         inner::drain_all_deferred_frees();
@@ -11506,10 +11491,8 @@ DONE:
     /// and draining an empty queue without touching the driver or panicking.
     #[test]
     fn test_deferred_free_handles_null_and_empty() {
-        // Null single free is a no-op.
-        inner::defer_free_device(std::ptr::null_mut());
         // An all-null batch enqueues nothing.
-        inner::defer_free_device_batch(&[std::ptr::null_mut(), std::ptr::null_mut()]);
+        inner::defer_free_device(&[std::ptr::null_mut(), std::ptr::null_mut()]);
         // Draining an empty (or already-drained) queue must not sync or panic.
         inner::drain_completed_frees();
         inner::drain_all_deferred_frees();
@@ -11517,7 +11500,7 @@ DONE:
         let a = inner::alloc_device(1024);
         let b = inner::alloc_device(1024);
         assert!(!a.is_null() && !b.is_null());
-        inner::defer_free_device_batch(&[a, std::ptr::null_mut(), b]);
+        inner::defer_free_device(&[a, std::ptr::null_mut(), b]);
         inner::drain_all_deferred_frees();
     }
 

@@ -38,7 +38,7 @@ pub mod vmap;
 pub mod wggo;
 pub mod wrga;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use nsl_ast::{Module, Symbol};
 use nsl_errors::Diagnostic;
@@ -148,10 +148,6 @@ pub struct AnalysisResult {
     /// `nsl-cli` loader at `crates/nsl-cli/src/loader.rs` (Task 6) to
     /// pass into `WengertExtractor::with_checkpoint_policy`.
     pub checkpoint_policies: HashMap<String, crate::effects::CheckpointPolicy>,
-    /// Cycle-10 §5.3 (Task 4): models annotated `@paged_kv`. Consumed by
-    /// the codegen-side R9 cross-scope refusal predicate at
-    /// `flash_attention_v2/mod.rs::synthesize_backward_with_tier`.
-    pub paged_kv_models: HashSet<String>,
     /// CFTP §4.4 G3 (Sprint 2): validated `@fused_lm_ce(...)` configurations
     /// captured during semantic analysis.  One entry per decorated `train`
     /// block.  Codegen plumbs these via `CompileOptions.fused_ce_configs`
@@ -226,11 +222,8 @@ pub fn analyze_with_import_context(
     let freeze_configs = checker.freeze_configs;
     let adapter_configs = checker.adapter_configs;
     let csha_configs = checker.csha_configs;
-    // Cycle-10 §5.3 (Tasks 3/4): extract checkpoint policies and
-    // @paged_kv membership from the effect checker for downstream
-    // codegen consumption.
+    // Checkpoint policies, from the effect checker, for codegen.
     let checkpoint_policies = checker.effect_checker.checkpoint_policies().clone();
-    let paged_kv_models = checker.effect_checker.paged_kv_models().clone();
     let fused_ce_configs = checker.fused_ce_configs;
     let fused_kl_ce_configs = checker.fused_kl_ce_configs;
     let pca_configs = checker.pca_configs;
@@ -325,7 +318,6 @@ pub fn analyze_with_import_context(
         csha_configs,
         weight_index_map,
         checkpoint_policies,
-        paged_kv_models,
         fused_ce_configs,
         fused_kl_ce_configs,
         pca_configs,

@@ -129,7 +129,7 @@ is syntactic and never escapes `resolve.rs`. Variants worth knowing:
 
 - Primitives `Int`, `Float`, `Bool`, `Str`, `Void`, and the specific numerics
   `F32`, `F64`, `Fp16`, `Bf16`, `Fp8E4m3`, `Fp8E5m2`, `Int4`..`Int64`,
-  `Uint8`, `TernaryPacked`, `TernaryUnpacked`. `dtype_rank` puts these in
+  `Uint8`. `dtype_rank` puts these in
   (family, rank) order so `is_assignable` only widens within a family.
 - Compound `List`, `Dict`, `Tuple`, `Optional`, `Union`, `NoneType`.
 - Tensor family: `Tensor { shape, dtype, device }`, `Param { shape, dtype }`,
@@ -373,7 +373,7 @@ resolved shape and a red mark when a diagnostic's primary label overlaps it;
 Within one module, names resolve through `ScopeMap::lookup` walking parent
 scopes up to `ROOT`; `ExprKind::Ident` misses produce ``undefined variable
 `x` `` and `Type::Error`. Type names resolve in `TypeResolver::resolve_named`:
-the builtin dtype/primitive spellings (`int`, `f32`, `bf16`, `i64`, `ternary`,
+the builtin dtype/primitive spellings (`int`, `f32`, `bf16`, `i64`,
 bare `Tensor`/`Param`/`Buffer`) are matched first, then the scope is
 consulted for user structs/enums/traits/models/type variables, else
 ``undefined type `X` ``. `resolve_generic` handles `list<T>`, `dict<K,V>`,
@@ -426,15 +426,12 @@ union of `classify_builtin_effects(callee)` over them, and calls
 Decorators mark intent: `@pure` → `mark_pure`, `@deterministic` →
 `mark_deterministic`, `@checkpoint` → `mark_checkpointed` /
 `mark_checkpointed_with_policy(CheckpointPolicy::{Full, Selective})`
-(policy strings `selective_postnorm` and `custom` are refused), `@paged_kv`
-on a model → `mark_paged_kv_model`. Propagation: fixed-point union over the
+(policy strings `selective_postnorm` and `custom` are refused). Propagation: fixed-point union over the
 call graph, unknown callees classified as builtins. Validation: `@pure`
 must be `PURE`; `@deterministic` must lack `RANDOM` unless the function has
 an explicit `Rng` parameter (`has_explicit_rng`); `@checkpoint` requires
 purity because recompute must reproduce the forward. The resulting
-`checkpoint_policies` map and `paged_kv_models` set are exported on
-`AnalysisResult` for the CLI loader and codegen's flash-attention backward
-refusal.
+`checkpoint_policies` map is exported on `AnalysisResult` for the CLI loader.
 
 ### Ownership / linear types (`ownership.rs`, `ownership_walker.rs`, M38a)
 
@@ -492,7 +489,7 @@ Grepping `nsl_semantic::` in `crates/nsl-codegen/src` and
 | `optim_config::resolve_optim_config`, `ResolvedScheduler`, `OptimizerKind`, `VALID_ROLES` | `stmt.rs` optimizer/scheduler emission; `param_roles.rs`. |
 | `AnalysisResult.weight_index_map` (`export::WeightIndexMap`) | `CompileOptions.weights.index_map` → `Compiler.weight_index_map`; lowers `self.W` in `@export` methods to an indexed load. |
 | `AnalysisResult.ownership_info` | `func.rs` via the features struct. |
-| `effects::CheckpointPolicy`, `AnalysisResult.checkpoint_policies`, `paged_kv_models` | CLI loader → `WengertExtractor::with_checkpoint_policy`; flash-attention backward refusal. |
+| `effects::CheckpointPolicy`, `AnalysisResult.checkpoint_policies` | CLI loader → `WengertExtractor::with_checkpoint_policy`. |
 | `csha::CshaConfig`, `cftp::{FusedCeConfig, PcaConfig, FaseConfig, FaseMode, PcaStrategy, FusedCeDtypeHint}`, `cpkd::FusedKlCeConfig`, `cep::{CepPruneConfig, CepSearchConfig, ..}`, `wrga::{WrgaConfig, FreezeConfig, AdapterConfig, AdapterKind}`, `cpdt::*` | `CompileOptions` side-channels populated by `crates/nsl-cli/src/loader.rs` and `pipeline.rs`; codegen's per-feature drivers read them. |
 | `cftp::validate_fase_decorator`, `validate_pca_decorator`, `cep::validate_cep_*` | Called again from codegen / CLI (one-resolver pattern). |
 | `decorator_registry::KNOWN_DECORATORS` | `crates/nsl-codegen/src/activation.rs` (decorator activation contract). |
@@ -569,7 +566,7 @@ pin semantic behaviour are:
 - `crates/nsl-semantic/tests/tensor_method_result_typing.rs` — the `check_member_access` method
   table must keep chain links `Tensor`-typed.
 - `crates/nsl-semantic/tests/cpdt_decorator_single_constraint.rs`,
-  `crates/nsl-semantic/tests/checkpoint_policy_parsing.rs`, `crates/nsl-semantic/tests/paged_kv_models_tracker.rs`,
+  `crates/nsl-semantic/tests/checkpoint_policy_parsing.rs`,
   `crates/nsl-semantic/tests/csha_decorator_binding.rs` — side-table capture.
 - CLI end-to-end gates in `crates/nsl-cli/tests/` that spawn the `nsl`
   binary: `train_config_contract_gate.rs` (typo'd key refused at `nsl

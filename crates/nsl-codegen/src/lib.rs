@@ -18,7 +18,7 @@
 //!   expression lowering, linker, C-export/header emission, ownership).
 //! - [`gpu`] — the CUDA/PTX backend and kernel lowering.
 //! - [`training`] — autodiff (tape + source-to-source), Wengert lists, `vmap`.
-//! - [`quantization`] — FP8, BitNet, AWQ/PCA precision tiering, weight analysis.
+//! - [`quantization`] — FP8, AWQ/PCA precision tiering, weight analysis.
 //! - [`distributed`] — tensor / context / pipeline parallelism, MoE, CPDT.
 //! - [`analysis`] — cost model, autotuning, fusion, memory planning,
 //!   FlashAttention codegen, calibration.
@@ -137,7 +137,6 @@ pub mod tied_embed_fusion;
 pub mod lce_grad_in_forward;
 
 // --- Quantization & precision --------------------------------------------
-pub mod bitnet;
 pub mod fp8;
 pub mod pca_activation;
 pub mod pca_detect;
@@ -312,7 +311,7 @@ pub mod training {
 /// Quantization and reduced-precision execution.
 pub mod quantization {
     pub use crate::{
-        bitnet, fp8, pca_activation, pca_detect, pca_per_doc, pca_rope, pca_segment, pca_tier_b,
+        fp8, pca_activation, pca_detect, pca_per_doc, pca_rope, pca_segment, pca_tier_b,
         pca_tile_config, pca_tilerange, weight_aware,
     };
 }

@@ -7,11 +7,6 @@
 # construction — it is the PTX printer KIR lowers through. Everything else
 # is hand-PTX, including the shared preludes in kernel_skeleton/ that the
 # hand-written kernels compose. The list is meant to shrink.
-crates/nsl-codegen/src/bitnet/mod.rs
-crates/nsl-codegen/src/bitnet/phases/absmean_quant.rs
-crates/nsl-codegen/src/bitnet/phases/finalize.rs
-crates/nsl-codegen/src/bitnet/phases/packed_load.rs
-crates/nsl-codegen/src/bitnet/phases/ternary_gemm.rs
 crates/nsl-codegen/src/flash_attention.rs
 crates/nsl-codegen/src/flash_attention_v2/mma_forward.rs
 crates/nsl-codegen/src/flash_attention_v2/mod.rs
@@ -23,30 +18,16 @@ crates/nsl-codegen/src/flash_attention_v2/phases/backward/dv_accum.rs
 crates/nsl-codegen/src/flash_attention_v2/phases/backward/finalize.rs
 crates/nsl-codegen/src/flash_attention_v2/phases/backward/kv_load.rs
 crates/nsl-codegen/src/flash_attention_v2/phases/backward/prelude.rs
-crates/nsl-codegen/src/flash_attention_v2/phases/backward/probe.rs
 crates/nsl-codegen/src/flash_attention_v2/phases/backward/q_load.rs
 crates/nsl-codegen/src/flash_attention_v2/phases/forward/csha_hooks.rs
 crates/nsl-codegen/src/flash_attention_v2/phases/forward/finalize.rs
 crates/nsl-codegen/src/flash_attention_v2/phases/forward/per_doc_prelude.rs
-crates/nsl-codegen/src/flash_attention_v2/phases/forward/per_doc_q_load.rs
 crates/nsl-codegen/src/flash_attention_v2/phases/forward/prelude.rs
 crates/nsl-codegen/src/flash_attention_v2/phases/forward/pv_accum.rs
 crates/nsl-codegen/src/flash_attention_v2/phases/forward/q_load.rs
 crates/nsl-codegen/src/flash_attention_v2/phases/forward/s_compute.rs
 crates/nsl-codegen/src/flash_attention_v2/phases/forward/softmax.rs
 crates/nsl-codegen/src/flash_attention_v2/phases/segment_mask.rs
-crates/nsl-codegen/src/flash_attention_v2/tier_b1/attention_mma.rs
-crates/nsl-codegen/src/flash_attention_v2/tier_b1/finalize.rs
-crates/nsl-codegen/src/flash_attention_v2/tier_b1/mod.rs
-crates/nsl-codegen/src/flash_attention_v2/tier_b1/pipeline.rs
-crates/nsl-codegen/src/flash_attention_v2/tier_b1/projection_mma.rs
-crates/nsl-codegen/src/flash_attention_v2/tier_b1/register_budget.rs
-crates/nsl-codegen/src/flash_attention_v2/tier_b2/backward/d_prepass.rs
-crates/nsl-codegen/src/flash_attention_v2/tier_b2/backward/dkdv.rs
-crates/nsl-codegen/src/flash_attention_v2/tier_b2/backward/dq.rs
-crates/nsl-codegen/src/flash_attention_v2/tier_b2/backward/hbm_addr.rs
-crates/nsl-codegen/src/flash_attention_v2/tier_b2/backward/mod.rs
-crates/nsl-codegen/src/flash_attention_v2/tier_b2/backward/proj_backward.rs
 crates/nsl-codegen/src/fusion.rs
 crates/nsl-codegen/src/kernel_skeleton/header.rs
 crates/nsl-codegen/src/kernel_skeleton/indexing.rs

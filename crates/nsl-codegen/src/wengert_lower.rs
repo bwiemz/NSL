@@ -1959,17 +1959,14 @@ fn emit_fused_forward_under_claim(
             row_max: row_max_v,
             row_sum: row_sum_v,
             x_raw: x_raw_v,
-            // Sprint 1 T1.1: retain the forward attention output handle
-            // so the Tier B.2 hybrid backward's D pre-pass can compute
-            // D = rowsum(dO * O). The runtime resolves the device data
-            // pointer via `csha_tensor_data_ptr(out_ptr)` (see
-            // `nsl_flash_attention_csha_backward`).
+            // Sprint 1 T1.1: retain the forward attention output handle so
+            // the backward can read `O`: D = rowsum(dO * O). The runtime
+            // resolves its device pointer with `csha_tensor_data_ptr`.
             out: out_val,
             // Sprint 1 (cycle-2): stash the same RoPE cos/sin Values the
-            // forward FFI was handed so the Tier B.2 hybrid backward reads
-            // identical pointers (today both null → both forward and
-            // backward skip rotation via the in-kernel null-guard,
-            // self-consistent rope-effectively-off).
+            // forward FFI was handed so the backward reads identical
+            // pointers (today both null → both skip rotation via the
+            // in-kernel null-guard, self-consistent rope-effectively-off).
             cos: rope_cos_v,
             sin: rope_sin_v,
             eps_bits: eps_bits_val,
@@ -4270,12 +4267,8 @@ fn lower_single_op(
                 .flash_attention_context
                 .as_ref()
                 .and_then(|c| c.csha_training_config.clone());
-            // Sprint 1 T1.3: capture the compile-time Tier B.2 hybrid-backward
-            // eligibility decision while the config is in scope. The runtime
-            // `seq_len == block_q` check happens below using the Cranelift
-            // `seq_len` Value already extracted via `nsl_tensor_shape_dim`.
             let (block_q, block_kv, head_dim, is_causal, d_model, shmem_bytes,
-                 tier_b2_compile_time_eligible, active_heads) =
+                 active_heads) =
                 match training_cfg {
                     Some(cfg) => {
                         // Backward kernel sizes shmem differently than forward:
@@ -4291,10 +4284,8 @@ fn lower_single_op(
                             crate::flash_attention_v2::shared_mem_bytes_v2_backward(&cfg)
                                 as i64;
                         let dm = cfg.csha.as_ref().map(|c| c.d_model as i64).unwrap_or(0);
-                        let b2_ct =
-                            crate::flash_attention_v2::tier_b2::dispatch::tier_b2_hybrid_backward_compile_time_eligible(&cfg);
                         let ah = csha_training_active_heads(&cfg);
-                        (cfg.block_q, cfg.block_kv, cfg.head_dim, cfg.causal, dm, bytes, b2_ct, ah)
+                        (cfg.block_q, cfg.block_kv, cfg.head_dim, cfg.causal, dm, bytes, ah)
                     }
                     None => {
                         // No training config — the backward launch cannot
@@ -4483,36 +4474,6 @@ fn lower_single_op(
                     )
                 };
 
-            // CSHA Tier B.2 (Phase 3 T6 / Sprint 1 T1.3): tier_b2_active flag.
-            //
-            // Semantics — the flag is `1` iff
-            //   tier_b2_hybrid_backward_compile_time_eligible(config)   // compile-time
-            //   && seq_len == config.block_q                            // runtime
-            // matching `tier_b2_hybrid_backward_eligible(config, seq_len)`
-            // bit-for-bit (invariant unit-tested in `dispatch::tests`).
-            //
-            // Decomposition rationale:
-            //   - All Tier-B.2 dispatch checks except `seq_len == block_q` depend
-            //     only on the `FlashAttentionConfig` baked in at lowering time.
-            //   - `seq_len` is a runtime tensor shape dim (extracted above via
-            //     `nsl_tensor_shape_dim`), so the seq comparison must be emitted
-            //     as Cranelift IR.
-            //
-            // When the config is ineligible we emit a literal `iconst(0)` —
-            // ptxas trivially constant-folds the dead hybrid launch branch
-            // in the FFI. When the config is eligible the runtime compares
-            // the live seq_len against `block_q` and `uextend`s the i1 to i64.
-            // FFI gates the 4-kernel hybrid launch on this being non-zero;
-            // the scalar single-kernel path remains the fallback.
-            let tier_b2_active_flag = if tier_b2_compile_time_eligible {
-                use cranelift_codegen::ir::condcodes::IntCC;
-                let block_q_i64 = builder.ins().iconst(cl_types::I64, block_q);
-                let seq_eq_bq = builder.ins().icmp(IntCC::Equal, seq_len, block_q_i64);
-                builder.ins().uextend(cl_types::I64, seq_eq_bq)
-            } else {
-                builder.ins().iconst(cl_types::I64, 0)
-            };
-
             // PCA Tier B planner spec §5: build the (tier_b_ptx_ptr,
             // tier_b_name_ptr) sentinel pair for the backward FFI. When the
             // module-scan emitted a Tier-B-on backward variant for this config
@@ -4540,12 +4501,8 @@ fn lower_single_op(
             // Sprint 1 T1.1: source the forward attention output `O`
             // handle from the per-layer save record (populated by the
             // forward CSHA launch site in this same FunctionBuilder
-            // scope). The Tier B.2 hybrid backward's D pre-pass
-            // (kernel 1) computes D = rowsum(dO * O) and reads O via
-            // `csha_tensor_data_ptr(out_ptr)`. Pre-T1.1 we passed
-            // `null` here and the D pre-pass silently produced
-            // D == 0; see PARITY-GATE NOTE in
-            // `crates/nsl-runtime/src/flash_attention.rs::nsl_flash_attention_csha_backward`.
+            // scope): the backward computes D = rowsum(dO * O) and reads O
+            // via `csha_tensor_data_ptr(out_ptr)`.
             let _rc = call(
                 compiler,
                 builder,
@@ -4597,14 +4554,6 @@ fn lower_single_op(
                     // PCA §4.3: doc_starts_ptr — read from the same
                     // registry; matches the forward's effective_pos.
                     doc_starts_v,
-                    // CSHA Tier B.2 (Phase 3 T6 / Sprint 1 T1.3): tier_b2_active flag.
-                    // Computed above as the AND of the compile-time
-                    // `tier_b2_hybrid_backward_compile_time_eligible(config)`
-                    // predicate and the runtime `seq_len == block_q` icmp.
-                    // FFI's 4-kernel hybrid launch fires iff this is non-zero;
-                    // otherwise the scalar single-kernel path remains active
-                    // (byte-identical to pre-Sprint-1 behavior).
-                    tier_b2_active_flag,
                     // PCA per-doc CTA backward (Sprint 5): num_docs_or_zero
                     // trailing sentinel. AD-side never emits a per-doc CTA
                     // backward today (the planner gate that activates the

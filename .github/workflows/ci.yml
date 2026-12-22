@@ -172,13 +172,12 @@ jobs:
           echo "### -p nsl-cli --test ccr_periodic_stride_gate"
           cargo test -p nsl-cli --test ccr_periodic_stride_gate -- --test-threads=1 || true
 
-      # 28 nsl-codegen integration test files are `#![cfg(feature =
-      # "test-helpers")]` and three more are `required-features` targets.
-      # The step above builds the first group as EMPTY binaries and skips
-      # the second, so it had been reporting them green while running
-      # nothing — long enough for the fused-CE dtype-hint witnesses and the
-      # cycle-11/15/16 RoPE probes to rot against the code unnoticed.
-      # `scripts/gated-tests.sh` derives both lists from the tree. Linux
+      # 29 nsl-codegen integration test files are `#![cfg(feature =
+      # "test-helpers")]`. The step above builds them as EMPTY binaries, so
+      # it had been reporting them green while running nothing — long enough
+      # for the fused-CE dtype-hint witnesses to rot against the code
+      # unnoticed. `scripts/gated-tests.sh` derives the list from the tree
+      # (and picks up `required-features` targets, if any return). Linux
       # only: the targets are platform-free structural tests (the ptxas
       # ones skip themselves when the toolkit is absent).
       - name: Unit tests (test-helpers-gated nsl-codegen targets)
@@ -502,10 +501,6 @@ jobs:
           # New-roadmap item 5: the fused adjoint elementwise-chain kernel
           # (MFU C3) as KIR, assembled for every serving arch.
           cargo test -p nsl-codegen --test ew_chain_ptxas
-          # M35.1: the BitNet forward emitter shipped producing PTX that ptxas
-          # rejected at essentially every instruction, while its structural
-          # snapshot tests stayed green. This is the gate that catches that.
-          cargo test -p nsl-codegen --test bitnet_gpu_correctness
 
       # Guard the blind spot itself: assert ptxas was actually found, so these
       # gates can never silently degrade to no-ops on a misconfigured runner.
@@ -514,9 +509,6 @@ jobs:
           out=$(cargo test -p nsl-codegen --test fused_linear_ce_bf16_ptxas -- --nocapture 2>&1)
           echo "$out" | grep -q "ptxas accepted" \
             || (echo "::error::ptxas gate skipped -- toolkit not visible to the tests" && exit 1)
-          bn=$(cargo test -p nsl-codegen --test bitnet_gpu_correctness -- --nocapture 2>&1)
-          echo "$bn" | grep -q "ptxas OK" \
-            || (echo "::error::BitNet ptxas gate skipped -- toolkit not visible to the tests" && exit 1)
 
   # Cheap, build-free gate: the version string lives in root Cargo.toml
   # ([workspace.package].version); every hand-duplicated copy (spec header,

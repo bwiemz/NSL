@@ -130,13 +130,6 @@ pub use fused_linear_ce::{
 #[doc(hidden)]
 pub use fused_kl_ce::{nsl_fused_kl_ce_backward, nsl_fused_kl_ce_forward};
 
-// CSHA Tier B.1 pre-pass PTX modules (exposed for the GPU validation
-// tests in `tests/tier_b1_prepass_gpu.rs`; the orchestration FFI uses
-// them internally via `cuda::tier_b1_prepass::launch_*`).
-#[doc(hidden)]
-#[cfg(feature = "cuda")]
-pub use cuda::tier_b1_prepass::{csha_tier_b1_prepass_w_ptx, csha_tier_b1_prepass_x_ptx};
-
 // Test-only re-export: the KV-cache E4M3 dequant module, run on the CTA
 // interpreter by `tests/fp8_e4m3_dequant_interp.rs` (no GPU needed).
 #[doc(hidden)]

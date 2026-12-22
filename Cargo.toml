@@ -9,7 +9,6 @@ members = [
     "crates/nsl-codegen",
     "crates/nsl-runtime",
     "crates/nsl-cli",
-    "crates/nsl-test",
     "crates/nsl-abi",
     "crates/nsl-kir",
     "crates/nsl-env",

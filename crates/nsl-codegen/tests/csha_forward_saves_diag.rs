@@ -144,10 +144,6 @@ fn forward_saves_match_cpu_reference() {
             active_heads: heads as u32,
             rmsnorm_eps: norm_eps,
             d_model: d_model as u32,
-            // Tier B.1 narrow-and-chunkify pre-pass not used here — keep
-            // the in-kernel RMSNorm prologue active (default).
-            skip_rmsnorm_prologue: false,
-            static_seq_len: None,
         }),
         checkpoint: None,
     };

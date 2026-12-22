@@ -11,8 +11,8 @@
 //! Each case also PINS which body it exercises via the kernel name: a
 //! gpu_sm=90 config must launch `..._v2_mma` and gpu_sm=75 must launch
 //! the scalar `..._v2` — so neither path can silently vanish from
-//! coverage (the Tier B.1 meta-lesson: structural gates never catch what
-//! only an e2e numerical gate can).
+//! coverage (structural gates never catch what only an e2e numerical gate
+//! can).
 //!
 //! Run: cargo test -p nsl-codegen --features cuda \
 //!        --test sdpa_mma_forward_gpu_parity -- --ignored --test-threads=1

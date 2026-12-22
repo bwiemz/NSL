@@ -5,16 +5,11 @@
 //! `docs/superpowers/specs/2026-04-14-fa-scalar-emitter-rewrite-design.md`
 //! for the phase-level algorithm and constraints.
 //!
-//! Routed via `flash_attention_selector::select_emitter` when
-//! `NSL_FA_EMITTER=v2` and `gpu_sm < 80`. The MMA path (sm>=80) stays on
-//! v1 until a separate spec covers MMA correctness.
 
 pub mod smem_layout;
 pub mod register_budget;
 pub mod phases;
 pub mod sinks;
-pub mod tier_b1;
-pub mod tier_b2;
 pub mod per_doc_cta;
 pub mod mma_forward;
 
@@ -41,69 +36,11 @@ pub fn synthesize_flash_attention_ptx_v2(config: &FlashAttentionConfig) -> Vec<u
 ///   2. Per-KV-tile skip predicate via `s_compute::emit(... tier_b)`.
 ///   3. `KV_TILE_SKIP_TB_{q_iter}:` labels at the bottom of each KV tile loop.
 ///
-/// **CSHA Tier B.1 dispatch (orthogonal to PCA Tier B)**: when
-/// `csha.level >= 2` AND `gpu_sm >= 80`, the kernel takes the
-/// pipelined-MMA path via `tier_b1::synthesize` (Hopper/Blackwell
-/// cp.async + m16n8k16). CSHA Tier B.1 and PCA Tier B are different
-/// subsystems; the `tier_b` parameter here refers ONLY to PCA Tier B's
-/// range-table optimisation. When CSHA Level 2 + sm_80+ matches, Tier
-/// B.1 takes priority and the PCA-Tier-B `tier_b` parameter is
-/// ignored (the two optimisations target different paths and don't
-/// currently compose).
-///
-/// `chunk_config::select` gates the Tier B.1 dispatch. On failure (no
-/// chunk fits SMEM, register pressure, etc.) it returns a
-/// `DowngradeReason` and we fall through to the Tier A v2 path below.
-/// Under normal operation the upstream planner (`csha_pipeline::plan_layer`)
-/// has already determined L2 fits per the cost model in spec section 7,
-/// so this fall-through is a safety net for cost-model/budget
-/// disagreements.
+/// "Tier B" here is the packed-sequence tile skip (`pca_tier_b`).
 pub fn synthesize_flash_attention_ptx_v2_with_tier_b(
     config: &FlashAttentionConfig,
     tier_b: Option<(u32, SegmentResidency)>,
 ) -> Vec<u8> {
-    // CSHA Tier B.1 dispatch (orthogonal to PCA Tier B; see docstring).
-    // Sprint 3 cycle-7 (§4.3 attention sinks v1): defense-in-depth refusal —
-    // mirrors `is_tier_b1_dispatch`. The pipelined-MMA forward does not
-    // understand sinks; falling through to Tier A v2 here picks up Sprint
-    // 1b's sink-aware narrow path. Lift point: a future sprint with
-    // sink-aware Tier B.1 kernels.
-    let want_tier_b1 = config.csha.as_ref().is_some_and(|c| c.level >= 2)
-        && config.gpu_sm >= 80
-        && config.num_sink_tokens == 0;
-    if want_tier_b1 {
-        match tier_b1::chunk_config::select(config) {
-            Ok(chunk) => {
-                // Tier B.1 dispatch ALWAYS expects the caller-side pre-pass
-                // (`nsl-runtime::cuda::tier_b1_prepass::launch_x_prepass`)
-                // to have already RMSNormalized + narrowed + chunkified x.
-                // The runtime FFI orchestrates the pre-pass automatically
-                // when it sees the `_tier_b1_chunk<N>` kernel-name suffix.
-                // Force-override `skip_rmsnorm_prologue` so the in-kernel
-                // RMSNorm prologue is suppressed — otherwise x would be
-                // RMSNormalized twice (once by the pre-pass, once again
-                // here), and the second pass would re-divide an already-
-                // unit-RMS row by its own RMS, producing roughly-identity-
-                // looking but subtly drifted x_normed.
-                //
-                // Cloning the config (rather than mutating the borrow) keeps
-                // upstream config-builders' assumptions intact; the cloned
-                // value only escapes into `tier_b1::synthesize`.
-                let mut cfg = config.clone();
-                if let Some(c) = cfg.csha.as_mut() {
-                    c.skip_rmsnorm_prologue = true;
-                }
-                return tier_b1::synthesize(&cfg, chunk);
-            }
-            Err(_reason) => {
-                // chunk_config::select failed despite planner having
-                // admitted L2.  Fall through to Tier A v2 path.  The
-                // snapshot regression test on the emitted PTX will catch
-                // any inadvertent fall-through in CI-monitored variants.
-            }
-        }
-    }
-
     // Tensor-core forward for the plain (non-CSHA) SDPA path. Admission
     // refuses segment_masked, so a PCA Tier B range table can never be
     // live here — the `tier_b` parameter is deliberately not forwarded.
@@ -885,95 +822,16 @@ fn emit_weight_tile_load(
     ptx.push_str("    bar.sync 0;  // FENCE: weight tile in SMEM\n");
 }
 
-/// Kernel entry-point name for v2. Same format as v1 with a `_v2`
-/// suffix so module caches never collide between versions.
-///
-/// **Tier B.1 suffix**: when the dispatch criteria for the Tier B.1
-/// pipelined-MMA path are met (`csha.level >= 2` AND `gpu_sm >= 80`)
-/// AND `tier_b1::chunk_config::select` succeeds, the name is further
-/// suffixed with `_tier_b1_chunk<N>` where `N` is the selected chunk
-/// size. This carries TWO signals through to the runtime FFI:
-///
-///   1. Tier B.1 codegen requires 256 threads per CTA (8 warps for the
-///      `global_t = warp_id + local_t * 8` distribution), while Tier A
-///      v2 uses 128 threads (4 warps). The shared `nsl_flash_attention_csha`
-///      FFI inspects the kernel-name string and picks block_x accordingly.
-///   2. The chunk size is needed by the runtime pre-pass orchestration
-///      (`nsl-runtime::cuda::tier_b1_prepass::launch_*`) to compute
-///      output strides for the RMSNorm + narrow + chunkify pass on `x`
-///      and the narrow + col-major chunkify pass on `Wq`/`Wk`/`Wv`.
-///
-/// Carrying both signals in the name (rather than as new FFI args) is
-/// ABI-stable — Cranelift-emitted code already passes the name string
-/// through; no call-site signature changes.
-///
-/// If `is_tier_b1_dispatch(config)` is true but `chunk_config::select`
-/// fails for the config (e.g. SMEM budget overflow at all candidate
-/// chunks), `synthesize_flash_attention_ptx_v2` falls through to the
-/// Tier A v2 path. The name reflects that fall-through by omitting the
-/// `_tier_b1_chunk<N>` suffix.
+/// The v2 kernel's entry name: the v1 name with a `_v2` suffix, plus `_mma`
+/// for the tensor-core forward body (see `mma_forward`), so rodata keys and
+/// profiler output never confuse the two bodies.
 pub fn flash_attention_kernel_name_v2(config: &FlashAttentionConfig) -> String {
     let base = format!("{}_v2", crate::flash_attention::flash_attention_kernel_name(config));
-    if is_tier_b1_dispatch(config) {
-        match tier_b1::chunk_config::select(config) {
-            Ok(chunk) => format!("{}_tier_b1_chunk{}", base, chunk),
-            Err(_) => base, // fell through to Tier A v2 path
-        }
-    } else if mma_forward::is_mma_forward_dispatch(config) {
-        // Tensor-core forward body (see mma_forward.rs). Distinct name so
-        // compiler-side rodata keys and profiler output can never confuse
-        // the two bodies (`_rope_reset_max{N}` precedent); mutually
-        // exclusive with tier_b1 (csha None vs csha level >= 2).
-        format!("{}_mma", base)
+    if mma_forward::is_mma_forward_dispatch(config) {
+        format!("{base}_mma")
     } else {
         base
     }
-}
-
-/// Returns `true` when `synthesize_flash_attention_ptx_v2` would
-/// dispatch to `tier_b1::synthesize` for the given config — i.e. both
-/// the CSHA pipelined level is requested AND the target GPU supports
-/// the cp.async + m16n8k16 path. Mirrors the dispatch predicate in
-/// `synthesize_flash_attention_ptx_v2` exactly.
-///
-/// Sprint 3 cycle-7 (§4.3 attention sinks v1): defense-in-depth refusal.
-/// The Tier B.1 pipelined-MMA forward kernel does NOT understand the
-/// persistent sink slab — neither `projection_mma::emit_kv_projection_chunk_loop`
-/// nor `attention_mma::emit_phase_b_attention` reserves SMEM rows for
-/// sinks, and the cp.async prologue kicks (`pipeline::emit_prologue_kicks`)
-/// would not pre-load the sink rows. Returning `false` here forces the
-/// dispatch to fall through to the Tier A v2 path, which Sprint 1b made
-/// sink-aware for the narrow single-tile configuration. Lift point: when
-/// a future sprint lands sink-aware Tier B.1 cp.async + MMA kernels.
-pub fn is_tier_b1_dispatch(config: &FlashAttentionConfig) -> bool {
-    config.csha.as_ref().is_some_and(|c| c.level >= 2)
-        && config.gpu_sm >= 80
-        && config.num_sink_tokens == 0
-}
-
-/// Central dispatch toggle for PCA Tier B PTX emission.
-///
-/// Returns `true` when Tier B's range-table preamble + tile-skip predicate
-/// should be emitted for this FA config. Today returns `false`
-/// unconditionally — Tier B is dormant infrastructure per PR #168. The
-/// `nsl-codegen-bench` measurement harness overrides this gate by passing
-/// `Some((seq_len, residency))` directly to
-/// [`synthesize_flash_attention_ptx_v2_with_tier_b`], bypassing the
-/// planner-side decision.
-///
-/// After the M2/M6 measurements land (task B1.5-6 of the 2026-05-13 plan),
-/// this helper is updated per the §10 outcomes matrix of the design spec:
-///   - `keep` outcome — returns `true` when `config.segment_masked` and the
-///     fine-grained gate `pca_tilerange::should_emit_tier_b` admits.
-///   - `keep-with-sparsity-gate` — adds a measured sparsity threshold.
-///   - `revert` — stays at `false` (current state); the 6-month decay timer
-///     starts on the day the findings doc commits.
-///
-/// This is the single source of truth so planner-dispatch callers see one
-/// boolean, distinct from the fine-grained PTX-budget check in
-/// [`crate::pca_tilerange::should_emit_tier_b`].
-pub fn should_emit_tier_b(_config: &FlashAttentionConfig) -> bool {
-    false
 }
 
 /// SMEM byte count for a v2 kernel. Computed from the layout module so
@@ -1068,102 +926,13 @@ pub fn synthesize_backward(config: &FlashAttentionConfig) -> Result<String, Stri
     synthesize_backward_with_tier_b(config, None)
 }
 
-/// Tier-aware backward synthesizer. Consults the planner's backward
-/// dispatch tier and routes to either the scalar v2 backward or (in
-/// Phase 2+) the Tier B.2 MMA backward.
+/// The shapes `@checkpoint(policy="full")` can recompute K and V for; every
+/// other one is refused with the reason. [`synthesize_backward_with_tier_b`]
+/// calls this first, so a config built by hand is checked too. A config
+/// without a checkpoint policy passes.
 ///
-/// Phase 1 contract: Tier B.2 emitter returns `Err(NotImplemented)`,
-/// so this function transparently falls back to scalar v2 in all cases
-/// today. Phase 2 will land the real Tier B.2 emitter and this fallback
-/// will only trigger for configs that fail the §6.4 SMEM ladder.
-pub fn synthesize_backward_with_tier(
-    config: &FlashAttentionConfig,
-) -> Result<String, String> {
-    use crate::csha_pipeline::backward_dispatch_tier;
-    use crate::flash_attention_v2::tier_b2::BackwardTier;
-    use crate::flash_attention_v2::tier_b2::backward::synthesize_tier_b2_backward;
-
-    // Cycle-10 §5.3 Task 9 FIRST-CHECK: route to recompute path when
-    // `@checkpoint(policy="full")` is active. Must run BEFORE the
-    // existing sinks refusal so that R8.1 (checkpoint + sinks-v2
-    // outside verified smoke set) can fire with its specific substring
-    // instead of being shadowed by the generic Sprint-2 cycle-7
-    // backward sinks refusal.
-    if config.checkpoint.is_some() {
-        return synthesize_backward_with_recompute(config);
-    }
-
-    // Sprint 2 cycle-7 defense-in-depth: refuse `num_sink_tokens > 0`
-    // before dispatching to either tier. Both downstream paths
-    // (`synthesize_backward` -> `synthesize_backward_with_tier_b`, and
-    // `synthesize_tier_b2_backward`) would silently emit sink-unaware
-    // gradients without this check. See `synthesize_backward_with_tier_b`
-    // and `synthesize_backward_combined` for the same per-entry-point
-    // refusal pattern.
-    let (eligible, why) = sinks::attention_sinks_v1_backward_eligible(config);
-    if !eligible {
-        return Err(format!(
-            "Sprint 2 cycle-7 backward sinks refusal at tier-dispatch entry: {}",
-            why.unwrap_or("(unknown reason)")
-        ));
-    }
-
-    match backward_dispatch_tier(config) {
-        BackwardTier::TierB2 { .. } => {
-            // Phase 1: stub returns NotImplemented; transparently fall
-            // back. Phase 2: stub returns the real PTX; only the SMEM
-            // ladder rejection path falls through to scalar.
-            match synthesize_tier_b2_backward(config) {
-                Ok(ptx) => Ok(ptx),
-                Err(_) => synthesize_backward(config),
-            }
-        }
-        BackwardTier::Scalar => synthesize_backward(config),
-    }
-}
-
-/// Cycle-12 §1: backward synthesizer for `@checkpoint(policy="full")` —
-/// R0 narrowed to R3/R11/R12 in cycle 12.
-///
-/// R0 narrowed to R3/R11/R12 in cycle 12: the unconditional R0 catch-all
-/// refusal was retired; the cycle-11 structurally-validated PTX path is
-/// now reachable in production for the cycle-12-eligible configuration
-/// set (`level >= 1 && fused_rmsnorm && fused_projections`,
-/// `!(segment_masked && rope_q)`, `!(segment_masked && checkpoint)`,
-/// `num_sink_tokens == 0`, `!paged_kv_collision`, `block_q == block_kv`,
-/// `!tier_b2_hybrid_backward_compile_time_eligible`). Configs outside
-/// the eligible set must refuse with one of the specific R3/R7/R8.1/
-/// R9/R10/R11/R12 messages — there is no catch-all in cycle 12.
-///
-/// Refusal cascade (cycle 12): R3 (augmented for fused_projections) →
-/// R7 → R9 → R10 → R8.1 → R11 (Tier B.2 + checkpoint composition) →
-/// R12 (segment_masked + checkpoint composition) → SMEM validator →
-/// fall-through to `synthesize_backward_with_tier_b` for the
-/// eligible-config functional emit path.
-///
-/// The cfg-gated `r0_bypass` field on `CheckpointExtras` remains for
-/// cycle-11 test compatibility — it is now a no-op (test-helpers seam,
-/// no longer needed for R0 lift). New tests should not consult it.
-///
-/// Byte-identity invariant (W11 / Gate 1): when `config.checkpoint.is_none()`
-/// the dispatch fork in `synthesize_backward_with_tier` never reaches this
-/// function, so no checkpoint-related PTX is emitted on the no-decorator
-/// path — `fa_v2_snapshots` remains byte-identical.
-/// Cycle-12 Phase F: cycle-5 invariant `feedback_deferral_must_refuse`
-/// requires refusals to fire at EVERY entry point. Reviewer 1 (on
-/// cycle-12 Phase D) found the R3/R11/R12 cascade lived ONLY inside
-/// `synthesize_backward_with_recompute`, but production routes through
-/// `synthesize_backward_combined` → `synthesize_backward` →
-/// `synthesize_backward_with_tier_b(config, None)`, which NEVER calls
-/// `synthesize_backward_with_recompute`. So R3/R11/R12 were functionally
-/// dead under the production call chain.
-///
-/// This helper centralises the R3/R7/R8.1/R9/R10/R11/R12 sequence so
-/// it can be called from BOTH the direct dispatch fork
-/// (`synthesize_backward_with_recompute`) AND the production entry
-/// (`synthesize_backward_with_tier_b`). When `config.checkpoint.is_none()`
-/// the helper is a no-op — preserving the byte-identity invariant of
-/// the no-decorator path (`fa_v2_snapshots` 25/25 byte-identical).
+/// The rules keep the numbers they were measured under: R3, R10, R8.1,
+/// R12 and R14.
 ///
 /// # The `NSL_VALIDATE_PATH_B` seam is GONE (2026-07-26)
 ///
@@ -1184,7 +953,6 @@ pub(crate) fn validate_checkpoint_eligibility(
     tier_b: Option<(u32, SegmentResidency)>,
 ) -> Result<(), String> {
     use crate::flash_attention::CheckpointPolicy;
-    use crate::flash_attention_v2::tier_b2::dispatch::tier_b2_hybrid_backward_compile_time_eligible;
 
     // No carrier ⇒ no checkpoint policy in play ⇒ nothing to gate.
     let Some(extras) = config.checkpoint.as_ref() else {
@@ -1335,16 +1103,6 @@ pub(crate) fn validate_checkpoint_eligibility(
     //     not a packing one; recorded here because R7's retirement means
     //     `segment_masked` no longer incidentally masks half of it.
 
-    // ── R9: @paged_kv model + @checkpoint fn composition ─────────
-    if extras.paged_kv_collision {
-        return Err(
-            "@checkpoint composition with @paged_kv requires scatter-on-recompute; \
-             deferred to v4: paged KV cache pages are not byte-stable across the \
-             recompute boundary in v1"
-                .to_string(),
-        );
-    }
-
     // ── R10: Asymmetric tile (block_q != block_kv) + @checkpoint ─
     if config.block_q != config.block_kv {
         return Err(format!(
@@ -1355,34 +1113,10 @@ pub(crate) fn validate_checkpoint_eligibility(
     }
 
     // ── R8.1: sinks-v2 + @checkpoint — UNCONDITIONAL in v1 ───────
-    // The cycle-9 spec carved out an "unless (hd, S) is in verified
-    // smoke set" exception, but Reviewer 1 found the carve-out
-    // referenced `static_seq_len.unwrap_or(0)` which is ALWAYS 0 in
-    // production (`CshaExtras::level1` does not set static_seq_len),
-    // so the carve-out was structurally unreachable. Phase F drops
-    // it and makes R8.1 honest about being unconditional. The
-    // smoke-set carve-out is deferred to v2 (requires GPU
-    // validation), and re-evaluating it requires plumbing
-    // static_seq_len through the wire-up site first.
     if config.num_sink_tokens > 0 {
         return Err(
             "checkpoint policy=\"full\" + sinks-v2 composition refused in v1; \
              smoke-set carve-out deferred to v2 (requires GPU validation)"
-                .to_string(),
-        );
-    }
-
-    // ── R11 (cycle-12 new): Tier B.2 hybrid backward + @checkpoint ─
-    // Tier B.2 hybrid four-kernel backward composes with @checkpoint
-    // only via a coordinated dq/dkdv/d_prepass/proj recompute lift —
-    // deferred to cycle 13. v1 must refuse rather than silently routing
-    // the hybrid path through scalar-v2 kv-recompute (which would
-    // produce wrong gradients for the dq/dkdv MMA tiles).
-    if tier_b2_hybrid_backward_compile_time_eligible(config) {
-        return Err(
-            "@checkpoint(policy=\"full\") + Tier B.2 hybrid backward composition \
-             deferred to cycle 13; configure for scalar-v2 backward or remove \
-             @checkpoint"
                 .to_string(),
         );
     }
@@ -1466,140 +1200,11 @@ pub(crate) fn validate_checkpoint_eligibility(
     Ok(())
 }
 
-pub fn synthesize_backward_with_recompute(
-    config: &FlashAttentionConfig,
-) -> Result<String, String> {
-    // Carrier presence is guaranteed by the dispatch fork at
-    // `synthesize_backward_with_tier`. If a caller hits this entry
-    // point directly with `checkpoint: None`, refuse loudly rather
-    // than silently routing to the no-decorator backward.
-    if config.checkpoint.is_none() {
-        return Err(
-            "synthesize_backward_with_recompute called without \
-             config.checkpoint set; v1 only services policy=\"full\""
-                .to_string(),
-        );
-    }
-
-    // Cycle-12 Phase F: centralised R3/R7/R8.1/R9/R10/R11/R12 cascade.
-    // This is also called from `synthesize_backward_with_tier_b` so the
-    // refusals fire from the production call chain too — closing the
-    // cycle-5 invariant gap Reviewer 1 caught.
-    //
-    // `tier_b = None`: this entry point never co-emits the PCA Tier-B
-    // planner, so R12's co-emission hazard cannot arise here.
-    validate_checkpoint_eligibility(config, None)?;
-
-    // SMEM budget extension (Cut 7 / R5): re-run the scalar v2 validator
-    // with the checkpoint carrier in place so `recompute_extra_bytes` is
-    // counted.
-    smem_layout::validate_scalar_v2_config(config, smem_layout::Direction::Backward)
-        .map_err(|e| format!("backward validator (checkpoint=Full) rejected: {e}"))?;
-
-    // Cycle-12 functional emission landing point — R0 retired. The
-    // refusal cascade above narrows to the eligible-config subset; this
-    // call routes into the tier-b scalar synthesizer whose
-    // `checkpoint.is_some()` dispatch fork at the kv_load call site
-    // swaps the HBM-load emitters for `emit_kv_recompute`, which writes
-    // recomputed K/V into `%k_smem_base` / `%v_smem_base` for the
-    // downstream `ds_compute` / `dv_accum` / `dqdk_accum` consumers.
-    // GPU numerical validation (G4: atol=5e-4 rtol=5e-3 at hd in
-    // {64,128}, S in {512, 2048, 4096}) runs in cycle 13 (cuda-gated
-    // harness).
-    synthesize_backward_with_tier_b(config, None)
-}
-
-/// Sprint 1 T1.4: emit a single PTX module containing BOTH the scalar
-/// Tier C backward AND the Tier B.2 hybrid four-kernel backward when the
-/// config is compile-time eligible for the hybrid path. Otherwise return
-/// the scalar PTX unchanged.
-///
-/// The runtime FFI (`csha_tier_b2_backward_launch`) branches on
-/// `tier_b2_active` (computed at Wengert lowering, Sprint 1 T1.3) to pick
-/// either the scalar single-entry path or the four-kernel hybrid path.
-/// Both entries must live in the same loaded module so a single
-/// `cuModuleLoadData` + per-path `cuModuleGetFunction` lookup work; this
-/// function is what production codegen at `compiler/kernel.rs:822` calls
-/// to embed that combined module.
-///
-/// Header-union convention mirrors `synthesize_tier_b2_backward`:
-///   * Single `.version 8.7 / .target sm_80 / .address_size 64` (sm_80
-///     is mandatory for the dq/dkdv MMA path; sm_75-targeted bodies run
-///     fine on sm_80+ via JIT).
-///   * Single `.extern .shared .align 16 .b8 shmem[];` module-level
-///     declaration. Both the scalar backward (when its SMEM exceeds the
-///     48 KB static cap) and the hybrid kernels reference `shmem` via
-///     this extern; one extern is sufficient. Static `.shared` decls
-///     emitted INSIDE individual entry bodies are function-scoped and
-///     shadow the extern locally — no symbol collision.
-///   * Each component's body (everything from `.visible .entry`
-///     onward) is concatenated verbatim via `strip_module_header`.
-///
-/// **No-op guarantee**: for ineligible configs (head_dim not
-/// hybrid-compatible, csha.level<2, gpu_sm<80, rope_q=true,
-/// active_heads!=1, d_model!=head_dim, no CSHA, ...), the output is
-/// byte-identical to `synthesize_backward(config)`.
-pub fn synthesize_backward_combined(
-    config: &FlashAttentionConfig,
-) -> Result<String, String> {
-    use crate::flash_attention_v2::tier_b2::backward::{
-        strip_module_header, synthesize_tier_b2_backward,
-    };
-    use crate::flash_attention_v2::tier_b2::dispatch::tier_b2_hybrid_backward_compile_time_eligible;
-
-    // Sprint 2 cycle-7 defense-in-depth: refuse `num_sink_tokens > 0`
-    // at the combined-module entry too. `synthesize_backward` (called
-    // immediately below) already refuses via `synthesize_backward_with_tier_b`,
-    // but this explicit check keeps the per-entry-point refusal contract
-    // visible at the hybrid path's front door. Otherwise, a future
-    // refactor that bypasses `synthesize_backward` (e.g., directly
-    // synthesizing only the hybrid four-kernel module) could silently
-    // reintroduce the silent-correctness gap.
-    let (eligible, why) = sinks::attention_sinks_v1_backward_eligible(config);
-    if !eligible {
-        return Err(format!(
-            "Sprint 2 cycle-7 backward sinks refusal at combined entry: {}",
-            why.unwrap_or("(unknown reason)")
-        ));
-    }
-
-    // Always synthesize the scalar backward first — it is the fallback
-    // path the runtime takes when `tier_b2_active=0`, and we must
-    // preserve its validator-rejection behaviour (the caller in
-    // `compiler/kernel.rs` swallows the Err to fall back to the legacy
-    // tape-op backward).
-    let scalar_ptx = synthesize_backward(config)?;
-
-    if !tier_b2_hybrid_backward_compile_time_eligible(config) {
-        // Ineligible: byte-identical to scalar. Runtime will never set
-        // `tier_b2_active=1` for this config, so the hybrid entries
-        // would be dead weight.
-        return Ok(scalar_ptx);
-    }
-
-    // Eligible: synthesize the hybrid four-kernel module and union the
-    // headers. If hybrid synthesis fails (e.g. UnsupportedHeadDim that
-    // the compile-time predicate didn't catch — should be unreachable
-    // today but defensive), fall back to scalar so the runtime still
-    // has SOMETHING to launch.
-    let hybrid_ptx = match synthesize_tier_b2_backward(config) {
-        Ok(p) => p,
-        Err(_) => return Ok(scalar_ptx),
-    };
-
-    let mut combined = String::new();
-    // Single union header. `.version 8.7` is the highest any component
-    // emits; `.target sm_80` is required by the Tier B.2 MMA kernels
-    // and JIT-runs the sm_75-targeted scalar body fine. One shmem
-    // extern serves all entries that reference dynamic SMEM.
-    combined.push_str(".version 8.7\n");
-    combined.push_str(".target sm_80\n");
-    combined.push_str(".address_size 64\n\n");
-    combined.push_str(".extern .shared .align 16 .b8 shmem[];\n\n");
-    combined.push_str(strip_module_header(&scalar_ptx));
-    combined.push_str("\n\n");
-    combined.push_str(strip_module_header(&hybrid_ptx));
-    Ok(combined)
+/// The part of a kernel module from its `.visible .entry` on. Two modules
+/// joined verbatim would repeat `.version`, `.target` and the `shmem` extern,
+/// which `cuModuleLoadData` rejects.
+fn strip_module_header(ptx: &str) -> &str {
+    ptx.find(".visible .entry").map_or(ptx, |i| &ptx[i..])
 }
 
 /// Forward module for CSHA fused-projection configs with a multi-tile
@@ -1619,8 +1224,7 @@ pub fn synthesize_backward_combined(
 ///     as "launch A" of the runtime's two-launch multi-tile dispatch —
 ///     its per-block projection saves are valid at any seq_len);
 ///   * an attention "twin": same config with `fused_rmsnorm=false`,
-///     `fused_projections=false`, `rope_q=false`, `level=1` (dodges the
-///     Tier B.1 pipelined dispatch at `gpu_sm >= 80`), renamed to
+///     `fused_projections=false`, `rope_q=false`, `level=1`, renamed to
 ///     `<fused_name>_mt_attn`. The runtime's launch B feeds it the
 ///     f32-widened projection saves via q/k/v (classic loads apply no
 ///     RMSNorm/projection/RoPE — the inputs are already projected and
@@ -1686,7 +1290,6 @@ pub fn synthesize_forward_multi_tile_combined(config: &FlashAttentionConfig) -> 
     let mt_name = format!("{fused_name}_mt_attn");
     let twin_renamed = twin_txt.replace(&twin_name, &mt_name);
 
-    use crate::flash_attention_v2::tier_b2::backward::strip_module_header;
     let mut combined = String::new();
     // Union header: match the fused component's own target choice
     // (prelude emits sm_80 when gpu_sm >= 80, else sm_75).
@@ -1699,7 +1302,6 @@ pub fn synthesize_forward_multi_tile_combined(config: &FlashAttentionConfig) -> 
     combined.push_str(".address_size 64\n\n");
     // One module-level extern serves any entry that references dynamic
     // SMEM; entries with static `.shared` decls shadow it locally
-    // (same convention as `synthesize_backward_combined`).
     combined.push_str(".extern .shared .align 16 .b8 shmem[];\n\n");
     combined.push_str(strip_module_header(&fused_txt));
     combined.push_str("\n\n");
@@ -1732,16 +1334,6 @@ pub fn synthesize_backward_with_tier_b(
     config: &FlashAttentionConfig,
     tier_b: Option<(u32, SegmentResidency)>,
 ) -> Result<String, String> {
-    // Cycle-12 Phase F (Reviewer 1 NEEDS_FIXES): refuse R3/R7/R8.1/R9/
-    // R10/R11/R12 from the production entry too. Production routes
-    // `synthesize_backward_combined` → `synthesize_backward` → here
-    // WITHOUT going through `synthesize_backward_with_recompute`, so
-    // without this call the cycle-12 refusal cascade would be
-    // unreachable from the production call chain — violating the
-    // cycle-5 invariant `feedback_deferral_must_refuse`. When
-    // `config.checkpoint.is_none()` this is a no-op, preserving the
-    // `fa_v2_snapshots` 25/25 byte-identity invariant for the
-    // no-decorator path.
     validate_checkpoint_eligibility(config, tier_b)?;
 
     // ── R13: fused_rmsnorm WITHOUT fused_projections (kernel suffix `n1_p0`)
@@ -1763,14 +1355,8 @@ pub fn synthesize_backward_with_tier_b(
     // silent arm, and the dangerous one, since training would appear to run
     // and learn nothing.
     //
-    // This is defense-in-depth rather than new policy. `tier_b2_can_dispatch`
-    // already rejects `csha.level < 2` with `DispatchReject::LevelTooLow`, so
-    // production never reaches the fused backward for a level-1 config —
-    // `plan_layer` reports `BackwardTierReport::Scalar` and falls back. The
-    // gap this closes is a caller that builds `FlashAttentionConfig` by hand
-    // and calls this entry directly, which is exactly the bypass class the
-    // sinks refusal below was added for, and exactly what the cycle-15
-    // ablation harness does.
+    // The compiler sets neither flag or both, so only a config built by hand
+    // reaches this.
     //
     // Keyed on the FLAG PAIR, not on `level`: `level = 1` WITH
     // `fused_projections = true` (`n1_p1`, i.e. `level1_with_fused_proj`) is
@@ -1786,11 +1372,8 @@ pub fn synthesize_backward_with_tier_b(
                  fused-projection prologue, so with rope_q=true the forward \
                  kernel faults on an invalid __shared__ read, and with \
                  rope_q=false the backward returns all-zero gradients \
-                 (measured at both S=512 and S=32, csha level={}). Production \
-                 does not reach here — tier_b2_can_dispatch rejects level < 2 \
-                 with LevelTooLow and falls back to the scalar backward — so \
-                 set fused_projections=true (CshaExtras::level1_with_fused_proj) \
-                 or use level >= 2 if you are calling this entry directly.",
+                 (measured at both S=512 and S=32, csha level={}). Set \
+                 fused_projections=true (CshaExtras::level1_with_fused_proj).",
             csha.level
         ));
     }
@@ -2391,42 +1974,6 @@ mod backward_orchestrator_tests {
         );
     }
 
-    #[test]
-    fn synthesize_backward_with_tier_falls_back_to_scalar_in_phase1() {
-        use crate::flash_attention::{CshaExtras, FlashAttentionConfig, RopeStyle};
-        // Small config so BOTH Tier B.2 dispatch (which triggers on
-        // hd ∈ {64, 128, 256} + level=2 + sm=80) AND the scalar v2
-        // backward fallback can accept it.
-        //
-        // Why not the canonical (bq=bkv=64, hd=128) config? Because
-        // scalar v2 backward's `backward_extra_bytes` at hd=128 alone
-        // exceeds the 99 KB SMEM cap (P+dS+dQ+dK+dV+V_in ~= 144 KB).
-        // Scalar v2 backward is therefore structurally incapable of
-        // handling hd=128 — which is precisely why Tier B.2 is the
-        // ONLY viable backward for production-scale configs, not an
-        // optimization. The fallback wrapper logic still needs to be
-        // exercised, so we use the smallest config that both paths
-        // accept.
-        let cfg = FlashAttentionConfig {
-            block_q: 32, block_kv: 32, head_dim: 64,
-            causal: true, paged: false,
-            rope_q: false, rope_style: RopeStyle::HalfSplit,
-            gqa_group_size: 1, tree_mask: false, num_sink_tokens: 0,
-            gpu_sm: 80, segment_masked: false,
-            csha: Some(CshaExtras { level: 2, ..Default::default() }),
-            checkpoint: None,
-        };
-        let result = synthesize_backward_with_tier(&cfg);
-        // Phase 1: tier_b2 emitter is a stub; the wrapper falls back
-        // to scalar v2. Scalar v2 should emit a non-empty PTX string
-        // for this small config.
-        let ptx = result.expect("scalar v2 backward should accept small config");
-        assert!(
-            ptx.contains(".visible .entry"),
-            "fallback PTX should be a valid kernel"
-        );
-    }
-
     // -----------------------------------------------------------------
     // Sprint 5 — GQA zero-copy stride pattern (paper s4.2) for the
     // Tier A / v2 forward emitter. The K-tile load (emit_k_tile_load)
@@ -2503,108 +2050,5 @@ mod backward_orchestrator_tests {
             ptx.contains("add.u64 %rd58, %rd58, %head_idx;\n"),
             "gqa_group_size=1 V-load must wire %head_idx directly"
         );
-    }
-}
-
-#[cfg(test)]
-mod sinks_tier_b1_dispatch_tests {
-    //! Sprint 3 cycle-7 (§4.3 attention sinks v1): unit tests for the
-    //! Tier B.1 dispatch refusal under `num_sink_tokens > 0`. Mirrors the
-    //! Sprint 2 `tier_b2_hybrid_backward_eligible` sinks refusal pattern.
-    use super::*;
-    use crate::flash_attention::{CshaExtras, FlashAttentionConfig, RopeStyle};
-
-    fn tier_b1_otherwise_eligible_cfg() -> FlashAttentionConfig {
-        // Otherwise-eligible: csha.level=2 + gpu_sm=120 (Blackwell). The
-        // ONLY axis we mutate per test is `num_sink_tokens` so the refusal
-        // proof is sinks-axis-only.
-        FlashAttentionConfig {
-            block_q: 32, block_kv: 32, head_dim: 32,
-            causal: true, paged: false, rope_q: false,
-            rope_style: RopeStyle::HalfSplit,
-            gqa_group_size: 1, tree_mask: false, num_sink_tokens: 0,
-            gpu_sm: 120, segment_masked: false,
-            csha: Some(CshaExtras {
-                level: 2,
-                d_model: 2048,
-                ..CshaExtras::default()
-            }),
-            checkpoint: None,
-        }
-    }
-
-    #[test]
-    fn is_tier_b1_dispatch_true_when_otherwise_eligible_and_zero_sinks() {
-        // Proves the test config is on the "happy path" of dispatch so
-        // the sinks-axis refusal below is the load-bearing axis.
-        let cfg = tier_b1_otherwise_eligible_cfg();
-        assert!(
-            is_tier_b1_dispatch(&cfg),
-            "otherwise-eligible config with num_sink_tokens=0 must dispatch to Tier B.1"
-        );
-    }
-
-    #[test]
-    fn is_tier_b1_dispatch_false_when_sinks_enabled() {
-        // The Tier B.1 pipelined-MMA forward kernel does not understand
-        // the persistent sink slab — the predicate must return `false`
-        // so dispatch falls through to Tier A v2 (sink-aware per
-        // Sprint 1b). cycle-5 `feedback_deferral_must_refuse` invariant.
-        let mut cfg = tier_b1_otherwise_eligible_cfg();
-        cfg.num_sink_tokens = 4;
-        assert!(
-            !is_tier_b1_dispatch(&cfg),
-            "Tier B.1 dispatch must refuse num_sink_tokens > 0 (defense-in-depth)"
-        );
-    }
-
-    #[test]
-    fn is_tier_b1_dispatch_false_when_level_below_2() {
-        // Pin: dropping csha.level to 1 alone makes the predicate `false`.
-        // Proves the level >= 2 check is separable from the sinks check.
-        let mut cfg = tier_b1_otherwise_eligible_cfg();
-        cfg.csha.as_mut().unwrap().level = 1;
-        assert!(!is_tier_b1_dispatch(&cfg));
-    }
-
-    #[test]
-    fn is_tier_b1_dispatch_false_when_gpu_sm_below_80() {
-        let mut cfg = tier_b1_otherwise_eligible_cfg();
-        cfg.gpu_sm = 75;
-        assert!(!is_tier_b1_dispatch(&cfg));
-    }
-
-    /// Sprint 3 cycle-7: when `synthesize_flash_attention_ptx_v2_with_tier_b`
-    /// sees a sinks-enabled config that would otherwise route to Tier B.1,
-    /// it must fall through to Tier A v2 (which is sink-aware per Sprint 1b)
-    /// rather than emit the Tier B.1 single-iter scaffold sentinel.
-    #[test]
-    fn sinks_enabled_falls_through_to_tier_a_v2_not_tier_b1() {
-        let mut cfg = tier_b1_otherwise_eligible_cfg();
-        // Sprint 1b narrow-config so the Tier A v2 path accepts sinks.
-        cfg.causal = false;
-        cfg.block_q = 64;
-        cfg.block_kv = 64;
-        cfg.head_dim = 64;
-        cfg.num_sink_tokens = 4;
-        let ptx = synthesize_flash_attention_ptx_v2(&cfg);
-        let s = String::from_utf8_lossy(&ptx);
-        assert!(
-            !s.contains("Tier B.1 single-iter scaffold complete"),
-            "sinks-enabled config must NOT route to Tier B.1 scaffold (defense-in-depth); got: {}",
-            &s[..s.len().min(200)]
-        );
-    }
-
-    /// Sprint 3 cycle-7: direct call to `tier_b1::synthesize` with a
-    /// sinks-enabled config MUST panic with a Sprint-3-citing message.
-    /// Defense in depth in case a caller bypasses the v2 entry path.
-    #[test]
-    #[should_panic(expected = "Sprint 3 cycle-7 refusal")]
-    fn tier_b1_synthesize_panics_when_sinks_enabled() {
-        let mut cfg = tier_b1_otherwise_eligible_cfg();
-        cfg.num_sink_tokens = 4;
-        // `chunk` arg is irrelevant — the panic fires before any emission.
-        let _ = tier_b1::synthesize(&cfg, 32);
     }
 }

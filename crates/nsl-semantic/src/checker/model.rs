@@ -201,75 +201,56 @@ impl<'a> TypeChecker<'a> {
                                     &mut self.diagnostics,
                                 );
                             }
-                            if dname == "paged_kv" {
-                                // Cycle-10 §5.3 (Task 4 / T6 / R9): record
-                                // the enclosing model's name so the
-                                // codegen-side dispatch fork at
-                                // `flash_attention_v2/mod.rs::synthesize_backward_with_tier`
-                                // can refuse the
-                                // `@checkpoint(policy="full")` + `@paged_kv`
-                                // composition before either side fires. v1
-                                // records lexical-scope membership only;
-                                // call-graph resolution deferred to v4.
-                                let model_name = self
-                                    .interner
-                                    .resolve(model_def.name.0)
-                                    .unwrap_or("")
-                                    .to_string();
-                                if !model_name.is_empty() {
-                                    self.effect_checker.mark_paged_kv_model(&model_name);
-                                }
-                                if let Some(ref args) = deco.args {
-                                    for arg in args {
-                                        if let Some(ref name_sym) = arg.name {
-                                            let aname = self
-                                                .interner
-                                                .resolve(name_sym.0)
-                                                .unwrap_or("")
-                                                .to_string();
-                                            match aname.as_str() {
-                                                "block_size" | "num_blocks" | "num_heads"
-                                                | "head_dim" | "num_layers" => {
-                                                    if let ExprKind::IntLiteral(n) =
-                                                        &arg.value.kind
-                                                    {
-                                                        if *n <= 0 {
-                                                            self.diagnostics.push(
-                                                                Diagnostic::error(format!(
-                                                                    "@paged_kv: {} must be a positive integer",
-                                                                    aname
-                                                                ))
-                                                                .with_label(
-                                                                    arg.span,
-                                                                    "must be > 0",
-                                                                ),
-                                                            );
-                                                        }
-                                                    } else {
+                            if dname == "paged_kv" && let Some(ref args) = deco.args {
+                                for arg in args {
+                                    if let Some(ref name_sym) = arg.name {
+                                        let aname = self
+                                            .interner
+                                            .resolve(name_sym.0)
+                                            .unwrap_or("")
+                                            .to_string();
+                                        match aname.as_str() {
+                                            "block_size" | "num_blocks" | "num_heads"
+                                            | "head_dim" | "num_layers" => {
+                                                if let ExprKind::IntLiteral(n) =
+                                                    &arg.value.kind
+                                                {
+                                                    if *n <= 0 {
                                                         self.diagnostics.push(
                                                             Diagnostic::error(format!(
-                                                                "@paged_kv: {} must be an integer literal",
+                                                                "@paged_kv: {} must be a positive integer",
                                                                 aname
                                                             ))
                                                             .with_label(
                                                                 arg.span,
-                                                                "expected integer",
+                                                                "must be > 0",
                                                             ),
                                                         );
                                                     }
-                                                }
-                                                _ => {
+                                                } else {
                                                     self.diagnostics.push(
                                                         Diagnostic::error(format!(
-                                                            "@paged_kv: unknown argument '{}'",
+                                                            "@paged_kv: {} must be an integer literal",
                                                             aname
                                                         ))
                                                         .with_label(
                                                             arg.span,
-                                                            "unknown argument",
+                                                            "expected integer",
                                                         ),
                                                     );
                                                 }
+                                            }
+                                            _ => {
+                                                self.diagnostics.push(
+                                                    Diagnostic::error(format!(
+                                                        "@paged_kv: unknown argument '{}'",
+                                                        aname
+                                                    ))
+                                                    .with_label(
+                                                        arg.span,
+                                                        "unknown argument",
+                                                    ),
+                                                );
                                             }
                                         }
                                     }

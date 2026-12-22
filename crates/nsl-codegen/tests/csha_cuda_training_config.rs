@@ -106,8 +106,6 @@ fn training_config(shape: &Shape) -> FlashAttentionConfig {
             rmsnorm_eps: 1e-5,
             d_model: 0,
             save_activations_for_backward: true,
-            skip_rmsnorm_prologue: false,
-            static_seq_len: None,
         }),
         checkpoint: None,
     }
@@ -286,7 +284,7 @@ fn forward_and_backward(
         saves.x_raw,
         do_dev, dq_dev, dk_dev, dv_dev,
         0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0,
     );
     if rc != 0 {
         let log = jit_log(&bwd_ptx);

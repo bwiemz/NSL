@@ -185,14 +185,6 @@ pub struct EffectChecker {
     /// promotes the warning to a hard error and this set goes away.
     pub emitted_checkpoint_deprecation: HashSet<FileId>,
 
-    /// Cycle-10 §5.3 R9 cross-scope plumbing (T6): models annotated
-    /// `@paged_kv` are recorded here so the dispatch fork (Task 9) can
-    /// refuse the `@checkpoint(policy="full")` + `@paged_kv` composition
-    /// before either side fires. v1 records membership only; the
-    /// cross-scope check fires at codegen time. Multi-call-graph
-    /// resolution deferred to v4.
-    paged_kv_models: HashSet<String>,
-
     /// Functions with an explicit `Rng` parameter. Their Random effect is
     /// "controlled" — deterministic given the same seed. @deterministic
     /// validation skips the Random check for these functions.
@@ -211,7 +203,6 @@ impl EffectChecker {
             checkpointed_fns: HashSet::new(),
             checkpoint_policies: HashMap::new(),
             emitted_checkpoint_deprecation: HashSet::new(),
-            paged_kv_models: HashSet::new(),
             explicit_rng_fns: HashSet::new(),
             diagnostics: Vec::new(),
         }
@@ -254,22 +245,6 @@ impl EffectChecker {
     /// `WengertExtractor::with_checkpoint_policy`.
     pub fn checkpoint_policies(&self) -> &HashMap<String, CheckpointPolicy> {
         &self.checkpoint_policies
-    }
-
-    /// Cycle-10 §5.3 R9 cross-scope plumbing (Task 4): record a
-    /// `@paged_kv`-decorated model name. The dispatch fork at
-    /// `flash_attention_v2/mod.rs::synthesize_backward_with_tier`
-    /// (Task 9) consults this set to refuse the
-    /// `policy="full"` + `@paged_kv` composition.
-    pub fn mark_paged_kv_model(&mut self, name: &str) {
-        self.paged_kv_models.insert(name.to_string());
-    }
-
-    /// Cycle-10 §5.3 R9 cross-scope plumbing (Task 4): public accessor
-    /// for the `@paged_kv` model set. Codegen consumes this for the
-    /// cross-scope refusal predicate.
-    pub fn paged_kv_models(&self) -> &HashSet<String> {
-        &self.paged_kv_models
     }
 
     /// Mark a function as having an explicit `Rng` parameter.

@@ -180,7 +180,7 @@ SCATTER_DONE:
 ///
 /// Returns `(tile_m, tile_n)`. Tensor-core path was deleted (see PR
 /// notes — the inline MMA fragment loader was structurally wrong
-/// per the same m16n8k16 lane-mapping bug that bit CSHA Tier B.1).
+/// in its m16n8k16 lane mapping).
 /// Future MoE MMA work should use the validated `matmul_mma::emit_load_*`
 /// helpers directly. For now all configurations use the scalar 16x16
 /// path; the `gpu_sm` argument is accepted but ignored to keep the
