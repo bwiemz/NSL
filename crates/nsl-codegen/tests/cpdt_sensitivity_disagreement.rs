@@ -10,14 +10,16 @@
 //! to <5%. See `disagreement_source_matches_numel_collision` (in
 //! cpdt_tier_agreement.rs) for the diagnostic that verifies the source.
 
-use std::path::PathBuf;
-
 use nsl_codegen::cpdt_sensitivity::{
     assign_tier, classify_layer_kind, gradient_magnitude_est, layer_of, position_criticality,
     CALIB_ALPHA,
 };
 use nsl_codegen::cpdt_tier_apply::Tier;
 use nsl_codegen::weight_aware::{WeightEntry, WeightMap};
+
+#[path = "common/cpdt_fixture_file.rs"]
+mod cpdt_fixture_file;
+use cpdt_fixture_file::fixture_file;
 
 fn score_with_entry(
     name: &str,
@@ -39,12 +41,8 @@ fn weighted_disagreement_below_monitoring_threshold() {
     let fixtures = [("calib_tiny", 2u32), ("calib_small", 8u32)];
     let mut disagreeing_params: u64 = 0;
     let mut total_params: u64 = 0;
-    let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/cpdt_calibration");
     for (name, n_layers) in fixtures {
-        let path = fixture_dir.join(format!("{name}.safetensors"));
-        let wm = WeightMap::load(&path)
-            .unwrap_or_else(|e| panic!("fixture {} load failed: {e:?}", path.display()));
+        let wm = WeightMap::load(&fixture_file(name)).unwrap();
         for (tname, entry) in wm.entries() {
             let with = score_with_entry(tname, Some(entry), entry.num_elements, n_layers);
             let without = score_with_entry(tname, None, entry.num_elements, n_layers);

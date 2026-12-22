@@ -61,8 +61,8 @@ models/coder1b/checkpoints/*
 # Model binaries (regenerated from training)
 *.onnx
 *.safetensors
-# Exception: committed CPDT calibration fixtures (deterministic, seed-anchored).
-!tests/fixtures/cpdt_calibration/*.safetensors
+# Exception: the one committed CPDT calibration fixture; the tests generate the larger ones.
+!tests/fixtures/cpdt_calibration/calib_tiny.safetensors
 # Exception: committed WGGO merge-gate fixtures (deterministic, seed-anchored).
 !tests/fixtures/wggo_calib_data.safetensors
 !tests/fixtures/wggo_calib_weights.safetensors

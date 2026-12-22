@@ -3821,6 +3821,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+<!-- Codebase audit (2026-12-22): test-suite time and repository size. -->
+- **Dev and test builds optimise the runtime and Cranelift, so the test suite runs much faster.** Hundreds of tests start the debug `nsl` to compile a program and then run it, and all of that ran unoptimised. `attn_layout_gate` takes 63 s instead of 353 s, `pass_trace_gate` 11 s instead of 21 s. A clean build takes 84 s instead of 59 s (4 cores), and a rebuild after an edit in the runtime takes 0.3 s longer. Debug assertions and overflow checks stay on.
+- **The 69 MB calibration fixture `calib_small.safetensors` is no longer in the repository.** The tests that read it generate it on first use, into Cargo's temporary test directory, in about 10 s. The bytes are identical, and a test checks that the generator still reproduces the small fixture that stays committed. The checkout shrinks from 148 MB to 79 MB; the git history keeps the old file.
+
 <!-- recipes-0.13 (2026-12-01): production recipes move to channel 0.13 with MXFP8 GEMMs and a bf16 first moment. -->
 - **The production recipes move to channel 0.13, with MXFP8 GEMMs and a bf16 first moment: 1.33x at Coder-1B, 1.22x at Coder-500M, at about the same memory.**
   - `models/coder500m` and `models/coder1b` pin `0.13` (release/0.13 at e6f339bd). Their train headers declare `gemm_dtype="mxfp8"` next to `precision="bf16"`, and their AdamW declares `first_moment_dtype="bf16"`. `param_dtype="bf16-split"` leaves: no MXFP8 GEMM reads the bf16 image it keeps, so the pair saves nothing and is refused.

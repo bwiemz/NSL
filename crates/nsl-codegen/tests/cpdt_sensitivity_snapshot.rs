@@ -29,6 +29,10 @@ struct FixtureSnapshot {
 }
 
 /// Workspace root: CARGO_MANIFEST_DIR is crates/nsl-codegen; go up two.
+#[path = "common/cpdt_fixture_file.rs"]
+mod cpdt_fixture_file;
+use cpdt_fixture_file::{cpdt_fixture::fixture_bytes, fixture_file};
+
 fn workspace_fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/cpdt_calibration")
@@ -45,7 +49,6 @@ fn n_layers_for(fixture: &str) -> u32 {
     match fixture {
         "calib_tiny" => 2,
         "calib_small" => 8,
-        "calib_medium" => 16,
         other => panic!("unknown fixture: {other}"),
     }
 }
@@ -53,15 +56,8 @@ fn n_layers_for(fixture: &str) -> u32 {
 #[test]
 fn weights_present_matches_expected_snapshot() {
     let expected = load_expected();
-    let fixture_dir = workspace_fixture_dir();
     for fs in &expected {
-        let path = fixture_dir.join(format!("{}.safetensors", fs.fixture));
-        let Ok(wm) = WeightMap::load(&path) else {
-            if fs.fixture == "calib_medium" {
-                continue;
-            }
-            panic!("fixture missing: {}", path.display());
-        };
+        let wm = WeightMap::load(&fixture_file(&fs.fixture)).unwrap();
         let n_layers = n_layers_for(&fs.fixture);
         for expected_entry in &fs.tiers {
             let entry = wm
@@ -83,6 +79,29 @@ fn weights_present_matches_expected_snapshot() {
                 expected_entry.tier,
                 tier.as_str()
             );
+        }
+    }
+}
+
+/// calib_small is generated and calib_tiny is committed, so this is where a
+/// changed generator or random stream shows up. Compared as values, not bytes:
+/// `ln` and `cos` come from the platform's math library and may differ in the
+/// last bit.
+#[test]
+fn the_generator_reproduces_the_committed_fixture() {
+    let committed = std::fs::read(fixture_file("calib_tiny")).unwrap();
+    let generated = fixture_bytes("calib_tiny");
+    let committed = safetensors::SafeTensors::deserialize(&committed).unwrap();
+    let generated = safetensors::SafeTensors::deserialize(&generated).unwrap();
+    assert_eq!(committed.len(), generated.len());
+    for (name, want) in committed.tensors() {
+        let got = generated.tensor(&name).unwrap();
+        assert_eq!(got.shape(), want.shape(), "{name}");
+        let f32s = |d: &[u8]| -> Vec<f32> {
+            d.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
+        };
+        for (i, (g, w)) in f32s(got.data()).iter().zip(f32s(want.data())).enumerate() {
+            assert!((g - w).abs() <= 1e-6 * w.abs().max(1e-3), "{name}[{i}]: {g} vs {w}");
         }
     }
 }
