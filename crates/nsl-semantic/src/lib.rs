@@ -35,7 +35,6 @@ pub mod target;
 pub mod train_config;
 pub mod types;
 pub mod vmap;
-pub mod wggo;
 pub mod wrga;
 
 use std::collections::{HashMap, HashSet};

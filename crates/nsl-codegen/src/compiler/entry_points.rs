@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 use cranelift_codegen::ir::Signature;
 use cranelift_module::Linkage;
@@ -124,20 +123,12 @@ fn install_per_compile_program_facts(
     compiler: &mut Compiler<'_>,
     ast: &nsl_ast::Module,
     interner: &Interner,
-    type_map: &TypeMap,
 ) -> Result<(), crate::CodegenError> {
     // `-w`: the binding to the weights file goes to every module's compile,
     // including the modules the entry imports, which load no weight map of
     // their own: their constructors load the file into the models they
     // define all the same.
     compiler.features.weight_binding = compiler.compile_options.weights.bind.clone();
-    compiler.compile_options.calibration.compile_bundle = Some(Arc::new(
-        crate::calibration::CalibrationCompileBundle {
-            ast: ast.clone(),
-            interner: interner.clone(),
-            type_map: type_map.clone(),
-        },
-    ));
     // `--fuse-lm-head require` off the source-AD path can never fuse, so it
     // must refuse HERE rather than compile a clean, plausible, unfused build
     // (the same backstop posture as parameter_plan's dtype refusals). The
@@ -400,212 +391,6 @@ fn load_and_register_weights_if_needed(
     Ok(())
 }
 
-/// Run the WGGO pre-scan discovery pass against the AST and populate
-/// `opts.calibration.grad_retention` if it is still `None`. (An AWQ pass
-/// used to run here too, keyed on `@quantize(dtype="awq4")`: it filled
-/// `calibration.retention`, which made every build of such a model compile
-/// activation-retention copies into its forward for a calibration whose
-/// output nothing read. The decorator is refused and that pass is gone;
-/// `calibration.retention` is set only by a caller that hands it in.)  This is the test-facing
-/// seam: all compiler entry points delegate to
-/// [`populate_calibration_retention_from_ast_if_unset`] which calls this
-/// helper internally.
-///
-/// Idempotent: if a field is already `Some`, it is left unchanged.
-///
-/// §5.7: when `opts.wggo.importance == WggoImportance::Auto` and any of the
-/// §5.4/§5.5/§5.6 conditions are met, an informational note is emitted to
-/// stderr and `opts.wggo.importance` is demoted to `WggoImportance::Magnitude`.
-pub(crate) fn run_pre_scan_phase(
-    ast: &nsl_ast::Module,
-    interner: &Interner,
-    mut opts: crate::CompileOptions,
-) -> crate::CompileOptions {
-    if opts.calibration.grad_retention.is_none() {
-        let discovered_wggo =
-            crate::calibration::discovery::pre_scan_wggo_targets_from_ast(ast, interner);
-        if !discovered_wggo.is_empty() {
-            opts.calibration.grad_retention = Some(discovered_wggo);
-        }
-    }
-
-    // §5.7: --wggo-importance=auto soft-fallback to magnitude.
-    // When auto mode encounters any of the §5.4/§5.5/§5.6 conditions, emit
-    // an informational note and demote the mode to magnitude.
-    apply_auto_mode_fallback_note(ast, interner, &mut opts);
-
-    opts
-}
-
-/// §5.7 soft-fallback for `WggoImportance::Auto`.
-///
-/// If `opts.wggo.importance == Auto` and any of the §5.4/§5.5/§5.6
-/// conditions are met, this function:
-///   1. Emits a single informational note to stderr.
-///   2. Demotes `opts.wggo.importance` to `WggoImportance::Magnitude`.
-///
-/// This is the parallel to [`enforce_grad_mode_refusals`] — same three
-/// conditions, but soft (note + demotion) rather than hard (error).
-///
-/// Must be called **after** `calibration_grad_retention` has been populated
-/// by discovery (see [`run_pre_scan_phase`]).
-fn apply_auto_mode_fallback_note(
-    ast: &nsl_ast::Module,
-    interner: &Interner,
-    opts: &mut crate::CompileOptions,
-) {
-    use crate::WggoImportance;
-
-    if opts.wggo.importance != WggoImportance::Auto {
-        return;
-    }
-
-    let calibration_data_present = opts.calibration.data.is_some();
-    let decorators_in_ast =
-        crate::calibration::discovery::ast_has_wggo_target_decorators(ast, interner);
-    let resolved_targets = opts.calibration.grad_retention.as_deref().unwrap_or(&[]);
-
-    // §5.4: no @wggo_target decorators in source.
-    // §5.5: decorators present but none reachable from entry point.
-    // §5.6: decorators reachable but no calibration data provided.
-    let trigger_reason: Option<String> = if !decorators_in_ast {
-        Some("no @wggo_target decorators in source".to_string())
-    } else if resolved_targets.is_empty() {
-        let decorated =
-            crate::calibration::discovery::list_decorated_class_names(ast, interner);
-        let entry = crate::calibration::discovery::entry_point_fn_name(ast, interner)
-            .unwrap_or_else(|| "(unknown)".to_string());
-        Some(format!(
-            "decorated classes {decorated:?} not reachable from entry `{entry}`"
-        ))
-    } else if !calibration_data_present {
-        Some("decorators present but no calibration data provided".to_string())
-    } else {
-        None
-    };
-
-    if let Some(reason) = trigger_reason {
-        // The note is for someone who asked for WGGO, once. It used to print
-        // on every compile of every program -- three to five times each,
-        // since each module's options pass through here -- including builds
-        // that never mention WGGO, and it said the solver "runs against
-        // magnitude-based importance scores" when, without `--wggo-weights`,
-        // there are no scores at all: every head and layer scores the same
-        // and nothing is pruned on importance.
-        static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let wggo_requested = opts.wggo.mode.as_deref().is_some_and(|m| m != "off");
-        if wggo_requested && !NOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            let effect = if opts.wggo.weights.is_some() {
-                "importance scores are weight magnitudes read from --wggo-weights"
-            } else {
-                "no --wggo-weights was given, so every head and layer scores the \
-                 same and nothing is pruned on importance"
-            };
-            nsl_log::nsl_log!(INFO, "codegen",
-                "note: --wggo-importance=auto fell back to magnitude scoring.\n  \
-                 reason: {reason}\n  \
-                 effect: {effect}.\n  \
-                 to silence: pass --wggo-importance=magnitude. Gradient scoring \
-                 needs @wggo_target and a calibration sidecar, which only \
-                 `nsl_codegen::compile_and_calibrate` produces; `nsl build \
-                 --calibration-data` does not call it."
-            );
-        }
-        opts.wggo.importance = WggoImportance::Magnitude;
-    }
-}
-
-/// §5.4-§5.6 refusal checks for grad-mode WGGO.
-///
-/// Only fires when `opts.wggo.importance == WggoImportance::Grad`.  In `Auto`
-/// or `Magnitude` modes the user never asked for gradient scoring, so there is
-/// nothing to refuse.
-///
-/// Must be called **after** `run_pre_scan_phase` has already populated
-/// `calibration_grad_retention` (or left it `None` when no reachable target
-/// was found) so the checks below see the post-discovery state.
-fn enforce_grad_mode_refusals(
-    ast: &nsl_ast::Module,
-    interner: &Interner,
-    opts: &crate::CompileOptions,
-) -> Result<(), CodegenError> {
-    use crate::WggoImportance;
-
-    if opts.wggo.importance != WggoImportance::Grad {
-        return Ok(());
-    }
-
-    let decorators_in_ast =
-        crate::calibration::discovery::ast_has_wggo_target_decorators(ast, interner);
-    let resolved_targets = opts.calibration.grad_retention.as_deref().unwrap_or(&[]);
-    let calibration_data_present = opts.calibration.data.is_some();
-
-    // §5.4: grad mode requested but the source has no @wggo_target decorators at all.
-    if !decorators_in_ast {
-        return Err(CodegenError::new(
-            "calibration: --wggo-importance=grad set but no @wggo_target decorators in source.\n\
-  requested: gradient-importance scoring on the compiled model\n\
-  expected:  ≥1 @wggo_target decorator on a model's `forward` method\n\
-  found:     zero @wggo_target decorators in the AST\n\
-  fix:       either add @wggo_target(...) to your attention block's\n\
-             `forward` method, or use --wggo-importance=magnitude."
-                .to_string(),
-        ));
-    }
-
-    // §5.5: decorators present in source but none is reachable from the entry point.
-    if resolved_targets.is_empty() {
-        let decorated = crate::calibration::discovery::list_decorated_class_names(ast, interner);
-        let entry_fn = crate::calibration::discovery::entry_point_fn_name(ast, interner)
-            .unwrap_or_else(|| "(unknown)".to_string());
-        let n = decorated.len();
-        return Err(CodegenError::new(format!(
-            "calibration: --wggo-importance=grad set but no decorated model is reachable.\n\
-  requested: gradient-importance scoring on the compiled model\n\
-  expected:  ≥1 @wggo_target-decorated model reachable from the entry point\n\
-  found:     {n} decorator(s) in AST; 0 reachable\n\
-             decorated classes: {decorated:?}\n\
-             entry function:    {entry_fn}\n\
-  fix:       either compile a model that uses one of the decorated classes,\n\
-             or move the decorator to the class your entry point uses."
-        )));
-    }
-
-    // §5.6: decorators present and model reachable, but no calibration data provided.
-    if !calibration_data_present {
-        let n = resolved_targets.len();
-        return Err(CodegenError::new(format!(
-            "calibration: --wggo-importance=grad requires calibration data, but none was provided.\n\
-  requested: gradient-importance scoring with @wggo_target-decorated attention\n\
-  expected:  a calibration sidecar, which only the calibration harness\n\
-             (nsl_codegen::compile_and_calibrate) produces\n\
-  found:     {n} @wggo_target target(s) discovered, model instantiated, but\n\
-             no calibration data; `nsl build` does not run the harness and\n\
-             refuses calibration corpora, so grad scoring is not available\n\
-             from the CLI.\n\
-  fix:       use --wggo-importance=magnitude (or auto, which falls back to it)."
-        )));
-    }
-
-    Ok(())
-}
-
-fn populate_calibration_retention_from_ast_if_unset(
-    compiler: &mut Compiler<'_>,
-    ast: &nsl_ast::Module,
-    interner: &Interner,
-) -> Result<(), CodegenError> {
-    // Delegate to the shared helper for pure-discovery work.
-    let updated = run_pre_scan_phase(ast, interner, compiler.compile_options.clone());
-    compiler.compile_options.calibration.retention = updated.calibration.retention;
-    compiler.compile_options.calibration.grad_retention = updated.calibration.grad_retention;
-
-    // §5.4-§5.6: grad-mode WGGO refusals.
-    enforce_grad_mode_refusals(ast, interner, &compiler.compile_options)?;
-
-    Ok(())
-}
-
 /// Main entry point (single-file, backward compatible).
 pub fn compile(
     ast: &nsl_ast::Module,
@@ -615,58 +400,6 @@ pub fn compile(
     options: &crate::CompileOptions,
 ) -> Result<Vec<u8>, CodegenError> {
     compile_returning_plan(ast, interner, type_map, dump_ir, options).map(|(b, _)| b)
-}
-
-/// Test-helper: runs the codegen pipeline through `compile_user_functions`
-/// (where model method bodies — and therefore retention splices — are
-/// emitted), skipping `compile_main` so tests with models that have
-/// non-trivial top-level constructors don't fail on unrelated setup issues.
-/// Returns the splice-emission count snapped off the compiler.  Downstream
-/// errors during body codegen are swallowed so the test can assert on the
-/// splice counter even when the fixture's pipe targets don't fully lower
-/// (e.g. pipe-as-function-call lookup failing — the splice already fired
-/// *before* the call is dispatched, so the counter is correct even if the
-/// later call step errors).
-#[doc(hidden)]
-pub fn compile_returning_splice_count_for_tests(
-    ast: &nsl_ast::Module,
-    interner: &Interner,
-    type_map: &TypeMap,
-    options: &crate::CompileOptions,
-) -> Result<u32, CodegenError> {
-    let mut compiler = Compiler::new(interner, type_map, options)?;
-    install_per_compile_program_facts(&mut compiler, ast, interner, type_map)?;
-
-    compiler.intern_string("")?;
-    compiler.collect_strings(&ast.stmts)?;
-    compiler.collect_enums(&ast.stmts)?;
-    compiler.collect_module_consts(&ast.stmts)?;
-    compiler.collect_structs(&ast.stmts)?;
-    compiler.collect_models(&ast.stmts)?;
-    populate_calibration_retention_from_ast_if_unset(&mut compiler, ast, interner)?;
-    compiler.emit_retention_arena()?;
-    // Task 10: backward (WGGO grad) sibling arena — spec §7.2 ordering invariant #2.
-    compiler.emit_grad_retention_arena()?;
-    compiler.declare_runtime_functions()?;
-    compiler.declare_user_functions(&ast.stmts)?;
-    let vmap_results = compiler.apply_vmap_transforms(ast);
-    compiler.register_batched_functions(&vmap_results);
-    compiler.compile_datatype_defs(&ast.stmts)?;
-    compiler.compile_kernels(&ast.stmts)?;
-    crate::wrga_prescan::prescan_adapter_sites_from_decorators(&mut compiler)?;
-    crate::wrga_prescan::rewrite_model_method_bodies_with_adapter_sites(&mut compiler);
-    compiler.compile_flash_attention_kernels(&ast.stmts)?;
-    // Swallow the result intentionally.  The splice runs BEFORE
-    // `compile_call_by_name` inside `ExprKind::Pipe` lowering, so the counter
-    // is valid even if a later pipe target's function-call lookup fails — a
-    // common case in minimal test fixtures whose pipe RHS identifiers
-    // resolve to model fields rather than registered functions.  All earlier
-    // setup steps still propagate errors via `?` above, so a genuine
-    // infrastructure failure (Compiler::new, emit_retention_arena,
-    // declare_runtime_functions, etc.) is still surfaced as an Err.
-    let _ = compiler.compile_user_functions(&ast.stmts);
-
-    Ok(compiler.retention_splices_emitted)
 }
 
 /// Same as [`compile`] but also returns any `WrgaPlan` stashed on the compiler
@@ -720,7 +453,7 @@ fn compile_returning_plan_impl(
 ) -> Result<(Vec<u8>, Option<crate::wrga::WrgaPlan>), CodegenError> {
     let mut compiler = Compiler::new(interner, type_map, options)?;
     compiler.profile_capture_slot = capture_slot;
-    install_per_compile_program_facts(&mut compiler, ast, interner, type_map)?;
+    install_per_compile_program_facts(&mut compiler, ast, interner)?;
 
     // Milestone A: log the entry module's decorators so the CLI can reconcile
     // every requested surface against the disposition log after the compile.
@@ -761,16 +494,6 @@ fn compile_returning_plan_impl(
     // Same non-WGGO blocker-sidestep posture as the prune pass.
     let moe_raised = crate::cpdt_moe_capacity::run_moe_capacity_pass(&mut compiler);
     crate::cpdt_moe_capacity::record_moe_disposition(&compiler, moe_pruned + moe_raised);
-    populate_calibration_retention_from_ast_if_unset(&mut compiler, ast, interner)?;
-    // Task 4: declare the calibration retention arena BEFORE method-body
-    // codegen.  The pipe-site splice in `try_emit_retention_splice` early-
-    // returns when `retention_arena_data_id` is `None`, so emitting the
-    // arena later (after `compile_user_functions`) made every splice site
-    // silently no-op.  No-op when `calibration_retention` is `None`, so
-    // shipped binaries are unaffected.
-    compiler.emit_retention_arena()?;
-    // Task 10: backward (WGGO grad) sibling arena — spec §7.2 ordering invariant #2.
-    compiler.emit_grad_retention_arena()?;
     compiler.declare_runtime_functions()?;
     compiler.declare_user_functions(&ast.stmts)?;
     // M39b: Apply vmap AST transforms and register batched function variants
@@ -928,7 +651,7 @@ fn compile_standalone_best_effort_plan(
         Err(e) => return (Err(e), None),
     };
     if let Err(e) =
-        install_per_compile_program_facts(&mut compiler, ast, interner, type_map)
+        install_per_compile_program_facts(&mut compiler, ast, interner)
     {
         return (Err(e), None);
     }
@@ -948,12 +671,6 @@ fn compile_standalone_best_effort_plan(
         compiler.collect_module_consts(&ast.stmts)?;
         compiler.collect_structs(&ast.stmts)?;
         compiler.collect_models(&ast.stmts)?;
-        populate_calibration_retention_from_ast_if_unset(&mut compiler, ast, interner)?;
-        // Task 4: declare the calibration retention arena BEFORE method-body
-        // codegen — see `compile_returning_plan` for the full rationale.
-        compiler.emit_retention_arena()?;
-        // Task 10: backward (WGGO grad) sibling arena — spec §7.2 ordering invariant #2.
-        compiler.emit_grad_retention_arena()?;
         compiler.declare_runtime_functions()?;
         compiler.declare_user_functions(&ast.stmts)?;
         let vmap_results = compiler.apply_vmap_transforms(ast);
@@ -992,7 +709,7 @@ pub fn compile_test(
     options: &crate::CompileOptions,
 ) -> Result<(Vec<u8>, Vec<String>), CodegenError> {
     let mut compiler = Compiler::new(interner, type_map, options)?;
-    install_per_compile_program_facts(&mut compiler, ast, interner, type_map)?;
+    install_per_compile_program_facts(&mut compiler, ast, interner)?;
     compiler.dump_ir = dump_ir;
     compiler.intern_string("")?;
     compiler.collect_strings(&ast.stmts)?;
@@ -1000,15 +717,6 @@ pub fn compile_test(
     compiler.collect_module_consts(&ast.stmts)?;
     compiler.collect_structs(&ast.stmts)?;
     compiler.collect_models(&ast.stmts)?;
-    populate_calibration_retention_from_ast_if_unset(&mut compiler, ast, interner)?;
-    // Task 4: declare the calibration retention arena BEFORE method-body
-    // codegen — parity with all other entry points.  `compile_test` compiles
-    // `@test` functions; a `@test` body that calls a model.forward with a
-    // pipe site would otherwise no-op the splice if the caller set
-    // `calibration_retention` on CompileOptions.
-    compiler.emit_retention_arena()?;
-    // Task 10: backward (WGGO grad) sibling arena — spec §7.2 ordering invariant #2.
-    compiler.emit_grad_retention_arena()?;
     compiler.declare_runtime_functions()?;
     compiler.declare_user_functions(&ast.stmts)?;
     // M39b: Apply vmap AST transforms and register batched function variants
@@ -1196,7 +904,7 @@ pub fn compile_module_with_imports_best_effort_plans(
         Err(e) => return (Err(e), None, None),
     };
     if let Err(e) =
-        install_per_compile_program_facts(&mut compiler, ast, interner, type_map)
+        install_per_compile_program_facts(&mut compiler, ast, interner)
     {
         return (Err(e), None, None);
     }
@@ -1233,12 +941,6 @@ pub fn compile_module_with_imports_best_effort_plans(
         compiler.collect_module_consts(&ast.stmts)?;
         compiler.collect_structs(&ast.stmts)?;
         compiler.collect_models(&ast.stmts)?;
-        populate_calibration_retention_from_ast_if_unset(&mut compiler, ast, interner)?;
-        // Task 4: declare the calibration retention arena BEFORE method-body
-        // codegen — see `compile_returning_plan` for the full rationale.
-        compiler.emit_retention_arena()?;
-        // Task 10: backward (WGGO grad) sibling arena — spec §7.2 ordering invariant #2.
-        compiler.emit_grad_retention_arena()?;
         compiler.declare_runtime_functions()?;
         compiler.declare_imported_functions(imported_fns)?;
         compiler.declare_user_functions_with_linkage(&ast.stmts, Linkage::Export)?;
@@ -1400,7 +1102,7 @@ fn compile_entry_impl(
     ir_capture: Option<crate::ir_capture::IrCaptureSlot>,
 ) -> Result<(Vec<u8>, Option<crate::wrga::WrgaPlan>), CodegenError> {
     let mut compiler = Compiler::new(interner, type_map, options)?;
-    install_per_compile_program_facts(&mut compiler, ast, interner, type_map)?;
+    install_per_compile_program_facts(&mut compiler, ast, interner)?;
     compiler.dump_ir = dump_ir;
     compiler.ir_capture = ir_capture;
 
@@ -1542,13 +1244,6 @@ fn compile_entry_impl(
     let moe_pruned = crate::cpdt_expert_prune::run_moe_prune_pass(&mut compiler);
     let moe_raised = crate::cpdt_moe_capacity::run_moe_capacity_pass(&mut compiler);
     crate::cpdt_moe_capacity::record_moe_disposition(&compiler, moe_pruned + moe_raised);
-
-    populate_calibration_retention_from_ast_if_unset(&mut compiler, ast, interner)?;
-    // Task 4: declare the calibration retention arena BEFORE method-body
-    // codegen — see `compile_returning_plan` for the full rationale.
-    compiler.emit_retention_arena()?;
-    // Task 10: backward (WGGO grad) sibling arena — spec §7.2 ordering invariant #2.
-    compiler.emit_grad_retention_arena()?;
     compiler.declare_runtime_functions()?;
     compiler.declare_imported_functions(imported_fns)?;
     compiler.declare_user_functions_with_linkage(&ast.stmts, Linkage::Export)?;
@@ -1586,124 +1281,4 @@ fn compile_entry_impl(
     write_manifest_if_needed(&mut compiler, options);
     let bytes = compiler.finalize()?;
     Ok((bytes, plan))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use nsl_lexer::Interner;
-
-    fn parse_module(source: &str) -> (nsl_ast::Module, Interner) {
-        let mut interner = Interner::new();
-        let (tokens, lex_diags) =
-            nsl_lexer::tokenize(source, nsl_errors::FileId(0), &mut interner);
-        assert!(
-            lex_diags
-                .iter()
-                .all(|d| !matches!(d.level, nsl_errors::Level::Error)),
-            "fixture must lex cleanly: {lex_diags:?}"
-        );
-        let parsed = nsl_parser::parse(&tokens, &mut interner);
-        assert!(
-            parsed
-                .diagnostics
-                .iter()
-                .all(|d| !matches!(d.level, nsl_errors::Level::Error)),
-            "fixture must parse cleanly: {:?}",
-            parsed.diagnostics
-        );
-        (parsed.module, interner)
-    }
-
-    #[test]
-    fn entry_point_populates_calibration_grad_retention_from_ast() {
-        let source = include_str!("../../../../tests/fixtures/wggo_attention_mlp.nsl");
-        let opts = crate::CompileOptions::default();
-        let (ast, interner) = parse_module(source);
-        let resolved_opts = run_pre_scan_phase(&ast, &interner, opts);
-        let targets = resolved_opts
-            .calibration.grad_retention
-            .expect("@wggo_target decorators should populate calibration_grad_retention");
-        assert!(
-            !targets.is_empty(),
-            "@wggo_target decorators should populate the field"
-        );
-        assert_eq!(targets[0].class_name, "TinyAttn");
-        assert_eq!(targets[0].layer_key, "m");
-    }
-
-    #[test]
-    fn run_pre_scan_phase_does_not_overwrite_existing_grad_retention() {
-        let source = include_str!("../../../../tests/fixtures/wggo_attention_mlp.nsl");
-        let (ast, interner) = parse_module(source);
-        // Pre-populate with a sentinel empty vec to verify idempotency.
-        let mut opts = crate::CompileOptions::default();
-        opts.calibration.grad_retention = Some(Vec::new());
-        let resolved_opts = run_pre_scan_phase(&ast, &interner, opts);
-        // Must remain the caller-supplied empty vec, not the discovered targets.
-        assert_eq!(
-            resolved_opts.calibration.grad_retention,
-            Some(Vec::new()),
-            "run_pre_scan_phase must not overwrite a pre-populated field"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // §5.7 auto-mode soft-fallback tests
-    // -----------------------------------------------------------------------
-
-    /// §5.4 condition: no @wggo_target decorators → Auto demotes to Magnitude.
-    #[test]
-    fn auto_mode_demotes_to_magnitude_when_no_decorators_in_ast() {
-        // Plain model with no @wggo_target decorators.
-        let source =
-            "model NoAttn:\n    weight: Tensor = zeros([4, 4])\n\nfn main():\n    let m = NoAttn()\n";
-        let mut opts = crate::CompileOptions::default();
-        opts.wggo.importance = crate::WggoImportance::Auto;
-        // No calibration_data, no decorators.
-        let (ast, interner) = parse_module(source);
-        let resolved = run_pre_scan_phase(&ast, &interner, opts);
-        assert_eq!(
-            resolved.wggo.importance,
-            crate::WggoImportance::Magnitude,
-            "§5.7: Auto must demote to Magnitude when no @wggo_target decorators are present"
-        );
-    }
-
-    /// §5.6 condition: decorators present + model reachable, but no calibration data
-    /// → Auto demotes to Magnitude.
-    #[test]
-    fn auto_mode_demotes_to_magnitude_when_no_calibration_data() {
-        // Fixture has @wggo_target + a main() that instantiates the decorated model.
-        let source = include_str!("../../../../tests/fixtures/wggo_attention_mlp.nsl");
-        let mut opts = crate::CompileOptions::default();
-        opts.wggo.importance = crate::WggoImportance::Auto;
-        // calibration_data is None (default) — §5.6 fires.
-        let (ast, interner) = parse_module(source);
-        let resolved = run_pre_scan_phase(&ast, &interner, opts);
-        assert_eq!(
-            resolved.wggo.importance,
-            crate::WggoImportance::Magnitude,
-            "§5.7: Auto must demote to Magnitude when calibration data is absent"
-        );
-    }
-
-    /// When wggo_importance is NOT Auto the fallback note must not fire
-    /// (Grad and Magnitude modes are unaffected).
-    #[test]
-    fn non_auto_modes_are_not_demoted_by_fallback_note() {
-        let source =
-            "model NoAttn:\n    weight: Tensor = zeros([4, 4])\n\nfn main():\n    let m = NoAttn()\n";
-        let (ast, interner) = parse_module(source);
-
-        for importance in [crate::WggoImportance::Grad, crate::WggoImportance::Magnitude] {
-            let mut opts = crate::CompileOptions::default();
-            opts.wggo.importance = importance;
-            let resolved = run_pre_scan_phase(&ast, &interner, opts);
-            assert_eq!(
-                resolved.wggo.importance, importance,
-                "§5.7 fallback must not alter non-Auto mode {importance:?}"
-            );
-        }
-    }
 }

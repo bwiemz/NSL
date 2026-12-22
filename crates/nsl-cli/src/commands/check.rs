@@ -308,8 +308,6 @@ pub(crate) fn dispatch(args: crate::args::CheckArgs) {
                     // `extractor.wengert_list()`). Without this the
                     // tape-AD path bypasses CSHA entirely.
                     opts.source_ad = true;
-                    // Suppress unrelated noise: no calibration data.
-                    opts.calibration.data = None;
                     // Drive the same compile entry the `nsl build` path
                     // uses (`compile_returning_plan`) so top-level
                     // `train(...)` blocks reach `compile_train_block`

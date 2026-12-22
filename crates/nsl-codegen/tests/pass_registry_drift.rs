@@ -637,7 +637,6 @@ const NOT_A_PASS: &[(&str, &str)] = &[
     ("c_export_table", "C ABI export table"),
     ("c_header", "C header emission"),
     ("c_wrapper", "C wrapper emission"),
-    ("calibration", "calibration harness feeding WGGO importance scores"),
     ("compiler", "the driver itself"),
     ("context_parallel", "M34 @context_parallel - a parallelism feature, not an IR pass"),
     ("context", "compilation context types"),
@@ -1097,9 +1096,8 @@ fn every_pass_trace_record_names_a_registered_pass() {
 /// establish it with `pass_trace::enter_phase`.
 ///
 /// The first attempt scoped phases at each CALL SITE, which left 16 of 26
-/// sites unscoped — `nsl check --training-report`, `--standalone`,
-/// `compile_and_calibrate` and the calibration sub-compile all recorded
-/// passes with no phase, while the commit claimed the set was complete.
+/// sites unscoped — `nsl check --training-report` and `--standalone` among
+/// them — while the commit claimed the set was complete.
 /// Scoping at the CALLEE fixes that by construction, and this gate is what
 /// keeps it fixed: a new phase-owning function, or a deleted scope, fails
 /// here rather than being discovered by backtrace months later.

@@ -505,23 +505,7 @@ impl Compiler<'_> {
         // single choke point every entry point funnels through, which is what
         // makes the ordering guarantee structural rather than per-call-site.
         //
-        // Calibrated importance exception: a plan solved here needs the
-        // calibration sidecar to score with `importance != Magnitude`. The
-        // `compile_and_calibrate` wrapper now fires the calibration harness
-        // ahead of this call, so the sidecar is present and the pre-pass plans
-        // under the same calibrated scorer the in-place planner uses. But any
-        // entry point that never runs the harness leaves the sidecar `None`;
-        // there `wggo_prepass_deferred_pending_sidecar` returns true and we
-        // defer, keeping planning in-place exactly as before this restructure
-        // (planning under a degraded scorer would diverge from the in-place
-        // planner and its pre-plan would be fingerprint-rejected anyway).
-        // Packing honesty signal for the plan's constraint defaults —
-        // computed BEFORE the pre-pass deferral gate (it is AST-only and
-        // independent of the calibration sidecar): the in-place planning
-        // fallback reads it even when the pre-pass defers, so computing it
-        // only on the non-deferred arm made a calibration-deferred build
-        // plan packing_mode=0 for a genuinely packed module (review
-        // finding).
+        // Packing honesty signal for the plan's constraint defaults.
         //
         // The signal is what this module itself declares: a packed dataset,
         // or a masked attention call in its own statements. It used to also
@@ -551,25 +535,10 @@ impl Compiler<'_> {
         // EXTRACTED training graph (actually-reached ops) in
         // `wggo_prepass::build_preplan`, which is also the only context where
         // the verdict that consumes it can fire.
-        let deferred =
-            crate::wggo_prepass::wggo_prepass_deferred_pending_sidecar(&self.compile_options);
-        if deferred {
-            // Note only when planning would otherwise happen: `--wggo off`
-            // arrives as Some("off"), so `mode.is_some()` is NOT "enabled"
-            // (review finding — the off mode must stay chatter-free).
-            if crate::wggo_prepass::wggo_mode_enabled(&self.compile_options) {
-                nsl_log::nsl_log!(INFO, "wggo", 
-                    "[wggo] pre-pass deferred: calibrated importance scoring requested but \
-                     its calibration sidecar is not yet available; planning stays in-place \
-                     (kernel admission unplanned)"
-                );
-            }
-        } else {
-            // Into a local first: `run` takes `&mut self`, so publishing
-            // inline would borrow `self.bus` mutably while `self` already is.
-            let preplans = crate::wggo_prepass::run(self, stmts)?;
-            self.bus.publish_wggo_preplans(preplans);
-        }
+        // Into a local first: `run` takes `&mut self`, so publishing inline
+        // would borrow `self.bus` mutably while `self` already is.
+        let preplans = crate::wggo_prepass::run(self, stmts)?;
+        self.bus.publish_wggo_preplans(preplans);
 
         for stmt in stmts {
             let decorators = match &stmt.kind {

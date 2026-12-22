@@ -82,7 +82,6 @@ pub static KNOWN_DECORATORS: &[KnownDecorator] = &[
     k("trace_breakpoint", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("tree_mask", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("vmap", "crates/nsl-semantic/src/checker/stmt.rs"),
-    k("wggo_target", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("wrga", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("quantize", "crates/nsl-semantic/src/checker/stmt.rs"),
     // --- validated in nsl-semantic/src/checker/model.rs ---
@@ -208,6 +207,17 @@ pub static UNIMPLEMENTED_DECORATORS: &[(&str, &str)] = &[
         "@layout was removed with general sparse tensors (M50): its validator \
          was never dispatched, so the decorator had no effect; the code is \
          preserved at tag `attic/sparse-tensors-2026-11`. Remove the decorator",
+    ),
+    // ---- removed with the calibration harness (2026-12) --------------
+    (
+        // It named the attention projections whose gradients the calibration
+        // harness would sample, and no command ran the harness.
+        "wggo_target",
+        "@wggo_target was removed with the calibration harness: it marked the \
+         attention layers whose gradients that harness would sample, and no \
+         `nsl` command ever ran it, so the decorator had no effect. Head \
+         importance comes from the weights file given to `--wggo-weights`. \
+         Remove the decorator",
     ),
     // ---- removed in the Phase 0.6 scope freeze -----------------------
     (
