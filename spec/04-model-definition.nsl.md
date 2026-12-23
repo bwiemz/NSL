@@ -378,8 +378,8 @@ model.layers[9..12].to(cuda(3))
 
 1. **`model` keyword vs classes**: A dedicated `model` keyword means models aren't general-purpose
    objects — you can't inherit from arbitrary classes or mix in unrelated behavior. This is
-   intentional: it keeps models serializable, inspectable, and optimizable. For general-purpose
-   OOP, NSL has `struct` and `trait`.
+   intentional: it keeps models serializable, inspectable, and optimizable. For plain
+   data, NSL has `struct` and `enum`.
 
 2. **Layer list syntax**: `list<TransformerBlock>` with a comprehension is convenient but means
    all layers share constructor arguments. For heterogeneous layer stacks, users must construct

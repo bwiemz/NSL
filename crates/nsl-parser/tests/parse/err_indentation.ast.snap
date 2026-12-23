@@ -15,8 +15,6 @@ Module {
             kind: FnDef(
                 FnDef {
                     name: `f`,
-                    type_params: [],
-                    effect_params: [],
                     params: [
                         Param {
                             name: `x`,
@@ -37,7 +35,6 @@ Module {
                             span: 3:17-3:20,
                         },
                     ),
-                    return_effect: None,
                     body: Block {
                         stmts: [
                             Stmt {
@@ -133,7 +130,6 @@ Module {
                         ],
                         span: 4:1-10:1,
                     },
-                    is_async: false,
                     span: 3:1-10:1,
                 },
             ),

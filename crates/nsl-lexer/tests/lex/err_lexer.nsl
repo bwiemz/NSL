@@ -10,3 +10,4 @@ fn h():
         let deep = 1
     let shallow = 2
 let z = 3
+let j = a\b

@@ -498,30 +498,8 @@ fn e2e_triple_quoted_fstring() {
 }
 
 #[test]
-fn e2e_tokenizer_dataset_defs_valid() {
-    assert_output_matches("m5_tokenizer_dataset_valid");
-}
-
-#[test]
-fn e2e_tokenizer_validation_error() {
-    let root = workspace_root();
-    let example_path = root.join("examples/m5_tokenizer_validation_error.nsl");
-    let output = nested_cargo::command()
-        .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
-        .arg(&example_path)
-        .current_dir(&root)
-        .output()
-        .expect("failed to execute nsl run");
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(
-        !output.status.success(),
-        "Expected compile error for m5_tokenizer_validation_error, but it succeeded"
-    );
-    assert!(
-        stderr.contains("padding.side") || stderr.contains("left, right"),
-        "Expected tokenizer validation error in stderr, got: {}",
-        stderr
-    );
+fn e2e_dataset_def_valid() {
+    assert_output_matches("m5_dataset_valid");
 }
 
 #[test]
@@ -542,96 +520,6 @@ fn e2e_dataset_validation_error() {
     assert!(
         stderr.contains("unknown dataset field 'unexpected'"),
         "Expected dataset validation error in stderr, got: {}",
-        stderr
-    );
-}
-
-#[test]
-fn e2e_user_defined_generic_instantiation_check() {
-    let root = workspace_root();
-    let example_path = root.join("examples/m5_generic_instantiation_check.nsl");
-    let output = nested_cargo::command()
-        .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "check"])
-        .arg(&example_path)
-        .current_dir(&root)
-        .output()
-        .expect("failed to execute nsl check");
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(
-        output.status.success(),
-        "Expected generic instantiation check to succeed, but it failed: {}",
-        stderr
-    );
-    assert!(
-        !stderr.contains("undefined type") && !stderr.contains("wrong number of type arguments"),
-        "Unexpected generic-instantiation diagnostics: {}",
-        stderr
-    );
-}
-
-#[test]
-fn e2e_user_defined_generic_instantiation_arity_error() {
-    let root = workspace_root();
-    let example_path = root.join("examples/m5_generic_instantiation_arity_error.nsl");
-    let output = nested_cargo::command()
-        .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "check"])
-        .arg(&example_path)
-        .current_dir(&root)
-        .output()
-        .expect("failed to execute nsl check");
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(
-        !output.status.success(),
-        "Expected generic-instantiation arity check to fail, but it succeeded"
-    );
-    assert!(
-        stderr.contains("Box expects 1 type argument(s), got 2"),
-        "Expected generic-instantiation arity error in stderr, got: {}",
-        stderr
-    );
-}
-
-#[test]
-fn e2e_trait_definition_check() {
-    let root = workspace_root();
-    let example_path = root.join("examples/m5_trait_definition_check.nsl");
-    let output = nested_cargo::command()
-        .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "check"])
-        .arg(&example_path)
-        .current_dir(&root)
-        .output()
-        .expect("failed to execute nsl check");
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(
-        output.status.success(),
-        "Expected trait-definition check to succeed, but it failed: {}",
-        stderr
-    );
-    assert!(
-        !stderr.contains("duplicate trait method") && !stderr.contains("bound must reference a trait"),
-        "Unexpected trait-definition diagnostics: {}",
-        stderr
-    );
-}
-
-#[test]
-fn e2e_trait_definition_error() {
-    let root = workspace_root();
-    let example_path = root.join("examples/m5_trait_definition_error.nsl");
-    let output = nested_cargo::command()
-        .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "check"])
-        .arg(&example_path)
-        .current_dir(&root)
-        .output()
-        .expect("failed to execute nsl check");
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(
-        !output.status.success(),
-        "Expected trait-definition check to fail, but it succeeded"
-    );
-    assert!(
-        stderr.contains("type parameter 'T' bound must reference a trait"),
-        "Expected trait-bound validation error in stderr, got: {}",
         stderr
     );
 }
@@ -1098,11 +986,6 @@ fn e2e_m30_tp_basic() {
 }
 
 #[test]
-fn e2e_m30_shard_validation() {
-    assert_output_matches("m30_shard_validation");
-}
-
-#[test]
 fn e2e_m30_gqa_replication() {
     assert_output_matches("m30_gqa_replication");
 }
@@ -1119,11 +1002,6 @@ fn e2e_m31_epilogue_fusion() {
 #[test]
 fn e2e_m31_reduction_fusion() {
     assert_output_matches("m31_reduction_fusion");
-}
-
-#[test]
-fn e2e_m31_fuse_graph() {
-    assert_output_matches("m31_fuse_graph");
 }
 
 // ---------------------------------------------------------------------------
@@ -1291,63 +1169,6 @@ fn e2e_m35_fp8_validation_error() {
 #[test]
 fn e2e_m36_slab_basic() {
     assert_output_matches("m36_slab_basic");
-}
-
-// ---------------------------------------------------------------------------
-// M37: Compile-Time Roofline & Cost Model
-// ---------------------------------------------------------------------------
-
-#[test]
-fn e2e_m37_perf_budget_validation_error() {
-    let root = workspace_root();
-    let example_path = root.join("examples/m37_perf_budget_error.nsl");
-    let output = nested_cargo::command()
-        .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
-        .arg(&example_path)
-        .current_dir(&root)
-        .output()
-        .expect("failed to execute nsl run");
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(
-        !output.status.success(),
-        "Expected compile error for m37_perf_budget_error, but it succeeded"
-    );
-    assert!(
-        stderr.contains("perf_budget") || stderr.contains("unknown argument"),
-        "Expected perf_budget validation error in stderr, got: {}",
-        stderr
-    );
-}
-
-// ---------------------------------------------------------------------------
-// M38a: Linear Types Semantics
-// ---------------------------------------------------------------------------
-
-#[test]
-fn e2e_m38_shared_basic() {
-    assert_output_matches("m38_shared_basic");
-}
-
-#[test]
-fn e2e_m38_shared_validation_error() {
-    let root = workspace_root();
-    let example_path = root.join("examples/m38_shared_validation_error.nsl");
-    let output = nested_cargo::command()
-        .args(["run", "-q", "-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "run"])
-        .arg(&example_path)
-        .current_dir(&root)
-        .output()
-        .expect("failed to execute nsl run");
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(
-        !output.status.success(),
-        "Expected compile error for m38_shared_validation_error, but it succeeded"
-    );
-    assert!(
-        stderr.contains("shared") || stderr.contains("let-binding"),
-        "Expected @shared validation error in stderr, got: {}",
-        stderr
-    );
 }
 
 // ---------------------------------------------------------------------------

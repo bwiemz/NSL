@@ -49,9 +49,6 @@ pub(crate) fn field_kind_of_annotation(
             "list" | "List" | "dict" | "Dict" => FieldKind::Scalar,
             _ => FieldKind::Nested,
         },
-        TypeExprKind::Union(members) => most_tensor_like(
-            members.iter().map(|m| field_kind_of_annotation(m, resolve)),
-        ),
         TypeExprKind::Tuple(_) | TypeExprKind::Function { .. } => FieldKind::Scalar,
     }
 }
@@ -63,20 +60,10 @@ pub(crate) fn field_kind_of_type(ty: &Type) -> FieldKind {
         Type::Buffer { .. } => FieldKind::Buffer,
         Type::Model { .. } | Type::Struct { .. } | Type::FixedModelArray { .. } => FieldKind::Nested,
         Type::Borrow(inner) | Type::Optional(inner) => field_kind_of_type(inner),
-        Type::Union(members) => most_tensor_like(members.iter().map(field_kind_of_type)),
         // Undetermined: as before kinds, a pointer-sized slot is a tensor.
-        Type::Unknown | Type::Error | Type::TypeVar(_) => FieldKind::Tensor,
+        Type::Unknown | Type::Error => FieldKind::Tensor,
         _ => FieldKind::Scalar,
     }
-}
-
-/// A union's kind: a tensor if any member can be one.
-fn most_tensor_like(kinds: impl Iterator<Item = FieldKind>) -> FieldKind {
-    let kinds: Vec<FieldKind> = kinds.collect();
-    [FieldKind::Tensor, FieldKind::Buffer, FieldKind::Nested]
-        .into_iter()
-        .find(|k| kinds.contains(k))
-        .unwrap_or(FieldKind::Scalar)
 }
 
 /// The scalar type names `nsl_semantic::resolve` resolves without a scope
@@ -297,19 +284,6 @@ impl Compiler<'_> {
                 Ok(())
             }
             ExprKind::Lambda { body, .. } => self.collect_strings_in_expr(body),
-            ExprKind::MatchExpr { subject, arms } => {
-                self.collect_strings_in_expr(subject)?;
-                for arm in arms {
-                    // Collect strings in pattern literals
-                    if let nsl_ast::pattern::PatternKind::Literal(lit) = &arm.pattern.kind {
-                        self.collect_strings_in_expr(lit)?;
-                    }
-                    for s in &arm.body.stmts {
-                        self.collect_strings_in_stmt(s)?;
-                    }
-                }
-                Ok(())
-            }
             ExprKind::Range { start, end, .. } => {
                 if let Some(s) = start {
                     self.collect_strings_in_expr(s)?;
@@ -697,7 +671,7 @@ impl Compiler<'_> {
                     }
                 }
 
-                // Check for @shard decorators on members
+                // Check for layer decorators on members
                 for member in &md.members {
                     if let nsl_ast::decl::ModelMember::LayerDecl {
                         name: field_sym,
@@ -706,18 +680,6 @@ impl Compiler<'_> {
                     } = member
                     {
                         for deco in decorators {
-                            // M30: @shard decorator extraction
-                            if deco.name.len() == 1 && self.resolve_sym(deco.name[0]) == "shard"
-                                && let Some(info) = crate::tensor_parallel::extract_shard_decorator(
-                                    std::slice::from_ref(deco),
-                                    &|sym| self.resolve_sym(sym),
-                                )
-                            {
-                                let model_name = self.resolve_sym(md.name).to_string();
-                                let layer_name_str = self.resolve_sym(*field_sym).to_string();
-                                let layer_key = format!("{}.{}", model_name, layer_name_str);
-                                self.features.shard_configs.insert(layer_key, info);
-                            }
                             // M32: @moe decorator extraction (+ v2.4 activation parse).
                             // Errors out of extract_moe_decorator are
                             // INVALID-VALUE-FATAL (e.g. `@moe(activation="gleu")`):

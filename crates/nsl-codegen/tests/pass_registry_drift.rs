@@ -741,7 +741,6 @@ const NOT_A_PASS: &[(&str, &str)] = &[
          admission, applied=>published, tape staleness, dependency order) \
          lives in pass_manager, not here",
     ),
-    ("tensor_parallel", "tensor-parallel sharding"),
     ("test_helpers", "test-only helpers"),
     (
         "tied_embed_fusion",

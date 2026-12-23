@@ -78,11 +78,6 @@ impl<'a> Cursor<'a> {
         &self.source[self.pos..]
     }
 
-    /// Check if remaining source starts with a string.
-    pub fn starts_with(&self, s: &str) -> bool {
-        self.remaining().starts_with(s)
-    }
-
     /// Skip `n` bytes forward.
     pub fn skip_bytes(&mut self, n: usize) {
         self.pos = (self.pos + n).min(self.source.len());

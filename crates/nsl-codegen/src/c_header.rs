@@ -605,8 +605,6 @@ mod tests {
 
         let fn_def = FnDef {
             name: fn_name_sym,
-            type_params: vec![],
-            effect_params: vec![],
             params: vec![Param {
                 name: x_sym,
                 type_ann: Some(param_ty),
@@ -615,12 +613,10 @@ mod tests {
                 span: Span::dummy(),
             }],
             return_type: Some(ret_ty),
-            return_effect: None,
             body: nsl_ast::stmt::Block {
                 stmts: vec![],
                 span: Span::dummy(),
             },
-            is_async: false,
             span: Span::dummy(),
         };
 

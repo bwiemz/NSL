@@ -83,10 +83,10 @@ Symbolic dimension tracking; bounded syntax (`SeqLen < 4096`); runtime dimension
 `serve` block frontend; chunked prefill with `RaggedBatchBuilder`; preemption manager (swap/recompute).
 
 ### M30 -- Tensor parallelism + NCCL (Shipped v0.2, 2026-03-15)
-`@shard` decorator; SPMD process launcher; all-reduce/all-gather/broadcast FFI; weight shard copy.
+SPMD process launcher; all-reduce/all-gather/broadcast FFI; weight shard copy. The `@shard` decorator never split a layer and is refused.
 
 ### M31 -- Graph-level operator fusion (Shipped v0.2, 2026-03-15)
-`FusionGraph` DAG; epilogue fusion (matmul+bias+activation); reduction fusion (softmax, layernorm, rmsnorm); `@fuse_graph`.
+`FusionGraph` DAG; epilogue fusion (matmul+bias+activation); reduction fusion (softmax, layernorm, rmsnorm). `@fuse_graph` had no reader and is refused; fusion does not depend on it.
 
 ### M32 -- Mixture of Experts (Shipped v0.3, 2026-03-17)
 `@moe` annotation; top-k gating; capacity routing; auxiliary load-balancing loss.
@@ -107,7 +107,7 @@ Compile-time tensor liveness analysis; slab allocator for static memory budgets.
 Per-op FLOP/byte analysis; roofline chart output; bandwidth-bound vs compute-bound classification.
 
 ### M38a -- Linear types semantics (Shipped v0.3, 2026-03-17)
-Ownership checker behind a feature flag; `@shared` annotation; stdlib rewritten to be ownership-correct from day one.
+Ownership checker behind a feature flag; stdlib rewritten to be ownership-correct from day one.
 
 ### M38b -- Linear types codegen (Shipped v0.7, 2026-03-18)
 Ownership decisions lowered to codegen; tensor lifetime proofs emitted; safety rules stabilized over v0.3-v0.6.
@@ -149,7 +149,7 @@ Symbolic dimension solver; equality, divisibility, and range proofs at compile t
 `NslSparseTensor`; COO/CSR/CSC/BSR format dispatch; sparse-dense matmul routing. Removed in 2026-11 (preserved at tag `attic/sparse-tensors-2026-11`): nothing could construct a sparse value, so none of it was reachable from NSL.
 
 ### M51 -- Effect system (Shipped v0.8, 2026-03-18)
-Effect annotations on functions; pure/stateful/io effect tracking; required by M46 determinism proofs and M49 shape algebra.
+`@pure` and `@deterministic` on functions; io/random/mutation/communication effects inferred through the call graph; required by M46 determinism proofs and M49 shape algebra.
 
 ### M52 -- Weight-aware compilation (In flight, Phase 10)
 Compiles model weights into the binary as compile-time constants; constant folding over weight tensors; CPDT Phase 1 shipped 2026-04-21, Phase 2 measurement-triggered. Design: [`2026-03-19-m52-m62-roadmap-design.md`](../plans/2026-03-19-m52-m62-roadmap-design.md).

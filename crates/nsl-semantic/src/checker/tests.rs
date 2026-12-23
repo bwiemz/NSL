@@ -22,81 +22,6 @@ fn check_source_all(src: &str) -> Vec<Diagnostic> {
 }
 
 // -----------------------------------------------------------------------
-// @fuse_graph tests
-// -----------------------------------------------------------------------
-
-#[test]
-fn test_fuse_graph_decorator_valid_on_fn() {
-    // @fuse_graph on a function should produce no fuse_graph-related error
-    let src = "@fuse_graph\nfn my_fn(x: Tensor<[4], f32>) -> Tensor<[4], f32>:\n    return x\n";
-    let diags = check_source(src);
-    let fuse_graph_errs: Vec<_> = diags
-        .iter()
-        .filter(|d| format!("{:?}", d).contains("fuse_graph"))
-        .collect();
-    assert!(
-        fuse_graph_errs.is_empty(),
-        "@fuse_graph on fn should be valid, got: {:?}",
-        fuse_graph_errs
-    );
-}
-
-#[test]
-fn test_fuse_graph_decorator_invalid_on_model() {
-    let src = "@fuse_graph\nmodel MyModel:\n    let x: Tensor<[4], f32>\n";
-    let diags = check_source(src);
-    assert!(
-        diags.iter().any(|d| format!("{:?}", d).contains("fuse_graph")),
-        "@fuse_graph on model should produce a fuse_graph diagnostic, got: {:?}",
-        diags
-    );
-}
-
-#[test]
-fn test_fuse_graph_and_fuse_conflict() {
-    let src =
-        "@fuse\n@fuse_graph\nfn my_fn(x: Tensor<[4], f32>) -> Tensor<[4], f32>:\n    return x\n";
-    let diags = check_source(src);
-    assert!(
-        diags.iter().any(|d| format!("{:?}", d).contains("cannot")),
-        "@fuse + @fuse_graph should produce a 'cannot' conflict diagnostic, got: {:?}",
-        diags
-    );
-}
-
-// -----------------------------------------------------------------------
-// @no_fuse tests
-// -----------------------------------------------------------------------
-
-#[test]
-fn test_no_fuse_valid_on_let() {
-    // @no_fuse on a let-binding should produce no no_fuse-related error
-    let src =
-        "@fuse_graph\nfn f(x: Tensor<[4], f32>) -> Tensor<[4], f32>:\n    @no_fuse\n    let y = x\n    return y\n";
-    let diags = check_source(src);
-    let no_fuse_errs: Vec<_> = diags
-        .iter()
-        .filter(|d| format!("{:?}", d).contains("no_fuse"))
-        .collect();
-    assert!(
-        no_fuse_errs.is_empty(),
-        "@no_fuse on let should be valid, got: {:?}",
-        no_fuse_errs
-    );
-}
-
-#[test]
-fn test_no_fuse_invalid_on_fn() {
-    let src = "@no_fuse\nfn f(x: Tensor<[4], f32>) -> Tensor<[4], f32>:\n    return x\n";
-    let diags = check_source(src);
-    assert!(
-        diags.iter().any(|d| format!("{:?}", d).contains("no_fuse")),
-        "@no_fuse on fn should produce a no_fuse diagnostic, got: {:?}",
-        diags
-    );
-}
-
-// -----------------------------------------------------------------------
 // Immutable borrow (&T) tests — Tasks 1-4
 // -----------------------------------------------------------------------
 
@@ -579,24 +504,8 @@ fn call_multiple(x: &Tensor<[4], f32>) -> float:
 }
 
 #[test]
-fn test_tokenizer_dataset_defs_validate_cleanly() {
+fn test_dataset_def_validates_cleanly() {
     let src = r#"
-tokenizer demo_tokenizer(algorithm=bpe, vocab_size=1024):
-    special_tokens:
-        pad = "<pad>"
-        eos = "<eos>"
-
-    normalize: nfkc, lowercase
-    pre_tokenize: whitespace, byte_fallback
-
-    padding:
-        side = left
-        pad_to = longest
-
-    truncation:
-        max_length = 128
-        strategy = longest_first
-
 dataset train_data("demo"):
     packing = true
     max_sequence_length = 128
@@ -608,31 +517,13 @@ dataset train_data("demo"):
         .iter()
         .filter(|d| {
             let s = format!("{:?}", d);
-            s.contains("tokenizer") || s.contains("dataset") || s.contains("padding")
+            s.contains("dataset")
         })
         .collect();
     assert!(
         relevant.is_empty(),
-        "expected tokenizer/dataset validation to pass cleanly, got: {:?}",
+        "expected dataset validation to pass cleanly, got: {:?}",
         relevant
-    );
-}
-
-#[test]
-fn test_tokenizer_invalid_padding_side_reports_error() {
-    let src = r#"
-tokenizer bad_tokenizer(algorithm=bpe, vocab_size=128):
-    padding:
-        side = center
-"#;
-    let diags = check_source(src);
-    assert!(
-        diags.iter().any(|d| {
-            let s = format!("{:?}", d);
-            s.contains("padding.side") || s.contains("left, right")
-        }),
-        "expected tokenizer padding validation error, got: {:?}",
-        diags
     );
 }
 
@@ -649,26 +540,6 @@ dataset bad_data("demo"):
             .iter()
             .any(|d| format!("{:?}", d).contains("unknown dataset field 'unexpected'")),
         "expected dataset field validation error, got: {:?}",
-        diags
-    );
-}
-
-#[test]
-fn test_duplicate_tokenizer_section_reports_error() {
-    let src = r#"
-tokenizer dup_sections(algorithm=bpe, vocab_size=128):
-    padding:
-        side = left
-
-    padding:
-        side = right
-"#;
-    let diags = check_source(src);
-    assert!(
-        diags
-            .iter()
-            .any(|d| format!("{:?}", d).contains("duplicate tokenizer section 'padding'")),
-        "expected duplicate tokenizer section error, got: {:?}",
         diags
     );
 }
@@ -927,204 +798,20 @@ dataset zero_ok("demo"):
 }
 
 #[test]
-fn test_tokenizer_vocab_size_type_mismatch_reports_error() {
+fn type_arguments_on_a_user_type_are_refused() {
     let src = r#"
-tokenizer bad_vocab(algorithm=bpe, vocab_size="large"):
-    normalize: nfkc
-"#;
-    let diags = check_source(src);
-    assert!(
-        diags
-            .iter()
-            .any(|d| format!("{:?}", d).contains("tokenizer vocab_size must be int")),
-        "expected tokenizer vocab_size type error, got: {:?}",
-        diags
-    );
-}
+struct Box:
+    value: int
 
-#[test]
-fn test_trait_definition_and_bounds_validate_cleanly() {
-    let src = r#"
-struct Box<T: Comparable<T>>:
-    value: T
-
-trait Named<T: Display>:
-    fn name(self) -> str:
-        return "named"
-
-trait Display:
-    fn render(self) -> str
-
-trait Comparable<T>:
-    fn eq(self, other: T) -> bool
-"#;
-    let diags = check_source_all(src);
-    let relevant: Vec<_> = diags
-        .iter()
-        .filter(|d| {
-            let s = format!("{:?}", d);
-            s.contains("duplicate trait method") || s.contains("bound must reference a trait") || s.contains("undefined type")
-        })
-        .collect();
-    assert!(
-        relevant.is_empty(),
-        "expected trait definitions and trait bounds to validate cleanly, got: {:?}",
-        relevant
-    );
-}
-
-#[test]
-fn test_duplicate_trait_method_reports_error() {
-    let src = r#"
-trait Duplicate:
-    fn render(self) -> str
-    fn render(self) -> str
-"#;
-    let diags = check_source(src);
-    assert!(
-        diags
-            .iter()
-            .any(|d| format!("{:?}", d).contains("duplicate trait method 'render' in trait 'Duplicate'")),
-        "expected duplicate trait method error, got: {:?}",
-        diags
-    );
-}
-
-#[test]
-fn test_non_trait_bound_reports_error() {
-    let src = r#"
-struct Bad<T: int>:
-    value: T
-"#;
-    let diags = check_source(src);
-    assert!(
-        diags
-            .iter()
-            .any(|d| format!("{:?}", d).contains("type parameter 'T' bound must reference a trait")),
-        "expected non-trait bound error, got: {:?}",
-        diags
-    );
-}
-
-#[test]
-fn test_user_defined_generic_struct_instantiation_substitutes_fields() {
-    let src = r#"
-struct Box<T>:
-    value: T
-
-struct Wrapper<T>:
-    inner: Box<T>
-
-fn read_value(wrapper: Wrapper<int>) -> int:
-    return wrapper.inner.value
-"#;
-    let diags = check_source_all(src);
-    let relevant: Vec<_> = diags
-        .iter()
-        .filter(|d| {
-            let s = format!("{:?}", d);
-            s.contains("undefined type") || s.contains("wrong number of type arguments") || s.contains("type mismatch")
-        })
-        .collect();
-    assert!(
-        relevant.is_empty(),
-        "expected nested generic struct instantiation to type-check, got: {:?}",
-        relevant
-    );
-}
-
-#[test]
-fn test_user_defined_generic_model_instantiation_substitutes_method_types() {
-    let src = r#"
-model Holder<T>:
-    value: T
-
-    fn get(self) -> T:
-        return self.value
-
-fn read_holder(holder: Holder<int>) -> int:
-    return holder.value
-"#;
-    let diags = check_source_all(src);
-    let relevant: Vec<_> = diags
-        .iter()
-        .filter(|d| {
-            let s = format!("{:?}", d);
-            s.contains("undefined type") || s.contains("wrong number of type arguments") || s.contains("type mismatch")
-        })
-        .collect();
-    assert!(
-        relevant.is_empty(),
-        "expected generic model instantiation to type-check, got: {:?}",
-        relevant
-    );
-}
-
-#[test]
-fn test_user_defined_generic_multi_param_and_deep_instantiation_type_checks() {
-    let src = r#"
-struct Box<T>:
-    value: T
-
-struct Pair<A, B>:
-    first: A
-    second: B
-
-model Holder<T>:
-    value: T
-
-    fn get(self) -> T:
-        return self.value
-
-model Mapper<K, V>:
-    entry: Pair<K, V>
-
-    fn value(self) -> V:
-        return self.entry.second
-
-struct Deep<T>:
-    item: Pair<Box<T>, Holder<T>>
-
-fn read_pair(pair: Pair<int, str>) -> str:
-    return pair.second
-
-fn read_mapper(mapper: Mapper<int, str>) -> str:
-    return mapper.value()
-
-fn read_deep(deep: Deep<int>) -> int:
-    return deep.item.second.get()
-"#;
-    let diags = check_source_all(src);
-    let relevant: Vec<_> = diags
-        .iter()
-        .filter(|d| {
-            let s = format!("{:?}", d);
-            s.contains("undefined type") || s.contains("wrong number of type arguments") || s.contains("type mismatch")
-        })
-        .collect();
-    assert!(
-        relevant.is_empty(),
-        "expected multi-parameter and deep generic instantiation to type-check, got: {:?}",
-        relevant
-    );
-}
-
-#[test]
-fn test_user_defined_generic_type_arity_mismatch_reports_error() {
-    let src = r#"
-struct Box<T>:
-    value: T
-
-fn bad(box: Box<int, str>) -> int:
+fn bad(box: Box<int>) -> int:
     return 0
 "#;
     let diags = check_source_all(src);
     assert!(
         diags
             .iter()
-            .any(|d| format!("{:?}", d).contains("Box expects 1 type argument(s), got 2")),
-        "expected user-defined generic arity error, got: {:?}",
-        diags
+            .any(|d| d.message.contains("type `Box` takes no type arguments")),
+        "got: {diags:?}"
     );
 }
 
@@ -3083,4 +2770,32 @@ fn a_constructor_call_with_the_wrong_argument_count_is_refused() {
     }
     let ok = check_source("model M(k: float):\n    w: Tensor = full([2], k)\nlet m = M(2.0)\n");
     assert!(!ok.iter().any(|d| d.message.contains("constructor argument")), "{ok:?}");
+}
+
+// -----------------------------------------------------------------------
+// Tensor annotations
+// -----------------------------------------------------------------------
+
+/// A misspelled dtype resolved to `DType::Unknown`, which matches every
+/// dtype, so `Tensor<[2], flaot>` switched the dtype checks off.
+#[test]
+fn a_tensor_annotation_with_an_unknown_dtype_is_refused() {
+    for ty in ["Tensor<[2], flaot>", "Param<[2], float32>", "Buffer<[2], fp8>"] {
+        let diags = check_source(&format!("fn f(x: {ty}) -> int:\n    return 1\n"));
+        let hits: Vec<_> = diags.iter().filter(|d| d.message.starts_with("unknown dtype `")).collect();
+        assert_eq!(hits.len(), 1, "{ty}: {diags:?}");
+    }
+    for ty in ["f32", "bf16", "i64", "bool", "_"] {
+        let diags = check_source(&format!("fn f(x: Tensor<[2], {ty}>) -> int:\n    return 1\n"));
+        assert!(!diags.iter().any(|d| d.message.contains("dtype")), "{ty}: {diags:?}");
+    }
+}
+
+/// `_` in a shape matches any size, each one separately. It was read as a
+/// size named `_`, so `[_, _]` accepted square tensors only.
+#[test]
+fn an_underscore_dimension_matches_any_size() {
+    let src = "fn f(x: Tensor<[_, _], f32>) -> int:\n    return 1\n\nlet n = f(zeros([2, 3]))\n";
+    let diags = check_source(src);
+    assert!(diags.is_empty(), "{diags:?}");
 }

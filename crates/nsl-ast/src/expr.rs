@@ -76,11 +76,6 @@ pub enum ExprKind {
         else_expr: Box<Expr>,
     },
 
-    MatchExpr {
-        subject: Box<Expr>,
-        arms: Vec<MatchArm>,
-    },
-
     Range {
         start: Option<Box<Expr>>,
         end: Option<Box<Expr>>,
@@ -88,8 +83,6 @@ pub enum ExprKind {
     },
 
     Paren(Box<Expr>),
-
-    Await(Box<Expr>),
 
     Error,
 }

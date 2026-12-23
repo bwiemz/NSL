@@ -116,8 +116,6 @@ impl<'a> TypeChecker<'a> {
                             Some(ty @ Type::Model { .. }) => ty,
                             _ => Type::Model {
                                 name: *element_model,
-                                type_params: Vec::new(),
-                                type_args: Vec::new(),
                                 fields: Vec::new(),
                                 methods: Vec::new(),
                             },
@@ -216,7 +214,6 @@ impl<'a> TypeChecker<'a> {
                 Type::Function {
                     params: param_types,
                     ret: Box::new(body_ty),
-                    effect: Effect::Inferred,
                 }
             }
             ExprKind::BlockExpr(block) => self.check_block_expr(block),
@@ -348,32 +345,6 @@ impl<'a> TypeChecker<'a> {
                 Type::List(Box::new(Type::Int))
             }
             ExprKind::Paren(inner) => self.check_expr(inner),
-            ExprKind::Await(inner) => self.check_expr(inner),
-            ExprKind::MatchExpr { subject, arms } => {
-                let subject_ty = self.check_expr(subject);
-                let mut result_ty = Type::Unknown;
-                for arm in arms {
-                    let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Block);
-                    let prev = self.current_scope;
-                    self.current_scope = scope;
-                    self.declare_pattern(&arm.pattern, &subject_ty);
-                    if let Some(guard) = &arm.guard {
-                        self.check_expr(guard);
-                    }
-                    for s in &arm.body.stmts {
-                        self.check_stmt(s);
-                    }
-                    self.current_scope = prev;
-                    // Use first arm's last expr type as result
-                    if matches!(result_ty, Type::Unknown)
-                        && let Some(last) = arm.body.stmts.last()
-                        && let StmtKind::Expr(e) = &last.kind
-                    {
-                        result_ty = self.type_map.get(&e.id).cloned().unwrap_or(Type::Unknown);
-                    }
-                }
-                result_ty
-            }
             ExprKind::Error => Type::Error,
         };
 
@@ -425,7 +396,7 @@ impl<'a> TypeChecker<'a> {
 
     fn stmt_terminates_control_flow(stmt: &Stmt) -> bool {
         match &stmt.kind {
-            StmtKind::Return(_) | StmtKind::Yield(_) | StmtKind::Break | StmtKind::Continue => {
+            StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => {
                 true
             }
             StmtKind::If {
@@ -552,42 +523,10 @@ impl<'a> TypeChecker<'a> {
                     self.check_block_expr_pattern_shadowing(item, outer_scope, visible);
                 }
             }
-            PatternKind::Struct { fields, rest } => {
-                for field in fields {
-                    if let Some(pattern) = &field.pattern {
-                        self.check_block_expr_pattern_shadowing(pattern, outer_scope, visible);
-                    } else {
-                        self.check_block_expr_pattern_shadowing(
-                            &Pattern {
-                                kind: PatternKind::Ident(field.name),
-                                span: field.span,
-                                id: pattern.id,
-                            },
-                            outer_scope,
-                            visible,
-                        );
-                    }
-                }
-                if let Some(rest) = rest {
-                    if visible.contains(rest) || self.scopes.lookup(outer_scope, *rest).is_some() {
-                        let name = self.resolve_name(*rest);
-                        self.diagnostics.push(
-                            Diagnostic::error(format!(
-                                "shadowing outer binding `{name}` inside an if-expression block is not supported yet"
-                            ))
-                            .with_label(pattern.span, "rename this binding or lift it out of the if-expression"),
-                        );
-                    }
-                    visible.insert(*rest);
-                }
-            }
             PatternKind::Constructor { args, .. } | PatternKind::Or(args) => {
                 for arg in args {
                     self.check_block_expr_pattern_shadowing(arg, outer_scope, visible);
                 }
-            }
-            PatternKind::Guarded { pattern: inner, .. } => {
-                self.check_block_expr_pattern_shadowing(inner, outer_scope, visible);
             }
             PatternKind::Rest(Some(sym)) => {
                 if visible.contains(sym) || self.scopes.lookup(outer_scope, *sym).is_some() {
@@ -600,9 +539,6 @@ impl<'a> TypeChecker<'a> {
                     );
                 }
                 visible.insert(*sym);
-            }
-            PatternKind::Typed { pattern: inner, .. } => {
-                self.check_block_expr_pattern_shadowing(inner, outer_scope, visible);
             }
             _ => {}
         }

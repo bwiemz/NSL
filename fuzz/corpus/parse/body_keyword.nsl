@@ -1,0 +1,12 @@
+# A statement keyword where a dataset field or a quant config line is
+# expected. `synchronize` stops in front of statement keywords, so before
+# `skip_to_next_line` these loops never advanced and pushed the same
+# diagnostic until memory ran out.
+dataset d(source):
+    path = "x"
+    return
+    shards = 4
+
+quant static q from m:
+    if b
+    default: int8, per_tensor

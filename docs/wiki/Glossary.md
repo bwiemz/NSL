@@ -181,9 +181,6 @@ Compiler-native debugger decorator (Dev Tools Phase 1) that captures tensor stat
 ### <a id="dec-no-grad"></a>`@no_grad`
 Disables tape recording inside the decorated function; all operations are forward-only. Equivalent to PyTorch's `torch.no_grad()` but enforced at compile time. Full reference: [`spec/03-automatic-differentiation.nsl.md`](../../spec/03-automatic-differentiation.nsl.md).
 
-### <a id="dec-shard"></a>`@shard`
-Marks a tensor as sharded across the GPU world (M30); the compiler inserts NCCL collective ops at the shard boundaries. Full reference: [`spec/09-hardware-abstraction.nsl.md`](../../spec/09-hardware-abstraction.nsl.md).
-
 ### <a id="dec-tie-weights"></a>`@tie_weights`
 **Not implemented.** The spec ([`spec/04-model-definition.nsl.md`](../../spec/04-model-definition.nsl.md)) describes it declaring that two model fields share one weight tensor, but no compiler support exists; since Milestone A the decorator is a typed compile error rather than a silent no-op. Share weights by assigning the same tensor to both fields.
 

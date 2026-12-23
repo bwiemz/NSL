@@ -1,0 +1,8 @@
+# A dataset block declares packing statistics for attention planning. It
+# loads no data: that is load_mmap(...) and DataLoader(...).
+dataset train_data("demo"):
+    packing = true
+    max_sequence_length = 128
+    mean_doc_length = 32
+
+print("ok")

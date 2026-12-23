@@ -11,7 +11,6 @@ Module {
             kind: ModelDef(
                 ModelDef {
                     name: `Linear`,
-                    type_params: [],
                     params: [],
                     members: [
                         LayerDecl {
@@ -58,8 +57,6 @@ Module {
                         Method(
                             FnDef {
                                 name: `forward`,
-                                type_params: [],
-                                effect_params: [],
                                 params: [
                                     Param {
                                         name: `self`,
@@ -87,7 +84,6 @@ Module {
                                         span: 5:36-5:42,
                                     },
                                 ),
-                                return_effect: None,
                                 body: Block {
                                     stmts: [
                                         Stmt {
@@ -120,7 +116,6 @@ Module {
                                     ],
                                     span: 6:9-8:1,
                                 },
-                                is_async: false,
                                 span: 5:5-8:1,
                             },
                             [],
@@ -135,7 +130,6 @@ Module {
             kind: ModelDef(
                 ModelDef {
                     name: `TinyModel`,
-                    type_params: [],
                     params: [
                         Param {
                             name: `dim`,
@@ -283,8 +277,6 @@ Module {
                         Method(
                             FnDef {
                                 name: `forward`,
-                                type_params: [],
-                                effect_params: [],
                                 params: [
                                     Param {
                                         name: `self`,
@@ -312,7 +304,6 @@ Module {
                                         span: 15:36-15:42,
                                     },
                                 ),
-                                return_effect: None,
                                 body: Block {
                                     stmts: [
                                         Stmt {
@@ -406,7 +397,6 @@ Module {
                                     ],
                                     span: 16:9-19:5,
                                 },
-                                is_async: false,
                                 span: 15:5-19:5,
                             },
                             [],
@@ -414,8 +404,6 @@ Module {
                         Method(
                             FnDef {
                                 name: `loss`,
-                                type_params: [],
-                                effect_params: [],
                                 params: [
                                     Param {
                                         name: `self`,
@@ -455,7 +443,6 @@ Module {
                                         span: 19:44-19:50,
                                     },
                                 ),
-                                return_effect: None,
                                 body: Block {
                                     stmts: [
                                         Stmt {
@@ -516,7 +503,6 @@ Module {
                                     ],
                                     span: 20:9-22:1,
                                 },
-                                is_async: false,
                                 span: 19:5-22:1,
                             },
                             [],

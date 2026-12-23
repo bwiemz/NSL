@@ -33,19 +33,19 @@ macro_rules! refusals {
 refusals! {
     let_without_a_name: "let = 1" => "error: expected pattern, found =", true;
     let_without_a_value: "let x = " => "error: expected expression, found newline", true;
-    let_mut_is_not_nsl: "let mut x = 1" => "error: expected pattern, found Mut", true;
+    let_mut_is_not_nsl: "let mut x = 1" => "error: `let` variables are mutable already", true;
     let_type_missing: "let x: = 1" => "error: expected type, found =", true;
     tensor_type_missing_its_dtype: "let x: Tensor<[2], > = 1" => "error: expected identifier, found >", true;
     double_equals_sign: "x = = 1" => "error: expected expression, found =", true;
     compound_assign_without_a_value: "x +=" => "error: expected expression, found newline", true;
     two_expressions_on_a_line: "let x = 1 2" => "error: expected newline or end of statement, found 2", true;
-    semicolon_terminator: "let x = 1;" => "error: expected newline or end of statement, found Semicolon", true;
+    semicolon_terminator: "let x = 1;" => "error: expected newline or end of statement, found ;", true;
     trailing_binary_operator: "let x = 1 +" => "error: expected expression, found newline", true;
     stray_closing_paren: "let x = )" => "error: expected expression, found )", true;
     return_of_return: "return return" => "error: expected expression, found return", true;
     keyword_argument_before_its_name: "f(=1)" => "error: expected expression, found =", true;
     empty_subscript: "xs[]" => "error: expected expression, found ]", true;
-    lambda_without_its_closing_bar: "|x x" => "error: expected Bar, found identifier", true;
+    lambda_without_its_closing_bar: "|x x" => "error: expected |, found identifier", true;
     import_without_a_path: "import" => "error: expected identifier, found newline", true;
     from_without_a_module: "from import x" => "error: expected import, found identifier", true;
 }
@@ -58,6 +58,8 @@ refusals! {
     for_without_in: "for x xs:\n    pass" => "error: expected in, found identifier", true;
     struct_without_a_name: "struct:\n    x: int" => "error: expected identifier, found :", true;
     enum_variant_that_is_a_number: "enum E:\n    1" => "error: expected identifier, found 1", true;
+    train_block_with_a_name: "train A:\n    epochs = 1" => "error: this block takes no name", true;
+    distill_block_with_a_name: "distill A(epochs=1):\n    optimizer: SGD(lr=1.0)" => "error: this block takes no name", true;
     decorator_without_a_name: "@\nfn f():\n    pass" => "error: expected identifier, found newline", true;
     model_member_that_is_an_expression: "model M:\n    1 + 2" => "error: expected identifier, found 1", true;
     match_arm_without_case: "match x:\n    1:\n        pass" => "error: expected newline or end of statement, found :", true;
@@ -67,6 +69,26 @@ refusals! {
     case_outside_match: "case 1:\n    pass" => "error: expected expression, found case", true;
     unexpected_indent: "let x = 1\n    let y = 2" => "error: expected expression, found INDENT", true;
     indented_first_line: "  let x = 1" => "error: expected expression, found INDENT", true;
+}
+
+// Syntax that was parsed once and never compiled to anything that worked.
+refusals! {
+    type_parameters_of_a_fn: "fn id<T>(x: T) -> T:\n    return x"
+        => "error: NSL has no type parameters: write the type each use needs", true;
+    type_parameters_of_a_struct: "struct Pair<A, B>:\n    a: A\n    b: B"
+        => "error: NSL has no type parameters: write the type each use needs", true;
+    bounded_type_parameters: "struct Box<T: Comparable<T>>:\n    value: int"
+        => "error: NSL has no type parameters: write the type each use needs", true;
+    union_type: "let x: int | float = 1" => "error: NSL has no union types", true;
+    struct_pattern: "let {x, y} = p" => "error: expected pattern, found {", true;
+    trait_block: "trait Show:\n    fn show(self) -> str:\n        pass"
+        => "error: `trait` was removed: nothing could implement or use one. Remove the block", true;
+    async_fn: "async fn f():\n    pass"
+        => "error: `async` functions were removed: a call to one ran to completion before it returned, like any other. Remove the word", true;
+    pub_prefix: "pub fn f():\n    pass"
+        => "error: `pub` and `priv` were removed: they had no effect, and every top-level name of a module can be imported. Remove the word", true;
+    pack_ptx_in_a_datatype: "datatype D:\n    @pack_ptx:\n        x"
+        => "error: `@pack_ptx` in a datatype block was removed: it never had an effect", true;
 }
 
 refusals! {
@@ -90,8 +112,6 @@ refusals! {
     if_body_not_indented: "if x:\npass" => "error: expected INDENT, found identifier", false;
     if_expression_without_a_colon: "let x = if c 1" => "error: expected :, found 1", false;
     struct_field_without_a_type: "struct S:\n    x" => "error: expected :, found newline", false;
-    trait_member_that_is_not_a_fn: "trait T:\n    x = 1" => "error: expected fn, found identifier", false;
-    async_before_let: "async let x = 1" => "error: expected fn, found let", false;
 }
 
 #[test]
@@ -110,9 +130,8 @@ fn every_bad_line_in_a_file_is_reported_and_the_good_ones_survive() {
 }
 
 /// `agent` blocks (M56) were removed in the Phase 0.6 scope freeze. `agent`
-/// stays reserved, so an old program gets one error that names the removal
-/// and the attic tag — at top level, under a decorator, behind `pub`, with no
-/// body, inside a function body, as the last statement of a function (its
+/// still opens a block, so an old program gets one error that names the removal
+/// and the attic tag — at top level, under a decorator, with no body, inside a function body, as the last statement of a function (its
 /// body then closes two blocks at once) and at end of input — and the body's
 /// fields and methods do not each add an error.
 #[test]
@@ -123,7 +142,6 @@ fn an_agent_block_is_refused_by_name_and_its_body_is_skipped() {
     for source in [
         body.to_string(),
         format!("@pipeline_agent\n{body}"),
-        format!("pub {body}"),
         "agent Bare\n".to_string(),
         nested.to_string(),
         nested_last.to_string(),

@@ -48,6 +48,7 @@ const EXPECTED_SKIPS: &[(&str, &str)] = &[
     // Lexer goldens: token soup and a deliberate lexer error.
     ("crates/nsl-lexer/tests/lex/err_lexer.nsl", "lexer golden: a tab indent"),
     ("crates/nsl-lexer/tests/lex/keywords.nsl", "lexer golden: bare keywords"),
+    ("crates/nsl-lexer/tests/lex/numbers.nsl", "lexer golden: bare number spellings"),
     ("crates/nsl-lexer/tests/lex/operators.nsl", "lexer golden: bare operators"),
     // Parser error-recovery goldens: each is a deliberate error.
     ("crates/nsl-parser/tests/parse/err_agent_removed.nsl", "error-recovery golden"),
@@ -55,6 +56,7 @@ const EXPECTED_SKIPS: &[(&str, &str)] = &[
     ("crates/nsl-parser/tests/parse/err_indentation.nsl", "error-recovery golden"),
     ("crates/nsl-parser/tests/parse/err_let_mut.nsl", "error-recovery golden"),
     ("crates/nsl-parser/tests/parse/err_lexer.nsl", "error-recovery golden"),
+    ("crates/nsl-parser/tests/parse/err_removed_syntax.nsl", "error-recovery golden"),
     ("crates/nsl-parser/tests/parse/err_three_independent.nsl", "error-recovery golden"),
     ("crates/nsl-parser/tests/parse/err_unexpected_tokens.nsl", "error-recovery golden"),
 ];

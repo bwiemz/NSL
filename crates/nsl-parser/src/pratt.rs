@@ -1,4 +1,4 @@
-use nsl_ast::operator::BinOp;
+use nsl_ast::operator::{BinOp, UnaryOp};
 use nsl_lexer::TokenKind;
 
 /// Returns (left_bp, right_bp) for infix operators.
@@ -25,7 +25,7 @@ pub fn infix_binding_power(op: &TokenKind) -> Option<(u8, u8)> {
         | TokenKind::LtEq
         | TokenKind::GtEq => Some((10, 11)),
 
-        // Bitwise or / Union
+        // Bitwise or
         TokenKind::Bar => Some((12, 13)),
 
         // Bitwise and
@@ -53,23 +53,15 @@ pub fn infix_binding_power(op: &TokenKind) -> Option<(u8, u8)> {
     }
 }
 
-/// Returns ((), right_bp) for prefix operators.
-pub fn prefix_binding_power(op: &TokenKind) -> Option<u8> {
+/// The prefix operator `op` is, with its right binding power.
+pub fn prefix_operator(op: &TokenKind) -> Option<(UnaryOp, u8)> {
     match op {
         // Unary minus binds looser than ** (l_bp=25) so -a**b = -(a**b), matching Python
-        TokenKind::Minus => Some(24),
+        TokenKind::Minus => Some((UnaryOp::Neg, 24)),
         // `not` must bind tighter than `and` (lbp=6) and `or` (lbp=4) but looser
         // than comparisons (lbp=10), matching Python's precedence:
         // `not a and b` → `(not a) and b`; `not a < b` → `not (a < b)`
-        TokenKind::Not => Some(8),
-        _ => None,
-    }
-}
-
-/// Returns the binding power for postfix operators (member access, subscript, call).
-pub fn postfix_binding_power(op: &TokenKind) -> Option<u8> {
-    match op {
-        TokenKind::Dot | TokenKind::LeftBracket | TokenKind::LeftParen => Some(30),
+        TokenKind::Not => Some((UnaryOp::Not, 8)),
         _ => None,
     }
 }

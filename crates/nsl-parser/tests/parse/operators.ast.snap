@@ -683,30 +683,115 @@ Module {
             kind: VarDecl {
                 is_const: false,
                 pattern: Pattern {
-                    kind: Ident(`await_it`),
-                    span: 16:5-16:13,
+                    kind: Ident(`missing`),
+                    span: 16:5-16:12,
                 },
                 type_ann: None,
                 value: Some(
                     Expr {
-                        kind: Await(
-                            Expr {
-                                kind: Call {
-                                    callee: Expr {
-                                        kind: Ident(`fetch`),
-                                        span: 16:22-16:27,
+                        kind: UnaryOp {
+                            op: Not,
+                            operand: Expr {
+                                kind: BinaryOp {
+                                    left: Expr {
+                                        kind: Ident(`x`),
+                                        span: 16:15-16:16,
                                     },
-                                    args: [],
+                                    op: In,
+                                    right: Expr {
+                                        kind: Ident(`items`),
+                                        span: 16:24-16:29,
+                                    },
                                 },
-                                span: 16:22-16:29,
+                                span: 16:15-16:29,
                             },
-                        ),
-                        span: 16:16-16:29,
+                        },
+                        span: 16:15-16:29,
                     },
                 ),
             },
             span: 16:1-16:29,
         },
+        Stmt {
+            kind: VarDecl {
+                is_const: false,
+                pattern: Pattern {
+                    kind: Ident(`chosen`),
+                    span: 17:5-17:11,
+                },
+                type_ann: None,
+                value: Some(
+                    Expr {
+                        kind: IfExpr {
+                            condition: Expr {
+                                kind: BinaryOp {
+                                    left: Expr {
+                                        kind: Ident(`x`),
+                                        span: 17:19-17:20,
+                                    },
+                                    op: Gt,
+                                    right: Expr {
+                                        kind: IntLiteral(0),
+                                        span: 17:23-17:24,
+                                    },
+                                },
+                                span: 17:19-17:24,
+                            },
+                            then_expr: Expr {
+                                kind: Ident(`a`),
+                                span: 17:14-17:15,
+                            },
+                            else_expr: Expr {
+                                kind: IfExpr {
+                                    condition: Expr {
+                                        kind: Ident(`y`),
+                                        span: 17:35-17:36,
+                                    },
+                                    then_expr: Expr {
+                                        kind: Ident(`b`),
+                                        span: 17:30-17:31,
+                                    },
+                                    else_expr: Expr {
+                                        kind: Ident(`c`),
+                                        span: 17:42-17:43,
+                                    },
+                                },
+                                span: 17:30-17:43,
+                            },
+                        },
+                        span: 17:14-17:43,
+                    },
+                ),
+            },
+            span: 17:1-17:43,
+        },
+        Stmt {
+            kind: VarDecl {
+                is_const: false,
+                pattern: Pattern {
+                    kind: Ident(`half`),
+                    span: 18:5-18:9,
+                },
+                type_ann: None,
+                value: Some(
+                    Expr {
+                        kind: BinaryOp {
+                            left: Expr {
+                                kind: FloatLiteral(0.5),
+                                span: 18:12-18:14,
+                            },
+                            op: Mul,
+                            right: Expr {
+                                kind: FloatLiteral(2.0),
+                                span: 18:17-18:19,
+                            },
+                        },
+                        span: 18:12-18:19,
+                    },
+                ),
+            },
+            span: 18:1-18:19,
+        },
     ],
-    span: 2:1-16:29,
+    span: 2:1-18:19,
 }

@@ -62,7 +62,6 @@ pub struct GradBlock {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct QuantBlock {
-    pub kind: QuantKind,
     pub name: Symbol,
     pub source: Symbol,
     pub default_dtype: Option<QuantDtype>,
@@ -70,11 +69,6 @@ pub struct QuantBlock {
     pub exclude: Vec<String>,
     pub calibration: Option<CalibrationConfig>,
     pub span: Span,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub enum QuantKind {
-    Static,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -117,38 +111,6 @@ pub struct KeyValueEntry {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub enum TokenizerStmt {
-    SpecialTokens {
-        entries: Vec<KeyValueEntry>,
-        span: Span,
-    },
-    Normalize {
-        rules: Vec<Symbol>,
-        span: Span,
-    },
-    PreTokenize {
-        rules: Vec<Symbol>,
-        span: Span,
-    },
-    Padding {
-        entries: Vec<KeyValueEntry>,
-        span: Span,
-    },
-    Truncation {
-        entries: Vec<KeyValueEntry>,
-        span: Span,
-    },
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct TokenizerDef {
-    pub name: Symbol,
-    pub config: Vec<Arg>,
-    pub body: Vec<TokenizerStmt>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub struct DatasetDef {
     pub name: Symbol,
     pub source: Expr,
@@ -163,7 +125,6 @@ pub struct DatatypeDef {
     pub bits: Option<u8>,
     pub block_size: Option<u32>,
     pub methods: Vec<DatatypeMethod>,
-    pub ptx_blocks: Vec<DatatypePtxBlock>,
     pub span: Span,
 }
 
@@ -181,23 +142,6 @@ pub struct DatatypeMethod {
 pub enum DatatypeMethodKind {
     Pack,
     Unpack,
-    BackwardPack,
-    Arithmetic,
-}
-
-/// PTX escape hatch: @pack_ptx(ptx="...")
-#[derive(Debug, Clone, Serialize)]
-pub struct DatatypePtxBlock {
-    pub kind: DatatypePtxKind,
-    pub ptx_source: String,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum DatatypePtxKind {
-    PackPtx,
-    UnpackPtx,
-    ArithmeticPtx,
 }
 
 /// WRGA (Wengert-Pruned Roofline-Guided Adaptation) configuration.

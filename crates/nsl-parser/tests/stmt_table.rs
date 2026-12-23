@@ -40,7 +40,7 @@ cases! { parse_clean;
     assign_to_an_index: "a[0] = 1" => "(= (index a 0) 1)";
     assign_to_a_slice: "a[1:2] = b" => "(= (index a (slice 1 2 _)) b)";
     call_statement: "f(x)" => "(expr (call f x))";
-    pass_is_an_identifier_statement: "pass" => "(expr pass)";
+    pass_is_an_identifier_statement: "pass" => "(expr none)";
     break_statement: "break" => "(break)";
     continue_statement: "continue" => "(continue)";
     bare_return: "return" => "(return)";
@@ -77,35 +77,46 @@ cases! { parse_clean;
     fn_return_type: "fn f() -> int:\n    return 1" => "(fn f () -> int (do (return 1)))";
     fn_typed_parameters_and_default: "fn f(a: int, b: float = 1.0) -> float:\n    return a + b" =>
         "(fn f (a:int b:float=1.0) -> float (do (return (+ a b))))";
-    fn_variadic_parameter: "fn f(*args):\n    pass" => "(fn f (*args) (do (expr pass)))";
-    fn_generic: "fn id<T>(x: T) -> T:\n    return x" => "(fn id<T> (x:T) -> T (do (return x)))";
-    async_fn: "async fn fetch(url: str) -> str:\n    return await get(url)" =>
-        "(fn fetch async (url:str) -> str (do (return (await (call get url)))))";
-    fn_yields: "fn f():\n    yield 1" => "(fn f () (do (yield 1)))";
+    fn_variadic_parameter: "fn f(*args):\n    pass" => "(fn f (*args) (do (expr none)))";
     fn_untyped_parameters: "fn add(a, b):\n    return a + b" => "(fn add (a b) (do (return (+ a b))))";
-    decorated_fn: "@test\nfn t():\n    pass" => "(decorated @test (fn t () (do (expr pass))))";
+    decorated_fn: "@test\nfn t():\n    pass" => "(decorated @test (fn t () (do (expr none))))";
     decorator_with_keyword_argument: "@inline(always=true)\nfn t():\n    pass" =>
-        "(decorated (@inline always=true) (fn t () (do (expr pass))))";
-    two_decorators: "@a\n@b(1)\nfn t():\n    pass" => "(decorated @a (@b 1) (fn t () (do (expr pass))))";
+        "(decorated (@inline always=true) (fn t () (do (expr none))))";
+    two_decorators: "@a\n@b(1)\nfn t():\n    pass" => "(decorated @a (@b 1) (fn t () (do (expr none))))";
     dotted_decorator: "@nsl.checkpoint\nfn t():\n    pass" =>
-        "(decorated @nsl.checkpoint (fn t () (do (expr pass))))";
+        "(decorated @nsl.checkpoint (fn t () (do (expr none))))";
 }
 
 cases! { parse_clean;
     struct_two_fields: "struct Point:\n    x: float\n    y: float" => "(struct Point x:float y:float)";
     struct_field_default: "struct Config:\n    lr: float = 0.001" => "(struct Config lr:float=0.001)";
-    generic_struct: "struct Pair<T>:\n    a: T\n    b: T" => "(struct Pair<T> a:T b:T)";
     enum_unit_variants: "enum Color:\n    Red\n    Green" => "(enum Color Red Green)";
     enum_tuple_variants: "enum Shape:\n    Circle(float)\n    Rect(float, float)" =>
         "(enum Shape Circle(float) Rect(float float))";
     enum_valued_variants: "enum Code:\n    Ok = 0\n    Err = 1" => "(enum Code Ok=0 Err=1)";
-    trait_with_a_method: "trait Show:\n    fn show(self) -> str:\n        pass" =>
-        "(trait Show (fn show (self) -> str (do (expr pass))))";
     model_with_a_layer: "model M:\n    w: Tensor<[4], f32> = zeros([4])" =>
         "(model M () (layer w:(Tensor [4] f32) (call zeros [4])))";
     model_with_parameters_layer_and_method:
         "model M(d: int):\n    fc: Linear = Linear(d, d)\n    fn forward(self, x: Tensor) -> Tensor:\n        return self.fc(x)" =>
         "(model M (d:int) (layer fc:Linear (call Linear d d)) (method (fn forward (self x:Tensor) -> Tensor (do (return (call (. self fc) x))))))";
+}
+
+// The word that opens a domain block is a name everywhere else, as are the
+// words that used to be keywords and did nothing.
+cases! { parse_clean;
+    block_words_are_names: "let model = 1\nlet train = model\ntrain = grad + kernel" =>
+        "(let model 1)\n(let train model)\n(= train (+ grad kernel))";
+    a_call_to_a_function_named_like_a_block: "train(x)\nserve.run()" =>
+        "(expr (call train x))\n(expr (call (. serve run)))";
+    removed_keywords_are_names: "let pub = 1\nlet async = pub\nref = mut" =>
+        "(let pub 1)\n(let async pub)\n(= ref mut)";
+    pass_alone_on_its_line_does_nothing: "if a:\n    pass" => "(if a (do (expr none)))";
+    pass_is_a_name_elsewhere: "let pass = 1\npass += 1" => "(let pass 1)\n(+= pass 1)";
+    train_block: "train(model=m):\n    epochs = 1" => "(train)";
+    train_block_without_arguments: "train:\n    data:\n        x = 1" => "(train)";
+    grad_block_with_outputs: "let (loss, g) = grad(m):\n    x" => "(grad)";
+    a_method_may_have_a_block_word_for_a_name: "model M:\n    fn train(self) -> int:\n        return 1" =>
+        "(model M () (method (fn train (self) -> int (do (return 1)))))";
 }
 
 cases! { parse_clean;
@@ -114,6 +125,7 @@ cases! { parse_clean;
     import_with_alias: "import nsl.nn as nn" => "(import nsl.nn as nn)";
     import_named_items: "import nsl.nn.{Linear, ReLU}" => "(import nsl.nn {Linear ReLU})";
     import_named_item_with_alias: "import nsl.nn.{Linear as L}" => "(import nsl.nn {Linear as L})";
+    import_path_with_a_keyword: "import nsl.data.match" => "(import nsl.data.match)";
     import_glob: "import nsl.nn.*" => "(import nsl.nn *)";
     from_import_one: "from nsl.nn import Linear" => "(from nsl.nn {Linear})";
     from_import_two: "from nsl.nn import Linear, ReLU" => "(from nsl.nn {Linear ReLU})";

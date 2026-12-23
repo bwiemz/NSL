@@ -9,7 +9,7 @@ pub mod types;
 
 use nsl_ast::Module;
 use nsl_errors::{Diagnostic, Span};
-use nsl_lexer::{Interner, Token};
+use nsl_lexer::{Interner, Token, TokenKind};
 
 pub struct ParseResult {
     pub module: Module,
@@ -22,19 +22,14 @@ pub fn parse(tokens: &[Token], interner: &mut Interner) -> ParseResult {
     p.skip_newlines();
 
     let mut stmts = Vec::new();
-    while !p.at(&nsl_lexer::TokenKind::Eof) {
-        p.skip_newlines();
-        if p.at(&nsl_lexer::TokenKind::Eof) {
-            break;
-        }
+    while !p.at(&TokenKind::Eof) {
         stmts.push(stmt::parse_stmt(&mut p));
         p.skip_newlines();
     }
 
-    let span = if stmts.is_empty() {
-        Span::dummy()
-    } else {
-        stmts.first().unwrap().span.merge(stmts.last().unwrap().span)
+    let span = match (stmts.first(), stmts.last()) {
+        (Some(first), Some(last)) => first.span.merge(last.span),
+        _ => Span::DUMMY,
     };
 
     ParseResult {

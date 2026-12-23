@@ -30,7 +30,6 @@ NSL's ownership system brings Rust-like move semantics to tensor programming:
 - **Immutable borrow syntax (`&T`)**: Functions can borrow tensors without consuming them. Auto-borrow at call sites (`T` auto-converts to `&T`).
 - **Borrow safety rules**: Cannot consume while borrowed, no borrows in return types, no `&mut T` (unsupported), no nested `&&T`
 - **Tape safety**: Borrowed tensors are transparent to the autodiff tape — the borrow passes through the same raw pointer as the owned tensor
-- **`@shared` escape hatch**: Marks tensors as refcounted for shared ownership (e.g., model weights used in multiple forward passes)
 - **Codegen integration**: Ownership decision tree (FreeAtConsumption, TapeHoldsReference, BorrowedNoAction), refcount elision for proven linear bindings
 
 ### Why This Matters
@@ -156,21 +155,6 @@ bit-reproducible runtime variants in `nsl-runtime/src/deterministic_ops.rs`:
   (fixed ascending-order accumulation; sequential single-thread PTX kernels on GPU)
 - `scatter_add` → `nsl_tensor_scatter_add_deterministic` (output-centric GPU
   kernel: each output element is owned by exactly one thread — no atomics, no sorting)
-
----
-
-## Performance Budget Validation
-
-**File**: `nsl-semantic/src/perf_budget.rs`
-
-Annotate functions with FLOP/byte budgets and the compiler verifies compliance:
-```
-@budget(max_flops=1e12, max_bytes=1e9)
-fn my_layer(x: Tensor<[B, S, D], f16>) -> Tensor<[B, S, D], f16>:
-    ...
-```
-
-Uses the cost model (M37) to estimate FLOP and memory transfer counts, then checks against declared budgets.
 
 ---
 

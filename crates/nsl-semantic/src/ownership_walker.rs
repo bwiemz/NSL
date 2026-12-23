@@ -54,8 +54,8 @@ fn walk_top_level_stmt(
             // Register function parameters as tensor bindings
             for param in &fn_def.params {
                 if is_tensor_param(param) {
-                    // All tensor params are linear by default (no @shared decorator on Param)
-                    checker.register_binding(param.name, param.span, false);
+                    // All tensor params are linear
+                    checker.register_binding(param.name, param.span);
                     info.linear_params.push(param.name);
                 }
             }
@@ -87,7 +87,7 @@ fn walk_top_level_stmt(
                     // Register method parameters (skip self)
                     for param in &method.params {
                         if is_tensor_param(param) {
-                            checker.register_binding(param.name, param.span, false);
+                            checker.register_binding(param.name, param.span);
                             info.linear_params.push(param.name);
                         }
                     }
@@ -125,10 +125,10 @@ fn walk_stmt(stmt: &Stmt, checker: &mut OwnershipChecker<'_>, type_map: &TypeMap
             walk_expr(value, checker, type_map);
         }
         StmtKind::Expr(expr) => walk_expr(expr, checker, type_map),
-        StmtKind::Return(Some(expr)) | StmtKind::Yield(Some(expr)) => {
+        StmtKind::Return(Some(expr)) => {
             walk_expr(expr, checker, type_map);
         }
-        StmtKind::Return(None) | StmtKind::Yield(None) => {}
+        StmtKind::Return(None) => {}
         StmtKind::If { condition, then_block, elif_clauses, else_block } => {
             walk_expr(condition, checker, type_map);
 
@@ -210,7 +210,7 @@ fn walk_stmt(stmt: &Stmt, checker: &mut OwnershipChecker<'_>, type_map: &TypeMap
 fn walk_expr(expr: &Expr, checker: &mut OwnershipChecker<'_>, type_map: &TypeMap) {
     match &expr.kind {
         ExprKind::Ident(sym) => {
-            checker.use_binding(*sym, expr.span, "expression");
+            checker.consume(*sym, expr.span, "expression");
         }
         ExprKind::BinaryOp { left, right, .. } => {
             walk_expr(left, checker, type_map);
@@ -281,16 +281,7 @@ fn walk_expr(expr: &Expr, checker: &mut OwnershipChecker<'_>, type_map: &TypeMap
             if let Some(e) = start { walk_expr(e, checker, type_map); }
             if let Some(e) = end { walk_expr(e, checker, type_map); }
         }
-        ExprKind::Paren(e) | ExprKind::Await(e) => walk_expr(e, checker, type_map),
-        ExprKind::MatchExpr { subject, arms } => {
-            walk_expr(subject, checker, type_map);
-            for arm in arms {
-                if let Some(guard) = &arm.guard {
-                    walk_expr(guard, checker, type_map);
-                }
-                for stmt in &arm.body.stmts { walk_stmt(stmt, checker, type_map); }
-            }
-        }
+        ExprKind::Paren(e) => walk_expr(e, checker, type_map),
         _ => {} // Literals, SelfRef, Error
     }
 }
@@ -326,16 +317,13 @@ fn register_pattern_bindings(
                 .map(|ty| ty.is_tensor())
                 .unwrap_or(false);
             if is_tensor {
-                checker.register_binding(*sym, pattern.span, false);
+                checker.register_binding(*sym, pattern.span);
             }
         }
         PatternKind::Tuple(pats) | PatternKind::List(pats) => {
             for p in pats {
                 register_pattern_bindings(p, checker, type_map, value);
             }
-        }
-        PatternKind::Typed { pattern: inner, .. } => {
-            register_pattern_bindings(inner, checker, type_map, value);
         }
         _ => {}
     }
@@ -362,7 +350,7 @@ fn register_pattern_bindings_with_type(
     let is_tensor = elem_ty.as_ref().map(|ty| ty.is_tensor()).unwrap_or(false);
     match &pattern.kind {
         PatternKind::Ident(sym) if is_tensor => {
-            checker.register_binding(*sym, pattern.span, false);
+            checker.register_binding(*sym, pattern.span);
         }
         PatternKind::Tuple(pats) | PatternKind::List(pats) => {
             // For tuple destructuring in for-loops (e.g., `for (i, t) in enumerate(list):`),
@@ -370,9 +358,6 @@ fn register_pattern_bindings_with_type(
             for p in pats {
                 register_pattern_bindings_with_type(p, checker, elem_ty);
             }
-        }
-        PatternKind::Typed { pattern: inner, .. } => {
-            register_pattern_bindings_with_type(inner, checker, elem_ty);
         }
         _ => {}
     }

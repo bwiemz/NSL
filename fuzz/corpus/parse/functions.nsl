@@ -1,13 +1,9 @@
-pub fn add(a: int, b: int = 1) -> int:
+fn add(a: int, b: int = 1) -> int:
     return a + b
 
-async fn fetch(url: str) -> str:
-    let r = await get(url)
-    return r
-
-fn gen<T>(xs: List<T>) -> T:
+fn first(xs: list<int>) -> int:
     for x in xs:
-        yield x
+        return x if x not in [0, 1] else -x
 
 @decorator(1)
 fn dec():

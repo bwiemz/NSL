@@ -226,7 +226,6 @@ block_kv with fused projections) are rejected at compile time.
 ### Ownership & Linear Types (M38)
 - Use-after-move detection at compile time
 - Immutable borrow (`&T`) syntax with auto-borrow
-- `@shared` escape hatch for explicitly shared tensors
 - FBIP (Functional But In-Place): refcount==1 check enables zero-allocation mutation
 - Runtime retain/release for FBIP safety on named variables
 - Autodiff tape transparency for borrowed tensors
@@ -268,7 +267,6 @@ block_kv with fused projections) are rejected at compile time.
 - 4 effect categories: IO, Random, Mutation, Communication
 - Effect inference via call graph propagation
 - `@pure`, `@deterministic` decorators
-- Effect polymorphism for generic functions
 
 ### Shape Algebra (M49)
 - Symbolic dimension solver

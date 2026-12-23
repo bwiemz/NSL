@@ -322,9 +322,6 @@ impl Compiler<'_> {
                 self.compile_tuple_literal(builder, state, elements)
             }
             ExprKind::DictLiteral(pairs) => self.compile_dict_literal(builder, state, pairs),
-            ExprKind::MatchExpr { subject, arms } => {
-                self.compile_match_expr(builder, state, subject, arms, expr)
-            }
             ExprKind::Range {
                 start,
                 end,
@@ -395,10 +392,6 @@ impl Compiler<'_> {
             }
 
             ExprKind::Error => Ok(builder.ins().iconst(cl_types::I64, 0)),
-            _ => Err(CodegenError::new(format!(
-                "unsupported expression in M3 codegen: {:?}",
-                std::mem::discriminant(&expr.kind)
-            ))),
         }
     }
 

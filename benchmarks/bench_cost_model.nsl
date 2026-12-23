@@ -2,8 +2,8 @@
 # The cost model is a compile-time analysis tool — it computes theoretical
 # FLOP counts, memory bandwidth, and arithmetic intensity for tensor ops.
 #
-# This test verifies the model compiles and runs correctly, then we examine
-# the cost model's predictions programmatically using the @perf_budget decorator.
+# This test verifies the model compiles and runs correctly; `nsl check --perf`
+# prints the cost model's predictions for it.
 
 # Simple model to analyze
 fn matmul_heavy(x: Tensor, w1: Tensor, w2: Tensor) -> Tensor:
