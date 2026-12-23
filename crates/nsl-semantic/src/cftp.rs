@@ -28,14 +28,6 @@ pub enum FaseMode {
 }
 
 impl FaseMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            FaseMode::Auto => "auto",
-            FaseMode::Deferred => "deferred",
-            FaseMode::FullBuffer => "full_buffer",
-            FaseMode::Off => "off",
-        }
-    }
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "auto" => Some(FaseMode::Auto),
@@ -509,14 +501,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fase_mode_roundtrip() {
-        for m in [
-            FaseMode::Auto,
-            FaseMode::Deferred,
-            FaseMode::FullBuffer,
-            FaseMode::Off,
+    fn fase_mode_names() {
+        for (text, want) in [
+            ("auto", FaseMode::Auto),
+            ("deferred", FaseMode::Deferred),
+            ("full_buffer", FaseMode::FullBuffer),
+            ("off", FaseMode::Off),
         ] {
-            assert_eq!(FaseMode::parse(m.as_str()), Some(m));
+            assert_eq!(FaseMode::parse(text), Some(want));
         }
         assert_eq!(FaseMode::parse("nonsense"), None);
     }

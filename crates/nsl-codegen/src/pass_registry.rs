@@ -357,7 +357,6 @@ pub const PASSES: &[PassDescriptor] = &[
         cli_flags: &[
             f("wggo", BR),
             f("wggo-report", BR),
-            f("wggo-importance", BR),
             f("wggo-memory-budget", BR),
             f("wggo-moment-precision", BR),
             f("wggo-prune-fraction", BR),
@@ -381,7 +380,7 @@ pub const PASSES: &[PassDescriptor] = &[
         phases: &[CompilePhase::KernelPrepass, CompilePhase::TrainBlock],
         // `@wggo` is refused (nsl-semantic's UNIMPLEMENTED_DECORATORS): the
         // pass is selected by flag only.
-        decorator_triggers: &["wggo_target"],
+        decorator_triggers: &[],
         wiki: WikiCoverage::Documented("WGGO — Wengert Graph Global Optimization"),
         tape: TapeAccess::MutatesInPlace {
             refs: &[

@@ -41,22 +41,6 @@ pub fn mangle(prefix: &str, name: &str) -> String {
     }
 }
 
-/// Demangle a mangled symbol for error messages.
-/// `nsl_math__clamp` → `nsl.math.clamp`.
-/// If no `__` separator, return as-is.
-// A debugging/tooling utility, exercised only by this crate's own unit
-// tests; `#[cfg(test)]` code does not silence the lint in the lib build.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn demangle(mangled: &str) -> String {
-    match mangled.split_once("__") {
-        Some((prefix, name)) => {
-            let module_path = prefix.replace('_', ".");
-            format!("{module_path}.{name}")
-        }
-        None => mangled.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,11 +63,5 @@ mod tests {
     fn test_mangle() {
         assert_eq!(mangle("nsl_math", "clamp"), "nsl_math__clamp");
         assert_eq!(mangle("", "main_helper"), "main_helper");
-    }
-
-    #[test]
-    fn test_demangle() {
-        assert_eq!(demangle("nsl_math__clamp"), "nsl.math.clamp");
-        assert_eq!(demangle("main_helper"), "main_helper");
     }
 }

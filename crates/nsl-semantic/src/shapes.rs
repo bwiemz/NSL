@@ -195,10 +195,33 @@ pub fn unify_dim(a: &Dim, b: &Dim) -> Option<Dim> {
 
         // Two Bounded with different names → None
         (Dim::Bounded { .. }, Dim::Bounded { .. }) => None,
-
-        // Computed: treat as Wildcard for now (runtime-checked)
-        (Dim::Computed(_), _) | (_, Dim::Computed(_)) => Some(Dim::Wildcard),
     }
+}
+
+/// The element counts of a reshape that cannot work: dimensions both shapes
+/// share are cancelled, and what is left is constant on both sides and
+/// differs. `None` when the sizes agree or are not all known.
+pub fn reshape_mismatch(from: &Shape, to: &Shape) -> Option<(i64, i64)> {
+    fn factors(s: &Shape) -> Option<(i64, Vec<nsl_ast::Symbol>)> {
+        let (mut constant, mut names) = (1i64, Vec::new());
+        for dim in &s.dims {
+            let size = if let Dim::Named { size, .. } = dim { size } else { dim };
+            match size {
+                Dim::Concrete(n) => constant = constant.checked_mul(*n)?,
+                Dim::Symbolic(s) | Dim::Bounded { name: s, .. } => names.push(*s),
+                Dim::Named { .. } | Dim::Wildcard => return None,
+            }
+        }
+        Some((constant, names))
+    }
+    if from.dims.is_empty() || to.dims.is_empty() {
+        return None;
+    }
+    let ((a, mut left), (b, right)) = (factors(from)?, factors(to)?);
+    for name in right {
+        left.swap_remove(left.iter().position(|n| *n == name)?);
+    }
+    (left.is_empty() && a != b).then_some((a, b))
 }
 
 /// Format a shape for display in error messages.
@@ -217,7 +240,6 @@ pub fn fmt_dim(d: &Dim) -> String {
         Dim::Named { .. } => "<named>".into(),
         Dim::Wildcard => "_".into(),
         Dim::Bounded { upper_bound, .. } => format!("<{}", upper_bound),
-        Dim::Computed(_) => "<computed>".into(),
     }
 }
 
@@ -235,6 +257,23 @@ mod tests {
         Shape {
             dims: dims.iter().map(|&d| Dim::Concrete(d)).collect(),
         }
+    }
+
+    #[test]
+    fn a_reshape_is_reported_only_when_it_is_known_to_fail() {
+        let (b, t) = (Dim::Symbolic(make_sym(1)), Dim::Symbolic(make_sym(2)));
+        let shape = |dims: &[&Dim]| Shape { dims: dims.iter().map(|d| (*d).clone()).collect() };
+        let (two, four, eight) = (Dim::Concrete(2), Dim::Concrete(4), Dim::Concrete(8));
+        // Known to fail.
+        assert_eq!(reshape_mismatch(&shape(&[&two, &four]), &shape(&[&four, &four])), Some((8, 16)));
+        assert_eq!(reshape_mismatch(&shape(&[&b, &four]), &shape(&[&two, &b])), Some((4, 2)));
+        // Correct, in any order.
+        assert_eq!(reshape_mismatch(&shape(&[&two, &four]), &shape(&[&eight])), None);
+        assert_eq!(reshape_mismatch(&shape(&[&b, &t, &eight]), &shape(&[&t, &two, &four, &b])), None);
+        // Not known: a name on one side, a wildcard, or no shape at all.
+        assert_eq!(reshape_mismatch(&shape(&[&b, &four]), &shape(&[&four, &two])), None);
+        assert_eq!(reshape_mismatch(&shape(&[&Dim::Wildcard, &four]), &shape(&[&eight])), None);
+        assert_eq!(reshape_mismatch(&Shape::unknown(), &shape(&[&eight])), None);
     }
 
     #[test]

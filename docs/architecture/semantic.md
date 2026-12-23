@@ -49,7 +49,7 @@ TypeChecker::new(...).check_module(module)                   checker/mod.rs
         │                                          block.rs, expr.rs, ops.rs
         │     ├─ TypeResolver::resolve (resolve.rs) turns TypeExpr → Type
         │     ├─ shapes::check_elementwise / check_matmul (shapes.rs)
-        │     ├─ ShapeAlgebraSolver::prove_eq_normalized for reshape (shape_algebra.rs)
+        │     ├─ shapes::reshape_mismatch for reshape (shapes.rs)
         │     ├─ train_config::resolve_train_config + optim_config::resolve_optim_config
         │     └─ per-decorator validators (cftp, cpkd, csha, wrga, cep, cpdt, wggo, …)
         │   effect_checker.propagate(); effect_checker.validate()   effects.rs
@@ -72,7 +72,7 @@ AnalysisResult { diagnostics, type_map, scopes, ownership_info, *_configs, … }
 Two analyses are **not** part of `analyze_with_imports` and are driven by
 the CLI on demand: `nan_analysis::NanAnalyzer::analyze_module` (behind
 `nsl check --nan-analysis`) and
-`determinism::DeterminismChecker::scan_module` (behind
+`determinism::scan_module` (behind
 `nsl check --deterministic`), both wired in
 `crates/nsl-cli/src/commands/check.rs`.
 
@@ -91,21 +91,20 @@ Line counts are `wc -l` at the time of writing.
 | `checker/model.rs` | 511 | `check_model_def`: two-pass field/method collection, `self` typing, member-level decorators (`@shard`, `@moe`, `@pipeline`, …). |
 | `checker/block.rs` | 1114 | `check_train_block`, `check_distill_block`, `check_serve_block`, `check_tokenizer_def`, `check_dataset_def`; `DATA_SECTION_KEYS`. |
 | `checker/tests.rs` | 3157 | Unit tests written against source snippets (see Tests and gates). |
-| `types.rs` | 833 | `Type`, `Dim`, `DimExpr`, `Shape`, `DType`, `Device`, `Effect`; `is_assignable`, `wider_dtype`, `display_type`. |
+| `types.rs` | 731 | `Type`, `Dim`, `Shape`, `DType`, `Device`, `Effect`; `is_assignable`, `wider_dtype`, `display_type`. |
 | `scope.rs` | 255 | `ScopeMap` arena, `ScopeId`, `Scope`, `ScopeKind`, `SymbolInfo`. |
 | `resolve.rs` | 755 | `TypeResolver`: syntactic `TypeExpr` → semantic `Type`, generic instantiation, dtype/device/shape/effect resolution. |
 | `builtins.rs` | 1362 | `register_builtins`: the root-scope table of builtin functions and their `Type::Function` signatures. |
-| `shapes.rs` | 422 | `check_elementwise` (broadcasting), `check_matmul`, `unify_dim`, `fmt_shape`/`fmt_dim`. |
-| `shape_algebra.rs` | 1162 | `ShapeAlgebraSolver`: symbolic `DimExpr` equality/divisibility/bound proofs (Fourier–Motzkin), `ProofFailure`. |
+| `shapes.rs` | 507 | `check_elementwise` (broadcasting), `check_matmul`, `reshape_mismatch`, `unify_dim`, `fmt_shape`/`fmt_dim`. |
 | `train_config.rs` | 359 | The `train(...)` header contract: `TRAIN_CONFIG_KEYS`, `resolve_train_config`, `ResolvedTrainConfig`, `TrainConfigPurpose`. |
 | `optim_config.rs` | 1387 | The `optimizer:`/`scheduler:`/`callbacks:` section contract: `OptimizerKind`, `ResolvedOptimizer`, `ResolvedScheduler`, `resolve_optim_config`, `VALID_ROLES`, `CALLBACK_NAMES`. |
 | `decorator_registry.rs` | 256 | `KNOWN_DECORATORS`, `UNIMPLEMENTED_DECORATORS`, `find`, `unimplemented_refusal`, `suggest`. |
-| `effects.rs` | 804 | `EffectSet` bitset, `classify_builtin_effects`, `EffectChecker` (register → propagate → validate), `CheckpointPolicy`. |
-| `ownership.rs` | 900 | `OwnershipChecker`: per-binding `OwnershipState`, consume/use/borrow rules, branch symmetry, loop handling. |
+| `effects.rs` | 663 | `EffectSet` bitset, `classify_builtin_effects`, `EffectChecker` (register → propagate → validate), `CheckpointPolicy`. |
+| `ownership.rs` | 533 | `OwnershipChecker`: per-binding `OwnershipState`, consume/use/borrow rules, branch symmetry, loop handling. |
 | `ownership_walker.rs` | 392 | `analyze_ownership`: AST walk that drives `OwnershipChecker` per fn body; emits `FunctionOwnershipInfo`. |
 | `ownership_autodiff.rs` | 253 | `classify_backward_access`: which tape ops need inputs/outputs alive for backward. |
 | `export.rs` | 1318 | `@export` validation (C-ABI subset), `WeightIndexMap`. |
-| `determinism.rs` | 344 | `DeterminismChecker`: non-deterministic op classification, RNG state tracking (CLI-driven). |
+| `determinism.rs` | 166 | `scan_module`: calls that draw random numbers or use GPU atomics (CLI-driven). |
 | `nan_analysis.rs` | 594 | `NanAnalyzer`: `log`/`sqrt`/division risk walk (CLI-driven). |
 | `cftp.rs` | 510 | `@fase`, `@pca`, `@fused_lm_ce` validators and their config structs. |
 | `cpkd.rs` | 219 | `@fused_kl_ce` on `distill` blocks. |
@@ -113,9 +112,9 @@ Line counts are `wc -l` at the time of writing.
 | `wrga.rs` | 662 | `@wrga`, `@freeze`, `@adapter` validators; `validate_wrga_custom_adapters`. |
 | `cep.rs` | 600 | `@cep_prune`, `@cep_search` validators. |
 | `cpdt.rs` | 380 | `@cpdt(mode=, cluster=, …)` validator. |
-| `wggo.rs` | 431 | `@wggo`, `@wggo_target` validators. |
+| `wggo.rs` | 431 | `@wggo` validator. |
 | `cfie.rs` | 568 | `@cfie` serve-block config. |
-| `moe.rs`, `pipeline.rs`, `speculative.rs`, `context_parallel.rs`, `fp8.rs`, `perf_budget.rs`, `grammar.rs`, `multimodal.rs`, `target.rs`, `vmap.rs`, `inspect.rs` | 24–491 each | One `validate_<name>_decorator` per model- or statement-level decorator. (`@kv_compress`, `@sparse` and `@layout` had validators here; all three decorators are refused and the validators are gone.) |
+| `moe.rs`, `pipeline.rs`, `speculative.rs`, `context_parallel.rs`, `fp8.rs`, `perf_budget.rs`, `target.rs`, `vmap.rs`, `inspect.rs` | 24–491 each | One `validate_<name>_decorator` per model- or statement-level decorator. (`@kv_compress`, `@sparse` and `@layout` had validators here; all three decorators are refused and the validators are gone.) |
 
 `benches/analyze.rs` benchmarks `analyze` over `examples/*.nsl`
 (`cargo bench -p nsl-semantic`).
@@ -197,8 +196,7 @@ method bodies see a complete `self`.
 ```
 Shape { dims: Vec<Dim> }
 Dim   = Concrete(i64) | Symbolic(Symbol) | Named { name, size: Box<Dim> }
-      | Bounded { name, upper_bound: i64 } | Computed(Box<DimExpr>) | Wildcard
-DimExpr = Sym | Lit | Add | Mul | Div | Mod
+      | Bounded { name, upper_bound: i64 } | Wildcard
 ```
 
 `TypeResolver::resolve_dim` maps the AST's `DimExpr` one-to-one:
@@ -315,9 +313,7 @@ non-literal axes, `expand`/`unsqueeze`/`select`/`slice` (`view_result_type`
 returns the receiver's dtype/device with unknown shape), `.sum()`/`.mean()`
 (unknown shape), `.to(...)` with an unrecognised target (a dtype target,
 `f64`/`f32`/`fp16`/`bf16`, or `cpu`/`cuda` keeps the receiver's shape),
-`Dim::Computed` (unifies as `Wildcard`, i.e.
-runtime-checked), and reshape targets that cannot be proven (a *warning*,
-because the runtime still checks element counts). Train-block `step(batch)`
+and a reshape whose element counts are not both known. Train-block `step(batch)`
 parameters are typed `Dict<Str, Tensor<unknown>>`, so most training-loop
 tensors are runtime-shaped by construction.
 
@@ -340,14 +336,10 @@ tensors are runtime-shaped by construction.
 - Matmul (`@`) → `shapes::check_matmul`: both rank >= 2, `lhs[-1]` unifies
   with `rhs[-2]`, batch dims unify pairwise from the right over the shorter
   batch prefix; result is `lhs[..-1] ++ [rhs[-1]]`.
-- `reshape([..])` → `check_call` builds the product of source and target
-  dims as `DimExpr`s (`shape_to_product`, feeding `Bounded` bounds into the
-  solver via `assert_bound`) and calls
-  `ShapeAlgebraSolver::prove_eq_normalized`. `normalize` canonicalises the
-  product so `B*T*D` and `D*(B*T)` compare equal; failure yields a warning
-  `reshape may be invalid: <reason>`. The solver also offers
-  `prove_divisible`, `prove_le`, `prove_ge` (Fourier–Motzkin over asserted
-  bounds), currently unused by the checker.
+- `reshape([..])` → `check_call` calls `shapes::reshape_mismatch`, which
+  cancels the symbolic dims the two shapes share and compares what is left.
+  Only a difference that is certain is reported, as the warning `reshape
+  changes the number of elements: A to B`; the runtime checks every reshape.
 - `transpose(i, j)` with literal axes swaps two dims. `.T` returns the
   receiver type unchanged (not swapped).
 - Assignment / call arguments / return → `is_assignable` unifies dims
@@ -426,15 +418,12 @@ union of `classify_builtin_effects(callee)` over them, and calls
 Decorators mark intent: `@pure` → `mark_pure`, `@deterministic` →
 `mark_deterministic`, `@checkpoint` → `mark_checkpointed` /
 `mark_checkpointed_with_policy(CheckpointPolicy::{Full, Selective})`
-(policy strings `selective_postnorm` and `custom` are refused), `@paged_kv`
-on a model → `mark_paged_kv_model`. Propagation: fixed-point union over the
+(policy strings `selective_postnorm` and `custom` are refused). Propagation: fixed-point union over the
 call graph, unknown callees classified as builtins. Validation: `@pure`
-must be `PURE`; `@deterministic` must lack `RANDOM` unless the function has
-an explicit `Rng` parameter (`has_explicit_rng`); `@checkpoint` requires
+must be `PURE`; `@deterministic` must lack `RANDOM`; `@checkpoint` requires
 purity because recompute must reproduce the forward. The resulting
-`checkpoint_policies` map and `paged_kv_models` set are exported on
-`AnalysisResult` for the CLI loader and codegen's flash-attention backward
-refusal.
+`checkpoint_policies` map is exported on `AnalysisResult` for the CLI
+loader.
 
 ### Ownership / linear types (`ownership.rs`, `ownership_walker.rs`, M38a)
 
@@ -470,11 +459,10 @@ tag. `--linear-types` still runs the ownership walker above.
 
 ### Determinism and NaN analysis (`determinism.rs`, `nan_analysis.rs`)
 
-Standalone AST walkers with their own `diagnostics` vectors, run by
-`crates/nsl-cli/src/commands/check.rs` under `--deterministic` and
-`--nan-analysis` (each re-parses the file). `DeterminismChecker::scan_module`
-classifies ops (`classify_op`, `deterministic_variant`) and tracks explicit
-RNG state; `NanAnalyzer::analyze_module` flags `log`/`sqrt`/division on
+Standalone AST walkers run by `crates/nsl-cli/src/commands/check.rs` under
+`--deterministic` and `--nan-analysis` (each re-parses the file).
+`determinism::scan_module` refuses calls that draw random numbers and warns
+about ones that use GPU atomics; `NanAnalyzer::analyze_module` flags `log`/`sqrt`/division on
 unconstrained values using `ValueConstraint`.
 
 ## Interface to codegen
@@ -487,17 +475,17 @@ Grepping `nsl_semantic::` in `crates/nsl-codegen/src` and
 | Consumed | Where it goes |
 |---|---|
 | `checker::TypeMap` | `Compiler.type_map: &TypeMap` (`compiler/mod.rs`); read by `expr/*`, `stmt.rs`, `ownership.rs`, `memory_planner.rs`, `dynamic_shapes.rs`, `profiling/*`, `source_ad.rs`. |
-| `types::{Type, Dim, Shape, DType, Device}` | Everywhere codegen inspects a type; `types::display_type` for messages; `Dim::Bounded`/`Symbolic`/`Computed` in `dynamic_shapes.rs`. |
+| `types::{Type, Dim, Shape, DType, Device}` | Everywhere codegen inspects a type; `types::display_type` for messages; `Dim::Bounded`/`Symbolic` in the bounded-shape checks. |
 | `train_config::resolve_train_config`, `TrainConfigPurpose`, `ResolvedTrainConfig` | `stmt.rs` train lowering (standard and pipelined) — the backstop call. |
 | `optim_config::resolve_optim_config`, `ResolvedScheduler`, `OptimizerKind`, `VALID_ROLES` | `stmt.rs` optimizer/scheduler emission; `param_roles.rs`. |
 | `AnalysisResult.weight_index_map` (`export::WeightIndexMap`) | `CompileOptions.weights.index_map` → `Compiler.weight_index_map`; lowers `self.W` in `@export` methods to an indexed load. |
 | `AnalysisResult.ownership_info` | `func.rs` via the features struct. |
-| `effects::CheckpointPolicy`, `AnalysisResult.checkpoint_policies`, `paged_kv_models` | CLI loader → `WengertExtractor::with_checkpoint_policy`; flash-attention backward refusal. |
+| `effects::CheckpointPolicy`, `AnalysisResult.checkpoint_policies` | CLI loader → `WengertExtractor::with_checkpoint_policy`. |
 | `csha::CshaConfig`, `cftp::{FusedCeConfig, PcaConfig, FaseConfig, FaseMode, PcaStrategy, FusedCeDtypeHint}`, `cpkd::FusedKlCeConfig`, `cep::{CepPruneConfig, CepSearchConfig, ..}`, `wrga::{WrgaConfig, FreezeConfig, AdapterConfig, AdapterKind}`, `cpdt::*` | `CompileOptions` side-channels populated by `crates/nsl-cli/src/loader.rs` and `pipeline.rs`; codegen's per-feature drivers read them. |
 | `cftp::validate_fase_decorator`, `validate_pca_decorator`, `cep::validate_cep_*` | Called again from codegen / CLI (one-resolver pattern). |
 | `decorator_registry::KNOWN_DECORATORS` | `crates/nsl-codegen/src/activation.rs` (decorator activation contract). |
 | `scope::ScopeMap`, `AnalysisResult.scopes` | Loader `extract_exports`; `ScopeMap::new()` in codegen's `profiling/walker.rs` and `entry_points.rs`. |
-| `nsl_semantic::analyze` / `analyze_with_imports` | CLI (`loader.rs`, `pipeline.rs`, `commands/check.rs`, `shape_debug.rs`); in codegen, `lib.rs`, `compiler/entry_points.rs`, `profiling/walker.rs`, `calibration/binary_codegen.rs`, `test_helpers.rs`. |
+| `nsl_semantic::analyze` / `analyze_with_imports` | CLI (`loader.rs`, `pipeline.rs`, `commands/check.rs`, `shape_debug.rs`); in codegen, `lib.rs`, `compiler/entry_points.rs`, `profiling/walker.rs`, `test_helpers.rs`. |
 
 Everything in the table is stable in the sense that codegen matches on it
 directly; there is no facade. Adding a field to `AnalysisResult` means
@@ -539,12 +527,11 @@ path.
 
 ## Tests and gates
 
-There are ~500 `#[test]` functions in the crate (497 by grep at time of
-writing): 130 in `crates/nsl-semantic/src/checker/tests.rs`, the rest as
+There are 417 `#[test]` functions in the crate: 136 in `crates/nsl-semantic/src/checker/tests.rs`, the rest as
 `#[cfg(test)] mod tests` blocks inside individual modules (`shapes.rs`,
-`shape_algebra.rs`, `scope.rs`, `train_config.rs`, `optim_config.rs`,
+`scope.rs`, `train_config.rs`, `optim_config.rs`,
 `decorator_registry.rs`, `effects.rs`, `ownership.rs`, each
-feature validator) and 80 across the 15 files in
+feature validator) and 75 across the 12 files in
 `crates/nsl-semantic/tests/`.
 
 The dominant style is *snippet tests*: `checker/tests.rs::check_source(src)
@@ -569,7 +556,7 @@ pin semantic behaviour are:
 - `crates/nsl-semantic/tests/tensor_method_result_typing.rs` — the `check_member_access` method
   table must keep chain links `Tensor`-typed.
 - `crates/nsl-semantic/tests/cpdt_decorator_single_constraint.rs`,
-  `crates/nsl-semantic/tests/checkpoint_policy_parsing.rs`, `crates/nsl-semantic/tests/paged_kv_models_tracker.rs`,
+  `crates/nsl-semantic/tests/checkpoint_policy_parsing.rs`,
   `crates/nsl-semantic/tests/csha_decorator_binding.rs` — side-table capture.
 - CLI end-to-end gates in `crates/nsl-cli/tests/` that spawn the `nsl`
   binary: `train_config_contract_gate.rs` (typo'd key refused at `nsl
@@ -683,14 +670,13 @@ Scheduler:
    `extract_shape_from_args` and the receiver's shape. Return an unknown
    shape (not `Type::Unknown`) when the arguments are non-literal.
 3. If the rule is an arithmetic fact over symbolic dims (element-count
-   equality, divisibility for head splits, bounds), express it with
-   `DimExpr` and `ShapeAlgebraSolver` — `assert_bound`/`assert_divisible`
-   then `prove_eq_normalized`/`prove_divisible`. Prefer a warning when the
+   equality, divisibility for head splits, bounds), report only what is
+   certain, as `shapes::reshape_mismatch` does. Prefer a warning when the
    runtime still checks, an error only when it does not.
 4. Always handle rank 0 (unknown) by returning unknown, and unify with
    `shapes::unify_dim` rather than comparing `Dim` values directly so
    wildcards, named and bounded dims keep working.
-5. Tests: pure rules in `shapes.rs`'s or `shape_algebra.rs`'s `mod tests`
+5. Tests: pure rules in `shapes.rs`'s `mod tests`
    (build shapes with `Dim::Concrete` and `make_sym`); end-to-end typing via
    `crates/nsl-semantic/tests/tensor_method_result_typing.rs`-style `type_map` lookup; if the
    trace should show it, `crates/nsl-cli/tests/shape_debug.rs`.

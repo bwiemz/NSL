@@ -38,24 +38,6 @@ impl Effect {
             Effect::Inferred => EffectSet::PURE,
         }
     }
-
-    /// Returns true if this effect contains any effect variables.
-    pub fn has_vars(&self) -> bool {
-        match self {
-            Effect::Concrete(_) | Effect::Inferred => false,
-            Effect::Var(_) => true,
-            Effect::Union(a, b) => a.has_vars() || b.has_vars(),
-        }
-    }
-
-    /// Collect all effect variable names.
-    pub fn collect_vars(&self, out: &mut Vec<Symbol>) {
-        match self {
-            Effect::Var(name) => out.push(*name),
-            Effect::Union(a, b) => { a.collect_vars(out); b.collect_vars(out); }
-            Effect::Concrete(_) | Effect::Inferred => {}
-        }
-    }
 }
 
 /// Resolved, canonical type representation.
@@ -225,32 +207,6 @@ impl Type {
             other => other,
         }
     }
-
-    /// Returns true if this is a borrow type.
-    pub fn is_borrow(&self) -> bool {
-        matches!(self, Type::Borrow(_))
-    }
-}
-
-/// Arithmetic expression over symbolic dimensions.
-/// Tracks how dimensions compose through reshape/concat/split.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum DimExpr {
-    Sym(Symbol),
-    Lit(i64),
-    Add(Box<DimExpr>, Box<DimExpr>),
-    Mul(Box<DimExpr>, Box<DimExpr>),
-    Div(Box<DimExpr>, Box<DimExpr>),
-    Mod(Box<DimExpr>, Box<DimExpr>),
-}
-
-impl DimExpr {
-    pub fn as_lit(&self) -> Option<i64> {
-        if let DimExpr::Lit(v) = self { Some(*v) } else { None }
-    }
-    pub fn as_sym(&self) -> Option<Symbol> {
-        if let DimExpr::Sym(s) = self { Some(*s) } else { None }
-    }
 }
 
 /// Resolved dimension in a tensor shape.
@@ -264,8 +220,6 @@ pub enum Dim {
     Named { name: Symbol, size: Box<Dim> },
     /// Bounded symbolic: resolved at runtime, with compile-time upper bound.
     Bounded { name: Symbol, upper_bound: i64 },
-    /// Computed: arithmetic over other dims (e.g. from reshape).
-    Computed(Box<DimExpr>),
     /// Wildcard: unchecked.
     Wildcard,
 }
@@ -283,15 +237,6 @@ impl Shape {
 
     pub fn rank(&self) -> usize {
         self.dims.len()
-    }
-
-    pub fn scalar() -> Self {
-        Shape { dims: Vec::new() }
-    }
-
-    /// Returns true if any dimension is symbolic, bounded, or computed.
-    pub fn has_symbolic(&self) -> bool {
-        self.dims.iter().any(|d| matches!(d, Dim::Symbolic(_) | Dim::Bounded { .. } | Dim::Computed(_)))
     }
 }
 
@@ -319,28 +264,6 @@ pub enum DType {
     /// Custom user-defined datatype (M23 BYOD)
     Custom(u16),  // runtime dtype ID (256+)
     Unknown,
-}
-
-impl DType {
-    /// Returns the size in bytes of one element of this dtype.
-    /// Custom and Unknown return 0 (size not known at compile time).
-    pub fn byte_width(&self) -> usize {
-        match self {
-            DType::F64 | DType::Int64 => 8,
-            DType::F32 | DType::Int32 => 4,
-            DType::Fp16 | DType::Bf16 | DType::Int16 => 2,
-            DType::Fp8E4m3 | DType::Fp8E5m2 | DType::Int8 | DType::Uint8 | DType::Bool => 1,
-            DType::Int4 => 1, // sub-byte; round up
-            // M35.1: ternary storage atom is 1 byte (packed: 4 trits/byte; unpacked: 1 trit/i8).
-            DType::TernaryPacked | DType::TernaryUnpacked => 1,
-            DType::Custom(_) | DType::Unknown => 0,
-        }
-    }
-
-    /// Returns true if this is an FP8 dtype (E4M3 or E5M2).
-    pub fn is_fp8(&self) -> bool {
-        matches!(self, DType::Fp8E4m3 | DType::Fp8E5m2)
-    }
 }
 
 /// Resolved device.
@@ -795,7 +718,6 @@ mod tests {
         };
         let borrow = Type::Borrow(Box::new(tensor));
         assert!(borrow.is_tensor());
-        assert!(borrow.is_borrow());
     }
 
     #[test]
@@ -812,37 +734,5 @@ mod tests {
         let borrow_int = Type::Borrow(Box::new(Type::Int));
         let borrow_str = Type::Borrow(Box::new(Type::Str));
         assert!(!is_assignable(&borrow_int, &borrow_str));
-    }
-}
-
-#[cfg(test)]
-mod dtype_tests {
-    use super::DType;
-
-    #[test]
-    fn test_byte_width_standard_types() {
-        assert_eq!(DType::F64.byte_width(), 8);
-        assert_eq!(DType::F32.byte_width(), 4);
-        assert_eq!(DType::Fp16.byte_width(), 2);
-        assert_eq!(DType::Bf16.byte_width(), 2);
-        assert_eq!(DType::Int64.byte_width(), 8);
-        assert_eq!(DType::Int32.byte_width(), 4);
-        assert_eq!(DType::Int16.byte_width(), 2);
-        assert_eq!(DType::Int8.byte_width(), 1);
-        assert_eq!(DType::Uint8.byte_width(), 1);
-        assert_eq!(DType::Bool.byte_width(), 1);
-    }
-
-    #[test]
-    fn test_byte_width_small_types() {
-        assert_eq!(DType::Fp8E4m3.byte_width(), 1);
-        assert_eq!(DType::Fp8E5m2.byte_width(), 1);
-        assert_eq!(DType::Int4.byte_width(), 1); // rounds up to 1 byte
-    }
-
-    #[test]
-    fn test_byte_width_special() {
-        assert_eq!(DType::Custom(256).byte_width(), 0);
-        assert_eq!(DType::Unknown.byte_width(), 0);
     }
 }

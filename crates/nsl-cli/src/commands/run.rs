@@ -62,7 +62,6 @@ pub(crate) fn dispatch(args: crate::args::RunArgs) {
             wggo_report,
             wggo_moment_precision,
             wggo_weights,
-            wggo_importance,
             wggo_prune_fraction,
             wggo_prune_layers,
             wggo_layer_prune_fraction,
@@ -189,9 +188,6 @@ pub(crate) fn dispatch(args: crate::args::RunArgs) {
                 );
                 process::exit(1);
             }
-            // wggo_importance is a typed CliWggoImportance enum; clap rejects
-            // unknown values before we get here. The Grad variant requires a
-            // calibration sidecar — enforced downstream at compile time.
             if let Some(f) = wggo_prune_fraction
                 && !(0.0..=0.9).contains(&f)
             {
@@ -520,7 +516,6 @@ pub(crate) fn dispatch(args: crate::args::RunArgs) {
                     report: wggo_report,
                     moment_precision: wggo_moment_precision,
                     weights: wggo_weights.clone(),
-                    importance: nsl_codegen::WggoImportance::from(wggo_importance),
                     prune_fraction: wggo_prune_fraction,
                     memory_budget_bytes: wggo_memory_budget_bytes,
                     prune_layers: wggo_prune_layers.clone(),
@@ -581,9 +576,6 @@ pub(crate) fn dispatch(args: crate::args::RunArgs) {
                 // `nsl run` never drives WRGA: no forwarded decorator configs,
                 // no allocation folding, no check-mode overrides.
                 wrga: nsl_codegen::WrgaOptions::default(),
-                // `nsl run` never drives calibration: no data path, no
-                // compile bundle, no retention plans (the defaults).
-                calibration: nsl_codegen::CalibrationOptions::default(),
             };
             // P1.7: force the field-controlled optimizations off for the
             // reference training path (decorator/pattern-driven ones are gated

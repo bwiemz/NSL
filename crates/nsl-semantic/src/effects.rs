@@ -71,10 +71,6 @@ impl EffectSet {
     }
 
     /// Check if this set is deterministic (no Random effect).
-    ///
-    /// Note: this is a pure bitset check. The `EffectChecker::validate()` method
-    /// additionally allows Random for functions with an explicit `Rng` parameter
-    /// (controlled randomness — deterministic given the same seed).
     pub fn is_deterministic(self) -> bool {
         !self.contains(Self::RANDOM)
     }
@@ -185,19 +181,6 @@ pub struct EffectChecker {
     /// promotes the warning to a hard error and this set goes away.
     pub emitted_checkpoint_deprecation: HashSet<FileId>,
 
-    /// Cycle-10 §5.3 R9 cross-scope plumbing (T6): models annotated
-    /// `@paged_kv` are recorded here so the dispatch fork (Task 9) can
-    /// refuse the `@checkpoint(policy="full")` + `@paged_kv` composition
-    /// before either side fires. v1 records membership only; the
-    /// cross-scope check fires at codegen time. Multi-call-graph
-    /// resolution deferred to v4.
-    paged_kv_models: HashSet<String>,
-
-    /// Functions with an explicit `Rng` parameter. Their Random effect is
-    /// "controlled" — deterministic given the same seed. @deterministic
-    /// validation skips the Random check for these functions.
-    explicit_rng_fns: HashSet<String>,
-
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -211,8 +194,6 @@ impl EffectChecker {
             checkpointed_fns: HashSet::new(),
             checkpoint_policies: HashMap::new(),
             emitted_checkpoint_deprecation: HashSet::new(),
-            paged_kv_models: HashSet::new(),
-            explicit_rng_fns: HashSet::new(),
             diagnostics: Vec::new(),
         }
     }
@@ -254,33 +235,6 @@ impl EffectChecker {
     /// `WengertExtractor::with_checkpoint_policy`.
     pub fn checkpoint_policies(&self) -> &HashMap<String, CheckpointPolicy> {
         &self.checkpoint_policies
-    }
-
-    /// Cycle-10 §5.3 R9 cross-scope plumbing (Task 4): record a
-    /// `@paged_kv`-decorated model name. The dispatch fork at
-    /// `flash_attention_v2/mod.rs::synthesize_backward_with_tier`
-    /// (Task 9) consults this set to refuse the
-    /// `policy="full"` + `@paged_kv` composition.
-    pub fn mark_paged_kv_model(&mut self, name: &str) {
-        self.paged_kv_models.insert(name.to_string());
-    }
-
-    /// Cycle-10 §5.3 R9 cross-scope plumbing (Task 4): public accessor
-    /// for the `@paged_kv` model set. Codegen consumes this for the
-    /// cross-scope refusal predicate.
-    pub fn paged_kv_models(&self) -> &HashSet<String> {
-        &self.paged_kv_models
-    }
-
-    /// Mark a function as having an explicit `Rng` parameter.
-    /// This makes its Random effect "controlled" — @deterministic is allowed.
-    pub fn mark_has_explicit_rng(&mut self, name: &str) {
-        self.explicit_rng_fns.insert(name.to_string());
-    }
-
-    /// Check if a function has an explicit Rng parameter.
-    pub fn has_explicit_rng(&self, name: &str) -> bool {
-        self.explicit_rng_fns.contains(name)
     }
 
     // --- Phase 2: Propagation ---
@@ -328,20 +282,14 @@ impl EffectChecker {
             }
         }
 
-        // @deterministic: must have no Random effect (unless controlled via explicit Rng param)
+        // @deterministic: must have no Random effect
         for name in self.deterministic_fns.clone() {
             let effects = self.fn_effects.get(&name).copied().unwrap_or(EffectSet::PURE);
             if !effects.is_deterministic() {
-                // Allow Random if the function takes an explicit Rng parameter —
-                // randomness is "controlled" (deterministic given the same seed).
-                if self.has_explicit_rng(&name) {
-                    continue;
-                }
                 self.diagnostics.push(
                     Diagnostic::error(format!(
                         "@deterministic function '{}' has Random effect — \
-                         add an explicit `rng: Rng` parameter to make randomness controlled, \
-                         or remove @deterministic",
+                         pass the random tensor in as an argument, or remove @deterministic",
                         name
                     )),
                 );
@@ -593,64 +541,17 @@ mod tests {
         assert!(checker.get_effects("a").contains(EffectSet::RANDOM));
     }
 
-    // ── Explicit Rng detection (M51b) ─────────────────────────────────
-
     #[test]
-    fn deterministic_allows_explicit_rng() {
+    fn deterministic_rejects_random() {
         let mut checker = EffectChecker::new();
-        // seeded_sample calls rand (Random effect) but has explicit Rng param
-        checker.register_function("seeded_sample", EffectSet::RANDOM, vec![]);
-        checker.mark_deterministic("seeded_sample");
-        checker.mark_has_explicit_rng("seeded_sample");
-        checker.analyze();
-
-        // Should NOT produce a diagnostic — controlled randomness is allowed
-        assert!(checker.diagnostics.is_empty(),
-            "@deterministic should allow Random with explicit Rng, got: {:?}",
-            checker.diagnostics);
-    }
-
-    #[test]
-    fn deterministic_rejects_uncontrolled_random() {
-        let mut checker = EffectChecker::new();
-        // bad_sample calls rand but does NOT have Rng param
         checker.register_function("bad_sample", EffectSet::RANDOM, vec![]);
         checker.mark_deterministic("bad_sample");
-        // NOT calling mark_has_explicit_rng — no Rng param
         checker.analyze();
 
         assert_eq!(checker.diagnostics.len(), 1,
-            "Should reject uncontrolled Random");
+            "Should reject Random");
         let msg = format!("{:?}", checker.diagnostics[0]);
         assert!(msg.contains("Random"), "Error should mention Random: {msg}");
-        assert!(msg.contains("Rng"), "Error should hint about adding Rng param: {msg}");
-    }
-
-    #[test]
-    fn deterministic_with_rng_still_rejects_io() {
-        let mut checker = EffectChecker::new();
-        // Function has Rng AND IO — Rng exempts Random but not IO
-        checker.register_function("rng_and_io", EffectSet::RANDOM | EffectSet::IO, vec![]);
-        checker.mark_deterministic("rng_and_io");
-        checker.mark_has_explicit_rng("rng_and_io");
-        checker.analyze();
-
-        // Should still fail because of IO (Random is exempted but IO is not)
-        // Actually, the current validate() checks is_deterministic() which only checks Random.
-        // IO is not checked by @deterministic — only @pure checks all effects.
-        // So this should pass (is_deterministic only cares about Random).
-        // Let's verify:
-        assert!(checker.diagnostics.is_empty(),
-            "@deterministic only checks Random, not IO: {:?}", checker.diagnostics);
-    }
-
-    #[test]
-    fn has_explicit_rng_tracking() {
-        let mut checker = EffectChecker::new();
-        checker.mark_has_explicit_rng("func_a");
-
-        assert!(checker.has_explicit_rng("func_a"));
-        assert!(!checker.has_explicit_rng("func_b"));
     }
 
     // ── Effect polymorphism tests (M51c) ────────────────────────────────
@@ -670,29 +571,6 @@ mod tests {
     #[test]
     fn effect_inferred_default() {
         assert_eq!(Effect::default(), Effect::Inferred);
-    }
-
-    #[test]
-    fn effect_var_has_vars() {
-        let sym = test_sym(99);
-        let eff = Effect::Var(sym);
-        assert!(eff.has_vars());
-    }
-
-    #[test]
-    fn effect_concrete_no_vars() {
-        let eff = Effect::Concrete(EffectSet::IO);
-        assert!(!eff.has_vars());
-    }
-
-    #[test]
-    fn effect_union_has_vars() {
-        let sym = test_sym(99);
-        let eff = Effect::Union(
-            Box::new(Effect::Var(sym)),
-            Box::new(Effect::Concrete(EffectSet::IO)),
-        );
-        assert!(eff.has_vars());
     }
 
     #[test]
@@ -739,21 +617,6 @@ mod tests {
         let eff = Effect::Inferred;
         let bindings = std::collections::HashMap::new();
         assert_eq!(eff.substitute(&bindings), EffectSet::PURE);
-    }
-
-    #[test]
-    fn effect_collect_vars() {
-        let sym1 = test_sym(1);
-        let sym2 = test_sym(2);
-        let eff = Effect::Union(
-            Box::new(Effect::Var(sym1)),
-            Box::new(Effect::Var(sym2)),
-        );
-        let mut vars = Vec::new();
-        eff.collect_vars(&mut vars);
-        assert_eq!(vars.len(), 2);
-        assert!(vars.contains(&sym1));
-        assert!(vars.contains(&sym2));
     }
 
     #[test]

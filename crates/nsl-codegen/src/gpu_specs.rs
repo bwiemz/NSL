@@ -63,40 +63,6 @@ impl GpuSpec {
         }
     }
 
-    /// Returns true if the GPU supports FP8 (e4m3/e5m2) tensor core MMA.
-    /// Requires sm_90 (H100/H200) or later.
-    pub fn supports_fp8_mma(&self) -> bool {
-        self.sm_version >= 90
-    }
-
-    /// Returns true if the GPU supports FP16 tensor core MMA (mma.sync).
-    /// Requires sm_80 (A100) or later.
-    pub fn supports_fp16_mma(&self) -> bool {
-        self.sm_version >= 80
-    }
-
-    /// Returns true if the GPU supports wgmma.mma_async (128-thread warp groups).
-    /// Hopper-ONLY (sm_90/sm_90a, H100/H200): Blackwell (sm_100 datacenter,
-    /// sm_120 consumer) removed wgmma in favor of tcgen05 — a `>= 90` check
-    /// would wrongly plan wgmma kernels for B200 and RTX 50-series
-    /// (tightened 2026-07-14 when the RTX-5070-Ti entry landed). Enables
-    /// ~37% more tensor core utilization over mma.sync on Hopper.
-    pub fn supports_wgmma(&self) -> bool {
-        (90..100).contains(&self.sm_version)
-    }
-
-    /// Returns true if the GPU supports MXFP8 per-block scaling with E8M0 scales.
-    /// Requires sm_100 (Blackwell B100/B200) or later.
-    pub fn supports_mxfp8(&self) -> bool {
-        self.sm_version >= 100
-    }
-
-    /// Returns true if the GPU supports NVFP4 (E2M1) tensor core operations.
-    /// Requires sm_100 (Blackwell B100/B200) or later.
-    pub fn supports_fp4(&self) -> bool {
-        self.sm_version >= 100
-    }
-
     /// The PTX ISA version to pair with [`ptx_target`](Self::ptx_target).
     ///
     /// Every sm_100+ part is targeted as `sm_100`, which ISA 8.6 names;
@@ -109,41 +75,6 @@ impl GpuSpec {
         } else {
             ptx_isa_for_sm(self.sm_version)
         }
-    }
-
-    /// Returns the PTX target string for this GPU.
-    pub fn ptx_target(&self) -> &'static str {
-        if self.sm_version >= 100 {
-            "sm_100"
-        }
-        // Blackwell
-        else if self.sm_version >= 90 {
-            "sm_90a"
-        }
-        // Hopper with async features (wgmma, TMA)
-        else if self.sm_version >= 89 {
-            "sm_89"
-        } else if self.sm_version >= 87 {
-            "sm_87"
-        } else if self.sm_version >= 86 {
-            "sm_86"
-        } else if self.sm_version >= 80 {
-            "sm_80"
-        } else {
-            "sm_52"
-        }
-    }
-
-    /// Returns true if the GPU supports TMA (Tensor Memory Accelerator, cp.async.bulk.tensor).
-    /// Requires sm_90 (H100/H200) or later.
-    pub fn supports_tma(&self) -> bool {
-        self.sm_version >= 90
-    }
-
-    /// Returns true if the GPU supports FP8 wgmma (wgmma.mma_async with e4m3/e5m2 inputs).
-    /// Hopper-only, same rationale as [`Self::supports_wgmma`].
-    pub fn supports_fp8_wgmma(&self) -> bool {
-        (90..100).contains(&self.sm_version)
     }
 
     /// Warp group size: 128 threads on Hopper (4 warps collaborate), 32 on older.
@@ -646,23 +577,6 @@ mod tests {
         assert!(names.contains(&"B100"));
     }
 
-    #[test]
-    fn test_blackwell_supports_mxfp8_and_fp4() {
-        let b200 = find_gpu("B200").unwrap();
-        assert!(b200.supports_mxfp8());
-        assert!(b200.supports_fp4());
-        // wgmma is sm_90a-ONLY in the PTX ISA — Blackwell (sm_100+)
-        // replaced it with tcgen05. The pre-2026-07-14 `>= 90` predicate
-        // (and this test's old assertion) encoded the wrong hardware.
-        assert!(!b200.supports_wgmma());
-        assert!(b200.supports_fp8_mma());
-
-        let h100 = find_gpu("H100").unwrap();
-        assert!(!h100.supports_mxfp8());
-        assert!(!h100.supports_fp4());
-        assert!(h100.supports_wgmma());
-    }
-
     /// Launch overhead and PCIe bandwidth are read by the CFIE persistent
     /// kernel model, the CSLA window planner and the CCR cost model.
     #[test]
@@ -682,77 +596,12 @@ mod tests {
     }
 
     #[test]
-    fn test_fp8_mma_requires_sm90() {
-        let h100 = find_gpu("H100-SXM").unwrap();
-        assert!(
-            h100.supports_fp8_mma(),
-            "H100 (sm_90) should support FP8 MMA"
-        );
-
-        let a100 = find_gpu("A100-SXM").unwrap();
-        assert!(
-            !a100.supports_fp8_mma(),
-            "A100 (sm_80) should NOT support FP8 MMA"
-        );
-
-        let rtx4090 = find_gpu("RTX-4090").unwrap();
-        assert!(
-            !rtx4090.supports_fp8_mma(),
-            "RTX-4090 (sm_89) should NOT support FP8 MMA"
-        );
-    }
-
-    #[test]
-    fn test_fp16_mma_requires_sm80() {
-        let h100 = find_gpu("H100-SXM").unwrap();
-        assert!(h100.supports_fp16_mma(), "H100 should support FP16 MMA");
-
-        let a100 = find_gpu("A100-SXM").unwrap();
-        assert!(a100.supports_fp16_mma(), "A100 should support FP16 MMA");
-
-        let rtx3090 = find_gpu("RTX-3090").unwrap();
-        assert!(
-            rtx3090.supports_fp16_mma(),
-            "RTX-3090 (sm_86) should support FP16 MMA"
-        );
-
-        let orin = find_gpu("Orin").unwrap();
-        assert!(
-            orin.supports_fp16_mma(),
-            "Orin (sm_87) should support FP16 MMA"
-        );
-    }
-
-    #[test]
-    fn test_wgmma_requires_sm90() {
-        let h100 = find_gpu("H100-SXM").unwrap();
-        assert!(h100.supports_wgmma(), "H100 (sm_90) should support wgmma");
-
-        let a100 = find_gpu("A100-SXM").unwrap();
-        assert!(
-            !a100.supports_wgmma(),
-            "A100 (sm_80) should NOT support wgmma"
-        );
-
-        let rtx4090 = find_gpu("RTX-4090").unwrap();
-        assert!(
-            !rtx4090.supports_wgmma(),
-            "RTX-4090 (sm_89) should NOT support wgmma"
-        );
-    }
-
-    #[test]
     fn test_ptx_target_selection() {
         let h100 = find_gpu("H100-SXM").unwrap();
-        assert_eq!(h100.ptx_target(), "sm_90a");
         assert_eq!(h100.ptx_version(), "8.4");
 
         let a100 = find_gpu("A100-SXM").unwrap();
-        assert_eq!(a100.ptx_target(), "sm_80");
         assert_eq!(a100.ptx_version(), "7.0");
-
-        let rtx4090 = find_gpu("RTX-4090").unwrap();
-        assert_eq!(rtx4090.ptx_target(), "sm_89");
     }
 
     #[test]
@@ -768,92 +617,9 @@ mod tests {
         assert_eq!(a100.warp_group_size(), 32, "Ampere uses 32-thread warps");
     }
 
-    /// Roadmap A2 step 9 found the CFIE emitters naming `.target sm_89`
-    /// under `.version 7.0`. The ISA each architecture first appears in,
-    /// from the PTX ISA release notes; `ptx_isa_for_sm` must be at least
-    /// that for every part in the database, and `ptx_version` must be at
-    /// least that for the target `ptx_target` names.
-    #[test]
-    fn every_database_part_gets_an_isa_that_names_its_target() {
-        let introduced = |sm: u32| -> (u32, u32) {
-            match sm {
-                52 | 75 | 80 => (7, 0),
-                86 => (7, 1),
-                87 => (7, 4),
-                89 | 90 => (7, 8),
-                100 => (8, 6),
-                120 => (8, 7),
-                other => panic!("sm_{other} has no row; add one to ptx_isa_for_sm and here"),
-            }
-        };
-        let parse = |v: &str| -> (u32, u32) {
-            let (a, b) = v.split_once('.').unwrap();
-            (a.parse().unwrap(), b.parse().unwrap())
-        };
-        for gpu in GPU_DATABASE {
-            let sm = gpu.sm_version;
-            assert!(
-                parse(ptx_isa_for_sm(sm)) >= introduced(sm),
-                "{}: ptx_isa_for_sm({sm}) = {}",
-                gpu.name,
-                ptx_isa_for_sm(sm)
-            );
-            let target: u32 = gpu.ptx_target().trim_start_matches("sm_").trim_end_matches('a').parse().unwrap();
-            assert!(
-                parse(gpu.ptx_version()) >= introduced(target),
-                "{}: ptx_version {} with ptx_target {}",
-                gpu.name,
-                gpu.ptx_version(),
-                gpu.ptx_target()
-            );
-        }
-        // The rows the hand-written emitters relied on are unchanged.
-        assert_eq!(ptx_isa_for_sm(80), "7.0");
-        assert_eq!(ptx_isa_for_sm(90), "8.4");
-        assert_eq!(ptx_isa_for_sm(100), "8.6");
-    }
-
-    #[test]
-    fn test_tma_requires_sm90() {
-        let h100 = find_gpu("H100-SXM").unwrap();
-        assert!(h100.supports_tma(), "H100 (sm_90) should support TMA");
-
-        let b200 = find_gpu("B200").unwrap();
-        assert!(b200.supports_tma(), "B200 (sm_100) should support TMA");
-
-        let a100 = find_gpu("A100-SXM").unwrap();
-        assert!(!a100.supports_tma(), "A100 (sm_80) should NOT support TMA");
-
-        let rtx4090 = find_gpu("RTX-4090").unwrap();
-        assert!(
-            !rtx4090.supports_tma(),
-            "RTX-4090 (sm_89) should NOT support TMA"
-        );
-    }
-
-    #[test]
-    fn test_fp8_wgmma_requires_sm90() {
-        let h100 = find_gpu("H100-SXM").unwrap();
-        assert!(
-            h100.supports_fp8_wgmma(),
-            "H100 (sm_90) should support FP8 wgmma"
-        );
-
-        let a100 = find_gpu("A100-SXM").unwrap();
-        assert!(
-            !a100.supports_fp8_wgmma(),
-            "A100 (sm_80) should NOT support FP8 wgmma"
-        );
-    }
-
     #[test]
     fn test_hopper_ptx_target_is_sm90a() {
         let h100 = find_gpu("H100-SXM").unwrap();
-        assert_eq!(
-            h100.ptx_target(),
-            "sm_90a",
-            "Hopper needs sm_90a for async features"
-        );
         assert_eq!(
             h100.ptx_version(),
             "8.4",

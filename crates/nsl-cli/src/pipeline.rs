@@ -339,8 +339,7 @@ mod checkpoint_decorator_cli_wireup_tests {
     //! `@csha(disable|level|target)` decorator effects and ALL
     //! `@checkpoint(policy="full")` decorator effects silently no-op
     //! because the codegen-side consumers (stmt.rs train/grad extractors,
-    //! compiler/kernel.rs CSHA training PTX backward,
-    //! calibration/binary_codegen.rs model_backward) read empty maps.
+    //! compiler/kernel.rs CSHA training PTX backward) read empty maps.
     //!
     //! This test exists ONLY to prevent the regression from silently
     //! re-occurring; it asserts the helper return-type round-trips

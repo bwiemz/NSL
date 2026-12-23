@@ -2,7 +2,6 @@
 //! reachability (Layer 3). Composes the real granular MoE ops to prove the
 //! dead-expert prune is correct against a real expert-weighted MoE.
 
-use nsl_codegen::cpdt_expert_prune::{prune_dead_experts, MoeWeightBundle};
 use nsl_codegen::cpdt_expert::{detect_dead_experts, router_affinities};
 use nsl_codegen::weight_aware::{WeightDType, WeightEntry};
 
@@ -18,6 +17,18 @@ const CAP: f32 = 100.0; // high capacity -> never drop
 fn f32s(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
+
+/// The compiler's pruning, for a MoE with one tensor per expert.
+fn prune(router: &[f32], experts: &[f32], dead: &[u32]) -> Result<SplitPruneResult, ExpertPruneRefusal> {
+    let projection = ExpertProjection {
+        name: "experts.weight".into(),
+        data: f32s(experts),
+        block_elems: D * D,
+        dtype: WeightDType::F32,
+    };
+    prune_dead_experts_split(&f32s(router), WeightDType::F32, D, N, 1, &[projection], dead)
+}
+
 fn to_f32(bytes: &[u8]) -> Vec<f32> {
     bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
 }
@@ -117,20 +128,11 @@ fn pruned_eq_reference_bitexact() {
     let router_entry = WeightEntry::new("router".into(), f32s(&router), vec![D, N], WeightDType::F32);
     let dead = detect_dead_experts(&router_affinities(&router_entry, N as u32), 0.01);
     assert_eq!(dead, vec![1]);
-    let bundle = MoeWeightBundle {
-        router: f32s(&router),
-        experts: f32s(&experts4),
-        d_model: D,
-        n_experts: N,
-        expert_block_elems: D * D,
-        dtype: WeightDType::F32,
-        top_k: 1,
-    };
-    let res = prune_dead_experts(&bundle, &dead).unwrap();
+    let res = prune(&router, &experts4, &dead).unwrap();
 
     // Pruned: 3-expert forward over the sliced router + kept experts.
     let sliced_router = to_f32(&res.sliced_router);
-    let kept_experts = to_f32(&res.kept_experts);
+    let kept_experts = to_f32(&res.kept_projections[0].data);
     let out_pruned = moe_forward(&tokens, &sliced_router, &kept_experts, res.n_live);
 
     // Bit-exact: dead expert never selected -> removing it changes nothing.
@@ -140,19 +142,10 @@ fn pruned_eq_reference_bitexact() {
 #[test]
 fn right_experts_by_identity() {
     let experts4 = experts_flat(&[0, 1, 2, 3]);
-    let bundle = MoeWeightBundle {
-        router: f32s(&router_flat()),
-        experts: f32s(&experts4),
-        d_model: D,
-        n_experts: N,
-        expert_block_elems: D * D,
-        dtype: WeightDType::F32,
-        top_k: 1,
-    };
-    let res = prune_dead_experts(&bundle, &[1]).unwrap();
+    let res = prune(&router_flat(), &experts4, &[1]).unwrap();
     assert_eq!(res.index_remap, vec![0, 2, 3]);
     // kept_experts must equal the ORIGINAL blocks {0,2,3}, by identity.
-    assert_eq!(to_f32(&res.kept_experts), experts_flat(&[0, 2, 3]));
+    assert_eq!(to_f32(&res.kept_projections[0].data), experts_flat(&[0, 2, 3]));
 }
 
 #[test]
@@ -165,18 +158,9 @@ fn live_prune_negative_control() {
     let experts4 = experts_flat(&[0, 1, 2, 3]);
     let out_ref = moe_forward(&tokens, &router, &experts4, N);
 
-    let bundle = MoeWeightBundle {
-        router: f32s(&router),
-        experts: f32s(&experts4),
-        d_model: D,
-        n_experts: N,
-        expert_block_elems: D * D,
-        dtype: WeightDType::F32,
-        top_k: 1,
-    };
-    let res = prune_dead_experts(&bundle, &[0]).unwrap(); // WRONG: id 0 is live
+    let res = prune(&router, &experts4, &[0]).unwrap(); // WRONG: id 0 is live
     let sliced_router = to_f32(&res.sliced_router);
-    let kept_experts = to_f32(&res.kept_experts);
+    let kept_experts = to_f32(&res.kept_projections[0].data);
     let out_wrong = moe_forward(&tokens, &sliced_router, &kept_experts, res.n_live);
 
     assert_ne!(out_wrong, out_ref, "pruning a live expert MUST change the output");
@@ -354,7 +338,7 @@ fn pass_refuses_mixed_dtype() {
 //     ProjectionDtypeMismatch (no partial mutation of the WeightMap)
 // ─────────────────────────────────────────────────────────────────────────────
 
-use nsl_codegen::cpdt_expert_prune::{prune_dead_experts_split, ExpertProjection, MoeExpertsLayout};
+use nsl_codegen::cpdt_expert_prune::{prune_dead_experts_split, ExpertProjection, MoeExpertsLayout, SplitPruneResult};
 
 /// Per-projection block for v4. Projection `p` (0=gate, 1=up, 2=down) gets a
 /// distinct (e+1) * (p+1) diagonal so a mis-slice across projections is

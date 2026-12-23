@@ -11,15 +11,6 @@
 use std::collections::HashMap;
 
 use nsl_ast::Symbol;
-use nsl_semantic::types::{Dim, Shape};
-
-/// Information about a symbolic dimension found in a function parameter.
-pub enum DimInfo {
-    /// First occurrence of this symbol — query and record
-    Symbolic(Symbol),
-    /// Bounded — query, record, and assert within bound
-    Bounded { name: Symbol, upper_bound: i64 },
-}
 
 /// Tracks symbolic dimension resolution within a function's codegen.
 /// Each symbolic name maps to the Cranelift Value holding its resolved runtime i64 dimension value.
@@ -57,31 +48,3 @@ impl Default for SymbolicDimTracker {
     }
 }
 
-/// Extract symbolic dims from a semantic-layer [`Shape`], yielding `(dim_index, DimInfo)` pairs.
-///
-/// Note: runtime assertion emission in `func.rs` (`compile_fn_def_named`) reads directly
-/// from the AST's `DimExpr` on each parameter's type annotation — that is the primary
-/// wiring path. This helper operates on post-type-check [`Dim`] values and is provided
-/// for consumers that work at the semantic layer (e.g. future passes that operate on
-/// the type map rather than the AST).
-pub fn extract_symbolic_dims(shape: &Shape) -> Vec<(usize, DimInfo)> {
-    let mut result = Vec::new();
-    for (i, dim) in shape.dims.iter().enumerate() {
-        match dim {
-            Dim::Symbolic(sym) => {
-                result.push((i, DimInfo::Symbolic(*sym)));
-            }
-            Dim::Bounded { name, upper_bound } => {
-                result.push((
-                    i,
-                    DimInfo::Bounded {
-                        name: *name,
-                        upper_bound: *upper_bound,
-                    },
-                ));
-            }
-            _ => {}
-        }
-    }
-    result
-}

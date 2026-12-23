@@ -688,23 +688,20 @@ impl<'a> TypeChecker<'a> {
                         "reshape" => {
                             self.check_shape_list_dims("reshape", args);
                             let target_shape = self.extract_shape_from_args(args);
-                            if let Type::Tensor { shape: source_shape, .. } = &obj_ty {
-                                // M49: Prove reshape correctness via shape algebra
-                                if !source_shape.dims.is_empty() && !target_shape.dims.is_empty() {
-                                    let mut solver = crate::shape_algebra::ShapeAlgebraSolver::new();
-                                    let src_expr = Self::shape_to_product(source_shape, &mut solver);
-                                    let tgt_expr = Self::shape_to_product(&target_shape, &mut solver);
-                                    if let (Some(src), Some(tgt)) = (src_expr, tgt_expr)
-                                        && let Err(pf) = solver.prove_eq_normalized(&src, &tgt)
-                                    {
-                                        // Only warn — runtime check still active as fallback
-                                        self.diagnostics.push(
-                                            Diagnostic::warning(format!(
-                                                "reshape may be invalid: {}", pf.reason
-                                            ))
-                                        );
-                                    }
-                                }
+                            if let Type::Tensor { shape: source_shape, .. } = &obj_ty
+                                && let Some((from, to)) =
+                                    crate::shapes::reshape_mismatch(source_shape, &target_shape)
+                            {
+                                // A warning: the declared shape may be stale,
+                                // and the runtime checks the real one.
+                                self.diagnostics.push(
+                                    Diagnostic::warning(format!(
+                                        "reshape changes the number of elements: {} to {}",
+                                        crate::shapes::fmt_shape(source_shape),
+                                        crate::shapes::fmt_shape(&target_shape),
+                                    ))
+                                    .with_label(callee.span, format!("{from} elements cannot fill {to}")),
+                                );
                             }
                             return Type::Tensor {
                                 shape: target_shape,
@@ -876,44 +873,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Try to extract a concrete tensor shape from a function call's arguments.
-    /// Returns Shape::unknown() if the first arg isn't a list literal or contains non-integer elements.
-    /// Convert a Shape's dimensions into a product DimExpr for the solver.
-    /// Also feeds bounds from Bounded dims into the solver.
-    /// Returns None for empty/wildcard shapes.
-    fn shape_to_product(
-        shape: &Shape,
-        solver: &mut crate::shape_algebra::ShapeAlgebraSolver,
-    ) -> Option<DimExpr> {
-        let dim_to_expr = |dim: &Dim| -> Option<DimExpr> {
-            match dim {
-                Dim::Concrete(v) => Some(DimExpr::Lit(*v)),
-                Dim::Symbolic(s) => Some(DimExpr::Sym(*s)),
-                Dim::Named { size, .. } => match size.as_ref() {
-                    Dim::Concrete(v) => Some(DimExpr::Lit(*v)),
-                    Dim::Symbolic(s) => Some(DimExpr::Sym(*s)),
-                    _ => None,
-                },
-                Dim::Bounded { name, upper_bound } => {
-                    solver.assert_bound(*name, Some(1), Some(*upper_bound));
-                    Some(DimExpr::Sym(*name))
-                }
-                Dim::Computed(expr) => Some(expr.as_ref().clone()),
-                Dim::Wildcard => None,
-            }
-        };
-
-        let exprs: Vec<DimExpr> = shape.dims.iter().filter_map(dim_to_expr).collect();
-        if exprs.is_empty() {
-            return None;
-        }
-        let mut product = exprs[0].clone();
-        for e in &exprs[1..] {
-            product = DimExpr::Mul(Box::new(product), Box::new(e.clone()));
-        }
-        Some(product)
-    }
-
     /// A shape list's dimensions are integers. A float one (`c / nh`, where
     /// `/` is true division) was converted to an integer on the way into the
     /// list, truncating 3.5 to 3 without a word; it is an error that names
@@ -986,6 +945,7 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The shape a literal list argument names; unknown for anything else.
     pub(crate) fn extract_shape_from_args(&self, args: &[Arg]) -> Shape {
         if args.is_empty() {
             return Shape::unknown();

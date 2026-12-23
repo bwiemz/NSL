@@ -31,28 +31,12 @@ pub enum CshaLevel {
 }
 
 impl CshaLevel {
-    pub fn as_u8(self) -> u8 {
-        match self {
-            CshaLevel::Boundary => 1,
-            CshaLevel::Pipeline => 2,
-            CshaLevel::Block => 3,
-        }
-    }
-
     pub fn from_u8(n: u8) -> Option<Self> {
         match n {
             1 => Some(CshaLevel::Boundary),
             2 => Some(CshaLevel::Pipeline),
             3 => Some(CshaLevel::Block),
             _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CshaLevel::Boundary => "boundary",
-            CshaLevel::Pipeline => "pipeline",
-            CshaLevel::Block => "block",
         }
     }
 }
@@ -169,22 +153,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn level_roundtrip() {
-        for n in 1..=3 {
-            let l = CshaLevel::from_u8(n).unwrap();
-            assert_eq!(l.as_u8(), n);
-        }
+    fn level_numbers() {
+        assert_eq!(CshaLevel::from_u8(1), Some(CshaLevel::Boundary));
+        assert_eq!(CshaLevel::from_u8(2), Some(CshaLevel::Pipeline));
+        assert_eq!(CshaLevel::from_u8(3), Some(CshaLevel::Block));
         assert!(CshaLevel::from_u8(0).is_none());
         assert!(CshaLevel::from_u8(4).is_none());
-    }
-
-    #[test]
-    fn level_strings_are_distinct() {
-        let names: Vec<&'static str> = [CshaLevel::Boundary, CshaLevel::Pipeline, CshaLevel::Block]
-            .into_iter()
-            .map(|l| l.as_str())
-            .collect();
-        let unique: std::collections::HashSet<_> = names.iter().collect();
-        assert_eq!(names.len(), unique.len());
     }
 }

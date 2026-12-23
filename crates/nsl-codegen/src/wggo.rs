@@ -42,10 +42,9 @@ use crate::wggo_ilp::{
     TemplateStats,
 };
 use crate::wggo_schedule::{build_schedule, CommSchedule};
-use crate::wggo_gradient_scorer::GradientScorer;
 use crate::wggo_weight_analysis::{
-    analyze_layers, normalise, percentile_threshold, AnalysisConfig, HeadLayout,
-    NullWeightProvider, WeightAnalysisReport, WeightProvider, WeightShapeMismatch,
+    analyze_layers, AnalysisConfig, HeadLayout, NullWeightProvider, WeightAnalysisReport,
+    WeightProvider, WeightShapeMismatch,
 };
 
 /// User-visible optimisation mode.
@@ -81,9 +80,6 @@ impl WggoMode {
 
 /// Inputs to the WGGO driver.
 ///
-/// Not `Clone` because `scorer` may hold a `Box<dyn GradientScorer>` which
-/// is not cloneable.  Callers that previously relied on `WggoInput::clone()`
-/// must construct a fresh `WggoInput` instead.
 #[derive(Debug)]
 pub struct WggoInput<'a> {
     pub mode: WggoMode,
@@ -112,12 +108,6 @@ pub struct WggoInput<'a> {
     /// Stage-3 tunables (prune fraction, etc.).  Ignored when
     /// `weights` is `None`.
     pub analysis_config: AnalysisConfig,
-    /// Optional gradient-informed scorer for head importance.  When
-    /// `Some`, its `score_layer` result overrides the magnitude-based
-    /// importance for each layer where it returns `Some(HeadImportance)`.
-    /// When `None` (the default), the Phase 1 magnitude path is used
-    /// exclusively, preserving backward compatibility.
-    pub scorer: Option<Box<dyn GradientScorer>>,
     /// Whether the compiled module can actually LOWER a packing decision:
     /// a packed dataset (DataLoader packing=true / @pca flow) or a masked
     /// attention call exists. When false, the default per-layer constraints
@@ -789,7 +779,6 @@ pub fn run(mut input: WggoInput) -> WggoPlan {
                 &layouts,
                 input.weights,
                 &input.analysis_config,
-                input.scorer.as_deref(),
             ) {
                 Ok(report) => report,
                 // The compile pipeline runs the analysis itself and turns a
@@ -803,7 +792,6 @@ pub fn run(mut input: WggoInput) -> WggoPlan {
                         &layouts,
                         None,
                         &input.analysis_config,
-                        None,
                     )
                     .unwrap_or_default()
                 }
@@ -1306,87 +1294,16 @@ fn default_constraints_for(
 /// back to `NullWeightProvider` so every attention layer gets a uniform
 /// score vector.
 ///
-/// When `scorer` is `Some`, its `score_layer` output is applied **after**
-/// the magnitude analysis: for each layer where the scorer returns one
-/// score per head of that layer, the magnitude-derived scores are replaced
-/// by the scorer's. Layers where it returns nothing, or a vector of another
-/// length, keep the magnitude scores. An `importance_source` line is logged
-/// for each layer so that `--wggo-report` consumers can verify which path
-/// fired.
-///
-/// The scorer's values are raw calibration numbers on whatever scale the
-/// calibration produced. They are normalised like the magnitude scores (to
-/// sum to the head count) and the retention threshold is recomputed from
-/// them, so the threshold and the scores it is compared with are the same
-/// numbers in the same precision. Substituting raw scores under a threshold
-/// built from the normalised magnitude scores, as this did, compared scores
-/// near 1e-3 with a threshold near the head count (every layer infeasible),
-/// and even same-scale scores missed their own threshold by the rounding of
-/// the f32 round trip.
-///
 /// `Err` when a weights tensor has a shape other than its layer's.
 pub(crate) fn run_weight_analysis(
     graph: &crate::wggo_graph::OptGraph,
     layouts: &[Option<HeadLayout>],
     weights: Option<&dyn WeightProvider>,
     config: &AnalysisConfig,
-    scorer: Option<&dyn GradientScorer>,
 ) -> Result<WeightAnalysisReport, WeightShapeMismatch> {
     let null = NullWeightProvider;
     let provider: &dyn WeightProvider = weights.unwrap_or(&null);
-    let mut report = analyze_layers(graph, layouts, provider, config)?;
-
-    // Scorer override pass: for each layer, attempt to get a gradient-
-    // informed score and substitute it for the magnitude baseline.
-    if let Some(sc) = scorer {
-        for (i, (layer, imp)) in graph.layers.iter().zip(report.per_layer.iter_mut()).enumerate() {
-            let Some(layout) = layouts.get(i).copied().flatten() else {
-                continue;
-            };
-            let shape = LayerShape {
-                batch: 1,
-                seq: 1,
-                d_model: layout.d_model as u64,
-                head_dim: layout.head_dim as u64,
-                n_kv_heads: layout.n_kv_heads as u64,
-                dtype_bytes: 4,
-            };
-            let has_real_gradient_for_layer = sc.has_gradient_data_for_layer(&layer.name);
-            let source = match sc.score_layer(&layer.name, &shape) {
-                Some(hi) if hi.per_head.len() == layout.num_heads => {
-                    let raw: Vec<f64> = hi.per_head.iter().map(|&v| f64::from(v)).collect();
-                    let usable = raw.iter().all(|v| v.is_finite() && *v >= 0.0)
-                        && raw.iter().any(|v| *v > 0.0);
-                    if usable {
-                        imp.head_scores = normalise(raw, layout.num_heads);
-                        imp.default_min_retained =
-                            percentile_threshold(&imp.head_scores, report.prune_fraction);
-                        // Calibrated gradient evidence is a REAL signal for
-                        // the informed gates (the field docs promise 'weight
-                        // analysis with an actual provider, or calibration').
-                        if has_real_gradient_for_layer {
-                            imp.has_signal = true;
-                        }
-                        // Truth-in-logging: a CalibratedGradientScorer may
-                        // return scores via its internal magnitude fallback
-                        // when the sidecar lacks an entry for this layer.
-                        if has_real_gradient_for_layer {
-                            "gradient (calibrated)"
-                        } else {
-                            "magnitude (fallback within CalibratedGradientScorer)"
-                        }
-                    } else {
-                        "magnitude (scorer returned no usable scores)"
-                    }
-                }
-                Some(_) => "magnitude (scorer returned a different head count)",
-                None => "magnitude (fallback)",
-            };
-            nsl_log::nsl_log!(INFO, "wggo", "[wggo] layer:{} importance_source={}", layer.name, source);
-        }
-    }
-
-    Ok(report)
+    analyze_layers(graph, layouts, provider, config)
 }
 
 /// The layer [`run_on_wengert`] sizes every layer as when it is given no
@@ -1437,7 +1354,6 @@ pub fn run_on_wengert(
         ilp_constraints: Vec::new(),
         weights: None,
         analysis_config: AnalysisConfig::default(),
-        scorer: None,
         cached_analysis: None,
         // Convenience entry point (no CompileOptions) → no budget driver.
         memory_budget_bytes: None,
@@ -1491,11 +1407,8 @@ fn plan_dependent_flags(opts: &crate::WggoOptions) -> Vec<&'static str> {
 /// the plan and scoring falls back to uniform scores. A weights file whose
 /// tensors do not have the model's shapes is a compile error.
 ///
-/// When `compile_options` is `Some`, [`build_scorer`] is invoked to
-/// construct the appropriate [`GradientScorer`].
-///
 /// `Ok(None)` means WGGO did not plan (an unrecognised mode string, unknown
-/// shapes, or the scorer could not be built — each reported). `Err` is a
+/// shapes — each reported). `Err` is a
 /// compile failure.
 #[allow(clippy::too_many_arguments)]
 pub fn run_on_wengert_with_weights(
@@ -1510,7 +1423,6 @@ pub fn run_on_wengert_with_weights(
     packing_stats: Option<DatasetPackingConfig>,
     model: Result<ModelGeometry, ShapeUnknown>,
 ) -> Result<Option<WggoPlan>, CodegenError> {
-    use crate::wggo_gradient_scorer::build_scorer;
     use crate::wggo_weight_analysis_cache::CacheKey;
     use std::sync::Arc;
 
@@ -1637,30 +1549,6 @@ pub fn run_on_wengert_with_weights(
         .as_deref()
         .map(|ck| ck as &dyn WeightProvider);
 
-    // Build the gradient scorer when compile options are present.
-    // `build_scorer` selects Null/Magnitude/Calibrated based on
-    // `wggo_importance` and `calibration.sidecar`.  A `Grad` mode
-    // without a sidecar is a hard error propagated as `None` (the
-    // compile pipeline will have already caught this via its own
-    // validation, but we guard here too). Its magnitude fallback reads the
-    // weights file; it used to be handed a provider that returns nothing.
-    let scorer: Option<Box<dyn crate::wggo_gradient_scorer::GradientScorer>> =
-        if let Some(opts) = compile_options {
-            let provider: Arc<dyn WeightProvider + Send + Sync> = match checkpoint.as_ref() {
-                Some(ck) => ck.clone(),
-                None => Arc::new(NullWeightProvider),
-            };
-            match build_scorer(opts, provider) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    nsl_log::nsl_log!(ERROR, "wggo", "[wggo] error: {e:?}");
-                    return Ok(None);
-                }
-            }
-        } else {
-            None
-        };
-
     // Stage 3, here rather than inside `run`, so that a weights file that
     // does not have this model's shapes stops the compile.
     let analysis = match cached_report.clone() {
@@ -1670,7 +1558,6 @@ pub fn run_on_wengert_with_weights(
             &layouts,
             weights_ref,
             &analysis_config,
-            scorer.as_deref(),
         )
         .map_err(|e| {
             CodegenError::new(format!(
@@ -1710,7 +1597,6 @@ pub fn run_on_wengert_with_weights(
         ilp_constraints: Vec::new(),
         weights: weights_ref,
         analysis_config,
-        scorer: None,
         // A packing mode is offered only where one can be lowered: the
         // module declares a packed dataset, or this train block's tape
         // reaches a packed attention call.
@@ -1965,8 +1851,7 @@ mod tests {
             ilp_constraints: Vec::new(),
             weights: None,
             analysis_config: AnalysisConfig::default(),
-            scorer: None,
-            cached_analysis: None,
+                cached_analysis: None,
             packing_supported: true,
             memory_budget_bytes: None,
             packing_stats: None,
@@ -2105,7 +1990,6 @@ mod tests {
         let (w, sizes) = transformer(Dims::base512(2), false);
         let mut opts = crate::CompileOptions::default();
         opts.wggo.memory_budget_bytes = Some(1);
-        opts.wggo.importance = crate::WggoImportance::Magnitude;
         let err = run_on_wengert_with_weights(
             &w,
             "H100",
@@ -2697,267 +2581,6 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // GradientScorer integration tests (Task 7)
-    // -----------------------------------------------------------------------
-
-    /// When a `CalibratedGradientScorer` is wired into `WggoInput`, the
-    /// weight_analysis report for layers present in the sidecar must reflect
-    /// the sidecar's gradient scores, not the magnitude-derived ones.
-    ///
-    /// We use a single dominant head (score=100.0) vs. three weak heads
-    /// (score=5.0) and confirm that the report's `head_scores[0]` is
-    /// significantly larger than `head_scores[1]` — proving the gradient
-    /// path fired rather than the uniform-magnitude fallback.
-    #[test]
-    fn head_importance_uses_calibrated_scorer_when_available() {
-        use crate::wggo_gradient_scorer::{
-            CalibratedGradientScorer, GradientScorer, MagnitudeFallbackScorer,
-        };
-        use crate::wggo_weight_analysis::NullWeightProvider;
-        use std::collections::BTreeMap;
-        use std::sync::Arc;
-
-        let mut scores = BTreeMap::new();
-        // "blocks.0" and "blocks.1" match the toy Wengert layer keys
-        // (produced by two_block_wengert via the graph builder).
-        // The toy shape has d_model=512, head_dim=64 → 8 heads, so we
-        // supply 8 per-head scores to avoid length mismatches.
-        scores.insert(
-            "blocks.0".to_string(),
-            vec![100.0f32, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0],
-        );
-        scores.insert(
-            "blocks.1".to_string(),
-            vec![100.0f32, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0],
-        );
-        let scorer: Box<dyn GradientScorer> = Box::new(CalibratedGradientScorer::new(
-            scores,
-            MagnitudeFallbackScorer::new(
-                Arc::new(NullWeightProvider) as Arc<dyn WeightProvider + Send + Sync>
-            ),
-        ));
-
-        let w = two_block_wengert();
-        let mut inp = toy_input(&w);
-        inp.scorer = Some(scorer);
-        let plan = run(inp);
-
-        // The weight_analysis must contain per-layer entries.
-        assert!(!plan.weight_analysis.per_layer.is_empty());
-
-        // Find the per_layer entry for "blocks.0" (the graph may also have an
-        // "other" layer prepended by the graph builder for unpinned ops, so we
-        // locate the blocks.0 layer by searching rather than hard-coding index 0).
-        let blocks0_idx = plan
-            .weight_analysis
-            .per_layer
-            .iter()
-            .enumerate()
-            .zip(plan.graph.layers.iter())
-            .find(|((_, _), gl)| gl.name == "blocks.0")
-            .map(|((i, _), _)| i)
-            .expect("blocks.0 must be present in the graph");
-
-        // Head 0 (score=100) must dominate head 1 (score=5) after scorer override.
-        let p = &plan.weight_analysis.per_layer[blocks0_idx].head_scores;
-        assert!(
-            p[0] > 10.0 * p[1],
-            "gradient-dominated head 0 must be at least 10x head 1; got {p:?}"
-        );
-    }
-
-    /// When the scorer is `NullGradientScorer` (returns `None` for every layer),
-    /// the magnitude path is used exclusively and `head_scores` remain uniform
-    /// (NullWeightProvider → all-zero raw scores → uniform normalised output).
-    #[test]
-    fn head_importance_falls_back_to_magnitude_when_scorer_returns_none() {
-        use crate::wggo_gradient_scorer::{GradientScorer, NullGradientScorer};
-
-        let scorer: Box<dyn GradientScorer> = Box::new(NullGradientScorer);
-        let w = two_block_wengert();
-        let mut inp = toy_input(&w);
-        inp.scorer = Some(scorer);
-        let plan = run(inp);
-
-        assert!(!plan.weight_analysis.per_layer.is_empty());
-        let p = &plan.weight_analysis.per_layer[0].head_scores;
-        // Magnitude path with NullWeightProvider → uniform scores.
-        assert!(
-            p.iter().all(|&v| (v - p[0]).abs() < 1e-6),
-            "magnitude path with null provider must yield uniform scores; got {p:?}"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // Task 8: fallback-dominance regression guards
-    //
-    // These tests prove that gradient scores, when present, actually change
-    // ILP/scoring behaviour compared to pure magnitude.  If Phase 2 ever
-    // regresses to magnitude-only, the assertions will catch it because
-    // NullWeightProvider produces uniform scores and the dominance check
-    // would fail.
-    // -----------------------------------------------------------------------
-
-    /// When a `CalibratedGradientScorer` with a strongly skewed sidecar is
-    /// wired in, the highest-ranked head must dominate (>10x) the lowest-ranked
-    /// head in `weight_analysis.per_layer[*].head_scores`.  Regression to
-    /// magnitude-only would yield uniform scores (NullWeightProvider) and the
-    /// assertion would fail.
-    #[test]
-    fn calibrated_gradient_scores_dominate_magnitude_when_sidecar_present() {
-        use crate::wggo_gradient_scorer::{
-            CalibratedGradientScorer, GradientScorer, MagnitudeFallbackScorer,
-        };
-        use crate::wggo_weight_analysis::NullWeightProvider;
-        use std::collections::BTreeMap;
-        use std::sync::Arc;
-
-        // Sidecar: "blocks.0" head 0 score=100, heads 1-7 score=1.
-        // With NullWeightProvider the magnitude path would yield uniform [x; 8].
-        let mut scores = BTreeMap::new();
-        scores.insert(
-            "blocks.0".to_string(),
-            vec![100.0f32, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
-        );
-        scores.insert(
-            "blocks.1".to_string(),
-            vec![100.0f32, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
-        );
-        let scorer: Box<dyn GradientScorer> = Box::new(CalibratedGradientScorer::new(
-            scores,
-            MagnitudeFallbackScorer::new(
-                Arc::new(NullWeightProvider) as Arc<dyn WeightProvider + Send + Sync>,
-            ),
-        ));
-
-        let w = two_block_wengert();
-        let mut inp = toy_input(&w);
-        inp.scorer = Some(scorer);
-        let plan = run(inp);
-
-        // Locate blocks.0 by name (graph builder may prepend an "other" layer).
-        let blocks0_idx = plan
-            .weight_analysis
-            .per_layer
-            .iter()
-            .enumerate()
-            .zip(plan.graph.layers.iter())
-            .find(|((_, _), gl)| gl.name == "blocks.0")
-            .map(|((i, _), _)| i)
-            .expect("blocks.0 must be present in the weight_analysis report");
-
-        let per_head = &plan.weight_analysis.per_layer[blocks0_idx].head_scores;
-        // Gradient signal must dominate — head 0 must be at least 10x head 1.
-        assert!(
-            per_head[0] > per_head[1] * 10.0,
-            "gradient signal should dominate magnitude fallback; got {per_head:?}"
-        );
-        // If Phase 2 regresses to magnitude-only, per_head would be uniform
-        // (null provider → all equal), and the assertion above would fail.
-    }
-
-    /// When `scorer = NullGradientScorer` (no gradient signal), the run must
-    /// produce uniform head scores — proving Phase 1 is preserved.  This is
-    /// the symmetric guard: if Phase 2 accidentally always overrides to a
-    /// non-null scorer, this would fail.
-    #[test]
-    fn phase1_preserved_when_no_sidecar() {
-        use crate::wggo_gradient_scorer::{GradientScorer, NullGradientScorer};
-
-        let scorer: Box<dyn GradientScorer> = Box::new(NullGradientScorer);
-        let w = two_block_wengert();
-        let mut inp = toy_input(&w);
-        inp.scorer = Some(scorer);
-        let plan = run(inp);
-
-        assert!(!plan.weight_analysis.per_layer.is_empty());
-        // NullGradientScorer → run_weight_analysis falls back to magnitude for
-        // every layer → NullWeightProvider → uniform scores.
-        for entry in &plan.weight_analysis.per_layer {
-            let per_head = &entry.head_scores;
-            if !per_head.is_empty() {
-                assert!(
-                    per_head.iter().all(|&v| (v - per_head[0]).abs() < 1e-6),
-                    "Phase 1 path must yield uniform scores with null provider; got {per_head:?}"
-                );
-            }
-        }
-    }
-
-    /// Verify `run_on_wengert_with_weights` wires the scorer when
-    /// `compile_options` carrying a `calibration.sidecar` is passed.
-    /// Checks that the `importance_source=gradient (calibrated)` log path
-    /// fires by inspecting the plan's weight_analysis scores — the gradient
-    /// signal must be non-uniform for the layer named in the sidecar.
-    #[test]
-    fn run_on_wengert_with_weights_wires_scorer_from_compile_options() {
-        use crate::calibration::sidecar::{PerLayerGradient, Sidecar, WggoHeadGradients};
-        use crate::{CompileOptions, WggoImportance};
-        use std::collections::BTreeMap;
-
-        // Construct a sidecar with a strongly-skewed gradient signal for
-        // blocks.0 and blocks.1 (the two layers in two_block_wengert).
-        let mut by_layer = BTreeMap::new();
-        for name in ["blocks.0", "blocks.1"] {
-            by_layer.insert(
-                name.to_string(),
-                PerLayerGradient {
-                    per_head_score: vec![100.0f32, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
-                    batches_observed: 4,
-                },
-            );
-        }
-        let sidecar = Sidecar {
-            version: crate::calibration::sidecar::SIDECAR_VERSION,
-            checkpoint_sha256: String::new(),
-            calibration_data_sha256: String::new(),
-            hook_set_sha256: String::new(),
-            cache_key_digest: String::new(),
-            num_samples_used: 4,
-            hooks: BTreeMap::new(),
-            wggo_head_gradients: Some(WggoHeadGradients { by_layer }),
-        };
-
-        let mut opts = CompileOptions::default();
-        opts.wggo.importance = WggoImportance::Auto;
-        opts.calibration.sidecar = Some(sidecar);
-
-        let (w, sizes) = transformer(Dims::base512(2), false);
-        let plan = run_on_wengert_with_weights(
-            &w,
-            "H100",
-            "full",
-            1,
-            None, // no weight file needed; scorer uses sidecar
-            crate::wggo_weight_analysis::AnalysisConfig::default(),
-            Some(&opts),
-            true,
-            None,
-            Ok(geometry(&w, &sizes)),
-        )
-        .expect("no compile error")
-        .expect("plan");
-
-        // The calibrated scorer should have replaced magnitude scores for
-        // blocks.0 — head 0 (100.0) must dominate head 1 (1.0).
-        let blocks0_idx = plan
-            .weight_analysis
-            .per_layer
-            .iter()
-            .enumerate()
-            .zip(plan.graph.layers.iter())
-            .find(|((_, _), gl)| gl.name == "blocks.0")
-            .map(|((i, _), _)| i)
-            .expect("blocks.0 must be present");
-
-        let per_head = &plan.weight_analysis.per_layer[blocks0_idx].head_scores;
-        assert!(
-            per_head[0] > per_head[1] * 10.0,
-            "build_scorer wiring via compile_options must produce dominant gradient scores; got {per_head:?}"
-        );
-    }
-
     #[test]
     fn pca_appears_in_report() {
         let w = two_block_wengert();
@@ -3354,30 +2977,28 @@ mod tests {
     /// a fused level, which costs less, and no conflict is left to resolve.
     #[test]
     fn head_pruning_needs_a_prune_fraction() {
-        use crate::wggo_gradient_scorer::{CalibratedGradientScorer, MagnitudeFallbackScorer};
-        use std::collections::BTreeMap;
-        use std::sync::Arc;
         let (w, sizes) = transformer(Dims::gqa12(2), false);
-        let scorer = || -> Box<dyn GradientScorer> {
-            let mut scores = BTreeMap::new();
-            for name in ["blocks.0", "blocks.1"] {
-                // Group 2 (heads 6..9) is the weakest by far.
-                scores.insert(
-                    name.to_string(),
-                    vec![9.0f32, 9.0, 9.0, 8.0, 8.0, 8.0, 0.1, 0.1, 0.1, 7.0, 7.0, 7.0],
-                );
-            }
-            Box::new(CalibratedGradientScorer::new(
-                scores,
-                MagnitudeFallbackScorer::new(
-                    Arc::new(NullWeightProvider) as Arc<dyn WeightProvider + Send + Sync>
-                ),
-            ))
-        };
+        // Group 2 (heads 6..9) is the weakest by far.
+        let raw = [9.0, 9.0, 9.0, 8.0, 8.0, 8.0, 0.1, 0.1, 0.1, 7.0, 7.0, 7.0];
+        let graph = build_graph(&w);
+        let layouts: Vec<_> = geometry(&w, &sizes).layers.iter().map(head_layout_of).collect();
         let plan_at = |fraction: f64, csha_levels: Vec<u8>| {
             let mut input = model_input(&w, geometry(&w, &sizes));
-            input.scorer = Some(scorer());
             input.analysis_config = AnalysisConfig { default_prune_fraction: fraction };
+            let mut analysis =
+                run_weight_analysis(&graph, &layouts, None, &input.analysis_config).unwrap();
+            for (layer, scored) in graph.layers.iter().zip(analysis.per_layer.iter_mut()) {
+                if layer.name.starts_with("blocks.") {
+                    scored.head_scores = crate::wggo_weight_analysis::normalise(raw.to_vec(), raw.len());
+                    scored.default_min_retained =
+                        crate::wggo_weight_analysis::percentile_threshold(
+                            &scored.head_scores,
+                            analysis.prune_fraction,
+                        );
+                    scored.has_signal = true;
+                }
+            }
+            input.cached_analysis = Some(analysis);
             input.lut_axes.csha_levels = csha_levels;
             run(input)
         };
@@ -3415,59 +3036,6 @@ mod tests {
         let recost: f64 = pruned.per_layer.iter().map(|s| s.cost_us).sum();
         assert!((pruned.applied.total_us - recost).abs() < 1e-9);
         assert!(pruned.resolutions.is_empty(), "the solver no longer picks a conflicting pair");
-    }
-
-    /// Raw calibration scores are on an arbitrary scale. They are
-    /// normalised before the retention threshold is taken from them, so a
-    /// sidecar of scores near 1e-3 plans exactly as one a thousand times
-    /// larger. Compared raw against a threshold of about the head count,
-    /// every layer was infeasible.
-    #[test]
-    fn calibration_scores_are_scale_free() {
-        use crate::wggo_gradient_scorer::{CalibratedGradientScorer, MagnitudeFallbackScorer};
-        use std::collections::BTreeMap;
-        use std::sync::Arc;
-        let (w, sizes) = transformer(Dims::base512(2), false);
-        let plan_with = |scale: f32| {
-            let mut scores = BTreeMap::new();
-            for name in ["blocks.0", "blocks.1"] {
-                scores.insert(
-                    name.to_string(),
-                    [4.0f32, 4.0, 3.0, 3.0, 1.0, 1.0, 2.0, 2.0].iter().map(|v| v * scale).collect(),
-                );
-            }
-            let mut input = model_input(&w, geometry(&w, &sizes));
-            input.scorer = Some(Box::new(CalibratedGradientScorer::new(
-                scores,
-                MagnitudeFallbackScorer::new(
-                    Arc::new(NullWeightProvider) as Arc<dyn WeightProvider + Send + Sync>
-                ),
-            )));
-            input.analysis_config = AnalysisConfig { default_prune_fraction: 0.25 };
-            // Without a fused level on offer, fewer heads is cheaper, so the
-            // retention threshold is what decides how many are kept.
-            input.lut_axes.csha_levels = vec![0, 1];
-            run(input)
-        };
-        let small = plan_with(1e-3);
-        let large = plan_with(1.0);
-        for (a, b) in small.per_layer.iter().zip(large.per_layer.iter()) {
-            assert!(a.feasible && b.feasible);
-            assert_eq!(a.decision.keep_head, b.decision.keep_head);
-        }
-        // 8 heads in 4 groups of 2, a quarter may go: the weakest group
-        // (heads 4 and 5) is dropped, the other six kept.
-        let block = &small.per_layer[small.graph.layers.iter().position(|l| l.name == "blocks.0").unwrap()];
-        assert_eq!(
-            block.decision.keep_head,
-            vec![true, true, true, true, false, false, true, true]
-        );
-        // Normalised to sum to the head count: 4/20 x 8 = 1.6 for head 0.
-        let scores = &small.weight_analysis.per_layer
-            [small.graph.layers.iter().position(|l| l.name == "blocks.0").unwrap()];
-        assert!((scores.head_scores[0] - 1.6).abs() < 1e-6, "{:?}", scores.head_scores);
-        // Threshold: the six strongest, (4+4+3+3+2+2)/20 x 8 = 7.2.
-        assert!((scores.default_min_retained - 7.2).abs() < 1e-6);
     }
 
     /// A packing mode is planned only where a packed attention call can

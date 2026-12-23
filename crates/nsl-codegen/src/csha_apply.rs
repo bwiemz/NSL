@@ -52,17 +52,6 @@ pub struct BridgeResult {
 }
 
 impl BridgeResult {
-    /// A.1 convenience: pick a representative `CshaExtras` when the
-    /// caller cannot identify which layer a particular FA launch
-    /// belongs to. Returns the extras for the first layer in sorted
-    /// order, or `None` if no CSHA-active layers were planned.
-    ///
-    /// Superseded in A.2.0 by [`Self::extras_for_layer`] /
-    /// [`Self::extras_at_index`]; kept for back-compat with tests.
-    pub fn first_extras(&self) -> Option<&CshaExtras> {
-        self.extras.values().next()
-    }
-
     /// A.2.0: look up per-layer CSHA extras by name. Layer names come
     /// from the Wengert `Param` prefix scan (e.g. `blocks.0`,
     /// `layers.7`). Returns `None` when the layer isn't in the plan or
@@ -98,12 +87,6 @@ impl BridgeResult {
     /// function-name mapping is wired through `compile_flash_attention_call`.
     pub fn extras_at_index(&self, index: usize) -> Option<&CshaExtras> {
         self.extras.values().nth(index)
-    }
-
-    /// Number of CSHA-active layers. `0` when the plan produced no
-    /// fused kernels (CSHA off / no Wengert matches / infeasible SMEM).
-    pub fn active_layer_count(&self) -> usize {
-        self.extras.len()
     }
 
     /// A.2.1a: positional layer-name lookup — returns the layer name for
@@ -494,51 +477,6 @@ pub fn collect_claimed_ops(
         if let Some(rope_op) = chain.rope_op {
             out.insert(id_of(rope_op));
         }
-    }
-    out
-}
-
-/// A.2.1f: resolve each CSHA-active layer's `x` input VarId — the
-/// Wengert VarId feeding the RMSNorm op at the start of the boundary
-/// chain. Pure plan-level helper: consumes the `CshaPlan`'s
-/// `BoundaryChain.norm_op` indices and looks up each op's first input
-/// in the supplied Wengert list.
-///
-/// Returned map is keyed by layer name (matching `BridgeResult.extras`
-/// / `BridgeResult.marks_for_layer`). When multiple chains for the
-/// same layer disagree on the norm input (shouldn't happen — Q/K/V
-/// typically share a single RMSNorm), the first-seen VarId wins.
-///
-/// **Why this helper doesn't thread the Cranelift `Value` itself:**
-/// Cranelift Values are `FunctionBuilder`-scoped. The Wengert VarId →
-/// Value map is built inside the train-block function body's lowering
-/// (`wengert_lower::compile_wengert_ops`), while the FA call site
-/// fires inside the separately-compiled `@flash_attention` function
-/// body. Using Values across FunctionBuilder boundaries is unsound.
-/// Full x_ptr threading at the FA call site needs either (a) to
-/// happen inside the train-block function's lowering when FA ops are
-/// decomposed, or (b) a tensor-pointer-sharing mechanism that
-/// survives across function boundaries (e.g. a name-keyed global or
-/// per-call stash populated before the `@flash_attention` function is
-/// invoked). Both are architectural changes beyond the scope of this
-/// helper, which stays plan-pure so the infrastructure is ready when
-/// that design lands.
-pub fn collect_norm_input_varids(
-    plan: &CshaPlan,
-    wengert: &crate::wengert::WengertList,
-) -> std::collections::HashMap<String, u32> {
-    let mut out = std::collections::HashMap::new();
-    for chain in &plan.boundary.chains {
-        let Some(layer) = chain.layer.as_ref() else {
-            continue;
-        };
-        let Some(norm_op) = wengert.ops.get(chain.norm_op as usize) else {
-            continue;
-        };
-        let Some(&x_varid) = norm_op.inputs.first() else {
-            continue;
-        };
-        out.entry(layer.clone()).or_insert(x_varid);
     }
     out
 }
@@ -1261,20 +1199,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a1_first_extras_returns_some_when_plan_active() {
-        let plan = toy_plan(CshaMode::Auto);
-        let r = bridge(&plan, 64, &mut Vec::new());
-        assert!(r.first_extras().is_some());
-    }
-
-    #[test]
-    fn a1_first_extras_returns_none_when_plan_off() {
-        let plan = toy_plan(CshaMode::Off);
-        let r = bridge(&plan, 64, &mut Vec::new());
-        assert!(r.first_extras().is_none());
-    }
-
     // ── A.2.0: per-layer extras lookup ────────────────────────────
 
     #[test]
@@ -1300,18 +1224,6 @@ mod tests {
         let r = bridge(&plan, 64, &mut Vec::new());
         assert!(r.extras_at_index(0).is_some());
         assert!(r.extras_at_index(1).is_none(), "toy plan has one layer");
-    }
-
-    #[test]
-    fn a20_active_layer_count_matches_extras_len() {
-        let plan_on = toy_plan(CshaMode::Auto);
-        let r_on = bridge(&plan_on, 64, &mut Vec::new());
-        assert_eq!(r_on.active_layer_count(), r_on.extras.len());
-        assert!(r_on.active_layer_count() >= 1);
-
-        let plan_off = toy_plan(CshaMode::Off);
-        let r_off = bridge(&plan_off, 64, &mut Vec::new());
-        assert_eq!(r_off.active_layer_count(), 0);
     }
 
     #[test]
@@ -1427,58 +1339,6 @@ mod tests {
         // call site's name-based resolver (A.2.1b) relies on this
         // consistency to look up extras by the enclosing function name.
         assert!(r.extras.contains_key("TransformerBlock"));
-    }
-
-    #[test]
-    fn a21f_collect_norm_input_varids_extracts_rmsnorm_input_per_layer() {
-        // Toy three-chain plan (Q/K/V) shares a single RMSNorm whose
-        // input is VarId 0 (the `Input("x")` op at index 0). All three
-        // chains point at norm_op=1 (the RMSNorm). The helper returns
-        // `layer → x_varid`, first-seen wins when chains for the same
-        // layer agree.
-        let w = attn_wengert();
-        let plan = toy_plan(CshaMode::Auto);
-        let norm_inputs = collect_norm_input_varids(&plan, &w);
-        // Toy plan yields one CSHA-active layer `blocks.0` with three
-        // chains, all referencing the same RMSNorm whose input is 0.
-        assert_eq!(norm_inputs.len(), 1);
-        assert_eq!(norm_inputs.get("blocks.0").copied(), Some(0));
-    }
-
-    #[test]
-    fn a21f_collect_norm_input_varids_empty_when_csha_off() {
-        // Off-mode short-circuits in `run` → no per_layer entries and
-        // no boundary chains. Helper returns an empty map, matching
-        // the null-fallback contract at the FA call site.
-        let w = attn_wengert();
-        let plan = toy_plan(CshaMode::Off);
-        let norm_inputs = collect_norm_input_varids(&plan, &w);
-        assert!(norm_inputs.is_empty());
-    }
-
-    #[test]
-    fn a21f_collect_norm_input_varids_skips_chains_without_layer() {
-        // `BoundaryChain.layer = None` is the "floating chain"
-        // case (`layer_key_with_fallback` returned None, typically
-        // for top-level parameters). These chains still exist in the
-        // scan but don't contribute to per-layer x-input resolution —
-        // the FA call site keys on layer name, so unlayered chains
-        // are inaccessible anyway.
-        use crate::csha_boundary::{BoundaryChain, BoundaryScan, ProjKind};
-        let mut plan = toy_plan(CshaMode::Off);
-        plan.boundary = BoundaryScan {
-            chains: vec![BoundaryChain {
-                layer: None,
-                kind: ProjKind::Q,
-                norm_op: 1,
-                matmul_op: 3,
-                rope_op: None,
-                weight_param: "unrooted.wq".to_string(),
-                sdpa_op: None,
-            }],
-        };
-        let norm_inputs = collect_norm_input_varids(&plan, &attn_wengert());
-        assert!(norm_inputs.is_empty());
     }
 
     #[test]
@@ -1627,7 +1487,6 @@ mod tests {
             assert!(k.smem_bytes > 0);
         }
     }
-
 
     #[test]
     fn config_payload_round_trips_csha_level() {

@@ -8,6 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+<!-- Codebase audit (2026-12-22): the native link step. -->
+- **`nsl build` is 2-7x faster and its programs are 20-30x smaller on Linux.**
+  - Why: nearly all of `nsl build`'s time is the link. It copied the whole runtime archive, debug info included, into every program.
+  - The link now drops the sections a program does not reach and the archive's debug info. Symbol names stay, so backtraces and profilers read as before. macOS passes the equivalent flags; Windows is unchanged.
+  - Linux programs are linked at a fixed address. Cranelift emits absolute addresses, so each position-independent build carried text relocations and printed `warning: creating DT_TEXTREL in a PIE`.
+  - `lld` is used when `ld.lld` is on the `PATH`. If it is missing or fails, the default linker runs and reports its own errors.
+  - `-lssl -lcrypto` are gone: TLS is rustls, compiled into the runtime. A machine without the OpenSSL development package can now link.
+
+    | `hello.nsl`, release toolchain | before | GNU ld | lld |
+    |---|---:|---:|---:|
+    | `nsl build` | 640 ms | 300 ms | 92 ms |
+    | program size | 25.5 MB | 0.80 MB | 1.32 MB |
+
 <!-- FP8 phase 3 (2026-11-30): each value the MXFP8 GEMMs read is quantized once. -->
 - **MXFP8 GEMMs quantize each value once: 1.035x at Coder-1B and Coder-500M.**
   - Why: under `gemm_dtype="mxfp8"`, every GEMM quantized its own operands. At 1B that cost 92.8 ms of a 774 ms update, with the quantizers already at DRAM bandwidth (780-900 GB/s), so only fewer reads could save time. Several readers re-quantized the same value:
@@ -3840,6 +3853,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+<!-- Codebase audit (2026-12-22): CPU kernels use the machine, with the same bits. -->
+- **CPU kernels are 1.5 to 5 times as fast: they use several threads, matmul uses AVX2, and fused chains no longer run an interpreter per element. Results are bit-identical, with one exception.**
+  - Why: every CPU kernel ran on one thread and was compiled for the oldest x86-64 CPU. A fused chain such as `sqrt(relu(a))` looked up its op codes again for every element, which made fusing slower than not fusing.
+  - Only loops whose items are independent are split: rows of a matmul (or whole matrices of a batch), elements of an elementwise op or activation, slices of a softmax. A matmul element still adds its products in the same order, one rounding each, and no fused multiply-add is used. So the result does not depend on the thread count or the CPU; tests compare the bits with the textbook loops.
+  - A kernel starts a thread per 100 us of work, up to the core count (16 at most). `NSL_CPU_THREADS` sets the limit; `1` turns threads off.
+  - Whole programs, one thread and four, against before: 512x512 `a @ b` 138 -> 81 -> 51 ms; `relu(a @ b)` 136 -> 79 -> 44 ms; `softmax(gelu(a), -1)` 695 -> 669 -> 213 ms; `a * b + a` 154 -> 154 -> 99 ms; `sqrt(relu(a))`, `sign`, `clamp` 327 -> 107 -> 64 ms.
+  - The exception: `gelu` in a fused f32 chain used a rounded constant and could differ from `gelu` on its own in the last bit. It gives the same result now.
+  - Removed `nsl_fused_matmul_epilogue`, which no compiled program calls.
+  - Each unary op is one formula now, instead of six copies of its loop; `tensor/activation.rs` goes from 2,592 to 1,418 lines. The branches that reused an input's buffer when its reference count was 1 are gone: they were turned off in July because that count does not prove that a tensor is unshared. The `_inplace` ops that the compiler selects are unchanged.
+  - A batched matmul with a batch dimension of 0 returns an empty tensor. It crashed, or read past an operand when the other one had 1 there.
+
 <!-- recipes-0.13 (2026-12-01): production recipes move to channel 0.13 with MXFP8 GEMMs and a bf16 first moment. -->
 - **The production recipes move to channel 0.13, with MXFP8 GEMMs and a bf16 first moment: 1.33x at Coder-1B, 1.22x at Coder-500M, at about the same memory.**
   - `models/coder500m` and `models/coder1b` pin `0.13` (release/0.13 at e6f339bd). Their train headers declare `gemm_dtype="mxfp8"` next to `precision="bf16"`, and their AdamW declares `first_moment_dtype="bf16"`. `param_dtype="bf16-split"` leaves: no MXFP8 GEMM reads the bf16 image it keeps, so the pair saves nothing and is refused.
@@ -4643,6 +4667,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   fields.
 
 ### Removed
+
+<!-- Codebase audit (2026-12): compiler code that no program, flag or decorator could reach. -->
+- **Compiler code no program could reach: 31,000 lines of source and 9,000 of tests.** Preserved at commit `968e394`.
+  - How it was found: the CLI and the compiler crates were compiled as one program with every `allow(dead_code)` removed, once for the CPU build and once with `cuda`, so rustc itself reported what nothing calls. Code used only by its own unit tests was removed with those tests.
+  - The calibration harness (`nsl_codegen::calibration`, `compile_and_calibrate`), WGGO's gradient scorer, and the flags `--calibration-data`, `--calibrate`, `--calibration-samples`, `--calibration-batch-size`, `--calibration-timeout` and `--wggo-importance`. Every one of these flags was refused, or had only one value that worked. Every compile kept a second copy of the syntax tree for this harness; that copy is gone too.
+  - The v1 forward attention emitter and its MMA/WGMMA variants (`flash_attention.rs`, 8,660 to 4,795 lines). Programs use the v2 emitter.
+  - Grammar-constrained decoding, medusa, the hand-written MoE kernels, the multimodal and FP8 codegen modules, and the symbolic shape solver.
+- **Six decorators are compile errors instead of being ignored.**
+  - `@tree_mask` and `@paged_kv` on an attention kernel changed only the kernel's name. The kernel computed ordinary causal attention, so the result was wrong with no message. The tests did not catch it because they checked the unused v1 emitter.
+  - `@paged_kv` on a model allocated a cache that nothing read.
+  - `@grammar`, `@medusa`, `@multimodal` and `@wggo_target` configured the code removed above.
+- **`nsl check` no longer warns about valid reshapes.** It printed `reshape may be invalid`, with no source location, for most reshapes with a named dimension. It now reports `reshape changes the number of elements: A to B`, at the call, and only when that is certain.
+- **The `@deterministic` error no longer suggests an `rng: Rng` parameter.** NSL has no `Rng` type. It says to pass the random tensor in as an argument.
 
 - **CEP.**
   - `cep_importance::{head_frobenius, weight_l1, score_head, score_ffn}`, `cep_slice::ffn_survivors_by_magnitude`, and the test `cep_g18_e2e_binary_claim`.
