@@ -63,9 +63,6 @@ models/coder1b/checkpoints/*
 *.safetensors
 # Exception: the one committed CPDT calibration fixture; the tests generate the larger ones.
 !tests/fixtures/cpdt_calibration/calib_tiny.safetensors
-# Exception: committed WGGO merge-gate fixtures (deterministic, seed-anchored).
-!tests/fixtures/wggo_calib_data.safetensors
-!tests/fixtures/wggo_calib_weights.safetensors
 # Exception: committed CPDT multi-tier FP16 optimizer fixture weights (deterministic).
 !crates/nsl-codegen/tests/fixtures/cpdt_precision_fp16_weights.safetensors
 

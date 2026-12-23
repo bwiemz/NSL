@@ -19,7 +19,7 @@ PR as the code.
 
 Two shorter maps live beside the code and are extended, not duplicated, by
 the documents above: [`crates/nsl-codegen/ARCHITECTURE.md`](../../crates/nsl-codegen/ARCHITECTURE.md)
-(the facade namespaces) and [`crates/nsl-runtime/ARCHITECTURE.md`](../../crates/nsl-runtime/ARCHITECTURE.md)
+(modules by subsystem) and [`crates/nsl-runtime/ARCHITECTURE.md`](../../crates/nsl-runtime/ARCHITECTURE.md)
 (the FFI safety contract).
 
 The design history — what each subsystem was designed to do, and the

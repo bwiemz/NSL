@@ -19,6 +19,7 @@ rustup will auto-install the pinned toolchain on first `cargo` invocation in the
 ### Platform-specific
 
 - **Linux/macOS** — `gcc` or `clang` (usually pre-installed)
+  - Linux, optional: `lld`. `nsl build` uses it when `ld.lld` is on the `PATH` and links 3x faster; without it the compiler's default linker does the same job.
 - **Windows** — [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/) for `link.exe`. `cargo` auto-detects it.
 - **GPU (optional)** — NVIDIA CUDA Toolkit. Set `CUDA_PATH` if it is not in the default location.
 

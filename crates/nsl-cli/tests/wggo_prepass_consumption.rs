@@ -227,40 +227,6 @@ fn preplan_consumed_when_step_param_shadows_top_level_let() {
     );
 }
 
-/// Review-finding regression: `--wggo off` + `--calibration-data` must not
-/// print the "pre-pass deferred" note — off means chatter-free, and nothing
-/// is being deferred when nothing would ever plan.
-#[test]
-fn wggo_off_with_calibration_data_is_chatter_free() {
-    let root = repo_root();
-    let tmp = std::env::temp_dir().join(format!("nsl_wggo_prepass_offcal_{}", std::process::id()));
-    std::fs::create_dir_all(&tmp).unwrap();
-    let prog = tmp.join("prog.nsl");
-    std::fs::write(&prog, ONE_BLOCK).unwrap();
-    let calib = tmp.join("calib.bin");
-    std::fs::write(&calib, [0u8; 128]).unwrap();
-
-    let output = nested_cargo::command()
-        .args(["run", "-q", "--manifest-path"])
-        .arg(root.join("Cargo.toml"))
-        .args(["-p", "nsl-cli", "--features", if cfg!(feature = "cuda") { "cuda" } else { "" }, "--", "build", "--source-ad", "--wggo", "off"])
-        .arg("--calibration-data")
-        .arg(&calib)
-        .arg(&prog)
-        .current_dir(&tmp)
-        .env("NSL_STDLIB_PATH", root.join("stdlib"))
-        .output()
-        .expect("spawn nsl build");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    // Exit status deliberately not asserted (the dummy calibration corpus
-    // may fail the harness in either direction); the pin is the chatter.
-    assert!(
-        !stderr.contains("pre-pass deferred"),
-        "--wggo off must not print the calibrated-importance deferral note:\n{stderr}"
-    );
-    std::fs::remove_dir_all(&tmp).ok();
-}
-
 /// Without --wggo the pre-pass must not run at all — no plan lines, no
 /// pre-pass chatter, byte-identical to the pre-restructure pipeline.
 #[test]

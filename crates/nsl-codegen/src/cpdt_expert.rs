@@ -84,12 +84,6 @@ pub struct ExpertPlan {
     pub alternatives: Vec<PlacementEvaluation>,
 }
 
-impl ExpertPlan {
-    pub fn active_experts(&self, total: u32) -> u32 {
-        total.saturating_sub(self.dead_experts.len() as u32)
-    }
-}
-
 /// Configuration for the planner.
 #[derive(Debug, Clone)]
 pub struct ExpertConfig {
@@ -466,7 +460,6 @@ mod tests {
         let router = make_router(&[1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0]);
         let p = plan(&shape(), Some(&router), 1.0, &ExpertConfig::default());
         assert_eq!(p.dead_experts, vec![2, 5]);
-        assert_eq!(p.active_experts(shape().n_experts), 6);
     }
 
     #[test]

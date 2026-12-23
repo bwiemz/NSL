@@ -130,10 +130,6 @@ impl LayerCostLut {
             + r_idx
     }
 
-    pub fn num_entries(&self) -> usize {
-        self.entries.len()
-    }
-
     /// Look up an entry by (head_count, ffn_width, csha_level, adapter_rank).
     pub fn get(&self, heads: u64, ffn: u64, csha: u8, rank: u64) -> Option<LayerCostEntry> {
         let hi = self.axes_head_counts.iter().position(|&x| x == heads)?;
@@ -156,28 +152,6 @@ impl LayerCostLut {
             .filter_map(|&c| self.get(heads, ffn, c, rank))
             .filter(|e| e.feasible)
             .min_by(|a, b| a.total_us().total_cmp(&b.total_us()))
-    }
-
-    /// Cheapest feasible entry, if any.  Returned tuple is `(heads, ffn,
-    /// csha, rank, entry)`.
-    pub fn argmin_feasible(&self) -> Option<(u64, u64, u8, u64, LayerCostEntry)> {
-        let mut best: Option<(u64, u64, u8, u64, LayerCostEntry)> = None;
-        for (hi, &h) in self.axes_head_counts.iter().enumerate() {
-            for (fi, &f) in self.axes_ffn_widths.iter().enumerate() {
-                for (ci, &c) in self.axes_csha_levels.iter().enumerate() {
-                    for (ri, &r) in self.axes_adapter_ranks.iter().enumerate() {
-                        let e = self.entries[self.index(hi, fi, ci, ri)];
-                        if !e.feasible {
-                            continue;
-                        }
-                        if best.is_none_or(|(_, _, _, _, b)| e.total_us() < b.total_us()) {
-                            best = Some((h, f, c, r, e));
-                        }
-                    }
-                }
-            }
-        }
-        best
     }
 }
 
@@ -868,17 +842,6 @@ mod tests {
     }
 
     #[test]
-    fn lut_has_correct_size() {
-        let axes = LutAxes::default();
-        let lut = build_lut(&nslcoder_shape(), h100(), &axes);
-        let expected = axes.head_counts.len()
-            * axes.ffn_widths.len()
-            * axes.csha_levels.len()
-            * axes.adapter_ranks.len();
-        assert_eq!(lut.num_entries(), expected);
-    }
-
-    #[test]
     fn lut_lookup_returns_entries() {
         let lut = build_lut(&nslcoder_shape(), h100(), &LutAxes::default());
         let e = lut.get(8, 1408, 2, 4).expect("entry exists");
@@ -921,17 +884,6 @@ mod tests {
         let r0 = lut.get(8, 1408, 0, 0).unwrap();
         let r16 = lut.get(8, 1408, 0, 16).unwrap();
         assert!(r16.forward_us >= r0.forward_us);
-    }
-
-    #[test]
-    fn argmin_prefers_feasible_low_cost() {
-        let lut = build_lut(&nslcoder_shape(), h100(), &LutAxes::default());
-        let (_, _, _, _, best) = lut.argmin_feasible().expect("at least one feasible");
-        for e in &lut.entries {
-            if e.feasible {
-                assert!(best.total_us() <= e.total_us() + 1e-9);
-            }
-        }
     }
 
     #[test]

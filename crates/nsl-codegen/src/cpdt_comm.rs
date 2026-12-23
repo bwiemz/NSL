@@ -37,17 +37,6 @@ pub enum CollectiveKind {
     AllToAll,
 }
 
-impl CollectiveKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CollectiveKind::AllGather => "allgather",
-            CollectiveKind::ReduceScatter => "reducescatter",
-            CollectiveKind::AllReduce => "allreduce",
-            CollectiveKind::AllToAll => "alltoall",
-        }
-    }
-}
-
 /// Single scheduled communication op.
 #[derive(Debug, Clone, Serialize)]
 pub struct CommOp {
@@ -80,12 +69,6 @@ pub struct CommSchedule {
 impl CommSchedule {
     pub fn total_ops(&self) -> usize {
         self.forward.len() + self.backward.len() + self.optimizer.len()
-    }
-    pub fn total_bytes(&self) -> u64 {
-        let f: u64 = self.forward.iter().map(|c| c.bytes).sum();
-        let b: u64 = self.backward.iter().map(|c| c.bytes).sum();
-        let o: u64 = self.optimizer.iter().map(|c| c.bytes).sum();
-        f + b + o
     }
     pub fn async_count(&self) -> usize {
         self.forward.iter().filter(|c| c.async_).count()
@@ -197,7 +180,6 @@ mod tests {
         };
         let sched = build_schedule(cfg, &sizes());
         assert_eq!(sched.total_ops(), 0);
-        assert_eq!(sched.total_bytes(), 0);
     }
 
     #[test]
@@ -251,14 +233,6 @@ mod tests {
     fn async_count_matches_forward_plus_backward() {
         let sched = build_schedule(ZeroConfig::zero_3(8), &sizes());
         assert_eq!(sched.async_count(), sched.forward.len() + sched.backward.len());
-    }
-
-    #[test]
-    fn collective_kind_names_are_stable() {
-        assert_eq!(CollectiveKind::AllGather.as_str(), "allgather");
-        assert_eq!(CollectiveKind::ReduceScatter.as_str(), "reducescatter");
-        assert_eq!(CollectiveKind::AllReduce.as_str(), "allreduce");
-        assert_eq!(CollectiveKind::AllToAll.as_str(), "alltoall");
     }
 
     #[test]

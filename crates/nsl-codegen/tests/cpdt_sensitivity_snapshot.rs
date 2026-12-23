@@ -13,6 +13,7 @@ use nsl_codegen::cpdt_sensitivity::{
     assign_tier, classify_layer_kind, gradient_magnitude_est, layer_of, position_criticality,
     CALIB_ALPHA,
 };
+use nsl_codegen::cpdt_tier_apply::Tier;
 use nsl_codegen::weight_aware::WeightMap;
 use serde::Deserialize;
 
@@ -69,15 +70,20 @@ fn weights_present_matches_expected_snapshot() {
             let pos = position_criticality(layer, n_layers, CALIB_ALPHA);
             let elts = entry.num_elements.max(1) as f64;
             let score = gm * pos / elts;
-            let tier = assign_tier(score, kind);
+            let tier = match assign_tier(score, kind) {
+                Tier::High => "high",
+                Tier::Medium => "medium",
+                Tier::Low => "low",
+                Tier::VeryLow => "very_low",
+            };
             assert_eq!(
-                tier.as_str(),
+                tier,
                 expected_entry.tier,
                 "tier mismatch on {}/{}: expected {}, got {}",
                 fs.fixture,
                 expected_entry.name,
                 expected_entry.tier,
-                tier.as_str()
+                tier
             );
         }
     }

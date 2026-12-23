@@ -487,7 +487,7 @@ fn resolve_dim(d: &Dim, interner: &Interner, env: &ShapeEnv) -> Option<u64> {
         }
         Dim::Symbolic(name) => env.resolve(&sym_str(interner, *name)),
         Dim::Bounded { upper_bound, .. } => Some((*upper_bound).max(0) as u64),
-        Dim::Computed(_) | Dim::Wildcard => None,
+        Dim::Wildcard => None,
     }
 }
 

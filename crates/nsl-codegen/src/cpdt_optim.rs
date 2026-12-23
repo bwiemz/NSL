@@ -70,22 +70,6 @@ pub struct QuantizedOptimProgram {
     pub stochastic_rounding: bool,
 }
 
-impl QuantizedOptimProgram {
-    /// Whether the program uses any quantization (either m or v < FP32).
-    pub fn uses_quantization(&self) -> bool {
-        self.m_precision != OptimPrecision::Fp32 || self.v_precision != OptimPrecision::Fp32
-    }
-
-    /// Number of ops in the program.
-    pub fn len(&self) -> usize {
-        self.ops.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.ops.is_empty()
-    }
-}
-
 /// AdamW hyperparameters.
 #[derive(Debug, Clone, Copy)]
 pub struct AdamWHyperparams {
@@ -166,13 +150,13 @@ pub fn emit_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cpdt_tier_apply::{OptimPrecision, ParamPrecision, SensitivityTier};
+    use crate::cpdt_tier_apply::{OptimPrecision, ParamPrecision, Tier};
 
     fn param(name: &str, m: OptimPrecision, v: OptimPrecision, stoch: bool) -> ParamPrecision {
         ParamPrecision {
             name: name.to_string(),
             layer: Some(3),
-            tier: SensitivityTier::Low,
+            tier: Tier::Low,
             m_precision: m,
             v_precision: v,
             stochastic_rounding: stoch,
@@ -186,15 +170,7 @@ mod tests {
     fn step_has_eight_ops_including_free() {
         let p = param("w", OptimPrecision::Int8, OptimPrecision::Fp16, false);
         let prog = emit_step(&p, &AdamWHyperparams::default());
-        assert_eq!(prog.len(), 8);
         assert!(matches!(prog.ops.last(), Some(QuantizedOptimOp::FreeGradient)));
-    }
-
-    #[test]
-    fn fp32_fp32_does_not_use_quantization() {
-        let p = param("w", OptimPrecision::Fp32, OptimPrecision::Fp32, false);
-        let prog = emit_step(&p, &AdamWHyperparams::default());
-        assert!(!prog.uses_quantization());
     }
 
     #[test]

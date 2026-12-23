@@ -4,7 +4,8 @@ use std::ffi::c_void;
 use std::sync::atomic::Ordering;
 
 use crate::autodiff;
-use crate::memory::checked_alloc_zeroed;
+use crate::par::Shared;
+use crate::memory::checked_alloc;
 
 use super::creation::create_scalar_tensor_dtype;
 use super::{get_strides_vec, nsl_tensor_contiguous, nsl_tensor_free, NslTensor};
@@ -825,69 +826,55 @@ pub extern "C" fn nsl_tensor_softmax(tensor_ptr: i64, dim: i64) -> i64 {
     let a_shape: Vec<i64> = (0..ndim as usize).map(|i| unsafe { *a.shape.add(i) }).collect();
     let a_strides: Vec<i64> = (0..ndim as usize).map(|i| unsafe { *a.strides.add(i) }).collect();
     let dim_size = a_shape[d] as usize;
-
+    let step = a_strides[d] as usize;
     let num_slices = (len as usize) / dim_size;
 
-    let data: *mut c_void = if a.dtype == 1 {
-        let buf = checked_alloc_zeroed((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        for slice_idx in 0..num_slices {
-            let mut remaining = slice_idx;
-            let mut base_offset: usize = 0;
-            for axis in (0..ndim as usize).rev() {
-                if axis == d { continue; }
-                let idx = remaining % (a_shape[axis] as usize);
-                remaining /= a_shape[axis] as usize;
-                base_offset += idx * (a_strides[axis] as usize);
-            }
-            let mut max_val = f32::NEG_INFINITY;
-            for k in 0..dim_size {
-                let offset = base_offset + k * (a_strides[d] as usize);
-                let val = unsafe { *a.data_f32().add(offset) };
-                if val > max_val { max_val = val; }
-            }
-            let mut sum = 0.0_f32;
-            for k in 0..dim_size {
-                let offset = base_offset + k * (a_strides[d] as usize);
-                let e = (unsafe { *a.data_f32().add(offset) } - max_val).exp();
-                unsafe { *buf.add(offset) = e };
-                sum += e;
-            }
-            for k in 0..dim_size {
-                let offset = base_offset + k * (a_strides[d] as usize);
-                unsafe { *buf.add(offset) /= sum };
-            }
+    // Offset of a slice's first element: the slice's number spelled out in
+    // the other axes.
+    let slice_start = |slice: usize| {
+        let (mut remaining, mut offset) = (slice, 0);
+        for axis in (0..ndim as usize).rev().filter(|&axis| axis != d) {
+            offset += remaining % (a_shape[axis] as usize) * (a_strides[axis] as usize);
+            remaining /= a_shape[axis] as usize;
         }
-        buf as *mut c_void
+        offset
+    };
+    macro_rules! softmax_host {
+        ($t:ty, $src:expr) => {{
+            let src = Shared($src);
+            let buf = Shared(checked_alloc((len as usize) * std::mem::size_of::<$t>()) as *mut $t);
+            // About 10 ns per element, most of it `exp`.
+            crate::par::split(num_slices, 10 * dim_size, |slices| {
+                for slice in slices {
+                    let start = slice_start(slice);
+                    let at = |k: usize| start + k * step;
+                    // SAFETY: every element belongs to one slice, and every
+                    // slice to one thread.
+                    unsafe {
+                        let mut max = <$t>::NEG_INFINITY;
+                        for k in 0..dim_size {
+                            let v = *src.at(at(k));
+                            if v > max { max = v; }
+                        }
+                        let mut sum: $t = 0.0;
+                        for k in 0..dim_size {
+                            let e = (*src.at(at(k)) - max).exp();
+                            *buf.at(at(k)) = e;
+                            sum += e;
+                        }
+                        for k in 0..dim_size {
+                            *buf.at(at(k)) /= sum;
+                        }
+                    }
+                }
+            });
+            buf.0 as *mut c_void
+        }};
+    }
+    let data = if a.dtype == 1 {
+        softmax_host!(f32, a.data_f32())
     } else {
-        let buf = checked_alloc_zeroed((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
-        for slice_idx in 0..num_slices {
-            let mut remaining = slice_idx;
-            let mut base_offset: usize = 0;
-            for axis in (0..ndim as usize).rev() {
-                if axis == d { continue; }
-                let idx = remaining % (a_shape[axis] as usize);
-                remaining /= a_shape[axis] as usize;
-                base_offset += idx * (a_strides[axis] as usize);
-            }
-            let mut max_val = f64::NEG_INFINITY;
-            for k in 0..dim_size {
-                let offset = base_offset + k * (a_strides[d] as usize);
-                let val = unsafe { *a.data_f64().add(offset) };
-                if val > max_val { max_val = val; }
-            }
-            let mut sum = 0.0_f64;
-            for k in 0..dim_size {
-                let offset = base_offset + k * (a_strides[d] as usize);
-                let e = (unsafe { *a.data_f64().add(offset) } - max_val).exp();
-                unsafe { *buf.add(offset) = e };
-                sum += e;
-            }
-            for k in 0..dim_size {
-                let offset = base_offset + k * (a_strides[d] as usize);
-                unsafe { *buf.add(offset) /= sum };
-            }
-        }
-        buf as *mut c_void
+        softmax_host!(f64, a.data_f64())
     };
 
     let result = Box::new(NslTensor::new(

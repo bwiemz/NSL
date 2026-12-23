@@ -1,6 +1,6 @@
 //! A.2.3.2 + Tier A emission validation on real GPU hardware.
 //!
-//! Pipes `synthesize_flash_attention_ptx` output to `ptxas` and asserts
+//! Pipes the attention emitter's output to `ptxas` and asserts
 //! the assembler accepts it for sm_120 (Blackwell). Catches emission-level
 //! defects that pure Rust unit tests can't see: undeclared registers,
 //! malformed instruction operands, label mismatches, SMEM overflow, etc.
@@ -10,36 +10,11 @@
 //! the one e2e gate that proves the CSHA emission pipeline produces real,
 //! assemble-able PTX.
 //!
-//! # Status (2026-04-13)
-//!
-//! Both tests are `#[ignore]`'d because bringing them up on sm_120 / CUDA
-//! 13.2 surfaced pre-existing ptxas-rejection defects in the **non-CSHA
-//! FA emitter** that pre-date all CSHA work:
-//!
-//! 1. `mov.f32 %reg, 0x....;` — PTX requires `0f` prefix for f32 hex
-//!    literals (IEEE bit pattern); `0x` parses as a u32 and triggers an
-//!    "Arguments mismatch for instruction 'mov'" error. Appears at
-//!    ~19 call sites across `flash_attention.rs` in the f32
-//!    accumulator init / masking paths.
-//!
-//! 2. `st.shared.f32 [shmem + %reg], ...` — the symbol+register form
-//!    inside the address bracket is rejected by ptxas 13.2. Standard
-//!    idiom is to compute the address into a u64 register first
-//!    (`cvta.shared.u64` or explicit `mov + add`). Appears at ~10
-//!    store/load sites.
-//!
-//! Fixing these is a separate maintenance task on the non-CSHA FA path;
-//! it's out of Tier A's A.2.3.2 scope. Once the baseline assembles on
-//! sm_120, un-ignore these tests and they'll validate the full CSHA
-//! emission pipeline (A.2.2 prologue + A.2.3 tile-sweep + A.2.3.2
-//! lane-coherent scatter + A.2.4 RoPE epilogue + A.4 active_heads guard)
-//! end-to-end on real hardware.
-//!
 //! Run with `cargo test -p nsl-codegen --test csha_ptx_ptxas_validation -- --ignored`
 //! to attempt assembly and inspect the `.ptx` dump in the system temp dir.
 
 use nsl_codegen::flash_attention::{
-    synthesize_flash_attention_ptx, CshaExtras, FlashAttentionConfig, RopeStyle,
+    CshaExtras, FlashAttentionConfig, RopeStyle,
 };
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -126,28 +101,6 @@ fn assemble_ptx(ptxas_path: &str, ptx_bytes: &[u8], sm_arch: &str) -> Result<(),
     }
 }
 
-fn csha_l2_rope_config() -> FlashAttentionConfig {
-    // Small tile sizes keep SMEM under the default 48 KB static cap.
-    // base (32+32)*32*2 = 4 KB + prologue 32*32*2 = 2 KB + projection
-    // 3*32*32*2 = 6 KB + output 32*32*2 = 2 KB  ⇒  14 KB total — well
-    // within the sm_120 default budget. Production configs typically
-    // opt into the extended dynamic-shared regime via cudaFuncSetAttr.
-    FlashAttentionConfig {
-        block_q: 32,
-        block_kv: 32,
-        head_dim: 32,
-        causal: true,
-        paged: false,
-        rope_q: true,
-        rope_style: RopeStyle::HalfSplit,
-        gqa_group_size: 1,
-        tree_mask: false,
-        num_sink_tokens: 0,
-        gpu_sm: 120, segment_masked: false, csha: Some(CshaExtras::level2(1e-5, 32)),
-        checkpoint: None,
-    }
-}
-
 fn non_csha_config() -> FlashAttentionConfig {
     FlashAttentionConfig {
         block_q: 64,
@@ -174,7 +127,7 @@ fn non_csha_ptx_assembles_on_sm120() {
         eprintln!("skipping: ptxas not found in PATH or standard CUDA install");
         return;
     };
-    let ptx = synthesize_flash_attention_ptx(&non_csha_config());
+    let ptx = nsl_codegen::flash_attention_v2::synthesize_flash_attention_ptx_v2(&non_csha_config());
     let dump = std::env::temp_dir().join("csha_noncsha_dump.ptx");
     std::fs::write(&dump, &ptx).ok();
     eprintln!("PTX dumped to: {}", dump.display());
@@ -237,45 +190,6 @@ fn v2_kernel_assembles_on_sm75_full_matrix() {
     assert!(failures.is_empty(),
         "v2 ptxas assembly failures:\n\n{}",
         failures.join("\n---\n"));
-}
-
-/// The headline Tier A validation: the CSHA L2 + RoPE kernel variant
-/// (RMSNorm prologue + matmul projection with lane-coherent scatter +
-/// RoPE epilogue + active_heads guard) must assemble on sm_120. This
-/// catches emission defects in A.2.2, A.2.3 (tile-sweep + scatter),
-/// A.2.3.2 (lane-coherent scatter address math), A.2.4 (RoPE
-/// epilogue), and A.4 (active_heads guard) end-to-end.
-#[test]
-fn csha_l2_rope_ptx_assembles_on_sm120() {
-    let Some(ptxas) = find_ptxas() else {
-        eprintln!("skipping: ptxas not found");
-        return;
-    };
-    let mut cfg = csha_l2_rope_config();
-    cfg.csha.as_mut().unwrap().active_heads = 5; // exercise A.4 guard
-    let ptx = synthesize_flash_attention_ptx(&cfg);
-    let dump = std::env::temp_dir().join("csha_l2rope_dump.ptx");
-    std::fs::write(&dump, &ptx).ok();
-    eprintln!("CSHA L2 PTX dumped to: {}", dump.display());
-
-    if let Err(stderr) = assemble_ptx(&ptxas, &ptx, "sm_120") {
-        // Include a PTX tail to make errors diagnostic — the ptxas
-        // error typically references a line number we want to inspect.
-        let ptx_str = String::from_utf8_lossy(&ptx);
-        let lines: Vec<&str> = ptx_str.lines().collect();
-        let total = lines.len();
-        let tail_start = total.saturating_sub(40);
-        let tail: String = lines[tail_start..]
-            .iter()
-            .enumerate()
-            .map(|(i, l)| format!("  {:>4}: {}", tail_start + i + 1, l))
-            .collect::<Vec<_>>()
-            .join("\n");
-        panic!(
-            "CSHA L2 + RoPE PTX failed to assemble on sm_120:\n\n--- ptxas stderr ---\n{}\n--- PTX tail (last 40 lines of {}) ---\n{}",
-            stderr, total, tail
-        );
-    }
 }
 
 /// A1: The `.target` line in synthesised PTX must reflect the compile

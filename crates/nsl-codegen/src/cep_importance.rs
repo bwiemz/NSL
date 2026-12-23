@@ -70,15 +70,6 @@ pub struct ImportanceTable {
     pub layers: Vec<LayerImportance>,
 }
 
-impl ImportanceTable {
-    pub fn num_heads(&self) -> usize {
-        self.heads.len()
-    }
-    pub fn num_ffns(&self) -> usize {
-        self.ffns.len()
-    }
-}
-
 /// Per-site roofline-slack ratio: memory-bound sites (slack > 1) get a
 /// bonus because their compute is "free" on the target GPU.
 #[derive(Debug, Clone, Default)]

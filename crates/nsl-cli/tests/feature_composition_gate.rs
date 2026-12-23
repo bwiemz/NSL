@@ -1010,15 +1010,14 @@ fn registered_refusals_actually_fire_on_gpu_only_configurations() {
 const SWEEP_FILES: &[&str] = &[
     "crates/nsl-codegen/src/stmt.rs",
     "crates/nsl-codegen/src/stmt_fase.rs",
-    "crates/nsl-codegen/src/calibration/binary_codegen.rs",
 ];
 
 /// Directories swept wholesale, so a refusal added to a NEW file is found.
 const SWEEP_DIRS: &[&str] = &[
     "crates/nsl-cli/src/commands",
     // Added after review: restricting the codegen side to three named files
-    // left `wggo_gradient_scorer.rs`'s `--wggo-importance=grad requires
-    // --calibration-data` invisible — the same blind spot one level up.
+    // left a refusal in a fourth file invisible — the same blind spot one
+    // level up.
     "crates/nsl-codegen/src",
 ];
 
@@ -1097,24 +1096,6 @@ const SWEEP_ALLOWLIST: &[(&str, &str)] = &[
     // ADVISORY: ZeRO with one device compiles and runs the unsharded
     // baseline; the warning says so. Not a refusal.
     ("with one device does nothing", "advisory warning, compile succeeds"),
-    // A single-flag refusal, not a composition rule: every calibration flag
-    // is refused on its own because `nsl build` does not run the calibration
-    // harness (roadmap item 8; it used to be accepted and dropped with a
-    // warning). It names --wggo-importance only to point at magnitude
-    // scoring, which needs no calibration data.
-    (
-        "calibration is not implemented by `nsl build`",
-        "single-flag refusal (calibration is not wired into the build), not a flag-pair rule",
-    ),
-    // ADVISORY: the --wggo-importance=auto fallback note. It names
-    // --calibration-data only to say that supplying it will NOT lift the note
-    // (a sidecar is what is required, and only `compile_and_calibrate` makes
-    // one). Compilation continues under magnitude scoring.
-    (
-        "fell back to magnitude scoring",
-        "advisory fallback note, compile succeeds under magnitude scoring",
-    ),
-
     ("--trace is not implemented", "unimplemented-subcommand notice, not a composition"),
     ("cannot determine export format", "diagnostic listing ways to supply a format"),
     ("usage: cpdt_", "usage banner for a dev-tool binary"),
@@ -1563,10 +1544,9 @@ fn both_dispatchers_pass_the_same_wgrad_blockers() {
     // Anti-vacuity + completeness: these are exactly `--fuse-wgrad-accum`'s
     // clap conflicts, which the bundle can no longer rely on clap to enforce.
     // CLAP-enforced conflicts specifically: those are the ones the bundle
-    // disarms by setting the flag after parsing. The two source-level refusals
-    // are separately safe — the CSLA window replay requires `--layerwise-accum`
-    // (already in this list) and calibration-binary emission compiles with
-    // `CompileOptions::default()`, so neither is reachable through the bundle.
+    // disarms by setting the flag after parsing. The source-level
+    // refusal is separately safe: the CSLA window replay requires
+    // `--layerwise-accum` (already in this list).
     let expected: Vec<String> = clap_rules()
         .filter(|r| r.flag == "--fuse-wgrad-accum" && matches!(r.kind, RuleKind::Conflicts))
         .map(|r| r.other.to_string())
