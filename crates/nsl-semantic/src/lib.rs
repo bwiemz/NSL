@@ -21,7 +21,6 @@ pub mod optim_config;
 pub mod quant_requests;
 pub mod ownership;
 pub mod pipeline;
-pub mod ownership_autodiff;
 pub mod ownership_walker;
 pub mod resolve;
 pub mod scope;

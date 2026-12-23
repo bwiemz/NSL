@@ -140,7 +140,9 @@ impl Compiler<'_> {
         // return sweep free a live element. Dict reads are the exception the
         // rest of this file already carves out (`loop_binding_rhs_is_owning`
         // encodes exactly this rule for the loop-rebind free).
-        if let ExprKind::Subscript { object, .. } = &expr.kind {
+        if let ExprKind::Subscript { object, .. } = &expr.kind
+            && !self.is_tensor_copy_subscript(expr)
+        {
             let is_dict = matches!(
                 self.node_type(object.id),
                 nsl_semantic::types::Type::Dict(_, _)
@@ -664,13 +666,6 @@ impl Compiler<'_> {
                                     &[final_val],
                                 );
                             }
-                            Ownership::TapeHeld => {
-                                let _ = self.compile_call_by_name(
-                                    builder,
-                                    "nsl_tensor_retain",
-                                    &[final_val],
-                                );
-                            }
                             Ownership::Unknown => {
                                 let _ = self.compile_call_by_name(
                                     builder,
@@ -754,6 +749,9 @@ impl Compiler<'_> {
                                 self.compile_update(builder, state, old, op, new_val, &elem_ty, value)?
                             }
                         };
+                        if op.binary().is_none() {
+                            self.hand_to_container(builder, state, value, final_val);
+                        }
                         let slot = self.element_slot(builder, final_val, &elem_ty);
                         self.compile_call_by_name(builder, set, &[obj_val, idx_val, slot])?;
                         self.assign_container_store_tail(builder, state, final_val);
@@ -987,10 +985,10 @@ impl Compiler<'_> {
     /// Does this RHS hand back a reference the binding OWNS?
     /// False for the raw-pointer-copy forms: ident references (no retain),
     /// member access (model weights / struct fields share the stored
-    /// handle), and non-dict subscripts — compile_subscript lowers
-    /// EVERYTHING except Dict (lists, tuples, Unknown) through
-    /// nsl_list_get, which shares the stored element with no retain. Only
-    /// dict subscripts clone tensors (owned). Match/block expressions do
+    /// handle), and subscripts of a list, a tuple or a value of unknown
+    /// type — compile_subscript lowers those through nsl_list_get, which
+    /// shares the stored element with no retain. A dict subscript clones a
+    /// tensor, and a tensor subscript makes one. Match/block expressions do
     /// not retain their arm results (unlike if-expressions, which do), so
     /// they are vetoed too. Calls, method calls, and operators produce
     /// fresh results.
@@ -1008,10 +1006,10 @@ impl Compiler<'_> {
                 self.loop_binding_rhs_is_owning(then_expr)
                     && self.loop_binding_rhs_is_owning(else_expr)
             }
-            ExprKind::Subscript { object, .. } => matches!(
-                self.node_type(object.id),
-                nsl_semantic::types::Type::Dict(_, _)
-            ),
+            ExprKind::Subscript { object, .. } => {
+                matches!(self.node_type(object.id), nsl_semantic::types::Type::Dict(_, _))
+                    || self.is_tensor_copy_subscript(expr)
+            }
             _ => true,
         }
     }

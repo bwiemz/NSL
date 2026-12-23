@@ -130,6 +130,10 @@ Ints and floats in one list are all floats; other mixtures are errors. Dicts
 keep insertion order. Strings are indexed, sliced and measured in characters.
 `len`, `sum`, `mean`, `min`, `max` and `sorted` take a list.
 
+An index into a tensor drops its axis and a slice keeps it: `t[0]` is a row,
+`t[1:3, 0]` the first column of two rows, each a new tensor. An index for every
+axis reads or writes one element, a number. A loop over a tensor visits its rows.
+
 ### Example 2: Function Definition with Type Annotations
 
 ```nsl

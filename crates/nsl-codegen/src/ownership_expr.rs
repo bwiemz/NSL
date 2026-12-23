@@ -25,12 +25,6 @@ pub enum Ownership {
     /// requires clone; storage does not require retain.
     BorrowedWeight,
 
-    /// Tensor produced inside a tape region by a DataRequired-classified
-    /// op, OR an operand of such an op. Storage is kept alive until
-    /// `nsl_tape_backward` completes. Freed by `free_tape_held_tensors`
-    /// at tape-region exit. Never passed to FFIs with relinquish flags.
-    TapeHeld,
-
     /// Explicit ignorance state. Producer failed to register ownership
     /// OR the value came from a codegen path not yet migrated to ELTLS.
     /// Consumers MUST take the conservative slow path:
@@ -54,9 +48,7 @@ mod tests {
         let var = Variable::from_u32(0);
         assert_ne!(Ownership::Owned, Ownership::BorrowedFromVar(var));
         assert_ne!(Ownership::Owned, Ownership::BorrowedWeight);
-        assert_ne!(Ownership::Owned, Ownership::TapeHeld);
         assert_ne!(Ownership::Owned, Ownership::Unknown);
-        assert_ne!(Ownership::TapeHeld, Ownership::Unknown);
     }
 
     #[test]

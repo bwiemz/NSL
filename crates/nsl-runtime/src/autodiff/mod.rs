@@ -89,7 +89,8 @@ pub enum TapeOp {
     Tanh { a: i64, out: i64, saved_out: i64 },
     Softmax { a: i64, out: i64, saved_out: i64, dim: i64 },
     LogSoftmax { a: i64, out: i64, saved_out: i64, dim: i64 },
-    Slice { a: i64, out: i64, dim: i64, start: i64, input_shape: TapeShape },
+    /// `dropped`: the axis, of length 1, is not in the output's shape (`t[i]`).
+    Slice { a: i64, out: i64, dim: i64, start: i64, input_shape: TapeShape, dropped: bool },
     /// Metadata-only relabel: backward reshapes the gradient back to the
     /// input's shape. Without this op every reshape between two recorded ops
     /// silently DISCONNECTED the tape (views get a fresh tape_id), which is

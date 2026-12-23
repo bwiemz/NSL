@@ -181,24 +181,6 @@ mod tests {
         assert!(lowering.shared_bindings.contains(&w));
     }
 
-    #[test]
-    fn autodiff_classify_coverage() {
-        use nsl_semantic::ownership_autodiff::{classify_backward_access, BackwardAccess};
-        assert_eq!(classify_backward_access("Add"), BackwardAccess::ShapeOnly);
-        assert_eq!(
-            classify_backward_access("MatMul"),
-            BackwardAccess::DataRequired
-        );
-        assert_eq!(
-            classify_backward_access("Dropout"),
-            BackwardAccess::AuxDataRequired
-        );
-        assert_eq!(
-            classify_backward_access("UnknownOp"),
-            BackwardAccess::DataRequired
-        );
-    }
-
     // ── Task 5: Borrowed tensors in grad() scope — codegen decisions ─
 
     // ── Task 6: Model methods — self pointer is never linear ─────────
