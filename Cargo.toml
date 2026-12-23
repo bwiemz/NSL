@@ -140,3 +140,28 @@ codegen-units = 1
 [profile.release-with-debug]
 inherits = "release"
 debug = 1
+
+# ── Dev and test builds: optimise what the tests spend their time in ─────────
+#
+# Hundreds of tests start `target/debug/nsl` to compile a program and then run
+# it. So their time is Cranelift's and the runtime's, not the test's own. With
+# those optimised (4 cores, 2026-12-22):
+#
+#   nsl-cli test                   before    after
+#   attn_layout_gate               353 s     63 s
+#   pass_trace_gate                 21 s     11 s
+#   scheduler_lr_applied_gate       18 s     13 s
+#
+# A clean build takes 84 s instead of 59 s; a rebuild after an edit in the
+# runtime takes 0.3 s longer. Debug assertions and overflow checks stay on.
+# `[profile.dev.package."*"]` gained little more and made that clean build
+# 162 s, most of it for crates that run only during the build.
+[profile.dev.package]
+nsl-runtime = { opt-level = 2 }
+cranelift-codegen = { opt-level = 1 }
+cranelift-frontend = { opt-level = 1 }
+regalloc2 = { opt-level = 1 }
+object = { opt-level = 1 }
+# The generator behind the CPDT calibration fixtures.
+chacha20 = { opt-level = 1 }
+rand = { opt-level = 1 }
