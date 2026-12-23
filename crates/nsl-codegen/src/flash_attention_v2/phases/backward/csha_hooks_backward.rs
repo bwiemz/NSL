@@ -195,15 +195,14 @@ pub fn emit_xnorm_recompute(ptx: &mut String, config: &FlashAttentionConfig) {
 /// must stay POST-LOOP because dQ accumulates across all KV iters via
 /// flush-and-reload — rotating dQ in-loop would corrupt the accumulator.
 ///
-/// `Both` preserves the pre-cycle-17 behavior used by 12 legacy call sites
-/// (proj_backward, ptxas validation tests, Tier B.2 fixtures).
+/// `Both` emits the pair together; the ptxas validation tests use it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DropeBranch {
     /// Emit Q-tile inverse-RoPE only (post-loop in cycle 17).
     Q,
     /// Emit K-tile inverse-RoPE only (in-loop in cycle 17).
     K,
-    /// Emit both Q and K (legacy / Tier B.2 hybrid backward).
+    /// Emit both Q and K.
     Both,
 }
 
@@ -1005,10 +1004,6 @@ pub fn emit_drmsnorm(ptx: &mut String, config: &FlashAttentionConfig, q_tile_ite
 /// forward emitter does. `namespace_suffix` MUST be unique per call
 /// site to avoid label collision with the in-section forward prologue.
 ///
-/// This emitter is exercised under `cfg(test)` or with the `test-helpers`
-/// Cargo feature via `CheckpointExtras::bypass_r0_for_testing()`. In
-/// production the R0 refusal at `synthesize_backward_with_recompute`
-/// prevents reaching this codepath — see cycle-10 Phase F.
 /// Recompute `RMSNorm(x_raw)` for one tile into the SMEM xnorm scratch.
 ///
 /// `row_base_reg` is the PTX register holding the ABSOLUTE first row of the
@@ -1509,7 +1504,7 @@ mod cycle11_recompute_tests {
                 d_model: 32,
                 ..CshaExtras::default()
             }),
-            checkpoint: Some(CheckpointExtras::full().bypass_r0_for_testing()),
+            checkpoint: Some(CheckpointExtras::full()),
         }
     }
 

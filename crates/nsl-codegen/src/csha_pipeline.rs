@@ -23,21 +23,9 @@ use crate::csha_boundary::BoundaryScan;
 use crate::gpu_specs::GpuSpec;
 use crate::wggo_cost::LayerShape;
 
-/// Smallest chunk value the Tier B.1 emitter's `chunk_config::select` may
-/// return — load-bearing for the planner / emitter contract.
-///
-/// `chunk_config::select` performs a descending search over `{128, 64, 32,
-/// 16}` and is REQUIRED to treat this constant as its floor: returning a
-/// smaller value would invalidate the planner's admission decision in
-/// `pipeline_smem_bytes`, which sizes chunk staging against this floor so
-/// any admitted config has SOME valid chunk choice. Conversely, the
-/// emitter MUST NOT silently downgrade below this floor or the planner
-/// over-admits.
-///
-/// If you change this value you MUST also update `chunk_config::select`'s
-/// descending search to match, and re-run the cost-model snapshot tests
-/// (`csha_pipeline_cost_model.rs::snapshot_*`) which freeze admission
-/// behavior across the V3 supported matrix.
+/// Chunk size [`pipeline_smem_bytes`] sizes its staging buffers for: the
+/// smallest a Level-2 kernel could use, so the plan admits every shape for
+/// which some chunk size fits.
 pub const CHUNK_PLANNER_FLOOR: u64 = 16;
 
 /// Selected CSHA fusion level for one layer.
@@ -91,37 +79,6 @@ impl Default for TileConfig {
     }
 }
 
-/// Which backward kernel family this layer's planner picked.
-///
-/// Sprint 3 (paper §6.3 visibility): rendered alongside the per-layer
-/// forward tier in [`crate::csha::CshaPlan::render_report`] so users can
-/// audit `nsl check --csha-report` and see whether each attention layer
-/// gets the hybrid Tier B.2 MMA backward or the scalar Tier C fallback.
-///
-/// Decoupled from the `flash_attention_v2::tier_b2::BackwardTier` runtime
-/// enum so this struct doesn't depend on the `tier_b2` module's exact
-/// layout: the planner only needs to surface "scalar vs tier_b2" with the
-/// tier_b2 tile dims when applicable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum BackwardTierReport {
-    /// Scalar v2 backward (current default; lower throughput).
-    Scalar,
-    /// Tier B.2 MMA backward — planner-pinned `bq`, `bkv`, `chunk`.
-    TierB2 { bq: u32, bkv: u32, chunk: u32 },
-}
-
-impl BackwardTierReport {
-    /// Human-readable label used by [`crate::csha::CshaPlan::render_report`].
-    pub fn as_label(&self) -> String {
-        match self {
-            BackwardTierReport::Scalar => "Tier C (scalar)".to_string(),
-            BackwardTierReport::TierB2 { bq, bkv, chunk } => {
-                format!("Tier B.2 (hybrid, bq={bq}, bkv={bkv}, chunk={chunk})")
-            }
-        }
-    }
-}
-
 /// Per-layer feasibility + cost result.
 #[derive(Debug, Clone, Serialize)]
 pub struct LayerPlan {
@@ -147,12 +104,6 @@ pub struct LayerPlan {
     /// Human-readable reason when `level` had to be downgraded from the
     /// requested level.
     pub downgrade_reason: Option<String>,
-    /// Sprint 3 (paper §6.3): which backward kernel family the planner
-    /// will dispatch for this layer at training time. `Scalar` when the
-    /// Tier B.2 preconditions don't hold (level<2, sm<80, hd not in
-    /// {64,128,256}, or SMEM over budget); `TierB2 { bq, bkv, chunk }`
-    /// when the hybrid backward is eligible.
-    pub backward_tier: BackwardTierReport,
 }
 
 impl LayerPlan {
@@ -186,68 +137,40 @@ pub fn smem_budget_bytes(gpu: &GpuSpec) -> u64 {
 /// SMEM bytes required by a Level-2 pipelined attention kernel at the
 /// given shape / tile config.
 ///
-/// Layout (Tier B.1 design spec §3.4 + V3 cost-model audit findings,
-/// `docs/superpowers/specs/2026-05-11-tier-b1-v3-cost-model-audit.md`):
+/// A planning model only: no emitter produces a Level-2 kernel. Layout
+/// (`docs/superpowers/specs/2026-05-11-tier-b1-v3-cost-model-audit.md`):
 ///   * Q tile          : `block_q  * head_dim * dtype`
 ///   * K/V ping-pong   : `2 * (block_kv * head_dim * dtype)` per stream
-///                       (4 slabs total — Tier B.1 depth=2 over K and V)
-///   * O accumulator   : 0  (register-resident; was a phantom over-count)
+///                       (4 slabs total — depth 2 over K and V)
 ///   * Stats           : `block_q * 2 * 4`        (logsumexp + max, f32)
 ///   * Chunk staging   : two W chunk slots (Wk + Wv) + two x chunk slots
 ///                       (x_q + x_kv) — sized at the **minimum** chunk
 ///                       (16) so the planner admits any config that any
 ///                       valid chunk selection would accept.
 ///
-/// **V3 audit corrections (2026-05-11) over the original formula:**
-///
-/// | Term            | Pre-correction         | Post-correction              | Why                                                                                  |
-/// |-----------------|------------------------|------------------------------|--------------------------------------------------------------------------------------|
-/// | `o_acc`         | `block_q*head_dim*4`   | **0**                        | Phantom term — Tier A already keeps O_acc in registers (V3 case alpha, retroactive). |
-/// | K tile          | `block_kv*head_dim*dt` | **2 × that**                 | Tier B.1 ping-pongs K (depth=2).                                                     |
-/// | V tile          | `block_kv*head_dim*dt` | **2 × that**                 | Tier B.1 ping-pongs V (depth=2).                                                     |
-/// | `w_tile` (one)  | `head_dim*min(dm,256)*2` | **chunk staging w/ chunk=16** | Single weight tile replaced by Wk/Wv + x_q/x_kv staging; min chunk=16 = most permissive admission. |
-///
-/// The retained `o_acc: u64 = 0` location is intentional per spec §7.2's
-/// "set to zero, not delete" discipline so a future Tier B.2 reintroducing
-/// SMEM O_acc has the location preserved.
-///
 /// Canonical example (small_shape, bq=bkv=64, hd=64, dtype=2, dm=512):
 ///   q_tile        = 64*64*2  = 8192
 ///   kv_tiles      = 2*(64*64*2 + 64*64*2) = 32768
-///   o_acc         = 0  (was 16384 phantom)
 ///   stats         = 64*2*4   = 512
 ///   chunk_staging = 2*(16*64*2) + (64+64)*16*2 = 4096 + 4096 = 8192
-///   Total         = 8192 + 32768 + 0 + 512 + 8192 = **49664**
-///
-/// (Pre-correction baseline was 74240; delta = -24576.)
+///   Total         = 8192 + 32768 + 512 + 8192 = **49664**
 pub fn pipeline_smem_bytes(shape: LayerShape, tiles: TileConfig) -> u64 {
     let dtype = shape.dtype_bytes;
     let block_q = tiles.block_q as u64;
     let block_kv = tiles.block_kv as u64;
     let head_dim = tiles.head_dim as u64;
-    let _ = shape.d_model; // dm is unused here; chunk selector lives in tier_b1::chunk_config.
 
     let q_tile = block_q * head_dim * dtype;
     let k_tile = block_kv * head_dim * dtype;
     let v_tile = block_kv * head_dim * dtype;
-    // Tier B.1 ping-pong (depth=2) over both K and V — 4 slabs total.
+    // Ping-pong buffers (depth 2) over both K and V: 4 slabs.
     let kv_tiles = 2 * (k_tile + v_tile);
-    // V3 case alpha: O_acc is register-resident (see `pv_accum::*`,
-    // `finalize::*`, `smem_layout::total_bytes` — no O region). Zeroed,
-    // not deleted, so B.2 has the location preserved.
-    let o_acc: u64 = 0;
     let stats = block_q * 2 * 4;
-    // Chunk staging budget per spec §3.4: at any instant the kernel holds
-    // two W chunk slots (Wk_chunk + Wv_chunk) plus two x chunk slots
-    // (x_q_chunk + x_kv_chunk). The planner uses the MINIMUM chunk
-    // (`CHUNK_PLANNER_FLOOR`) so it admits configs that any valid chunk
-    // selection would accept; the actual chunk is selected at emission
-    // time by `tier_b1::chunk_config::select`, which descends
-    // {128, 64, 32, 16} and must treat `CHUNK_PLANNER_FLOOR` as its floor.
+    // Two W chunk slots (Wk + Wv) and two x chunk slots (x_q + x_kv).
     let chunk_staging =
         2 * (CHUNK_PLANNER_FLOOR * head_dim * dtype)       // Wk + Wv chunk slots
         + (block_q + block_kv) * CHUNK_PLANNER_FLOOR * dtype; // x_q + x_kv chunk slots
-    q_tile + kv_tiles + o_acc + stats + chunk_staging
+    q_tile + kv_tiles + stats + chunk_staging
 }
 
 /// SMEM for Level-3 block fusion — pipeline cost plus the FFN staging
@@ -400,12 +323,6 @@ pub fn plan_layer(
     let baseline_us = est_latency_us(baseline_hbm, gpu);
     let fused_us = est_latency_us(fused_hbm, gpu);
 
-    // Sprint 3 (paper §6.3 visibility): derive backward tier per layer so the
-    // CSHA report can surface "Tier B.2 (hybrid)" vs "Tier C (scalar)" alongside
-    // the forward tier. Uses the same dispatch predicate the training pipeline
-    // calls at codegen time so the report matches what would actually fire.
-    let backward_tier = layer_backward_tier_report(shape, tiles, gpu, level);
-
     LayerPlan {
         layer,
         level,
@@ -417,62 +334,6 @@ pub fn plan_layer(
         est_time_us: fused_us,
         baseline_time_us: baseline_us,
         downgrade_reason,
-        backward_tier,
-    }
-}
-
-/// Construct a representative `FlashAttentionConfig` from a planner layer
-/// + shape + GPU and ask `backward_dispatch_tier` what backward kernel
-/// would fire for it. Maps the planner's `FusionLevel` to the kernel's
-/// `csha.level: u8` (Boundary=1, Pipeline=2, Block=3); `FusionLevel::None`
-/// yields `BackwardTierReport::Scalar` without consulting the dispatcher
-/// (no CSHA -> no Tier B.2 by definition).
-///
-/// This is a planner-side bridge: it does NOT emit code or affect the
-/// dispatcher's runtime decision. It only mirrors what the dispatcher
-/// would pick given the same inputs, so `--csha-report` can show it.
-fn layer_backward_tier_report(
-    shape: LayerShape,
-    tiles: TileConfig,
-    gpu: &GpuSpec,
-    level: FusionLevel,
-) -> BackwardTierReport {
-    use crate::flash_attention::{CshaExtras, FlashAttentionConfig, RopeStyle};
-    use crate::flash_attention_v2::tier_b2::BackwardTier;
-
-    let csha_level: u8 = match level {
-        FusionLevel::None => return BackwardTierReport::Scalar,
-        FusionLevel::Boundary => 1,
-        FusionLevel::Pipeline => 2,
-        FusionLevel::Block => 3,
-    };
-
-    let cfg = FlashAttentionConfig {
-        block_q: tiles.block_q as i64,
-        block_kv: tiles.block_kv as i64,
-        head_dim: tiles.head_dim as i64,
-        causal: true,
-        paged: false,
-        rope_q: false,
-        rope_style: RopeStyle::HalfSplit,
-        gqa_group_size: 1,
-        tree_mask: false,
-        num_sink_tokens: 0,
-        gpu_sm: gpu.sm_version,
-        segment_masked: false,
-        csha: Some(CshaExtras {
-            level: csha_level,
-            d_model: shape.d_model as u32,
-            ..Default::default()
-        }),
-        checkpoint: None,
-    };
-
-    match backward_dispatch_tier(&cfg) {
-        BackwardTier::Scalar => BackwardTierReport::Scalar,
-        BackwardTier::TierB2 { bq, bkv, chunk } => {
-            BackwardTierReport::TierB2 { bq, bkv, chunk }
-        }
     }
 }
 
@@ -551,28 +412,6 @@ pub fn plan_all(
         }
     }
     out
-}
-
-/// Returns which backward kernel family the planner should dispatch for this config.
-/// Tier B.2 takes precedence when its preconditions hold; falls back to scalar v2 otherwise.
-///
-/// Tier B.2 emitters are implemented: `synthesize_tier_b2_backward` returns a
-/// real four-kernel PTX module (`Ok`), and `synthesize_backward_with_tier`
-/// consumes it directly. Callers still fall back to scalar v2 backward when
-/// `tier_b2_can_dispatch` rejects the config (unsupported head_dim, sm < 80,
-/// sink tokens, `gqa_group_size > 1`, etc.). The emitted kernels are
-/// GPU-numerically validated on sm_120 for the regimes recorded in
-/// `docs/hardware/attention_backward_certification.md` (roadmap item 15);
-/// grouped-KV is refused because it is not among them.
-pub fn backward_dispatch_tier(
-    config: &crate::flash_attention::FlashAttentionConfig,
-) -> crate::flash_attention_v2::tier_b2::BackwardTier {
-    use crate::flash_attention_v2::tier_b2::BackwardTier;
-    use crate::flash_attention_v2::tier_b2::dispatch::tier_b2_can_dispatch;
-    match tier_b2_can_dispatch(config) {
-        Ok(tier_b2) => tier_b2,
-        Err(_) => BackwardTier::Scalar,
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -814,69 +653,6 @@ mod tests {
             plan.downgrade_reason
         );
         assert!(plan.downgrade_reason.is_none());
-    }
-
-    // ----------------------------------------------------------------------
-    // Sprint 3 (paper §6.3 visibility): backward_tier field
-    // ----------------------------------------------------------------------
-
-    #[test]
-    fn backward_tier_is_tier_b2_for_hd128_sm80_pipeline() {
-        // Canonical Tier B.2 admission: hd=128, Ampere+ SM, level=2 (Pipeline).
-        // Picks up the per-hd ladder bq=64, chunk=4 (see tier_b2/dispatch.rs).
-        let gpu = h100();
-        let shape = LayerShape {
-            batch: 1,
-            seq: 1024,
-            d_model: 1024,
-            head_dim: 128,
-            n_kv_heads: 8,
-            dtype_bytes: 2,
-        };
-        let plan = plan_layer("blocks.0", shape, gpu, FusionLevel::Pipeline);
-        match plan.backward_tier {
-            BackwardTierReport::TierB2 { bq, bkv, chunk } => {
-                // 32, matching tier_b2_effective_bq's hd>=128 clamp — the
-                // ladder now reports the tiling the emitters actually run
-                // (spec §5.2's Path-A schedule; the old bq=64 row was
-                // unreachable and mislabeled every hd=128 plan report).
-                assert_eq!(bq, 32, "hd=128 ladder pins bq=32");
-                assert_eq!(bkv, 32, "hd=128 ladder pins bkv=32");
-                assert_eq!(chunk, 4, "hd=128 ladder pins chunk=4");
-            }
-            BackwardTierReport::Scalar => {
-                panic!(
-                    "expected Tier B.2 for hd=128 sm=90 level=Pipeline, got Scalar (plan={:?})",
-                    plan
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn backward_tier_is_scalar_for_level_none() {
-        // FusionLevel::None has no CSHA -> Tier B.2 can't fire.
-        let gpu = h100();
-        let plan = plan_layer("blocks.0", small_shape(), gpu, FusionLevel::None);
-        assert_eq!(plan.backward_tier, BackwardTierReport::Scalar);
-    }
-
-    #[test]
-    fn backward_tier_is_scalar_for_boundary_level() {
-        // FusionLevel::Boundary maps to csha.level=1 -> dispatch rejects with LevelTooLow.
-        let gpu = h100();
-        let plan = plan_layer("blocks.0", small_shape(), gpu, FusionLevel::Boundary);
-        assert_eq!(plan.backward_tier, BackwardTierReport::Scalar);
-    }
-
-    #[test]
-    fn backward_tier_label_distinguishes_scalar_from_tier_b2() {
-        assert!(BackwardTierReport::Scalar.as_label().contains("Tier C"));
-        assert!(BackwardTierReport::Scalar.as_label().contains("scalar"));
-        let label = BackwardTierReport::TierB2 { bq: 64, bkv: 64, chunk: 4 }.as_label();
-        assert!(label.contains("Tier B.2"), "label='{label}'");
-        assert!(label.contains("hybrid"), "label='{label}'");
-        assert!(label.contains("bq=64"), "label='{label}'");
     }
 
     #[test]

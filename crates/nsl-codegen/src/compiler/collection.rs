@@ -73,7 +73,7 @@ fn is_scalar_builtin_type_name(name: &str) -> bool {
         name,
         "int" | "float" | "bool" | "str" | "void" | "f32" | "f64" | "fp16" | "bf16" | "fp8_e4m3"
             | "fp8_e5m2" | "int8" | "int16" | "int32" | "int64" | "i8" | "i16" | "i32" | "i64"
-            | "int4" | "uint8" | "ternary" | "ternary_unpacked"
+            | "int4" | "uint8"
     )
 }
 

@@ -4674,6 +4674,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - The lexer reads the source as bytes instead of building a list of characters first, and the parser does not clone tokens. Over the stdlib, examples and models, lexing went from 123 to 131 MiB/s (+6%) and parsing from 22.1 to 26.9 million tokens/s (+21%), medians of five interleaved rounds.
   - The lexer, parser and AST are 5,008 lines, down from 7,877.
   - All 492 `.nsl` files in the repository were checked by the old and the new compiler. Eight are newly refused: seven examples and a fuzz seed, each written to show a removed construct. Seven fixtures that use `pass` are newly accepted. No model, recipe or stdlib file changes.
+<!-- Codebase audit (2026-12-22): kernel variants and BitNet code no compiled program could reach. -->
+- **The CSHA pipelined kernels (Tier B.1 forward, Tier B.2 backward) and the BitNet code are gone. No compiled program could use either.** Everything is preserved at commit `968e394`.
+  - CSHA Tier B.1 and B.2 were selected at fusion level 2 or higher. The compiler builds training kernels at level 1 only, because the Tier B.1 forward saves no activations for the backward. Removed: both emitters, their runtime pre-pass and launch paths, their shared-memory layouts, and their tests.
+  - They were correct: Tier B.2 matched a CPU reference on an RTX 5070 Ti, and `docs/hardware/attention_backward_certification.md` keeps those rows. PCA Tier B, which skips tiles in packed sequences, is a different feature with a similar name. It is unchanged.
+  - BitNet: the ternary kernels, their HuggingFace fixtures and two workflows. NSL source could name the `ternary` and `ternary_unpacked` types, but had no operation that produced one. The type names are gone with the code.
+  - `nsl_flash_attention_csha_backward` takes 53 arguments instead of 54. Only compiled programs call it, and the kernels it launches at level 1 are byte-identical.
+  - Also removed: the `csha_cycle19_probe` and `csha_cycle20_g163_probe` Cargo features, the `@paged_kv` + `@checkpoint` refusal that nothing could trigger, and the `nsl-test` crate, whose one used file moved to the tests that read it.
 <!-- Codebase audit (2026-12): compiler code that no program, flag or decorator could reach. -->
 - **Compiler code no program could reach: 31,000 lines of source and 9,000 of tests.** Preserved at commit `968e394`.
   - How it was found: the CLI and the compiler crates were compiled as one program with every `allow(dead_code)` removed, once for the CPU build and once with `cuda`, so rustc itself reported what nothing calls. Code used only by its own unit tests was removed with those tests.

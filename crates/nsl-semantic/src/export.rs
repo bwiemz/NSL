@@ -948,7 +948,7 @@ const C_ABI_SCALARS: &[&str] = &[
 /// header lowering (`c_header::lower_dtype_name`) names a dtype the C API
 /// has a tag for (0=f64, 1=f32, 2=f16, 3=bf16, 4=int8, 9=int32). The wrapper
 /// holds every descriptor to that tag (C5 step 6), so a spelling without one
-/// -- int64, uint8, bool, fp8, ternary, or a misspelling the header used to
+/// -- int64, uint8, bool, fp8, or a misspelling the header used to
 /// lower to f32 -- declares a tensor no caller can pass.
 const C_ABI_TENSOR_DTYPES: &[&str] = &[
     "f32", "fp32", "float", "float32", "f64", "fp64", "double", "float64", "f16", "fp16", "half",

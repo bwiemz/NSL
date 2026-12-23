@@ -1090,7 +1090,7 @@ fn mov_class(ir: &KernelIR, dst: VarId, src: VarId) -> (&'static str, &'static s
         Some(KirType::F32) => ("f32", "%f", "%edge_f"),
         Some(KirType::F64) => ("f64", "%fd", "%edge_fd"),
         Some(KirType::U64) | Some(KirType::I64) | Some(KirType::Ptr(_, _)) => ("u64", "%rd", "%edge_rd"),
-        // U32, I32, I8, I16, the ternary types, untyped.
+        // U32, I32, I8, I16, untyped.
         _ => ("u32", "%r", "%edge_r"),
     }
 }

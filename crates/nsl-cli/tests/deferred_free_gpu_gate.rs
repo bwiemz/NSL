@@ -1,8 +1,7 @@
 //! Milestone C · p3-remainder — stream-ordered deferred-free gate.
 //!
-//! The two raw-`cuMemFree` hot-path sites (`nsl_csha_free_backward_activations`
-//! on the CSHA @train backward, and the Tier B.1 `PrepassScratch::drop` on the
-//! CSHA inference path) previously blocked on a `cuCtxSynchronize` before every
+//! The raw-`cuMemFree` hot-path site (`nsl_csha_free_backward_activations`
+//! on the CSHA @train backward) previously blocked on a `cuCtxSynchronize` before every
 //! physical free, to guarantee the kernels reading those buffers had finished.
 //! p3-remainder replaces that host barrier with a CUDA event: the buffer is
 //! freed physically only once a NULL-stream completion event (recorded *after*

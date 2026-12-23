@@ -128,7 +128,7 @@ is syntactic and never escapes `resolve.rs`. Variants worth knowing:
 
 - Primitives `Int`, `Float`, `Bool`, `Str`, `Void`, and the specific numerics
   `F32`, `F64`, `Fp16`, `Bf16`, `Fp8E4m3`, `Fp8E5m2`, `Int4`..`Int64`,
-  `Uint8`, `TernaryPacked`, `TernaryUnpacked`. `dtype_rank` puts these in
+  `Uint8`. `dtype_rank` puts these in
   (family, rank) order so `is_assignable` only widens within a family.
 - Compound `List`, `Dict`, `Tuple`, `Optional`, `NoneType`.
 - Tensor family: `Tensor { shape, dtype, device }`, `Param { shape, dtype }`,
@@ -363,7 +363,7 @@ resolved shape and a red mark when a diagnostic's primary label overlaps it;
 Within one module, names resolve through `ScopeMap::lookup` walking parent
 scopes up to `ROOT`; `ExprKind::Ident` misses produce ``undefined variable
 `x` `` and `Type::Error`. Type names resolve in `TypeResolver::resolve_named`:
-the builtin dtype/primitive spellings (`int`, `f32`, `bf16`, `i64`, `ternary`,
+the builtin dtype/primitive spellings (`int`, `f32`, `bf16`, `i64`,
 bare `Tensor`/`Param`/`Buffer`) are matched first, then the scope is
 consulted for user structs/enums/models, else
 ``undefined type `X` ``. `resolve_generic` handles `list<T>`, `dict<K,V>` and
