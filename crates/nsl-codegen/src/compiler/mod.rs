@@ -1194,10 +1194,11 @@ pub struct Compiler<'a> {
 }
 
 /// Mangle a function name with a module prefix for unique Cranelift symbols.
-/// If prefix is empty, returns the name unchanged.
+/// The entry module has no prefix and keeps its names, except that `main` is
+/// the symbol of the program itself.
 pub(crate) fn mangle_name(prefix: &str, name: &str) -> String {
     if prefix.is_empty() {
-        name.to_string()
+        if name == "main" { "main__fn".to_string() } else { name.to_string() }
     } else {
         format!("{prefix}__{name}")
     }

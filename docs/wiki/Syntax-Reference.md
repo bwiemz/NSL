@@ -7,20 +7,78 @@ One-page cheat sheet. For complete semantics, every section links to the authori
 ## Bindings — `let`, `const`
 
 ```python
-let x = 3          # mutable
-const PI = 3.14    # immutable
+let x = 3                       # mutable
+const PI = 3.14                 # immutable
+let (a, b) = (1, "one")         # tuple destructuring
+let [head, *rest] = [1, 2, 3]   # list destructuring
+x += 1                          # also -= *= /= //= %=
 ```
-
-Full reference: [`spec/01-syntax-fundamentals.nsl.md`](../../spec/01-syntax-fundamentals.nsl.md).
 
 ## Functions — `fn`
 
 ```python
 fn add(a: int, b: int) -> int:
     return a + b
+
+fn twice(f: (int) -> int, x: int) -> int:
+    return f(f(x))
+
+print(twice(|x| x * 2, 5), add(a = 1, b = 2))   # 20 3
 ```
 
-Full reference: [`spec/01-syntax-fundamentals.nsl.md`](../../spec/01-syntax-fundamentals.nsl.md).
+Parameters without an annotation are tensors. A program with no statements
+outside its definitions runs its `fn main()`.
+
+## Numbers, strings and containers
+
+```python
+print(7 / 2, 7 // 2, -7 % 3)                    # 3.5 3 2
+print(0 < x <= 10)                              # comparisons chain
+print([1, 2.5])                                 # one element type: list of float
+let ages = {"bo": 4, "ann": 3}                  # str keys, one value type, insertion order
+print("ann" in ages, 2 in [1, 2], "ell" in "hello")
+print(len(xs), sum(xs), mean(xs), min(xs), max(xs), sorted(xs), min(1, 2))
+print(map(|x| x * 2, xs), filter(|x| x > 1, xs), [x * 2 for x in xs if x > 1])
+print("hello"[1:3], "hello"[::-1])              # strings count characters
+```
+
+## Control flow
+
+```python
+for i in 0..10:                 # counted, not stored; 0..=10 includes 10
+    continue
+for (i, name) in enumerate(names):
+    print(i, name)
+for (x, y) in zip(xs, ys):
+    print(x, y)
+
+match n:
+    case 0:
+        print("none")
+    case 1 | 2:
+        print("few")
+    case k if k < 0:
+        print("negative")
+    case _:
+        print("many")
+```
+
+## `struct` and `enum`
+
+```python
+struct Config:
+    lr: float
+    steps: int
+enum Mode:
+    Train
+    Eval
+
+let c = Config(lr = 0.1, steps = 10)   # every field, in order
+c.steps = 20
+let m = Mode.Eval
+```
+
+Full reference for all of the above: [`spec/01-syntax-fundamentals.nsl.md`](../../spec/01-syntax-fundamentals.nsl.md).
 
 ## Tensor types
 

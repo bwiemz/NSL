@@ -245,20 +245,8 @@ impl Compiler<'_> {
             let result = self.compile_expr(&mut builder, &mut state, &lambda.body)?;
             let current = state.current_block.unwrap_or(entry);
             if !crate::types::is_block_filled(&builder, current) {
-                // Defensive width/class coercion: the checker derives the
-                // signature's return type from the body, so these fire only
-                // when an indeterminate-typed body lowered to a different
-                // Cranelift type than the signature promised. Any mismatch
-                // not handled here still fails loudly in the verifier.
                 let want = lambda.sig.returns[0].value_type;
-                let got = builder.func.dfg.value_type(result);
-                let result = if want == cl_types::F64 && got == cl_types::I64 {
-                    builder.ins().fcvt_from_sint(cl_types::F64, result)
-                } else if want == cl_types::I64 && got == cl_types::F64 {
-                    builder.ins().fcvt_to_sint_sat(cl_types::I64, result)
-                } else {
-                    result
-                };
+                let result = self.coerce(&mut builder, result, want);
                 builder.ins().return_(&[result]);
             }
             builder.finalize(self.module.target_config());
@@ -483,13 +471,17 @@ impl Compiler<'_> {
                         {
                             if let Some(init_expr) = init {
                                 let val = self.compile_expr(&mut builder, &mut state, init_expr)?;
+                                let val = self.coerce(&mut builder, val, *cl_type);
                                 builder
                                     .ins()
                                     .store(MemFlagsData::trusted(), val, ptr, *offset as i32);
                             } else {
                                 // Store zero for uninitialized fields
                                 let zero = if cl_type.is_float() {
-                                    builder.ins().f64const(0.0)
+                                    {
+                                    let zero = builder.ins().f64const(0.0);
+                                    self.coerce(&mut builder, zero, *cl_type)
+                                }
                                 } else {
                                     builder.ins().iconst(*cl_type, 0)
                                 };

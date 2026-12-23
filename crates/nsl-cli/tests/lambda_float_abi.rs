@@ -18,12 +18,9 @@
 //! on both sides, converting at the closure-construction store and the
 //! lambda-entry binding.
 //!
-//! map()/filter() are the one consumer with a FIXED runtime ABI —
-//! `nsl_map`/`nsl_filter` invoke the pointer as `extern "C" fn(i64) ->
-//! i64` (hof.rs). Float params/returns cannot survive that ABI, and
-//! before this fix they produced garbage silently (the return was read
-//! from RAX while the lambda wrote XMM0). They are now REFUSED at
-//! compile time; int-typed functions keep working unchanged.
+//! map()/filter() once called the pointer through a runtime ABI that only
+//! carried integers, so float functions gave garbage, and were then refused.
+//! They now compile to a loop with a typed call, and any element type works.
 //!
 //! CPU-only on purpose: the ABI is device-independent and this way the
 //! gates run in the plain workspace suite.
@@ -194,10 +191,7 @@ print("DONE")
     assert_eq!(printed_value(&stdout), "6", "nested fn float lost:\n{stdout}");
 }
 
-/// map() with an int lambda is the supported hof shape — unchanged.
-/// (Elements are consumed via `for` — the checker types map results as
-/// List(Unknown), and subscript arithmetic on Unknown elements misroutes
-/// into tensor ops; iteration is the established idiom, m5_features.nsl.)
+/// map() with an int lambda.
 #[test]
 fn map_int_lambda_still_works() {
     let src = r#"
@@ -211,7 +205,7 @@ print("DONE")
     assert_eq!(vals, ["2", "4", "6"], "int map broke:\n{stdout}");
 }
 
-/// filter() with an int predicate — unchanged.
+/// filter() with an int predicate.
 #[test]
 fn filter_int_predicate_still_works() {
     let src = r#"
@@ -223,51 +217,6 @@ print("DONE")
     let stdout = run_src(src, "filtint");
     let vals: Vec<&str> = stdout.lines().take_while(|l| *l != "DONE").collect();
     assert_eq!(vals, ["2", "3"], "int filter broke:\n{stdout}");
-}
-
-/// A float PARAMETER cannot survive nsl_map's fn(i64)->i64 ABI — the
-/// pre-fix behavior was silent garbage; it must now refuse to compile.
-/// (The fixtures deliberately do NOT read elements back: with the guard
-/// mutated away the program must run to a clean exit so the !success
-/// assertion goes red, rather than crashing on an unrelated path.)
-#[test]
-fn map_float_param_lambda_is_refused_at_compile_time() {
-    let src = r#"
-let r = map(|x: float| x * 2.0, [1.0, 2.0])
-print("DONE")
-"#;
-    let out = run_nsl(src, "mapfloat");
-    assert!(
-        !out.status.success(),
-        "float-param map must be refused:\n{}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("int-typed"),
-        "refusal should explain the int-only ABI:\n{stderr}"
-    );
-}
-
-/// A float RETURN is equally unrepresentable in the hof ABI (the runtime
-/// reads the integer return register) — refuse, don't corrupt.
-#[test]
-fn map_float_return_lambda_is_refused_at_compile_time() {
-    let src = r#"
-let r = map(|x: int| float(x), [1, 2])
-print("DONE")
-"#;
-    let out = run_nsl(src, "mapfret");
-    assert!(
-        !out.status.success(),
-        "float-return map must be refused:\n{}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("int-typed"),
-        "refusal should explain the int-only ABI:\n{stderr}"
-    );
 }
 
 /// Checker-legal int→float widening at an indirect call site: `f(3)`
@@ -304,44 +253,19 @@ print("DONE")
     );
 }
 
-/// An UNANNOTATED lambda param compiles as Unknown and its body lowers
-/// through tensor ops — a runtime misaligned-deref abort pre-guard
-/// (review LOW on 01bb85aa). Refused at compile time now.
+/// Float parameters and returns, and parameters whose type comes from the
+/// list. Each of these gave garbage, aborted, or was refused before.
 #[test]
-fn map_unannotated_lambda_is_refused_at_compile_time() {
+fn map_and_filter_take_any_element_type() {
     let src = r#"
-let r = map(|x| x * 2, [1, 2])
+let k = 0.5
+print(map(|x: float| x * 2.0, [1.0, 2.5]))
+print(map(|x: int| float(x) / 4.0, [1, 2]))
+print(map(|x| x * k, [1.0, 2.0]))
+print(filter(|x: float| x > 1.0, [1.0, 2.5]))
 print("DONE")
 "#;
-    let out = run_nsl(src, "mapunann");
-    assert!(
-        !out.status.success(),
-        "unannotated map lambda must be refused:\n{}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("annotated"),
-        "refusal should ask for annotations:\n{stderr}"
-    );
-}
-
-/// filter() with a float-typed predicate parameter — same refusal.
-#[test]
-fn filter_float_param_is_refused_at_compile_time() {
-    let src = r#"
-let r = filter(|x: float| x > 1.0, [1.0, 2.0])
-print("DONE")
-"#;
-    let out = run_nsl(src, "filtfloat");
-    assert!(
-        !out.status.success(),
-        "float-param filter must be refused:\n{}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("int-typed"),
-        "refusal should explain the int-only ABI:\n{stderr}"
-    );
+    let stdout = run_src(src, "mapfloat");
+    let vals: Vec<&str> = stdout.lines().take_while(|l| *l != "DONE").collect();
+    assert_eq!(vals, ["[2, 5]", "[0.25, 0.5]", "[0.5, 1]", "[2.5]"], "{stdout}");
 }

@@ -12,7 +12,6 @@
 //! control-flow lowerings went to `stmt_control.rs`; the statement dispatch
 //! (`stmt.rs::compile_stmt_dispatch`) still calls `compile_assign`.
 
-use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types as cl_types;
 use cranelift_codegen::ir::InstBuilder;
 use cranelift_frontend::FunctionBuilder;
@@ -26,7 +25,6 @@ use nsl_semantic::types::Type;
 use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::error::CodegenError;
-use crate::types::is_float_type;
 use cranelift_codegen::ir::Value;
 impl Compiler<'_> {
     pub(crate) fn collect_pattern_bound_symbols(
@@ -310,6 +308,25 @@ impl Compiler<'_> {
         }
     }
 
+    /// Bind `sym` to a container slot read back as `ty`.
+    pub(crate) fn bind_slot(
+        &self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        sym: nsl_ast::Symbol,
+        slot: Value,
+        ty: Option<Type>,
+    ) {
+        let val = self.read_slot(builder, slot, ty.as_ref().unwrap_or(&Type::Unknown));
+        let cl_type = builder.func.dfg.value_type(val);
+        let var = builder.declare_var(cl_type);
+        builder.def_var(var, val);
+        state.variables.insert(sym, (var, cl_type));
+        if let Some(ty) = ty {
+            state.variable_types.insert(sym, ty);
+        }
+    }
+
     pub(crate) fn compile_destructure_patterns(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -351,14 +368,8 @@ impl Compiler<'_> {
                 PatternKind::Ident(sym) => {
                     let call = builder.ins().call(get_ref, &[container_val, idx]);
                     let elem = builder.inst_results(call)[0];
-                    let var = builder.declare_var(cl_types::I64);
-                    builder.def_var(var, elem);
-                    state.variables.insert(*sym, (var, cl_types::I64));
-                    if let Some(elem_ty) =
-                        self.destructure_element_type(container_ty, i, rest_index, patterns.len())
-                    {
-                        state.variable_types.insert(*sym, elem_ty);
-                    }
+                    let ty = self.destructure_element_type(container_ty, i, rest_index, patterns.len());
+                    self.bind_slot(builder, state, *sym, elem, ty);
                 }
                 PatternKind::Wildcard => {}
                 PatternKind::Tuple(nested) | PatternKind::List(nested) => {
@@ -393,14 +404,8 @@ impl Compiler<'_> {
                     )?;
 
                     if let Some(sym) = rest_sym {
-                        let var = builder.declare_var(cl_types::I64);
-                        builder.def_var(var, rest_val);
-                        state.variables.insert(*sym, (var, cl_types::I64));
-                        if let Some(rest_ty) =
-                            self.destructure_rest_type(container_ty, i, patterns.len())
-                        {
-                            state.variable_types.insert(*sym, rest_ty);
-                        }
+                        let ty = self.destructure_rest_type(container_ty, i, patterns.len());
+                    self.bind_slot(builder, state, *sym, rest_val, ty);
                     } else {
                         self.compile_call_by_name(builder, "nsl_list_free", &[rest_val])?;
                     }
@@ -467,7 +472,6 @@ impl Compiler<'_> {
         obj_val: Value,
         idx_exprs: &[&nsl_ast::expr::Expr],
         op: AssignOp,
-        value: &nsl_ast::expr::Expr,
         new_val: Value,
     ) -> Result<(), CodegenError> {
         let indices_list = self.compile_call_by_name(builder, "nsl_list_new", &[])?;
@@ -480,15 +484,7 @@ impl Compiler<'_> {
             };
             self.compile_call_by_name(builder, "nsl_list_push", &[indices_list, idx_val])?;
         }
-        // The element store takes the value as F64; coerce ints.
-        let rhs_f64 = if matches!(
-            self.node_type(value.id),
-            nsl_semantic::types::Type::Int | nsl_semantic::types::Type::Bool
-        ) {
-            builder.ins().fcvt_from_sint(cl_types::F64, new_val)
-        } else {
-            new_val
-        };
+        let rhs_f64 = self.coerce(builder, new_val, cl_types::F64);
         let final_val = if matches!(op, AssignOp::Assign) {
             self.compile_call_by_name(builder, "nsl_tensor_set", &[obj_val, indices_list, rhs_f64])?;
             rhs_f64
@@ -505,7 +501,11 @@ impl Compiler<'_> {
                     let inv = builder.ins().fdiv(one, rhs_f64);
                     (builder.ins().fdiv(old_val, rhs_f64), inv)
                 }
-                AssignOp::Assign => unreachable!("handled above"),
+                AssignOp::Assign | AssignOp::FloorDivAssign | AssignOp::ModAssign => {
+                    return Err(CodegenError::new(
+                        "a tensor element supports =, +=, -=, *= and /=",
+                    ));
+                }
             };
             self.compile_call_by_name(
                 builder,
@@ -518,6 +518,59 @@ impl Compiler<'_> {
         // Stored value is a scalar; the drain covers index-expression and
         // RHS temporaries.
         self.assign_container_store_tail(builder, state, final_val);
+        Ok(())
+    }
+
+    /// `old op new`, for a list element, dict value or field being updated in
+    /// place. The value has the place's type `ty`.
+    #[allow(clippy::too_many_arguments)]
+    fn compile_update(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        old: Value,
+        op: nsl_ast::operator::BinOp,
+        new: Value,
+        ty: &Type,
+        value: &nsl_ast::expr::Expr,
+    ) -> Result<Value, CodegenError> {
+        let value_is_tensor = self.node_type(value.id).is_tensor();
+        if ty.is_tensor() || value_is_tensor {
+            let flags = builder.ins().iconst(cl_types::I8, 0);
+            return self.compile_tensor_binary_op(
+                builder, state, old, new, flags, op, ty.is_tensor(), value_is_tensor,
+            );
+        }
+        if matches!((ty, op), (Type::Str, nsl_ast::operator::BinOp::Add)) {
+            return self.compile_call_by_name(builder, "nsl_str_concat", &[old, new]);
+        }
+        self.compile_scalar_binop(builder, state, op, old, new, ty, true)
+    }
+
+    /// Store into a struct or model field, at `(object, offset, type)`.
+    #[allow(clippy::too_many_arguments)]
+    fn compile_field_store(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        (object, offset, cl_type): (Value, i32, cranelift_codegen::ir::Type),
+        op: AssignOp,
+        new_val: Value,
+        target: &nsl_ast::expr::Expr,
+        value: &nsl_ast::expr::Expr,
+    ) -> Result<(), CodegenError> {
+        let trusted = cranelift_codegen::ir::MemFlagsData::trusted();
+        let val = match op.binary() {
+            None => new_val,
+            Some(op) => {
+                let old = builder.ins().load(cl_type, trusted, object, offset);
+                let ty = self.node_type(target.id).clone();
+                self.compile_update(builder, state, old, op, new_val, &ty, value)?
+            }
+        };
+        let val = self.coerce(builder, val, cl_type);
+        builder.ins().store(trusted, val, object, offset);
+        self.assign_container_store_tail(builder, state, val);
         Ok(())
     }
 
@@ -534,30 +587,17 @@ impl Compiler<'_> {
                 "cannot assign a DataLoader batch handle directly; access batch fields instead",
             ));
         }
-        // `t op= e` on a tensor is `t = t op e`, through the same binary-op
-        // lowering every other tensor expression takes (broadcasting, device
-        // reconciliation, the tape record, ownership of the result). The
-        // identifier arm below is scalar arithmetic: it emitted `iadd` on the
-        // two TENSOR POINTERS, so `loss += aux` stored the sum of two
-        // addresses and the program died at the next use with no message.
-        if !matches!(op, AssignOp::Assign)
-            && matches!(target.kind, ExprKind::Ident(_))
-            && (self.node_type(target.id).is_tensor() || self.node_type(value.id).is_tensor())
-        {
-            use nsl_ast::operator::BinOp;
-            let bin_op = match op {
-                AssignOp::AddAssign => BinOp::Add,
-                AssignOp::SubAssign => BinOp::Sub,
-                AssignOp::MulAssign => BinOp::Mul,
-                AssignOp::DivAssign => BinOp::Div,
-                AssignOp::Assign => unreachable!("guarded above"),
-            };
+        // `t op= e` on a name is `t = t op e`, through the lowering every
+        // other binary operator takes: conversion between int and float,
+        // string concatenation, and for a tensor broadcasting, the tape
+        // record and ownership of the result.
+        if let (Some(op), ExprKind::Ident(_)) = (op.binary(), &target.kind) {
             // The node id is the target's: the checker typed the target as
-            // the tensor this expression produces.
+            // the type this expression produces.
             let desugared = nsl_ast::expr::Expr {
                 kind: ExprKind::BinaryOp {
                     left: Box::new(target.clone()),
-                    op: bin_op,
+                    op,
                     right: Box::new(value.clone()),
                 },
                 span: target.span,
@@ -568,65 +608,23 @@ impl Compiler<'_> {
         let new_val = self.compile_expr(builder, state, value)?;
         match &target.kind {
             nsl_ast::expr::ExprKind::Ident(sym) => {
-                let (var, _) = *state.variables.get(sym).ok_or_else(|| {
+                let (var, cl_type) = *state.variables.get(sym).ok_or_else(|| {
                     CodegenError::new(format!(
                         "undefined variable '{}' in assignment",
                         self.resolve_sym(*sym)
                     ))
                 })?;
 
-                let target_type = self.node_type(target.id).clone();
-                let is_float = is_float_type(&target_type);
-
-                if matches!(op, AssignOp::Assign) && state.dataloader_symbols.contains(sym) {
+                if state.dataloader_symbols.contains(sym) {
                     return Err(CodegenError::new(format!(
                         "reassigning DataLoader handle '{}' is unsupported; create a new loader symbol instead",
                         self.resolve_sym(*sym)
                     )));
                 }
 
-                let final_val = match op {
-                    AssignOp::Assign => new_val,
-                    AssignOp::AddAssign => {
-                        let old = builder.use_var(var);
-                        if is_float {
-                            builder.ins().fadd(old, new_val)
-                        } else {
-                            builder.ins().iadd(old, new_val)
-                        }
-                    }
-                    AssignOp::SubAssign => {
-                        let old = builder.use_var(var);
-                        if is_float {
-                            builder.ins().fsub(old, new_val)
-                        } else {
-                            builder.ins().isub(old, new_val)
-                        }
-                    }
-                    AssignOp::MulAssign => {
-                        let old = builder.use_var(var);
-                        if is_float {
-                            builder.ins().fmul(old, new_val)
-                        } else {
-                            builder.ins().imul(old, new_val)
-                        }
-                    }
-                    AssignOp::DivAssign => {
-                        let old = builder.use_var(var);
-                        if is_float {
-                            builder.ins().fdiv(old, new_val)
-                        } else {
-                            self.compile_divmod_guard(builder, state, new_val)?;
-                            builder.ins().sdiv(old, new_val)
-                        }
-                    }
-                };
+                let final_val = self.coerce(builder, new_val, cl_type);
                 // ELTLS §6.5: clear the old tensor slot before overwriting.
-                // Only for plain Assign — compound ops consume `old` in-place
-                // as an arithmetic input, not as a storage slot.
-                if matches!(op, AssignOp::Assign) {
-                    self.eltls_clear_old_slot(builder, state, *sym);
-                }
+                self.eltls_clear_old_slot(builder, state, *sym);
 
                 // ELTLS §6.5: consult RHS ownership for Assign and emit the
                 // correct transfer/retain path for tensor-typed values.
@@ -731,7 +729,6 @@ impl Compiler<'_> {
                             obj_val,
                             &[idx_expr],
                             op,
-                            value,
                             new_val,
                         )?;
                     }
@@ -739,40 +736,26 @@ impl Compiler<'_> {
                         let idx_val = self.compile_expr(builder, state, idx_expr)?;
                         let is_dict = matches!(obj_type, nsl_semantic::types::Type::Dict { .. });
 
-                        let final_val = if matches!(op, AssignOp::Assign) {
-                            new_val
+                        let elem_ty = match &obj_type {
+                            Type::List(elem) | Type::Dict(_, elem) => elem.as_ref().clone(),
+                            _ => Type::Unknown,
+                        };
+                        let (get, set) = if is_dict {
+                            ("nsl_dict_get_str", "nsl_dict_set_str")
                         } else {
-                            // Read-modify-write: get old value, apply op, write back
-                            let get_fn = if is_dict {
-                                "nsl_dict_get_str"
-                            } else {
-                                "nsl_list_get"
-                            };
-                            let get_id = self.registry.runtime_fns[get_fn].0;
-                            let get_ref = self.module.declare_func_in_func(get_id, builder.func);
-                            let call = builder.ins().call(get_ref, &[obj_val, idx_val]);
-                            let old_val = builder.inst_results(call)[0];
-
-                            match op {
-                                AssignOp::AddAssign => builder.ins().iadd(old_val, new_val),
-                                AssignOp::SubAssign => builder.ins().isub(old_val, new_val),
-                                AssignOp::MulAssign => builder.ins().imul(old_val, new_val),
-                                AssignOp::DivAssign => {
-                                    self.compile_divmod_guard(builder, state, new_val)?;
-                                    builder.ins().sdiv(old_val, new_val)
-                                }
-                                _ => unreachable!(),
+                            ("nsl_list_get", "nsl_list_set")
+                        };
+                        let final_val = match op.binary() {
+                            None => new_val,
+                            Some(op) => {
+                                let slot =
+                                    self.compile_call_by_name(builder, get, &[obj_val, idx_val])?;
+                                let old = self.read_slot(builder, slot, &elem_ty);
+                                self.compile_update(builder, state, old, op, new_val, &elem_ty, value)?
                             }
                         };
-
-                        let set_fn = if is_dict {
-                            "nsl_dict_set_str"
-                        } else {
-                            "nsl_list_set"
-                        };
-                        let set_id = self.registry.runtime_fns[set_fn].0;
-                        let set_ref = self.module.declare_func_in_func(set_id, builder.func);
-                        builder.ins().call(set_ref, &[obj_val, idx_val, final_val]);
+                        let slot = self.element_slot(builder, final_val, &elem_ty);
+                        self.compile_call_by_name(builder, set, &[obj_val, idx_val, slot])?;
                         self.assign_container_store_tail(builder, state, final_val);
                     }
                     SubscriptKind::MultiDim(dims) => {
@@ -792,7 +775,7 @@ impl Compiler<'_> {
                             idx_exprs.push(idx_expr);
                         }
                         self.compile_tensor_element_store(
-                            builder, state, obj_val, &idx_exprs, op, value, new_val,
+                            builder, state, obj_val, &idx_exprs, op, new_val,
                         )?;
                     }
                     _ => return Err(CodegenError::new("only simple index assignment supported")),
@@ -804,70 +787,13 @@ impl Compiler<'_> {
                 let obj_type = self.node_type(object.id).clone();
                 if let nsl_semantic::types::Type::Struct { name, .. } = &obj_type {
                     let struct_name = self.resolve_sym(*name).to_string();
-                    if let Some(layout) = self.types.struct_layouts.get(&struct_name) {
+                    if let Some(layout) = self.types.struct_layouts.get(&struct_name).cloned() {
                         for field in &layout.fields {
                             if field.name == member_name {
-                                let final_val = if matches!(op, AssignOp::Assign) {
-                                    new_val
-                                } else {
-                                    let old_val = builder.ins().load(
-                                        field.cl_type,
-                                        cranelift_codegen::ir::MemFlagsData::trusted(),
-                                        obj_val,
-                                        field.offset as i32,
-                                    );
-                                    let is_float = field.cl_type == cl_types::F64
-                                        || field.cl_type == cl_types::F32;
-                                    match (op, is_float) {
-                                        (AssignOp::AddAssign, true) => {
-                                            builder.ins().fadd(old_val, new_val)
-                                        }
-                                        (AssignOp::SubAssign, true) => {
-                                            builder.ins().fsub(old_val, new_val)
-                                        }
-                                        (AssignOp::MulAssign, true) => {
-                                            builder.ins().fmul(old_val, new_val)
-                                        }
-                                        (AssignOp::DivAssign, true) => {
-                                            builder.ins().fdiv(old_val, new_val)
-                                        }
-                                        (AssignOp::AddAssign, false) => {
-                                            builder.ins().iadd(old_val, new_val)
-                                        }
-                                        (AssignOp::SubAssign, false) => {
-                                            builder.ins().isub(old_val, new_val)
-                                        }
-                                        (AssignOp::MulAssign, false) => {
-                                            builder.ins().imul(old_val, new_val)
-                                        }
-                                        (AssignOp::DivAssign, false) => {
-                                            // Inline div-by-zero guard (can't call method due to borrow)
-                                            let ok_blk = builder.create_block();
-                                            let trap_blk = builder.create_block();
-                                            let is_zero =
-                                                builder.ins().icmp_imm_s(IntCC::Equal, new_val, 0);
-                                            builder.ins().brif(is_zero, trap_blk, &[], ok_blk, &[]);
-                                            builder.switch_to_block(trap_blk);
-                                            builder.seal_block(trap_blk);
-                                            builder.ins().trap(
-                                                cranelift_codegen::ir::TrapCode::unwrap_user(1),
-                                            );
-                                            builder.switch_to_block(ok_blk);
-                                            builder.seal_block(ok_blk);
-                                            state.current_block = Some(ok_blk);
-                                            builder.ins().sdiv(old_val, new_val)
-                                        }
-                                        _ => unreachable!(),
-                                    }
-                                };
-                                builder.ins().store(
-                                    cranelift_codegen::ir::MemFlagsData::trusted(),
-                                    final_val,
-                                    obj_val,
-                                    field.offset as i32,
+                                let place = (obj_val, field.offset as i32, field.cl_type);
+                                return self.compile_field_store(
+                                    builder, state, place, op, new_val, target, value,
                                 );
-                                self.assign_container_store_tail(builder, state, final_val);
-                                return Ok(());
                             }
                         }
                         return Err(CodegenError::new(format!(
@@ -935,70 +861,13 @@ impl Compiler<'_> {
                              '{member_name}' is not supported"
                         )));
                     }
-                    if let Some(layout) = self.types.struct_layouts.get(&model_name) {
+                    if let Some(layout) = self.types.struct_layouts.get(&model_name).cloned() {
                         for field in &layout.fields {
                             if field.name == member_name {
-                                let final_val = if matches!(op, AssignOp::Assign) {
-                                    new_val
-                                } else {
-                                    let old_val = builder.ins().load(
-                                        field.cl_type,
-                                        cranelift_codegen::ir::MemFlagsData::trusted(),
-                                        obj_val,
-                                        field.offset as i32,
-                                    );
-                                    let is_float = field.cl_type == cl_types::F64
-                                        || field.cl_type == cl_types::F32;
-                                    match (op, is_float) {
-                                        (AssignOp::AddAssign, true) => {
-                                            builder.ins().fadd(old_val, new_val)
-                                        }
-                                        (AssignOp::SubAssign, true) => {
-                                            builder.ins().fsub(old_val, new_val)
-                                        }
-                                        (AssignOp::MulAssign, true) => {
-                                            builder.ins().fmul(old_val, new_val)
-                                        }
-                                        (AssignOp::DivAssign, true) => {
-                                            builder.ins().fdiv(old_val, new_val)
-                                        }
-                                        (AssignOp::AddAssign, false) => {
-                                            builder.ins().iadd(old_val, new_val)
-                                        }
-                                        (AssignOp::SubAssign, false) => {
-                                            builder.ins().isub(old_val, new_val)
-                                        }
-                                        (AssignOp::MulAssign, false) => {
-                                            builder.ins().imul(old_val, new_val)
-                                        }
-                                        (AssignOp::DivAssign, false) => {
-                                            // Inline div-by-zero guard (can't call method due to borrow)
-                                            let ok_blk = builder.create_block();
-                                            let trap_blk = builder.create_block();
-                                            let is_zero =
-                                                builder.ins().icmp_imm_s(IntCC::Equal, new_val, 0);
-                                            builder.ins().brif(is_zero, trap_blk, &[], ok_blk, &[]);
-                                            builder.switch_to_block(trap_blk);
-                                            builder.seal_block(trap_blk);
-                                            builder.ins().trap(
-                                                cranelift_codegen::ir::TrapCode::unwrap_user(1),
-                                            );
-                                            builder.switch_to_block(ok_blk);
-                                            builder.seal_block(ok_blk);
-                                            state.current_block = Some(ok_blk);
-                                            builder.ins().sdiv(old_val, new_val)
-                                        }
-                                        _ => unreachable!(),
-                                    }
-                                };
-                                builder.ins().store(
-                                    cranelift_codegen::ir::MemFlagsData::trusted(),
-                                    final_val,
-                                    obj_val,
-                                    field.offset as i32,
+                                let place = (obj_val, field.offset as i32, field.cl_type);
+                                return self.compile_field_store(
+                                    builder, state, place, op, new_val, target, value,
                                 );
-                                self.assign_container_store_tail(builder, state, final_val);
-                                return Ok(());
                             }
                         }
                         return Err(CodegenError::new(format!(

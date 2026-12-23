@@ -680,6 +680,7 @@ const NOT_A_PASS: &[(&str, &str)] = &[
          each function's finished CLIF for the train-block snapshot tests, \
          observes the compile and transforms nothing",
     ),
+    ("iteration", "what a `for` loop steps over — statement lowering"),
     ("kernel", "kernel skeleton/IR/lowering machinery"),
     ("layerwise", "CSLA layerwise accumulation scheduling"),
     (

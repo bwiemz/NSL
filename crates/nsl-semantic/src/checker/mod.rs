@@ -2,6 +2,7 @@ mod block;
 mod decl;
 mod expr;
 mod model;
+mod containers;
 mod ops;
 mod stmt;
 #[cfg(test)]
@@ -492,6 +493,9 @@ impl<'a> TypeChecker<'a> {
     fn declare_pattern_with_const(&mut self, pattern: &Pattern, ty: &Type, is_const: bool) {
         match &pattern.kind {
             PatternKind::Ident(sym) => {
+                // Codegen reads the declared type here: `let x: float = 3`
+                // stores a float.
+                self.type_map.insert(pattern.id, ty.clone());
                 self.declare_symbol(*sym, ty.clone(), pattern.span, is_const, false);
             }
             PatternKind::Tuple(pats) | PatternKind::List(pats) => {

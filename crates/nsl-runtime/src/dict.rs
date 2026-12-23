@@ -1,43 +1,30 @@
-use std::ffi::CStr;
+//! String-keyed dictionaries. Iteration follows insertion order, and
+//! assigning to an existing key keeps its place.
+
+use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 
 use crate::list::{nsl_list_new, nsl_list_push};
-use crate::memory::checked_alloc;
 
-#[repr(C)]
-struct NslDictEntry {
-    key: *mut u8,
+struct Entry {
+    hash: u64,
+    /// `nsl_dict_keys` hands out this buffer's address; growing `entries`
+    /// does not move it.
+    key: CString,
     value: i64,
-    next: *mut NslDictEntry,
 }
 
-#[repr(C)]
+#[derive(Default)]
 struct NslDict {
-    buckets: *mut *mut NslDictEntry,
-    num_buckets: i64,
-    len: i64,
+    entries: Vec<Entry>,
+    /// Open-addressed table of positions in `entries` plus one; 0 is empty.
+    /// The length is zero or a power of two, and at most 3/4 is in use.
+    slots: Vec<u32>,
 }
 
-fn fnv1a(s: &[u8]) -> u64 {
-    let mut h: u64 = 14695981039346656037;
-    for &b in s {
-        h ^= b as u64;
-        h = h.wrapping_mul(1099511628211);
-    }
-    h
-}
-
-unsafe fn as_cstr(ptr: i64) -> &'static CStr {
-    unsafe { CStr::from_ptr(ptr as *const c_char) }
-}
-
-fn copy_cstr(s: &[u8]) -> *mut u8 {
-    let ptr = checked_alloc(s.len() + 1);
-    unsafe {
-        std::ptr::copy_nonoverlapping(s.as_ptr(), ptr, s.len());
-        *ptr.add(s.len()) = 0;
-    }
-    ptr
+/// FNV-1a.
+fn hash(key: &[u8]) -> u64 {
+    key.iter().fold(14695981039346656037, |h, &b| (h ^ b as u64).wrapping_mul(1099511628211))
 }
 
 impl NslDict {
@@ -45,182 +32,140 @@ impl NslDict {
         unsafe { &mut *(ptr as *mut NslDict) }
     }
 
-    unsafe fn resize(&mut self, new_cap: i64) {
-        let new_buckets = checked_alloc((new_cap as usize) * std::mem::size_of::<*mut NslDictEntry>())
-            as *mut *mut NslDictEntry;
-        for i in 0..new_cap as usize {
-            unsafe { *new_buckets.add(i) = std::ptr::null_mut() };
-        }
-        for i in 0..self.num_buckets as usize {
-            let mut e = unsafe { *self.buckets.add(i) };
-            while !e.is_null() {
-                unsafe {
-                    let next = (*e).next;
-                    let key_bytes = CStr::from_ptr((*e).key as *const c_char).to_bytes();
-                    let idx = (fnv1a(key_bytes) % new_cap as u64) as usize;
-                    (*e).next = *new_buckets.add(idx);
-                    *new_buckets.add(idx) = e;
-                    e = next;
-                }
+    fn find(&self, hash: u64, key: &[u8]) -> Option<usize> {
+        let mask = self.slots.len().checked_sub(1)?;
+        let mut at = hash as usize & mask;
+        while let Some(i) = (self.slots[at] as usize).checked_sub(1) {
+            let entry = &self.entries[i];
+            if entry.hash == hash && entry.key.as_bytes() == key {
+                return Some(i);
             }
+            at = (at + 1) & mask;
         }
-        // Free old buckets array (not entries — they've been re-linked into new_buckets)
-        let old_size = (self.num_buckets as usize) * std::mem::size_of::<*mut NslDictEntry>();
-        unsafe { crate::memory::checked_free(self.buckets as *mut u8, old_size) };
-        self.buckets = new_buckets;
-        self.num_buckets = new_cap;
+        None
+    }
+
+    fn set(&mut self, key: &CStr, value: i64) {
+        let hash = hash(key.to_bytes());
+        if let Some(i) = self.find(hash, key.to_bytes()) {
+            self.entries[i].value = value;
+            return;
+        }
+        self.entries.push(Entry { hash, key: key.to_owned(), value });
+        if self.entries.len() * 4 > self.slots.len() * 3 {
+            self.slots = vec![0; (self.slots.len() * 2).max(8)];
+            for i in 0..self.entries.len() {
+                self.place(i);
+            }
+        } else {
+            self.place(self.entries.len() - 1);
+        }
+    }
+
+    /// Record `entries[i]` in the first free slot of its probe sequence.
+    fn place(&mut self, i: usize) {
+        let mask = self.slots.len() - 1;
+        let mut at = self.entries[i].hash as usize & mask;
+        while self.slots[at] != 0 {
+            at = (at + 1) & mask;
+        }
+        self.slots[at] = i as u32 + 1;
+    }
+
+    fn get(&self, key: &CStr) -> Option<i64> {
+        self.find(hash(key.to_bytes()), key.to_bytes()).map(|i| self.entries[i].value)
     }
 }
 
-fn free_dict_impl(dict_ptr: i64, free_tensor_values: bool) {
-    if dict_ptr == 0 {
-        return;
-    }
+unsafe fn as_cstr(ptr: i64) -> &'static CStr {
+    unsafe { CStr::from_ptr(ptr as *const c_char) }
+}
 
-    let dict = unsafe { &mut *(dict_ptr as *mut NslDict) };
-    for i in 0..dict.num_buckets as usize {
-        let mut entry = unsafe { *dict.buckets.add(i) };
-        while !entry.is_null() {
-            let e = unsafe { &*entry };
-            let next = e.next;
-            let key_bytes = unsafe { CStr::from_ptr(e.key as *const c_char) }.to_bytes_with_nul();
-            unsafe { crate::memory::checked_free(e.key, key_bytes.len()) };
-            if free_tensor_values {
-                crate::tensor::nsl_tensor_free(e.value);
-            }
-            unsafe { drop(Box::from_raw(entry)) };
-            entry = next;
-        }
-    }
+/// Every `(key, value slot)` of a dict, in insertion order.
+pub(crate) fn entries(dict_ptr: i64) -> impl Iterator<Item = (&'static CStr, i64)> {
+    NslDict::from_ptr(dict_ptr).entries.iter().map(|e| (e.key.as_c_str(), e.value))
+}
 
-    let bucket_size = (dict.num_buckets as usize) * std::mem::size_of::<*mut NslDictEntry>();
-    unsafe { crate::memory::checked_free(dict.buckets as *mut u8, bucket_size) };
-    unsafe { drop(Box::from_raw(dict as *mut NslDict)) };
+pub(crate) fn get(dict_ptr: i64, key: &CStr) -> Option<i64> {
+    NslDict::from_ptr(dict_ptr).get(key)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dict_new() -> i64 {
-    let num_buckets: i64 = 16;
-    let buckets = checked_alloc((num_buckets as usize) * std::mem::size_of::<*mut NslDictEntry>())
-        as *mut *mut NslDictEntry;
-    unsafe {
-        for i in 0..num_buckets as usize {
-            *buckets.add(i) = std::ptr::null_mut();
-        }
-    }
-    let dict = Box::new(NslDict {
-        buckets,
-        num_buckets,
-        len: 0,
-    });
-    Box::into_raw(dict) as i64
+    Box::into_raw(Box::<NslDict>::default()) as i64
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dict_set_str(dict_ptr: i64, key: i64, value: i64) {
-    let d = NslDict::from_ptr(dict_ptr);
-    let key_bytes = unsafe { as_cstr(key) }.to_bytes();
-    let idx = (fnv1a(key_bytes) % d.num_buckets as u64) as usize;
-
-    // Check for existing key
-    unsafe {
-        let mut e = *d.buckets.add(idx);
-        while !e.is_null() {
-            let e_key = CStr::from_ptr((*e).key as *const c_char).to_bytes();
-            if e_key == key_bytes {
-                (*e).value = value;
-                return;
-            }
-            e = (*e).next;
-        }
-    }
-
-    // Insert new entry
-    let entry = Box::new(NslDictEntry {
-        key: copy_cstr(key_bytes),
-        value,
-        next: unsafe { *d.buckets.add(idx) },
-    });
-    unsafe {
-        *d.buckets.add(idx) = Box::into_raw(entry);
-    }
-    d.len += 1;
-
-    // Resize at 0.75 load factor
-    if d.len * 4 > d.num_buckets * 3 {
-        unsafe { d.resize(d.num_buckets * 2) };
-    }
+    NslDict::from_ptr(dict_ptr).set(unsafe { as_cstr(key) }, value);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dict_get_str(dict_ptr: i64, key: i64) -> i64 {
-    let d = NslDict::from_ptr(dict_ptr);
-    let key_bytes = unsafe { as_cstr(key) }.to_bytes();
-    let idx = (fnv1a(key_bytes) % d.num_buckets as u64) as usize;
-
-    unsafe {
-        let mut e = *d.buckets.add(idx);
-        while !e.is_null() {
-            let e_key = CStr::from_ptr((*e).key as *const c_char).to_bytes();
-            if e_key == key_bytes {
-                return (*e).value;
-            }
-            e = (*e).next;
-        }
-    }
-    let key_str = unsafe { as_cstr(key) }.to_str().unwrap_or("?");
-    crate::nsl_log!(ERROR, "nsl", "nsl: key not found in dict: '{}'", key_str);
-    std::process::abort();
+    let key = unsafe { as_cstr(key) };
+    NslDict::from_ptr(dict_ptr).get(key).unwrap_or_else(|| {
+        crate::nsl_log!(ERROR, "nsl", "nsl: key not found in dict: '{}'", key.to_str().unwrap_or("?"));
+        std::process::abort();
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dict_len(dict_ptr: i64) -> i64 {
-    NslDict::from_ptr(dict_ptr).len
+    NslDict::from_ptr(dict_ptr).entries.len() as i64
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dict_contains(dict_ptr: i64, key: i64) -> i8 {
-    let d = NslDict::from_ptr(dict_ptr);
-    let key_bytes = unsafe { as_cstr(key) }.to_bytes();
-    let idx = (fnv1a(key_bytes) % d.num_buckets as u64) as usize;
-
-    unsafe {
-        let mut e = *d.buckets.add(idx);
-        while !e.is_null() {
-            let e_key = CStr::from_ptr((*e).key as *const c_char).to_bytes();
-            if e_key == key_bytes {
-                return 1;
-            }
-            e = (*e).next;
-        }
-    }
-    0
+    NslDict::from_ptr(dict_ptr).get(unsafe { as_cstr(key) }).is_some() as i8
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dict_keys(dict_ptr: i64) -> i64 {
-    let d = NslDict::from_ptr(dict_ptr);
     let result = nsl_list_new();
-    unsafe {
-        for i in 0..d.num_buckets as usize {
-            let mut e = *d.buckets.add(i);
-            while !e.is_null() {
-                nsl_list_push(result, (*e).key as i64);
-                e = (*e).next;
-            }
-        }
+    for entry in &NslDict::from_ptr(dict_ptr).entries {
+        nsl_list_push(result, entry.key.as_ptr() as i64);
     }
     result
 }
 
+/// Frees the dict and its keys. Values belong to the caller, as with
+/// `nsl_list_free`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dict_free(dict_ptr: i64) {
-    // Values are owned by the caller — dict only frees its own structure.
-    // This matches nsl_list_free which also does not free elements.
-    free_dict_impl(dict_ptr, false);
+    if dict_ptr != 0 {
+        drop(unsafe { Box::from_raw(dict_ptr as *mut NslDict) });
+    }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dict_free_tensor_values(dict_ptr: i64) {
-    free_dict_impl(dict_ptr, true);
+    if dict_ptr != 0 {
+        for entry in &NslDict::from_ptr(dict_ptr).entries {
+            crate::tensor::nsl_tensor_free(entry.value);
+        }
+    }
+    nsl_dict_free(dict_ptr);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_keep_insertion_order_through_growth_and_overwrites() {
+        let dict = nsl_dict_new();
+        let keys: Vec<CString> = (0..1000).map(|i| CString::new(format!("k{}", i * 7919 % 1000)).unwrap()).collect();
+        assert_eq!(nsl_dict_contains(dict, keys[0].as_ptr() as i64), 0);
+        for (i, key) in keys.iter().enumerate() {
+            nsl_dict_set_str(dict, key.as_ptr() as i64, i as i64);
+        }
+        nsl_dict_set_str(dict, keys[3].as_ptr() as i64, -1);
+        assert_eq!(nsl_dict_len(dict), 1000);
+        for (i, ((key, value), want)) in entries(dict).zip(&keys).enumerate() {
+            assert_eq!(key, want.as_c_str());
+            assert_eq!(value, if i == 3 { -1 } else { i as i64 });
+            assert_eq!(nsl_dict_get_str(dict, want.as_ptr() as i64), value);
+        }
+        nsl_dict_free(dict);
+    }
 }

@@ -73,7 +73,7 @@ impl Compiler<'_> {
         full_expr: &Expr,
     ) -> Result<Value, CodegenError> {
         state.flags.conditional_depth += 1;
-        let cond_val = self.compile_expr(builder, state, condition);
+        let cond_val = self.compile_condition(builder, state, condition);
         state.flags.conditional_depth -= 1;
         let cond_val = cond_val?;
         let then_block = builder.create_block();
@@ -715,103 +715,6 @@ impl Compiler<'_> {
         value
     }
 
-    pub(crate) fn compile_higher_order_call(
-        &mut self,
-        builder: &mut FunctionBuilder,
-        state: &mut FuncState,
-        func_name: &str,
-        args: &[nsl_ast::expr::Arg],
-    ) -> Result<Value, CodegenError> {
-        if args.len() != 2 {
-            return Err(CodegenError::new(format!(
-                "{func_name}() takes exactly 2 arguments"
-            )));
-        }
-        // The runtime invokes the pointer as extern "C" fn(i64) -> i64
-        // (hof.rs) — float parameters/returns cannot survive that ABI
-        // (the value crosses in the wrong register class), and narrow-int
-        // returns leave the upper return-register bits undefined. Before
-        // 2026-07-29 both produced silent garbage; refuse instead. The
-        // one narrow return with a real use case — a bool filter
-        // predicate — is carried soundly via the ret_is_bool flag below.
-        let mut ret_is_bool = false;
-        if let Type::Function {
-            params: pts, ret, ..
-        } = self.node_type(args[0].value.id)
-        {
-            let is_float = |t: &Type| {
-                matches!(
-                    t,
-                    Type::Float
-                        | Type::F64
-                        | Type::F32
-                        | Type::Fp16
-                        | Type::Bf16
-                        | Type::Fp8E4m3
-                        | Type::Fp8E5m2
-                )
-            };
-            if pts.iter().any(is_float) || is_float(ret) {
-                return Err(CodegenError::new(format!(
-                    "{func_name}() supports int-typed functions only: the runtime \
-                     calls the function as fn(i64) -> i64, which cannot carry float \
-                     parameters or returns. Convert at the boundaries (int(...)) or \
-                     use an explicit loop."
-                )));
-            }
-            ret_is_bool = matches!(ret.as_ref(), Type::Bool);
-            if !ret_is_bool
-                && matches!(
-                    ret.as_ref(),
-                    Type::Int8 | Type::Int16 | Type::Int32 | Type::Int4 | Type::Uint8
-                )
-            {
-                return Err(CodegenError::new(format!(
-                    "{func_name}() cannot take a function returning a narrow integer \
-                     type: the runtime reads a full 64-bit return and the upper bits \
-                     are undefined. Return int (or bool) instead."
-                )));
-            }
-            // An unannotated lambda param is Unknown — the body then lowers
-            // through tensor ops and aborts at runtime on the int list
-            // slots (review LOW on 01bb85aa, misaligned-deref probe).
-            // Nothing Unknown-typed ever worked here, so refusing is
-            // strictly an upgrade.
-            if pts
-                .iter()
-                .any(|t| matches!(t, Type::Unknown | Type::Error))
-            {
-                return Err(CodegenError::new(format!(
-                    "{func_name}() requires annotated function parameter types \
-                     (e.g. `|x: int| ...`) — an unannotated parameter compiles \
-                     as Unknown and cannot dispatch correctly."
-                )));
-            }
-        }
-        // Error if first arg is a closure (captures variables) -- HOFs in C runtime expect bare fn ptrs
-        if let ExprKind::Ident(sym) = &args[0].value.kind
-            && state.closure_info.contains_key(sym)
-        {
-            let name = self.resolve_sym(*sym).to_string();
-            return Err(CodegenError::new(format!(
-                "cannot pass closure '{name}' to {func_name}() -- closures with captured variables \
-                     are not supported in higher-order functions yet. Use a non-capturing lambda instead."
-            )));
-        }
-        let fn_val = self.compile_expr(builder, state, &args[0].value)?;
-        // Also catch inline capturing lambdas (not just named variables)
-        if self.registry.last_lambda_capture_count.take().is_some() {
-            return Err(CodegenError::new(format!(
-                "cannot pass capturing closure to {func_name}() -- closures with captured variables \
-                 are not supported in higher-order functions yet. Use a non-capturing lambda instead."
-            )));
-        }
-        let list_val = self.compile_expr(builder, state, &args[1].value)?;
-        let ret_is_bool_val = builder.ins().iconst(cl_types::I64, ret_is_bool as i64);
-        let rt_name = format!("nsl_{func_name}");
-        self.compile_call_by_name(builder, &rt_name, &[fn_val, list_val, ret_is_bool_val])
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn compile_tensor_binary_op(
         &mut self,
@@ -1409,22 +1312,19 @@ impl Compiler<'_> {
         let obj_val = self.compile_expr(builder, state, object)?;
         match method {
             "append" | "push" => {
-                if let Some(arg) = args.first() {
-                    let val = self.compile_expr(builder, state, &arg.value)?;
-                    let fid = self.registry.runtime_fns["nsl_list_push"].0;
-                    let fref = self.module.declare_func_in_func(fid, builder.func);
-                    builder.ins().call(fref, &[obj_val, val]);
-                    Ok(builder.ins().iconst(cl_types::I64, 0))
-                } else {
-                    Err(CodegenError::new("append/push requires 1 argument"))
-                }
+                let [arg] = args else {
+                    return Err(CodegenError::new(format!("{method}() takes 1 argument")));
+                };
+                let val = self.compile_expr(builder, state, &arg.value)?;
+                // `[]` has no element type until something is appended.
+                let elem = match self.node_type(object.id) {
+                    Type::List(elem) => elem.as_ref().clone(),
+                    _ => Type::Unknown,
+                };
+                let slot = self.element_slot(builder, val, &elem);
+                self.compile_call_by_name(builder, "nsl_list_push", &[obj_val, slot])
             }
-            "len" => {
-                let fid = self.registry.runtime_fns["nsl_list_len"].0;
-                let fref = self.module.declare_func_in_func(fid, builder.func);
-                let call = builder.ins().call(fref, &[obj_val]);
-                Ok(builder.inst_results(call)[0])
-            }
+            "len" => self.compile_call_by_name(builder, "nsl_list_len", &[obj_val]),
             _ => Err(CodegenError::new(format!(
                 "unknown list method '.{method}()'"
             ))),

@@ -101,7 +101,7 @@ Module {
                     },
                     MatchArm {
                         pattern: Pattern {
-                            kind: Ident(`_`),
+                            kind: Wildcard,
                             span: 7:10-7:11,
                         },
                         guard: None,
@@ -642,7 +642,7 @@ Module {
                     },
                     MatchArm {
                         pattern: Pattern {
-                            kind: Ident(`_`),
+                            kind: Wildcard,
                             span: 31:10-31:11,
                         },
                         guard: None,

@@ -265,6 +265,8 @@ fn parse_expr_or_assign(p: &mut Parser) -> StmtKind {
         TokenKind::MinusEq => AssignOp::SubAssign,
         TokenKind::StarEq => AssignOp::MulAssign,
         TokenKind::SlashEq => AssignOp::DivAssign,
+        TokenKind::DoubleSlashEq => AssignOp::FloorDivAssign,
+        TokenKind::PercentEq => AssignOp::ModAssign,
         _ => return StmtKind::Expr(target),
     };
     if !is_valid_assign_target(&target) {

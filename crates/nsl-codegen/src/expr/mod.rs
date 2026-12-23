@@ -3,11 +3,13 @@ mod advanced;
 mod binary_ops;
 mod calls;
 mod literals;
+mod scalar;
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types as cl_types;
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value};
 use cranelift_frontend::FunctionBuilder;
+use cranelift_module::Module;
 
 use crate::compiler::Compiler;
 use crate::context::FuncState;
@@ -276,6 +278,10 @@ impl Compiler<'_> {
                     // Check if it's an enum variant
                     if let Some(tag) = self.lookup_enum_variant_tag(&name) {
                         Ok(builder.ins().iconst(cl_types::I64, tag))
+                    } else if let Some(&(func_id, _)) = self.registry.functions.get(&name) {
+                        // A function used as a value: `map(f, xs)`.
+                        let func = self.module.declare_func_in_func(func_id, builder.func);
+                        Ok(builder.ins().func_addr(crate::types::pointer_type(), func))
                     } else if self.types.module_bindings.contains(sym) {
                         Err(CodegenError::new(format!(
                             "'{name}' is bound at the module's top level, which a function or a \
@@ -306,9 +312,12 @@ impl Compiler<'_> {
             ExprKind::MemberAccess { object, member } => {
                 self.compile_member_access(builder, state, object, *member, expr)
             }
-            ExprKind::ListLiteral(elements) => self.compile_list_literal(builder, state, elements),
+            ExprKind::ListLiteral(elements) => {
+                let ty = self.node_type(expr.id).clone();
+                self.compile_list_literal(builder, state, elements, &ty)
+            }
             ExprKind::Subscript { object, index } => {
-                self.compile_subscript(builder, state, object, index)
+                self.compile_subscript(builder, state, object, index, expr)
             }
             ExprKind::ListComp {
                 element,
@@ -321,18 +330,11 @@ impl Compiler<'_> {
             ExprKind::TupleLiteral(elements) => {
                 self.compile_tuple_literal(builder, state, elements)
             }
-            ExprKind::DictLiteral(pairs) => self.compile_dict_literal(builder, state, pairs),
-            ExprKind::Range {
-                start,
-                end,
-                inclusive,
-            } => self.compile_range_expr(
-                builder,
-                state,
-                start.as_deref(),
-                end.as_deref(),
-                *inclusive,
-            ),
+            ExprKind::DictLiteral(pairs) => {
+                let ty = self.node_type(expr.id).clone();
+                self.compile_dict_literal(builder, state, pairs, &ty)
+            }
+            ExprKind::Range { .. } => self.compile_range_list(builder, state, expr),
             ExprKind::FString(parts) => self.compile_fstring(builder, state, parts),
             ExprKind::Paren(inner) => self.compile_expr(builder, state, inner),
             ExprKind::IfExpr {
@@ -416,7 +418,10 @@ impl Compiler<'_> {
                 Ok(builder.ins().fneg(val))
             }
             UnaryOp::Neg => Ok(builder.ins().ineg(val)),
-            UnaryOp::Not => Ok(builder.ins().icmp_imm_s(IntCC::Equal, val, 0)),
+            UnaryOp::Not => {
+                let holds = self.truth(builder, val, &ty)?;
+                Ok(builder.ins().icmp_imm_s(IntCC::Equal, holds, 0))
+            }
         }
     }
 

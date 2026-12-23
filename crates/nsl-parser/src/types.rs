@@ -47,7 +47,8 @@ fn parse_type_kind(p: &mut Parser, start: Span) -> TypeExprKind {
             let text = p.interner.resolve(*sym).unwrap_or("").to_string();
             p.advance();
             if !p.eat(&TokenKind::Lt) {
-                return TypeExprKind::Named(name);
+                // `_` is a type left for the checker to infer.
+                return if text == "_" { TypeExprKind::Wildcard } else { TypeExprKind::Named(name) };
             }
             match text.as_str() {
                 "Tensor" | "Param" | "Buffer" => parse_tensor_type(p, &text),

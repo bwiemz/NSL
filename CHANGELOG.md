@@ -2253,6 +2253,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 <!-- Codebase audit (2026-12-22): two memory bugs that an optimised runtime exposed. -->
 - **An optimised runtime catches a tensor that is used after it was freed.** Freeing a tensor overwrites the marker in its first word, and every handle check reads that marker. In a release build the optimiser removed the write, because the memory was about to be freed. On Windows a freed tensor therefore still looked alive: using it went unnoticed, and a second free of it corrupted the heap. On Linux the allocator overwrites that word itself, which hid the problem. The write is volatile now, also for the gradient context of the C API.
 - **With `-w`, `let z = x @ m.w` no longer makes `z` and `x` one tensor that is freed twice.** When the weight is the identity the compiler drops the matmul, and it handed out `x` itself as the result. Reassigning `z` freed `x`, and the next use of `x` aborted with "invalid tensor handle". The result is a copy now.
+<!-- Base-language audit (2026-12-22): what the core language compiles, checks and prints. -->
+- **The base language does what it says: loops, containers, strings, `match`, functions as values.**
+  - Why: an audit of the language outside tensors and training found programs that compiled and then printed the wrong thing or crashed. Containers hold untyped 64-bit slots, and much of the compiler took every slot for an int.
+  - Fixed (each compiled before, and gave a wrong answer, a crash or a link error):
+    - floats and strings in lists, dicts, tuples, `zip`, `enumerate` and `sorted`: they printed as bit patterns, compared as pointers and sorted as ints;
+    - `==` on strings, lists, tuples and dicts compares contents; `<` orders strings; `in` works on lists, tuples, dicts and strings;
+    - `len("abc")` and `sum([1, 2])` crashed. `len`, `sum`, `mean`, `min` and `max` now take the containers they make sense for, and `min`/`max`/`abs` have types the checker knows;
+    - `match` compares strings by contents, supports `|`, guards, negative literals and enum variants with or without the enum's name, and refuses a misspelled variant, which used to bind the value and match everything;
+    - a function defined in a block changed the type of an outer function or builtin of the same name for the rest of the file;
+    - a program with only definitions did not link. It now runs its `fn main()` if it has one, and `main` can be called like any function;
+    - a program with an import and a function named `write`, `malloc` or the like replaced the C library's, and exited without a word. The entry module's functions are local symbols now;
+    - strings are indexed, sliced and measured in characters. `s[i]` could split one;
+    - a program that saves a file and loads it back (`load_safetensors("out.safetensors")`) did not compile until the file existed. The compiler reads a named file for its values only if it is there; `--cpdt` still requires it.
+  - Refused at compile time, where the result had no meaning: mixed element types, swapped or missing struct fields, `x /= 2` on an int, ordering two tensors or two lists, `is`, a non-tensor passed to a parameter without a type, too many arguments to such a function.
+  - New: `%=` and `//=`, chained comparisons (`0 < x <= 1`), `_` as a throwaway name, `print` with several values, `map`/`filter` over any element type without annotating the lambda, lambda parameters typed by the function they are passed to, `##` comments after code.
+  - A `for` over a range counts instead of building a list, and dicts keep insertion order. A loop of 100M iterations: 0.74 s and 765 MB before, 0.07 s and 13 MB after (4-core cloud VM).
+  - `spec/01-syntax-fundamentals.nsl.md` described features the compiler never had (generic functions, default parameters, `if … then … else`, `while let`, struct destructuring, list methods). Its examples are rewritten, and `the_spec_examples_run` compiles and runs them.
+  - Ten runtime functions with no remaining caller are gone; `nsl_runtime::value` reads, prints and compares containers by their static type.
 
 - **Weight streaming: the first prefetch into a new arena slot no longer races the kernels of the memory's previous owner.**
   - Under `--weight-stream --stream-arena --stream-prefetch`, the backward's first prefetch fills an arena slot allocated on the spot. `alloc_managed` hands out a caching-allocator block that the compute stream freed, and that block's previous owner may still have kernels queued. That is safe for compute-stream work, which runs after them, but the prefetch's HtoD runs on the non-blocking transfer stream.

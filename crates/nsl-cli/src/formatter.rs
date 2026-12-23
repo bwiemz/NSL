@@ -264,6 +264,8 @@ fn normalize_operators(input: &str) -> Result<String, String> {
                 | TokenKind::MinusEq
                 | TokenKind::StarEq
                 | TokenKind::SlashEq
+                | TokenKind::DoubleSlashEq
+                | TokenKind::PercentEq
                 | TokenKind::Pipe
                 | TokenKind::Arrow => true,
                 _ => false,

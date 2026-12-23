@@ -11,8 +11,12 @@ impl<'a> TypeChecker<'a> {
     ) {
         let ann_ty = type_ann.map(|t| self.resolve_type(t));
         let val_ty = value.map(|v| {
-            let ty = self.check_expr(v);
-            self.creation_dtype_from_annotation(v, ty, ann_ty.as_ref())
+            let ty = self.check_expr_as(v, ann_ty.as_ref());
+            let ty = self.creation_dtype_from_annotation(v, ty, ann_ty.as_ref());
+            match &ann_ty {
+                Some(ann) => self.adapt_literal(v, ty, ann),
+                None => ty,
+            }
         });
 
         let ty = match (&ann_ty, &val_ty) {
@@ -36,6 +40,9 @@ impl<'a> TypeChecker<'a> {
             (None, None) => Type::Unknown,
         };
 
+        if let PatternKind::Ident(name) = &pattern.kind {
+            self.refuse_retyping_outer(*name, &ty, pattern.span);
+        }
         self.declare_pattern_with_const(pattern, &ty, is_const);
     }
 
@@ -93,6 +100,17 @@ impl<'a> TypeChecker<'a> {
     /// symbolic shape built from the model's parameters is not compared here.
     pub(crate) fn check_field_init_dtype(&mut self, field: Symbol, ann: &Type, init: &Type, span: Span) {
         let (Some((_, ad, adev)), Some((_, vd, vdev))) = (ann.as_tensor_parts(), init.as_tensor_parts()) else {
+            if dtype_rank(ann).0 != 0 && !is_assignable(init, ann) {
+                let name = self.resolve_name(field);
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "field `{name}` is {}, but its initializer is {}",
+                        display_type(ann),
+                        display_type(init)
+                    ))
+                    .with_label(span, "wrong type"),
+                );
+            }
             return;
         };
         if !matches!(adev, Device::Unknown) && !matches!(vdev, Device::Unknown) && adev != vdev {
@@ -124,12 +142,9 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn check_fn_def(&mut self, fn_def: &FnDef) {
         let fn_ty = self.build_fn_type(fn_def);
 
-        // Update the pre-declared symbol with the resolved type
-        if let Some(info) = self.scopes.lookup_mut(self.current_scope, fn_def.name) {
-            info.ty = fn_ty.clone();
-        } else {
-            self.declare_symbol(fn_def.name, fn_ty.clone(), fn_def.span, true, false);
-        }
+        // Resolves a pre-declared module function; shadows an outer name (or a
+        // builtin) in a block.
+        self.declare_symbol(fn_def.name, fn_ty.clone(), fn_def.span, true, false);
 
         // Push function scope
         let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Function);
@@ -212,30 +227,26 @@ impl<'a> TypeChecker<'a> {
             let field_types: Vec<Type> =
                 variant.fields.iter().map(|t| self.resolve_type(t)).collect();
             variants.push((variant.name, field_types.clone()));
-
-            // Declare each variant as a name in scope
-            let variant_ty = if field_types.is_empty() {
-                Type::Unknown // unit variant — acts like a value
-            } else {
-                Type::Function {
-                    params: field_types,
-                    ret: Box::new(Type::Enum {
-                        name: enum_def.name,
-                        variants: Vec::new(), // filled in later
-                    }),
-                }
-            };
-            self.current_scope = prev_scope;
-            self.declare_symbol(variant.name, variant_ty, variant.span, true, false);
-            self.current_scope = scope;
         }
 
         self.current_scope = prev_scope;
 
         let enum_ty = Type::Enum {
             name: enum_def.name,
-            variants,
+            variants: variants.clone(),
         };
+        // Each variant is also a name: a value, or a function making one.
+        for (variant, (name, fields)) in enum_def.variants.iter().zip(variants) {
+            let ty = if fields.is_empty() {
+                enum_ty.clone()
+            } else {
+                Type::Function {
+                    params: fields,
+                    ret: Box::new(enum_ty.clone()),
+                }
+            };
+            self.declare_symbol(name, ty, variant.span, true, false);
+        }
         if let Some(info) = self.scopes.lookup_mut(self.current_scope, enum_def.name) {
             info.ty = enum_ty;
         } else {

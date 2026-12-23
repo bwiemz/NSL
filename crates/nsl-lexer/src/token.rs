@@ -81,6 +81,8 @@ pub enum TokenKind {
     MinusEq,
     StarEq,
     SlashEq,
+    DoubleSlashEq,
+    PercentEq,
 
     // === Operators: Pipe & Bitwise ===
     Pipe,       // |>
@@ -142,6 +144,8 @@ impl TokenKind {
             MinusEq => "-=",
             StarEq => "*=",
             SlashEq => "/=",
+            DoubleSlashEq => "//=",
+            PercentEq => "%=",
             Pipe => "|>",
             Bar => "|",
             Ampersand => "&",

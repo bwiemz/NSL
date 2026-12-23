@@ -76,17 +76,6 @@ pub extern "C" fn nsl_list_set(list_ptr: i64, index: i64, value: i64) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nsl_list_contains(list_ptr: i64, value: i64) -> i8 {
-    let list = NslList::from_ptr(list_ptr);
-    for i in 0..list.len {
-        if unsafe { *list.data.add(i as usize) } == value {
-            return 1;
-        }
-    }
-    0
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn nsl_list_slice(list_ptr: i64, lo: i64, hi: i64, step_val: i64) -> i64 {
     let list = NslList::from_ptr(list_ptr);
     let len = list.len;

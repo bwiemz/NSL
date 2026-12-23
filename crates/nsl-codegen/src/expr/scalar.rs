@@ -1,0 +1,458 @@
+//! Scalars: arithmetic, conversion, and the container slots that hold them.
+//!
+//! Every store of a scalar (a variable, a field, an argument, a return, a
+//! list element) goes through [`Compiler::coerce`] or [`Compiler::to_slot`],
+//! and every arithmetic operator (`a + b` and `a += b` alike) through
+//! [`Compiler::compile_scalar_binop`], so one set of rules decides what a
+//! value becomes.
+
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::types as cl_types;
+use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value};
+use cranelift_frontend::FunctionBuilder;
+
+use nsl_ast::expr::{Arg, Expr};
+use nsl_ast::operator::BinOp;
+use nsl_semantic::types::Type;
+
+use crate::compiler::Compiler;
+use crate::context::FuncState;
+use crate::error::CodegenError;
+use crate::types::{is_float_type, is_int_type, nsl_type_to_cl};
+
+type ClType = cranelift_codegen::ir::Type;
+
+impl Compiler<'_> {
+    /// `val` as a `to`: the implicit conversions of the language (int to
+    /// float, and between widths of one family). A value that needs none, or
+    /// that has none (a float where an integer is stored, which the checker
+    /// refuses), comes back unchanged.
+    pub(crate) fn coerce(&self, builder: &mut FunctionBuilder, val: Value, to: ClType) -> Value {
+        let from = builder.func.dfg.value_type(val);
+        match (from.is_float(), to.is_float()) {
+            _ if from == to => val,
+            (false, true) => {
+                // A bool is 0 or 1 in one byte; every other integer is signed.
+                let wide = if from.bits() < 32 { builder.ins().sextend(cl_types::I64, val) } else { val };
+                builder.ins().fcvt_from_sint(to, wide)
+            }
+            (true, true) if from.bits() < to.bits() => builder.ins().fpromote(to, val),
+            (true, true) => builder.ins().fdemote(to, val),
+            (false, false) if from.bits() < to.bits() => builder.ins().sextend(to, val),
+            (false, false) => builder.ins().ireduce(to, val),
+            (true, false) => val,
+        }
+    }
+
+    /// Bring two operands to one type: float if either is, else the wider.
+    fn unify(&self, builder: &mut FunctionBuilder, a: Value, b: Value) -> (Value, Value, bool) {
+        let (ta, tb) = (builder.func.dfg.value_type(a), builder.func.dfg.value_type(b));
+        let is_float = ta.is_float() || tb.is_float();
+        let to = match (ta.is_float(), tb.is_float()) {
+            (true, false) if ta.bits() < 64 => cl_types::F64,
+            (false, true) if tb.bits() < 64 => cl_types::F64,
+            (true, false) => ta,
+            (false, true) => tb,
+            _ if ta.bits() >= tb.bits() => ta,
+            _ => tb,
+        };
+        (self.coerce(builder, a, to), self.coerce(builder, b, to), is_float)
+    }
+
+    /// `lhs op rhs` on two values that are not tensors. `ty` is the type both
+    /// operands share when that type is not a number (a string, a list, a
+    /// tuple, a dict).
+    ///
+    /// `/` is true division: two integers give a float. Only where no type is
+    /// known (`exact_int_div`, inside datatype methods) does it stay integer
+    /// division. `//` and `%` round toward negative infinity, as in Python.
+    pub(crate) fn compile_scalar_binop(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        op: BinOp,
+        lhs: Value,
+        rhs: Value,
+        ty: &Type,
+        exact_int_div: bool,
+    ) -> Result<Value, CodegenError> {
+        if op.is_comparison() {
+            return self.compile_comparison(builder, op, lhs, rhs, ty);
+        }
+        let (mut lhs, mut rhs, mut is_float) = self.unify(builder, lhs, rhs);
+        if !is_float && matches!(op, BinOp::Div | BinOp::FloorDiv | BinOp::Mod) {
+            // A zero divisor stops the program instead of raising SIGFPE.
+            self.compile_divmod_guard(builder, state, rhs)?;
+            if matches!(op, BinOp::Div) && !exact_int_div {
+                lhs = self.coerce(builder, lhs, cl_types::F64);
+                rhs = self.coerce(builder, rhs, cl_types::F64);
+                is_float = true;
+            }
+        }
+        Ok(match op {
+            BinOp::Add if is_float => builder.ins().fadd(lhs, rhs),
+            BinOp::Sub if is_float => builder.ins().fsub(lhs, rhs),
+            BinOp::Mul if is_float => builder.ins().fmul(lhs, rhs),
+            BinOp::Div if is_float => builder.ins().fdiv(lhs, rhs),
+            BinOp::Add => builder.ins().iadd(lhs, rhs),
+            BinOp::Sub => builder.ins().isub(lhs, rhs),
+            BinOp::Mul => builder.ins().imul(lhs, rhs),
+            BinOp::Div => builder.ins().sdiv(lhs, rhs),
+            BinOp::FloorDiv | BinOp::Mod if is_float => {
+                let quotient = builder.ins().fdiv(lhs, rhs);
+                let floored = builder.ins().floor(quotient);
+                if matches!(op, BinOp::FloorDiv) {
+                    floored
+                } else {
+                    let whole = builder.ins().fmul(floored, rhs);
+                    builder.ins().fsub(lhs, whole)
+                }
+            }
+            BinOp::FloorDiv | BinOp::Mod => {
+                // The machine truncates toward zero: adjust when the
+                // remainder is nonzero and the operands' signs differ.
+                let quotient = builder.ins().sdiv(lhs, rhs);
+                let whole = builder.ins().imul(quotient, rhs);
+                let rem = builder.ins().isub(lhs, whole);
+                let inexact = builder.ins().icmp_imm_s(IntCC::NotEqual, rem, 0);
+                let signs = builder.ins().bxor(lhs, rhs);
+                let differ = builder.ins().icmp_imm_s(IntCC::SignedLessThan, signs, 0);
+                let adjust = builder.ins().band(inexact, differ);
+                if matches!(op, BinOp::FloorDiv) {
+                    let lower = builder.ins().iadd_imm_s(quotient, -1);
+                    builder.ins().select(adjust, lower, quotient)
+                } else {
+                    let shifted = builder.ins().iadd(rem, rhs);
+                    builder.ins().select(adjust, shifted, rem)
+                }
+            }
+            BinOp::Pow if is_float => {
+                let ty = builder.func.dfg.value_type(lhs);
+                let (l, r) = (self.coerce(builder, lhs, cl_types::F64), self.coerce(builder, rhs, cl_types::F64));
+                let pow = self.compile_call_by_name(builder, "nsl_pow_float", &[l, r])?;
+                self.coerce(builder, pow, ty)
+            }
+            BinOp::Pow => {
+                let ty = builder.func.dfg.value_type(lhs);
+                let (l, r) = (self.coerce(builder, lhs, cl_types::I64), self.coerce(builder, rhs, cl_types::I64));
+                let pow = self.compile_call_by_name(builder, "nsl_pow_int", &[l, r])?;
+                self.coerce(builder, pow, ty)
+            }
+            BinOp::BitAnd if !is_float => builder.ins().band(lhs, rhs),
+            BinOp::BitOr if !is_float => builder.ins().bor(lhs, rhs),
+            _ => return Err(CodegenError::new(format!("unsupported binary op: {op:?}"))),
+        })
+    }
+
+    /// `lhs op rhs` for the six comparisons, by value: strings and containers
+    /// compare their contents, never their addresses.
+    fn compile_comparison(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        op: BinOp,
+        lhs: Value,
+        rhs: Value,
+        ty: &Type,
+    ) -> Result<Value, CodegenError> {
+        let int_cc = match op {
+            BinOp::Eq => IntCC::Equal,
+            BinOp::NotEq => IntCC::NotEqual,
+            BinOp::Lt => IntCC::SignedLessThan,
+            BinOp::Gt => IntCC::SignedGreaterThan,
+            BinOp::LtEq => IntCC::SignedLessThanOrEqual,
+            _ => IntCC::SignedGreaterThanOrEqual,
+        };
+        match ty {
+            Type::Str if matches!(op, BinOp::Eq | BinOp::NotEq) => {
+                let eq = self.compile_call_by_name(builder, "nsl_str_eq", &[lhs, rhs])?;
+                let want = if matches!(op, BinOp::Eq) { IntCC::NotEqual } else { IntCC::Equal };
+                return Ok(builder.ins().icmp_imm_s(want, eq, 0));
+            }
+            Type::Str => {
+                let order = self.compile_call_by_name(builder, "nsl_str_cmp", &[lhs, rhs])?;
+                return Ok(builder.ins().icmp_imm_s(int_cc, order, 0));
+            }
+            Type::List(_) | Type::Tuple(_) | Type::Dict(..) => {
+                let desc = self.compile_type_descriptor(builder, ty)?;
+                let eq = self.compile_call_by_name(builder, "nsl_value_eq", &[lhs, rhs, desc])?;
+                let want = if matches!(op, BinOp::Eq) { IntCC::NotEqual } else { IntCC::Equal };
+                return Ok(builder.ins().icmp_imm_s(want, eq, 0));
+            }
+            _ => {}
+        }
+        let (lhs, rhs, is_float) = self.unify(builder, lhs, rhs);
+        if !is_float {
+            return Ok(builder.ins().icmp(int_cc, lhs, rhs));
+        }
+        let cc = match op {
+            BinOp::Eq => FloatCC::Equal,
+            BinOp::NotEq => FloatCC::NotEqual,
+            BinOp::Lt => FloatCC::LessThan,
+            BinOp::Gt => FloatCC::GreaterThan,
+            BinOp::LtEq => FloatCC::LessThanOrEqual,
+            _ => FloatCC::GreaterThanOrEqual,
+        };
+        Ok(builder.ins().fcmp(cc, lhs, rhs))
+    }
+
+    /// The math builtins on numbers, and `len`, `sum`, `mean`, `min` and
+    /// `max` on lists and strings. None when an argument is a tensor (or its
+    /// type is not known), which the tensor builtins of these names take.
+    pub(crate) fn compile_scalar_builtin(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        name: &str,
+        call: &Expr,
+        args: &[Arg],
+    ) -> Result<Option<Value>, CodegenError> {
+        let number = |t: &Type| is_float_type(t) || is_int_type(t) || matches!(t, Type::Bool);
+        let types: Vec<Type> =
+            args.iter().map(|a| self.node_type(a.value.id).strip_borrow().clone()).collect();
+        let to = nsl_type_to_cl(self.node_type(call.id));
+        Ok(Some(match (name, args) {
+            ("len", [arg]) => {
+                let value = self.compile_expr(builder, state, &arg.value)?;
+                match &types[0] {
+                    Type::FixedModelArray { size, .. } => builder.ins().iconst(cl_types::I64, *size),
+                    Type::Str => self.compile_call_by_name(builder, "nsl_str_len", &[value])?,
+                    Type::Dict(..) => self.compile_call_by_name(builder, "nsl_dict_len", &[value])?,
+                    _ => self.compile_call_by_name(builder, "nsl_list_len", &[value])?,
+                }
+            }
+            ("abs", [arg]) if number(&types[0]) => {
+                let value = self.compile_nested_expr(builder, state, &arg.value)?;
+                let value = self.coerce(builder, value, to);
+                if to.is_float() { builder.ins().fabs(value) } else { builder.ins().iabs(value) }
+            }
+            ("sqrt" | "floor" | "log" | "exp" | "sin" | "cos", [arg]) if number(&types[0]) => {
+                let value = self.compile_nested_expr(builder, state, &arg.value)?;
+                let value = self.coerce(builder, value, cl_types::F64);
+                match name {
+                    "sqrt" => builder.ins().sqrt(value),
+                    "floor" => builder.ins().floor(value),
+                    _ => self.compile_call_by_name(builder, &format!("nsl_{name}"), &[value])?,
+                }
+            }
+            ("min" | "max", [first, second, rest @ ..]) => {
+                let mut best = self.compile_nested_expr(builder, state, &first.value)?;
+                for arg in std::iter::once(second).chain(rest) {
+                    let value = self.compile_nested_expr(builder, state, &arg.value)?;
+                    best = self.compile_extremum(builder, name, best, value, &types[0])?;
+                }
+                if number(self.node_type(call.id)) { self.coerce(builder, best, to) } else { best }
+            }
+            ("min" | "max", [list]) if matches!(types[0], Type::List(_)) => {
+                let it = self.begin_iteration(builder, state, &list.value)?;
+                let nonempty = self.iteration_has_next(builder, &it);
+                let message = self.compile_string_literal(builder, &format!("{name}() of an empty list"))?;
+                self.compile_call_by_name(builder, "nsl_assert", &[nonempty, message])?;
+                let first = self.iteration_element(builder, &it)?;
+                let best = builder.declare_var(builder.func.dfg.value_type(first));
+                builder.def_var(best, first);
+                let Type::List(elem) = &types[0] else { unreachable!() };
+                self.for_each(builder, state, &it, |this, builder, _, element, _| {
+                    let so_far = builder.use_var(best);
+                    let next = this.compile_extremum(builder, name, so_far, element, elem)?;
+                    builder.def_var(best, next);
+                    Ok(())
+                })?;
+                let best = builder.use_var(best);
+                if number(elem) { self.coerce(builder, best, to) } else { best }
+            }
+            ("sum" | "mean", [list]) if matches!(&types[0], Type::List(e) if number(e)) => {
+                let it = self.begin_iteration(builder, state, &list.value)?;
+                let total = builder.declare_var(to);
+                let count = builder.declare_var(cl_types::I64);
+                let none = builder.ins().iconst(cl_types::I64, 0);
+                builder.def_var(count, none);
+                let zero = self.coerce(builder, none, to);
+                builder.def_var(total, zero);
+                self.for_each(builder, state, &it, |this, builder, _, element, _| {
+                    let element = this.coerce(builder, element, to);
+                    let so_far = builder.use_var(total);
+                    let next = if to.is_float() {
+                        builder.ins().fadd(so_far, element)
+                    } else {
+                        builder.ins().iadd(so_far, element)
+                    };
+                    builder.def_var(total, next);
+                    let seen = builder.use_var(count);
+                    let seen = builder.ins().iadd_imm_s(seen, 1);
+                    builder.def_var(count, seen);
+                    Ok(())
+                })?;
+                let total = builder.use_var(total);
+                if name == "sum" {
+                    return Ok(Some(total));
+                }
+                let count = builder.use_var(count);
+                let nonempty = builder.ins().icmp_imm_s(IntCC::NotEqual, count, 0);
+                let message = self.compile_string_literal(builder, "mean() of an empty list")?;
+                self.compile_call_by_name(builder, "nsl_assert", &[nonempty, message])?;
+                let count = self.coerce(builder, count, to);
+                builder.ins().fdiv(total, count)
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    /// The lesser (`min`) or greater of two values; NaN if either is NaN.
+    fn compile_extremum(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        name: &str,
+        a: Value,
+        b: Value,
+        ty: &Type,
+    ) -> Result<Value, CodegenError> {
+        let (a, b, is_float) = self.unify(builder, a, b);
+        if is_float {
+            return Ok(if name == "min" { builder.ins().fmin(a, b) } else { builder.ins().fmax(a, b) });
+        }
+        let op = if name == "min" { BinOp::Lt } else { BinOp::Gt };
+        let second_wins = self.compile_comparison(builder, op, b, a, ty)?;
+        Ok(builder.ins().select(second_wins, b, a))
+    }
+
+    /// Compile a condition: anything an `if`, `while`, `and`, `not`, match
+    /// guard or comprehension filter tests.
+    pub(crate) fn compile_condition(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        condition: &nsl_ast::expr::Expr,
+    ) -> Result<Value, CodegenError> {
+        let val = self.compile_expr(builder, state, condition)?;
+        let ty = self.node_type(condition.id).clone();
+        self.truth(builder, val, &ty)
+    }
+
+    /// Whether a value counts as true: a nonzero number, a string or
+    /// container that is not empty.
+    pub(crate) fn truth(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        val: Value,
+        ty: &Type,
+    ) -> Result<Value, CodegenError> {
+        let val = match ty.strip_borrow() {
+            Type::Str => builder.ins().load(cl_types::I8, MemFlagsData::trusted(), val, 0),
+            Type::List(_) | Type::Tuple(_) => self.compile_call_by_name(builder, "nsl_list_len", &[val])?,
+            Type::Dict(..) => self.compile_call_by_name(builder, "nsl_dict_len", &[val])?,
+            _ => val,
+        };
+        let cl_ty = builder.func.dfg.value_type(val);
+        Ok(if cl_ty == cl_types::F64 {
+            let zero = builder.ins().f64const(0.0);
+            builder.ins().fcmp(FloatCC::NotEqual, val, zero)
+        } else if cl_ty == cl_types::F32 {
+            let zero = builder.ins().f32const(0.0);
+            builder.ins().fcmp(FloatCC::NotEqual, val, zero)
+        } else if matches!(ty, Type::Bool) {
+            val
+        } else {
+            builder.ins().icmp_imm_s(IntCC::NotEqual, val, 0)
+        })
+    }
+
+    /// `needle in haystack`.
+    pub(crate) fn compile_membership(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        needle: Value,
+        haystack: Value,
+        haystack_ty: &Type,
+    ) -> Result<Value, CodegenError> {
+        let elem = match haystack_ty {
+            Type::Str => {
+                return self.compile_call_by_name(builder, "nsl_str_contains", &[haystack, needle]);
+            }
+            Type::Dict(..) => {
+                return self.compile_call_by_name(builder, "nsl_dict_contains", &[haystack, needle]);
+            }
+            Type::List(elem) => elem.as_ref().clone(),
+            Type::Tuple(elems) => elems.first().cloned().unwrap_or(Type::Unknown),
+            _ => Type::Unknown,
+        };
+        let slot = self.element_slot(builder, needle, &elem);
+        let desc = self.compile_type_descriptor(builder, &elem)?;
+        self.compile_call_by_name(builder, "nsl_list_contains", &[haystack, slot, desc])
+    }
+
+    // ── Container slots ──────────────────────────────────────────────
+
+    /// A scalar as the 64-bit slot a list, tuple or dict stores: a float by
+    /// its bits, an integer or bool widened, a pointer as it is.
+    pub(crate) fn to_slot(&self, builder: &mut FunctionBuilder, val: Value) -> Value {
+        let ty = builder.func.dfg.value_type(val);
+        if ty.is_float() {
+            let wide = self.coerce(builder, val, cl_types::F64);
+            builder.ins().bitcast(cl_types::I64, MemFlagsData::new(), wide)
+        } else {
+            self.coerce(builder, val, cl_types::I64)
+        }
+    }
+
+    /// `val` as the slot of an element of type `elem`: `xs[0] = 1` on a list
+    /// of floats stores 1.0.
+    pub(crate) fn element_slot(&self, builder: &mut FunctionBuilder, val: Value, elem: &Type) -> Value {
+        let val = if elem.is_indeterminate() {
+            val
+        } else {
+            self.coerce(builder, val, nsl_type_to_cl(elem))
+        };
+        self.to_slot(builder, val)
+    }
+
+    /// A slot read back as an element of type `ty`.
+    pub(crate) fn read_slot(&self, builder: &mut FunctionBuilder, slot: Value, ty: &Type) -> Value {
+        if ty.is_indeterminate() {
+            return slot;
+        }
+        let to = nsl_type_to_cl(ty);
+        if to.is_float() {
+            let wide = builder.ins().bitcast(cl_types::F64, MemFlagsData::new(), slot);
+            self.coerce(builder, wide, to)
+        } else {
+            self.coerce(builder, slot, to)
+        }
+    }
+
+    /// The runtime descriptor of `ty` (grammar in `nsl_runtime::value`).
+    pub(crate) fn compile_type_descriptor(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        ty: &Type,
+    ) -> Result<Value, CodegenError> {
+        fn describe(ty: &Type, out: &mut String) {
+            match ty {
+                Type::List(elem) => {
+                    out.push('[');
+                    describe(elem, out);
+                }
+                Type::Tuple(elems) => {
+                    out.push('(');
+                    elems.iter().for_each(|e| describe(e, out));
+                    out.push(')');
+                }
+                Type::Dict(_, value) => {
+                    out.push('{');
+                    describe(value, out);
+                }
+                Type::Borrow(inner) => describe(inner, out),
+                Type::Bool => out.push('b'),
+                Type::Str => out.push('s'),
+                t if is_float_type(t) => out.push('f'),
+                t if t.is_tensor() => out.push('t'),
+                Type::Enum { .. } => out.push('i'),
+                t if crate::types::is_int_type(t) => out.push('i'),
+                _ => out.push('?'),
+            }
+        }
+        let mut desc = String::new();
+        describe(ty, &mut desc);
+        self.intern_string(&desc)?;
+        self.compile_string_literal(builder, &desc)
+    }
+}

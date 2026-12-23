@@ -130,6 +130,7 @@ const CLI_RUN: &str = "crates/nsl-cli/src/commands/run.rs";
 const CLI_CHECK: &str = "crates/nsl-cli/src/commands/check.rs";
 const CLI_REPORTS: &str = "crates/nsl-cli/src/commands/build/reports.rs";
 const CLI_OPTIONS: &str = "crates/nsl-cli/src/commands/build/options.rs";
+const CLI_AST_SCAN: &str = "crates/nsl-cli/src/ast_scan.rs";
 const CLI_CEP: &str = "crates/nsl-cli/src/commands/cep.rs";
 const WGGO_FORCED_PRUNE: &str = "crates/nsl-codegen/src/wggo_forced_prune.rs";
 const CPDT_CALIB: &str = "crates/nsl-codegen/src/bin/cpdt_calibrate.rs";
@@ -550,7 +551,7 @@ pub const FEATURE_RULES: &[FeatureRule] = &[
         "--cpdt",
         RuleKind::Requires,
         "--weights",
-        CLI_RUN,
+        CLI_AST_SCAN,
         "1. Add --weights <path.safetensors> to this invocation.",
     ),
     // ── nsl check / report subcommands ─────────────────────────────────────

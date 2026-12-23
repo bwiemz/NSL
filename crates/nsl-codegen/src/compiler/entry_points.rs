@@ -1244,7 +1244,9 @@ fn compile_entry_impl(
     crate::cpdt_moe_capacity::record_moe_disposition(&compiler, moe_pruned + moe_raised);
     compiler.declare_runtime_functions()?;
     compiler.declare_imported_functions(imported_fns)?;
-    compiler.declare_user_functions_with_linkage(&ast.stmts, Linkage::Export)?;
+    // Local: nothing imports the entry module, and an exported `write` or
+    // `malloc` of the program's own would replace the C library's.
+    compiler.declare_user_functions(&ast.stmts)?;
     // M39b: Apply vmap AST transforms and register batched function variants
     let vmap_results = compiler.apply_vmap_transforms(ast);
     compiler.register_batched_functions(&vmap_results);

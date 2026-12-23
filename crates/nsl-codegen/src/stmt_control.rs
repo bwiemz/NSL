@@ -14,13 +14,13 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types as cl_types;
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData};
 use cranelift_frontend::FunctionBuilder;
-use cranelift_module::Module;
+use nsl_ast::operator::BinOp;
 use nsl_ast::pattern::PatternKind;
 use nsl_semantic::types::Type;
 use crate::compiler::Compiler;
 use crate::context::{FuncState, LoopContext};
 use crate::error::CodegenError;
-use crate::types::{is_block_filled, is_float_type};
+use crate::types::is_block_filled;
 use cranelift_codegen::ir::Value;
 
 impl Compiler<'_> {
@@ -200,7 +200,7 @@ impl Compiler<'_> {
         )?;
         let merge_block = builder.create_block();
         state.flags.conditional_depth += 1;
-        let cond_val = self.compile_expr(builder, state, condition);
+        let cond_val = self.compile_condition(builder, state, condition);
         state.flags.conditional_depth -= 1;
         let cond_val = cond_val?;
         let incoming_loader_symbols = state.dataloader_symbols.clone();
@@ -240,7 +240,7 @@ impl Compiler<'_> {
             builder.switch_to_block(current_else);
             builder.seal_block(current_else);
             state.current_block = Some(current_else);
-            let elif_cond_val = self.compile_expr(builder, state, elif_cond)?;
+            let elif_cond_val = self.compile_condition(builder, state, elif_cond)?;
 
             let elif_then = builder.create_block();
             let elif_next = if i + 1 < elif_clauses.len() || else_block.is_some() {
@@ -363,7 +363,9 @@ impl Compiler<'_> {
         builder.switch_to_block(header_block);
         state.current_block = Some(header_block);
         let cond_base = state.cleanup.tensor_temporaries.len();
-        let cond_val = self.compile_expr(builder, state, condition)?;
+        let cond_raw = self.compile_expr(builder, state, condition)?;
+        let cond_ty = self.node_type(condition.id).clone();
+        let cond_val = self.truth(builder, cond_raw, &cond_ty)?;
         // Free per-evaluation condition temporaries INSIDE the header
         // block, after the branch scalar is computed and before the brif.
         // The condition re-evaluates every iteration, but until now its
@@ -378,7 +380,7 @@ impl Compiler<'_> {
         // including the final one — and the exit-block cleanup no longer
         // sees them, so nothing double-frees. The brif consumes only the
         // extracted scalar, never the freed handles.
-        self.free_condition_temporaries(builder, state, cond_base, cond_val);
+        self.free_condition_temporaries(builder, state, cond_base, cond_raw);
         builder
             .ins()
             .brif(cond_val, body_block, &[], exit_block, &[]);
@@ -387,32 +389,8 @@ impl Compiler<'_> {
         builder.seal_block(body_block);
         state.current_block = Some(body_block);
 
-        state
-            .cleanup
-            .temp_scope_stack
-            .push(state.cleanup.tensor_temporaries.len());
-        state.loop_stack.push(LoopContext {
-            continue_block: header_block,
-            exit_block,
-            batch_var: None,
-        });
-        state.push_fn_binding_scope();
-        for s in &body.stmts {
-            self.compile_stmt(builder, state, s)?;
-        }
-        state.pop_fn_binding_scope();
-        state.loop_stack.pop();
-        for sym in &predecl_syms {
-            state.eltls_loop_predeclared.remove(sym);
-        }
-
-        let current = state.current_block.unwrap_or(body_block);
-        if !is_block_filled(builder, current) {
-            self.cleanup_loop_scope(builder, state);
-            builder.ins().jump(header_block, &[]);
-        } else {
-            state.cleanup.temp_scope_stack.pop();
-        }
+        let context = LoopContext { continue_block: header_block, exit_block, batch_var: None };
+        self.compile_loop_body(builder, state, body, context, &predecl_syms)?;
 
         builder.seal_block(header_block);
         builder.switch_to_block(exit_block);
@@ -430,13 +408,10 @@ impl Compiler<'_> {
         body: &nsl_ast::stmt::Block,
     ) -> Result<(), CodegenError> {
         // Pre-declare the pattern variable before the loop (once per function, not per iteration)
-        let pattern_var = match &pattern.kind {
+        let bound = match &pattern.kind {
             PatternKind::Ident(sym) => {
-                let var = builder.declare_var(cl_types::I64);
-                let zero = builder.ins().iconst(cl_types::I64, 0);
-                builder.def_var(var, zero);
-                state.variables.insert(*sym, (var, cl_types::I64));
-                Some(var)
+                self.predeclare_pattern(builder, state, pattern);
+                Some(*sym)
             }
             PatternKind::Wildcard => None,
             _ => {
@@ -475,7 +450,8 @@ impl Compiler<'_> {
         // defensive, but a tracked `val` would otherwise be a
         // freed-then-read bug, not a leak).
         self.free_condition_temporaries(builder, state, expr_base, val);
-        let cond = builder.ins().icmp_imm_s(IntCC::NotEqual, val, 0);
+        let ty = self.node_type(expr.id).clone();
+        let cond = self.truth(builder, val, &ty)?;
         builder.ins().brif(cond, body_block, &[], exit_block, &[]);
 
         // Body: update pattern variable with current value, execute body
@@ -483,37 +459,15 @@ impl Compiler<'_> {
         builder.seal_block(body_block);
         state.current_block = Some(body_block);
 
-        // Update the pattern variable with the value from this iteration
-        if let Some(var) = pattern_var {
+        if let Some(sym) = bound {
+            let ty = builder.func.dfg.value_type(val);
+            let var = builder.declare_var(ty);
             builder.def_var(var, val);
+            state.variables.insert(sym, (var, ty));
         }
 
-        state
-            .cleanup
-            .temp_scope_stack
-            .push(state.cleanup.tensor_temporaries.len());
-        state.loop_stack.push(LoopContext {
-            continue_block: header_block,
-            exit_block,
-            batch_var: None,
-        });
-        state.push_fn_binding_scope();
-        for s in &body.stmts {
-            self.compile_stmt(builder, state, s)?;
-        }
-        state.pop_fn_binding_scope();
-        state.loop_stack.pop();
-        for sym in &predecl_syms {
-            state.eltls_loop_predeclared.remove(sym);
-        }
-
-        let current = state.current_block.unwrap_or(body_block);
-        if !is_block_filled(builder, current) {
-            self.cleanup_loop_scope(builder, state);
-            builder.ins().jump(header_block, &[]);
-        } else {
-            state.cleanup.temp_scope_stack.pop();
-        }
+        let context = LoopContext { continue_block: header_block, exit_block, batch_var: None };
+        self.compile_loop_body(builder, state, body, context, &predecl_syms)?;
 
         builder.seal_block(header_block);
         builder.switch_to_block(exit_block);
@@ -560,58 +514,8 @@ impl Compiler<'_> {
             );
         }
 
-        let list_val = self.compile_expr(builder, state, iterable)?;
-
-        let len_id = self.registry.runtime_fns["nsl_list_len"].0;
-        let len_ref = self.module.declare_func_in_func(len_id, builder.func);
-        let call = builder.ins().call(len_ref, &[list_val]);
-        let list_len = builder.inst_results(call)[0];
-
-        let counter_var = builder.declare_var(cl_types::I64);
-        let zero = builder.ins().iconst(cl_types::I64, 0);
-        builder.def_var(counter_var, zero);
-
-        // Pre-declare pattern variables before the loop
-        match &pattern.kind {
-            PatternKind::Ident(sym) => {
-                let elem_var = builder.declare_var(cl_types::I64);
-                builder.def_var(elem_var, zero);
-                state.variables.insert(*sym, (elem_var, cl_types::I64));
-            }
-            PatternKind::Tuple(sub_patterns) | PatternKind::List(sub_patterns) => {
-                let rest_positions: Vec<usize> = sub_patterns
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, pat)| matches!(pat.kind, PatternKind::Rest(_)).then_some(i))
-                    .collect();
-                if rest_positions.len() > 1 {
-                    return Err(CodegenError::new(
-                        "multiple rest patterns in a single destructuring pattern are not supported",
-                    ));
-                }
-                for sub_pat in sub_patterns {
-                    match &sub_pat.kind {
-                        PatternKind::Ident(sym) => {
-                            let var = builder.declare_var(cl_types::I64);
-                            builder.def_var(var, zero);
-                            state.variables.insert(*sym, (var, cl_types::I64));
-                        }
-                        PatternKind::Rest(Some(sym)) => {
-                            let var = builder.declare_var(cl_types::I64);
-                            builder.def_var(var, zero);
-                            state.variables.insert(*sym, (var, cl_types::I64));
-                        }
-                        PatternKind::Rest(None) | PatternKind::Wildcard => {}
-                        _ => {}
-                    }
-                }
-            }
-            _ => {
-                return Err(CodegenError::new(
-                    "only ident, tuple, and list patterns in for loops",
-                ))
-            }
-        }
+        let iteration = self.begin_iteration(builder, state, iterable)?;
+        self.predeclare_pattern(builder, state, pattern);
 
         let header_block = builder.create_block();
         let body_block = builder.create_block();
@@ -632,133 +536,23 @@ impl Compiler<'_> {
 
         builder.switch_to_block(header_block);
         state.current_block = Some(header_block);
-        let counter = builder.use_var(counter_var);
-        let cond = builder.ins().icmp(IntCC::SignedLessThan, counter, list_len);
-        builder.ins().brif(cond, body_block, &[], exit_block, &[]);
+        let more = self.iteration_has_next(builder, &iteration);
+        builder.ins().brif(more, body_block, &[], exit_block, &[]);
 
         builder.switch_to_block(body_block);
         builder.seal_block(body_block);
         state.current_block = Some(body_block);
+        let element = self.iteration_element(builder, &iteration)?;
+        self.bind_iteration_element(builder, state, pattern, &iteration, element)?;
 
-        let get_id = self.registry.runtime_fns["nsl_list_get"].0;
-        let get_ref = self.module.declare_func_in_func(get_id, builder.func);
-        let counter = builder.use_var(counter_var);
-        let call = builder.ins().call(get_ref, &[list_val, counter]);
-        let elem = builder.inst_results(call)[0];
+        let context = LoopContext { continue_block: increment_block, exit_block, batch_var: None };
+        self.compile_loop_body(builder, state, body, context, &predecl_syms)?;
 
-        // Bind element to pattern variable(s)
-        match &pattern.kind {
-            PatternKind::Ident(sym) => {
-                let (var, _) = state.variables[sym];
-                builder.def_var(var, elem);
-            }
-            PatternKind::Tuple(sub_patterns) | PatternKind::List(sub_patterns) => {
-                // elem is a tuple/list (NslList ptr) — destructure with Rest support
-                let rest_positions: Vec<usize> = sub_patterns
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, pat)| matches!(pat.kind, PatternKind::Rest(_)).then_some(i))
-                    .collect();
-                if rest_positions.len() > 1 {
-                    return Err(CodegenError::new(
-                        "multiple rest patterns in a single destructuring pattern are not supported",
-                    ));
-                }
-                let rest_pos = rest_positions.first().copied();
-                let elem_len = if rest_pos.is_some() {
-                    Some(self.compile_call_by_name(builder, "nsl_list_len", &[elem])?)
-                } else {
-                    None
-                };
-
-                for (i, sub_pat) in sub_patterns.iter().enumerate() {
-                    match &sub_pat.kind {
-                        PatternKind::Ident(sym) => {
-                            let idx = match rest_pos {
-                                Some(rp) if i > rp => {
-                                    // After rest: index from end
-                                    let trailing = builder
-                                        .ins()
-                                        .iconst(cl_types::I64, (sub_patterns.len() - i) as i64);
-                                    builder.ins().isub(elem_len.unwrap(), trailing)
-                                }
-                                _ => builder.ins().iconst(cl_types::I64, i as i64),
-                            };
-                            let inner_get_ref =
-                                self.module.declare_func_in_func(get_id, builder.func);
-                            let call = builder.ins().call(inner_get_ref, &[elem, idx]);
-                            let sub_elem = builder.inst_results(call)[0];
-                            let (var, _) = state.variables[sym];
-                            builder.def_var(var, sub_elem);
-                        }
-                        PatternKind::Rest(rest_sym) => {
-                            let lo = builder.ins().iconst(cl_types::I64, i as i64);
-                            let hi = if i + 1 < sub_patterns.len() {
-                                let trailing = builder.ins().iconst(
-                                    cl_types::I64,
-                                    sub_patterns.len().saturating_sub(i + 1) as i64,
-                                );
-                                builder.ins().isub(elem_len.unwrap(), trailing)
-                            } else {
-                                elem_len.unwrap()
-                            };
-                            let step = builder.ins().iconst(cl_types::I64, 1);
-                            let rest_val = self.compile_call_by_name(
-                                builder,
-                                "nsl_list_slice",
-                                &[elem, lo, hi, step],
-                            )?;
-                            if let Some(sym) = rest_sym {
-                                let (var, _) = state.variables[sym];
-                                builder.def_var(var, rest_val);
-                            } else {
-                                self.compile_call_by_name(builder, "nsl_list_free", &[rest_val])?;
-                            }
-                        }
-                        PatternKind::Wildcard => {}
-                        _ => {}
-                    }
-                }
-            }
-            _ => unreachable!(),
-        }
-
-        // continue jumps to increment_block (not header) so counter is incremented
-        state
-            .cleanup
-            .temp_scope_stack
-            .push(state.cleanup.tensor_temporaries.len());
-        state.loop_stack.push(LoopContext {
-            continue_block: increment_block,
-            exit_block,
-            batch_var: None,
-        });
-        state.push_fn_binding_scope();
-        for s in &body.stmts {
-            self.compile_stmt(builder, state, s)?;
-        }
-        state.pop_fn_binding_scope();
-        state.loop_stack.pop();
-        for sym in &predecl_syms {
-            state.eltls_loop_predeclared.remove(sym);
-        }
-
-        let current = state.current_block.unwrap_or(body_block);
-        if !is_block_filled(builder, current) {
-            self.cleanup_loop_scope(builder, state);
-            builder.ins().jump(increment_block, &[]);
-        } else {
-            state.cleanup.temp_scope_stack.pop();
-        }
-
-        // Increment block: counter++ then jump to header
+        // `continue` lands here, not on the header, so it still advances.
         builder.switch_to_block(increment_block);
         builder.seal_block(increment_block);
         state.current_block = Some(increment_block);
-        let counter = builder.use_var(counter_var);
-        let one = builder.ins().iconst(cl_types::I64, 1);
-        let next = builder.ins().iadd(counter, one);
-        builder.def_var(counter_var, next);
+        self.advance_iteration(builder, &iteration);
         builder.ins().jump(header_block, &[]);
 
         builder.seal_block(header_block);
@@ -843,33 +637,8 @@ impl Compiler<'_> {
             .load(cl_types::I64, MemFlagsData::trusted(), addr, 0);
         builder.def_var(elem_var, elem_ptr);
 
-        // Compile body statements
-        state
-            .cleanup
-            .temp_scope_stack
-            .push(state.cleanup.tensor_temporaries.len());
-        state.loop_stack.push(LoopContext {
-            continue_block: increment_block,
-            exit_block,
-            batch_var: None,
-        });
-        state.push_fn_binding_scope();
-        for s in &body.stmts {
-            self.compile_stmt(builder, state, s)?;
-        }
-        state.pop_fn_binding_scope();
-        state.loop_stack.pop();
-        for sym in &predecl_syms {
-            state.eltls_loop_predeclared.remove(sym);
-        }
-
-        let current = state.current_block.unwrap_or(body_block);
-        if !is_block_filled(builder, current) {
-            self.cleanup_loop_scope(builder, state);
-            builder.ins().jump(increment_block, &[]);
-        } else {
-            state.cleanup.temp_scope_stack.pop();
-        }
+        let context = LoopContext { continue_block: increment_block, exit_block, batch_var: None };
+        self.compile_loop_body(builder, state, body, context, &predecl_syms)?;
 
         // Increment: counter++ then jump to header
         builder.switch_to_block(increment_block);
@@ -971,34 +740,14 @@ impl Compiler<'_> {
         // Rely on codegen-level tensor_temporaries for per-statement cleanup.
         // Do NOT use scope_begin/scope_end — it double-frees tensors that are
         // already freed by free_tensor_temporaries in called functions.
-        state
-            .cleanup
-            .temp_scope_stack
-            .push(state.cleanup.tensor_temporaries.len());
         state.borrowed_batch_symbols.insert(loop_var_sym);
-        state.loop_stack.push(LoopContext {
+        let context = LoopContext {
             continue_block: cleanup_block,
             exit_block: break_exit_block,
             batch_var: Some(batch_var),
-        });
-        state.push_fn_binding_scope();
-        for s in &body.stmts {
-            self.compile_stmt(builder, state, s)?;
-        }
-        state.pop_fn_binding_scope();
-        state.loop_stack.pop();
+        };
+        self.compile_loop_body(builder, state, body, context, &predecl_syms)?;
         state.borrowed_batch_symbols.remove(&loop_var_sym);
-        for sym in &predecl_syms {
-            state.eltls_loop_predeclared.remove(sym);
-        }
-
-        let current = state.current_block.unwrap_or(body_block);
-        if !is_block_filled(builder, current) {
-            self.cleanup_loop_scope(builder, state);
-            builder.ins().jump(cleanup_block, &[]);
-        } else {
-            state.cleanup.temp_scope_stack.pop();
-        }
 
         // Cleanup: free batch dict, loop back
         builder.switch_to_block(cleanup_block);
@@ -1055,6 +804,9 @@ impl Compiler<'_> {
 
     // ── Match/case ──────────────────────────────────────────────────
 
+    /// Arms are tried in order: an arm runs when its pattern accepts the
+    /// subject and its guard, if it has one, is true. Otherwise the next arm
+    /// is tried, and a subject no arm accepts falls out of the match.
     pub(crate) fn compile_match(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -1062,185 +814,179 @@ impl Compiler<'_> {
         subject: &nsl_ast::expr::Expr,
         arms: &[nsl_ast::expr::MatchArm],
     ) -> Result<(), CodegenError> {
+        let subject_ty = self.node_type(subject.id).clone();
         let subject_val = self.compile_expr(builder, state, subject)?;
         let merge_block = builder.create_block();
 
-        let mut remaining_arms: Vec<_> = arms.iter().collect();
-        while !remaining_arms.is_empty() {
-            let arm = remaining_arms.remove(0);
-            let is_last = remaining_arms.is_empty();
+        let mut exhausted = false;
+        for arm in arms {
+            let test = self.compile_pattern_test(builder, state, &arm.pattern, subject_val, &subject_ty)?;
+            exhausted = test.is_none() && arm.guard.is_none();
+            // Where a failed pattern or guard goes; an arm that accepts
+            // everything has no such place.
+            let next_block = (!exhausted).then(|| builder.create_block());
 
-            match &arm.pattern.kind {
-                PatternKind::Wildcard => {
-                    // Default arm — always taken
-                    state.flags.conditional_depth += 1;
-                    state.push_fn_binding_scope();
-                    for s in &arm.body.stmts {
-                        self.compile_stmt(builder, state, s)?;
-                    }
-                    state.pop_fn_binding_scope();
-                    state.flags.conditional_depth -= 1;
-                    if let Some(block) = state.current_block
-                        && !is_block_filled(builder, block)
-                    {
-                        builder.ins().jump(merge_block, &[]);
-                    }
-                    break;
-                }
-                PatternKind::Ident(sym) => {
-                    // Could be an enum variant or a binding
-                    let name = self.resolve_sym(*sym).to_string();
-                    if let Some(tag) = self.lookup_enum_variant_tag(&name) {
-                        // Enum variant comparison
-                        let tag_val = builder.ins().iconst(cl_types::I64, tag);
-                        let cmp = builder.ins().icmp(IntCC::Equal, subject_val, tag_val);
-                        let arm_block = builder.create_block();
-                        let next_block = if is_last {
-                            merge_block
-                        } else {
-                            builder.create_block()
-                        };
-                        builder.ins().brif(cmp, arm_block, &[], next_block, &[]);
-
-                        builder.switch_to_block(arm_block);
-                        builder.seal_block(arm_block);
-                        state.current_block = Some(arm_block);
-                        state.flags.conditional_depth += 1;
-                        state.push_fn_binding_scope();
-                        for s in &arm.body.stmts {
-                            self.compile_stmt(builder, state, s)?;
-                        }
-                        state.pop_fn_binding_scope();
-                        state.flags.conditional_depth -= 1;
-                        let current = state.current_block.unwrap_or(arm_block);
-                        if !is_block_filled(builder, current) {
-                            builder.ins().jump(merge_block, &[]);
-                        }
-
-                        if !is_last {
-                            builder.switch_to_block(next_block);
-                            builder.seal_block(next_block);
-                            state.current_block = Some(next_block);
-                        }
-                    } else {
-                        // Binding — bind subject to variable, always taken
-                        let var = builder.declare_var(cl_types::I64);
-                        builder.def_var(var, subject_val);
-                        state.variables.insert(*sym, (var, cl_types::I64));
-                        state.flags.conditional_depth += 1;
-                        state.push_fn_binding_scope();
-                        for s in &arm.body.stmts {
-                            self.compile_stmt(builder, state, s)?;
-                        }
-                        state.pop_fn_binding_scope();
-                        state.flags.conditional_depth -= 1;
-                        if let Some(block) = state.current_block
-                            && !is_block_filled(builder, block)
-                        {
-                            builder.ins().jump(merge_block, &[]);
-                        }
-                        break;
-                    }
-                }
-                PatternKind::Literal(lit_expr) => {
-                    let lit_val = self.compile_expr(builder, state, lit_expr)?;
-                    let lit_type = self.node_type(lit_expr.id).clone();
-                    let cmp = if is_float_type(&lit_type) {
-                        builder.ins().fcmp(
-                            cranelift_codegen::ir::condcodes::FloatCC::Equal,
-                            subject_val,
-                            lit_val,
-                        )
-                    } else {
-                        builder.ins().icmp(IntCC::Equal, subject_val, lit_val)
-                    };
-                    let arm_block = builder.create_block();
-                    let next_block = if is_last {
-                        merge_block
-                    } else {
-                        builder.create_block()
-                    };
-                    builder.ins().brif(cmp, arm_block, &[], next_block, &[]);
-
-                    builder.switch_to_block(arm_block);
-                    builder.seal_block(arm_block);
-                    state.current_block = Some(arm_block);
-                    state.flags.conditional_depth += 1;
-                    state.push_fn_binding_scope();
-                    for s in &arm.body.stmts {
-                        self.compile_stmt(builder, state, s)?;
-                    }
-                    state.pop_fn_binding_scope();
-                    state.flags.conditional_depth -= 1;
-                    let current = state.current_block.unwrap_or(arm_block);
-                    if !is_block_filled(builder, current) {
-                        builder.ins().jump(merge_block, &[]);
-                    }
-
-                    if !is_last {
-                        builder.switch_to_block(next_block);
-                        builder.seal_block(next_block);
-                        state.current_block = Some(next_block);
-                    }
-                }
-                PatternKind::Constructor { path, .. } => {
-                    // Enum variant via path: e.g., Activation.ReLU → check tag
-                    let variant_name = if !path.is_empty() {
-                        self.resolve_sym(*path.last().unwrap()).to_string()
-                    } else {
-                        return Err(CodegenError::new("empty constructor path in match"));
-                    };
-                    if let Some(tag) = self.lookup_enum_variant_tag(&variant_name) {
-                        let tag_val = builder.ins().iconst(cl_types::I64, tag);
-                        let cmp = builder.ins().icmp(IntCC::Equal, subject_val, tag_val);
-                        let arm_block = builder.create_block();
-                        let next_block = if is_last {
-                            merge_block
-                        } else {
-                            builder.create_block()
-                        };
-                        builder.ins().brif(cmp, arm_block, &[], next_block, &[]);
-
-                        builder.switch_to_block(arm_block);
-                        builder.seal_block(arm_block);
-                        state.current_block = Some(arm_block);
-                        state.flags.conditional_depth += 1;
-                        state.push_fn_binding_scope();
-                        for s in &arm.body.stmts {
-                            self.compile_stmt(builder, state, s)?;
-                        }
-                        state.pop_fn_binding_scope();
-                        state.flags.conditional_depth -= 1;
-                        let current = state.current_block.unwrap_or(arm_block);
-                        if !is_block_filled(builder, current) {
-                            builder.ins().jump(merge_block, &[]);
-                        }
-
-                        if !is_last {
-                            builder.switch_to_block(next_block);
-                            builder.seal_block(next_block);
-                            state.current_block = Some(next_block);
-                        }
-                    } else {
-                        return Err(CodegenError::new(format!(
-                            "unknown enum variant '{variant_name}' in match"
-                        )));
-                    }
-                }
-                _ => return Err(CodegenError::new("unsupported pattern in match arm")),
+            if let (Some(accepts), Some(next)) = (test, next_block) {
+                self.branch_or_skip(builder, state, accepts, next);
             }
-        }
+            if let PatternKind::Ident(name) = &arm.pattern.kind
+                && test.is_none()
+            {
+                let ty = builder.func.dfg.value_type(subject_val);
+                let var = builder.declare_var(ty);
+                builder.def_var(var, subject_val);
+                state.variables.insert(*name, (var, ty));
+            }
+            if let (Some(guard), Some(next)) = (&arm.guard, next_block) {
+                let holds = self.compile_condition(builder, state, guard)?;
+                self.branch_or_skip(builder, state, holds, next);
+            }
 
-        // If we didn't break (no wildcard/binding), need to jump to merge from final else
-        if let Some(block) = state.current_block
-            && block != merge_block && !is_block_filled(builder, block)
-        {
+            state.flags.conditional_depth += 1;
+            state.push_fn_binding_scope();
+            for s in &arm.body.stmts {
+                self.compile_stmt(builder, state, s)?;
+            }
+            state.pop_fn_binding_scope();
+            state.flags.conditional_depth -= 1;
+            if let Some(block) = state.current_block
+                && !is_block_filled(builder, block)
+            {
+                builder.ins().jump(merge_block, &[]);
+            }
+
+            let Some(next) = next_block else { break };
+            builder.switch_to_block(next);
+            builder.seal_block(next);
+            state.current_block = Some(next);
+        }
+        if !exhausted {
             builder.ins().jump(merge_block, &[]);
         }
 
         builder.switch_to_block(merge_block);
         builder.seal_block(merge_block);
         state.current_block = Some(merge_block);
+        Ok(())
+    }
+
+    /// Continue in a fresh block if `cond` holds, else go to `otherwise`.
+    fn branch_or_skip(
+        &self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        cond: Value,
+        otherwise: cranelift_codegen::ir::Block,
+    ) {
+        let taken = builder.create_block();
+        builder.ins().brif(cond, taken, &[], otherwise, &[]);
+        builder.switch_to_block(taken);
+        builder.seal_block(taken);
+        state.current_block = Some(taken);
+    }
+
+    /// Whether `pattern` accepts `subject`, or `None` if it accepts anything.
+    fn compile_pattern_test(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        pattern: &nsl_ast::pattern::Pattern,
+        subject: Value,
+        subject_ty: &Type,
+    ) -> Result<Option<Value>, CodegenError> {
+        let variant = match &pattern.kind {
+            PatternKind::Wildcard => return Ok(None),
+            PatternKind::Literal(literal) => {
+                let value = self.compile_expr(builder, state, literal)?;
+                let ty = if subject_ty.is_indeterminate() {
+                    self.node_type(literal.id).clone()
+                } else {
+                    subject_ty.clone()
+                };
+                return self
+                    .compile_scalar_binop(builder, state, BinOp::Eq, subject, value, &ty, true)
+                    .map(Some);
+            }
+            PatternKind::Or(alternatives) => {
+                let mut any: Option<Value> = None;
+                for alternative in alternatives {
+                    let Some(test) =
+                        self.compile_pattern_test(builder, state, alternative, subject, subject_ty)?
+                    else {
+                        return Ok(None);
+                    };
+                    any = Some(match any {
+                        Some(earlier) => builder.ins().bor(earlier, test),
+                        None => test,
+                    });
+                }
+                return Ok(any);
+            }
+            // A bare name is a variant of the subject's enum if it has one of
+            // that name, and otherwise binds the subject.
+            PatternKind::Ident(name) => match self.variant_tag(subject_ty, &[*name]) {
+                Some(tag) => tag,
+                None => return Ok(None),
+            },
+            PatternKind::Constructor { path, .. } => {
+                self.variant_tag(subject_ty, path).ok_or_else(|| {
+                    let name = path.last().map_or("", |s| self.resolve_sym(*s));
+                    CodegenError::new(format!("unknown enum variant '{name}' in match"))
+                })?
+            }
+            _ => return Err(CodegenError::new("unsupported pattern in match arm")),
+        };
+        Ok(Some(builder.ins().icmp_imm_s(IntCC::Equal, subject, variant)))
+    }
+
+    /// The tag of a variant named `Variant` or `Enum.Variant`. The enum is
+    /// the one named, else the subject's; two enums may share a variant name.
+    fn variant_tag(&self, subject_ty: &Type, path: &[nsl_ast::Symbol]) -> Option<i64> {
+        let variant = self.resolve_sym(*path.last()?);
+        let owner = match (path, subject_ty) {
+            ([.., owner, _], _) => Some(self.resolve_sym(*owner)),
+            (_, Type::Enum { name, .. }) => Some(self.resolve_sym(*name)),
+            (_, ty) if ty.is_indeterminate() => None,
+            _ => return None,
+        };
+        match owner {
+            Some(owner) => self.lookup_qualified_variant(owner, variant),
+            None => self.lookup_enum_variant_tag(variant),
+        }
+    }
+
+    /// Compile a loop's body and jump to its `continue` block.
+    fn compile_loop_body(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        body: &nsl_ast::stmt::Block,
+        context: LoopContext,
+        predeclared: &[nsl_ast::Symbol],
+    ) -> Result<(), CodegenError> {
+        let continue_block = context.continue_block;
+        state
+            .cleanup
+            .temp_scope_stack
+            .push(state.cleanup.tensor_temporaries.len());
+        state.loop_stack.push(context);
+        state.push_fn_binding_scope();
+        for s in &body.stmts {
+            self.compile_stmt(builder, state, s)?;
+        }
+        state.pop_fn_binding_scope();
+        state.loop_stack.pop();
+        for sym in predeclared {
+            state.eltls_loop_predeclared.remove(sym);
+        }
+        if let Some(current) = state.current_block
+            && !is_block_filled(builder, current)
+        {
+            self.cleanup_loop_scope(builder, state);
+            builder.ins().jump(continue_block, &[]);
+        } else {
+            state.cleanup.temp_scope_stack.pop();
+        }
         Ok(())
     }
 }

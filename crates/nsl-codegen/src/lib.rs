@@ -69,6 +69,7 @@ pub mod ownership;
 pub mod ownership_expr;
 pub mod standalone;
 pub mod stdlib_loader;
+pub mod iteration;
 pub mod stmt;
 pub mod stmt_admission;
 pub mod stmt_assign;
