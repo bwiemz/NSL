@@ -118,47 +118,11 @@ impl BatchTracker {
             .cloned()
             .unwrap_or(BatchStatus::Unknown)
     }
-
-    /// Classify the result of a binary operation: variant if either operand is variant.
-    pub fn classify_binary(&self, left: &Symbol, right: &Symbol) -> BatchStatus {
-        let l = self.status(left);
-        let r = self.status(right);
-        if l == BatchStatus::Variant || r == BatchStatus::Variant {
-            BatchStatus::Variant
-        } else if l == BatchStatus::Invariant && r == BatchStatus::Invariant {
-            BatchStatus::Invariant
-        } else {
-            BatchStatus::Unknown
-        }
-    }
-
-    /// Classify a call result: variant if any argument is variant.
-    pub fn classify_call(&self, args: &[Symbol]) -> BatchStatus {
-        if args.iter().any(|a| self.status(a) == BatchStatus::Variant) {
-            BatchStatus::Variant
-        } else if args
-            .iter()
-            .all(|a| self.status(a) == BatchStatus::Invariant)
-        {
-            BatchStatus::Invariant
-        } else {
-            BatchStatus::Unknown
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
 // Shape rewriting
 // ---------------------------------------------------------------------------
-
-/// Insert a batch dimension at position `batch_dim` into a shape (as dim count).
-/// Returns the new ndim. Only applies to batch-variant tensors.
-pub fn insert_batch_dim(original_ndim: usize, _batch_dim: usize, status: BatchStatus) -> usize {
-    if status != BatchStatus::Variant {
-        return original_ndim;
-    }
-    original_ndim + 1
-}
 
 /// Shift a dimension index to account for an inserted batch dimension.
 /// Positive dims >= batch_dim are shifted up by 1.
@@ -667,69 +631,6 @@ mod tests {
         let mut tracker = BatchTracker::new();
         tracker.mark_invariant(w);
         assert_eq!(tracker.status(&w), BatchStatus::Invariant);
-    }
-
-    #[test]
-    fn test_classify_binary_variant_propagates() {
-        let mut interner = Interner::new();
-        let x = sym(&mut interner, "x");
-        let w = sym(&mut interner, "W");
-        let mut tracker = BatchTracker::new();
-        tracker.mark_variant(x);
-        tracker.mark_invariant(w);
-        assert_eq!(tracker.classify_binary(&x, &w), BatchStatus::Variant);
-    }
-
-    #[test]
-    fn test_classify_binary_both_invariant() {
-        let mut interner = Interner::new();
-        let a = sym(&mut interner, "a");
-        let b = sym(&mut interner, "b");
-        let mut tracker = BatchTracker::new();
-        tracker.mark_invariant(a);
-        tracker.mark_invariant(b);
-        assert_eq!(tracker.classify_binary(&a, &b), BatchStatus::Invariant);
-    }
-
-    #[test]
-    fn test_classify_call_any_variant() {
-        let mut interner = Interner::new();
-        let x = sym(&mut interner, "x");
-        let w = sym(&mut interner, "W");
-        let b = sym(&mut interner, "b");
-        let mut tracker = BatchTracker::new();
-        tracker.mark_variant(x);
-        tracker.mark_invariant(w);
-        tracker.mark_invariant(b);
-        assert_eq!(tracker.classify_call(&[x, w, b]), BatchStatus::Variant);
-    }
-
-    #[test]
-    fn test_classify_call_all_invariant() {
-        let mut interner = Interner::new();
-        let w = sym(&mut interner, "W");
-        let b = sym(&mut interner, "b");
-        let mut tracker = BatchTracker::new();
-        tracker.mark_invariant(w);
-        tracker.mark_invariant(b);
-        assert_eq!(tracker.classify_call(&[w, b]), BatchStatus::Invariant);
-    }
-
-    // --- Shape rewriting ---
-
-    #[test]
-    fn test_insert_batch_dim_variant() {
-        assert_eq!(insert_batch_dim(2, 0, BatchStatus::Variant), 3);
-    }
-
-    #[test]
-    fn test_insert_batch_dim_invariant_unchanged() {
-        assert_eq!(insert_batch_dim(2, 0, BatchStatus::Invariant), 2);
-    }
-
-    #[test]
-    fn test_insert_batch_dim_at_position_1() {
-        assert_eq!(insert_batch_dim(2, 1, BatchStatus::Variant), 3);
     }
 
     // --- Dimension shifting ---

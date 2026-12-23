@@ -178,11 +178,7 @@ fn build_table() -> HashMap<&'static str, FfiOwnershipKind> {
     // results stranded in nested/receiver/statement position until the
     // v2a dispatch-boundary registration; each read per-runtime
     // 2026-07-29):
-    // - nsl_tensor_clamp (activation.rs): counted reference on every
-    //   path — the FBIP in-place arms bump the receiver's refcount
-    //   BEFORE returning it (the contiguous convention; both
-    //   can_mutate_inplace predicates are permanently false since
-    //   ad59b929 anyway), the GPU and CPU fallbacks are fresh.
+    // - nsl_tensor_clamp (activation.rs): always a fresh tensor.
     // - nsl_tensor_conv2d / nsl_tensor_maxpool2d (tensor/mod.rs): fresh
     //   on the GPU arm (gpu_conv2d_f32 / gpu_maxpool2d_f32; each frees
     //   its own contiguous temp) and NslTensor::publish-fresh on CPU.

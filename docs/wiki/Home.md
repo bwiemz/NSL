@@ -40,8 +40,7 @@ Then pick a milestone from [Roadmap](Roadmap.md) or an open issue.
 
 ## Recently landed
 
-- **Calibration subprocess** — `real_subprocess_entry` is the canonical calibration path (PRs #134, #145, #146, #148, #149). Its AWQ activation-statistics hook was removed in 2026-11: nothing consumed its output, and `@quantize(dtype="awq4")` is now a compile error. The WGGO gradient hook below is the one hook left.
-- **WGGO Phase 2 gradient scoring** — shipped end-to-end. Merge-gate test (`wggo_backward_pipeline::end_to_end_backward_subprocess_matches_analytical_reference`) passes against the analytical reference; `CalibratedGradientScorer` reads real per-head gradients from the calibration sidecar (PRs #132, #136–#141, #144, #146, #148, #149).
+- **Calibration harness removed** — no `nsl` command ran it (`--calibration-data` was refused), so WGGO never had gradient scores to read. Head importance comes from the weights (`--wggo-weights`). The code is at commit `968e394`.
 
 ## If you get stuck
 

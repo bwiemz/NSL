@@ -45,30 +45,6 @@ pub fn is_fusible_binop(op: &str) -> bool {
     matches!(op, "Add" | "Sub" | "Mul" | "Div" | "Pow")
 }
 
-/// Unary ops that are fusible.
-pub fn is_fusible_unaryop(op: &str) -> bool {
-    matches!(op, "Neg")
-}
-
-/// Check if an op is NOT fusible (matmul, reductions, etc.).
-pub fn is_fusion_barrier(name: &str) -> bool {
-    matches!(
-        name,
-        "matmul"
-            | "sum"
-            | "mean"
-            | "reduce_max"
-            | "reduce_min"
-            | "reshape"
-            | "transpose"
-            | "conv"
-            | "softmax"
-            | "layernorm"
-            | "gather"
-            | "scatter"
-    )
-}
-
 /// Attempt to synthesize a fused PTX kernel for a chain of elementwise ops.
 /// Returns None if chain has fewer than 2 ops or if register pressure is too high.
 ///
@@ -563,14 +539,7 @@ mod tests {
 
         assert!(is_fusible_binop("Add"));
         assert!(is_fusible_binop("Mul"));
-        assert!(!is_fusible_binop("add")); // lowercase not matched
-
-        assert!(is_fusible_unaryop("Neg"));
-        assert!(!is_fusible_unaryop("neg")); // lowercase not matched
-
-        assert!(is_fusion_barrier("matmul"));
-        assert!(is_fusion_barrier("softmax"));
-        assert!(!is_fusion_barrier("add"));
+        assert!(!is_fusible_binop("add"));
     }
 
     #[test]

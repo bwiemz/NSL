@@ -127,12 +127,10 @@ const STMT_CSLA_WINDOW: &str = "crates/nsl-codegen/src/stmt_train/csla_window.rs
 /// Muon perf-flag compositions (roadmap A1).
 const STMT_CONTRACT: &str = "crates/nsl-codegen/src/stmt_train/contract.rs";
 const CLI_RUN: &str = "crates/nsl-cli/src/commands/run.rs";
-const CALIB: &str = "crates/nsl-codegen/src/calibration/binary_codegen.rs";
 const CLI_CHECK: &str = "crates/nsl-cli/src/commands/check.rs";
 const CLI_REPORTS: &str = "crates/nsl-cli/src/commands/build/reports.rs";
 const CLI_OPTIONS: &str = "crates/nsl-cli/src/commands/build/options.rs";
 const CLI_CEP: &str = "crates/nsl-cli/src/commands/cep.rs";
-const WGGO_SCORER: &str = "crates/nsl-codegen/src/wggo_gradient_scorer.rs";
 const WGGO_FORCED_PRUNE: &str = "crates/nsl-codegen/src/wggo_forced_prune.rs";
 const CPDT_CALIB: &str = "crates/nsl-codegen/src/bin/cpdt_calibrate.rs";
 const ENTRY_POINTS: &str = "crates/nsl-codegen/src/compiler/entry_points.rs";
@@ -599,9 +597,8 @@ pub const FEATURE_RULES: &[FeatureRule] = &[
         STMT_CONTRACT,
         "--muon-batch-ns requires the muon optimizer",
     ),
-    // ── build / cep / calibration subcommands ──────────────────────────────
-    // Found by the widened sweep, none by hand. (The `--calibrate best-effort`
-    // rule is gone: every calibration flag now refuses outright, roadmap 8.)
+    // ── build / cep subcommands ────────────────────────────────────────────
+    // Found by the widened sweep, none by hand.
     src_rule(
         "--standalone",
         RuleKind::Requires,
@@ -676,13 +673,6 @@ pub const FEATURE_RULES: &[FeatureRule] = &[
         "--weights",
         CLI_CHECK,
         "--weight-analysis requires --weights <path>",
-    ),
-    src_rule(
-        "--wggo-importance",
-        RuleKind::Requires,
-        "--calibration-data",
-        WGGO_SCORER,
-        "--wggo-importance=grad requires --calibration-data",
     ),
     src_rule(
         "--emit-calibration",
@@ -771,13 +761,6 @@ pub const FEATURE_RULES: &[FeatureRule] = &[
         "CSLA window replay",
         STMT_CSLA_WINDOW,
         "--fuse-wgrad-accum fired inside the CSLA window replay",
-    ),
-    src_rule(
-        "--fuse-wgrad-accum",
-        RuleKind::Conflicts,
-        "calibration binary",
-        CALIB,
-        "--fuse-wgrad-accum cannot be used when emitting a calibration binary",
     ),
     // Flag x TRAIN-BLOCK ARGUMENT, not flag x flag — same shape as the
     // `--muon-state-dtype` x "muon optimizer" entry above, and recorded with a

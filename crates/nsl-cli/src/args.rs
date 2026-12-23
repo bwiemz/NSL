@@ -14,26 +14,6 @@ pub enum TrainingReportFormat {
     Json,
 }
 
-/// CLI wrapper for `nsl_codegen::WggoImportance` — keeps `clap` out of `nsl-codegen`.
-#[derive(clap::ValueEnum, Clone, Copy, Debug, Default)]
-#[clap(rename_all = "lower")]
-pub(crate) enum CliWggoImportance {
-    #[default]
-    Auto,
-    Magnitude,
-    Grad,
-}
-
-impl From<CliWggoImportance> for nsl_codegen::WggoImportance {
-    fn from(v: CliWggoImportance) -> Self {
-        match v {
-            CliWggoImportance::Auto => Self::Auto,
-            CliWggoImportance::Magnitude => Self::Magnitude,
-            CliWggoImportance::Grad => Self::Grad,
-        }
-    }
-}
-
 /// `--target` value parser for `nsl build` / `nsl run`.
 ///
 /// The compiler maps any target string it does not recognise to CUDA
@@ -786,13 +766,6 @@ pub(crate) struct BuildArgs {
         #[arg(long, value_name = "PATH")]
         pub(crate) wggo_weights: Option<PathBuf>,
 
-        /// WGGO head-importance scoring mode.
-        /// - `auto` (default): gradient scoring when calibration sidecar present, else magnitude.
-        /// - `magnitude`: force magnitude scoring even with calibration data.
-        /// - `grad`: require gradient scoring; errors if no calibration sidecar present.
-        #[arg(long, value_enum, default_value_t = CliWggoImportance::Auto)]
-        pub(crate) wggo_importance: CliWggoImportance,
-
         /// WGGO Stage 3: fraction of heads the default
         /// `min_retained_importance` threshold allows to be pruned.
         /// Clamped to [0.0, 0.9]; default 0.25.
@@ -1181,32 +1154,6 @@ pub(crate) struct BuildArgs {
         #[arg(long, value_name = "PATH")]
         pub(crate) cfie_report: Option<PathBuf>,
 
-        /// Calibration dataset (.bin or .safetensors). REFUSED: `nsl build`
-        /// does not run calibration (the harness,
-        /// `nsl_codegen::compile_and_calibrate`, has no build-path caller),
-        /// so a corpus would be validated and ignored. Declared so the
-        /// refusal can name it rather than clap calling it unknown.
-        #[arg(long, value_name = "PATH")]
-        pub(crate) calibration_data: Option<PathBuf>,
-
-        /// Calibration failure policy (`required` | `best-effort`). REFUSED
-        /// with `--calibration-data`: there is no calibration run to govern.
-        #[arg(long, value_name = "MODE")]
-        pub(crate) calibrate: Option<String>,
-
-        /// Calibration samples to consume. REFUSED with `--calibration-data`.
-        #[arg(long, value_name = "N")]
-        pub(crate) calibration_samples: Option<u32>,
-
-        /// Calibration batch size. REFUSED with `--calibration-data`.
-        #[arg(long, value_name = "N")]
-        pub(crate) calibration_batch_size: Option<u32>,
-
-        /// Calibration wall-clock limit in seconds. REFUSED with
-        /// `--calibration-data`.
-        #[arg(long, value_name = "SECONDS")]
-        pub(crate) calibration_timeout: Option<u64>,
-
         /// CEP: plan a structured prune of attention heads and FFN width
         /// from weight magnitudes (requires --weights, .nslm or
         /// .safetensors). Prints a report and writes the delta; builds no
@@ -1521,13 +1468,6 @@ pub(crate) struct RunArgs {
         /// falls back to uniform head scores.
         #[arg(long, value_name = "PATH")]
         pub(crate) wggo_weights: Option<PathBuf>,
-
-        /// WGGO head-importance scoring mode.
-        /// - `auto` (default): gradient scoring when calibration sidecar present, else magnitude.
-        /// - `magnitude`: force magnitude scoring even with calibration data.
-        /// - `grad`: require gradient scoring; errors if no calibration sidecar present.
-        #[arg(long, value_enum, default_value_t = CliWggoImportance::Auto)]
-        pub(crate) wggo_importance: CliWggoImportance,
 
         /// WGGO Stage 3: fraction of heads the default
         /// `min_retained_importance` threshold allows to be pruned.

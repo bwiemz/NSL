@@ -54,7 +54,6 @@ crates/nsl-codegen/src/kernel_skeleton/pad.rs
 crates/nsl-codegen/src/kernel_skeleton/params.rs
 crates/nsl-codegen/src/kernel_skeleton/smem.rs
 crates/nsl-codegen/src/matmul_mma.rs
-crates/nsl-codegen/src/moe_kernels.rs
 crates/nsl-codegen/src/pca_rope.rs
 crates/nsl-codegen/src/pca_tilerange.rs
 crates/nsl-codegen/src/wrga_fused_ptx.rs

@@ -55,7 +55,6 @@ pub struct DatasetPackingConfig {
     pub separator_token_id: Option<i64>,
 }
 
-
 /// PCA strategy the compiler should apply to the attention sublayer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum PcaStrategy {
@@ -65,16 +64,6 @@ pub enum PcaStrategy {
     SegmentIdMasked,
     /// Per-document CTA scheduling: one CTA ↔ one complete document.
     PerDocumentCta,
-}
-
-impl PcaStrategy {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PcaStrategy::NoPacking => "no_packing",
-            PcaStrategy::SegmentIdMasked => "segment_id_masked",
-            PcaStrategy::PerDocumentCta => "per_document_cta",
-        }
-    }
 }
 
 /// Full PCA detection result.
@@ -234,32 +223,6 @@ pub fn apply_user_strategy_override(
         detection.strategy = PcaStrategy::PerDocumentCta;
     }
     detection
-}
-
-/// Compile-time validation that a packing configuration will not
-/// exceed the u16 segment-count ceiling. Spec §4 invariant #3.
-pub fn validate_config(cfg: &DatasetPackingConfig) -> Result<(), String> {
-    if !cfg.enabled {
-        return Ok(());
-    }
-    let mean = cfg.mean_doc_length.unwrap_or(cfg.max_sequence_length.max(1));
-    if mean == 0 {
-        return Err(
-            "packing.mean_doc_length must be > 0 when packing enabled".to_string(),
-        );
-    }
-    // Worst-case segments per pack = max_sequence_length / min_doc_length.
-    // We approximate min_doc_length as mean/4 (conservative lower bound).
-    let min_doc = (mean / 4).max(1);
-    let worst_case_segments = cfg.max_sequence_length as u64 / min_doc as u64;
-    if worst_case_segments > u16::MAX as u64 {
-        return Err(format!(
-            "packing config may exceed u16 segment ceiling: \
-             max_sequence_length={}, min_doc_length≈{}, worst-case segments={} > {}",
-            cfg.max_sequence_length, min_doc, worst_case_segments, u16::MAX
-        ));
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -422,35 +385,6 @@ mod tests {
     fn segment_ids_bytes_is_u16_sized() {
         assert_eq!(segment_ids_bytes(2048), 4096);
         assert_eq!(segment_ids_bytes(1024), 2048);
-    }
-
-    #[test]
-    fn validate_config_accepts_realistic_corpus() {
-        let cfg = DatasetPackingConfig {
-            enabled: true,
-            max_sequence_length: 2048,
-            mean_doc_length: Some(400),
-            doc_length_stddev: Some(100),
-            separator_token_id: Some(2),
-        };
-        assert!(validate_config(&cfg).is_ok());
-    }
-
-    #[test]
-    fn validate_config_rejects_u16_overflow_case() {
-        let cfg = DatasetPackingConfig {
-            enabled: true,
-            max_sequence_length: 65536,
-            mean_doc_length: Some(4),
-            doc_length_stddev: Some(1),
-            separator_token_id: Some(2),
-        };
-        assert!(validate_config(&cfg).is_err());
-    }
-
-    #[test]
-    fn validate_config_allows_disabled_packing() {
-        assert!(validate_config(&DatasetPackingConfig::default()).is_ok());
     }
 
     #[test]

@@ -13,6 +13,8 @@ pub mod precision_cast;
 pub mod int8_blockwise;
 #[cfg(test)]
 mod alias_tests;
+#[cfg(test)]
+mod parallel_tests;
 
 // Re-export everything from sub-modules so the public API is unchanged.
 pub use creation::*;
@@ -59,8 +61,8 @@ pub(crate) fn fbip_record_alloc() {
 // ---------------------------------------------------------------------------
 // In-place suppression guard (source-AD primal preservation)
 // ---------------------------------------------------------------------------
-// Tape-AD blocks FBIP in-place mutation while the tape is recording (see
-// `can_mutate_inplace`'s `!autodiff::is_recording()`), so a forward op never
+// Tape-AD blocks FBIP in-place mutation while the tape is recording, so a
+// forward op never
 // overwrites a value the backward still needs. Source-AD builds no tape, so
 // without an equivalent guard a forward op with a uniquely-owned input (e.g.
 // `silu(x)` in `grad(x): sum(silu(x))`) would mutate that input in place —
@@ -884,39 +886,6 @@ impl NslTensor {
         let dst = checked_alloc(n * std::mem::size_of::<i64>()) as *mut i64;
         unsafe { std::ptr::copy_nonoverlapping(src, dst, n); }
         dst
-    }
-
-    /// FBIP refcount-based in-place elision — PERMANENTLY DISABLED (2026-07-23).
-    ///
-    /// The premise "refcount==1 means exclusively owned, safe to mutate" is
-    /// UNSOUND in this runtime: variable bindings hold exactly one reference
-    /// and ident/member reads hand out the pointer WITHOUT retaining, so a
-    /// live `let` binding, a model FIELD (weight!), or a dict entry all look
-    /// identical to an owned temporary at the FFI boundary. Observed live:
-    /// `print(sum(abs(m.wq)))` rewrote the model weight to |wq| in place and
-    /// `let s = abs(x)` overwrote `x` — silently, exit 0. Training paths
-    /// were shielded only by accident (is_recording() during tape-AD,
-    /// inplace_suppressed() during source-AD forwards); inference and
-    /// script-scope code corrupted.
-    ///
-    /// Sound in-place mutation remains available through the codegen-proven
-    /// channels, which are unaffected: the `nsl_tensor_*_inplace` variants
-    /// (selected only for single-use bindings / ownership-lowering-proven
-    /// linear values) and the binary relinquish-flag paths (explicit
-    /// compile-time transfer of ownership). If a
-    /// refcount-based fast path is ever wanted again, borrows must first be
-    /// made to retain — the counts cannot carry this decision today.
-    #[inline]
-    pub(crate) fn can_mutate_inplace(&self) -> bool {
-        false
-    }
-
-    /// GPU twin of `can_mutate_inplace` — disabled for the same soundness
-    /// hole (see above).
-    #[inline]
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    pub(crate) fn can_mutate_inplace_gpu(&self) -> bool {
-        false
     }
 
     /// Returns true if two tensors have identical shapes.
@@ -6553,22 +6522,6 @@ mod tests {
         ptr
     }
 
-    /// Refcount-based elision is PERMANENTLY DISABLED (2026-07-23): rc==1
-    /// cannot distinguish an owned temporary from a live variable or model
-    /// field, because ident/member reads do not retain. These tests pin the
-    /// SOUND contract: normal unary FFIs never mutate their input.
-    #[test]
-    fn test_fbip_can_mutate_inplace() {
-        let ptr = make_f64_tensor(&[1.0, 2.0, 3.0]);
-        let t = NslTensor::from_ptr(ptr);
-        assert!(
-            !t.can_mutate_inplace(),
-            "refcount-based elision must stay disabled: a live `let` binding \
-             and a model field also sit at refcount==1"
-        );
-        nsl_tensor_free(ptr);
-    }
-
     #[test]
     fn test_fbip_relu_inplace() {
         let ptr = make_f64_tensor(&[-2.0, -1.0, 0.0, 1.0, 2.0]);
@@ -6804,26 +6757,6 @@ mod tests {
         crate::autodiff::nsl_tape_stop();
         assert_ne!(result, ptr, "FBIP should not trigger during autodiff recording");
         nsl_tensor_free(result);
-        nsl_tensor_free(ptr);
-    }
-
-    #[test]
-    fn test_fbip_gpu_can_mutate_inplace() {
-        // CPU tensor (device=0) should NOT pass GPU check
-        let ptr = make_f64_tensor(&[1.0, 2.0]);
-        let t = NslTensor::from_ptr(ptr);
-        assert!(!t.can_mutate_inplace_gpu(), "CPU tensor should fail GPU inplace check");
-        nsl_tensor_free(ptr);
-    }
-
-    #[test]
-    fn test_fbip_gpu_method_requires_device() {
-        // Both predicates are permanently disabled — neither device may
-        // authorize refcount-based mutation.
-        let ptr = make_f64_tensor(&[1.0]);
-        let t = NslTensor::from_ptr(ptr);
-        assert!(!t.can_mutate_inplace(), "CPU refcount elision must stay disabled");
-        assert!(!t.can_mutate_inplace_gpu(), "GPU refcount elision must stay disabled");
         nsl_tensor_free(ptr);
     }
 

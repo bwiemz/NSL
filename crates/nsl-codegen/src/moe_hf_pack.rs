@@ -168,15 +168,6 @@ impl HfProjection {
         }
     }
 
-    /// CPDT Part III v2.16: returns BOTH bias-suffix variants
-    /// (canonical `.w{N}.bias` first, short `.b{N}` second) for
-    /// caller-side iteration. Order matters: the canonical form is
-    /// probed first so a checkpoint with both present resolves to
-    /// `.w{N}.bias` (the FormCanonical variant of `BiasSuffixForm`).
-    pub fn hf_bias_suffixes_all(self) -> [&'static str; 2] {
-        [self.hf_bias_suffix(), self.hf_bias_suffix_short()]
-    }
-
     /// CPDT Part III v2.15: NSL packed bias suffix under the target
     /// prefix. Matches the names `detect_v4_biases` (and the v3
     /// detector) resolve.
@@ -201,15 +192,6 @@ pub enum BiasSuffixForm {
     Canonical,
     /// Short `.b{N}` (matches early Mixtral converter convention).
     Short,
-}
-
-impl BiasSuffixForm {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Canonical => "canonical (.w{N}.bias)",
-            Self::Short => "short (.b{N})",
-        }
-    }
 }
 
 /// Outcome of a successful packing call. Useful for telemetry +

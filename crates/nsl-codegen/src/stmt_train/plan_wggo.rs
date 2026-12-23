@@ -120,12 +120,6 @@ impl Compiler<'_> {
             // Pass the weights path for magnitude-based scoring
             // (NullWeightProvider is used in run_on_wengert_with_weights
             // when weights_path is None, producing uniform scores).
-            // compile_options is forwarded so build_scorer can wire the
-            // GradientScorer appropriate for --wggo-importance + --calibration-data.
-            // calibration.sidecar is populated by compile_and_calibrate's wrapper-
-            // level firing BEFORE compile_main runs, ensuring it's available here
-            // when build_scorer reads it (see #134 (c-i) and lib.rs's compile_and_
-            // calibrate wrapper).
             let weights_path = self.compile_options.wggo.weights.as_deref();
             // WGGO-before-kernels: consume this block's pre-plan
             // when its graph fingerprint matches the extraction

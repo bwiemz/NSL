@@ -64,13 +64,6 @@ impl GpuTarget {
             }
         }
     }
-
-    /// Default warp/wavefront/SIMD width.
-    pub fn warp_size(&self) -> u32 {
-        match self {
-            GpuTarget::Cuda => 32,
-        }
-    }
 }
 
 /// Names the removed backends answered to (every alias `parse_target` used

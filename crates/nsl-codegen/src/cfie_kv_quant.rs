@@ -121,13 +121,6 @@ pub struct KvQuantPlan {
 }
 
 impl KvQuantPlan {
-    pub fn memory_savings_ratio(&self) -> f64 {
-        if self.bytes_per_token_uniform_fp16 == 0 {
-            return 0.0;
-        }
-        1.0 - (self.bytes_per_token_selected as f64
-            / self.bytes_per_token_uniform_fp16 as f64)
-    }
     pub fn int8_layer_count(&self) -> usize {
         self.layers
             .iter()
@@ -463,13 +456,6 @@ mod tests {
         }
         assert_ne!(plan.layers[2].sensitivity, Sensitivity::High);
         assert_ne!(plan.layers[5].sensitivity, Sensitivity::High);
-    }
-
-    #[test]
-    fn savings_vs_uniform_fp16_are_positive() {
-        let cfg = KvQuantConfig::new(8, 4, 64);
-        let plan = plan(&cfg, None);
-        assert!(plan.memory_savings_ratio() > 0.0);
     }
 
     #[test]

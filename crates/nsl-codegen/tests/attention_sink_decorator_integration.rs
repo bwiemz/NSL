@@ -342,31 +342,3 @@ fn forward():
     assert!(err.contains("never wired"), "refusal must say why: {:?}", err);
 }
 
-#[test]
-fn paged_with_sinks_refused_naming_sprint6() {
-    let src = "\
-@flash_attention(causal=false)
-@paged_kv
-@attention_sink(tokens=4)
-fn forward():
-    pass
-";
-    let result = try_flash_attention_sink_context_for_source(src);
-    let err = match result {
-        Err(e) => e,
-        Ok(out) => panic!(
-            "paged=true + sinks MUST refuse. Got {:?}",
-            out
-        ),
-    };
-    assert!(
-        err.contains("paged=true"),
-        "refusal must name paged=true: {:?}",
-        err
-    );
-    assert!(
-        err.contains("Sprint 6"),
-        "refusal must cite Sprint 6 (paged + sinks design pending): {:?}",
-        err
-    );
-}

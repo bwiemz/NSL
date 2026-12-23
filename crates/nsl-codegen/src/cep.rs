@@ -79,21 +79,6 @@ impl CepMode {
 }
 
 impl CepPlan {
-    /// Fraction of parameters removed (prune modes).
-    pub fn param_reduction(&self) -> f64 {
-        let Some(baseline) = self.outcome.baseline.as_ref() else {
-            return 0.0;
-        };
-        let Some(chosen) = self.outcome.chosen.as_ref() else {
-            return 0.0;
-        };
-        let bp = baseline.param_bytes as f64;
-        if bp <= 0.0 {
-            return 0.0;
-        }
-        1.0 - (chosen.profile.param_bytes as f64 / bp)
-    }
-
     /// Whether the plan did what was asked: prune modes met the sparsity
     /// target and both limits; search found at least one feasible candidate.
     pub fn succeeded(&self) -> bool {
@@ -670,11 +655,6 @@ pub fn plan_to_prune_delta(plan: &CepPlan, baseline: &ModelSpec) -> PruneDelta {
         .unwrap_or_else(|| PruneDelta::for_spec(baseline))
 }
 
-/// Serialize the prune delta.
-pub fn write_prune_delta(plan: &CepPlan, baseline: &ModelSpec, path: &Path) -> std::io::Result<()> {
-    crate::cep_weights::write_atomically(path, prune_delta_json(plan, baseline)?.as_bytes())
-}
-
 /// The delta file's contents.
 pub fn prune_delta_json(plan: &CepPlan, baseline: &ModelSpec) -> std::io::Result<String> {
     let chosen = plan.outcome.chosen.as_ref();
@@ -1018,7 +998,6 @@ mod tests {
     #[test]
     fn run_prune_reports_the_reduction_it_made() {
         let plan = run_prune(prune_input(0.01, Granularity::Head)).unwrap();
-        assert!((plan.param_reduction() - 49_152.0 / 4_458_752.0).abs() < 1e-12);
         assert!(
             plan.render_report()
                 .contains("Reduction: 1.1% of params removed (target 1.0%)")
@@ -1228,19 +1207,6 @@ mod tests {
         assert_eq!(format_params_si(7_000_000_000), "7000.0");
     }
 
-    #[test]
-    fn param_reduction_returns_zero_without_baseline() {
-        let plan = CepPlan {
-            mode: CepMode::Search,
-            target_gpu: "test".into(),
-            outcome: SearchOutcome::default(),
-            importance: ImportanceTable::default(),
-            constraints: Constraints::default(),
-            objective: None,
-        };
-        assert_eq!(plan.param_reduction(), 0.0);
-    }
-
     /// The shipped 50M-parameter shape (`models/coder50m/model.nsl`):
     /// 48,767,488 parameters, of which the tied embedding is 25,165,824.
     /// A key/value group (2 of 8 query heads) is 2·512·128 + 2·512·64 =
@@ -1420,25 +1386,15 @@ mod bridge_tests {
         );
     }
 
-    use std::io::Read;
-
     #[test]
-    fn write_prune_delta_emits_versioned_json() {
+    fn the_prune_delta_is_versioned_json() {
         let baseline = spec();
         let cfg = prune_cfg();
         let input =
             build_prune_input(&cfg, baseline.clone(), None, "H100-SXM", Some(0.2)).expect("input");
         let plan = run_prune(input).unwrap();
 
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("model.cep.json");
-        write_prune_delta(&plan, &baseline, &path).expect("write");
-
-        let mut s = String::new();
-        std::fs::File::open(&path)
-            .unwrap()
-            .read_to_string(&mut s)
-            .unwrap();
+        let s = prune_delta_json(&plan, &baseline).unwrap();
         let v: serde_json::Value = serde_json::from_str(&s).unwrap();
         assert_eq!(v["cep_version"], 2);
         assert_eq!(v["mode"], "prune");
@@ -1674,10 +1630,7 @@ mod bridge_tests {
             build_prune_input(&cfg, baseline.clone(), None, "H100-SXM", Some(0.2)).expect("input");
         let plan = run_prune(input).unwrap();
 
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("delta.cep.json");
-        write_prune_delta(&plan, &baseline, &out).unwrap();
-        let txt = std::fs::read_to_string(&out).unwrap();
+        let txt = prune_delta_json(&plan, &baseline).unwrap();
         let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
 
         // Schema v2: field is now `head_dims` (Vec<u32>), not a scalar `head_dim`.
