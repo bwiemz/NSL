@@ -214,11 +214,7 @@ pub extern "C" fn nsl_tensor_reshape(tensor_ptr: i64, new_shape_list: i64) -> i6
 
     // Tracing (unchanged)
     #[cfg(feature = "interop")]
-    if crate::trace::is_tracing() {
-        let rt = NslTensor::from_ptr(result);
-        let shape: Vec<i64> = (0..rt.ndim as usize).map(|d| unsafe { *rt.shape.add(d) }).collect();
-        crate::trace::record_op(crate::trace::OpType::Reshape, vec![tensor_ptr], result, shape, rt.dtype, vec![]);
-    }
+    crate::trace::record(crate::trace::OpType::Reshape, &[tensor_ptr], result, vec![]);
 
     result
 }
@@ -273,9 +269,9 @@ pub extern "C" fn nsl_tensor_transpose(tensor_ptr: i64, dim0: i64, dim1: i64) ->
     }
     #[cfg(feature = "interop")]
     if crate::trace::is_tracing() {
-        let rt = NslTensor::from_ptr(out_ptr);
-        let shape: Vec<i64> = (0..rt.ndim as usize).map(|d| unsafe { *rt.shape.add(d) }).collect();
-        crate::trace::record_op(crate::trace::OpType::Transpose, vec![tensor_ptr], out_ptr, shape, rt.dtype, vec![]);
+        let mut perm: Vec<i64> = (0..ndim as i64).collect();
+        perm.swap(dim0 as usize, dim1 as usize);
+        crate::trace::record(crate::trace::OpType::Transpose, &[tensor_ptr], out_ptr, vec![("perm".to_string(), crate::trace::AttrValue::Ints(perm))]);
     }
 
     out_ptr
@@ -338,11 +334,7 @@ pub extern "C" fn nsl_tensor_unsqueeze(tensor_ptr: i64, dim: i64) -> i64 {
         });
     }
     #[cfg(feature = "interop")]
-    if crate::trace::is_tracing() {
-        let rt = NslTensor::from_ptr(out_ptr);
-        let shape: Vec<i64> = (0..rt.ndim as usize).map(|d| unsafe { *rt.shape.add(d) }).collect();
-        crate::trace::record_op(crate::trace::OpType::Unsqueeze, vec![tensor_ptr], out_ptr, shape, rt.dtype, vec![]);
-    }
+    crate::trace::record(crate::trace::OpType::Unsqueeze, &[tensor_ptr], out_ptr, vec![("axes".to_string(), crate::trace::AttrValue::Ints(vec![insert_pos as i64]))]);
 
     out_ptr
 }
@@ -687,11 +679,7 @@ pub extern "C" fn nsl_tensor_expand(tensor_ptr: i64, shape_list: i64) -> i64 {
         });
     }
     #[cfg(feature = "interop")]
-    if crate::trace::is_tracing() {
-        let rt = NslTensor::from_ptr(out_ptr);
-        let shape: Vec<i64> = (0..rt.ndim as usize).map(|d| unsafe { *rt.shape.add(d) }).collect();
-        crate::trace::record_op(crate::trace::OpType::Expand, vec![tensor_ptr], out_ptr, shape, rt.dtype, vec![]);
-    }
+    crate::trace::record(crate::trace::OpType::Expand, &[tensor_ptr], out_ptr, vec![]);
 
     out_ptr
 }
@@ -1029,11 +1017,7 @@ pub extern "C" fn nsl_tensor_cat(tensor_list: i64, dim: i64) -> i64 {
     }
 
     #[cfg(feature = "interop")]
-    if crate::trace::is_tracing() {
-        let rt = NslTensor::from_ptr(out_ptr);
-        let shape: Vec<i64> = (0..rt.ndim as usize).map(|d| unsafe { *rt.shape.add(d) }).collect();
-        crate::trace::record_op(crate::trace::OpType::Concat, trace_input_ptrs, out_ptr, shape, rt.dtype, vec![]);
-    }
+    crate::trace::record(crate::trace::OpType::Concat, &trace_input_ptrs, out_ptr, vec![("axis".to_string(), crate::trace::AttrValue::Int(d as i64))]);
 
     out_ptr
 }
@@ -1262,6 +1246,8 @@ pub extern "C" fn nsl_tensor_contiguous(tensor_ptr: i64) -> i64 {
     // backward passes the gradient through unchanged (see the identity
     // dropout arm in tensor/mod.rs for the precedent).
     let record_relabel = |out: i64| {
+        #[cfg(feature = "interop")]
+        crate::trace::record(crate::trace::OpType::Identity, &[tensor_ptr], out, vec![]);
         if autodiff::is_recording() {
             let input_shape = autodiff::tape_shape(t);
             autodiff::maybe_record(autodiff::TapeOp::Reshape {

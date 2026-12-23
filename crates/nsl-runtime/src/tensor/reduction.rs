@@ -900,17 +900,6 @@ pub extern "C" fn nsl_tensor_softmax(tensor_ptr: i64, dim: i64) -> i64 {
         });
     }
     #[cfg(feature = "interop")]
-    if crate::trace::is_tracing() {
-        let rt = NslTensor::from_ptr(result);
-        let shape: Vec<i64> = (0..rt.ndim as usize).map(|d| unsafe { *rt.shape.add(d) }).collect();
-        crate::trace::record_op(
-            crate::trace::OpType::Softmax,
-            vec![tensor_ptr],
-            result,
-            shape,
-            rt.dtype,
-            vec![("axis".to_string(), crate::trace::AttrValue::Int(dim))],
-        );
-    }
+    crate::trace::record(crate::trace::OpType::Softmax, &[tensor_ptr], result, vec![("axis".to_string(), crate::trace::AttrValue::Int(dim))]);
     result
 }

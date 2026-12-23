@@ -37,10 +37,10 @@ pub struct OperatorSetIdProto {
 
 #[derive(Clone, PartialEq, Message)]
 pub struct GraphProto {
-    #[prost(string, tag = "1")]
-    pub name: String,
-    #[prost(message, repeated, tag = "2")]
+    #[prost(message, repeated, tag = "1")]
     pub node: Vec<NodeProto>,
+    #[prost(string, tag = "2")]
+    pub name: String,
     #[prost(message, repeated, tag = "5")]
     pub initializer: Vec<TensorProto>,
     #[prost(message, repeated, tag = "11")]
@@ -73,11 +73,9 @@ pub struct NodeProto {
 pub struct AttributeProto {
     #[prost(string, tag = "1")]
     pub name: String,
-    /// AttributeType enum: FLOAT=1, INT=2, INTS=7
+    /// AttributeType enum: INT=2, INTS=7
     #[prost(int32, tag = "20")]
     pub r#type: i32,
-    #[prost(float, tag = "4")]
-    pub f: f32,
     #[prost(int64, tag = "3")]
     pub i: i64,
     #[prost(int64, repeated, tag = "8")]
@@ -96,7 +94,7 @@ pub struct TensorProto {
     pub data_type: i32,
     #[prost(string, tag = "8")]
     pub name: String,
-    #[prost(bytes = "vec", tag = "13")]
+    #[prost(bytes = "vec", tag = "9")]
     pub raw_data: Vec<u8>,
 }
 
@@ -147,7 +145,6 @@ pub const FLOAT16: i32 = 10;
 // AttributeProto.AttributeType constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub const ATTRIBUTE_FLOAT: i32 = 1;
 pub const ATTRIBUTE_INT: i32 = 2;
 pub const ATTRIBUTE_INTS: i32 = 7;
 
@@ -159,6 +156,48 @@ pub const ATTRIBUTE_INTS: i32 = 7;
 mod tests {
     use super::*;
     use prost::Message;
+
+    /// The field numbers of onnx.proto, which a round trip through these same
+    /// structs cannot check: `node`, `name` and `raw_data` were wrong,
+    /// and no other program could read a file.
+    #[test]
+    fn the_field_numbers_are_those_of_onnx() {
+        fn numbers(message: impl Message) -> Vec<u32> {
+            let mut bytes = &message.encode_to_vec()[..];
+            let mut found = Vec::new();
+            while !bytes.is_empty() {
+                let (number, wire) = prost::encoding::decode_key(&mut bytes).unwrap();
+                let context = prost::encoding::DecodeContext::default();
+                prost::encoding::skip_field(wire, number, &mut bytes, context).unwrap();
+                found.push(number);
+            }
+            found.sort_unstable();
+            found
+        }
+        let text = || "x".to_string();
+        let value = || ValueInfoProto { name: text(), r#type: Some(TypeProto::default()) };
+        let node = NodeProto {
+            input: vec![text()],
+            output: vec![text()],
+            name: text(),
+            op_type: text(),
+            domain: text(),
+            attribute: vec![AttributeProto::default()],
+        };
+        let tensor = TensorProto { dims: vec![1], data_type: 1, name: text(), raw_data: vec![1] };
+        assert_eq!(numbers(GraphProto { name: text(), ..Default::default() }), [2]);
+        assert_eq!(numbers(GraphProto { node: vec![node.clone()], ..Default::default() }), [1]);
+        assert_eq!(numbers(GraphProto { initializer: vec![tensor.clone()], ..Default::default() }), [5]);
+        assert_eq!(numbers(GraphProto { input: vec![value()], ..Default::default() }), [11]);
+        assert_eq!(numbers(GraphProto { output: vec![value()], ..Default::default() }), [12]);
+        assert_eq!(numbers(node), [1, 2, 3, 4, 5, 7]);
+        assert_eq!(numbers(TensorProto { raw_data: vec![1], ..Default::default() }), [9]);
+        assert_eq!(numbers(tensor), [1, 2, 8, 9]);
+        assert_eq!(numbers(AttributeProto { i: 1, ..Default::default() }), [3]);
+        assert_eq!(numbers(AttributeProto { ints: vec![1], ..Default::default() }), [8]);
+        assert_eq!(numbers(AttributeProto { name: text(), r#type: 1, ..Default::default() }), [1, 20]);
+        assert_eq!(numbers(value()), [1, 2]);
+    }
 
     /// Encode a simple ModelProto with one Relu node, decode it back, verify fields.
     #[test]
@@ -266,38 +305,28 @@ mod tests {
         assert_eq!(dims, vec![1, 4]);
     }
 
-    /// Verify that attribute encoding preserves float, int, and ints fields.
+    /// Verify that attribute encoding preserves int and ints fields.
     #[test]
     fn test_attribute_roundtrip() {
-        let attr_float = AttributeProto {
-            name: "alpha".to_string(),
-            r#type: ATTRIBUTE_FLOAT,
-            f: 0.01_f32,
-            i: 0,
-            ints: vec![],
-        };
         let attr_int = AttributeProto {
             name: "axis".to_string(),
             r#type: ATTRIBUTE_INT,
-            f: 0.0,
             i: -1,
             ints: vec![],
         };
         let attr_ints = AttributeProto {
             name: "perm".to_string(),
             r#type: ATTRIBUTE_INTS,
-            f: 0.0,
             i: 0,
             ints: vec![0, 2, 1],
         };
 
-        for attr in &[attr_float, attr_int, attr_ints] {
+        for attr in &[attr_int, attr_ints] {
             let mut buf = Vec::new();
             attr.encode(&mut buf).unwrap();
             let decoded = AttributeProto::decode(buf.as_slice()).unwrap();
             assert_eq!(decoded.name, attr.name);
             assert_eq!(decoded.r#type, attr.r#type);
-            assert!((decoded.f - attr.f).abs() < 1e-6);
             assert_eq!(decoded.i, attr.i);
             assert_eq!(decoded.ints, attr.ints);
         }

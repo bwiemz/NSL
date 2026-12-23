@@ -146,10 +146,7 @@ macro_rules! unary_op {
             record_unary(a, out, $tape);
             $(
                 #[cfg(feature = "interop")]
-                if crate::trace::is_tracing() {
-                    let t = NslTensor::from_ptr_ref(out);
-                    crate::trace::record_op(crate::trace::OpType::$trace, vec![a], out, crate::cpu::get_shape_vec(t), t.dtype, vec![]);
-                }
+                crate::trace::record(crate::trace::OpType::$trace, &[a], out, vec![]);
             )?
             out
         }

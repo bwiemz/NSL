@@ -201,6 +201,19 @@ fn bad_handle(ptr: i64, why: BadHandle) -> ! {
     std::process::abort();
 }
 
+/// Whether `to_onnx` is recording the ops being run.
+#[inline]
+pub(crate) fn is_tracing() -> bool {
+    #[cfg(feature = "interop")]
+    {
+        crate::trace::is_tracing()
+    }
+    #[cfg(not(feature = "interop"))]
+    {
+        false
+    }
+}
+
 #[repr(C)]
 pub struct NslTensor {
     pub(crate) magic: u32,          // MUST be first — 0x4E534C54 ("NSLT") when live, 0x0000DEAD after free
@@ -220,6 +233,9 @@ pub struct NslTensor {
     /// 1 = data is an offset into a GPU memory slab (do NOT free individually).
     /// The slab is freed once at program exit via nsl_slab_destroy.
     pub(crate) slab_managed: u8,
+    /// 1 = created while `to_onnx` was recording. An op whose operand is one
+    /// of these and was neither recorded nor a constant cannot be exported.
+    pub(crate) traced: u8,
     /// Monotonic ID assigned during tape recording (0 = unassigned).
     /// Decouples tensor identity from memory address for safe intermediate cleanup.
     pub(crate) tape_id: i64,
@@ -494,6 +510,7 @@ impl NslTensor {
             owns_data,
             data_owner,
             slab_managed: 0,
+            traced: is_tracing() as u8,
             tape_id: 0,
         }
     }
@@ -984,6 +1001,8 @@ pub(crate) fn create_tensor_with_shape_rs(shape: &[i64]) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_get(tensor_ptr: i64, indices_list: i64) -> f64 {
+    #[cfg(feature = "interop")]
+    crate::trace::refuse_read(tensor_ptr);
     let tensor = NslTensor::from_ptr(tensor_ptr);
     let indices = NslList::from_ptr(indices_list);
 
@@ -1051,6 +1070,8 @@ fn refuse_host_write_to_device(tensor: &NslTensor) {
 }
 
 fn tensor_set_impl(tensor_ptr: i64, indices_list: i64, value: f64, keep: f64) {
+    #[cfg(feature = "interop")]
+    crate::trace::refuse_write(tensor_ptr);
     let tensor = NslTensor::from_ptr_ref(tensor_ptr);
     let indices = NslList::from_ptr(indices_list);
 
@@ -1085,6 +1106,8 @@ fn tensor_set_impl(tensor_ptr: i64, indices_list: i64, value: f64, keep: f64) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_item(tensor_ptr: i64) -> f64 {
+    #[cfg(feature = "interop")]
+    crate::trace::refuse_read(tensor_ptr);
     let tensor = NslTensor::from_ptr(tensor_ptr);
     if tensor.len != 1 {
         let shape: Vec<i64> = (0..tensor.ndim as usize).map(|i| unsafe { *tensor.shape.add(i) }).collect();
@@ -1334,7 +1357,10 @@ pub extern "C" fn nsl_tensor_clone(tensor_ptr: i64) -> i64 {
         0,
     ));
     nsl_tensor_free(c_ptr);
-    NslTensor::publish(result)
+    let out = NslTensor::publish(result);
+    #[cfg(feature = "interop")]
+    crate::trace::record(crate::trace::OpType::Identity, &[tensor_ptr], out, vec![]);
+    out
 }
 
 /// Increment refcount (used by codegen to protect multi-use variables from runtime FBIP).
@@ -1629,6 +1655,8 @@ pub(crate) fn evict_bf16_cast_image(t: &NslTensor) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_copy_data(dst_ptr: i64, src_ptr: i64) {
+    #[cfg(feature = "interop")]
+    crate::trace::refuse_write(dst_ptr);
     if dst_ptr == 0 || src_ptr == 0 {
         crate::nsl_log!(WARN, "nsl", "nsl: copy_data called with null ptr (dst={}, src={})", dst_ptr, src_ptr);
         return;
@@ -1931,6 +1959,8 @@ pub extern "C" fn nsl_tensor_zeros_like_host_f32(template_ptr: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_add_inplace(dst_ptr: i64, src_ptr: i64) {
+    #[cfg(feature = "interop")]
+    crate::trace::refuse_write(dst_ptr);
     // A dtype mismatch is refused (C5 step 4). It used to be cast into dst's
     // dtype here, for CPU-f64 gradient chains on a GPU run -- which stopped
     // existing when a download began keeping the f32 tag (step 2a).
@@ -4338,6 +4368,8 @@ pub extern "C" fn nsl_tensor_bias_add(tensor_ptr: i64, bias_ptr: i64) -> i64 {
         // No refcount bumps — identity-only fields (tape_ids after assign_ids)
         autodiff::maybe_record(autodiff::TapeOp::BiasAdd { tensor: tensor_ptr, bias: bias_ptr, out: out_ptr });
     }
+    #[cfg(feature = "interop")]
+    crate::trace::record(crate::trace::OpType::Add, &[tensor_ptr, bias_ptr], out_ptr, vec![]);
 
     out_ptr
 }
@@ -4714,7 +4746,7 @@ pub extern "C" fn nsl_tensor_from_static(
     let tensor = NslTensor::new(
         data_ptr as *mut c_void, shape, strides, ndim, len, 0, dtype as u16, 0, 0,
     );
-    NslTensor::publish(Box::new(tensor))
+    creation::constant(NslTensor::publish(Box::new(tensor)))
 }
 
 /// Create a tensor whose data points into a pre-allocated slab.
