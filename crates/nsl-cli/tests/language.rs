@@ -114,6 +114,35 @@ fn containers() {
     );
 }
 
+/// A slot holds a float by its bits, so an int stored where a float is read
+/// (or the reverse) prints another number, with no error.
+#[test]
+fn ints_and_floats_mixed_inside_containers() {
+    prints(
+        "mixed",
+        "fn total(p: (float, float)) -> float:\n    return p[0] + p[1]\n\
+         fn pair() -> (float, int):\n    return (1, 2)",
+        &[
+            ("let p: (float, float) = (1, 2)\nprint(p, p[0] / 2, total((3, 4)), pair())", "(1, 2) 0.5 7 (1, 2)"),
+            ("let e: list<(float, int)> = [(1, 2)]\nprint(e)", "[(1, 2)]"),
+            ("let ps = [(1, 2.5), (2, 3)]\nfor (a, b) in ps:\n    print(a, b / 2)", "1 1.25\n2 1.5"),
+            ("print([[1, 2], [3.5, 4.0]], [[], [1.5]], [[1.5], []])", "[[1, 2], [3.5, 4]] [[], [1.5]] [[1.5], []]"),
+            ("print({\"a\": [1], \"b\": [0.5]}, {\"a\": (1, 2.5), \"b\": (2.5, 1)}[\"b\"][0])", "{\"a\": [1], \"b\": [0.5]} 2.5"),
+            ("for (t, s) in [(ones([2]), 1.5), (ones([3]), 2.5)]:\n    print(t.shape, s)", "[2] 1.5\n[3] 2.5"),
+            ("for x in (2.5, 1.0):\n    print(x)", "2.5\n1"),
+            ("print(1 in (2.5, 1.0), 2 in (1, 3))", "true false"),
+        ],
+    );
+    refused(&[
+        ("for x in (2.5, 1):\n    print(x)\n", "its elements have different types"),
+        ("print([x for x in (2.5, 1)])\n", "its elements have different types"),
+        ("print(1 in (2.5, 1))\n", "`in` cannot search (float, int)"),
+        ("print(2 in (1, 2.0))\n", "`in` cannot search (int, float)"),
+        ("let xs = [1, 2]\nprint([xs, [1.5]])\n", "list elements have different types"),
+        ("print([(1, 2.5), (\"a\", 1.5)])\n", "list elements have different types"),
+    ]);
+}
+
 #[test]
 fn functions_as_values() {
     prints(
