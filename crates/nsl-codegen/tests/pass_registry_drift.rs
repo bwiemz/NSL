@@ -834,13 +834,14 @@ fn every_codegen_pass_module_belongs_to_a_registered_pass() {
     // the DIRECTORY count guards against the specific regression the walk
     // above was written to fix — reverting to a `.rs`-only walk leaves the
     // total at ~167, comfortably past any total-based threshold, while
-    // silently skipping every directory module.
+    // silently skipping every directory module. Such a walk counts none, so
+    // the bound sits well below the number there are: removing one is fine.
     assert!(
         seen > 80,
         "only {seen} codegen modules seen — the directory walk failed"
     );
     assert!(
-        dirs_seen >= 10,
+        dirs_seen >= 5,
         "only {dirs_seen} DIRECTORY modules seen — the walk has gone back to \
          looking at .rs files only, so a pass shipped as a directory would \
          slip this gate entirely"

@@ -35,12 +35,18 @@ fn configs_to_lint() -> Vec<FlashAttentionConfig> {
         },
         // CSHA level 2 — full projection pipelining
         FlashAttentionConfig {
+            // 64-row tiles exceed the shared memory of the scalar kernel.
+            block_q: 32,
+            block_kv: 32,
             csha: Some(CshaExtras::level2(1e-5_f32, 128)),
             checkpoint: None,
             ..base_config()
         },
         // CSHA level 3 — full-block fusion
         FlashAttentionConfig {
+            // 64-row tiles exceed the shared memory of the scalar kernel.
+            block_q: 32,
+            block_kv: 32,
             csha: Some(CshaExtras::level3(1e-5_f32, 128)),
             checkpoint: None,
             ..base_config()
