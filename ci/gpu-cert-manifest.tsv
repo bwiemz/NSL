@@ -272,7 +272,6 @@ crates/nsl-codegen/tests/cfie_decode_block_gpu_parity.rs	decode_step_pos_mismatc
 crates/nsl-codegen/tests/cfie_fused_sample_gpu_parity.rs	fused_sample_greedy_argmax_matches_cpu_exactly	gpu	requires CUDA GPU
 crates/nsl-codegen/tests/cfie_fused_sample_gpu_parity.rs	fused_sample_top_k_stochastic_matches_cpu_exactly	gpu	requires CUDA GPU
 crates/nsl-codegen/tests/cfie_fused_sample_gpu_parity.rs	fused_sample_top_k_top_p_nucleus_matches_cpu_exactly	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/cfie_fused_sample_gpu_parity.rs	fused_sample_grammar_mask_binds_global_and_constrains_tokens	gpu	requires CUDA GPU
 crates/nsl-codegen/tests/cfie_generate_gpu_e2e.rs	generate_token_sequence_matches_cpu_reference	gpu	requires CUDA GPU
 crates/nsl-codegen/tests/cfie_generate_gpu_e2e.rs	eos_mid_generation_stops_early	gpu	requires CUDA GPU
 crates/nsl-codegen/tests/cfie_generate_gpu_e2e.rs	out_cap_smaller_than_generated_clamps_without_overrun	gpu	requires CUDA GPU
@@ -457,7 +456,6 @@ crates/nsl-codegen/tests/tier_b_tile_skip_gpu_parity.rs	tier_b_batch4_heads8_sta
 crates/nsl-codegen/tests/tier_b_tile_skip_gpu_parity.rs	tier_b_aligned_docs_s4096	gpu	requires CUDA GPU
 crates/nsl-codegen/tests/track_b_head_dim_128_repro.rs	track_b_d_model_128_rejected_by_validator	gpu	requires CUDA GPU
 crates/nsl-codegen/tests/track_b_head_dim_128_repro.rs	track_b_head_dim_128_d_model_32_launches	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/wggo_sidecar_population.rs	run_harness_stub_with_wggo_hook_populates_wggo_head_gradients	broken	requires cfg(test) BSS stub injection; covered by mod.rs unit test
 crates/nsl-kir/src/kernels/flash_attn/bwd.rs	write_production_backward_ptx	diagnostic	diagnostic: writes PTX files into NSL_FLASH_BWD_PTX_DIR
 crates/nsl-kir/src/kernels/optim.rs	split_round_trips_every_bit_pattern	diagnostic	diagnostic: exhaustive 2^32 sweep of the split round trip (a minute in debug; run --ignored --release)
 crates/nsl-runtime/src/attention_tc.rs	tc_backward_matches_f64_reference_at_realistic_gradient_magnitudes	gpu	requires a CUDA GPU; run with --features cuda -- --ignored

@@ -274,12 +274,6 @@ pub struct ZeroSearchResult {
     pub ranked: Vec<ZeroEvaluation>,
 }
 
-impl ZeroSearchResult {
-    pub fn num_feasible(&self) -> usize {
-        self.ranked.iter().filter(|e| e.feasible).count()
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Cost model
 // ---------------------------------------------------------------------------
@@ -696,7 +690,6 @@ mod tests {
         let result = search(&model, &cluster);
         let best = result.best.as_ref().expect("at least one feasible config");
         assert!(best.feasible);
-        assert!(result.num_feasible() > 0);
     }
 
     #[test]

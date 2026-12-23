@@ -31,9 +31,8 @@ If you change a subsystem's maturity, update this file in the same PR.
 | **Beta**         | Works and is used, but hardening, API, and coverage are still in motion.                  | Built in CI; some tests env-gated           |
 | **Experimental** | Research subsystem. Opt-in. No stability promise. Validated by research tests only.       | Build-gated only; research tests informational |
 
-The crate-level facade namespaces in `nsl-codegen` (`core`, `gpu`, `training`,
-`quantization`, `distributed`, `analysis`, `experimental`) mirror these tiers;
-`experimental::*` is the Experimental tier by definition.
+The module groups in `nsl-codegen`'s `ARCHITECTURE.md` mirror these tiers; its
+`experimental` group is the Experimental tier by definition.
 
 ---
 
@@ -131,8 +130,7 @@ edges and occasional API churn.
   (`quantization`). The 4-bit weight routines in the runtime (one named AWQ,
   which is per-group round-to-nearest, and GPTQ) are library code that NSL
   source does not reach.
-  Requests that were accepted and never honoured are refused: `nsl build`'s
-  calibration flags, a `quant` block's `calibration:` section and its
+  Requests that were accepted and never honoured are refused: a `quant` block's `calibration:` section and its
   `awq4`/`gptq*` defaults, `@fp8_compute(calibrate = true)`, and the
   decorators `@quantize` (every form: its one accepted dtype, `awq4`, drove
   an activation-statistics pass whose output nothing read; that pass is
@@ -270,15 +268,11 @@ The weight-streaming ladder moved into `WeightStreamOptions`
 `PlanFeatures` struct keeps its own `weight_stream` flag). The `checkpoint_*` cluster moved
 into `CheckpointOptions` (`opts.checkpoint.{blocks, selective, budget_mib,
 stride, compress, policies}`; `AnalysisResult` / `ModuleData` /
-`WengertExtractor` keep their own `checkpoint_policies`). The `calibration_*`
-cluster moved into
-`CalibrationOptions` (`opts.calibration.{data, mode, samples, batch_size,
-timeout_secs, sidecar, retention, batch_seq, compile_bundle, grad_retention}`)
-and the dev-tools cluster into `DevToolsOptions` (`opts.dev_tools.{profile_kernels,
+`WengertExtractor` keep their own `checkpoint_policies`), and the dev-tools cluster into `DevToolsOptions` (`opts.dev_tools.{profile_kernels,
 manifest_output_path, profile_source_text, profile_source_file_name,
 health_monitor, health_flush_interval, inspect_enabled}`), each with the
-per-site type analysis the move needed: `HarnessConfig` and the CLI `BuildArgs`
-keep their own identically-named `calibration_data` / `profile_kernels` fields.
+per-site type analysis the move needed: the CLI `BuildArgs` keeps its own
+identically-named `profile_kernels` field.
 `target_gpu` and `dtype` stay flat *deliberately*: the profile walker shares
 them with `serve`, the GPU-spec lookups and the execution fingerprint, and
 they collide with identically-named fields on other structs.

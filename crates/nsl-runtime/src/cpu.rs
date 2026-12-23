@@ -2,10 +2,12 @@
 //! These are the original implementations extracted from tensor.rs.
 
 use std::ffi::c_void;
+use std::ops::Range;
 
 use smallvec::{smallvec, SmallVec};
 
 use crate::memory::{checked_alloc, checked_alloc_zeroed};
+use crate::par::Shared;
 use crate::tensor::{
     bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits, NslTensor, DTYPE_BF16,
     DTYPE_FP16,
@@ -105,12 +107,20 @@ impl BroadcastPlan {
     /// coordinates: one add per operand per element and a carry when a dim
     /// wraps, producing exactly the `(a_idx, b_idx)` that decomposing
     /// `out_idx` by division would.
+    ///
+    /// Operands of the same shape need no odometer; a large pair is shared
+    /// among threads, each taking a range of elements in order. `visit` should
+    /// own what it uses (`move`): each thread then works on a local copy, and
+    /// the compiler can keep the pointers in registers and vectorise the loop.
     #[inline]
-    fn for_each(&self, mut visit: impl FnMut(usize, usize, usize)) {
+    fn for_each(&self, visit: impl Fn(usize, usize, usize) + Sync + Copy) {
         if self.same_shape {
-            for i in 0..self.out_len {
-                visit(i, i, i);
-            }
+            crate::par::split(self.out_len, 1, |r| {
+                let local = visit;
+                for i in r {
+                    local(i, i, i);
+                }
+            });
             return;
         }
         let nd = self.out_ndim();
@@ -137,7 +147,12 @@ impl BroadcastPlan {
 }
 
 /// Elementwise binary op with NumPy-style broadcasting (f64 path).
-pub(crate) fn tensor_elementwise_op(a_ptr: i64, b_ptr: i64, op: fn(f64, f64) -> f64) -> i64 {
+///
+/// Generic over `op`, so that each operation gets its own loop. Through a
+/// function pointer the loop makes a call per element unless the optimiser
+/// happens to copy it for each caller, which cost a factor of 2.7 when it
+/// stopped doing so.
+pub(crate) fn tensor_elementwise_op(a_ptr: i64, b_ptr: i64, op: impl Fn(f64, f64) -> f64 + Sync + Copy) -> i64 {
     let a = NslTensor::from_ptr_ref(a_ptr);
     let b = NslTensor::from_ptr_ref(b_ptr);
 
@@ -163,12 +178,10 @@ pub(crate) fn tensor_elementwise_op(a_ptr: i64, b_ptr: i64, op: fn(f64, f64) -> 
     let plan = BroadcastPlan::new(a, b, "");
     let (shape, strides) = plan.alloc_out_shape_strides();
     let data = checked_alloc(plan.out_len * std::mem::size_of::<f64>()) as *mut f64;
-    let (pa, pb) = (a.data_f64(), b.data_f64());
-    let read_a_f64 = |idx: usize| -> f64 { unsafe { *pa.add(idx) } };
-    let read_b_f64 = |idx: usize| -> f64 { unsafe { *pb.add(idx) } };
-
-    plan.for_each(|flat, a_idx, b_idx| unsafe {
-        *data.add(flat) = op(read_a_f64(a_idx), read_b_f64(b_idx));
+    let (pa, pb, out) = (Shared(a.data_f64()), Shared(b.data_f64()), Shared(data));
+    // SAFETY: the plan's indices are in bounds and visit each output once.
+    plan.for_each(move |flat, a_idx, b_idx| unsafe {
+        *out.at(flat) = op(*pa.at(a_idx), *pb.at(b_idx));
     });
 
     let result = Box::new(NslTensor::new(
@@ -187,7 +200,7 @@ pub(crate) fn tensor_elementwise_op(a_ptr: i64, b_ptr: i64, op: fn(f64, f64) -> 
 }
 
 /// Elementwise binary op with NumPy-style broadcasting (f32 path).
-pub(crate) fn tensor_elementwise_op_f32_impl(a_ptr: i64, b_ptr: i64, op: impl Fn(f32, f32) -> f32) -> i64 {
+pub(crate) fn tensor_elementwise_op_f32_impl(a_ptr: i64, b_ptr: i64, op: impl Fn(f32, f32) -> f32 + Sync + Copy) -> i64 {
     let a = NslTensor::from_ptr_ref(a_ptr);
     let b = NslTensor::from_ptr_ref(b_ptr);
 
@@ -196,12 +209,10 @@ pub(crate) fn tensor_elementwise_op_f32_impl(a_ptr: i64, b_ptr: i64, op: impl Fn
     let data = checked_alloc(plan.out_len * std::mem::size_of::<f32>()) as *mut f32;
 
     // Both operands are f32 (`tensor_elementwise_op` refuses mixed dtypes).
-    let (pa, pb) = (a.data_f32(), b.data_f32());
-    let read_a = |idx: usize| -> f32 { unsafe { *pa.add(idx) } };
-    let read_b = |idx: usize| -> f32 { unsafe { *pb.add(idx) } };
-
-    plan.for_each(|flat, a_idx, b_idx| unsafe {
-        *data.add(flat) = op(read_a(a_idx), read_b(b_idx));
+    let (pa, pb, out) = (Shared(a.data_f32()), Shared(b.data_f32()), Shared(data));
+    // SAFETY: the plan's indices are in bounds and visit each output once.
+    plan.for_each(move |flat, a_idx, b_idx| unsafe {
+        *out.at(flat) = op(*pa.at(a_idx), *pb.at(b_idx));
     });
 
     let result = Box::new(NslTensor::new(
@@ -230,7 +241,7 @@ pub(crate) fn tensor_elementwise_op_f16_impl(
     a_ptr: i64,
     b_ptr: i64,
     out_dtype: u16,
-    op: impl Fn(f32, f32) -> f32,
+    op: impl Fn(f32, f32) -> f32 + Sync + Copy,
 ) -> i64 {
     let a = NslTensor::from_ptr_ref(a_ptr);
     let b = NslTensor::from_ptr_ref(b_ptr);
@@ -239,14 +250,12 @@ pub(crate) fn tensor_elementwise_op_f16_impl(
     let (shape, strides) = plan.alloc_out_shape_strides();
     let data = checked_alloc(plan.out_len * std::mem::size_of::<u16>()) as *mut u16;
 
-    let widen = |bits: u16| -> f32 {
+    let widen = move |bits: u16| -> f32 {
         if out_dtype == DTYPE_FP16 { f16_bits_to_f32(bits) } else { bf16_bits_to_f32(bits) }
     };
-    let (pa, pb) = (a.data as *const u16, b.data as *const u16);
-    let read_a = |idx: usize| -> f32 { widen(unsafe { *pa.add(idx) }) };
-    let read_b = |idx: usize| -> f32 { widen(unsafe { *pb.add(idx) }) };
+    let (pa, pb, out) = (Shared(a.data as *mut u16), Shared(b.data as *mut u16), Shared(data));
 
-    let narrow = |v: f32| -> u16 {
+    let narrow = move |v: f32| -> u16 {
         if out_dtype == DTYPE_FP16 {
             f32_to_f16_bits(v)
         } else {
@@ -254,8 +263,9 @@ pub(crate) fn tensor_elementwise_op_f16_impl(
         }
     };
 
-    plan.for_each(|flat, a_idx, b_idx| unsafe {
-        *data.add(flat) = narrow(op(read_a(a_idx), read_b(b_idx)));
+    // SAFETY: the plan's indices are in bounds and visit each output once.
+    plan.for_each(move |flat, a_idx, b_idx| unsafe {
+        *out.at(flat) = narrow(op(widen(*pa.at(a_idx)), widen(*pb.at(b_idx))));
     });
 
     let result = Box::new(NslTensor::new(
@@ -294,57 +304,102 @@ pub const FUSED_OP_ABS: i64 = 11;
 pub const FUSED_OP_GELU: i64 = 12;
 pub const FUSED_OP_SILU: i64 = 13;
 
-/// Apply a single fused op to a scalar value.
-#[inline(always)]
-fn apply_fused_op_f32(op: i64, val: f32, rhs: f32) -> f32 {
-    match op {
-        FUSED_OP_ADD => val + rhs,
-        FUSED_OP_MUL => val * rhs,
-        FUSED_OP_SUB => val - rhs,
-        FUSED_OP_DIV => val / rhs,
-        FUSED_OP_RELU => val.max(0.0),
-        FUSED_OP_SIGMOID => 1.0 / (1.0 + (-val).exp()),
-        FUSED_OP_TANH => val.tanh(),
-        FUSED_OP_NEG => -val,
-        FUSED_OP_EXP => val.exp(),
-        FUSED_OP_LOG => val.ln(),
-        FUSED_OP_SQRT => val.sqrt(),
-        FUSED_OP_ABS => val.abs(),
-        FUSED_OP_GELU => {
-            // GELU(x) = x * 0.5 * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
-            let c = 0.797_884_6_f32; // sqrt(2/pi)
-            val * 0.5 * (1.0 + (c * (val + 0.044715 * val * val * val)).tanh())
+/// Elements of a fused chain worked on together. They stay in the L1 cache
+/// from one op to the next.
+const FUSED_BLOCK: usize = 1024;
+
+/// A type the fused loops compute in.
+trait FusedScalar: Copy + Send + Sync + 'static {
+    /// `FUSED_BLOCK` zeros: the right operand of every op after the first.
+    const ZEROS: &'static [Self];
+
+    /// Replaces each `x` in `acc` by `x op r`, with `r` from the same place
+    /// in `rhs`. Unary ops ignore `r`. An unknown code changes nothing.
+    fn apply(op: i64, acc: &mut [Self], rhs: &[Self]);
+}
+
+/// The op is chosen once per block, not once per element, so that each arm
+/// is a plain loop the compiler can vectorise.
+macro_rules! fused_scalar {
+    ($t:ident, $gelu:path) => {
+        impl FusedScalar for $t {
+            const ZEROS: &'static [$t] = &[0.0; FUSED_BLOCK];
+
+            fn apply(op: i64, acc: &mut [$t], rhs: &[$t]) {
+                fn each(acc: &mut [$t], rhs: &[$t], f: impl Fn($t, $t) -> $t) {
+                    for (x, &r) in acc.iter_mut().zip(rhs) {
+                        *x = f(*x, r);
+                    }
+                }
+                match op {
+                    FUSED_OP_ADD => each(acc, rhs, |x, r| x + r),
+                    FUSED_OP_MUL => each(acc, rhs, |x, r| x * r),
+                    FUSED_OP_SUB => each(acc, rhs, |x, r| x - r),
+                    FUSED_OP_DIV => each(acc, rhs, |x, r| x / r),
+                    FUSED_OP_RELU => each(acc, rhs, |x, _| x.max(0.0)),
+                    FUSED_OP_SIGMOID => each(acc, rhs, |x, _| 1.0 / (1.0 + (-x).exp())),
+                    FUSED_OP_TANH => each(acc, rhs, |x, _| x.tanh()),
+                    FUSED_OP_NEG => each(acc, rhs, |x, _| -x),
+                    FUSED_OP_EXP => each(acc, rhs, |x, _| x.exp()),
+                    FUSED_OP_LOG => each(acc, rhs, |x, _| x.ln()),
+                    FUSED_OP_SQRT => each(acc, rhs, |x, _| x.sqrt()),
+                    FUSED_OP_ABS => each(acc, rhs, |x, _| x.abs()),
+                    FUSED_OP_GELU => each(acc, rhs, |x, _| $gelu(x)),
+                    FUSED_OP_SILU => each(acc, rhs, |x, _| x * (1.0 / (1.0 + (-x).exp()))),
+                    _ => {}
+                }
+            }
         }
-        FUSED_OP_SILU => val * (1.0 / (1.0 + (-val).exp())),
-        _ => val,
+    };
+}
+
+fused_scalar!(f32, crate::tensor::activation::gelu_f32);
+fused_scalar!(f64, crate::tensor::activation::gelu_f64);
+
+/// Rough cost of a chain, in ns per element.
+fn fused_chain_ns(ops: &[i64]) -> usize {
+    let libm = [FUSED_OP_SIGMOID, FUSED_OP_TANH, FUSED_OP_EXP, FUSED_OP_LOG, FUSED_OP_GELU, FUSED_OP_SILU];
+    ops.iter().map(|op| if libm.contains(op) { 10 } else { 1 }).sum::<usize>().max(1)
+}
+
+/// Runs `ops` over a block that holds the left operand of the first op.
+/// `rhs` is that op's right operand; later ops see zeros.
+fn run_fused_chain<T: FusedScalar>(acc: &mut [T], mut rhs: Option<&[T]>, ops: &[i64]) {
+    for &op in ops {
+        T::apply(op, acc, rhs.take().unwrap_or(T::ZEROS));
     }
 }
 
-/// [`apply_fused_op_f32`] in f64, for f64 tensors: the fused f64 loops used
-/// to narrow each element to f32, compute, and widen back, so a fused chain
-/// on f64 data disagreed with the same ops unfused.
-#[inline(always)]
-fn apply_fused_op_f64(op: i64, val: f64, rhs: f64) -> f64 {
-    match op {
-        FUSED_OP_ADD => val + rhs,
-        FUSED_OP_MUL => val * rhs,
-        FUSED_OP_SUB => val - rhs,
-        FUSED_OP_DIV => val / rhs,
-        FUSED_OP_RELU => val.max(0.0),
-        FUSED_OP_SIGMOID => 1.0 / (1.0 + (-val).exp()),
-        FUSED_OP_TANH => val.tanh(),
-        FUSED_OP_NEG => -val,
-        FUSED_OP_EXP => val.exp(),
-        FUSED_OP_LOG => val.ln(),
-        FUSED_OP_SQRT => val.sqrt(),
-        FUSED_OP_ABS => val.abs(),
-        FUSED_OP_GELU => {
-            let c = (2.0_f64 / std::f64::consts::PI).sqrt();
-            val * 0.5 * (1.0 + (c * (val + 0.044715 * val * val * val)).tanh())
+/// The fused loop: a new buffer with the chain applied to `len` elements.
+///
+/// # Safety
+/// `a`, and `b` if given, hold `len` elements.
+unsafe fn fused_buffer<T: FusedScalar>(a: *const T, b: Option<*const T>, len: usize, ops: &[i64]) -> *mut c_void {
+    let out = Shared(checked_alloc(len * std::mem::size_of::<T>()) as *mut T);
+    let (a, b) = (Shared(a as *mut T), b.map(|b| Shared(b as *mut T)));
+    crate::par::split(len, fused_chain_ns(ops), |r| {
+        for start in r.clone().step_by(FUSED_BLOCK) {
+            let n = FUSED_BLOCK.min(r.end - start);
+            // SAFETY: the caller vouches for the operands; the blocks of
+            // `out` are disjoint, and the copy initialises each one.
+            unsafe {
+                std::ptr::copy_nonoverlapping(a.at(start), out.at(start), n);
+                let acc = std::slice::from_raw_parts_mut(out.at(start), n);
+                let rhs = b.as_ref().map(|b| std::slice::from_raw_parts(b.at(start) as *const T, n));
+                run_fused_chain(acc, rhs, ops);
+            }
         }
-        FUSED_OP_SILU => val * (1.0 / (1.0 + (-val).exp())),
-        _ => val,
+    });
+    out.0 as *mut c_void
+}
+
+/// The `n` op codes in an `NslList`.
+fn fused_op_codes(list_ptr: i64, n: i64) -> Vec<i64> {
+    if n <= 0 || list_ptr == 0 {
+        return Vec::new();
     }
+    let list = crate::list::NslList::from_ptr(list_ptr);
+    (0..n as usize).map(|i| unsafe { *list.data.add(i) }).collect()
 }
 
 /// Whether a fused CPU loop may read `t`'s buffer directly as a flat array
@@ -363,7 +418,7 @@ fn is_fused_binary(op: i64) -> bool {
 
 /// Apply one fused op code through the ordinary runtime op, which handles
 /// broadcasting, device dispatch and dtype checks. Unknown codes are the
-/// identity, as in [`apply_fused_op_f32`]; the caller owns the result.
+/// identity, as in the fused loops; the caller owns the result.
 fn fused_op_unfused(op: i64, acc: i64, rhs: i64) -> i64 {
     use crate::tensor::*;
     match op {
@@ -388,7 +443,7 @@ fn fused_op_unfused(op: i64, acc: i64, rhs: i64) -> i64 {
 /// The fused chain computed by the unfused ops, with the fused loops'
 /// operand rule: `ops[0]` combines `a` with `b` when `b` is given, and
 /// every other op sees a right operand of zero (so a binary code after the
-/// first is `acc op 0`, exactly as `apply_fused_op_f32(op, acc, 0.0)`).
+/// first is `acc op 0`).
 /// Intermediates are freed; the result is owned by the caller.
 ///
 /// The first op is applied to `a_ptr` ITSELF, not to a copy. This path is
@@ -442,13 +497,11 @@ fn fused_chain_needs_tape() -> bool {
     crate::autodiff::is_recording()
 }
 
-/// Fused elementwise binary op: applies op_chain to `a op[0] b`, then unary ops.
-/// `a_ptr` and `b_ptr` are tensor pointers. `ops_ptr` is an NslList of op codes.
-/// `num_binary` is how many ops consume a second input (the rest are unary on the accumulator).
+/// Fused elementwise ops on two inputs: the first op combines `a` and `b`,
+/// the others are unary. `ops_ptr` is an NslList of op codes.
 ///
-/// Example: relu(a + b) → ops=[ADD, RELU], num_binary=1
-///   result[i] = relu(a[i] + b[i])
-/// Zero intermediate allocations — one output tensor, one loop.
+/// Example: `relu(a + b)` is `[ADD, RELU]`. It allocates one tensor, the
+/// result, and goes over memory once.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_fused_elementwise_2(
     a_ptr: i64,
@@ -456,247 +509,179 @@ pub extern "C" fn nsl_fused_elementwise_2(
     ops_ptr: i64,
     num_ops: i64,
 ) -> i64 {
-    let a = NslTensor::from_ptr_ref(a_ptr);
-    let b = NslTensor::from_ptr_ref(b_ptr);
-    let ops_list = crate::list::NslList::from_ptr(ops_ptr);
-
-    let ops: Vec<i64> = (0..num_ops as usize)
-        .map(|i| unsafe { *ops_list.data.add(i) })
-        .collect();
-
     // Mixed dtypes are refused (C5 step 4), here rather than by the unfused
     // op the chain would reach, so the message names this entry point. (An
     // f32 `a` with an f64 `b` once read `b`'s 8-byte elements as f32.)
     crate::tensor::require_same_dtype("nsl_fused_elementwise_2", a_ptr, b_ptr);
-    if fused_chain_needs_tape() {
-        return fused_chain_unfused(a_ptr, Some(b_ptr), &ops);
-    }
-    // The fused loop reads both buffers flat, in `a`'s dtype and shape. Any
-    // other case (broadcasting shapes, a device or strided tensor, a 16-bit
-    // or integer tensor) runs through the unfused ops. Neither codegen call
-    // site checks for a rejection, so this path must compute the answer
-    // rather than return a sentinel handle.
-    if !(fused_cpu_readable(a) && fused_cpu_readable(b) && a.shape_eq(b)) {
-        return fused_chain_unfused(a_ptr, Some(b_ptr), &ops);
-    }
-    let len = a.len as usize;
-
-    let out_shape = NslTensor::copy_shape(a.shape, a.ndim);
-    let out_strides = NslTensor::compute_strides(out_shape, a.ndim);
-
-    if a.dtype == 1 {
-        let buf = checked_alloc((len) * std::mem::size_of::<f32>()) as *mut f32;
-        let da = a.data as *const f32;
-        let db = b.data as *const f32;
-        for i in 0..len {
-            let a_val = unsafe { *da.add(i) };
-            let b_val = unsafe { *db.add(i) };
-
-            // First op is binary (uses a and b)
-            let mut acc = apply_fused_op_f32(ops[0], a_val, b_val);
-
-            // Remaining ops are unary (applied to accumulator)
-            for &op in &ops[1..] {
-                acc = apply_fused_op_f32(op, acc, 0.0);
-            }
-
-            unsafe { *buf.add(i) = acc };
-        }
-        let result = Box::new(NslTensor::new(
-            buf as *mut c_void,
-            out_shape,
-            out_strides,
-            a.ndim,
-            a.len,
-            0,
-            1,
-            1,
-            0,
-        ));
-        NslTensor::publish(result)
-    } else {
-        // f64 fallback — same logic
-        let buf = checked_alloc((len) * std::mem::size_of::<f64>()) as *mut f64;
-        let da = a.data as *const f64;
-        let db = b.data as *const f64;
-        for i in 0..len {
-            let a_val = unsafe { *da.add(i) };
-            let b_val = unsafe { *db.add(i) };
-            let mut acc = apply_fused_op_f64(ops[0], a_val, b_val);
-            for &op in &ops[1..] {
-                acc = apply_fused_op_f64(op, acc, 0.0);
-            }
-            unsafe { *buf.add(i) = acc };
-        }
-        let result = Box::new(NslTensor::new(
-            buf as *mut c_void,
-            out_shape,
-            out_strides,
-            a.ndim,
-            a.len,
-            0,
-            0,
-            1,
-            0,
-        ));
-        NslTensor::publish(result)
-    }
+    fused_elementwise(a_ptr, Some(b_ptr), &fused_op_codes(ops_ptr, num_ops))
 }
 
-/// Fused unary elementwise: applies chain of unary ops to a single input.
-/// Example: sigmoid(neg(x)) → ops=[NEG, SIGMOID]
+/// Fused unary ops on one input.
+/// Example: `sigmoid(neg(x))` is `[NEG, SIGMOID]`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_fused_elementwise_1(
     a_ptr: i64,
     ops_ptr: i64,
     num_ops: i64,
 ) -> i64 {
+    fused_elementwise(a_ptr, None, &fused_op_codes(ops_ptr, num_ops))
+}
+
+fn fused_elementwise(a_ptr: i64, b_ptr: Option<i64>, ops: &[i64]) -> i64 {
     let a = NslTensor::from_ptr_ref(a_ptr);
-    let ops_list = crate::list::NslList::from_ptr(ops_ptr);
-
-    let ops: Vec<i64> = (0..num_ops as usize)
-        .map(|i| unsafe { *ops_list.data.add(i) })
-        .collect();
-
-    // See `nsl_fused_elementwise_2`: only a contiguous host f32/f64 buffer
-    // may be read flat; everything else runs through the unfused ops.
-    if fused_chain_needs_tape() || !fused_cpu_readable(a) {
-        return fused_chain_unfused(a_ptr, None, &ops);
+    let b = b_ptr.map(NslTensor::from_ptr_ref);
+    // The fused loop reads the buffers flat, in `a`'s dtype and shape. Any
+    // other case (broadcasting shapes, a device or strided tensor, a 16-bit
+    // or integer tensor) runs through the unfused ops. Neither codegen call
+    // site checks for a rejection, so this path must compute the answer
+    // rather than return a sentinel handle.
+    let flat = fused_cpu_readable(a) && b.is_none_or(|b| fused_cpu_readable(b) && a.shape_eq(b));
+    if fused_chain_needs_tape() || !flat {
+        return fused_chain_unfused(a_ptr, b_ptr, ops);
     }
-
     let len = a.len as usize;
-    let out_shape = NslTensor::copy_shape(a.shape, a.ndim);
-    let out_strides = NslTensor::compute_strides(out_shape, a.ndim);
-
-    if a.dtype == 1 {
-        let buf = checked_alloc(len * std::mem::size_of::<f32>()) as *mut f32;
-        let da = a.data as *const f32;
-        for i in 0..len {
-            let mut acc = unsafe { *da.add(i) };
-            for &op in &ops {
-                acc = apply_fused_op_f32(op, acc, 0.0);
-            }
-            unsafe { *buf.add(i) = acc };
+    // SAFETY: contiguous host buffers of `a`'s dtype and shape.
+    let data = unsafe {
+        if a.dtype == crate::tensor::DTYPE_F32 {
+            fused_buffer(a.data_f32(), b.map(|b| b.data_f32() as *const f32), len, ops)
+        } else {
+            fused_buffer(a.data_f64(), b.map(|b| b.data_f64() as *const f64), len, ops)
         }
-        let result = Box::new(NslTensor::new(
-            buf as *mut c_void,
-            out_shape,
-            out_strides,
-            a.ndim,
-            a.len,
-            0,
-            1,
-            1,
-            0,
-        ));
-        NslTensor::publish(result)
-    } else {
-        let buf = checked_alloc(len * std::mem::size_of::<f64>()) as *mut f64;
-        let da = a.data as *const f64;
-        for i in 0..len {
-            let mut acc = unsafe { *da.add(i) };
-            for &op in &ops {
-                acc = apply_fused_op_f64(op, acc, 0.0);
-            }
-            unsafe { *buf.add(i) = acc };
-        }
-        let result = Box::new(NslTensor::new(
-            buf as *mut c_void,
-            out_shape,
-            out_strides,
-            a.ndim,
-            a.len,
-            0,
-            0,
-            1,
-            0,
-        ));
-        NslTensor::publish(result)
-    }
+    };
+    let shape = NslTensor::copy_shape(a.shape, a.ndim);
+    let strides = NslTensor::compute_strides(shape, a.ndim);
+    NslTensor::publish(Box::new(NslTensor::new(data, shape, strides, a.ndim, a.len, 0, a.dtype, 1, 0)))
 }
 
 // ---------------------------------------------------------------------------
-// Cache-tiled matrix multiply
+// Matrix multiply
 // ---------------------------------------------------------------------------
 
-const TILE_M: usize = 64;
-const TILE_K: usize = 64;
-const TILE_N: usize = 64;
+/// Rows of B worked on together, and columns of them: a block of f32 fills
+/// half of a small L2 cache.
+const BLOCK_K: usize = 64;
+const BLOCK_N: usize = 512;
 
-/// Cache-tiled matrix multiply: C[m,n] += A[m,k] @ B[k,n]
-/// C must be pre-zeroed. All matrices are row-major contiguous.
+/// `C[rows, n] += A[rows, k] @ B[k, n]`, all row-major.
 ///
-/// Tile loop order: jj (N tiles) -> kk (K tiles) -> ii (M tiles)
-/// Inner loop order: i -> k -> j (maximizes B-tile reuse in registers)
-pub fn tiled_matmul_f64(
-    a: *const f64,
-    b: *const f64,
-    c: *mut f64,
-    m: usize,
-    k: usize,
-    n: usize,
-) {
+/// Every element of C adds its products in the order of `k`, one rounding
+/// each, whatever the blocking and the vector width. So the result does not
+/// depend on the CPU or on the number of threads.
+///
+/// # Safety
+/// A has `rows.end * k` elements, B `k * n` and C `rows.end * n`. Nothing else
+/// touches those rows of C meanwhile.
+#[inline(always)]
+unsafe fn matmul_rows<T>(a: *const T, b: *const T, c: *mut T, rows: Range<usize>, k: usize, n: usize)
+where
+    T: Copy + std::ops::Add<Output = T> + std::ops::Mul<Output = T>,
+{
     unsafe {
-        let mut jj = 0;
-        while jj < n {
-            let j_end = (jj + TILE_N).min(n);
-            let mut kk = 0;
-            while kk < k {
-                let k_end = (kk + TILE_K).min(k);
-                let mut ii = 0;
-                while ii < m {
-                    let i_end = (ii + TILE_M).min(m);
-                    for i in ii..i_end {
-                        for ki in kk..k_end {
-                            let a_val = *a.add(i * k + ki);
-                            for j in jj..j_end {
-                                *c.add(i * n + j) += a_val * *b.add(ki * n + j);
-                            }
+        for j0 in (0..n).step_by(BLOCK_N) {
+            let width = BLOCK_N.min(n - j0);
+            for k0 in (0..k).step_by(BLOCK_K) {
+                let k1 = (k0 + BLOCK_K).min(k);
+                for i in rows.clone() {
+                    let out = std::slice::from_raw_parts_mut(c.add(i * n + j0), width);
+                    let row = |p: usize| {
+                        (*a.add(i * k + p), std::slice::from_raw_parts(b.add(p * n + j0), width))
+                    };
+                    let mut p = k0;
+                    // Four rows of B per pass over C: a quarter of the loads
+                    // and stores of C.
+                    while p + 4 <= k1 {
+                        let ((a0, b0), (a1, b1), (a2, b2), (a3, b3)) =
+                            (row(p), row(p + 1), row(p + 2), row(p + 3));
+                        for j in 0..width {
+                            out[j] = out[j] + a0 * b0[j] + a1 * b1[j] + a2 * b2[j] + a3 * b3[j];
                         }
+                        p += 4;
                     }
-                    ii += TILE_M;
+                    while p < k1 {
+                        let (a0, b0) = row(p);
+                        for j in 0..width {
+                            out[j] = out[j] + a0 * b0[j];
+                        }
+                        p += 1;
+                    }
                 }
-                kk += TILE_K;
             }
-            jj += TILE_N;
         }
     }
 }
 
-/// Cache-tiled matrix multiply for f32: C[m,n] += A[m,k] @ B[k,n]
-pub fn tiled_matmul_f32(
-    a: *const f32,
-    b: *const f32,
-    c: *mut f32,
-    m: usize,
-    k: usize,
-    n: usize,
-) {
-    unsafe {
-        let mut jj = 0;
-        while jj < n {
-            let j_end = (jj + TILE_N).min(n);
-            let mut kk = 0;
-            while kk < k {
-                let k_end = (kk + TILE_K).min(k);
-                let mut ii = 0;
-                while ii < m {
-                    let i_end = (ii + TILE_M).min(m);
-                    for i in ii..i_end {
-                        for ki in kk..k_end {
-                            let a_val = *a.add(i * k + ki);
-                            for j in jj..j_end {
-                                *c.add(i * n + j) += a_val * *b.add(ki * n + j);
-                            }
-                        }
-                    }
-                    ii += TILE_M;
-                }
-                kk += TILE_K;
-            }
-            jj += TILE_N;
+macro_rules! matmul_for {
+    ($matmul:ident, $batched:ident, $rows:ident, $avx2:ident, $t:ty) => {
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2")]
+        unsafe fn $avx2(a: *const $t, b: *const $t, c: *mut $t, rows: Range<usize>, k: usize, n: usize) {
+            unsafe { matmul_rows(a, b, c, rows, k, n) }
         }
-    }
+
+        /// `matmul_rows`, compiled for AVX2 where the CPU has it.
+        ///
+        /// # Safety
+        /// As for `matmul_rows`.
+        unsafe fn $rows(a: *const $t, b: *const $t, c: *mut $t, rows: Range<usize>, k: usize, n: usize) {
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                return unsafe { $avx2(a, b, c, rows, k, n) };
+            }
+            unsafe { matmul_rows(a, b, c, rows, k, n) }
+        }
+
+        /// `C[m, n] += A[m, k] @ B[k, n]`, row-major and contiguous, on
+        /// several threads when it is large.
+        pub fn $matmul(a: *const $t, b: *const $t, c: *mut $t, m: usize, k: usize, n: usize) {
+            let (a, b, c) = (Shared(a as *mut $t), Shared(b as *mut $t), Shared(c));
+            crate::par::split(m, matmul_row_ns(k, n), |rows| {
+                // SAFETY: the ranges are disjoint, so are the rows of C.
+                unsafe { $rows(a.at(0), b.at(0), c.at(0), rows, k, n) }
+            });
+        }
+
+        /// `batch` products into consecutive matrices of C. `operands` gives
+        /// the index of the A and the B matrix each one reads.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn $batched(
+            a: *const $t,
+            b: *const $t,
+            c: *mut $t,
+            batch: usize,
+            operands: impl Fn(usize) -> (usize, usize) + Sync,
+            m: usize,
+            k: usize,
+            n: usize,
+        ) {
+            let (a, b, c) = (Shared(a as *mut $t), Shared(b as *mut $t), Shared(c));
+            let place = |i: usize| {
+                let (in_a, in_b) = operands(i);
+                // SAFETY: the operands and C hold that many matrices.
+                unsafe { (a.at(in_a * m * k), b.at(in_b * k * n), c.at(i * m * n)) }
+            };
+            // Share out whole matrices when there are many, else each one's rows.
+            if batch < 4 {
+                for (a, b, c) in (0..batch).map(place) {
+                    $matmul(a, b, c, m, k, n);
+                }
+            } else {
+                crate::par::split(batch, m * matmul_row_ns(k, n), |matrices| {
+                    for (a, b, c) in matrices.map(place) {
+                        // SAFETY: each matrix of C belongs to one `i`.
+                        unsafe { $rows(a, b, c, 0..m, k, n) }
+                    }
+                });
+            }
+        }
+    };
+}
+
+matmul_for!(tiled_matmul_f32, batched_matmul_f32, matmul_rows_f32, matmul_rows_f32_avx2, f32);
+matmul_for!(tiled_matmul_f64, batched_matmul_f64, matmul_rows_f64, matmul_rows_f64_avx2, f64);
+
+/// Rough cost of one row of the output, at 8 multiply-adds per ns.
+pub(crate) fn matmul_row_ns(k: usize, n: usize) -> usize {
+    k * n / 8
 }
 
 /// Helper: get the shape of a tensor as a Vec<i64>.
@@ -785,8 +770,9 @@ mod broadcast_plan_tests {
             let plan = BroadcastPlan::new(NslTensor::from_ptr(a), NslTensor::from_ptr(b), "");
             let nd = plan.out_ndim();
 
-            let mut got = Vec::new();
-            plan.for_each(|flat, ai, bi| got.push((flat, ai, bi)));
+            let got = std::sync::Mutex::new(Vec::new());
+            plan.for_each(|flat, ai, bi| got.lock().unwrap().push((flat, ai, bi)));
+            let got = got.into_inner().unwrap();
 
             let mut want = Vec::new();
             for flat in 0..plan.out_len {
@@ -840,112 +826,60 @@ mod broadcast_plan_tests {
 mod matmul_tests {
     use super::*;
 
-    #[test]
-    fn test_tiled_matmul_f64_small() {
-        // 2x3 @ 3x4 = 2x4
-        let a: Vec<f64> = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
-        let b: Vec<f64> = vec![
-            7.0, 8.0, 9.0, 10.0,
-            11.0, 12.0, 13.0, 14.0,
-            15.0, 16.0, 17.0, 18.0,
-        ];
-        let mut c = vec![0.0f64; 8];
-
-        tiled_matmul_f64(a.as_ptr(), b.as_ptr(), c.as_mut_ptr(), 2, 3, 4);
-
-        assert_eq!(c, vec![74.0, 80.0, 86.0, 92.0, 173.0, 188.0, 203.0, 218.0]);
+    /// Fixed pseudo-random values in [-1, 1).
+    fn values(n: usize, seed: u64) -> Vec<f64> {
+        let mut x = seed;
+        (0..n)
+            .map(|_| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (x >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+            })
+            .collect()
     }
 
+    /// Any split into rows, any block boundary and either instruction set
+    /// gives the bits of the textbook loop.
     #[test]
-    fn test_tiled_matmul_f64_identity() {
-        let a: Vec<f64> = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
-        let b: Vec<f64> = vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-        let mut c = vec![0.0f64; 9];
-
-        tiled_matmul_f64(a.as_ptr(), b.as_ptr(), c.as_mut_ptr(), 3, 3, 3);
-
-        assert_eq!(c, a);
-    }
-
-    #[test]
-    fn test_tiled_matmul_f64_large() {
-        // 128x256 @ 256x64 — exercises tiling with exact tile boundaries
-        let m = 128;
-        let k = 256;
-        let n = 64;
-        let a: Vec<f64> = (0..m * k).map(|i| (i % 7) as f64 * 0.1).collect();
-        let b: Vec<f64> = (0..k * n).map(|i| (i % 11) as f64 * 0.1).collect();
-        let mut c_tiled = vec![0.0f64; m * n];
-        let mut c_naive = vec![0.0f64; m * n];
-
-        tiled_matmul_f64(a.as_ptr(), b.as_ptr(), c_tiled.as_mut_ptr(), m, k, n);
-
-        // Naive reference
-        for i in 0..m {
-            for j in 0..k {
-                let a_val = a[i * k + j];
-                for l in 0..n {
-                    c_naive[i * n + l] += a_val * b[j * n + l];
+    fn matmul_has_the_bits_of_the_textbook_loop() {
+        macro_rules! check {
+            ($t:ty, $matmul:ident, $rows:ident) => {
+                for (m, k, n) in [(1, 1, 1), (2, 3, 2), (17, 33, 5), (5, 66, 9), (3, 130, 1100), (300, 70, 90)] {
+                    let a: Vec<$t> = values(m * k, 1).iter().map(|&v| v as $t).collect();
+                    let b: Vec<$t> = values(k * n, 2).iter().map(|&v| v as $t).collect();
+                    let mut want = vec![0 as $t; m * n];
+                    for i in 0..m {
+                        for p in 0..k {
+                            for j in 0..n {
+                                want[i * n + j] += a[i * k + p] * b[p * n + j];
+                            }
+                        }
+                    }
+                    let check = |how: &str, run: &dyn Fn(*mut $t)| {
+                        let mut got = vec![0 as $t; m * n];
+                        run(got.as_mut_ptr());
+                        for (at, (g, w)) in got.iter().zip(&want).enumerate() {
+                            assert_eq!(g.to_bits(), w.to_bits(), "{how} {m}x{k}x{n} at {at}: {g} vs {w}");
+                        }
+                    };
+                    let (pa, pb) = (Shared(a.as_ptr() as *mut $t), Shared(b.as_ptr() as *mut $t));
+                    check("whole", &|c| $matmul(pa.0, pb.0, c, m, k, n));
+                    check("baseline", &|c| unsafe { matmul_rows(pa.0 as *const $t, pb.0, c, 0..m, k, n) });
+                    for threads in [2, 3, 7] {
+                        check("threads", &|c| {
+                            let c = Shared(c);
+                            crate::par::split_into(threads, m, |r| unsafe { $rows(pa.at(0), pb.at(0), c.at(0), r, k, n) });
+                        });
+                    }
                 }
-            }
+            };
         }
-
-        for i in 0..m * n {
-            assert!((c_tiled[i] - c_naive[i]).abs() < 1e-6,
-                "mismatch at {}: {} vs {}", i, c_tiled[i], c_naive[i]);
-        }
-    }
-
-    #[test]
-    fn test_tiled_matmul_f64_non_tile_aligned() {
-        // 17x33 @ 33x5 — not aligned to any power of 2
-        let m = 17;
-        let k = 33;
-        let n = 5;
-        let a: Vec<f64> = (0..m * k).map(|i| (i as f64) * 0.01).collect();
-        let b: Vec<f64> = (0..k * n).map(|i| (i as f64) * 0.01).collect();
-        let mut c_tiled = vec![0.0f64; m * n];
-        let mut c_naive = vec![0.0f64; m * n];
-
-        tiled_matmul_f64(a.as_ptr(), b.as_ptr(), c_tiled.as_mut_ptr(), m, k, n);
-
-        for i in 0..m {
-            for j in 0..k {
-                let a_val = a[i * k + j];
-                for l in 0..n {
-                    c_naive[i * n + l] += a_val * b[j * n + l];
-                }
-            }
-        }
-
-        for i in 0..m * n {
-            assert!((c_tiled[i] - c_naive[i]).abs() < 1e-6,
-                "mismatch at {}: {} vs {}", i, c_tiled[i], c_naive[i]);
-        }
-    }
-
-    #[test]
-    fn test_tiled_matmul_f32_small() {
-        let a: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
-        let b: Vec<f32> = vec![7.0, 8.0, 11.0, 12.0, 15.0, 16.0];
-        let mut c = vec![0.0f32; 4];
-
-        tiled_matmul_f32(a.as_ptr(), b.as_ptr(), c.as_mut_ptr(), 2, 3, 2);
-
-        assert_eq!(c, vec![74.0, 80.0, 173.0, 188.0]);
-    }
-
-    #[test]
-    fn test_tiled_matmul_single_element() {
-        let a = vec![3.0f64];
-        let b = vec![5.0f64];
-        let mut c = vec![0.0f64];
-        tiled_matmul_f64(a.as_ptr(), b.as_ptr(), c.as_mut_ptr(), 1, 1, 1);
-        assert_eq!(c[0], 15.0);
+        check!(f32, tiled_matmul_f32, matmul_rows_f32);
+        check!(f64, tiled_matmul_f64, matmul_rows_f64);
     }
 }
 
-/// The fused CPU kernels (`nsl_fused_elementwise_{1,2}`) read their operands as flat host arrays.
+/// The fused CPU kernels (`nsl_fused_elementwise_{1,2}`) read their operands
+/// as flat host arrays.
 /// Whenever that would misread memory they now run the chain through the
 /// unfused ops, and those are the reference here: the fallback must produce
 /// exactly the unfused result (same tag, shape and bytes). Each case below
@@ -1078,4 +1012,43 @@ mod fused_guard_tests {
         nsl_tensor_free(b);
     }
 
+    /// Fused loops work in blocks, on several threads when there is enough to
+    /// do. Whatever the split, the bits are those of the separate ops.
+    #[test]
+    fn a_fused_chain_has_the_bits_of_its_separate_ops() {
+        for dtype in [DTYPE_F32, DTYPE_F64] {
+            for len in [1, FUSED_BLOCK as i64 + 3, 50_001] {
+                let a = filled(&[len], dtype, vals);
+                let b = filled(&[len], dtype, |i| vals(i + 3));
+                for op in FUSED_OP_ADD..=FUSED_OP_SILU {
+                    let chain = [op, FUSED_OP_ABS, FUSED_OP_TANH];
+                    let got = if is_fused_binary(op) { fused2(a, b, &chain) } else { fused1(a, &chain) };
+                    let want = fused_chain_unfused(a, is_fused_binary(op).then_some(b), &chain);
+                    assert!(contents(got) == contents(want), "op {op}, dtype {dtype}, {len} elements");
+                    nsl_tensor_free(got);
+                    nsl_tensor_free(want);
+                }
+                nsl_tensor_free(a);
+                nsl_tensor_free(b);
+            }
+        }
+    }
+
+    /// The f32 fast paths are unchanged: same-shape contiguous f32 operands
+    /// still run the fused loops.
+    #[test]
+    fn the_f32_fast_paths_still_fuse() {
+        let a = filled(&[6], DTYPE_F32, vals);
+        let b = filled(&[6], DTYPE_F32, |i| vals(i + 3));
+        let got = fused2(a, b, &[FUSED_OP_SUB, FUSED_OP_TANH]);
+        let (dtype, shape, bits) = contents(got);
+        assert_eq!((dtype, shape), (DTYPE_F32, vec![6]));
+        for (i, &g) in bits.iter().enumerate() {
+            let want = (vals(i) as f32 - vals(i + 3) as f32).tanh();
+            assert_eq!(f32::from_bits(g as u32), want, "element {i}");
+        }
+        for t in [got, a, b] {
+            nsl_tensor_free(t);
+        }
+    }
 }

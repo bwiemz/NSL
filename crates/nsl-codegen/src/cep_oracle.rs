@@ -263,16 +263,6 @@ pub struct CompilationProfile {
     pub wcet_us: f64,
 }
 
-impl CompilationProfile {
-    /// Peak arithmetic intensity across all layers.
-    pub fn peak_ai(&self) -> f64 {
-        self.per_layer
-            .iter()
-            .map(|l| l.arithmetic_intensity)
-            .fold(0.0_f64, f64::max)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Oracle
 // ---------------------------------------------------------------------------

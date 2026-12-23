@@ -49,25 +49,12 @@ impl PruneDelta {
         self
     }
 
-    /// Shrink the FFN width on a specific layer.
-    pub fn with_ffn(mut self, layer: u32, new_d_ff: u32) -> Self {
-        if let Some(d) = self.per_layer.iter_mut().find(|d| d.layer == layer) {
-            d.new_d_ff = Some(new_d_ff);
-        }
-        self
-    }
-
     /// Drop a whole layer.
     pub fn dropping(mut self, layer: u32) -> Self {
         if let Some(d) = self.per_layer.iter_mut().find(|d| d.layer == layer) {
             d.drop_layer = true;
         }
         self
-    }
-
-    /// Number of heads pruned across all layers.
-    pub fn total_pruned_heads(&self) -> u32 {
-        self.per_layer.iter().map(|d| d.pruned_heads.len() as u32).sum()
     }
 }
 
@@ -150,16 +137,6 @@ pub struct SearchAxes {
 }
 
 impl SearchAxes {
-    pub fn num_candidates(&self) -> usize {
-        self.d_model.len()
-            * self.n_layers.len()
-            * self.n_heads.len()
-            * self.n_kv_heads.len()
-            * self.d_ff.len()
-            * self.activation.len()
-            * self.norm.len()
-    }
-
     /// Enumerate all combinations as [`ModelSpec`]s.  Candidates are filtered
     /// by:
     ///   * `n_kv_heads` must divide `n_heads` evenly (GQA invariant)
@@ -261,19 +238,11 @@ mod tests {
     #[test]
     fn ffn_width_is_the_deltas() {
         let spec = base(); // head_dim 64
-        let delta = PruneDelta::for_spec(&spec).with_ffn(0, 32);
+        let mut delta = PruneDelta::for_spec(&spec);
+        delta.per_layer[0].new_d_ff = Some(32);
         let pruned = apply_delta(&spec, &delta);
         assert_eq!(pruned.d_ff[0], 32);
         assert_eq!(pruned.d_ff[1], 1024);
-    }
-
-    #[test]
-    fn delta_total_pruned_heads() {
-        let spec = base();
-        let delta = PruneDelta::for_spec(&spec)
-            .with_pruned_heads(0, vec![1, 2])
-            .with_pruned_heads(3, vec![7]);
-        assert_eq!(delta.total_pruned_heads(), 3);
     }
 
     #[test]
@@ -339,7 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn search_axes_candidate_count_matches_num_candidates_before_filter() {
+    fn search_axes_enumerate_every_combination() {
         let axes = SearchAxes {
             d_model: vec![512],
             n_layers: vec![4],
@@ -354,8 +323,7 @@ mod tests {
             batch: 1,
             dtype_bytes: 2, tied_lm_head: true,
         };
-        assert_eq!(axes.num_candidates(), 4); // 2 ffn × 2 activation
-        assert_eq!(axes.enumerate().len(), 4); // nothing filtered
+        assert_eq!(axes.enumerate().len(), 4); // 2 ffn × 2 activation, nothing filtered
     }
 
     #[test]

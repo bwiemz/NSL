@@ -530,14 +530,6 @@ pub fn sliced_weights_bytes(
     }
 }
 
-/// Serialise sliced entries to `path` (see [`sliced_weights_bytes`]).
-pub fn write_sliced_weights(
-    entries: &[WeightEntry],
-    path: &std::path::Path,
-) -> std::io::Result<()> {
-    crate::cep_weights::write_atomically(path, &sliced_weights_bytes(entries, path)?)
-}
-
 /// The bytes of a `.safetensors` file holding `entries`.
 pub fn serialize_safetensors(entries: &[WeightEntry]) -> std::io::Result<Vec<u8>> {
     use safetensors::tensor::TensorView;
@@ -969,8 +961,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let st = dir.path().join("o.safetensors");
         let nslm = dir.path().join("o.nslm");
-        write_sliced_weights(&out, &st).unwrap();
-        write_sliced_weights(&out, &nslm).unwrap();
+        for path in [&st, &nslm] {
+            std::fs::write(path, sliced_weights_bytes(&out, path).unwrap()).unwrap();
+        }
         let a = crate::cep_weights::load_weights(&st).unwrap();
         let b = crate::cep_weights::load_weights(&nslm).unwrap();
         // .nslm keeps the model's order; both hold identical bytes per name.

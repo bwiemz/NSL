@@ -285,6 +285,15 @@ pub static REGISTRY: &[EnvVar] = &[
         "Test knob: forces the stale-CPDT-precision-plan refusal so the moment-dtype staleness gate is testable; the build fails."
     ),
     var!(
+        "NSL_CPU_THREADS",
+        Int,
+        "a positive integer",
+        "the core count, at most 16",
+        Perf,
+        Runtime,
+        "Threads one large CPU kernel (matmul, activation, softmax) may use. Results are bit-identical for every value."
+    ),
+    var!(
         "NSL_CSHA_DUMP_GRADS",
         Bool,
         "any value except 0 or empty (var_os; all 3 sites)",

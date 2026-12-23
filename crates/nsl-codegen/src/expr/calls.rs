@@ -38,7 +38,6 @@ fn static_dim_value(dim: &nsl_semantic::types::Dim) -> Option<i64> {
     match dim {
         nsl_semantic::types::Dim::Concrete(value) => Some(*value),
         nsl_semantic::types::Dim::Named { size, .. } => static_dim_value(size),
-        nsl_semantic::types::Dim::Computed(expr) => expr.as_lit(),
         nsl_semantic::types::Dim::Symbolic(_)
         | nsl_semantic::types::Dim::Bounded { .. }
         | nsl_semantic::types::Dim::Wildcard => None,
