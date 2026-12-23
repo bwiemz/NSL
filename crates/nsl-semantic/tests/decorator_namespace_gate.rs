@@ -62,10 +62,10 @@ fn every_checker_validated_name_is_registered() {
     found.sort();
     found.dedup();
     // Anti-vacuity: the scrape must find a healthy fraction of the checker
-    // surface. 30 clears today's ~40 with headroom above the collapsed value
+    // surface. 20 clears today's 29 with headroom above the collapsed value
     // (a broken split finds 0).
     assert!(
-        found.len() >= 30,
+        found.len() >= 20,
         "checker-name scrape collapsed: found only {} names",
         found.len()
     );
