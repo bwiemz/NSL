@@ -182,6 +182,24 @@ fn structs_models_and_shapes() {
     );
 }
 
+/// The compiler opened the file `load_safetensors` names, so a program that
+/// writes the file first did not compile.
+#[test]
+fn a_program_loads_the_weights_it_saved() {
+    prints(
+        "round_trip",
+        "let weights = {scale: full([2], 1.5)}\nsave_safetensors(weights, \"saved.safetensors\")",
+        &[
+            ("let loaded = load_safetensors(\"saved.safetensors\")", ""),
+            ("print(loaded[\"scale\"])", "tensor([1.5, 1.5])"),
+        ],
+    );
+    let out = nsl("run", "missing", "let w = load_safetensors(\"missing.safetensors\")\nprint(\"loaded\")\n");
+    assert!(!out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("loaded"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing.safetensors"));
+}
+
 #[test]
 fn programs_without_a_meaning_are_refused() {
     let color = "enum Color:\n    Red\n    Green\nlet c = Color.Red\n";

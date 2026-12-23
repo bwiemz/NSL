@@ -2,10 +2,8 @@
 //!
 //! Extracted from main_inner; behavior is unchanged.
 
-use std::path::PathBuf;
 use std::process;
 
-use nsl_lexer::Interner;
 
 pub(crate) fn dispatch(args: crate::args::RunArgs) {
     let crate::args::RunArgs {
@@ -306,53 +304,8 @@ pub(crate) fn dispatch(args: crate::args::RunArgs) {
                 None
             };
 
-            // Phase 1 CPDT: AST-scan for load_safetensors(...) + @cpdt(weight_aware=...).
-            // Resolve the effective weight file via the four-case decision
-            // table from the Phase 1 spec §2.1 (identical to the build path).
-            // `nsl run` has no --standalone flag, so the build path's
-            // `!standalone` guard is always satisfied here.
-            let resolved_weight_file: Option<PathBuf> = {
-                let ast_source = std::fs::read_to_string(&file).unwrap_or_default();
-                let mut ast_interner = Interner::new();
-                let ast_file_id = nsl_errors::FileId(0);
-                let (ast_tokens, _) =
-                    nsl_lexer::tokenize(&ast_source, ast_file_id, &mut ast_interner);
-                let ast_parse = nsl_parser::parse(&ast_tokens, &mut ast_interner);
-                let ast_weight_ref =
-                    crate::ast_scan::find_ast_weight_ref(&ast_parse.module, &ast_interner);
-                let ast_weight_aware =
-                    crate::ast_scan::find_ast_cpdt_weight_aware(&ast_parse.module, &ast_interner);
-
-                match (&weights, &ast_weight_ref) {
-                    (Some(flag_path), Some(ast_path)) => {
-                        nsl_log::nsl_log!(WARN, "cli", 
-                            "warning: --weights {} overrides AST-declared load_safetensors({:?}).",
-                            flag_path.display(),
-                            ast_path.display(),
-                        );
-                        Some(flag_path.clone())
-                    }
-                    (Some(flag_path), None) => Some(flag_path.clone()),
-                    (None, Some(ast_path)) => Some(ast_path.clone()),
-                    (None, None) => {
-                        let cpdt_enabled = cpdt_mode != nsl_codegen::cpdt::CpdtMode::Off;
-                        let weight_aware = ast_weight_aware.unwrap_or(true);
-                        if cpdt_enabled && weight_aware {
-                            nsl_log::nsl_log!(ERROR, "cli", 
-                                "error: --cpdt {} requires weights. Resolve by ONE of:\n\
-                                 \n\
-                                 1. Add --weights <path.safetensors> to this invocation.\n\
-                                 2. Add `let w = load_safetensors(\"<path>\")` to your NSL source.\n\
-                                 3. Add `@cpdt(weight_aware=false)` to opt out of the weight-aware path\n\
-                                    (produces a CPDT plan without weight-derived tier assignments).",
-                                cpdt_mode.as_str(),
-                            );
-                            process::exit(1);
-                        }
-                        None
-                    }
-                }
-            };
+            let resolved_weight_file =
+                crate::ast_scan::resolve_weight_file(&file, weights.as_ref(), cpdt_mode, false);
 
             // Dev Tools Phase 4 Task 6: when --monitor is set, auto-detect
             // whether this program has a `train { }` block.  If so, enable

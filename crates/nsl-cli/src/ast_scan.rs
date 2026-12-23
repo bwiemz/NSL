@@ -1,4 +1,4 @@
-//! AST-scan helpers for the `nsl build` command.
+//! Which weight file `nsl build` and `nsl run` compile against.
 //!
 //! Walks a parsed [`Module`] to detect:
 //!
@@ -15,7 +15,7 @@
 //!
 //! Design: `docs/superpowers/specs/2026-04-21-cpdt-ast-autodetect-design.md`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use nsl_ast::block::{TrainBlock, TrainSection};
 use nsl_ast::decl::{Decorator, FnDef, ModelDef, ModelMember};
@@ -24,11 +24,61 @@ use nsl_ast::stmt::{Block, Stmt, StmtKind};
 use nsl_ast::Module;
 use nsl_lexer::Interner;
 
+/// The safetensors file whose values the compiler reads: `--weights`, or else
+/// the first file `source` names in a `load_safetensors("...")`.
+///
+/// A named file that does not exist is passed over unless CPDT needs it: the
+/// program may be the one that writes it, and loading it is checked when the
+/// program runs. `standalone` has its own error for missing weights.
+pub fn resolve_weight_file(
+    source: &Path,
+    flag: Option<&PathBuf>,
+    cpdt: nsl_codegen::cpdt::CpdtMode,
+    standalone: bool,
+) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(source).unwrap_or_default();
+    let mut interner = Interner::new();
+    let (tokens, _) = nsl_lexer::tokenize(&text, nsl_errors::FileId(0), &mut interner);
+    let module = nsl_parser::parse(&tokens, &mut interner).module;
+    let needed = cpdt != nsl_codegen::cpdt::CpdtMode::Off
+        && find_ast_cpdt_weight_aware(&module, &interner).unwrap_or(true);
+
+    match (flag, find_ast_weight_ref(&module, &interner)) {
+        (Some(flag), named) => {
+            if let Some(named) = named {
+                nsl_log::nsl_log!(WARN, "cli",
+                    "warning: --weights {} overrides AST-declared load_safetensors({:?}).",
+                    flag.display(),
+                    named.display(),
+                );
+            }
+            Some(flag.clone())
+        }
+        (None, Some(named)) if needed || named.exists() => Some(named),
+        (None, Some(_)) => None,
+        (None, None) => {
+            if needed && !standalone {
+                nsl_log::nsl_log!(ERROR, "cli",
+                    "error: --cpdt {} requires weights. Resolve by ONE of:\n\
+                     \n\
+                     1. Add --weights <path.safetensors> to this invocation.\n\
+                     2. Add `let w = load_safetensors(\"<path>\")` to your NSL source.\n\
+                     3. Add `@cpdt(weight_aware=false)` to opt out of the weight-aware path\n\
+                        (produces a CPDT plan without weight-derived tier assignments).",
+                    cpdt.as_str(),
+                );
+                std::process::exit(1);
+            }
+            None
+        }
+    }
+}
+
 /// Find the first `load_safetensors(<string_literal>, ...)` call anywhere
 /// in `module` and return the string-literal's value as a `PathBuf`.
 /// Returns `None` when no such call exists, when the first argument
 /// isn't a string literal, or when the callee isn't a bare identifier.
-pub fn find_ast_weight_ref(module: &Module, interner: &Interner) -> Option<PathBuf> {
+fn find_ast_weight_ref(module: &Module, interner: &Interner) -> Option<PathBuf> {
     for stmt in &module.stmts {
         if let Some(p) = scan_stmt_for_weight_ref(stmt, interner) {
             return Some(p);
@@ -41,7 +91,7 @@ pub fn find_ast_weight_ref(module: &Module, interner: &Interner) -> Option<PathB
 /// Returns `None` when no `@cpdt` decorator exists or when the `weight_aware`
 /// kwarg is absent. Callers treat `None` as "default" (which is `true` per
 /// the semantic pass' `CpdtConfig::weight_aware` default).
-pub fn find_ast_cpdt_weight_aware(module: &Module, interner: &Interner) -> Option<bool> {
+fn find_ast_cpdt_weight_aware(module: &Module, interner: &Interner) -> Option<bool> {
     for stmt in &module.stmts {
         if let Some(b) = scan_stmt_for_cpdt_weight_aware(stmt, interner) {
             return Some(b);

@@ -2236,7 +2236,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
     - a function defined in a block changed the type of an outer function or builtin of the same name for the rest of the file;
     - a program with only definitions did not link. It now runs its `fn main()` if it has one, and `main` can be called like any function;
     - a program with an import and a function named `write`, `malloc` or the like replaced the C library's, and exited without a word. The entry module's functions are local symbols now;
-    - strings are indexed, sliced and measured in characters. `s[i]` could split one.
+    - strings are indexed, sliced and measured in characters. `s[i]` could split one;
+    - a program that saves a file and loads it back (`load_safetensors("out.safetensors")`) did not compile until the file existed. The compiler reads a named file for its values only if it is there; `--cpdt` still requires it.
   - Refused at compile time, where the result had no meaning: mixed element types, swapped or missing struct fields, `x /= 2` on an int, ordering two tensors or two lists, `is`, a non-tensor passed to a parameter without a type, too many arguments to such a function.
   - New: `%=` and `//=`, chained comparisons (`0 < x <= 1`), `_` as a throwaway name, `print` with several values, `map`/`filter` over any element type without annotating the lambda, lambda parameters typed by the function they are passed to, `##` comments after code.
   - A `for` over a range counts instead of building a list, and dicts keep insertion order. A loop of 100M iterations: 0.74 s and 765 MB before, 0.07 s and 13 MB after (4-core cloud VM).
