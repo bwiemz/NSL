@@ -8,6 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+<!-- Codebase audit (2026-12-22): the native link step. -->
+- **`nsl build` is 2-7x faster and its programs are 20-30x smaller on Linux.**
+  - Why: nearly all of `nsl build`'s time is the link. It copied the whole runtime archive, debug info included, into every program.
+  - The link now drops the sections a program does not reach and the archive's debug info. Symbol names stay, so backtraces and profilers read as before. macOS passes the equivalent flags; Windows is unchanged.
+  - Linux programs are linked at a fixed address. Cranelift emits absolute addresses, so each position-independent build carried text relocations and printed `warning: creating DT_TEXTREL in a PIE`.
+  - `lld` is used when `ld.lld` is on the `PATH`. If it is missing or fails, the default linker runs and reports its own errors.
+  - `-lssl -lcrypto` are gone: TLS is rustls, compiled into the runtime. A machine without the OpenSSL development package can now link.
+
+    | `hello.nsl`, release toolchain | before | GNU ld | lld |
+    |---|---:|---:|---:|
+    | `nsl build` | 640 ms | 300 ms | 92 ms |
+    | program size | 25.5 MB | 0.80 MB | 1.32 MB |
+
 <!-- FP8 phase 3 (2026-11-30): each value the MXFP8 GEMMs read is quantized once. -->
 - **MXFP8 GEMMs quantize each value once: 1.035x at Coder-1B and Coder-500M.**
   - Why: under `gemm_dtype="mxfp8"`, every GEMM quantized its own operands. At 1B that cost 92.8 ms of a 774 ms update, with the quantizers already at DRAM bandwidth (780-900 GB/s), so only fewer reads could save time. Several readers re-quantized the same value:
