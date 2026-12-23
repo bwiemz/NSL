@@ -2238,6 +2238,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Codebase audit (2026-12): programs the language had left behind. -->
+- **Eight example, test and benchmark programs compile again, and a test keeps every program in the repository compiling.**
+  - They still used `tape_start()`, an integer `dropout` flag, or `GroupedQueryAttention.forward` without its `training` argument. Nothing compiled them, so nobody noticed.
+  - `tests/m17b_gpu_backward_test.nsl` now compares each GPU gradient with the CPU's. It used to print PASS without checking anything.
+  - `benchmarks/bench_optimal_config.nsl` is now `models/coder50m/bench_optimal_config.nsl`, next to the model it imports.
+  - `crates/nsl-cli/tests/programs_compile_gate.rs` compiles everything in `examples/`, `tests/`, `benchmarks/` and `models/`. It lists the 17 programs written to be refused.
+
 <!-- Codebase audit (2026-12): the runtime half. -->
 - **`nsl run --trace-ops` records a trace again, and `nsl debug` reads it.** Nothing started the recorder, so a traced run recorded nothing, wrote no file and never warned.
   - A traced run now writes `trace.nsltrace` when the program ends, and warns at the first operation whose output is NaN or infinite. What follows is mostly its consequence, so it is not repeated.
@@ -4685,6 +4692,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   fields.
 
 ### Removed
+
+<!-- Codebase audit (2026-12): what the calibration harness left in the runtime. -->
+- **The runtime half of the calibration harness.** `nsl_calib_write_sidecar`, the four `nsl_calibration_*` functions, and the two file formats in `nsl_abi::wire` that only they used. Nothing has called them since the harness was removed. The `base64` dependency of `nsl-runtime` goes with them.
 
 <!-- Codebase audit (2026-12): the runtime half. -->
 - **Runtime functions that nothing could call: about 15,700 lines of `nsl-runtime` and 91 rows of the runtime ABI (702 to 611).**

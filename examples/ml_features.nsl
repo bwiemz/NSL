@@ -1,25 +1,30 @@
-# Test ML-specific features
+# A tour of the language features that ML code uses.
 
-import math
-from collections import {OrderedDict, defaultdict}
+from nsl.nn.layers import Linear
 
-# Tensor type
-let weights: Tensor < [768, 3072], fp16, cuda > = zeros([768, 3072])
+# Typed tensors: shape and dtype
+let weights: Tensor<[8, 32], f32> = zeros([8, 32])
 
-# Model definition
-model MLP(in_features: int, out_features: int):
+# A model with parameters
+model FeedForward(in_features: int, out_features: int):
     linear1: Linear = Linear(in_features, out_features * 4)
     linear2: Linear = Linear(out_features * 4, out_features)
 
-    fn forward(self, x: Tensor < [B, in_features], fp16 > ) -> Tensor < [B, out_features], fp16 > :
-        let h = self.linear1(x) |> relu
-        return self.linear2(h)
+    fn forward(self, x: Tensor) -> Tensor:
+        let h = self.linear1.forward(x) |> relu
+        return self.linear2.forward(h)
 
-# Struct with generics
+let ffn = FeedForward(8, 4)
+print(ffn.forward(ones([2, 8])).shape)
+
+# Struct
 struct Config:
     hidden_size: int
     num_heads: int
     dropout: float
+
+let config = Config(hidden_size=768, num_heads=12, dropout=0.1)
+print(config.hidden_size // config.num_heads)
 
 # Enum
 enum Activation:
@@ -28,14 +33,16 @@ enum Activation:
     SiLU
 
 # Pattern matching
-fn activate(x: Tensor < [_], fp32 > , act: Activation) -> Tensor < [_], fp32 > :
+fn activate(x: Tensor, act: Activation) -> Tensor:
     match act:
-        case ReLU:
+        case Activation.ReLU:
             return relu(x)
-        case GELU:
+        case Activation.GELU:
             return gelu(x)
-        case SiLU:
+        case Activation.SiLU:
             return silu(x)
+
+print(activate(ones([2]) * -1.0, Activation.ReLU))
 
 # While loop
 let i = 0
@@ -44,12 +51,14 @@ while i < 10:
 
 # List comprehension
 let squares = [x ** 2 for x in range(10)]
+print(squares)
 
 # Lambda
-let double = |x| x * 2
+let double = |x: int| x * 2
 
 # Nested function calls
 fn add(a: int, b: int) -> int:
     return a + b
 
-let result = double(add(1, 2))
+print(double(add(1, 2)))
+print(sqrt(16.0))
