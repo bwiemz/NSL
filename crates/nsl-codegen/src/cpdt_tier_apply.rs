@@ -24,26 +24,6 @@ pub enum OptimPrecision {
     Int8,
 }
 
-impl OptimPrecision {
-    /// Bytes per element of the format the tier NAMES. Not what is stored:
-    /// see `cpdt_precision_exec::stored_moment_bytes`, which the plan's
-    /// byte totals use.
-    pub fn bytes(self) -> u32 {
-        match self {
-            OptimPrecision::Fp32 => 4,
-            OptimPrecision::Fp16 => 2,
-            OptimPrecision::Int8 => 1,
-        }
-    }
-    pub fn as_str(self) -> &'static str {
-        match self {
-            OptimPrecision::Fp32 => "fp32",
-            OptimPrecision::Fp16 => "fp16",
-            OptimPrecision::Int8 => "int8",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Tier {
     High,
@@ -61,19 +41,7 @@ impl Tier {
             Tier::VeryLow => (OptimPrecision::Int8, OptimPrecision::Int8),
         }
     }
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Tier::High => "high",
-            Tier::Medium => "medium",
-            Tier::Low => "low",
-            Tier::VeryLow => "very_low",
-        }
-    }
 }
-
-/// Back-compat alias for the old `SensitivityTier` name. Downstream callers
-/// that haven't migrated to `Tier` yet keep compiling.
-pub type SensitivityTier = Tier;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ParamPrecision {

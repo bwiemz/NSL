@@ -82,27 +82,6 @@ pub fn emit_lora_register_pool(ptx: &mut String, b: &LoraRegisterBudget) {
     ptx.push_str("    .reg .pred %p_k_v0, %p_k_v1, %p_load0, %p_load1;\n");
 }
 
-/// Emit the WRGA output-tile coord computation:
-///   %row_base = bid_x * 16
-///   %col_base = bid_y * 8
-///   %m_real = min(m - row_base, 16)   // for tail-predication in store
-///   %n_real = min(n - col_base, 8)    // for tail-predication in store
-///
-/// Compile-time version: m and n are baked in as immediate constants.
-/// Used only when the batch dimension is known at codegen time.
-pub fn emit_lora_output_tile_coords(ptx: &mut String, m: u32, n: u32) {
-    ptx.push_str("    // WRGA output tile coords\n");
-    ptx.push_str("    shl.b32 %row_base, %bid_x, 4;\n");
-    ptx.push_str("    shl.b32 %col_base, %bid_y, 3;\n");
-    // Compute m_real = min(m - row_base, 16) and n_real = min(n - col_base, 8).
-    ptx.push_str(&format!("    mov.u32 %r0, {};\n", m));
-    ptx.push_str("    sub.u32 %r0, %r0, %row_base;\n");
-    ptx.push_str("    min.u32 %m_real, %r0, 16;\n");
-    ptx.push_str(&format!("    mov.u32 %r1, {};\n", n));
-    ptx.push_str("    sub.u32 %r1, %r1, %col_base;\n");
-    ptx.push_str("    min.u32 %n_real, %r1, 8;\n");
-}
-
 /// Dynamic version of `emit_lora_output_tile_coords` that reads m and n
 /// from the runtime kernel parameters `%m_param` and `%n_param` instead
 /// of baking in compile-time constants.  This is required because the
@@ -704,28 +683,6 @@ pub fn emit_ia3_store_output(ptx: &mut String, n: u32) {
     emit_lora_store_output(ptx, n);
 }
 
-/// Emit a PTX fp32 sigmoid approximation using the hardware approx units.
-///
-/// Produces `output = 1 / (1 + exp(-input))` as 4 PTX instructions:
-///   mul.f32  %sig_tmp, <input>, 0fBFB8AA3B;   // * -log2(e) = -1.4426950408
-///   ex2.approx.f32 %sig_tmp, %sig_tmp;         // e^(-input)
-///   add.f32  %sig_tmp, %sig_tmp, 0f3F800000;   // + 1.0
-///   rcp.approx.f32 <output>, %sig_tmp;         // sigmoid(input)
-///
-/// Hex constants:
-///   0fBFB8AA3B = -log2(e) as f32 (sign=1, exp=0x7F, mantissa=0x38AA3B).
-///     DO NOT use 0f3FB8AA3B (= +log2(e), silently computes sigmoid(-input))
-///     DO NOT use 0f3FBE2FB9 (= +1.486, historical bad spec-draft value).
-///   0f3F800000 = 1.0 as f32.
-///
-/// Requires: the caller has declared `%sig_tmp` as `.reg .f32` in the
-/// kernel's register pool.  For GatedLoRA, this is declared in the
-/// `emit_fused_adapter_kernel_body`'s PerColumnSigmoid register block
-/// (added in Task 4.1).
-pub fn emit_sigmoid_approx_fused(ptx: &mut String, input: &str, output: &str) {
-    emit_sigmoid_approx_fused_maybe_guarded(ptx, input, output, None);
-}
-
 /// Predicate-guarded variant used by the runtime K-loop's LastKIter emission:
 /// each instruction is prefixed with `@<guard>` so the sigmoid math runs only
 /// on the last K iteration. Pass `None` to emit unguarded (identical to
@@ -749,32 +706,6 @@ pub fn emit_sigmoid_approx_fused_maybe_guarded(
     ptx.push_str(&format!(
         "    {g}rcp.approx.f32 {output}, %sig_tmp;\n"
     ));
-}
-
-/// Emit a per-thread gate load for the GatedLoRA fused kernel.
-///
-/// Each thread owns exactly 2 output columns in the m16n8k16 D-fragment
-/// (cols `col_base_in_tile + 0` and `+1`, where `col_base_in_tile = (tid%4)*2`).
-/// This helper emits the address arithmetic + 2 `ld.global.f32` calls to
-/// load those 2 gate values into `%gate0` and `%gate1`.
-///
-/// Requires (caller must have declared / initialized before this call):
-///   %rd_gate      — loaded from .param .u64 gate_ptr at prolog
-///   %col_base     — output-tile column base (from emit_lora_output_tile_coords_dynamic)
-///   %r5           — col_base_in_tile = (tid%4)*2 (computed by emit_matmul_mma_lane_init OR
-///                    by the store preamble; caller must ensure a setter has run first)
-///   %r_gate       — declared .reg .u32
-///   %rd_gate_addr — declared .reg .u64
-///   %gate0, %gate1 — declared .reg .f32
-///
-/// Warp-broadcast alternative explicitly avoided: would 4× HBM gate
-/// traffic for no benefit since each thread consumes only 2 of 8 columns.
-/// See invariant #13 in project_wrga_fused_ptx_rewrite.md.
-///
-/// TODO(gate-dtype): the `shl.b32 %r_gate, %r_gate, 2` assumes f32 gate.
-/// If gate dtype ever narrows to f16, shift constant becomes 1.
-pub fn emit_gate_load_per_thread(ptx: &mut String) {
-    emit_gate_load_per_thread_maybe_guarded(ptx, None);
 }
 
 /// Predicate-guarded variant used by the runtime K-loop's LastKIter emission.
@@ -850,43 +781,7 @@ pub fn emit_gatedlora_fold(ptx: &mut String) {
 }
 
 #[cfg(test)]
-mod sigmoid_tests {
-    use super::emit_sigmoid_approx_fused;
-
-    #[test]
-    fn emit_sigmoid_approx_fused_has_correct_log2e_constant() {
-        let mut ptx = String::new();
-        emit_sigmoid_approx_fused(&mut ptx, "%in", "%out");
-
-        // Critical: the mul line must use the NEGATIVE log2(e) constant.
-        let mul_line = ptx.lines()
-            .find(|l| l.contains("mul.f32") && l.contains("%sig_tmp"))
-            .expect("expected mul.f32 %sig_tmp line in emission");
-        assert!(
-            mul_line.contains("0fBFB8AA3B"),
-            "mul line must use -log2(e) = 0fBFB8AA3B; got: {mul_line}"
-        );
-
-        // Belt-and-suspenders: reject the historical bad value.
-        assert!(
-            !ptx.contains("0f3FBE2FB9"),
-            "regression to spec-draft bad positive constant 0f3FBE2FB9:\n{ptx}"
-        );
-
-        // Also reject the sign-flipped case (would silently compute sigmoid(-x)).
-        assert!(
-            !ptx.contains("mul.f32  %sig_tmp, %in, 0f3FB8AA3B"),
-            "sign-flipped +log2(e) constant detected; would compute sigmoid(-input):\n{ptx}"
-        );
-
-        // Structural: exactly one ex2.approx and one rcp.approx.
-        assert_eq!(ptx.matches("ex2.approx.f32").count(), 1);
-        assert_eq!(ptx.matches("rcp.approx.f32").count(), 1);
-        assert!(ptx.contains("0f3F800000"), "missing +1.0 constant");
-        assert!(ptx.contains("%in"), "missing input register reference");
-        assert!(ptx.contains("%out"), "missing output register reference");
-    }
-
+mod gated_fold_tests {
     #[test]
     fn emit_gatedlora_fold_masks_correctly_per_column() {
         use super::emit_gatedlora_fold;
@@ -937,38 +832,6 @@ mod sigmoid_tests {
         assert_eq!(
             ptx.matches("mul.f32      %fold_tmp, %fold_tmp, %scale_reg").count(), 4,
             "expected 4 scale multiplications; got:\n{ptx}"
-        );
-    }
-
-    #[test]
-    fn emit_gate_load_per_thread_emits_two_f32_loads_with_correct_stride() {
-        use super::emit_gate_load_per_thread;
-        let mut ptx = String::new();
-        emit_gate_load_per_thread(&mut ptx);
-
-        // Exactly 2 ld.global.f32 — one per gate value.
-        assert_eq!(
-            ptx.matches("ld.global.f32").count(),
-            2,
-            "expected 2 per-thread gate loads; got:\n{ptx}"
-        );
-
-        // Byte-stride must be 4 (f32); catches gate-dtype regression.
-        assert!(
-            ptx.contains("shl.b32  %r_gate, %r_gate, 2"),
-            "gate offset must shift-left by 2 (f32 stride); got:\n{ptx}"
-        );
-
-        // Second load at offset +4 (second gate value).
-        assert!(
-            ptx.contains("ld.global.f32 %gate1, [%rd_gate_addr + 4]"),
-            "second gate load missing or wrong offset:\n{ptx}"
-        );
-
-        // Base pointer summation.
-        assert!(
-            ptx.contains("add.u64  %rd_gate_addr, %rd_gate, %rd_gate_addr"),
-            "gate address must sum base + offset:\n{ptx}"
         );
     }
 }

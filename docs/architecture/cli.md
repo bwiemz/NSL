@@ -176,8 +176,7 @@ refusal text, the override, a matching pin, malformed pins and `--version`.
 On unix it also runs a real handover to a stub toolchain that echoes its argv
 and environment, and checks the self-exec guard. Gates that build the pinned
 production recipes on the toolchain under test pass `--ignore-toolchain-pin`:
-`pretrain_prod_agreement_gate.rs`, `fused_ew_prod_recipe_gate.rs` and
-`calibration_flag_validation.rs`.
+`pretrain_prod_agreement_gate.rs` and `fused_ew_prod_recipe_gate.rs`.
 
 ## The flag contract
 

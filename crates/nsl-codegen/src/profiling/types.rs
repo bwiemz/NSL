@@ -65,16 +65,6 @@ impl Recommendation {
             severity: Severity::Info,
         }
     }
-
-    pub fn fusion_strongly_recommended(kernels_saved: usize) -> Self {
-        Recommendation {
-            code: "R03".to_string(),
-            message: format!(
-                "Fusion strongly recommended: ~{kernels_saved} kernel launches saved."
-            ),
-            severity: Severity::Warn,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

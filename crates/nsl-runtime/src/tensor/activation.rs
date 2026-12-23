@@ -6,476 +6,235 @@ use std::sync::atomic::Ordering;
 
 use crate::autodiff;
 use crate::memory::checked_alloc;
+use crate::par::{self, Shared};
 
 use super::{nsl_tensor_contiguous, nsl_tensor_free, NslTensor};
 
-// === Element-wise math ops ===
+// === Elementwise loops ===
 
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_tensor_exp(tensor_ptr: i64) -> i64 {
-    {
-        let ta = NslTensor::from_ptr_ref(tensor_ptr);
-        if ta.device > 0 {
-            #[cfg(feature = "cuda")]
-            {
-                if ta.can_mutate_inplace_gpu() {
-                    crate::cuda::gpu_elementwise_unary_inplace(tensor_ptr, crate::cuda::kernels::exp_f32_ptx(), "nsl_exp_f32\0");
-                    ta.refcount.fetch_add(1, Ordering::SeqCst);
-                    super::fbip_record_reuse();
-                    return tensor_ptr;
-                }
-                let result = crate::cuda::gpu_elementwise_unary(tensor_ptr, crate::cuda::kernels::exp_f32_ptx(), "nsl_exp_f32\0");
-                // Tape record on the GPU arm (see nsl_tensor_add in arithmetic.rs).
-                if autodiff::is_recording() {
-                    NslTensor::from_ptr(result).refcount.fetch_add(1, Ordering::SeqCst);
-                    autodiff::maybe_record(autodiff::TapeOp::Exp {
-                        a: tensor_ptr, out: result, saved_out: result,
-                    });
-                }
-                return result;
+/// Rough cost of one element in ns, which decides when threads are worth it.
+const CHEAP: usize = 1;
+/// The same for a function that calls `exp`, `ln` or `tanh`.
+const LIBM: usize = 10;
+
+/// A new tensor with the last operand's shape and dtype. Each element is
+/// computed from the operands' elements at the same position. The operands
+/// have the same shape and the same dtype, f32 or f64; views are fine.
+///
+/// The ops should own what they use (`move`). Each thread works on local
+/// copies of them and of the pointers, so that the compiler can keep all of
+/// it in registers and vectorise the loop.
+fn map_new<const N: usize>(
+    operands: [i64; N],
+    ns: usize,
+    f32_op: impl Fn([f32; N]) -> f32 + Sync + Copy,
+    f64_op: impl Fn([f64; N]) -> f64 + Sync + Copy,
+) -> i64 {
+    let rows = operands.map(|p| nsl_tensor_contiguous(p));
+    let like = NslTensor::from_ptr_ref(rows[N - 1]);
+    let len = like.len as usize;
+    let data = if like.dtype == super::DTYPE_F32 {
+        let src = rows.map(|p| Shared(NslTensor::from_ptr_ref(p).data_f32()));
+        let dst = Shared(checked_alloc(len * std::mem::size_of::<f32>()) as *mut f32);
+        // SAFETY: every buffer has `len` elements and each `i` is written once.
+        par::split(len, ns, |r| {
+            let (src, dst, op) = (src, dst, f32_op);
+            for i in r {
+                unsafe { *dst.at(i) = op(src.map(|p| *p.at(i))) };
             }
-            #[cfg(not(feature = "cuda"))]
-            { crate::fatal::cuda_not_compiled(); }
-        }
-    }
-    // FBIP: mutate in-place when uniquely owned (CPU)
-    {
-        let t = NslTensor::from_ptr(tensor_ptr);
-        // The in-place loops below write f32 or f64 elements; any other
-        // dtype takes the allocating path, whose typed accessors refuse it.
-        if t.can_mutate_inplace() && matches!(t.dtype, super::DTYPE_F32 | super::DTYPE_F64) {
-            let len = t.len as usize;
-            if t.dtype == 1 {
-                let d = t.data as *mut f32;
-                for i in 0..len { unsafe { *d.add(i) = (*d.add(i)).exp() }; }
-            } else {
-                let d = t.data as *mut f64;
-                for i in 0..len { unsafe { *d.add(i) = (*d.add(i)).exp() }; }
-            }
-            t.refcount.fetch_add(1, Ordering::SeqCst);
-            super::fbip_record_reuse();
-            return tensor_ptr;
-        }
-    }
-    super::fbip_record_alloc();
-    let a_c = nsl_tensor_contiguous(tensor_ptr);
-    let a = NslTensor::from_ptr(a_c);
-    let len = a.len;
-    let ndim = a.ndim;
-    let shape = NslTensor::copy_shape(a.shape, ndim);
-    let strides = NslTensor::compute_strides(shape, ndim);
-
-    let data: *mut c_void = if a.dtype == 1 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        for i in 0..len as usize {
-            unsafe { *buf.add(i) = (*a.data_f32().add(i)).exp() };
-        }
-        buf as *mut c_void
-    } else {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
-        for i in 0..len as usize {
-            unsafe { *buf.add(i) = (*a.data_f64().add(i)).exp() };
-        }
-        buf as *mut c_void
-    };
-
-    let result = Box::new(NslTensor::new(
-        data,
-        shape,
-        strides,
-        ndim,
-        len,
-        a.device,
-        a.dtype,
-        1,
-        0,
-    ));
-    let result = NslTensor::publish(result);
-    nsl_tensor_free(a_c);
-    if autodiff::is_recording() {
-        NslTensor::from_ptr(result).refcount.fetch_add(1, Ordering::SeqCst);
-        autodiff::maybe_record(autodiff::TapeOp::Exp {
-            a: tensor_ptr, out: result, saved_out: result,
         });
+        dst.0 as *mut c_void
+    } else {
+        let src = rows.map(|p| Shared(NslTensor::from_ptr_ref(p).data_f64()));
+        let dst = Shared(checked_alloc(len * std::mem::size_of::<f64>()) as *mut f64);
+        // SAFETY: as above.
+        par::split(len, ns, |r| {
+            let (src, dst, op) = (src, dst, f64_op);
+            for i in r {
+                unsafe { *dst.at(i) = op(src.map(|p| *p.at(i))) };
+            }
+        });
+        dst.0 as *mut c_void
+    };
+    let shape = NslTensor::copy_shape(like.shape, like.ndim);
+    let strides = NslTensor::compute_strides(shape, like.ndim);
+    let out = NslTensor::publish(Box::new(NslTensor::new(
+        data, shape, strides, like.ndim, like.len, like.device, like.dtype, 1, 0,
+    )));
+    for p in rows {
+        nsl_tensor_free(p);
     }
-    #[cfg(feature = "interop")]
-    if crate::trace::is_tracing() {
-        let rt = NslTensor::from_ptr(result);
-        let shape: Vec<i64> = (0..rt.ndim as usize).map(|d| unsafe { *rt.shape.add(d) }).collect();
-        crate::trace::record_op(crate::trace::OpType::Exp, vec![tensor_ptr], result, shape, rt.dtype, vec![]);
-    }
-    result
+    out
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_tensor_log(tensor_ptr: i64) -> i64 {
-    {
-        let ta = NslTensor::from_ptr_ref(tensor_ptr);
-        if ta.device > 0 {
-            #[cfg(feature = "cuda")]
-            {
-                if ta.can_mutate_inplace_gpu() {
-                    crate::cuda::gpu_elementwise_unary_inplace(tensor_ptr, crate::cuda::kernels::log_f32_ptx(), "nsl_log_f32\0");
-                    ta.refcount.fetch_add(1, Ordering::SeqCst);
-                    super::fbip_record_reuse();
-                    return tensor_ptr;
-                }
-                let result = crate::cuda::gpu_elementwise_unary(tensor_ptr, crate::cuda::kernels::log_f32_ptx(), "nsl_log_f32\0");
-                // Tape record on the GPU arm (see nsl_tensor_add in arithmetic.rs).
-                if autodiff::is_recording() {
-                    NslTensor::from_ptr(tensor_ptr).refcount.fetch_add(1, Ordering::SeqCst);
-                    autodiff::maybe_record(autodiff::TapeOp::Log {
-                        a: tensor_ptr, out: result, saved_a: tensor_ptr,
-                    });
-                }
-                return result;
+/// Replaces every element of an f32 or f64 host tensor.
+fn map_in_place(
+    t: &NslTensor,
+    ns: usize,
+    f32_op: impl Fn(f32) -> f32 + Sync + Copy,
+    f64_op: impl Fn(f64) -> f64 + Sync + Copy,
+) {
+    let len = t.len as usize;
+    // SAFETY: the buffer has `len` elements and each `i` is read and written
+    // by one thread.
+    if t.dtype == super::DTYPE_F32 {
+        let d = Shared(t.data_f32());
+        par::split(len, ns, |r| {
+            let (d, op) = (d, f32_op);
+            for i in r {
+                unsafe { *d.at(i) = op(*d.at(i)) };
             }
-            #[cfg(not(feature = "cuda"))]
-            { crate::fatal::cuda_not_compiled(); }
-        }
-    }
-    // FBIP: mutate in-place when uniquely owned (CPU)
-    {
-        let t = NslTensor::from_ptr(tensor_ptr);
-        // The in-place loops below write f32 or f64 elements; any other
-        // dtype takes the allocating path, whose typed accessors refuse it.
-        if t.can_mutate_inplace() && matches!(t.dtype, super::DTYPE_F32 | super::DTYPE_F64) {
-            let len = t.len as usize;
-            if t.dtype == 1 {
-                let d = t.data as *mut f32;
-                for i in 0..len { unsafe { *d.add(i) = (*d.add(i)).ln() }; }
-            } else {
-                let d = t.data as *mut f64;
-                for i in 0..len { unsafe { *d.add(i) = (*d.add(i)).ln() }; }
-            }
-            t.refcount.fetch_add(1, Ordering::SeqCst);
-            super::fbip_record_reuse();
-            return tensor_ptr;
-        }
-    }
-    super::fbip_record_alloc();
-    let a_c = nsl_tensor_contiguous(tensor_ptr);
-    let a = NslTensor::from_ptr(a_c);
-    let len = a.len;
-    let ndim = a.ndim;
-    let shape = NslTensor::copy_shape(a.shape, ndim);
-    let strides = NslTensor::compute_strides(shape, ndim);
-
-    let data: *mut c_void = if a.dtype == 1 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        for i in 0..len as usize {
-            unsafe { *buf.add(i) = (*a.data_f32().add(i)).ln() };
-        }
-        buf as *mut c_void
+        });
     } else {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
-        for i in 0..len as usize {
-            unsafe { *buf.add(i) = (*a.data_f64().add(i)).ln() };
-        }
-        buf as *mut c_void
-    };
-
-    let result = Box::new(NslTensor::new(
-        data,
-        shape,
-        strides,
-        ndim,
-        len,
-        a.device,
-        a.dtype,
-        1,
-        0,
-    ));
-    let result = NslTensor::publish(result);
-    nsl_tensor_free(a_c);
-    if autodiff::is_recording() {
-        NslTensor::from_ptr(tensor_ptr).refcount.fetch_add(1, Ordering::SeqCst);
-        autodiff::maybe_record(autodiff::TapeOp::Log {
-            a: tensor_ptr, out: result, saved_a: tensor_ptr,
+        let d = Shared(t.data_f64());
+        par::split(len, ns, |r| {
+            let (d, op) = (d, f64_op);
+            for i in r {
+                unsafe { *d.at(i) = op(*d.at(i)) };
+            }
         });
     }
-    #[cfg(feature = "interop")]
-    if crate::trace::is_tracing() {
-        let rt = NslTensor::from_ptr(result);
-        let shape: Vec<i64> = (0..rt.ndim as usize).map(|d| unsafe { *rt.shape.add(d) }).collect();
-        crate::trace::record_op(crate::trace::OpType::Log, vec![tensor_ptr], result, shape, rt.dtype, vec![]);
-    }
-    result
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_tensor_sqrt(tensor_ptr: i64) -> i64 {
-    {
-        let ta = NslTensor::from_ptr_ref(tensor_ptr);
-        if ta.device > 0 {
-            #[cfg(feature = "cuda")]
-            {
-                if ta.can_mutate_inplace_gpu() {
-                    crate::cuda::gpu_elementwise_unary_inplace(tensor_ptr, crate::cuda::kernels::sqrt_f32_ptx(), "nsl_sqrt_f32\0");
-                    ta.refcount.fetch_add(1, Ordering::SeqCst);
-                    super::fbip_record_reuse();
-                    return tensor_ptr;
-                }
-                let result = crate::cuda::gpu_elementwise_unary(tensor_ptr, crate::cuda::kernels::sqrt_f32_ptx(), "nsl_sqrt_f32\0");
-                // Tape record on the GPU arm (see nsl_tensor_add in arithmetic.rs).
-                if autodiff::is_recording() {
-                    NslTensor::from_ptr(result).refcount.fetch_add(1, Ordering::SeqCst);
-                    autodiff::maybe_record(autodiff::TapeOp::Sqrt {
-                        a: tensor_ptr, out: result, saved_out: result,
-                    });
-                }
-                return result;
-            }
-            #[cfg(not(feature = "cuda"))]
-            { crate::fatal::cuda_not_compiled(); }
-        }
-    }
-    // FBIP: mutate in-place when uniquely owned (CPU)
-    {
-        let t = NslTensor::from_ptr(tensor_ptr);
-        // The in-place loops below write f32 or f64 elements; any other
-        // dtype takes the allocating path, whose typed accessors refuse it.
-        if t.can_mutate_inplace() && matches!(t.dtype, super::DTYPE_F32 | super::DTYPE_F64) {
-            let len = t.len as usize;
-            if t.dtype == 1 {
-                let d = t.data as *mut f32;
-                for i in 0..len { unsafe { *d.add(i) = (*d.add(i)).sqrt() }; }
-            } else {
-                let d = t.data as *mut f64;
-                for i in 0..len { unsafe { *d.add(i) = (*d.add(i)).sqrt() }; }
-            }
-            t.refcount.fetch_add(1, Ordering::SeqCst);
-            super::fbip_record_reuse();
-            return tensor_ptr;
-        }
-    }
-    super::fbip_record_alloc();
-    let a_c = nsl_tensor_contiguous(tensor_ptr);
-    let a = NslTensor::from_ptr(a_c);
-    let len = a.len;
-    let ndim = a.ndim;
-    let shape = NslTensor::copy_shape(a.shape, ndim);
-    let strides = NslTensor::compute_strides(shape, ndim);
+// === Unary ops ===
 
-    let data: *mut c_void = if a.dtype == 1 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        for i in 0..len as usize {
-            unsafe { *buf.add(i) = (*a.data_f32().add(i)).sqrt() };
-        }
-        buf as *mut c_void
-    } else {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
-        for i in 0..len as usize {
-            unsafe { *buf.add(i) = (*a.data_f64().add(i)).sqrt() };
-        }
-        buf as *mut c_void
-    };
-
-    let result = Box::new(NslTensor::new(
-        data,
-        shape,
-        strides,
-        ndim,
-        len,
-        a.device,
-        a.dtype,
-        1,
-        0,
-    ));
-    let result = NslTensor::publish(result);
-    nsl_tensor_free(a_c);
-    if autodiff::is_recording() {
-        NslTensor::from_ptr(result).refcount.fetch_add(1, Ordering::SeqCst);
-        autodiff::maybe_record(autodiff::TapeOp::Sqrt {
-            a: tensor_ptr, out: result, saved_out: result,
-        });
-    }
-    #[cfg(feature = "interop")]
-    if crate::trace::is_tracing() {
-        let rt = NslTensor::from_ptr(result);
-        let shape: Vec<i64> = (0..rt.ndim as usize).map(|d| unsafe { *rt.shape.add(d) }).collect();
-        crate::trace::record_op(crate::trace::OpType::Sqrt, vec![tensor_ptr], result, shape, rt.dtype, vec![]);
-    }
-    result
+/// What the tape keeps alive for an op's backward pass.
+enum Saves {
+    Input,
+    Output,
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_tensor_abs(tensor_ptr: i64) -> i64 {
-    {
-        let ta = NslTensor::from_ptr_ref(tensor_ptr);
-        if ta.device > 0 {
-            #[cfg(feature = "cuda")]
-            {
-                if ta.can_mutate_inplace_gpu() {
-                    crate::cuda::gpu_elementwise_unary_inplace(tensor_ptr, crate::cuda::kernels::abs_f32_ptx(), "nsl_abs_f32\0");
-                    ta.refcount.fetch_add(1, Ordering::SeqCst);
-                    super::fbip_record_reuse();
-                    return tensor_ptr;
-                }
-                let result = crate::cuda::gpu_elementwise_unary(tensor_ptr, crate::cuda::kernels::abs_f32_ptx(), "nsl_abs_f32\0");
-                // Tape record on the GPU arm (see nsl_tensor_add in arithmetic.rs).
-                if autodiff::is_recording() {
-                    NslTensor::from_ptr(tensor_ptr).refcount.fetch_add(1, Ordering::SeqCst);
-                    autodiff::maybe_record(autodiff::TapeOp::Abs {
-                        a: tensor_ptr, out: result, saved_a: tensor_ptr,
-                    });
-                }
-                return result;
-            }
-            #[cfg(not(feature = "cuda"))]
-            { crate::fatal::cuda_not_compiled(); }
-        }
-    }
-    // FBIP: mutate in-place when uniquely owned (CPU)
-    {
-        let t = NslTensor::from_ptr(tensor_ptr);
-        // The in-place loops below write f32 or f64 elements; any other
-        // dtype takes the allocating path, whose typed accessors refuse it.
-        if t.can_mutate_inplace() && matches!(t.dtype, super::DTYPE_F32 | super::DTYPE_F64) {
-            let len = t.len as usize;
-            if t.dtype == 1 {
-                let d = t.data as *mut f32;
-                for i in 0..len { unsafe { *d.add(i) = (*d.add(i)).abs() }; }
-            } else {
-                let d = t.data as *mut f64;
-                for i in 0..len { unsafe { *d.add(i) = (*d.add(i)).abs() }; }
-            }
-            t.refcount.fetch_add(1, Ordering::SeqCst);
-            super::fbip_record_reuse();
-            return tensor_ptr;
-        }
-    }
-    super::fbip_record_alloc();
-    let a_c = nsl_tensor_contiguous(tensor_ptr);
-    let a = NslTensor::from_ptr(a_c);
-    let len = a.len;
-    let ndim = a.ndim;
-    let shape = NslTensor::copy_shape(a.shape, ndim);
-    let strides = NslTensor::compute_strides(shape, ndim);
+type TapeEntry = (Saves, fn(i64, i64) -> autodiff::TapeOp);
 
-    let data: *mut c_void = if a.dtype == 1 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        for i in 0..len as usize {
-            unsafe { *buf.add(i) = (*a.data_f32().add(i)).abs() };
-        }
-        buf as *mut c_void
-    } else {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
-        for i in 0..len as usize {
-            unsafe { *buf.add(i) = (*a.data_f64().add(i)).abs() };
-        }
-        buf as *mut c_void
-    };
-
-    let result = Box::new(NslTensor::new(
-        data,
-        shape,
-        strides,
-        ndim,
-        len,
-        a.device,
-        a.dtype,
-        1,
-        0,
-    ));
-    let result = NslTensor::publish(result);
-    nsl_tensor_free(a_c);
-    if autodiff::is_recording() {
-        NslTensor::from_ptr(tensor_ptr).refcount.fetch_add(1, Ordering::SeqCst);
-        autodiff::maybe_record(autodiff::TapeOp::Abs {
-            a: tensor_ptr, out: result, saved_a: tensor_ptr,
-        });
+fn record_unary(a: i64, out: i64, tape: Option<TapeEntry>) {
+    if let Some((saves, op)) = tape && autodiff::is_recording() {
+        let saved = match saves {
+            Saves::Input => a,
+            Saves::Output => out,
+        };
+        NslTensor::from_ptr_ref(saved).refcount.fetch_add(1, Ordering::SeqCst);
+        autodiff::maybe_record(op(a, out));
     }
-    result
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_tensor_sign(tensor_ptr: i64) -> i64 {
-    {
-        let ta = NslTensor::from_ptr_ref(tensor_ptr);
-        if ta.device > 0 {
-            #[cfg(feature = "cuda")]
-            {
-                if ta.can_mutate_inplace_gpu() {
-                    crate::cuda::gpu_elementwise_unary_inplace(tensor_ptr, crate::cuda::kernels::sign_f32_ptx(), "nsl_sign_f32\0");
-                    ta.refcount.fetch_add(1, Ordering::SeqCst);
-                    super::fbip_record_reuse();
-                    return tensor_ptr;
+/// Defines a unary op's two entry points from one formula: `$name`, which
+/// returns a new tensor, and `$inplace`, which overwrites its input.
+///
+/// Only the compiler may choose `$inplace`, for a tensor it proved has no
+/// other use. `$name` must not decide that from a reference count of 1: a
+/// variable or a model field also holds one reference, and reading it takes no
+/// second one. When `$name` did so, `print(sum(abs(m.wq)))` replaced the
+/// model's weights with their absolute values.
+macro_rules! unary_op {
+    ($name:ident, $inplace:ident, $ptx:ident, $kernel:literal, $ns:expr, $f32:expr, $f64:expr,
+     tape: $tape:expr $(, trace: $trace:ident)?) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $name(a: i64) -> i64 {
+            if NslTensor::from_ptr_ref(a).device > 0 {
+                #[cfg(feature = "cuda")]
+                {
+                    let out = crate::cuda::gpu_elementwise_unary(a, crate::cuda::kernels::$ptx(), $kernel);
+                    record_unary(a, out, $tape);
+                    return out;
                 }
-                return crate::cuda::gpu_elementwise_unary(tensor_ptr, crate::cuda::kernels::sign_f32_ptx(), "nsl_sign_f32\0");
+                #[cfg(not(feature = "cuda"))]
+                crate::fatal::cuda_not_compiled();
             }
-            #[cfg(not(feature = "cuda"))]
-            { crate::fatal::cuda_not_compiled(); }
-        }
-    }
-    // FBIP: mutate in-place when uniquely owned (CPU)
-    {
-        let t = NslTensor::from_ptr(tensor_ptr);
-        // The in-place loops below write f32 or f64 elements; any other
-        // dtype takes the allocating path, whose typed accessors refuse it.
-        if t.can_mutate_inplace() && matches!(t.dtype, super::DTYPE_F32 | super::DTYPE_F64) {
-            let len = t.len as usize;
-            if t.dtype == 1 {
-                let d = t.data as *mut f32;
-                for i in 0..len {
-                    let v = unsafe { *d.add(i) };
-                    unsafe { *d.add(i) = if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 } };
+            super::fbip_record_alloc();
+            let (f32_op, f64_op) = ($f32, $f64);
+            let out = map_new([a], $ns, |[x]| f32_op(x), |[x]| f64_op(x));
+            record_unary(a, out, $tape);
+            $(
+                #[cfg(feature = "interop")]
+                if crate::trace::is_tracing() {
+                    let t = NslTensor::from_ptr_ref(out);
+                    crate::trace::record_op(crate::trace::OpType::$trace, vec![a], out, crate::cpu::get_shape_vec(t), t.dtype, vec![]);
                 }
-            } else {
-                let d = t.data as *mut f64;
-                for i in 0..len {
-                    let v = unsafe { *d.add(i) };
-                    unsafe { *d.add(i) = if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 } };
-                }
-            }
-            t.refcount.fetch_add(1, Ordering::SeqCst);
-            super::fbip_record_reuse();
-            return tensor_ptr;
+            )?
+            out
         }
-    }
-    super::fbip_record_alloc();
-    let a_c = nsl_tensor_contiguous(tensor_ptr);
-    let a = NslTensor::from_ptr(a_c);
-    let len = a.len;
-    let ndim = a.ndim;
-    let shape = NslTensor::copy_shape(a.shape, ndim);
-    let strides = NslTensor::compute_strides(shape, ndim);
-
-    let data: *mut c_void = if a.dtype == 1 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        for i in 0..len as usize {
-            let val = unsafe { *a.data_f32().add(i) };
-            unsafe {
-                *buf.add(i) = if val > 0.0 { 1.0f32 } else if val < 0.0 { -1.0f32 } else { 0.0f32 };
-            }
-        }
-        buf as *mut c_void
-    } else {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
-        for i in 0..len as usize {
-            let val = unsafe { *a.data_f64().add(i) };
-            unsafe {
-                *buf.add(i) = if val > 0.0 { 1.0 } else if val < 0.0 { -1.0 } else { 0.0 };
-            }
-        }
-        buf as *mut c_void
+        unary_op!(@inplace $inplace, $ptx, $kernel, $ns, $f32, $f64);
     };
+    (@inplace $inplace:ident, $ptx:ident, $kernel:literal, $ns:expr, $f32:expr, $f64:expr) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $inplace(a: i64) -> i64 {
+            let t = NslTensor::from_ptr_ref(a);
+            if t.device > 0 {
+                #[cfg(feature = "cuda")]
+                crate::cuda::gpu_elementwise_unary_inplace(a, crate::cuda::kernels::$ptx(), $kernel);
+                #[cfg(not(feature = "cuda"))]
+                crate::fatal::cuda_not_compiled();
+            } else {
+                map_in_place(t, $ns, $f32, $f64);
+            }
+            super::fbip_record_reuse();
+            a
+        }
+    };
+}
 
-    let result = Box::new(NslTensor::new(
-        data,
-        shape,
-        strides,
-        ndim,
-        len,
-        a.device,
-        a.dtype,
-        1,
-        0,
-    ));
-    // sign is non-differentiable -- no tape recording
-    let result = NslTensor::publish(result);
-    nsl_tensor_free(a_c);
-    result
+unary_op!(
+    nsl_tensor_exp, nsl_tensor_exp_inplace, exp_f32_ptx, "nsl_exp_f32\0", LIBM,
+    f32::exp, f64::exp,
+    tape: Some((Saves::Output, |a, out| autodiff::TapeOp::Exp { a, out, saved_out: out })), trace: Exp
+);
+unary_op!(
+    nsl_tensor_log, nsl_tensor_log_inplace, log_f32_ptx, "nsl_log_f32\0", LIBM,
+    f32::ln, f64::ln,
+    tape: Some((Saves::Input, |a, out| autodiff::TapeOp::Log { a, out, saved_a: a })), trace: Log
+);
+unary_op!(
+    nsl_tensor_sqrt, nsl_tensor_sqrt_inplace, sqrt_f32_ptx, "nsl_sqrt_f32\0", CHEAP,
+    f32::sqrt, f64::sqrt,
+    tape: Some((Saves::Output, |a, out| autodiff::TapeOp::Sqrt { a, out, saved_out: out })), trace: Sqrt
+);
+unary_op!(
+    nsl_tensor_abs, nsl_tensor_abs_inplace, abs_f32_ptx, "nsl_abs_f32\0", CHEAP,
+    f32::abs, f64::abs,
+    tape: Some((Saves::Input, |a, out| autodiff::TapeOp::Abs { a, out, saved_a: a }))
+);
+// Not differentiable, so nothing is recorded.
+unary_op!(
+    nsl_tensor_sign, nsl_tensor_sign_inplace, sign_f32_ptx, "nsl_sign_f32\0", CHEAP,
+    |x: f32| if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }, |x: f64| if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 },
+    tape: None
+);
+unary_op!(
+    nsl_tensor_relu, nsl_tensor_relu_inplace, relu_f32_ptx, "nsl_relu_f32\0", CHEAP,
+    |x: f32| if x > 0.0 { x } else { 0.0 }, |x: f64| if x > 0.0 { x } else { 0.0 },
+    tape: Some((Saves::Input, |a, out| autodiff::TapeOp::ReLU { a, out, saved_a: a })), trace: Relu
+);
+unary_op!(
+    nsl_tensor_gelu, nsl_tensor_gelu_inplace, gelu_f32_ptx, "nsl_gelu_f32\0", 2 * LIBM,
+    gelu_f32, gelu_f64,
+    tape: Some((Saves::Input, |a, out| autodiff::TapeOp::GELU { a, out, saved_a: a }))
+);
+unary_op!(
+    nsl_tensor_silu, nsl_tensor_silu_inplace, silu_f32_ptx, "nsl_silu_f32\0", LIBM,
+    |x: f32| x * (1.0 / (1.0 + (-x).exp())), |x: f64| x * (1.0 / (1.0 + (-x).exp())),
+    tape: Some((Saves::Input, |a, out| autodiff::TapeOp::SiLU { a, out, saved_a: a }))
+);
+unary_op!(
+    nsl_tensor_sigmoid, nsl_tensor_sigmoid_inplace, sigmoid_f32_ptx, "nsl_sigmoid_f32\0", LIBM,
+    |x: f32| 1.0 / (1.0 + (-x).exp()), |x: f64| 1.0 / (1.0 + (-x).exp()),
+    tape: Some((Saves::Output, |a, out| autodiff::TapeOp::Sigmoid { a, out, saved_out: out })), trace: Sigmoid
+);
+unary_op!(
+    nsl_tensor_tanh_act, nsl_tensor_tanh_inplace, tanh_f32_ptx, "nsl_tanh_f32\0", 2 * LIBM,
+    f32::tanh, f64::tanh,
+    tape: Some((Saves::Output, |a, out| autodiff::TapeOp::Tanh { a, out, saved_out: out })), trace: Tanh
+);
+unary_op!(@inplace nsl_tensor_neg_inplace, neg_f32_ptx, "nsl_neg_f32\0", CHEAP, |x: f32| -x, |x: f64| -x);
+
+/// The tanh approximation of GELU, the form every device computes.
+pub(crate) fn gelu_f32(x: f32) -> f32 {
+    let c = (2.0_f32 / std::f32::consts::PI).sqrt();
+    0.5 * x * (1.0 + (c * (x + 0.044715 * x * x * x)).tanh())
+}
+
+pub(crate) fn gelu_f64(x: f64) -> f64 {
+    let c = (2.0_f64 / std::f64::consts::PI).sqrt();
+    0.5 * x * (1.0 + (c * (x + 0.044715 * x * x * x)).tanh())
 }
 
 #[unsafe(no_mangle)]
@@ -485,12 +244,6 @@ pub extern "C" fn nsl_tensor_clamp(tensor_ptr: i64, min_val: f64, max_val: f64) 
         if ta.device > 0 {
             #[cfg(feature = "cuda")]
             {
-                if ta.can_mutate_inplace_gpu() {
-                    crate::cuda::gpu_clamp_f32_inplace(tensor_ptr, min_val as f32, max_val as f32);
-                    ta.refcount.fetch_add(1, Ordering::SeqCst);
-                    super::fbip_record_reuse();
-                    return tensor_ptr;
-                }
                 let result = crate::cuda::gpu_clamp_f32(tensor_ptr, min_val as f32, max_val as f32);
                 // Tape record on the GPU arm (see nsl_tensor_add in arithmetic.rs).
                 if autodiff::is_recording() {
@@ -505,81 +258,30 @@ pub extern "C" fn nsl_tensor_clamp(tensor_ptr: i64, min_val: f64, max_val: f64) 
             { crate::fatal::cuda_not_compiled(); }
         }
     }
-    // FBIP: mutate in-place when uniquely owned (skip for i32 — needs dtype conversion)
-    {
-        let t = NslTensor::from_ptr(tensor_ptr);
-        if t.can_mutate_inplace() && matches!(t.dtype, super::DTYPE_F32 | super::DTYPE_F64) {
-            let len = t.len as usize;
-            if t.dtype == 1 {
-                let d = t.data as *mut f32;
-                let (mn, mx) = (min_val as f32, max_val as f32);
-                for i in 0..len { unsafe { *d.add(i) = (*d.add(i)).clamp(mn, mx) }; }
-            } else {
-                let d = t.data as *mut f64;
-                for i in 0..len { unsafe { *d.add(i) = (*d.add(i)).clamp(min_val, max_val) }; }
-            }
-            t.refcount.fetch_add(1, Ordering::SeqCst);
-            super::fbip_record_reuse();
-            return tensor_ptr;
-        }
-    }
+    let (lo, hi) = (min_val as f32, max_val as f32);
+    let t = NslTensor::from_ptr_ref(tensor_ptr);
     super::fbip_record_alloc();
-    let a_c = nsl_tensor_contiguous(tensor_ptr);
-    let a = NslTensor::from_ptr(a_c);
-    let len = a.len;
-    let ndim = a.ndim;
-    let shape = NslTensor::copy_shape(a.shape, ndim);
-    let strides = NslTensor::compute_strides(shape, ndim);
-
-    // Output dtype: i32 inputs produce f32 output (clamp converts int→float)
-    let out_dtype = if a.dtype == super::DTYPE_I32 { 1u16 } else { a.dtype };
-    let data: *mut c_void = if a.dtype == super::DTYPE_I32 {
-        // i32 → f32 with clamping (used for token ID masking in cross_entropy)
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        let (mn, mx) = (min_val as f32, max_val as f32);
-        let src = a.data as *const i32;
-        for i in 0..len as usize {
-            let val = unsafe { *src.add(i) } as f32;
-            unsafe { *buf.add(i) = val.clamp(mn, mx) };
+    let out = if t.dtype == super::DTYPE_I32 {
+        // Integers become f32 (token-id masking in cross_entropy).
+        let row = nsl_tensor_contiguous(tensor_ptr);
+        let r = NslTensor::from_ptr_ref(row);
+        let out = crate::cpu::create_tensor_with_shape_rs_dtype(&crate::cpu::get_shape_vec(r), super::DTYPE_F32);
+        let (src, dst) = (r.data as *const i32, NslTensor::from_ptr_ref(out).data_f32());
+        for i in 0..r.len as usize {
+            unsafe { *dst.add(i) = (*src.add(i) as f32).clamp(lo, hi) };
         }
-        buf as *mut c_void
-    } else if a.dtype == 1 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        let (mn, mx) = (min_val as f32, max_val as f32);
-        for i in 0..len as usize {
-            let val = unsafe { *a.data_f32().add(i) };
-            unsafe { *buf.add(i) = val.clamp(mn, mx) };
-        }
-        buf as *mut c_void
+        nsl_tensor_free(row);
+        out
     } else {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
-        for i in 0..len as usize {
-            let val = unsafe { *a.data_f64().add(i) };
-            unsafe { *buf.add(i) = val.clamp(min_val, max_val) };
-        }
-        buf as *mut c_void
+        map_new([tensor_ptr], CHEAP, move |[x]| x.clamp(lo, hi), move |[x]| x.clamp(min_val, max_val))
     };
-
-    let result = Box::new(NslTensor::new(
-        data,
-        shape,
-        strides,
-        ndim,
-        len,
-        a.device,
-        out_dtype,
-        1,
-        0,
-    ));
-    let result = NslTensor::publish(result);
-    nsl_tensor_free(a_c);
     if autodiff::is_recording() {
-        NslTensor::from_ptr(tensor_ptr).refcount.fetch_add(1, Ordering::SeqCst);
+        t.refcount.fetch_add(1, Ordering::SeqCst);
         autodiff::maybe_record(autodiff::TapeOp::Clamp {
-            a: tensor_ptr, out: result, saved_a: tensor_ptr, min_val, max_val,
+            a: tensor_ptr, out, saved_a: tensor_ptr, min_val, max_val,
         });
     }
-    result
+    out
 }
 
 /// Helper for clamp backward.
@@ -596,370 +298,16 @@ pub(crate) fn nsl_tensor_clamp_backward(
     if grad.device > 0 {
         return crate::cuda::gpu_clamp_backward(grad_ptr, input_ptr, min_val as f32, max_val as f32);
     }
-    // The host loop reads both operands linearly: the gradient (a strided view
-    // when a `.transpose` follows the op) and the saved input (a strided view
-    // when the forward was handed one) must be row-major.
-    super::with_row_major([grad_ptr, input_ptr], |[g, x]| {
-        clamp_backward_host(g, x, min_val, max_val)
-    })
+    let (lo, hi) = (min_val as f32, max_val as f32);
+    map_new(
+        [grad_ptr, input_ptr],
+        CHEAP,
+        move |[g, x]| if x > lo && x < hi { g } else { 0.0 },
+        move |[g, x]| if x > min_val && x < max_val { g } else { 0.0 },
+    )
 }
 
-/// `nsl_tensor_clamp_backward`'s host loop; both operands row-major
-/// (`with_row_major`).
-fn clamp_backward_host(grad_ptr: i64, input_ptr: i64, min_val: f64, max_val: f64) -> i64 {
-    let grad = NslTensor::from_ptr(grad_ptr);
-    let input = NslTensor::from_ptr(input_ptr);
-    let len = input.len;
-    let ndim = input.ndim;
-    let shape = NslTensor::copy_shape(input.shape, ndim);
-    let strides = NslTensor::compute_strides(shape, ndim);
-
-    let data: *mut c_void = if input.dtype == 1 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        let (mn, mx) = (min_val as f32, max_val as f32);
-        for i in 0..len as usize {
-            let val = unsafe { *input.data_f32().add(i) };
-            let g_val = unsafe { *grad.data_f32().add(i) };
-            unsafe { *buf.add(i) = if val > mn && val < mx { g_val } else { 0.0 } };
-        }
-        buf as *mut c_void
-    } else {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
-        for i in 0..len as usize {
-            let val = unsafe { *input.data_f64().add(i) };
-            let g_val = unsafe { *grad.data_f64().add(i) };
-            unsafe { *buf.add(i) = if val > min_val && val < max_val { g_val } else { 0.0 } };
-        }
-        buf as *mut c_void
-    };
-
-    let result = Box::new(NslTensor::new(
-        data,
-        shape,
-        strides,
-        ndim,
-        len,
-        input.device,
-        input.dtype,
-        1,
-        0,
-    ));
-    NslTensor::publish(result)
-}
-
-// === Activation functions ===
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_tensor_relu(tensor_ptr: i64) -> i64 {
-    {
-        let ta = NslTensor::from_ptr_ref(tensor_ptr);
-        if ta.device > 0 {
-            #[cfg(feature = "cuda")]
-            {
-                if ta.can_mutate_inplace_gpu() {
-                    crate::cuda::gpu_elementwise_unary_inplace(tensor_ptr, crate::cuda::kernels::relu_f32_ptx(), "nsl_relu_f32\0");
-                    ta.refcount.fetch_add(1, Ordering::SeqCst);
-                    super::fbip_record_reuse();
-                    return tensor_ptr;
-                }
-                let result = crate::cuda::gpu_elementwise_unary(tensor_ptr, crate::cuda::kernels::relu_f32_ptx(), "nsl_relu_f32\0");
-                // Tape record on the GPU arm (see nsl_tensor_add in arithmetic.rs).
-                if autodiff::is_recording() {
-                    NslTensor::from_ptr(tensor_ptr).refcount.fetch_add(1, Ordering::SeqCst);
-                    autodiff::maybe_record(autodiff::TapeOp::ReLU {
-                        a: tensor_ptr, out: result, saved_a: tensor_ptr,
-                    });
-                }
-                return result;
-            }
-            #[cfg(not(feature = "cuda"))]
-            { crate::fatal::cuda_not_compiled(); }
-        }
-    }
-    // FBIP: mutate in-place when uniquely owned (CPU)
-    {
-        let t = NslTensor::from_ptr(tensor_ptr);
-        // The in-place loops below write f32 or f64 elements; any other
-        // dtype takes the allocating path, whose typed accessors refuse it.
-        if t.can_mutate_inplace() && matches!(t.dtype, super::DTYPE_F32 | super::DTYPE_F64) {
-            let len = t.len as usize;
-            if t.dtype == 1 {
-                let d = t.data as *mut f32;
-                for i in 0..len {
-                    let v = unsafe { *d.add(i) };
-                    if v < 0.0 { unsafe { *d.add(i) = 0.0 }; }
-                }
-            } else {
-                let d = t.data as *mut f64;
-                for i in 0..len {
-                    let v = unsafe { *d.add(i) };
-                    if v < 0.0 { unsafe { *d.add(i) = 0.0 }; }
-                }
-            }
-            t.refcount.fetch_add(1, Ordering::SeqCst);
-            super::fbip_record_reuse();
-            return tensor_ptr;
-        }
-    }
-    super::fbip_record_alloc();
-    let a_c = nsl_tensor_contiguous(tensor_ptr);
-    let a = NslTensor::from_ptr(a_c);
-    let len = a.len;
-    let ndim = a.ndim;
-    let shape = NslTensor::copy_shape(a.shape, ndim);
-    let strides = NslTensor::compute_strides(shape, ndim);
-
-    let data: *mut c_void = if a.dtype == 1 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        for i in 0..len as usize {
-            let val = unsafe { *a.data_f32().add(i) };
-            unsafe { *buf.add(i) = if val > 0.0 { val } else { 0.0 } };
-        }
-        buf as *mut c_void
-    } else {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
-        for i in 0..len as usize {
-            let val = unsafe { *a.data_f64().add(i) };
-            unsafe { *buf.add(i) = if val > 0.0 { val } else { 0.0 } };
-        }
-        buf as *mut c_void
-    };
-
-    let result = Box::new(NslTensor::new(
-        data,
-        shape,
-        strides,
-        ndim,
-        len,
-        a.device,
-        a.dtype,
-        1,
-        0,
-    ));
-    let result = NslTensor::publish(result);
-    nsl_tensor_free(a_c);
-    if autodiff::is_recording() {
-        NslTensor::from_ptr(tensor_ptr).refcount.fetch_add(1, Ordering::SeqCst);
-        autodiff::maybe_record(autodiff::TapeOp::ReLU {
-            a: tensor_ptr, out: result, saved_a: tensor_ptr,
-        });
-    }
-    #[cfg(feature = "interop")]
-    if crate::trace::is_tracing() {
-        let rt = NslTensor::from_ptr(result);
-        let shape: Vec<i64> = (0..rt.ndim as usize).map(|d| unsafe { *rt.shape.add(d) }).collect();
-        crate::trace::record_op(crate::trace::OpType::Relu, vec![tensor_ptr], result, shape, rt.dtype, vec![]);
-    }
-    result
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_tensor_gelu(tensor_ptr: i64) -> i64 {
-    {
-        let ta = NslTensor::from_ptr_ref(tensor_ptr);
-        if ta.device > 0 {
-            #[cfg(feature = "cuda")]
-            {
-                if ta.can_mutate_inplace_gpu() {
-                    crate::cuda::gpu_elementwise_unary_inplace(tensor_ptr, crate::cuda::kernels::gelu_f32_ptx(), "nsl_gelu_f32\0");
-                    ta.refcount.fetch_add(1, Ordering::SeqCst);
-                    super::fbip_record_reuse();
-                    return tensor_ptr;
-                }
-                let result = crate::cuda::gpu_elementwise_unary(tensor_ptr, crate::cuda::kernels::gelu_f32_ptx(), "nsl_gelu_f32\0");
-                // Tape record on the GPU arm (see nsl_tensor_add in arithmetic.rs).
-                if autodiff::is_recording() {
-                    NslTensor::from_ptr(tensor_ptr).refcount.fetch_add(1, Ordering::SeqCst);
-                    autodiff::maybe_record(autodiff::TapeOp::GELU {
-                        a: tensor_ptr, out: result, saved_a: tensor_ptr,
-                    });
-                }
-                return result;
-            }
-            #[cfg(not(feature = "cuda"))]
-            { crate::fatal::cuda_not_compiled(); }
-        }
-    }
-    // FBIP: mutate in-place when uniquely owned
-    {
-        let t = NslTensor::from_ptr(tensor_ptr);
-        // The in-place loops below write f32 or f64 elements; any other
-        // dtype takes the allocating path, whose typed accessors refuse it.
-        if t.can_mutate_inplace() && matches!(t.dtype, super::DTYPE_F32 | super::DTYPE_F64) {
-            let len = t.len as usize;
-            if t.dtype == 1 {
-                let d = t.data as *mut f32;
-                let c = (2.0_f32 / std::f32::consts::PI).sqrt();
-                for i in 0..len {
-                    let x = unsafe { *d.add(i) };
-                    let inner = c * (x + 0.044715_f32 * x * x * x);
-                    unsafe { *d.add(i) = 0.5_f32 * x * (1.0_f32 + inner.tanh()) };
-                }
-            } else {
-                let d = t.data as *mut f64;
-                let c = (2.0_f64 / std::f64::consts::PI).sqrt();
-                for i in 0..len {
-                    let x = unsafe { *d.add(i) };
-                    let inner = c * (x + 0.044715 * x * x * x);
-                    unsafe { *d.add(i) = 0.5 * x * (1.0 + inner.tanh()) };
-                }
-            }
-            t.refcount.fetch_add(1, Ordering::SeqCst);
-            super::fbip_record_reuse();
-            return tensor_ptr;
-        }
-    }
-    super::fbip_record_alloc();
-    let a_c = nsl_tensor_contiguous(tensor_ptr);
-    let a = NslTensor::from_ptr(a_c);
-    let len = a.len;
-    let ndim = a.ndim;
-    let shape = NslTensor::copy_shape(a.shape, ndim);
-    let strides = NslTensor::compute_strides(shape, ndim);
-
-    let data: *mut c_void = if a.dtype == 1 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        let c = (2.0_f32 / std::f32::consts::PI).sqrt();
-        for i in 0..len as usize {
-            let x = unsafe { *a.data_f32().add(i) };
-            let inner = c * (x + 0.044715_f32 * x * x * x);
-            unsafe { *buf.add(i) = 0.5_f32 * x * (1.0_f32 + inner.tanh()) };
-        }
-        buf as *mut c_void
-    } else {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
-        let c = (2.0_f64 / std::f64::consts::PI).sqrt();
-        for i in 0..len as usize {
-            let x = unsafe { *a.data_f64().add(i) };
-            let inner = c * (x + 0.044715 * x * x * x);
-            unsafe { *buf.add(i) = 0.5 * x * (1.0 + inner.tanh()) };
-        }
-        buf as *mut c_void
-    };
-
-    let result = Box::new(NslTensor::new(
-        data,
-        shape,
-        strides,
-        ndim,
-        len,
-        a.device,
-        a.dtype,
-        1,
-        0,
-    ));
-    let result = NslTensor::publish(result);
-    nsl_tensor_free(a_c);
-    if autodiff::is_recording() {
-        NslTensor::from_ptr(tensor_ptr).refcount.fetch_add(1, Ordering::SeqCst);
-        autodiff::maybe_record(autodiff::TapeOp::GELU {
-            a: tensor_ptr, out: result, saved_a: tensor_ptr,
-        });
-    }
-    result
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_tensor_silu(tensor_ptr: i64) -> i64 {
-    {
-        let ta = NslTensor::from_ptr_ref(tensor_ptr);
-        if ta.device > 0 {
-            #[cfg(feature = "cuda")]
-            {
-                if ta.can_mutate_inplace_gpu() {
-                    crate::cuda::gpu_elementwise_unary_inplace(tensor_ptr, crate::cuda::kernels::silu_f32_ptx(), "nsl_silu_f32\0");
-                    ta.refcount.fetch_add(1, Ordering::SeqCst);
-                    super::fbip_record_reuse();
-                    return tensor_ptr;
-                }
-                let result = crate::cuda::gpu_elementwise_unary(tensor_ptr, crate::cuda::kernels::silu_f32_ptx(), "nsl_silu_f32\0");
-                // Tape record on the GPU arm (see nsl_tensor_add in arithmetic.rs).
-                if autodiff::is_recording() {
-                    NslTensor::from_ptr(tensor_ptr).refcount.fetch_add(1, Ordering::SeqCst);
-                    autodiff::maybe_record(autodiff::TapeOp::SiLU {
-                        a: tensor_ptr, out: result, saved_a: tensor_ptr,
-                    });
-                }
-                return result;
-            }
-            #[cfg(not(feature = "cuda"))]
-            { crate::fatal::cuda_not_compiled(); }
-        }
-    }
-    // FBIP: mutate in-place when uniquely owned
-    {
-        let t = NslTensor::from_ptr(tensor_ptr);
-        // The in-place loops below write f32 or f64 elements; any other
-        // dtype takes the allocating path, whose typed accessors refuse it.
-        if t.can_mutate_inplace() && matches!(t.dtype, super::DTYPE_F32 | super::DTYPE_F64) {
-            let len = t.len as usize;
-            if t.dtype == 1 {
-                let d = t.data as *mut f32;
-                for i in 0..len {
-                    let x = unsafe { *d.add(i) };
-                    let sig = 1.0_f32 / (1.0_f32 + (-x).exp());
-                    unsafe { *d.add(i) = x * sig };
-                }
-            } else {
-                let d = t.data as *mut f64;
-                for i in 0..len {
-                    let x = unsafe { *d.add(i) };
-                    let sig = 1.0 / (1.0 + (-x).exp());
-                    unsafe { *d.add(i) = x * sig };
-                }
-            }
-            t.refcount.fetch_add(1, Ordering::SeqCst);
-            super::fbip_record_reuse();
-            return tensor_ptr;
-        }
-    }
-    super::fbip_record_alloc();
-    let a_c = nsl_tensor_contiguous(tensor_ptr);
-    let a = NslTensor::from_ptr(a_c);
-    let len = a.len;
-    let ndim = a.ndim;
-    let shape = NslTensor::copy_shape(a.shape, ndim);
-    let strides = NslTensor::compute_strides(shape, ndim);
-
-    let data: *mut c_void = if a.dtype == 1 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        for i in 0..len as usize {
-            let x = unsafe { *a.data_f32().add(i) };
-            let sig = 1.0_f32 / (1.0_f32 + (-x).exp());
-            unsafe { *buf.add(i) = x * sig };
-        }
-        buf as *mut c_void
-    } else {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
-        for i in 0..len as usize {
-            let x = unsafe { *a.data_f64().add(i) };
-            let sig = 1.0 / (1.0 + (-x).exp());
-            unsafe { *buf.add(i) = x * sig };
-        }
-        buf as *mut c_void
-    };
-
-    let result = Box::new(NslTensor::new(
-        data,
-        shape,
-        strides,
-        ndim,
-        len,
-        a.device,
-        a.dtype,
-        1,
-        0,
-    ));
-    let result = NslTensor::publish(result);
-    nsl_tensor_free(a_c);
-    if autodiff::is_recording() {
-        NslTensor::from_ptr(tensor_ptr).refcount.fetch_add(1, Ordering::SeqCst);
-        autodiff::maybe_record(autodiff::TapeOp::SiLU {
-            a: tensor_ptr, out: result, saved_a: tensor_ptr,
-        });
-    }
-    result
-}
+// === Backward passes, one call each ===
 
 /// Source-AD SiLU backward, fused (Milestone C · p4 slice 2):
 ///   out = grad * silu'(x),  silu'(x) = σ(x) * (1 + x*(1 - σ(x))),  σ(x)=1/(1+e^-x)
@@ -1030,50 +378,20 @@ pub extern "C" fn nsl_tensor_silu_backward(grad_ptr: i64, x_ptr: i64) -> i64 {
         #[cfg(not(feature = "cuda"))]
         { crate::fatal::cuda_not_compiled(); }
     }
-    // CPU path: same order as the decomposed sigmoid + sub/mul/add/mul/mul,
-    // each a round-to-nearest op (no FMA), so byte-identical.
-    let grad_c = nsl_tensor_contiguous(grad_ptr);
-    let x_c = nsl_tensor_contiguous(x_ptr);
-    let g = NslTensor::from_ptr_ref(grad_c);
-    let a = NslTensor::from_ptr_ref(x_c);
-    let len = a.len;
-    let ndim = a.ndim;
-    let shape = NslTensor::copy_shape(a.shape, ndim);
-    let strides = NslTensor::compute_strides(shape, ndim);
-    let data: *mut c_void = if a.dtype == 1 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        for i in 0..len as usize {
-            let av = unsafe { *a.data_f32().add(i) };
-            let gv = unsafe { *g.data_f32().add(i) };
-            let s = 1.0_f32 / (1.0_f32 + (-av).exp());
-            let t1 = 1.0_f32 - s;
-            let t2 = av * t1;
-            let t3 = 1.0_f32 + t2;
-            let t4 = s * t3;
-            unsafe { *buf.add(i) = gv * t4 };
-        }
-        buf as *mut c_void
-    } else {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
-        for i in 0..len as usize {
-            let av = unsafe { *a.data_f64().add(i) };
-            let gv = unsafe { *g.data_f64().add(i) };
-            let s = 1.0 / (1.0 + (-av).exp());
-            let t1 = 1.0 - s;
-            let t2 = av * t1;
-            let t3 = 1.0 + t2;
-            let t4 = s * t3;
-            unsafe { *buf.add(i) = gv * t4 };
-        }
-        buf as *mut c_void
-    };
-    let result = Box::new(NslTensor::new(
-        data, shape, strides, ndim, len, a.device, a.dtype, 1, 0,
-    ));
-    let result = NslTensor::publish(result);
-    nsl_tensor_free(grad_c);
-    nsl_tensor_free(x_c);
-    result
+    // The decomposed order: sigmoid, sub, mul, add, mul, mul, each rounded once
+    // (Rust emits no FMA), so byte-identical.
+    map_new(
+        [grad_ptr, x_ptr],
+        LIBM,
+        |[g, x]| {
+            let s = 1.0 / (1.0 + (-x).exp());
+            g * (s * (1.0 + x * (1.0 - s)))
+        },
+        |[g, x]| {
+            let s = 1.0 / (1.0 + (-x).exp());
+            g * (s * (1.0 + x * (1.0 - s)))
+        },
+    )
 }
 
 /// P5 item 20 slice B — fused SwiGLU GATE backward:
@@ -1139,56 +457,19 @@ pub extern "C" fn nsl_tensor_swiglu_gate_backward(
         #[cfg(not(feature = "cuda"))]
         { crate::fatal::cuda_not_compiled(); }
     }
-    // CPU: t = g*u (one rounding), then the exact silu-backward order.
-    let grad_c = nsl_tensor_contiguous(grad_ptr);
-    let up_c = nsl_tensor_contiguous(up_ptr);
-    let x_c = nsl_tensor_contiguous(x_ptr);
-    let g = NslTensor::from_ptr(grad_c);
-    let u = NslTensor::from_ptr(up_c);
-    let a = NslTensor::from_ptr(x_c);
-    let len = a.len;
-    let ndim = a.ndim;
-    let shape = NslTensor::copy_shape(a.shape, ndim);
-    let strides = NslTensor::compute_strides(shape, ndim);
-    let data: *mut c_void = if a.dtype == 1 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        for i in 0..len as usize {
-            let av = unsafe { *a.data_f32().add(i) };
-            let gv = unsafe { *g.data_f32().add(i) };
-            let uv = unsafe { *u.data_f32().add(i) };
-            let t = gv * uv;
-            let s = 1.0_f32 / (1.0_f32 + (-av).exp());
-            let t1 = 1.0_f32 - s;
-            let t2 = av * t1;
-            let t3 = 1.0_f32 + t2;
-            let t4 = s * t3;
-            unsafe { *buf.add(i) = t * t4 };
-        }
-        buf as *mut c_void
-    } else {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
-        for i in 0..len as usize {
-            let av = unsafe { *a.data_f64().add(i) };
-            let gv = unsafe { *g.data_f64().add(i) };
-            let uv = unsafe { *u.data_f64().add(i) };
-            let t = gv * uv;
-            let s = 1.0 / (1.0 + (-av).exp());
-            let t1 = 1.0 - s;
-            let t2 = av * t1;
-            let t3 = 1.0 + t2;
-            let t4 = s * t3;
-            unsafe { *buf.add(i) = t * t4 };
-        }
-        buf as *mut c_void
-    };
-    let result = Box::new(NslTensor::new(
-        data, shape, strides, ndim, len, a.device, a.dtype, 1, 0,
-    ));
-    let result = NslTensor::publish(result);
-    nsl_tensor_free(grad_c);
-    nsl_tensor_free(up_c);
-    nsl_tensor_free(x_c);
-    result
+    // t = g*u (one rounding), then the exact silu-backward order.
+    map_new(
+        [grad_ptr, up_ptr, x_ptr],
+        LIBM,
+        |[g, u, x]| {
+            let s = 1.0 / (1.0 + (-x).exp());
+            g * u * (s * (1.0 + x * (1.0 - s)))
+        },
+        |[g, u, x]| {
+            let s = 1.0 / (1.0 + (-x).exp());
+            g * u * (s * (1.0 + x * (1.0 - s)))
+        },
+    )
 }
 
 /// Source-AD SIGMOID backward, fused (Milestone C · p4 slice 3):
@@ -1243,43 +524,8 @@ pub extern "C" fn nsl_tensor_sigmoid_backward(grad_ptr: i64, y_ptr: i64) -> i64 
         #[cfg(not(feature = "cuda"))]
         { crate::fatal::cuda_not_compiled(); }
     }
-    // CPU path: same order as the decomposed sub/mul/mul, each round-to-nearest.
-    let grad_c = nsl_tensor_contiguous(grad_ptr);
-    let y_c = nsl_tensor_contiguous(y_ptr);
-    let g = NslTensor::from_ptr_ref(grad_c);
-    let a = NslTensor::from_ptr_ref(y_c);
-    let len = a.len;
-    let ndim = a.ndim;
-    let shape = NslTensor::copy_shape(a.shape, ndim);
-    let strides = NslTensor::compute_strides(shape, ndim);
-    let data: *mut c_void = if a.dtype == 1 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        for i in 0..len as usize {
-            let yv = unsafe { *a.data_f32().add(i) };
-            let gv = unsafe { *g.data_f32().add(i) };
-            let t1 = 1.0_f32 - yv;
-            let t2 = yv * t1;
-            unsafe { *buf.add(i) = gv * t2 };
-        }
-        buf as *mut c_void
-    } else {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
-        for i in 0..len as usize {
-            let yv = unsafe { *a.data_f64().add(i) };
-            let gv = unsafe { *g.data_f64().add(i) };
-            let t1 = 1.0 - yv;
-            let t2 = yv * t1;
-            unsafe { *buf.add(i) = gv * t2 };
-        }
-        buf as *mut c_void
-    };
-    let result = Box::new(NslTensor::new(
-        data, shape, strides, ndim, len, a.device, a.dtype, 1, 0,
-    ));
-    let result = NslTensor::publish(result);
-    nsl_tensor_free(grad_c);
-    nsl_tensor_free(y_c);
-    result
+    // The decomposed order: sub, mul, mul.
+    map_new([grad_ptr, y_ptr], CHEAP, |[g, y]| g * (y * (1.0 - y)), |[g, y]| g * (y * (1.0 - y)))
 }
 
 /// Source-AD TANH backward, fused (Milestone C · p4 slice 3):
@@ -1333,43 +579,8 @@ pub extern "C" fn nsl_tensor_tanh_backward(grad_ptr: i64, y_ptr: i64) -> i64 {
         #[cfg(not(feature = "cuda"))]
         { crate::fatal::cuda_not_compiled(); }
     }
-    // CPU path: same order as the decomposed mul/sub/mul, each round-to-nearest.
-    let grad_c = nsl_tensor_contiguous(grad_ptr);
-    let y_c = nsl_tensor_contiguous(y_ptr);
-    let g = NslTensor::from_ptr_ref(grad_c);
-    let a = NslTensor::from_ptr_ref(y_c);
-    let len = a.len;
-    let ndim = a.ndim;
-    let shape = NslTensor::copy_shape(a.shape, ndim);
-    let strides = NslTensor::compute_strides(shape, ndim);
-    let data: *mut c_void = if a.dtype == 1 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        for i in 0..len as usize {
-            let yv = unsafe { *a.data_f32().add(i) };
-            let gv = unsafe { *g.data_f32().add(i) };
-            let t1 = yv * yv;
-            let t2 = 1.0_f32 - t1;
-            unsafe { *buf.add(i) = gv * t2 };
-        }
-        buf as *mut c_void
-    } else {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
-        for i in 0..len as usize {
-            let yv = unsafe { *a.data_f64().add(i) };
-            let gv = unsafe { *g.data_f64().add(i) };
-            let t1 = yv * yv;
-            let t2 = 1.0 - t1;
-            unsafe { *buf.add(i) = gv * t2 };
-        }
-        buf as *mut c_void
-    };
-    let result = Box::new(NslTensor::new(
-        data, shape, strides, ndim, len, a.device, a.dtype, 1, 0,
-    ));
-    let result = NslTensor::publish(result);
-    nsl_tensor_free(grad_c);
-    nsl_tensor_free(y_c);
-    result
+    // The decomposed order: mul, sub, mul.
+    map_new([grad_ptr, y_ptr], CHEAP, |[g, y]| g * (1.0 - y * y), |[g, y]| g * (1.0 - y * y))
 }
 
 /// Derivative of the CPU forward gelu's TANH approximation
@@ -1390,36 +601,6 @@ fn gelu_tanh_deriv_f64(x: f64) -> f64 {
     let t = k.tanh();
     let sech2 = 1.0 - t * t;
     0.5 * (1.0 + t) + 0.5 * x * sech2 * c * (1.0 + 3.0 * 0.044715 * x * x)
-}
-
-/// Materialize `gelu'(x)` (CPU tanh-approx derivative) as a fresh tensor of
-/// `x`'s shape/dtype. Used by the broadcast-grad fallback.
-fn gelu_deriv_cpu(x_ptr: i64) -> i64 {
-    let x_c = nsl_tensor_contiguous(x_ptr);
-    let a = NslTensor::from_ptr(x_c);
-    let len = a.len;
-    let ndim = a.ndim;
-    let shape = NslTensor::copy_shape(a.shape, ndim);
-    let strides = NslTensor::compute_strides(shape, ndim);
-    let data: *mut c_void = if a.dtype == 1 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        for i in 0..len as usize {
-            unsafe { *buf.add(i) = gelu_tanh_deriv_f32(*a.data_f32().add(i)) };
-        }
-        buf as *mut c_void
-    } else {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
-        for i in 0..len as usize {
-            unsafe { *buf.add(i) = gelu_tanh_deriv_f64(*a.data_f64().add(i)) };
-        }
-        buf as *mut c_void
-    };
-    let result = Box::new(NslTensor::new(
-        data, shape, strides, ndim, len, a.device, a.dtype, 1, 0,
-    ));
-    let result = NslTensor::publish(result);
-    nsl_tensor_free(x_c);
-    result
 }
 
 /// Source-AD GELU backward, fused (Milestone C · p4 GELU fix): one call computing
@@ -1470,7 +651,7 @@ pub extern "C" fn nsl_tensor_gelu_backward(grad_ptr: i64, x_ptr: i64) -> i64 {
             #[cfg(not(feature = "cuda"))]
             { crate::fatal::cuda_not_compiled(); }
         } else {
-            gelu_deriv_cpu(x_ptr)
+            map_new([x_ptr], 2 * LIBM, |[x]| gelu_tanh_deriv_f32(x), |[x]| gelu_tanh_deriv_f64(x))
         };
         let out = crate::tensor::nsl_tensor_mul(grad_ptr, deriv, 0);
         nsl_tensor_free(deriv);
@@ -1494,367 +675,12 @@ pub extern "C" fn nsl_tensor_gelu_backward(grad_ptr: i64, x_ptr: i64) -> i64 {
         #[cfg(not(feature = "cuda"))]
         { crate::fatal::cuda_not_compiled(); }
     }
-    // CPU: tanh-approx derivative (the CPU forward's formula), elementwise.
-    let grad_c = nsl_tensor_contiguous(grad_ptr);
-    let x_c = nsl_tensor_contiguous(x_ptr);
-    let g = NslTensor::from_ptr_ref(grad_c);
-    let a = NslTensor::from_ptr_ref(x_c);
-    let len = a.len;
-    let ndim = a.ndim;
-    let shape = NslTensor::copy_shape(a.shape, ndim);
-    let strides = NslTensor::compute_strides(shape, ndim);
-    let data: *mut c_void = if a.dtype == 1 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        for i in 0..len as usize {
-            let xv = unsafe { *a.data_f32().add(i) };
-            let gv = unsafe { *g.data_f32().add(i) };
-            unsafe { *buf.add(i) = gv * gelu_tanh_deriv_f32(xv) };
-        }
-        buf as *mut c_void
-    } else {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
-        for i in 0..len as usize {
-            let xv = unsafe { *a.data_f64().add(i) };
-            let gv = unsafe { *g.data_f64().add(i) };
-            unsafe { *buf.add(i) = gv * gelu_tanh_deriv_f64(xv) };
-        }
-        buf as *mut c_void
-    };
-    let result = Box::new(NslTensor::new(
-        data, shape, strides, ndim, len, a.device, a.dtype, 1, 0,
-    ));
-    let result = NslTensor::publish(result);
-    nsl_tensor_free(grad_c);
-    nsl_tensor_free(x_c);
-    result
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_tensor_sigmoid(tensor_ptr: i64) -> i64 {
-    {
-        let ta = NslTensor::from_ptr_ref(tensor_ptr);
-        if ta.device > 0 {
-            #[cfg(feature = "cuda")]
-            {
-                if ta.can_mutate_inplace_gpu() {
-                    crate::cuda::gpu_elementwise_unary_inplace(tensor_ptr, crate::cuda::kernels::sigmoid_f32_ptx(), "nsl_sigmoid_f32\0");
-                    ta.refcount.fetch_add(1, Ordering::SeqCst);
-                    super::fbip_record_reuse();
-                    return tensor_ptr;
-                }
-                let result = crate::cuda::gpu_elementwise_unary(tensor_ptr, crate::cuda::kernels::sigmoid_f32_ptx(), "nsl_sigmoid_f32\0");
-                // Tape record on the GPU arm (see nsl_tensor_add in arithmetic.rs).
-                if autodiff::is_recording() {
-                    NslTensor::from_ptr(result).refcount.fetch_add(1, Ordering::SeqCst);
-                    autodiff::maybe_record(autodiff::TapeOp::Sigmoid {
-                        a: tensor_ptr, out: result, saved_out: result,
-                    });
-                }
-                return result;
-            }
-            #[cfg(not(feature = "cuda"))]
-            { crate::fatal::cuda_not_compiled(); }
-        }
-    }
-    // FBIP: mutate in-place when uniquely owned (CPU)
-    {
-        let t = NslTensor::from_ptr(tensor_ptr);
-        // The in-place loops below write f32 or f64 elements; any other
-        // dtype takes the allocating path, whose typed accessors refuse it.
-        if t.can_mutate_inplace() && matches!(t.dtype, super::DTYPE_F32 | super::DTYPE_F64) {
-            let len = t.len as usize;
-            if t.dtype == 1 {
-                let d = t.data as *mut f32;
-                for i in 0..len {
-                    let x = unsafe { *d.add(i) };
-                    unsafe { *d.add(i) = 1.0_f32 / (1.0_f32 + (-x).exp()) };
-                }
-            } else {
-                let d = t.data as *mut f64;
-                for i in 0..len {
-                    let x = unsafe { *d.add(i) };
-                    unsafe { *d.add(i) = 1.0 / (1.0 + (-x).exp()) };
-                }
-            }
-            t.refcount.fetch_add(1, Ordering::SeqCst);
-            super::fbip_record_reuse();
-            return tensor_ptr;
-        }
-    }
-    super::fbip_record_alloc();
-    let a_c = nsl_tensor_contiguous(tensor_ptr);
-    let a = NslTensor::from_ptr(a_c);
-    let len = a.len;
-    let ndim = a.ndim;
-    let shape = NslTensor::copy_shape(a.shape, ndim);
-    let strides = NslTensor::compute_strides(shape, ndim);
-
-    let data: *mut c_void = if a.dtype == 1 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        for i in 0..len as usize {
-            let x = unsafe { *a.data_f32().add(i) };
-            unsafe { *buf.add(i) = 1.0_f32 / (1.0_f32 + (-x).exp()) };
-        }
-        buf as *mut c_void
-    } else {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
-        for i in 0..len as usize {
-            let x = unsafe { *a.data_f64().add(i) };
-            unsafe { *buf.add(i) = 1.0 / (1.0 + (-x).exp()) };
-        }
-        buf as *mut c_void
-    };
-
-    let result = Box::new(NslTensor::new(
-        data,
-        shape,
-        strides,
-        ndim,
-        len,
-        a.device,
-        a.dtype,
-        1,
-        0,
-    ));
-    let result = NslTensor::publish(result);
-    nsl_tensor_free(a_c);
-    if autodiff::is_recording() {
-        NslTensor::from_ptr(result).refcount.fetch_add(1, Ordering::SeqCst);
-        autodiff::maybe_record(autodiff::TapeOp::Sigmoid {
-            a: tensor_ptr, out: result, saved_out: result,
-        });
-    }
-    #[cfg(feature = "interop")]
-    if crate::trace::is_tracing() {
-        let rt = NslTensor::from_ptr(result);
-        let shape: Vec<i64> = (0..rt.ndim as usize).map(|d| unsafe { *rt.shape.add(d) }).collect();
-        crate::trace::record_op(crate::trace::OpType::Sigmoid, vec![tensor_ptr], result, shape, rt.dtype, vec![]);
-    }
-    result
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_tensor_tanh_act(tensor_ptr: i64) -> i64 {
-    {
-        let ta = NslTensor::from_ptr_ref(tensor_ptr);
-        if ta.device > 0 {
-            #[cfg(feature = "cuda")]
-            {
-                if ta.can_mutate_inplace_gpu() {
-                    crate::cuda::gpu_elementwise_unary_inplace(tensor_ptr, crate::cuda::kernels::tanh_f32_ptx(), "nsl_tanh_f32\0");
-                    ta.refcount.fetch_add(1, Ordering::SeqCst);
-                    super::fbip_record_reuse();
-                    return tensor_ptr;
-                }
-                let result = crate::cuda::gpu_elementwise_unary(tensor_ptr, crate::cuda::kernels::tanh_f32_ptx(), "nsl_tanh_f32\0");
-                // Tape record on the GPU arm (see nsl_tensor_add in arithmetic.rs).
-                if autodiff::is_recording() {
-                    NslTensor::from_ptr(result).refcount.fetch_add(1, Ordering::SeqCst);
-                    autodiff::maybe_record(autodiff::TapeOp::Tanh {
-                        a: tensor_ptr, out: result, saved_out: result,
-                    });
-                }
-                return result;
-            }
-            #[cfg(not(feature = "cuda"))]
-            { crate::fatal::cuda_not_compiled(); }
-        }
-    }
-    // FBIP: mutate in-place when uniquely owned (CPU)
-    {
-        let t = NslTensor::from_ptr(tensor_ptr);
-        // The in-place loops below write f32 or f64 elements; any other
-        // dtype takes the allocating path, whose typed accessors refuse it.
-        if t.can_mutate_inplace() && matches!(t.dtype, super::DTYPE_F32 | super::DTYPE_F64) {
-            let len = t.len as usize;
-            if t.dtype == 1 {
-                let d = t.data as *mut f32;
-                for i in 0..len { unsafe { *d.add(i) = (*d.add(i)).tanh() }; }
-            } else {
-                let d = t.data as *mut f64;
-                for i in 0..len { unsafe { *d.add(i) = (*d.add(i)).tanh() }; }
-            }
-            t.refcount.fetch_add(1, Ordering::SeqCst);
-            super::fbip_record_reuse();
-            return tensor_ptr;
-        }
-    }
-    super::fbip_record_alloc();
-    let a_c = nsl_tensor_contiguous(tensor_ptr);
-    let a = NslTensor::from_ptr(a_c);
-    let len = a.len;
-    let ndim = a.ndim;
-    let shape = NslTensor::copy_shape(a.shape, ndim);
-    let strides = NslTensor::compute_strides(shape, ndim);
-
-    let data: *mut c_void = if a.dtype == 1 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        for i in 0..len as usize {
-            let x = unsafe { *a.data_f32().add(i) };
-            unsafe { *buf.add(i) = x.tanh() };
-        }
-        buf as *mut c_void
-    } else {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
-        for i in 0..len as usize {
-            let x = unsafe { *a.data_f64().add(i) };
-            unsafe { *buf.add(i) = x.tanh() };
-        }
-        buf as *mut c_void
-    };
-
-    let result = Box::new(NslTensor::new(
-        data,
-        shape,
-        strides,
-        ndim,
-        len,
-        a.device,
-        a.dtype,
-        1,
-        0,
-    ));
-    let result = NslTensor::publish(result);
-    nsl_tensor_free(a_c);
-    if autodiff::is_recording() {
-        NslTensor::from_ptr(result).refcount.fetch_add(1, Ordering::SeqCst);
-        autodiff::maybe_record(autodiff::TapeOp::Tanh {
-            a: tensor_ptr, out: result, saved_out: result,
-        });
-    }
-    #[cfg(feature = "interop")]
-    if crate::trace::is_tracing() {
-        let rt = NslTensor::from_ptr(result);
-        let shape: Vec<i64> = (0..rt.ndim as usize).map(|d| unsafe { *rt.shape.add(d) }).collect();
-        crate::trace::record_op(crate::trace::OpType::Tanh, vec![tensor_ptr], result, shape, rt.dtype, vec![]);
-    }
-    result
-}
-
-// === FBIP Phase 2: Unconditional in-place variants ===
-// These skip the refcount check — the compiler guarantees the tensor is uniquely
-// owned via use-count analysis. No allocation, no refcount bump, no branch.
-
-macro_rules! define_inplace_unary {
-    ($name:ident, $op_f32:expr, $op_f64:expr, $ptx:expr, $kernel_name:literal) => {
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $name(ptr: i64) -> i64 {
-            let t = NslTensor::from_ptr(ptr);
-            // GPU path: dispatch to GPU kernel (device memory not CPU-accessible)
-            if t.device > 0 {
-                #[cfg(feature = "cuda")]
-                {
-                    crate::cuda::gpu_elementwise_unary_inplace(ptr, $ptx, $kernel_name);
-                    super::fbip_record_reuse();
-                    return ptr;
-                }
-                #[cfg(not(feature = "cuda"))]
-                { crate::fatal::cuda_not_compiled(); }
-            }
-            let len = t.len as usize;
-            if t.dtype == 1 {
-                let d = t.data as *mut f32;
-                for i in 0..len {
-                    unsafe {
-                        let v = *d.add(i);
-                        *d.add(i) = $op_f32(v);
-                    }
-                }
-            } else {
-                let d = t.data as *mut f64;
-                for i in 0..len {
-                    unsafe {
-                        let v = *d.add(i);
-                        *d.add(i) = $op_f64(v);
-                    }
-                }
-            }
-            super::fbip_record_reuse();
-            ptr
-        }
-    };
-}
-
-define_inplace_unary!(nsl_tensor_relu_inplace, |v: f32| if v > 0.0 { v } else { 0.0_f32 }, |v: f64| if v > 0.0 { v } else { 0.0 }, crate::cuda::kernels::relu_f32_ptx(), "nsl_relu_f32\0");
-define_inplace_unary!(nsl_tensor_exp_inplace, |v: f32| v.exp(), |v: f64| v.exp(), crate::cuda::kernels::exp_f32_ptx(), "nsl_exp_f32\0");
-define_inplace_unary!(nsl_tensor_log_inplace, |v: f32| v.ln(), |v: f64| v.ln(), crate::cuda::kernels::log_f32_ptx(), "nsl_log_f32\0");
-define_inplace_unary!(nsl_tensor_sqrt_inplace, |v: f32| v.sqrt(), |v: f64| v.sqrt(), crate::cuda::kernels::sqrt_f32_ptx(), "nsl_sqrt_f32\0");
-define_inplace_unary!(nsl_tensor_abs_inplace, |v: f32| v.abs(), |v: f64| v.abs(), crate::cuda::kernels::abs_f32_ptx(), "nsl_abs_f32\0");
-define_inplace_unary!(nsl_tensor_sigmoid_inplace, |v: f32| 1.0_f32 / (1.0_f32 + (-v).exp()), |v: f64| 1.0 / (1.0 + (-v).exp()), crate::cuda::kernels::sigmoid_f32_ptx(), "nsl_sigmoid_f32\0");
-define_inplace_unary!(nsl_tensor_tanh_inplace, |v: f32| v.tanh(), |v: f64| v.tanh(), crate::cuda::kernels::tanh_f32_ptx(), "nsl_tanh_f32\0");
-define_inplace_unary!(nsl_tensor_neg_inplace, |v: f32| -v, |v: f64| -v, crate::cuda::kernels::neg_f32_ptx(), "nsl_neg_f32\0");
-define_inplace_unary!(nsl_tensor_sign_inplace, |v: f32| if v > 0.0 { 1.0_f32 } else if v < 0.0 { -1.0_f32 } else { 0.0_f32 }, |v: f64| if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 }, crate::cuda::kernels::sign_f32_ptx(), "nsl_sign_f32\0");
-
-/// GELU in-place.
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_tensor_gelu_inplace(ptr: i64) -> i64 {
-    let t = NslTensor::from_ptr(ptr);
-    // GPU path: dispatch to GPU kernel
-    if t.device > 0 {
-        #[cfg(feature = "cuda")]
-        {
-            crate::cuda::gpu_elementwise_unary_inplace(ptr, crate::cuda::kernels::gelu_f32_ptx(), "nsl_gelu_f32\0");
-            super::fbip_record_reuse();
-            return ptr;
-        }
-        #[cfg(not(feature = "cuda"))]
-        { crate::fatal::cuda_not_compiled(); }
-    }
-    let len = t.len as usize;
-    if t.dtype == 1 {
-        let d = t.data as *mut f32;
-        let c = (2.0_f32 / std::f32::consts::PI).sqrt();
-        for i in 0..len {
-            let x = unsafe { *d.add(i) };
-            let inner = c * (x + 0.044715_f32 * x * x * x);
-            unsafe { *d.add(i) = 0.5_f32 * x * (1.0_f32 + inner.tanh()) };
-        }
-    } else {
-        let d = t.data as *mut f64;
-        let c = (2.0_f64 / std::f64::consts::PI).sqrt();
-        for i in 0..len {
-            let x = unsafe { *d.add(i) };
-            let inner = c * (x + 0.044715 * x * x * x);
-            unsafe { *d.add(i) = 0.5 * x * (1.0 + inner.tanh()) };
-        }
-    }
-    super::fbip_record_reuse();
-    ptr
-}
-
-/// SiLU in-place.
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_tensor_silu_inplace(ptr: i64) -> i64 {
-    let t = NslTensor::from_ptr(ptr);
-    // GPU path: dispatch to GPU kernel
-    if t.device > 0 {
-        #[cfg(feature = "cuda")]
-        {
-            crate::cuda::gpu_elementwise_unary_inplace(ptr, crate::cuda::kernels::silu_f32_ptx(), "nsl_silu_f32\0");
-            super::fbip_record_reuse();
-            return ptr;
-        }
-        #[cfg(not(feature = "cuda"))]
-        { crate::fatal::cuda_not_compiled(); }
-    }
-    let len = t.len as usize;
-    if t.dtype == 1 {
-        let d = t.data as *mut f32;
-        for i in 0..len {
-            let x = unsafe { *d.add(i) };
-            let sig = 1.0_f32 / (1.0_f32 + (-x).exp());
-            unsafe { *d.add(i) = x * sig };
-        }
-    } else {
-        let d = t.data as *mut f64;
-        for i in 0..len {
-            let x = unsafe { *d.add(i) };
-            let sig = 1.0 / (1.0 + (-x).exp());
-            unsafe { *d.add(i) = x * sig };
-        }
-    }
-    super::fbip_record_reuse();
-    ptr
+    map_new(
+        [grad_ptr, x_ptr],
+        2 * LIBM,
+        |[g, x]| g * gelu_tanh_deriv_f32(x),
+        |[g, x]| g * gelu_tanh_deriv_f64(x),
+    )
 }
 
 #[cfg(test)]

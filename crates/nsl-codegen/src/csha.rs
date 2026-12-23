@@ -101,7 +101,6 @@ pub struct CshaInput<'a> {
     pub wggo_overrides: Option<&'a crate::wggo_overrides::WggoOverrides>,
 }
 
-
 /// Aggregate plan emitted by the driver.
 #[derive(Debug, Clone, Serialize)]
 pub struct CshaPlan {
@@ -205,16 +204,6 @@ impl CshaPlan {
             ratio,
             active_layers: active,
         }
-    }
-
-    /// A.5: serialise the full plan as JSON. Consumed by the
-    /// calibration harness and downstream CI gates that want to
-    /// assert numerical invariants (e.g. ratio ≥ threshold) without
-    /// screen-scraping [`Self::render_report`]. Returns `None` on
-    /// `serde_json` serialisation failure (in practice only possible
-    /// if a custom `Serialize` impl somewhere in the plan tree panics).
-    pub fn to_json(&self) -> Option<String> {
-        serde_json::to_string_pretty(self).ok()
     }
 
     /// One-line compact summary suitable for debug logs.
@@ -1107,30 +1096,6 @@ mod tests {
         let plan = run(toy_input(&w, CshaMode::Off));
         let report = plan.render_report();
         assert!(report.contains("nothing to do"));
-    }
-
-    #[test]
-    fn a5_to_json_round_trips_to_structured_output() {
-        let w = attn_block();
-        let plan = run(toy_input(&w, CshaMode::Auto));
-        let json = plan.to_json().expect("JSON serialisation succeeds");
-        // Spot-check: the JSON must carry `mode` and at least one
-        // layer's HBM-traffic field — CI gates / calibration harness
-        // consume this to assert numerical invariants.
-        assert!(
-            json.contains("\"mode\""),
-            "JSON must include the plan mode; got:\n{json}"
-        );
-        assert!(
-            json.contains("\"hbm_traffic_bytes\""),
-            "JSON must include per-layer HBM traffic; got:\n{json}"
-        );
-        // It must also parse back into arbitrary JSON — guards
-        // against malformed output that `to_string_pretty` could
-        // produce if a nested `Serialize` impl panics.
-        let parsed: serde_json::Value =
-            serde_json::from_str(&json).expect("JSON must round-trip through serde_json");
-        assert!(parsed.get("mode").is_some());
     }
 
     #[test]

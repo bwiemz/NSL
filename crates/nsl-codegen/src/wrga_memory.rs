@@ -48,10 +48,6 @@ impl MemoryPlanStats {
         }
         1.0 - (self.slots_used as f64 / self.live_activations as f64)
     }
-
-    pub fn byte_savings(&self) -> u64 {
-        self.naive_peak_bytes.saturating_sub(self.planned_peak_bytes)
-    }
 }
 
 /// Full memory plan.
@@ -344,7 +340,6 @@ mod tests {
             planned_peak_bytes: 400,
         };
         assert!((stats.reuse_ratio() - 0.0).abs() < 1e-9);
-        assert_eq!(stats.byte_savings(), 0);
     }
 
     #[test]
@@ -356,6 +351,5 @@ mod tests {
             planned_peak_bytes: 200,
         };
         assert!((stats.reuse_ratio() - 0.5).abs() < 1e-9);
-        assert_eq!(stats.byte_savings(), 200);
     }
 }

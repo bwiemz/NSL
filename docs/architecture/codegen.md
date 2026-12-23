@@ -8,10 +8,8 @@ does at run time is a call into `nsl-runtime`'s `extern "C"` surface, so the
 crate is, in the end, a large emitter of calls into a fixed C ABI plus the
 analysis passes that decide *which* calls to emit.
 
-This document extends `crates/nsl-codegen/ARCHITECTURE.md` (the facade map:
-`core`, `gpu`, `training`, `quantization`, `distributed`, `analysis`,
-`experimental` in `src/lib.rs`). It does not repeat the facade table. Read the
-facade map first, then this, then:
+This document extends `crates/nsl-codegen/ARCHITECTURE.md`, the map from
+modules to subsystems. Read that first, then this, then:
 
 - `docs/architecture/compiler-state.md` — where mutable compile state lives
   (`Compiler` fields, `CompileOptions`, the pass bus, the thread-local
@@ -62,8 +60,6 @@ later emission consults.
    │  intern_string · collect_strings · collect_enums · collect_structs
    │  collect_models
    │  cpdt_decorator / cpdt_expert_prune / cpdt_moe_capacity (metadata-only passes)
-   │  populate_calibration_retention_from_ast_if_unset (WGGO pre-scan)
-   │  emit_retention_arena · emit_grad_retention_arena
    ├── DECLARE ─────────────────────────┼──────────────────── src/compiler/declaration.rs
    │  declare_runtime_functions   ← the nsl-abi table (nsl_abi::for_each_runtime_fn!)
    │  declare_user_functions
@@ -328,13 +324,9 @@ The curated public surface is re-exported at the crate root from
 `compile_entry`, `compile_entry_returning_plan`, `compile_entry_capturing_ir`,
 `compile_module`, `compile_module_with_imports` (+ `_returning_plan`,
 `_best_effort_plan(s)`), `compile_test`, `compile_standalone`
-(+ `_returning_plan`), `compile_with_profile_captures`, and
-`compile_returning_splice_count_for_tests`. The
+(+ `_returning_plan`) and `compile_with_profile_captures`. The
 `_returning_plan` variants also hand back the `WrgaPlan` the train block
-published (for `nsl build --wrga-report`). `compile_with_options` and
-`compile_and_calibrate` live in `src/lib.rs`; the former is the one-call
-"source string → object bytes" wrapper (it runs `nsl_lexer`, `nsl_parser`,
-`nsl_semantic::analyze` itself) and is what most integration tests use.
+published (for `nsl build --wrga-report`).
 
 `CompileOptions` (`src/lib.rs`, doc comment "Compiler configuration flags
 passed from CLI") is the configuration half of the session; `Compiler` copies
@@ -346,17 +338,11 @@ it into `compile_options` at `Compiler::new`. Where it comes from:
 - Analysis subcommands (`commands/check.rs`, `commands/autotune.rs`,
   `commands/build/wrga_check.rs`, `profile.rs`, `meta_flags.rs`) build their
   own instances.
-- `debug_resolve_pre_scan_opts` (`src/lib.rs`) exposes the pre-scan phase
-  (`run_pre_scan_phase` in `entry_points.rs`) that fills still-`None`
-  calibration/WGGO fields from the AST.
 
-The struct has 29 `pub` fields today. The decomposition into cohesive
+The struct has 28 `pub` fields today. The decomposition into cohesive
 sub-structs that already exists (grep `Options {` in `src/lib.rs`):
 `WggoOptions` (`opts.wggo`), `CfieOptions` (`opts.cfie`), `CshaOptions`
-(`opts.csha`), `CpdtOptions` (`opts.cpdt`), `CalibrationOptions` (`opts.calibration`:
-data path, mode, sample/batch/timeout budgets, the forward `retention`
-plan a harness caller hands in and the WGGO `grad_retention` plan, `batch_seq`, the subprocess `compile_bundle`
-and the `sidecar` the harness writes back), `DevToolsOptions`
+(`opts.csha`), `CpdtOptions` (`opts.cpdt`), `DevToolsOptions`
 (`opts.dev_tools`: the kernel profiler's `profile_kernels` /
 `manifest_output_path` / `profile_source_text` / `profile_source_file_name`,
 the health monitor's `health_monitor` / `health_flush_interval`, and
@@ -408,9 +394,7 @@ flat field (`source_ad`, `target`, `world_size`,
 `target_gpu`, `dtype`, …). New options
 belong in a sub-struct when they share a subsystem; otherwise a flat field
 is acceptable but should carry a doc comment naming the flag.
-`HarnessConfig` (`src/calibration/mod.rs`) keeps its own
-`calibration_data: PathBuf` — it is the harness's input record, not an
-alias of `opts.calibration.data`. `target_gpu` / `dtype` stay flat on
+`target_gpu` / `dtype` stay flat on
 purpose: the profile walker shares them with `serve`, the GPU-spec lookups
 and the execution fingerprint.
 
@@ -497,13 +481,10 @@ runtime asserts it the same way, and `nsl abi python` renders it as
 PLAN_ELEMENTWISE, PLAN_SHARDED, PLAN_STREAMED}` (re-exported by
 `src/parameter_plan.rs`), `nsl_runtime::pca_tier_b_runtime::{TIER_B_MAX_BAKED_SEQ_LEN,
 TIER_B_SEQ_LEN_FLOOR}` (re-exported by `src/pca_tier_b.rs`),
-`nsl_runtime::tensor::NSL_TENSOR_DATA_OFFSET` (`src/expr/mod.rs`,
-`src/calibration/binary_codegen.rs`), `nsl_runtime::tensor::DTYPE_*`
+`nsl_runtime::tensor::DTYPE_*`
 (compile-time asserts in `src/cpdt_precision_exec.rs`),
 `nsl_runtime::c_api::{NSL_ABI_VERSION_MAJOR, NSL_ABI_VERSION_MINOR,
-nsl_abi_version}` (`src/c_header.rs`), `nsl_abi::wire::calibration_bin` (the `.bin`
-corpus header, read by `src/calibration/data_shape.rs` for the batch
-geometry at compile time and by the runtime's loader), and `nsl_runtime::cuda_device_identity` /
+nsl_abi_version}` (`src/c_header.rs`), and `nsl_runtime::cuda_device_identity` /
 `cuda_device_name` (`src/gpu_specs.rs`, `src/autotune.rs`; the identity
 record they return is `nsl_abi::wire::device_identity::CudaDeviceIdentity`,
 the autotune cache key's schema). The rule these
@@ -627,9 +608,7 @@ interpreter (`tests/support/cta_ptx_interp.rs`), and
 serve binary carries this kernel: the decode block does its own attention
 from the same sections, and the standalone kernel is kept as the place
 those sections (`prefix_pass`, `flash_tile`, `publish_output`) are tested
-on their own. `backend_ptx::global_byte_array` prints the initialized
-`.global` array `src/cfie_grammar_ptx.rs` builds for a grammar's token
-masks; no serve build uses it (a `grammar:` section is refused).
+on their own.
 `src/cfie_spec_sampler_ptx.rs::build_draft_sample` is the draft model's
 greedy sampler, one CTA, built from sections the fused sampler shares
 (hidden load and RMSNorm, the row matvec) plus a streaming online-softmax
@@ -691,11 +670,11 @@ multiplies, `div.approx` and `neg`, one store.
 emitter in `tests/fixtures/ew_chain_hand.rs`.
 
 **Hand-written PTX emitters (frozen).** `src/flash_attention.rs`
-(`synthesize_flash_attention_ptx`, `synthesize_flash_attention_backward_ptx`),
+(`synthesize_flash_attention_backward_ptx`),
 `src/flash_attention_v2/` (`synthesize_flash_attention_ptx_v2`, `phases/`,
 `mma_forward.rs`, `per_doc_cta.rs`, `sinks.rs`),
 `src/flash_attention_selector.rs`,
-`src/matmul_mma.rs` (MMA fragment primitives), `src/moe_kernels.rs`,
+`src/matmul_mma.rs` (MMA fragment primitives),
 `src/wrga_fused_ptx.rs`,
 `src/pca_rope.rs`, `src/pca_tilerange.rs`,
 `src/fusion.rs` (the `@fuse` elementwise chains of
@@ -719,14 +698,13 @@ with a stride of 1 and so double-counted dQ/dK/dV at head_dim <= 32. The
 interpreter models `mma.sync` m16n8k16 with the ISA's fragment layout.
 
 **The freeze (roadmap A2).** `ci/hand-ptx-manifest.txt` lists every file that
-writes PTX into a string (71 members at the 2026-09-02 freeze; 57 today: the
+writes PTX into a string (71 members at the 2026-09-02 freeze; 55 today: the
 codegen files above plus three under `crates/nsl-runtime/src/cuda/` and
 `crates/nsl-runtime/src/flash_attention.rs`; `backend_ptx.rs` is the one
 member that belongs by construction). The list shrinks as A2 migrates
 kernels onto KIR — step 3 retired `src/kernel.rs`, step 7
 `src/precision_cast_ptx.rs` and the PTX text `cuda/precision_cast_kernels.rs`
-used to carry, step 9's first slice `src/cfie_decode_attention.rs` and
-`src/cfie_grammar_ptx.rs`, its second `src/cfie_kv_quant_ptx.rs`, its third
+used to carry, step 9's first slice `src/cfie_decode_attention.rs`, its second `src/cfie_kv_quant_ptx.rs`, its third
 `src/cfie_spec_sampler_ptx.rs`, and the rest of the CFIE files after them
 (`src/cfie_speculative_ptx.rs`, `src/cfie_sample_ptx.rs` and, last,
 `src/cfie_persistent_ptx.rs`), step 10's loss heads
@@ -836,18 +814,6 @@ fixtures `tests/train_clif/*.nsl`.
   `measure_variants`, `find_best_variant`, `find_best_variant_cost_model`,
   `AutotuneCacheRecord` keyed by `DeviceIdentity` under `.nsl-cache/autotune/`);
   `crates/nsl-codegen/tests/autotune_cache_identity.rs`, `crates/nsl-codegen/tests/autotune_frozen_db.rs`.
-- **Calibration** — `src/calibration/` (compile-time WGGO-gradient
-  calibration: `discovery.rs`, `hooks.rs`,
-  `wggo_gradient_hook.rs`, `retention_pass.rs`, `binary_codegen.rs` emits a
-  `calibration_main()` binary, `subprocess.rs` runs it, `sidecar.rs`
-  carries results back). Entry: `compile_and_calibrate`
-  (`src/lib.rs`), which no `nsl` command calls; tests
-  `tests/calibration_*.rs`, `tests/wggo_*.rs`,
-  `tests/awq_real_subprocess_link.rs`. The AWQ activation-statistics hook
-  that used to sit here (`awq_hook.rs`, triggered by
-  `@quantize(dtype="awq4")`) is deleted and the decorator refused; the
-  scaffolding still knows how to reduce a forward activation to a
-  per-channel maximum for a hook that asks, and no hook does.
 - **Weight-aware compilation** — `src/weight_aware.rs` (M52 constant folding
   from `--weights`), `src/ctor_fold.rs`, `src/lm_head_inference.rs`
   (`--fuse-lm-head`), `src/param_roles.rs`, `src/parameter_plan.rs`.
@@ -916,7 +882,7 @@ binaries under `src/bin/` are the only raw prints left.
 
 ## Experimental subsystems
 
-The `experimental` facade (`src/lib.rs`) and STATUS.md's Experimental tier
+The `experimental` group of `ARCHITECTURE.md` and STATUS.md's Experimental tier
 hold the research subsystems; each has a driver module and a family of
 `<prefix>_*.rs` helpers, is registered in `pass_registry.rs` when it is a
 pass, and is described by a paper or note under `docs/research/`. Entry
@@ -930,8 +896,7 @@ Cargo feature at its `stmt.rs` entry), **CEP** `src/cep.rs`, **CFIE**
 **CPKD** `src/cpkd.rs`, **CCR** `src/ccr.rs`, **CSLA** `src/layerwise.rs` +
 `src/stmt_csla.rs` (`docs/research/CSLA-compiler-scheduled-layerwise-accumulation.md`),
 **PCA** `src/pca_detect.rs` (+ `pca_tier_b.rs`, `pca_per_doc.rs`, …),
-**FASE** `src/fase.rs`, **speculative** `src/speculative.rs`, **multimodal**
-`src/multimodal.rs`. Their APIs, flags and on-disk
+**FASE** `src/fase.rs`, **speculative** `src/speculative.rs`. Their APIs, flags and on-disk
 formats are not stable; see `STATUS.md` ("Experimental" and "Opting out of
 experimental subsystems") for the tier contract and `docs/wiki/Optimization-Passes.md`
 ("Per-pass descriptions") for what each pass does. This document does not
@@ -1012,13 +977,13 @@ should fail before review.
 
 ## Tests and gates
 
-`crates/nsl-codegen/tests/` holds 289 `.rs` integration-test files (plus
+`crates/nsl-codegen/tests/` holds 277 `.rs` integration-test files (plus
 `common/`, `data/`, `fixtures/`, `snapshots/`, `train_clif/`). By filename
 prefix the largest families are `csha_*` (31), `pca_*` (29), `fused_*` (28,
-fused linear-CE and LM head), `cfie_*` (14), `wggo_*` (13), `cpdt_*` (13),
-`fase_*` (13), `wrga_*` (9), `pass_*` (8), `fa_*` (6), `sinks_*` (5),
+fused linear-CE and LM head), `cfie_*` (14), `cpdt_*` (13), `fase_*` (13),
+`wrga_*` (9), `pass_*` (8), `wggo_*` (7), `fa_*` (6), `sinks_*` (5),
 `profiling_*`/`profile_*` (8), `bench_*` (4), plus the ABI/export,
-calibration, autotune and drift-gate singles. Functionally they fall into:
+autotune and drift-gate singles. Functionally they fall into:
 
 - **Snapshot suites** (`insta`, `cargo insta review -p nsl-codegen`):
   `train_clif_snapshots.rs` (CLIF, 26 snapshots), `fa_v2_snapshots.rs`

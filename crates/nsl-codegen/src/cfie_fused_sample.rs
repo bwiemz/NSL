@@ -26,17 +26,6 @@ pub enum SamplingStrategy {
     Multinomial,
 }
 
-impl SamplingStrategy {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SamplingStrategy::Greedy => "greedy",
-            SamplingStrategy::TopK => "top_k",
-            SamplingStrategy::TopKTopP => "top_k_top_p",
-            SamplingStrategy::Multinomial => "multinomial",
-        }
-    }
-}
-
 /// Hyper-parameters for the sampler.
 #[derive(Debug, Clone, Copy)]
 pub struct SamplingParams {
@@ -86,11 +75,6 @@ impl LmHeadShape {
             return 0;
         }
         self.vocab_size.div_ceil(self.vocab_tile)
-    }
-
-    /// Bytes of one vocab tile's logits (FP32 accumulator).
-    pub fn logits_tile_bytes(&self) -> u64 {
-        (self.vocab_tile as u64) * 4
     }
 }
 
@@ -150,12 +134,6 @@ pub struct FusedSampleProgram {
 }
 
 impl FusedSampleProgram {
-    pub fn len(&self) -> usize {
-        self.ops.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.ops.is_empty()
-    }
     /// Whether this program actually fuses work that would normally be
     /// split across kernels.
     pub fn is_fused(&self) -> bool {
@@ -403,12 +381,5 @@ mod tests {
             .filter(|op| matches!(op, FusedSampleOp::ApplyLogitsBias { .. }))
             .count();
         assert_eq!(bias_ops as u32, shape().num_vocab_tiles());
-    }
-
-    #[test]
-    fn strategy_names_are_stable() {
-        assert_eq!(SamplingStrategy::Greedy.as_str(), "greedy");
-        assert_eq!(SamplingStrategy::TopK.as_str(), "top_k");
-        assert_eq!(SamplingStrategy::TopKTopP.as_str(), "top_k_top_p");
     }
 }

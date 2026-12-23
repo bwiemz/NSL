@@ -636,7 +636,6 @@ const NOT_A_PASS: &[(&str, &str)] = &[
     ("c_export_table", "C ABI export table"),
     ("c_header", "C header emission"),
     ("c_wrapper", "C wrapper emission"),
-    ("calibration", "calibration harness feeding WGGO importance scores"),
     ("compiler", "the driver itself"),
     ("context_parallel", "M34 @context_parallel - a parallelism feature, not an IR pass"),
     ("context", "compilation context types"),
@@ -648,7 +647,6 @@ const NOT_A_PASS: &[(&str, &str)] = &[
     ("expr", "expression lowering"),
     ("ffi_ownership", "FFI ownership annotations"),
     ("flash_attention", "attention kernel emitter + selector"),
-    ("fp8", "FP8 dtype support"),
     ("func", "function lowering"),
     ("fused_linear_ce", "fused loss kernel emitter"),
     (
@@ -669,7 +667,6 @@ const NOT_A_PASS: &[(&str, &str)] = &[
     ("fusion", "elementwise fusion (M31) - graph/report/driver"),
     ("gpu_spec", "GPU capability tables"),
     ("gpu_target", "GPU target selection"),
-    ("grammar_compiler", "CFIE grammar compilation"),
     (
         "ctor_fold",
         "item 5: constant-folds constructor arguments into model-field dims \
@@ -703,7 +700,6 @@ const NOT_A_PASS: &[(&str, &str)] = &[
     ),
     ("matmul_mma", "tensor-core matmul emitter"),
     ("moe", "mixture-of-experts kernels and HF packing"),
-    ("multimodal", "multimodal input support"),
     ("param_roles", "Parameter role classification (Muon routing + weight-decay groups)"),
     ("ownership", "ownership infrastructure"),
     (
@@ -732,7 +728,6 @@ const NOT_A_PASS: &[(&str, &str)] = &[
     ("profiling", "dev-tools capture"),
     ("ptx_metadata", "PTX metadata"),
     ("ptxas_validation", "ptxas syntax validation"),
-    ("schema_convert", "schema conversion"),
     ("serve", "serving entry point"),
     ("source_ad", "the source-AD extractor - produces the WengertList passes consume"),
     ("speculative", "speculative decoding support"),
@@ -838,13 +833,14 @@ fn every_codegen_pass_module_belongs_to_a_registered_pass() {
     // the DIRECTORY count guards against the specific regression the walk
     // above was written to fix — reverting to a `.rs`-only walk leaves the
     // total at ~167, comfortably past any total-based threshold, while
-    // silently skipping every directory module.
+    // silently skipping every directory module. Such a walk counts none, so
+    // the bound sits well below the number there are: removing one is fine.
     assert!(
         seen > 80,
         "only {seen} codegen modules seen — the directory walk failed"
     );
     assert!(
-        dirs_seen >= 10,
+        dirs_seen >= 5,
         "only {dirs_seen} DIRECTORY modules seen — the walk has gone back to \
          looking at .rs files only, so a pass shipped as a directory would \
          slip this gate entirely"
@@ -1096,9 +1092,8 @@ fn every_pass_trace_record_names_a_registered_pass() {
 /// establish it with `pass_trace::enter_phase`.
 ///
 /// The first attempt scoped phases at each CALL SITE, which left 16 of 26
-/// sites unscoped — `nsl check --training-report`, `--standalone`,
-/// `compile_and_calibrate` and the calibration sub-compile all recorded
-/// passes with no phase, while the commit claimed the set was complete.
+/// sites unscoped — `nsl check --training-report` and `--standalone` among
+/// them — while the commit claimed the set was complete.
 /// Scoping at the CALLEE fixes that by construction, and this gate is what
 /// keeps it fixed: a new phase-owning function, or a deleted scope, fails
 /// here rather than being discovered by backtrace months later.

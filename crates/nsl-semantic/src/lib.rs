@@ -14,10 +14,8 @@ pub mod determinism;
 pub mod effects;
 pub mod export;
 pub mod fp8;
-pub mod grammar;
 pub mod inspect;
 pub mod moe;
-pub mod multimodal;
 pub mod nan_analysis;
 pub mod optim_config;
 pub mod quant_requests;
@@ -28,14 +26,12 @@ pub mod ownership_walker;
 pub mod perf_budget;
 pub mod resolve;
 pub mod scope;
-pub mod shape_algebra;
 pub mod shapes;
 pub mod speculative;
 pub mod target;
 pub mod train_config;
 pub mod types;
 pub mod vmap;
-pub mod wggo;
 pub mod wrga;
 
 use std::collections::HashMap;
@@ -222,7 +218,7 @@ pub fn analyze_with_import_context(
     let freeze_configs = checker.freeze_configs;
     let adapter_configs = checker.adapter_configs;
     let csha_configs = checker.csha_configs;
-    // Checkpoint policies, from the effect checker, for codegen.
+    // Checkpoint policies, for codegen.
     let checkpoint_policies = checker.effect_checker.checkpoint_policies().clone();
     let fused_ce_configs = checker.fused_ce_configs;
     let fused_kl_ce_configs = checker.fused_kl_ce_configs;

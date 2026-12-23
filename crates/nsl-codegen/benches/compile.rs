@@ -22,7 +22,7 @@ use std::time::Duration;
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use nsl_ast::stmt::{Stmt, StmtKind};
 use nsl_ast::{Module, Symbol};
-use nsl_codegen::{cfie_serve, compile, pass_trace, CompileOptions, WggoImportance};
+use nsl_codegen::{cfie_serve, compile, pass_trace, CompileOptions};
 use nsl_errors::{FileId, Level};
 use nsl_lexer::Interner;
 use nsl_semantic::checker::TypeMap;
@@ -32,17 +32,6 @@ fn repo_root() -> PathBuf {
         .join("../..")
         .canonicalize()
         .expect("repo root")
-}
-
-/// The default options, except WGGO importance pinned to `Magnitude`: with
-/// the default `Auto`, every compile of a source with no
-/// `@wggo_target` prints a multi-line "fell back to magnitude scoring" note
-/// (entry_points.rs, §5.7) — one per example per iteration, which would be
-/// thousands of lines of stderr. The pass runs the same either way.
-fn options() -> CompileOptions {
-    let mut opts = CompileOptions::default();
-    opts.wggo.importance = WggoImportance::Magnitude;
-    opts
 }
 
 struct Case {
@@ -134,7 +123,7 @@ fn cases() -> Vec<Case> {
         .collect();
     paths.sort();
 
-    let opts = options();
+    let opts = CompileOptions::default();
     let mut kept = Vec::new();
     let mut skipped = Vec::new();
     let mut dropped = Vec::new();
@@ -186,7 +175,7 @@ fn cases() -> Vec<Case> {
 
 fn bench_compile(c: &mut Criterion) {
     let cases = cases();
-    let opts = options();
+    let opts = CompileOptions::default();
     let bytes: usize = cases.iter().map(|k| k.bytes).sum();
 
     let mut group = c.benchmark_group("compile");

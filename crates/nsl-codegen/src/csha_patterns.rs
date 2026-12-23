@@ -101,10 +101,6 @@ impl PatternPlan {
     pub fn get(&self, layer: &str) -> Option<&PatternDecision> {
         self.layers.iter().find(|d| d.layer == layer)
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.layers.is_empty()
-    }
 }
 
 /// Config for pattern analysis (thresholds / flags the driver cannot
@@ -494,11 +490,5 @@ mod tests {
             assert_eq!(d.gqa, GqaStrategy::ZeroCopyStride { group_size: 2 });
             assert_eq!(d.sink, SinkStrategy::Off);
         }
-    }
-
-    #[test]
-    fn analyze_empty_when_no_layers() {
-        let plan = analyze(&[], &shape(1024), 8, None, &PatternConfig::default());
-        assert!(plan.is_empty());
     }
 }

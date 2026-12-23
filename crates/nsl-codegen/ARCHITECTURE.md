@@ -20,31 +20,29 @@ backwards-compatibility expectations:
   decorator-config structs consumed by the CLI.
 
 Everything else is implementation detail. The modules are still reachable at
-their crate-root paths for the CLI and the integration-test suite, but new code
-should treat the subsystem facades below as the navigation map.
+their crate-root paths for the CLI and the integration-test suite.
 
-## Subsystem facades
+## Subsystems
 
-Each module is declared once at the crate root (keeping `crate::foo` and
-`nsl_codegen::foo` paths stable) and re-surfaced through a facade namespace in
-`lib.rs`:
+Every module is declared at the crate root; `lib.rs` groups the declarations by
+subsystem, and this is the map:
 
-| Facade | Responsibility | Representative modules |
+| Subsystem | Responsibility | Representative modules |
 |--------|----------------|------------------------|
 | `core` | The compilation pipeline itself | `compiler`, `stmt`, `expr`, `func`, `context`, `linker`, `c_header`, `c_wrapper`, `ownership`, `standalone` |
 | `gpu` | The CUDA/PTX backend & kernel lowering | `backend_ptx`, `kernel_ir`, `kir_verify` (re-exported from the `nsl-kir` leaf crate), `gpu_specs`, `gpu_target`, `kernel*`, `matmul_mma`, `ptxas_validation` |
 | `training` | Autodiff & training-time codegen | `ad_rules`, `source_ad`, `wengert`, `wengert_lower`, `vmap`, `training_report` |
-| `quantization` | Reduced-precision execution | `fp8`, `weight_aware`, `pca_*` |
+| `quantization` | Reduced-precision execution | `weight_aware`, `pca_*` |
 | `distributed` | Parallelism strategies | `tensor_parallel`, `context_parallel`, `pipeline`, `moe*`, `cpdt*` |
-| `analysis` | Cost model, fusion, planning | `cost_model`, `autotune`, `fusion*`, `ew_chain_fusion`, `memory_planner`, `profiling`, `inspect`, `flash_attention*`, `calibration` |
-| `experimental` | Research subsystems (**unstable**) | `cep*`, `cfie*`, `csha*`, `wggo*`, `wrga*`, `fase*`, `sparse`, `speculative`, `multimodal` |
+| `analysis` | Cost model, fusion, planning | `cost_model`, `autotune`, `fusion*`, `ew_chain_fusion`, `memory_planner`, `profiling`, `inspect`, `flash_attention*` |
+| `experimental` | Research subsystems (**unstable**) | `cep*`, `cfie*`, `csha*`, `wggo*`, `wrga*`, `fase*`, `speculative` |
 
 ## Experimental vs. supported
 
-The `experimental` facade collects the research-grade subsystems described in
+The `experimental` group is the research-grade subsystems described in
 `docs/research/`. They compile and are tested, but their APIs, CLI flags, and
 on-disk formats are explicitly **not stable** and may change or be removed
-between releases. Treat code under `experimental::*` as opt-in.
+between releases. Treat them as opt-in.
 
 ## Pipeline overview
 
@@ -56,7 +54,7 @@ AST (nsl-ast) + TypeMap (nsl-semantic)
         │  collect → declare → compile (kernels, functions, main)
         ▼
   analysis passes              analysis / training / quantization / distributed
-        │  fusion, AD, cost model, memory planning, calibration, …
+        │  fusion, AD, cost model, memory planning, …
         ▼
   kernel lowering              gpu
         │
@@ -66,12 +64,3 @@ AST (nsl-ast) + TypeMap (nsl-semantic)
         ▼
   native object / shared lib
 ```
-
-## Why modules stay at the crate root
-
-A physical move of every module into subdirectories would rewrite ~600
-`nsl_codegen::foo` references across the CLI and the integration-test suite and
-produce an unreviewable diff. Instead the modules keep their root paths and the
-facades provide the subsystem structure on top. Demoting purely-internal
-modules to `pub(crate)` and physically relocating files can follow
-incrementally once consumers migrate to the facade paths.

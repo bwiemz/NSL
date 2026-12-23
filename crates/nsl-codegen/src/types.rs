@@ -59,15 +59,6 @@ pub fn nsl_type_to_cl(ty: &Type) -> types::Type {
     }
 }
 
-/// Map an NSL type to an optional Cranelift type for function return values.
-/// Returns None for Void (no return value).
-pub fn nsl_return_type(ty: &Type) -> Option<types::Type> {
-    match ty {
-        Type::Void => None,
-        _ => Some(nsl_type_to_cl(ty)),
-    }
-}
-
 /// The pointer type for our target (always 64-bit).
 pub fn pointer_type() -> types::Type {
     types::I64

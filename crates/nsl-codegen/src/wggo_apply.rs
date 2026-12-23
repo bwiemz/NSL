@@ -71,20 +71,6 @@ pub struct AppliedPlan {
     pub peak_memory_bytes: u64,
 }
 
-impl AppliedPlan {
-    pub fn active_heads_total(&self) -> u32 {
-        self.layers.iter().map(|l| l.active_heads).sum()
-    }
-
-    pub fn adapters_on_layers(&self) -> Vec<u32> {
-        self.layers
-            .iter()
-            .filter(|l| l.adapter_rank > 0)
-            .map(|l| l.layer_index)
-            .collect()
-    }
-}
-
 /// Combine a [`InterLayerPlan`] with per-layer ILP solutions into a
 /// single [`AppliedPlan`].
 ///
@@ -258,27 +244,6 @@ mod tests {
     }
 
     #[test]
-    fn adapters_are_reported() {
-        let inter = inter_plan(3);
-        let lut = build_lut(&toy_shape(), gpu(), &LutAxes::default());
-        // Solve all three layers normally, but directly inject a nonzero rank.
-        let ilp = vec![
-            {
-                let mut s = solve_layer(&lut, &LayerIlpConstraints::default());
-                s.decision.adapter_rank = 4;
-                s
-            },
-            solve_layer(&lut, &LayerIlpConstraints::default()),
-            solve_layer(&lut, &LayerIlpConstraints::default()),
-        ];
-        let applied = apply(&inter, &ilp);
-        let adapters = applied.adapters_on_layers();
-        // Layer 0 has rank=4; layer 2 is pruned → forced to 0.
-        assert!(adapters.contains(&0));
-        assert!(!adapters.contains(&2));
-    }
-
-    #[test]
     fn apply_carries_adapter_placement_and_overrides_propagate() {
         // G13: the placement decision flows ILP -> AppliedLayer ->
         // PerLayerOverride, and is forced to None on pruned layers (mirroring
@@ -441,16 +406,5 @@ mod tests {
         assert_eq!(applied.layers[0].shard_factor, 8);
         assert_eq!(applied.layers[0].shard_grads, 4);
         assert_eq!(applied.layers[0].shard_optim, 2);
-    }
-
-    #[test]
-    fn active_heads_total_matches_per_layer_sum() {
-        let lut = build_lut(&toy_shape(), gpu(), &LutAxes::default());
-        let ilp: Vec<_> = (0..3)
-            .map(|_| solve_layer(&lut, &LayerIlpConstraints::default()))
-            .collect();
-        let applied = apply(&inter_plan(3), &ilp);
-        let sum: u32 = applied.layers.iter().map(|l| l.active_heads).sum();
-        assert_eq!(applied.active_heads_total(), sum);
     }
 }

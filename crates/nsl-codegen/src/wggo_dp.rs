@@ -175,17 +175,6 @@ impl ZeroStage {
         ZeroStage::OsGradParam,
     ];
 
-    /// Decode a stage index `0..=3`.
-    pub fn from_index(i: u8) -> Option<ZeroStage> {
-        match i {
-            0 => Some(ZeroStage::Ddp),
-            1 => Some(ZeroStage::Os),
-            2 => Some(ZeroStage::OsGrad),
-            3 => Some(ZeroStage::OsGradParam),
-            _ => None,
-        }
-    }
-
     /// Per-component shard factors `(param, grad, optim)` for `num_gpus`.
     ///
     /// A single GPU cannot shard, so every stage collapses to `(1, 1, 1)`.
@@ -826,29 +815,6 @@ mod tests {
             .map(|l| l.layer_index)
             .collect();
         assert_eq!(pass_pruned, vec![1, 4]);
-    }
-
-    #[test]
-    fn zero_stage_shards_follow_the_nested_chain() {
-        let n = 8;
-        // (param, grad, optim) shard factors for each ZeRO stage.
-        assert_eq!(ZeroStage::Ddp.shards(n), (1, 1, 1)); // stage 0: nothing sharded
-        assert_eq!(ZeroStage::Os.shards(n), (1, 1, n)); // stage 1: optimizer state
-        assert_eq!(ZeroStage::OsGrad.shards(n), (1, n, n)); // stage 2: + gradients
-        assert_eq!(ZeroStage::OsGradParam.shards(n), (n, n, n)); // stage 3: + parameters
-        // A single GPU collapses every stage to no sharding.
-        for st in ZeroStage::ALL {
-            assert_eq!(st.shards(1), (1, 1, 1));
-        }
-        // The chain is monotone: each higher stage shards a superset of tensors.
-        for st in ZeroStage::ALL {
-            let (p, g, o) = st.shards(n);
-            assert!(o >= g && g >= p, "sharding is nested optim ⊇ grad ⊇ param");
-        }
-        // Index round-trip.
-        assert_eq!(ZeroStage::from_index(0), Some(ZeroStage::Ddp));
-        assert_eq!(ZeroStage::from_index(3), Some(ZeroStage::OsGradParam));
-        assert_eq!(ZeroStage::from_index(4), None);
     }
 
     #[test]

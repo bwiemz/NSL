@@ -166,10 +166,6 @@ pub struct ModelGeometry {
 }
 
 impl ModelGeometry {
-    pub fn total_param_elements(&self) -> u64 {
-        self.layers.iter().map(|l| l.param_elements).sum()
-    }
-
     /// The attention shape shared by every attention layer, or `None` when
     /// the model has no attention call or its attention layers differ.
     pub fn uniform_attention(&self) -> Option<AttentionGeometry> {
@@ -981,7 +977,6 @@ mod tests {
         let other = geo.layers.iter().find(|l| l.name == "other").unwrap();
         assert_eq!(other.param_elements, 768 * 100);
         assert_eq!(other.attention, None);
-        assert_eq!(geo.total_param_elements(), 6_292_224 + 76_800);
     }
 
     #[test]

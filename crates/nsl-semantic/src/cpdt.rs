@@ -22,13 +22,6 @@ pub enum CpdtMode {
 }
 
 impl CpdtMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CpdtMode::Full => "full",
-            CpdtMode::ZeroOnly => "zero_only",
-            CpdtMode::Off => "off",
-        }
-    }
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "full" | "auto" => Some(CpdtMode::Full),
@@ -53,13 +46,6 @@ impl PrecisionMode {
             "fp32" => Some(PrecisionMode::Fp32),
             "mixed" => Some(PrecisionMode::Mixed),
             _ => None,
-        }
-    }
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PrecisionMode::Auto => "auto",
-            PrecisionMode::Fp32 => "fp32",
-            PrecisionMode::Mixed => "mixed",
         }
     }
 }
@@ -347,18 +333,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mode_roundtrip() {
-        for m in [CpdtMode::Full, CpdtMode::ZeroOnly, CpdtMode::Off] {
-            assert_eq!(CpdtMode::parse(m.as_str()), Some(m));
+    fn mode_names() {
+        for (text, want) in [
+            ("full", CpdtMode::Full),
+            ("zero_only", CpdtMode::ZeroOnly),
+            ("off", CpdtMode::Off),
+        ] {
+            assert_eq!(CpdtMode::parse(text), Some(want));
         }
         assert_eq!(CpdtMode::parse("auto"), Some(CpdtMode::Full));
         assert!(CpdtMode::parse("nonsense").is_none());
     }
 
     #[test]
-    fn precision_roundtrip() {
-        for p in [PrecisionMode::Auto, PrecisionMode::Fp32, PrecisionMode::Mixed] {
-            assert_eq!(PrecisionMode::parse(p.as_str()), Some(p));
+    fn precision_names() {
+        for (text, want) in [
+            ("auto", PrecisionMode::Auto),
+            ("fp32", PrecisionMode::Fp32),
+            ("mixed", PrecisionMode::Mixed),
+        ] {
+            assert_eq!(PrecisionMode::parse(text), Some(want));
         }
         assert!(PrecisionMode::parse("nonsense").is_none());
     }

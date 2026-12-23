@@ -153,12 +153,6 @@ pub struct LoaderFacts {
     pub seq_len: u32,
 }
 
-impl LoaderFacts {
-    pub fn rows(self) -> u64 {
-        self.batch_size as u64 * self.seq_len as u64
-    }
-}
-
 /// Result of scanning a compilation unit for its training row count.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LoaderScan {
@@ -349,7 +343,6 @@ mod tests {
                 seq_len: 1024
             })
         );
-        assert_eq!(s.facts().unwrap().rows(), 2048);
     }
 
     #[test]
