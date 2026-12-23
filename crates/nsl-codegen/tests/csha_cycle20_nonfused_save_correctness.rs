@@ -41,8 +41,6 @@ fn non_fused_save_config() -> FlashAttentionConfig {
         rmsnorm_eps: 1e-5,
         d_model: 128,
         save_activations_for_backward: true,
-        skip_rmsnorm_prologue: true,
-        static_seq_len: None,
     };
     FlashAttentionConfig {
         block_q: 32,
@@ -197,8 +195,6 @@ fn t3_fused_path_unaffected_no_t3_marker() {
         rmsnorm_eps: 1e-5,
         d_model: 128,
         save_activations_for_backward: true,
-        skip_rmsnorm_prologue: false,
-        static_seq_len: None,
     };
     let cfg = FlashAttentionConfig {
         block_q: 32,

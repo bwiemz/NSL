@@ -6863,8 +6863,7 @@ pub extern "C" fn nsl_debug_gpu_mem(step: i64) {
                     ext.total_count,
                 );
             }
-            // p3-remainder: raw `alloc_device` buffers (CSHA backward saves,
-            // Tier B.1 x-scratch) freed via the stream-ordered deferred path
+            // p3-remainder: raw `alloc_device` buffers (CSHA backward saves) freed via the stream-ordered deferred path
             // are physically resident until their completion event fires and a
             // drain runs. Surface the count so the report distinguishes this
             // transient hold-over from a genuine leak.

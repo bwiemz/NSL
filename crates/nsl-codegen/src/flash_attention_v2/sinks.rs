@@ -124,7 +124,7 @@ pub fn attention_sinks_v1_eligible(
 
 /// Sprint 2 cycle-7: backward path eligibility for sinks v1.
 ///
-/// v1 is FORWARD-ONLY. Backward (Tier B.2 hybrid OR scalar) is NOT
+/// v1 is FORWARD-ONLY. Backward is NOT
 /// supported for `num_sink_tokens > 0` — the dK/dV/dQ kernels do not
 /// understand the persistent sink slab, the projection-backward HBM
 /// reads would consume garbage for sink-row positions, and the
@@ -147,17 +147,8 @@ pub fn attention_sinks_v1_eligible(
 /// points so a caller that bypasses kernel.rs cannot silently emit
 /// wrong gradients.
 ///
-/// **Canonical callers** (single source of truth — a future v2 sprint
-/// that lifts backward sinks edits THIS function, and every consumer
-/// automatically gets the new check):
-///   - `flash_attention_v2::mod::synthesize_backward_with_tier`
-///   - `flash_attention_v2::mod::synthesize_backward_combined`
-///   - `flash_attention_v2::mod::synthesize_backward_with_tier_b`
-///   - `flash_attention_v2::tier_b2::backward::synthesize_tier_b2_backward`
-///     (Sprint 3 cycle-7 holistic-review fix routed this through the
-///     predicate; pre-review-fix it used an inline `if > 0` check.)
-///   - `flash_attention_v2::tier_b2::dispatch::tier_b2_hybrid_backward_eligible`
-///   - `flash_attention_v2::tier_b2::dispatch::tier_b2_hybrid_backward_compile_time_eligible`
+/// [`super::synthesize_backward_with_tier_b`], which every backward goes
+/// through, asks this.
 pub fn attention_sinks_v1_backward_eligible(
     config: &FlashAttentionConfig,
 ) -> (bool, Option<&'static str>) {

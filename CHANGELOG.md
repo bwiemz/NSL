@@ -4667,6 +4667,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - Also the tape's `Checkpoint` operation, the fused FP8 dequantize kernels, and the allocator's per-allocation op and tensor ids, which nothing set.
   - No NSL program and no C API symbol changes. A program that asked for one of these by decorator was already refused or warned, and still is; `@context_parallel` with a ring of 2 or more now says ring attention is not implemented instead of pointing at the simulation.
   - The code is in the history at `968e394`.
+<!-- Codebase audit (2026-12-22): kernel variants and BitNet code no compiled program could reach. -->
+- **The CSHA pipelined kernels (Tier B.1 forward, Tier B.2 backward) and the BitNet code are gone. No compiled program could use either.** Everything is preserved at commit `968e394`.
+  - CSHA Tier B.1 and B.2 were selected at fusion level 2 or higher. The compiler builds training kernels at level 1 only, because the Tier B.1 forward saves no activations for the backward. Removed: both emitters, their runtime pre-pass and launch paths, their shared-memory layouts, and their tests.
+  - They were correct: Tier B.2 matched a CPU reference on an RTX 5070 Ti, and `docs/hardware/attention_backward_certification.md` keeps those rows. PCA Tier B, which skips tiles in packed sequences, is a different feature with a similar name. It is unchanged.
+  - BitNet: the ternary kernels, their HuggingFace fixtures and two workflows. NSL source could name the `ternary` and `ternary_unpacked` types, but had no operation that produced one. The type names are gone with the code.
+  - `nsl_flash_attention_csha_backward` takes 53 arguments instead of 54. Only compiled programs call it, and the kernels it launches at level 1 are byte-identical.
+  - Also removed: the `csha_cycle19_probe` and `csha_cycle20_g163_probe` Cargo features, the `@paged_kv` + `@checkpoint` refusal that nothing could trigger, and the `nsl-test` crate, whose one used file moved to the tests that read it.
 <!-- Codebase audit (2026-12): compiler code that no program, flag or decorator could reach. -->
 - **Compiler code no program could reach: 31,000 lines of source and 9,000 of tests.** Preserved at commit `968e394`.
   - How it was found: the CLI and the compiler crates were compiled as one program with every `allow(dead_code)` removed, once for the CPU build and once with `cuda`, so rustc itself reported what nothing calls. Code used only by its own unit tests was removed with those tests.

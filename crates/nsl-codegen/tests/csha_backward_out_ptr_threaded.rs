@@ -1,21 +1,9 @@
-//! Sprint 1 T1.1 — CSHA forward output O threaded through FusedCshaBackward.
+//! CSHA forward output O threaded through FusedCshaBackward.
 //!
-//! The Tier B.2 hybrid backward's D pre-pass (kernel 1) computes
-//! `D = rowsum(dO * O)` and therefore needs the forward attention output `O`
-//! as an input. Pre-T1.1, the `FusedCshaBackward` lowerer at
-//! `wengert_lower.rs::PrimalOp::FusedCshaBackward` passed `null` for the
-//! `out_ptr` slot in `nsl_flash_attention_csha_backward` — see the
-//! PARITY-GATE NOTE in `crates/nsl-runtime/src/flash_attention.rs` near
-//! line 1907. That null caused `csha_tensor_data_ptr(out_ptr)` to resolve
-//! to 0 and the D pre-pass to silently produce `D == 0`, breaking the
-//! hybrid path's §8 zero-output guard.
-//!
-//! T1.1's contract: thread the forward `out_val` through
-//! `CshaSavePointers.out` so the backward emission can read it. This is
-//! the simplest correct approach because the forward already produces an
-//! `out_val` in the same `FunctionBuilder` scope as the save-pointer
-//! stash (Approach A in the design — extend the existing per-layer
-//! `CshaSavePointers` record).
+//! The fused backward computes `D = rowsum(dO * O)`, so it needs the forward
+//! attention output `O`. The lowering used to pass `null` for `out_ptr` in
+//! `nsl_flash_attention_csha_backward`, and D came out zero. The forward's
+//! output handle is kept in `CshaSavePointers.out` for the backward to read.
 //!
 //! These tests pin two invariants:
 //!
@@ -63,9 +51,7 @@ fn csha_save_pointers_carries_forward_out_value() {
         row_sum: Value::from_u32(404),
         x_raw:   Value::from_u32(405),
         out:     Value::from_u32(406),
-        // Sprint 1 cycle-2: RoPE cos/sin Values stashed alongside `out`
-        // so the Tier B.2 hybrid backward's `emit_drope` (proj_backward
-        // kernel) reads the same Values the forward FFI was handed.
+        // The RoPE cos/sin Values the forward FFI was handed.
         cos:     Value::from_u32(407),
         sin:     Value::from_u32(408),
         eps_bits: Value::from_u32(499),
@@ -89,8 +75,7 @@ fn csha_save_pointers_carries_forward_out_value() {
 ///
 /// The forward CSHA call site stashes the same Cranelift Values it hands
 /// to `nsl_flash_attention_csha_with_saves` for `rope_cos` / `rope_sin`.
-/// The Tier B.2 hybrid backward's `emit_drope` (proj_backward kernel,
-/// Sprint 10) MUST read identical Values so forward and backward agree
+/// The backward's `emit_drope_branch` MUST read identical Values so forward and backward agree
 /// on the rotation — when both are null the in-kernel null-guard fires
 /// on both sides and rotation is skipped self-consistently
 /// (rope-effectively-off, the current production state). When future
@@ -130,7 +115,7 @@ fn csha_save_pointers_carries_rope_cos_and_sin_values() {
 /// `null` here and the runtime's D pre-pass produced `D == 0`.
 ///
 /// We grep the source file for the call-site contents because:
-///   - the call is a 50-arg `nsl_flash_attention_csha_backward`
+///   - the call is a 53-arg `nsl_flash_attention_csha_backward`
 ///     invocation; reconstructing it via a Cranelift unit test is
 ///     heavier than the test's value.
 ///   - the relocation-scan approach used by `csha_gap_d_emit_fused.rs`
@@ -150,8 +135,8 @@ fn wengert_lower_passes_saves_out_for_out_ptr() {
     let idx = src
         .find(needle)
         .expect("wengert_lower.rs must contain the backward FFI call");
-    let window_end = (idx + 4000).min(src.len());
-    let window = &src[idx..window_end];
+    // Characters, not bytes: a byte offset can land inside a `—`.
+    let window: String = src[idx..].chars().take(4000).collect();
 
     // The arg list lays out as:
     //   q_ptr, k_ptr, v_ptr,

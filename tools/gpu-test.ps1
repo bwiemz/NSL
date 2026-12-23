@@ -59,7 +59,7 @@
     pwsh tools/gpu-test.ps1 -Canary
 
 .EXAMPLE
-    pwsh tools/gpu-test.ps1 -Filter x_prepass_matches_cpu_reference -TestBinary tier_b1_prepass_gpu
+    pwsh tools/gpu-test.ps1 -Filter both_operands_transposed -TestBinary matmul_transposed_operand
 
 .EXAMPLE
     pwsh tools/gpu-test.ps1 -All -Package nsl-codegen -TestBinary csha_cuda_backward
@@ -255,7 +255,7 @@ if (-not ($Canary -or $Filter -or $All)) {
     Write-Host 'Examples:'
     Write-Host '  tools/gpu-test.ps1 -Canary'
     Write-Host '  tools/gpu-test.ps1 -ListCanary'
-    Write-Host '  tools/gpu-test.ps1 -Filter x_prepass_matches_cpu_reference -TestBinary tier_b1_prepass_gpu'
+    Write-Host '  tools/gpu-test.ps1 -Filter both_operands_transposed -TestBinary matmul_transposed_operand'
     Write-Host '  tools/gpu-test.ps1 -All -Package nsl-codegen'
     exit 0
 }

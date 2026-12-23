@@ -48,10 +48,10 @@ pwsh tools/gpu-test.ps1 -Canary
 pwsh tools/gpu-test.ps1 -ListCanary
 
 # Run one test by exact name in a specific binary.
-pwsh tools/gpu-test.ps1 -Filter x_prepass_matches_cpu_reference -TestBinary tier_b1_prepass_gpu
+pwsh tools/gpu-test.ps1 -Filter both_operands_transposed -TestBinary matmul_transposed_operand
 
 # Substring match instead of exact.
-pwsh tools/gpu-test.ps1 -Filter prepass -TestBinary tier_b1_prepass_gpu -Loose
+pwsh tools/gpu-test.ps1 -Filter operand -TestBinary matmul_transposed_operand -Loose
 
 # Run every ignored CUDA test in a package (broad sweep; long).
 pwsh tools/gpu-test.ps1 -All -Package nsl-codegen
@@ -69,7 +69,7 @@ The harness is a convenience wrapper. The underlying invocation is portable and
 can be run from any shell (or a future self-hosted CI runner):
 
 ```bash
-cargo test -p nsl-runtime --features cuda --test tier_b1_prepass_gpu \
+cargo test -p nsl-runtime --features cuda --test matmul_transposed_operand \
     -- --ignored --nocapture --test-threads=1
 ```
 
@@ -93,10 +93,10 @@ GPU test harness - preflight & provenance
   ...
   preflight : OK
 ...
-test w_prepass_matches_cpu_reference ... [w-prepass] all 65536 elements bit-exact match ... ok
-test x_prepass_matches_cpu_reference ... [x-prepass] max_abs=9.7656e-4 mismatches(>1e-2)=0 ... ok
+test t6_3_smoke_single_config ... ok
+test both_operands_transposed ... ok
 ...
-PASS: all 2 run(s) green on GPU.
+PASS: all <n> run(s) green on GPU.
 ```
 
 ## The canary set
@@ -104,13 +104,10 @@ PASS: all 2 run(s) green on GPU.
 The canary (`tools/gpu-canary.txt`) is the small set of GPU tests that make a
 **real numerical claim against a CPU reference** and are confirmed green on the
 reference hardware. It is the acceptance gate: if the canary passes, the harness
-is working. Current members — the CSHA Tier B.1 "D pre-pass" kernels:
-
-| Test | Claim |
-|---|---|
-| `tier_b1_prepass_gpu::w_prepass_matches_cpu_reference` | narrow + col-major chunkify, **bit-exact** vs CPU |
-| `tier_b1_prepass_gpu::x_prepass_matches_cpu_reference` | RMSNorm + narrow + chunkify, tol `5e-2` (`rsqrt.approx`) |
-| `csha_cuda_backward::t6_3_smoke_single_config` | CSHA fused backward, smoke scope (heads=1, seq=bq=32, hd=32): all 7 grads vs CPU ref within Tier-A tol. **Single-tile only** — see below. |
+is working. `tools/gpu-test.sh --list` prints the members with what each one
+claims. One needs a caveat: `csha_cuda_backward::t6_3_smoke_single_config`
+checks the CSHA fused backward at single-tile scope only (heads=1, seq=bq=32,
+hd=32) — see below.
 
 **Growing the set:** as later phases un-ignore and green their GPU numerical
 gates (CSHA backward, PCA correctness, FASE optimizer step, …), add each

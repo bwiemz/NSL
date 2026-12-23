@@ -19,7 +19,7 @@ invoking the internal one.
 **Origin.** Introduced in
 `docs/superpowers/specs/2026-05-11-m35-1-bitnet-ternary-design.md` §8.1.
 
-**Example (BitNet M35.1).** `ternary_gemm.rs` requires activations to be
+**Example (BitNet M35.1; removed 2026-12, preserved at `968e394`).** `ternary_gemm.rs` requires activations to be
 quantized first. Rather than document the precondition in a docstring,
 `ternary_gemm.rs` is kept subsystem-internal; the public path is
 `quantized_ternary_gemm.rs`, which fuses activation-quant + GEMM.
@@ -48,7 +48,7 @@ step.
 **Origin.** Introduced in
 `docs/superpowers/specs/2026-05-11-m35-1-bitnet-ternary-design.md` §8.2.
 
-**Examples (BitNet M35.1).**
+**Examples (BitNet M35.1; removed 2026-12, preserved at `968e394`).**
 
 - Trit-within-byte ordering: bitnet.cpp's `unpack_weights` inspected once;
   high-bits-first convention pinned and asserted by hand-constructed-byte test.

@@ -259,13 +259,6 @@ crates/nsl-cli/tests/zero_spmd_gate.rs	zero_stage1_rank_aware_dp_parity	multipro
 crates/nsl-cli/tests/zero_spmd_gate.rs	zero_stage2_rank_aware_dp_parity	multiproc	spawns 3 nsl processes; ~2 min. Run: cargo test --test zero_spmd_gate -- --ignored
 crates/nsl-cli/tests/zero_spmd_gate.rs	zero_stage2_two_rank_parity_reduce_scatter	multiproc	spawns 3 nsl processes; ~2 min. Run: cargo test --test zero_spmd_gate -- --ignored
 crates/nsl-cli/tests/zero_spmd_gate.rs	zero_stage2_chunked_subgroups_parity	multiproc	spawns 3 nsl processes; ~2 min. Run: cargo test --test zero_spmd_gate -- --ignored
-crates/nsl-codegen/tests/bitnet_gpu_correctness.rs	gpu_matches_reference_on_committed_fixtures	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/bitnet_gpu_correctness.rs	rounding_is_half_away_from_zero_not_half_even	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/bitnet_gpu_correctness.rs	gpu_matches_reference_random	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/bitnet_gpu_correctness.rs	output_addressing_does_not_wrap_at_4gib	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/bitnet_gpu_correctness.rs	weight_scale_is_applied_multiplicatively	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/bitnet_logit_match.rs	end_to_end_logit_match_against_hf_b158_3b	broken	requires fetched HF checkpoint; run `bash scripts/fetch_bitnet_b158_3b.sh` then `cargo test -p nsl-codegen --test bitnet_logit_match -- --ignored` on Linux
-crates/nsl-codegen/tests/bitnet_reference.rs	generate_fixtures	generator	fixture generator — run manually when regenerating after deliberate ref-impl changes
 crates/nsl-codegen/tests/cfie_decode_block_gpu_parity.rs	decode_block_chained_positions_match_cpu_kv_append_chain	gpu	requires CUDA GPU
 crates/nsl-codegen/tests/cfie_decode_block_gpu_parity.rs	decode_step_token_sequence_matches_cpu_chain	gpu	requires CUDA GPU
 crates/nsl-codegen/tests/cfie_decode_block_gpu_parity.rs	decode_step_pos_mismatch_refuses_minus3_and_rolls_back	gpu	requires CUDA GPU
@@ -329,11 +322,8 @@ crates/nsl-codegen/tests/csha_cycle15_bug1_ablations.rs	d2_n1p0_rope_q_off_multi
 crates/nsl-codegen/tests/csha_cycle15_bug1_ablations.rs	d3_n1p0_rope_q_on_singletile_s32	broken	blocked: R13 refuses n1_p0 at synthesis so these now SKIP; kept as the reproduction that measured the fault, and they resume real coverage if R13 is lifted
 crates/nsl-codegen/tests/csha_cycle15_bug1_ablations.rs	d4_n1p0_rope_q_off_singletile_s32	broken	blocked: R13 refuses n1_p0 at synthesis so these now SKIP; kept as the reproduction that measured the fault, and they resume real coverage if R13 is lifted
 crates/nsl-codegen/tests/csha_cycle15_bug1_ablations.rs	d5_control_n1p1_rope_q_on_singletile_s32	broken	blocked: R13 refuses n1_p0 at synthesis so these now SKIP; kept as the reproduction that measured the fault, and they resume real coverage if R13 is lifted
-crates/nsl-codegen/tests/csha_cycle19_ds_probe.rs	csha_cycle19_ds_probe_slots_populated_at_causal_row1	broken	GPU required — c20 T1-followup lands the FFI plumbing and compile-verifies the probe symbol ABI; running this body requires a CUDA device. Run with `cargo test -p nsl-codegen --features cuda,csha_cycle19_probe -- --ignored csha_cycle19_ds_probe`. Numerical CPU-reference matching is T5/c21 scope.
 crates/nsl-codegen/tests/csha_cycle19_qload_rope_numerical.rs	qload_rope_adjacent_matches_cpu_reference	broken	non-CSHA v2 rope_q forward launcher not yet wired at FFI level (structural fix guarded by csha_cycle19_qload_rope_partner.rs)
 crates/nsl-codegen/tests/csha_cycle19_qload_rope_numerical.rs	qload_rope_halfsplit_matches_cpu_reference	broken	non-CSHA v2 rope_q forward launcher not yet wired at FFI level (structural fix guarded by csha_cycle19_qload_rope_partner.rs)
-crates/nsl-codegen/tests/csha_cycle20_dv_probe.rs	csha_cycle20_dv_probe_matches_cpu_reference_at_j284	broken	cycle-20 T2 HONEST PARTIAL: PTX-side dV probe emission LANDED (helper + 5 store sites + unit tests), but end-to-end GPU dispatch requires the c21 launcher-body refactor to thread probe_dv_out_ptr through as a non-null value. See module docstring for the bisection contract slot 3 == slot 4 must satisfy.
-crates/nsl-codegen/tests/csha_cycle20_g163_triage.rs	c20_t4_probe_marker_present_when_feature_on	broken	requires --features csha_cycle20_g163_probe and manual invocation
 crates/nsl-codegen/tests/csha_dx_norm_readback_diag.rs	dx_norm_hbm_buffer_is_populated	gpu	requires CUDA GPU; dx_norm readback gate (finite and non-zero, PR #83 H1)
 crates/nsl-codegen/tests/csha_forward_saves_diag.rs	forward_saves_match_cpu_reference	diagnostic	diagnostic: prints per-tensor forward-save diffs for triage; only asserts rc=0
 crates/nsl-codegen/tests/csha_fused_forward_under_source_ad.rs	fused_forward_populates_save_buffers_gpu	gpu	requires a CUDA-capable GPU and an end-to-end launch
@@ -414,40 +404,6 @@ crates/nsl-codegen/tests/sdpa_mma_forward_gpu_parity.rs	scalar_pinned_multitile_
 crates/nsl-codegen/tests/sdpa_mma_forward_gpu_parity.rs	mma_multitile_hd128_causal	gpu	requires CUDA GPU
 crates/nsl-codegen/tests/sdpa_mma_forward_gpu_parity.rs	mma_multitile_hd32_causal	gpu	requires CUDA GPU
 crates/nsl-codegen/tests/sdpa_mma_forward_gpu_parity.rs	mma_multitile_bq32_redundant_warps_causal	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/tier_b1_csha_ffi_e2e.rs	tier_b1_through_csha_ffi_matches_cpu_reference	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/tier_b1_csha_ffi_e2e.rs	tier_b1_rereads_weights_updated_in_place	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/tier_b1_csha_ffi_e2e.rs	tier_b1_refuses_batch_or_heads_above_one	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/tier_b1_full_kernel_e2e.rs	tier_b1_full_kernel_e2e_matches_cpu_reference	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/tier_b1_kernel_ptxas_validation.rs	tier_b1_full_kernel_assembles_on_sm_80	toolchain	requires ptxas on PATH; lift in CI with CUDA toolchain
-crates/nsl-codegen/tests/tier_b1_kernel_ptxas_validation.rs	tier_b1_full_kernel_assembles_on_sm_120	toolchain	requires ptxas on PATH; lift in CI with CUDA toolchain
-crates/nsl-codegen/tests/tier_b1_kernel_ptxas_validation.rs	tier_b1_save_activations_kernel_assembles_on_sm_80	toolchain	requires ptxas on PATH; lift in CI with CUDA toolchain
-crates/nsl-codegen/tests/tier_b1_kernel_ptxas_validation.rs	tier_b1_save_activations_kernel_assembles_on_sm_120	toolchain	requires ptxas on PATH; lift in CI with CUDA toolchain
-crates/nsl-codegen/tests/tier_b1_kernel_sass_no_spill.rs	tier_b1_canonical_no_register_spills	toolchain	requires ptxas + cuobjdump on PATH; lift in CI with CUDA toolchain
-crates/nsl-codegen/tests/tier_b1_kernel_sass_no_spill.rs	tier_b1_save_activations_no_register_spills	toolchain	requires ptxas + cuobjdump on PATH; lift in CI with CUDA toolchain
-crates/nsl-codegen/tests/tier_b1_n4_b_helper_probe.rs	probe_emit_load_b_fragment_smem_layout	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/tier_b1_n4_disambiguation.rs	tier_b1_canonical_matches_cpu_reference	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/tier_b1_n4_helper_probe.rs	probe_emit_load_a_fragment_smem_layout	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/tier_b1_q_projection_ptxas.rs	tier_b1_q_projection_ptxas_sm_120	toolchain	requires ptxas on PATH; lift in CI with CUDA toolchain
-crates/nsl-codegen/tests/tier_b1_q_projection_ptxas.rs	tier_b1_q_projection_ptxas_sm_80	toolchain	requires ptxas on PATH; lift in CI with CUDA toolchain
-crates/nsl-codegen/tests/tier_b1_save_activations_gpu.rs	tier_b1_save_activations_match_cpu_reference_hd32	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/tier_b1_save_activations_gpu.rs	tier_b1_save_activations_match_cpu_reference_hd64	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/tier_b1_save_activations_gpu.rs	tier_b1_save_activations_match_cpu_reference_hd128	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/tier_b2_backward_f64_gate.rs	tier_b2_backward_matches_reference_at_realistic_gradient_magnitudes	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/tier_b2_backward_f64_gate.rs	tier_b2_backward_is_bit_exact_under_a_power_of_two_rescale_of_do	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/tier_b2_backward_f64_gate.rs	tier_b2_backward_refuses_a_sequence_that_does_not_fill_whole_tiles	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/tier_b2_backward_ffi_e2e.rs	tier_b2_backward_ffi_numerical_band_pins_to_full_reference	diagnostic	diagnostic: documentation stub that prints a pointer; the GPU band is tier_b2_full_backward_cpu_reference
-crates/nsl-codegen/tests/tier_b2_dkdv_kernel_cpu_reference.rs	tier_b2_dkdv_sweep_cpu_naive	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/tier_b2_dkdv_kernel_cpu_reference.rs	tier_b2_dkdv_sweep_b1_forward	gpu	requires CUDA GPU + nsl-test/cuda (FSource::B1Forward)
-crates/nsl-codegen/tests/tier_b2_dq_kernel_cpu_reference.rs	tier_b2_d_prepass_vs_cpu_reduction	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/tier_b2_dq_kernel_cpu_reference.rs	tier_b2_d_prepass_grid_dispatch_and_hd_sweep	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/tier_b2_dq_kernel_cpu_reference.rs	tier_b2_dq_smoke_canonical	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/tier_b2_dq_kernel_cpu_reference.rs	tier_b2_dq_sweep_cpu_naive_forward	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/tier_b2_dq_kernel_cpu_reference.rs	tier_b2_dq_sweep_b1_forward	gpu	requires CUDA GPU + nsl-test/cuda (FSource::B1Forward)
-crates/nsl-codegen/tests/tier_b2_dq_kernel_sass_no_spill.rs	tier_b2_dq_no_register_spills_all_configs	toolchain	requires ptxas + cuobjdump on PATH; lift in CI with CUDA toolchain
-crates/nsl-codegen/tests/tier_b2_full_backward_cpu_reference.rs	tier_b2_full_backward_sweep_cpu_naive	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/tier_b2_full_backward_cpu_reference.rs	tier_b2_full_backward_sweep_b1_forward	gpu	requires CUDA GPU + nsl-test/cuda (FSource::B1Forward)
-crates/nsl-codegen/tests/tier_b2_full_backward_cpu_reference.rs	tier_b2_full_backward_sweep_cpu_naive_causal	gpu	requires CUDA GPU
-crates/nsl-codegen/tests/tier_b2_full_backward_cpu_reference.rs	tier_b2_full_backward_sweep_b1_forward_causal	gpu	requires CUDA GPU + nsl-test/cuda (FSource::B1Forward)
 crates/nsl-codegen/tests/tier_b_tile_skip_gpu_parity.rs	tier_b_no_skip_single_doc_s1024	gpu	requires CUDA GPU
 crates/nsl-codegen/tests/tier_b_tile_skip_gpu_parity.rs	tier_b_aligned_docs_s1024	gpu	requires CUDA GPU
 crates/nsl-codegen/tests/tier_b_tile_skip_gpu_parity.rs	tier_b_unaligned_docs_s1024	gpu	requires CUDA GPU
@@ -633,8 +589,6 @@ crates/nsl-runtime/tests/swiglu_fused_gpu.rs	bf16_outputs_are_the_f32_result_rou
 crates/nsl-runtime/tests/swiglu_fused_gpu.rs	bf16_fused_results_are_within_one_ulp_of_the_unfused_chain	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/swiglu_fused_gpu.rs	a_broadcast_operand_takes_the_decomposed_path	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/swiglu_round_silu_gpu.rs	with_the_silu_rounding_reinstated_the_fused_kernels_equal_the_unfused_bf16_chain	gpu	requires CUDA GPU
-crates/nsl-runtime/tests/tier_b1_prepass_gpu.rs	x_prepass_matches_cpu_reference	gpu	requires CUDA GPU
-crates/nsl-runtime/tests/tier_b1_prepass_gpu.rs	w_prepass_matches_cpu_reference	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/transfer_preserves_dtype_gpu.rs	f32_round_trip_keeps_the_tag_and_every_bit	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/transfer_preserves_dtype_gpu.rs	every_byte_copied_dtype_round_trips_unchanged	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/transfer_preserves_dtype_gpu.rs	a_transposed_f32_device_view_downloads_as_contiguous_f32	gpu	requires CUDA GPU

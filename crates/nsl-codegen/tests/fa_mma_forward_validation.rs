@@ -6,7 +6,7 @@
 //!     cargo test --package nsl-codegen --test fa_mma_forward_validation \
 //!         -- --ignored --nocapture
 //!
-//! Per the Tier B.1 meta-lesson these prove STRUCTURE only — the
+//! These prove STRUCTURE only — the
 //! numerical gate lives in `sdpa_fused_forward_gpu_parity.rs`, which
 //! exercises this body on real hardware against an f64 oracle.
 

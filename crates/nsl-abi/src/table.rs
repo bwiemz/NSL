@@ -504,8 +504,7 @@ macro_rules! for_each_runtime_fn {
             [abi_tensor] nsl_csha_free_backward_activations_from(i64, i64, i64, i64, i64, i64) -> () = flash_attention::nsl_csha_free_backward_activations_from;
             // Gap D / Tier C (extended by Gap I.5 Option A): CSHA fused backward
             // launch. i64 args matching the wengert_lower.rs
-            // `PrimalOp::FusedCshaBackward` emission order, plus the trailing
-            // tier_b2_active flag (CSHA Tier B.2 Phase 3 T6):
+            // `PrimalOp::FusedCshaBackward` emission order:
             //   36-arg forward-side prelude mirrored off `_with_saves`,
             //   + 6 forward-saved activation pointers,
             //   + dO input + 8 gradient outputs
@@ -514,7 +513,7 @@ macro_rules! for_each_runtime_fn {
             // A+F let the backward launch actually fire. Gap I.5 appended the
             // 8th output (`dx_norm`) so the AD-side `RmsNormGammaBackward` gets
             // the correct `dy_norm` input.
-            [abi_tensor] nsl_flash_attention_csha_backward(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = flash_attention::nsl_flash_attention_csha_backward;
+            [abi_tensor] nsl_flash_attention_csha_backward(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = flash_attention::nsl_flash_attention_csha_backward;
             // FlashAttention-2 backward (M27 backward pass)
             // Returns NslList [dQ, dK, dV]. When logsumexp_ptr == 0, auto-computes lse.
             //
