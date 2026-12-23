@@ -115,8 +115,8 @@ impl OwnershipLowering {
     /// (no refcount check, no allocation). This is the "trust the compiler" fast path.
     ///
     /// Requires: linear + not shared + no active borrows. When true, the codegen
-    /// emits `nsl_tensor_relu_inplace()` instead of `nsl_tensor_relu()`, skipping
-    /// the runtime `can_mutate_inplace()` check entirely.
+    /// emits `nsl_tensor_relu_inplace()` instead of `nsl_tensor_relu()`, which
+    /// always allocates.
     pub fn should_use_inplace(&self, sym: &Symbol) -> bool {
         self.linear_bindings.contains(sym)
             && !self.shared_bindings.contains(sym)

@@ -402,7 +402,6 @@ macro_rules! for_each_runtime_fn {
             // Fused elementwise operations (M31 fusion lowering)
             [abi_tensor] nsl_fused_elementwise_2(i64, i64, i64, i64) -> i64 = cpu::nsl_fused_elementwise_2;
             [abi_tensor] nsl_fused_elementwise_1(i64, i64, i64) -> i64 = cpu::nsl_fused_elementwise_1;
-            [abi_tensor] nsl_fused_matmul_epilogue(i64, i64, i64, i64, i64) -> i64 = cpu::nsl_fused_matmul_epilogue;
             // FBIP Phase 2: unconditional in-place variants (compiler-guaranteed single-use)
             [abi_tensor] nsl_tensor_relu_inplace(i64) -> i64 = tensor::activation::nsl_tensor_relu_inplace;
             [abi_tensor] nsl_tensor_exp_inplace(i64) -> i64 = tensor::activation::nsl_tensor_exp_inplace;
@@ -1442,6 +1441,6 @@ mod tests {
     fn table_is_the_recorded_size() {
         // The count is pinned so a row dropped by a bad merge is noticed; move
         // it with a row that is deliberately added or removed.
-        assert_eq!(RUNTIME_ABI.len(), 702);
+        assert_eq!(RUNTIME_ABI.len(), 701);
     }
 }

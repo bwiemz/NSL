@@ -3821,6 +3821,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+<!-- Codebase audit (2026-12-22): CPU kernels use the machine, with the same bits. -->
+- **CPU kernels are 1.5 to 5 times as fast: they use several threads, matmul uses AVX2, and fused chains no longer run an interpreter per element. Results are bit-identical, with one exception.**
+  - Why: every CPU kernel ran on one thread and was compiled for the oldest x86-64 CPU. A fused chain such as `sqrt(relu(a))` looked up its op codes again for every element, which made fusing slower than not fusing.
+  - Only loops whose items are independent are split: rows of a matmul (or whole matrices of a batch), elements of an elementwise op or activation, slices of a softmax. A matmul element still adds its products in the same order, one rounding each, and no fused multiply-add is used. So the result does not depend on the thread count or the CPU; tests compare the bits with the textbook loops.
+  - A kernel starts a thread per 100 us of work, up to the core count (16 at most). `NSL_CPU_THREADS` sets the limit; `1` turns threads off.
+  - Whole programs, one thread and four, against before: 512x512 `a @ b` 138 -> 81 -> 51 ms; `relu(a @ b)` 136 -> 79 -> 44 ms; `softmax(gelu(a), -1)` 695 -> 669 -> 213 ms; `a * b + a` 154 -> 154 -> 99 ms; `sqrt(relu(a))`, `sign`, `clamp` 327 -> 107 -> 64 ms.
+  - The exception: `gelu` in a fused f32 chain used a rounded constant and could differ from `gelu` on its own in the last bit. It gives the same result now.
+  - Removed `nsl_fused_matmul_epilogue`, which no compiled program calls.
+  - Each unary op is one formula now, instead of six copies of its loop; `tensor/activation.rs` goes from 2,592 to 1,418 lines. The branches that reused an input's buffer when its reference count was 1 are gone: they were turned off in July because that count does not prove that a tensor is unshared. The `_inplace` ops that the compiler selects are unchanged.
+  - A batched matmul with a batch dimension of 0 returns an empty tensor. It crashed, or read past an operand when the other one had 1 there.
+
 <!-- recipes-0.13 (2026-12-01): production recipes move to channel 0.13 with MXFP8 GEMMs and a bf16 first moment. -->
 - **The production recipes move to channel 0.13, with MXFP8 GEMMs and a bf16 first moment: 1.33x at Coder-1B, 1.22x at Coder-500M, at about the same memory.**
   - `models/coder500m` and `models/coder1b` pin `0.13` (release/0.13 at e6f339bd). Their train headers declare `gemm_dtype="mxfp8"` next to `precision="bf16"`, and their AdamW declares `first_moment_dtype="bf16"`. `param_dtype="bf16-split"` leaves: no MXFP8 GEMM reads the bf16 image it keeps, so the pair saves nothing and is refused.
