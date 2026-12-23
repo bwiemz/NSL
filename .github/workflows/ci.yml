@@ -274,8 +274,12 @@ jobs:
       - name: Cargo test (onnx-rt-op feature)
         # Only run the Spec C integration tests; the rest of the workspace
         # is already covered by `build-and-test` above without the feature.
+        # `interop` keeps the features those of the workspace build: without
+        # it this step leaves a second, newer runtime archive in target/, and
+        # the compiler links the newest (`find_runtime_lib`), so the E2E
+        # step's programs would have no `to_onnx`.
         run: |
-          cargo test -p nsl-runtime --features onnx-rt-op \
+          cargo test -p nsl-runtime --features onnx-rt-op,interop \
             --test onnx_rt_compute_bridge \
             --test onnx_rt_register_custom_ops
 
