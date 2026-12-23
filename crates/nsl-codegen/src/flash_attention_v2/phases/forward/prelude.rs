@@ -63,30 +63,18 @@ pub fn emit(
 }
 
 /// Same as `emit`, but the caller supplies the exact byte count for the
-/// static `.shared` array. Used by Tier B.1's `synthesize` to declare
-/// `shmem[N]` at the Tier-B.1-sized total (q + 4×KV slabs + p_scratch +
-/// chunk_staging) rather than the Tier-A baseline returned by
-/// `total_bytes`. Without this override the prelude under-declares SMEM
-/// and Tier B.1's later `add.u64 %tb1_*_smem_*, %shmem_base, <offset>`
-/// arithmetic addresses bytes past the end of `shmem[]`, silently
-/// stomping neighboring GPU state at launch (ptxas can't detect this
-/// because SMEM offsets are computed dynamically at runtime).
+/// static `.shared` array. The MMA forward uses it: its body needs less than
+/// the scalar baseline `total_bytes` returns.
 ///
-/// `tier_b` is forwarded to the PCA Tier B range-table emission. Tier
-/// B.1 callers pass `None` here — CSHA Tier B.1 and PCA Tier B are
-/// different subsystems (see `synthesize_flash_attention_ptx_v2_with_tier_b`
-/// docstring).
+/// `tier_b` is forwarded to the PCA Tier B range-table emission.
 pub fn emit_with_smem_override(
     ptx: &mut String,
     config: &FlashAttentionConfig,
     smem_bytes: u32,
     tier_b: Option<(u32, SegmentResidency)>,
 ) {
-    // File header. Target SM is config-aware: Tier B.1 (cp.async +
-    // m16n8k16) requires sm_80+; legacy Tier A defaults to sm_75 since
-    // `gpu_sm` is 75 for all its test configs. This resolves B1.6
-    // deferral #10 (stopgap `String::replace` removed from
-    // `tier_b1::synthesize`).
+    // File header. Target SM is config-aware: the MMA forward (m16n8k16)
+    // requires sm_80+; the scalar body defaults to sm_75.
     use crate::kernel_skeleton::header::{emit_ptx_header, PtxVersion, TargetSm};
     let target_sm = if config.gpu_sm >= 80 {
         TargetSm::Sm80
@@ -187,8 +175,6 @@ pub fn emit_with_smem_override(
     // Static shared memory declaration (inside function body).
     // Dynamic SMEM configs use `.extern .shared` at module scope (emitted above,
     // before the .visible .entry).  Static configs declare the array here.
-    // For Tier B.1, `smem_bytes` is the caller-supplied Tier-B.1 total (q +
-    // 4×KV slabs + p_scratch + chunk_staging) rather than the Tier-A baseline.
     // NOTE: on the forward side `seg_smem` (32 KB, when segment_masked) and
     // `smem_doc_starts` (1028 B, when rope_q) are SEPARATE static `.shared`
     // decls — NOT part of `smem_bytes`. ptxas allocates them independently; the

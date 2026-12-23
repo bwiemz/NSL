@@ -38,39 +38,7 @@ pub fn emit_mma_instruction(
     b_regs: &[String; 2],
     c_regs: &[String; 4],
 ) {
-    emit_mma_instruction_impl(ptx, d_regs, a_regs, b_regs, c_regs, None);
-}
-
-/// Predicated variant — emits `@%<pred> mma.sync...` prefix so callers
-/// can gate the instruction on a runtime predicate (e.g., warp-ownership
-/// for CSHA Tier B.1). `pred` is the predicate-register name WITHOUT the
-/// leading `%` (the emitter adds it).
-pub fn emit_mma_instruction_predicated(
-    ptx: &mut String,
-    d_regs: &[String; 4],
-    a_regs: &[String; 4],
-    b_regs: &[String; 2],
-    c_regs: &[String; 4],
-    pred: &str,
-) {
-    emit_mma_instruction_impl(ptx, d_regs, a_regs, b_regs, c_regs, Some(pred));
-}
-
-fn emit_mma_instruction_impl(
-    ptx: &mut String,
-    d_regs: &[String; 4],
-    a_regs: &[String; 4],
-    b_regs: &[String; 2],
-    c_regs: &[String; 4],
-    pred: Option<&str>,
-) {
-    match pred {
-        Some(p) => ptx.push_str(&format!(
-            "    @%{} mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32\n",
-            p
-        )),
-        None => ptx.push_str("    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32\n"),
-    }
+    ptx.push_str("    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32\n");
     ptx.push_str(&format!(
         "        {{{}, {}, {}, {}}},\n",
         d_regs[0], d_regs[1], d_regs[2], d_regs[3]
@@ -123,10 +91,8 @@ fn emit_mma_instruction_impl(
 /// `{0, 4, 8, 12}` (in f16 element units) from a single externally-supplied
 /// `%mma_a_row`. That layout covers only 1 row × 4 col-pair positions per
 /// lane (cols `{0,1, 4,5, 8,9, 12,13}` — fixed across all lanes) and never
-/// touches rows 8..15 of any A-fragment. The standalone N4 probe
-/// (`tier_b1_n4_helper_probe.rs`, commit e3354e26) confirmed 0/32 lanes
-/// matched PTX spec, 32/32 matched the broken layout. Every Tier B.1 MMA
-/// (Q/K/V proj, QK^T, PV) silently computed wrong dot products as a result.
+/// touches rows 8..15 of any A-fragment. A standalone
+/// probe confirmed 0/32 lanes matched the PTX spec.
 pub fn emit_load_a_fragment_smem(
     ptx: &mut String,
     frag_regs: &[String; 4],
@@ -229,19 +195,9 @@ pub fn emit_load_a_fragment_smem(
 /// `[smem_base + %mma_b_row * stride + {0, 16}]`. Whether this matched PTX spec
 /// depended ENTIRELY on the caller's `%mma_b_row` setup AND whether the caller had
 /// pre-baked the per-lane column offset into `smem_base_expr`. WRGA happened to do
-/// both correctly (so the effective addressing matched spec); Tier B.1 did neither,
-/// so its B-frag loads put 31/32 lanes at wrong (k, n) positions. The probe
-/// `tier_b1_n4_b_helper_probe.rs` confirmed 1/32 lanes matched spec before this
-/// rewrite. Making the helper self-contained eliminates the dependency on caller
+/// both correctly; another caller did neither, and its B-frag loads put 31/32
+/// lanes at wrong (k, n) positions. Making the helper self-contained eliminates the dependency on caller
 /// convention.
-///
-/// Task 2 of CSHA Tier B.2 Phase 2 added a `load_transposed: bool` parameter that
-/// was subsequently reverted after V-B2-5 verification found: (1) the transposed
-/// branch had a lane-mapping bug (32 lanes all read col=0), and (2) the premise
-/// was factually wrong — B.1 forward stages K row-major, not col-major; no
-/// single-.b32-load reformulation can produce `dS @ K` from row-major K. The
-/// dQ-kernel instead uses a dedicated col-major K re-stage band in SMEM (Path A,
-/// Task 11). The `load_transposed` extension is deferred to M59+ (Path B).
 pub fn emit_load_b_fragment_smem(
     ptx: &mut String,
     frag_regs: &[String; 2],

@@ -32,8 +32,7 @@
 //! lane `t` holds rows `g = t/4` and `g+8` at columns `2(t%4)` and
 //! `2(t%4)+1` of each n-tile, so a full row is spread over exactly the 4
 //! lanes sharing `g` — a 2-step `shfl.bfly` (xor 1, xor 2) reduces it.
-//! No cross-warp softmax scratch, no SMEM round-trip for S or P (CSHA
-//! Tier B.1 needed both because it split n-tiles across warps).
+//! No cross-warp softmax scratch, no SMEM round-trip for S or P.
 //!
 //! For `block_q < 64` the spare warps redundantly compute m-tile
 //! `w % m_tiles` (the backward's proven redundant-warp pattern) and are
@@ -45,8 +44,7 @@
 //! * K B-fragments: the byte-alias trick — row-major K `[bkv][hd]` read
 //!   with `col_stride = head_dim*2` IS col-major K^T (matmul_mma.rs docs).
 //! * V B-fragments need col-major V, so the V load stores TRANSPOSED
-//!   (`[hd][bkv]`, dst = d*(bkv*2) + k*2) — CSHA Tier B.1's bug #4, fixed
-//!   here by construction. Advancing 16 k-rows in that layout is +32 bytes.
+//!   (`[hd][bkv]`, dst = d*(bkv*2) + k*2). Advancing 16 k-rows in that layout is +32 bytes.
 //! * P A-fragments repack straight from the S accumulator registers
 //!   (2× `cvt.rn.f16.f32` + `mov.b32` per register) — the accumulator
 //!   (row, col) map equals the A-fragment map for the same lane.
@@ -119,8 +117,7 @@ pub fn admits_shape(config: &FlashAttentionConfig) -> bool {
 /// Full dispatch decision: config shape + the codegen-side kill switch.
 /// Consulted by BOTH `flash_attention_kernel_name_v2` (for the `_mma`
 /// suffix) and `synthesize_flash_attention_ptx_v2_with_tier_b` (for the
-/// body), mirroring the `is_tier_b1_dispatch` pattern so name and body
-/// can never disagree within one compile.
+/// body), so name and body can never disagree within one compile.
 pub fn is_mma_forward_dispatch(config: &FlashAttentionConfig) -> bool {
     if std::env::var("NSL_FA_FWD_MMA").ok().as_deref() == Some("0") {
         return false;
@@ -157,7 +154,7 @@ fn kv_band(config: &FlashAttentionConfig) -> u32 {
 }
 
 /// Total static SMEM the MMA body declares (via the prelude's
-/// `emit_with_smem_override`, the Tier B.1 precedent). Always below the
+/// `emit_with_smem_override`). Always below the
 /// scalar `total_bytes` + 48 KB static cap for every table shape; the
 /// runtime's launch-side dynamic-SMEM request is computed from the
 /// scalar layout and is simply unused extra against a static array.
@@ -384,8 +381,7 @@ fn emit_k_tile_load_padded(ptx: &mut String, config: &FlashAttentionConfig, kv_o
 /// Cooperative V^T load: reads the same contiguous [block_kv][head_dim]
 /// f32 rows as the scalar V load but stores TRANSPOSED f16 ([hd][bkv],
 /// dst = d*(bkv*2) + k*2) so `emit_load_b_fragment_smem` with
-/// `col_stride = bkv*2` reads true col-major V (Tier B.1 bug #4, avoided
-/// by construction).
+/// `col_stride = bkv*2` reads true col-major V.
 fn emit_vt_tile_load(ptx: &mut String, config: &FlashAttentionConfig, kv_off: u32) {
     let bkv = config.block_kv as u32;
     let hd = config.head_dim as u32;

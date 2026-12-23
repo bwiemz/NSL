@@ -374,9 +374,8 @@ pub struct CshaSavePointers {
     /// The forward CSHA call site allocates `out_val` via
     /// `nsl_tensor_zeros_on` and passes it to
     /// `nsl_flash_attention_csha_with_saves`; after the launch this
-    /// NslTensor* holds the forward attention output. The Tier B.2
-    /// hybrid backward's D pre-pass needs `O` to compute
-    /// `D = rowsum(dO * O)` (kernel 1) — sourcing it from the same
+    /// NslTensor* holds the forward attention output. The backward
+    /// needs `O` to compute `D = rowsum(dO * O)` — sourcing it from the same
     /// per-layer save record keeps the lookup keyed by layer name and
     /// avoids a separate cross-emit cache.
     ///
@@ -387,9 +386,8 @@ pub struct CshaSavePointers {
     /// `crates/nsl-runtime/src/flash_attention.rs::nsl_flash_attention_csha_backward`.
     pub out: cranelift_codegen::ir::Value,
     /// Sprint 1 (cycle-2): the RoPE cos/sin pointer Values handed to the
-    /// forward `nsl_flash_attention_csha_with_saves` FFI. The Tier B.2
-    /// hybrid backward's `emit_drope` (proj_backward kernel, Sprint 10)
-    /// must read identical cos/sin to de-rotate dWq/dWk correctly.
+    /// forward `nsl_flash_attention_csha_with_saves` FFI. The
+    /// backward's `emit_drope_branch` must read identical cos/sin to de-rotate dWq/dWk correctly.
     /// Sourcing from the forward save record guarantees forward and
     /// backward see the same Values — when both are null (the current
     /// production state), forward and backward both skip rotation via

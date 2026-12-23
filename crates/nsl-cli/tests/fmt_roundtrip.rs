@@ -38,10 +38,6 @@ use regex::Regex;
 /// entry needs a reason; a stale entry (the file parses again) fails too.
 const EXPECTED_SKIPS: &[(&str, &str)] = &[
     (
-        "examples/bitnet_b158_inference.nsl",
-        "a `= nsl.quant...` continuation line the parser does not accept",
-    ),
-    (
         "models/coder1b/pretrain_1b2048.nsl",
         "a template with a placeholder line",
     ),

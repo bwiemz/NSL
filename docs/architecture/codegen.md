@@ -672,12 +672,11 @@ emitter in `tests/fixtures/ew_chain_hand.rs`.
 **Hand-written PTX emitters (frozen).** `src/flash_attention.rs`
 (`synthesize_flash_attention_backward_ptx`),
 `src/flash_attention_v2/` (`synthesize_flash_attention_ptx_v2`, `phases/`,
-`tier_b1/`, `tier_b2/`, `mma_forward.rs`, `per_doc_cta.rs`, `sinks.rs`),
+`mma_forward.rs`, `per_doc_cta.rs`, `sinks.rs`),
 `src/flash_attention_selector.rs`,
 `src/matmul_mma.rs` (MMA fragment primitives),
 `src/wrga_fused_ptx.rs`,
-`src/bitnet/`, `src/pca_rope.rs`,
-`src/pca_tilerange.rs`,
+`src/pca_rope.rs`, `src/pca_tilerange.rs`,
 `src/fusion.rs` (the `@fuse` elementwise chains of
 `synthesize_fused_ptx_sm`), and the shared preludes
 in `src/kernel_skeleton/` (`header.rs`, `indexing.rs`, `pad.rs`, `params.rs`,
@@ -710,8 +709,7 @@ used to carry, step 9's first slice `src/cfie_decode_attention.rs`, its second `
 (`src/cfie_speculative_ptx.rs`, `src/cfie_sample_ptx.rs` and, last,
 `src/cfie_persistent_ptx.rs`), step 10's loss heads
 `src/fused_linear_ce.rs` and `src/cpkd_fused_loss.rs`, and step 11's first
-runtime slices, `nsl-runtime`'s `cuda/strided_copy.rs` and
-`cuda/tier_b1_prepass.rs`.
+runtime slice, `nsl-runtime`'s `cuda/strided_copy.rs`.
 `scripts/hand-ptx-freeze.sh --check`
 (membership decided by `scripts/hand-ptx-scan.awk`; `--list`, `--explain`,
 `--write-manifest`, `--self-test`) fails CI (`hand-ptx-freeze` job in
@@ -736,9 +734,8 @@ kernel metadata; `src/autotune.rs` benchmarks kernel variants at build time.
 SASS baselines: `crates/nsl-codegen/tests/sass_baseline_helpers.rs` (`Baseline {variant_name, sm,
 instruction_count, spill_bytes, tolerance}`) reads the files under the
 workspace-level `tests/sass_baselines/` for `crates/nsl-codegen/tests/pca_tier_b_sass_baselines.rs`;
-`crates/nsl-codegen/tests/bitnet_sass_discipline.rs`, `crates/nsl-codegen/tests/tier_b1_kernel_sass_no_spill.rs`,
-`crates/nsl-codegen/tests/tier_b2_dq_kernel_sass_no_spill.rs` and `crates/nsl-codegen/tests/pca_sass_byte_identity.rs`
-are the other SASS-level gates. All need a device and run in the local GPU
+`crates/nsl-codegen/tests/pca_sass_byte_identity.rs`
+is the other SASS-level gate. Both need a device and run in the local GPU
 lane, not hosted CI.
 
 ## Autodiff
@@ -899,7 +896,7 @@ Cargo feature at its `stmt.rs` entry), **CEP** `src/cep.rs`, **CFIE**
 **CPKD** `src/cpkd.rs`, **CCR** `src/ccr.rs`, **CSLA** `src/layerwise.rs` +
 `src/stmt_csla.rs` (`docs/research/CSLA-compiler-scheduled-layerwise-accumulation.md`),
 **PCA** `src/pca_detect.rs` (+ `pca_tier_b.rs`, `pca_per_doc.rs`, …),
-**FASE** `src/fase.rs`, **speculative** `src/speculative.rs`, **BitNet** `src/bitnet/`. Their APIs, flags and on-disk
+**FASE** `src/fase.rs`, **speculative** `src/speculative.rs`. Their APIs, flags and on-disk
 formats are not stable; see `STATUS.md` ("Experimental" and "Opting out of
 experimental subsystems") for the tier contract and `docs/wiki/Optimization-Passes.md`
 ("Per-pass descriptions") for what each pass does. This document does not
@@ -980,23 +977,21 @@ should fail before review.
 
 ## Tests and gates
 
-`crates/nsl-codegen/tests/` holds 338 `.rs` integration-test files (plus
+`crates/nsl-codegen/tests/` holds 277 `.rs` integration-test files (plus
 `common/`, `data/`, `fixtures/`, `snapshots/`, `train_clif/`). By filename
-prefix the largest families are `tier_*` (47, FA-v2 Tier B1/B2 kernels),
-`csha_*` (36), `pca_*` (29), `fused_*` (28, fused linear-CE and LM head),
-`wggo_*` (7), `cpdt_*` (13), `bitnet_*` (11), `wrga_*` (9), `cfie_*` (14),
-`pass_*` (8), `fase_*` (13), `fa_*` (6), `sinks_*` (5),
+prefix the largest families are `csha_*` (31), `pca_*` (29), `fused_*` (28,
+fused linear-CE and LM head), `cfie_*` (14), `cpdt_*` (13), `fase_*` (13),
+`wrga_*` (9), `pass_*` (8), `wggo_*` (7), `fa_*` (6), `sinks_*` (5),
 `profiling_*`/`profile_*` (8), `bench_*` (4), plus the ABI/export,
 autotune and drift-gate singles. Functionally they fall into:
 
 - **Snapshot suites** (`insta`, `cargo insta review -p nsl-codegen`):
   `train_clif_snapshots.rs` (CLIF, 26 snapshots), `fa_v2_snapshots.rs`
   (per-phase FA-v2 PTX, 25 tests), `snapshot_tests.rs` (KIR-generated PTX/KIR,
-  12), `bitnet_ptx_snapshots.rs`, `pca_*_kernel_snapshot.rs`,
-  `tier_b1_*_snapshot.rs`, `csha_pipeline_cost_model_snapshot.rs`,
+  12), `pca_*_kernel_snapshot.rs`, `csha_pipeline_cost_model_snapshot.rs`,
   `cpdt_sensitivity_snapshot.rs`, `c_header_snapshot.rs`, and the byte-identity
   pins (`fused_linear_ce_v1_byte_identity.rs`, `sinks_v1a_byte_identity.rs`,
-  `pca_sass_byte_identity.rs`). 100 snapshot files under `crates/nsl-codegen/tests/snapshots/`.
+  `pca_sass_byte_identity.rs`). 82 snapshot files under `crates/nsl-codegen/tests/snapshots/`.
 - **Static drift gates** (read the tree, no compile): `pass_registry_drift`,
   `pass_bus_drift`, `pass_manager_drift`, `tape_access_drift`,
   `pass_scheduler_coverage`, `ffi_ownership_drift`,
@@ -1028,7 +1023,7 @@ different thing.
 | Gate | Where |
 |------|-------|
 | `cargo test --workspace -- --skip e2e_` (all non-ignored codegen tests, unit tests, the static drift gates, `nsl-abi`'s table tests) | `ci.yml` `build-and-test` |
-| `csha_ptx_ptxas_validation`, `fused_linear_ce_{bf16,fp16,large_vocab}_ptxas`, `bitnet_gpu_correctness` under `--features cuda` against cudart stubs (assembles PTX, executes nothing) | `ci.yml` `cuda-feature` |
+| `csha_ptx_ptxas_validation`, `fused_linear_ce_{bf16,fp16,large_vocab}_ptxas` under `--features cuda` against cudart stubs (assembles PTX, executes nothing) | `ci.yml` `cuda-feature` |
 | `scripts/hand-ptx-freeze.sh --self-test` / `--check` | `ci.yml` `hand-ptx-freeze` |
 | `scripts/gpu-cert.sh --check-inventory` / `--check-reasons` / `--check-long-arms` (manifest `ci/gpu-cert-manifest.tsv`: 495 gates, 201 in this crate) | `ci.yml` `gpu-gate-inventory` |
 | `scripts/check-doc-agreement.sh`, version agreement | `ci.yml` `doc-agreement`, `version-agreement` |

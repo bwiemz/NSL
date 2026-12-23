@@ -35,7 +35,7 @@ fn build_cycle15_cfg(rope_q: bool, with_csha: bool) -> FlashAttentionConfig {
         gpu_sm: 80,
         segment_masked: false,
         csha,
-        checkpoint: Some(CheckpointExtras::full().bypass_r0_for_testing()),
+        checkpoint: Some(CheckpointExtras::full()),
     }
 }
 
