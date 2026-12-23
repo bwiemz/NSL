@@ -63,20 +63,6 @@ pub fn elementwise_unary_cost(num_elements: u64, dtype_bytes: u64) -> (u64, u64,
     )
 }
 
-/// Elementwise binary (add, sub, mul, div).
-pub fn elementwise_binary_cost(
-    output_elements: u64,
-    input_a_elements: u64,
-    input_b_elements: u64,
-    dtype_bytes: u64,
-) -> (u64, u64, u64) {
-    (
-        output_elements,
-        (input_a_elements + input_b_elements) * dtype_bytes,
-        output_elements * dtype_bytes,
-    )
-}
-
 /// Softmax [B, S] cost.
 ///
 /// 7 FLOPs per element:
@@ -124,24 +110,6 @@ pub fn reduction_cost(total_elements: u64, dim_size: u64, dtype_bytes: u64) -> (
     )
 }
 
-/// Concatenation (pure memory copy, 0 FLOPs).
-pub fn concat_cost(total_elements: u64, dtype_bytes: u64) -> (u64, u64, u64) {
-    (
-        0,
-        total_elements * dtype_bytes,
-        total_elements * dtype_bytes,
-    )
-}
-
-/// Transpose (pure memory copy, 0 FLOPs).
-pub fn transpose_cost(total_elements: u64, dtype_bytes: u64) -> (u64, u64, u64) {
-    (
-        0,
-        total_elements * dtype_bytes,
-        total_elements * dtype_bytes,
-    )
-}
-
 /// FlashAttention [B, H, S, D] cost (IO-optimal tiled attention).
 /// bytes_read uses coefficient 3 for Q+K+V (each read once from HBM due to tiling).
 /// NOTE: Spec uses coefficient 2, but Q+K+V = 3 tensors. We use 3 for correctness.
@@ -149,30 +117,6 @@ pub fn flash_attention_cost(b: u64, h: u64, s: u64, d: u64, dtype_bytes: u64) ->
     let flops = 4 * b * h * s * s * d;
     let bytes_read = b * h * 3 * s * d * dtype_bytes;
     let bytes_written = b * h * s * d * dtype_bytes;
-    (flops, bytes_read, bytes_written)
-}
-
-/// Conv2d [B, Cin, H, W] with kernel [Cout, Cin, Kh, Kw] cost.
-#[allow(clippy::too_many_arguments)]
-pub fn conv2d_cost(
-    b: u64,
-    cin: u64,
-    h: u64,
-    w: u64,
-    cout: u64,
-    kh: u64,
-    kw: u64,
-    stride_h: u64,
-    stride_w: u64,
-    pad_h: u64,
-    pad_w: u64,
-    dtype_bytes: u64,
-) -> (u64, u64, u64) {
-    let hout = (h + 2 * pad_h - kh) / stride_h + 1;
-    let wout = (w + 2 * pad_w - kw) / stride_w + 1;
-    let flops = 2 * b * cout * hout * wout * cin * kh * kw;
-    let bytes_read = (b * cin * h * w + cout * cin * kh * kw) * dtype_bytes;
-    let bytes_written = b * cout * hout * wout * dtype_bytes;
     (flops, bytes_read, bytes_written)
 }
 
@@ -220,45 +164,6 @@ pub fn select_memory_tier(gpu: &GpuSpec, data_bytes: u64) -> MemoryTier {
 }
 
 // ---------------------------------------------------------------------------
-// Occupancy estimation
-// ---------------------------------------------------------------------------
-
-/// Estimate SM occupancy as a fraction [0.0, 1.0].
-///
-/// Considers register pressure, shared memory per block, and max warps per SM.
-/// Returns the fraction of maximum warps that can be active on one SM.
-pub fn estimate_occupancy(
-    gpu: &GpuSpec,
-    regs_per_thread: u32,
-    threads_per_block: u32,
-    shared_mem_per_block: u32,
-) -> f64 {
-    let warp_size: u32 = 32;
-    let max_warps = gpu.max_warps_per_sm;
-
-    // Register-limited threads
-    let max_threads_by_regs = if regs_per_thread > 0 {
-        gpu.registers_per_sm / regs_per_thread
-    } else {
-        max_warps * warp_size
-    };
-    let warps_by_regs = max_threads_by_regs / warp_size;
-
-    // Shared-memory-limited blocks
-    let l1_shared_bytes = gpu.l1_cache_kb * 1024;
-    let blocks_by_smem = if shared_mem_per_block > 0 {
-        l1_shared_bytes / shared_mem_per_block
-    } else {
-        u32::MAX
-    };
-    let warps_per_block = threads_per_block.div_ceil(warp_size);
-    let warps_by_smem = blocks_by_smem.saturating_mul(warps_per_block);
-
-    let active_warps = warps_by_regs.min(warps_by_smem).min(max_warps);
-    (active_warps as f64) / (max_warps as f64)
-}
-
-// ---------------------------------------------------------------------------
 // Roofline classification
 // ---------------------------------------------------------------------------
 
@@ -269,25 +174,6 @@ pub fn arithmetic_intensity(flops: u64, bytes_read: u64, bytes_written: u64) -> 
         return 0.0;
     }
     flops as f64 / total_bytes as f64
-}
-
-/// Compute the roofline ridge point (FLOPs/byte) for a given memory tier and dtype.
-///
-/// Operations with arithmetic intensity above this are compute-bound;
-/// below are memory-bound.
-pub fn compute_ridge_point(gpu: &GpuSpec, tier: MemoryTier, dtype_bytes: usize) -> f64 {
-    let peak_tflops = gpu.peak_tflops(dtype_bytes);
-    let effective_peak = if peak_tflops == 0.0 {
-        gpu.peak_fp32_tflops
-    } else {
-        peak_tflops
-    };
-    let bandwidth = tier.bandwidth_gbs(gpu);
-    if bandwidth == 0.0 {
-        return 0.0;
-    }
-    // TFLOPS / (GB/s) = 1e12 FLOPS / 1e9 B/s = 1e3 FLOPs/byte
-    (effective_peak * 1e3) / bandwidth
 }
 
 /// Classify an operation as compute-bound, memory-bound, or balanced.
@@ -308,64 +194,6 @@ pub fn classify_op(ai: f64, crossover: f64) -> BoundClassification {
     }
 }
 
-/// Classify an operation using multi-level bandwidth selection.
-///
-/// Selects the memory tier based on data footprint, computes the tier-specific
-/// ridge point, and classifies against it.
-pub fn classify_op_multilevel(
-    flops: u64,
-    bytes_read: u64,
-    bytes_written: u64,
-    gpu: &GpuSpec,
-    dtype_bytes: usize,
-) -> (BoundClassification, MemoryTier) {
-    let total_bytes = bytes_read + bytes_written;
-    let tier = select_memory_tier(gpu, total_bytes);
-    let ridge = compute_ridge_point(gpu, tier, dtype_bytes);
-    let ai = arithmetic_intensity(flops, bytes_read, bytes_written);
-    (classify_op(ai, ridge), tier)
-}
-
-// ---------------------------------------------------------------------------
-// Fusion memory traffic modeling
-// ---------------------------------------------------------------------------
-
-/// Simple descriptor of a single op's memory behavior in a fusion chain.
-#[derive(Debug, Clone)]
-pub struct FusionOpInfo {
-    pub bytes_read: u64,
-    pub bytes_written: u64,
-}
-
-/// Estimate total HBM traffic for a fused chain of elementwise operations.
-///
-/// Fused: only the first op reads inputs from HBM, only the last op writes
-/// output to HBM. All intermediates stay in registers (zero HBM traffic).
-pub fn estimate_fused_bytes(chain: &[FusionOpInfo]) -> u64 {
-    if chain.is_empty() {
-        return 0;
-    }
-    let first_read = chain[0].bytes_read;
-    let last_write = chain[chain.len() - 1].bytes_written;
-    first_read + last_write
-}
-
-/// Compute the fraction of memory traffic saved by fusing a chain.
-///
-/// Returns a value in [0.0, 1.0] — 0.0 means no savings, 1.0 means all
-/// intermediate traffic eliminated.
-pub fn fusion_memory_savings(chain: &[FusionOpInfo]) -> f64 {
-    let unfused: u64 = chain
-        .iter()
-        .map(|op| op.bytes_read + op.bytes_written)
-        .sum();
-    if unfused == 0 {
-        return 0.0;
-    }
-    let fused = estimate_fused_bytes(chain);
-    1.0 - (fused as f64 / unfused as f64)
-}
-
 // ---------------------------------------------------------------------------
 // Fusion profitability analysis
 // ---------------------------------------------------------------------------
@@ -375,9 +203,6 @@ pub const FUSION_AI_THRESHOLD: f64 = 0.10;
 
 /// Maximum register pressure for a fused kernel before rejection (leaves headroom).
 pub const MAX_FUSED_REGISTERS: u32 = 200;
-
-/// Epilogue-specific register limit (epilogue chains use %f registers).
-pub const MAX_EPILOGUE_REGISTERS: u32 = 30;
 
 /// Result of fusion profitability analysis.
 #[derive(Debug, Clone)]
@@ -511,16 +336,6 @@ pub fn op_to_fusion_desc(op: &str, data_bytes: u64) -> FusionOpDesc {
     }
 }
 
-/// Estimate the max epilogue chain length for a GPU based on register budget.
-/// Matmul uses ~128 regs for the accumulator tile; remaining budget is for epilogue ops.
-pub fn max_epilogue_ops_for_gpu(gpu: &GpuSpec) -> usize {
-    let max_regs_per_thread = gpu.registers_per_sm / gpu.max_warps_per_sm;
-    let matmul_regs: u32 = 128;
-    let available = max_regs_per_thread.saturating_sub(matmul_regs);
-    // ~4 regs per elementwise epilogue op
-    (available / 4).max(2) as usize
-}
-
 /// Combined profitability + register check: should this chain be fused?
 ///
 /// Returns true if fusion is both profitable (AI improvement ≥ threshold)
@@ -545,232 +360,8 @@ pub fn should_fuse(ops: &[FusionOpDesc], force_fuse: bool, max_regs: u32) -> boo
 }
 
 // ---------------------------------------------------------------------------
-// Rematerialization cost estimation
-// ---------------------------------------------------------------------------
-
-/// Classification of an operation's recomputation cost.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecomputeClass {
-    /// Zero compute: reshape, view, broadcast, transpose (just metadata).
-    Free,
-    /// Cheap: elementwise (relu, add, mul, sigmoid, tanh, gelu, exp, log).
-    Cheap,
-    /// Moderate: reductions (layernorm, rmsnorm, softmax) — small but not free.
-    Moderate,
-    /// Expensive: matmul, attention, conv — never recompute.
-    Expensive,
-}
-
-/// Cost of recomputing a tensor instead of storing it.
-#[derive(Debug, Clone)]
-pub struct RecomputeCost {
-    /// Classification for quick filtering.
-    pub class: RecomputeClass,
-    /// Estimated FLOPs to recompute.
-    pub flops: f64,
-    /// Bytes of inputs that must be read for recomputation.
-    pub bytes_read: u64,
-}
-
-/// Classify an operation's recomputation cost by name.
-pub fn classify_recompute(op_name: &str) -> RecomputeClass {
-    match op_name {
-        "reshape" | "view" | "broadcast" | "transpose" | "unsqueeze" | "squeeze" | "expand"
-        | "contiguous" | "slice" => RecomputeClass::Free,
-
-        "relu" | "gelu" | "silu" | "sigmoid" | "tanh" | "exp" | "log" | "sqrt" | "abs" | "neg"
-        | "sign" | "clamp" | "add" | "sub" | "mul" | "div" | "add_scalar" | "mul_scalar" => {
-            RecomputeClass::Cheap
-        }
-
-        "softmax" | "layernorm" | "rmsnorm" | "sum" | "mean" | "reduce_max" => {
-            RecomputeClass::Moderate
-        }
-
-        "matmul" | "batched_matmul" | "flash_attention" | "conv2d" | "scatter" | "gather" => {
-            RecomputeClass::Expensive
-        }
-
-        _ => RecomputeClass::Expensive, // unknown → don't recompute
-    }
-}
-
-/// Estimate recomputation cost for a named operation with given output size.
-pub fn recompute_cost(op_name: &str, output_elements: u64, dtype_bytes: u64) -> RecomputeCost {
-    let class = classify_recompute(op_name);
-    let flops = match class {
-        RecomputeClass::Free => 0.0,
-        RecomputeClass::Cheap => output_elements as f64, // ~1 FLOP per element
-        RecomputeClass::Moderate => 7.0 * output_elements as f64, // ~softmax cost
-        RecomputeClass::Expensive => 2.0 * output_elements as f64 * output_elements as f64, // quadratic
-    };
-    let bytes_read = match class {
-        RecomputeClass::Free => 0,
-        _ => output_elements * dtype_bytes, // at least read input
-    };
-    RecomputeCost {
-        class,
-        flops,
-        bytes_read,
-    }
-}
-
-/// Rematerialization candidate for the memory planner.
-#[derive(Debug, Clone)]
-pub struct RematCandidate {
-    /// Which tensor allocation this applies to.
-    pub alloc_id: u32,
-    /// Bytes saved by freeing early (size * shortened range).
-    pub memory_saved_byte_steps: u64,
-    /// FLOPs cost to recompute.
-    pub recompute_flops: f64,
-    /// Score = memory_saved / recompute_flops (higher = better candidate).
-    pub score: f64,
-    /// Classification of the producing op.
-    pub recompute_class: RecomputeClass,
-    /// Whether all inputs are live at the recompute point.
-    pub inputs_live: bool,
-}
-
-/// Default minimum score for rematerialization acceptance.
-/// Units: byte·steps / FLOP. Higher means only very profitable remats.
-pub const REMAT_SCORE_THRESHOLD: f64 = 10.0;
-
-/// Score a tensor as a rematerialization candidate.
-///
-/// `tensor_bytes`: size of the tensor in bytes
-/// `live_range`: death - birth (in program points)
-/// `op_name`: the operation that produced the tensor
-/// `inputs_live`: whether inputs exist at the recompute point
-pub fn score_remat_candidate(
-    alloc_id: u32,
-    tensor_bytes: u64,
-    live_range: u32,
-    op_name: &str,
-    dtype_bytes: u64,
-    inputs_live: bool,
-) -> Option<RematCandidate> {
-    let cost = recompute_cost(op_name, tensor_bytes / dtype_bytes.max(1), dtype_bytes);
-
-    // Never recompute expensive ops
-    if cost.class == RecomputeClass::Expensive {
-        return None;
-    }
-
-    // Must have inputs available
-    if !inputs_live {
-        return None;
-    }
-
-    let memory_saved = tensor_bytes * live_range as u64;
-    let score = if cost.flops > 0.0 {
-        memory_saved as f64 / cost.flops
-    } else {
-        f64::INFINITY // free recompute → always profitable
-    };
-
-    if score < REMAT_SCORE_THRESHOLD && cost.class != RecomputeClass::Free {
-        return None; // below threshold
-    }
-
-    Some(RematCandidate {
-        alloc_id,
-        memory_saved_byte_steps: memory_saved,
-        recompute_flops: cost.flops,
-        score,
-        recompute_class: cost.class,
-        inputs_live,
-    })
-}
-
-// ---------------------------------------------------------------------------
-// Effective bandwidth under cache reuse
-// ---------------------------------------------------------------------------
-
-/// Access pattern classification for bandwidth estimation.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum AccessPattern {
-    /// Single-pass streaming (elementwise, reduction)
-    Streaming,
-    /// Data is accessed multiple times (matmul tiles, attention Q reuse)
-    Reuse { reuse_factor: u32 },
-}
-
-/// Compute effective bandwidth accounting for cache reuse.
-///
-/// When data fits in cache and is reused, the effective bandwidth is higher
-/// than raw HBM peak because subsequent accesses hit L1/L2 instead of HBM.
-pub fn effective_bandwidth_gbs(data_bytes: u64, pattern: AccessPattern, gpu: &GpuSpec) -> f64 {
-    match pattern {
-        AccessPattern::Streaming => {
-            // One-pass: use tier-based bandwidth from data size
-            let tier = select_memory_tier(gpu, data_bytes);
-            tier.bandwidth_gbs(gpu)
-        }
-        AccessPattern::Reuse { reuse_factor } => {
-            if reuse_factor <= 1 {
-                let tier = select_memory_tier(gpu, data_bytes);
-                return tier.bandwidth_gbs(gpu);
-            }
-            // If data fits in cache, amortize over reuse
-            let l1_bytes = (gpu.l1_cache_kb as u64) * 1024;
-            let l2_bytes = gpu.l2_cache_bytes;
-            if data_bytes <= l1_bytes {
-                // Data stays in L1 across reuses — effective BW scales with reuse
-                gpu.l1_bandwidth_gbs
-            } else if data_bytes <= l2_bytes {
-                // Data stays in L2
-                gpu.l2_bandwidth_gbs
-            } else {
-                // Exceeds cache — only first access is cold, rest hit cache partially
-                // Approximate: blend HBM (first pass) with L2 (reuse passes)
-                let first_pass_fraction = 1.0 / reuse_factor as f64;
-                first_pass_fraction * gpu.peak_bandwidth_gbs
-                    + (1.0 - first_pass_fraction) * gpu.l2_bandwidth_gbs
-            }
-        }
-    }
-}
-
-/// Classify a matmul's access pattern based on tile reuse.
-///
-/// For matmul C[M,N] = A[M,K] @ B[K,N] with tile sizes:
-///   A-tile reuse = N / tile_n (each A-tile is reused across N output columns)
-///   B-tile reuse = M / tile_m (each B-tile is reused across M output rows)
-pub fn matmul_access_pattern(m: u64, n: u64, tile_m: u64, tile_n: u64) -> AccessPattern {
-    let reuse = ((n / tile_n.max(1)) as u32)
-        .max((m / tile_m.max(1)) as u32)
-        .max(1);
-    AccessPattern::Reuse {
-        reuse_factor: reuse,
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Confidence indicators
 // ---------------------------------------------------------------------------
-
-/// Confidence level for a cost model prediction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CostConfidence {
-    /// Well-characterized operation (matmul, softmax, layernorm, elementwise)
-    High,
-    /// Partially modeled (custom kernel, fusion chain)
-    Medium,
-    /// Unknown or highly variable (user-defined kernels, dynamic shapes)
-    Low,
-}
-
-/// Classify confidence for a named operation.
-pub fn op_confidence(op_name: &str) -> CostConfidence {
-    match op_name {
-        "matmul" | "batched_matmul" | "softmax" | "layernorm" | "rmsnorm" | "elementwise"
-        | "relu" | "gelu" | "sigmoid" | "add" | "mul" | "embedding" | "transpose" | "concat"
-        | "reduction" => CostConfidence::High,
-        "flash_attention" | "conv2d" | "fused_chain" => CostConfidence::Medium,
-        _ => CostConfidence::Low,
-    }
-}
 
 /// Estimate wall-clock time in microseconds for an operation on a target GPU.
 ///
@@ -913,58 +504,6 @@ pub fn format_perf_table(ops: &[OpCost], gpu: &GpuSpec, dtype_name: &str) -> Str
     out
 }
 
-/// Format ops as Chrome tracing JSON (chrome://tracing compatible).
-pub fn format_chrome_trace(ops: &[OpCost]) -> String {
-    let mut events = Vec::new();
-    let mut ts: f64 = 0.0;
-
-    for op in ops {
-        events.push(format!(
-            r#"{{"name":"{}","cat":"{}","ph":"X","ts":{:.0},"dur":{:.0},"pid":0,"tid":0,"args":{{"flops":{},"bytes_read":{},"bytes_written":{},"arithmetic_intensity":{:.1},"classification":"{}"}}}}"#,
-            op.name,
-            classification_str(op.classification).to_lowercase(),
-            ts,
-            op.estimated_time_us.max(1.0),
-            op.flops,
-            op.bytes_read,
-            op.bytes_written,
-            op.arithmetic_intensity,
-            classification_str(op.classification),
-        ));
-        ts += op.estimated_time_us;
-    }
-
-    format!("{{\"traceEvents\":[{}]}}", events.join(","))
-}
-
-/// Format ops as machine-readable JSON.
-pub fn format_json_report(ops: &[OpCost], gpu: &GpuSpec, dtype_name: &str) -> String {
-    let total_flops: u64 = ops.iter().map(|o| o.flops).sum();
-    let total_bytes: u64 = ops.iter().map(|o| o.bytes_read + o.bytes_written).sum();
-    let total_time: f64 = ops.iter().map(|o| o.estimated_time_us).sum();
-
-    let ops_json: Vec<String> = ops
-        .iter()
-        .map(|op| {
-            format!(
-                r#"{{"name":"{}","flops":{},"bytes_read":{},"bytes_written":{},"ai":{:.1},"classification":"{}","time_us":{:.1}}}"#,
-                op.name, op.flops, op.bytes_read, op.bytes_written,
-                op.arithmetic_intensity, classification_str(op.classification), op.estimated_time_us,
-            )
-        })
-        .collect();
-
-    format!(
-        r#"{{"target_gpu":"{}","dtype":"{}","total_flops":{},"total_bytes":{},"estimated_time_us":{:.0},"operations":[{}]}}"#,
-        gpu.name,
-        dtype_name,
-        total_flops,
-        total_bytes,
-        total_time,
-        ops_json.join(","),
-    )
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -993,14 +532,6 @@ mod tests {
         let (flops, bread, bwrite) = elementwise_unary_cost(1024, 2);
         assert_eq!(flops, 1024);
         assert_eq!(bread, 2048);
-        assert_eq!(bwrite, 2048);
-    }
-
-    #[test]
-    fn test_elementwise_binary() {
-        let (flops, bread, bwrite) = elementwise_binary_cost(1024, 1024, 1024, 2);
-        assert_eq!(flops, 1024);
-        assert_eq!(bread, 4096);
         assert_eq!(bwrite, 2048);
     }
 
@@ -1044,31 +575,6 @@ mod tests {
         assert_eq!(flops, 32);
         assert_eq!(bread, 64);
         assert_eq!(bwrite, 4 * 2);
-    }
-
-    #[test]
-    fn test_concat_cost() {
-        let (flops, bread, bwrite) = concat_cost(1024, 2);
-        assert_eq!(flops, 0);
-        assert_eq!(bread, 2048);
-        assert_eq!(bwrite, 2048);
-    }
-
-    #[test]
-    fn test_transpose_cost() {
-        let (flops, bread, bwrite) = transpose_cost(512, 4);
-        assert_eq!(flops, 0);
-        assert_eq!(bread, 2048);
-        assert_eq!(bwrite, 2048);
-    }
-
-    #[test]
-    fn test_conv2d_cost() {
-        let (flops, _, bwrite) = conv2d_cost(1, 3, 32, 32, 16, 3, 3, 1, 1, 1, 1, 4);
-        let hout = (32 + 2 - 3) + 1;
-        let wout = (32 + 2 - 3) + 1;
-        assert_eq!(flops, 2 * 16 * hout * wout * 3 * 3 * 3);
-        assert_eq!(bwrite, 16 * hout * wout * 4);
     }
 
     #[test]
@@ -1139,51 +645,6 @@ mod tests {
     }
 
     #[test]
-    fn test_format_chrome_trace() {
-        let ops = vec![OpCost {
-            name: "matmul".into(),
-            loc: "test:1".into(),
-            input_shapes: vec![],
-            output_shape: "".into(),
-            flops: 1000,
-            bytes_read: 100,
-            bytes_written: 50,
-            arithmetic_intensity: 6.67,
-            classification: BoundClassification::MemoryBound,
-            fused: false,
-            estimated_time_us: 10.0,
-            origin_node: None,
-        }];
-        let trace = format_chrome_trace(&ops);
-        assert!(trace.contains("traceEvents"));
-        assert!(trace.contains("matmul"));
-        assert!(trace.contains("memory"));
-    }
-
-    #[test]
-    fn test_format_json_report() {
-        let gpu = gpu_specs::find_gpu("H100-SXM").unwrap();
-        let ops = vec![OpCost {
-            name: "relu".into(),
-            loc: "test:1".into(),
-            input_shapes: vec![],
-            output_shape: "".into(),
-            flops: 1024,
-            bytes_read: 2048,
-            bytes_written: 2048,
-            arithmetic_intensity: 0.25,
-            classification: BoundClassification::MemoryBound,
-            fused: false,
-            estimated_time_us: 5.0,
-            origin_node: None,
-        }];
-        let json = format_json_report(&ops, gpu, "fp16");
-        assert!(json.contains("H100-SXM"));
-        assert!(json.contains("relu"));
-        assert!(json.contains("total_flops"));
-    }
-
-    #[test]
     fn test_format_perf_table() {
         let gpu = gpu_specs::find_gpu("A100-SXM").unwrap();
         let ops = vec![OpCost {
@@ -1236,87 +697,6 @@ mod tests {
     }
 
     #[test]
-    fn test_occupancy_register_limited() {
-        let h100 = gpu_specs::find_gpu("H100-SXM").unwrap();
-
-        // 32 regs/thread, 256 threads/block: 65536/32 = 2048 threads = 64 warps = max
-        let occ = estimate_occupancy(h100, 32, 256, 0);
-        assert!(
-            (occ - 1.0).abs() < 0.01,
-            "Full occupancy with 32 regs: {occ}"
-        );
-
-        // 128 regs/thread: 65536/128 = 512 threads = 16 warps, 16/64 = 0.25
-        let occ = estimate_occupancy(h100, 128, 256, 0);
-        assert!(
-            (occ - 0.25).abs() < 0.01,
-            "Quarter occupancy with 128 regs: {occ}"
-        );
-    }
-
-    #[test]
-    fn test_occupancy_shared_memory_limited() {
-        let h100 = gpu_specs::find_gpu("H100-SXM").unwrap();
-
-        // 48KB shared per block, 256KB L1 => 5 blocks fit
-        // 5 blocks * (256 threads / 32) = 5 * 8 = 40 warps, capped at 64
-        let occ = estimate_occupancy(h100, 32, 256, 48 * 1024);
-        assert!(
-            (occ - 40.0 / 64.0).abs() < 0.01,
-            "Shared-mem limited: {occ}"
-        );
-    }
-
-    #[test]
-    fn test_ridge_point_tiers() {
-        let h100 = gpu_specs::find_gpu("H100-SXM").unwrap();
-
-        let ridge_l1 = compute_ridge_point(h100, MemoryTier::L1, 2);
-        let ridge_l2 = compute_ridge_point(h100, MemoryTier::L2, 2);
-        let ridge_hbm = compute_ridge_point(h100, MemoryTier::Hbm, 2);
-
-        // L1 ridge < L2 ridge < HBM ridge (faster memory = easier to be compute-bound)
-        assert!(
-            ridge_l1 < ridge_l2,
-            "L1 ridge ({ridge_l1:.1}) < L2 ({ridge_l2:.1})"
-        );
-        assert!(
-            ridge_l2 < ridge_hbm,
-            "L2 ridge ({ridge_l2:.1}) < HBM ({ridge_hbm:.1})"
-        );
-
-        // Sanity: HBM ridge should be in a reasonable range
-        assert!(
-            ridge_hbm > 100.0 && ridge_hbm < 1000.0,
-            "HBM ridge {ridge_hbm:.1} should be 100-1000 FLOPs/byte"
-        );
-    }
-
-    #[test]
-    fn test_classify_multilevel() {
-        let h100 = gpu_specs::find_gpu("H100-SXM").unwrap();
-
-        // Large matmul: compute-bound on HBM
-        let (flops, br, bw) = matmul_cost(4096, 4096, 4096, 2);
-        let (class, tier) = classify_op_multilevel(flops, br, bw, h100, 2);
-        assert_eq!(tier, MemoryTier::Hbm, "large matmul should be HBM");
-        assert_eq!(
-            class,
-            BoundClassification::ComputeBound,
-            "large matmul is compute-bound"
-        );
-
-        // Small elementwise: memory-bound on L1
-        let (flops, br, bw) = elementwise_unary_cost(64 * 64, 2);
-        let (class, _tier) = classify_op_multilevel(flops, br, bw, h100, 2);
-        assert_eq!(
-            class,
-            BoundClassification::MemoryBound,
-            "small elementwise is memory-bound"
-        );
-    }
-
-    #[test]
     fn test_estimate_time_multilevel_uses_tier_bandwidth() {
         let h100 = gpu_specs::find_gpu("H100-SXM").unwrap();
 
@@ -1351,129 +731,9 @@ mod tests {
 
     // ── Fusion memory traffic tests ──────────────────────────────────
 
-    #[test]
-    fn test_fused_bytes_eliminates_intermediates() {
-        // Chain: read 1024B → write 1024B → read 1024B → write 512B
-        let chain = vec![
-            FusionOpInfo {
-                bytes_read: 1024,
-                bytes_written: 1024,
-            },
-            FusionOpInfo {
-                bytes_read: 1024,
-                bytes_written: 512,
-            },
-        ];
-
-        let fused = estimate_fused_bytes(&chain);
-        let unfused: u64 = chain
-            .iter()
-            .map(|op| op.bytes_read + op.bytes_written)
-            .sum();
-
-        // Fused: first read (1024) + last write (512) = 1536
-        assert_eq!(fused, 1536);
-        // Unfused: 1024+1024 + 1024+512 = 3584
-        assert_eq!(unfused, 3584);
-        assert!(fused < unfused, "fused traffic should be less");
-    }
-
-    #[test]
-    fn test_fusion_memory_savings() {
-        let chain = vec![
-            FusionOpInfo {
-                bytes_read: 4096,
-                bytes_written: 4096,
-            },
-            FusionOpInfo {
-                bytes_read: 4096,
-                bytes_written: 4096,
-            },
-            FusionOpInfo {
-                bytes_read: 4096,
-                bytes_written: 4096,
-            },
-        ];
-
-        let savings = fusion_memory_savings(&chain);
-        // Unfused: 3 * (4096 + 4096) = 24576
-        // Fused: 4096 + 4096 = 8192
-        // Savings: 1 - 8192/24576 = 0.667
-        assert!(
-            (savings - 0.667).abs() < 0.01,
-            "3-op chain should save ~67%, got {savings:.3}"
-        );
-    }
-
-    #[test]
-    fn test_fusion_savings_empty_chain() {
-        assert_eq!(fusion_memory_savings(&[]), 0.0);
-    }
-
     // ── Effective bandwidth tests ────────────────────────────────────
 
-    #[test]
-    fn test_effective_bandwidth_streaming() {
-        let gpu = gpu_specs::find_gpu("H100-SXM").unwrap();
-        let bw = effective_bandwidth_gbs(100 * 1024 * 1024, AccessPattern::Streaming, gpu);
-        // HBM tier for 100MB
-        assert!((bw - gpu.peak_bandwidth_gbs).abs() < 0.1);
-    }
-
-    #[test]
-    fn test_effective_bandwidth_reuse_in_l2() {
-        let gpu = gpu_specs::find_gpu("H100-SXM").unwrap();
-        // 10MB data with reuse — fits in L2 (50MB)
-        let bw = effective_bandwidth_gbs(
-            10 * 1024 * 1024,
-            AccessPattern::Reuse { reuse_factor: 4 },
-            gpu,
-        );
-        // Should get L2 bandwidth (faster than HBM)
-        assert!(
-            bw > gpu.peak_bandwidth_gbs,
-            "L2 BW ({bw}) should be > HBM BW ({})",
-            gpu.peak_bandwidth_gbs
-        );
-    }
-
-    #[test]
-    fn test_effective_bandwidth_reuse_exceeds_cache() {
-        let gpu = gpu_specs::find_gpu("H100-SXM").unwrap();
-        // 200MB data with reuse — exceeds L2 (50MB)
-        let bw = effective_bandwidth_gbs(
-            200 * 1024 * 1024,
-            AccessPattern::Reuse { reuse_factor: 4 },
-            gpu,
-        );
-        // Should be a blend of HBM + L2 (better than pure HBM)
-        assert!(
-            bw > gpu.peak_bandwidth_gbs,
-            "Blended BW ({bw}) should be > pure HBM ({})",
-            gpu.peak_bandwidth_gbs
-        );
-    }
-
-    #[test]
-    fn test_matmul_access_pattern() {
-        let pattern = matmul_access_pattern(1024, 1024, 64, 64);
-        match pattern {
-            AccessPattern::Reuse { reuse_factor } => {
-                assert_eq!(reuse_factor, 16, "1024/64 = 16x reuse");
-            }
-            _ => panic!("matmul should have Reuse pattern"),
-        }
-    }
-
     // ── Confidence tests ─────────────────────────────────────────────
-
-    #[test]
-    fn test_op_confidence() {
-        assert_eq!(op_confidence("matmul"), CostConfidence::High);
-        assert_eq!(op_confidence("softmax"), CostConfidence::High);
-        assert_eq!(op_confidence("flash_attention"), CostConfidence::Medium);
-        assert_eq!(op_confidence("my_custom_kernel"), CostConfidence::Low);
-    }
 
     // ── Fusion profitability tests ───────────────────────────────────
 

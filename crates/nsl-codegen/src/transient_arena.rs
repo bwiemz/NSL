@@ -72,13 +72,6 @@ pub struct Transient {
     pub region: Region,
 }
 
-impl Transient {
-    /// Length of this transient's live interval on the concatenated timeline.
-    pub fn live_range(&self) -> u32 {
-        self.death.saturating_sub(self.birth)
-    }
-}
-
 /// The transient-arena plan for one train block.
 #[derive(Debug, Clone)]
 pub struct ArenaPlan {
@@ -1594,16 +1587,6 @@ fn sweep_max_concurrency(transients: &[Transient]) -> (usize, u32) {
 }
 
 impl ArenaPlan {
-    /// Total planned arena bytes on the quantified path (0 when unquantified).
-    pub fn arena_bytes(&self) -> u64 {
-        self.slab.as_ref().map(|s| s.total_bytes).unwrap_or(0)
-    }
-
-    /// Naive bytes (Σ of all transient sizes) on the quantified path.
-    pub fn naive_bytes(&self) -> u64 {
-        self.slab.as_ref().map(|s| s.naive_total).unwrap_or(0)
-    }
-
     /// Byte reduction factor (naive / arena) on the quantified path; 1.0 when
     /// unquantified or nothing to gain.
     pub fn byte_reduction(&self) -> f64 {
@@ -1666,11 +1649,6 @@ impl ArenaPlan {
             ));
         }
         out
-    }
-
-    /// Padding-aligned arena bytes, exposed for the VRAM-budget path.
-    pub fn aligned_arena_bytes(&self) -> u64 {
-        align_up(self.arena_bytes(), SLAB_ALIGNMENT)
     }
 }
 
@@ -1760,7 +1738,6 @@ mod tests {
         // Born at index 1, last used at concatenated index 4 (fwd_n=3 + 1).
         assert_eq!(h.birth, 1);
         assert_eq!(h.death, 4);
-        assert!(h.live_range() >= 3);
     }
 
     #[test]

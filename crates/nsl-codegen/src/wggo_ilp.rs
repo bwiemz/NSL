@@ -65,33 +65,6 @@ pub struct DecisionTrace {
     pub cross_decision_note: Option<String>,
 }
 
-/// Gradient-informed per-head importance scores for WGGO Phase 2.
-///
-/// Built from a sidecar-provided `Vec<f32>` of per-head gradient norms (or
-/// any other scalar importance signal) gathered during a calibration forward
-/// pass.  The ILP solver consumes this in Phase 2 Task 2 to bias head-keep
-/// decisions toward high-importance heads.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HeadImportance {
-    /// Per-head scalar importance score, one entry per attention head.
-    /// Higher values indicate more important heads that should be
-    /// preserved under memory pressure.
-    pub per_head: Vec<f32>,
-}
-
-impl HeadImportance {
-    /// Construct a [`HeadImportance`] from a slice of per-head `f32` scores.
-    ///
-    /// # Arguments
-    /// * `scores` — one importance score per attention head.  The slice is
-    ///   copied into an owned `Vec`; no calibration pass is run here.
-    pub fn from_per_head_f32(scores: &[f32]) -> Self {
-        Self {
-            per_head: scores.to_vec(),
-        }
-    }
-}
-
 /// Where a WRGA low-rank adapter is attached.  This is a real decision the
 /// ILP makes (subject to the adapter communication budget), not a fixed
 /// assumption — previously the placement was hardcoded as the string
@@ -227,16 +200,6 @@ pub struct LayerDecision {
 impl LayerDecision {
     pub fn active_heads(&self) -> usize {
         self.keep_head.iter().filter(|b| **b).count()
-    }
-
-    pub fn to_head_count(&self, lut: &LayerCostLut) -> u64 {
-        let h = self.active_heads() as u64;
-        // Clamp to LUT axis domain.
-        lut.axes_head_counts
-            .iter()
-            .find(|&&x| x >= h)
-            .copied()
-            .unwrap_or(*lut.axes_head_counts.last().unwrap_or(&h))
     }
 }
 
@@ -698,20 +661,7 @@ pub fn solve_layer_cpkd(
 /// `f64::INFINITY` when the (possibly post-resolution) decision is no longer
 /// representable in the LUT.  Used by greedy mode's cost re-evaluation (G3).
 pub fn recost_decision(lut: &LayerCostLut, d: &LayerDecision, c: &LayerIlpConstraints) -> f64 {
-    recost_decision_cfie(lut, d, c, None)
-}
-
-/// [`recost_decision`] extended with the layer's CFIE inference choice
-/// (G20) so a gate-on greedy re-cost stays comparable with `solve_layer`'s
-/// objective (which includes the decode term).  Passing `None` (or a gate
-/// that is off) adds nothing and is bit-identical to [`recost_decision`].
-pub fn recost_decision_cfie(
-    lut: &LayerCostLut,
-    d: &LayerDecision,
-    c: &LayerIlpConstraints,
-    cfie: Option<CfieInferenceChoice>,
-) -> f64 {
-    recost_decision_cpkd(lut, d, c, cfie, None)
+    recost_decision_cpkd(lut, d, c, None, None)
 }
 
 /// [`recost_decision_cfie`] extended with the layer's CPKD distillation
@@ -1073,20 +1023,7 @@ pub fn solve_layer_greedy(
     lut: &LayerCostLut,
     constraints: &LayerIlpConstraints,
 ) -> LayerIlpSolution {
-    solve_layer_greedy_cfie(lut, constraints).0
-}
-
-/// [`solve_layer_greedy`] variant that also returns the CFIE inference
-/// choice (G20).  Greedy picks the locally-cheapest choice whose KV pool
-/// fits the remaining memory headroom (`wggo_cfie::best_choice_fitting`) —
-/// mirroring greedy's per-variable local heuristics; when nothing fits it
-/// refuses to advise (`None`) rather than surfacing an over-budget pool.
-pub fn solve_layer_greedy_cfie(
-    lut: &LayerCostLut,
-    constraints: &LayerIlpConstraints,
-) -> (LayerIlpSolution, Option<CfieInferenceChoice>) {
-    let (sol, cfie, _cpkd) = solve_layer_greedy_cpkd(lut, constraints);
-    (sol, cfie)
+    solve_layer_greedy_cpkd(lut, constraints).0
 }
 
 /// [`solve_layer_greedy_cfie`] variant that also returns the CPKD
@@ -1263,14 +1200,6 @@ pub fn solve_layer_greedy_cpkd(
     )
 }
 
-/// Greedy variant of [`solve_all`].
-pub fn solve_all_greedy(
-    luts: &[LayerCostLut],
-    constraints: &[LayerIlpConstraints],
-) -> Vec<LayerIlpSolution> {
-    solve_all_greedy_cfie(luts, constraints).0
-}
-
 /// [`solve_all_greedy`] variant that also returns the per-layer CFIE
 /// inference choices (G20) — parallel to the solutions, all `None` when
 /// the gate is off.
@@ -1308,22 +1237,6 @@ pub fn solve_all_greedy_cpkd(
         cpkd_out.push(cpkd);
     }
     (sols, cfie_out, cpkd_out)
-}
-
-/// Solve all layers in parallel-safe sequential order.
-pub fn solve_all(
-    luts: &[LayerCostLut],
-    constraints: &[LayerIlpConstraints],
-) -> Vec<LayerIlpSolution> {
-    assert_eq!(
-        luts.len(),
-        constraints.len(),
-        "luts and constraints must be parallel arrays"
-    );
-    luts.iter()
-        .zip(constraints.iter())
-        .map(|(lut, c)| solve_layer(lut, c))
-        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1925,31 +1838,6 @@ mod tests {
         assert!(!sol.feasible);
     }
 
-    #[test]
-    fn ilp_resident_bytes_counts_moments_precision_aware_unsharded() {
-        // Gap #3: the ILP's resident charge must include the Adam moments (it
-        // used to be bare `param + activation`), sized at the chosen precision,
-        // and computed unsharded (the ILP can't see the DP's shard choice).
-        let lut = build_lut(&shape(), h100(), &LutAxes::default());
-        let e = lut.argmin_feasible().unwrap().4;
-        assert!(e.param_bytes > 0);
-        let bare = e.param_bytes + e.activation_bytes;
-        // budget_informed = false ⇒ no FASE surcharge (byte-identical to today).
-        let hi = ilp_resident_bytes(&e, &lut, 32, 32, false, false);
-        assert!(hi > bare, "resident must count optimizer state: {hi} !> {bare}");
-        let lo = ilp_resident_bytes(&e, &lut, 8, 8, false, false);
-        assert!(lo < hi, "lower moment precision ⇒ less resident memory");
-        assert!(lo >= bare, "still charges some optimizer state");
-        // Exactly the shared formula, sized unsharded (shard = 1).
-        let expect = crate::wggo_cost::resident_training_bytes(
-            e.param_bytes,
-            crate::wggo_cost::moment_state_bytes(e.param_bytes, lut.dtype_bytes, 32, 32),
-            e.activation_bytes,
-            1,
-        );
-        assert_eq!(hi, expect);
-    }
-
     // ---- --wggo-memory-budget: budget_informed moment-precision gate ----
 
     #[test]
@@ -2357,20 +2245,6 @@ mod tests {
     }
 
     #[test]
-    fn solve_all_runs_one_per_layer() {
-        let lut = build_lut(&shape(), h100(), &LutAxes::default());
-        let constraints = LayerIlpConstraints::default();
-        let sols = solve_all(
-            &[lut.clone(), lut.clone(), lut.clone()],
-            &[constraints.clone(), constraints.clone(), constraints.clone()],
-        );
-        assert_eq!(sols.len(), 3);
-        for s in &sols {
-            assert!(s.feasible);
-        }
-    }
-
-    #[test]
     fn templated_solve_reuses_identical_layers() {
         let lut = build_lut(&shape(), h100(), &LutAxes::default());
         let c = LayerIlpConstraints::default();
@@ -2409,20 +2283,6 @@ mod tests {
     }
 
     #[test]
-    fn templated_solve_matches_full_solve_per_layer() {
-        let lut = build_lut(&shape(), h100(), &LutAxes::default());
-        let c = LayerIlpConstraints::default();
-        let luts = vec![lut.clone(); 4];
-        let cs = vec![c.clone(); 4];
-        let full = solve_all(&luts, &cs);
-        let (templated, _) = solve_all_templated(&luts, &cs);
-        for (a, b) in full.iter().zip(templated.iter()) {
-            assert_eq!(a.decision, b.decision);
-            assert!((a.cost_us - b.cost_us).abs() < 1e-9);
-        }
-    }
-
-    #[test]
     fn templated_solve_handles_alternating_templates() {
         let lut = build_lut(&shape(), h100(), &LutAxes::default());
         let c1 = LayerIlpConstraints::default();
@@ -2435,23 +2295,6 @@ mod tests {
         assert_eq!(sols.len(), 4);
         assert_eq!(stats.templates_solved, 3);
         assert_eq!(stats.template_hits, 1);
-    }
-
-    #[test]
-    fn solver_never_picks_infeasible_csha() {
-        let lut = build_lut(&shape(), h100(), &LutAxes::default());
-        let mut constraints = LayerIlpConstraints::default();
-        constraints.smem_budget = 100; // force csha=0
-        let sol = solve_layer(&lut, &constraints);
-        let entry = lut
-            .get(
-                sol.decision.to_head_count(&lut),
-                sol.decision.ffn_width,
-                sol.decision.csha_level,
-                sol.decision.adapter_rank,
-            )
-            .unwrap();
-        assert!(entry.smem_bytes <= constraints.smem_budget);
     }
 
     #[test]
@@ -2565,16 +2408,6 @@ mod tests {
     }
 
     #[test]
-    fn solve_all_greedy_runs_one_per_layer() {
-        let lut = build_lut(&shape(), h100(), &LutAxes::default());
-        let c = LayerIlpConstraints::default();
-        let luts = vec![lut; 4];
-        let sols = solve_all_greedy(&luts, &vec![c; 4]);
-        assert_eq!(sols.len(), 4);
-        assert!(sols.iter().all(|s| s.feasible));
-    }
-
-    #[test]
     fn packing_picks_highest_savings_when_all_modes_allowed() {
         let lut = build_lut(&shape(), h100(), &LutAxes::default());
         let sol = solve_layer(&lut, &LayerIlpConstraints::default());
@@ -2633,13 +2466,6 @@ mod tests {
         // Neither branch can go negative and both preserve the micro-terms.
         assert!(quad.forward_us > 0.0 && whole.forward_us >= 0.0);
         assert_eq!(quad.attn_quadratic_us, base.attn_quadratic_us);
-    }
-
-    #[test]
-    fn head_importance_from_per_head_f32_roundtrips() {
-        let input = vec![1.0f32, 2.5, 3.75, 0.0];
-        let hi = HeadImportance::from_per_head_f32(&input);
-        assert_eq!(hi.per_head, input);
     }
 
     #[test]
@@ -3095,7 +2921,6 @@ mod tests {
         assert!(kept >= 6, "retention floor must hold (kept {kept})");
     }
 
-
     #[test]
     fn adapter_mandate_axis_yields_nonzero_rank_with_placement() {
         // Paper @wrga(mode=auto) / errata E3: when adapters are mandated
@@ -3125,7 +2950,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn greedy_adapter_mandate_keeps_csha_probe_alive() {
         // Regression: the greedy CSHA-level scan probed the LUT at the
@@ -3152,4 +2976,60 @@ mod tests {
         assert!(mandated.decision.adapter_rank >= 2);
     }
 
+    #[test]
+    fn templated_solve_matches_full_solve_per_layer() {
+        let lut = build_lut(&shape(), h100(), &LutAxes::default());
+        let c = LayerIlpConstraints::default();
+        let luts = vec![lut.clone(); 4];
+        let cs = vec![c.clone(); 4];
+        let full: Vec<_> = luts.iter().zip(&cs).map(|(lut, c)| solve_layer(lut, c)).collect();
+        let (templated, _) = solve_all_templated(&luts, &cs);
+        for (a, b) in full.iter().zip(templated.iter()) {
+            assert_eq!(a.decision, b.decision);
+            assert!((a.cost_us - b.cost_us).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn solver_never_picks_infeasible_csha() {
+        let lut = build_lut(&shape(), h100(), &LutAxes::default());
+        let mut constraints = LayerIlpConstraints::default();
+        constraints.smem_budget = 100; // force csha=0
+        let sol = solve_layer(&lut, &constraints);
+        let heads = sol.decision.active_heads() as u64;
+        let entry = lut
+            .get(
+                *lut.axes_head_counts.iter().find(|&&h| h >= heads).unwrap(),
+                sol.decision.ffn_width,
+                sol.decision.csha_level,
+                sol.decision.adapter_rank,
+            )
+            .unwrap();
+        assert!(entry.smem_bytes <= constraints.smem_budget);
+    }
+
+    #[test]
+    fn ilp_resident_bytes_counts_moments_precision_aware_unsharded() {
+        // Gap #3: the ILP's resident charge must include the Adam moments (it
+        // used to be bare `param + activation`), sized at the chosen precision,
+        // and computed unsharded (the ILP can't see the DP's shard choice).
+        let lut = build_lut(&shape(), h100(), &LutAxes::default());
+        let e = lut.as_written().unwrap();
+        assert!(e.param_bytes > 0);
+        let bare = e.param_bytes + e.activation_bytes;
+        // budget_informed = false ⇒ no FASE surcharge (byte-identical to today).
+        let hi = ilp_resident_bytes(&e, &lut, 32, 32, false, false);
+        assert!(hi > bare, "resident must count optimizer state: {hi} !> {bare}");
+        let lo = ilp_resident_bytes(&e, &lut, 8, 8, false, false);
+        assert!(lo < hi, "lower moment precision ⇒ less resident memory");
+        assert!(lo >= bare, "still charges some optimizer state");
+        // Exactly the shared formula, sized unsharded (shard = 1).
+        let expect = crate::wggo_cost::resident_training_bytes(
+            e.param_bytes,
+            crate::wggo_cost::moment_state_bytes(e.param_bytes, lut.dtype_bytes, 32, 32),
+            e.activation_bytes,
+            1,
+        );
+        assert_eq!(hi, expect);
+    }
 }

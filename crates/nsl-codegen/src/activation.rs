@@ -192,8 +192,7 @@ pub static MANUAL_CONTRACTS: &[Contract] = &[
     // audit. `on` mirrors the arg structs that declare the flag and is
     // gated against args.rs; witness strings/sites are gated for existence.
     //
-    // The autotune family (driver-owned, not a pass). The calibration
-    // flags are refused by `nsl build`; see UNCONTRACTED_FLAGS.
+    // The autotune family (driver-owned, not a pass).
     // ------------------------------------------------------------------
     flag("autotune-clean", B_ONLY, "autotune", Witness::Config("crates/nsl-cli/src/commands/build/options.rs")),
     flag("autotune-db", B_ONLY, "autotune", Witness::Marker("[autotune]")),
@@ -288,17 +287,6 @@ pub static UNCONTRACTED_FLAGS: &[(&str, &str)] = &[
     ("bf16-lt", "runtime cuBLASLt dispatch; fingerprint key `mmlt`"),
     ("bf16-lt-workspace-mib", "runtime Lt workspace cap; fingerprint key `mmltws` (arithmetic class -- the cap filters kernel candidates)"),
     ("no-bf16-lt-tune", "disables Lt timed plan selection; fingerprint key `mmlttune`"),
-    // ---- calibration (roadmap item 8) --------------------------------
-    // Refused by `nsl build` (commands/build/options.rs): no build path runs
-    // the calibration harness, so these flags cannot be honoured, and a
-    // refusal is the observable outcome. They used to carry contracts whose
-    // witnesses (`[calibration]`, calibration/mod.rs) only
-    // `compile_and_calibrate` reaches, which nothing calls.
-    ("calibration-data", "refused by `nsl build`: calibration is not wired into the build"),
-    ("calibrate", "refused by `nsl build`: calibration is not wired into the build"),
-    ("calibration-samples", "refused by `nsl build`: calibration is not wired into the build"),
-    ("calibration-batch-size", "refused by `nsl build`: calibration is not wired into the build"),
-    ("calibration-timeout", "refused by `nsl build`: calibration is not wired into the build"),
     ("file", "positional input path, not a feature request"),
     ("args", "positional program arguments forwarded to the compiled binary"),
     ("output", "artifact path plumbing"),

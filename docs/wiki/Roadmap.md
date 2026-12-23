@@ -68,7 +68,7 @@ CLI commands (`nsl init`, `nsl fmt`, `nsl export`), project scaffolding, and the
 `nsl build --standalone` embeds weights into the binary; mmap sidecar backend; zero third-party runtime required.
 
 ### M25 -- PagedAttention + memory profiling (Shipped v0.2, 2026-03-15)
-Paged KV-cache with BlockAllocator and PageTable; `@paged_kv` decorator; `--profile-memory` and Chrome tracing.
+Paged KV-cache with BlockAllocator and PageTable; `@paged_kv` decorator (now refused: the attention kernels never read the paged cache); `--profile-memory` and Chrome tracing.
 
 ### M26 -- `@autotune` + elementwise fusion (Shipped v0.2, 2026-03-15)
 Build-time Cartesian-product tuner; `@fuse` elementwise chain detection; fused PTX synthesis; `--profile-kernels`.
@@ -128,7 +128,7 @@ INT8/INT4/FP8 KV block quantizers (runtime library; the KV cache does not use th
 1F1B and GPipe micro-batch scheduling; 3D rank mapping (tensor x pipeline x data); ZeRO-style gradient sharding.
 
 ### M44 -- Constrained decoding (Shipped v0.5, 2026-03-18)
-Compiled FSM from grammar; token-level DFA for logit masking; zero-overhead at inference time.
+Compiled FSM from grammar; token-level DFA for logit masking. Removed: no serve build could reach it (`@grammar` and a `grammar:` section are refused).
 
 ### M45 -- Tensor debugger (Shipped v0.8, 2026-03-18)
 Trace recording with NaN analysis; trace diffing across runs; Chrome tracing JSON export.

@@ -33,14 +33,6 @@ pub enum ProjKind {
 }
 
 impl ProjKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ProjKind::Q => "Wq",
-            ProjKind::K => "Wk",
-            ProjKind::V => "Wv",
-        }
-    }
-
     /// Infer from the parameter name.  Accepts `wq`, `Wq`, `.wq.`, etc.
     pub fn from_param_name(name: &str) -> Option<Self> {
         let lower = name.to_ascii_lowercase();
@@ -88,26 +80,6 @@ pub struct BoundaryChain {
     /// populated (downstream ops like the output projection ran earlier in
     /// reverse order), so `dO` is available for the fused kernel to consume.
     pub sdpa_op: Option<u32>,
-}
-
-impl BoundaryChain {
-    /// Number of Wengert ops eliminated by fusion (1 = norm folded into
-    /// matmul, 2 = norm + rope both folded).
-    pub fn ops_eliminated(&self) -> u32 {
-        1 + if self.rope_op.is_some() { 1 } else { 0 }
-    }
-
-    /// Estimated HBM-traffic reduction for one fusion in bytes, assuming
-    /// `[B, S, D]` input with `dtype_bytes` per element.
-    ///
-    /// Conservative model: each eliminated op saves two HBM round-trips
-    /// (one read + one write) of the intermediate tensor.
-    pub fn hbm_bytes_saved(&self, batch: u64, seq: u64, d_model: u64, dtype_bytes: u64) -> u64 {
-        let bytes_per_tensor = batch * seq * d_model * dtype_bytes;
-        // Norm output avoided: +1 tensor. RoPE output avoided: +1 tensor.
-        let avoided = 1 + if self.rope_op.is_some() { 1 } else { 0 };
-        avoided * 2 * bytes_per_tensor
-    }
 }
 
 /// Top-level result of scanning a Wengert list for Level-1 patterns.
@@ -351,7 +323,6 @@ mod tests {
         let s = scan(&w);
         let v = s.chains.iter().find(|c| c.kind == ProjKind::V).unwrap();
         assert!(v.rope_op.is_none());
-        assert_eq!(v.ops_eliminated(), 1);
     }
 
     #[test]
@@ -360,7 +331,6 @@ mod tests {
         let s = scan(&w);
         for c in s.chains.iter().filter(|c| c.kind != ProjKind::V) {
             assert!(c.rope_op.is_some(), "{:?} should have a RoPE", c.kind);
-            assert_eq!(c.ops_eliminated(), 2);
         }
     }
 
@@ -371,39 +341,6 @@ mod tests {
         for c in &s.chains {
             assert_eq!(c.layer.as_deref(), Some("blocks.0"));
         }
-    }
-
-    #[test]
-    fn hbm_bytes_saved_scales_with_shape() {
-        let c = BoundaryChain {
-            layer: Some("blocks.0".into()),
-            kind: ProjKind::Q,
-            norm_op: 0,
-            matmul_op: 1,
-            rope_op: Some(2),
-            weight_param: "blocks.0.attn.wq".into(),
-            sdpa_op: None,
-        };
-        let small = c.hbm_bytes_saved(1, 1024, 512, 2);
-        let big = c.hbm_bytes_saved(4, 1024, 512, 2);
-        assert_eq!(big, 4 * small);
-    }
-
-    #[test]
-    fn non_attention_matmuls_are_ignored() {
-        let ops = vec![
-            op(0, 0, PrimalOp::Input("x".into()), vec![]),
-            op(1, 1, PrimalOp::Param("blocks.0.ffn.w1".into()), vec![]),
-            op(2, 2, PrimalOp::Matmul, vec![0, 1]), // FFN matmul, no norm
-        ];
-        let w = WengertList {
-            ops,
-            output: 2,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
-        let s = scan(&w);
-        assert_eq!(s.num_chains(), 0);
     }
 
     #[test]
@@ -473,5 +410,22 @@ mod tests {
         assert_eq!(ProjKind::from_param_name("layers.3.q_proj"), Some(ProjKind::Q));
         assert_eq!(ProjKind::from_param_name("h.1.attn.wo"), None);
         assert_eq!(ProjKind::from_param_name("blocks.0.ffn.w1"), None);
+    }
+
+    #[test]
+    fn non_attention_matmuls_are_ignored() {
+        let ops = vec![
+            op(0, 0, PrimalOp::Input("x".into()), vec![]),
+            op(1, 1, PrimalOp::Param("blocks.0.ffn.w1".into()), vec![]),
+            op(2, 2, PrimalOp::Matmul, vec![0, 1]), // FFN matmul, no norm
+        ];
+        let w = WengertList {
+            ops,
+            output: 2,
+            var_names: HashMap::new(),
+            var_types: HashMap::new(),
+        };
+        let s = scan(&w);
+        assert_eq!(s.num_chains(), 0);
     }
 }

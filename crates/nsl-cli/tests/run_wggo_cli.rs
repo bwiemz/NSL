@@ -1,8 +1,8 @@
 //! CPDT Part II activation — S3: `nsl run --wggo` CLI surface tests.
 //!
 //! `nsl build` already exposes `--wggo`, `--wggo-report`, `--wggo-weights`,
-//! `--wggo-importance`, and `--wggo-prune-fraction`. Until S3, `nsl run`
-//! hardcoded all five to defaults, blocking end-to-end activation of the
+//! and `--wggo-prune-fraction`. Until S3, `nsl run`
+//! hardcoded them to defaults, blocking end-to-end activation of the
 //! Part II FP16 optimizer wrap (which requires the WGGO mode-table dispatch
 //! to reach `emit_unified_optim_step_dispatch`).
 //!

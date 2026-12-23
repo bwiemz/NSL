@@ -221,16 +221,6 @@ pub enum MomentDtype {
     Bf16,
 }
 
-impl MomentDtype {
-    /// The spelling the source uses and the execution fingerprint records.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            MomentDtype::F32 => "f32",
-            MomentDtype::Bf16 => "bf16",
-        }
-    }
-}
-
 /// Why `first_moment_dtype` is refused on an optimizer other than
 /// Adam/AdamW.
 pub const FIRST_MOMENT_DTYPE_UNSUPPORTED: &str = "first_moment_dtype is \

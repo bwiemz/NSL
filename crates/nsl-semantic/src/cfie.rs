@@ -41,13 +41,6 @@ pub enum CfieMode {
 }
 
 impl CfieMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CfieMode::Full => "full",
-            CfieMode::Sampling => "sampling",
-            CfieMode::Off => "off",
-        }
-    }
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "full" | "auto" => Some(CfieMode::Full),
@@ -66,13 +59,6 @@ pub enum KvLayoutChoice {
 }
 
 impl KvLayoutChoice {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            KvLayoutChoice::Static => "static",
-            KvLayoutChoice::Paged => "paged",
-            KvLayoutChoice::Auto => "auto",
-        }
-    }
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "static" => Some(KvLayoutChoice::Static),
@@ -99,14 +85,6 @@ impl KvQuantChoice {
             "uniform_int8" | "int8" => Some(KvQuantChoice::UniformInt8),
             "off" | "disable" | "disabled" => Some(KvQuantChoice::Off),
             _ => None,
-        }
-    }
-    pub fn as_str(self) -> &'static str {
-        match self {
-            KvQuantChoice::Auto => "auto",
-            KvQuantChoice::UniformFp16 => "uniform_fp16",
-            KvQuantChoice::UniformInt8 => "uniform_int8",
-            KvQuantChoice::Off => "off",
         }
     }
 }
@@ -579,35 +557,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mode_parse_roundtrip() {
-        for m in [CfieMode::Full, CfieMode::Sampling, CfieMode::Off] {
-            assert_eq!(CfieMode::parse(m.as_str()), Some(m));
+    fn mode_names() {
+        for (text, want) in [
+            ("full", CfieMode::Full),
+            ("sampling", CfieMode::Sampling),
+            ("off", CfieMode::Off),
+        ] {
+            assert_eq!(CfieMode::parse(text), Some(want));
         }
         assert_eq!(CfieMode::parse("auto"), Some(CfieMode::Full));
         assert!(CfieMode::parse("nonsense").is_none());
     }
 
     #[test]
-    fn kv_layout_parse_roundtrip() {
-        for c in [
-            KvLayoutChoice::Static,
-            KvLayoutChoice::Paged,
-            KvLayoutChoice::Auto,
+    fn kv_layout_names() {
+        for (text, want) in [
+            ("static", KvLayoutChoice::Static),
+            ("paged", KvLayoutChoice::Paged),
+            ("auto", KvLayoutChoice::Auto),
         ] {
-            assert_eq!(KvLayoutChoice::parse(c.as_str()), Some(c));
+            assert_eq!(KvLayoutChoice::parse(text), Some(want));
         }
         assert!(KvLayoutChoice::parse("nonsense").is_none());
     }
 
     #[test]
-    fn kv_quant_parse_roundtrip() {
-        for c in [
-            KvQuantChoice::Auto,
-            KvQuantChoice::UniformFp16,
-            KvQuantChoice::UniformInt8,
-            KvQuantChoice::Off,
+    fn kv_quant_names() {
+        for (text, want) in [
+            ("auto", KvQuantChoice::Auto),
+            ("uniform_fp16", KvQuantChoice::UniformFp16),
+            ("uniform_int8", KvQuantChoice::UniformInt8),
+            ("off", KvQuantChoice::Off),
         ] {
-            assert_eq!(KvQuantChoice::parse(c.as_str()), Some(c));
+            assert_eq!(KvQuantChoice::parse(text), Some(want));
         }
         assert_eq!(KvQuantChoice::parse("fp16"), Some(KvQuantChoice::UniformFp16));
         assert!(KvQuantChoice::parse("nonsense").is_none());

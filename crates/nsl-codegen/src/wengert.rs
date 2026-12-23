@@ -841,10 +841,6 @@ impl WengertList {
     pub fn len(&self) -> usize {
         self.ops.len()
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.ops.is_empty()
-    }
 }
 
 #[cfg(test)]
@@ -1053,7 +1049,6 @@ mod tests {
             var_types: HashMap::new(),
         };
         assert_eq!(list.len(), 1);
-        assert!(!list.is_empty());
     }
 
     // Cycle-10 Task 2: verify SubgraphId(0) round-trips through
