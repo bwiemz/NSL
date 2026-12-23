@@ -3,6 +3,48 @@ use super::*;
 impl<'a> TypeChecker<'a> {
     // ===== Expression checking =====
 
+    /// `expected` types the parameters that have no annotation.
+    pub(crate) fn check_lambda(
+        &mut self,
+        params: &[LambdaParam],
+        body: &Expr,
+        expected: &[Type],
+    ) -> Type {
+        let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Lambda);
+        let prev = std::mem::replace(&mut self.current_scope, scope);
+        let params = params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let ty = match &p.type_ann {
+                    Some(ann) => self.resolve_type(ann),
+                    None => expected.get(i).cloned().unwrap_or(Type::Unknown),
+                };
+                self.declare_symbol(p.name, ty.clone(), p.span, false, true);
+                ty
+            })
+            .collect();
+        let ret = self.check_expr(body);
+        self.current_scope = prev;
+        Type::Function {
+            params,
+            ret: Box::new(ret),
+        }
+    }
+
+    /// Check `expr` where a `wanted` is called for: a lambda's unannotated
+    /// parameters take their types from it.
+    pub(crate) fn check_expr_as(&mut self, expr: &Expr, wanted: Option<&Type>) -> Type {
+        if let (ExprKind::Lambda { params, body }, Some(Type::Function { params: wanted, .. })) =
+            (&expr.kind, wanted)
+        {
+            let ty = self.check_lambda(params, body, wanted);
+            self.type_map.insert(expr.id, ty.clone());
+            return ty;
+        }
+        self.check_expr(expr)
+    }
+
     pub fn check_expr(&mut self, expr: &Expr) -> Type {
         let ty = match &expr.kind {
             ExprKind::IntLiteral(_) => Type::Int,
@@ -65,32 +107,14 @@ impl<'a> TypeChecker<'a> {
                     self.refuse_float_subscript(index);
                 }
                 match &obj_ty {
+                    // A slice of a sequence is one of the same kind.
+                    Type::List(_) if matches!(index.as_ref(), SubscriptKind::Slice { .. }) => {
+                        obj_ty.clone()
+                    }
                     Type::List(elem) => *elem.clone(),
                     Type::Dict(_, val) => *val.clone(),
                     Type::Str => Type::Str,
-                    Type::Tuple(elems) => {
-                        if elems.is_empty() {
-                            Type::Unknown
-                        } else if let nsl_ast::expr::SubscriptKind::Index(idx_expr) = index.as_ref() {
-                            if let ExprKind::IntLiteral(i) = &idx_expr.kind {
-                                let idx = if *i < 0 {
-                                    (*i + elems.len() as i64) as usize
-                                } else {
-                                    *i as usize
-                                };
-                                if idx < elems.len() {
-                                    elems[idx].clone()
-                                } else {
-                                    Type::Unknown
-                                }
-                            } else {
-                                Type::Unknown
-                            }
-                        } else {
-                            // Slice or multi-dim on tuple
-                            Type::Unknown
-                        }
-                    }
+                    Type::Tuple(elems) => self.tuple_element(elems, index, expr.span),
                     // G6.1 — paper §3.2 closure: subscript on a `[Model; N]` array
                     // resolves to the element Model type so downstream `.field`
                     // access (`self.blocks[0].attn.wq`) can resolve through the
@@ -108,26 +132,14 @@ impl<'a> TypeChecker<'a> {
                     // finds no `Type::Model` (an element type the module does
                     // not define); member access on a fields-empty Model is
                     // lenient (`checker::ops.rs`), as in the for-loop arm.
-                    Type::FixedModelArray { element_model, .. } => {
-                        let scope_ty = self.scopes
-                            .lookup(self.current_scope, *element_model)
-                            .map(|(_, info)| info.ty.clone());
-                        match scope_ty {
-                            Some(ty @ Type::Model { .. }) => ty,
-                            _ => Type::Model {
-                                name: *element_model,
-                                fields: Vec::new(),
-                                methods: Vec::new(),
-                            },
-                        }
-                    }
+                    Type::FixedModelArray { element_model, .. } => self.element_model_type(*element_model),
                     // Multi-dim element read `t[i, j, ...]` lowers to
                     // nsl_tensor_get, which returns the element as f64 — the
                     // expression is a Float scalar. Single-index and slice
                     // subscripts on tensors keep their legacy Unknown typing
                     // (their codegen paths predate tensor element access).
                     Type::Tensor { .. } => match index.as_ref() {
-                        nsl_ast::expr::SubscriptKind::MultiDim(_) => Type::Float,
+                        SubscriptKind::MultiDim(_) => Type::Float,
                         _ => Type::Unknown,
                     },
                     _ => Type::Unknown,
@@ -149,18 +161,8 @@ impl<'a> TypeChecker<'a> {
                 if items.is_empty() {
                     Type::List(Box::new(Type::Unknown))
                 } else {
-                    let mut elem_ty = self.check_expr(&items[0]);
-                    for item in &items[1..] {
-                        let ty = self.check_expr(item);
-                        // Ints and floats together are a list of floats, as
-                        // arithmetic would join them: `[n / 2, 4]` is not a
-                        // list of ints whichever element comes first. It was
-                        // typed by its first element, so `[4, n / 2]` passed
-                        // as a shape and `[n / 2, 4]` did not.
-                        if is_float_scalar(&ty) && dtype_rank(&elem_ty).0 == 1 {
-                            elem_ty = ty;
-                        }
-                    }
+                    let types: Vec<Type> = items.iter().map(|e| self.check_expr(e)).collect();
+                    let elem_ty = self.common_element(items.iter(), &types, "list elements");
                     Type::List(Box::new(elem_ty))
                 }
             }
@@ -179,43 +181,18 @@ impl<'a> TypeChecker<'a> {
                     } else {
                         self.check_expr(&entries[0].0)
                     };
-                    let mut val_ty = self.check_expr(&entries[0].1);
-                    for (k, v) in &entries[1..] {
+                    for (k, _) in &entries[1..] {
                         if !matches!(k.kind, ExprKind::Ident(_)) {
                             self.check_expr(k);
                         }
-                        let v_ty = self.check_expr(v);
-                        // Widen to Unknown if values have mixed types
-                        if val_ty != v_ty && val_ty != Type::Unknown {
-                            val_ty = Type::Unknown;
-                        }
                     }
+                    let values = entries.iter().map(|(_, v)| v);
+                    let types: Vec<Type> = values.clone().map(|v| self.check_expr(v)).collect();
+                    let val_ty = self.common_element(values, &types, "dict values");
                     Type::Dict(Box::new(key_ty), Box::new(val_ty))
                 }
             }
-            ExprKind::Lambda { params, body } => {
-                let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Lambda);
-                let prev = self.current_scope;
-                self.current_scope = scope;
-                let param_types: Vec<Type> = params
-                    .iter()
-                    .map(|p| {
-                        let ty = p
-                            .type_ann
-                            .as_ref()
-                            .map(|t| self.resolve_type(t))
-                            .unwrap_or(Type::Unknown);
-                        self.declare_symbol(p.name, ty.clone(), p.span, false, true);
-                        ty
-                    })
-                    .collect();
-                let body_ty = self.check_expr(body);
-                self.current_scope = prev;
-                Type::Function {
-                    params: param_types,
-                    ret: Box::new(body_ty),
-                }
-            }
+            ExprKind::Lambda { params, body } => self.check_lambda(params, body, &[]),
             ExprKind::BlockExpr(block) => self.check_block_expr(block),
             ExprKind::ListComp {
                 element,
@@ -226,10 +203,7 @@ impl<'a> TypeChecker<'a> {
                 self.current_scope = scope;
                 for generator in generators {
                     let iter_ty = self.check_expr(&generator.iterable);
-                    let elem_ty = match &iter_ty {
-                        Type::List(e) => *e.clone(),
-                        _ => Type::Unknown,
-                    };
+                    let elem_ty = self.iterated_type(&iter_ty, generator.iterable.span);
                     self.declare_pattern(&generator.pattern, &elem_ty);
                     for cond in &generator.conditions {
                         self.check_expr(cond);

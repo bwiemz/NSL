@@ -297,10 +297,10 @@ block0(v0: i32, v1: i64):
     v206 -> v106
     v207 -> v106
     v14 = iconst.i64 64
-    v15 = fcvt_from_sint.f64 v14  ; v14 = 64
-    v16 = f64const 0.0
-    v17 = f64const 0x1.0000000000000p0
-    v18 = call fn4(v16, v15, v17)  ; v16 = 0.0, v17 = 0x1.0000000000000p0
+    v15 = f64const 0.0
+    v16 = f64const 0x1.0000000000000p0
+    v17 = fcvt_from_sint.f64 v14  ; v14 = 64
+    v18 = call fn4(v15, v17, v16)  ; v15 = 0.0, v16 = 0x1.0000000000000p0
     v240 -> v18
     v241 -> v18
     v242 -> v18

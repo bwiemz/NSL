@@ -47,14 +47,7 @@ pub extern "C" fn nsl_int_to_str(value: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_float_to_str(value: f64) -> i64 {
-    // Match C's %g: shortest representation
-    if value == value.floor() && value.abs() < 1e15 && value != 0.0 {
-        alloc_cstring(&format!("{}", value as i64))
-    } else if value == 0.0 {
-        alloc_cstring("0")
-    } else {
-        alloc_cstring(&format!("{}", value))
-    }
+    alloc_cstring(&crate::print::format_float(value))
 }
 
 #[unsafe(no_mangle)]
@@ -94,8 +87,7 @@ pub extern "C" fn nsl_str_to_float(s: i64) -> f64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_str_len(s: i64) -> i64 {
-    let cstr = unsafe { as_cstr(s) };
-    cstr.to_bytes().len() as i64
+    unsafe { as_cstr(s) }.to_string_lossy().chars().count() as i64
 }
 
 #[unsafe(no_mangle)]

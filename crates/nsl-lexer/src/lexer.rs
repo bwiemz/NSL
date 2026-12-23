@@ -159,8 +159,21 @@ impl<'a> Lexer<'a> {
                     if self.cursor.peek() == Some(' ') {
                         self.cursor.advance();
                     }
-                    let text = self.cursor.eat_while(|c| c != '\n');
-                    self.push_token(TokenKind::DocComment(text.to_string()), start);
+                    let text = self.cursor.eat_while(|c| c != '\n').to_string();
+                    // After code on the same line it documents nothing and
+                    // reads as a plain comment.
+                    let own_line = matches!(
+                        self.tokens.last().map(|t| &t.kind),
+                        None | Some(
+                            TokenKind::Newline
+                                | TokenKind::Indent
+                                | TokenKind::Dedent
+                                | TokenKind::DocComment(_)
+                        )
+                    );
+                    if own_line {
+                        self.push_token(TokenKind::DocComment(text), start);
+                    }
                 } else if self.cursor.peek_at(1) == Some('[') {
                     // Attribute: #[cfg(...)]
                     // For now, skip the whole line as we don't handle attributes in the lexer
@@ -403,6 +416,7 @@ fn punctuation(rest: &str) -> Option<(usize, TokenKind)> {
         [b'.', b'.', b'=', ..] => (3, TokenKind::DotDotEq),
         [b'.', b'.', ..] => (2, TokenKind::DotDot),
         [b'*', b'*', ..] => (2, TokenKind::DoubleStar),
+        [b'/', b'/', b'=', ..] => (3, TokenKind::DoubleSlashEq),
         [b'/', b'/', ..] => (2, TokenKind::DoubleSlash),
         [b'-', b'>', ..] => (2, TokenKind::Arrow),
         [b'|', b'>', ..] => (2, TokenKind::Pipe),
@@ -414,6 +428,7 @@ fn punctuation(rest: &str) -> Option<(usize, TokenKind)> {
         [b'-', b'=', ..] => (2, TokenKind::MinusEq),
         [b'*', b'=', ..] => (2, TokenKind::StarEq),
         [b'/', b'=', ..] => (2, TokenKind::SlashEq),
+        [b'%', b'=', ..] => (2, TokenKind::PercentEq),
         [first, ..] => (
             1,
             match first {

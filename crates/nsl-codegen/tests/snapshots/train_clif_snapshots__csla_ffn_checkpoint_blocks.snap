@@ -1182,10 +1182,10 @@ block0(v0: i32, v1: i64):
     v144 -> v145
     v873 -> v145
     v14 = iconst.i64 128
-    v15 = fcvt_from_sint.f64 v14  ; v14 = 128
-    v16 = f64const 0.0
-    v17 = f64const 0x1.0000000000000p0
-    v18 = call fn4(v16, v15, v17)  ; v16 = 0.0, v17 = 0x1.0000000000000p0
+    v15 = f64const 0.0
+    v16 = f64const 0x1.0000000000000p0
+    v17 = fcvt_from_sint.f64 v14  ; v14 = 128
+    v18 = call fn4(v15, v17, v16)  ; v15 = 0.0, v16 = 0x1.0000000000000p0
     v874 -> v18
     v888 -> v18
     v889 -> v18

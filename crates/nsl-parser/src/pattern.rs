@@ -59,13 +59,16 @@ fn parse_primary_pattern_kind(p: &mut Parser, start: Span) -> PatternKind {
             literal_pattern(p, kind)
         }
 
-        // A binding `x`, or a variant: `Some(a)`, `Color.Red`, `Shape.Circle(r)`
+        // A binding `x`, or a variant: `Some(a)`, `Color.Red`, `Shape.Circle(r)`;
+        // a lone `_` matches anything and binds nothing.
         TokenKind::Ident(_) => {
             let mut path = vec![p.expect_ident().0];
             while p.eat(&TokenKind::Dot) {
                 path.push(p.expect_ident().0);
             }
+            let underscore = p.intern("_");
             match p.optional_args(parse_pattern) {
+                None if path == [underscore] => PatternKind::Wildcard,
                 None if path.len() == 1 => PatternKind::Ident(path[0]),
                 args => PatternKind::Constructor { path, args: args.unwrap_or_default() },
             }

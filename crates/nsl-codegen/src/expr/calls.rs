@@ -1,9 +1,10 @@
-use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types as cl_types;
 use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, Value};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 
+use nsl_ast::operator::BinOp;
 use nsl_ast::expr::{Expr, ExprKind};
 use nsl_semantic::types::Type;
 
@@ -11,6 +12,15 @@ use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::error::CodegenError;
 use crate::types::{is_float_type, is_int_type, nsl_type_to_cl, pointer_type};
+
+/// A function value being called: a plain function, or a closure with the
+/// values it captured.
+pub(crate) struct Callee {
+    function: Value,
+    params: Vec<Type>,
+    ret: Type,
+    captured: Vec<Value>,
+}
 
 fn tensor_unary_runtime_alias(func_name: &str, arity: usize) -> Option<&'static str> {
     if arity != 1 {
@@ -359,23 +369,11 @@ impl Compiler<'_> {
         if func_name == "print" {
             return self.compile_print_call(builder, state, args);
         }
-        if func_name == "len"
-            && let Some(arg) = args.first()
-        {
-            let val = self.compile_expr(builder, state, &arg.value)?;
-            let arg_type = self.node_type(arg.value.id).clone();
-            let fn_name = if matches!(arg_type, Type::Dict(_, _)) {
-                "nsl_dict_len"
-            } else {
-                "nsl_list_len"
-            };
-            let fid = self.registry.runtime_fns[fn_name].0;
-            let fref = self.module.declare_func_in_func(fid, builder.func);
-            let call = builder.ins().call(fref, &[val]);
-            return Ok(builder.inst_results(call)[0]);
+        if let Some(value) = self.compile_scalar_builtin(builder, state, &func_name, call_expr, args)? {
+            return Ok(value);
         }
         if func_name == "range" {
-            return self.compile_range_call(builder, state, args);
+            return self.compile_range_list(builder, state, call_expr);
         }
         // Benchmarking intrinsics: clock(), alloc_reset(), alloc_count(), alloc_bytes()
         if func_name == "clock" && args.is_empty() {
@@ -484,131 +482,17 @@ impl Compiler<'_> {
             for arg in args {
                 arg_vals.push(self.compile_expr(builder, state, &arg.value)?);
             }
+            if func_name == "sorted" {
+                let elem = match args.first().map(|a| self.node_type(a.value.id)) {
+                    Some(Type::List(elem)) => elem.as_ref().clone(),
+                    _ => Type::Unknown,
+                };
+                arg_vals.push(self.compile_type_descriptor(builder, &elem)?);
+            }
             let rt_name = format!("nsl_{func_name}");
             return self.compile_call_by_name(builder, &rt_name, &arg_vals);
         }
 
-        // Math builtins: sqrt, log, exp, sin, cos (scalar path: f64 in, f64 out)
-        // For tensor arguments, fall through to the M14 tensor dispatch below.
-        if matches!(func_name.as_str(), "sqrt" | "log" | "exp" | "sin" | "cos") {
-            if args.len() != 1 {
-                return Err(CodegenError::new(format!(
-                    "{func_name}() takes exactly 1 argument"
-                )));
-            }
-            let arg_type = self.node_type(args[0].value.id).clone();
-            if is_float_type(&arg_type) || is_int_type(&arg_type) {
-                let val = self.compile_nested_expr(builder, state, &args[0].value)?;
-                let float_val = if is_float_type(&arg_type) {
-                    if matches!(arg_type, Type::F32) {
-                        builder.ins().fpromote(cl_types::F64, val)
-                    } else {
-                        val
-                    }
-                } else {
-                    let widened = match &arg_type {
-                        Type::Int32 | Type::Int16 | Type::Int8 => {
-                            builder.ins().sextend(cl_types::I64, val)
-                        }
-                        _ => val,
-                    };
-                    builder.ins().fcvt_from_sint(cl_types::F64, widened)
-                };
-                let rt_name = format!("nsl_{func_name}");
-                return self.compile_call_by_name(builder, &rt_name, &[float_val]);
-            }
-            // else: tensor type -- fall through to M14 tensor dispatch
-        }
-        // abs: dispatch to int or float variant (scalar only)
-        // For tensor arguments, fall through to the M14 tensor dispatch below.
-        if func_name == "abs" {
-            if args.len() != 1 {
-                return Err(CodegenError::new("abs() takes exactly 1 argument"));
-            }
-            let arg_type = self.node_type(args[0].value.id).clone();
-            if is_float_type(&arg_type) || is_int_type(&arg_type) {
-                let val = self.compile_nested_expr(builder, state, &args[0].value)?;
-                let rt_name = if is_float_type(&arg_type) {
-                    "nsl_abs_float"
-                } else {
-                    "nsl_abs_int"
-                };
-                return self.compile_call_by_name(builder, rt_name, &[val]);
-            }
-            // else: tensor type -- fall through to M14 tensor dispatch
-        }
-        // floor: scalar f64 dispatch
-        if func_name == "floor" {
-            if args.len() != 1 {
-                return Err(CodegenError::new("floor() takes exactly 1 argument"));
-            }
-            let val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let arg_type = self.node_type(args[0].value.id).clone();
-            let float_val = if is_float_type(&arg_type) {
-                if matches!(arg_type, Type::F32) {
-                    builder.ins().fpromote(cl_types::F64, val)
-                } else {
-                    val
-                }
-            } else {
-                let widened = match &arg_type {
-                    Type::Int32 | Type::Int16 | Type::Int8 => {
-                        builder.ins().sextend(cl_types::I64, val)
-                    }
-                    _ => val,
-                };
-                builder.ins().fcvt_from_sint(cl_types::F64, widened)
-            };
-            return self.compile_call_by_name(builder, "nsl_floor", &[float_val]);
-        }
-        // min/max: dispatch to int or float variant
-        if matches!(func_name.as_str(), "min" | "max") {
-            if args.len() != 2 {
-                return Err(CodegenError::new(format!(
-                    "{func_name}() takes exactly 2 arguments"
-                )));
-            }
-            let a = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let b = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let a_type = self.node_type(args[0].value.id).clone();
-            let b_type = self.node_type(args[1].value.id).clone();
-            let is_float = is_float_type(&a_type) || is_float_type(&b_type);
-            let rt_name = format!(
-                "nsl_{}_{}",
-                func_name,
-                if is_float { "float" } else { "int" }
-            );
-            if is_float {
-                let a_f = if matches!(a_type, Type::F32) {
-                    builder.ins().fpromote(cl_types::F64, a)
-                } else if is_float_type(&a_type) {
-                    a
-                } else {
-                    let w = match &a_type {
-                        Type::Int32 | Type::Int16 | Type::Int8 => {
-                            builder.ins().sextend(cl_types::I64, a)
-                        }
-                        _ => a,
-                    };
-                    builder.ins().fcvt_from_sint(cl_types::F64, w)
-                };
-                let b_f = if matches!(b_type, Type::F32) {
-                    builder.ins().fpromote(cl_types::F64, b)
-                } else if is_float_type(&b_type) {
-                    b
-                } else {
-                    let w = match &b_type {
-                        Type::Int32 | Type::Int16 | Type::Int8 => {
-                            builder.ins().sextend(cl_types::I64, b)
-                        }
-                        _ => b,
-                    };
-                    builder.ins().fcvt_from_sint(cl_types::F64, w)
-                };
-                return self.compile_call_by_name(builder, &rt_name, &[a_f, b_f]);
-            }
-            return self.compile_call_by_name(builder, &rt_name, &[a, b]);
-        }
         // Assert
         if func_name == "assert" {
             if args.is_empty() {
@@ -616,12 +500,7 @@ impl Compiler<'_> {
             }
             let cond_val = self.compile_nested_expr(builder, state, &args[0].value)?;
             let cond_type = self.node_type(args[0].value.id).clone();
-            let cond_i8 = if crate::types::is_float_type(&cond_type) {
-                let zero = builder.ins().f64const(0.0);
-                builder.ins().fcmp(FloatCC::NotEqual, cond_val, zero)
-            } else {
-                builder.ins().icmp_imm_s(IntCC::NotEqual, cond_val, 0)
-            };
+            let cond_i8 = self.truth(builder, cond_val, &cond_type)?;
             let msg = if args.len() > 1 {
                 self.compile_nested_expr(builder, state, &args[1].value)?
             } else {
@@ -642,35 +521,25 @@ impl Compiler<'_> {
             let b = self.compile_nested_expr(builder, state, &args[1].value)?;
             let a_type = self.node_type(args[0].value.id).clone();
             let b_type = self.node_type(args[1].value.id).clone();
+            if !(is_float_type(&a_type) || is_int_type(&a_type))
+                || !(is_float_type(&b_type) || is_int_type(&b_type))
+            {
+                // Strings and containers compare by contents.
+                let equal = self.compile_scalar_binop(
+                    builder, state, BinOp::Eq, a, b, &a_type, true,
+                )?;
+                self.intern_string("assert_eq")?;
+                let msg = self.compile_string_literal(builder, "assert_eq")?;
+                return self.compile_call_by_name(builder, "nsl_assert", &[equal, msg]);
+            }
             let is_float = is_float_type(&a_type) || is_float_type(&b_type);
 
             let msg_str = "assert_eq";
             self.intern_string(msg_str)?;
             let msg_ptr = self.compile_string_literal(builder, msg_str)?;
             let msg_len = builder.ins().iconst(cl_types::I64, msg_str.len() as i64);
-
-            if is_float {
-                let a_f = if is_float_type(&a_type) {
-                    a
-                } else {
-                    builder.ins().fcvt_from_sint(cl_types::F64, a)
-                };
-                let b_f = if is_float_type(&b_type) {
-                    b
-                } else {
-                    builder.ins().fcvt_from_sint(cl_types::F64, b)
-                };
-                return self.compile_call_by_name(
-                    builder,
-                    "nsl_assert_eq_float",
-                    &[a_f, b_f, msg_ptr, msg_len],
-                );
-            }
-            return self.compile_call_by_name(
-                builder,
-                "nsl_assert_eq_int",
-                &[a, b, msg_ptr, msg_len],
-            );
+            let rt_name = if is_float { "nsl_assert_eq_float" } else { "nsl_assert_eq_int" };
+            return self.compile_call_by_name(builder, rt_name, &[a, b, msg_ptr, msg_len]);
         }
         // assert_close(a, b, rtol, atol)
         if func_name == "assert_close" {
@@ -684,19 +553,6 @@ impl Compiler<'_> {
             let rtol = self.compile_nested_expr(builder, state, &args[2].value)?;
             let atol = self.compile_nested_expr(builder, state, &args[3].value)?;
 
-            // Coerce rtol/atol to f64 if they are int
-            let rtol_type = self.node_type(args[2].value.id).clone();
-            let atol_type = self.node_type(args[3].value.id).clone();
-            let rtol_f = if is_float_type(&rtol_type) {
-                rtol
-            } else {
-                builder.ins().fcvt_from_sint(cl_types::F64, rtol)
-            };
-            let atol_f = if is_float_type(&atol_type) {
-                atol
-            } else {
-                builder.ins().fcvt_from_sint(cl_types::F64, atol)
-            };
 
             let msg_str = "assert_close";
             self.intern_string(msg_str)?;
@@ -706,7 +562,7 @@ impl Compiler<'_> {
             return self.compile_call_by_name(
                 builder,
                 "nsl_assert_close",
-                &[a, b, rtol_f, atol_f, msg_ptr, msg_len],
+                &[a, b, rtol, atol, msg_ptr, msg_len],
             );
         }
         // Exit
@@ -777,21 +633,15 @@ impl Compiler<'_> {
             }
             let shape_val = self.compile_nested_expr(builder, state, &args[0].value)?;
             let fill_val = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let arg_type = self.node_type(args[1].value.id).clone();
-            let float_val = if is_float_type(&arg_type) {
-                fill_val
-            } else {
-                builder.ins().fcvt_from_sint(cl_types::F64, fill_val)
-            };
             if self.creation_is_f64(call_expr) {
                 let f64_tag = builder.ins().iconst(cl_types::I64, 0);
                 return self.compile_call_by_name(
                     builder,
                     "nsl_tensor_full_dtype",
-                    &[shape_val, float_val, f64_tag],
+                    &[shape_val, fill_val, f64_tag],
                 );
             }
-            return self.compile_call_by_name(builder, "nsl_tensor_full", &[shape_val, float_val]);
+            return self.compile_call_by_name(builder, "nsl_tensor_full", &[shape_val, fill_val]);
         }
         if func_name == "arange" {
             if args.is_empty() || args.len() > 3 {
@@ -802,57 +652,21 @@ impl Compiler<'_> {
             let (start, stop, step) = match args.len() {
                 1 => {
                     let stop_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-                    let stop_type = self.node_type(args[0].value.id).clone();
-                    let stop_f = if is_float_type(&stop_type) {
-                        stop_val
-                    } else {
-                        builder.ins().fcvt_from_sint(cl_types::F64, stop_val)
-                    };
                     let zero = builder.ins().f64const(0.0);
                     let one = builder.ins().f64const(1.0);
-                    (zero, stop_f, one)
+                    (zero, stop_val, one)
                 }
                 2 => {
                     let start_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-                    let start_type = self.node_type(args[0].value.id).clone();
-                    let start_f = if is_float_type(&start_type) {
-                        start_val
-                    } else {
-                        builder.ins().fcvt_from_sint(cl_types::F64, start_val)
-                    };
                     let stop_val = self.compile_nested_expr(builder, state, &args[1].value)?;
-                    let stop_type = self.node_type(args[1].value.id).clone();
-                    let stop_f = if is_float_type(&stop_type) {
-                        stop_val
-                    } else {
-                        builder.ins().fcvt_from_sint(cl_types::F64, stop_val)
-                    };
                     let one = builder.ins().f64const(1.0);
-                    (start_f, stop_f, one)
+                    (start_val, stop_val, one)
                 }
                 3 => {
                     let start_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-                    let start_type = self.node_type(args[0].value.id).clone();
-                    let start_f = if is_float_type(&start_type) {
-                        start_val
-                    } else {
-                        builder.ins().fcvt_from_sint(cl_types::F64, start_val)
-                    };
                     let stop_val = self.compile_nested_expr(builder, state, &args[1].value)?;
-                    let stop_type = self.node_type(args[1].value.id).clone();
-                    let stop_f = if is_float_type(&stop_type) {
-                        stop_val
-                    } else {
-                        builder.ins().fcvt_from_sint(cl_types::F64, stop_val)
-                    };
                     let step_val = self.compile_nested_expr(builder, state, &args[2].value)?;
-                    let step_type = self.node_type(args[2].value.id).clone();
-                    let step_f = if is_float_type(&step_type) {
-                        step_val
-                    } else {
-                        builder.ins().fcvt_from_sint(cl_types::F64, step_val)
-                    };
-                    (start_f, stop_f, step_f)
+                    (start_val, stop_val, step_val)
                 }
                 _ => unreachable!(),
             };
@@ -973,23 +787,10 @@ impl Compiler<'_> {
             let tensor_val = self.compile_nested_expr(builder, state, &args[0].value)?;
             let min_val = self.compile_nested_expr(builder, state, &args[1].value)?;
             let max_val = self.compile_nested_expr(builder, state, &args[2].value)?;
-            // Ensure min/max are f64
-            let min_type = self.node_type(args[1].value.id).clone();
-            let min_f = if is_float_type(&min_type) {
-                min_val
-            } else {
-                builder.ins().fcvt_from_sint(cl_types::F64, min_val)
-            };
-            let max_type = self.node_type(args[2].value.id).clone();
-            let max_f = if is_float_type(&max_type) {
-                max_val
-            } else {
-                builder.ins().fcvt_from_sint(cl_types::F64, max_val)
-            };
             return self.compile_call_by_name(
                 builder,
                 "nsl_tensor_clamp",
-                &[tensor_val, min_f, max_f],
+                &[tensor_val, min_val, max_val],
             );
         }
         if func_name == "copy_data" {
@@ -1062,17 +863,10 @@ impl Compiler<'_> {
             let weight_val = self.compile_nested_expr(builder, state, &args[1].value)?;
             let bias_val = self.compile_nested_expr(builder, state, &args[2].value)?;
             let eps_val = self.compile_nested_expr(builder, state, &args[3].value)?;
-            // Ensure eps is f64
-            let eps_type = self.node_type(args[3].value.id).clone();
-            let eps_f = if is_float_type(&eps_type) {
-                eps_val
-            } else {
-                builder.ins().fcvt_from_sint(cl_types::F64, eps_val)
-            };
             return self.compile_call_by_name(
                 builder,
                 "nsl_tensor_layernorm",
-                &[input_val, weight_val, bias_val, eps_f],
+                &[input_val, weight_val, bias_val, eps_val],
             );
         }
         // rmsnorm(input, weight, eps) -> tensor
@@ -1085,16 +879,10 @@ impl Compiler<'_> {
             let input_val = self.compile_nested_expr(builder, state, &args[0].value)?;
             let weight_val = self.compile_nested_expr(builder, state, &args[1].value)?;
             let eps_val = self.compile_nested_expr(builder, state, &args[2].value)?;
-            let eps_type = self.node_type(args[2].value.id).clone();
-            let eps_f = if is_float_type(&eps_type) {
-                eps_val
-            } else {
-                builder.ins().fcvt_from_sint(cl_types::F64, eps_val)
-            };
             return self.compile_call_by_name(
                 builder,
                 "nsl_tensor_rmsnorm",
-                &[input_val, weight_val, eps_f],
+                &[input_val, weight_val, eps_val],
             );
         }
         // dropout(tensor, p, training) -> tensor
@@ -1106,12 +894,6 @@ impl Compiler<'_> {
             }
             let tensor_val = self.compile_nested_expr(builder, state, &args[0].value)?;
             let p_val = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let p_type = self.node_type(args[1].value.id).clone();
-            let p_f = if is_float_type(&p_type) {
-                p_val
-            } else {
-                builder.ins().fcvt_from_sint(cl_types::F64, p_val)
-            };
             let training_val = self.compile_nested_expr(builder, state, &args[2].value)?;
             let training_i8 = {
                 let vt = builder.func.dfg.value_type(training_val);
@@ -1124,7 +906,7 @@ impl Compiler<'_> {
             return self.compile_call_by_name(
                 builder,
                 "nsl_tensor_dropout",
-                &[tensor_val, p_f, training_i8],
+                &[tensor_val, p_val, training_i8],
             );
         }
         // conv2d(input, weight, bias, stride_h, stride_w, pad_h, pad_w) -> tensor
@@ -3056,17 +2838,10 @@ impl Compiler<'_> {
         if func_name == "lt_scalar" && !self.registry.functions.contains_key(&func_name) {
             let tensor_val = self.compile_nested_expr(builder, state, &args[0].value)?;
             let scalar_val = self.compile_nested_expr(builder, state, &args[1].value)?;
-            // Ensure scalar is f64
-            let scalar_ty = builder.func.dfg.value_type(scalar_val);
-            let scalar_f64 = if scalar_ty == cl_types::F64 {
-                scalar_val
-            } else {
-                builder.ins().fcvt_from_sint(cl_types::F64, scalar_val)
-            };
             return self.compile_call_by_name(
                 builder,
                 "nsl_tensor_lt_scalar",
-                &[tensor_val, scalar_f64],
+                &[tensor_val, scalar_val],
             );
         }
 
@@ -3482,7 +3257,15 @@ impl Compiler<'_> {
             };
 
         let func_ref = self.module.declare_func_in_func(func_id, builder.func);
-        let call = builder.ins().call(func_ref, arg_vals);
+        let arg_vals: Vec<Value> = arg_vals
+            .iter()
+            .enumerate()
+            .map(|(i, v)| match sig.params.get(i) {
+                Some(param) => self.widen_arg(builder, *v, param.value_type),
+                None => *v,
+            })
+            .collect();
+        let call = builder.ins().call(func_ref, &arg_vals);
         if sig.returns.is_empty() {
             Ok(builder.ins().iconst(cl_types::I64, 0))
         } else {
@@ -3627,15 +3410,22 @@ impl Compiler<'_> {
         state: &mut FuncState,
         args: &[nsl_ast::expr::Arg],
     ) -> Result<Value, CodegenError> {
-        if args.is_empty() {
-            let empty = self.compile_string_literal(builder, "")?;
-            let fid = self.registry.runtime_fns["nsl_print_str"].0;
-            let fref = self.module.declare_func_in_func(fid, builder.func);
-            builder.ins().call(fref, &[empty]);
-            return Ok(builder.ins().iconst(cl_types::I64, 0));
-        }
+        let [arg] = args else {
+            // Several values print on one line, separated by spaces.
+            let mut line = self.compile_string_literal(builder, "")?;
+            for (i, arg) in args.iter().enumerate() {
+                if i > 0 {
+                    let space = self.compile_string_literal(builder, " ")?;
+                    line = self.compile_call_by_name(builder, "nsl_str_concat", &[line, space])?;
+                }
+                let val = self.compile_nested_expr(builder, state, &arg.value)?;
+                let ty = self.node_type(arg.value.id).clone();
+                let text = self.value_to_string(builder, val, &ty)?;
+                line = self.compile_call_by_name(builder, "nsl_str_concat", &[line, text])?;
+            }
+            return self.compile_call_by_name(builder, "nsl_print_str", &[line]);
+        };
 
-        let arg = &args[0];
         // Nested compile so an owning arg result (`print(y.sum())`) is
         // registered as a temporary and freed at statement end.
         let val = self.compile_nested_expr(builder, state, &arg.value)?;
@@ -3647,6 +3437,10 @@ impl Compiler<'_> {
             Type::Str => "nsl_print_str",
             Type::Bool => "nsl_print_bool",
             t if t.is_tensor() => "nsl_tensor_print",
+            Type::List(_) | Type::Tuple(_) | Type::Dict(..) => {
+                let text = self.value_to_string(builder, val, &arg_type)?;
+                return self.compile_call_by_name(builder, "nsl_print_str", &[text]);
+            }
             _ => {
                 // For Unknown types, check the Cranelift value type
                 let cl_type = builder.func.dfg.value_type(val);
@@ -3679,64 +3473,7 @@ impl Compiler<'_> {
             }
         };
 
-        // Widen sub-I64 integer values for nsl_print_int (expects I64),
-        // or widen F32 for nsl_print_float (expects F64)
-        let print_val = match rt_fn {
-            "nsl_print_int" => {
-                let vt = builder.func.dfg.value_type(val);
-                if vt.bits() < 64 && vt.is_int() {
-                    builder.ins().sextend(cl_types::I64, val)
-                } else {
-                    val
-                }
-            }
-            "nsl_print_float" => {
-                let vt = builder.func.dfg.value_type(val);
-                if vt == cl_types::F32 {
-                    builder.ins().fpromote(cl_types::F64, val)
-                } else {
-                    val
-                }
-            }
-            _ => val,
-        };
-        let fid = self.registry.runtime_fns[rt_fn].0;
-        let fref = self.module.declare_func_in_func(fid, builder.func);
-        builder.ins().call(fref, &[print_val]);
-        Ok(builder.ins().iconst(cl_types::I64, 0))
-    }
-
-    pub(crate) fn compile_range_call(
-        &mut self,
-        builder: &mut FunctionBuilder,
-        state: &mut FuncState,
-        args: &[nsl_ast::expr::Arg],
-    ) -> Result<Value, CodegenError> {
-        let (start, stop, step) = match args.len() {
-            1 => {
-                let stop = self.compile_nested_expr(builder, state, &args[0].value)?;
-                let start = builder.ins().iconst(cl_types::I64, 0);
-                let step = builder.ins().iconst(cl_types::I64, 1);
-                (start, stop, step)
-            }
-            2 => {
-                let start = self.compile_nested_expr(builder, state, &args[0].value)?;
-                let stop = self.compile_nested_expr(builder, state, &args[1].value)?;
-                let step = builder.ins().iconst(cl_types::I64, 1);
-                (start, stop, step)
-            }
-            3 => {
-                let start = self.compile_nested_expr(builder, state, &args[0].value)?;
-                let stop = self.compile_nested_expr(builder, state, &args[1].value)?;
-                let step = self.compile_nested_expr(builder, state, &args[2].value)?;
-                (start, stop, step)
-            }
-            _ => return Err(CodegenError::new("range() takes 1-3 arguments")),
-        };
-        let fid = self.registry.runtime_fns["nsl_range"].0;
-        let fref = self.module.declare_func_in_func(fid, builder.func);
-        let call = builder.ins().call(fref, &[start, stop, step]);
-        Ok(builder.inst_results(call)[0])
+        self.compile_call_by_name(builder, rt_fn, &[val])
     }
 
     /// Compile a call to a name present in `registry.functions` (user
@@ -3772,38 +3509,84 @@ impl Compiler<'_> {
         Ok(result)
     }
 
-    /// Coerce one indirect-call argument to the declared Function param
-    /// type. The checker accepts int→float widening at call sites
-    /// (`f(3)` on `(float) -> float`), but the callee's signature — and
-    /// the call-site signature built right above — declare F64, so the
-    /// raw I64 value previously reached the Cranelift verifier as an
-    /// arg-type mismatch: an ICE with a raw dump (review MEDIUM on
-    /// 01bb85aa). Narrow ints are widened for the same reason. Anything
-    /// this doesn't handle still fails loudly in the verifier — the
-    /// silent direction is never taken.
-    fn coerce_indirect_arg(
+    /// An argument as the parameter type of the call it is passed to: an
+    /// integer widens, to a float if that is what the parameter is. Nothing
+    /// narrows here -- a value of the wrong class still fails loudly in
+    /// Cranelift's verifier.
+    fn widen_arg(&self, builder: &mut FunctionBuilder, val: Value, to: cranelift_codegen::ir::Type) -> Value {
+        let from = builder.func.dfg.value_type(val);
+        if (from.is_int() && (to.is_float() || to.bits() > from.bits()))
+            || (from.is_float() && to.is_float() && to.bits() > from.bits())
+        {
+            self.coerce(builder, val, to)
+        } else {
+            val
+        }
+    }
+
+    /// Evaluate an expression that is called as a function.
+    pub(crate) fn compile_callee(
+        &mut self,
         builder: &mut FunctionBuilder,
-        param_ty: Option<&Type>,
-        val: Value,
+        state: &mut FuncState,
+        callee: &Expr,
+    ) -> Result<Callee, CodegenError> {
+        let Type::Function { params, ret, .. } = self.node_type(callee.id).clone() else {
+            return Err(CodegenError::new(format!(
+                "cannot call expression of type {:?}",
+                self.node_type(callee.id)
+            )));
+        };
+        let pointer = self.compile_expr(builder, state, callee)?;
+        let captures = match callee.kind {
+            ExprKind::Ident(sym) => state.closure_info.get(&sym).copied(),
+            // A lambda written in place says what it captured.
+            _ => self.registry.last_lambda_capture_count.take(),
+        };
+        let Some(captures) = captures else {
+            return Ok(Callee { function: pointer, params, ret: *ret, captured: Vec::new() });
+        };
+        // A closure is `{ function, number of captures, captured slots... }`.
+        let mut load = |offset: i32| {
+            builder.ins().load(cl_types::I64, MemFlagsData::trusted(), pointer, offset)
+        };
+        Ok(Callee {
+            function: load(0),
+            params,
+            ret: *ret,
+            captured: (0..captures).map(|i| load(16 + i as i32 * 8)).collect(),
+        })
+    }
+
+    pub(crate) fn call_callee(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        callee: &Callee,
+        args: &[Value],
     ) -> Value {
-        let Some(pt) = param_ty else { return val };
-        let want = nsl_type_to_cl(pt);
-        let got = builder.func.dfg.value_type(val);
-        if want == got {
-            return val;
+        let mut sig = self.module.make_signature();
+        sig.call_conv = self.call_conv;
+        let mut values = Vec::with_capacity(args.len() + callee.captured.len());
+        for (param, &arg) in callee.params.iter().zip(args) {
+            let ty = nsl_type_to_cl(param);
+            sig.params.push(AbiParam::new(ty));
+            values.push(self.widen_arg(builder, arg, ty));
         }
-        if want.is_float() && got.is_int() {
-            let wide = if got.bits() < 64 {
-                builder.ins().sextend(cl_types::I64, val)
-            } else {
-                val
-            };
-            return builder.ins().fcvt_from_sint(want, wide);
+        for &slot in &callee.captured {
+            sig.params.push(AbiParam::new(cl_types::I64));
+            values.push(slot);
         }
-        if want == cl_types::I64 && got.is_int() && got.bits() < 64 {
-            return builder.ins().sextend(cl_types::I64, val);
+        let is_void = matches!(callee.ret, Type::Void);
+        if !is_void {
+            sig.returns.push(AbiParam::new(nsl_type_to_cl(&callee.ret)));
         }
-        val
+        let sig = builder.import_signature(sig);
+        let call = builder.ins().call_indirect(sig, callee.function, &values);
+        if is_void {
+            builder.ins().iconst(cl_types::I64, 0)
+        } else {
+            builder.inst_results(call)[0]
+        }
     }
 
     pub(crate) fn compile_indirect_call(
@@ -3813,99 +3596,53 @@ impl Compiler<'_> {
         callee: &Expr,
         args: &[nsl_ast::expr::Arg],
     ) -> Result<Value, CodegenError> {
-        let callee_type = self.node_type(callee.id).clone();
-
-        // Check if callee is a closure variable (has captures)
-        let closure_captures = if let ExprKind::Ident(sym) = &callee.kind {
-            state.closure_info.get(sym).copied()
-        } else {
-            None
-        };
-
-        let raw_val = self.compile_expr(builder, state, callee)?;
-
-        if let Type::Function {
-            params: param_types,
-            ret,
-            ..
-        } = &callee_type
-        {
-            if let Some(num_captures) = closure_captures {
-                // Closure call: raw_val is a pointer to { fn_ptr, num_captures, captures[] }
-                let closure_ptr = raw_val;
-
-                // Load fn_ptr from offset 0
-                let fn_ptr = builder
-                    .ins()
-                    .load(cl_types::I64, MemFlagsData::trusted(), closure_ptr, 0);
-
-                // Build signature: normal params + capture params (all I64)
-                let mut sig = self.module.make_signature();
-                sig.call_conv = self.call_conv;
-                for pt in param_types {
-                    sig.params.push(AbiParam::new(nsl_type_to_cl(pt)));
-                }
-                for _ in 0..num_captures {
-                    sig.params.push(AbiParam::new(cl_types::I64));
-                }
-                let is_void = matches!(ret.as_ref(), Type::Void);
-                if !is_void {
-                    sig.returns.push(AbiParam::new(nsl_type_to_cl(ret)));
-                }
-                let sig_ref = builder.import_signature(sig);
-
-                // Compile normal args, coerced to the declared param types
-                let mut arg_vals = Vec::new();
-                for (i, arg) in args.iter().enumerate() {
-                    let v = self.compile_expr(builder, state, &arg.value)?;
-                    arg_vals.push(Self::coerce_indirect_arg(builder, param_types.get(i), v));
-                }
-                // Load captured values from closure struct
-                for i in 0..num_captures {
-                    let offset = (16 + i * 8) as i32;
-                    let cap_val =
-                        builder
-                            .ins()
-                            .load(cl_types::I64, MemFlagsData::trusted(), closure_ptr, offset);
-                    arg_vals.push(cap_val);
-                }
-
-                let call = builder.ins().call_indirect(sig_ref, fn_ptr, &arg_vals);
-                if is_void {
-                    return Ok(builder.ins().iconst(cl_types::I64, 0));
-                }
-                return Ok(builder.inst_results(call)[0]);
-            } else {
-                // Bare function pointer call (non-capturing lambda)
-                let fn_ptr = raw_val;
-                let mut sig = self.module.make_signature();
-                sig.call_conv = self.call_conv;
-                for pt in param_types {
-                    sig.params.push(AbiParam::new(nsl_type_to_cl(pt)));
-                }
-                let is_void = matches!(ret.as_ref(), Type::Void);
-                if !is_void {
-                    sig.returns.push(AbiParam::new(nsl_type_to_cl(ret)));
-                }
-                let sig_ref = builder.import_signature(sig);
-
-                let mut arg_vals = Vec::new();
-                for (i, arg) in args.iter().enumerate() {
-                    let v = self.compile_expr(builder, state, &arg.value)?;
-                    arg_vals.push(Self::coerce_indirect_arg(builder, param_types.get(i), v));
-                }
-                let call = builder.ins().call_indirect(sig_ref, fn_ptr, &arg_vals);
-                if is_void {
-                    return Ok(builder.ins().iconst(cl_types::I64, 0));
-                }
-                return Ok(builder.inst_results(call)[0]);
-            }
+        let callee = self.compile_callee(builder, state, callee)?;
+        if args.len() != callee.params.len() {
+            return Err(CodegenError::new(format!(
+                "this function takes {} arguments, not {}",
+                callee.params.len(),
+                args.len()
+            )));
         }
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            values.push(self.compile_expr(builder, state, &arg.value)?);
+        }
+        Ok(self.call_callee(builder, &callee, &values))
+    }
 
-        Err(CodegenError::new(format!(
-            "cannot call expression of type {:?}",
-            callee_type
-        )))
+    /// `map(f, xs)` and `filter(f, xs)`.
+    pub(crate) fn compile_higher_order_call(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        func_name: &str,
+        args: &[nsl_ast::expr::Arg],
+    ) -> Result<Value, CodegenError> {
+        let [function, list] = args else {
+            return Err(CodegenError::new(format!("{func_name}() takes exactly 2 arguments")));
+        };
+        let function = self.compile_callee(builder, state, &function.value)?;
+        let it = self.begin_iteration(builder, state, &list.value)?;
+        let result = self.compile_call_by_name(builder, "nsl_list_new", &[])?;
+        self.for_each(builder, state, &it, |this, builder, state, element, next| {
+            let returned = this.call_callee(builder, &function, &[element]);
+            let kept = if func_name == "map" {
+                returned
+            } else {
+                let holds = this.truth(builder, returned, &function.ret)?;
+                let accepted = builder.create_block();
+                builder.ins().brif(holds, accepted, &[], next, &[]);
+                builder.switch_to_block(accepted);
+                builder.seal_block(accepted);
+                state.current_block = Some(accepted);
+                element
+            };
+            let slot = this.to_slot(builder, kept);
+            this.compile_call_by_name(builder, "nsl_list_push", &[result, slot])?;
+            Ok(())
+        })?;
+        Ok(result)
     }
 
     pub(crate) fn compile_kernel_call(
