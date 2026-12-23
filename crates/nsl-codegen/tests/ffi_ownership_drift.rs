@@ -10,7 +10,7 @@
 //!   2. the FFI ownership TABLE (`ffi_ownership.rs`) — carried a
 //!      documented-wrong `nsl_tensor_slice` borrow entry and a dead
 //!      `nsl_tensor_concat` key (the extern is `nsl_tensor_cat`);
-//!   3. the RUNTIME's actual `pub extern "C"` inventory.
+//!   3. the RUNTIME's functions, as the ABI table lists them.
 //!
 //! These gates make each divergence a test failure:
 //!   - the allowlist parsed from source must equal EXPECTED's keys
@@ -44,7 +44,7 @@
 //! register.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use nsl_codegen::ffi_ownership::{ffi_ownership_kind, ffi_ownership_table_keys, FfiOwnershipKind};
 
@@ -172,38 +172,6 @@ fn parse_allowlist() -> BTreeSet<String> {
     names
 }
 
-/// Collect every `pub extern "C" fn NAME` in nsl-runtime.
-fn runtime_externs() -> BTreeSet<String> {
-    fn walk(dir: &Path, out: &mut BTreeSet<String>) {
-        for entry in std::fs::read_dir(dir).expect("read runtime src dir") {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                walk(&path, out);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                let src = std::fs::read_to_string(&path).expect("read runtime source");
-                for chunk in src.split("pub extern \"C\" fn ").skip(1) {
-                    let name: String = chunk
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                        .collect();
-                    if !name.is_empty() {
-                        out.insert(name);
-                    }
-                }
-            }
-        }
-    }
-    let root = manifest_dir().join("../nsl-runtime/src");
-    let mut out = BTreeSet::new();
-    walk(&root, &mut out);
-    assert!(
-        out.len() > 100,
-        "runtime extern extraction found only {} names — parser drift",
-        out.len()
-    );
-    out
-}
-
 /// Binding 1: the allowlist and EXPECTED must be the same set — a new
 /// allowlist name must be classified here (and thus in the table), and a
 /// removed one must be cleaned up here.
@@ -253,17 +221,16 @@ fn mapped_ffis_are_classified_owned_in_the_table() {
 
 /// Binding 3: every table key names a REAL runtime extern. A dead key
 /// (`nsl_tensor_concat` vs the actual `nsl_tensor_cat`) classifies
-/// nothing while reading as coverage.
+/// nothing while reading as coverage. The runtime does not compile unless it
+/// has every function in the ABI table (`nsl-runtime/src/abi_check.rs`).
 #[test]
 fn every_table_key_is_a_runtime_extern() {
-    let externs = runtime_externs();
     let dead: Vec<_> = ffi_ownership_table_keys()
         .into_iter()
-        .filter(|k| !externs.contains(*k))
+        .filter(|k| nsl_abi::table::lookup(k).is_none())
         .collect();
     assert!(
         dead.is_empty(),
-        "ffi_ownership table keys that name no runtime `pub extern \"C\"` \
-         fn (dead entries): {dead:?}"
+        "ffi_ownership table keys that name no runtime function (dead entries): {dead:?}"
     );
 }

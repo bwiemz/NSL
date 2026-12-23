@@ -4315,17 +4315,13 @@ pub(crate) fn gpu_rotate_half_neg_f32(tensor_ptr: i64) -> i64 {
 }
 
 /// GPU elementwise unary op — in-place (FBIP). Writes output to input buffer.
-/// Caller must have verified `can_mutate_inplace_gpu()`.
+/// Only for a tensor the compiler proved has no other use.
 #[cfg(feature = "cuda")]
 pub(crate) fn gpu_elementwise_unary_inplace(a_ptr: i64, ptx: &str, kernel_name: &str) {
     use crate::tensor::NslTensor;
     let a = NslTensor::from_ptr_ref(a_ptr);
-    // The FBIP arms that reach here (`nsl_tensor_relu` and its ~10 siblings in
-    // activation.rs) branch on `can_mutate_inplace_gpu()` alone, so the guard
-    // in the non-FBIP twin `gpu_elementwise_unary` does not cover them — and
-    // the in-place path is the one a freshly produced fp16/bf16 tensor takes,
-    // because a fresh tensor is uniquely owned. Every caller passes an
-    // `*_f32` kernel, which would overwrite twice the buffer in place.
+    // Every caller passes an `*_f32` kernel, which would write twice the size
+    // of an fp16/bf16 tensor's buffer.
     assert_gpu_f32(a, kernel_name, "input");
     let n = a.len as usize;
 
@@ -4348,7 +4344,7 @@ pub(crate) fn gpu_elementwise_unary_inplace(a_ptr: i64, ptx: &str, kernel_name: 
 }
 
 /// GPU elementwise binary op — in-place (FBIP). Writes output to left operand's buffer.
-/// Caller must have verified `can_mutate_inplace_gpu()` on `a` and shapes match.
+/// The caller owns `a` and has checked that the shapes match.
 #[cfg(feature = "cuda")]
 pub(crate) fn gpu_elementwise_binary_inplace(a_ptr: i64, b_ptr: i64, ptx: &str, kernel_name: &str) {
     use crate::tensor::NslTensor;
@@ -6517,37 +6513,6 @@ pub(crate) fn gpu_clamp_f32(a_ptr: i64, lo: f32, hi: f32) -> i64 {
     assert_eq!(result as u32, 0, "GPU clamp kernel failed: {}", result as u32);
     inner::sync_after_kernel();
     out_ptr as i64
-}
-
-/// GPU clamp forward in-place: writes clamp result back to input buffer.
-#[cfg(feature = "cuda")]
-pub(crate) fn gpu_clamp_f32_inplace(a_ptr: i64, lo: f32, hi: f32) {
-    use crate::tensor::NslTensor;
-    let a = NslTensor::from_ptr_ref(a_ptr);
-    assert_gpu_f32(a, "clamp_f32_inplace", "input");
-    let n = a.len as usize;
-
-    let mut a_data = a.data as u64;
-    let mut c_data = a.data as u64; // output = input buffer
-    let mut n_val = n as u64;
-    let mut lo_val = lo;
-    let mut hi_val = hi;
-    let args = [
-        &mut a_data as *mut _ as *mut std::ffi::c_void,
-        &mut c_data as *mut _ as *mut std::ffi::c_void,
-        &mut n_val as *mut _ as *mut std::ffi::c_void,
-        &mut lo_val as *mut _ as *mut std::ffi::c_void,
-        &mut hi_val as *mut _ as *mut std::ffi::c_void,
-    ];
-    let block = 256i64;
-    let grid = ((n as i64) + block - 1) / block;
-    let result = inner::kernel_launch(
-        kernels::clamp_f32_ptx().as_ptr(),
-        c"nsl_clamp_f32".as_ptr().cast(),
-        [grid, 1, 1], [block, 1, 1], &args, 0,
-    );
-    assert_eq!(result as u32, 0, "GPU clamp inplace kernel failed: {}", result as u32);
-    inner::sync_after_kernel();
 }
 
 #[cfg(feature = "cuda")]

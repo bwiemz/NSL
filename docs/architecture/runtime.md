@@ -360,7 +360,10 @@ tests prove which path a run took.
 ## CUDA backend
 
 All of it lives under `src/cuda/` behind `feature = "cuda"`; `src/cpu.rs`
-is the host fallback.
+is the host fallback. A large host loop whose items are independent (matmul
+rows, activation elements, softmax slices) runs on several threads through
+`src/par.rs`; every split gives the same bits, so `NSL_CPU_THREADS` is a
+speed setting only.
 
 **The driver state is a per-device value.** `cuda::context::CudaContext`
 holds the `CUdevice`, the primary `CUcontext`, a `ModuleCache` (PTX modules

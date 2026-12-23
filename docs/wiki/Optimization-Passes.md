@@ -294,8 +294,8 @@ Three stages, all in `crates/nsl-codegen/src/transient_arena.rs`:
    backward-region, statically sized, not saved-for-backward, not
    tape-escaping, non-aliasing, in the single-allocation elementwise family —
    AND survive two rules that model measured runtime behavior: an op whose
-   input **dies at it** is refused (`can_mutate_inplace_gpu` mutates a dying
-   uniquely-owned input in place and allocates nothing), and a binary without
+   input **dies at it** is refused (it may be written in place, which allocates
+   nothing), and a binary without
    provably equal operand shapes or with a view operand is refused (the
    broadcast/fallback routes allocate off the straight-line path). Both rules
    were found by the bind/placement reconciliation, not by inspection.

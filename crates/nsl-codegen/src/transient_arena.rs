@@ -1303,11 +1303,11 @@ pub enum RefusedBecause {
     /// Produced by an op whose lowering is not known to make exactly one
     /// device allocation.
     NotSingleAllocation,
-    /// The op's mutation-candidate operand DIES at this op, so the runtime's
-    /// FBIP arm (`can_mutate_inplace_gpu`: uniquely-owned input -> mutate in
-    /// place, return the input pointer) can serve the result with NO
-    /// allocation. Measured, not theoretical: every admitted Sqrt/Neg on
-    /// coder50m leaked its bind through exactly this arm.
+    /// The op's mutation-candidate operand DIES at this op, so the op may
+    /// write into it and return the input pointer with NO allocation.
+    /// Measured, not theoretical: every admitted Sqrt/Neg on coder50m leaked
+    /// its bind that way. The runtime has since stopped choosing this by
+    /// itself, so for unaries the refusal is conservative.
     InPlaceReuse,
     /// A binary whose operand shapes are not proven EQUAL (broadcast), or
     /// whose operand comes from a view (non-contiguous storage): both leave
@@ -1467,8 +1467,8 @@ pub fn admit(
                         }
                     } else {
                         // Unary elementwise: two runtime arms to model.
-                        // (a) `can_mutate_inplace_gpu` mutates a dying,
-                        // uniquely-owned input in place — no allocation;
+                        // (a) a dying input can be written in place — no
+                        // allocation (see `InPlaceReuse`);
                         // a dying operand is the static over-approximation.
                         // (b) a NON-CONTIGUOUS operand is materialized
                         // first (`nsl_tensor_contiguous`), and because
@@ -1982,9 +1982,8 @@ mod tests {
         assert_eq!(ok, vec![10], "the one case the whole stage exists for");
     }
 
-    /// FBIP: a dying, uniquely-owned input is mutated IN PLACE by the
-    /// runtime (`can_mutate_inplace_gpu`) — no allocation ever reaches the
-    /// pin. Dropping this rule admitted 34 Sqrt ops on coder50m and every
+    /// FBIP: a dying input can be written IN PLACE — no allocation ever
+    /// reaches the pin (see `InPlaceReuse`). Dropping this rule admitted 34 Sqrt ops on coder50m and every
     /// one leaked its bind.
     #[test]
     fn an_in_place_candidate_is_refused() {
