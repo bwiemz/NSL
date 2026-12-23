@@ -3,7 +3,7 @@ use nsl_errors::Span;
 use nsl_lexer::Interner;
 
 use crate::scope::{ScopeId, ScopeMap, SymbolInfo};
-use crate::types::{Type, Shape, DType, Device, Effect};
+use crate::types::{Type, Shape, DType, Device};
 
 /// Register all built-in symbols in the root scope.
 pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
@@ -31,7 +31,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown],
             ret: Box::new(Type::Void),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -39,7 +38,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown],
             ret: Box::new(Type::List(Box::new(Type::Int))),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -47,7 +45,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -55,7 +52,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown],
             ret: Box::new(Type::Unknown),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -63,7 +59,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown],
             ret: Box::new(Type::Unknown),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -71,7 +66,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown],
             ret: Box::new(Type::Unknown),
-            effect: Effect::Inferred,
         },
     );
 
@@ -81,7 +75,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![],
             ret: Box::new(Type::Float),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -89,7 +82,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![],
             ret: Box::new(Type::Void),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -97,7 +89,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -105,7 +96,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
 
@@ -117,7 +107,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     // M46 anti-vacuity probe: how many device flash BACKWARD calls were routed
@@ -129,7 +118,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -137,7 +125,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     // Surface tag argument: 0=other 1=weights 2=optim_m 3=optim_v 4=m_partial
@@ -147,7 +134,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     // CSLA tape-carry gate intrinsic: fused-SDPA launch counter (variant
@@ -159,7 +145,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     // Fused-CE tape-carry twin: successful fused linear-CE launches
@@ -170,7 +155,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     // Milestone B: weight-stream stat surface (kind 0 = H2D traffic bytes,
@@ -183,7 +167,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -191,7 +174,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -199,7 +181,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![],
             ret: Box::new(Type::Void),
-            effect: Effect::Inferred,
         },
     );
 
@@ -217,7 +198,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
             Type::Function {
                 params: vec![Type::List(Box::new(Type::Int))],
                 ret: Box::new(creation_ret.clone()),
-                effect: Effect::Inferred,
             },
         );
     }
@@ -227,7 +207,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::List(Box::new(Type::Int)), Type::Float],
             ret: Box::new(creation_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
     // arange(start, stop, step) -> Tensor (variadic via Unknown)
@@ -236,7 +215,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown],
             ret: Box::new(creation_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
 
@@ -262,7 +240,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
             Type::Function {
                 params: vec![tensor_ret.clone()],
                 ret: Box::new(tensor_ret.clone()),
-                effect: Effect::Inferred,
             },
         );
     }
@@ -272,7 +249,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![tensor_ret.clone(), Type::Int],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
     // log_softmax(tensor, dim) -> tensor
@@ -281,7 +257,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![tensor_ret.clone(), Type::Int],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
 
@@ -301,7 +276,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
             Type::Function {
                 params: vec![Type::Unknown],
                 ret: Box::new(Type::Unknown),
-                effect: Effect::Inferred,
             },
         );
     }
@@ -312,7 +286,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![],
             ret: Box::new(Type::Bool),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -320,7 +293,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Bool],
             ret: Box::new(Type::Void),
-            effect: Effect::Inferred,
         },
     );
 
@@ -330,7 +302,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown],
             ret: Box::new(Type::Void),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -338,7 +309,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown, Type::Unknown],
             ret: Box::new(Type::Void),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -351,7 +321,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
                 Type::Float,
             ],
             ret: Box::new(Type::Void),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -359,7 +328,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int],
             ret: Box::new(Type::Void),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -367,7 +335,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![],
             ret: Box::new(Type::Str),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -375,7 +342,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Str],
             ret: Box::new(Type::Str),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -383,7 +349,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Str, Type::Str],
             ret: Box::new(Type::Void),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -391,7 +356,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Str, Type::Str],
             ret: Box::new(Type::Void),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -399,7 +363,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Str],
             ret: Box::new(Type::Bool),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -407,7 +370,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![],
             ret: Box::new(Type::List(Box::new(Type::Str))),
-            effect: Effect::Inferred,
         },
     );
 
@@ -418,7 +380,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
             Type::Function {
                 params: vec![Type::Unknown],
                 ret: Box::new(Type::Unknown),
-                effect: Effect::Inferred,
             },
         );
     }
@@ -429,7 +390,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown, Type::Unknown],
             ret: Box::new(Type::Void),
-            effect: Effect::Inferred,
         },
     );
 
@@ -441,7 +401,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![tensor_ret.clone(), tensor_ret.clone(), tensor_ret.clone()],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
 
@@ -451,7 +410,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![tensor_ret.clone(), tensor_ret.clone()],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
 
@@ -462,7 +420,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![tensor_ret.clone(), Type::Float],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
 
@@ -472,7 +429,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![tensor_ret.clone(), tensor_ret.clone(), tensor_ret.clone(), Type::Float],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
     // rmsnorm(input, weight, eps) -> tensor
@@ -481,7 +437,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![tensor_ret.clone(), tensor_ret.clone(), Type::Float],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
 
@@ -491,7 +446,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![tensor_ret.clone(), Type::Float, Type::Bool],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
     // conv2d(input, weight, bias, stride_h, stride_w, pad_h, pad_w) -> tensor
@@ -500,7 +454,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![tensor_ret.clone(), tensor_ret.clone(), tensor_ret.clone(), Type::Int, Type::Int, Type::Int, Type::Int],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
     // maxpool2d(input, kernel_h, kernel_w, stride, padding) -> tensor
@@ -509,7 +462,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![tensor_ret.clone(), Type::Int, Type::Int, Type::Int, Type::Int],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
 
@@ -519,7 +471,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![tensor_ret.clone(), tensor_ret.clone()],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
 
@@ -530,7 +481,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
             Type::Function {
                 params: vec![Type::Unknown],
                 ret: Box::new(Type::Unknown),
-                effect: Effect::Inferred,
             },
         );
     }
@@ -552,7 +502,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![tensor_ret.clone()],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
 
@@ -562,7 +511,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![tensor_ret.clone(), Type::Int, Type::Int, Type::Int],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
     // tensor_cat(list_of_tensors, dim) -> tensor
@@ -571,7 +519,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::List(Box::new(tensor_ret.clone())), Type::Int],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
 
@@ -581,7 +528,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![tensor_ret.clone()],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
 
@@ -592,7 +538,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![tensor_ret.clone(), Type::Int],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
     // stack(list_of_tensors, dim) -> tensor
@@ -601,7 +546,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::List(Box::new(tensor_ret.clone())), Type::Int],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
     // causal_mask(seq_len) -> tensor
@@ -610,7 +554,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
 
@@ -627,7 +570,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
                 Type::Unknown,       // causal (optional, makes it variadic)
             ],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
 
@@ -648,7 +590,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
                 tensor_ret.clone(),  // additive mask
             ],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
 
@@ -674,7 +615,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
                 tensor_ret.clone(),  // segment_ids [b, s]
             ],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
 
@@ -684,7 +624,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -692,7 +631,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Str, Type::Int, Type::Int, Type::List(Box::new(Type::Str))],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -700,7 +638,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Str],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -708,7 +645,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int, Type::Str],
             ret: Box::new(Type::Void),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -716,7 +652,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int, Type::Str],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -724,7 +659,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int, tensor_ret.clone()],
             ret: Box::new(Type::Str),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -732,7 +666,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -740,7 +673,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int, Type::List(Box::new(Type::Str)), Type::Int, Type::Int, Type::Int],
             ret: Box::new(Type::List(Box::new(tensor_ret.clone()))),
-            effect: Effect::Inferred,
         },
     );
 
@@ -751,7 +683,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown, Type::Int, Type::Int, Type::Int, Type::Int],
             ret: Box::new(Type::QuantizedTensor),
-            effect: Effect::Inferred,
         },
     );
     // nsl_qtensor_dequantize(qtensor) -> Tensor
@@ -760,7 +691,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::QuantizedTensor],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
     // nsl_qtensor_matmul_mixed(tensor, qtensor) -> Tensor
@@ -769,7 +699,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown, Type::QuantizedTensor],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
     // nsl_qtensor_dtype(qtensor) -> Int
@@ -778,7 +707,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::QuantizedTensor],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     // nsl_qtensor_shape(qtensor) -> Tensor (1D shape as f64 values)
@@ -787,7 +715,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::QuantizedTensor],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
 
@@ -798,7 +725,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
             Type::Function {
                 params: vec![Type::Unknown],
                 ret: Box::new(Type::Float),
-                effect: Effect::Inferred,
             },
         );
     }
@@ -809,7 +735,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -817,7 +742,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown],
             ret: Box::new(Type::Float),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -825,7 +749,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown],
             ret: Box::new(Type::Bool),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -833,7 +756,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown],
             ret: Box::new(Type::Str),
-            effect: Effect::Inferred,
         },
     );
     def("void", Type::Void);
@@ -845,7 +767,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
             Type::Function {
                 params: vec![],
                 ret: Box::new(Type::Int),
-                effect: Effect::Inferred,
             },
         );
     }
@@ -854,7 +775,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![],
             ret: Box::new(Type::Void),
-            effect: Effect::Inferred,
         },
     );
     // Device identifier constants (M17)
@@ -875,7 +795,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown, Type::Unknown],
             ret: Box::new(Type::List(Box::new(Type::Unknown))),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -883,7 +802,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown, Type::Unknown],
             ret: Box::new(Type::List(Box::new(Type::Unknown))),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -891,7 +809,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown],
             ret: Box::new(Type::List(Box::new(Type::Unknown))),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -899,7 +816,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown, Type::Unknown],
             ret: Box::new(Type::List(Box::new(Type::Unknown))),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -907,7 +823,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown],
             ret: Box::new(Type::List(Box::new(Type::Unknown))),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -915,7 +830,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown],
             ret: Box::new(Type::List(Box::new(Type::Unknown))),
-            effect: Effect::Inferred,
         },
     );
 
@@ -926,7 +840,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown],
             ret: Box::new(Type::Dict(Box::new(Type::Str), Box::new(tensor_ret.clone()))),
-            effect: Effect::Inferred,
         },
     );
     // save_safetensors(dict, path) -> void
@@ -935,7 +848,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown, Type::Unknown],
             ret: Box::new(Type::Void),
-            effect: Effect::Inferred,
         },
     );
     // from_hf(repo_id, model, device=0) -> model
@@ -944,7 +856,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown],
             ret: Box::new(Type::Unknown),
-            effect: Effect::Inferred,
         },
     );
     // to_onnx(model, input, path) -> void
@@ -953,7 +864,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown],
             ret: Box::new(Type::Void),
-            effect: Effect::Inferred,
         },
     );
 
@@ -963,7 +873,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown, Type::Unknown],
             ret: Box::new(Type::List(Box::new(Type::Str))),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -971,7 +880,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown, Type::Unknown],
             ret: Box::new(Type::List(Box::new(Type::Str))),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -979,7 +887,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown, Type::Unknown],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
     // DataLoader returns an opaque handle; iterating it yields Dict<Str, Tensor> batches.
@@ -991,7 +898,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown, Type::Unknown],
             ret: Box::new(Type::List(Box::new(batch_dict))),
-            effect: Effect::Inferred,
         },
     );
 
@@ -1001,7 +907,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown, Type::Unknown],
             ret: Box::new(Type::Dict(Box::new(Type::Str), Box::new(tensor_ret.clone()))),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -1009,7 +914,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown, Type::Unknown],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -1017,7 +921,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown, Type::Unknown],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -1025,7 +928,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown],
             ret: Box::new(Type::Void),
-            effect: Effect::Inferred,
         },
     );
     // CFIE Cycle 11: generate(target_model, prompt, params=...) drives
@@ -1037,7 +939,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -1045,7 +946,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown, Type::Unknown],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -1053,7 +953,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown, Type::Unknown],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
 
@@ -1063,7 +962,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int, Type::Int, Type::Int, Type::Int, Type::Int],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -1071,7 +969,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int, Type::Int, Type::Int, Type::Int, Type::Int],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -1079,7 +976,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -1087,7 +983,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int, Type::Int],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -1095,7 +990,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int, Type::Int, Type::Int],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -1103,7 +997,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int, Type::Int, Type::Int],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -1111,7 +1004,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int, Type::Int],
             ret: Box::new(Type::Void),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -1119,7 +1011,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int, Type::Int],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -1127,7 +1018,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int, Type::Int],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -1135,7 +1025,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int, Type::Int],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -1143,7 +1032,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int],
             ret: Box::new(Type::Float),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -1151,7 +1039,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int],
             ret: Box::new(Type::Void),
-            effect: Effect::Inferred,
         },
     );
 
@@ -1161,7 +1048,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Int],
             ret: Box::new(Type::Void),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -1169,7 +1055,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![],
             ret: Box::new(Type::Void),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -1177,7 +1062,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![],
             ret: Box::new(Type::Int),
-            effect: Effect::Inferred,
         },
     );
     // Kernel profiler builtins (M26)
@@ -1186,7 +1070,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![],
             ret: Box::new(Type::Void),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -1194,7 +1077,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![],
             ret: Box::new(Type::Void),
-            effect: Effect::Inferred,
         },
     );
 
@@ -1204,7 +1086,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown, Type::Unknown, Type::Unknown],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
 
@@ -1218,7 +1099,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown, Type::Unknown, Type::Unknown, Type::Unknown],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
 
@@ -1241,7 +1121,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
                 Type::Unknown,
             ],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
 
@@ -1256,7 +1135,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
                 Type::Int,           // vocab_size
             ],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
 
@@ -1266,7 +1144,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown, Type::Str],
             ret: Box::new(Type::Void),
-            effect: Effect::Inferred,
         },
     );
     def(
@@ -1274,7 +1151,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Unknown, Type::Str],
             ret: Box::new(Type::Void),
-            effect: Effect::Inferred,
         },
     );
 
@@ -1285,7 +1161,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![tensor_ret.clone(), tensor_ret.clone(), Type::Int],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
     // nsl_tensor_where(cond, true_val, false_val) -> tensor  — ternary select
@@ -1294,7 +1169,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![tensor_ret.clone(), tensor_ret.clone(), tensor_ret.clone()],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
     // nsl_tensor_scalar(val) -> tensor  — create 0-dim scalar tensor
@@ -1303,7 +1177,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![Type::Float],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
     // nsl_tensor_pad_zero(tensor, dim, pad_before, pad_after) -> tensor
@@ -1312,7 +1185,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![tensor_ret.clone(), Type::Int, Type::Int, Type::Int],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
     // nsl_tensor_scatter_add(src, indices, dim) -> tensor  — embedding backward
@@ -1321,7 +1193,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![tensor_ret.clone(), tensor_ret.clone(), Type::Int],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
     // nsl_tensor_logsoftmax(tensor, dim) -> tensor
@@ -1330,7 +1201,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![tensor_ret.clone(), Type::Int],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
     // nsl_tensor_repeat(tensor, kernel) -> tensor  — spatial repeat for avgpool backward
@@ -1339,7 +1209,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![tensor_ret.clone(), Type::Int],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
     // nsl_tensor_rope_inverse(tensor, dim) -> tensor  — inverse RoPE rotation
@@ -1348,7 +1217,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         Type::Function {
             params: vec![tensor_ret.clone(), Type::Int],
             ret: Box::new(tensor_ret.clone()),
-            effect: Effect::Inferred,
         },
     );
 }

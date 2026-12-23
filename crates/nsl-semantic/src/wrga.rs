@@ -569,7 +569,6 @@ pub fn validate_wrga_custom_adapters(
                 StmtKind::StructDef(d) if d.name == adapter_sym => Some("struct"),
                 StmtKind::FnDef(d) if d.name == adapter_sym => Some("fn"),
                 StmtKind::EnumDef(d) if d.name == adapter_sym => Some("enum"),
-                StmtKind::TraitDef(d) if d.name == adapter_sym => Some("trait"),
                 _ => None,
             });
             if let Some(kind) = wrong_kind {

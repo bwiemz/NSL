@@ -1,1235 +1,453 @@
+//! The domain blocks: `train`, `distill`, `quant`, `kernel`, `dataset`,
+//! `datatype` and `serve`.
+
 use nsl_ast::block::*;
-use nsl_ast::decl::Param;
-use nsl_ast::stmt::{Stmt, StmtKind};
-use nsl_ast::types::TypeExpr;
+use nsl_ast::expr::Arg;
+use nsl_ast::stmt::StmtKind;
 use nsl_lexer::TokenKind;
 
+use crate::decl::parse_param_list;
 use crate::expr::{parse_args, parse_expr};
 use crate::parser::Parser;
+use crate::types::parse_type;
 
-pub fn parse_train_block_stmt(p: &mut Parser) -> Stmt {
-    let start = p.current_span();
-    p.advance(); // consume 'train'
-
-    // Config args: train(model=m, epochs=10, grad_accumulation=4):
-    // The key NAMESPACE is closed downstream (nsl_semantic::train_config;
-    // the parser accepts any kwarg) — keys here must come from that set.
-    let config = if p.at(&TokenKind::LeftParen) {
-        p.advance();
-        let args = parse_args(p);
-        p.expect(&TokenKind::RightParen);
-        args
-    } else {
-        Vec::new()
-    };
-
-    p.expect(&TokenKind::Colon);
-    p.skip_newlines();
-    p.expect(&TokenKind::Indent);
-    p.skip_newlines();
-
+/// The key NAMESPACE of the config is closed downstream
+/// (nsl_semantic::train_config); the parser accepts any `key=value`.
+pub fn parse_train_block(p: &mut Parser) -> StmtKind {
+    let start = p.advance().span; // train
+    let config = parse_config(p);
     let mut sections = Vec::new();
-
-    while !p.at(&TokenKind::Dedent) && !p.at(&TokenKind::Eof) {
-        p.skip_newlines();
-        if p.at(&TokenKind::Dedent) || p.at(&TokenKind::Eof) {
-            break;
-        }
-
-        // Check for section headers
-        if let TokenKind::Ident(sym) = p.peek().clone() {
-            let name = p.interner.resolve(sym).unwrap_or("").to_string();
-
-            match name.as_str() {
-                "data" if matches!(p.peek_at(1), &TokenKind::Colon) => {
-                    p.advance(); // data
-                    p.advance(); // :
-                    let block = p.parse_block();
-                    sections.push(TrainSection::Data(block.stmts));
-                    continue;
-                }
-                "optimizer" if matches!(p.peek_at(1), &TokenKind::Colon) => {
-                    p.advance(); // optimizer
-                    p.advance(); // :
-                    let expr = parse_expr(p);
-                    p.expect_end_of_stmt();
-                    sections.push(TrainSection::Optimizer(expr));
-                    continue;
-                }
-                "scheduler" if matches!(p.peek_at(1), &TokenKind::Colon) => {
-                    p.advance(); // scheduler
-                    p.advance(); // :
-                    let expr = parse_expr(p);
-                    p.expect_end_of_stmt();
-                    sections.push(TrainSection::Scheduler(expr));
-                    continue;
-                }
-                "step" if matches!(p.peek_at(1), &TokenKind::LeftParen) => {
-                    p.advance(); // step
-                    p.advance(); // (
-                    let (param, _) = p.expect_ident();
-                    p.expect(&TokenKind::RightParen);
-                    p.expect(&TokenKind::Colon);
-                    let body = p.parse_block();
-                    sections.push(TrainSection::Step { param, body });
-                    continue;
-                }
-                "eval" if matches!(p.peek_at(1), &TokenKind::LeftParen) => {
-                    p.advance(); // eval
-                    p.advance(); // (
-                    let (param, _) = p.expect_ident();
-                    p.expect(&TokenKind::RightParen);
-                    p.expect(&TokenKind::Colon);
-                    let body = p.parse_block();
-                    sections.push(TrainSection::Eval { param, body });
-                    continue;
-                }
-                "callbacks" if matches!(p.peek_at(1), &TokenKind::Colon) => {
-                    p.advance(); // callbacks
-                    p.advance(); // :
-                    let callbacks = parse_callbacks(p);
-                    sections.push(TrainSection::Callbacks(callbacks));
-                    continue;
-                }
-                "distribute" if matches!(p.peek_at(1), &TokenKind::Colon) => {
-                    p.advance(); // distribute
-                    p.advance(); // :
-                    let expr = parse_expr(p);
-                    p.expect_end_of_stmt();
-                    sections.push(TrainSection::Distribute(expr));
-                    continue;
-                }
-                _ => {}
-            }
-        }
-
-        // Generic statement inside train block
-        let stmt = crate::stmt::parse_stmt(p);
-        sections.push(TrainSection::Stmt(Box::new(stmt)));
-    }
-
-    p.eat(&TokenKind::Dedent);
-
-    let span = start.merge(p.prev_span());
-    Stmt {
-        kind: StmtKind::TrainBlock(TrainBlock {
-            config,
-            sections,
-            span,
-        }),
-        span,
-        id: p.next_node_id(),
-    }
+    p.body(|p| sections.push(parse_train_section(p)));
+    StmtKind::TrainBlock(TrainBlock { config, sections, span: p.since(start) })
 }
 
-/// CPKD: `distill(teacher=t, student=s, epochs=N):` block.
+/// CPKD: `distill(teacher=t, student=s, epochs=N):`
 ///
-/// Sections mirror `train` (data/optimizer/scheduler/step/eval/callbacks are
-/// contextual identifiers reusing [`TrainSection`]); the distill-specific
-/// `loss:` section is an indented list of `key = value` entries collected
-/// into `DistillBlock.loss`.
-pub fn parse_distill_block_stmt(p: &mut Parser) -> Stmt {
-    let start = p.current_span();
-    p.advance(); // consume 'distill'
-
-    let config = if p.at(&TokenKind::LeftParen) {
-        p.advance();
-        let args = parse_args(p);
-        p.expect(&TokenKind::RightParen);
-        args
-    } else {
-        Vec::new()
-    };
-
-    p.expect(&TokenKind::Colon);
-    p.skip_newlines();
-    p.expect(&TokenKind::Indent);
-    p.skip_newlines();
-
+/// The sections of `train`, and `loss:`, an indented list of `key = value`
+/// entries.
+pub fn parse_distill_block(p: &mut Parser) -> StmtKind {
+    let start = p.advance().span; // distill
+    let config = parse_config(p);
     let mut sections = Vec::new();
     let mut loss = Vec::new();
-
-    while !p.at(&TokenKind::Dedent) && !p.at(&TokenKind::Eof) {
-        p.skip_newlines();
-        if p.at(&TokenKind::Dedent) || p.at(&TokenKind::Eof) {
-            break;
+    p.body(|p| {
+        if p.word() == "loss" && matches!(p.peek_at(1), TokenKind::Colon) {
+            p.advance();
+            p.advance();
+            p.skip_newlines();
+            if p.at(&TokenKind::Indent) {
+                p.indented(|p| {
+                    let entry = parse_key_value(p);
+                    loss.push(Arg { name: Some(entry.key), value: entry.value, span: entry.span });
+                });
+            }
+        } else {
+            sections.push(parse_train_section(p));
         }
+    });
+    StmtKind::DistillBlock(DistillBlock { config, sections, loss, span: p.since(start) })
+}
 
-        if let TokenKind::Ident(sym) = p.peek().clone() {
-            let name = p.interner.resolve(sym).unwrap_or("").to_string();
+fn parse_config(p: &mut Parser) -> Vec<Arg> {
+    if let TokenKind::Ident(_) = p.peek() {
+        p.error("this block takes no name", p.current_span(), "remove the name");
+        p.advance();
+    }
+    if !p.eat(&TokenKind::LeftParen) {
+        return Vec::new();
+    }
+    let args = parse_args(p);
+    p.expect(&TokenKind::RightParen);
+    args
+}
 
-            match name.as_str() {
-                "data" if matches!(p.peek_at(1), &TokenKind::Colon) => {
-                    p.advance(); // data
-                    p.advance(); // :
-                    let block = p.parse_block();
-                    sections.push(TrainSection::Data(block.stmts));
-                    continue;
-                }
-                "optimizer" if matches!(p.peek_at(1), &TokenKind::Colon) => {
-                    p.advance(); // optimizer
-                    p.advance(); // :
-                    let expr = parse_expr(p);
-                    p.expect_end_of_stmt();
-                    sections.push(TrainSection::Optimizer(expr));
-                    continue;
-                }
-                "scheduler" if matches!(p.peek_at(1), &TokenKind::Colon) => {
-                    p.advance(); // scheduler
-                    p.advance(); // :
-                    let expr = parse_expr(p);
-                    p.expect_end_of_stmt();
-                    sections.push(TrainSection::Scheduler(expr));
-                    continue;
-                }
-                "loss" if matches!(p.peek_at(1), &TokenKind::Colon) => {
-                    p.advance(); // loss
-                    p.advance(); // :
-                    loss.extend(parse_distill_loss_entries(p));
-                    continue;
-                }
-                "step" if matches!(p.peek_at(1), &TokenKind::LeftParen) => {
-                    p.advance(); // step
-                    p.advance(); // (
-                    let (param, _) = p.expect_ident();
-                    p.expect(&TokenKind::RightParen);
-                    p.expect(&TokenKind::Colon);
-                    let body = p.parse_block();
-                    sections.push(TrainSection::Step { param, body });
-                    continue;
-                }
-                "eval" if matches!(p.peek_at(1), &TokenKind::LeftParen) => {
-                    p.advance(); // eval
-                    p.advance(); // (
-                    let (param, _) = p.expect_ident();
-                    p.expect(&TokenKind::RightParen);
-                    p.expect(&TokenKind::Colon);
-                    let body = p.parse_block();
-                    sections.push(TrainSection::Eval { param, body });
-                    continue;
-                }
-                "callbacks" if matches!(p.peek_at(1), &TokenKind::Colon) => {
-                    p.advance(); // callbacks
-                    p.advance(); // :
-                    let callbacks = parse_callbacks(p);
-                    sections.push(TrainSection::Callbacks(callbacks));
-                    continue;
-                }
-                _ => {}
+/// A section of a `train` or `distill` body, or a statement.
+fn parse_train_section(p: &mut Parser) -> TrainSection {
+    fn expr_section(p: &mut Parser) -> nsl_ast::expr::Expr {
+        let expr = parse_expr(p);
+        p.expect_end_of_stmt();
+        expr
+    }
+
+    match (p.word(), p.peek_at(1)) {
+        ("data", TokenKind::Colon) => {
+            p.advance();
+            TrainSection::Data(p.colon_block().stmts)
+        }
+        ("callbacks", TokenKind::Colon) => {
+            p.advance();
+            let mut callbacks = Vec::new();
+            p.body(|p| {
+                let (name, start) = p.expect_ident();
+                let params = parse_param_list(p);
+                let body = p.colon_block();
+                callbacks.push(CallbackDef { name, params, body, span: p.since(start) });
+            });
+            TrainSection::Callbacks(callbacks)
+        }
+        (name @ ("optimizer" | "scheduler" | "distribute"), TokenKind::Colon) => {
+            let section = match name {
+                "optimizer" => TrainSection::Optimizer,
+                "scheduler" => TrainSection::Scheduler,
+                _ => TrainSection::Distribute,
+            };
+            p.advance();
+            p.advance();
+            section(expr_section(p))
+        }
+        (name @ ("step" | "eval"), TokenKind::LeftParen) => {
+            let is_step = name == "step";
+            p.advance();
+            p.advance();
+            let (param, _) = p.expect_ident();
+            p.expect(&TokenKind::RightParen);
+            let body = p.colon_block();
+            if is_step {
+                TrainSection::Step { param, body }
+            } else {
+                TrainSection::Eval { param, body }
             }
         }
-
-        let stmt = crate::stmt::parse_stmt(p);
-        sections.push(TrainSection::Stmt(Box::new(stmt)));
-    }
-
-    p.eat(&TokenKind::Dedent);
-
-    let span = start.merge(p.prev_span());
-    Stmt {
-        kind: StmtKind::DistillBlock(DistillBlock {
-            config,
-            sections,
-            loss,
-            span,
-        }),
-        span,
-        id: p.next_node_id(),
+        _ => TrainSection::Stmt(Box::new(crate::stmt::parse_stmt(p))),
     }
 }
 
-/// Indented `key = value` entries under a distill `loss:` header.
-fn parse_distill_loss_entries(p: &mut Parser) -> Vec<nsl_ast::expr::Arg> {
-    use nsl_ast::expr::Arg;
-
-    let mut entries = Vec::new();
-    p.skip_newlines();
-    if !p.eat(&TokenKind::Indent) {
-        return entries;
-    }
-    p.skip_newlines();
-    while !p.at(&TokenKind::Dedent) && !p.at(&TokenKind::Eof) {
-        let entry_start = p.current_span();
-        let (name, _) = p.expect_ident();
-        p.expect(&TokenKind::Eq);
-        let value = parse_expr(p);
-        p.expect_end_of_stmt();
-        let span = entry_start.merge(p.prev_span());
-        entries.push(Arg {
-            name: Some(name),
-            value,
-            span,
-        });
-        p.skip_newlines();
-    }
-    p.eat(&TokenKind::Dedent);
-    entries
+/// A `key = value` line.
+fn parse_key_value(p: &mut Parser) -> KeyValueEntry {
+    let (key, start) = p.expect_ident();
+    p.expect(&TokenKind::Eq);
+    let value = parse_expr(p);
+    let span = p.since(start);
+    p.expect_end_of_stmt();
+    KeyValueEntry { key, value, span }
 }
 
-fn parse_callbacks(p: &mut Parser) -> Vec<CallbackDef> {
-    p.skip_newlines();
-    p.expect(&TokenKind::Indent);
-    p.skip_newlines();
-
-    let mut callbacks = Vec::new();
-
-    while !p.at(&TokenKind::Dedent) && !p.at(&TokenKind::Eof) {
-        p.skip_newlines();
-        if p.at(&TokenKind::Dedent) || p.at(&TokenKind::Eof) {
-            break;
-        }
-
-        let cb_start = p.current_span();
-        let (name, _) = p.expect_ident();
-        p.expect(&TokenKind::LeftParen);
-        let params = crate::decl::parse_params(p);
-        p.expect(&TokenKind::RightParen);
-        p.expect(&TokenKind::Colon);
-        let body = p.parse_block();
-
-        callbacks.push(CallbackDef {
-            name,
-            params,
-            body: body.clone(),
-            span: cb_start.merge(body.span),
-        });
+/// `quant static name from model:` and its settings.
+pub fn parse_quant_block(p: &mut Parser) -> StmtKind {
+    let start = p.advance().span; // quant
+    if p.word() != "static" {
+        let found = match p.word() {
+            "" => p.peek().to_string(),
+            word => format!("'{word}'"),
+        };
+        p.error(format!("expected 'static', found {found}"), p.current_span(), "expected 'static'");
     }
-
-    p.eat(&TokenKind::Dedent);
-    callbacks
-}
-
-pub fn parse_grad_block_stmt(p: &mut Parser) -> Stmt {
-    let start = p.current_span();
-    p.advance(); // consume 'grad'
-
-    p.expect(&TokenKind::LeftParen);
-    let targets = parse_expr(p);
-    p.expect(&TokenKind::RightParen);
-    p.expect(&TokenKind::Colon);
-    let body = p.parse_block();
-
-    let span = start.merge(body.span);
-    Stmt {
-        kind: StmtKind::GradBlock(GradBlock {
-            outputs: None,
-            targets,
-            body: body.clone(),
-            span,
-        }),
-        span,
-        id: p.next_node_id(),
-    }
-}
-
-pub fn parse_quant_block_stmt(p: &mut Parser) -> Stmt {
-    let start = p.current_span();
-    p.advance(); // consume 'quant'
-
-    // Expect 'static' (an identifier, not a keyword)
-    let kind = if let TokenKind::Ident(sym) = p.peek().clone() {
-        let text = p.interner.resolve(sym).unwrap_or("").to_string();
-        if text == "static" {
-            p.advance();
-            QuantKind::Static
-        } else {
-            p.diagnostics.push(
-                nsl_errors::Diagnostic::error(format!("expected 'static', found '{text}'"))
-                    .with_label(p.current_span(), "expected 'static'"),
-            );
-            p.advance();
-            QuantKind::Static
-        }
-    } else {
-        p.diagnostics.push(
-            nsl_errors::Diagnostic::error(format!("expected 'static', found {}", p.peek()))
-                .with_label(p.current_span(), "expected 'static'"),
-        );
-        p.advance();
-        QuantKind::Static
-    };
-
-    // Parse output name
+    p.advance();
     let (name, _) = p.expect_ident();
-
-    // Expect 'from' keyword
     p.expect(&TokenKind::From);
-
-    // Parse source model name
     let (source, _) = p.expect_ident();
 
-    p.expect(&TokenKind::Colon);
-    p.skip_newlines();
-    p.expect(&TokenKind::Indent);
-    p.skip_newlines();
-
-    let mut default_dtype: Option<QuantDtype> = None;
-    let mut default_granularity: Option<QuantGranularity> = None;
-    let mut exclude: Vec<String> = Vec::new();
-    let mut calibration: Option<CalibrationConfig> = None;
-
-    while !p.at(&TokenKind::Dedent) && !p.at(&TokenKind::Eof) {
-        p.skip_newlines();
-        if p.at(&TokenKind::Dedent) || p.at(&TokenKind::Eof) {
-            break;
-        }
-
-        if let TokenKind::Ident(sym) = p.peek().clone() {
-            let key = p.interner.resolve(sym).unwrap_or("").to_string();
-            match key.as_str() {
-                "default" => {
-                    p.advance(); // consume 'default'
-                    p.expect(&TokenKind::Colon);
-                    // Parse dtype identifier
-                    if let TokenKind::Ident(dtype_sym) = p.peek().clone() {
-                        let dtype_text = p.interner.resolve(dtype_sym).unwrap_or("").to_string();
-                        match dtype_text.as_str() {
-                            "int4" => { p.advance(); default_dtype = Some(QuantDtype::Int4); }
-                            "int8" => { p.advance(); default_dtype = Some(QuantDtype::Int8); }
-                            "awq4" => { p.advance(); default_dtype = Some(QuantDtype::Awq4); }
-                            "gptq4" => { p.advance(); default_dtype = Some(QuantDtype::Gptq4); }
-                            "gptq8" => { p.advance(); default_dtype = Some(QuantDtype::Gptq8); }
-                            _ => {
-                                p.diagnostics.push(
-                                    nsl_errors::Diagnostic::error(format!(
-                                        "expected quant dtype (int4, int8, awq4, gptq4, gptq8), found '{dtype_text}'"
-                                    ))
-                                    .with_label(p.current_span(), "expected quant dtype"),
-                                );
-                                p.advance();
-                            }
-                        }
-                    }
-                    // Optional comma + granularity
-                    if p.eat(&TokenKind::Comma) {
-                        default_granularity = Some(parse_quant_granularity(p));
-                    }
-                    p.expect_end_of_stmt();
-                }
-                "exclude" => {
-                    p.advance(); // consume 'exclude'
-                    p.expect(&TokenKind::Colon);
-                    p.expect(&TokenKind::LeftBracket);
-                    loop {
-                        if p.at(&TokenKind::RightBracket) {
-                            break;
-                        }
-                        if let TokenKind::StringLiteral(s) = p.peek().clone() {
-                            exclude.push(s);
-                            p.advance();
-                        } else {
-                            p.diagnostics.push(
-                                nsl_errors::Diagnostic::error(format!(
-                                    "expected string literal in exclude list, found {}",
-                                    p.peek()
-                                ))
-                                .with_label(p.current_span(), "expected string"),
-                            );
-                            break;
-                        }
-                        if !p.eat(&TokenKind::Comma) {
-                            break;
-                        }
-                    }
-                    p.expect(&TokenKind::RightBracket);
-                    p.expect_end_of_stmt();
-                }
-                "calibration" => {
-                    p.advance(); // consume 'calibration'
-                    p.expect(&TokenKind::Colon);
-                    p.skip_newlines();
-                    p.expect(&TokenKind::Indent);
-                    p.skip_newlines();
-
-                    let mut cal_data: Option<nsl_ast::Symbol> = None;
-                    let mut cal_samples: i64 = 0;
-
-                    while !p.at(&TokenKind::Dedent) && !p.at(&TokenKind::Eof) {
-                        p.skip_newlines();
-                        if p.at(&TokenKind::Dedent) || p.at(&TokenKind::Eof) {
-                            break;
-                        }
-                        if let TokenKind::Ident(cal_sym) = p.peek().clone() {
-                            let cal_key = p.interner.resolve(cal_sym).unwrap_or("").to_string();
-                            match cal_key.as_str() {
-                                "data" => {
-                                    p.advance();
-                                    p.expect(&TokenKind::Colon);
-                                    let (data_sym, _) = p.expect_ident();
-                                    cal_data = Some(data_sym);
-                                    p.expect_end_of_stmt();
-                                }
-                                "samples" => {
-                                    p.advance();
-                                    p.expect(&TokenKind::Colon);
-                                    if let TokenKind::IntLiteral(n) = p.peek().clone() {
-                                        cal_samples = n;
-                                        p.advance();
-                                    } else {
-                                        p.diagnostics.push(
-                                            nsl_errors::Diagnostic::error(format!(
-                                                "expected integer literal, found {}",
-                                                p.peek()
-                                            ))
-                                            .with_label(p.current_span(), "expected integer"),
-                                        );
-                                    }
-                                    p.expect_end_of_stmt();
-                                }
-                                _ => {
-                                    p.diagnostics.push(
-                                        nsl_errors::Diagnostic::error(format!(
-                                            "unexpected calibration key '{cal_key}'"
-                                        ))
-                                        .with_label(p.current_span(), "unexpected key"),
-                                    );
-                                    p.advance();
-                                }
-                            }
-                        } else {
-                            p.advance();
-                        }
-                    }
-                    p.eat(&TokenKind::Dedent);
-
-                    if let Some(data) = cal_data {
-                        calibration = Some(CalibrationConfig {
-                            data,
-                            samples: cal_samples,
-                        });
-                    }
-                }
-                _ => {
-                    p.diagnostics.push(
-                        nsl_errors::Diagnostic::error(format!(
-                            "unexpected quant config key '{key}'"
-                        ))
-                        .with_label(p.current_span(), "unexpected key"),
-                    );
-                    p.advance();
-                    p.expect_end_of_stmt();
-                }
-            }
-        } else {
-            p.advance();
-        }
-    }
-    p.eat(&TokenKind::Dedent);
-
-    let span = start.merge(p.prev_span());
-    Stmt {
-        kind: StmtKind::QuantBlock(QuantBlock {
-            kind,
-            name,
-            source,
-            default_dtype,
-            default_granularity,
-            exclude,
-            calibration,
-            span,
-        }),
-        span,
-        id: p.next_node_id(),
-    }
-}
-
-fn parse_quant_granularity(p: &mut Parser) -> QuantGranularity {
-    if let TokenKind::Ident(sym) = p.peek().clone() {
-        let text = p.interner.resolve(sym).unwrap_or("").to_string();
-        match text.as_str() {
-            "per_tensor" => {
-                p.advance();
-                QuantGranularity::PerTensor
-            }
-            "per_channel" => {
-                p.advance();
-                if p.eat(&TokenKind::LeftParen) {
-                    let axis = if let TokenKind::IntLiteral(n) = p.peek().clone() {
-                        p.advance();
-                        n
-                    } else {
-                        0
-                    };
-                    p.expect(&TokenKind::RightParen);
-                    QuantGranularity::PerChannel(axis)
-                } else {
-                    QuantGranularity::PerChannel(0)
-                }
-            }
-            "per_group" => {
-                p.advance();
-                p.expect(&TokenKind::LeftParen);
-                let first = if let TokenKind::IntLiteral(n) = p.peek().clone() {
-                    p.advance();
-                    n
-                } else {
-                    p.diagnostics.push(
-                        nsl_errors::Diagnostic::error(format!(
-                            "expected group size integer, found {}",
-                            p.peek()
-                        ))
-                        .with_label(p.current_span(), "expected integer"),
-                    );
-                    128
-                };
-                // per_group(size) => axis=0, group_size=size
-                // per_group(axis, size) => both specified
-                let (axis, group_size) = if p.eat(&TokenKind::Comma) {
-                    let second = if let TokenKind::IntLiteral(n) = p.peek().clone() {
-                        p.advance();
-                        n
-                    } else {
-                        128
-                    };
-                    (first, second)
-                } else {
-                    (0, first)
-                };
-                p.expect(&TokenKind::RightParen);
-                QuantGranularity::PerGroup(axis, group_size)
-            }
-            _ => {
-                p.diagnostics.push(
-                    nsl_errors::Diagnostic::error(format!(
-                        "expected granularity (per_tensor, per_channel, per_group), found '{text}'"
-                    ))
-                    .with_label(p.current_span(), "expected granularity"),
-                );
-                p.advance();
-                QuantGranularity::PerTensor
-            }
-        }
-    } else {
-        p.diagnostics.push(
-            nsl_errors::Diagnostic::error(format!(
-                "expected granularity identifier, found {}",
-                p.peek()
-            ))
-            .with_label(p.current_span(), "expected granularity"),
-        );
-        QuantGranularity::PerTensor
-    }
-}
-
-pub fn parse_kernel_def_stmt(p: &mut Parser) -> Stmt {
-    let start = p.current_span();
-    p.advance(); // consume 'kernel'
-
-    let (name, _) = p.expect_ident();
-    p.expect(&TokenKind::LeftParen);
-    let params = crate::decl::parse_params(p);
-    p.expect(&TokenKind::RightParen);
-
-    let return_type = if p.eat(&TokenKind::Arrow) {
-        Some(crate::types::parse_type(p))
-    } else {
-        None
+    let mut block = QuantBlock {
+        name,
+        source,
+        default_dtype: None,
+        default_granularity: None,
+        exclude: Vec::new(),
+        calibration: None,
+        span: start,
     };
-
-    p.expect(&TokenKind::Colon);
-    let body = p.parse_block();
-
-    let span = start.merge(body.span);
-    Stmt {
-        kind: StmtKind::KernelDef(KernelDef {
-            name,
-            params,
-            return_type,
-            body: body.clone(),
-            decorators: Vec::new(),
-            span,
-        }),
-        span,
-        id: p.next_node_id(),
-    }
-}
-
-pub fn parse_tokenizer_def_stmt(p: &mut Parser) -> Stmt {
-    fn parse_key_value_entry(p: &mut Parser) -> KeyValueEntry {
-        let start = p.current_span();
-        let (key, _) = p.expect_ident();
-        p.expect(&TokenKind::Eq);
-        let value = parse_expr(p);
-        let span = start.merge(value.span);
-        KeyValueEntry { key, value, span }
-    }
-
-    fn parse_key_value_block(p: &mut Parser) -> Vec<KeyValueEntry> {
-        p.skip_newlines();
-        p.expect(&TokenKind::Indent);
-        p.skip_newlines();
-
-        let mut entries = Vec::new();
-        while !p.at(&TokenKind::Dedent) && !p.at(&TokenKind::Eof) {
-            p.skip_newlines();
-            if p.at(&TokenKind::Dedent) || p.at(&TokenKind::Eof) {
-                break;
-            }
-            if !matches!(p.peek(), TokenKind::Ident(_)) || !matches!(p.peek_at(1), &TokenKind::Eq) {
-                p.diagnostics.push(
-                    nsl_errors::Diagnostic::error("expected key = value entry")
-                        .with_label(p.current_span(), "invalid tokenizer entry"),
-                );
-                p.skip_to_next_line();
-                continue;
-            }
-            let entry = parse_key_value_entry(p);
-            p.expect_end_of_stmt();
-            entries.push(entry);
-            p.skip_newlines();
-        }
-        p.eat(&TokenKind::Dedent);
-        entries
-    }
-
-    fn parse_inline_key_values(p: &mut Parser) -> Vec<KeyValueEntry> {
-        let mut entries = Vec::new();
-        loop {
-            let entry = parse_key_value_entry(p);
-            entries.push(entry);
-            if !p.eat(&TokenKind::Comma) {
-                break;
-            }
-        }
-        entries
-    }
-
-    fn parse_rule_list(p: &mut Parser) -> Vec<nsl_ast::Symbol> {
-        let mut rules = Vec::new();
-        loop {
-            let (rule, _) = p.expect_ident();
-            rules.push(rule);
-            if !p.eat(&TokenKind::Comma) {
-                break;
-            }
-        }
-        rules
-    }
-
-    let start = p.current_span();
-    p.advance(); // consume 'tokenizer'
-
-    let (name, _) = p.expect_ident();
-
-    let config = if p.at(&TokenKind::LeftParen) {
-        p.advance();
-        let args = parse_args(p);
-        p.expect(&TokenKind::RightParen);
-        args
-    } else {
-        Vec::new()
-    };
-
-    p.expect(&TokenKind::Colon);
-    p.skip_newlines();
-    p.expect(&TokenKind::Indent);
-    p.skip_newlines();
-
-    let mut stmts = Vec::new();
-    while !p.at(&TokenKind::Dedent) && !p.at(&TokenKind::Eof) {
-        p.skip_newlines();
-        if p.at(&TokenKind::Dedent) || p.at(&TokenKind::Eof) {
-            break;
-        }
-
-        if let TokenKind::Ident(sym) = p.peek().clone() {
-            let section_span = p.current_span();
-            let section_name = p.interner.resolve(sym).unwrap_or("").to_string();
+    p.body(|p| match p.word() {
+        "default" => {
             p.advance();
             p.expect(&TokenKind::Colon);
-
-            match section_name.as_str() {
-                "special_tokens" => {
-                    let entries = parse_key_value_block(p);
-                    let span = section_span.merge(p.prev_span());
-                    stmts.push(TokenizerStmt::SpecialTokens { entries, span });
-                }
-                "normalize" => {
-                    let rules = parse_rule_list(p);
-                    p.expect_end_of_stmt();
-                    let span = section_span.merge(p.prev_span());
-                    stmts.push(TokenizerStmt::Normalize { rules, span });
-                }
-                "pre_tokenize" => {
-                    let rules = parse_rule_list(p);
-                    p.expect_end_of_stmt();
-                    let span = section_span.merge(p.prev_span());
-                    stmts.push(TokenizerStmt::PreTokenize { rules, span });
-                }
-                "padding" => {
-                    let entries = if p.eat(&TokenKind::Newline) {
-                        parse_key_value_block(p)
-                    } else {
-                        let entries = parse_inline_key_values(p);
-                        p.expect_end_of_stmt();
-                        entries
-                    };
-                    let span = section_span.merge(p.prev_span());
-                    stmts.push(TokenizerStmt::Padding { entries, span });
-                }
-                "truncation" => {
-                    let entries = if p.eat(&TokenKind::Newline) {
-                        parse_key_value_block(p)
-                    } else {
-                        let entries = parse_inline_key_values(p);
-                        p.expect_end_of_stmt();
-                        entries
-                    };
-                    let span = section_span.merge(p.prev_span());
-                    stmts.push(TokenizerStmt::Truncation { entries, span });
-                }
-                _ => {
-                    p.diagnostics.push(
-                        nsl_errors::Diagnostic::error(format!(
-                            "unexpected tokenizer section '{section_name}'"
-                        ))
-                        .with_label(section_span, "unexpected tokenizer section"),
-                    );
-                    // Whatever the section holds — the rest of its line
-                    // or an indented body — is dropped unparsed.
-                    p.skip_to_next_line();
-                }
+            block.default_dtype = parse_quant_dtype(p).or(block.default_dtype.take());
+            if p.eat(&TokenKind::Comma) {
+                block.default_granularity = Some(parse_quant_granularity(p));
             }
-            continue;
+            p.expect_end_of_stmt();
         }
-
-        p.diagnostics.push(
-            nsl_errors::Diagnostic::error("expected tokenizer section")
-                .with_label(p.current_span(), "invalid tokenizer body entry"),
-        );
-        p.skip_to_next_line();
-    }
-    p.eat(&TokenKind::Dedent);
-
-    let span = start.merge(p.prev_span());
-    Stmt {
-        kind: StmtKind::TokenizerDef(TokenizerDef {
-            name,
-            config,
-            body: stmts,
-            span,
-        }),
-        span,
-        id: p.next_node_id(),
-    }
-}
-
-pub fn parse_dataset_def_stmt(p: &mut Parser) -> Stmt {
-    let start = p.current_span();
-    p.advance(); // consume 'dataset'
-
-    let (name, _) = p.expect_ident();
-
-    p.expect(&TokenKind::LeftParen);
-    let source = parse_expr(p);
-    p.expect(&TokenKind::RightParen);
-
-    p.expect(&TokenKind::Colon);
-    p.skip_newlines();
-    p.expect(&TokenKind::Indent);
-    p.skip_newlines();
-
-    let mut stmts = Vec::new();
-    while !p.at(&TokenKind::Dedent) && !p.at(&TokenKind::Eof) {
-        p.skip_newlines();
-        if p.at(&TokenKind::Dedent) || p.at(&TokenKind::Eof) {
-            break;
-        }
-        if !matches!(p.peek(), TokenKind::Ident(_)) || !matches!(p.peek_at(1), &TokenKind::Eq) {
-            p.diagnostics.push(
-                nsl_errors::Diagnostic::error("expected dataset field assignment")
-                    .with_label(p.current_span(), "invalid dataset body entry"),
+        "exclude" => {
+            p.advance();
+            p.expect(&TokenKind::Colon);
+            p.expect(&TokenKind::LeftBracket);
+            block.exclude.extend(
+                p.comma_list(&TokenKind::RightBracket, |p| parse_string(p, "string literal in exclude list"))
+                    .into_iter()
+                    .flatten(),
             );
-            p.skip_to_next_line();
-            continue;
+            p.expect(&TokenKind::RightBracket);
+            p.expect_end_of_stmt();
         }
-
-        let start = p.current_span();
-        let (key, _) = p.expect_ident();
-        p.expect(&TokenKind::Eq);
-        let value = parse_expr(p);
-        p.expect_end_of_stmt();
-        let span = start.merge(value.span);
-        stmts.push(KeyValueEntry { key, value, span });
-    }
-    p.eat(&TokenKind::Dedent);
-
-    let span = start.merge(p.prev_span());
-    Stmt {
-        kind: StmtKind::DatasetDef(DatasetDef {
-            name,
-            source,
-            body: stmts,
-            span,
-        }),
-        span,
-        id: p.next_node_id(),
-    }
-}
-
-pub fn parse_datatype_def_stmt(p: &mut Parser) -> Stmt {
-    let start = p.current_span();
-    p.advance(); // consume 'datatype'
-
-    let (name, _) = p.expect_ident();
-    p.expect(&TokenKind::Colon);
-    p.skip_newlines();
-    p.expect(&TokenKind::Indent);
-    p.skip_newlines();
-
-    let mut bits: Option<u8> = None;
-    let mut block_size: Option<u32> = None;
-    let mut methods: Vec<DatatypeMethod> = Vec::new();
-    let mut ptx_blocks: Vec<DatatypePtxBlock> = Vec::new();
-
-    while !p.at(&TokenKind::Dedent) && !p.at(&TokenKind::Eof) {
-        p.skip_newlines();
-        if p.at(&TokenKind::Dedent) || p.at(&TokenKind::Eof) {
-            break;
-        }
-
-        // Check for @decorator
-        if p.at(&TokenKind::At) {
-            let dec_start = p.current_span();
-            p.advance(); // consume @
-
-            let (dec_sym, _) = p.expect_ident();
-            let dec_name = p.interner.resolve(dec_sym.0).unwrap_or("").to_string();
-
-            match dec_name.as_str() {
-                "pack" | "unpack" => {
-                    let kind = if dec_name == "pack" {
-                        DatatypeMethodKind::Pack
-                    } else {
-                        DatatypeMethodKind::Unpack
-                    };
-                    let (params, return_type, body) = parse_datatype_method_body(p);
-                    methods.push(DatatypeMethod {
-                        kind,
-                        params,
-                        return_type,
-                        body,
-                        span: dec_start.merge(p.prev_span()),
-                    });
-                }
-                "backward" => {
-                    // @backward @pack compound decorator
-                    p.expect(&TokenKind::At);
-                    let (inner_sym, _) = p.expect_ident();
-                    let inner_name = p.interner.resolve(inner_sym.0).unwrap_or("").to_string();
-                    if inner_name != "pack" {
-                        p.diagnostics.push(
-                            nsl_errors::Diagnostic::error("expected @pack after @backward")
-                                .with_label(p.prev_span(), "expected @pack"),
-                        );
-                    }
-                    let (params, return_type, body) = parse_datatype_method_body(p);
-                    methods.push(DatatypeMethod {
-                        kind: DatatypeMethodKind::BackwardPack,
-                        params,
-                        return_type,
-                        body,
-                        span: dec_start.merge(p.prev_span()),
-                    });
-                }
-                "pack_ptx" | "unpack_ptx" | "arithmetic_ptx" => {
-                    let kind = match dec_name.as_str() {
-                        "pack_ptx" => DatatypePtxKind::PackPtx,
-                        "unpack_ptx" => DatatypePtxKind::UnpackPtx,
-                        "arithmetic_ptx" => DatatypePtxKind::ArithmeticPtx,
-                        _ => unreachable!(),
-                    };
-                    p.expect(&TokenKind::LeftParen);
-                    let (_key_sym, _) = p.expect_ident(); // "ptx"
-                    p.expect(&TokenKind::Eq);
-                    // Read string literal via peek + match
-                    let ptx_source = if let TokenKind::StringLiteral(s) = p.peek().clone() {
-                        p.advance();
-                        s
-                    } else {
-                        p.diagnostics.push(
-                            nsl_errors::Diagnostic::error("expected PTX string literal")
-                                .with_label(p.current_span(), "expected string"),
-                        );
-                        String::new()
-                    };
-                    p.expect(&TokenKind::RightParen);
-                    p.skip_newlines();
-                    ptx_blocks.push(DatatypePtxBlock {
-                        kind,
-                        ptx_source,
-                        span: dec_start.merge(p.prev_span()),
-                    });
-                }
-                other => {
-                    p.diagnostics.push(
-                        nsl_errors::Diagnostic::error(format!(
-                            "unknown datatype decorator @{other}; expected @pack, @unpack, \
-                             @backward, @pack_ptx, @unpack_ptx, or @arithmetic_ptx"
-                        ))
-                        .with_label(dec_start, "unknown decorator"),
-                    );
-                }
-            }
-        } else if let TokenKind::Ident(sym) = p.peek().clone() {
-            // Metadata: bits: N, block_size: N
-            let ident = p.interner.resolve(sym).unwrap_or("").to_string();
-            match ident.as_str() {
-                "bits" => {
+        "calibration" => {
+            p.advance();
+            let mut data = None;
+            let mut samples = 0;
+            p.body(|p| match p.word() {
+                "data" => {
                     p.advance();
                     p.expect(&TokenKind::Colon);
-                    if let TokenKind::IntLiteral(v) = p.peek().clone() {
-                        bits = Some(v as u8);
-                        p.advance();
-                    }
+                    data = Some(p.expect_ident().0);
                     p.expect_end_of_stmt();
                 }
-                "block_size" => {
+                "samples" => {
                     p.advance();
                     p.expect(&TokenKind::Colon);
-                    if let TokenKind::IntLiteral(v) = p.peek().clone() {
-                        block_size = Some(v as u32);
-                        p.advance();
-                    }
+                    samples = parse_int(p, "integer literal", "expected integer").unwrap_or(samples);
                     p.expect_end_of_stmt();
                 }
-                _ => {
-                    p.diagnostics.push(
-                        nsl_errors::Diagnostic::error(format!(
-                            "unexpected '{ident}' in datatype block; \
-                             expected 'bits', 'block_size', or a @decorator"
-                        ))
-                        .with_label(p.current_span(), "unexpected"),
-                    );
-                    p.advance();
-                }
+                _ => refuse_key(p, "calibration key"),
+            });
+            if let Some(data) = data {
+                block.calibration = Some(CalibrationConfig { data, samples });
             }
-        } else {
-            p.advance(); // skip unknown token
         }
-
-        p.skip_newlines();
-    }
-
-    p.eat(&TokenKind::Dedent);
-
-    let span = start.merge(p.prev_span());
-    Stmt {
-        kind: StmtKind::DatatypeDef(DatatypeDef {
-            name,
-            bits,
-            block_size,
-            methods,
-            ptx_blocks,
-            span,
-        }),
-        span,
-        id: p.next_node_id(),
-    }
+        _ => refuse_key(p, "quant config key"),
+    });
+    block.span = p.since(start);
+    StmtKind::QuantBlock(block)
 }
 
-pub fn parse_serve_block_stmt(p: &mut Parser) -> Stmt {
-    let start = p.current_span();
-    p.advance(); // consume 'serve'
-
-    let (name, _) = p.expect_ident();
-
-    p.expect(&TokenKind::Colon);
-    p.skip_newlines();
-    p.expect(&TokenKind::Indent);
-    p.skip_newlines();
-
-    let mut config = Vec::new();
-    let mut sub_blocks = Vec::new();
-    let mut endpoints = Vec::new();
-
-    while !p.at(&TokenKind::Dedent) && !p.at(&TokenKind::Eof) {
-        p.skip_newlines();
-        if p.at(&TokenKind::Dedent) || p.at(&TokenKind::Eof) {
-            break;
-        }
-
-        // @endpoint decorator followed by fn
-        if p.at(&TokenKind::At) {
-            let ep = parse_endpoint_def(p);
-            endpoints.push(ep);
-            continue;
-        }
-
-        // fn without @endpoint — still treat as endpoint
-        if p.at(&TokenKind::Fn) {
-            let ep = parse_endpoint_fn(p);
-            endpoints.push(ep);
-            continue;
-        }
-
-        // CFIE nested section: `key:` with nothing after the colon on
-        // the same line, followed by an indented run of config entries
-        // (e.g. `sampling:` / `speculative:` / `grammar:`).
-        if matches!(p.peek(), TokenKind::Ident(_))
-            && matches!(p.peek_at(1), TokenKind::Colon)
-            && matches!(p.peek_at(2), TokenKind::Newline)
-        {
-            let sb = parse_serve_sub_block(p);
-            sub_blocks.push(sb);
-            continue;
-        }
-
-        // Config entry: key [: Type] = expr  OR  key: expr
-        let entry = parse_serve_config_entry(p);
-        config.push(entry);
-    }
-
-    p.eat(&TokenKind::Dedent);
-
-    let span = start.merge(p.prev_span());
-    Stmt {
-        kind: StmtKind::ServeBlock(nsl_ast::block::ServeBlock {
-            name,
-            config,
-            sub_blocks,
-            endpoints,
-            span,
-        }),
-        span,
-        id: p.next_node_id(),
-    }
+/// A line of a body that starts with none of the keys it takes.
+fn refuse_key(p: &mut Parser, what: &str) {
+    let found = match p.word() {
+        "" => p.peek().to_string(),
+        word => format!("'{word}'"),
+    };
+    p.error(format!("unexpected {what} {found}"), p.current_span(), "unexpected key");
+    p.skip_to_next_line();
 }
 
-/// Parse a nested serve section: `key:` NEWLINE INDENT (config entry)* DEDENT.
-fn parse_serve_sub_block(p: &mut Parser) -> nsl_ast::block::ServeSubBlock {
-    let start = p.current_span();
-    let (key, _) = p.expect_ident();
-    p.expect(&TokenKind::Colon);
-    p.skip_newlines();
-
-    let mut entries = Vec::new();
-    if p.eat(&TokenKind::Indent) {
-        p.skip_newlines();
-        while !p.at(&TokenKind::Dedent) && !p.at(&TokenKind::Eof) {
-            let entry = parse_serve_config_entry(p);
-            entries.push(entry);
-            p.skip_newlines();
-        }
-        p.eat(&TokenKind::Dedent);
-    } else {
-        p.diagnostics.push(
-            nsl_errors::Diagnostic::error(
-                "expected an indented block of `key: value` entries after this serve section"
-                    .to_string(),
-            )
-            .with_label(start, "empty serve section"),
-        );
-    }
-
-    let span = start.merge(p.prev_span());
-    nsl_ast::block::ServeSubBlock { key, entries, span }
+fn parse_int(p: &mut Parser, what: &str, label: &str) -> Option<i64> {
+    let TokenKind::IntLiteral(n) = p.peek() else {
+        p.error_expected(what, label);
+        return None;
+    };
+    p.advance();
+    Some(*n)
 }
 
-fn parse_serve_config_entry(p: &mut Parser) -> nsl_ast::block::ServeConfigEntry {
-    let start = p.current_span();
-    // `tokenizer` lexes as a keyword (tokenizer blocks) but is also the
-    // CFIE grammar-section vocab key; accept it as a plain entry key.
-    let key = if p.at(&TokenKind::Tokenizer) {
+fn parse_string(p: &mut Parser, what: &str) -> Option<String> {
+    let TokenKind::StringLiteral(s) = p.peek() else {
+        p.error_expected(what, "expected string");
         p.advance();
-        p.intern("tokenizer")
-    } else {
-        p.expect_ident().0
+        return None;
     };
+    p.advance();
+    Some(s.clone())
+}
 
-    p.expect(&TokenKind::Colon);
+fn parse_quant_dtype(p: &mut Parser) -> Option<QuantDtype> {
+    let dtype = match p.word() {
+        "int4" => QuantDtype::Int4,
+        "int8" => QuantDtype::Int8,
+        "awq4" => QuantDtype::Awq4,
+        "gptq4" => QuantDtype::Gptq4,
+        "gptq8" => QuantDtype::Gptq8,
+        found => {
+            let message = format!(
+                "expected quant dtype (int4, int8, awq4, gptq4, gptq8), found '{found}'"
+            );
+            p.error(message, p.current_span(), "expected quant dtype");
+            p.advance();
+            return None;
+        }
+    };
+    p.advance();
+    Some(dtype)
+}
 
-    // Check if next is a type annotation followed by `=`
-    let mut type_ann = None;
-    if let TokenKind::Ident(_) = p.peek().clone()
-        && matches!(p.peek_at(1), &TokenKind::Eq)
-    {
-        type_ann = Some(crate::types::parse_type(p));
-        p.expect(&TokenKind::Eq);
-    }
-
-    let value = parse_expr(p);
-    p.expect_end_of_stmt();
-
-    let span = start.merge(p.prev_span());
-    nsl_ast::block::ServeConfigEntry {
-        key,
-        type_ann,
-        value,
-        span,
+/// `per_tensor`, `per_channel`, `per_channel(axis)`, `per_group(size)` or
+/// `per_group(axis, size)`
+fn parse_quant_granularity(p: &mut Parser) -> QuantGranularity {
+    let int = |p: &mut Parser| parse_int(p, "integer", "expected integer").unwrap_or(0);
+    let name = p.word().to_string();
+    match name.as_str() {
+        "per_tensor" => {
+            p.advance();
+            QuantGranularity::PerTensor
+        }
+        "per_channel" => {
+            p.advance();
+            let axis = p.eat(&TokenKind::LeftParen).then(|| {
+                let axis = int(p);
+                p.expect(&TokenKind::RightParen);
+                axis
+            });
+            QuantGranularity::PerChannel(axis.unwrap_or(0))
+        }
+        "per_group" => {
+            p.advance();
+            p.expect(&TokenKind::LeftParen);
+            let first = int(p);
+            let second = p.eat(&TokenKind::Comma).then(|| int(p));
+            p.expect(&TokenKind::RightParen);
+            match second {
+                Some(size) => QuantGranularity::PerGroup(first, size),
+                None => QuantGranularity::PerGroup(0, first),
+            }
+        }
+        _ => {
+            p.error_expected("granularity (per_tensor, per_channel, per_group)", "expected granularity");
+            p.advance();
+            QuantGranularity::PerTensor
+        }
     }
 }
 
-fn parse_endpoint_def(p: &mut Parser) -> nsl_ast::block::EndpointDef {
-    p.advance(); // consume @
-    let (dec_sym, dec_span) = p.expect_ident();
-    let dec_str = p.interner.resolve(dec_sym.0).unwrap_or("").to_string();
-    if dec_str != "endpoint" {
-        p.diagnostics.push(
-            nsl_errors::Diagnostic::error(format!("expected @endpoint, got @{dec_str}"))
-                .with_label(dec_span, "expected @endpoint"),
-        );
-    }
-    p.skip_newlines();
-    parse_endpoint_fn(p)
-}
-
-fn parse_endpoint_fn(p: &mut Parser) -> nsl_ast::block::EndpointDef {
-    let start = p.current_span();
-    p.expect(&TokenKind::Fn);
+/// `kernel name(params) -> Type:`
+pub fn parse_kernel_def(p: &mut Parser) -> StmtKind {
+    let start = p.advance().span; // kernel
     let (name, _) = p.expect_ident();
-
-    p.expect(&TokenKind::LeftParen);
-    let params = crate::decl::parse_params(p);
-    p.expect(&TokenKind::RightParen);
-
-    let return_type = if p.eat(&TokenKind::Arrow) {
-        Some(crate::types::parse_type(p))
-    } else {
-        None
-    };
-
-    p.expect(&TokenKind::Colon);
-    let body = p.parse_block();
-
-    let span = start.merge(p.prev_span());
-    nsl_ast::block::EndpointDef {
+    let params = parse_param_list(p);
+    let return_type = p.eat(&TokenKind::Arrow).then(|| parse_type(p));
+    let body = p.colon_block();
+    StmtKind::KernelDef(KernelDef {
         name,
         params,
         return_type,
         body,
-        span,
-    }
+        decorators: Vec::new(),
+        span: p.since(start),
+    })
 }
 
-/// Parse datatype method body: (params) -> return_type: \n INDENT body DEDENT
-fn parse_datatype_method_body(p: &mut Parser) -> (Vec<Param>, Option<TypeExpr>, Vec<Stmt>) {
+/// `dataset name("source"):` and its `key = value` lines.
+pub fn parse_dataset_def(p: &mut Parser) -> StmtKind {
+    let start = p.advance().span; // dataset
+    let (name, _) = p.expect_ident();
     p.expect(&TokenKind::LeftParen);
-    let params = crate::decl::parse_params(p);
+    let source = parse_expr(p);
     p.expect(&TokenKind::RightParen);
 
-    let return_type = if p.eat(&TokenKind::Arrow) {
-        Some(crate::types::parse_type(p))
-    } else {
-        None
-    };
+    let mut body = Vec::new();
+    p.body(|p| {
+        if let (TokenKind::Ident(_), TokenKind::Eq) = (p.peek(), p.peek_at(1)) {
+            body.push(parse_key_value(p));
+        } else {
+            p.error(
+                "expected dataset field assignment",
+                p.current_span(),
+                "invalid dataset body entry",
+            );
+            p.skip_to_next_line();
+        }
+    });
+    StmtKind::DatasetDef(DatasetDef { name, source, body, span: p.since(start) })
+}
 
+/// `datatype Name:` with `bits: N`, `block_size: N`, `@pack` and `@unpack`.
+pub fn parse_datatype_def(p: &mut Parser) -> StmtKind {
+    let start = p.advance().span; // datatype
+    let (name, _) = p.expect_ident();
+    let mut def = DatatypeDef { name, bits: None, block_size: None, methods: Vec::new(), span: start };
+    p.body(|p| {
+        if p.at(&TokenKind::At) {
+            def.methods.extend(parse_datatype_method(p));
+            return;
+        }
+        let is_bits = match p.word() {
+            "bits" => true,
+            "block_size" => false,
+            _ => return refuse_key(p, "entry in a datatype block (`bits`, `block_size`, `@pack`, `@unpack`):"),
+        };
+        p.advance();
+        p.expect(&TokenKind::Colon);
+        if let Some(n) = parse_int(p, "integer literal", "expected integer") {
+            if is_bits {
+                def.bits = Some(n as u8);
+            } else {
+                def.block_size = Some(n as u32);
+            }
+        }
+        p.expect_end_of_stmt();
+    });
+    def.span = p.since(start);
+    StmtKind::DatatypeDef(def)
+}
+
+/// `@pack(params) -> Type:` or `@unpack(params) -> Type:` and a body.
+fn parse_datatype_method(p: &mut Parser) -> Option<DatatypeMethod> {
+    let start = p.advance().span; // @
+    let kind = match p.word() {
+        "pack" => DatatypeMethodKind::Pack,
+        "unpack" => DatatypeMethodKind::Unpack,
+        name => {
+            let message = match name {
+                // Accepted once, and read by nothing.
+                "backward" | "pack_ptx" | "unpack_ptx" | "arithmetic_ptx" => format!(
+                    "`@{name}` in a datatype block was removed: it never had an effect"
+                ),
+                _ => format!("unknown datatype decorator @{name}; expected @pack or @unpack"),
+            };
+            p.error(message, start, "unknown decorator");
+            p.skip_to_next_line();
+            return None;
+        }
+    };
+    p.advance();
+    let params = parse_param_list(p);
+    let return_type = p.eat(&TokenKind::Arrow).then(|| parse_type(p));
+    let body = p.colon_block().stmts;
+    Some(DatatypeMethod { kind, params, return_type, body, span: p.since(start) })
+}
+
+/// `serve Name:` with config entries, nested sections and endpoints.
+pub fn parse_serve_block(p: &mut Parser) -> StmtKind {
+    let start = p.advance().span; // serve
+    let (name, _) = p.expect_ident();
+    let mut block = ServeBlock {
+        name,
+        config: Vec::new(),
+        sub_blocks: Vec::new(),
+        endpoints: Vec::new(),
+        span: start,
+    };
+    p.body(|p| match (p.peek(), p.peek_at(1), p.peek_at(2)) {
+        (TokenKind::At | TokenKind::Fn, ..) => block.endpoints.push(parse_endpoint(p)),
+        // A nested section: nothing after the colon but indented entries
+        // (`sampling:`, `speculative:`, `grammar:`).
+        (TokenKind::Ident(_), TokenKind::Colon, TokenKind::Newline) => {
+            block.sub_blocks.push(parse_serve_sub_block(p))
+        }
+        _ => block.config.push(parse_serve_config_entry(p)),
+    });
+    block.span = p.since(start);
+    StmtKind::ServeBlock(block)
+}
+
+fn parse_serve_sub_block(p: &mut Parser) -> ServeSubBlock {
+    let (key, start) = p.expect_ident();
     p.expect(&TokenKind::Colon);
     p.skip_newlines();
-    p.expect(&TokenKind::Indent);
+    let mut entries = Vec::new();
+    if p.at(&TokenKind::Indent) {
+        p.indented(|p| entries.push(parse_serve_config_entry(p)));
+    } else {
+        p.error(
+            "expected an indented block of `key: value` entries after this serve section",
+            start,
+            "empty serve section",
+        );
+    }
+    ServeSubBlock { key, entries, span: p.since(start) }
+}
 
-    let mut body = Vec::new();
-    while !p.at(&TokenKind::Dedent) && !p.at(&TokenKind::Eof) {
-        p.skip_newlines();
-        if p.at(&TokenKind::Dedent) || p.at(&TokenKind::Eof) {
-            break;
+/// `key: value` or `key: Type = value`
+fn parse_serve_config_entry(p: &mut Parser) -> ServeConfigEntry {
+    let (key, start) = p.expect_ident();
+    p.expect(&TokenKind::Colon);
+    let mut type_ann = None;
+    if let (TokenKind::Ident(_), TokenKind::Eq) = (p.peek(), p.peek_at(1)) {
+        type_ann = Some(parse_type(p));
+        p.expect(&TokenKind::Eq);
+    }
+    let value = parse_expr(p);
+    p.expect_end_of_stmt();
+    ServeConfigEntry { key, type_ann, value, span: p.since(start) }
+}
+
+/// A function of a `serve` block, with or without `@endpoint` above it.
+fn parse_endpoint(p: &mut Parser) -> EndpointDef {
+    if p.eat(&TokenKind::At) {
+        if p.word() != "endpoint" {
+            let message = format!("expected @endpoint, got @{}", p.word());
+            p.error(message, p.current_span(), "expected @endpoint");
         }
-        body.push(crate::stmt::parse_stmt(p));
+        p.advance();
         p.skip_newlines();
     }
-    p.eat(&TokenKind::Dedent);
-
-    (params, return_type, body)
+    let nsl_ast::decl::FnDef { name, params, return_type, body, span } = crate::decl::parse_fn_def(p);
+    EndpointDef { name, params, return_type, body, span }
 }
 
 #[cfg(test)]
@@ -1320,32 +538,7 @@ mod serve_tests {
 }
 
 #[cfg(test)]
-mod tokenizer_dataset_tests {
-    use nsl_ast::block::TokenizerStmt;
-
-    #[test]
-    fn parse_tokenizer_dsl_sections() {
-        let source = "tokenizer tok(algorithm=bpe, vocab_size=1024):\n    special_tokens:\n        pad = \"<pad>\"\n        eos = \"<eos>\"\n\n    normalize: nfkc, lowercase\n    pre_tokenize: whitespace, byte_fallback\n\n    padding:\n        side = left\n        pad_to = longest\n\n    truncation:\n        max_length = 128\n        strategy = longest_first\n";
-        let mut interner = nsl_lexer::Interner::new();
-        let file_id = nsl_errors::FileId(0);
-        let (tokens, _lex_errs) = nsl_lexer::tokenize(source, file_id, &mut interner);
-        let result = crate::parse(&tokens, &mut interner);
-
-        assert!(result.diagnostics.is_empty(), "unexpected parser diagnostics: {:?}", result.diagnostics);
-        assert_eq!(result.module.stmts.len(), 1);
-
-        if let nsl_ast::stmt::StmtKind::TokenizerDef(tok) = &result.module.stmts[0].kind {
-            assert_eq!(tok.body.len(), 5);
-            assert!(matches!(tok.body[0], TokenizerStmt::SpecialTokens { .. }));
-            assert!(matches!(tok.body[1], TokenizerStmt::Normalize { .. }));
-            assert!(matches!(tok.body[2], TokenizerStmt::PreTokenize { .. }));
-            assert!(matches!(tok.body[3], TokenizerStmt::Padding { .. }));
-            assert!(matches!(tok.body[4], TokenizerStmt::Truncation { .. }));
-        } else {
-            panic!("Expected TokenizerDef");
-        }
-    }
-
+mod dataset_tests {
     #[test]
     fn parse_dataset_field_entries() {
         let source = "dataset train_data(\"demo\"):\n    source = \"data.bin\"\n    sequence_length = 128\n    packing = true\n    pack_separator = 0\n";

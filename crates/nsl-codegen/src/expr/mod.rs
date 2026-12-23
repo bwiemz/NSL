@@ -394,10 +394,6 @@ impl Compiler<'_> {
             }
 
             ExprKind::Error => Ok(builder.ins().iconst(cl_types::I64, 0)),
-            _ => Err(CodegenError::new(format!(
-                "unsupported expression in M3 codegen: {:?}",
-                std::mem::discriminant(&expr.kind)
-            ))),
         }
     }
 

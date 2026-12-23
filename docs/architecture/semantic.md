@@ -106,11 +106,11 @@ Line counts are `wc -l` at the time of writing.
 | `export.rs` | 1318 | `@export` validation (C-ABI subset), `WeightIndexMap`. |
 | `determinism.rs` | 166 | `scan_module`: calls that draw random numbers or use GPU atomics (CLI-driven). |
 | `nan_analysis.rs` | 594 | `NanAnalyzer`: `log`/`sqrt`/division risk walk (CLI-driven). |
-| `cftp.rs` | 510 | `@fase`, `@pca`, `@fused_lm_ce` validators and their config structs. |
+| `cftp.rs` | 536 | `@fase`, `@pca`, `@fused_lm_ce` validators and their config structs. |
 | `cpkd.rs` | 219 | `@fused_kl_ce` on `distill` blocks. |
 | `csha.rs` | 190 | `@csha(level=, target=, disable=)` → `CshaConfig`. |
-| `wrga.rs` | 662 | `@wrga`, `@freeze`, `@adapter` validators; `validate_wrga_custom_adapters`. |
-| `cep.rs` | 600 | `@cep_prune`, `@cep_search` validators. |
+| `wrga.rs` | 707 | `@wrga`, `@freeze`, `@adapter` validators; `validate_wrga_custom_adapters`. |
+| `cep.rs` | 619 | `@cep_prune`, `@cep_search` validators. |
 | `cpdt.rs` | 380 | `@cpdt(mode=, cluster=, …)` validator. |
 | `wggo.rs` | 431 | `@wggo` validator. |
 | `cfie.rs` | 568 | `@cfie` serve-block config. |
@@ -130,19 +130,17 @@ is syntactic and never escapes `resolve.rs`. Variants worth knowing:
   `F32`, `F64`, `Fp16`, `Bf16`, `Fp8E4m3`, `Fp8E5m2`, `Int4`..`Int64`,
   `Uint8`. `dtype_rank` puts these in
   (family, rank) order so `is_assignable` only widens within a family.
-- Compound `List`, `Dict`, `Tuple`, `Optional`, `Union`, `NoneType`.
+- Compound `List`, `Dict`, `Tuple`, `Optional`, `NoneType`.
 - Tensor family: `Tensor { shape, dtype, device }`, `Param { shape, dtype }`,
   `Buffer { shape, dtype }`, `Sparse { shape, dtype, format }`,
   `QuantizedTensor`. `Type::is_tensor` and `as_tensor_parts` see through
   `Borrow` and normalise `Param`/`Buffer` to (shape, dtype, `Device::Unknown`).
-- Nominal: `Struct`, `Enum`, `Trait`, `Model { fields, methods, .. }`,
+- Nominal: `Struct`, `Enum`, `Model { fields, methods, .. }`,
   `FixedModelArray { element_model, size }`.
-- `Function { params, ret, effect: Effect }` — a param of `Type::Unknown`
+- `Function { params, ret }` — a param of `Type::Unknown`
   marks the function variadic for arity purposes (`check_call`).
 - `Module { exports }` for `import nsl.math as math`.
 - `Borrow(Box<Type>)` for `&T`.
-- `TypeVar(Symbol)` for generics (tracked, not instantiated except through
-  `resolve_generic`'s substitution of user struct/enum/trait/model params).
 - `Unknown` (inference gave up; propagates silently) and `Error` (already
   reported; poison). `is_indeterminate` covers both and every checker path
   bails out on it so one root error does not cascade.
@@ -186,8 +184,8 @@ tried first and mislabelled the loader's synthesized glob imports (they
 carry `Span::DUMMY` too).
 
 The checker is two-pass at the top level (`collect_top_level_decls`:
-imports first, then every fn/model/struct/enum/trait/tokenizer/dataset/
-datatype pre-declared, recursing through `StmtKind::Decorated`) so
+imports first, then every fn/model/struct/enum/dataset/datatype
+pre-declared, recursing through `StmtKind::Decorated`) so
 forward references work, and two-pass again inside `check_model_def` so
 method bodies see a complete `self`.
 
@@ -210,11 +208,11 @@ check treats rank 0 as "skip validation". Bare `Tensor` in a type
 annotation resolves to `Tensor { Shape::unknown(), DType::Unknown,
 Device::Unknown }`.
 
-### Effects (`types.rs`, `effects.rs`)
+### Effects (`effects.rs`)
 
-`Effect` on a function type is `Concrete(EffectSet) | Var(Symbol) |
-Union | Inferred`. `EffectSet` is a `u8` bitset with `PURE`, `IO`, `RANDOM`,
-`MUTATION`, `COMMUNICATION`. Section "Ownership / effects" covers the pass.
+`EffectSet` is a `u8` bitset with `PURE`, `IO`, `RANDOM`, `MUTATION`,
+`COMMUNICATION`, inferred per function from the call graph; a function type
+does not carry one. Section "Ownership / effects" covers the pass.
 
 ### Training Configuration Contract (`train_config.rs`, `optim_config.rs`)
 
@@ -271,10 +269,10 @@ There are three layers:
 
 1. **Name membership** — `decorator_registry.rs`. `KNOWN_DECORATORS` is a
    static table of `KnownDecorator { name, read_by }` where `read_by` is the
-   repo path of the consumer. `UNIMPLEMENTED_DECORATORS` lists names the
-   documentation advertises that have no implementation (`layout`,
-   `tie_weights`, `custom_vjp`, `broadcast`, `mac_array`, `unchecked`,
-   `torch`) with a per-name refusal message. `lib.rs` walks every decorator
+   repo path of the consumer. `UNIMPLEMENTED_DECORATORS` lists names that
+   were documented or accepted and have no implementation (`tie_weights`,
+   `custom_vjp`, `shard`, `shared`, `target`, …) with a per-name refusal
+   message. `lib.rs` walks every decorator
    in the module (including member-level ones the generic visitor skips) and
    emits `unknown decorator @x on <host>; did you mean @y?` (Levenshtein
    distance <= 2 via `suggest`) or the typed refusal.
@@ -367,10 +365,9 @@ scopes up to `ROOT`; `ExprKind::Ident` misses produce ``undefined variable
 `x` `` and `Type::Error`. Type names resolve in `TypeResolver::resolve_named`:
 the builtin dtype/primitive spellings (`int`, `f32`, `bf16`, `i64`,
 bare `Tensor`/`Param`/`Buffer`) are matched first, then the scope is
-consulted for user structs/enums/traits/models/type variables, else
-``undefined type `X` ``. `resolve_generic` handles `list<T>`, `dict<K,V>`,
-`Optional<T>` and instantiates user generic types by substituting the
-declared `type_params`.
+consulted for user structs/enums/models, else
+``undefined type `X` ``. `resolve_generic` handles `list<T>`, `dict<K,V>` and
+`Optional<T>`; type arguments on a user type are an error.
 
 Cross-module resolution is the CLI's job. `nsl-semantic` receives an
 `ImportTypes = HashMap<Symbol, Type>` and `check_import`/`check_from_import`
@@ -430,10 +427,9 @@ loader.
 Only runs when `analyze_with_imports(.., linear_types = true)`, i.e.
 `nsl check --linear-types` / `nsl run --linear-types`. `analyze_ownership`
 walks each top-level `FnDef`, registers tensor-typed parameters and
-let-bindings with an `OwnershipChecker` (`register_binding`; `@shared`
-let-bindings are refcounted and may be used many times), and translates
-uses into `consume` / `use_binding` / `register_borrow` / `release_borrow`
-calls. `OwnershipState` tracks consumed/shared/borrowed; `snapshot` /
+let-bindings with an `OwnershipChecker` (`register_binding`), and translates
+uses into `consume` / `register_borrow` / `release_borrow` calls.
+`OwnershipState` tracks owned/consumed/borrowed; `snapshot` /
 `restore` plus `check_branch_symmetry` / `check_multi_branch_symmetry`
 enforce that every `if`/`match` arm consumes the same set; `enter_loop` /
 `exit_loop` catch consumption inside a loop body; `check_unconsumed` flags
@@ -584,8 +580,7 @@ under `cargo clippy -D warnings`, so bench code must stay lint-clean.
 
 ### A new builtin function or tensor method signature
 
-1. Free function: add a `def("name", Type::Function { params, ret, effect:
-   Effect::Inferred })` entry in `builtins::register_builtins`
+1. Free function: add a `def("name", Type::Function { params, ret })` entry in `builtins::register_builtins`
    (`builtins.rs`). Use `Type::Unknown` in `params` if arity must be
    flexible. If the result type depends on the arguments (shape from a list
    literal, "returns the tensor it was given"), add a by-name case inside

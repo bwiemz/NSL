@@ -51,7 +51,7 @@ while condition:
     ...
 ```
 
-Also supports: `match` expressions (pattern matching), list comprehensions, tuple unpacking, early `return`/`break`/`continue`.
+Also supports: `match` statements (pattern matching), list comprehensions, tuple unpacking, early `return`/`break`/`continue`.
 
 ### Pipe Operator
 ```
@@ -122,7 +122,7 @@ model Transformer:
         return self.head(h)
 ```
 
-**`model` is a keyword**, not a class. Models have:
+**`model` opens a declaration**; it is not a class. Models have:
 - Typed fields (parameters, buffers, sub-models)
 - Methods with `self` access
 - Fixed-size model arrays (`[Layer; N]`), initialised with one constructor
@@ -144,7 +144,7 @@ model Transformer:
 | Crate | Purpose | Key Types |
 |-------|---------|-----------|
 | **nsl-errors** | Diagnostics and source spans | `Diagnostic`, `Span`, `SourceMap` |
-| **nsl-lexer** | Tokenization with indentation tracking | `TokenKind` (250+ variants), `Lexer` |
+| **nsl-lexer** | Tokenization with indentation tracking | `TokenKind`, `Lexer` |
 | **nsl-ast** | Abstract syntax tree definitions | `Module`, `Expr`, `Stmt`, `FnDef`, `ModelDef` |
 | **nsl-parser** | Recursive descent + Pratt precedence | `Parser` |
 | **nsl-semantic** | Type checking, shape inference, validation | `TypeChecker`, `Type`, `Shape`, `DType` |
@@ -172,8 +172,7 @@ NSL Source (.nsl files)
           ▼
 ┌─────────────────────┐
 │  nsl-semantic        │  Type inference, shape checking, ownership analysis,
-│  Typed AST           │  effect tracking, NaN detection, determinism checking,
-│                      │  performance budget validation, WCET analysis
+│  Typed AST           │  effect tracking, NaN detection, determinism checking
 └─────────┬───────────┘
           │
           ▼

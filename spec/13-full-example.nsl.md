@@ -17,7 +17,7 @@ import nsl.nn.{Linear, Embedding, LayerNorm, Dropout, MLP, softmax, gelu}
 import nsl.nn.{cross_entropy, causal_mask}
 import nsl.optim.{AdamW, WarmupCosineScheduler}
 import nsl.data.{MemoryMapped, DataLoader, SequencePacker}
-import nsl.tokenize.{BPETrainer, Tokenizer}
+from nsl.tokenize.tokenizer import load, save, vocab_size
 import nsl.quant.{quantize, gptq}
 import nsl.export.{to_onnx}
 import nsl.bench.{benchmark, count_params, summary}
@@ -47,34 +47,18 @@ const CONFIG = {
 # STEP 1: TOKENIZER — BPE with 50,257 vocabulary
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-tokenizer gpt_tokenizer(algorithm=bpe, vocab_size=CONFIG.vocab_size):
-    special_tokens:
-        eos = "<|endoftext|>"
-        pad = "<|pad|>"
-
-    normalize: nfkc
-    pre_tokenize: whitespace, byte_fallback
-
-    padding:
-        side = left
-        pad_to = longest
-
-    truncation:
-        max_length = CONFIG.max_seq
-
-# Train or load the tokenizer
+# Train the tokenizer, or load the one an earlier run saved
 let tokenizer = if file_exists("tokenizers/gpt2_bpe.json"):
-    gpt_tokenizer.load("tokenizers/gpt2_bpe.json")
+    load("tokenizers/gpt2_bpe.json")
 else:
-    let trainer = BPETrainer(
-        vocab_size=CONFIG.vocab_size,
-        min_frequency=2,
-        special_tokens=gpt_tokenizer.special_tokens
-    )
-    trainer.train_from_files(["data/openwebtext/*.txt"], output="tokenizers/gpt2_bpe.json")
-    gpt_tokenizer.load("tokenizers/gpt2_bpe.json")
+    let trained = bpe_train("data/openwebtext.txt", CONFIG.vocab_size, 2, ["<|endoftext|>", "<|pad|>"])
+    save(trained, "tokenizers/gpt2_bpe.json")
+    trained
 
-print(f"Tokenizer loaded: {tokenizer.vocab_size} tokens")
+# Special tokens get the first ids, in the order given above
+const EOS_ID = 0
+
+print(f"Tokenizer loaded: {vocab_size(tokenizer)} tokens")
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # STEP 2: MODEL — GPT-2 (124M) Transformer Decoder
@@ -179,13 +163,13 @@ dataset train_data("openwebtext"):
     source = MemoryMapped("data/openwebtext_tokens.bin", dtype=int32)
     sequence_length = CONFIG.max_seq
     packing = true
-    pack_separator = tokenizer.eos_token_id
+    pack_separator = EOS_ID
 
 dataset val_data("validation"):
     source = MemoryMapped("data/val_tokens.bin", dtype=int32)
     sequence_length = CONFIG.max_seq
     packing = true
-    pack_separator = tokenizer.eos_token_id
+    pack_separator = EOS_ID
 
 print(f"Training data: {train_data.total_tokens():,} tokens")
 
@@ -390,7 +374,7 @@ fn evaluate_loss(model: GPT2, data: Dataset, max_batches: int = -1) -> f32:
 | QNF export                    | `to_qnf()` for Quadric Chimera NPU                  |
 | Safetensors export            | `save_safetensors()` for HuggingFace compat          |
 | Benchmarking                  | `benchmark()` for throughput/latency/memory           |
-| Tokenizer definition          | `tokenizer gpt_tokenizer(...)` block                 |
+| Tokenizer training            | `bpe_train(...)`, `load(...)`, `save(...)`           |
 | Dataset definition            | `dataset train_data(...)` block                      |
 | Memory-mapped data            | `MemoryMapped()` for zero-copy data loading          |
 | Sequence packing              | `packing = true` in dataset config                   |

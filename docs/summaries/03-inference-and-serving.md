@@ -145,17 +145,11 @@ fn long_context_attention(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
 
 ## Tensor Parallelism (M30)
 
-**Codegen**: `tensor_parallel.rs`
 **Runtime**: `tensor_parallel/`
 
-Splits model weights across GPUs:
+The compiler does not split a layer: `@shard` was parsed and validated, changed
+nothing, and is now refused. What exists is the runtime side:
 
-```
-@shard(dim=0, devices=4)
-let weight: Tensor<[hidden, ffn], f16>
-```
-
-- **@shard decorator**: Specifies which dimension to split and across how many devices
 - **All-reduce**: Gradient synchronization across shards (NCCL stubs)
 - **Worker-per-GPU threads**: Each GPU runs in its own OS thread with dedicated CUDA context
 - **Multi-GPU KV-cache**: Paged KV-cache distributed across tensor-parallel ranks
@@ -283,9 +277,9 @@ let tokens = generate(model, prompt_tokens,
 ### Tokenization
 BPE tokenizer via HuggingFace `tokenizers` crate (Rust, not Python):
 ```
-import nsl.tokenize.tokenizer
+from nsl.tokenize.tokenizer import load, encode, decode
 
-let tok = Tokenizer("path/to/tokenizer.json")
-let ids = tok.encode("Hello, world!")
-let text = tok.decode(ids)
+let tok = load("path/to/tokenizer.json")
+let ids = encode(tok, "Hello, world!")
+let text = decode(tok, ids)
 ```

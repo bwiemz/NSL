@@ -160,8 +160,6 @@ Shampoo-based optimizer with preconditioning.
 
 ### Implementation Notes
 - **In-place updates**: Optimizer state updated via `copy_data()`, buffers allocated once via `zeros_like()`
-- **`grad` is a keyword**: Optimizer stdlib code uses `gradient` for the gradient parameter name (not `grad`)
-- **`model` is a keyword**: Parser required fix for `model=m` in train config (variable named `model`)
 - **`pow()` not available**: Use `**` operator (`beta1 ** t` not `pow(beta1, t)`)
 
 ---
@@ -217,11 +215,11 @@ for batch in dl:
 
 ### Tokenization
 ```
-import nsl.tokenize.tokenizer
+from nsl.tokenize.tokenizer import load, encode, decode
 
-let tok = Tokenizer("tokenizer.json")
-let ids = tok.encode("Hello world")
-let text = tok.decode(ids)
+let tok = load("tokenizer.json")
+let ids = encode(tok, "Hello, world!")
+let text = decode(tok, ids)
 ```
 
 BPE tokenizer powered by HuggingFace `tokenizers` crate (Rust, no Python).

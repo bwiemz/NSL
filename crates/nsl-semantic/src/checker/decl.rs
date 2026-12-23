@@ -157,12 +157,6 @@ impl<'a> TypeChecker<'a> {
             self.current_return_type = Some(*ret.clone());
         }
 
-        // Declare type params
-        for tp in &fn_def.type_params {
-            self.declare_symbol(tp.name, Type::TypeVar(tp.name), tp.span, true, false);
-        }
-        self.check_type_param_bounds(&fn_def.type_params);
-
         // Declare params
         self.declare_params_from_signature(fn_def, &fn_ty);
 
@@ -191,11 +185,6 @@ impl<'a> TypeChecker<'a> {
         let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Block);
         let prev_scope = self.current_scope;
         self.current_scope = scope;
-        for tp in &struct_def.type_params {
-            self.declare_symbol(tp.name, Type::TypeVar(tp.name), tp.span, true, false);
-        }
-        self.check_type_param_bounds(&struct_def.type_params);
-
         let mut fields: Vec<(Symbol, Type)> = Vec::new();
         for field in &struct_def.fields {
             let ty = self.resolve_type(&field.type_ann);
@@ -209,8 +198,6 @@ impl<'a> TypeChecker<'a> {
 
         let struct_ty = Type::Struct {
             name: struct_def.name,
-            type_params: struct_def.type_params.iter().map(|tp| tp.name).collect(),
-            type_args: Vec::new(),
             fields,
         };
         if let Some(info) = self.scopes.lookup_mut(self.current_scope, struct_def.name) {
@@ -224,11 +211,6 @@ impl<'a> TypeChecker<'a> {
         let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Block);
         let prev_scope = self.current_scope;
         self.current_scope = scope;
-        for tp in &enum_def.type_params {
-            self.declare_symbol(tp.name, Type::TypeVar(tp.name), tp.span, true, false);
-        }
-        self.check_type_param_bounds(&enum_def.type_params);
-
         let mut variants: Vec<(Symbol, Vec<Type>)> = Vec::new();
         let mut seen_names: std::collections::HashSet<Symbol> = std::collections::HashSet::new();
         for variant in &enum_def.variants {
@@ -251,8 +233,6 @@ impl<'a> TypeChecker<'a> {
 
         let enum_ty = Type::Enum {
             name: enum_def.name,
-            type_params: enum_def.type_params.iter().map(|tp| tp.name).collect(),
-            type_args: Vec::new(),
             variants: variants.clone(),
         };
         // Each variant is also a name: a value, or a function making one.
@@ -263,7 +243,6 @@ impl<'a> TypeChecker<'a> {
                 Type::Function {
                     params: fields,
                     ret: Box::new(enum_ty.clone()),
-                    effect: Effect::Inferred,
                 }
             };
             self.declare_symbol(name, ty, variant.span, true, false);
@@ -272,104 +251,6 @@ impl<'a> TypeChecker<'a> {
             info.ty = enum_ty;
         } else {
             self.declare_symbol(enum_def.name, enum_ty, enum_def.span, true, false);
-        }
-    }
-
-    fn check_trait_method_def(&mut self, fn_def: &FnDef) {
-        let fn_ty = self.build_fn_type(fn_def);
-
-        if let Some(info) = self.scopes.lookup_mut(self.current_scope, fn_def.name) {
-            info.ty = fn_ty.clone();
-        } else {
-            self.declare_symbol(fn_def.name, fn_ty.clone(), fn_def.span, true, false);
-        }
-
-        let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Function);
-        let prev_scope = self.current_scope;
-        let prev_return = self.current_return_type.take();
-        self.current_scope = scope;
-
-        if let Type::Function { ret, .. } = &fn_ty {
-            self.current_return_type = Some(*ret.clone());
-        }
-
-        for tp in &fn_def.type_params {
-            self.declare_symbol(tp.name, Type::TypeVar(tp.name), tp.span, true, false);
-        }
-        self.check_type_param_bounds(&fn_def.type_params);
-
-        for param in &fn_def.params {
-            let param_ty = param
-                .type_ann
-                .as_ref()
-                .map(|t| self.resolve_type(t))
-                .unwrap_or(Type::Unknown);
-            self.declare_symbol(param.name, param_ty, param.span, false, true);
-            if let Some(default) = &param.default {
-                self.check_expr(default);
-            }
-        }
-
-        // Trait methods don't participate in the module-level effect graph yet,
-        // but their local callee list still needs to stay isolated.
-        let prev_callees = std::mem::take(&mut self.current_callees);
-        for stmt in &fn_def.body.stmts {
-            self.check_stmt(stmt);
-        }
-        self.current_callees = prev_callees;
-
-        self.current_scope = prev_scope;
-        self.current_return_type = prev_return;
-    }
-
-    pub(crate) fn check_trait_def(&mut self, trait_def: &TraitDef) {
-        let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Block);
-        let prev_scope = self.current_scope;
-        self.current_scope = scope;
-
-        for tp in &trait_def.type_params {
-            self.declare_symbol(tp.name, Type::TypeVar(tp.name), tp.span, true, false);
-        }
-        self.check_type_param_bounds(&trait_def.type_params);
-
-        let mut methods: Vec<(Symbol, Type)> = Vec::new();
-        let mut unique_methods: Vec<&FnDef> = Vec::new();
-        let mut seen_names: std::collections::HashSet<Symbol> = std::collections::HashSet::new();
-        for method in &trait_def.methods {
-            if !seen_names.insert(method.name) {
-                self.diagnostics.push(
-                    Diagnostic::error(format!(
-                        "duplicate trait method '{}' in trait '{}'",
-                        self.resolve_name(method.name),
-                        self.resolve_name(trait_def.name),
-                    ))
-                    .with_label(method.span, "duplicate trait method"),
-                );
-                continue;
-            }
-
-            let method_ty = self.build_fn_type(method);
-            self.declare_symbol(method.name, method_ty.clone(), method.span, true, false);
-            methods.push((method.name, method_ty));
-            unique_methods.push(method);
-        }
-
-        for method in unique_methods {
-            self.check_trait_method_def(method);
-        }
-
-        self.current_scope = prev_scope;
-
-        let trait_ty = Type::Trait {
-            name: trait_def.name,
-            type_params: trait_def.type_params.iter().map(|tp| tp.name).collect(),
-            type_args: Vec::new(),
-            methods,
-        };
-        if let Some(info) = self.scopes.lookup_mut(self.current_scope, trait_def.name) {
-            info.ty = trait_ty;
-        } else {
-            self.declare_symbol(trait_def.name, trait_ty, trait_def.span, true, false);
         }
     }
 

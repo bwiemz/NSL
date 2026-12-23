@@ -407,7 +407,6 @@ fn document_file(root: &Path, file: &Path) -> Result<ModuleDoc, String> {
             | StmtKind::Break
             | StmtKind::Continue
             | StmtKind::Return(_)
-            | StmtKind::Yield(_)
             | StmtKind::Assign { .. }
             | StmtKind::Import(_)
             | StmtKind::FromImport(_)
@@ -429,9 +428,7 @@ fn document_file(root: &Path, file: &Path) -> Result<ModuleDoc, String> {
             // renderer about it.
             StmtKind::StructDef(_)
             | StmtKind::EnumDef(_)
-            | StmtKind::TraitDef(_)
             | StmtKind::KernelDef(_)
-            | StmtKind::TokenizerDef(_)
             | StmtKind::DatasetDef(_)
             | StmtKind::DatatypeDef(_)
             | StmtKind::ServeBlock(_) => {
@@ -457,9 +454,7 @@ fn stmt_kind_name(kind: &StmtKind) -> &'static str {
     match kind {
         StmtKind::StructDef(_) => "`struct`",
         StmtKind::EnumDef(_) => "`enum`",
-        StmtKind::TraitDef(_) => "`trait`",
         StmtKind::KernelDef(_) => "`kernel`",
-        StmtKind::TokenizerDef(_) => "`tokenizer`",
         StmtKind::DatasetDef(_) => "`dataset`",
         StmtKind::DatatypeDef(_) => "`datatype`",
         StmtKind::ServeBlock(_) => "`serve`",
@@ -481,8 +476,7 @@ fn render_fn_signature(f: &nsl_ast::decl::FnDef, interner: &Interner) -> String 
         None => String::new(),
     };
     format!(
-        "{}fn {}({}){ret}",
-        if f.is_async { "async " } else { "" },
+        "fn {}({}){ret}",
         sym(interner, f.name),
         params.join(", "),
     )

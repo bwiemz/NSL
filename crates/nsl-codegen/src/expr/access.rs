@@ -99,8 +99,6 @@ impl Compiler<'_> {
         {
             obj_type = Type::Model {
                 name: nsl_ast::Symbol(sym),
-                type_params: Vec::new(),
-                type_args: Vec::new(),
                 fields: Vec::new(),
                 methods: Vec::new(),
             };

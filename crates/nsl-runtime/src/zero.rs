@@ -4094,6 +4094,7 @@ mod tests {
             owns_data: 0, // borrowed
             data_owner: 0,
             slab_managed: 0,
+            traced: 0,
             tape_id: 0,
         };
 
@@ -4122,6 +4123,7 @@ mod tests {
             owns_data: 0,
             data_owner: 0,
             slab_managed: 0,
+            traced: 0,
             tape_id: 0,
         };
 
@@ -4138,6 +4140,7 @@ mod tests {
             owns_data: 0,
             data_owner: 0,
             slab_managed: 0,
+            traced: 0,
             tape_id: 0,
         };
 
@@ -4169,6 +4172,7 @@ mod tests {
             owns_data: 0,
             data_owner: 0,
             slab_managed: 0,
+            traced: 0,
             tape_id: 0,
         }
     }
@@ -4438,6 +4442,7 @@ mod tests {
             owns_data: 1,
             data_owner: 0,
             slab_managed: 0,
+            traced: 0,
             tape_id: 0,
         }
     }

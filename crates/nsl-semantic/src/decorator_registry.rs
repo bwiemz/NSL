@@ -42,14 +42,11 @@ const fn k(name: &'static str, read_by: &'static str) -> KnownDecorator {
     KnownDecorator { name, read_by }
 }
 
-/// Every decorator name the toolchain reads anywhere, from the 2026-08-15
-/// empirical inventory (updated as consumers move): 33 validated in `checker/stmt.rs`, 11 in
-/// `checker/model.rs`, 1 in another semantic module, and 3 read only by
-/// codegen. Names consumed by the parser before a `Decorator` node exists
-/// (`pack`, `unpack`, `backward`, `*_ptx` in datatype blocks; `endpoint` in
-/// serve blocks) are deliberately absent — their namespaces were already
-/// closed at the parse sites. `layout` is deliberately NOT here: it
-/// was never dispatched and is refused (see UNIMPLEMENTED_DECORATORS).
+/// Every decorator name the toolchain reads anywhere, with the file that
+/// reads it. Names the parser consumes before a `Decorator` node exists (`pack`, `unpack` in datatype blocks; `endpoint`
+/// in serve blocks) are absent: their namespaces are closed at the parse
+/// sites. So is `layout`, which nothing ever dispatched and which is refused
+/// (see UNIMPLEMENTED_DECORATORS).
 pub static KNOWN_DECORATORS: &[KnownDecorator] = &[
     // --- validated in nsl-semantic/src/checker/stmt.rs ---
     k("adapter", "crates/nsl-semantic/src/checker/stmt.rs"),
@@ -66,19 +63,13 @@ pub static KNOWN_DECORATORS: &[KnownDecorator] = &[
     k("flash_attention", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("freeze", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("fuse", "crates/nsl-semantic/src/checker/stmt.rs"),
-    k("fuse_graph", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("fused_kl_ce", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("fused_lm_ce", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("gqa", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("inspect", "crates/nsl-semantic/src/checker/stmt.rs"),
-    k("no_fuse", "crates/nsl-semantic/src/checker/stmt.rs"),
-    k("no_trace", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("pca", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("pure", "crates/nsl-semantic/src/checker/stmt.rs"),
-    k("shape_assert", "crates/nsl-semantic/src/checker/stmt.rs"),
-    k("shared", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("test", "crates/nsl-semantic/src/checker/stmt.rs"),
-    k("trace_breakpoint", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("vmap", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("wrga", "crates/nsl-semantic/src/checker/stmt.rs"),
     k("quantize", "crates/nsl-semantic/src/checker/stmt.rs"),
@@ -86,11 +77,8 @@ pub static KNOWN_DECORATORS: &[KnownDecorator] = &[
     k("context_parallel", "crates/nsl-semantic/src/checker/model.rs"),
     k("fp8_compute", "crates/nsl-semantic/src/checker/model.rs"),
     k("moe", "crates/nsl-semantic/src/checker/model.rs"),
-    k("perf_budget", "crates/nsl-semantic/src/checker/model.rs"),
     k("pipeline", "crates/nsl-semantic/src/checker/model.rs"),
-    k("shard", "crates/nsl-semantic/src/checker/model.rs"),
     k("speculative", "crates/nsl-semantic/src/checker/model.rs"),
-    k("target", "crates/nsl-semantic/src/checker/model.rs"),
     // --- validated elsewhere in nsl-semantic ---
     k("export", "crates/nsl-semantic/src/export.rs"),
     // --- read only by nsl-codegen ---
@@ -127,8 +115,7 @@ pub static UNIMPLEMENTED_DECORATORS: &[(&str, &str)] = &[
     (
         "custom_vjp",
         "@custom_vjp appears in the spec's annotation grammar \
-         (spec/03-automatic-differentiation) but is not implemented; use a \
-         `datatype` block's @backward for custom gradients, or remove the \
+         (spec/03-automatic-differentiation) but is not implemented; remove the \
          decorator",
     ),
     (
@@ -192,6 +179,64 @@ pub static UNIMPLEMENTED_DECORATORS: &[(&str, &str)] = &[
         "@fp4_compute is not implemented: no code generation path reads it, \
          so the decorated function ran exactly as if it were absent. Remove \
          the decorator (for FP8 compute use @fp8_compute)",
+    ),
+    // ---- accepted, sometimes validated, and read by nothing ----------
+    (
+        "fuse_graph",
+        "@fuse_graph had no effect: nothing read it, and fusion does not \
+         depend on it. Remove the decorator; to require that a function \
+         fuses, put @fuse on it",
+    ),
+    (
+        "no_fuse",
+        "@no_fuse had no effect: nothing read it, so the binding it marked \
+         was fused like any other. Remove the decorator",
+    ),
+    (
+        "no_trace",
+        "@no_trace had no effect: no generated code turns tracing off. Remove \
+         the decorator",
+    ),
+    (
+        "trace_breakpoint",
+        "@trace_breakpoint had no effect: no trace stopped at the function it \
+         marked. Remove the decorator",
+    ),
+    (
+        "shape_assert",
+        "@shape_assert had no effect: its constraint was never checked, true \
+         or false. Remove the decorator, or write the shape in the tensor's \
+         type, which is checked",
+    ),
+    (
+        "perf_budget",
+        "@perf_budget had no effect: its arguments were checked and no cost \
+         was ever compared with them. Remove the decorator; \
+         `nsl check --perf` prints the cost estimate",
+    ),
+    (
+        "target",
+        "@target had no effect: nothing read it, and cuda is the only GPU \
+         target. Remove the decorator; `nsl build --target` picks the target",
+    ),
+    (
+        "shared",
+        "@shared had no effect: the ownership check treated the tensor it \
+         marked like any other. Remove the decorator",
+    ),
+    (
+        "shard",
+        "@shard had no effect: the layer it marked was never split across \
+         devices. Remove the decorator",
+    ),
+    (
+        "grammar",
+        "@grammar had no effect: nothing constrained the output of the \
+         function it marked. Remove the decorator",
+    ),
+    (
+        "multimodal",
+        "@multimodal had no effect: nothing read it. Remove the decorator",
     ),
     // ---- removed with general sparse tensors (2026-11) ---------------
     (
@@ -322,7 +367,7 @@ pub fn suggest(name: &str) -> Option<&'static str> {
 }
 
 /// Plain Levenshtein, small inputs only (decorator names are short; the
-/// registry is 60 entries — no need for anything cleverer).
+/// registry is a few dozen entries — no need for anything cleverer).
 fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
@@ -360,10 +405,27 @@ mod tests {
         assert!(msg.contains("nsl.nn.gqa"), "{msg}");
     }
 
-    /// Three decorators that were accepted, validated and then read by
+    /// Decorators that were accepted, some validated, and then read by
     /// nothing. Each now says so.
     #[test]
     fn accepted_and_ignored_decorators_are_refused() {
+        for name in [
+            "fuse_graph",
+            "no_fuse",
+            "no_trace",
+            "trace_breakpoint",
+            "shape_assert",
+            "perf_budget",
+            "target",
+            "shared",
+            "shard",
+            "grammar",
+            "multimodal",
+        ] {
+            assert!(find(name).is_none(), "@{name} must not be a known decorator");
+            let msg = unimplemented_refusal(name).unwrap_or_else(|| panic!("@{name} must get a typed refusal"));
+            assert!(msg.contains(&format!("@{name} had no effect")) && msg.contains("Remove the decorator"), "{msg}");
+        }
         for (name, needle) in [
             ("kv_compress", "no compressed"),
             ("sparse", "stayed fully dense"),

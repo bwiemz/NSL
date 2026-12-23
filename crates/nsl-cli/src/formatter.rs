@@ -169,8 +169,8 @@ fn lex(input: &str) -> Result<(Vec<Token>, Interner), String> {
 /// The spaced operators are `+ - * / // < > == != <= >= += -= *= /= |> ->`
 /// and `=`. A `-` or `*` with no operand before it (`-1`, `*rest`) is unary
 /// and left as written, as are `**`, `<`/`>` that open and close a generic
-/// argument list (`Tensor<[4], f32>`, recognised by a capitalised or
-/// just-declared name glued to the `<`), and `=` inside brackets (`f(x=1)`,
+/// argument list (`Tensor<[4], f32>`, recognised by a capitalised name,
+/// `list` or `dict` glued to the `<`), and `=` inside brackets (`f(x=1)`,
 /// `fn f(x: int=1)`), where both spellings are common. No space is ever
 /// inserted directly inside a bracket. Anything that is not the gap between
 /// two tokens on one line is copied verbatim.
@@ -180,7 +180,6 @@ fn normalize_operators(input: &str) -> Result<String, String> {
     let mut out = String::with_capacity(input.len() + 16);
     let mut copied = 0usize; // bytes of `input` already in `out`
     let mut prev: Option<&Token> = None; // last token on this line, if any
-    let mut prev2: Option<&Token> = None; // the one before it
     let mut prev_spaced = false; // was `prev` a spaced operator?
     let mut fstring_depth = 0u32;
     let mut generic_depth = 0u32;
@@ -192,14 +191,12 @@ fn normalize_operators(input: &str) -> Result<String, String> {
         match tok.kind {
             TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent | TokenKind::Eof => {
                 prev = None;
-                prev2 = None;
                 prev_spaced = false;
                 generic_depth = 0;
                 continue;
             }
             TokenKind::DocComment(_) => {
                 prev = None;
-                prev2 = None;
                 prev_spaced = false;
                 continue;
             }
@@ -230,24 +227,15 @@ fn normalize_operators(input: &str) -> Result<String, String> {
         // that text's span, so its start precedes `prev`'s end.
         let gap = prev.and_then(|p| input.get(p.span.end.0 as usize..start));
 
-        // `Tensor<...>` / `fn first<T>(...)`: a `<` glued to a capitalised
-        // name, or to the name being declared, opens a generic list; its
-        // angle brackets are not comparisons.
+        // A `<` glued to a type name opens its arguments; those angle
+        // brackets are not comparisons.
         let opens_generic = tok.kind == TokenKind::Lt
             && gap == Some("")
             && prev.is_some_and(|p| match &p.kind {
-                TokenKind::Ident(sym) => {
-                    let declared = prev2.is_some_and(|q| {
-                        matches!(
-                            q.kind,
-                            TokenKind::Fn | TokenKind::Struct | TokenKind::Enum | TokenKind::Trait
-                        )
-                    });
-                    declared
-                        || interner
-                            .resolve(*sym)
-                            .is_some_and(|name| name.starts_with(|c: char| c.is_ascii_uppercase()))
-                }
+                TokenKind::Ident(sym) => interner.resolve(*sym).is_some_and(|name| {
+                    matches!(name, "list" | "dict" | "npu")
+                        || name.starts_with(|c: char| c.is_ascii_uppercase())
+                }),
                 _ => false,
             });
         let in_generic = generic_depth > 0 || opens_generic;
@@ -301,7 +289,6 @@ fn normalize_operators(input: &str) -> Result<String, String> {
             _ => out.push_str(&input[copied..end]),
         }
         copied = end;
-        prev2 = prev;
         prev = Some(tok);
         prev_spaced = spaced;
     }
@@ -645,8 +632,8 @@ mod tests {
         assert_eq!(normalize_operators(input).unwrap(), input);
         let bound = "fn g(q: Tensor<[SeqLen < 4096, 64], f32>) -> int:\n    return 1\n";
         assert_eq!(normalize_operators(bound).unwrap(), bound);
-        let declared = "fn first<T>(xs: List<T>) -> T:\n    return xs[0]\n";
-        assert_eq!(normalize_operators(declared).unwrap(), declared);
+        let lists = "fn f(xs: list<int>, d: dict<str, list<int>>) -> list<int>:\n    return xs\n";
+        assert_eq!(normalize_operators(lists).unwrap(), lists);
         // A comparison against a capitalised name is still spaced when it
         // is written with a space...
         assert_eq!(

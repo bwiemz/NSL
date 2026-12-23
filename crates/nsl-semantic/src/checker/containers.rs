@@ -219,8 +219,6 @@ impl TypeChecker<'_> {
             Some(ty @ Type::Model { .. }) => ty,
             _ => Type::Model {
                 name,
-                type_params: Vec::new(),
-                type_args: Vec::new(),
                 fields: Vec::new(),
                 methods: Vec::new(),
             },
@@ -370,7 +368,6 @@ impl TypeChecker<'_> {
         let wanted = Type::Function {
             params: vec![elem.clone()],
             ret: Box::new(Type::Unknown),
-            effect: Effect::Inferred,
         };
         let function_ty = self.check_expr_as(&function.value, Some(&wanted));
         if let Type::Function { params, .. } = &function_ty {

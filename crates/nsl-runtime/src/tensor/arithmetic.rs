@@ -148,11 +148,7 @@ pub extern "C" fn nsl_tensor_add(a: i64, b: i64, flags: u8) -> i64 {
         autodiff::maybe_record(autodiff::TapeOp::Add { a, b, out: result, a_shape, b_shape });
     }
     #[cfg(feature = "interop")]
-    if crate::trace::is_tracing() {
-        let rt = NslTensor::from_ptr(result);
-        let shape: Vec<i64> = (0..rt.ndim as usize).map(|d| unsafe { *rt.shape.add(d) }).collect();
-        crate::trace::record_op(crate::trace::OpType::Add, vec![a, b], result, shape, rt.dtype, vec![]);
-    }
+    crate::trace::record(crate::trace::OpType::Add, &[a, b], result, vec![]);
     // FBIP-3: out-of-place fallback — honor caller relinquish flags.
     if relinq_a {
         nsl_tensor_free(a);
@@ -256,11 +252,7 @@ pub extern "C" fn nsl_tensor_sub(a: i64, b: i64, flags: u8) -> i64 {
         autodiff::maybe_record(autodiff::TapeOp::Sub { a, b, out: result, a_shape, b_shape });
     }
     #[cfg(feature = "interop")]
-    if crate::trace::is_tracing() {
-        let rt = NslTensor::from_ptr(result);
-        let shape: Vec<i64> = (0..rt.ndim as usize).map(|d| unsafe { *rt.shape.add(d) }).collect();
-        crate::trace::record_op(crate::trace::OpType::Sub, vec![a, b], result, shape, rt.dtype, vec![]);
-    }
+    crate::trace::record(crate::trace::OpType::Sub, &[a, b], result, vec![]);
     // FBIP-3: out-of-place fallback — honor caller relinquish flags.
     if relinq_a { nsl_tensor_free(a); }
     if relinq_b { nsl_tensor_free(b_orig); }
@@ -373,11 +365,7 @@ pub extern "C" fn nsl_tensor_mul(a: i64, b: i64, flags: u8) -> i64 {
         });
     }
     #[cfg(feature = "interop")]
-    if crate::trace::is_tracing() {
-        let rt = NslTensor::from_ptr(result);
-        let shape: Vec<i64> = (0..rt.ndim as usize).map(|d| unsafe { *rt.shape.add(d) }).collect();
-        crate::trace::record_op(crate::trace::OpType::Mul, vec![a, b], result, shape, rt.dtype, vec![]);
-    }
+    crate::trace::record(crate::trace::OpType::Mul, &[a, b], result, vec![]);
     // FBIP-3: out-of-place fallback — honor caller relinquish flags.
     if relinq_a { nsl_tensor_free(a); }
     if relinq_b { nsl_tensor_free(b_orig); }
@@ -489,11 +477,7 @@ pub extern "C" fn nsl_tensor_div(a: i64, b: i64, flags: u8) -> i64 {
         });
     }
     #[cfg(feature = "interop")]
-    if crate::trace::is_tracing() {
-        let rt = NslTensor::from_ptr(result);
-        let shape: Vec<i64> = (0..rt.ndim as usize).map(|d| unsafe { *rt.shape.add(d) }).collect();
-        crate::trace::record_op(crate::trace::OpType::Div, vec![a, b], result, shape, rt.dtype, vec![]);
-    }
+    crate::trace::record(crate::trace::OpType::Div, &[a, b], result, vec![]);
     // FBIP-3: out-of-place fallback — honor caller relinquish flags.
     if relinq_a { nsl_tensor_free(a); }
     if relinq_b { nsl_tensor_free(b_orig); }
@@ -574,11 +558,7 @@ pub extern "C" fn nsl_tensor_neg(a_ptr: i64) -> i64 {
         autodiff::maybe_record(autodiff::TapeOp::Neg { a: a_ptr, out: result });
     }
     #[cfg(feature = "interop")]
-    if crate::trace::is_tracing() {
-        let rt = NslTensor::from_ptr(result);
-        let shape: Vec<i64> = (0..rt.ndim as usize).map(|d| unsafe { *rt.shape.add(d) }).collect();
-        crate::trace::record_op(crate::trace::OpType::Neg, vec![a_ptr], result, shape, rt.dtype, vec![]);
-    }
+    crate::trace::record(crate::trace::OpType::Neg, &[a_ptr], result, vec![]);
     result
 }
 
@@ -711,6 +691,8 @@ pub extern "C" fn nsl_tensor_add_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
     if autodiff::is_recording() {
         autodiff::maybe_record(autodiff::TapeOp::AddScalar { a: a_ptr, out: result });
     }
+    #[cfg(feature = "interop")]
+    crate::trace::record_scalar(crate::trace::OpType::Add, a_ptr, s, result);
     if relinq_a { nsl_tensor_free(a_ptr); }
     result
 }
@@ -838,6 +820,8 @@ pub extern "C" fn nsl_tensor_mul_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
             out: result,
         });
     }
+    #[cfg(feature = "interop")]
+    crate::trace::record_scalar(crate::trace::OpType::Mul, a_ptr, s, result);
     if relinq_a { nsl_tensor_free(a_ptr); }
     result
 }
@@ -1636,11 +1620,7 @@ pub extern "C" fn nsl_tensor_matmul(a_ptr: i64, b_ptr: i64, flags: u8) -> i64 {
         });
     }
     #[cfg(feature = "interop")]
-    if crate::trace::is_tracing() {
-        let rt = NslTensor::from_ptr(result);
-        let shape: Vec<i64> = (0..rt.ndim as usize).map(|d| unsafe { *rt.shape.add(d) }).collect();
-        crate::trace::record_op(crate::trace::OpType::MatMul, vec![a_ptr, b_ptr], result, shape, rt.dtype, vec![]);
-    }
+    crate::trace::record(crate::trace::OpType::MatMul, &[a_ptr, b_ptr], result, vec![]);
     // FBIP-3: CPU matmul always allocates fresh output; honor relinquish flags.
     if relinq_a { nsl_tensor_free(a_ptr); }
     if relinq_b { nsl_tensor_free(b_orig); }

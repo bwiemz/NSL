@@ -11,8 +11,6 @@ Module {
             kind: FnDef(
                 FnDef {
                     name: `add`,
-                    type_params: [],
-                    effect_params: [],
                     params: [
                         Param {
                             name: `a`,
@@ -45,7 +43,6 @@ Module {
                             span: 3:27-3:30,
                         },
                     ),
-                    return_effect: None,
                     body: Block {
                         stmts: [
                             Stmt {
@@ -72,7 +69,6 @@ Module {
                         ],
                         span: 4:5-6:1,
                     },
-                    is_async: false,
                     span: 3:1-6:1,
                 },
             ),
@@ -82,8 +78,6 @@ Module {
             kind: FnDef(
                 FnDef {
                     name: `sigmoid`,
-                    type_params: [],
-                    effect_params: [],
                     params: [
                         Param {
                             name: `x`,
@@ -99,7 +93,6 @@ Module {
                         },
                     ],
                     return_type: None,
-                    return_effect: None,
                     body: Block {
                         stmts: [
                             Stmt {
@@ -164,7 +157,6 @@ Module {
                         ],
                         span: 7:5-9:1,
                     },
-                    is_async: false,
                     span: 6:1-9:1,
                 },
             ),
@@ -173,114 +165,56 @@ Module {
         Stmt {
             kind: FnDef(
                 FnDef {
-                    name: `identity`,
-                    type_params: [
-                        TypeParam {
-                            name: `T`,
-                            bounds: [],
-                            span: 9:13-9:14,
-                        },
-                    ],
-                    effect_params: [],
-                    params: [
-                        Param {
-                            name: `value`,
-                            type_ann: Some(
-                                TypeExpr {
-                                    kind: Named(`T`),
-                                    span: 9:23-9:24,
-                                },
-                            ),
-                            default: None,
-                            is_variadic: false,
-                            span: 9:16-9:24,
-                        },
-                    ],
-                    return_type: Some(
-                        TypeExpr {
-                            kind: Named(`T`),
-                            span: 9:29-9:30,
-                        },
-                    ),
-                    return_effect: None,
-                    body: Block {
-                        stmts: [
-                            Stmt {
-                                kind: Return(
-                                    Some(
-                                        Expr {
-                                            kind: Ident(`value`),
-                                            span: 10:12-10:17,
-                                        },
-                                    ),
-                                ),
-                                span: 10:5-10:17,
-                            },
-                        ],
-                        span: 10:5-12:1,
-                    },
-                    is_async: false,
-                    span: 9:1-12:1,
-                },
-            ),
-            span: 9:1-12:1,
-        },
-        Stmt {
-            kind: FnDef(
-                FnDef {
                     name: `make`,
-                    type_params: [],
-                    effect_params: [],
                     params: [
                         Param {
                             name: `in_features`,
                             type_ann: Some(
                                 TypeExpr {
                                     kind: Named(`int`),
-                                    span: 12:22-12:25,
+                                    span: 9:22-9:25,
                                 },
                             ),
                             default: None,
                             is_variadic: false,
-                            span: 12:9-12:25,
+                            span: 9:9-9:25,
                         },
                         Param {
                             name: `out_features`,
                             type_ann: Some(
                                 TypeExpr {
                                     kind: Named(`int`),
-                                    span: 12:41-12:44,
+                                    span: 9:41-9:44,
                                 },
                             ),
                             default: None,
                             is_variadic: false,
-                            span: 12:27-12:44,
+                            span: 9:27-9:44,
                         },
                         Param {
                             name: `bias`,
                             type_ann: Some(
                                 TypeExpr {
                                     kind: Named(`bool`),
-                                    span: 12:52-12:56,
+                                    span: 9:52-9:56,
                                 },
                             ),
                             default: Some(
                                 Expr {
                                     kind: BoolLiteral(true),
-                                    span: 12:59-12:63,
+                                    span: 9:59-9:63,
                                 },
                             ),
                             is_variadic: false,
-                            span: 12:46-12:63,
+                            span: 9:46-9:63,
                         },
                     ],
                     return_type: Some(
                         TypeExpr {
                             kind: Named(`Linear`),
-                            span: 12:68-12:74,
+                            span: 9:68-9:74,
                         },
                     ),
-                    return_effect: None,
                     body: Block {
                         stmts: [
                             Stmt {
@@ -290,106 +224,99 @@ Module {
                                             kind: Call {
                                                 callee: Expr {
                                                     kind: Ident(`Linear`),
-                                                    span: 13:12-13:18,
+                                                    span: 10:12-10:18,
                                                 },
                                                 args: [
                                                     Arg {
                                                         name: None,
                                                         value: Expr {
                                                             kind: Ident(`in_features`),
-                                                            span: 13:19-13:30,
+                                                            span: 10:19-10:30,
                                                         },
-                                                        span: 13:19-13:30,
+                                                        span: 10:19-10:30,
                                                     },
                                                     Arg {
                                                         name: None,
                                                         value: Expr {
                                                             kind: Ident(`out_features`),
-                                                            span: 13:32-13:44,
+                                                            span: 10:32-10:44,
                                                         },
-                                                        span: 13:32-13:44,
+                                                        span: 10:32-10:44,
                                                     },
                                                     Arg {
                                                         name: Some(`bias`),
                                                         value: Expr {
                                                             kind: Ident(`bias`),
-                                                            span: 13:51-13:55,
+                                                            span: 10:51-10:55,
                                                         },
-                                                        span: 13:46-13:55,
+                                                        span: 10:46-10:55,
                                                     },
                                                 ],
                                             },
-                                            span: 13:12-13:56,
+                                            span: 10:12-10:56,
                                         },
                                     ),
                                 ),
-                                span: 13:5-13:56,
+                                span: 10:5-10:56,
                             },
                         ],
-                        span: 13:5-15:1,
+                        span: 10:5-12:1,
                     },
-                    is_async: false,
-                    span: 12:1-15:1,
+                    span: 9:1-12:1,
                 },
             ),
-            span: 12:1-15:1,
+            span: 9:1-12:1,
         },
         Stmt {
             kind: FnDef(
                 FnDef {
                     name: `outer`,
-                    type_params: [],
-                    effect_params: [],
                     params: [
                         Param {
                             name: `x`,
                             type_ann: Some(
                                 TypeExpr {
                                     kind: Named(`int`),
-                                    span: 15:17-15:20,
+                                    span: 12:13-12:16,
                                 },
                             ),
                             default: None,
                             is_variadic: false,
-                            span: 15:14-15:20,
+                            span: 12:10-12:16,
                         },
                     ],
                     return_type: Some(
                         TypeExpr {
                             kind: Named(`int`),
-                            span: 15:25-15:28,
+                            span: 12:21-12:24,
                         },
                     ),
-                    return_effect: None,
                     body: Block {
                         stmts: [
                             Stmt {
                                 kind: FnDef(
                                     FnDef {
                                         name: `inner`,
-                                        type_params: [],
-                                        effect_params: [],
                                         params: [
                                             Param {
                                                 name: `y`,
                                                 type_ann: Some(
                                                     TypeExpr {
                                                         kind: Named(`int`),
-                                                        span: 16:17-16:20,
+                                                        span: 13:17-13:20,
                                                     },
                                                 ),
                                                 default: None,
                                                 is_variadic: false,
-                                                span: 16:14-16:20,
+                                                span: 13:14-13:20,
                                             },
                                         ],
                                         return_type: Some(
                                             TypeExpr {
                                                 kind: Named(`int`),
-                                                span: 16:25-16:28,
+                                                span: 13:25-13:28,
                                             },
                                         ),
-                                        return_effect: None,
                                         body: Block {
                                             stmts: [
                                                 Stmt {
@@ -399,28 +326,27 @@ Module {
                                                                 kind: BinaryOp {
                                                                     left: Expr {
                                                                         kind: Ident(`y`),
-                                                                        span: 17:16-17:17,
+                                                                        span: 14:16-14:17,
                                                                     },
                                                                     op: Mul,
                                                                     right: Expr {
                                                                         kind: IntLiteral(2),
-                                                                        span: 17:20-17:21,
+                                                                        span: 14:20-14:21,
                                                                     },
                                                                 },
-                                                                span: 17:16-17:21,
+                                                                span: 14:16-14:21,
                                                             },
                                                         ),
                                                     ),
-                                                    span: 17:9-17:21,
+                                                    span: 14:9-14:21,
                                                 },
                                             ],
-                                            span: 17:9-18:5,
+                                            span: 14:9-15:5,
                                         },
-                                        is_async: false,
-                                        span: 16:5-18:5,
+                                        span: 13:5-15:5,
                                     },
                                 ),
-                                span: 16:5-18:5,
+                                span: 13:5-15:5,
                             },
                             Stmt {
                                 kind: Return(
@@ -429,33 +355,32 @@ Module {
                                             kind: Call {
                                                 callee: Expr {
                                                     kind: Ident(`inner`),
-                                                    span: 18:12-18:17,
+                                                    span: 15:12-15:17,
                                                 },
                                                 args: [
                                                     Arg {
                                                         name: None,
                                                         value: Expr {
                                                             kind: Ident(`x`),
-                                                            span: 18:18-18:19,
+                                                            span: 15:18-15:19,
                                                         },
-                                                        span: 18:18-18:19,
+                                                        span: 15:18-15:19,
                                                     },
                                                 ],
                                             },
-                                            span: 18:12-18:20,
+                                            span: 15:12-15:20,
                                         },
                                     ),
                                 ),
-                                span: 18:5-18:20,
+                                span: 15:5-15:20,
                             },
                         ],
-                        span: 16:5-20:1,
+                        span: 13:5-17:1,
                     },
-                    is_async: false,
-                    span: 15:5-20:1,
+                    span: 12:1-17:1,
                 },
             ),
-            span: 15:5-20:1,
+            span: 12:1-17:1,
         },
         Stmt {
             kind: Decorated {
@@ -465,15 +390,13 @@ Module {
                             `export`,
                         ],
                         args: None,
-                        span: 20:1-20:8,
+                        span: 17:1-17:8,
                     },
                 ],
                 stmt: Stmt {
                     kind: FnDef(
                         FnDef {
                             name: `exported`,
-                            type_params: [],
-                            effect_params: [],
                             params: [
                                 Param {
                                     name: `a`,
@@ -486,12 +409,12 @@ Module {
                                                 dtype: `f32`,
                                                 device: None,
                                             },
-                                            span: 21:16-21:32,
+                                            span: 18:16-18:32,
                                         },
                                     ),
                                     default: None,
                                     is_variadic: false,
-                                    span: 21:13-21:32,
+                                    span: 18:13-18:32,
                                 },
                             ],
                             return_type: Some(
@@ -503,10 +426,9 @@ Module {
                                         dtype: `f32`,
                                         device: None,
                                     },
-                                    span: 21:37-21:53,
+                                    span: 18:37-18:53,
                                 },
                             ),
-                            return_effect: None,
                             body: Block {
                                 stmts: [
                                     Stmt {
@@ -514,30 +436,29 @@ Module {
                                             Some(
                                                 Expr {
                                                     kind: Ident(`a`),
-                                                    span: 22:12-22:13,
+                                                    span: 19:12-19:13,
                                                 },
                                             ),
                                         ),
-                                        span: 22:5-22:13,
+                                        span: 19:5-19:13,
                                     },
                                 ],
-                                span: 22:5-24:1,
+                                span: 19:5-21:1,
                             },
-                            is_async: false,
-                            span: 21:1-24:1,
+                            span: 18:1-21:1,
                         },
                     ),
-                    span: 21:1-24:1,
+                    span: 18:1-21:1,
                 },
             },
-            span: 20:1-24:1,
+            span: 17:1-21:1,
         },
         Stmt {
             kind: VarDecl {
                 is_const: false,
                 pattern: Pattern {
                     kind: Ident(`double`),
-                    span: 24:5-24:11,
+                    span: 21:5-21:11,
                 },
                 type_ann: None,
                 value: Some(
@@ -547,36 +468,36 @@ Module {
                                 LambdaParam {
                                     name: `x`,
                                     type_ann: None,
-                                    span: 24:15-24:16,
+                                    span: 21:15-21:16,
                                 },
                             ],
                             body: Expr {
                                 kind: BinaryOp {
                                     left: Expr {
                                         kind: Ident(`x`),
-                                        span: 24:18-24:19,
+                                        span: 21:18-21:19,
                                     },
                                     op: Mul,
                                     right: Expr {
                                         kind: IntLiteral(2),
-                                        span: 24:22-24:23,
+                                        span: 21:22-21:23,
                                     },
                                 },
-                                span: 24:18-24:23,
+                                span: 21:18-21:23,
                             },
                         },
-                        span: 24:14-24:23,
+                        span: 21:14-21:23,
                     },
                 ),
             },
-            span: 24:1-24:23,
+            span: 21:1-21:23,
         },
         Stmt {
             kind: VarDecl {
                 is_const: false,
                 pattern: Pattern {
                     kind: Ident(`add2`),
-                    span: 25:5-25:9,
+                    span: 22:5-22:9,
                 },
                 type_ann: None,
                 value: Some(
@@ -586,41 +507,41 @@ Module {
                                 LambdaParam {
                                     name: `a`,
                                     type_ann: None,
-                                    span: 25:13-25:14,
+                                    span: 22:13-22:14,
                                 },
                                 LambdaParam {
                                     name: `b`,
                                     type_ann: None,
-                                    span: 25:16-25:17,
+                                    span: 22:16-22:17,
                                 },
                             ],
                             body: Expr {
                                 kind: BinaryOp {
                                     left: Expr {
                                         kind: Ident(`a`),
-                                        span: 25:19-25:20,
+                                        span: 22:19-22:20,
                                     },
                                     op: Add,
                                     right: Expr {
                                         kind: Ident(`b`),
-                                        span: 25:23-25:24,
+                                        span: 22:23-22:24,
                                     },
                                 },
-                                span: 25:19-25:24,
+                                span: 22:19-22:24,
                             },
                         },
-                        span: 25:12-25:24,
+                        span: 22:12-22:24,
                     },
                 ),
             },
-            span: 25:1-25:24,
+            span: 22:1-22:24,
         },
         Stmt {
             kind: VarDecl {
                 is_const: false,
                 pattern: Pattern {
                     kind: Ident(`typed`),
-                    span: 26:5-26:10,
+                    span: 23:5-23:10,
                 },
                 type_ann: None,
                 value: Some(
@@ -632,44 +553,44 @@ Module {
                                     type_ann: Some(
                                         TypeExpr {
                                             kind: Named(`int`),
-                                            span: 26:17-26:20,
+                                            span: 23:17-23:20,
                                         },
                                     ),
-                                    span: 26:14-26:15,
+                                    span: 23:14-23:15,
                                 },
                                 LambdaParam {
                                     name: `y`,
                                     type_ann: None,
-                                    span: 26:22-26:23,
+                                    span: 23:22-23:23,
                                 },
                             ],
                             body: Expr {
                                 kind: BinaryOp {
                                     left: Expr {
                                         kind: Ident(`x`),
-                                        span: 26:25-26:26,
+                                        span: 23:25-23:26,
                                     },
                                     op: Add,
                                     right: Expr {
                                         kind: Ident(`y`),
-                                        span: 26:29-26:30,
+                                        span: 23:29-23:30,
                                     },
                                 },
-                                span: 26:25-26:30,
+                                span: 23:25-23:30,
                             },
                         },
-                        span: 26:13-26:30,
+                        span: 23:13-23:30,
                     },
                 ),
             },
-            span: 26:1-26:30,
+            span: 23:1-23:30,
         },
         Stmt {
             kind: VarDecl {
                 is_const: false,
                 pattern: Pattern {
                     kind: Ident(`total`),
-                    span: 27:5-27:10,
+                    span: 24:5-24:10,
                 },
                 type_ann: None,
                 value: Some(
@@ -679,11 +600,11 @@ Module {
                                 kind: MemberAccess {
                                     object: Expr {
                                         kind: Ident(`losses`),
-                                        span: 27:13-27:19,
+                                        span: 24:13-24:19,
                                     },
                                     member: `reduce`,
                                 },
-                                span: 27:13-27:26,
+                                span: 24:13-24:26,
                             },
                             args: [
                                 Arg {
@@ -694,49 +615,49 @@ Module {
                                                 LambdaParam {
                                                     name: `acc`,
                                                     type_ann: None,
-                                                    span: 27:28-27:31,
+                                                    span: 24:28-24:31,
                                                 },
                                                 LambdaParam {
                                                     name: `x`,
                                                     type_ann: None,
-                                                    span: 27:33-27:34,
+                                                    span: 24:33-24:34,
                                                 },
                                             ],
                                             body: Expr {
                                                 kind: BinaryOp {
                                                     left: Expr {
                                                         kind: Ident(`acc`),
-                                                        span: 27:36-27:39,
+                                                        span: 24:36-24:39,
                                                     },
                                                     op: Add,
                                                     right: Expr {
                                                         kind: Ident(`x`),
-                                                        span: 27:42-27:43,
+                                                        span: 24:42-24:43,
                                                     },
                                                 },
-                                                span: 27:36-27:43,
+                                                span: 24:36-24:43,
                                             },
                                         },
-                                        span: 27:27-27:43,
+                                        span: 24:27-24:43,
                                     },
-                                    span: 27:27-27:43,
+                                    span: 24:27-24:43,
                                 },
                                 Arg {
                                     name: None,
                                     value: Expr {
                                         kind: FloatLiteral(0.0),
-                                        span: 27:45-27:48,
+                                        span: 24:45-24:48,
                                     },
-                                    span: 27:45-27:48,
+                                    span: 24:45-24:48,
                                 },
                             ],
                         },
-                        span: 27:13-27:49,
+                        span: 24:13-24:49,
                     },
                 ),
             },
-            span: 27:1-27:49,
+            span: 24:1-24:49,
         },
     ],
-    span: 3:1-27:49,
+    span: 3:1-24:49,
 }

@@ -9,7 +9,7 @@
 //! still say which statement a line became.
 
 use nsl_ast::Symbol;
-use nsl_ast::decl::{Decorator, EffectExpr, FnDef, ImportItems, ModelMember, Param, TypeParam};
+use nsl_ast::decl::{Decorator, FnDef, ImportItems, ModelMember, Param};
 use nsl_ast::expr::{Arg, Expr, ExprKind, FStringPart, MatchArm, SubscriptKind};
 use nsl_ast::operator::{AssignOp, BinOp, UnaryOp};
 use nsl_ast::pattern::{Pattern, PatternKind};
@@ -211,11 +211,6 @@ impl Printer<'_> {
                     self.expr(else_expr),
                 ],
             ),
-            ExprKind::MatchExpr { subject, arms } => {
-                let mut parts = vec![self.expr(subject)];
-                parts.extend(arms.iter().map(|a| self.arm(a)));
-                node("matchexpr", &parts)
-            }
             ExprKind::Range {
                 start,
                 end,
@@ -228,7 +223,6 @@ impl Printer<'_> {
                 ],
             ),
             ExprKind::Paren(inner) => node("paren", &[self.expr(inner)]),
-            ExprKind::Await(inner) => node("await", &[self.expr(inner)]),
             ExprKind::Error => "<error>".to_string(),
         }
     }
@@ -269,35 +263,16 @@ impl Printer<'_> {
             PatternKind::Literal(e) => node("lit", &[self.expr(e)]),
             PatternKind::Tuple(ps) => node("ptuple", &[join(ps, |p| self.pat(p))]),
             PatternKind::List(ps) => format!("[{}]", join(ps, |p| self.pat(p))),
-            PatternKind::Struct { fields, rest } => {
-                let mut parts: Vec<String> = fields
-                    .iter()
-                    .map(|f| match &f.pattern {
-                        Some(p) => format!("{}:{}", self.sym(f.name), self.pat(p)),
-                        None => self.sym(f.name),
-                    })
-                    .collect();
-                if let Some(r) = rest {
-                    parts.push(format!("..{}", self.sym(*r)));
-                }
-                node("pstruct", &parts)
-            }
             PatternKind::Constructor { path, args } => {
                 let mut parts = vec![self.path(path)];
                 parts.extend(args.iter().map(|p| self.pat(p)));
                 node("ctor", &parts)
             }
             PatternKind::Or(ps) => node("or", &[join(ps, |p| self.pat(p))]),
-            PatternKind::Guarded { pattern, guard } => {
-                node("guard", &[self.pat(pattern), self.expr(guard)])
-            }
             PatternKind::Rest(name) => match name {
                 Some(n) => format!("..{}", self.sym(*n)),
                 None => "..".to_string(),
             },
-            PatternKind::Typed { pattern, type_ann } => {
-                node("typed", &[self.pat(pattern), self.ty(type_ann)])
-            }
         }
     }
 
@@ -326,18 +301,10 @@ impl Printer<'_> {
             TypeExprKind::Buffer { shape, dtype } => {
                 node("Buffer", &[self.dims(shape), self.sym(*dtype)])
             }
-            TypeExprKind::Function {
-                params,
-                ret,
-                effect,
-            } => {
-                let mut parts = vec![format!("({})", join(params, |t| self.ty(t))), self.ty(ret)];
-                if let Some(e) = effect {
-                    parts.push(node("effect", &[self.effect(e)]));
-                }
-                node("fn", &parts)
-            }
-            TypeExprKind::Union(ts) => node("union", &[join(ts, |t| self.ty(t))]),
+            TypeExprKind::Function { params, ret } => node(
+                "fn",
+                &[format!("({})", join(params, |t| self.ty(t))), self.ty(ret)],
+            ),
             TypeExprKind::Tuple(ts) => node("ttuple", &[join(ts, |t| self.ty(t))]),
             TypeExprKind::Wildcard => "_".to_string(),
             TypeExprKind::FixedArray { element_type, size } => {
@@ -377,32 +344,10 @@ impl Printer<'_> {
         }
     }
 
-    fn effect(&self, e: &EffectExpr) -> String {
-        match e {
-            EffectExpr::Var(s) => format!("var:{}", self.sym(*s)),
-            EffectExpr::Named(s) => self.sym(*s),
-            EffectExpr::Union(es) => node("union", &[join(es, |e| self.effect(e))]),
-        }
-    }
-
     // ---- statements -----------------------------------------------------
 
     fn block(&self, b: &Block) -> String {
         node("do", &[join(&b.stmts, |s| self.stmt(s))])
-    }
-
-    fn type_params(&self, tps: &[TypeParam]) -> String {
-        if tps.is_empty() {
-            return String::new();
-        }
-        let one = |tp: &TypeParam| {
-            if tp.bounds.is_empty() {
-                self.sym(tp.name)
-            } else {
-                format!("{}:{}", self.sym(tp.name), join(&tp.bounds, |t| self.ty(t)))
-            }
-        };
-        format!("<{}>", join(tps, one))
     }
 
     fn param(&self, p: &Param) -> String {
@@ -423,20 +368,12 @@ impl Printer<'_> {
     }
 
     fn fn_def(&self, f: &FnDef) -> String {
-        let mut parts = vec![format!(
-            "{}{}",
+        let mut parts = vec![
             self.sym(f.name),
-            self.type_params(&f.type_params)
-        )];
-        if f.is_async {
-            parts.push("async".to_string());
-        }
-        parts.push(format!("({})", join(&f.params, |p| self.param(p))));
+            format!("({})", join(&f.params, |p| self.param(p))),
+        ];
         if let Some(r) = &f.return_type {
             parts.push(format!("-> {}", self.ty(r)));
-        }
-        if let Some(e) = &f.return_effect {
-            parts.push(node("effect", &[self.effect(e)]));
         }
         parts.push(self.block(&f.body));
         node("fn", &parts)
@@ -470,7 +407,7 @@ impl Printer<'_> {
             StmtKind::FnDef(f) => self.fn_def(f),
             StmtKind::ModelDef(m) => {
                 let mut parts = vec![
-                    format!("{}{}", self.sym(m.name), self.type_params(&m.type_params)),
+                    self.sym(m.name),
                     format!("({})", join(&m.params, |p| self.param(p))),
                 ];
                 for member in &m.members {
@@ -505,11 +442,7 @@ impl Printer<'_> {
                 node("model", &parts)
             }
             StmtKind::StructDef(d) => {
-                let mut parts = vec![format!(
-                    "{}{}",
-                    self.sym(d.name),
-                    self.type_params(&d.type_params)
-                )];
+                let mut parts = vec![self.sym(d.name)];
                 parts.extend(d.fields.iter().map(|f| {
                     let mut s = format!("{}:{}", self.sym(f.name), self.ty(&f.type_ann));
                     if let Some(v) = &f.default {
@@ -521,11 +454,7 @@ impl Printer<'_> {
                 node("struct", &parts)
             }
             StmtKind::EnumDef(d) => {
-                let mut parts = vec![format!(
-                    "{}{}",
-                    self.sym(d.name),
-                    self.type_params(&d.type_params)
-                )];
+                let mut parts = vec![self.sym(d.name)];
                 parts.extend(d.variants.iter().map(|v| {
                     let mut s = self.sym(v.name);
                     if !v.fields.is_empty() {
@@ -538,15 +467,6 @@ impl Printer<'_> {
                     s
                 }));
                 node("enum", &parts)
-            }
-            StmtKind::TraitDef(d) => {
-                let mut parts = vec![format!(
-                    "{}{}",
-                    self.sym(d.name),
-                    self.type_params(&d.type_params)
-                )];
-                parts.extend(d.methods.iter().map(|m| self.fn_def(m)));
-                node("trait", &parts)
             }
             StmtKind::If {
                 condition,
@@ -593,10 +513,6 @@ impl Printer<'_> {
                 "return",
                 &[v.as_ref().map_or(String::new(), |e| self.expr(e))],
             ),
-            StmtKind::Yield(v) => node(
-                "yield",
-                &[v.as_ref().map_or(String::new(), |e| self.expr(e))],
-            ),
             StmtKind::Assign { target, op, value } => {
                 let head = match op {
                     AssignOp::Assign => "=",
@@ -625,7 +541,6 @@ impl Printer<'_> {
             StmtKind::GradBlock(_) => "(grad)".to_string(),
             StmtKind::QuantBlock(_) => "(quant)".to_string(),
             StmtKind::KernelDef(_) => "(kernel)".to_string(),
-            StmtKind::TokenizerDef(_) => "(tokenizer)".to_string(),
             StmtKind::DatasetDef(_) => "(dataset)".to_string(),
             StmtKind::DatatypeDef(_) => "(datatype)".to_string(),
             StmtKind::ServeBlock(_) => "(serve)".to_string(),
@@ -695,7 +610,7 @@ pub fn pat(source: &str) -> String {
     let rendered = parse_clean(&format!("match v:\n    case {source}:\n        pass"));
     rendered
         .strip_prefix("(match v (case ")
-        .and_then(|s| s.strip_suffix(" (do (expr pass))))"))
+        .and_then(|s| s.strip_suffix(" (do (expr none))))"))
         .unwrap_or_else(|| panic!("{source:?} did not parse as a pattern: {rendered}"))
         .to_string()
 }

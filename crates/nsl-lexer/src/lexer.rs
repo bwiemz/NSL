@@ -4,10 +4,8 @@ use crate::keywords::lookup_keyword;
 use crate::numbers::lex_number;
 use crate::strings::lex_string;
 use crate::token::{Token, TokenKind};
+use crate::Interner;
 use nsl_errors::{BytePos, Diagnostic, FileId, Span};
-use string_interner::StringInterner;
-
-type Interner = StringInterner<string_interner::backend::BucketBackend<string_interner::DefaultSymbol>>;
 
 /// The main lexer. Tokenizes NSL source code into a stream of tokens.
 pub struct Lexer<'a> {
@@ -187,13 +185,9 @@ impl<'a> Lexer<'a> {
             }
 
             // Line continuation
-            '\\' => {
+            '\\' if matches!(self.cursor.peek_at(1), Some('\n' | '\r')) => {
                 self.cursor.advance();
-                if self.cursor.peek() == Some('\n') || self.cursor.peek() == Some('\r') {
-                    self.line_continuation = true;
-                } else {
-                    self.push_token(TokenKind::Backslash, start);
-                }
+                self.line_continuation = true;
             }
 
             // String literals
@@ -202,8 +196,12 @@ impl<'a> Lexer<'a> {
                 self.push_token(kind, start);
             }
 
-            // Numbers
+            // Numbers: `2`, `2.5`, `.5`
             '0'..='9' => {
+                let kind = lex_number(&mut self.cursor, start, &mut self.diagnostics);
+                self.push_token(kind, start);
+            }
+            '.' if matches!(self.cursor.peek_at(1), Some('0'..='9')) => {
                 let kind = lex_number(&mut self.cursor, start, &mut self.diagnostics);
                 self.push_token(kind, start);
             }
@@ -226,182 +224,31 @@ impl<'a> Lexer<'a> {
                     return;
                 }
 
-                let ident = self.lex_identifier();
-                if let Some(kw) = lookup_keyword(&ident) {
-                    self.push_token(kw, start);
-                } else {
-                    let sym = self.interner.get_or_intern(&ident);
-                    self.push_token(TokenKind::Ident(sym), start);
-                }
-            }
-
-            // Operators and punctuation
-            '+' => {
-                self.cursor.advance();
-                if self.cursor.eat('=') {
-                    self.push_token(TokenKind::PlusEq, start);
-                } else {
-                    self.push_token(TokenKind::Plus, start);
-                }
-            }
-            '-' => {
-                self.cursor.advance();
-                if self.cursor.eat('>') {
-                    self.push_token(TokenKind::Arrow, start);
-                } else if self.cursor.eat('=') {
-                    self.push_token(TokenKind::MinusEq, start);
-                } else {
-                    self.push_token(TokenKind::Minus, start);
-                }
-            }
-            '*' => {
-                self.cursor.advance();
-                if self.cursor.eat('*') {
-                    self.push_token(TokenKind::DoubleStar, start);
-                } else if self.cursor.eat('=') {
-                    self.push_token(TokenKind::StarEq, start);
-                } else {
-                    self.push_token(TokenKind::Star, start);
-                }
-            }
-            '/' => {
-                self.cursor.advance();
-                if self.cursor.eat('/') {
-                    let kind = if self.cursor.eat('=') {
-                        TokenKind::DoubleSlashEq
-                    } else {
-                        TokenKind::DoubleSlash
-                    };
-                    self.push_token(kind, start);
-                } else if self.cursor.eat('=') {
-                    self.push_token(TokenKind::SlashEq, start);
-                } else {
-                    self.push_token(TokenKind::Slash, start);
-                }
-            }
-            '%' => {
-                self.cursor.advance();
-                if self.cursor.eat('=') {
-                    self.push_token(TokenKind::PercentEq, start);
-                } else {
-                    self.push_token(TokenKind::Percent, start);
-                }
-            }
-            '@' => {
-                self.cursor.advance();
-                self.push_token(TokenKind::At, start);
-            }
-            '=' => {
-                self.cursor.advance();
-                if self.cursor.eat('=') {
-                    self.push_token(TokenKind::EqEq, start);
-                } else if self.cursor.eat('>') {
-                    self.push_token(TokenKind::FatArrow, start);
-                } else {
-                    self.push_token(TokenKind::Eq, start);
-                }
-            }
-            '!' => {
-                self.cursor.advance();
-                if self.cursor.eat('=') {
-                    self.push_token(TokenKind::NotEq, start);
-                } else {
-                    self.diagnostics.push(
-                        Diagnostic::error("unexpected character '!'; did you mean 'not'?")
-                            .with_label(self.cursor.span_from(start), "here"),
-                    );
-                    self.push_token(TokenKind::Error("unexpected '!'".into()), start);
-                }
-            }
-            '<' => {
-                self.cursor.advance();
-                if self.cursor.eat('=') {
-                    self.push_token(TokenKind::LtEq, start);
-                } else {
-                    self.push_token(TokenKind::Lt, start);
-                }
-            }
-            '>' => {
-                self.cursor.advance();
-                if self.cursor.eat('=') {
-                    self.push_token(TokenKind::GtEq, start);
-                } else {
-                    self.push_token(TokenKind::Gt, start);
-                }
-            }
-            '|' => {
-                self.cursor.advance();
-                if self.cursor.eat('>') {
-                    self.push_token(TokenKind::Pipe, start);
-                } else {
-                    self.push_token(TokenKind::Bar, start);
-                }
-            }
-            '&' => {
-                self.cursor.advance();
-                self.push_token(TokenKind::Ampersand, start);
-            }
-            '.' => {
-                self.cursor.advance();
-                if self.cursor.eat('.') {
-                    if self.cursor.eat('=') {
-                        self.push_token(TokenKind::DotDotEq, start);
-                    } else if self.cursor.eat('.') {
-                        self.push_token(TokenKind::Ellipsis, start);
-                    } else {
-                        self.push_token(TokenKind::DotDot, start);
-                    }
-                } else {
-                    self.push_token(TokenKind::Dot, start);
-                }
-            }
-            ',' => {
-                self.cursor.advance();
-                self.push_token(TokenKind::Comma, start);
-            }
-            ':' => {
-                self.cursor.advance();
-                self.push_token(TokenKind::Colon, start);
-            }
-            ';' => {
-                self.cursor.advance();
-                self.push_token(TokenKind::Semicolon, start);
-            }
-            '(' => {
-                self.cursor.advance();
-                self.indent.open_bracket();
-                self.push_token(TokenKind::LeftParen, start);
-            }
-            ')' => {
-                self.cursor.advance();
-                self.indent.close_bracket();
-                self.push_token(TokenKind::RightParen, start);
-            }
-            '[' => {
-                self.cursor.advance();
-                self.indent.open_bracket();
-                self.push_token(TokenKind::LeftBracket, start);
-            }
-            ']' => {
-                self.cursor.advance();
-                self.indent.close_bracket();
-                self.push_token(TokenKind::RightBracket, start);
-            }
-            '{' => {
-                self.cursor.advance();
-                self.indent.open_bracket();
-                self.push_token(TokenKind::LeftBrace, start);
-            }
-            '}' => {
-                self.cursor.advance();
-                self.indent.close_bracket();
-                self.push_token(TokenKind::RightBrace, start);
+                let ident = self.cursor.eat_while(|c| c.is_alphanumeric() || c == '_');
+                let kind = lookup_keyword(ident)
+                    .unwrap_or_else(|| TokenKind::Ident(self.interner.get_or_intern(ident)));
+                self.push_token(kind, start);
             }
 
             _ => {
+                if let Some((len, kind)) = punctuation(self.cursor.remaining()) {
+                    match kind {
+                        TokenKind::LeftParen | TokenKind::LeftBracket | TokenKind::LeftBrace => {
+                            self.indent.open_bracket()
+                        }
+                        TokenKind::RightParen | TokenKind::RightBracket | TokenKind::RightBrace => {
+                            self.indent.close_bracket()
+                        }
+                        _ => {}
+                    }
+                    self.cursor.skip_bytes(len);
+                    self.push_token(kind, start);
+                    return;
+                }
                 self.cursor.advance();
+                let hint = if ch == '!' { "; did you mean 'not'?" } else { "" };
                 self.diagnostics.push(
-                    Diagnostic::error(format!("unexpected character: '{ch}'"))
+                    Diagnostic::error(format!("unexpected character: '{ch}'{hint}"))
                         .with_label(self.cursor.span_from(start), "here"),
                 );
                 self.push_token(TokenKind::Error(format!("unexpected '{ch}'")), start);
@@ -452,19 +299,6 @@ impl<'a> Lexer<'a> {
                 );
             }
         }
-    }
-
-    fn lex_identifier(&mut self) -> String {
-        let mut ident = String::new();
-        while let Some(c) = self.cursor.peek() {
-            if c.is_alphanumeric() || c == '_' {
-                ident.push(c);
-                self.cursor.advance();
-            } else {
-                break;
-            }
-        }
-        ident
     }
 
     fn lex_fstring_text_with_quote(&mut self, quote: char, is_triple: bool) {
@@ -575,21 +409,53 @@ impl<'a> Lexer<'a> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-
-    /// `agent` stays a keyword after the agents subsystem (M56) was removed,
-    /// so the parser can refuse an old `agent` block by name.
-    #[test]
-    fn lexer_recognises_agent_keyword() {
-        let mut interner = crate::Interner::new();
-        let (tokens, diags) = crate::tokenize(
-            "agent Drafter:\n    pass\n",
-            nsl_errors::FileId(0),
-            &mut interner,
-        );
-        assert!(diags.is_empty(), "unexpected diagnostics: {:?}", diags);
-        assert_eq!(tokens[0].kind, crate::TokenKind::Agent,
-            "first token should be Agent, was {:?}", tokens[0].kind);
-    }
+/// The operator or delimiter `rest` starts with, and its length: the longest
+/// that matches.
+fn punctuation(rest: &str) -> Option<(usize, TokenKind)> {
+    Some(match rest.as_bytes() {
+        [b'.', b'.', b'=', ..] => (3, TokenKind::DotDotEq),
+        [b'.', b'.', ..] => (2, TokenKind::DotDot),
+        [b'*', b'*', ..] => (2, TokenKind::DoubleStar),
+        [b'/', b'/', b'=', ..] => (3, TokenKind::DoubleSlashEq),
+        [b'/', b'/', ..] => (2, TokenKind::DoubleSlash),
+        [b'-', b'>', ..] => (2, TokenKind::Arrow),
+        [b'|', b'>', ..] => (2, TokenKind::Pipe),
+        [b'=', b'=', ..] => (2, TokenKind::EqEq),
+        [b'!', b'=', ..] => (2, TokenKind::NotEq),
+        [b'<', b'=', ..] => (2, TokenKind::LtEq),
+        [b'>', b'=', ..] => (2, TokenKind::GtEq),
+        [b'+', b'=', ..] => (2, TokenKind::PlusEq),
+        [b'-', b'=', ..] => (2, TokenKind::MinusEq),
+        [b'*', b'=', ..] => (2, TokenKind::StarEq),
+        [b'/', b'=', ..] => (2, TokenKind::SlashEq),
+        [b'%', b'=', ..] => (2, TokenKind::PercentEq),
+        [first, ..] => (
+            1,
+            match first {
+                b'+' => TokenKind::Plus,
+                b'-' => TokenKind::Minus,
+                b'*' => TokenKind::Star,
+                b'/' => TokenKind::Slash,
+                b'%' => TokenKind::Percent,
+                b'@' => TokenKind::At,
+                b'=' => TokenKind::Eq,
+                b'<' => TokenKind::Lt,
+                b'>' => TokenKind::Gt,
+                b'|' => TokenKind::Bar,
+                b'&' => TokenKind::Ampersand,
+                b'.' => TokenKind::Dot,
+                b',' => TokenKind::Comma,
+                b':' => TokenKind::Colon,
+                b';' => TokenKind::Semicolon,
+                b'(' => TokenKind::LeftParen,
+                b')' => TokenKind::RightParen,
+                b'[' => TokenKind::LeftBracket,
+                b']' => TokenKind::RightBracket,
+                b'{' => TokenKind::LeftBrace,
+                b'}' => TokenKind::RightBrace,
+                _ => return None,
+            },
+        ),
+        [] => return None,
+    })
 }

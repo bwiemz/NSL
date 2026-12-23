@@ -2238,6 +2238,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- ONNX export (2026-12-22): no file `to_onnx` wrote could be read by another program. -->
+- **`to_onnx` writes files other programs can read, and refuses a model it cannot represent.** `to_onnx(model, x, "m.onnx")` runs the model once on `x` and writes the operations it ran.
+  - No exported file could be loaded: three field numbers of the ONNX format were wrong (`node`, `name`, `raw_data`), so ONNX Runtime reported a corrupt file. The only tests read the files back through the same definitions.
+  - A model with more than one layer crashed the program. The trace named each value by its address without keeping the tensor alive, so a freed value was read later, or two values got one name. The trace now holds what it names.
+  - The result of an operation the trace does not know (`gelu`, `sum`, `x[0:2]`, ...) was written as a constant: the file loaded, and answered every input with what the example input gave. The program now stops with exit code 19 and names the operation that needed the value. The same goes for a number read out of a computed tensor (`x.mean().item()`, `x[0, 1]`), for random values, and for writing into a weight inside `forward`. Values the program states (`zeros`, `arange`, a scalar, a mask filled element by element) are written as constants.
+  - Now recorded: `bias_add` (every `Linear` layer), a tensor with a scalar, and copies. `transpose`, `unsqueeze`, `reshape`, `expand` and `cat` carry the axes or shape ONNX requires, and inputs and outputs have their real shapes.
+  - A file that cannot be written ends the program; it was logged and the program went on.
+  - A CI test exports a model that uses every supported operation and compares ONNX Runtime's results with NSL's on two inputs.
+<!-- Codebase audit (2026-12-22): two memory bugs that an optimised runtime exposed. -->
+- **An optimised runtime catches a tensor that is used after it was freed.** Freeing a tensor overwrites the marker in its first word, and every handle check reads that marker. In a release build the optimiser removed the write, because the memory was about to be freed. On Windows a freed tensor therefore still looked alive: using it went unnoticed, and a second free of it corrupted the heap. On Linux the allocator overwrites that word itself, which hid the problem. The write is volatile now, also for the gradient context of the C API.
+- **With `-w`, `let z = x @ m.w` no longer makes `z` and `x` one tensor that is freed twice.** When the weight is the identity the compiler drops the matmul, and it handed out `x` itself as the result. Reassigning `z` freed `x`, and the next use of `x` aborted with "invalid tensor handle". The result is a copy now.
 <!-- Base-language audit (2026-12-22): what the core language compiles, checks and prints. -->
 - **The base language does what it says: loops, containers, strings, `match`, functions as values.**
   - Why: an audit of the language outside tensors and training found programs that compiled and then printed the wrong thing or crashed. Containers hold untyped 64-bit slots, and much of the compiler took every slot for an int.
@@ -2256,9 +2267,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - A `for` over a range counts instead of building a list, and dicts keep insertion order. A loop of 100M iterations: 0.74 s and 765 MB before, 0.07 s and 13 MB after (4-core cloud VM).
   - `spec/01-syntax-fundamentals.nsl.md` described features the compiler never had (generic functions, default parameters, `if … then … else`, `while let`, struct destructuring, list methods). Its examples are rewritten, and `the_spec_examples_run` compiles and runs them.
   - Ten runtime functions with no remaining caller are gone; `nsl_runtime::value` reads, prints and compares containers by their static type.
-<!-- Codebase audit (2026-12-22): two memory bugs that an optimised runtime exposed. -->
-- **An optimised runtime catches a tensor that is used after it was freed.** Freeing a tensor overwrites the marker in its first word, and every handle check reads that marker. In a release build the optimiser removed the write, because the memory was about to be freed. On Windows a freed tensor therefore still looked alive: using it went unnoticed, and a second free of it corrupted the heap. On Linux the allocator overwrites that word itself, which hid the problem. The write is volatile now, also for the gradient context of the C API.
-- **With `-w`, `let z = x @ m.w` no longer makes `z` and `x` one tensor that is freed twice.** When the weight is the identity the compiler drops the matmul, and it handed out `x` itself as the result. Reassigning `z` freed `x`, and the next use of `x` aborted with "invalid tensor handle". The result is a copy now.
 
 - **Weight streaming: the first prefetch into a new arena slot no longer races the kernels of the memory's previous owner.**
   - Under `--weight-stream --stream-arena --stream-prefetch`, the backward's first prefetch fills an arena slot allocated on the spot. `alloc_managed` hands out a caching-allocator block that the compute stream freed, and that block's previous owner may still have kernels queued. That is safe for compute-stream work, which runs after them, but the prefetch's HtoD runs on the non-blocking transfer stream.
@@ -4674,6 +4682,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Removed
 
+<!-- Base-language audit (2026-12-22): syntax the compiler never supported. -->
+- **Syntax and decorators the compiler never supported are refused in the parser and the checker, and the code behind them is gone.**
+  - Why: these were parsed, carried through the AST and partly checked. Most then had no effect, and a few failed later with an unrelated error.
+  - Removed syntax:
+    - type parameters. `fn id<T>` failed with "undefined type `T`". `struct Box<T>` worked for an int; a float stopped the code generator and a string printed as an address. `Box<int>` as an annotation never matched a `Box`;
+    - `trait`, `pub` and `priv`, which had no effect;
+    - union types `A | B`, which no value was assignable to, and struct patterns `let {x, y} = p`, which bound nothing;
+    - `async fn`, `await` and `yield`. A call to an `async fn` ran to completion like any other call, and the other two never compiled;
+    - `tokenizer` blocks. They were parsed, checked and dropped. `nsl.tokenize.tokenizer` and `bpe_train` are the tokenizer API, and `spec/07-tokenization.nsl.md` now documents those;
+    - a name on a `train` or `distill` block, which was dropped without a word.
+  - Refused decorators: `@fuse_graph`, `@no_fuse`, `@no_trace`, `@trace_breakpoint`, `@shape_assert`, `@perf_budget`, `@target`, `@shared`, `@shard`, `@grammar`, `@multimodal`. Generated code is the same without them, so removing the line is enough.
+  - Block words (`model`, `train`, `kernel`, `dataset`, `serve` and the rest) are ordinary names outside a block header, and any keyword can follow a dot. `pass` is accepted as an empty body.
+  - Two type annotations that were accepted and meant something else:
+    - a misspelled dtype, as in `Tensor<[2], flaot>`, is an error. It matched every dtype, so the dtype checks were off for that tensor;
+    - `_` in a shape matches any size. It was read as a size named `_`, so `Tensor<[_, _], f32>` refused a 2x3 tensor.
+  - The lexer reads the source as bytes instead of building a list of characters first, and the parser does not clone tokens. Over the stdlib, examples and models, lexing went from 123 to 131 MiB/s (+6%) and parsing from 22.1 to 26.9 million tokens/s (+21%), medians of five interleaved rounds.
+  - The lexer, parser and AST are 5,008 lines, down from 7,877.
+  - All 492 `.nsl` files in the repository were checked by the old and the new compiler. Eight are newly refused: seven examples and a fuzz seed, each written to show a removed construct. Seven fixtures that use `pass` are newly accepted. No model, recipe or stdlib file changes.
 <!-- Codebase audit (2026-12-22): kernel variants and BitNet code no compiled program could reach. -->
 - **The CSHA pipelined kernels (Tier B.1 forward, Tier B.2 backward) and the BitNet code are gone. No compiled program could use either.** Everything is preserved at commit `968e394`.
   - CSHA Tier B.1 and B.2 were selected at fusion level 2 or higher. The compiler builds training kernels at level 1 only, because the Tier B.1 forward saves no activations for the backward. Removed: both emitters, their runtime pre-pass and launch paths, their shared-memory layouts, and their tests.

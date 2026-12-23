@@ -57,7 +57,7 @@ Core inference milestones shipped in v0.2.0, with later auditing showing M30-M31
 | M27 | FlashAttention-2/3 | Production | Tiled attention, paged KV, RoPE/GQA fusion, plus Hopper-specific wgmma/TMA scaffolding that is present but still partially placeholder |
 | M28 | Dynamic shapes | Production | Symbolic dims, stride-based codegen |
 | M29 | Continuous batching | Production | serve block, chunked prefill, ragged tensors |
-| M30 | Tensor parallelism | Functional | @shard decorator, worker-per-GPU, simulated collective ops |
+| M30 | Tensor parallelism | Runtime only | Worker-per-GPU and simulated collective ops; the compiler splits no layer and refuses `@shard` |
 | M31 | Graph-level fusion | Functional | Fusion analysis, epilogue + reduction patterns, **cost-guided profitability** and register pressure estimation; full graph-rewrite integration remains uneven |
 
 ### Scaling Features (M32-M35) — FUNCTIONAL TO PRODUCTION
@@ -75,7 +75,7 @@ Core inference milestones shipped in v0.2.0, with later auditing showing M30-M31
 |-----------|---------|--------|-------|
 | M36 | Memory Planning | **Production** | Liveness analysis, interference graph, BFD slab allocation, rematerialization pass (score_remat_candidate, recompute cheap activations) |
 | M37 | Roofline Cost Model | **Production** | **Multi-level cache hierarchy (L1/L2/HBM)**, occupancy estimation, fusion profitability, 15+ op FLOP formulas |
-| M38 | Linear Types & Borrowing | **Production** | Ownership checker, `&T` borrow syntax, auto-borrow, autodiff tape transparency, @shared, FBIP in-place mutation (refcount==1 check), GPU in-place kernels, static reuse analysis (refcount elision) |
+| M38 | Linear Types & Borrowing | **Production** | Ownership checker, `&T` borrow syntax, auto-borrow, autodiff tape transparency, FBIP in-place mutation (refcount==1 check), GPU in-place kernels, static reuse analysis (refcount elision) |
 | M39 | vmap | Functional | Batch tracking, @vmap config, shape rewriting classification |
 | M40 | Source-to-Source AD | **Production** | Wengert extraction, **50+ adjoint rules** (all common ops: softmax, layernorm, cross-entropy, dropout, conv2d, attention, RoPE), checkpointing, if/else branch support |
 
@@ -98,7 +98,7 @@ Core inference milestones shipped in v0.2.0, with later auditing showing M30-M31
 | M48 | Multimodal | Functional | Patch embed, mel spectrogram, cross-attention config |
 | M49 | Shape Algebra | Functional | Symbolic solver, Fourier-Motzkin constraints, range bounds |
 | M50 | Sparse Tensors | Removed | Removed in 2026-11; preserved at tag `attic/sparse-tensors-2026-11`. Nothing could construct a `Sparse<...>` value, so the type, its codegen, the COO/CSR/CSC/BSR runtime library and its kernels were unreachable. `Sparse<...>` and `@layout` are refused with the tag; `@sparse` is refused |
-| M51 | Effect System | **Production** | 4 effects (IO, Random, Mutation, Communication), bitset tracking, @pure/@deterministic, effect polymorphism (Effect::Var, Effect::Union, substitute, unification) |
+| M51 | Effect System | **Production** | 4 effects (IO, Random, Mutation, Communication), bitset tracking, @pure/@deterministic, inference through the call graph |
 
 ### Weight Intelligence & Frontier (M52-M55) — FUNCTIONAL TO PRODUCTION
 
@@ -138,7 +138,7 @@ This list includes both production-ready features and higher-value functional su
 2. **Tensor operations**: Creation, arithmetic, reductions, shape ops, 30+ activations (CPU + GPU)
 3. **Type system**: Compile-time shape checking, named dimensions, dtype tracking, borrowing (`&T`)
 4. **Autodiff**: Tape-based + source-to-source with 50+ backward rules (softmax, layernorm, cross-entropy, dropout, conv2d, attention, RoPE)
-5. **Models**: model keyword, parameter management, serialization (.nslm), @shared weights
+5. **Models**: model keyword, parameter management, serialization (.nslm)
 6. **Training**: train block, 6 optimizers, 7 schedulers, loss functions, gradient checkpointing, **resumable training state** (`.optim` sidecar v2, item 8 2026-08-19: θ + AdamW moments + step counter + training/loader epoch + loader delivery slot + corpus fingerprint + RNG streams — a resumed run continues the data order and the dropout masks, and refuses a corpus/geometry mismatch)
 7. **GPU**: 15+ PTX kernels, .to(cuda), kernel keyword, FlashAttention-3 scaffolding with Hopper-specific wgmma/TMA work still partially placeholder
 8. **Quantization**: INT4/8 `quant` blocks (round-to-nearest, dequantized copy), FP8 E4M3/E5M2 (H100 MMA). AWQ-named and GPTQ 4-bit routines exist in the runtime and are not reachable from NSL source

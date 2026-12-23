@@ -473,10 +473,6 @@ pub struct StandaloneConfig {
 /// consumed during codegen. Grouped here to keep the main Compiler struct manageable.
 pub struct FeatureConfigs {
     // ── Scaling & Parallelism (M30, M34, M41, M43) ───────────────────
-    /// M30: Sharded layers — "ModelName.layer_name" → ShardInfo
-    pub shard_configs: HashMap<String, crate::tensor_parallel::ShardInfo>,
-    /// M30: Activation distribution states (for future all-reduce insertion)
-    pub activation_states: HashMap<String, crate::tensor_parallel::DistState>,
     /// M30: Tensor parallelism world size (number of devices)
     pub world_size: usize,
     /// M34: Context parallelism configs — "ModelName.layer_name" → ContextParallelInfo
@@ -597,8 +593,6 @@ pub struct FeatureConfigs {
 impl FeatureConfigs {
     fn new(options: &crate::CompileOptions) -> Self {
         Self {
-            shard_configs: HashMap::new(),
-            activation_states: HashMap::new(),
             world_size: options.world_size,
             context_parallel_configs: HashMap::new(),
             disaggregated: false,

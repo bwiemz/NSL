@@ -1,8 +1,10 @@
-use nsl_ast::Symbol;
-use nsl_ast::{NodeId, Span};
+use nsl_ast::expr::{Expr, ExprKind};
+use nsl_ast::pattern::{Pattern, PatternKind};
+use nsl_ast::stmt::{Block, Stmt, StmtKind};
+use nsl_ast::types::{TypeExpr, TypeExprKind};
+use nsl_ast::{NodeId, Span, Symbol};
 use nsl_errors::Diagnostic;
-use nsl_lexer::{Token, TokenKind};
-use nsl_lexer::Interner;
+use nsl_lexer::{Interner, Token, TokenKind};
 
 /// Sentinel for an empty token stream, or one that does not end in `Eof`.
 ///
@@ -39,6 +41,10 @@ const EOF_TOKEN: Token = Token {
 /// is long without ever nesting; later passes that recurse over the tree
 /// have no such bound.
 pub const MAX_NESTING: u32 = 128;
+
+fn ends_line(kind: &TokenKind) -> bool {
+    matches!(kind, TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof)
+}
 
 /// The core parser state.
 pub struct Parser<'a> {
@@ -84,22 +90,12 @@ impl<'a> Parser<'a> {
 
     // === Token inspection ===
 
-    pub fn peek(&self) -> &TokenKind {
-        self.tokens
-            .get(self.pos)
-            .map(|t| &t.kind)
-            .unwrap_or(&TokenKind::Eof)
+    pub fn peek(&self) -> &'a TokenKind {
+        self.peek_at(0)
     }
 
-    pub fn peek_token(&self) -> &Token {
-        self.tokens.get(self.pos).unwrap_or(&EOF_TOKEN)
-    }
-
-    pub fn peek_at(&self, offset: usize) -> &TokenKind {
-        self.tokens
-            .get(self.pos + offset)
-            .map(|t| &t.kind)
-            .unwrap_or(&TokenKind::Eof)
+    pub fn peek_at(&self, offset: usize) -> &'a TokenKind {
+        &self.tokens.get(self.pos + offset).unwrap_or(&EOF_TOKEN).kind
     }
 
     pub fn at(&self, kind: &TokenKind) -> bool {
@@ -111,14 +107,53 @@ impl<'a> Parser<'a> {
     }
 
     pub fn current_span(&self) -> Span {
-        self.peek_token().span
+        self.tokens.get(self.pos).unwrap_or(&EOF_TOKEN).span
     }
 
     pub fn prev_span(&self) -> Span {
-        if self.pos > 0 {
-            self.tokens[self.pos - 1].span
-        } else {
-            Span::dummy()
+        match self.pos {
+            0 => Span::DUMMY,
+            pos => self.tokens[pos - 1].span,
+        }
+    }
+
+    /// The identifier under the cursor, or `""` when it is another token.
+    ///
+    /// Block keywords (`model`, `train`, `kernel`, ...), section names and
+    /// decorator names are ordinary identifiers to the lexer, so that
+    /// `cfg.model` or a parameter called `device` need no escape; the
+    /// parser recognises them by their text where they mean something.
+    pub fn word(&self) -> &str {
+        match self.peek() {
+            TokenKind::Ident(sym) => self.interner.resolve(*sym).unwrap_or(""),
+            _ => "",
+        }
+    }
+
+    /// Whether the word under the cursor heads a block: `word:` or
+    /// `word(...):`. A header whose colon is missing counts when an indented
+    /// body follows, so that the error is about the colon.
+    pub fn at_block_header(&self) -> bool {
+        let mut i = 1;
+        if matches!(self.peek_at(i), TokenKind::LeftParen) {
+            let mut depth = 0u32;
+            loop {
+                match self.peek_at(i) {
+                    TokenKind::LeftParen => depth += 1,
+                    TokenKind::RightParen => depth -= 1,
+                    TokenKind::Eof => return false,
+                    _ => {}
+                }
+                i += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        match self.peek_at(i) {
+            TokenKind::Colon => true,
+            TokenKind::Newline => matches!(self.peek_at(i + 1), TokenKind::Indent),
+            _ => false,
         }
     }
 
@@ -127,13 +162,13 @@ impl<'a> Parser<'a> {
     /// Consume and return the current token.
     ///
     /// Never steps past an `Eof` token: consuming it again returns it
-    /// again. Stepping past it would leave `peek_token` on the sentinel
+    /// again. Stepping past it would leave the cursor on the sentinel
     /// `EOF_TOKEN`, whose `Span::DUMMY` is in `FileId(0)`, and the next
     /// `Span::merge` with a span of any other file — every imported module
     /// — would panic. Unclosed brackets reached that state on
     /// `let x = f(` followed by a newline (found by the parse fuzz
     /// target).
-    pub fn advance(&mut self) -> &Token {
+    pub fn advance(&mut self) -> &'a Token {
         let Some(tok) = self.tokens.get(self.pos) else {
             return &EOF_TOKEN;
         };
@@ -152,90 +187,48 @@ impl<'a> Parser<'a> {
         }
     }
 
+    pub fn error(&mut self, message: impl Into<String>, span: Span, label: &str) {
+        self.diagnostics
+            .push(Diagnostic::error(message).with_label(span, label));
+    }
+
+    /// Report that `expected` was not what the source has here. `label`
+    /// repeats it at the token.
+    pub fn error_expected(&mut self, expected: &str, label: &str) {
+        let found = self.peek();
+        self.error(
+            format!("expected {expected}, found {found}"),
+            self.current_span(),
+            label,
+        );
+    }
+
+    /// Consume `kind`, or report what is there instead and step over it, so
+    /// that a loop around this call makes progress.
     pub fn expect(&mut self, kind: &TokenKind) -> Span {
-        if self.at(kind) {
-            let tok = self.advance();
-            tok.span
-        } else {
-            let span = self.current_span();
-            self.diagnostics.push(
-                Diagnostic::error(format!("expected {kind}, found {}", self.peek()))
-                    .with_label(span, format!("expected {kind}")),
-            );
-            // Advance past the unexpected token to prevent infinite loops
-            if !self.at(&TokenKind::Eof) {
-                self.advance();
-            }
-            span
+        if !self.at(kind) {
+            let name = kind.to_string();
+            self.error_expected(&name, &format!("expected {name}"));
         }
+        self.advance().span
     }
 
     pub fn expect_ident(&mut self) -> (Symbol, Span) {
-        if let TokenKind::Ident(sym) = self.peek().clone() {
-            let span = self.advance().span;
-            (sym.into(), span)
-        } else {
-            let span = self.current_span();
-            self.diagnostics.push(
-                Diagnostic::error(format!("expected identifier, found {}", self.peek()))
-                    .with_label(span, "expected identifier"),
-            );
-            // Advance past the unexpected token to prevent infinite loops
-            if !self.at(&TokenKind::Eof) {
-                self.advance();
-            }
-            let sym = self.interner.get_or_intern("<error>");
-            (sym.into(), span)
+        if let TokenKind::Ident(sym) = self.peek() {
+            return ((*sym).into(), self.advance().span);
         }
+        self.error_expected("identifier", "expected identifier");
+        (self.intern("<error>"), self.advance().span)
     }
 
-    /// Expect an identifier or a keyword (for use in import paths where keywords are valid segments).
-    pub fn expect_ident_or_keyword(&mut self) -> (Symbol, Span) {
-        if let TokenKind::Ident(sym) = self.peek().clone() {
-            let span = self.advance().span;
-            return (sym.into(), span);
+    /// A name after a dot, or a segment of an import path: no keyword can
+    /// start a construct there, so any of them is a name (`node.match`,
+    /// `import nsl.struct`).
+    pub fn expect_name(&mut self) -> (Symbol, Span) {
+        match self.peek().keyword() {
+            Some(text) => (self.intern(text), self.advance().span),
+            None => self.expect_ident(),
         }
-
-        // Allow keywords as path segments in imports (e.g., nsl.quant, nsl.export)
-        let keyword_name = match self.peek() {
-            TokenKind::Model => Some("model"),
-            TokenKind::Quant => Some("quant"),
-            TokenKind::Train => Some("train"),
-            TokenKind::Distill => Some("distill"),
-            TokenKind::Grad => Some("grad"),
-            TokenKind::Kernel => Some("kernel"),
-            TokenKind::Tokenizer => Some("tokenizer"),
-            TokenKind::Dataset => Some("dataset"),
-            TokenKind::Import => Some("import"),
-            TokenKind::From => Some("from"),
-            TokenKind::Match => Some("match"),
-            TokenKind::Struct => Some("struct"),
-            TokenKind::Enum => Some("enum"),
-            TokenKind::Trait => Some("trait"),
-            TokenKind::SelfKw => Some("self"),
-            TokenKind::True => Some("true"),
-            TokenKind::False => Some("false"),
-            TokenKind::None => Some("none"),
-            TokenKind::Underscore => Some("_"),
-            _ => Option::None,
-        };
-
-        if let Some(name) = keyword_name {
-            let span = self.advance().span;
-            return (self.intern(name), span);
-        }
-
-        let span = self.current_span();
-        self.diagnostics.push(
-            Diagnostic::error(format!("expected identifier, found {}", self.peek()))
-                .with_label(span, "expected identifier"),
-        );
-        // Advance past the unexpected token to prevent infinite loops
-        if !self.at(&TokenKind::Eof) {
-            self.advance();
-        }
-        let sym = self.interner.get_or_intern("<error>");
-        (sym.into(), span)
     }
 
     /// Consume newlines and doc comments (skip over them).
@@ -250,23 +243,33 @@ impl<'a> Parser<'a> {
         let previous_was_dedent = self.pos > 0
             && matches!(self.tokens[self.pos - 1].kind, TokenKind::Dedent);
 
-        if !self.at(&TokenKind::Newline)
-            && !self.at(&TokenKind::Eof)
-            && !self.at(&TokenKind::Dedent)
-            && !previous_was_dedent
-        {
-            let span = self.current_span();
-            self.diagnostics.push(
-                Diagnostic::error(format!(
-                    "expected newline or end of statement, found {}",
-                    self.peek()
-                ))
-                .with_label(span, "here"),
-            );
+        if !self.at_line_end() && !previous_was_dedent {
+            self.error_expected("newline or end of statement", "here");
             // Try to recover by skipping to next newline
             self.synchronize();
         }
         self.eat(&TokenKind::Newline);
+    }
+
+    pub fn at_line_end(&self) -> bool {
+        ends_line(self.peek())
+    }
+
+    /// Whether the token under the cursor is the last on its line.
+    pub fn is_last_on_line(&self) -> bool {
+        ends_line(self.peek_at(1))
+    }
+
+    /// Consume `kind` if it is the next token after any blank and comment
+    /// lines: the `else` of an `if` whose body has ended.
+    pub fn eat_on_next_line(&mut self, kind: &TokenKind) -> bool {
+        let start = self.pos;
+        self.skip_newlines();
+        if self.eat(kind) {
+            return true;
+        }
+        self.pos = start;
+        false
     }
 
     // === Nesting ===
@@ -286,11 +289,10 @@ impl<'a> Parser<'a> {
             if self.nesting_overflow.is_none() {
                 let span = self.current_span();
                 self.nesting_overflow = Some(self.diagnostics.len());
-                self.diagnostics.push(
-                    Diagnostic::error(format!(
-                        "{what} nested more than {MAX_NESTING} levels deep"
-                    ))
-                    .with_label(span, "nesting limit reached here; the rest of the file was not parsed"),
+                self.error(
+                    format!("{what} nested more than {MAX_NESTING} levels deep"),
+                    span,
+                    "nesting limit reached here; the rest of the file was not parsed",
                 );
                 // Onto the trailing `Eof` token, not past it: past it is
                 // the `EOF_TOKEN` sentinel, whose span is in `FileId(0)`.
@@ -306,43 +308,73 @@ impl<'a> Parser<'a> {
         self.depth -= 1;
     }
 
-    // === Block parsing ===
+    // === Lists and bodies ===
 
-    pub fn parse_block(&mut self) -> nsl_ast::stmt::Block {
-        if !self.enter_nesting("block") {
-            let span = self.current_span();
-            return nsl_ast::stmt::Block {
-                stmts: Vec::new(),
-                span,
-            };
-        }
-        let block = self.parse_block_nested();
-        self.leave_nesting();
-        block
-    }
-
-    fn parse_block_nested(&mut self) -> nsl_ast::stmt::Block {
+    /// `item, item, ...` up to `close`, which is left for the caller. A
+    /// trailing comma is fine, and so are line breaks.
+    pub fn comma_list<T>(
+        &mut self,
+        close: &TokenKind,
+        mut item: impl FnMut(&mut Self) -> T,
+    ) -> Vec<T> {
+        let mut items = Vec::new();
         self.skip_newlines();
-        let start = self.current_span();
-        self.expect(&TokenKind::Indent);
-        self.skip_newlines();
-
-        let mut stmts = Vec::new();
-        while !self.at(&TokenKind::Dedent) && !self.at(&TokenKind::Eof) {
-            self.skip_newlines();
-            if self.at(&TokenKind::Dedent) || self.at(&TokenKind::Eof) {
+        while !self.at(close) && !self.at(&TokenKind::Eof) {
+            items.push(item(self));
+            if !self.eat(&TokenKind::Comma) {
                 break;
             }
-            stmts.push(super::stmt::parse_stmt(self));
             self.skip_newlines();
         }
+        self.skip_newlines();
+        items
+    }
 
-        let end = self.current_span();
+    /// `(item, item, ...)`, nothing when there is no `(`.
+    pub fn optional_args<T>(&mut self, item: impl FnMut(&mut Self) -> T) -> Option<Vec<T>> {
+        self.eat(&TokenKind::LeftParen).then(|| {
+            let items = self.comma_list(&TokenKind::RightParen, item);
+            self.expect(&TokenKind::RightParen);
+            items
+        })
+    }
+
+    /// `:` and an indented body, calling `entry` at the start of each entry.
+    /// `entry` must consume at least one token.
+    pub fn body(&mut self, entry: impl FnMut(&mut Self)) {
+        self.expect(&TokenKind::Colon);
+        self.indented(entry);
+    }
+
+    /// The indented lines of a body whose header has been consumed.
+    pub fn indented(&mut self, mut entry: impl FnMut(&mut Self)) {
+        self.skip_newlines();
+        self.expect(&TokenKind::Indent);
+        self.skip_newlines();
+        while !self.at_any(&[TokenKind::Dedent, TokenKind::Eof]) {
+            entry(self);
+            self.skip_newlines();
+        }
         self.eat(&TokenKind::Dedent);
+    }
 
-        nsl_ast::stmt::Block {
+    /// `:` and an indented block of statements.
+    pub fn colon_block(&mut self) -> Block {
+        self.expect(&TokenKind::Colon);
+        self.block()
+    }
+
+    pub fn block(&mut self) -> Block {
+        self.skip_newlines();
+        let start = self.current_span();
+        let mut stmts = Vec::new();
+        if self.enter_nesting("block") {
+            self.indented(|p| stmts.push(crate::stmt::parse_stmt(p)));
+            self.leave_nesting();
+        }
+        Block {
             stmts,
-            span: start.merge(end),
+            span: self.since(start),
         }
     }
 
@@ -351,13 +383,12 @@ impl<'a> Parser<'a> {
     pub fn synchronize(&mut self) {
         loop {
             match self.peek() {
-                TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof => {
-                    return;
-                }
-                TokenKind::Let
+                TokenKind::Newline
+                | TokenKind::Dedent
+                | TokenKind::Eof
+                | TokenKind::Let
                 | TokenKind::Const
                 | TokenKind::Fn
-                | TokenKind::Model
                 | TokenKind::Struct
                 | TokenKind::Enum
                 | TokenKind::If
@@ -366,21 +397,14 @@ impl<'a> Parser<'a> {
                 | TokenKind::Match
                 | TokenKind::Return
                 | TokenKind::Import
-                | TokenKind::From
-                | TokenKind::Train
-                | TokenKind::Grad
-                | TokenKind::Agent => {
-                    return;
-                }
-                _ => {
-                    self.advance();
-                }
-            }
+                | TokenKind::From => return,
+                _ => self.advance(),
+            };
         }
     }
 
-    /// Recovery for a body loop that does not parse statements (tokenizer,
-    /// dataset, key-value blocks): drop the rest of the current line, its
+    /// Recovery for a body loop that does not parse statements (dataset
+    /// fields, quant config, key-value blocks): drop the rest of the current line, its
     /// newline, and the indented suite that follows it, if any — `if b:`
     /// and its block are one bad line to such a loop, not one bad line
     /// and then an `Indent` it has no arm for.
@@ -394,7 +418,7 @@ impl<'a> Parser<'a> {
     /// body, so a loop that calls it on every iteration terminates and
     /// still sees the end of its body.
     pub fn skip_to_next_line(&mut self) {
-        while !self.at_any(&[TokenKind::Newline, TokenKind::Dedent, TokenKind::Eof]) {
+        while !self.at_line_end() {
             self.advance();
         }
         if !self.eat(&TokenKind::Newline) {
@@ -419,18 +443,30 @@ impl<'a> Parser<'a> {
         }
     }
 
-    // === Helpers ===
+    // === Nodes ===
 
-    pub fn next_node_id(&self) -> NodeId {
-        NodeId::next()
+    pub fn expr(&self, kind: ExprKind, span: Span) -> Expr {
+        Expr { kind, span, id: NodeId::next() }
+    }
+
+    pub fn stmt(&self, kind: StmtKind, span: Span) -> Stmt {
+        Stmt { kind, span, id: NodeId::next() }
+    }
+
+    pub fn pattern(&self, kind: PatternKind, span: Span) -> Pattern {
+        Pattern { kind, span, id: NodeId::next() }
+    }
+
+    pub fn ty(&self, kind: TypeExprKind, span: Span) -> TypeExpr {
+        TypeExpr { kind, span, id: NodeId::next() }
+    }
+
+    /// From `start` to the end of the last token consumed.
+    pub fn since(&self, start: Span) -> Span {
+        start.merge(self.prev_span())
     }
 
     pub fn intern(&mut self, s: &str) -> Symbol {
         self.interner.get_or_intern(s).into()
-    }
-
-    /// Resolve a symbol back to its string representation.
-    pub fn resolve(&self, sym: Symbol) -> Option<&str> {
-        self.interner.resolve(sym.0)
     }
 }

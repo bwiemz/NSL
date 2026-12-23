@@ -438,38 +438,23 @@ Module {
                     },
                     MatchArm {
                         pattern: Pattern {
-                            kind: Struct {
-                                fields: [
-                                    FieldPattern {
-                                        name: `x`,
-                                        pattern: None,
-                                        span: 23:11-23:12,
+                            kind: Constructor {
+                                path: [
+                                    `Shape`,
+                                    `Rect`,
+                                ],
+                                args: [
+                                    Pattern {
+                                        kind: Ident(`w`),
+                                        span: 23:21-23:22,
                                     },
-                                    FieldPattern {
-                                        name: `y`,
-                                        pattern: Some(
-                                            Pattern {
-                                                kind: Tuple(
-                                                    [
-                                                        Pattern {
-                                                            kind: Ident(`p`),
-                                                            span: 23:18-23:19,
-                                                        },
-                                                        Pattern {
-                                                            kind: Ident(`q`),
-                                                            span: 23:21-23:22,
-                                                        },
-                                                    ],
-                                                ),
-                                                span: 23:17-23:23,
-                                            },
-                                        ),
-                                        span: 23:14-23:23,
+                                    Pattern {
+                                        kind: Ident(`h`),
+                                        span: 23:24-23:25,
                                     },
                                 ],
-                                rest: Some(`others`),
                             },
-                            span: 23:10-23:34,
+                            span: 23:10-23:26,
                         },
                         guard: None,
                         body: Block {
@@ -488,35 +473,25 @@ Module {
                                                         value: Expr {
                                                             kind: BinaryOp {
                                                                 left: Expr {
-                                                                    kind: BinaryOp {
-                                                                        left: Expr {
-                                                                            kind: Ident(`x`),
-                                                                            span: 24:15-24:16,
-                                                                        },
-                                                                        op: Mul,
-                                                                        right: Expr {
-                                                                            kind: Ident(`p`),
-                                                                            span: 24:19-24:20,
-                                                                        },
-                                                                    },
-                                                                    span: 24:15-24:20,
+                                                                    kind: Ident(`w`),
+                                                                    span: 24:15-24:16,
                                                                 },
                                                                 op: Mul,
                                                                 right: Expr {
-                                                                    kind: Ident(`q`),
-                                                                    span: 24:23-24:24,
+                                                                    kind: Ident(`h`),
+                                                                    span: 24:19-24:20,
                                                                 },
                                                             },
-                                                            span: 24:15-24:24,
+                                                            span: 24:15-24:20,
                                                         },
-                                                        span: 24:15-24:24,
+                                                        span: 24:15-24:20,
                                                     },
                                                 ],
                                             },
-                                            span: 24:9-24:25,
+                                            span: 24:9-24:21,
                                         },
                                     ),
-                                    span: 24:9-24:25,
+                                    span: 24:9-24:21,
                                 },
                             ],
                             span: 24:9-25:5,
@@ -525,23 +500,13 @@ Module {
                     },
                     MatchArm {
                         pattern: Pattern {
-                            kind: Constructor {
-                                path: [
-                                    `Shape`,
-                                    `Rect`,
-                                ],
-                                args: [
-                                    Pattern {
-                                        kind: Ident(`w`),
-                                        span: 25:21-25:22,
-                                    },
-                                    Pattern {
-                                        kind: Ident(`h`),
-                                        span: 25:24-25:25,
-                                    },
-                                ],
-                            },
-                            span: 25:10-25:26,
+                            kind: Literal(
+                                Expr {
+                                    kind: IntLiteral(-1),
+                                    span: 25:10-25:12,
+                                },
+                            ),
+                            span: 25:10-25:12,
                         },
                         guard: None,
                         body: Block {
@@ -558,27 +523,17 @@ Module {
                                                     Arg {
                                                         name: None,
                                                         value: Expr {
-                                                            kind: BinaryOp {
-                                                                left: Expr {
-                                                                    kind: Ident(`w`),
-                                                                    span: 26:15-26:16,
-                                                                },
-                                                                op: Mul,
-                                                                right: Expr {
-                                                                    kind: Ident(`h`),
-                                                                    span: 26:19-26:20,
-                                                                },
-                                                            },
-                                                            span: 26:15-26:20,
+                                                            kind: StringLiteral("negative"),
+                                                            span: 26:15-26:25,
                                                         },
-                                                        span: 26:15-26:20,
+                                                        span: 26:15-26:25,
                                                     },
                                                 ],
                                             },
-                                            span: 26:9-26:21,
+                                            span: 26:9-26:26,
                                         },
                                     ),
-                                    span: 26:9-26:21,
+                                    span: 26:9-26:26,
                                 },
                             ],
                             span: 26:9-27:5,
@@ -589,11 +544,11 @@ Module {
                         pattern: Pattern {
                             kind: Literal(
                                 Expr {
-                                    kind: IntLiteral(-1),
-                                    span: 27:10-27:12,
+                                    kind: NoneLiteral,
+                                    span: 27:10-27:14,
                                 },
                             ),
-                            span: 27:10-27:12,
+                            span: 27:10-27:14,
                         },
                         guard: None,
                         body: Block {
@@ -610,17 +565,17 @@ Module {
                                                     Arg {
                                                         name: None,
                                                         value: Expr {
-                                                            kind: StringLiteral("negative"),
-                                                            span: 28:15-28:25,
+                                                            kind: StringLiteral("none"),
+                                                            span: 28:15-28:21,
                                                         },
-                                                        span: 28:15-28:25,
+                                                        span: 28:15-28:21,
                                                     },
                                                 ],
                                             },
-                                            span: 28:9-28:26,
+                                            span: 28:9-28:22,
                                         },
                                     ),
-                                    span: 28:9-28:26,
+                                    span: 28:9-28:22,
                                 },
                             ],
                             span: 28:9-29:5,
@@ -629,13 +584,29 @@ Module {
                     },
                     MatchArm {
                         pattern: Pattern {
-                            kind: Literal(
-                                Expr {
-                                    kind: NoneLiteral,
-                                    span: 29:10-29:14,
-                                },
+                            kind: Or(
+                                [
+                                    Pattern {
+                                        kind: Literal(
+                                            Expr {
+                                                kind: BoolLiteral(true),
+                                                span: 29:10-29:14,
+                                            },
+                                        ),
+                                        span: 29:10-29:14,
+                                    },
+                                    Pattern {
+                                        kind: Literal(
+                                            Expr {
+                                                kind: BoolLiteral(false),
+                                                span: 29:17-29:22,
+                                            },
+                                        ),
+                                        span: 29:17-29:22,
+                                    },
+                                ],
                             ),
-                            span: 29:10-29:14,
+                            span: 29:10-29:22,
                         },
                         guard: None,
                         body: Block {
@@ -652,7 +623,7 @@ Module {
                                                     Arg {
                                                         name: None,
                                                         value: Expr {
-                                                            kind: StringLiteral("none"),
+                                                            kind: StringLiteral("bool"),
                                                             span: 30:15-30:21,
                                                         },
                                                         span: 30:15-30:21,
@@ -671,29 +642,8 @@ Module {
                     },
                     MatchArm {
                         pattern: Pattern {
-                            kind: Or(
-                                [
-                                    Pattern {
-                                        kind: Literal(
-                                            Expr {
-                                                kind: BoolLiteral(true),
-                                                span: 31:10-31:14,
-                                            },
-                                        ),
-                                        span: 31:10-31:14,
-                                    },
-                                    Pattern {
-                                        kind: Literal(
-                                            Expr {
-                                                kind: BoolLiteral(false),
-                                                span: 31:17-31:22,
-                                            },
-                                        ),
-                                        span: 31:17-31:22,
-                                    },
-                                ],
-                            ),
-                            span: 31:10-31:22,
+                            kind: Wildcard,
+                            span: 31:10-31:11,
                         },
                         guard: None,
                         body: Block {
@@ -710,7 +660,7 @@ Module {
                                                     Arg {
                                                         name: None,
                                                         value: Expr {
-                                                            kind: StringLiteral("bool"),
+                                                            kind: StringLiteral("else"),
                                                             span: 32:15-32:21,
                                                         },
                                                         span: 32:15-32:21,
@@ -723,51 +673,14 @@ Module {
                                     span: 32:9-32:22,
                                 },
                             ],
-                            span: 32:9-33:5,
+                            span: 32:9-33:1,
                         },
-                        span: 31:5-33:5,
-                    },
-                    MatchArm {
-                        pattern: Pattern {
-                            kind: Wildcard,
-                            span: 33:10-33:11,
-                        },
-                        guard: None,
-                        body: Block {
-                            stmts: [
-                                Stmt {
-                                    kind: Expr(
-                                        Expr {
-                                            kind: Call {
-                                                callee: Expr {
-                                                    kind: Ident(`print`),
-                                                    span: 34:9-34:14,
-                                                },
-                                                args: [
-                                                    Arg {
-                                                        name: None,
-                                                        value: Expr {
-                                                            kind: StringLiteral("else"),
-                                                            span: 34:15-34:21,
-                                                        },
-                                                        span: 34:15-34:21,
-                                                    },
-                                                ],
-                                            },
-                                            span: 34:9-34:22,
-                                        },
-                                    ),
-                                    span: 34:9-34:22,
-                                },
-                            ],
-                            span: 34:9-35:1,
-                        },
-                        span: 33:5-35:1,
+                        span: 31:5-33:1,
                     },
                 ],
             },
-            span: 10:1-35:1,
+            span: 10:1-33:1,
         },
     ],
-    span: 2:1-35:1,
+    span: 2:1-33:1,
 }

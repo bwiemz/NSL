@@ -31,6 +31,4 @@ cases! { pat;
     or_of_three_literals: "1 | 2 | 3" => "(or (lit 1) (lit 2) (lit 3))";
     or_of_bools: "true | false" => "(or (lit true) (lit false))";
     guard: "n if n > 0" => "n (if (> n 0))";
-    struct_fields: "{x, y}" => "(pstruct x y)";
-    struct_field_subpattern_and_rest: "{x, y: (p, q), ..rest}" => "(pstruct x y:(ptuple p q) ..rest)";
 }

@@ -2,43 +2,7 @@ use std::collections::HashMap;
 
 use nsl_ast::Symbol;
 
-use crate::effects::EffectSet;
 use crate::shapes;
-
-// ---------------------------------------------------------------------------
-// Effect — effect annotation on function types
-// ---------------------------------------------------------------------------
-
-/// An effect annotation: either concrete, inferred, or a variable to be unified at call sites.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub enum Effect {
-    /// Known concrete effects: {IO, RANDOM}, etc.
-    Concrete(EffectSet),
-    /// Effect variable: resolved at each call site via unification.
-    Var(Symbol),
-    /// Union of an effect variable and concrete effects: E | {IO}.
-    Union(Box<Effect>, Box<Effect>),
-    /// Not yet resolved — default for functions without explicit annotations.
-    /// Resolved during effect inference to Concrete.
-    #[default]
-    Inferred,
-}
-
-impl Effect {
-    /// Pure effect — no side effects.
-    pub fn pure() -> Self { Effect::Concrete(EffectSet::PURE) }
-
-    /// Substitute effect variables using the given bindings.
-    /// Returns a concrete EffectSet.
-    pub fn substitute(&self, bindings: &HashMap<Symbol, EffectSet>) -> EffectSet {
-        match self {
-            Effect::Concrete(set) => *set,
-            Effect::Var(name) => bindings.get(name).copied().unwrap_or(EffectSet::PURE),
-            Effect::Union(a, b) => a.substitute(bindings) | b.substitute(bindings),
-            Effect::Inferred => EffectSet::PURE,
-        }
-    }
-}
 
 /// Resolved, canonical type representation.
 /// Distinct from `nsl_ast::types::TypeExpr` which is syntactic.
@@ -93,41 +57,22 @@ pub enum Type {
     Function {
         params: Vec<Type>,
         ret: Box<Type>,
-        effect: Effect,
     },
 
     // Nominal user-defined types
     Struct {
         name: Symbol,
-        type_params: Vec<Symbol>,
-        type_args: Vec<Type>,
         fields: Vec<(Symbol, Type)>,
     },
     Enum {
         name: Symbol,
-        type_params: Vec<Symbol>,
-        type_args: Vec<Type>,
         variants: Vec<(Symbol, Vec<Type>)>,
-    },
-    Trait {
-        name: Symbol,
-        type_params: Vec<Symbol>,
-        type_args: Vec<Type>,
-        methods: Vec<(Symbol, Type)>,
     },
     Model {
         name: Symbol,
-        type_params: Vec<Symbol>,
-        type_args: Vec<Type>,
         fields: Vec<(Symbol, Type)>,
         methods: Vec<(Symbol, Type)>,
     },
-
-    // Union type
-    Union(Vec<Type>),
-
-    // Generic type variable (tracked but not instantiated in M2)
-    TypeVar(Symbol),
 
     /// A module alias (e.g., `import nsl.math as math`).
     /// Contains the exported symbols of the module.
@@ -520,18 +465,11 @@ pub fn display_type(ty: &Type) -> String {
             format!("({})", inner.join(", "))
         }
         Type::Optional(inner) => format!("{}?", display_type(inner)),
-        Type::Function { params, ret, effect } => {
+        Type::Function { params, ret } => {
             let ps: Vec<String> = params.iter().map(display_type).collect();
-            let eff_str = match effect {
-                Effect::Concrete(set) if !set.is_pure() => format!(" | {{{}}}", set.display()),
-                Effect::Var(_) => " | E".into(),
-                Effect::Union(_, _) => " | <effects>".into(),
-                _ => String::new(),
-            };
-            format!("({}) -> {}{}", ps.join(", "), display_type(ret), eff_str)
+            format!("({}) -> {}", ps.join(", "), display_type(ret))
         }
         Type::QuantizedTensor => "QuantizedTensor".into(),
-        Type::Trait { .. } => "trait".into(),
         Type::Module { .. } => "module".into(),
         Type::Unknown => "unknown".into(),
         Type::Error => "error".into(),
@@ -542,7 +480,6 @@ pub fn display_type(ty: &Type) -> String {
         Type::Struct { .. } => "struct".into(),
         Type::Enum { .. } => "enum".into(),
         Type::Model { .. } => "model".into(),
-        _ => format!("{:?}", ty),
     }
 }
 

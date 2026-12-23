@@ -351,7 +351,6 @@ Module {
                                 kind: Named(`int`),
                                 span: 12:17-12:20,
                             },
-                            effect: None,
                         },
                         span: 12:8-12:20,
                     },
@@ -404,29 +403,26 @@ Module {
                 },
                 type_ann: Some(
                     TypeExpr {
-                        kind: Union(
-                            [
+                        kind: Generic {
+                            name: `Optional`,
+                            args: [
                                 TypeExpr {
                                     kind: Named(`int`),
-                                    span: 14:8-14:11,
-                                },
-                                TypeExpr {
-                                    kind: Named(`str`),
-                                    span: 14:14-14:17,
+                                    span: 14:17-14:20,
                                 },
                             ],
-                        ),
-                        span: 14:8-14:17,
+                        },
+                        span: 14:8-14:21,
                     },
                 ),
                 value: Some(
                     Expr {
-                        kind: IntLiteral(1),
-                        span: 14:20-14:21,
+                        kind: NoneLiteral,
+                        span: 14:24-14:28,
                     },
                 ),
             },
-            span: 14:1-14:21,
+            span: 14:1-14:28,
         },
         Stmt {
             kind: VarDecl {
@@ -575,8 +571,6 @@ Module {
             kind: FnDef(
                 FnDef {
                     name: `typed`,
-                    type_params: [],
-                    effect_params: [],
                     params: [
                         Param {
                             name: `p`,
@@ -612,7 +606,6 @@ Module {
                                             kind: Named(`Tensor`),
                                             span: 21:49-21:55,
                                         },
-                                        effect: None,
                                     },
                                     span: 21:37-21:55,
                                 },
@@ -639,7 +632,6 @@ Module {
                             span: 21:60-21:73,
                         },
                     ),
-                    return_effect: None,
                     body: Block {
                         stmts: [
                             Stmt {
@@ -682,7 +674,6 @@ Module {
                         ],
                         span: 22:5-23:1,
                     },
-                    is_async: false,
                     span: 21:1-23:1,
                 },
             ),

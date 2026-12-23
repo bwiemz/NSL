@@ -15,7 +15,6 @@ impl<'a> TypeChecker<'a> {
             StmtKind::ModelDef(model_def) => self.check_model_def(model_def),
             StmtKind::StructDef(struct_def) => self.check_struct_def(struct_def),
             StmtKind::EnumDef(enum_def) => self.check_enum_def(enum_def),
-            StmtKind::TraitDef(trait_def) => self.check_trait_def(trait_def),
             StmtKind::If {
                 condition,
                 then_block,
@@ -127,11 +126,6 @@ impl<'a> TypeChecker<'a> {
                         Diagnostic::error("`continue` outside of loop")
                             .with_label(stmt.span, "not inside a loop"),
                     );
-                }
-            }
-            StmtKind::Yield(expr) => {
-                if let Some(expr) = expr {
-                    self.check_expr(expr);
                 }
             }
             StmtKind::Assign { target, op, value } => {
@@ -249,71 +243,6 @@ impl<'a> TypeChecker<'a> {
                                     self.diagnostics.push(
                                         Diagnostic::error("@fuse can only be applied to fn declarations")
                                             .with_label(deco.span, "invalid @fuse target")
-                                    );
-                                }
-                            }
-                        }
-
-                        if dname == "fuse_graph" {
-                            match &stmt.kind {
-                                StmtKind::FnDef(_) => {
-                                    // Valid target — check for conflicting @fuse on the same fn
-                                    let has_fuse = decorators.iter().any(|d| {
-                                        d.name.len() == 1
-                                            && self.interner.resolve(d.name[0].0).unwrap_or("") == "fuse"
-                                    });
-                                    if has_fuse {
-                                        self.diagnostics.push(
-                                            Diagnostic::error("@fuse_graph and @fuse cannot both be applied to the same function; use one or the other")
-                                                .with_label(deco.span, "cannot combine @fuse_graph with @fuse")
-                                        );
-                                    }
-                                }
-                                StmtKind::KernelDef(_) => {
-                                    self.diagnostics.push(
-                                        Diagnostic::error("@fuse_graph cannot be applied to kernel blocks")
-                                            .with_label(deco.span, "invalid @fuse_graph target")
-                                    );
-                                }
-                                StmtKind::ModelDef(_) => {
-                                    self.diagnostics.push(
-                                        Diagnostic::error("@fuse_graph cannot be applied to model definitions")
-                                            .with_label(deco.span, "invalid @fuse_graph target")
-                                    );
-                                }
-                                _ => {
-                                    self.diagnostics.push(
-                                        Diagnostic::error("@fuse_graph can only be applied to fn declarations")
-                                            .with_label(deco.span, "invalid @fuse_graph target")
-                                    );
-                                }
-                            }
-                        }
-
-                        if dname == "no_fuse" {
-                            match &stmt.kind {
-                                StmtKind::VarDecl { .. } => {
-                                    // Valid target — marks this let-binding as a fusion barrier
-                                }
-                                _ => {
-                                    self.diagnostics.push(
-                                        Diagnostic::error("@no_fuse can only be applied to let-bindings (use it to mark individual operations as fusion barriers)")
-                                            .with_label(deco.span, "invalid @no_fuse target")
-                                    );
-                                }
-                            }
-                        }
-
-                        // M38a: @shared annotation — valid on let-bindings
-                        if dname == "shared" {
-                            match &stmt.kind {
-                                StmtKind::VarDecl { .. } => {
-                                    // Valid — tensor will be marked Shared in ownership pass
-                                }
-                                _ => {
-                                    self.diagnostics.push(
-                                        Diagnostic::error("@shared can only be applied to let-bindings")
-                                            .with_label(deco.span, "invalid @shared target")
                                     );
                                 }
                             }
@@ -702,12 +631,6 @@ impl<'a> TypeChecker<'a> {
                             );
                         }
 
-                        // M45: @no_trace and @trace_breakpoint — valid on FnDef only
-                        if dname == "no_trace" || dname == "trace_breakpoint" {
-                            // These decorators are valid on FnDef only — no args needed
-                            // No validation logic required (just recognized and passed through)
-                        }
-
                         // M46: @deterministic — register with effect checker for validation
                         if dname == "deterministic"
                             && let StmtKind::FnDef(fn_def) = &stmt.kind
@@ -899,11 +822,6 @@ impl<'a> TypeChecker<'a> {
                                     }
                                 }
                             }
-                        }
-
-                        // M49: @shape_assert — recognized here, constraints added to solver during semantic analysis
-                        if dname == "shape_assert" {
-                            // Recognized — constraint added to solver during semantic analysis
                         }
 
                         if dname == "flash_attention" {
@@ -1273,8 +1191,6 @@ impl<'a> TypeChecker<'a> {
                 // Register output variable with quantized Model type
                 let quant_model_ty = Type::Model {
                     name: quant.name,
-                    type_params: Vec::new(),
-                    type_args: Vec::new(),
                     fields: quantized_fields,
                     methods: model_methods,
                 };
@@ -1293,9 +1209,6 @@ impl<'a> TypeChecker<'a> {
                     self.check_stmt(s);
                 }
                 self.current_scope = prev_scope;
-            }
-            StmtKind::TokenizerDef(tok) => {
-                self.check_tokenizer_def(tok);
             }
             StmtKind::DatasetDef(ds) => {
                 self.check_dataset_def(ds);
@@ -1331,18 +1244,6 @@ impl<'a> TypeChecker<'a> {
                             .with_label(def.span, "zero block_size"),
                     );
                 }
-
-                let id = DTYPE_CUSTOM_START + self.custom_datatypes.len() as u16;
-                let name = self.interner.resolve(def.name.0).unwrap_or("?").to_string();
-                self.custom_datatypes.insert(name, CustomDtypeSemanticInfo {
-                    dtype_id: id,
-                    bit_width: def.bits.unwrap_or(8),
-                    block_size: def.block_size,
-                    has_pack,
-                    has_unpack,
-                    has_pack_ptx: def.ptx_blocks.iter().any(|b| b.kind == DatatypePtxKind::PackPtx),
-                    has_unpack_ptx: def.ptx_blocks.iter().any(|b| b.kind == DatatypePtxKind::UnpackPtx),
-                });
             }
             StmtKind::ServeBlock(serve) => self.check_serve_block(serve),
         }

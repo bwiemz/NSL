@@ -1,8 +1,10 @@
 // M18b: Trace-based op recording for ONNX export
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+
+use crate::tensor::{nsl_tensor_free, nsl_tensor_retain, NslTensor};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Global tracing state
@@ -12,7 +14,7 @@ pub static TRACING: AtomicBool = AtomicBool::new(false);
 static TRACE_GRAPH: Mutex<Option<TraceGraph>> = Mutex::new(None);
 
 // Test-only sentinel: set to `true` only while a `trace::tests` test body
-// is actively recording.  `record_op` checks this in `#[cfg(test)]` builds
+// is actively recording.  `is_tracing` checks this in `#[cfg(test)]` builds
 // so that tensor-op tests running in parallel (arithmetic, activation, etc.)
 // cannot inject spurious ops into the shared TRACE_GRAPH and cause
 // "expected N ops, got N+1" failures.
@@ -35,8 +37,6 @@ thread_local! {
 // Types
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub type TraceNodeId = usize;
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum OpType {
     Add,
@@ -49,22 +49,20 @@ pub enum OpType {
     Sigmoid,
     Tanh,
     Softmax,
-    LayerNorm,
     Reshape,
     Unsqueeze,
     Expand,
     Concat,
-    Gather,
     Neg,
     Exp,
     Log,
     Sqrt,
+    Identity,
 }
 
 #[derive(Debug, Clone)]
 pub enum AttrValue {
     Int(i64),
-    Float(f64),
     Ints(Vec<i64>),
 }
 
@@ -74,24 +72,37 @@ pub struct TraceOp {
     pub input_ptrs: Vec<i64>,
     pub output_ptr: i64,
     pub output_shape: Vec<i64>,
-    pub output_dtype: u16,
     pub attributes: Vec<(String, AttrValue)>,
 }
 
+/// The ops one forward pass ran.
+///
+/// A value is named by the address of its tensor, so the graph holds a
+/// reference to every tensor it names: a freed one could not be read when the
+/// file is written, and its address would soon name another value.
+#[derive(Default)]
 pub struct TraceGraph {
     pub ops: Vec<TraceOp>,
     pub inputs: Vec<(i64, String)>,
     pub outputs: Vec<(i64, String)>,
-    pub ptr_to_node: HashMap<i64, TraceNodeId>,
+    pub ptr_to_node: HashMap<i64, usize>,
+    /// Tensors the program created from values it states (`zeros`, a scalar).
+    pub constants: HashSet<i64>,
+    /// The references held, given back when the graph is dropped.
+    kept: Vec<i64>,
 }
 
 impl TraceGraph {
-    fn new() -> Self {
-        TraceGraph {
-            ops: Vec::new(),
-            inputs: Vec::new(),
-            outputs: Vec::new(),
-            ptr_to_node: HashMap::new(),
+    fn keep(&mut self, ptr: i64) {
+        nsl_tensor_retain(ptr);
+        self.kept.push(ptr);
+    }
+}
+
+impl Drop for TraceGraph {
+    fn drop(&mut self) {
+        for &ptr in &self.kept {
+            nsl_tensor_free(ptr);
         }
     }
 }
@@ -101,46 +112,106 @@ impl TraceGraph {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Check whether tracing is currently active.
+///
+/// In test builds, only on a thread that opted in: `TRACING` is global, and
+/// the ops of the tests running in parallel must neither be recorded nor
+/// change how they reuse memory.
 #[inline]
 pub fn is_tracing() -> bool {
+    #[cfg(test)]
+    if !TRACE_TEST_RECORDING.with(|c| c.get()) {
+        return false;
+    }
     TRACING.load(Ordering::Relaxed)
 }
 
-/// Record a tensor operation into the active trace graph.
-/// No-op if tracing is not active.
-pub fn record_op(
-    op_type: OpType,
-    input_ptrs: Vec<i64>,
-    output_ptr: i64,
-    output_shape: Vec<i64>,
-    output_dtype: u16,
-    attributes: Vec<(String, AttrValue)>,
-) {
+pub(crate) fn shape_of(t: &NslTensor) -> Vec<i64> {
+    (0..t.ndim as usize).map(|i| unsafe { *t.shape.add(i) }).collect()
+}
+
+fn with_graph(f: impl FnOnce(&mut TraceGraph)) {
+    if let Some(graph) = TRACE_GRAPH.lock().expect("TRACE_GRAPH mutex poisoned").as_mut() {
+        f(graph);
+    }
+}
+
+/// Record that `out` is `op_type(inputs)`. No-op if tracing is not active.
+pub fn record(op_type: OpType, inputs: &[i64], out: i64, attributes: Vec<(String, AttrValue)>) {
     if !is_tracing() {
         return;
     }
-    // In test builds, only record when a trace::tests body explicitly opted in.
-    // This blocks stray calls from parallel tensor-op tests (arithmetic,
-    // activation, etc.) that happen to run while TRACING=true. The flag is
-    // thread-local — only the thread that called `TRACE_TEST_RECORDING.set(true)`
-    // sees `true`; every other test thread sees its own initial `false`.
-    #[cfg(test)]
-    if !TRACE_TEST_RECORDING.with(|c| c.get()) {
-        return;
-    }
-    let mut guard = TRACE_GRAPH.lock().expect("TRACE_GRAPH mutex poisoned");
-    if let Some(graph) = guard.as_mut() {
-        let node_id = graph.ops.len();
+    let output_shape = shape_of(NslTensor::from_ptr_ref(out));
+    with_graph(|graph| {
+        inputs.iter().chain([&out]).for_each(|&ptr| graph.keep(ptr));
+        graph.ptr_to_node.insert(out, graph.ops.len());
         graph.ops.push(TraceOp {
             op_type,
-            input_ptrs,
-            output_ptr,
+            input_ptrs: inputs.to_vec(),
+            output_ptr: out,
             output_shape,
-            output_dtype,
             attributes,
         });
-        graph.ptr_to_node.insert(output_ptr, node_id);
+    });
+}
+
+/// Record that `out` is `op_type(input, scalar)`.
+pub fn record_scalar(op_type: OpType, input: i64, scalar: f64, out: i64) {
+    if !is_tracing() {
+        return;
     }
+    // f64 operands take an f64 scalar; every other result is written as f32.
+    let dtype = (NslTensor::from_ptr_ref(out).dtype != crate::tensor::DTYPE_F64) as i64;
+    let scalar = crate::tensor::ad_ops::nsl_tensor_scalar(scalar, dtype);
+    record(op_type, &[input, scalar], out, vec![]);
+    nsl_tensor_free(scalar);
+}
+
+/// Note that `ptr` holds values the program states, which can be written into
+/// the file as they are.
+pub fn record_constant(ptr: i64) {
+    if is_tracing() {
+        with_graph(|graph| {
+            graph.keep(ptr);
+            graph.constants.insert(ptr);
+        });
+    }
+}
+
+/// Stop if the program reads a number out of a tensor whose value depends on
+/// the model's input: whatever it does with the number, the file would hold
+/// what the example input gave.
+pub fn refuse_read(ptr: i64) {
+    if !is_tracing() {
+        return;
+    }
+    let mut depends = false;
+    with_graph(|graph| {
+        depends = graph.inputs.iter().any(|(input, _)| *input == ptr)
+            || (NslTensor::from_ptr_ref(ptr).traced != 0 && !graph.constants.contains(&ptr));
+    });
+    if depends {
+        refuse("`forward` reads a number out of a tensor that depends on its input (`.item()` or an index)");
+    }
+}
+
+/// Stop if the program writes into a tensor, which the trace does not see.
+/// One it is still building (a mask, element by element) may be written until
+/// an op has read it.
+pub fn refuse_write(ptr: i64) {
+    if !is_tracing() {
+        return;
+    }
+    let mut unread = false;
+    with_graph(|graph| {
+        unread = graph.constants.contains(&ptr) && !graph.ops.iter().any(|op| op.input_ptrs.contains(&ptr));
+    });
+    if !unread {
+        refuse("`forward` writes into an existing tensor");
+    }
+}
+
+fn refuse(what: &str) -> ! {
+    crate::fatal::die(crate::fatal::Fatal::Unsupported, &format!("to_onnx: {what}, which cannot be exported"))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -151,7 +222,7 @@ pub fn record_op(
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_trace_start() {
     let mut guard = TRACE_GRAPH.lock().expect("TRACE_GRAPH mutex poisoned");
-    *guard = Some(TraceGraph::new());
+    *guard = Some(TraceGraph::default());
     // Enable tracing after the graph is initialised so that any concurrent
     // callers that race on the flag will see a valid graph.
     TRACING.store(true, Ordering::SeqCst);
@@ -162,20 +233,12 @@ pub extern "C" fn nsl_trace_start() {
 /// `name_ptr` must point to a valid NUL-terminated UTF-8 string.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_trace_register_input(tensor_ptr: i64, name_ptr: i64) {
-    let name = unsafe {
-        let raw = name_ptr as *const u8;
-        let mut len = 0usize;
-        while *raw.add(len) != 0 {
-            len += 1;
-        }
-        std::str::from_utf8(std::slice::from_raw_parts(raw, len))
-            .unwrap_or("<invalid utf8>")
-            .to_owned()
-    };
-    let mut guard = TRACE_GRAPH.lock().expect("TRACE_GRAPH mutex poisoned");
-    if let Some(graph) = guard.as_mut() {
+    let name = unsafe { std::ffi::CStr::from_ptr(name_ptr as *const std::ffi::c_char) };
+    let name = name.to_string_lossy().into_owned();
+    with_graph(|graph| {
+        graph.keep(tensor_ptr);
         graph.inputs.push((tensor_ptr, name));
-    }
+    });
 }
 
 /// Register a tensor pointer + name as a graph output.
@@ -183,20 +246,12 @@ pub extern "C" fn nsl_trace_register_input(tensor_ptr: i64, name_ptr: i64) {
 /// `name_ptr` must point to a valid NUL-terminated UTF-8 string.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_trace_register_output(tensor_ptr: i64, name_ptr: i64) {
-    let name = unsafe {
-        let raw = name_ptr as *const u8;
-        let mut len = 0usize;
-        while *raw.add(len) != 0 {
-            len += 1;
-        }
-        std::str::from_utf8(std::slice::from_raw_parts(raw, len))
-            .unwrap_or("<invalid utf8>")
-            .to_owned()
-    };
-    let mut guard = TRACE_GRAPH.lock().expect("TRACE_GRAPH mutex poisoned");
-    if let Some(graph) = guard.as_mut() {
+    let name = unsafe { std::ffi::CStr::from_ptr(name_ptr as *const std::ffi::c_char) };
+    let name = name.to_string_lossy().into_owned();
+    with_graph(|graph| {
+        graph.keep(tensor_ptr);
         graph.outputs.push((tensor_ptr, name));
-    }
+    });
 }
 
 /// Stop tracing: set TRACING=false, take the graph out of the Mutex, box it,
@@ -217,216 +272,119 @@ pub extern "C" fn nsl_trace_stop() -> i64 {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use std::sync::Mutex as StdMutex;
+    use crate::tensor::creation::tensor_from_shape_list;
+    use crate::tensor::{nsl_tensor_add, nsl_tensor_relu};
+    use std::sync::{Mutex as StdMutex, PoisonError};
 
     // Serialise all trace tests because they share global mutable state.
     static TEST_LOCK: StdMutex<()> = StdMutex::new(());
 
-    /// Helper: reset global state between tests so they don't interfere.
-    /// Recovers from a poisoned `TRACE_GRAPH` mutex so that a prior test
-    /// panicking while holding the lock doesn't cascade into the next test.
-    fn reset_trace() {
-        TRACING.store(false, Ordering::SeqCst);
-        let mut guard = match TRACE_GRAPH.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        *guard = None;
+    pub(crate) fn full(shape: &[i64], value: f64) -> i64 {
+        let list = crate::list::nsl_list_new();
+        shape.iter().for_each(|&d| crate::list::nsl_list_push(list, d));
+        let t = tensor_from_shape_list(list, value);
+        crate::list::nsl_list_free(list);
+        t
     }
 
-    #[test]
-    fn test_trace_basic_ops() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        reset_trace();
-        TRACE_TEST_RECORDING.with(|c| c.set(true));
-
-        // Start trace
-        nsl_trace_start();
-        assert!(is_tracing(), "tracing should be active after nsl_trace_start");
-
-        // Register input: fake tensor pointer 100, name "input"
-        let input_name = b"input\0";
-        nsl_trace_register_input(100, input_name.as_ptr() as i64);
-
-        // Record op 1: Add(100, 200) -> 300
-        record_op(
-            OpType::Add,
-            vec![100, 200],
-            300,
-            vec![2, 3],
-            0, // f64
-            vec![],
-        );
-
-        // Record op 2: MatMul(300, 400) -> 500
-        record_op(
-            OpType::MatMul,
-            vec![300, 400],
-            500,
-            vec![2, 4],
-            0,
-            vec![("transpose_b".to_string(), AttrValue::Int(1))],
-        );
-
-        // Register output: tensor 500, name "output"
-        let output_name = b"output\0";
-        nsl_trace_register_output(500, output_name.as_ptr() as i64);
-
-        // Stop trace and recover the graph
-        let raw = nsl_trace_stop();
-        assert!(!is_tracing(), "tracing should be inactive after nsl_trace_stop");
-        assert_ne!(raw, 0, "nsl_trace_stop should return a non-null pointer");
-
-        TRACE_TEST_RECORDING.with(|c| c.set(false));
-        let graph = unsafe { Box::from_raw(raw as *mut TraceGraph) };
-
-        // Verify ops
-        assert_eq!(graph.ops.len(), 2, "expected 2 recorded ops");
-        assert_eq!(graph.ops[0].op_type, OpType::Add);
-        assert_eq!(graph.ops[0].input_ptrs, vec![100, 200]);
-        assert_eq!(graph.ops[0].output_ptr, 300);
-        assert_eq!(graph.ops[0].output_shape, vec![2, 3]);
-        assert_eq!(graph.ops[1].op_type, OpType::MatMul);
-        assert_eq!(graph.ops[1].output_shape, vec![2, 4]);
-        assert_eq!(graph.ops[1].attributes.len(), 1);
-
-        // Verify inputs
-        assert_eq!(graph.inputs.len(), 1);
-        assert_eq!(graph.inputs[0].0, 100);
-        assert_eq!(graph.inputs[0].1, "input");
-
-        // Verify outputs
-        assert_eq!(graph.outputs.len(), 1);
-        assert_eq!(graph.outputs[0].0, 500);
-        assert_eq!(graph.outputs[0].1, "output");
-
-        // Verify pointer→node mapping
-        assert_eq!(graph.ptr_to_node.get(&300), Some(&0));
-        assert_eq!(graph.ptr_to_node.get(&500), Some(&1));
-    }
-
-    #[test]
-    fn test_trace_pointer_resolution() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        reset_trace();
-        TRACE_TEST_RECORDING.with(|c| c.set(true));
-
-        nsl_trace_start();
-
-        // Input tensor at ptr 10
-        let input_name = b"x\0";
-        nsl_trace_register_input(10, input_name.as_ptr() as i64);
-
-        // op0: add(10, 20) -> 30  (ptr 20 is a weight / initializer, not a computed node)
-        record_op(OpType::Add, vec![10, 20], 30, vec![4], 0, vec![]);
-
-        // op1: relu(30) -> 40
-        record_op(OpType::Relu, vec![30], 40, vec![4], 0, vec![]);
-
-        // Output is ptr 40
-        let output_name = b"y\0";
-        nsl_trace_register_output(40, output_name.as_ptr() as i64);
-
-        let raw = nsl_trace_stop();
-        TRACE_TEST_RECORDING.with(|c| c.set(false));
-        let graph = unsafe { Box::from_raw(raw as *mut TraceGraph) };
-
-        // ptr 10 is in inputs
-        let input_ptrs: Vec<i64> = graph.inputs.iter().map(|(p, _)| *p).collect();
-        assert!(input_ptrs.contains(&10), "ptr 10 should be registered as input");
-
-        // ptr 20 is NOT in ptr_to_node — it's an initializer/weight, not a computed output
-        assert!(
-            !graph.ptr_to_node.contains_key(&20),
-            "ptr 20 (weight) should NOT be in ptr_to_node"
-        );
-
-        // ptr 30 maps to node 0 (the Add op)
-        assert_eq!(
-            graph.ptr_to_node.get(&30),
-            Some(&0),
-            "ptr 30 should map to node 0 (Add)"
-        );
-
-        // ptr 40 maps to node 1 (the Relu op)
-        assert_eq!(
-            graph.ptr_to_node.get(&40),
-            Some(&1),
-            "ptr 40 should map to node 1 (Relu)"
-        );
-    }
-
-    // Regression: pins that `TRACE_TEST_RECORDING` is genuinely thread-local.
-    // A worker thread spawned while the main thread has set its own cell to
-    // `true` MUST observe its own per-thread initial `false`. If this ever
-    // regresses to a global (e.g. someone "consolidates" the state back to
-    // an `AtomicBool`), parallel tensor-op tests will silently push stray
-    // entries into the shared `TRACE_GRAPH` during a trace test's recording
-    // window — the same bug this fix closes.
-    #[test]
-    fn trace_test_recording_is_thread_local() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        reset_trace();
-        TRACE_TEST_RECORDING.with(|c| c.set(true));
-        assert!(TRACE_TEST_RECORDING.with(|c| c.get()), "main thread set it true");
-
-        let observed_in_worker = std::thread::spawn(|| {
-            TRACE_TEST_RECORDING.with(|c| c.get())
-        })
-        .join()
-        .expect("worker thread must not panic");
-
-        assert!(
-            !observed_in_worker,
-            "TRACE_TEST_RECORDING must be thread-local — a parallel thread MUST observe its own initial false"
-        );
-        TRACE_TEST_RECORDING.with(|c| c.set(false));
-    }
-
-    // End-to-end regression: while a trace test holds the recording window
-    // open on the main thread (TRACING=true globally + TRACE_TEST_RECORDING
-    // true thread-locally), a parallel thread calling `record_op` must NOT
-    // pollute `TRACE_GRAPH`. This is the exact contamination path the
-    // pre-fix global AtomicBool let through.
-    #[test]
-    fn parallel_thread_record_op_does_not_pollute_trace_graph() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        reset_trace();
+    /// What `to_onnx` records when the model is `forward` and its input `x`.
+    pub(crate) fn traced(x: i64, forward: impl FnOnce(i64) -> i64) -> Box<TraceGraph> {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        TRACE_GRAPH.clear_poison();
         TRACE_TEST_RECORDING.with(|c| c.set(true));
         nsl_trace_start();
-
-        // Worker thread simulates a parallel tensor-op test. `TRACING` is
-        // true globally (set by `nsl_trace_start()` above), but the worker's
-        // own `TRACE_TEST_RECORDING` is its initial false — so `record_op`
-        // must early-return without touching TRACE_GRAPH.
-        let worker_saw_recording = std::thread::spawn(|| {
-            record_op(OpType::Add, vec![1, 2], 3, vec![4], 0, vec![]);
-            TRACE_TEST_RECORDING.with(|c| c.get())
-        })
-        .join()
-        .expect("worker thread must not panic");
-        assert!(
-            !worker_saw_recording,
-            "worker thread must observe its own thread-local default false (was true → would re-introduce the parallel contamination bug)"
-        );
-
-        // Main thread DOES record its own op — its thread-local is true.
-        record_op(OpType::Mul, vec![10, 20], 30, vec![4], 0, vec![]);
-
-        let raw = nsl_trace_stop();
+        nsl_trace_register_input(x, c"input".as_ptr() as i64);
+        let out = forward(x);
+        nsl_trace_register_output(out, c"output".as_ptr() as i64);
+        nsl_tensor_free(out);
+        let graph = nsl_trace_stop();
         TRACE_TEST_RECORDING.with(|c| c.set(false));
-        let graph = unsafe { Box::from_raw(raw as *mut TraceGraph) };
+        unsafe { Box::from_raw(graph as *mut TraceGraph) }
+    }
 
-        // Exactly one op — only the main thread's Mul. The worker's Add was
-        // filtered by the thread-local check.
-        assert_eq!(
-            graph.ops.len(),
-            1,
-            "worker-thread record_op must NOT have polluted TRACE_GRAPH (got {} ops, expected 1)",
-            graph.ops.len()
-        );
-        assert_eq!(graph.ops[0].op_type, OpType::Mul);
+    #[test]
+    fn a_trace_names_its_ops_inputs_and_outputs() {
+        let (x, w) = (full(&[2, 3], 1.0), full(&[3], 2.0));
+        let graph = traced(x, |x| {
+            let sum = nsl_tensor_add(x, w, 0);
+            let out = nsl_tensor_relu(sum);
+            nsl_tensor_free(sum);
+            out
+        });
+        let ops: Vec<_> = graph.ops.iter().map(|op| op.op_type).collect();
+        assert_eq!(ops, [OpType::Add, OpType::Relu]);
+        assert_eq!(graph.ops[0].input_ptrs, [x, w]);
+        assert_eq!(graph.ops[0].output_shape, [2, 3]);
+        assert_eq!(graph.ops[1].input_ptrs, [graph.ops[0].output_ptr]);
+        assert_eq!(graph.inputs, [(x, "input".to_string())]);
+        assert_eq!(graph.outputs, [(graph.ops[1].output_ptr, "output".to_string())]);
+        assert!(!graph.ptr_to_node.contains_key(&w), "a weight is no op's result");
+        drop(graph);
+        nsl_tensor_free(x);
+        nsl_tensor_free(w);
+    }
+
+    /// The program frees each intermediate after its last use. The trace held
+    /// only the address, which the next op's result then got: two values had
+    /// one name, and reading a freed one ended the program.
+    #[test]
+    fn a_trace_keeps_the_tensors_it_names() {
+        let x = full(&[4], 1.0);
+        let graph = traced(x, |x| {
+            let mut last = nsl_tensor_add(x, x, 0);
+            for _ in 0..8 {
+                let next = nsl_tensor_add(last, x, 0);
+                nsl_tensor_free(last);
+                last = next;
+            }
+            last
+        });
+        let mut results: Vec<i64> = graph.ops.iter().map(|op| op.output_ptr).collect();
+        results.sort_unstable();
+        results.dedup();
+        assert_eq!(results.len(), 9, "every result has a name of its own");
+        let refs = |ptr: i64| NslTensor::from_ptr_ref(ptr).refcount.load(Ordering::SeqCst);
+        assert!(results.iter().all(|&ptr| refs(ptr) >= 1));
+        assert!(refs(x) > 1);
+        drop(graph);
+        assert_eq!(refs(x), 1, "the graph gives its references back");
+        nsl_tensor_free(x);
+    }
+
+    /// An op that may reuse its operand's memory must not while tracing.
+    #[test]
+    fn a_relinquished_operand_is_not_written_over() {
+        let x = full(&[4], -1.0);
+        let graph = traced(x, |x| {
+            let sum = nsl_tensor_add(x, x, 0);
+            nsl_tensor_add(sum, x, crate::tensor::fbip_flags::RELINQUISH_A)
+        });
+        assert_eq!(graph.ops.len(), 2);
+        assert_ne!(graph.ops[0].output_ptr, graph.ops[1].output_ptr);
+        drop(graph);
+        nsl_tensor_free(x);
+    }
+
+    // `TRACE_TEST_RECORDING` must be thread-local: an op that a parallel test
+    // runs during a trace test's recording must not be recorded.
+    #[test]
+    fn a_parallel_test_is_not_recorded() {
+        let x = full(&[4], 1.0);
+        let graph = traced(x, |x| {
+            assert!(is_tracing());
+            std::thread::spawn(move || {
+                assert!(!is_tracing());
+                nsl_tensor_free(nsl_tensor_add(x, x, 0));
+            })
+            .join()
+            .expect("the worker thread must not panic");
+            nsl_tensor_relu(x)
+        });
+        assert_eq!(graph.ops.len(), 1);
+        assert_eq!(graph.ops[0].op_type, OpType::Relu);
+        drop(graph);
+        nsl_tensor_free(x);
     }
 }

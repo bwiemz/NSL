@@ -579,8 +579,7 @@ impl Compiler<'_> {
                 value: Some(expr), ..
             }
             | StmtKind::Expr(expr)
-            | StmtKind::Return(Some(expr))
-            | StmtKind::Yield(Some(expr)) => {
+            | StmtKind::Return(Some(expr)) => {
                 self.collect_free_vars(expr, param_syms, state, out, seen);
             }
             StmtKind::Assign { target, value, .. } => {
@@ -636,7 +635,6 @@ impl Compiler<'_> {
                 }
             }
             StmtKind::Return(None)
-            | StmtKind::Yield(None)
             | StmtKind::Break
             | StmtKind::Continue
             | StmtKind::VarDecl { value: None, .. }
@@ -644,7 +642,6 @@ impl Compiler<'_> {
             | StmtKind::StructDef(_)
             | StmtKind::ModelDef(_)
             | StmtKind::EnumDef(_)
-            | StmtKind::TraitDef(_)
             | StmtKind::Import(_)
             | StmtKind::FromImport(_)
             | StmtKind::TrainBlock(_)
@@ -652,7 +649,6 @@ impl Compiler<'_> {
             | StmtKind::GradBlock(_)
             | StmtKind::QuantBlock(_)
             | StmtKind::KernelDef(_)
-            | StmtKind::TokenizerDef(_)
             | StmtKind::DatasetDef(_)
             | StmtKind::DatatypeDef(_)
             | StmtKind::ServeBlock(_) => {}

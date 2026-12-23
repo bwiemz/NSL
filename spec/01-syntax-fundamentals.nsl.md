@@ -17,11 +17,10 @@ statement      ::= declaration | assignment | expression | control_flow | block_
 declaration    ::= ('let' | 'const') IDENT (':' type)? '=' expression
 assignment     ::= lvalue ('=' | '+=' | '-=' | '*=' | '/=' | '//=' | '%=') expression
 lvalue         ::= IDENT | IDENT '[' expression ']' | IDENT '.' IDENT
-type           ::= primitive_type | tensor_type | function_type | generic_type | union_type
+type           ::= primitive_type | tensor_type | function_type | generic_type
 primitive_type ::= 'int' | 'float' | 'bool' | 'str' | 'void' | 'f32' | 'f64'
 function_type  ::= '(' type_list? ')' '->' type
-generic_type   ::= IDENT '<' type_list '>'
-union_type     ::= type '|' type
+generic_type   ::= ('list' | 'dict' | 'Optional') '<' type_list '>'
 tensor_type    ::= 'Tensor' '<' shape ',' dtype (',' device)? '>'
 shape          ::= '[' dim_list ']'
 dim_list       ::= dim (',' dim)*
@@ -64,10 +63,16 @@ BINOP          ::= '+' | '-' | '*' | '/' | '//' | '%' | '**' | '@' | 'and' | 'or
 
 ```
 let const fn return if elif else for in while break continue
-match case model train grad quant kernel device import from as
-true false none and or not is typeof sizeof
-pub priv mut ref yield async await
+match case import from as true false none and or not is
+struct enum self
 ```
+
+A keyword can still name a member: `node.match`, `import nsl.struct`.
+
+The words that open a block (`model`, `train`, `distill`, `grad`, `quant`,
+`kernel`, `dataset`, `datatype`, `serve`) are not reserved. They open a block
+where a statement starts with `word Name`, `word:` or `word(...):`, and are
+ordinary names everywhere else.
 
 ## 10 Annotated Syntax Examples
 

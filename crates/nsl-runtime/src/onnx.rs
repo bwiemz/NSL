@@ -5,17 +5,18 @@
 // etc.).
 
 use std::collections::HashMap;
-use std::io::Write as _;
 
 use prost::Message as _;
 
 use crate::onnx_proto::{
     AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto,
     TensorShapeDimProto, TensorShapeProto, TensorTypeProto, TypeProto, ValueInfoProto,
-    ATTRIBUTE_FLOAT, ATTRIBUTE_INT, ATTRIBUTE_INTS, DOUBLE, FLOAT, FLOAT16,
+    ATTRIBUTE_INT, ATTRIBUTE_INTS, DOUBLE, FLOAT, FLOAT16, INT64,
 };
-use crate::tensor::{NslTensor, DTYPE_CUSTOM_START, DTYPE_F32, DTYPE_F64, DTYPE_FP16};
-use crate::trace::{AttrValue, OpType, TraceGraph};
+use crate::tensor::{
+    nsl_tensor_contiguous, nsl_tensor_free, NslTensor, DTYPE_CUSTOM_START, DTYPE_F32, DTYPE_F64, DTYPE_FP16,
+};
+use crate::trace::{shape_of, AttrValue, OpType, TraceGraph};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // OpType → ONNX op-name mapping
@@ -33,16 +34,15 @@ fn op_type_to_onnx(op: OpType) -> &'static str {
         OpType::Sigmoid => "Sigmoid",
         OpType::Tanh => "Tanh",
         OpType::Softmax => "Softmax",
-        OpType::LayerNorm => "LayerNormalization",
         OpType::Reshape => "Reshape",
         OpType::Unsqueeze => "Unsqueeze",
         OpType::Expand => "Expand",
         OpType::Concat => "Concat",
-        OpType::Gather => "Gather",
         OpType::Neg => "Neg",
         OpType::Exp => "Exp",
         OpType::Log => "Log",
         OpType::Sqrt => "Sqrt",
+        OpType::Identity => "Identity",
     }
 }
 
@@ -123,176 +123,166 @@ unsafe fn tensor_raw_bytes(t: &NslTensor) -> (Vec<u8>, i32) {
 // Core builder
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Convert a `TraceGraph` into an ONNX `ModelProto`.
+/// The type `tensor_raw_bytes` writes a dtype in.
+fn onnx_dtype(dtype: u16) -> i32 {
+    match dtype {
+        DTYPE_F64 => DOUBLE,
+        DTYPE_FP16 => FLOAT16,
+        _ => FLOAT,
+    }
+}
+
+/// Write the tensor `ptr`, which `user` reads, into the file.
 ///
-/// For each `TraceOp` the inputs are resolved as follows:
-/// 1. Registered graph input → use the registered name.
-/// 2. A prior op's output (present in `ptr_to_node`) → `"node_N_out"`.
-/// 3. Neither → treat as a static weight / initializer.  The tensor is read
-///    from memory and stored as a `TensorProto` initializer.
-pub fn build_onnx_model(graph: &TraceGraph) -> ModelProto {
-    // Map: ptr → resolved name (populated incrementally)
-    let mut name_map: HashMap<i64, String> = HashMap::new();
-
-    // Initializers (weights that aren't computed ops or named inputs)
-    let mut initializers: Vec<TensorProto> = Vec::new();
-    let mut init_counter: usize = 0;
-
-    // Register the named graph inputs up-front
-    let mut graph_inputs: Vec<ValueInfoProto> = Vec::new();
-    for (ptr, name) in &graph.inputs {
-        name_map.insert(*ptr, name.clone());
-        // We don't have the shape/dtype here without reading the tensor, so we
-        // use unknown shape with FLOAT as a safe default.  If the tensor is
-        // live we could read it, but inputs are generally provided at runtime
-        // so we emit a shape-free ValueInfoProto for the graph input list.
-        graph_inputs.push(ValueInfoProto {
-            name: name.clone(),
-            r#type: Some(TypeProto {
-                tensor_type: Some(TensorTypeProto {
-                    elem_type: FLOAT,
-                    shape: Some(TensorShapeProto { dim: vec![] }),
-                }),
-            }),
-        });
+/// Only a value that is the same in every run may be: one that existed before
+/// the forward pass (a weight) or one the program states (`zeros`, a scalar).
+/// Anything else is the result of an op the trace does not know. Written as a
+/// constant, it would give a file that loads and answers every input with
+/// what the example input gave.
+fn initializer(graph: &TraceGraph, ptr: i64, user: &str, name: String) -> Result<TensorProto, String> {
+    let t = NslTensor::from_ptr_ref(ptr);
+    let dims = shape_of(t);
+    if t.device != 0 {
+        return Err("the model is on a GPU: move it and its input to the CPU first".to_string());
     }
-
-    // Build nodes
-    let mut nodes: Vec<NodeProto> = Vec::new();
-
-    for (idx, op) in graph.ops.iter().enumerate() {
-        let output_name = format!("node_{}_out", idx);
-
-        // Resolve each input pointer
-        let input_names: Vec<String> = op
-            .input_ptrs
-            .iter()
-            .map(|&ptr| {
-                if let Some(n) = name_map.get(&ptr) {
-                    // Already known: registered input or prior node output
-                    return n.clone();
-                }
-                // Neither a registered input nor a computed node — treat as initializer
-                let init_name = format!("initializer_{}", init_counter);
-                init_counter += 1;
-
-                // Try to read the tensor from memory
-                let (raw_bytes, data_type, dims) = if ptr != 0 {
-                    let t = NslTensor::from_ptr(ptr);
-                    let shape: Vec<i64> = if t.ndim > 0 && !t.shape.is_null() {
-                        unsafe {
-                            std::slice::from_raw_parts(t.shape, t.ndim as usize).to_vec()
-                        }
-                    } else {
-                        vec![]
-                    };
-                    let (bytes, dt) = unsafe { tensor_raw_bytes(t) };
-                    (bytes, dt, shape)
-                } else {
-                    (Vec::new(), FLOAT, Vec::new())
-                };
-
-                initializers.push(TensorProto {
-                    dims,
-                    data_type,
-                    name: init_name.clone(),
-                    raw_data: raw_bytes,
-                });
-
-                name_map.insert(ptr, init_name.clone());
-                init_name
-            })
-            .collect();
-
-        // Convert attributes
-        let attributes: Vec<AttributeProto> = op
-            .attributes
-            .iter()
-            .map(|(name, val)| match val {
-                AttrValue::Float(f) => AttributeProto {
-                    name: name.clone(),
-                    r#type: ATTRIBUTE_FLOAT,
-                    f: *f as f32,
-                    i: 0,
-                    ints: vec![],
-                },
-                AttrValue::Int(i) => AttributeProto {
-                    name: name.clone(),
-                    r#type: ATTRIBUTE_INT,
-                    f: 0.0,
-                    i: *i,
-                    ints: vec![],
-                },
-                AttrValue::Ints(v) => AttributeProto {
-                    name: name.clone(),
-                    r#type: ATTRIBUTE_INTS,
-                    f: 0.0,
-                    i: 0,
-                    ints: v.clone(),
-                },
-            })
-            .collect();
-
-        nodes.push(NodeProto {
-            input: input_names,
-            output: vec![output_name.clone()],
-            name: format!("node_{}", idx),
-            op_type: op_type_to_onnx(op.op_type).to_string(),
-            domain: String::new(),
-            attribute: attributes,
-        });
-
-        // Register this op's output so subsequent ops can reference it
-        name_map.insert(op.output_ptr, output_name);
+    if t.traced != 0 && !graph.constants.contains(&ptr) {
+        return Err(format!(
+            "{user} (shape {dims:?}) is computed by an operation that cannot be exported. \
+             These can: + - * / @, neg, exp, log, sqrt, relu, sigmoid, tanh, softmax, reshape, \
+             transpose, unsqueeze, expand and cat"
+        ));
     }
+    let row_major = nsl_tensor_contiguous(ptr);
+    let (raw_data, data_type) = unsafe { tensor_raw_bytes(NslTensor::from_ptr_ref(row_major)) };
+    nsl_tensor_free(row_major);
+    Ok(TensorProto { dims, data_type, name, raw_data })
+}
 
-    // Remap output names: rename the producing node's output to the registered
-    // graph-output name so ONNX runtimes can match them.  Without this the
-    // nodes produce "node_N_out" but the graph output list references "output_0"
-    // (or whatever name was registered), which is an invalid graph.
-    //
-    // LIMITATION: This remap does NOT update downstream node inputs that may
-    // reference the old name.  Currently safe because to_onnx() only supports
-    // single-output models where the output is always the last node.  For
-    // multi-output models, a full name_map update pass would be needed.
-    for (ptr, name) in &graph.outputs {
-        if let Some(&node_id) = graph.ptr_to_node.get(ptr)
-            && node_id < nodes.len()
+fn attribute(name: &str, value: &AttrValue) -> AttributeProto {
+    let (r#type, i, ints) = match value {
+        AttrValue::Int(i) => (ATTRIBUTE_INT, *i, vec![]),
+        AttrValue::Ints(v) => (ATTRIBUTE_INTS, 0, v.clone()),
+    };
+    AttributeProto { name: name.to_string(), r#type, i, ints }
+}
+
+/// The ops an output depends on.
+fn live_ops(graph: &TraceGraph) -> Vec<bool> {
+    let mut live = vec![false; graph.ops.len()];
+    let mut todo: Vec<i64> = graph.outputs.iter().map(|(ptr, _)| *ptr).collect();
+    while let Some(ptr) = todo.pop() {
+        if let Some(&op) = graph.ptr_to_node.get(&ptr)
+            && !std::mem::replace(&mut live[op], true)
         {
-            nodes[node_id].output = vec![name.clone()];
+            todo.extend(&graph.ops[op].input_ptrs);
         }
     }
+    live
+}
 
-    // Build graph outputs
-    let graph_outputs: Vec<ValueInfoProto> = graph
-        .outputs
-        .iter()
-        .map(|(ptr, name)| {
-            // Find the op that produced this pointer to get shape/dtype
-            if let Some(&node_idx) = graph.ptr_to_node.get(ptr) {
-                let op = &graph.ops[node_idx];
-                let elem_type = match op.output_dtype {
-                    0 => DOUBLE,
-                    1 => FLOAT,
-                    _ => FLOAT,
-                };
-                make_value_info(name, elem_type, &op.output_shape)
-            } else {
-                // Fallback: no shape info
-                ValueInfoProto {
-                    name: name.clone(),
-                    r#type: Some(TypeProto {
-                        tensor_type: Some(TensorTypeProto {
-                            elem_type: FLOAT,
-                            shape: Some(TensorShapeProto { dim: vec![] }),
-                        }),
-                    }),
+/// Convert a `TraceGraph` into an ONNX `ModelProto`, or say what in it has no
+/// ONNX form.
+///
+/// An op's operand is a graph input, the result of an earlier op, or an
+/// initializer (see [`initializer`]).
+pub fn build_onnx_model(graph: &TraceGraph) -> Result<ModelProto, String> {
+    let mut names: HashMap<i64, String> = graph.inputs.iter().cloned().collect();
+    let mut initializers: Vec<TensorProto> = Vec::new();
+    let mut nodes: Vec<NodeProto> = Vec::new();
+    let live = live_ops(graph);
+
+    for (op, _) in graph.ops.iter().zip(live).filter(|(_, live)| *live) {
+        let op_type = op_type_to_onnx(op.op_type);
+        let mut input = Vec::with_capacity(op.input_ptrs.len() + 1);
+        for (i, ptr) in op.input_ptrs.iter().enumerate() {
+            if !names.contains_key(ptr) {
+                let name = format!("initializer_{}", initializers.len());
+                let user = format!("operand {i} of `{op_type}`");
+                initializers.push(initializer(graph, *ptr, &user, name.clone())?);
+                names.insert(*ptr, name);
+            }
+            input.push(names[ptr].clone());
+        }
+
+        // ONNX takes these as an operand, not as an attribute.
+        let axes = op.attributes.iter().find_map(|(name, value)| match value {
+            AttrValue::Ints(axes) if name == "axes" => Some(axes),
+            _ => None,
+        });
+        let operand = match op.op_type {
+            OpType::Reshape | OpType::Expand => Some(&op.output_shape),
+            _ => axes,
+        };
+        if let Some(ints) = operand {
+            let name = format!("initializer_{}", initializers.len());
+            input.push(name.clone());
+            initializers.push(TensorProto {
+                dims: vec![ints.len() as i64],
+                data_type: INT64,
+                name,
+                raw_data: ints.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            });
+        }
+
+        let name = format!("node_{}", nodes.len());
+        let output = format!("{name}_out");
+        nodes.push(NodeProto {
+            input,
+            output: vec![output.clone()],
+            name,
+            op_type: op_type.to_string(),
+            domain: String::new(),
+            attribute: op
+                .attributes
+                .iter()
+                .filter(|(name, _)| name != "axes")
+                .map(|(name, value)| attribute(name, value))
+                .collect(),
+        });
+        names.insert(op.output_ptr, output);
+    }
+
+    let mut output = Vec::with_capacity(graph.outputs.len());
+    for (ptr, name) in &graph.outputs {
+        let result = NslTensor::from_ptr_ref(*ptr);
+        output.push(make_value_info(name, onnx_dtype(result.dtype), &shape_of(result)));
+        // Rename the result: the op that computes it writes to the output's
+        // name, and later readers follow. A model that returns its input or a
+        // weight computes nothing, so it copies.
+        if graph.ptr_to_node.contains_key(ptr) {
+            let old = names[ptr].clone();
+            for value in nodes.iter_mut().flat_map(|n| n.input.iter_mut().chain(&mut n.output)) {
+                if *value == old {
+                    value.clone_from(name);
                 }
             }
+            continue;
+        }
+        if !names.contains_key(ptr) {
+            let init = format!("initializer_{}", initializers.len());
+            initializers.push(initializer(graph, *ptr, "the model's result", init.clone())?);
+            names.insert(*ptr, init);
+        }
+        nodes.push(NodeProto {
+            input: vec![names[ptr].clone()],
+            output: vec![name.clone()],
+            name: format!("copy_{name}"),
+            op_type: "Identity".to_string(),
+            domain: String::new(),
+            attribute: vec![],
+        });
+    }
+
+    let input = graph
+        .inputs
+        .iter()
+        .map(|(ptr, name)| {
+            let t = NslTensor::from_ptr_ref(*ptr);
+            make_value_info(name, onnx_dtype(t.dtype), &shape_of(t))
         })
         .collect();
 
-    ModelProto {
+    Ok(ModelProto {
         ir_version: 8,
         producer_name: "nsl".to_string(),
         producer_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -304,17 +294,20 @@ pub fn build_onnx_model(graph: &TraceGraph) -> ModelProto {
             name: "nsl_graph".to_string(),
             node: nodes,
             initializer: initializers,
-            input: graph_inputs,
-            output: graph_outputs,
+            input,
+            output,
         }),
-    }
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // FFI
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Export a traced graph to an ONNX file.
+/// Write a traced graph to an ONNX file, and free the graph.
+///
+/// The program stops if it cannot: `to_onnx` returns the model's result, so
+/// there is nowhere else to report it.
 ///
 /// # Arguments
 /// * `trace_ptr`  — raw pointer (i64) returned by `nsl_trace_stop()`
@@ -322,41 +315,16 @@ pub fn build_onnx_model(graph: &TraceGraph) -> ModelProto {
 /// * `path_len`   — byte length of the path (not NUL-terminated)
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_onnx_export(trace_ptr: i64, path_ptr: i64, path_len: i64) {
-    if trace_ptr == 0 || path_ptr == 0 || path_len <= 0 {
-        crate::nsl_log!(WARN, "onnx", "[NSL] nsl_onnx_export: invalid arguments");
-        return;
-    }
+    let graph = unsafe { Box::from_raw(trace_ptr as *mut TraceGraph) };
+    let path = unsafe { std::slice::from_raw_parts(path_ptr as *const u8, path_len as usize) };
+    let path = String::from_utf8_lossy(path);
 
-    let graph = unsafe { &*(trace_ptr as *const TraceGraph) };
-
-    let path = unsafe {
-        let bytes = std::slice::from_raw_parts(path_ptr as *const u8, path_len as usize);
-        match std::str::from_utf8(bytes) {
-            Ok(s) => s.to_owned(),
-            Err(e) => {
-                crate::nsl_log!(WARN, "onnx", "[NSL] nsl_onnx_export: invalid UTF-8 path: {}", e);
-                return;
-            }
-        }
-    };
-
-    let model = build_onnx_model(graph);
-
-    let mut buf = Vec::new();
-    if let Err(e) = model.encode(&mut buf) {
-        crate::nsl_log!(ERROR, "onnx", "[NSL] nsl_onnx_export: encode error: {}", e);
-        return;
-    }
-
-    match std::fs::File::create(&path) {
-        Ok(mut f) => {
-            if let Err(e) = f.write_all(&buf) {
-                crate::nsl_log!(ERROR, "onnx", "[NSL] nsl_onnx_export: write error: {}", e);
-            }
-        }
-        Err(e) => {
-            crate::nsl_log!(ERROR, "onnx", "[NSL] nsl_onnx_export: create file '{}' error: {}", path, e);
-        }
+    let model = build_onnx_model(&graph).unwrap_or_else(|why| {
+        crate::fatal::die(crate::fatal::Fatal::Unsupported, &format!("to_onnx(\"{path}\"): {why}"))
+    });
+    if let Err(e) = std::fs::write(&*path, model.encode_to_vec()) {
+        crate::nsl_log!(ERROR, "onnx", "nsl: to_onnx: cannot write '{path}': {e}");
+        std::process::exit(1);
     }
 }
 
@@ -367,8 +335,8 @@ pub extern "C" fn nsl_onnx_export(trace_ptr: i64, path_ptr: i64, path_len: i64) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::trace::{AttrValue, OpType, TraceGraph, TraceOp};
-    use std::collections::HashMap;
+    use crate::tensor::*;
+    use crate::trace::tests::{full, traced};
 
     /// Build a contiguous 1-D CPU NslTensor over `data` bytes for dtype tests.
     /// The backing buffers are intentionally leaked — the test process reclaims
@@ -474,178 +442,190 @@ mod tests {
         );
     }
 
-    /// Build a TraceGraph manually: input → Add(input, weight) → Relu → output.
-    fn make_test_graph() -> TraceGraph {
-        // Use ptr=0 for the weight so build_onnx_model skips reading tensor memory
-        // (real programs pass live NslTensor pointers; tests use 0 as sentinel).
-        let input_ptr: i64 = 0x1000;
-        let weight_ptr: i64 = 0; // 0 → skip tensor read, emit empty initializer
-        let add_out_ptr: i64 = 0x3000;
-        let relu_out_ptr: i64 = 0x4000;
+    fn export(x: i64, forward: impl FnOnce(i64) -> i64) -> Result<GraphProto, String> {
+        build_onnx_model(&traced(x, forward)).map(|model| {
+            assert_eq!(model.opset_import[0].version, 17);
+            model.graph.expect("a model has a graph")
+        })
+    }
 
-        let mut ptr_to_node: HashMap<i64, usize> = HashMap::new();
-        ptr_to_node.insert(add_out_ptr, 0);
-        ptr_to_node.insert(relu_out_ptr, 1);
+    /// Each node as `Op(operands) -> results`.
+    fn listing(g: &GraphProto) -> Vec<String> {
+        let line = |n: &NodeProto| format!("{}({}) -> {}", n.op_type, n.input.join(", "), n.output.join(", "));
+        g.node.iter().map(line).collect()
+    }
 
-        TraceGraph {
-            ops: vec![
-                TraceOp {
-                    op_type: OpType::Add,
-                    input_ptrs: vec![input_ptr, weight_ptr],
-                    output_ptr: add_out_ptr,
-                    output_shape: vec![2, 4],
-                    output_dtype: 0,
-                    attributes: vec![],
-                },
-                TraceOp {
-                    op_type: OpType::Relu,
-                    input_ptrs: vec![add_out_ptr],
-                    output_ptr: relu_out_ptr,
-                    output_shape: vec![2, 4],
-                    output_dtype: 0,
-                    attributes: vec![],
-                },
-            ],
-            inputs: vec![(input_ptr, "input".to_string())],
-            outputs: vec![(relu_out_ptr, "output".to_string())],
-            ptr_to_node,
-        }
+    fn floats(t: &TensorProto) -> Vec<f32> {
+        assert_eq!(t.data_type, FLOAT);
+        t.raw_data.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
+    }
+
+    fn ints(t: &TensorProto) -> Vec<i64> {
+        assert_eq!(t.data_type, INT64);
+        t.raw_data.as_chunks::<8>().0.iter().map(|b| i64::from_le_bytes(*b)).collect()
+    }
+
+    fn shape(v: &ValueInfoProto) -> Vec<i64> {
+        let ty = v.r#type.as_ref().unwrap().tensor_type.as_ref().unwrap();
+        ty.shape.as_ref().unwrap().dim.iter().map(|d| d.dim_value).collect()
     }
 
     #[test]
-    fn test_build_onnx_model_structure() {
-        let graph = make_test_graph();
-        let model = build_onnx_model(&graph);
-
-        // Opset
-        assert_eq!(model.ir_version, 8);
-        assert_eq!(model.producer_name, "nsl");
-        assert_eq!(model.opset_import.len(), 1);
-        assert_eq!(model.opset_import[0].version, 17);
-
-        let g = model.graph.as_ref().expect("graph should be present");
-
-        // 2 nodes: Add and Relu
-        assert_eq!(g.node.len(), 2, "expected 2 nodes");
-        assert_eq!(g.node[0].op_type, "Add");
-        assert_eq!(g.node[1].op_type, "Relu");
-
-        // 1 named input
-        assert_eq!(g.input.len(), 1);
-        assert_eq!(g.input[0].name, "input");
-
-        // 1 named output
-        assert_eq!(g.output.len(), 1);
-        assert_eq!(g.output[0].name, "output");
-
-        // The weight (0x2000) should appear as an initializer
-        assert_eq!(g.initializer.len(), 1);
-        // Its name should match the Add node's second input
-        let add_node = &g.node[0];
-        assert_eq!(add_node.input.len(), 2);
-        assert_eq!(add_node.input[0], "input");
-        assert_eq!(add_node.input[1], g.initializer[0].name);
-
-        // The Relu node takes the Add output
-        assert_eq!(g.node[1].input[0], g.node[0].output[0]);
-    }
-
-    #[test]
-    fn test_build_onnx_model_encodes() {
-        let graph = make_test_graph();
-        let model = build_onnx_model(&graph);
-
-        let mut buf = Vec::new();
-        model.encode(&mut buf).expect("encode should succeed");
-        assert!(!buf.is_empty());
-
-        // Decode and spot-check
-        let decoded = ModelProto::decode(buf.as_slice()).expect("decode should succeed");
-        let g = decoded.graph.unwrap();
-        assert_eq!(g.node.len(), 2);
-        assert_eq!(g.node[0].op_type, "Add");
-        assert_eq!(g.node[1].op_type, "Relu");
-    }
-
-    #[test]
-    fn test_attributes_preserved() {
-        let input_ptr: i64 = 0x1000;
-        let out_ptr: i64 = 0x2000;
-
-        let mut ptr_to_node = HashMap::new();
-        ptr_to_node.insert(out_ptr, 0_usize);
-
-        let graph = TraceGraph {
-            ops: vec![TraceOp {
-                op_type: OpType::Transpose,
-                input_ptrs: vec![input_ptr],
-                output_ptr: out_ptr,
-                output_shape: vec![4, 2],
-                output_dtype: 0,
-                attributes: vec![
-                    ("perm".to_string(), AttrValue::Ints(vec![0, 2, 1])),
-                    ("axis".to_string(), AttrValue::Int(-1)),
-                    ("alpha".to_string(), AttrValue::Float(0.5)),
-                ],
-            }],
-            inputs: vec![(input_ptr, "x".to_string())],
-            outputs: vec![(out_ptr, "y".to_string())],
-            ptr_to_node,
+    fn a_two_layer_model_exports() {
+        let (x, w, b) = (full(&[1, 4], 1.0), full(&[4, 4], 0.5), full(&[4], 0.25));
+        let layer = |x: i64| {
+            let product = nsl_tensor_matmul(x, w, 0);
+            let out = nsl_tensor_bias_add(product, b);
+            nsl_tensor_free(product);
+            out
         };
+        let g = export(x, |x| {
+            let hidden = layer(x);
+            let active = nsl_tensor_relu(hidden);
+            let out = layer(active);
+            nsl_tensor_free(hidden);
+            nsl_tensor_free(active);
+            out
+        })
+        .unwrap();
+        assert_eq!(
+            listing(&g),
+            [
+                "MatMul(input, initializer_0) -> node_0_out",
+                "Add(node_0_out, initializer_1) -> node_1_out",
+                "Relu(node_1_out) -> node_2_out",
+                "MatMul(node_2_out, initializer_0) -> node_3_out",
+                "Add(node_3_out, initializer_1) -> output",
+            ]
+        );
+        assert_eq!(g.initializer.len(), 2, "a weight is written once");
+        assert_eq!(g.initializer[0].dims, [4, 4]);
+        assert_eq!(floats(&g.initializer[1]), [0.25; 4]);
+        assert_eq!(shape(&g.input[0]), [1, 4]);
+        assert_eq!(shape(&g.output[0]), [1, 4]);
+    }
 
-        let model = build_onnx_model(&graph);
-        let g = model.graph.unwrap();
-        assert_eq!(g.node.len(), 1);
-        let node = &g.node[0];
-        assert_eq!(node.attribute.len(), 3);
-
-        let perm_attr = node.attribute.iter().find(|a| a.name == "perm").unwrap();
-        assert_eq!(perm_attr.r#type, ATTRIBUTE_INTS);
-        assert_eq!(perm_attr.ints, vec![0, 2, 1]);
-
-        let axis_attr = node.attribute.iter().find(|a| a.name == "axis").unwrap();
-        assert_eq!(axis_attr.r#type, ATTRIBUTE_INT);
-        assert_eq!(axis_attr.i, -1);
-
-        let alpha_attr = node.attribute.iter().find(|a| a.name == "alpha").unwrap();
-        assert_eq!(alpha_attr.r#type, ATTRIBUTE_FLOAT);
-        assert!((alpha_attr.f - 0.5_f32).abs() < 1e-6);
+    /// The operands and attributes ONNX requires of these ops were missing.
+    #[test]
+    fn shape_ops_carry_what_onnx_needs() {
+        let x = full(&[2, 3], 1.0);
+        let g = export(x, |x| {
+            let list = |items: &[i64]| {
+                let l = crate::list::nsl_list_new();
+                items.iter().for_each(|&i| crate::list::nsl_list_push(l, i));
+                l
+            };
+            let turned = nsl_tensor_transpose(x, 0, 1);
+            let raised = nsl_tensor_unsqueeze(turned, -1);
+            let wide = nsl_tensor_expand(raised, list(&[3, 2, 4]));
+            let flat = nsl_tensor_reshape(raised, list(&[3, 2, 1]));
+            nsl_tensor_cat(list(&[wide, flat]), -1)
+        })
+        .unwrap();
+        assert_eq!(
+            listing(&g),
+            [
+                "Transpose(input) -> node_0_out",
+                "Unsqueeze(node_0_out, initializer_0) -> node_1_out",
+                "Expand(node_1_out, initializer_1) -> node_2_out",
+                "Reshape(node_1_out, initializer_2) -> node_3_out",
+                "Concat(node_2_out, node_3_out) -> output",
+            ]
+        );
+        let operands: Vec<_> = g.initializer.iter().map(ints).collect();
+        assert_eq!(operands, [vec![2], vec![3, 2, 4], vec![3, 2, 1]]);
+        assert_eq!(g.node[0].attribute[0].name, "perm");
+        assert_eq!(g.node[0].attribute[0].ints, [1, 0]);
+        assert_eq!((g.node[4].attribute[0].name.as_str(), g.node[4].attribute[0].i), ("axis", 2));
+        assert_eq!(shape(&g.output[0]), [3, 2, 5]);
     }
 
     #[test]
-    fn test_nsl_onnx_export_writes_file() {
-        use tempfile::NamedTempFile;
+    fn a_scalar_and_a_stated_tensor_are_constants() {
+        let x = full(&[2], 1.0);
+        let g = export(x, |x| {
+            let doubled = nsl_tensor_mul_scalar(x, 2.0, 0);
+            let list = crate::list::nsl_list_new();
+            crate::list::nsl_list_push(list, 2);
+            nsl_tensor_add(doubled, nsl_tensor_full(list, 0.5), 0)
+        })
+        .unwrap();
+        assert_eq!(listing(&g), ["Mul(input, initializer_0) -> node_0_out", "Add(node_0_out, initializer_1) -> output"]);
+        assert_eq!((g.initializer[0].dims.len(), floats(&g.initializer[0])), (0, vec![2.0]));
+        assert_eq!(floats(&g.initializer[1]), [0.5, 0.5]);
+    }
 
-        let graph = make_test_graph();
-        let model = build_onnx_model(&graph);
+    /// The result of an op the trace does not know was written as a constant:
+    /// the file answered every input with what the example input gave.
+    #[test]
+    fn a_value_the_trace_does_not_know_is_refused() {
+        let x = full(&[2], 1.0);
+        let inner = export(x, |x| nsl_tensor_relu(nsl_tensor_gelu(x))).unwrap_err();
+        assert!(inner.contains("operand 0 of `Relu` (shape [2]) is computed by an operation"), "{inner}");
+        let last = export(x, |x| nsl_tensor_gelu(x)).unwrap_err();
+        assert!(last.contains("the model's result (shape [2]) is computed by an operation"), "{last}");
+        let random = export(x, |x| {
+            let list = crate::list::nsl_list_new();
+            crate::list::nsl_list_push(list, 2);
+            nsl_tensor_add(x, nsl_tensor_rand(list), 0)
+        });
+        assert!(random.is_err(), "random values must not be frozen");
+        // One that nothing uses does no harm.
+        let unused = export(x, |x| {
+            nsl_tensor_relu(nsl_tensor_gelu(x));
+            nsl_tensor_neg(x)
+        });
+        assert_eq!(listing(&unused.unwrap()), ["Neg(input) -> output"]);
+    }
 
-        // Encode manually to verify what the FFI should produce
-        let mut expected = Vec::new();
-        model.encode(&mut expected).unwrap();
+    #[test]
+    fn a_strided_weight_is_written_in_row_major_order() {
+        let (x, w) = (full(&[1, 3], 1.0), full(&[2, 3], 0.0));
+        for i in 0..6 {
+            unsafe { *NslTensor::from_ptr_ref(w).data_f32().add(i) = i as f32 };
+        }
+        let turned = nsl_tensor_transpose(w, 0, 1);
+        let g = export(x, |x| nsl_tensor_matmul(x, turned, 0)).unwrap();
+        assert_eq!(g.initializer[0].dims, [3, 2]);
+        assert_eq!(floats(&g.initializer[0]), [0.0, 3.0, 1.0, 4.0, 2.0, 5.0]);
+    }
 
-        let tmp = NamedTempFile::new().expect("tempfile");
-        let path = tmp.path().to_str().unwrap().to_owned();
-        let path_bytes = path.as_bytes();
+    #[test]
+    fn a_model_that_returns_its_input_copies_it() {
+        let x = full(&[2], 1.0);
+        let g = export(x, |x| {
+            nsl_tensor_retain(x);
+            x
+        })
+        .unwrap();
+        assert_eq!(listing(&g), ["Identity(input) -> output"]);
+    }
 
-        // Box the graph so we can get a stable pointer
-        let boxed = Box::new(make_test_graph());
-        let trace_ptr = Box::into_raw(boxed) as i64;
+    /// A result can be an operand too, so its new name must reach its readers.
+    #[test]
+    fn an_output_that_is_read_again_keeps_one_name() {
+        let x = full(&[2], 1.0);
+        let graph = traced(x, |x| {
+            let out = nsl_tensor_neg(x);
+            nsl_tensor_free(nsl_tensor_relu(out));
+            out
+        });
+        let mut graph = graph;
+        let relu = graph.ops[1].output_ptr;
+        graph.outputs.push((relu, "second".to_string()));
+        let g = build_onnx_model(&graph).unwrap().graph.unwrap();
+        assert_eq!(listing(&g), ["Neg(input) -> output", "Relu(output) -> second"]);
+    }
 
-        nsl_onnx_export(
-            trace_ptr,
-            path_bytes.as_ptr() as i64,
-            path_bytes.len() as i64,
-        );
-
-        // Reclaim the box to avoid leak
-        let _ = unsafe { Box::from_raw(trace_ptr as *mut TraceGraph) };
-
-        let written = std::fs::read(&path).expect("output file should exist");
-        assert!(!written.is_empty(), "exported file should be non-empty");
-
-        // Must be valid ONNX protobuf
-        let decoded = ModelProto::decode(written.as_slice()).expect("must decode");
-        let g = decoded.graph.unwrap();
-        assert_eq!(g.node.len(), 2);
+    #[test]
+    fn the_file_is_the_encoded_model() {
+        let file = tempfile::NamedTempFile::new().expect("tempfile");
+        let path = file.path().to_str().unwrap();
+        let graph = traced(full(&[2], 1.0), |x| nsl_tensor_relu(x));
+        nsl_onnx_export(Box::into_raw(graph) as i64, path.as_ptr() as i64, path.len() as i64);
+        let written = std::fs::read(path).expect("the file is written");
+        let model = ModelProto::decode(written.as_slice()).expect("the file is a model");
+        assert_eq!(model.producer_name, "nsl");
+        assert_eq!(listing(&model.graph.unwrap()), ["Relu(input) -> output"]);
     }
 }

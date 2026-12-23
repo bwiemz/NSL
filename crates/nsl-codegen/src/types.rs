@@ -25,7 +25,6 @@ pub fn nsl_type_to_cl(ty: &Type) -> types::Type {
         Type::Str => types::I64,
         Type::List(_) => types::I64,
         Type::Struct { .. } => types::I64,
-        Type::Trait { .. } => types::I64,
         Type::Model { .. } => types::I64,
         Type::Dict(_, _) => types::I64,
         Type::Tuple(_) => types::I64,
@@ -51,8 +50,6 @@ pub fn nsl_type_to_cl(ty: &Type) -> types::Type {
         Type::QuantizedTensor
         | Type::Function { .. }
         | Type::Enum { .. }
-        | Type::Union(_)
-        | Type::TypeVar(_)
         | Type::Module { .. }
         | Type::NoneType
         | Type::FixedModelArray { .. } => types::I64,
