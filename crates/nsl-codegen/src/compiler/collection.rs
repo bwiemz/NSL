@@ -756,38 +756,6 @@ impl Compiler<'_> {
                                     .context_parallel_configs
                                     .insert(layer_key, info);
                             }
-                            if deco.name.len() == 1 && self.resolve_sym(deco.name[0]) == "paged_kv"
-                            {
-                                let mut block_size: i64 = 16;
-                                let mut num_blocks: i64 = 1024;
-                                let mut num_heads: i64 = 1;
-                                let mut head_dim: i64 = 64;
-                                let mut num_layers: i64 = 1;
-                                if let Some(ref args) = deco.args {
-                                    for arg in args {
-                                        if let Some(ref name_sym) = arg.name {
-                                            let aname = self.resolve_sym(*name_sym).to_string();
-                                            if let nsl_ast::expr::ExprKind::IntLiteral(n) =
-                                                &arg.value.kind
-                                            {
-                                                match aname.as_str() {
-                                                    "block_size" => block_size = *n,
-                                                    "num_blocks" => num_blocks = *n,
-                                                    "num_heads" => num_heads = *n,
-                                                    "head_dim" => head_dim = *n,
-                                                    "num_layers" => num_layers = *n,
-                                                    _ => {}
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                let model_name = self.resolve_sym(md.name).to_string();
-                                self.models.paged_kv_configs.insert(
-                                    model_name,
-                                    (num_blocks, block_size, num_heads, head_dim, num_layers),
-                                );
-                            }
                             // M33: @speculative decorator extraction
                             if deco.name.len() == 1
                                 && self.resolve_sym(deco.name[0]) == "speculative"

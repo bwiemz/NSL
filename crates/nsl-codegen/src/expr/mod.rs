@@ -8,7 +8,6 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types as cl_types;
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value};
 use cranelift_frontend::FunctionBuilder;
-use cranelift_module::Module;
 
 use crate::compiler::Compiler;
 use crate::context::FuncState;
@@ -352,9 +351,6 @@ impl Compiler<'_> {
                             {
                                 return Ok(result);
                             }
-                            // Task 4: emit retention splice BEFORE the matmul call.
-                            // No-op when calibration_retention is None.
-                            self.try_emit_retention_splice(builder, &name, left_val);
                             self.compile_call_by_name(builder, &name, &[left_val])
                         } else {
                             Err(CodegenError::new("pipe target is not a function"))
@@ -363,9 +359,6 @@ impl Compiler<'_> {
                     ExprKind::Call { callee, args } => {
                         let func_name = self.expr_as_func_name(callee);
                         if let Some(name) = func_name {
-                            // Task 4: emit retention splice BEFORE the matmul call.
-                            // No-op when calibration_retention is None.
-                            self.try_emit_retention_splice(builder, &name, left_val);
                             let mut arg_vals = vec![left_val];
                             for arg in args {
                                 arg_vals.push(self.compile_expr(builder, state, &arg.value)?);
@@ -505,36 +498,12 @@ impl Compiler<'_> {
             self.set_ownership(builder, state, field_val, Ownership::BorrowedWeight);
         }
 
-        self.try_emit_retention_splice(builder, field_name, input_val);
         let flags_zero = builder.ins().iconst(cl_types::I8, 0);
         self.compile_traced_call(builder, "nsl_tensor_matmul", &[input_val, field_val, flags_zero])
             .map(Some)
     }
 
     // ── M38b: Ownership-aware helpers ──────────────────────────────
-
-    /// Check if a tensor Ident expression should skip refcount ops (retain/release).
-    /// Returns true when the binding is linear under ownership lowering, meaning the
-    /// compiler has proven single-ownership — no refcount bumps needed.
-    ///
-    /// ELTLS commit 3: the sole caller (the retain/release dance in binary_ops)
-    /// has been deleted. Task 13 will revive this helper to drive the relinquish
-    /// flag bytes on tensor binary FFIs.
-    // ELTLS commit 3 deleted the sole caller (the retain/release dance in
-    // binary_ops). Task 13 revives this helper to drive the relinquish flag
-    // bytes on tensor binary FFIs.
-    #[allow(dead_code)]
-    pub(crate) fn should_elide_refcount_for_ident(
-        state: &FuncState,
-        expr: &nsl_ast::expr::Expr,
-    ) -> bool {
-        if let Some(ref lowering) = state.ownership.lowering
-            && let nsl_ast::expr::ExprKind::Ident(sym) = &expr.kind
-        {
-            return lowering.should_elide_refcount(sym);
-        }
-        false
-    }
 
     fn track_tensor_temporary(state: &mut FuncState, value: Value) {
         if !state.cleanup.tensor_temporaries.contains(&value) {
@@ -965,104 +934,6 @@ impl Compiler<'_> {
         }
 
         Ok(result)
-    }
-
-    /// Task 4 — Calibration retention splice.
-    ///
-    /// When `calibration_retention` is active and the current pipe target's
-    /// qualified path (`<model_name>.<field_name>`) matches an entry in the
-    /// retention list, emit a `emit_splice_memcpy` call **before** the matmul
-    /// is lowered.  This copies the input activation into the corresponding
-    /// slot of `__nsl_calib_retention_arena`.
-    ///
-    /// # Arguments
-    ///
-    /// * `builder`    — The Cranelift function builder (mid-lowering of the pipe).
-    /// * `field_name` — The bare pipe-target identifier (e.g. `"up_proj"`).
-    /// * `input_val`  — The Cranelift `Value` for the tensor pointer flowing
-    ///                  into the linear layer (i.e., the pipe LHS).
-    ///
-    /// # Safety contract
-    ///
-    /// This is called BEFORE `compile_call_by_name` for the matmul — the
-    /// input activation has not been consumed or freed at this point.
-    ///
-    /// # Zero-IR guarantee
-    ///
-    /// When `calibration_retention` is `None` (all shipped binaries), this
-    /// function returns immediately without emitting any IR.
-    pub(crate) fn try_emit_retention_splice(
-        &mut self,
-        builder: &mut FunctionBuilder,
-        field_name: &str,
-        input_val: Value,
-    ) {
-        // Fast path: no retention active.
-        let retention = match &self.compile_options.calibration.retention {
-            Some(r) => r.clone(),
-            None => return,
-        };
-
-        // Determine the qualified path for this pipe target.
-        let model_name = match &self.current_method_model_name {
-            Some(m) => m.clone(),
-            None => return, // Not inside a model method — skip.
-        };
-        let qualified = format!("{}.{}", model_name, field_name);
-
-        // Find a matching retention entry.
-        let hit = match retention.iter().find(|dp| dp.projection.0 == qualified) {
-            Some(h) => h.clone(),
-            None => return,
-        };
-
-        // Look up the arena offset for this projection.
-        let offset = match self.retention_offsets.get(&hit.projection.0).copied() {
-            Some(o) => o,
-            None => {
-                // Arena not yet declared (e.g., emit_retention_arena hasn't run
-                // or the data_id is missing).  Emit a warning and skip.
-                nsl_log::nsl_log!(WARN, "calibration", 
-                    "[calibration] retention offset missing for '{}' — splice skipped",
-                    hit.projection.0
-                );
-                return;
-            }
-        };
-
-        // Load the arena base pointer from the .bss global.
-        let arena_data_id = match self.retention_arena_data_id {
-            Some(id) => id,
-            None => return, // arena not declared yet — skip
-        };
-        let arena_gv = self.module.declare_data_in_func(arena_data_id, builder.func);
-        let arena_ptr = builder.ins().symbol_value(cl_types::I64, arena_gv);
-
-        // Determine the data pointer inside the repr(C) NslTensor layout.
-        const DATA_FIELD_OFFSET: i32 = nsl_abi::wire::tensor::DATA_OFFSET as i32;
-        let data_ptr = builder.ins().load(
-            cl_types::I64,
-            MemFlagsData::new(),
-            input_val,
-            DATA_FIELD_OFFSET,
-        );
-
-        // Compute nbytes: batch * seq * in_features * 4.
-        // These were baked into the arena layout at emit_retention_arena time.
-        // Read from CompileOptions; fall back to (8, 4) for tests that set
-        // calibration_retention without providing real calibration data.
-        let (batch, seq) = self.compile_options.calibration.batch_seq.unwrap_or((8, 4));
-        let in_features = hit.weight_shape[1];
-        let nbytes = (batch * seq * in_features * 4) as u64;
-
-        crate::calibration::retention::emit_splice_memcpy(
-            builder,
-            arena_ptr,
-            offset,
-            data_ptr,
-            nbytes,
-        );
-        self.retention_splices_emitted = self.retention_splices_emitted.saturating_add(1);
     }
 
     /// Map FFI function name to a trace op type ID.

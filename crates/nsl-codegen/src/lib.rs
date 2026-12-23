@@ -11,25 +11,6 @@
 //! [`compile`], [`compile_module`], [`compile_entry`], [`CompileOptions`],
 //! [`CodegenError`], and the `compile_*_returning_plan` family.
 //!
-//! For navigating internals, the modules are also surfaced through subsystem
-//! **facade namespaces** that mirror the architecture:
-//!
-//! - [`core`] — the compilation pipeline itself (compiler driver, statement /
-//!   expression lowering, linker, C-export/header emission, ownership).
-//! - [`gpu`] — the CUDA/PTX backend and kernel lowering.
-//! - [`training`] — autodiff (tape + source-to-source), Wengert lists, `vmap`.
-//! - [`quantization`] — FP8, BitNet, AWQ/PCA precision tiering, weight analysis.
-//! - [`distributed`] — tensor / context / pipeline parallelism, MoE, CPDT.
-//! - [`analysis`] — cost model, autotuning, fusion, memory planning,
-//!   FlashAttention codegen, calibration.
-//! - [`experimental`] — research subsystems (CEP, CFIE, CSHA, WGGO, WRGA,
-//!   FASE, speculative, multimodal). These APIs
-//!   are **not stable** and may change or be removed between releases.
-//!
-//! These facades re-export the same modules that remain available at the crate
-//! root for backward compatibility; they exist to make the crate navigable and
-//! to flag which subsystems are experimental.
-//!
 //! See `ARCHITECTURE.md` in this crate for a fuller description.
 
 // Clippy style-lint churn new in 1.95+ that's not worth per-site fixes here:
@@ -64,11 +45,7 @@
 // ===========================================================================
 // Module declarations
 //
-// Every module is declared at the crate root (this keeps internal `crate::foo`
-// paths and existing `nsl_codegen::foo` consumers stable). They are grouped
-// below by subsystem for navigability, and re-surfaced through the facade
-// namespaces (`core`, `gpu`, `training`, `quantization`, `distributed`,
-// `analysis`, `experimental`) defined at the end of this file.
+// Every module is declared at the crate root, grouped below by subsystem.
 // ===========================================================================
 
 // --- Core compilation pipeline -------------------------------------------
@@ -87,11 +64,9 @@ pub mod ew_chain_ptx;
 pub mod expr;
 pub mod ffi_ownership;
 pub mod func;
-pub mod grammar_compiler;
 pub mod linker;
 pub mod ownership;
 pub mod ownership_expr;
-pub mod schema_convert;
 pub mod standalone;
 pub mod stdlib_loader;
 pub mod stmt;
@@ -138,7 +113,6 @@ pub mod lce_grad_in_forward;
 
 // --- Quantization & precision --------------------------------------------
 pub mod bitnet;
-pub mod fp8;
 pub mod pca_activation;
 pub mod pca_detect;
 pub mod pca_per_doc;
@@ -166,13 +140,11 @@ pub mod cpdt_tier_apply;
 pub mod cpdt_zero;
 pub mod moe;
 pub mod moe_hf_pack;
-pub mod moe_kernels;
 pub mod param_roles;
 pub mod pipeline;
 
 // --- Cost model, fusion & analysis ---------------------------------------
 pub mod autotune;
-pub mod calibration;
 pub mod cost_model;
 pub mod flash_attention;
 pub mod flash_attention_selector;
@@ -213,8 +185,6 @@ pub mod cep_weights;
 pub mod cfie;
 pub mod cfie_decode_attention;
 pub mod cfie_fused_sample;
-pub mod cfie_grammar;
-pub mod cfie_grammar_ptx;
 pub mod cfie_kv_plan;
 pub mod cfie_kv_quant;
 pub mod cfie_persistent;
@@ -235,7 +205,6 @@ pub mod csha_specialize;
 pub mod fase;
 pub mod fase_codegen_table;
 pub mod fase_optimizer;
-pub mod multimodal;
 pub mod speculative;
 pub mod wggo;
 pub mod wggo_apply;
@@ -245,7 +214,6 @@ pub mod wggo_conflicts;
 pub mod wggo_cost;
 pub mod wggo_dp;
 pub mod wggo_forced_prune;
-pub mod wggo_gradient_scorer;
 pub mod wggo_graph;
 pub mod layerwise;
 pub mod parameter_plan;
@@ -275,83 +243,6 @@ pub mod wrga_prescan;
 pub mod wrga_prune;
 pub mod wrga_roofline;
 pub mod wrga_spectral;
-
-// ===========================================================================
-// Subsystem facade namespaces
-//
-// These re-export the modules above under architecture-oriented namespaces so
-// the crate is navigable without touching the (backward-compatible) crate-root
-// paths. New code is encouraged to import through these facades.
-// ===========================================================================
-
-/// Core compilation pipeline: the compiler driver, statement/expression
-/// lowering, linking, C-export/header emission, and ownership analysis.
-pub mod core {
-    pub use crate::{
-        builtins, c_header, c_wrapper, compiler, context, dynamic_shapes,
-        error, expr, ffi_ownership, func, grammar_compiler, linker, ownership,
-        ownership_expr, schema_convert, standalone, stdlib_loader, stmt, stmt_csla,
-        stmt_fase, stmt_train, types, use_count,
-    };
-}
-
-/// GPU code generation: the CUDA/PTX backend and kernel lowering.
-pub mod gpu {
-    pub use crate::{
-        backend_ptx, gpu_specs, gpu_target, kernel_ir, kernel_lower, kernel_skeleton,
-        matmul_mma, ptx_metadata, ptxas_validation,
-    };
-}
-
-/// Automatic differentiation and training-time codegen.
-pub mod training {
-    pub use crate::{ad_rules, source_ad, training_report, vmap, wengert, wengert_lower};
-}
-
-/// Quantization and reduced-precision execution.
-pub mod quantization {
-    pub use crate::{
-        bitnet, fp8, pca_activation, pca_detect, pca_per_doc, pca_rope, pca_segment, pca_tier_b,
-        pca_tile_config, pca_tilerange, weight_aware,
-    };
-}
-
-/// Distributed execution and parallelism strategies.
-pub mod distributed {
-    pub use crate::{
-        context_parallel, cpdt, cpdt_comm, cpdt_expert, cpdt_joint, cpdt_optim,
-        cpdt_precision_exec, cpdt_sensitivity, cpdt_tier_apply, cpdt_zero, moe,
-        moe_kernels, pipeline,
-    };
-}
-
-/// Cost modeling, fusion, memory planning, and other analysis passes.
-pub mod analysis {
-    pub use crate::{
-        autotune, calibration, cost_model, flash_attention,
-        flash_attention_selector, flash_attention_v2, fused_linear_ce, fusion,
-        fusion_report, inspect, memory_planner, profiling, serve,
-    };
-}
-
-/// Experimental research subsystems. **APIs here are unstable** and may change
-/// or be removed between releases.
-pub mod experimental {
-    pub use crate::{
-        cep, cep_extract, cep_importance, cep_oracle, cep_rewrite, cep_search,
-        cep_emit_source, cep_slice, cep_weights, cfie, cfie_fused_sample, cfie_grammar, cfie_kv_plan,
-        cfie_kv_quant, cfie_persistent, cfie_speculative, csha, csha_apply,
-        csha_boundary, csha_patterns, csha_pipeline, csha_specialize, fase,
-        fase_codegen_table, fase_optimizer, multimodal,
-        speculative, wggo, wggo_apply,
-        wggo_conflicts, wggo_cost, wggo_dp, wggo_gradient_scorer, wggo_graph,
-        wggo_ilp, wggo_overrides, wggo_prune, wggo_schedule, wggo_weight_analysis,
-        wggo_weight_analysis_cache, wggo_weight_analysis_nslweights, wrga,
-        wrga_adapter_init, wrga_adapter_inject, wrga_adapter_rewrite,
-        wrga_fused_ptx, wrga_fusion, wrga_kernel_helpers, wrga_memory,
-        wrga_prescan, wrga_prune, wrga_roofline, wrga_spectral,
-    };
-}
 
 /// Binary-internal modules re-exposed at the library level so integration
 /// tests can reach them without the source code living twice. The actual
@@ -390,7 +281,7 @@ pub use compiler::{
     compile, compile_entry, compile_module, compile_module_with_imports,
     compile_entry_capturing_ir, compile_entry_returning_plan,
     compile_module_with_imports_returning_plan,
-    compile_returning_plan, compile_returning_splice_count_for_tests,
+    compile_returning_plan,
     compile_standalone, compile_standalone_returning_plan,
     compile_test, compile_with_profile_captures,
     StandaloneConfig,
@@ -600,31 +491,6 @@ pub fn debug_last_allocator_slot_count_post_hint() -> Option<usize> {
 pub fn debug_clear_allocator_slot_channels() {
     debug_channels::ALLOC_SLOTS_PRE_HINT.with(|c| c.set(None));
     debug_channels::ALLOC_SLOTS_POST_HINT.with(|c| c.set(None));
-}
-
-/// §5.7 test helper: parse `source`, run only the pre-scan phase (AWQ + WGGO
-/// discovery + auto-mode fallback note), and return the resolved
-/// `CompileOptions`.
-///
-/// Panics on lex/parse errors so callers can use it in tests with clean
-/// `expect`-style assertions on the returned opts.  Does **not** run codegen.
-#[doc(hidden)]
-pub fn debug_resolve_pre_scan_opts(source: &str, opts: CompileOptions) -> CompileOptions {
-    use nsl_errors::{FileId, Level};
-    let mut interner = nsl_lexer::Interner::new();
-    let (tokens, lex_diags) = nsl_lexer::tokenize(source, FileId(0), &mut interner);
-    assert!(
-        !lex_diags.iter().any(|d| matches!(d.level, Level::Error)),
-        "lex errors in test fixture: {:?}",
-        lex_diags.iter().map(|d| d.message.clone()).collect::<Vec<_>>()
-    );
-    let parsed = nsl_parser::parse(&tokens, &mut interner);
-    assert!(
-        !parsed.diagnostics.iter().any(|d| matches!(d.level, Level::Error)),
-        "parse errors in test fixture: {:?}",
-        parsed.diagnostics.iter().map(|d| d.message.clone()).collect::<Vec<_>>()
-    );
-    compiler::run_pre_scan_phase(&parsed.module, &interner, opts)
 }
 
 pub use error::CodegenError;
@@ -864,20 +730,6 @@ impl PcaUserStrategy {
     }
 }
 
-/// User-facing knob that gates how WGGO scores head importance.
-/// - `Auto`: use gradient scoring when a calibration sidecar is present
-///   (with per-layer magnitude fallback); otherwise pure magnitude.
-/// - `Magnitude`: force pure magnitude scoring even if calibration is available.
-/// - `Grad`: require gradient scoring; error if no calibration sidecar.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum WggoImportance {
-    #[default]
-    Auto,
-    Magnitude,
-    Grad,
-}
-
 /// WGGO: weight-graph global-optimization options.
 ///
 /// Grouped out of [`CompileOptions`] as part of decomposing that god-config
@@ -891,8 +743,6 @@ pub struct WggoOptions {
     pub report: bool,
     /// Stage 3: path to a `.nslweights` sidecar file.
     pub weights: Option<std::path::PathBuf>,
-    /// Stage 3: scoring mode (Auto/Magnitude/Grad).
-    pub importance: WggoImportance,
     /// Stage 3: default fraction of heads allowed to be pruned.
     pub prune_fraction: Option<f64>,
     /// Lower the plan's optim_m/v_bits decisions to real optimizer-state
@@ -1326,64 +1176,6 @@ impl MatmulConfig {
             self.bf16_min_ratio = 512.0;
         }
         self
-    }
-}
-
-/// Calibration-harness options (AWQ / WGGO calibration).
-///
-/// Grouped out of [`CompileOptions`] as part of decomposing that god-config
-/// struct into cohesive sub-structs (roadmap A5 step 3). `data.is_some()`
-/// is the switch that arms calibration; the remaining fields are read by
-/// the harness driver (`compile_and_calibrate`), the retention splices
-/// (`retention`, `batch_seq`, `grad_retention`), the subprocess model
-/// emitter (`compile_bundle`) and the consumers of the sidecar the harness
-/// writes back (`sidecar`).
-#[derive(Clone)]
-pub struct CalibrationOptions {
-    /// Path to calibration dataset.
-    pub data: Option<std::path::PathBuf>,
-    /// Failure-handling mode: `"required"` or `"best-effort"`.
-    pub mode: Option<String>,
-    pub samples: u32,
-    pub batch_size: u32,
-    pub timeout_secs: u64,
-    /// Populated by the harness after a successful calibration run.
-    /// Downstream passes (AWQ quantizer, future hooks' consumers) read
-    /// their sidecar key from here.  `None` when calibration didn't
-    /// run or produced no usable output.
-    pub sidecar: Option<crate::calibration::sidecar::Sidecar>,
-    /// When `Some`, codegen runs the retention pass on `model_forward`, splicing
-    /// memcpys of input activations before matched linear sites. `None` = shipped
-    /// binary, zero IR impact.
-    pub retention: Option<Vec<crate::calibration::DiscoveredProjection>>,
-    /// Batch count and sequence length read from the calibration-data header
-    /// (`peek_batch_seq`).  Must be set whenever `retention` is `Some`.
-    /// Callers that exercise retention in tests without real calib data
-    /// fall back to (8, 4) when this is `None`.
-    pub batch_seq: Option<(u32, u32)>,
-    /// Owned AST/interner/type-map bundle used by the calibration subprocess
-    /// path to emit a dedicated model object.
-    pub compile_bundle: Option<std::sync::Arc<crate::calibration::CalibrationCompileBundle>>,
-    /// When `Some`, codegen emits `model_backward` IR with grad-retention
-    /// splices for the listed attention layers. `None` = forward-only AWQ
-    /// or no calibration. Spec §4.8.
-    pub grad_retention: Option<Vec<crate::calibration::discovery::WggoGradTarget>>,
-}
-
-impl Default for CalibrationOptions {
-    fn default() -> Self {
-        Self {
-            data: None,
-            mode: Some("required".to_string()),
-            samples: 512,
-            batch_size: 8,
-            timeout_secs: 600,
-            sidecar: None,
-            retention: None,
-            batch_seq: None,
-            compile_bundle: None,
-            grad_retention: None,
-        }
     }
 }
 
@@ -2066,9 +1858,6 @@ pub struct CompileOptions {
     pub csha: CshaOptions,
     /// CPDT (compiler-planned distributed training) options.
     pub cpdt: CpdtOptions,
-    /// Calibration-harness options (data path, mode, budgets, retention
-    /// plans, the subprocess compile bundle and the sidecar written back).
-    pub calibration: CalibrationOptions,
 }
 
 impl CompileOptions {
@@ -2317,305 +2106,13 @@ impl Default for CompileOptions {
             weight_stream: WeightStreamOptions::default(),
             csha: CshaOptions::default(),
             cpdt: CpdtOptions::default(),
-            calibration: CalibrationOptions::default(),
         }
-    }
-}
-
-/// Compile an NSL source file, run the AWQ calibration harness, and return
-/// the resulting `Sidecar`.
-///
-/// This is a convenience wrapper that:
-/// 1. Reads the calibration-data header to obtain `(batch, seq)`.
-/// 2. Sets up `CompileOptions` with `calibration.data`, `weights.file`,
-///    `calibration.batch_seq`, and `calibration.mode = "required"`.
-/// 3. Lexes, parses, and semantically analyses the source.
-/// 4. Constructs a `Compiler` directly, runs all pre-`compile_main` passes
-///    (string/enum/struct/model collection, function declaration, kernel
-///    compilation, user-function compilation), then fires the calibration
-///    harness at the wrapper level by invoking `real_subprocess_entry`
-///    directly — the same canonical path used by AWQ + WGGO end-to-end tests.
-///    After the harness completes, `compile_main` runs with
-///    `calibration.sidecar` already populated.
-/// 5. Reads back `compiler.compile_options.calibration.sidecar` and returns it.
-///
-/// The NSL source no longer needs a `train` block for calibration to fire.
-/// Calibration fires whenever `calibration.data.is_some()`, driven by the
-/// wrapper-level block (see `#134 (c-i)`).  WGGO gradient targets are wired
-/// via `WggoGradientHook` when `calibration.grad_retention` is populated;
-/// that is the only hook this entry point registers.
-pub fn compile_and_calibrate(
-    source_path: &std::path::Path,
-    data_path: &std::path::Path,
-    weights_path: &std::path::Path,
-) -> Result<crate::calibration::sidecar::Sidecar, CodegenError> {
-    let source = std::fs::read_to_string(source_path).map_err(|e| {
-        CodegenError::new(format!("reading source {}: {e}", source_path.display()))
-    })?;
-
-    // Step 1: peek at the calibration data to get (_count, seq).
-    let (_count, seq) = crate::calibration::data_shape::peek_batch_seq(data_path)
-        .map_err(|e| CodegenError::new(format!("reading calibration data header: {e}")))?;
-
-    // Step 2: lex, parse, and semantically analyse.
-    let mut interner = nsl_lexer::Interner::new();
-    let (tokens, lex_diags) = nsl_lexer::tokenize(&source, nsl_errors::FileId(0), &mut interner);
-    if lex_diags.iter().any(|d| matches!(d.level, nsl_errors::Level::Error)) {
-        return Err(CodegenError::new(format!(
-            "lex errors in {}: {:?}",
-            source_path.display(),
-            lex_diags.iter().map(|d| d.message.clone()).collect::<Vec<_>>()
-        )));
-    }
-    let parsed = nsl_parser::parse(&tokens, &mut interner);
-    if parsed.diagnostics.iter().any(|d| matches!(d.level, nsl_errors::Level::Error)) {
-        return Err(CodegenError::new(format!(
-            "parse errors in {}: {:?}",
-            source_path.display(),
-            parsed.diagnostics.iter().map(|d| d.message.clone()).collect::<Vec<_>>()
-        )));
-    }
-    let analysis = nsl_semantic::analyze(&parsed.module, &mut interner);
-    if analysis.diagnostics.iter().any(|d| matches!(d.level, nsl_errors::Level::Error)) {
-        return Err(CodegenError::new(format!(
-            "semantic errors in {}: {:?}",
-            source_path.display(),
-            analysis.diagnostics.iter().map(|d| d.message.clone()).collect::<Vec<_>>()
-        )));
-    }
-
-    // Step 3: assemble options.
-    let mut opts = CompileOptions::default();
-    opts.calibration.data = Some(data_path.to_path_buf());
-    opts.weights.file = Some(weights_path.to_path_buf());
-    opts.calibration.batch_seq = Some((1, seq));
-    opts.calibration.mode = Some("required".to_string());
-    opts.calibration.compile_bundle = Some(std::sync::Arc::new(
-        crate::calibration::CalibrationCompileBundle {
-            ast: parsed.module.clone(),
-            interner: interner.clone(),
-            type_map: analysis.type_map.clone(),
-        },
-    ));
-
-    // Step 4: Run stdlib imports for any train block references.
-    let imported_fns = crate::stdlib_loader::build_imported_fns_for_entry(
-        &parsed.module,
-        &mut interner,
-        &analysis.type_map,
-        &opts,
-    )?;
-
-    // Step 5: construct the Compiler directly so we can read back
-    // `compiler.compile_options.calibration.sidecar` after all passes run.
-    // (This is Blocker A's fix: compile_module takes &CompileOptions so the
-    // sidecar written into the Compiler's internal copy cannot be recovered
-    // via the public API.  Driving Compiler directly avoids this limitation.)
-    let mut compiler = crate::compiler::Compiler::new(&interner, &analysis.type_map, &opts)?;
-    compiler.compile_options.calibration.compile_bundle = opts.calibration.compile_bundle.clone();
-
-    let pre_finalize = (|| -> Result<(), CodegenError> {
-        compiler.intern_string("")?;
-        compiler.collect_strings(&parsed.module.stmts)?;
-        compiler.collect_enums(&parsed.module.stmts)?;
-        compiler.collect_module_consts(&parsed.module.stmts)?;
-        compiler.collect_structs(&parsed.module.stmts)?;
-        compiler.collect_models(&parsed.module.stmts)?;
-        compiler.declare_runtime_functions()?;
-        compiler.declare_imported_functions(&imported_fns)?;
-        compiler.declare_user_functions_with_linkage(
-            &parsed.module.stmts,
-            cranelift_module::Linkage::Export,
-        )?;
-        let vmap_results = compiler.apply_vmap_transforms(&parsed.module);
-        compiler.register_batched_functions(&vmap_results);
-        compiler.compile_datatype_defs(&parsed.module.stmts)?;
-        compiler.compile_kernels(&parsed.module.stmts)?;
-        crate::wrga_prescan::prescan_adapter_sites_from_decorators(&mut compiler)?;
-        // #134 (c-i) wrapper-level firing — spec §4.1 + §8.1 commit 3.
-        // Previously: compile_train_block fired the calibration harness as a
-        // side-effect inside compile_main, coupling calibration to the
-        // presence of a `train` block.
-        // Now: calibration fires here, at the wrapper level, regardless of
-        // whether the source contains a `train` block. Path 1 (compile_train_
-        // block's calibration block at stmt.rs:3960-4046) is deleted in this
-        // same commit. real_subprocess_entry is invoked directly — same
-        // canonical path that AWQ + WGGO end-to-end tests already use.
-        //
-        // ORDERING INVARIANT: calibration must fire BEFORE
-        // compile_flash_attention_kernels (and therefore before compile_main).
-        // TWO WGGO passes read compile_options.calibration.sidecar via
-        // build_scorer: (1) the WGGO pre-pass inside
-        // compile_flash_attention_kernels (the WGGO-before-kernels restructure)
-        // and (2) compile_train_block's in-place WGGO pass under compile_main.
-        // Firing calibration after either read site leaves the sidecar None
-        // there, silently degrading wggo_importance=Auto to magnitude scoring
-        // and breaking wggo_importance=Grad outright — and would score the
-        // pre-pass and the in-place planner with DIFFERENT importance, so the
-        // pre-plan's graph fingerprint would never match and it would be
-        // rejected. Firing here (right after wrga_prescan, before any kernel
-        // synthesis) keeps both read sites consistent. Nothing the harness
-        // needs is produced by the synthesis calls now sequenced below it. Spec §4.1's "after compile_main
-        // returns" wording was over-specified; the architectural goal
-        // "calibration runs around the compiled code" (§4.3) is preserved.
-        if let Some(data_path) = compiler.compile_options.calibration.data.clone() {
-            let mut registry = crate::calibration::registry::HookRegistry::new();
-            // The only hook is the WGGO gradient hook. An AWQ hook used
-            // to be registered here for `@quantize(dtype="awq4")` models; it
-            // recorded activation maxima that no quantizer read, and it is
-            // deleted with the decorator's refusal.
-            if let Some(targets) = compiler.compile_options.calibration.grad_retention.as_ref()
-                && !targets.is_empty()
-            {
-                registry.register(Box::new(
-                    crate::calibration::wggo_gradient_hook::WggoGradientHook::new(
-                        targets.clone(),
-                    ),
-                ));
-            }
-            if registry.is_empty() {
-                nsl_log::nsl_log!(WARN, "codegen", 
-                    "warning: --calibration-data {} supplied but no calibration hooks \
-                     registered (no consumers yet — this is a no-op in MVP)",
-                    data_path.display()
-                );
-            } else {
-                let mode = match compiler
-                    .compile_options
-                    .calibration.mode
-                    .as_deref()
-                    .unwrap_or("required")
-                {
-                    "best-effort" => crate::calibration::HarnessMode::BestEffort,
-                    _ => crate::calibration::HarnessMode::Required,
-                };
-                let cfg = crate::calibration::HarnessConfig {
-                    checkpoints: compiler
-                        .compile_options
-                        .weights.file
-                        .as_ref()
-                        .map(|p| vec![p.clone()])
-                        .unwrap_or_default(),
-                    calibration_data: data_path.clone(),
-                    samples: compiler.compile_options.calibration.samples,
-                    batch_size: compiler.compile_options.calibration.batch_size,
-                    timeout_secs: compiler.compile_options.calibration.timeout_secs,
-                    mode,
-                    projections: compiler
-                        .compile_options
-                        .calibration.retention
-                        .clone()
-                        .unwrap_or_default(),
-                    compile_bundle: compiler.compile_options.calibration.compile_bundle.clone(),
-                    // Test-only fault-injection seam — production never
-                    // overrides the subprocess's runtime data file.
-                    runtime_data_override: None,
-                };
-                match crate::calibration::binary_codegen::real_subprocess_entry(&cfg, &registry) {
-                    Ok(out) => {
-                        nsl_log::nsl_log!(INFO, "calibration", 
-                            "[calibration] {} ({} hooks)",
-                            out.outcome_repr,
-                            out.sidecar.hooks.len()
-                        );
-                        compiler.compile_options.calibration.sidecar = Some(out.sidecar);
-                    }
-                    Err(err) => {
-                        return Err(CodegenError::new(format!("calibration: {err}")));
-                    }
-                }
-            }
-        }
-        compiler.compile_flash_attention_kernels(&parsed.module.stmts)?;
-        compiler.compile_user_functions(&parsed.module.stmts)?;
-        compiler.compile_batched_functions(&vmap_results)?;
-        compiler.compile_main(&parsed.module.stmts)?;
-        compiler.compile_pending_lambdas()?;
-        compiler.emit_retention_arena()?;
-        // Task 10: backward (WGGO grad) sibling arena — spec §7.2 ordering invariant #2.
-        compiler.emit_grad_retention_arena()?;
-        Ok(())
-    })();
-
-    // The calibration sidecar is stored in the Compiler's copy of compile_options.
-    // Extract it before handling errors (the sidecar may have been populated even
-    // if a later codegen pass failed, but we want the sidecar from a successful run).
-    let sidecar = compiler.compile_options.calibration.sidecar.take();
-
-    // Propagate codegen errors only after extracting the sidecar.
-    pre_finalize?;
-
-    sidecar.ok_or_else(|| {
-        CodegenError::new(
-            "compile_and_calibrate: calibration harness ran but produced no sidecar. \
-             Ensure at least one @wggo_target-decorated forward is reachable \
-             (the WGGO gradient hook is the only calibration hook)."
-                .to_string(),
-        )
-    })
-}
-
-/// Compile a source string with the given options (convenience wrapper for
-/// tests that already hold a populated `CompileOptions::calibration.sidecar`
-/// and want to verify the final compile path).
-pub fn compile_with_options(source: &str, opts: &CompileOptions) -> Result<Vec<u8>, CodegenError> {
-    let mut interner = nsl_lexer::Interner::new();
-    let (tokens, lex_diags) = nsl_lexer::tokenize(source, nsl_errors::FileId(0), &mut interner);
-    if lex_diags.iter().any(|d| matches!(d.level, nsl_errors::Level::Error)) {
-        return Err(CodegenError::new(format!(
-            "lex errors: {:?}",
-            lex_diags.iter().map(|d| d.message.clone()).collect::<Vec<_>>()
-        )));
-    }
-    let parsed = nsl_parser::parse(&tokens, &mut interner);
-    if parsed.diagnostics.iter().any(|d| matches!(d.level, nsl_errors::Level::Error)) {
-        return Err(CodegenError::new(format!(
-            "parse errors: {:?}",
-            parsed.diagnostics.iter().map(|d| d.message.clone()).collect::<Vec<_>>()
-        )));
-    }
-    let analysis = nsl_semantic::analyze(&parsed.module, &mut interner);
-    compile_module(
-        &parsed.module,
-        &interner,
-        &analysis.type_map,
-        "",
-        false,
-        opts,
-    )
-}
-
-#[cfg(test)]
-mod calib_options_tests {
-    use super::*;
-
-    #[test]
-    fn default_has_no_calibration_data() {
-        let o = CompileOptions::default();
-        assert!(o.calibration.data.is_none());
-        assert_eq!(o.calibration.mode.as_deref(), Some("required"));
-        assert_eq!(o.calibration.samples, 512);
-        assert_eq!(o.calibration.batch_size, 8);
-        assert_eq!(o.calibration.timeout_secs, 600);
-    }
-
-    #[test]
-    fn compile_options_default_has_no_calibration_retention() {
-        let opts = CompileOptions::default();
-        assert!(opts.calibration.retention.is_none());
-    }
-
-    #[test]
-    fn compile_options_default_has_no_calibration_grad_retention() {
-        let opts = CompileOptions::default();
-        assert!(opts.calibration.grad_retention.is_none());
     }
 }
 
 #[cfg(test)]
 mod exec_fingerprint_tests {
     use super::*;
-
 
     /// #583 broke `NSL_MATMUL_BF16=1` and nothing caught it until a GPU gate
     /// ran: the env fallback lived in the RUNTIME, where codegen's

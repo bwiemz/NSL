@@ -32,13 +32,12 @@ pub use entry_points::{
     compile_module_with_imports_best_effort_plan, compile_module_with_imports_best_effort_plans,
     compile_module_with_imports_returning_plan,
     compile_entry_capturing_ir, compile_entry_returning_plan, compile_returning_plan,
-    compile_returning_splice_count_for_tests, compile_standalone,
+    compile_standalone,
     compile_standalone_returning_plan, compile_test, compile_with_profile_captures,
 };
 
 // §5.7 debug helper seam: exposed so lib.rs can forward it as a public
 // `#[doc(hidden)]` fn without re-implementing the pre-scan pipeline.
-pub(crate) use entry_points::run_pre_scan_phase;
 
 /// Compile-time context for FlashAttention PTX dispatch.
 /// Populated by `compile_flash_attention_kernels()` when a `@flash_attention`-decorated
@@ -201,7 +200,6 @@ pub struct ModelMetadata {
     pub model_field_types: HashMap<String, HashMap<String, String>>,
     pub model_var_types: HashMap<Symbol, String>,
     pub imported_model_names: HashSet<String>,
-    pub paged_kv_configs: HashMap<String, (i64, i64, i64, i64, i64)>,
     /// Model method AST bodies for source AD inlining: model_type_name -> method_name -> FnDef
     pub model_method_bodies: HashMap<String, HashMap<String, nsl_ast::decl::FnDef>>,
     /// B.2.1 Task 5.5: shape strings (`Tensor<[d0, d1], dtype>`, the two
@@ -265,7 +263,6 @@ impl ModelMetadata {
             model_field_types: HashMap::new(),
             model_var_types: HashMap::new(),
             imported_model_names: HashSet::new(),
-            paged_kv_configs: HashMap::new(),
             model_method_bodies: HashMap::new(),
             model_tensor_field_shapes: HashMap::new(),
             model_field_ranks: HashMap::new(),
@@ -517,8 +514,6 @@ pub struct FeatureConfigs {
     pub moe_configs: HashMap<String, crate::moe::MoeInfo>,
     /// M33: Speculative decoding configs — "ModelName.layer_name" → SpeculativeInfo
     pub speculative_configs: HashMap<String, crate::speculative::SpeculativeInfo>,
-    /// M44: Compiled grammar FSMs from @grammar decorators and generate() schema= args.
-    pub grammar_configs: HashMap<String, GrammarInfo>,
 
     // ── Quantization & Precision (M35) ───────────────────────────────
     /// M35: Functions with @fp8_compute decorator
@@ -613,7 +608,6 @@ impl FeatureConfigs {
             program_first_moment_bf16: false,
             moe_configs: HashMap::new(),
             speculative_configs: HashMap::new(),
-            grammar_configs: HashMap::new(),
             fp8_compute_fns: HashSet::new(),
             fp8_compute_methods: HashSet::new(),
             export_functions: Vec::new(),
@@ -1172,29 +1166,6 @@ pub struct Compiler<'a> {
         std::collections::HashMap<crate::wrga_fused_ptx::LoraKernelKey, String>,
     pub synth_call_names: std::collections::HashMap<nsl_ast::NodeId, String>,
 
-    // ── Calibration retention pass (Task 4) ─────────────────────
-    /// DataId of the `__nsl_calib_retention_arena` .bss global.
-    /// `None` when `calibration_retention` is not set.
-    pub retention_arena_data_id: Option<cranelift_module::DataId>,
-    /// Per-projection byte offsets inside the retention arena.
-    /// Populated at the same time as `retention_arena_data_id`.
-    pub retention_offsets: std::collections::HashMap<String, u32>,
-    /// Count of retention splice sites that actually emitted memcpy IR.
-    /// Incremented by `try_emit_retention_splice` past its early-return gates.
-    /// Used by integration tests to assert the splice fired when the arena
-    /// was declared before `compile_user_functions` — the original bug had
-    /// `emit_retention_arena` running after method-body codegen, so the
-    /// splice skipped every site silently.
-    pub retention_splices_emitted: u32,
-
-    // ── WGGO grad-retention arena (Task 10) ─────────────────────
-    /// Layout of the `__nsl_calib_grad_arena` .bss global.
-    /// `None` when `calibration_grad_retention` is not set.
-    /// Populated immediately after `emit_grad_retention_arena` runs.
-    /// Spec §4.3 + §7.2 ordering invariant #2 (backward sibling of the
-    /// forward arena, declared immediately after it in every entry point).
-    pub grad_arena_layout: Option<crate::calibration::retention::GradArenaLayout>,
-
     // ── WGGO override side-channel (Task 3) ─────────────────────
     /// Per-layer WGGO decisions for consumer passes. Set per train block in
     /// `compile_train_block` (from that block's pre-plan when one exists,
@@ -1220,12 +1191,6 @@ pub struct Compiler<'a> {
     /// Empty on the default path — only consulted when
     /// `FuncState.self_resolution` is `WeightPtrsArray`.
     pub weight_index_map: HashMap<NodeId, usize>,
-}
-
-/// M44: Codegen-side grammar configuration.
-pub struct GrammarInfo {
-    pub start_rule: String,
-    pub grammar_source: String, // "json_schema", "bnf", "regex"
 }
 
 /// Mangle a function name with a module prefix for unique Cranelift symbols.
@@ -1264,8 +1229,7 @@ impl<'a> Compiler<'a> {
         // M62a: Enable position-independent code for shared library emission.
         // Also unconditionally on macOS: the system ld defaults to PIE for
         // executables and rejects absolute relocations in .text with
-        // "Found illegal text-relocations". Mirrors the calibration codegen
-        // policy in `calibration/binary_codegen.rs::new_calibration_object_module`.
+        // "Found illegal text-relocations".
         // COFF/PE (Windows) does NOT use ELF-style GOT, so do not set is_pic
         // there — it can produce link failures on the MSVC linker.
         if options.export.shared_lib || cfg!(target_os = "macos") {
@@ -1407,10 +1371,6 @@ impl<'a> Compiler<'a> {
             fused_gatedlora_ptx_kernels: std::collections::HashMap::new(),
             fused_ia3_ptx_kernels: std::collections::HashMap::new(),
             synth_call_names: std::collections::HashMap::new(),
-            retention_arena_data_id: None,
-            retention_offsets: std::collections::HashMap::new(),
-            retention_splices_emitted: 0,
-            grad_arena_layout: None,
             weight_index_map: options.weights.index_map.clone(),
         })
     }
@@ -1600,14 +1560,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// Returns a mutable borrow of the Compiler-owned FusionPlan when profiling
-    /// is active. Fusion passes should call this and thread the borrow into
-    /// apply_epilogue_fusion / apply_reduction_fusion so that mutations land
-    /// in the same instance that fusion_constituents reads.
-    pub fn profile_fusion_plan_mut(&mut self) -> Option<&mut crate::wrga_fusion::FusionPlan> {
-        self.fusion_plan_for_profile.as_mut()
-    }
-
     /// WRGA B.3 Task 4: the CUDA SM `--target` pins (e.g. `cuda_sm80` →
     /// `Some(80)`).  Returns `None` for `cpu` and for plain `cuda`, where no
     /// SM is pinned.  The fused-adapter AST rewrite requires sm >= 80 before
@@ -1634,11 +1586,6 @@ impl<'a> Compiler<'a> {
 
     // CompileOptions is now threaded through the compilation pipeline.
     // fusion_report_enabled is set from compile_options in each public compile function.
-
-    /// Enable fusion report collection (called when --fusion-report or @fuse_graph is present).
-    pub fn enable_fusion_report(&mut self) {
-        self.fusion.report_enabled = true;
-    }
 
     /// Resolve a type name (from AST annotation) to a Cranelift type.
     pub(crate) fn resolve_type_name_to_cl(&self, sym: Symbol) -> cl_types::Type {
@@ -1760,101 +1707,6 @@ impl<'a> Compiler<'a> {
 
         self.string_pool.insert(s.to_string(), data_id);
         Ok(data_id)
-    }
-
-    /// Task 4: Declare and define the `__nsl_calib_retention_arena` zeroinit
-    /// `.bss` global when `calibration_retention` is active.  Populates
-    /// `self.retention_arena_data_id` and `self.retention_offsets` for use
-    /// by the splice-point codegen in `expr/mod.rs`.
-    ///
-    /// # MVP note
-    /// Batch and seq are hard-coded to `8` and `4` here (matching the Task 10
-    /// fixture).  Task 6 will thread the real values from the calibration-data
-    /// header through `CompileOptions`.
-    pub fn emit_retention_arena(&mut self) -> Result<(), CodegenError> {
-        let projections = match self.compile_options.calibration.retention.clone() {
-            Some(ps) if !ps.is_empty() => ps,
-            _ => return Ok(()),
-        };
-
-        let (batch, seq) = self.compile_options.calibration.batch_seq.unwrap_or((8, 4));
-        let layout = crate::calibration::build_arena_layout(&projections, batch, seq);
-        let total = layout.total_bytes() as usize;
-        if total == 0 {
-            return Ok(());
-        }
-
-        // Declare a zeroinit global (lands in .bss on ELF targets).
-        let data_id = self
-            .module
-            .declare_data(
-                "__nsl_calib_retention_arena",
-                cranelift_module::Linkage::Export,
-                true,  // writable
-                false, // not TLS
-            )
-            .map_err(|e| {
-                CodegenError::new(format!(
-                    "failed to declare retention arena data: {e}"
-                ))
-            })?;
-
-        let mut desc = DataDescription::new();
-        desc.define_zeroinit(total);
-        self.module
-            .define_data(data_id, &desc)
-            .map_err(|e| CodegenError::new(format!("failed to define retention arena: {e}")))?;
-
-        // Populate the offset map so splice-point IR can look up per-projection offsets.
-        let offsets: std::collections::HashMap<String, u32> = layout
-            .entries
-            .iter()
-            .map(|(p, off, _)| (p.0.clone(), *off))
-            .collect();
-
-        self.retention_arena_data_id = Some(data_id);
-        self.retention_offsets = offsets;
-        Ok(())
-    }
-
-    /// Task 10: Declare and define the `__nsl_calib_grad_arena` zeroinit
-    /// `.bss` global when `calibration_grad_retention` is active.  Mirrors
-    /// `emit_retention_arena` for the backward (WGGO grad) sibling arena.
-    /// Spec §4.3.  Must run immediately after `emit_retention_arena` in every
-    /// entry point (spec §7.2 ordering invariant #2).
-    pub fn emit_grad_retention_arena(&mut self) -> Result<(), CodegenError> {
-        let targets = match self.compile_options.calibration.grad_retention.clone() {
-            Some(t) if !t.is_empty() => t,
-            _ => return Ok(()),
-        };
-
-        let layout = crate::calibration::retention::build_grad_arena_layout(&targets);
-        if layout.total_bytes == 0 {
-            return Ok(());
-        }
-
-        let data_id = self
-            .module
-            .declare_data(
-                "__nsl_calib_grad_arena",
-                cranelift_module::Linkage::Export,
-                true,  // writable
-                false, // not TLS
-            )
-            .map_err(|e| {
-                CodegenError::new(format!(
-                    "failed to declare grad retention arena data: {e}"
-                ))
-            })?;
-
-        let mut desc = DataDescription::new();
-        desc.define_zeroinit(layout.total_bytes as usize);
-        self.module
-            .define_data(data_id, &desc)
-            .map_err(|e| CodegenError::new(format!("failed to define grad retention arena: {e}")))?;
-
-        self.grad_arena_layout = Some(layout);
-        Ok(())
     }
 
     /// M52: Embed the weight file SHA-256 hash as a .rodata symbol.

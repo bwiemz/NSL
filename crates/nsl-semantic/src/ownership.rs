@@ -26,10 +26,6 @@ impl OwnershipState {
     pub fn is_consumed(&self) -> bool {
         matches!(self, OwnershipState::Consumed { .. })
     }
-
-    pub fn is_borrowed(&self) -> bool {
-        matches!(self, OwnershipState::Borrowed)
-    }
 }
 
 /// Tracks an active borrow on an owned variable.
@@ -180,16 +176,6 @@ impl<'a> OwnershipChecker<'a> {
         }
     }
 
-    /// Snapshot current ownership states (for branch analysis).
-    pub fn snapshot(&self) -> HashMap<Symbol, OwnershipState> {
-        self.states.clone()
-    }
-
-    /// Restore ownership states from snapshot.
-    pub fn restore(&mut self, snapshot: HashMap<Symbol, OwnershipState>) {
-        self.states = snapshot;
-    }
-
     pub fn snapshot_all(&self) -> OwnershipSnapshot {
         OwnershipSnapshot {
             states: self.states.clone(),
@@ -298,68 +284,12 @@ impl<'a> OwnershipChecker<'a> {
 
     // ─── Borrowing ──────────────────────────────────────────────────
 
-    /// Register a borrow variable (&x) that borrows from an owned variable.
-    /// The borrow is read-only and cannot be consumed.
-    pub fn register_borrow(&mut self, borrow_sym: Symbol, owner_sym: Symbol, span: Span) {
-        // Check owner is valid (not consumed)
-        if let Some(OwnershipState::Consumed { at, by }) = self.states.get(&owner_sym) {
-            let name = self.resolve_sym(owner_sym).to_string();
-            self.diagnostics.push(
-                Diagnostic::error(format!("cannot borrow '{name}' — already consumed"))
-                    .with_label(*at, format!("consumed here by '{by}'"))
-                    .with_label(span, "attempted borrow"),
-            );
-            return;
-        }
-
-        // Register the borrow variable as Borrowed state
-        self.states.insert(borrow_sym, OwnershipState::Borrowed);
-        self.tensor_bindings.insert(borrow_sym, span);
-
-        // Track the active borrow on the owner
-        self.active_borrows
-            .entry(owner_sym)
-            .or_default()
-            .push(ActiveBorrow {
-                borrow_sym,
-                owner_sym,
-                created_at: span,
-            });
-    }
-
-    /// Release all borrows associated with a scope exit.
-    /// Call when a borrow goes out of scope.
-    pub fn release_borrow(&mut self, borrow_sym: Symbol) {
-        // Find and remove from active borrows
-        for borrows in self.active_borrows.values_mut() {
-            borrows.retain(|b| b.borrow_sym != borrow_sym);
-        }
-        // Remove empty entries
-        self.active_borrows.retain(|_, v| !v.is_empty());
-    }
-
     /// Check if a variable has any active borrows.
     pub fn has_active_borrows(&self, sym: Symbol) -> bool {
         self.active_borrows
             .get(&sym)
             .map(|v| !v.is_empty())
             .unwrap_or(false)
-    }
-
-    /// Use a borrowed variable (read-only — does not consume).
-    pub fn use_borrow(&mut self, sym: Symbol, at: Span, _context: &str) {
-        if !self.tensor_bindings.contains_key(&sym) {
-            return;
-        }
-        match self.states.get(&sym) {
-            Some(OwnershipState::Borrowed) => {
-                // Read through borrow is always valid
-            }
-            _ => {
-                // Not a borrow — delegate to normal use
-                self.consume(sym, at, _context);
-            }
-        }
     }
 }
 
@@ -401,46 +331,6 @@ mod tests {
         checker.check_unconsumed();
         assert_eq!(checker.diagnostics.len(), 1);
         assert!(checker.diagnostics[0].message.contains("not consumed"));
-    }
-
-    #[test]
-    fn test_branch_symmetric_consumption() {
-        let mut interner = Interner::new();
-        let x = Symbol(interner.get_or_intern("x"));
-        let mut checker = OwnershipChecker::new(&interner);
-
-        checker.register_binding(x, sp());
-        let before = checker.snapshot();
-
-        checker.consume(x, sp(), "relu");
-        let after_then = checker.snapshot();
-
-        checker.restore(before.clone());
-        checker.consume(x, sp(), "gelu");
-        let after_else = checker.snapshot();
-
-        checker.check_branch_symmetry(&before, &after_then, &after_else, sp());
-        assert!(checker.diagnostics.is_empty());
-    }
-
-    #[test]
-    fn test_branch_asymmetric_consumption() {
-        let mut interner = Interner::new();
-        let x = Symbol(interner.get_or_intern("x"));
-        let mut checker = OwnershipChecker::new(&interner);
-
-        checker.register_binding(x, sp());
-        let before = checker.snapshot();
-
-        checker.consume(x, sp(), "relu");
-        let after_then = checker.snapshot();
-
-        checker.restore(before.clone());
-        let after_else = checker.snapshot();
-
-        checker.check_branch_symmetry(&before, &after_then, &after_else, sp());
-        assert_eq!(checker.diagnostics.len(), 1);
-        assert!(checker.diagnostics[0].message.contains("one branch"));
     }
 
     #[test]
@@ -501,134 +391,6 @@ mod tests {
 
     // ── Borrowing tests ──────────────────────────────────────────────
 
-    #[test]
-    fn test_borrow_read_is_valid() {
-        let mut interner = Interner::new();
-        let x = Symbol(interner.get_or_intern("x"));
-        let x_ref = Symbol(interner.get_or_intern("x_ref"));
-        let mut checker = OwnershipChecker::new(&interner);
-
-        checker.register_binding(x, sp());
-        checker.register_borrow(x_ref, x, sp());
-        // Read through borrow is fine
-        checker.use_borrow(x_ref, sp(), "sum");
-        checker.use_borrow(x_ref, sp(), "mean");
-        assert!(checker.diagnostics.is_empty());
-    }
-
-    #[test]
-    fn test_borrow_cannot_be_consumed() {
-        let mut interner = Interner::new();
-        let x = Symbol(interner.get_or_intern("x"));
-        let x_ref = Symbol(interner.get_or_intern("x_ref"));
-        let mut checker = OwnershipChecker::new(&interner);
-
-        checker.register_binding(x, sp());
-        checker.register_borrow(x_ref, x, sp());
-        // Trying to consume a borrow should fail
-        checker.consume(x_ref, sp(), "relu");
-        assert_eq!(checker.diagnostics.len(), 1);
-        assert!(checker.diagnostics[0].message.contains("borrowed tensor"));
-    }
-
-    #[test]
-    fn test_cannot_consume_while_borrowed() {
-        let mut interner = Interner::new();
-        let x = Symbol(interner.get_or_intern("x"));
-        let x_ref = Symbol(interner.get_or_intern("x_ref"));
-        let mut checker = OwnershipChecker::new(&interner);
-
-        checker.register_binding(x, sp());
-        checker.register_borrow(x_ref, x, sp());
-        // Cannot consume x while x_ref borrows it
-        checker.consume(x, sp(), "relu");
-        assert_eq!(checker.diagnostics.len(), 1);
-        assert!(checker.diagnostics[0].message.contains("active borrows"));
-    }
-
-    #[test]
-    fn test_consume_after_borrow_released() {
-        let mut interner = Interner::new();
-        let x = Symbol(interner.get_or_intern("x"));
-        let x_ref = Symbol(interner.get_or_intern("x_ref"));
-        let mut checker = OwnershipChecker::new(&interner);
-
-        checker.register_binding(x, sp());
-        checker.register_borrow(x_ref, x, sp());
-        checker.use_borrow(x_ref, sp(), "sum");
-        // Release the borrow
-        checker.release_borrow(x_ref);
-        // Now consumption is valid
-        checker.consume(x, sp(), "relu");
-        assert!(checker.diagnostics.is_empty());
-    }
-
-    #[test]
-    fn test_multiple_borrows_allowed() {
-        let mut interner = Interner::new();
-        let x = Symbol(interner.get_or_intern("x"));
-        let a = Symbol(interner.get_or_intern("a"));
-        let b = Symbol(interner.get_or_intern("b"));
-        let mut checker = OwnershipChecker::new(&interner);
-
-        checker.register_binding(x, sp());
-        checker.register_borrow(a, x, sp());
-        checker.register_borrow(b, x, sp());
-        // Multiple immutable borrows are fine
-        checker.use_borrow(a, sp(), "sum");
-        checker.use_borrow(b, sp(), "mean");
-        assert!(checker.diagnostics.is_empty());
-    }
-
-    #[test]
-    fn test_borrow_in_loop_ok() {
-        let mut interner = Interner::new();
-        let x = Symbol(interner.get_or_intern("x"));
-        let x_ref = Symbol(interner.get_or_intern("x_ref"));
-        let mut checker = OwnershipChecker::new(&interner);
-
-        checker.register_binding(x, sp());
-        checker.enter_loop();
-        // Borrow in loop — reads are safe
-        checker.register_borrow(x_ref, x, sp());
-        checker.use_borrow(x_ref, sp(), "sum");
-        checker.release_borrow(x_ref);
-        checker.exit_loop();
-        assert!(checker.diagnostics.is_empty());
-    }
-
-    #[test]
-    fn test_borrow_of_consumed_fails() {
-        let mut interner = Interner::new();
-        let x = Symbol(interner.get_or_intern("x"));
-        let x_ref = Symbol(interner.get_or_intern("x_ref"));
-        let mut checker = OwnershipChecker::new(&interner);
-
-        checker.register_binding(x, sp());
-        checker.consume(x, sp(), "relu");
-        // Cannot borrow after consumption
-        checker.register_borrow(x_ref, x, sp());
-        assert_eq!(checker.diagnostics.len(), 1);
-        assert!(checker.diagnostics[0].message.contains("already consumed"));
-    }
-
-    #[test]
-    fn test_has_active_borrows() {
-        let mut interner = Interner::new();
-        let x = Symbol(interner.get_or_intern("x"));
-        let x_ref = Symbol(interner.get_or_intern("x_ref"));
-        let mut checker = OwnershipChecker::new(&interner);
-
-        checker.register_binding(x, sp());
-        assert!(!checker.has_active_borrows(x));
-
-        checker.register_borrow(x_ref, x, sp());
-        assert!(checker.has_active_borrows(x));
-
-        checker.release_borrow(x_ref);
-        assert!(!checker.has_active_borrows(x));
-    }
-
     // ── Task 5: Autodiff + borrowed tensors ──────────────────────────
     //
     // Borrowed tensors in grad() scope:
@@ -647,101 +409,6 @@ mod tests {
     //   2. weights_ref: Borrow from weights → used in forward pass (grad scope)
     //   3. Release weights_ref (end of forward)
     //   4. Optimizer consumes weights (update step) — valid because borrow released
-
-    #[test]
-    fn test_training_pattern_borrow_forward_then_optimizer_consumes() {
-        // Simulate: weights owned, borrowed for forward pass, then consumed by optimizer.
-        //
-        //   weights: Owned
-        //   weights_ref = &weights   (borrow for forward)
-        //   [forward pass — reads through weights_ref, no consumption]
-        //   release weights_ref
-        //   optimizer consumes weights   (SGD step)
-        //
-        // This is the canonical training loop pattern: the model borrows its weights
-        // for the forward pass, then the optimizer takes ownership to update them.
-        let mut interner = Interner::new();
-        let weights = Symbol(interner.get_or_intern("weights"));
-        let weights_ref = Symbol(interner.get_or_intern("weights_ref"));
-        let mut checker = OwnershipChecker::new(&interner);
-
-        // weights tensor is owned
-        checker.register_binding(weights, sp());
-
-        // Borrow weights for forward pass
-        checker.register_borrow(weights_ref, weights, sp());
-
-        // Forward pass: multiple reads through borrow (matmul, relu, etc.)
-        checker.use_borrow(weights_ref, sp(), "MatMul");
-        checker.use_borrow(weights_ref, sp(), "BiasAdd");
-        checker.use_borrow(weights_ref, sp(), "ReLU");
-
-        // Forward complete — release the borrow (scope exit)
-        checker.release_borrow(weights_ref);
-
-        // Optimizer step: consume weights (SGD update = move the tensor into the update fn)
-        checker.consume(weights, sp(), "sgd_update");
-
-        // No errors: borrow was released before consumption
-        assert!(
-            checker.diagnostics.is_empty(),
-            "training pattern should be clean: {:?}",
-            checker.diagnostics
-        );
-    }
-
-    #[test]
-    fn test_training_pattern_cannot_consume_while_forward_borrows() {
-        // The optimizer CANNOT consume weights while the borrow is still live.
-        // This catches bugs where backward() is called while the forward borrow
-        // overlaps with an optimizer step in the same scope.
-        let mut interner = Interner::new();
-        let weights = Symbol(interner.get_or_intern("weights"));
-        let weights_ref = Symbol(interner.get_or_intern("weights_ref"));
-        let mut checker = OwnershipChecker::new(&interner);
-
-        checker.register_binding(weights, sp());
-        checker.register_borrow(weights_ref, weights, sp());
-        checker.use_borrow(weights_ref, sp(), "MatMul");
-
-        // Bug: try to consume while borrow is still live
-        checker.consume(weights, sp(), "sgd_update");
-
-        assert_eq!(checker.diagnostics.len(), 1);
-        assert!(
-            checker.diagnostics[0].message.contains("active borrows"),
-            "expected 'active borrows' error, got: {}",
-            checker.diagnostics[0].message
-        );
-    }
-
-    #[test]
-    fn test_borrow_in_grad_scope_multiple_tape_ops() {
-        // Borrowed tensor used in multiple tape-recording ops within a grad scope.
-        // Since borrows are read-only and never consumed, every tape op is valid.
-        // The tape stores raw pointers; the borrow's underlying tensor stays alive
-        // for the entire scope (owned by the caller).
-        let mut interner = Interner::new();
-        let x = Symbol(interner.get_or_intern("x"));
-        let x_ref = Symbol(interner.get_or_intern("x_ref"));
-        let mut checker = OwnershipChecker::new(&interner);
-
-        checker.register_binding(x, sp());
-        checker.register_borrow(x_ref, x, sp());
-
-        // Simulate a sequence of tape-recording ops (grad scope)
-        // All are reads through the borrow — none consume x_ref
-        for op in &["MatMul", "ReLU", "LayerNorm", "Softmax", "Log"] {
-            checker.use_borrow(x_ref, sp(), op);
-        }
-
-        // No errors: borrow reads are always valid
-        assert!(
-            checker.diagnostics.is_empty(),
-            "multiple tape ops on borrow should be clean: {:?}",
-            checker.diagnostics
-        );
-    }
 
     // ── Task 6: Model methods use self as borrowed ────────────────────
     //
@@ -771,40 +438,6 @@ mod tests {
         assert!(
             !checker.states.contains_key(&model_ptr),
             "model self should not be in ownership states"
-        );
-    }
-
-    #[test]
-    fn test_model_forward_borrow_self_weights_pattern() {
-        // A more explicit pattern: model weights are borrowed for each forward call.
-        // The borrow is created at call-start and released at call-end.
-        // This can repeat any number of times.
-        let mut interner = Interner::new();
-        let weight = Symbol(interner.get_or_intern("weight"));
-        let w_ref = Symbol(interner.get_or_intern("w_ref"));
-        let mut checker = OwnershipChecker::new(&interner);
-
-        checker.register_binding(weight, sp());
-
-        // First forward call
-        checker.register_borrow(w_ref, weight, sp());
-        checker.use_borrow(w_ref, sp(), "MatMul");
-        checker.release_borrow(w_ref);
-
-        // Second forward call (same pattern — borrow re-created)
-        checker.register_borrow(w_ref, weight, sp());
-        checker.use_borrow(w_ref, sp(), "MatMul");
-        checker.release_borrow(w_ref);
-
-        // Third forward call
-        checker.register_borrow(w_ref, weight, sp());
-        checker.use_borrow(w_ref, sp(), "MatMul");
-        checker.release_borrow(w_ref);
-
-        assert!(
-            checker.diagnostics.is_empty(),
-            "model.forward() can be called multiple times via borrow pattern: {:?}",
-            checker.diagnostics
         );
     }
 }

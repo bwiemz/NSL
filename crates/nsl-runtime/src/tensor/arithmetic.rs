@@ -4,13 +4,10 @@ use std::ffi::c_void;
 use std::sync::atomic::Ordering;
 
 use crate::autodiff;
+use crate::cpu::tensor_elementwise_op;
 use crate::memory::{checked_alloc, checked_alloc_zeroed};
 
 use super::{get_shape_vec, nsl_tensor_contiguous, nsl_tensor_free, nsl_tensor_to_device, NslTensor};
-
-fn tensor_elementwise_op(a_ptr: i64, b_ptr: i64, op: fn(f64, f64) -> f64) -> i64 {
-    crate::cpu::tensor_elementwise_op(a_ptr, b_ptr, op)
-}
 
 /// If `b` is on a different device than `a`, transfer `b` to `a`'s device.
 /// Returns `(effective_b_ptr, true)` if a transfer was made (caller must free),
@@ -50,9 +47,8 @@ pub extern "C" fn nsl_tensor_add(a: i64, b: i64, flags: u8) -> i64 {
                 if relinq_a && ta.shape_eq(tb) && !autodiff::is_recording() {
                     crate::cuda::gpu_elementwise_binary_inplace(a, b, crate::cuda::kernels::add_f32_ptx(), "nsl_add_f32\0");
                     // Ownership transfer: the caller's relinquished A ref IS the
-                    // result ref. Bumping here (as the unary can_mutate_inplace
-                    // family does, where the caller keeps its input handle) makes
-                    // every relinquishing caller leak one ref per call.
+                    // result ref. Bumping it here would make every relinquishing
+                    // caller leak one ref per call.
                     super::fbip_record_reuse();
                     // FBIP-3: free caller's original B if relinquished.
                     // Free the runtime-owned reconciled copy if we created one.
@@ -512,12 +508,6 @@ pub extern "C" fn nsl_tensor_neg(a_ptr: i64) -> i64 {
         if ta.device > 0 {
             #[cfg(feature = "cuda")]
             {
-                if ta.can_mutate_inplace_gpu() {
-                    crate::cuda::gpu_elementwise_unary_inplace(a_ptr, crate::cuda::kernels::neg_f32_ptx(), "nsl_neg_f32\0");
-                    ta.refcount.fetch_add(1, Ordering::SeqCst);
-                    super::fbip_record_reuse();
-                    return a_ptr;
-                }
                 let result = crate::cuda::gpu_elementwise_unary(a_ptr, crate::cuda::kernels::neg_f32_ptx(), "nsl_neg_f32\0");
                 // Tape record on the GPU arm (see nsl_tensor_add).
                 if autodiff::is_recording() {
@@ -527,37 +517,6 @@ pub extern "C" fn nsl_tensor_neg(a_ptr: i64) -> i64 {
             }
             #[cfg(not(feature = "cuda"))]
             { crate::fatal::cuda_not_compiled(); }
-        }
-    }
-    // FBIP: mutate in-place when uniquely owned (CPU). The loops handle
-    // fp16, bf16, f32 and f64; any other dtype takes the allocating path.
-    {
-        use crate::tensor::{DTYPE_BF16, DTYPE_F32, DTYPE_F64, DTYPE_FP16};
-        let t = NslTensor::from_ptr(a_ptr);
-        if t.can_mutate_inplace() && matches!(t.dtype, DTYPE_FP16 | DTYPE_BF16 | DTYPE_F32 | DTYPE_F64) {
-            let len = t.len as usize;
-            if t.dtype == crate::tensor::DTYPE_FP16 {
-                let d = t.data as *mut u16;
-                for i in 0..len {
-                    let v = crate::tensor::f16_bits_to_f32(unsafe { *d.add(i) });
-                    unsafe { *d.add(i) = crate::tensor::f32_to_f16_bits(-v) };
-                }
-            } else if t.dtype == crate::tensor::DTYPE_BF16 {
-                let d = t.data as *mut u16;
-                for i in 0..len {
-                    let v = crate::tensor::bf16_bits_to_f32(unsafe { *d.add(i) });
-                    unsafe { *d.add(i) = crate::tensor::f32_to_bf16_bits(-v) };
-                }
-            } else if t.dtype == 1 {
-                let d = t.data as *mut f32;
-                for i in 0..len { unsafe { *d.add(i) = -(*d.add(i)) }; }
-            } else {
-                let d = t.data as *mut f64;
-                for i in 0..len { unsafe { *d.add(i) = -(*d.add(i)) }; }
-            }
-            t.refcount.fetch_add(1, Ordering::SeqCst);
-            super::fbip_record_reuse();
-            return a_ptr;
         }
     }
     super::fbip_record_alloc();
@@ -1589,7 +1548,8 @@ pub extern "C" fn nsl_tensor_matmul(a_ptr: i64, b_ptr: i64, flags: u8) -> i64 {
             crate::nsl_log!(ERROR, "nsl", "nsl: matmul batch dimension mismatch at dim {}: {} vs {}", i, a_dim, b_dim);
             std::process::abort();
         }
-        out_batch.push(a_dim.max(b_dim));
+        // Not the larger one: 1 against 0 is 0.
+        out_batch.push(if a_dim == 1 { b_dim } else { a_dim });
     }
 
     // Build output shape: batch_dims + [m, n]
@@ -1598,7 +1558,7 @@ pub extern "C" fn nsl_tensor_matmul(a_ptr: i64, b_ptr: i64, flags: u8) -> i64 {
     out_shape_vec.push(m);
     out_shape_vec.push(n);
 
-    let total_batch: i64 = out_batch.iter().product::<i64>().max(1);
+    let total_batch: i64 = out_batch.iter().product();
     let len = total_batch * m * n;
 
     let shape = checked_alloc(out_nd * std::mem::size_of::<i64>()) as *mut i64;
@@ -1607,26 +1567,22 @@ pub extern "C" fn nsl_tensor_matmul(a_ptr: i64, b_ptr: i64, flags: u8) -> i64 {
     }
     let strides = NslTensor::compute_strides(shape, out_nd as i64);
 
-    let a_mat_stride = (m * k) as usize;
-    let b_mat_stride = (k2 * n) as usize;
-    let out_mat_stride = (m * n) as usize;
-
-    // Precompute per-dimension strides for a and b batch dims (for broadcast mapping)
-    let mut a_batch_strides: Vec<usize> = vec![0; max_batch_nd];
-    let mut b_batch_strides: Vec<usize> = vec![0; max_batch_nd];
-    {
-        let mut a_s = 1usize;
-        let mut b_s = 1usize;
-        for i in (0..max_batch_nd).rev() {
-            let a_offset = max_batch_nd - a_batch.len();
-            let b_offset = max_batch_nd - b_batch.len();
-            let a_d = if i < a_offset { 1 } else { a_batch[i - a_offset] as usize };
-            let b_d = if i < b_offset { 1 } else { b_batch[i - b_offset] as usize };
-            a_batch_strides[i] = a_s;
-            b_batch_strides[i] = b_s;
-            a_s *= a_d;
-            b_s *= b_d;
-        }
+    // Per batch dimension, innermost first: its extent, and how many matrices
+    // of A and of B one step skips (0 where that operand broadcasts).
+    let mut batch_dims: Vec<(usize, usize, usize)> = Vec::with_capacity(max_batch_nd);
+    let (mut a_step, mut b_step) = (1usize, 1usize);
+    for i in (0..max_batch_nd).rev() {
+        let extent = |batch: &[i64]| {
+            (i + batch.len()).checked_sub(max_batch_nd).map_or(1, |at| batch[at] as usize)
+        };
+        let (a_d, b_d) = (extent(&a_batch), extent(&b_batch));
+        batch_dims.push((
+            out_batch[i] as usize,
+            if a_d == 1 { 0 } else { a_step },
+            if b_d == 1 { 0 } else { b_step },
+        ));
+        a_step *= a_d;
+        b_step *= b_d;
     }
 
     // The operands share a dtype (checked at entry): f32 or f64.
@@ -1637,46 +1593,21 @@ pub extern "C" fn nsl_tensor_matmul(a_ptr: i64, b_ptr: i64, flags: u8) -> i64 {
     let elem_size = if out_dtype == 1 { std::mem::size_of::<f32>() } else { std::mem::size_of::<f64>() };
     let raw_data = checked_alloc_zeroed((len as usize) * elem_size);
 
-    for batch_idx in 0..total_batch as usize {
-        // Decompose flat batch_idx into per-dimension coordinates, then map to a/b
-        let mut a_batch_idx = 0usize;
-        let mut b_batch_idx = 0usize;
-        let mut remaining = batch_idx;
-        for i in 0..max_batch_nd {
-            let next_stride = if i + 1 < max_batch_nd {
-                out_batch[i + 1..].iter().product::<i64>() as usize
-            } else {
-                1
-            };
-            let coord = remaining / next_stride;
-            remaining %= next_stride;
-
-            let a_offset = max_batch_nd - a_batch.len();
-            let b_offset = max_batch_nd - b_batch.len();
-            let a_d = if i < a_offset { 1 } else { a_batch[i - a_offset] as usize };
-            let b_d = if i < b_offset { 1 } else { b_batch[i - b_offset] as usize };
-            // Clamp coordinate to broadcast dim (size-1 dims broadcast to 0)
-            a_batch_idx += coord.min(a_d - 1) * a_batch_strides[i];
-            b_batch_idx += coord.min(b_d - 1) * b_batch_strides[i];
+    // Which matrix of A and of B the `product`-th result needs.
+    let operand_matrices = |product: usize| {
+        let (mut in_a, mut in_b, mut rest) = (0, 0, product);
+        for &(extent, a_step, b_step) in &batch_dims {
+            in_a += rest % extent * a_step;
+            in_b += rest % extent * b_step;
+            rest /= extent;
         }
-
-        let a_base = a_batch_idx * a_mat_stride;
-        let b_base = b_batch_idx * b_mat_stride;
-        let out_base = batch_idx * out_mat_stride;
-
-        // 2D matmul for this batch element — dispatch to cache-tiled kernel
-        if out_dtype == 1 {
-            let c_ptr = unsafe { (raw_data as *mut f32).add(out_base) };
-            let a_ptr = unsafe { a.data_f32().add(a_base) };
-            let b_ptr = unsafe { b.data_f32().add(b_base) };
-            crate::cpu::tiled_matmul_f32(a_ptr, b_ptr, c_ptr, m as usize, k as usize, n as usize);
-        } else {
-            // Both f64 — call tiled kernel
-            let c_ptr = unsafe { (raw_data as *mut f64).add(out_base) };
-            let a_ptr = unsafe { a.data_f64().add(a_base) };
-            let b_ptr = unsafe { b.data_f64().add(b_base) };
-            crate::cpu::tiled_matmul_f64(a_ptr, b_ptr, c_ptr, m as usize, k as usize, n as usize);
-        }
+        (in_a, in_b)
+    };
+    let (m, k, n) = (m as usize, k as usize, n as usize);
+    if out_dtype == 1 {
+        crate::cpu::batched_matmul_f32(a.data_f32(), b.data_f32(), raw_data as *mut f32, total_batch as usize, operand_matrices, m, k, n);
+    } else {
+        crate::cpu::batched_matmul_f64(a.data_f64(), b.data_f64(), raw_data as *mut f64, total_batch as usize, operand_matrices, m, k, n);
     }
 
     let result = Box::new(NslTensor::new(

@@ -189,26 +189,6 @@ pub struct FasePlan {
     pub override_diagnostics: Vec<crate::wggo_overrides::OverrideDiagnostic>,
 }
 
-impl FasePlan {
-    /// Returns the sequence of backward-phase tags in execution order.
-    pub fn phase_sequence(&self) -> &[BackwardPhase] {
-        &self.backward_phases
-    }
-
-    pub fn is_active(&self) -> bool {
-        !matches!(self.mode, FaseMode::Passthrough)
-    }
-
-    /// Returns the mode for layer `i`. Falls back to `self.mode` when no
-    /// per-layer override vector is present or when `i` is out of range.
-    pub fn mode_for_layer(&self, i: usize) -> FaseMode {
-        self.per_layer_mode
-            .as_ref()
-            .and_then(|v| v.get(i).copied())
-            .unwrap_or(self.mode)
-    }
-}
-
 /// Run the FASE planner.
 pub fn plan(cfg: &FaseConfig) -> FasePlan {
     crate::pass_trace::record("FASE");
@@ -453,7 +433,6 @@ mod tests {
         });
         assert_eq!(plan.mode, FaseMode::Passthrough);
         assert_eq!(plan.backward_phases, vec![BackwardPhase::Standard]);
-        assert!(!plan.is_active());
     }
 
     #[test]
@@ -464,7 +443,6 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(plan.mode, FaseMode::Deferred);
-        assert!(plan.is_active());
     }
 
     #[test]
@@ -540,7 +518,6 @@ mod tests {
             accumulation: 7,
             ..Default::default()
         });
-        assert_eq!(plan.phase_sequence().len(), 7);
         for p in &plan.backward_phases[..6] {
             assert_eq!(*p, BackwardPhase::AccumulateOnly);
         }
@@ -588,31 +565,6 @@ mod tests {
         });
         assert!(p.per_layer_mode.is_none());
         assert!(p.override_diagnostics.is_empty());
-    }
-
-    #[test]
-    fn mode_for_layer_falls_back_to_global_when_none() {
-        let p = plan(&FaseConfig {
-            optimizer: FaseOptimizer::AdamW,
-            accumulation: 4,
-            ..Default::default()
-        });
-        assert_eq!(p.mode_for_layer(0), FaseMode::Deferred);
-        assert_eq!(p.mode_for_layer(99), FaseMode::Deferred);
-    }
-
-    #[test]
-    fn mode_for_layer_reads_per_layer_vector_when_some() {
-        let mut p = plan(&FaseConfig {
-            optimizer: FaseOptimizer::AdamW,
-            accumulation: 4,
-            ..Default::default()
-        });
-        p.per_layer_mode = Some(vec![FaseMode::FullBuffer, FaseMode::Deferred]);
-        assert_eq!(p.mode_for_layer(0), FaseMode::FullBuffer);
-        assert_eq!(p.mode_for_layer(1), FaseMode::Deferred);
-        // Out-of-range falls back to global.
-        assert_eq!(p.mode_for_layer(2), FaseMode::Deferred);
     }
 
     #[test]

@@ -392,17 +392,6 @@ pub fn match_adapter_site<'a, 'b>(
         .map(|site| (*site, left, form))
 }
 
-/// Backwards-compatible alias used by the original Task 3 tests.
-pub fn match_lora_site<'a, 'b>(
-    expr: &'b Expr,
-    ctx: &'a RewriteContext<'a>,
-) -> Option<(&'a AdapterSite, &'b Expr)> {
-    match match_adapter_site(expr, ctx) {
-        Some((site, lhs, _)) if site.kind == AdapterKind::Lora => Some((site, lhs)),
-        _ => None,
-    }
-}
-
 /// Build a `MemberAccess { self, <field>_name }` expression whose
 /// resolution at codegen time will come from `synth_overrides`.
 fn make_synth_member_access(
@@ -1247,52 +1236,6 @@ mod tests {
         let w_sym: Symbol = interner.get_or_intern(field_name).into();
         ctx.field_symbols.insert(field_name.to_string(), w_sym);
         (ctx, w_sym)
-    }
-
-    #[test]
-    fn matches_x_at_self_w_on_lora_target() {
-        let site = mk_site("w");
-        let mut interner = Interner::new();
-        let x_sym: Symbol = interner.get_or_intern("x").into();
-        let (ctx, w_sym) = make_ctx(vec![&site], &mut interner, "w");
-
-        let x = ident(x_sym);
-        let sw = member(self_ref(), w_sym);
-        let matmul = bin(x, BinOp::MatMul, sw);
-
-        let m = match_lora_site(&matmul, &ctx);
-        assert!(m.is_some(), "should match x @ self.w for LoRA target");
-    }
-
-    #[test]
-    fn does_not_match_non_self_receiver() {
-        let site = mk_site("w");
-        let mut interner = Interner::new();
-        let x_sym: Symbol = interner.get_or_intern("x").into();
-        let other_sym: Symbol = interner.get_or_intern("other").into();
-        let (ctx, w_sym) = make_ctx(vec![&site], &mut interner, "w");
-
-        let x = ident(x_sym);
-        // other.w — receiver is NOT self
-        let ow = member(ident(other_sym), w_sym);
-        let matmul = bin(x, BinOp::MatMul, ow);
-
-        assert!(match_lora_site(&matmul, &ctx).is_none());
-    }
-
-    #[test]
-    fn does_not_match_non_matmul_op() {
-        let site = mk_site("w");
-        let mut interner = Interner::new();
-        let x_sym: Symbol = interner.get_or_intern("x").into();
-        let (ctx, w_sym) = make_ctx(vec![&site], &mut interner, "w");
-
-        let x = ident(x_sym);
-        let sw = member(self_ref(), w_sym);
-        // Add, not MatMul
-        let add = bin(x, BinOp::Add, sw);
-
-        assert!(match_lora_site(&add, &ctx).is_none());
     }
 
     fn mk_site_with_kind(target_field: &str, kind: AdapterKind) -> AdapterSite {

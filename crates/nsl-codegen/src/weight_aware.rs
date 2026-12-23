@@ -95,20 +95,6 @@ impl WeightDType {
             WeightDType::I32 => "I32",
         }
     }
-
-    pub fn from_safetensors_str(s: &str) -> Result<Self, WeightLoadError> {
-        match s {
-            "F16" => Ok(WeightDType::F16),
-            "BF16" => Ok(WeightDType::BF16),
-            "F32" => Ok(WeightDType::F32),
-            "F64" => Ok(WeightDType::F64),
-            "F8_E4M3" => Ok(WeightDType::F8E4M3),
-            "F8_E5M2" => Ok(WeightDType::F8E5M2),
-            "I8" => Ok(WeightDType::I8),
-            "I32" => Ok(WeightDType::I32),
-            other => Err(WeightLoadError::UnsupportedDType(other.to_string())),
-        }
-    }
 }
 
 /// Decode one 8-bit float: a sign bit, `exp_bits` of biased exponent and
@@ -153,7 +139,6 @@ pub enum WeightLoadError {
     IoError(String, std::io::Error),
     InvalidFormat(String),
     InvalidHeader(String),
-    MissingField(String, &'static str),
     UnsupportedDType(String),
 }
 
@@ -163,9 +148,6 @@ impl std::fmt::Display for WeightLoadError {
             WeightLoadError::IoError(path, e) => write!(f, "cannot read '{}': {}", path, e),
             WeightLoadError::InvalidFormat(msg) => write!(f, "invalid safetensors format: {}", msg),
             WeightLoadError::InvalidHeader(msg) => write!(f, "invalid safetensors header: {}", msg),
-            WeightLoadError::MissingField(name, field) => {
-                write!(f, "tensor '{}' missing field '{}'", name, field)
-            }
             WeightLoadError::UnsupportedDType(dt) => write!(f, "unsupported dtype: {}", dt),
         }
     }
@@ -665,16 +647,6 @@ impl WeightMap {
         self.entries.len()
     }
 
-    /// Whether the map is empty.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Mutable iterator over all entries (for batch analysis).
-    pub fn entries_mut(&mut self) -> impl Iterator<Item = (&String, &mut WeightEntry)> {
-        self.entries.iter_mut()
-    }
-
     /// Immutable iterator over all entries.
     pub fn entries(&self) -> impl Iterator<Item = (&String, &WeightEntry)> {
         self.entries.iter()
@@ -810,21 +782,6 @@ impl<'a> ConstantFolder<'a> {
         }
     }
 
-    /// Attempt to constant-fold ReLU: Y = relu(X).
-    pub fn fold_relu(&mut self, input: &FoldResult) -> FoldResult {
-        match input {
-            FoldResult::Constant(x) => {
-                let y = self.compute_relu(x);
-                self.stats.folded_ops += 1;
-                FoldResult::Constant(y)
-            }
-            _ => {
-                self.stats.runtime_ops += 1;
-                FoldResult::Runtime
-            }
-        }
-    }
-
     /// Compute matmul of two constant tensors at compile time: 2-D
     /// `[M, K] x [K, N] -> [M, N]`, or `None` (the operation stays at run
     /// time) for anything else.
@@ -878,25 +835,6 @@ impl<'a> ConstantFolder<'a> {
             result.extend_from_slice(&(a_val + b_val).to_le_bytes());
         }
         Some(ConstTensor { data: result, shape: a.shape.clone(), dtype: WeightDType::F64 })
-    }
-
-    /// Compute element-wise ReLU of a constant tensor.
-    fn compute_relu(&self, x: &ConstTensor) -> ConstTensor {
-        let bw = x.dtype.byte_width();
-        let num_elements: usize = x.shape.iter().product();
-        let mut result = vec![0u8; num_elements * bw];
-
-        for i in 0..num_elements {
-            let val = x.dtype.to_f64(&x.data[i * bw..(i + 1) * bw]);
-            let relu_val = if val > 0.0 { val } else { 0.0 };
-            write_f64_as_dtype(relu_val, x.dtype, &mut result[i * bw..(i + 1) * bw]);
-        }
-
-        ConstTensor {
-            data: result,
-            shape: x.shape.clone(),
-            dtype: x.dtype,
-        }
     }
 }
 
@@ -1872,34 +1810,6 @@ mod tests {
     }
 
     #[test]
-    fn test_constant_fold_relu() {
-        let path = write_temp_safetensors("x", &[4], &[-1.0, 2.0, -3.0, 4.0]);
-
-        let wmap = WeightMap::load(path.as_ref()).unwrap();
-        let mut folder = ConstantFolder::new(&wmap);
-
-        let x = FoldResult::Constant(ConstTensor {
-            data: wmap.get("x").unwrap().data.clone(),
-            shape: vec![4],
-            dtype: WeightDType::F32,
-        });
-
-        let result = folder.fold_relu(&x);
-
-        if let FoldResult::Constant(c) = result {
-            let vals: Vec<f64> = (0..4)
-                .map(|i| c.dtype.to_f64(&c.data[i * 4..(i + 1) * 4]))
-                .collect();
-            assert!((vals[0] - 0.0).abs() < 1e-5, "relu(-1) should be 0");
-            assert!((vals[1] - 2.0).abs() < 1e-5, "relu(2) should be 2");
-            assert!((vals[2] - 0.0).abs() < 1e-5, "relu(-3) should be 0");
-            assert!((vals[3] - 4.0).abs() < 1e-5, "relu(4) should be 4");
-        } else {
-            panic!("expected Constant result");
-        }
-    }
-
-    #[test]
     fn test_fold_matmul_partial_known_rhs() {
         let path = write_temp_safetensors("w", &[3, 3], &[1.0; 9]);
         let wmap = WeightMap::load(path.as_ref()).unwrap();
@@ -1996,23 +1906,6 @@ mod tests {
         assert_eq!(WeightDType::F64.byte_width(), 8);
         assert_eq!(WeightDType::I8.byte_width(), 1);
         assert_eq!(WeightDType::I32.byte_width(), 4);
-    }
-
-    #[test]
-    fn test_weight_dtype_from_safetensors_str() {
-        assert!(matches!(
-            WeightDType::from_safetensors_str("F32"),
-            Ok(WeightDType::F32)
-        ));
-        assert!(matches!(
-            WeightDType::from_safetensors_str("F16"),
-            Ok(WeightDType::F16)
-        ));
-        assert!(matches!(
-            WeightDType::from_safetensors_str("BF16"),
-            Ok(WeightDType::BF16)
-        ));
-        assert!(WeightDType::from_safetensors_str("UNKNOWN").is_err());
     }
 
     #[test]

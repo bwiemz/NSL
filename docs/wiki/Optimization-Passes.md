@@ -66,13 +66,12 @@ The optimization passes that operate on the `WengertList` run inside `compile_tr
 
 1. **FASE planning** — `fase::plan` / `fase::plan_with_overrides` is called **first**, before source AD, using `wggo_overrides` stashed by a prior WGGO run (or `None` on a fresh compile). Produces a `FasePlan` describing accumulation mode, update rule, and two-phase clip structure. FASE codegen (applying the plan) fires later in the same function.
 2. **Source AD extraction** — `WengertExtractor::extract_stmts` builds the `WengertList`.
-3. **Calibration** — only through the library entry `nsl_codegen::compile_and_calibrate`, which runs the calibration harness and populates `calibration_sidecar` (feeding gradient-importance scores to WGGO). No `nsl build` path calls it, so the CLI refuses `--calibration-data` and the other calibration flags rather than ignoring them.
-4. **WGGO** — `wggo::run_on_wengert_with_weights`; consumes the `WengertList` and emits a `WggoPlan` + `AppliedPlan`. Stashes `WggoOverrides` for all downstream passes (and for the NEXT compile's FASE planning).
-5. **CSHA** — `csha::run_on_wengert`; consumes the `WengertList` + `WggoOverrides`; emits a `CshaPlan` and bridges it into kernel-site annotations (the `csha_bridge` channel — see the pass bus below).
-6. **WRGA** — `invoke_wrga_if_enabled`; consumes the `WengertList`; runs dead-gradient elimination (`wrga_prune`), rank allocation (`wrga_roofline`), memory planning (`wrga_memory`), and fusion decisions (`wrga_fusion`).
-7. **CPDT** — `invoke_cpdt_if_enabled`; consumes the `AppliedPlan` from WGGO **when one exists**. It does NOT require one: with no `AppliedPlan` it plans weights-only, which is the path a `distill` block and a loop-bound `train` block take. See the CPDT section below.
-8. **Source-AD adjoint generation + lowering** — `AdjointGenerator` rewrites the pruned `WengertList` into an adjoint program; `wengert_lower` lowers it to Cranelift IR.
-9. **CCR (Compiler-Chosen Recomputation)** — straddles step 8. Its *planning* half (`ccr::plan`, `select_partition_dp`) runs on the PRIMAL tape before `AdjointGenerator`, segmenting per transformer block and classifying each result as escaping or interior; its *rewriting* half (`apply_budget`, `apply_to_adjoint`, `splice_decompress`, `insert_adjoint_last_use_frees`) reads the generated adjoint to see which interiors the backward needs, then early-frees the interiors and splices recompute clones into it. Driven by `--checkpoint-blocks` / `--checkpoint-stride`; see the per-pass description below.
+3. **WGGO** — `wggo::run_on_wengert_with_weights`; consumes the `WengertList` and emits a `WggoPlan` + `AppliedPlan`. Stashes `WggoOverrides` for all downstream passes (and for the NEXT compile's FASE planning).
+4. **CSHA** — `csha::run_on_wengert`; consumes the `WengertList` + `WggoOverrides`; emits a `CshaPlan` and bridges it into kernel-site annotations (the `csha_bridge` channel — see the pass bus below).
+5. **WRGA** — `invoke_wrga_if_enabled`; consumes the `WengertList`; runs dead-gradient elimination (`wrga_prune`), rank allocation (`wrga_roofline`), memory planning (`wrga_memory`), and fusion decisions (`wrga_fusion`).
+6. **CPDT** — `invoke_cpdt_if_enabled`; consumes the `AppliedPlan` from WGGO **when one exists**. It does NOT require one: with no `AppliedPlan` it plans weights-only, which is the path a `distill` block and a loop-bound `train` block take. See the CPDT section below.
+7. **Source-AD adjoint generation + lowering** — `AdjointGenerator` rewrites the pruned `WengertList` into an adjoint program; `wengert_lower` lowers it to Cranelift IR.
+8. **CCR (Compiler-Chosen Recomputation)** — straddles step 7. Its *planning* half (`ccr::plan`, `select_partition_dp`) runs on the PRIMAL tape before `AdjointGenerator`, segmenting per transformer block and classifying each result as escaping or interior; its *rewriting* half (`apply_budget`, `apply_to_adjoint`, `splice_decompress`, `insert_adjoint_last_use_frees`) reads the generated adjoint to see which interiors the backward needs, then early-frees the interiors and splices recompute clones into it. Driven by `--checkpoint-blocks` / `--checkpoint-stride`; see the per-pass description below.
 10. **Memory planner (M36)** — runs after all user-function bodies are compiled, before `compile_main`. See above.
 
 **Pass ordering is load-bearing.** FASE planning reads `wggo_overrides` from the compiler state, which is set by a prior WGGO run — on a fresh first-pass compile, FASE falls back to `fase::plan` (no overrides). CSHA receives WGGO's `AppliedPlan` (via `WggoOverrides`) so per-layer fusion-level decisions from WGGO are honoured — or rejected with a diagnostic — by CSHA. CPDT does NOT hard-depend on WGGO — `invoke_cpdt_if_enabled` gates on `cpdt_mode` and a configured cluster, and publishes `cpdt_plan` on the weights-only path with `--wggo` absent (pinned by `cpdt_moment_precision_gate::cpdt_without_wggo_activates_weights_only`). What IS ordering-sensitive is that the moment-precision consult must read the channel AFTER it is published; publishing it late is the defect that made CPDT-sourced precision structurally dead until #462/#466 made it visible. The memory planner (M36) must run after `compile_user_functions` and before `compile_main`; reversing this order means the slab-initialization call is emitted before the plan is computed.
@@ -294,8 +293,8 @@ Three stages, all in `crates/nsl-codegen/src/transient_arena.rs`:
    backward-region, statically sized, not saved-for-backward, not
    tape-escaping, non-aliasing, in the single-allocation elementwise family —
    AND survive two rules that model measured runtime behavior: an op whose
-   input **dies at it** is refused (`can_mutate_inplace_gpu` mutates a dying
-   uniquely-owned input in place and allocates nothing), and a binary without
+   input **dies at it** is refused (it may be written in place, which allocates
+   nothing), and a binary without
    provably equal operand shapes or with a view operand is refused (the
    broadcast/fallback routes allocate off the straight-line path). Both rules
    were found by the bind/placement reconciliation, not by inspection.
@@ -499,7 +498,7 @@ Fires: **train-block only** (both planning and codegen run inside `compile_train
 
 ### WGGO — Wengert Graph Global Optimization
 
-Source: [`crates/nsl-codegen/src/wggo.rs`](../../crates/nsl-codegen/src/wggo.rs) (driver), plus sub-modules: [`wggo_cost.rs`](../../crates/nsl-codegen/src/wggo_cost.rs), [`wggo_dp.rs`](../../crates/nsl-codegen/src/wggo_dp.rs), [`wggo_gradient_scorer.rs`](../../crates/nsl-codegen/src/wggo_gradient_scorer.rs), [`wggo_apply.rs`](../../crates/nsl-codegen/src/wggo_apply.rs), [`wggo_conflicts.rs`](../../crates/nsl-codegen/src/wggo_conflicts.rs).
+Source: [`crates/nsl-codegen/src/wggo.rs`](../../crates/nsl-codegen/src/wggo.rs) (driver), plus sub-modules: [`wggo_cost.rs`](../../crates/nsl-codegen/src/wggo_cost.rs), [`wggo_dp.rs`](../../crates/nsl-codegen/src/wggo_dp.rs), [`wggo_apply.rs`](../../crates/nsl-codegen/src/wggo_apply.rs), [`wggo_conflicts.rs`](../../crates/nsl-codegen/src/wggo_conflicts.rs).
 
 Research paper: [`docs/research/NSL-WGGO-Research.md.pdf`](../../docs/research/NSL-WGGO-Research.md.pdf).
 
@@ -516,7 +515,6 @@ Fires: **train-block, when `--wggo <mode>` is set.** Pure advisory on forward-on
 | `--wggo <mode>` | `full` \| `greedy` \| `off`; bare `--wggo` ⇒ `full`; absent ⇒ off | Selects the global-optimization mode. `full` runs the inter-layer DP + per-layer ILP + conflict resolution; `greedy` skips the ILP and re-costs the resolved config, escalating layers that regress > 5%; `off` runs each pass independently. |
 | `--wggo-report` | off | Prints the global-optimization report to stderr, including the **Warnings / limitations** section (degradation notices, weights-load failures). |
 | `--wggo-weights <path>` | none | A `.nslweights` sidecar for weight-based head-importance scoring. Each tensor is checked against the shape of the model's layer; a file from a model of another shape is a compile error. On load failure WGGO falls back to uniform scores and records a warning in the report. A weights file alone prunes nothing: head pruning needs `--wggo-prune-fraction`. |
-| `--wggo-importance <mode>` | `auto` (default) \| `magnitude` \| `grad` | Head-importance scoring source. `auto` uses gradient scoring when a calibration sidecar is present, else magnitude; `grad` errors if no sidecar is present. |
 | `--wggo-prune-fraction <F>` | `0.0` (no head pruning), clamped `[0.0, 0.9]` | Fraction of heads the `min_retained_importance` threshold may prune. Head pruning is opt-in: without a fraction above zero every head is kept, whatever the scores. |
 | `--wggo-prune-layers <NAMES>` | none | Prune these layers, comma-separated, named as WGGO's layer graph names them (`blocks.1,blocks.3`). A whole block is chain-collapsed to an identity. An unknown name, or a layer with no residual identity (`other`, an embedding), is a hard error listing the graph's layers. Requires `--source-ad` and `--wggo <full\|greedy\|auto>`; refused on `@pipeline`. |
 | `--wggo-layer-prune-fraction <F>` | none, `0 < F < 1` | Additionally prune the `floor(F × n)` of the `n` block layers with the lowest weight-magnitude importance: the RMS of each block's weights in `--wggo-weights` (names map to layers like `blocks.2.wq` or `m.blocks.2.wq`), normalized by the max; ties go to the lower layer index, and all `n` are never pruned. Refused without `--wggo-weights`, when a block has no weights in the file, and when `floor(F × n) = 0`. The `[wggo] layer-prune:` line prints the ranking. Same `--source-ad` / `--wggo` requirements. |
@@ -530,7 +528,6 @@ nsl build model.nsl --source-ad --emit-obj -o model_out \
   --devices 8 \
   --wggo full --wggo-report \
   --wggo-weights model.nslweights \
-  --wggo-importance auto \
   --wggo-prune-fraction 0.3
 ```
 

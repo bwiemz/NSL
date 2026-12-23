@@ -729,11 +729,6 @@ fn snap_allocations_to_grid(allocations: &mut [RankAllocation], spectral: &[Spec
     }
 }
 
-/// Sum of adapter parameters across a plan.
-pub fn total_adapter_params(plan: &[RankAllocation]) -> usize {
-    plan.iter().map(|r| r.adapter_params).sum()
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -916,27 +911,6 @@ mod tests {
             .collect()
     }
 
-    /// Six equal 32×32 sites and a pool of 96 ranks: 16 each, 6,144
-    /// parameters. A parameter budget above that changes nothing; 1,000
-    /// leaves 15 ranks (960 parameters, each rank being 64). The budget used
-    /// to be passed as the rank pool, where 1,000 and 100,000 both gave
-    /// 6,144.
-    #[test]
-    fn a_parameter_budget_caps_the_parameter_count() {
-        let spectral = six_equal_sites();
-        let total = |budget: Option<usize>| -> (usize, Vec<usize>) {
-            let (plan, _) = allocate_ranks(&spectral, 96, budget, 2, 16, None, None, false);
-            (total_adapter_params(&plan), plan.iter().map(|r| r.rank).collect())
-        };
-        assert_eq!(total(None), (6_144, vec![16; 6]));
-        assert_eq!(total(Some(100_000)), (6_144, vec![16; 6]));
-        let (params, ranks) = total(Some(1_000));
-        assert_eq!(params, 960);
-        assert_eq!(ranks.iter().sum::<usize>(), 15);
-        // Equal sites stay level: no rank differs from another by more than 1.
-        assert!(ranks.iter().max().unwrap() - ranks.iter().min().unwrap() <= 1, "{ranks:?}");
-    }
-
     /// When even `r_min` everywhere is over the budget, sites lose their
     /// adapter: 500 parameters pay for 7 ranks, three sites at rank 2.
     #[test]
@@ -946,7 +920,6 @@ mod tests {
         let mut ranks: Vec<usize> = plan.iter().map(|r| r.rank).collect();
         ranks.sort_unstable();
         assert_eq!(ranks, [0, 0, 0, 2, 2, 2]);
-        assert_eq!(total_adapter_params(&plan), 384);
     }
 
     /// The lower-priority site gives up its ranks first.
@@ -1332,5 +1305,38 @@ mod override_tests {
         let total_on: usize = on.iter().map(|a| a.adapter_params).sum();
         assert!(total_on <= total_off, "snap must not increase total params");
         assert!(total_on <= tight, "snapped total must fit the budget");
+    }
+
+    /// Six equal 32×32 sites and a pool of 96 ranks: 16 each, 6,144
+    /// parameters. A parameter budget above that changes nothing; 1,000
+    /// leaves 15 ranks (960 parameters, each rank being 64). The budget used
+    /// to be passed as the rank pool, where 1,000 and 100,000 both gave
+    /// 6,144.
+    #[test]
+    fn a_parameter_budget_caps_the_parameter_count() {
+        let spectral = six_equal_sites();
+        let total = |budget: Option<usize>| -> (usize, Vec<usize>) {
+            let (plan, _) = allocate_ranks(&spectral, 96, budget, 2, 16, None, None, false);
+            (plan.iter().map(|r| r.adapter_params).sum::<usize>(), plan.iter().map(|r| r.rank).collect())
+        };
+        assert_eq!(total(None), (6_144, vec![16; 6]));
+        assert_eq!(total(Some(100_000)), (6_144, vec![16; 6]));
+        let (params, ranks) = total(Some(1_000));
+        assert_eq!(params, 960);
+        assert_eq!(ranks.iter().sum::<usize>(), 15);
+        // Equal sites stay level: no rank differs from another by more than 1.
+        assert!(ranks.iter().max().unwrap() - ranks.iter().min().unwrap() <= 1, "{ranks:?}");
+    }
+
+    fn six_equal_sites() -> Vec<SpectralAnalysis> {
+        (0..6)
+            .map(|i| SpectralAnalysis {
+                name: format!("w{i}"),
+                shape: [32, 32],
+                singular_values: vec![1.0; 8],
+                effective_rank: 8.0,
+                truncated_rank: 8,
+            })
+            .collect()
     }
 }

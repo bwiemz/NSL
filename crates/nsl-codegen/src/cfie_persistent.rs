@@ -120,24 +120,6 @@ pub struct PersistentPlan {
     pub rationale: String,
 }
 
-impl PersistentPlan {
-    pub fn launch_reduction(&self) -> f64 {
-        if self.baseline_launches_per_layer == 0 {
-            return 0.0;
-        }
-        1.0 - (self.persistent_launches_per_layer as f64
-            / self.baseline_launches_per_layer as f64)
-    }
-
-    /// Bytes fitting ratio — useful when debugging SMEM budgets.
-    pub fn smem_utilization(&self) -> f64 {
-        if self.smem_budget_bytes == 0 {
-            return 0.0;
-        }
-        self.smem_used_bytes as f64 / self.smem_budget_bytes as f64
-    }
-}
-
 // ---------------------------------------------------------------------------
 // SMEM modelling
 // ---------------------------------------------------------------------------
@@ -304,30 +286,6 @@ mod tests {
     }
 
     #[test]
-    fn launch_reduction_improves_with_higher_fusion() {
-        // The Level-3 residency model (single-token decode block) can
-        // undercut Level 1's 64-row batching tile for small d_model, so
-        // forcing a Level-1 pick needs a model where l3 > l1: d_model
-        // dominates l3 (3 * d_model * 4) but never enters l1.
-        let mut big = nslcoder_model();
-        big.d_model = 8192; // l3 ~= 100 KB; l1 stays 12 KB
-        assert!(l3_smem_bytes(&big) > l1_smem_bytes(&big));
-
-        let l1_budget = GpuBudget {
-            smem_per_sm: l1_smem_bytes(&big) + scheduler_smem_bytes(8) + 1_000,
-            num_sms: 64,
-            kernel_launch_us: 5.0,
-        };
-        let p1 = plan(&big, &l1_budget, 8);
-        assert_eq!(p1.fusion, FusionLevel::Level1);
-
-        let l3_budget = GpuBudget::default();
-        let p3 = plan(&big, &l3_budget, 8);
-        assert_eq!(p3.fusion, FusionLevel::Level3);
-        assert!(p3.launch_reduction() > p1.launch_reduction());
-    }
-
-    #[test]
     fn l3_smem_scales_with_d_model_and_d_ff() {
         // The audit's gap-#G17 complaint: the old formula ignored
         // d_model.  Both axes must move the footprint.
@@ -370,13 +328,6 @@ mod tests {
     fn scheduler_reserves_smem() {
         let p = plan(&nslcoder_model(), &GpuBudget::default(), 64);
         assert!(p.scheduler.smem_scheduler_bytes > 0);
-    }
-
-    #[test]
-    fn smem_utilization_in_range() {
-        let p = plan(&nslcoder_model(), &GpuBudget::default(), 16);
-        let util = p.smem_utilization();
-        assert!(util >= 0.0 && util <= 1.0);
     }
 
     #[test]

@@ -1440,3 +1440,33 @@ fn e2e_convert_nslm_safetensors_round_trip() {
     let layer = st.tensor("layer").unwrap();
     assert_eq!(layer.shape(), &[3, 3]);
 }
+
+/// A native build keeps what the program reaches and nothing else.
+///
+/// It used to copy the whole runtime archive, debug info included, into every
+/// program: 25.5 MB for `hello.nsl`. It also linked a position-independent
+/// executable from Cranelift's absolute relocations, so every build printed
+/// `warning: creating DT_TEXTREL in a PIE`.
+#[test]
+#[cfg(target_os = "linux")]
+fn native_build_is_small_and_links_without_warnings() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("hello.nsl");
+    std::fs::write(&source, "print(\"hello\")\n").unwrap();
+    let program = dir.path().join("hello");
+    let build = Command::new(env!("CARGO_BIN_EXE_nsl"))
+        .args(["build", source.to_str().unwrap(), "-o", program.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&build.stderr);
+    assert!(build.status.success(), "{stderr}");
+    assert!(!stderr.contains("TEXTREL"), "{stderr}");
+
+    let run = Command::new(&program).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "hello\n");
+
+    // The runtime of an unoptimized build is several times the release one,
+    // so the bound is loose; keeping the archive whole exceeds it many times.
+    let megabytes = std::fs::metadata(&program).unwrap().len() / (1 << 20);
+    assert!(megabytes < 25, "hello.nsl is {megabytes} MB: the runtime was not trimmed");
+}

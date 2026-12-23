@@ -164,7 +164,6 @@ fn driver_input<'a>(
         ilp_constraints,
         weights: None,
         analysis_config: AnalysisConfig::default(),
-        scorer: None,
         cached_analysis: None,
         packing_supported: true,
         memory_budget_bytes: None,
