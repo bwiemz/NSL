@@ -6,8 +6,7 @@
 #
 # This file started at 19 entries. Triage closed all but the two below:
 #
-#   - tier_b2 full backward x4   REAL BUG: the launcher passed 49 args to a
-#                                50-param kernel (62b64e37). Fixed.
+#   - tier_b2 full backward x4   Removed with the kernels they tested.
 #   - csha_gap_gpu_e2e x1        BAD TEST: an all-ones probe makes dS vanish
 #                                identically, so dWq/dWk are zero as a matter
 #                                of arithmetic. Kernel was correct.
@@ -40,7 +39,7 @@
 # so the NOTFOUND is accounted for rather than silently ignored.
 #
 # The four nccl_cert gates are the mirror image: #[cfg(feature = "nccl")], and
-# CERT_FEATURES (gpu-cert.sh:110) is cuda,test-hooks,test-helpers,nsl-test/cuda
+# CERT_FEATURES (gpu-cert.sh:110) is cuda,test-hooks,test-helpers
 # with no `nccl`, so this lane compiles them out. Adding `nccl` to the lane is
 # NOT the fix — cudarc dlopens libnccl.so.2 at runtime and no libnccl is
 # system-installed on the cert host, so the lane would go from NOTFOUND to a

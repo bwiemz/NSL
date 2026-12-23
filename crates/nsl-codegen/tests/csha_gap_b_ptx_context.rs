@@ -148,8 +148,6 @@ fn with_saves_ptx_contains_csha_save_labels() {
             // but this test's struct literal was never updated. Cycle-4
             // holistic reviewer surfaced it; the fix is just defaulting
             // both since this test exercises a pre-RMSNorm-skip path.
-            skip_rmsnorm_prologue: false,
-            static_seq_len: None,
         }),
         checkpoint: None,
     };

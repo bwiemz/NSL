@@ -94,8 +94,8 @@ edges and occasional API churn.
     PTX. Each was proved against its frozen hand-written predecessor on the
     CTA interpreter, with a mutation sweep and a `ptxas` gate. The hand-PTX
     set (`ci/hand-ptx-manifest.txt`, frozen at 71 files on 2026-09-02) is
-    56 files, among them the flash-attention v1/v2 and CSHA tier
-    emitters, the MMA fragment primitives, BitNet, WRGA, PCA, MoE, the
+    37 files, among them the flash-attention v1/v2 emitters, the MMA
+    fragment primitives, WRGA, PCA, MoE, the
     Hopper FA3 template, the `@fuse` emitter, and `fused_kernels.rs`'s
     one kept scatter kernel.
   - **Per-device context (roadmap A4).** Streams, workspaces, cuBLAS
@@ -126,7 +126,7 @@ edges and occasional API churn.
   `Adam(weight_decay=..)` / `Adam(no_decay=..)` are refused (use AdamW):
   NSL never implemented coupled decay, and the knob meant different things
   on different update paths.
-- **Quantization** — FP8, BitNet, and `quant` blocks at `int8`/`int4`
+- **Quantization** — FP8 and `quant` blocks at `int8`/`int4`
   (`quantization`). The 4-bit weight routines in the runtime (one named AWQ,
   which is per-group round-to-nearest, and GPTQ) are library code that NSL
   source does not reach.

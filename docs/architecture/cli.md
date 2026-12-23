@@ -18,7 +18,7 @@ need pieces of the CLI as a library: `lib.rs` exports `analysis_bridges`,
 `mangling`, `resolver`, and `formatter`. Everything else is `mod`-declared in `main.rs`
 and `pub(crate)`. The crate depends on the runtime with `features =
 ["interop"]`, and its own features (`cuda`, `nccl`, `test-hooks`,
-`onnx-rt-op`, `csha_cycle19_probe`) forward to `nsl-codegen` / `nsl-runtime`.
+`onnx-rt-op`) forward to `nsl-codegen` / `nsl-runtime`.
 
 **`main.rs`.** `main` spawns a thread named `nsl-main` with a 16 MiB stack
 and joins it, exiting 101 if the driver panicked; `main_inner` does

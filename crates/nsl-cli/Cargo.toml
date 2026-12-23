@@ -57,7 +57,6 @@ onnx-rt-op = ["nsl-runtime/onnx-rt-op"]
 # CSHA cycle 19 T1 — propagate to nsl-codegen + nsl-runtime so the CLI
 # builds cleanly with the dS-probe machinery enabled. Non-invasive on
 # default feature configurations.
-csha_cycle19_probe = ["nsl-codegen/csha_cycle19_probe", "nsl-runtime/csha_cycle19_probe"]
 
 [dev-dependencies]
 tempfile = "3"

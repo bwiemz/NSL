@@ -195,13 +195,6 @@ fn ffi_kernel_name_classifier_recognizes_per_doc_cta_suffix() {
         "kernel name `{}` must carry the `_per_doc_cta` suffix the FFI matches on",
         kname,
     );
-    // The matching tier_b1 precedent uses `_tier_b1` — make sure we
-    // don't collide.
-    assert!(
-        !kname.contains("_tier_b1"),
-        "kernel name `{}` must not collide with the `_tier_b1` suffix",
-        kname,
-    );
 }
 
 // ===========================================================================

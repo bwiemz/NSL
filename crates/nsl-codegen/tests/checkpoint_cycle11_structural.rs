@@ -2,12 +2,6 @@
 //! `kv_load::emit_k_suffixed` / `emit_v_suffixed` with
 //! `csha_hooks_backward::emit_kv_recompute`.
 //!
-//! The R0 hard gate at `synthesize_backward_with_recompute` still refuses
-//! `@checkpoint(policy="full")` in production. These tests reach the
-//! substitution path via the cfg-gated `CheckpointExtras::bypass_r0_for_testing()`
-//! builder — available only when the `test-helpers` Cargo feature is
-//! enabled (this test target requires the feature; see `Cargo.toml`).
-//!
 //! Probes:
 //!   G3a — when bypass is active, the kv_load skip-labels MUST NOT appear
 //!         (the emitters didn't fire).
@@ -25,15 +19,13 @@
 use nsl_codegen::flash_attention::{
     CheckpointExtras, CshaExtras, FlashAttentionConfig, RopeStyle,
 };
-use nsl_codegen::flash_attention_v2::synthesize_backward_with_tier;
+use nsl_codegen::flash_attention_v2::synthesize_backward;
 
 /// A backward-safe Level-1-fusible CSHA config that satisfies all v1
 /// recompute preconditions (block_q == block_kv, no sinks, no PCA-rope_q
 /// composition) AND uses the cycle-12 `level1_with_fused_proj` builder
 /// so the cycle-12 R3 augmentation (which now also requires
-/// `fused_projections=true`) is satisfied. The `r0_bypass=true` field
-/// is retained from cycle 11 — it's now a no-op since R0 was retired
-/// in cycle 12, but kept for compile/test compatibility.
+/// `fused_projections=true`) is satisfied.
 fn build_bypass_config() -> FlashAttentionConfig {
     let mut csha = CshaExtras::level1_with_fused_proj(1e-6);
     csha.d_model = 32;
@@ -51,7 +43,7 @@ fn build_bypass_config() -> FlashAttentionConfig {
         gpu_sm: 75,
         segment_masked: false,
         csha: Some(csha),
-        checkpoint: Some(CheckpointExtras::full().bypass_r0_for_testing()),
+        checkpoint: Some(CheckpointExtras::full()),
     }
 }
 
@@ -87,7 +79,7 @@ fn g3a_kv_load_skip_when_bypass_active() {
     // of the kv_load emitters — if either appears, an emitter fired
     // that shouldn't have.
     let cfg = build_bypass_config();
-    let ptx = synthesize_backward_with_tier(&cfg)
+    let ptx = synthesize_backward(&cfg)
         .expect("G3a: bypass-active backward synthesis must succeed");
     assert!(
         !ptx.contains("V2_BWD_K_LOAD_SKIP_MAIN"),
@@ -108,7 +100,7 @@ fn g3b_recompute_label_present_when_bypass_active() {
     // recompute with the `_bwd_recompute_<suffix>` namespace suffix.
     // Both must appear when bypass is active.
     let cfg = build_bypass_config();
-    let ptx = synthesize_backward_with_tier(&cfg)
+    let ptx = synthesize_backward(&cfg)
         .expect("G3b: bypass-active backward synthesis must succeed");
     assert!(
         ptx.contains("V2_KV_RECOMPUTE_MAIN"),
@@ -138,7 +130,7 @@ fn g3c_kv_smem_writes_before_ds_compute() {
     // the last `%k_smem_base` reference is naturally AFTER `V2_BWD_DS_`
     // by construction (that's exactly the consumption we're enabling).
     let cfg = build_bypass_config();
-    let ptx = synthesize_backward_with_tier(&cfg)
+    let ptx = synthesize_backward(&cfg)
         .expect("G3c: bypass-active backward synthesis must succeed");
 
     let recompute_barrier_pos = ptx
@@ -183,7 +175,7 @@ fn g3c_rope_k_write_between_projection_and_ds_compute() {
     // from `emit_kv_recompute`, downstream ds_compute reads
     // un-rotated K and gradients diverge silently.
     let cfg = build_bypass_config_with_rope();
-    let ptx = synthesize_backward_with_tier(&cfg)
+    let ptx = synthesize_backward(&cfg)
         .expect("G3c rope: bypass-active rope_q backward synthesis must succeed");
 
     let k_matmul_pos = ptx
@@ -242,7 +234,7 @@ fn g5_production_wire_up_smoke() {
     // production wire-up is structurally broken regardless of whether
     // the @train+@checkpoint plumbing works.
     let cfg = build_bypass_config();
-    let ptx = synthesize_backward_with_tier(&cfg)
+    let ptx = synthesize_backward(&cfg)
         .expect("G5: cycle-12 wire-up shape backward synthesis must succeed");
     assert!(
         ptx.contains("V2_KV_RECOMPUTE_MAIN"),
@@ -288,7 +280,7 @@ fn g8_trap_on_null_x_raw_ptr() {
     // null guard to PTX `trap;` so any future regression fires
     // CUDA_ERROR_LAUNCH_FAILED at runtime instead.
     let cfg = build_bypass_config();
-    let ptx = synthesize_backward_with_tier(&cfg)
+    let ptx = synthesize_backward(&cfg)
         .expect("G8: bypass-active backward synthesis must succeed");
     assert!(
         ptx.contains("@%p_kvr_xraw_null trap"),
@@ -317,7 +309,7 @@ fn g3d_no_decorator_path_byte_identical() {
     // first-line tripwire so a regression here surfaces in the cycle-11
     // test target rather than only via the snapshot diff.
     let cfg = build_fusible_no_checkpoint();
-    let ptx = synthesize_backward_with_tier(&cfg)
+    let ptx = synthesize_backward(&cfg)
         .expect("G3d: no-decorator backward synthesis must succeed");
     assert!(
         ptx.contains("V2_BWD_K_LOAD"),

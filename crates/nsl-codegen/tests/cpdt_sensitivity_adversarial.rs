@@ -6,14 +6,16 @@
 //!
 //! Ignored in Commit 3; unblocked in Commit 4.
 
-use std::path::PathBuf;
-
 use nsl_codegen::cpdt_sensitivity::{
     assign_tier, classify_layer_kind, gradient_magnitude_est, layer_of, position_criticality,
     LayerKind, CALIB_ALPHA, CALIB_T0,
 };
 use nsl_codegen::cpdt_tier_apply::Tier;
 use nsl_codegen::weight_aware::{write_f64_as_dtype, WeightMap};
+
+#[path = "common/cpdt_fixture_file.rs"]
+mod cpdt_fixture_file;
+use cpdt_fixture_file::fixture_file;
 
 const TARGET_NAME: &str = "blocks.4.ffn.w_down.weight";
 const N_LAYERS: u32 = 8;
@@ -46,10 +48,7 @@ fn scale_entry_in_place(wm: &mut WeightMap, name: &str, factor: f64) {
 
 #[test]
 fn adversarial_localized_tier_shift() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/cpdt_calibration/calib_small.safetensors");
-    let original = WeightMap::load(&path)
-        .unwrap_or_else(|e| panic!("calib_small fixture missing at {}: {e:?}", path.display()));
+    let original = WeightMap::load(&fixture_file("calib_small")).unwrap();
 
     // Precondition 1: target layer is not kind-overridden.
     let (_, _, target_kind) = score_layer(&original, TARGET_NAME);

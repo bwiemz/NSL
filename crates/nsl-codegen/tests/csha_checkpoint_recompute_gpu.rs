@@ -52,7 +52,9 @@ use nsl_codegen::flash_attention_v2::{
     flash_attention_kernel_name_v2, shared_mem_bytes_v2_backward, smem_layout,
     synthesize_backward_with_tier_b, synthesize_flash_attention_ptx_v2,
 };
-use nsl_test::cpu_naive_prologue::{cpu_naive_norm_proj_rope, PrologueConfig};
+#[path = "common/cpu_naive_prologue.rs"]
+mod cpu_naive_prologue;
+use cpu_naive_prologue::{cpu_naive_norm_proj_rope, PrologueConfig};
 
 // Cycle-14 FFI block — mirrors csha_cuda_backward.rs:57-65 sister template.
 use nsl_runtime::{
@@ -237,10 +239,10 @@ fn backward_kernel_name(cfg: &FlashAttentionConfig) -> String {
 }
 
 /// Build a cycle-14 Level-1 fused-projections + `@checkpoint(policy="full")`
-/// config: causal, rope_q, no sinks, no segments, no paged_kv collision,
+/// config: causal, rope_q, no sinks, no segments,
 /// block_q == block_kv == 32 (downsized from cycle-12's 64 to bring hd=128
 /// configs back inside the sm_120 99 KB dynamic-SMEM cap per spec §1.7),
-/// `gpu_sm=80` to unlock the Tier B.1 dispatch fork on Blackwell.
+/// `gpu_sm=80` to match the Blackwell harness.
 fn build_cycle14_config(head_dim: u32, _seq_len: u32) -> FlashAttentionConfig {
     build_cycle14_config_styled(head_dim, _seq_len, RopeStyle::Adjacent)
 }
@@ -856,9 +858,9 @@ fn launch_backward_path(
             dwq_dev, dwk_dev, dwv_dev,
             dx_dev,
             dxn_dev,
-            // segment_ids, tier_b_ptx, tier_b_name, doc_starts, tier_b2_active,
+            // segment_ids, tier_b_ptx, tier_b_name, doc_starts,
             // num_docs_or_zero (PCA per-doc CTA Sprint 5 — added post-merge).
-            bwd_seg_dev, 0, 0, bwd_doc_dev, 0, 0,
+            bwd_seg_dev, 0, 0, bwd_doc_dev, 0,
         )
     };
     if rc_bwd != 0 {

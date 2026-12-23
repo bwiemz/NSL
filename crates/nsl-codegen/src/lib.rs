@@ -113,7 +113,6 @@ pub mod tied_embed_fusion;
 pub mod lce_grad_in_forward;
 
 // --- Quantization & precision --------------------------------------------
-pub mod bitnet;
 pub mod pca_activation;
 pub mod pca_detect;
 pub mod pca_per_doc;

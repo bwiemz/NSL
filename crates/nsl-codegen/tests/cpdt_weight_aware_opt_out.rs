@@ -20,7 +20,6 @@
 #![cfg(feature = "test-helpers")]
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 
 use nsl_codegen::cpdt::{run as cpdt_run, CpdtInput, CpdtMode};
 use nsl_codegen::cpdt_expert::ExpertConfig;
@@ -36,11 +35,9 @@ use nsl_codegen::CompileOptions;
 use nsl_lexer::Interner;
 use nsl_semantic::checker::TypeMap;
 
-fn fixture_path(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/cpdt_calibration")
-        .join(format!("{name}.safetensors"))
-}
+#[path = "common/cpdt_fixture_file.rs"]
+mod cpdt_fixture_file;
+use cpdt_fixture_file::fixture_file;
 
 fn applied_plan_blocks(n_layers: usize) -> AppliedPlan {
     let layers = (0..n_layers)
@@ -116,8 +113,7 @@ fn cascade_weights_some_populates_precision_plan() {
     // When CpdtInput.weights is Some(wm), cpdt::run's Full-mode branch
     // produces a non-empty precision plan. This is the behavior the
     // opt-out's "don't shadow to None" branch relies on.
-    let wm = WeightMap::load(&fixture_path("calib_small"))
-        .expect("calib_small fixture must be present");
+    let wm = WeightMap::load(&fixture_file("calib_small")).unwrap();
     let applied = applied_plan_blocks(8);
     let input = cpdt_input(&applied, Some(&wm));
     let plan = cpdt_run(input);

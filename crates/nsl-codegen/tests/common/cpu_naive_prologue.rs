@@ -27,10 +27,6 @@
 //!     new_x[2i+1] = x[2i]*sin[i] + x[2i+1]*cos[i]
 //! ```
 //!
-//! See `csha_reference.rs::apply_rope` for the dual-purpose reference in
-//! `nsl-codegen/tests/`; this file is the standalone version that can be
-//! imported from other crates (the test-only one is `#[path]` mod-included).
-//!
 //! Cycle-12 contract per spec §3 + R-C12-3:
 //!   - This oracle is referenced ONLY by `#[ignore]` GPU harness; cycle-12
 //!     primary verification does NOT depend on it.

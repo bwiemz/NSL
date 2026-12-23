@@ -65,18 +65,13 @@
 //! `nsl_flash_attention_csha_with_saves` -> flash_attention.rs:2327).
 //!
 //! A3's doc comment below predicted this failure mode and expected a
-//! synthesizer refusal to catch it — and that turned out to be right, though
-//! only after the blast radius was pinned down. `CshaExtras::level1(eps)`
-//! does construct this combination and `csha_apply.rs:910` maps
-//! `FusionLevel::Boundary` to it, so it is production-CONSTRUCTED; but
-//! `tier_b2_can_dispatch` rejects `level < 2` with `DispatchReject::LevelTooLow`
-//! and `plan_layer` reports `BackwardTierReport::Scalar`, so it is never
-//! production-REACHED. (Two other `CshaExtras::level1` sites are NOT
-//! production: `flash_attention_selector.rs:139` sets `fused_projections:true`
-//! under a test marker, and `flash_attention.rs:7489` is inside `mod tests`,
-//! which starts at 6862.) R3 in `validate_checkpoint_eligibility` demands both
-//! flags but only under @checkpoint, and A3 runs Path A with checkpoint
-//! stripped, which is why nothing gated it here.
+//! synthesizer refusal to catch it, and that turned out to be right.
+//! `CshaExtras::level1(eps)` constructs this combination, but the training
+//! kernels are built from an explicit config that sets neither flag or both,
+//! so it is never reached in production. R3 in
+//! `validate_checkpoint_eligibility` demands both flags but only under
+//! @checkpoint, and A3 runs Path A with checkpoint stripped, which is why
+//! nothing gated it here.
 //!
 //! RESOLVED: **R13** in `synthesize_backward_with_tier_b` now refuses the
 //! flag pair — keyed on `fused_rmsnorm && !fused_projections`, NOT on level,
@@ -102,13 +97,9 @@
 //! `max_abs == max|ref|` again, `abs/floor` ~2500-4700. So n1_p0 is broken in
 //! BOTH directions: it either faults or silently produces nothing.
 //!
-//! SEVERITY: latent, NOT a live production bug. `csha_apply.rs:910` does map
-//! `FusionLevel::Boundary` to `CshaExtras::level1()` (= n1_p0), but the fused
-//! Tier-B.2 backward is never reached for it: `tier_b2/dispatch.rs:79` returns
-//! `DispatchReject::LevelTooLow` for level 1 and `plan_layer` reports
-//! `BackwardTierReport::Scalar`, so production falls back to the scalar
-//! backward. The broken kernel is reachable only by driving the FFI directly
-//! with a hand-built config, which is exactly what this harness does.
+//! SEVERITY: latent, NOT a live production bug: the broken kernel is reachable
+//! only by driving the FFI directly with a hand-built config, which is what
+//! this harness does.
 //!
 //! The fix is therefore a synthesis-time refusal (R13) — not because the
 //! config is incoherent, but so synthesis agrees with the dispatch rejection
@@ -134,7 +125,6 @@ use nsl_codegen::flash_attention_v2::{
     flash_attention_kernel_name_v2, smem_layout, synthesize_backward_with_tier_b,
     synthesize_forward_multi_tile_combined,
 };
-use nsl_test::cpu_naive_prologue::{cpu_naive_norm_proj_rope, PrologueConfig};
 
 use nsl_runtime::{
     nsl_cuda_init, nsl_test_cuda_alloc, nsl_test_cuda_d2h,
@@ -551,9 +541,9 @@ fn run_ablation(
             dwq_dev, dwk_dev, dwv_dev,
             dx_dev,
             dxn_dev,
-            // segment_ids, tier_b_ptx, tier_b_name, doc_starts, tier_b2_active,
-            // num_docs_or_zero (PCA per-doc CTA Sprint 5 — 6 trailing args).
-            0, 0, 0, 0, 0, 0,
+            // segment_ids, tier_b_ptx, tier_b_name, doc_starts,
+            // num_docs_or_zero (PCA per-doc CTA Sprint 5 — 5 trailing args).
+            0, 0, 0, 0, 0,
         )
     };
     if rc_bwd != 0 {

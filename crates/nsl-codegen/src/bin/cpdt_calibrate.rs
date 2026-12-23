@@ -7,6 +7,9 @@
 //! cargo run --features calibrate --bin cpdt_calibrate -- <fixture_dir>
 //! ```
 //!
+//! `<fixture_dir>` is one `cpdt_fixture_generate` wrote: only calib_tiny is
+//! committed.
+//!
 //! Writes `<fixture_dir>/baseline_heuristic.json` and prints the current
 //! in-code constants to stdout. Byte-identical to pre-retune behavior.
 //!
@@ -15,7 +18,7 @@
 //! Two-step procedure:
 //!
 //! ```bash
-//! # Step 1: regenerate calib_medium into target/.
+//! # Step 1: generate calib_small and calib_medium into target/.
 //! cargo run --features calibrate --bin cpdt_fixture_generate -- \
 //!     --include-medium --output-dir target/cpdt_calibration/
 //!
@@ -334,11 +337,11 @@ fn run_emit_calibration(fixture_dir: &Path, medium_dir: Option<&str>) {
     println!("pub const CALIB_ALPHA: f64 = {};", CALIB_ALPHA);
 }
 
-fn collect_records(committed_dir: &Path, medium_dir: &Path) -> Vec<TensorRecord> {
+fn collect_records(committed_dir: &Path, generated_dir: &Path) -> Vec<TensorRecord> {
     let sources: Vec<(String, std::path::PathBuf, u32)> = vec![
         ("calib_tiny".to_string(),   committed_dir.join("calib_tiny.safetensors"),   2),
-        ("calib_small".to_string(),  committed_dir.join("calib_small.safetensors"),  8),
-        ("calib_medium".to_string(), medium_dir.join("calib_medium.safetensors"),   16),
+        ("calib_small".to_string(),  generated_dir.join("calib_small.safetensors"),  8),
+        ("calib_medium".to_string(), generated_dir.join("calib_medium.safetensors"),   16),
     ];
 
     let mut out = Vec::new();
