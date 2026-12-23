@@ -73,7 +73,14 @@ impl Compiler<'_> {
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
         elements: &[Expr],
+        tuple_ty: &Type,
     ) -> Result<Value, CodegenError> {
+        // `let p: (float, int) = (1, 2)` holds a float first: each element is
+        // stored as the tuple's type says, not as its own.
+        let elem_tys = match tuple_ty {
+            Type::Tuple(elems) if elems.len() == elements.len() => elems.clone(),
+            _ => vec![Type::Unknown; elements.len()],
+        };
         // Tuples reuse list representation (heap-allocated i64 array)
         let new_id = self.registry.runtime_fns["nsl_list_new"].0;
         let new_ref = self.module.declare_func_in_func(new_id, builder.func);
@@ -82,9 +89,9 @@ impl Compiler<'_> {
 
         let push_id = self.registry.runtime_fns["nsl_list_push"].0;
         let push_ref = self.module.declare_func_in_func(push_id, builder.func);
-        for elem in elements {
+        for (elem, elem_ty) in elements.iter().zip(&elem_tys) {
             let val = self.compile_expr(builder, state, elem)?;
-            let slot = self.to_slot(builder, val);
+            let slot = self.element_slot(builder, val, elem_ty);
             builder.ins().call(push_ref, &[tuple_ptr, slot]);
             // The tuple takes its own reference to each tensor element, using
             // the same ownership discrimination as the return-statement and

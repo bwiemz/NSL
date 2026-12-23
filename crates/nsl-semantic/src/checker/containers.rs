@@ -37,7 +37,68 @@ fn family(ty: &Type) -> Family {
 /// Can a `value` be stored where `slot` is held? Tensors of any shape and
 /// dtype can: a slot holds the handle, not the elements.
 fn fits(value: &Type, slot: &Type) -> bool {
-    (value.is_tensor() && slot.is_tensor()) || is_assignable(value, slot)
+    match (value.strip_borrow(), slot.strip_borrow()) {
+        (Type::Tuple(values), Type::Tuple(slots)) => {
+            values.len() == slots.len() && values.iter().zip(slots).all(|(v, s)| reads_as(v, s))
+        }
+        (Type::List(value), Type::List(slot)) => reads_as(value, slot),
+        (Type::Dict(_, value), Type::Dict(_, slot)) => reads_as(value, slot),
+        _ => (value.is_tensor() && slot.is_tensor()) || is_assignable(value, slot),
+    }
+}
+
+/// Can a slot already holding a `stored` be read as a `wanted`? An int fits a
+/// float, but only by conversion: its bits, read as a float, are another number.
+fn reads_as(stored: &Type, wanted: &Type) -> bool {
+    fits(stored, wanted) && (dtype_rank(stored).0, dtype_rank(wanted).0) != (1, 2)
+}
+
+/// Do a tuple's elements need different types to be read back? Code that
+/// walks a tuple reads every element as the first one's type.
+fn is_mixed(elems: &[Type]) -> bool {
+    elems
+        .first()
+        .is_some_and(|first| elems.iter().any(|e| family(e) != family(first) || !reads_as(e, first)))
+}
+
+/// The type that holds both an `a` and a `b`, ints becoming floats where they
+/// meet, also inside containers. An empty container takes the other's type.
+fn join(a: &Type, b: &Type) -> Option<Type> {
+    let inner = |a: &Type, b: &Type| match (a.is_indeterminate(), b.is_indeterminate()) {
+        (true, _) => Some(b.clone()),
+        (_, true) => Some(a.clone()),
+        _ => join(a, b),
+    };
+    match (a.strip_borrow(), b.strip_borrow()) {
+        (Type::List(x), Type::List(y)) => Some(Type::List(Box::new(inner(x, y)?))),
+        (Type::Dict(k, x), Type::Dict(l, y)) => {
+            Some(Type::Dict(Box::new(inner(k, l)?), Box::new(inner(x, y)?)))
+        }
+        (Type::Tuple(xs), Type::Tuple(ys)) if xs.len() == ys.len() => {
+            xs.iter().zip(ys).map(|(x, y)| inner(x, y)).collect::<Option<_>>().map(Type::Tuple)
+        }
+        // Neither shape describes both.
+        (
+            Type::Tensor { shape: s, dtype: d, device },
+            Type::Tensor { shape: t, dtype: e, .. },
+        ) if (s, d) != (t, e) => Some(Type::Tensor {
+            shape: if s == t { s.clone() } else { Shape::unknown() },
+            dtype: if d == e { *d } else { DType::Unknown },
+            device: device.clone(),
+        }),
+        _ if fits(b, a) => Some(a.clone()),
+        _ if fits(a, b) => Some(b.clone()),
+        _ => None,
+    }
+}
+
+/// Is a float stored in a slot of `ty`, at any depth?
+fn holds_float(ty: &Type) -> bool {
+    match ty.strip_borrow() {
+        Type::List(elem) | Type::Dict(_, elem) => holds_float(elem),
+        Type::Tuple(elems) => elems.iter().any(holds_float),
+        ty => is_float_scalar(ty),
+    }
 }
 
 fn int_literal(expr: &Expr) -> Option<i64> {
@@ -108,6 +169,16 @@ impl TypeChecker<'_> {
     }
 
     pub(crate) fn check_membership(&mut self, needle: &Type, haystack: &Type, span: Span) {
+        if let Type::Tuple(elems) = haystack.strip_borrow()
+            && is_mixed(elems)
+        {
+            self.error(
+                format!("`in` cannot search {}: its elements have different types", self.describe(haystack)),
+                span,
+                "compare with the elements one by one",
+            );
+            return;
+        }
         let ok = match haystack.strip_borrow() {
             Type::Str | Type::Dict(..) => matches!(needle, Type::Str),
             Type::List(elem) => fits(needle, elem),
@@ -188,7 +259,7 @@ impl TypeChecker<'_> {
             Type::Str => Type::Str,
             Type::Tuple(elems) => {
                 let first = elems.first().cloned().unwrap_or(Type::Unknown);
-                if elems.iter().any(|e| family(e) != family(&first) || !fits(e, &first)) {
+                if is_mixed(elems) {
                     self.error(
                         format!("cannot loop over {}: its elements have different types", self.describe(ty)),
                         span,
@@ -254,44 +325,52 @@ impl TypeChecker<'_> {
     }
 
     /// The type all of `types` share, for a list or dict literal. Ints and
-    /// floats together are floats, as arithmetic would join them.
+    /// floats together are floats, as arithmetic would join them, also inside
+    /// nested literals: `[(1, 2.5), (2, 3)]` holds pairs of an int and a float.
     ///
     /// Elements of unrelated types make the container's element type unknown,
-    /// which is fine for handles. A float among them is an error: a slot read
-    /// back without its type would show the float's bits.
+    /// which is fine for handles. A float among them, at any depth, is an
+    /// error: a slot read back without its type would show the float's bits.
     pub(crate) fn common_element<'e>(
         &mut self,
-        exprs: impl Iterator<Item = &'e Expr>,
+        exprs: impl Iterator<Item = &'e Expr> + Clone,
         types: &[Type],
         what: &str,
     ) -> Type {
         let mut common = types[0].clone();
-        for (expr, ty) in exprs.zip(types).skip(1) {
-            if fits(ty, &common) && !common.is_indeterminate() {
+        for (expr, ty) in exprs.clone().zip(types).skip(1) {
+            if common.is_indeterminate() {
+                return Type::Unknown;
+            }
+            if ty.is_indeterminate() {
                 continue;
             }
-            if fits(&common, ty) && !ty.is_indeterminate() && !common.is_indeterminate() {
-                common = ty.clone();
-                continue;
+            match join(&common, ty) {
+                Some(joined) => common = joined,
+                None => return self.no_common_element(expr, ty, &common, types, what),
             }
-            if is_float_scalar(ty) && dtype_rank(&common).0 == 1 {
-                common = ty.clone();
-                continue;
+        }
+        // A nested literal is built as the joined type; a container that
+        // already exists keeps what it holds.
+        for (expr, ty) in exprs.zip(types) {
+            let adapted = self.adapt_literal(expr, ty.clone(), &common);
+            if !fits(&adapted, &common) {
+                return self.no_common_element(expr, ty, &common, types, what);
             }
-            if !common.is_indeterminate()
-                && !ty.is_indeterminate()
-                && types.iter().any(is_float_scalar)
-            {
-                self.error(
-                    format!("{what} have different types: {} and {}", self.describe(&common), self.describe(ty)),
-                    expr.span,
-                    "every element must have the same type",
-                );
-                return Type::Error;
-            }
-            common = Type::Unknown;
         }
         common
+    }
+
+    fn no_common_element(&mut self, expr: &Expr, ty: &Type, common: &Type, types: &[Type], what: &str) -> Type {
+        if !types.iter().any(holds_float) {
+            return Type::Unknown;
+        }
+        self.error(
+            format!("{what} have different types: {} and {}", self.describe(common), self.describe(ty)),
+            expr.span,
+            "every element must have the same type",
+        );
+        Type::Error
     }
 
     /// The type of `expr`, checked as `ty`, where a `target` is wanted. A
