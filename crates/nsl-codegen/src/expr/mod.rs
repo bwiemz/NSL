@@ -328,7 +328,8 @@ impl Compiler<'_> {
             }
             ExprKind::BlockExpr(block) => self.compile_block_expr(builder, state, block),
             ExprKind::TupleLiteral(elements) => {
-                self.compile_tuple_literal(builder, state, elements)
+                let ty = self.node_type(expr.id).clone();
+                self.compile_tuple_literal(builder, state, elements, &ty)
             }
             ExprKind::DictLiteral(pairs) => {
                 let ty = self.node_type(expr.id).clone();

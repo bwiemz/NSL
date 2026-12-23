@@ -2238,6 +2238,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Daily audit (2026-12-23): ints and floats mixed inside containers. -->
+- **An int and a float mixed inside a tuple or a nested literal no longer print as other numbers.** A slot holds a float by its bits, and these cases read one type as the other with no error:
+  - `let p: (float, int) = (1, 2)`, and the same tuple as an argument or a returned value: each element is now stored as the tuple's type says.
+  - `[(1, 2.5), (2, 3)]`, `[[1, 2], [3.5, 4.0]]` and `[[], [1.5]]` lost their element type. Ints and floats now join inside nested literals as they do in `[1, 2.5]`.
+  - `for x in (2.5, 1)` and `1 in (2.5, 1)` are refused, as `for x in (1, 2.5)` already was.
+  - A list that cannot be joined and holds a float at any depth, such as `[xs, [1.5]]` with `xs` a list of ints, is refused.
+
 <!-- Codebase audit (2026-12): the runtime half. -->
 - **`nsl run --trace-ops` records a trace again, and `nsl debug` reads it.** Nothing started the recorder, so a traced run recorded nothing, wrote no file and never warned.
   - A traced run now writes `trace.nsltrace` when the program ends, and warns at the first operation whose output is NaN or infinite. What follows is mostly its consequence, so it is not repeated.
