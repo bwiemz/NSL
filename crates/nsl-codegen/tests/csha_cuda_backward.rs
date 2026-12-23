@@ -233,8 +233,6 @@ fn launch(case: &Case, inputs: &Inputs, d_o: &[f32]) -> Result<GpuRun, String> {
             active_heads: 1,
             rmsnorm_eps: NORM_EPS,
             d_model: dm as u32,
-            skip_rmsnorm_prologue: false,
-            static_seq_len: None,
         }),
         checkpoint: None,
     };
@@ -377,7 +375,6 @@ fn launch(case: &Case, inputs: &Inputs, d_o: &[f32]) -> Result<GpuRun, String> {
         0, // segment_ids
         0, 0, // Tier B variant
         0, // doc_starts
-        0, // tier_b2_active: the scalar kernel
         0, // num_docs
     );
     if rc_bwd != 0 {
@@ -608,7 +605,7 @@ fn fused_kernels_refuse_a_d_model_above_head_dim() {
         1, 64,
         0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0,
     );
     assert_eq!(rc, -1, "the backward must refuse d_model 64 with head_dim 32");
 }
@@ -649,7 +646,7 @@ fn backward_refuses_a_null_projection_weight() {
             0, 32,
             0, 0, 0, 0, 0, 0,
             0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0,
         );
         assert_eq!(rc, -1, "null weight (wq={wq:#x}, wk={wk:#x}, wv={wv:#x}) must be refused");
     }

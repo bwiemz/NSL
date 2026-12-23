@@ -697,6 +697,24 @@ fn a_built_program_that_specialized_on_nothing_loads_the_file_as_it_is() {
     assert_close(&section(&stdout, "Y0"), &want, "y");
 }
 
+/// Dropping `x @ m.w` leaves two owners: `x`, and the variable the result
+/// went to. Handing out `x` itself freed it with the first of them, and the
+/// program aborted at the next use of the other.
+#[test]
+fn a_dropped_matmul_gives_a_tensor_of_its_own() {
+    let program = format!(
+        "model Toy:\n    w: Tensor = ones([4, 4]) * 2.0\n\n    fn forward(self, x: Tensor) -> Tensor:\n        return x @ self.w\n\n\
+         let m = Toy()\nlet x = arange(1.0, 9.0).reshape([2, 4])\nlet z = x @ m.w\nz = ones([2, 4])\n\
+         let y = ones([2, 4]) * 3.0\n{}{}",
+        show("X", "x * 1.0"),
+        show("Y", "y")
+    );
+    let (stdout, stderr) = run_ok(&program, Some(&[("w", &[4, 4], &IDENTITY)]), &[]);
+    assert!(stderr.contains("eliminated near-identity matmul (weight 'w')"), "{stderr}");
+    assert_close(&section(&stdout, "X"), &X, "x");
+    assert_close(&section(&stdout, "Y"), &[3.0; 8], "y");
+}
+
 // ── More than one module ─────────────────────────────────────────────────────
 
 /// The model lives in one imported module and a function that overwrites a

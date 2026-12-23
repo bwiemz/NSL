@@ -2246,6 +2246,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - Now recorded: `bias_add` (every `Linear` layer), a tensor with a scalar, and copies. `transpose`, `unsqueeze`, `reshape`, `expand` and `cat` carry the axes or shape ONNX requires, and inputs and outputs have their real shapes.
   - A file that cannot be written ends the program; it was logged and the program went on.
   - A CI test exports a model that uses every supported operation and compares ONNX Runtime's results with NSL's on two inputs.
+<!-- Codebase audit (2026-12-22): two memory bugs that an optimised runtime exposed. -->
+- **An optimised runtime catches a tensor that is used after it was freed.** Freeing a tensor overwrites the marker in its first word, and every handle check reads that marker. In a release build the optimiser removed the write, because the memory was about to be freed. On Windows a freed tensor therefore still looked alive: using it went unnoticed, and a second free of it corrupted the heap. On Linux the allocator overwrites that word itself, which hid the problem. The write is volatile now, also for the gradient context of the C API.
+- **With `-w`, `let z = x @ m.w` no longer makes `z` and `x` one tensor that is freed twice.** When the weight is the identity the compiler drops the matmul, and it handed out `x` itself as the result. Reassigning `z` freed `x`, and the next use of `x` aborted with "invalid tensor handle". The result is a copy now.
 
 - **Weight streaming: the first prefetch into a new arena slot no longer races the kernels of the memory's previous owner.**
   - Under `--weight-stream --stream-arena --stream-prefetch`, the backward's first prefetch fills an arena slot allocated on the spot. `alloc_managed` hands out a caching-allocator block that the compute stream freed, and that block's previous owner may still have kernels queued. That is safe for compute-stream work, which runs after them, but the prefetch's HtoD runs on the non-blocking transfer stream.
@@ -3843,6 +3846,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+<!-- Codebase audit (2026-12-22): test-suite time and repository size. -->
+- **Dev and test builds optimise the runtime and Cranelift, so the test suite runs much faster.** Hundreds of tests start the debug `nsl` to compile a program and then run it, and all of that ran unoptimised. `attn_layout_gate` takes 63 s instead of 353 s, `pass_trace_gate` 11 s instead of 21 s. A clean build takes 84 s instead of 59 s (4 cores), and a rebuild after an edit in the runtime takes 0.3 s longer. Debug assertions and overflow checks stay on.
+- **The 69 MB calibration fixture `calib_small.safetensors` is no longer in the repository.** The tests that read it generate it on first use, into Cargo's temporary test directory, in about 10 s. The bytes are identical, and a test checks that the generator still reproduces the small fixture that stays committed. The checkout shrinks from 148 MB to 79 MB; the git history keeps the old file.
 <!-- Codebase audit (2026-12-22): CPU kernels use the machine, with the same bits. -->
 - **CPU kernels are 1.5 to 5 times as fast: they use several threads, matmul uses AVX2, and fused chains no longer run an interpreter per element. Results are bit-identical, with one exception.**
   - Why: every CPU kernel ran on one thread and was compiled for the oldest x86-64 CPU. A fused chain such as `sqrt(relu(a))` looked up its op codes again for every element, which made fusing slower than not fusing.
@@ -4658,6 +4664,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Removed
 
+<!-- Codebase audit (2026-12-22): kernel variants and BitNet code no compiled program could reach. -->
+- **The CSHA pipelined kernels (Tier B.1 forward, Tier B.2 backward) and the BitNet code are gone. No compiled program could use either.** Everything is preserved at commit `968e394`.
+  - CSHA Tier B.1 and B.2 were selected at fusion level 2 or higher. The compiler builds training kernels at level 1 only, because the Tier B.1 forward saves no activations for the backward. Removed: both emitters, their runtime pre-pass and launch paths, their shared-memory layouts, and their tests.
+  - They were correct: Tier B.2 matched a CPU reference on an RTX 5070 Ti, and `docs/hardware/attention_backward_certification.md` keeps those rows. PCA Tier B, which skips tiles in packed sequences, is a different feature with a similar name. It is unchanged.
+  - BitNet: the ternary kernels, their HuggingFace fixtures and two workflows. NSL source could name the `ternary` and `ternary_unpacked` types, but had no operation that produced one. The type names are gone with the code.
+  - `nsl_flash_attention_csha_backward` takes 53 arguments instead of 54. Only compiled programs call it, and the kernels it launches at level 1 are byte-identical.
+  - Also removed: the `csha_cycle19_probe` and `csha_cycle20_g163_probe` Cargo features, the `@paged_kv` + `@checkpoint` refusal that nothing could trigger, and the `nsl-test` crate, whose one used file moved to the tests that read it.
 <!-- Codebase audit (2026-12): compiler code that no program, flag or decorator could reach. -->
 - **Compiler code no program could reach: 31,000 lines of source and 9,000 of tests.** Preserved at commit `968e394`.
   - How it was found: the CLI and the compiler crates were compiled as one program with every `allow(dead_code)` removed, once for the CPU build and once with `cuda`, so rustc itself reported what nothing calls. Code used only by its own unit tests was removed with those tests.

@@ -32,7 +32,7 @@ subsystem, and this is the map:
 | `core` | The compilation pipeline itself | `compiler`, `stmt`, `expr`, `func`, `context`, `linker`, `c_header`, `c_wrapper`, `ownership`, `standalone` |
 | `gpu` | The CUDA/PTX backend & kernel lowering | `backend_ptx`, `kernel_ir`, `kir_verify` (re-exported from the `nsl-kir` leaf crate), `gpu_specs`, `gpu_target`, `kernel*`, `matmul_mma`, `ptxas_validation` |
 | `training` | Autodiff & training-time codegen | `ad_rules`, `source_ad`, `wengert`, `wengert_lower`, `vmap`, `training_report` |
-| `quantization` | Reduced-precision execution | `bitnet`, `weight_aware`, `pca_*` |
+| `quantization` | Reduced-precision execution | `weight_aware`, `pca_*` |
 | `distributed` | Parallelism strategies | `tensor_parallel`, `context_parallel`, `pipeline`, `moe*`, `cpdt*` |
 | `analysis` | Cost model, fusion, planning | `cost_model`, `autotune`, `fusion*`, `ew_chain_fusion`, `memory_planner`, `profiling`, `inspect`, `flash_attention*` |
 | `experimental` | Research subsystems (**unstable**) | `cep*`, `cfie*`, `csha*`, `wggo*`, `wrga*`, `fase*`, `speculative` |

@@ -632,7 +632,6 @@ const NOT_A_PASS: &[(&str, &str)] = &[
     ("ad_rules", "adjoint rules table consumed by source-AD, not a pass"),
     ("autotune", "kernel autotuner, invoked BY passes rather than being one"),
     ("bin", "binaries, not library modules"),
-    ("bitnet", "M35 BitNet quantized-model support"),
     ("builtins", "FFI symbol registration (language-facing half of the registry)"),
     ("c_export_table", "C ABI export table"),
     ("c_header", "C header emission"),

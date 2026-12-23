@@ -15,11 +15,8 @@
 //! come back all-zero — the silent arm, which is the one worth a gate.
 //!
 //! Like R7, this refusal is load-bearing and invisible: nothing else fails if
-//! it is deleted. It is defense-in-depth for hand-built configs that call
-//! `synthesize_backward_with_tier_b` directly, since production is already
-//! protected one layer up by `tier_b2_can_dispatch` rejecting `level < 2`.
-//! That means a regression here would be silent in exactly the way the
-//! original bug was.
+//! it is deleted. The compiler sets neither flag or both, so only a config
+//! built by hand reaches it.
 //!
 //! Costs nothing to run: pure synthesis, no device required.
 
@@ -89,8 +86,7 @@ fn n1p1_still_synthesizes() {
 
 #[test]
 fn level2_with_both_flags_still_synthesizes() {
-    // ANTI-VACUITY, other axis: the refusal must not catch the levels that
-    // production actually dispatches to (tier_b2_can_dispatch needs level >= 2).
+    // ANTI-VACUITY, other axis: the refusal must not key on the level.
     synthesize_backward_with_tier_b(&cfg(true, true, 2), None)
         .expect("level=2 with both fusion flags must still synthesize");
 }

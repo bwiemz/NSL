@@ -153,7 +153,9 @@ impl Drop for GradContext {
         }
         // param_ptrs intentionally NOT freed — those are the model's weight
         // tensors, the model still owns them.
-        self.magic = NSL_GRAD_CONTEXT_FREED;
+        // Volatile: the optimiser removes a plain store to memory that is
+        // about to be freed, and with it the check in `destroy`.
+        unsafe { std::ptr::write_volatile(&mut self.magic, NSL_GRAD_CONTEXT_FREED) };
     }
 }
 

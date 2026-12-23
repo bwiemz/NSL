@@ -33,7 +33,7 @@ preserved. What we want to drop is only the *host stall*, not the physical free.
 Replace the host barrier with a CUDA event:
 
 ```rust
-pub(crate) fn defer_free_device_batch(ptrs: &[*mut c_void]) {
+pub(crate) fn defer_free_device(ptrs: &[*mut c_void]) {
     // ... filter nulls, ensure_context ...
     if sync_mode_enabled() {                 // NSL_CUDA_SYNC=1 kill-switch
         cuCtxSynchronize();                  // old sync-then-free

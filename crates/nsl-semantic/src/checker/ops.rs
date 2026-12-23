@@ -36,8 +36,7 @@ impl<'a> TypeChecker<'a> {
     /// is an error -- NSL converts only by an explicit `.to()`, and the
     /// runtime refuses the same op. Only dtypes the runtime stores take part:
     /// `Unknown` matches anything (the runtime refuses what the checker cannot
-    /// see); ternary and custom (BYOD) dtypes are formats with kernels of
-    /// their own; and `bool`, `int64`, `int16`, `uint8`, `int4` have no runtime
+    /// see); custom (BYOD) dtypes are formats with kernels of their own; and `bool`, `int64`, `int16`, `uint8`, `int4` have no runtime
     /// tag -- such an annotation does not describe storage, so it cannot
     /// prove a mismatch. Returns whether the dtypes agree.
     pub(crate) fn check_same_dtype(&mut self, op: BinOp, ld: DType, rd: DType, span: Span) -> bool {

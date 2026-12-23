@@ -143,31 +143,13 @@ pub enum KirType {
     Bool,
     Ptr(Box<KirType>, AddressSpace),
     Vec(Box<KirType>, u32),
-    // BitNet M35.1: packed ternary representation (4 trits per byte, 2 bits per trit).
-    // At-rest format in HBM; unpacked into `TernaryUnpacked` for compute.
-    // Layout per docs/superpowers/specs/2026-05-11-m35-1-bitnet-ternary-design.md §2.1
-    // (high-bits-first ordering verified against bitnet.cpp).
-    //
-    // Naming rationale: KIR keeps the encoding density (`Tq2`) in the variant
-    // name because spec §7.1 reserves a future `Tq5Packed` variant (5 trits per
-    // byte, the information-theoretic optimum — ~20% bandwidth efficiency
-    // improvement). The semantic-layer counterpart is `Type::TernaryPacked`
-    // (single variant, no density suffix) because user source code thinks at
-    // dtype-level and shouldn't expose packing choices. The codegen bridge in
-    // `crates/nsl-codegen/src/types.rs` maps both `Type::TernaryPacked` and
-    // `Type::TernaryUnpacked` to `types::I8` (1 byte per storage atom).
-    Tq2Packed,
-    // BitNet M35.1: one trit per i8 (or register slot). Compute-time format.
-    // Conversions to/from Tq2Packed are explicit ops via `bitnet::pack`/`unpack`.
-    // Semantic-layer counterpart: `Type::TernaryUnpacked` (same name).
-    TernaryUnpacked,
 }
 
 impl KirType {
     /// Size in bytes.
     pub fn size_bytes(&self) -> usize {
         match self {
-            KirType::Bool | KirType::I8 | KirType::U8 | KirType::Tq2Packed | KirType::TernaryUnpacked => 1,
+            KirType::Bool | KirType::I8 | KirType::U8 => 1,
             KirType::I16 | KirType::U16 | KirType::F16 | KirType::Bf16 => 2,
             KirType::U32 | KirType::I32 | KirType::F32 => 4,
             KirType::U64 | KirType::I64 | KirType::F64 => 8,
@@ -180,8 +162,7 @@ impl KirType {
     pub fn ptx_reg_prefix(&self) -> &'static str {
         match self {
             KirType::U32 | KirType::I32
-            | KirType::I8 | KirType::U8 | KirType::I16 | KirType::U16
-            | KirType::Tq2Packed | KirType::TernaryUnpacked => "%r",
+            | KirType::I8 | KirType::U8 | KirType::I16 | KirType::U16 => "%r",
             // `setp` writes and `@%p` reads the predicate class (roadmap A2
             // step 5: the prefix said `%r` while every printer used `%p`).
             KirType::Bool => "%p",
@@ -214,8 +195,6 @@ impl KirType {
             KirType::Bool => "pred",
             KirType::Ptr(_, _) => "u64",
             KirType::Vec(_, _) => "b32",
-            KirType::Tq2Packed => "b8",
-            KirType::TernaryUnpacked => "s8",
         }
     }
 }

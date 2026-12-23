@@ -4,15 +4,10 @@
 //!
 //! ## Why this test exists
 //!
-//! The N4 disambiguation probes (`tier_b1_n4_helper_probe.rs`,
-//! `tier_b1_n4_b_helper_probe.rs`) classified per-lane footprints of the
-//! load helpers in isolation and confirmed both now match the PTX
-//! m16n8k16 spec (32/32 lanes each). This test takes the next step: it
-//! actually runs ONE `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`
+//! It runs ONE `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`
 //! against known A and B operands in SMEM and compares the per-lane D
-//! accumulator output to a CPU `A @ B` reference. It does not exercise
-//! Tier B.1's projection / softmax / attention chain — it isolates the
-//! fragment-load + mma path so a regression in any of those three
+//! accumulator output to a CPU `A @ B` reference. It isolates
+//! the fragment-load + mma path so a regression in any of those three
 //! helpers shows up here directly.
 //!
 //! ## Inputs

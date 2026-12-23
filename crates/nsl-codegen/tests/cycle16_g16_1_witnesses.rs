@@ -34,7 +34,7 @@ fn build_cycle16_g16_1_cfg() -> FlashAttentionConfig {
             d_model,
             ..CshaExtras::level1_with_fused_proj(1e-6)
         }),
-        checkpoint: Some(CheckpointExtras::full().bypass_r0_for_testing()),
+        checkpoint: Some(CheckpointExtras::full()),
     }
 }
 

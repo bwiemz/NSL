@@ -1,5 +1,10 @@
 # Attention-backward numerical certification
 
+> **Historical record (2026-12-22).** The Tier B.1 forward and the Tier B.2
+> hybrid backward certified here were removed: no compiled program could reach
+> them, because training kernels are emitted at CSHA level 1 only. The code and
+> the tests named below are preserved at commit `968e394`.
+
 Roadmap item 15. One row per (kernel, forward source, head_dim, block_q,
 seq_len, causal, gradient) actually executed against a CPU reference, with the
 observed error and the tolerance it was checked against — the format
