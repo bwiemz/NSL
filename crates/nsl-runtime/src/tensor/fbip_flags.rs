@@ -6,6 +6,11 @@
 //! storage for the output if shape-compatible, or (b) free the operand
 //! after using it. When a bit is clear the runtime MUST leave the
 //! operand untouched.
+//!
+//! While `to_onnx` records, no operand is relinquished: the trace names a
+//! value by its tensor, and an op that wrote its result over an operand would
+//! give two values one name. The references given up here are then not freed,
+//! which leaks the intermediates of that one forward pass.
 
 /// Bit 0: caller relinquishes operand A.
 pub const RELINQUISH_A: u8 = 0x01;
@@ -14,12 +19,12 @@ pub const RELINQUISH_B: u8 = 0x02;
 
 #[inline]
 pub fn relinquish_a(flags: u8) -> bool {
-    flags & RELINQUISH_A != 0
+    flags & RELINQUISH_A != 0 && !super::is_tracing()
 }
 
 #[inline]
 pub fn relinquish_b(flags: u8) -> bool {
-    flags & RELINQUISH_B != 0
+    flags & RELINQUISH_B != 0 && !super::is_tracing()
 }
 
 #[cfg(test)]

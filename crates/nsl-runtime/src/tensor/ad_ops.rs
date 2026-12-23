@@ -260,7 +260,7 @@ pub extern "C" fn nsl_tensor_scalar(val: f64, dtype: i64) -> i64 {
         1,                    // owns_data
         0,                    // data_owner
     ));
-    NslTensor::publish(result)
+    crate::tensor::creation::constant(NslTensor::publish(result))
 }
 
 // ---------------------------------------------------------------------------
