@@ -177,3 +177,25 @@ fn e5m2_relative_error_is_two_mantissa_bits() {
     nsl_tensor_free(input);
     nsl_tensor_free(out);
 }
+
+// The comparator's own guard: an all-NaN result must fail, not score 0.0
+// (`f32::max` returns the non-NaN operand, so a bare fold drops it).
+
+#[test]
+#[should_panic(expected = "non-finite")]
+fn abs_err_comparator_rejects_nan_instead_of_scoring_it_perfect() {
+    let reference = vec![1.0f32, -2.0, 3.0, 4.0];
+    let mut test = reference.clone();
+    test[2] = f32::NAN;
+    assert_abs_err_le(&test, &reference, 1e-6, "one-NaN test");
+}
+
+#[test]
+#[should_panic(expected = "finite disagreement: max abs err")]
+fn abs_err_comparator_still_reports_finite_disagreement() {
+    let reference = vec![1.0f32, -2.0, 3.0, 4.0];
+    let mut test = reference.clone();
+    test[0] = 1.5;
+    assert_abs_err_le(&reference, &reference, 0.0, "identical");
+    assert_abs_err_le(&test, &reference, 1e-3, "finite disagreement");
+}

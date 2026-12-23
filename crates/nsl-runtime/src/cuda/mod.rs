@@ -174,7 +174,6 @@ pub(crate) mod graph_capture;
 #[cfg(feature = "cuda")]
 pub(crate) mod context;
 
-
 #[cfg(feature = "cuda")]
 pub(crate) mod inner {
     use cudarc::driver::sys::*;
@@ -187,15 +186,6 @@ pub(crate) mod inner {
     // singleton is now a shim over that context, so no caller changed.
 
     static CUDA_SYNC_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-    // no caller anywhere in the CUDA build. Kept rather than deleted here:
-    // `dead_code = "deny"` is what made it visible at all, and the CUDA
-    // lane compiles but does not run on CI, so removal wants someone who can
-    // exercise the GPU suite. Deletion candidate.
-    #[allow(dead_code)]
-    pub fn set_cuda_sync_mode(enabled: bool) {
-        CUDA_SYNC_MODE.store(enabled, std::sync::atomic::Ordering::Relaxed);
-    }
 
     pub(crate) fn sync_mode_enabled() -> bool {
         CUDA_SYNC_MODE.load(std::sync::atomic::Ordering::Relaxed)
@@ -679,16 +669,6 @@ pub(crate) mod inner {
         }
     }
 
-    // no caller anywhere in the CUDA build. Kept rather than deleted here:
-    // `dead_code = "deny"` is what made it visible at all, and the CUDA
-    // lane compiles but does not run on CI, so removal wants someone who can
-    // exercise the GPU suite. Deletion candidate.
-    #[allow(dead_code)]
-    pub(crate) fn is_cuda_alloc(ptr: *mut c_void) -> bool {
-        if ptr.is_null() { return false; }
-        super::context::current().allocs.lock().unwrap().contains(&(ptr as usize))
-    }
-
     // ------------------------------------------------------------------
     // Device memory pool: PyTorch-style caching allocator with block
     // splitting, coalescing, and best-fit search. See caching_allocator.rs.
@@ -755,22 +735,6 @@ pub(crate) mod inner {
 
     // Track async-allocated pointers (freed via cuMemFreeAsync, not cuMemFree)
     // A4 step 1: was `static ASYNC_ALLOC_SET` — now `context.async_allocs`.
-
-    // no caller anywhere in the CUDA build. Kept rather than deleted here:
-    // `dead_code = "deny"` is what made it visible at all, and the CUDA
-    // lane compiles but does not run on CI, so removal wants someone who can
-    // exercise the GPU suite. Deletion candidate.
-    #[allow(dead_code)]
-    /// Allocate device memory asynchronously on the default stream.
-    /// Falls back to synchronous allocation (with OOM recovery) on failure.
-    pub(crate) fn alloc_async(size_bytes: usize) -> *mut c_void {
-        let ptr = alloc_async_inner(size_bytes);
-        if !ptr.is_null() {
-            return ptr;
-        }
-        // Fallback to synchronous allocation (with OOM recovery)
-        alloc_managed(size_bytes)
-    }
 
     /// Free device memory that was allocated via cuMemAllocAsync.
     pub(crate) fn free_async(ptr: *mut c_void) {
@@ -1421,49 +1385,6 @@ pub(crate) mod inner {
         }
     }
 
-    // no caller anywhere in the CUDA build. Kept rather than deleted here:
-    // `dead_code = "deny"` is what made it visible at all, and the CUDA
-    // lane compiles but does not run on CI, so removal wants someone who can
-    // exercise the GPU suite. Deletion candidate.
-    #[allow(dead_code)]
-    /// Async HtoD on the per-thread transfer stream (P0.2 item 3; the HtoD
-    /// prefetch consumer is a deferred follow-up — no production caller
-    /// yet). `src_host` should be pinned for true async DMA. NULL-stream
-    /// consumers of `dst_device` are NOT ordered after this copy (the
-    /// stream is non-blocking): the caller MUST call
-    /// `transfer_stream_synchronize()` before launching kernels that read
-    /// `dst_device`.
-    ///
-    /// ALLOCATOR INVARIANT (load-bearing for the offload envelope's inline
-    /// frees, e.g. `nsl_tensor_cast_from_host`'s transient): recycled
-    /// caching-allocator blocks may only be RE-WRITTEN by NULL-stream-
-    /// ordered work. This function is the one primitive that writes device
-    /// memory on the non-blocking transfer stream — a future caller must
-    /// only target buffers that were never freed-and-recycled with pending
-    /// NULL-stream readers, or must drain before reuse.
-    pub(crate) fn memcpy_htod_async(dst_device: *mut c_void, src_host: *const c_void, size_bytes: usize) {
-        // BF16 cast cache: an addressed device write into a registered
-        // parameter stales its image — this transport probe is what covers
-        // checkpoint/model restore (raw htod into live theta), copy_data,
-        // zeroing, and every future transport-mediated writer without each
-        // remembering a hook. One relaxed load when the cache never armed.
-        super::bf16_cast_cache::evict(dst_device as u64);
-        crate::host_profile::record_h2d(size_bytes);
-        ensure_context();
-        let stream = transfer_stream();
-        unsafe {
-            transfer_stream_wait_null_stream(stream);
-            let result = cuMemcpyHtoDAsync_v2(dst_device as CUdeviceptr, src_host, size_bytes, stream);
-            assert_eq!(
-                result,
-                CUresult::CUDA_SUCCESS,
-                "cuMemcpyHtoDAsync_v2({} bytes) failed: {:?}",
-                size_bytes,
-                result
-            );
-        }
-    }
-
     /// Item 11: issue an HtoD PREFETCH on a non-blocking stream that does NOT
     /// wait on prior compute (unlike `memcpy_htod_async`, whose copy is
     /// ordered after the compute that produced its source). A prefetch's
@@ -1738,42 +1659,6 @@ pub(crate) mod inner {
         ctx.streams.recycle(ev as CUevent);
     }
 
-    // no caller anywhere in the CUDA build. Kept rather than deleted here:
-    // `dead_code = "deny"` is what made it visible at all, and the CUDA
-    // lane compiles but does not run on CI, so removal wants someone who can
-    // exercise the GPU suite. Deletion candidate.
-    #[allow(dead_code)]
-    /// P4 item 14: watchdog-bounded synchronization of the calling thread's
-    /// COMPUTE stream. Polls `cuStreamQuery` until the stream drains or
-    /// `timeout_secs` elapses — the per-collective watchdog for NCCL ops
-    /// (a dead peer leaves the collective enqueued forever; a bounded wait
-    /// turns that hang into a loud symmetric abort). Returns true on drain,
-    /// false on timeout. Any error other than NOT_READY aborts (the stream
-    /// carries training work — a poisoned stream must not train on).
-    pub(crate) fn sync_compute_stream_with_deadline(timeout_secs: u64, what: &str) -> bool {
-        ensure_context();
-        let stream = current_stream();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-        loop {
-            let rc = unsafe { cuStreamQuery(stream) };
-            match rc {
-                CUresult::CUDA_SUCCESS => return true,
-                CUresult::CUDA_ERROR_NOT_READY => {
-                    if std::time::Instant::now() >= deadline {
-                        return false;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                other => {
-                    crate::nsl_log!(ERROR, "nsl", "nsl: {what}: cuStreamQuery failed with {other:?} while waiting \
-                         on a collective — aborting"
-                    );
-                    std::process::abort();
-                }
-            }
-        }
-    }
-
     /// Synchronize the calling thread's transfer stream. No-op when the
     /// stream was never created on this thread (does NOT force-initialize
     /// CUDA — safe to call unconditionally from the offload drain).
@@ -1913,15 +1798,6 @@ pub(crate) mod inner {
 
     pub unsafe fn cu_event_create(event: *mut u64) {
         unsafe { cuEventCreate(event as *mut CUevent, 0) }; // CU_EVENT_DEFAULT = 0
-    }
-
-    // no caller anywhere in the CUDA build. Kept rather than deleted here:
-    // `dead_code = "deny"` is what made it visible at all, and the CUDA
-    // lane compiles but does not run on CI, so removal wants someone who can
-    // exercise the GPU suite. Deletion candidate.
-    #[allow(dead_code)]
-    pub unsafe fn cu_event_record(event: u64, stream: *mut std::ffi::c_void) {
-        unsafe { cuEventRecord(event as CUevent, stream as CUstream) };
     }
 
     // ------------------------------------------------------------------
@@ -8114,160 +7990,6 @@ pub(crate) fn gpu_muon_frobenius_scale_f32(a_ptr: i64) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// M42b: KV-cache GPU dequantization
-// ---------------------------------------------------------------------------
-
-/// Dequantize INT8 per-head data on GPU: output[i] = input_i8[i] * scales[head].
-/// `data_ptr`: device pointer to i8 quantized data
-/// `out_ptr`: device pointer to f32 output (must be pre-allocated, n elements)
-/// `scales_ptr`: device pointer to f32 scales array (num_heads entries)
-/// `n`: total number of elements
-/// `head_stride`: block_size * head_dim (elements per head)
-/// PRECONDITION (unenforceable here): every pointer argument is a bare
-/// device address with no `NslTensor` wrapper, so there is no dtype to
-/// check — `out_ptr` must address `n` f32 elements and `scales_ptr` f32
-/// scales. The check belongs at the NslTensor-holding caller.
-#[cfg(feature = "cuda")]
-pub(crate) fn gpu_dequant_int8_per_head_f32(
-    data_ptr: *const std::ffi::c_void,
-    out_ptr: *mut std::ffi::c_void,
-    scales_ptr: *const std::ffi::c_void,
-    n: u64,
-    head_stride: u64,
-) {
-    let mut inp = data_ptr as u64;
-    let mut out = out_ptr as u64;
-    let mut sc = scales_ptr as u64;
-    let mut n_val = n;
-    let mut hs = head_stride;
-
-    let args: [*mut std::ffi::c_void; 5] = [
-        &mut inp as *mut _ as *mut std::ffi::c_void,
-        &mut out as *mut _ as *mut std::ffi::c_void,
-        &mut sc as *mut _ as *mut std::ffi::c_void,
-        &mut n_val as *mut _ as *mut std::ffi::c_void,
-        &mut hs as *mut _ as *mut std::ffi::c_void,
-    ];
-
-    let block = 256i64;
-    let grid = n.div_ceil(256) as i64;
-
-    let result = inner::kernel_launch(
-        fused_kernels::dequant_int8_per_head_f32_ptx().as_ptr(), c"nsl_dequant_int8_per_head_f32".as_ptr().cast(),
-        [grid, 1, 1], [block, 1, 1], &args, 0,
-    );
-    assert_eq!(result as u32, 0, "GPU dequant_int8_per_head kernel failed: {:?}", result);
-}
-
-/// Dequantize INT8 per-token data on GPU.
-///
-/// PRECONDITION: as `gpu_dequant_int8_per_head_f32` — raw device pointers,
-/// f32 output and scales, no dtype available to assert on.
-#[cfg(feature = "cuda")]
-pub(crate) fn gpu_dequant_int8_per_token_f32(
-    data_ptr: *const std::ffi::c_void,
-    out_ptr: *mut std::ffi::c_void,
-    scales_ptr: *const std::ffi::c_void,
-    n: u64,
-    head_stride: u64,
-    head_dim: u64,
-) {
-    let mut inp = data_ptr as u64;
-    let mut out = out_ptr as u64;
-    let mut sc = scales_ptr as u64;
-    let mut n_val = n;
-    let mut hs = head_stride;
-    let mut hd = head_dim;
-
-    let args: [*mut std::ffi::c_void; 6] = [
-        &mut inp as *mut _ as *mut std::ffi::c_void,
-        &mut out as *mut _ as *mut std::ffi::c_void,
-        &mut sc as *mut _ as *mut std::ffi::c_void,
-        &mut n_val as *mut _ as *mut std::ffi::c_void,
-        &mut hs as *mut _ as *mut std::ffi::c_void,
-        &mut hd as *mut _ as *mut std::ffi::c_void,
-    ];
-
-    let block = 256i64;
-    let grid = n.div_ceil(256) as i64;
-
-    let result = inner::kernel_launch(
-        fused_kernels::dequant_int8_per_token_f32_ptx().as_ptr(), c"nsl_dequant_int8_per_token_f32".as_ptr().cast(),
-        [grid, 1, 1], [block, 1, 1], &args, 0,
-    );
-    assert_eq!(result as u32, 0, "GPU dequant_int8_per_token kernel failed: {:?}", result);
-}
-
-/// Dequantize INT4 per-group data on GPU.
-///
-/// PRECONDITION: as `gpu_dequant_int8_per_head_f32` — raw device pointers,
-/// f32 output, scales and zero-points, no dtype available to assert on.
-#[cfg(feature = "cuda")]
-pub(crate) fn gpu_dequant_int4_per_group_f32(
-    data_ptr: *const std::ffi::c_void,
-    out_ptr: *mut std::ffi::c_void,
-    scales_ptr: *const std::ffi::c_void,
-    zero_points_ptr: *const std::ffi::c_void,
-    n: u64,
-    group_size: u64,
-) {
-    let mut inp = data_ptr as u64;
-    let mut out = out_ptr as u64;
-    let mut sc = scales_ptr as u64;
-    let mut zp = zero_points_ptr as u64;
-    let mut n_val = n;
-    let mut gs = group_size;
-
-    let args: [*mut std::ffi::c_void; 6] = [
-        &mut inp as *mut _ as *mut std::ffi::c_void,
-        &mut out as *mut _ as *mut std::ffi::c_void,
-        &mut sc as *mut _ as *mut std::ffi::c_void,
-        &mut zp as *mut _ as *mut std::ffi::c_void,
-        &mut n_val as *mut _ as *mut std::ffi::c_void,
-        &mut gs as *mut _ as *mut std::ffi::c_void,
-    ];
-
-    let block = 256i64;
-    let grid = n.div_ceil(256) as i64;
-
-    let result = inner::kernel_launch(
-        fused_kernels::dequant_int4_per_group_f32_ptx().as_ptr(), c"nsl_dequant_int4_per_group_f32".as_ptr().cast(),
-        [grid, 1, 1], [block, 1, 1], &args, 0,
-    );
-    assert_eq!(result as u32, 0, "GPU dequant_int4_per_group kernel failed: {:?}", result);
-}
-
-/// Dequantize FP8 E4M3 data on GPU: bit-manipulation u8 → f32.
-///
-/// PRECONDITION: as `gpu_dequant_int8_per_head_f32` — raw device pointers,
-/// f32 output, no dtype available to assert on.
-#[cfg(feature = "cuda")]
-pub(crate) fn gpu_dequant_fp8_e4m3_f32(
-    data_ptr: *const std::ffi::c_void,
-    out_ptr: *mut std::ffi::c_void,
-    n: u64,
-) {
-    let mut inp = data_ptr as u64;
-    let mut out = out_ptr as u64;
-    let mut n_val = n;
-
-    let args: [*mut std::ffi::c_void; 3] = [
-        &mut inp as *mut _ as *mut std::ffi::c_void,
-        &mut out as *mut _ as *mut std::ffi::c_void,
-        &mut n_val as *mut _ as *mut std::ffi::c_void,
-    ];
-
-    let block = 256i64;
-    let grid = n.div_ceil(256) as i64;
-
-    let result = inner::kernel_launch(
-        fused_kernels::dequant_fp8_e4m3_f32_ptx().as_ptr(), c"nsl_dequant_fp8_e4m3_f32".as_ptr().cast(),
-        [grid, 1, 1], [block, 1, 1], &args, 0,
-    );
-    assert_eq!(result as u32, 0, "GPU dequant_fp8_e4m3 kernel failed: {:?}", result);
-}
-
-// ---------------------------------------------------------------------------
 // M46b: Deterministic GPU global sum — single-thread sequential accumulation
 // ---------------------------------------------------------------------------
 
@@ -9182,104 +8904,6 @@ pub(crate) fn gpu_rmsnorm_dx_backward_f32(
 }
 
 // ---------------------------------------------------------------------------
-// GPU Scatter-Add (embedding backward / index-based gradient accumulation)
-// ---------------------------------------------------------------------------
-
-// no caller anywhere in the CUDA build. Kept rather than deleted here:
-// `dead_code = "deny"` is what made it visible at all, and the CUDA
-// lane compiles but does not run on CI, so removal wants someone who can
-// exercise the GPU suite. Deletion candidate.
-#[allow(dead_code)]
-/// GPU scatter_add: out[indices[i], j] += src[i, j] for all (i, j).
-/// Uses atomicAdd for thread safety (multiple indices may alias the same row).
-/// `out` must be pre-zeroed. Both src and indices must be on GPU.
-/// Returns a new GPU tensor of shape [vocab_size, embed_dim].
-#[cfg(feature = "cuda")]
-pub(crate) fn gpu_scatter_add_f32(
-    src_ptr: i64,
-    indices_ptr: i64,
-    vocab_size: u64,
-) -> i64 {
-    use crate::tensor::NslTensor;
-    use fused_kernels::SCATTER_ADD_F32_PTX;
-
-    let src = NslTensor::from_ptr_ref(src_ptr);
-    let indices = NslTensor::from_ptr_ref(indices_ptr);
-    assert_gpu_f32(src, "scatter_add_f32", "source");
-
-    let num_indices = unsafe { *indices.shape.add(0) } as u64;
-    let embed_dim = unsafe { *src.shape.add(src.ndim as usize - 1) } as u64;
-
-    // Allocate output: [vocab_size, embed_dim], zeroed
-    let out_elems = (vocab_size * embed_dim) as usize;
-    let out_data = inner::alloc_managed(out_elems * 4); // f32
-    // Zero the output (scatter_add accumulates into it)
-    unsafe {
-        std::ptr::write_bytes(out_data as *mut u8, 0, out_elems * 4);
-    }
-
-    // Ensure indices are on GPU
-    let indices_on_gpu = if indices.device == 0 {
-        crate::tensor::nsl_tensor_to_device(indices_ptr, src.device as i64)
-    } else {
-        let t = NslTensor::from_ptr(indices_ptr);
-        t.refcount.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        indices_ptr
-    };
-    let indices_gpu = NslTensor::from_ptr_ref(indices_on_gpu);
-
-    let out_shape = crate::memory::checked_alloc(2 * std::mem::size_of::<i64>()) as *mut i64;
-    unsafe {
-        *out_shape.add(0) = vocab_size as i64;
-        *out_shape.add(1) = embed_dim as i64;
-    }
-    let out_strides = NslTensor::compute_strides(out_shape, 2);
-
-    let mut s_data = src.data as u64;
-    let mut i_data = indices_gpu.data as u64;
-    let mut o_data = out_data as u64;
-    let mut n_indices = num_indices;
-    let mut emb_dim = embed_dim;
-    let mut vocab = vocab_size;
-
-    let args: [*mut std::ffi::c_void; 6] = [
-        &mut s_data as *mut _ as *mut std::ffi::c_void,
-        &mut i_data as *mut _ as *mut std::ffi::c_void,
-        &mut o_data as *mut _ as *mut std::ffi::c_void,
-        &mut n_indices as *mut _ as *mut std::ffi::c_void,
-        &mut emb_dim as *mut _ as *mut std::ffi::c_void,
-        &mut vocab as *mut _ as *mut std::ffi::c_void,
-    ];
-
-    let block_x = 16i64;
-    let block_y = 16i64;
-    let grid_x = ((num_indices as i64) + block_x - 1) / block_x;
-    let grid_y = ((embed_dim as i64) + block_y - 1) / block_y;
-
-    let result = inner::kernel_launch(
-        SCATTER_ADD_F32_PTX.as_ptr(), c"nsl_scatter_add_f32".as_ptr().cast(),
-        [grid_x, grid_y, 1], [block_x, block_y, 1], &args, 0,
-    );
-    assert_eq!(result as u32, 0, "GPU scatter_add kernel failed: {:?}", result);
-    inner::sync_after_kernel();
-
-    crate::tensor::nsl_tensor_free(indices_on_gpu);
-
-    let out = Box::new(NslTensor::new(
-        out_data,
-        out_shape,
-        out_strides,
-        2,
-        (vocab_size * embed_dim) as i64,
-        src.device,
-        1, // f32
-        1,
-        0,
-    ));
-    NslTensor::publish(out)
-}
-
-// ---------------------------------------------------------------------------
 // GPU Gather (general dim-0 gather)
 // ---------------------------------------------------------------------------
 
@@ -10075,40 +9699,6 @@ fn gpu_dropout_from_key(
 // GPU Slice (native on-device slicing, no CPU round-trip)
 // ---------------------------------------------------------------------------
 
-// no caller anywhere in the CUDA build. Kept rather than deleted here:
-// `dead_code = "deny"` is what made it visible at all, and the CUDA
-// lane compiles but does not run on CI, so removal wants someone who can
-// exercise the GPU suite. Deletion candidate.
-#[allow(dead_code)]
-/// GPU slice: extracts a contiguous sub-range along one dimension without
-/// transferring to CPU. Replaces the GPU→CPU→slice→CPU→GPU round-trip.
-#[cfg(feature = "cuda")]
-pub(crate) fn gpu_slice_f32(tensor_ptr: i64, dim: usize, start: usize) -> i64 {
-    use crate::tensor::NslTensor;
-
-    let t = NslTensor::from_ptr_ref(tensor_ptr);
-    let ndim = t.ndim as usize;
-
-    // Compute output shape: same as source but with sliced dim size
-    let src_shape: Vec<i64> = (0..ndim).map(|i| unsafe { *t.shape.add(i) }).collect();
-    let src_strides: Vec<i64> = (0..ndim).map(|i| unsafe { *t.strides.add(i) }).collect();
-
-    // The caller already computed the slice end; we receive start and use
-    // the output shape from the caller. For the kernel, we need the OUTPUT shape.
-    // Since shape_ops.rs passes us the original tensor + dim + start,
-    // we need to determine slice_len from the caller. Instead, let's compute
-    // everything here based on the tensor and dimension info.
-    // For a simple contiguous slice [start:end], the output dim is (end - start).
-    // The caller in shape_ops.rs will pass us the pre-computed output shape.
-    // For now, compute based on the source tensor info.
-
-    // Actually, the better approach: the caller passes us the output shape directly.
-    // Let me restructure to receive output_dim_size.
-    let _ = (tensor_ptr, dim, start, ndim, src_shape, src_strides);
-    // This function is called from gpu_slice_f32_with_shape below.
-    unreachable!("use gpu_slice_f32_with_shape instead");
-}
-
 /// GPU slice with explicit output shape: extracts a sub-range along `dim` starting
 /// at `start` with `slice_len` elements along that dimension.
 #[cfg(feature = "cuda")]
@@ -10302,7 +9892,6 @@ pub(crate) fn gpu_strided_copy_f32(tensor_ptr: i64) -> i64 {
     // The metadata arrays are cached and shared across calls, so they must
     // NOT be freed here — a later call with the same shape reuses this exact
     // device pointer.
-
 
     let out = Box::new(NslTensor::new(
         out_data, out_shape, out_strides,
@@ -10582,23 +10171,6 @@ mod dtype_guard_drift {
             "delegator to gpu_backward_binary, guarded there",
         ),
         (
-            "gpu_dequant_int8_per_head_f32",
-            "raw device pointers only; the dtype belongs to the quantized source \
-             and is checked at the NslTensor-holding caller",
-        ),
-        (
-            "gpu_dequant_int8_per_token_f32",
-            "raw device pointers only, as gpu_dequant_int8_per_head_f32",
-        ),
-        (
-            "gpu_dequant_int4_per_group_f32",
-            "raw device pointers only, as gpu_dequant_int8_per_head_f32",
-        ),
-        (
-            "gpu_dequant_fp8_e4m3_f32",
-            "raw device pointers only, as gpu_dequant_int8_per_head_f32",
-        ),
-        (
             "gpu_sr_bf16_round_probe",
             "bf16 rounding probe — bf16 input is the subject of the test, not a bug",
         ),
@@ -10855,15 +10427,15 @@ mod tests {
     /// for the newest of (its declared target, this floor).
     const MIN_PTXAS_GPU_ARCH: u32 = 75;
 
-    /// Assemble every hand-written PTX module in `fused_kernels.rs`, and every
-    /// runtime-loaded module (KIR-built ones included) in `extra_runtime_ptx`.
+    /// Assemble every runtime-loaded PTX module (KIR-built ones included) in
+    /// `extra_runtime_ptx`.
     ///
     /// These modules are only ever handed to `cuModuleLoadData`, so a syntax error
     /// in one stays invisible until a kernel launch fails on a real GPU. `ptxas`
     /// needs no GPU, only the CUDA toolkit, so this gate runs anywhere the
     /// toolkit is installed.
-    /// Runtime-loaded PTX that lives outside the `ALL_PTX` table, with a
-    /// flag for whether it is standalone-assemblable.
+    /// Hand-written runtime-loaded PTX, with a flag for whether it is
+    /// standalone-assemblable.
     ///
     /// Both PTX gates read this one list, so a module registered here is covered
     /// by BOTH. Registering in only one was the hole that let a whole kernel
@@ -10929,22 +10501,6 @@ mod tests {
         all.push((nsl_kir::kernels::optim::FASE_ADAMW_STEP_BF16SR_NAME, super::kernels::fase_fused_adamw_step_bf16sr_ptx(), true));
         all.push((nsl_kir::kernels::optim::SR_BF16_ROUND_PROBE_NAME, super::kernels::sr_bf16_round_probe_ptx(), true));
         all.push((nsl_kir::kernels::data_movement::BIAS_ADD_NAME, super::fused_kernels::bias_add_f32_ptx(), true));
-        all.push((
-            nsl_kir::kernels::dequant::Int8Scale::PerHead.kernel_name(),
-            super::fused_kernels::dequant_int8_per_head_f32_ptx(),
-            true,
-        ));
-        all.push((
-            nsl_kir::kernels::dequant::Int8Scale::PerToken.kernel_name(),
-            super::fused_kernels::dequant_int8_per_token_f32_ptx(),
-            true,
-        ));
-        all.push((
-            nsl_kir::kernels::dequant::INT4_PER_GROUP_NAME,
-            super::fused_kernels::dequant_int4_per_group_f32_ptx(),
-            true,
-        ));
-        all.push((nsl_kir::kernels::dequant::FP8_E4M3_NAME, super::fused_kernels::dequant_fp8_e4m3_f32_ptx(), true));
         all.push((nsl_kir::kernels::dropout::DROPOUT_NAME, super::fused_kernels::dropout_f32_ptx(), true));
         all.push((nsl_kir::kernels::dropout::DROPOUT_KEY_NAME, super::fused_kernels::dropout_key_f32_ptx(), true));
         all.push((nsl_kir::kernels::dropout::DROPOUT_BWD_NAME, super::fused_kernels::dropout_bwd_f32_ptx(), true));
@@ -11019,15 +10575,10 @@ mod tests {
 
         let mut failures = Vec::new();
         let extra = extra_runtime_ptx();
-        let modules = super::fused_kernels::ALL_PTX
+        let modules = extra
             .iter()
-            .map(|(name, ptx)| (*name, *ptx))
-            .chain(
-                extra
-                    .iter()
-                    .filter(|(_, _, standalone)| *standalone)
-                    .map(|(name, ptx, _)| (*name, *ptx)),
-            );
+            .filter(|(_, _, standalone)| *standalone)
+            .map(|(name, ptx, _)| (*name, *ptx));
 
         for (name, ptx) in modules {
             // These constants carry a trailing NUL for `cuModuleLoadData`. ptxas
@@ -11088,9 +10639,8 @@ mod tests {
     /// may swallow, or asserts). Two such em-dashes -- in MAXPOOL2D_F32_PTX and
     /// COO_SPMM_F32_PTX -- shipped invalid for exactly this reason.
     ///
-    /// Coverage: the registered kernel table (`fused_kernels::ALL_PTX`), the
-    /// KIR-built `kernels.rs` modules, plus the runtime-loaded PTX in the `cuda::`
-    /// submodules that those tables omit -- the tier-B1 prepass kernels (which
+    /// Coverage: the KIR-built `kernels.rs` modules, plus the runtime-loaded PTX
+    /// in the `cuda::` submodules -- the tier-B1 prepass kernels (which
     /// had NO ASCII guard before this), the precision-cast kernels (also
     /// covered by their own `built_ptx_modules_are_ascii`), and the shared
     /// Hopper header assembled via `push_str`. PTX defined outside `cuda::` --
@@ -11100,13 +10650,8 @@ mod tests {
     /// `csha_cast_ptx_is_ascii_and_nul_terminated`).
     #[test]
     fn all_handwritten_ptx_is_pure_ascii() {
-        // Runtime-loaded PTX outside the ALL_PTX table comes from the
-        // shared registry, which the ptxas gate reads too.
         let extra = extra_runtime_ptx();
-        let modules = super::fused_kernels::ALL_PTX
-            .iter()
-            .map(|(name, ptx)| (*name, *ptx))
-            .chain(extra.iter().map(|(name, ptx, _)| (*name, *ptx)));
+        let modules = extra.iter().map(|(name, ptx, _)| (*name, *ptx));
         let mut failures = Vec::new();
         for (name, ptx) in modules {
             for (i, line) in ptx.lines().enumerate() {
@@ -11128,86 +10673,16 @@ mod tests {
         );
     }
 
-    /// Every `*_PTX` constant in `fused_kernels` must appear in `ALL_PTX`.
-    ///
-    /// `ALL_PTX` is the sole input to the ptxas-assembles and pure-ASCII gates,
-    /// so a constant missing from it is a kernel those gates never see — its
-    /// syntax errors stay invisible until a launch fails on a real GPU. This
-    /// happened: `SUM_DIM_SHORT_F32_PTX` was added and became the default path
-    /// for the majority of `sum_dim` calls while absent from the table, and
-    /// nothing noticed because no gate compared the two.
+    /// Every hand-written PTX constant of the `cuda::` modules is in
+    /// `EXTRA_RUNTIME_PTX`, the sole input to the ptxas and pure-ASCII gates. A
+    /// constant missing from it is a kernel neither gate sees: its syntax errors
+    /// stay invisible until a launch fails on a real GPU. This happened:
+    /// `SUM_DIM_SHORT_F32_PTX` became the default path for most `sum_dim` calls
+    /// while unregistered.
     #[test]
     fn every_ptx_constant_is_registered_for_certification() {
-        let source = include_str!("fused_kernels.rs");
-
-        let mut declared: Vec<&str> = Vec::new();
-        for line in source.lines() {
-            let trimmed = line.trim_start();
-            let Some(rest) = trimmed.strip_prefix("pub(crate) const ") else {
-                continue;
-            };
-            let mut parts = rest.splitn(2, ':');
-            let Some(name) = parts.next().map(str::trim) else {
-                continue;
-            };
-            // Only `&str` constants are kernels. This also excludes the
-            // `ALL_PTX` table itself, whose name ends in _PTX but whose type is
-            // a slice of pairs.
-            let is_str = parts.next().is_some_and(|ty| ty.trim_start().starts_with("&str"));
-            if name.ends_with("_PTX") && is_str {
-                declared.push(name);
-            }
-        }
-        // The parser must see every constant the table registers: if the
-        // declaration form changed under it, the registered ones go missing
-        // here. (A fixed floor on the count was the old guard; the KIR
-        // migrations keep lowering the count, so it would trip on progress.)
-        let unseen: Vec<&str> = fused_kernels::ALL_PTX
-            .iter()
-            .map(|(name, _)| *name)
-            .filter(|name| !declared.contains(name))
-            .collect();
-        assert!(
-            !declared.is_empty() && unseen.is_empty(),
-            "the parser found {} PTX constants and missed {unseen:?} from ALL_PTX; \
-             the declaration form must have changed",
-            declared.len()
-        );
-
-        let registered: std::collections::HashSet<&str> = fused_kernels::ALL_PTX
-            .iter()
-            .map(|(name, _)| *name)
-            .chain(EXTRA_RUNTIME_PTX.iter().map(|(name, _, _)| *name))
-            .collect();
-
-        // Fragments that are concatenated into other kernels rather than loaded
-        // on their own; `EXTRA_RUNTIME_PTX` covers them for the ASCII gate.
-        const NOT_STANDALONE: &[&str] = &["HOPPER_PTX_HEADER_PTX"];
-
-        let missing: Vec<&str> = declared
-            .iter()
-            .copied()
-            .filter(|name| !registered.contains(name) && !NOT_STANDALONE.contains(name))
-            .collect();
-        assert!(
-            missing.is_empty(),
-            "PTX constants absent from ALL_PTX, so neither the ptxas gate nor the \
-             ASCII gate covers them: {missing:?}"
-        );
-    }
-
-    /// The same drift check, for `cuda::` submodules that define runtime-loaded
-    /// PTX outside `fused_kernels`.
-    ///
-    /// `every_ptx_constant_is_registered_for_certification` only parses
-    /// `fused_kernels.rs`, so a `_PTX` constant added to any sibling module was
-    /// invisible to it AND to both PTX gates — a kernel could ship never having
-    /// been assembled or ASCII-checked. That is exactly the
-    /// `SUM_DIM_SHORT_F32_PTX` failure the original gate was written to prevent,
-    /// reappearing one module over.
-    #[test]
-    fn sibling_module_ptx_constants_are_registered() {
         let sources: &[(&str, &str)] = &[
+            ("fused_kernels.rs", include_str!("fused_kernels.rs")),
             ("strided_copy.rs", include_str!("strided_copy.rs")),
             (
                 "precision_cast_kernels.rs",
@@ -11248,7 +10723,6 @@ mod tests {
              gate assembles or ASCII-checks them: {missing:?}"
         );
     }
-
 
     const VEC_ADD_PTX: &str = "\
 .version 7.0
@@ -11703,7 +11177,6 @@ DONE:
         }
     }
 }
-
 
 #[cfg(all(test, feature = "cuda"))]
 mod oom_contention_tests {

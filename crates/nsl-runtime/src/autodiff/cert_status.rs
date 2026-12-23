@@ -51,8 +51,6 @@ pub enum TapeCertStatus {
     /// certificate table cannot reach it; the reason names the record site
     /// and what holds it instead.
     GpuOnly(&'static str),
-    /// No NSL source spelling records it.
-    Unreachable(&'static str),
 }
 
 impl TapeCertStatus {
@@ -271,19 +269,12 @@ pub fn tape_cert_status(op: &TapeOp) -> TapeCertStatus {
         ),
         TapeOp::IndexWrite { .. } => Uncertified(
             "recorded by an element write in a grad or train block (`y[i, j] = v` and its \
-             compound forms; `nsl_tensor_slice_assign` from the runtime API). A write is a \
+             compound forms). A write is a \
              statement, not an expression, so the `sum(EXPR * r)` certificate form cannot \
              spell it. The arm is held instead by tape_element_write_gate.rs: gradients through \
              `=`, `+=`, `*=`, `/=`, repeated writes and a written parameter against PyTorch \
              2.15 autograd literals, and the refusals of a write over a saved value and of a \
-             stale view; and by nsl-runtime's `slice_assign_routes_the_source_gradient` for \
-             the tensor-valued write",
-        ),
-        TapeOp::Checkpoint { .. } => Unreachable(
-            "its only record site, `nsl_checkpoint_record`, is exported in the ABI table but no \
-             codegen path calls it: `@checkpoint` on a grad-block `let` records the callee's own \
-             ops (tests/test_checkpoint_grad.nsl). The arm is a no-op, so a recorded Checkpoint \
-             would pass NO gradient to its arguments",
+             stale view",
         ),
     }
 }
@@ -584,16 +575,6 @@ fn tape_cert_samples() -> Vec<TapeOp> {
             out: 0,
             region: Vec::new(),
             keep: 0.0,
-            src: 0,
-            src_shape: Vec::new(),
-            src_dtype: 0,
-            src_device: 0,
-        },
-        TapeOp::Checkpoint {
-            fn_ptr: 0,
-            all_args: Vec::new(),
-            tensor_arg_indices: Vec::new(),
-            output: 0,
         },
     ]
 }
@@ -660,9 +641,7 @@ mod tests {
                     );
                     certified.iter().chain(defects).copied().collect()
                 }
-                TapeCertStatus::Uncertified(_)
-                | TapeCertStatus::GpuOnly(_)
-                | TapeCertStatus::Unreachable(_) => Vec::new(),
+                TapeCertStatus::Uncertified(_) | TapeCertStatus::GpuOnly(_) => Vec::new(),
             };
             match status {
                 TapeCertStatus::Certified(_) | TapeCertStatus::Defective { .. } => {
@@ -676,9 +655,7 @@ mod tests {
                         "{op} names an empty certificate"
                     );
                 }
-                TapeCertStatus::Uncertified(why)
-                | TapeCertStatus::GpuOnly(why)
-                | TapeCertStatus::Unreachable(why) => {
+                TapeCertStatus::Uncertified(why) | TapeCertStatus::GpuOnly(why) => {
                     assert!(
                         why.len() > 20,
                         "{op}: a status reason must say why ({why:?})"

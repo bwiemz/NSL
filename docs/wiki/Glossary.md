@@ -9,7 +9,7 @@ Every acronym, keyword, and decorator you will see in NSL code, specs, or PRs. O
 ## Subsystems
 
 ### <a id="awq"></a>AWQ — Activation-aware Weight Quantization
-A published post-training quantization method that scales each input channel of a weight by a factor searched from activation statistics before rounding. NSL does not implement it: `@quantize(dtype="awq4")` and a `quant` block with `default: awq4` are compile errors, and the calibration pass that once collected activation maxima for it is deleted. The runtime module named `awq.rs` is per-group round-to-nearest into a 4-bit packed format, with no activation-aware step. To quantize weights use a `quant` block with `int4` or `int8`.
+A published post-training quantization method that scales each input channel of a weight by a factor searched from activation statistics before rounding. NSL does not implement it: `@quantize(dtype="awq4")` and a `quant` block with `default: awq4` are compile errors, and the calibration pass that once collected activation maxima for it is deleted. To quantize weights use a `quant` block with `int4` or `int8`.
 
 ### <a id="ccr"></a>CCR — Compiler-Chosen Recomputation
 Block-granular activation checkpointing on the source-AD path: a transformer block's interior activations are freed after the forward and bit-exactly recomputed just before that block's backward. Implemented in [`crates/nsl-codegen/src/ccr.rs`](../../crates/nsl-codegen/src/ccr.rs); driven by `--checkpoint-blocks`. See [`CCR.pdf`](../research/CCR.pdf) for the research background and [Optimization-Passes](Optimization-Passes.md#ccr--compiler-chosen-recomputation) for the pass description.
@@ -73,7 +73,7 @@ Tiled online-softmax attention algorithm (Dao et al.) that keeps Q, K, V tiles i
 Attention variant where multiple query heads share a single K/V head, reducing KV-cache memory. `scaled_dot_product_attention` takes grouped K/V `[b, kv_heads, s, d]` when `kv_heads` divides Q's head count (query head `h` reads K/V head `h / (heads / kv_heads)`): the tensor-core kernels read them in place and sum dK/dV over each group in the dK/dV kernel; every other path expands them to every query head and sums dK/dV with the expansion's `reduce_to_shape` adjoint (`nsl-runtime/src/sdpa_gqa.rs`, kill switch `NSL_SDPA_GQA_EXPAND=1`). The packed and masked variants take K/V with Q's head count. See [Glossary#fa](#fa) and [`spec/02-tensor-type-system.nsl.md`](../../spec/02-tensor-type-system.nsl.md).
 
 ### <a id="gptq"></a>GPTQ — Generative Pre-Trained Quantization
-Post-training weight quantization algorithm (Frantar et al.) that uses second-order Hessian information to minimize quantization error layer by layer. Supported via `quant` block in NSL. See [`spec/06-quantization.nsl.md`](../../spec/06-quantization.nsl.md).
+Post-training weight quantization algorithm (Frantar et al.) that uses second-order Hessian information to minimize quantization error layer by layer. NSL does not implement it: a `quant` block with `default: gptq4` or `gptq8` is a compile error.
 
 ### <a id="int4"></a>INT4 / INT8
 Integer quantization dtypes. `INT4` packs two 4-bit values per byte; `INT8` is one byte per value. Both are supported in NSL's `quant` block with per-channel or per-group granularity. See [`spec/06-quantization.nsl.md`](../../spec/06-quantization.nsl.md).

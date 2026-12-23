@@ -14,7 +14,6 @@ pub mod cast;
 pub mod ce_bwd;
 pub mod conv2d;
 pub mod data_movement;
-pub mod dequant;
 pub mod det_scatter;
 pub mod det_sum;
 pub mod dropout;

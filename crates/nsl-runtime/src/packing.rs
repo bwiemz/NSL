@@ -96,30 +96,10 @@ fn read_flat_value(data: *const c_void, dtype: u16, index: usize) -> i64 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn pack_batch(
-    data: *const c_void,
-    data_len: usize,
-    data_dtype: u16,
-    cursor: &mut usize,
-    batch_size: usize,
-    seq_len: usize,
-    eos_token: i64,
-    emit_attention_mask: bool,
-) -> Option<PackedBatch> {
-    let total = batch_size * seq_len;
-    if *cursor + total > data_len {
-        return None;
-    }
-    let row_starts: Vec<usize> = (0..batch_size).map(|b| *cursor + b * seq_len).collect();
-    *cursor += total;
-    pack_rows(data, data_len, data_dtype, &row_starts, seq_len, eos_token, emit_attention_mask)
-}
-
 /// Pack one batch whose rows are the `seq_len`-token windows starting at
 /// `row_starts` (token offsets into the stream, in batch-row order).
 ///
-/// This is `pack_batch` without the assumption that the rows of a batch are
+/// This does not assume that the rows of a batch are
 /// adjacent in the stream: a shuffling loader gathers windows from all
 /// over the corpus. Every per-row quantity (segment ids, positions, labels,
 /// document starts) is computed from that row's tokens alone, so a row
@@ -666,27 +646,6 @@ pub extern "C" fn nsl_packed_mask_from_segment_ids(seg_ptr: i64) -> i64 {
     mask_ptr
 }
 
-/// FFI: packing efficiency — ratio of real tokens to total slots.
-///
-/// For packed sequences, this measures how much padding is wasted.
-/// Efficiency = (total real tokens) / (batch_size * seq_len).
-/// Without packing (padding to max length), efficiency is typically 0.6-0.8.
-/// With packing, efficiency approaches 1.0.
-///
-/// `dl_ptr`: DataLoader handle. If 0 or no attention_mask available, returns 1.0.
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_packing_efficiency(dl_ptr: i64) -> f64 {
-    if dl_ptr == 0 {
-        return 1.0;
-    }
-    // Without per-batch attention_mask tracking, estimate from sequence packing:
-    // if sequences are pre-packed (all slots used), efficiency = 1.0.
-    // This is the common case for pre-tokenized LLM data with drop_last=true.
-    // Future: read attention_mask from the DataLoader to compute real token ratio.
-    let _ = dl_ptr;
-    1.0
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -695,6 +654,27 @@ pub extern "C" fn nsl_packing_efficiency(dl_ptr: i64) -> f64 {
 mod tests {
     use super::*;
     use crate::dict::nsl_dict_len;
+
+    /// `pack_rows` over the next `batch_size` consecutive rows after `cursor`.
+    #[allow(clippy::too_many_arguments)]
+    fn pack_batch(
+        data: *const c_void,
+        data_len: usize,
+        data_dtype: u16,
+        cursor: &mut usize,
+        batch_size: usize,
+        seq_len: usize,
+        eos_token: i64,
+        emit_attention_mask: bool,
+    ) -> Option<PackedBatch> {
+        let total = batch_size * seq_len;
+        if *cursor + total > data_len {
+            return None;
+        }
+        let row_starts: Vec<usize> = (0..batch_size).map(|b| *cursor + b * seq_len).collect();
+        *cursor += total;
+        pack_rows(data, data_len, data_dtype, &row_starts, seq_len, eos_token, emit_attention_mask)
+    }
 
     /// PCA Stage C: `nsl_packed_batch_align_device` no-op paths. Null
     /// args, an empty param list, and a CPU-resident first param must all

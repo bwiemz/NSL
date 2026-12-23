@@ -4,10 +4,11 @@
 //! during execution. Each op captures shape, dtype, device, and per-tensor
 //! statistics (min/max/mean/std) in a fixed-size `TraceEntry` for O(1) random
 //! access. The `TraceRecorder` is a thread-local singleton gated by an `active`
-//! flag and a `suppress_depth` counter for `@no_trace` nesting.
+//! flag, which `main` sets in a program built with `--trace-ops`.
 //!
 //! All FFI functions use `i64` parameters to match the Cranelift calling convention.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -98,8 +99,6 @@ impl TraceEntry {
 
 /// Flag bit 0: output contains NaN or Inf.
 pub const FLAG_NAN_INF: u16 = 0x0001;
-/// Flag bit 1: user breakpoint hit.
-pub const FLAG_BREAKPOINT: u16 = 0x0002;
 
 const _ASSERT_TRACE_ENTRY_SIZE: () = {
     assert!(std::mem::size_of::<TraceEntry>() == 124);
@@ -112,9 +111,7 @@ struct TraceRecorder {
     entries: Vec<TraceEntry>,
     start_time: Instant,
     active: bool,
-    suppress_depth: u32,
     next_op_id: u32,
-    pending_breakpoint: bool,
 }
 
 impl TraceRecorder {
@@ -123,9 +120,7 @@ impl TraceRecorder {
             entries: Vec::new(),
             start_time: Instant::now(),
             active: false,
-            suppress_depth: 0,
             next_op_id: 0,
-            pending_breakpoint: false,
         }
     }
 }
@@ -302,7 +297,8 @@ fn has_nan_inf(stats: &TensorStats) -> bool {
 //
 // All parameters are i64 to match the Cranelift calling convention.
 
-/// Initialize the trace recorder. Call once before any ops.
+/// Start recording. `main` calls this first when it was compiled with
+/// `--trace-ops`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_trace_init() -> i64 {
     RECORDER.with(|r| {
@@ -310,9 +306,7 @@ pub extern "C" fn nsl_trace_init() -> i64 {
         rec.entries.clear();
         rec.start_time = Instant::now();
         rec.active = true;
-        rec.suppress_depth = 0;
         rec.next_op_id = 0;
-        rec.pending_breakpoint = false;
     });
     0
 }
@@ -329,7 +323,7 @@ pub extern "C" fn nsl_trace_record_op(
 ) -> i64 {
     RECORDER.with(|r| {
         let mut rec = r.lock().unwrap();
-        if !rec.active || rec.suppress_depth > 0 {
+        if !rec.active {
             return 0;
         }
 
@@ -340,10 +334,6 @@ pub extern "C" fn nsl_trace_record_op(
         let mut flags: u16 = 0;
         if has_nan_inf(&out) {
             flags |= FLAG_NAN_INF;
-        }
-        if rec.pending_breakpoint {
-            flags |= FLAG_BREAKPOINT;
-            rec.pending_breakpoint = false;
         }
 
         let op_id = rec.next_op_id;
@@ -368,37 +358,8 @@ pub extern "C" fn nsl_trace_record_op(
     })
 }
 
-/// Increment suppress depth (`@no_trace` scope enter).
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_trace_suppress() -> i64 {
-    RECORDER.with(|r| {
-        let mut rec = r.lock().unwrap();
-        rec.suppress_depth += 1;
-    });
-    0
-}
-
-/// Decrement suppress depth (`@no_trace` scope exit).
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_trace_unsuppress() -> i64 {
-    RECORDER.with(|r| {
-        let mut rec = r.lock().unwrap();
-        rec.suppress_depth = rec.suppress_depth.saturating_sub(1);
-    });
-    0
-}
-
-/// Mark a breakpoint flag on the next recorded op.
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_trace_breakpoint() -> i64 {
-    RECORDER.with(|r| {
-        let mut rec = r.lock().unwrap();
-        rec.pending_breakpoint = true;
-    });
-    0
-}
-
-/// Flush recorded trace to `trace.nsltrace` in the current directory.
+/// Write what was recorded to `trace.nsltrace` in the current directory, for
+/// `nsl debug`. `main` calls this last.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_trace_flush() -> i64 {
     use std::io::Write;
@@ -449,15 +410,23 @@ pub extern "C" fn nsl_trace_flush() -> i64 {
             return -1;
         }
 
+        crate::nsl_log!(
+            INFO,
+            "nsl-trace",
+            "[nsl-trace] wrote {} operations to {path}; read it with `nsl debug {path}`",
+            rec.entries.len()
+        );
         0
     })
 }
 
-/// Called after each traced op when trace_ops is enabled.
-/// Prints a warning to stderr if nan_flag == 1 (NaN/Inf detected in output).
+/// Called after each traced op with `nsl_trace_record_op`'s answer. Warns on
+/// the first NaN/Inf output only: what follows is mostly its consequence, and
+/// the trace has every operation.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_trace_nan_warning(nan_flag: i64, op_type: i64) -> i64 {
-    if nan_flag == 1 {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if nan_flag == 1 && !WARNED.swap(true, Ordering::Relaxed) {
         let op_name = match op_type {
             0 => "add",
             1 => "sub",
@@ -475,27 +444,12 @@ pub extern "C" fn nsl_trace_nan_warning(nan_flag: i64, op_type: i64) -> i64 {
             "[nsl] WARNING: NaN/Inf detected in output of '{}' (op_type={})",
             op_name, op_type
         );
-        crate::nsl_log!(INFO, "nsl", "[nsl]   Run with: nsl debug <trace_file> --find-nan for details");
+        crate::nsl_log!(INFO, "nsl", "[nsl]   `nsl debug trace.nsltrace --find-nan` shows it once the program has ended");
     }
     0
 }
 
-/// Destroy the trace recorder, freeing all buffered data.
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_trace_destroy() -> i64 {
-    RECORDER.with(|r| {
-        let mut rec = r.lock().unwrap();
-        rec.entries.clear();
-        rec.entries.shrink_to_fit();
-        rec.active = false;
-        rec.suppress_depth = 0;
-        rec.next_op_id = 0;
-        rec.pending_breakpoint = false;
-    });
-    0
-}
-
-// ── Public Rust API (for trace_diff and tests) ──────────────────────────────
+// ── For tests ───────────────────────────────────────────────────────────────
 
 /// Return a clone of all recorded entries (test/utility helper).
 pub fn get_entries() -> Vec<TraceEntry> {
@@ -514,7 +468,6 @@ mod tests {
     use super::*;
     use std::ffi::c_void;
     use std::mem::size_of;
-    use std::sync::atomic::AtomicI64;
 
     #[test]
     fn trace_entry_size() {
@@ -537,8 +490,6 @@ mod tests {
 
     #[test]
     fn record_basic() {
-        // Reset recorder state for this test.
-        nsl_trace_destroy();
         nsl_trace_init();
 
         // Record 3 ops with null tensors.
@@ -555,12 +506,10 @@ mod tests {
         assert_eq!(entries[1].get_op_type(), 1);
         assert_eq!(entries[2].get_op_type(), 2);
 
-        nsl_trace_destroy();
     }
 
     #[test]
     fn nan_detection() {
-        nsl_trace_destroy();
         nsl_trace_init();
 
         // Create a tensor with NaN in it.
@@ -586,67 +535,11 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_ne!(entries[0].get_flags() & FLAG_NAN_INF, 0, "NaN flag should be set");
 
-        nsl_trace_destroy();
-    }
-
-    #[test]
-    fn suppress_blocks_recording() {
-        nsl_trace_destroy();
-        nsl_trace_init();
-
-        nsl_trace_record_op(0, 0, 0, 0);
-        nsl_trace_suppress();
-        nsl_trace_record_op(1, 0, 0, 0); // suppressed
-        nsl_trace_unsuppress();
-        nsl_trace_record_op(2, 0, 0, 0);
-
-        assert_eq!(entry_count(), 2);
-
-        nsl_trace_destroy();
-    }
-
-    #[test]
-    fn suppress_nesting() {
-        nsl_trace_destroy();
-        nsl_trace_init();
-
-        nsl_trace_suppress(); // depth 1
-        nsl_trace_suppress(); // depth 2
-        nsl_trace_record_op(0, 0, 0, 0); // suppressed
-        nsl_trace_unsuppress(); // depth 1 (still suppressed)
-        nsl_trace_record_op(1, 0, 0, 0); // still suppressed
-        nsl_trace_unsuppress(); // depth 0
-        nsl_trace_record_op(2, 0, 0, 0); // recorded
-
-        assert_eq!(entry_count(), 1);
-
-        nsl_trace_destroy();
-    }
-
-    #[test]
-    fn breakpoint_flag() {
-        nsl_trace_destroy();
-        nsl_trace_init();
-
-        nsl_trace_record_op(0, 0, 0, 0);
-        nsl_trace_breakpoint();
-        nsl_trace_record_op(1, 0, 0, 0);
-        nsl_trace_record_op(2, 0, 0, 0); // breakpoint consumed
-
-        let entries = get_entries();
-        assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0].get_flags() & FLAG_BREAKPOINT, 0);
-        assert_ne!(entries[1].get_flags() & FLAG_BREAKPOINT, 0);
-        assert_eq!(entries[2].get_flags() & FLAG_BREAKPOINT, 0);
-
-        nsl_trace_destroy();
     }
 
     #[test]
     fn ffi_lifecycle() {
-        // Full lifecycle: init → record → flush → destroy.
-        nsl_trace_destroy();
-
+        // Full lifecycle: init → record → flush.
         let ret = nsl_trace_init();
         assert_eq!(ret, 0);
 
@@ -656,8 +549,8 @@ mod tests {
         let ret = nsl_trace_flush();
         assert_eq!(ret, 0);
 
-        let ret = nsl_trace_destroy();
-        assert_eq!(ret, 0);
+        // Starting again forgets the first recording.
+        nsl_trace_init();
         assert_eq!(entry_count(), 0);
 
         // Clean up the trace file if it was created.

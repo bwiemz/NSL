@@ -60,8 +60,8 @@
 //! 4. **In-place writes that bypass transport** — a PTX kernel mutating its
 //!    destination (`add_inplace`, `mul_scalar_inplace`, `scalar_mul_add`) —
 //!    carry explicit [`evict`] hooks at their externs. The host element
-//!    writes (`nsl_tensor_set`, `_set_compound`, `_set_element`,
-//!    `_slice_assign`) refuse a device tensor before writing
+//!    writes (`nsl_tensor_set`, `_set_compound`)
+//!    refuse a device tensor before writing
 //!    (`refuse_host_write_to_device` in `tensor/mod.rs`), so they cannot
 //!    reach a cached parameter; `element_write_gpu_gate.rs` holds that
 //!    under `NSL_MATMUL_BF16=1` with the cache warm.

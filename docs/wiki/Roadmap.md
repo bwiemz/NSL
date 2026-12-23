@@ -98,7 +98,7 @@ SPMD process launcher; all-reduce/all-gather/broadcast FFI; weight shard copy. T
 `@context_parallel` for cross-GPU sequence parallelism over arbitrarily long sequences.
 
 ### M35 -- FP8/AWQ/GPTQ quantization (Shipped v0.3, 2026-03-17; extended 2026-03-26, 0.9 line unreleased)
-FP8 MMA paths; GPTQ as a runtime library routine (2026-03-26, unreleased; corrected against a reference in 2026-11, not reachable from NSL). The AWQ calibration pipeline shipped here collected statistics nothing consumed and was removed in 2026-11; `awq4` is refused. Design: [`2026-04-15-m35-fp8-mma-correctness-design.md`](../superpowers/specs/2026-04-15-m35-fp8-mma-correctness-design.md).
+FP8 MMA paths; GPTQ as a runtime library routine (2026-03-26, unreleased; corrected against a reference in 2026-11, then removed in 2026-12: no NSL program could reach it). The AWQ calibration pipeline shipped here collected statistics nothing consumed and was removed in 2026-11; `awq4` is refused. Design: [`2026-04-15-m35-fp8-mma-correctness-design.md`](../superpowers/specs/2026-04-15-m35-fp8-mma-correctness-design.md).
 
 ### M36 -- Memory planning (Shipped v0.3, 2026-03-17)
 Compile-time tensor liveness analysis; slab allocator for static memory budgets.
@@ -122,7 +122,7 @@ Wengert list construction and adjoint rules (M40a); source extraction and backwa
 Prefill/decode worker separation; KV transfer abstraction; NVLink, RDMA, and TCP backends (M41b, 2026-03-26, unreleased).
 
 ### M42 -- KV-cache compression (Shipped v0.5, 2026-03-18)
-INT8/INT4/FP8 KV block quantizers (runtime library; the KV cache does not use them and `@kv_compress` is refused). The sliding-window and H2O eviction managers shipped here had no caller and were removed in 2026-11.
+INT8/INT4/FP8 KV block quantizers, and sliding-window and H2O eviction managers. Nothing called any of them, and they were removed in 2026-11 and 2026-12; `@kv_compress` is refused.
 
 ### M43 -- Pipeline parallelism (Shipped v0.7, 2026-03-18)
 1F1B and GPipe micro-batch scheduling; 3D rank mapping (tensor x pipeline x data); ZeRO-style gradient sharding.

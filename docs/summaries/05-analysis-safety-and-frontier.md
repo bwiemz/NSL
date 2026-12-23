@@ -251,7 +251,8 @@ Transforms a function written for single samples into one that operates on batch
 ## Multimodal Primitives (M48)
 
 **Codegen**: `multimodal.rs`
-**Runtime**: `multimodal.rs`
+
+Compile-time shape rules only. The runtime functions that went with them had no caller and were removed.
 
 ### Vision
 - **Patch embedding**: Image → patch tokens (configurable patch size, embed dim)
@@ -315,7 +316,9 @@ Export NSL models to ONNX format for deployment in other runtimes.
 
 ## Tensor Debugging (M45)
 
-**Runtime**: `tensor_trace.rs`, `trace_diff.rs`
+**Runtime**: `tensor_trace.rs`; **reader**: `nsl debug` (`nsl-cli/src/debug.rs`)
+
+`nsl run --trace-ops` records every binary, matmul and reduction operation and writes `trace.nsltrace` when the program ends.
 
 ### Binary Trace Format
 - 124-byte fixed-size `TraceEntry` per operation

@@ -6,9 +6,6 @@
 
 use crate::paged_kv::BlockId;
 
-/// Sentinel value for evicted block slots.
-pub const EVICTED_SENTINEL: BlockId = u32::MAX;
-
 /// Per-sequence page table: maps logical token indices to physical blocks.
 ///
 /// Tokens are appended one at a time.  When a block boundary is reached the
@@ -39,11 +36,6 @@ impl PageTable {
     /// Total number of tokens recorded in this sequence.
     pub fn token_count(&self) -> usize {
         self.token_count
-    }
-
-    /// Number of physical blocks currently assigned to this sequence.
-    pub fn num_blocks(&self) -> usize {
-        self.entries.len()
     }
 
     /// Returns `true` when the next token requires a new block to be allocated.
@@ -85,48 +77,7 @@ impl PageTable {
 
     // ── Lookup ────────────────────────────────────────────────────────────────
 
-    /// Look up the physical block that contains the token at `logical_index`.
-    ///
-    /// Returns `None` if `logical_index >= token_count`.
-    pub fn get_block(&self, logical_index: usize) -> Option<BlockId> {
-        if logical_index >= self.token_count {
-            return None;
-        }
-        let block_idx = logical_index / self.block_size;
-        self.entries
-            .get(block_idx)
-            .copied()
-            .filter(|&id| id != EVICTED_SENTINEL)
-    }
-
-    /// Replace the block at `entry_index` with a new block ID.
-    /// Used by Copy-on-Write to atomically update the page table entry.
-    pub fn replace_block(&mut self, entry_index: usize, new_block: BlockId) {
-        assert!(entry_index < self.entries.len(), "replace_block: index out of bounds");
-        self.entries[entry_index] = new_block;
-    }
-
     // ── Eviction ──────────────────────────────────────────────────────────
-
-    /// Remove blocks in the logical index range [start_idx, end_idx).
-    /// Returns the physical BlockIds that were removed.
-    /// Evicted slots are set to `EVICTED_SENTINEL`.
-    pub fn remove_block_range(&mut self, start_idx: usize, end_idx: usize) -> Vec<BlockId> {
-        let mut removed = Vec::new();
-        let end = end_idx.min(self.entries.len());
-        for i in start_idx..end {
-            if self.entries[i] != EVICTED_SENTINEL {
-                removed.push(self.entries[i]);
-                self.entries[i] = EVICTED_SENTINEL;
-            }
-        }
-        removed
-    }
-
-    /// Check if a logical block slot has been evicted.
-    pub fn is_evicted(&self, logical_idx: usize) -> bool {
-        logical_idx < self.entries.len() && self.entries[logical_idx] == EVICTED_SENTINEL
-    }
 
     // ── Bulk operations ───────────────────────────────────────────────────────
 
@@ -146,14 +97,6 @@ impl PageTable {
         std::mem::take(&mut self.entries)
     }
 
-    /// Shallow clone for CoW branching — shares block IDs with parent.
-    pub fn clone_shallow(&self) -> Self {
-        PageTable {
-            entries: self.entries.clone(),
-            token_count: self.token_count,
-            block_size: self.block_size,
-        }
-    }
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
@@ -167,7 +110,7 @@ mod tests {
         let pt = PageTable::new(4);
         assert!(pt.needs_new_block(), "fresh table should need a block");
         assert_eq!(pt.token_count(), 0);
-        assert_eq!(pt.num_blocks(), 0);
+        assert!(pt.block_ids().is_empty());
     }
 
     #[test]
@@ -211,7 +154,7 @@ mod tests {
         let drained = pt.drain_blocks();
         assert_eq!(drained, vec![1, 2]);
         assert_eq!(pt.token_count(), 0, "token_count should reset after drain");
-        assert_eq!(pt.num_blocks(), 0, "num_blocks should reset after drain");
+        assert!(pt.block_ids().is_empty(), "the blocks should be gone after drain");
         assert!(pt.needs_new_block(), "should need a block after drain");
     }
 

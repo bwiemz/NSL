@@ -789,15 +789,6 @@ pub static REGISTRY: &[EnvVar] = &[
         "Set to 0 to route non-dim-0 f32 gather back through the host copy path instead of the device gather-dim kernel (A/B)."
     ),
     var!(
-        "NSL_GDS_ENABLED",
-        Bool,
-        "1 only",
-        "off (host-staged read + cuMemcpyHtoD)",
-        Platform,
-        Runtime,
-        "Declare GPUDirect Storage (cuFile) available for file-to-GPU reads; the cuFile path is unimplemented and returns Unsupported."
-    ),
-    var!(
         "NSL_GPU_CE_BACKWARD",
         Bool,
         "0 disables; anything else on",
@@ -1399,15 +1390,6 @@ pub static REGISTRY: &[EnvVar] = &[
         Platform,
         Compile,
         "Overrides where the linker finds the nsl runtime static library for the final link."
-    ),
-    var!(
-        "NSL_SCOPE_TRACE",
-        Bool,
-        "1 only",
-        "off",
-        Diagnostic,
-        Runtime,
-        "Set to 1 to print tracked/freed/kept tensor counts to stderr at every tensor scope end."
     ),
     var!(
         "NSL_SDPA_FUSED_DEBUG",

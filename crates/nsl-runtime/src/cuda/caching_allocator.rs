@@ -141,27 +141,18 @@ pub enum AllocationLifetime {
     DirectDevice,
 }
 
-/// Stable identity + attribution for one device allocation — the single
+/// Attribution for one device allocation — the single
 /// accounting record every VRAM allocation flows through (A1). For pooled
 /// blocks the surface/pool live on the `Block` itself; async and direct
 /// allocations keep an `AllocationMetadata` in the allocator's
 /// `external_allocs` side table so their bytes still reach the surface
 /// counters, the global peak, and the allocation-count gates.
-///
-/// `op_id` / `tensor_id` are the stable Wengert-op / tensor identities,
-/// captured from a thread-local (`nsl_gpu_set_alloc_identity`) when the
-/// allocation originates from a compiled op; runtime-internal library
-/// allocations leave them `None`. They are the hook the compile-time arena
-/// and CUDA-graph work (Milestone C) consume — populated opportunistically
-/// now, load-bearing later.
 #[derive(Clone, Copy, Debug)]
 pub struct AllocationMetadata {
     pub surface: SurfaceTag,
     pub pool: AllocPool,
     pub bytes: usize,
     pub lifetime: AllocationLifetime,
-    pub op_id: Option<u32>,
-    pub tensor_id: Option<u64>,
 }
 
 /// Aggregate view of the live external (non-pooled) allocations for the
@@ -175,8 +166,6 @@ pub struct ExternalSummary {
     pub direct_bytes: usize,
     /// External bytes tagged to the persistent pool.
     pub persistent_bytes: usize,
-    /// External allocations carrying a stable op/tensor identity.
-    pub identified_count: usize,
     /// Total live external allocations.
     pub total_count: usize,
 }
@@ -344,12 +333,6 @@ pub struct AllocStats {
 pub(crate) trait DriverAlloc {
     fn alloc(&self, size: usize) -> Result<*mut c_void, ()>;
     fn free(&self, ptr: *mut c_void);
-    // no caller anywhere in the CUDA build. Kept rather than deleted here:
-    // `dead_code = "deny"` is what made it visible at all, and the CUDA
-    // lane compiles but does not run on CI, so removal wants someone who can
-    // exercise the GPU suite. Deletion candidate.
-    #[allow(dead_code)]
-    fn memset_zero(&self, ptr: *mut c_void, size: usize);
 }
 
 /// Production backend using cuMemAlloc_v2 / cuMemFree_v2.
@@ -379,12 +362,6 @@ impl DriverAlloc for CudaDriverAlloc {
         }
     }
 
-    fn memset_zero(&self, ptr: *mut c_void, size: usize) {
-        // Route through the graph-aware wrapper: a zero-fill issued inside a
-        // cuda-graph region must be captured/verified like any other GPU op
-        // (a raw sync memset would invalidate an in-progress capture).
-        super::inner::memset_d8(ptr, size);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -420,9 +397,8 @@ pub(crate) struct CachingAllocator<D: DriverAlloc = CudaDriverAlloc> {
     /// string each block carries), maintained incrementally on alloc/free so
     /// the at-peak snapshot below costs O(distinct contexts), not O(live
     /// blocks). Keyed by the raw context string ("" = no context; labeled at
-    /// render time). External allocations carry no context string — their
-    /// identity is `op_id`/`tensor_id` — so they are visible in the surface
-    /// table but not here. Value: (bytes, block count).
+    /// render time). External allocations carry no context string, so
+    /// they are visible in the surface table but not here. Value: (bytes, block count).
     context_live: HashMap<String, (usize, usize)>,
     /// `context_live` snapshotted at the moment the GLOBAL allocated peak was
     /// last set — the per-op companion to `SurfaceCounters::
@@ -433,7 +409,7 @@ pub(crate) struct CachingAllocator<D: DriverAlloc = CudaDriverAlloc> {
     contexts_at_peak: Vec<(String, usize, usize)>,
     /// Bytes at the global peak NOT covered by `contexts_at_peak` — the
     /// external (async/direct `cuMemAlloc`) allocations, which carry
-    /// op/tensor identity instead of context strings. Recorded so the peak
+    /// no context string. Recorded so the peak
     /// table can say what it does NOT decompose instead of silently summing
     /// short of "Peak allocated".
     external_at_peak_bytes: usize,
@@ -1065,7 +1041,7 @@ impl<D: DriverAlloc> CachingAllocator<D> {
     /// were the peak" means, as opposed to the currently-live tables the OOM
     /// diagnostic and `allocated_block_summary` show.
     /// Bytes at the global peak the context table does not decompose —
-    /// external (async/direct) allocations, identified by op/tensor id.
+    /// external (async/direct) allocations.
     pub fn external_at_peak(&self) -> usize {
         self.external_at_peak_bytes
     }
@@ -1089,7 +1065,7 @@ impl<D: DriverAlloc> CachingAllocator<D> {
     /// it through the SAME surface/pool/peak/count accounting as pooled
     /// blocks so the memory report and peak decomposition cover every device
     /// allocation, not just the caching pool. The caller supplies the
-    /// metadata snapshot (surface/pool/identity captured from the
+    /// metadata snapshot (surface/pool captured from the
     /// thread-locals at the allocation site via `current_alloc_metadata`).
     pub(crate) fn record_external_alloc(&mut self, ptr: *mut c_void, meta: AllocationMetadata) {
         if ptr.is_null() || meta.bytes == 0 {
@@ -1148,11 +1124,7 @@ impl<D: DriverAlloc> CachingAllocator<D> {
     }
 
     /// Diagnostic over the external (non-pooled) allocations currently live:
-    /// async vs direct-device bytes, persistent-pool bytes, and how many carry
-    /// a stable op/tensor identity. Reads every `AllocationMetadata` field so
-    /// the identity record is observable in the memory report, not merely
-    /// stored — and it is the surface the Milestone-C arena/CUDA-graph work
-    /// reads back.
+    /// async vs direct-device bytes and persistent-pool bytes.
     pub(crate) fn external_summary(&self) -> ExternalSummary {
         let mut s = ExternalSummary::default();
         for m in self.external_allocs.values() {
@@ -1164,9 +1136,6 @@ impl<D: DriverAlloc> CachingAllocator<D> {
             }
             if m.pool == AllocPool::Persistent {
                 s.persistent_bytes += m.bytes;
-            }
-            if m.op_id.is_some() || m.tensor_id.is_some() {
-                s.identified_count += 1;
             }
         }
         s
@@ -1221,16 +1190,6 @@ impl<D: DriverAlloc> CachingAllocator<D> {
     /// Get a snapshot of current statistics.
     pub(crate) fn stats(&self) -> AllocStats {
         self.stats.clone()
-    }
-
-    // no caller anywhere in the CUDA build. Kept rather than deleted here:
-    // `dead_code = "deny"` is what made it visible at all, and the CUDA
-    // lane compiles but does not run on CI, so removal wants someone who can
-    // exercise the GPU suite. Deletion candidate.
-    #[allow(dead_code)]
-    /// Check if a pointer is managed by this allocator.
-    pub(crate) fn is_allocated(&self, ptr: *mut c_void) -> bool {
-        self.allocated_blocks.contains_key(&(ptr as usize))
     }
 
     /// Return per-pool reserved-byte breakdown.
@@ -1340,47 +1299,16 @@ pub fn get_alloc_surface() -> SurfaceTag {
     CURRENT_SURFACE.with(|s| s.get())
 }
 
-thread_local! {
-    /// Stable `(op_id, tensor_id)` identity for subsequent allocations, set
-    /// by codegen around a compiled op's allocations. `(0, 0)` = unset
-    /// (mapped to `None` in the metadata snapshot). The hook the
-    /// compile-time arena and CUDA-graph work (Milestone C) consume;
-    /// populated opportunistically today, load-bearing later.
-    static CURRENT_ALLOC_IDENTITY: std::cell::Cell<(u32, u64)> = const { std::cell::Cell::new((0, 0)) };
-}
-
-/// Set the stable `(op_id, tensor_id)` identity for subsequent allocations.
-pub fn set_alloc_identity(op_id: u32, tensor_id: u64) {
-    CURRENT_ALLOC_IDENTITY.with(|c| c.set((op_id, tensor_id)));
-}
-
-/// Clear the allocation identity (back to unset).
-pub fn clear_alloc_identity() {
-    CURRENT_ALLOC_IDENTITY.with(|c| c.set((0, 0)));
-}
-
-/// Read the current allocation identity as optionals (`0` sentinel → `None`).
-pub fn get_alloc_identity() -> (Option<u32>, Option<u64>) {
-    let (o, t) = CURRENT_ALLOC_IDENTITY.with(|c| c.get());
-    (
-        if o == 0 { None } else { Some(o) },
-        if t == 0 { None } else { Some(t) },
-    )
-}
-
-/// Snapshot the current surface / pool / identity thread-locals into an
+/// Snapshot the current surface / pool thread-locals into an
 /// [`AllocationMetadata`] for an external (non-pooled) allocation of `bytes`.
 /// This is the single capture path both external-allocation sites use, so
 /// async and direct allocations are attributed exactly like pooled blocks.
 pub fn current_alloc_metadata(bytes: usize, lifetime: AllocationLifetime) -> AllocationMetadata {
-    let (op_id, tensor_id) = get_alloc_identity();
     AllocationMetadata {
         surface: get_alloc_surface(),
         pool: get_alloc_pool(),
         bytes,
         lifetime,
-        op_id,
-        tensor_id,
     }
 }
 
@@ -1553,7 +1481,7 @@ pub(crate) fn print_memory_summary() {
     }
     if alloc.external_at_peak() > 0 {
         peak_context_lines.push_str(&format!(
-            "         (external, op/tensor-id identified): {}\n",
+            "         (external, no context): {}\n",
             fmt(alloc.external_at_peak()),
         ));
     }
@@ -1561,8 +1489,8 @@ pub(crate) fn print_memory_summary() {
     let async_note = if super::inner::async_alloc_enabled() {
         "\n         NOTE: NSL_ASYNC_ALLOC=1 — surface bytes include async \
          allocations; the pool (segment) breakdown and BOTH context tables \
-         cover pooled blocks only (async allocations carry op/tensor \
-         identity, not context strings).\n"
+         cover pooled blocks only (async allocations carry no context \
+         string).\n"
     } else {
         ""
     };
@@ -1681,7 +1609,6 @@ mod tests {
         fn free(&self, _ptr: *mut c_void) {
             self.free_count.fetch_add(1, Ordering::Relaxed);
         }
-        fn memset_zero(&self, _ptr: *mut c_void, _size: usize) {}
     }
 
     fn make_alloc() -> CachingAllocator<MockDriver> {
@@ -2165,7 +2092,7 @@ mod tests {
     // ── A1 unified accounting: external (async / direct-device) allocs ────
 
     fn ext_meta(surface: SurfaceTag, bytes: usize, lifetime: AllocationLifetime) -> AllocationMetadata {
-        AllocationMetadata { surface, pool: AllocPool::Transient, bytes, lifetime, op_id: None, tensor_id: None }
+        AllocationMetadata { surface, pool: AllocPool::Transient, bytes, lifetime }
     }
 
     /// External allocations reach the surface counters, allocated_bytes, the
@@ -2251,35 +2178,8 @@ mod tests {
         a.free_block(p);
     }
 
-    /// The identity thread-local snapshots into `current_alloc_metadata`.
-    #[test]
-    fn test_alloc_identity_snapshot() {
-        let _restore = with_default_surface();
-        let _id_restore = IdentityRestore;
-        set_alloc_surface(SurfaceTag::Grads);
-        set_alloc_identity(42, 1234);
-        let m = current_alloc_metadata(256, AllocationLifetime::Async);
-        assert_eq!(m.surface, SurfaceTag::Grads);
-        assert_eq!(m.op_id, Some(42));
-        assert_eq!(m.tensor_id, Some(1234));
-        assert_eq!(m.lifetime, AllocationLifetime::Async);
-        clear_alloc_identity();
-        let m2 = current_alloc_metadata(256, AllocationLifetime::Async);
-        assert_eq!(m2.op_id, None);
-        assert_eq!(m2.tensor_id, None);
-    }
-
-    /// Restore the identity thread-local on scope exit so a failing assert
-    /// can't leak a non-default identity into other tests on this thread.
-    struct IdentityRestore;
-    impl Drop for IdentityRestore {
-        fn drop(&mut self) {
-            clear_alloc_identity();
-        }
-    }
-
-    /// Clear the OOM-context thread-local on scope exit — same hygiene as
-    /// `IdentityRestore`, for the context-table tests below.
+    /// Clear the OOM-context thread-local on scope exit so a failing assert
+    /// can't leak a context into other tests on this thread.
     struct ContextRestore;
     impl Drop for ContextRestore {
         fn drop(&mut self) {

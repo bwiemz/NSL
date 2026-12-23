@@ -2238,6 +2238,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Codebase audit (2026-12): the runtime half. -->
+- **`nsl run --trace-ops` records a trace again, and `nsl debug` reads it.** Nothing started the recorder, so a traced run recorded nothing, wrote no file and never warned.
+  - A traced run now writes `trace.nsltrace` when the program ends, and warns at the first operation whose output is NaN or infinite. What follows is mostly its consequence, so it is not repeated.
+  - `nsl debug trace.nsltrace --find-nan` names the operation (`div`) where it printed a number. `--diff` reports a trace that went NaN where the other did not; it called the two identical.
 <!-- ONNX export (2026-12-22): no file `to_onnx` wrote could be read by another program. -->
 - **`to_onnx` writes files other programs can read, and refuses a model it cannot represent.** `to_onnx(model, x, "m.onnx")` runs the model once on `x` and writes the operations it ran.
   - No exported file could be loaded: three field numbers of the ONNX format were wrong (`node`, `name`, `raw_data`), so ONNX Runtime reported a corrupt file. The only tests read the files back through the same definitions.
@@ -4682,6 +4686,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Removed
 
+<!-- Codebase audit (2026-12): the runtime half. -->
+- **Runtime functions that nothing could call: about 15,700 lines of `nsl-runtime` and 91 rows of the runtime ABI (702 to 611).**
+  - Each was unreachable from all three callers a runtime function has: code the compiler emits, the C API, and the `nsl` binary. Their own unit tests were the only users.
+  - Whole modules: the GPTQ quantizer and the round-to-nearest packer named AWQ, the KV-cache block quantizers, the elastic / fault-tolerance and sharded-data modules, the multimodal and `vmap` functions, the ring-attention simulation, the draft-tree and lookahead decoders, the request scheduler behind a serve block (a serve block answers one sequence at a time, as before), the runtime grammar stepper, and the backward-context slot table.
+  - Also the tape's `Checkpoint` operation, the fused FP8 dequantize kernels, and the allocator's per-allocation op and tensor ids, which nothing set.
+  - No NSL program and no C API symbol changes. A program that asked for one of these by decorator was already refused or warned, and still is; `@context_parallel` with a ring of 2 or more now says ring attention is not implemented instead of pointing at the simulation.
+  - The code is in the history at `968e394`.
 <!-- Base-language audit (2026-12-22): syntax the compiler never supported. -->
 - **Syntax and decorators the compiler never supported are refused in the parser and the checker, and the code behind them is gone.**
   - Why: these were parsed, carried through the AST and partly checked. Most then had no effect, and a few failed later with an unrelated error.

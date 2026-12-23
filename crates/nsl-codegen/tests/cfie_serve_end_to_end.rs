@@ -231,10 +231,8 @@ fn static_with_no_kv_quant_key_builds_a_generate_that_runs() {
     ] {
         assert!(called.contains(sym), "expected a call to {sym}; called: {called:?}");
     }
-    // The old broken path must be gone, and without a draft none of the
-    // speculative FFIs may be emitted.
+    // Without a draft none of the speculative FFIs may be emitted.
     for sym in [
-        "nsl_serve_enqueue",
         "nsl_cfie_bind_draft_model",
         "nsl_cfie_draft_pool_alloc",
         "nsl_cfie_speculative_generate",

@@ -150,16 +150,6 @@ impl BlockAllocator {
 
     // ── Refcount helpers ───────────────────────────────────────────────────────
 
-    /// Increment refcount for CoW branching.
-    pub fn incref(&mut self, id: BlockId) {
-        self.refcounts[id as usize] += 1;
-    }
-
-    /// Get current refcount.
-    pub fn refcount(&self, id: BlockId) -> u32 {
-        self.refcounts[id as usize]
-    }
-
     // ── Pointer accessors ─────────────────────────────────────────────────────
 
     /// Raw pointer to the beginning of the K data for block `id`.

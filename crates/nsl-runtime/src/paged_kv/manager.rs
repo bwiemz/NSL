@@ -155,11 +155,6 @@ impl KvCacheManager {
             .block_ids()
     }
 
-    /// Returns the number of active sequences.
-    pub fn num_sequences(&self) -> usize {
-        self.page_tables.len()
-    }
-
     /// Returns the fraction of blocks currently in use, in `[0.0, 1.0]`.
     ///
     /// Delegates to the underlying [`BlockAllocator::utilization`].
@@ -372,7 +367,7 @@ mod tests {
         // Free the sequence.
         mgr.free_sequence(seq);
         assert_eq!(mgr.utilization(), 0.0, "utilization should return to 0 after freeing");
-        assert_eq!(mgr.num_sequences(), 0);
+        assert_eq!(mgr.page_tables.len(), 0);
     }
 
     #[test]
@@ -381,7 +376,7 @@ mod tests {
 
         let seq_a = mgr.alloc_sequence();
         let seq_b = mgr.alloc_sequence();
-        assert_eq!(mgr.num_sequences(), 2);
+        assert_eq!(mgr.page_tables.len(), 2);
 
         // Append different numbers of tokens to each sequence.
         for _ in 0..3 {
@@ -396,7 +391,7 @@ mod tests {
 
         // Free one; the other should remain unaffected.
         mgr.free_sequence(seq_a);
-        assert_eq!(mgr.num_sequences(), 1);
+        assert_eq!(mgr.page_tables.len(), 1);
         assert_eq!(mgr.seq_token_count(seq_b), 7);
     }
 

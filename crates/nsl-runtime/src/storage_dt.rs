@@ -64,11 +64,6 @@ pub extern "C" fn nsl_set_activation_storage(dtype: i64) {
     }
 }
 
-/// The activation storage `main` declared (`DTYPE_F32` or `DTYPE_BF16`).
-pub fn activation_storage() -> u16 {
-    ACTIVATION_STORAGE.load(Ordering::Relaxed)
-}
-
 /// `main` declared MXFP8 projection GEMMs (`gemm_dtype="mxfp8"`).
 static MXFP8_DECLARED: AtomicBool = AtomicBool::new(false);
 

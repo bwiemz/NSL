@@ -1,40 +1,25 @@
 //! M34 v1 — `@context_parallel` single-node behavior.
 //!
-//! Supersedes `cpdt_part3_v2_22_context_parallel_naive_fallback.rs`. The
-//! v2.22 warning ("M34 in progress; falling through to naive attention")
-//! was a blanket "not implemented" message. M34 v1 splits the behavior by
-//! ring_size to reflect the actual state of the runtime layer:
+//! NSL has no ring attention: a program runs on one device, and the decorator
+//! leaves the forward as plain attention.
 //!
-//! * The runtime `run_ring_attention_full` composer at
-//!   `crates/nsl-runtime/src/context_parallel/attention.rs` is verified
-//!   correct against `naive_attention` on a matrix of shapes and ring
-//!   sizes (2/4/8-way ring, causal + non-causal). Multi-device
-//!   distribution (NCCL send/recv, IPC) is what remains.
-//!
-//! * `ring_size == 1` is a semantic identity — no warning fires. The
-//!   decorator carries planning intent for the CPDT pipeline but doesn't
-//!   change forward semantics on a 1-rank ring.
-//!
-//! * `ring_size >= 2` fires a refined warning that names the actual
-//!   deferral (multi-device distribution) rather than the blanket
-//!   "M34 in progress" v2.22 text.
+//! * `ring_size == 1` asks for exactly that, so no warning fires.
+//! * `ring_size >= 2` warns that nothing is distributed.
 //!
 //! ## What this test verifies
 //!
 //! - Build succeeds for all three fixtures (single ring_size=2,
 //!   ring_size=1 identity, plain no-decorator control).
-//! - `ring_size=2` fires the new "single-device ring math is verified"
+//! - `ring_size=2` fires the "ring attention is not implemented"
 //!   message with `multi-device distribution` in the body.
 //! - `ring_size=1` fires NO `@context_parallel` warning at all
-//!   (semantic identity — new in M34 v1).
+//!   (semantic identity).
 //! - No-decorator control fires no warning (negative control).
 //! - Multi-model composition (two independent `@context_parallel(ring_size=N)`
 //!   decorators on different models) still routes each config to its own
 //!   call site — v2.19 lookup fix + v2.20 helper still in effect.
 //!
-//! Runtime execution correctness is inherited from the runtime crate's
-//! matrix regression test; this test does not link or run the emitted
-//! object.
+//! This test does not link or run the emitted object.
 
 use assert_cmd::prelude::*;
 use predicates::prelude::*;
@@ -137,7 +122,7 @@ fn context_parallel_ring_size_2_emits_multi_device_deferral_warning() {
 
     cmd.assert().success().stderr(
         predicate::str::contains("@context_parallel(ring_size=2)")
-            .and(predicate::str::contains("single-device ring math is verified"))
+            .and(predicate::str::contains("ring attention is not implemented"))
             .and(predicate::str::contains("multi-device distribution"))
             // v2.22's blanket "M34 in progress" text is gone.
             .and(predicate::str::contains("M34 in progress").not()),
@@ -168,7 +153,7 @@ fn context_parallel_ring_size_1_is_identity_no_warning() {
         predicate::str::contains("@context_parallel")
             .not()
             .and(predicate::str::contains("multi-device distribution").not())
-            .and(predicate::str::contains("single-device ring math").not()),
+            .and(predicate::str::contains("ring attention").not()),
     );
     assert!(out.exists());
 }

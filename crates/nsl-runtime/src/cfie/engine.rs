@@ -2951,7 +2951,12 @@ mod tests {
         let _serial = engine_serial_lock();
         reset_engine();
         assert_eq!(crate::cfie::ffi::nsl_cfie_kv_slots_init(2, 8), 0);
-        assert_eq!(crate::cfie::ffi::nsl_cfie_kv_attach_device(0x9000, 4096), 0);
+        kv_slots_global()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .expect("allocator initialized")
+            .attach_device_buffer(0x9000, 4096);
         assert_eq!(nsl_cfie_engine_destroy(), 0);
         {
             let kv = kv_slots_global().lock().unwrap_or_else(|e| e.into_inner());

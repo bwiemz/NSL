@@ -196,7 +196,10 @@ pub fn find_first_divergence(
         }
         let delta_mean = (a[i].out_mean() - b[i].out_mean()).abs();
         let delta_max = (a[i].out_max() - b[i].out_max()).abs();
-        if delta_mean > threshold || delta_max > threshold {
+        // A NaN delta compares false with everything, so a trace that went NaN
+        // where the other did not is told apart by its flag.
+        let nan_differs = (a[i].flags() ^ b[i].flags()) & FLAG_NAN_INF != 0;
+        if nan_differs || delta_mean > threshold || delta_max > threshold {
             return DiffResult::StatsDiverge {
                 op_id: i,
                 delta_mean,
@@ -214,20 +217,19 @@ const OP_NAMES: &[&str] = &[
     "add", "sub", "mul", "div", "matmul", "relu", "sigmoid", "softmax", "sum", "mean",
 ];
 
+/// The name of an op type; "unknown" for one `names` does not list.
+fn op_name<'a>(names: &[&'a str], op_type: u16) -> &'a str {
+    names.get(op_type as usize).copied().unwrap_or("unknown")
+}
+
 /// Export a trace to Chrome Trace Event Format JSON.
 ///
-/// `op_names` maps op_type indices to human-readable names. Op types beyond
-/// the array length are labeled "unknown". NaN/Inf stats are clamped to 0.0
+/// `op_names` maps op_type indices to human-readable names. NaN/Inf stats are clamped to 0.0
 /// for valid JSON output (NaN is not valid in JSON).
 pub fn export_chrome_json(entries: &[TraceEntry], op_names: &[&str]) -> String {
     let mut events = Vec::with_capacity(entries.len());
     for (i, entry) in entries.iter().enumerate() {
-        let op_type = entry.op_type() as usize;
-        let name = if op_type < op_names.len() {
-            op_names[op_type]
-        } else {
-            "unknown"
-        };
+        let name = op_name(op_names, entry.op_type());
         let ts_ns = entry.timestamp_ns();
         let dur_ns = if i + 1 < entries.len() {
             entries[i + 1].timestamp_ns().saturating_sub(ts_ns)
@@ -285,9 +287,9 @@ pub fn run_debug(
         for entry in &entries {
             if entry.flags() & FLAG_NAN_INF != 0 {
                 println!(
-                    "NaN/Inf detected at op #{}: type={}",
+                    "NaN/Inf detected at op #{}: {}",
                     entry.op_id(),
-                    entry.op_type()
+                    op_name(OP_NAMES, entry.op_type())
                 );
                 println!(
                     "  Output: min={}, max={}, mean={}, std={}",
@@ -355,8 +357,8 @@ pub fn run_debug(
         if !entries.is_empty() {
             let first = &entries[0];
             let last = entries.last().unwrap();
-            println!("  First op: id={}, type={}", first.op_id(), first.op_type());
-            println!("  Last op:  id={}, type={}", last.op_id(), last.op_type());
+            println!("  First op: #{} {}", first.op_id(), op_name(OP_NAMES, first.op_type()));
+            println!("  Last op:  #{} {}", last.op_id(), op_name(OP_NAMES, last.op_type()));
         }
     }
 }
@@ -502,6 +504,14 @@ mod tests {
             }
             other => panic!("expected StatsDiverge, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn diff_catches_a_nan_on_one_side_only() {
+        let a = vec![make_entry(0, 1, FLAG_NAN_INF, f32::NAN, f32::NAN)];
+        let b = vec![make_entry(0, 1, 0, 5.0, 2.0)];
+        assert!(matches!(find_first_divergence(&a, &b, 0.5), DiffResult::StatsDiverge { op_id: 0, .. }));
+        assert!(matches!(find_first_divergence(&a, &a, 0.5), DiffResult::Identical));
     }
 
     #[test]

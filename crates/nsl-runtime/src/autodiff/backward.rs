@@ -1478,9 +1478,8 @@ fn region_offsets(shape: &[i64], region: &[(i64, i64)]) -> Vec<usize> {
 /// tensor: the gradient of the tensor before the write (`g` with the
 /// elements of `region` multiplied by `keep`; exactly 0 when `keep` is 0,
 /// as PyTorch's `index_put_` backward fills, so an infinite `g` there does
-/// not turn into NaN) and, when `want_src`, the gradient over `region` as a
-/// flat row-major list.
-fn index_write_backward(g: i64, region: &[(i64, i64)], keep: f64, want_src: bool) -> (i64, Vec<f64>) {
+/// not turn into NaN).
+fn index_write_backward(g: i64, region: &[(i64, i64)], keep: f64) -> i64 {
     let device = NslTensor::from_ptr_ref(g).device;
     let g_host = if device > 0 { nsl_tensor_to_device(g, 0) } else { g };
     // A fresh row-major copy (the clone materializes a strided gradient),
@@ -1491,47 +1490,16 @@ fn index_write_backward(g: i64, region: &[(i64, i64)], keep: f64, want_src: bool
     }
     let t = NslTensor::from_ptr_ref(grad_a);
     let shape: Vec<i64> = (0..t.ndim as usize).map(|i| unsafe { *t.shape.add(i) }).collect();
-    let mut src_vals = Vec::new();
     for off in region_offsets(&shape, region) {
         let v = t.read_scalar_as_f64(off);
-        if want_src {
-            src_vals.push(v);
-        }
         t.write_scalar_from_f64(off, if keep == 0.0 { 0.0 } else { v * keep });
     }
-    let grad_a = if device > 0 {
+    if device > 0 {
         let up = nsl_tensor_to_device(grad_a, device as i64);
         tensor_free(grad_a);
         up
     } else {
         grad_a
-    };
-    (grad_a, src_vals)
-}
-
-/// The gradient of a tensor written into a region by
-/// `nsl_tensor_slice_assign`: the region's gradient `vals` (row-major, the
-/// order the write read the source in) as a tensor of the source's shape,
-/// dtype and device.
-fn index_write_src_grad(vals: Vec<f64>, shape: &[i64], dtype: u16, device: u8) -> i64 {
-    let host = crate::cpu::create_tensor_with_shape_rs_dtype(shape, crate::tensor::DTYPE_F64);
-    let t = NslTensor::from_ptr_ref(host);
-    for (i, v) in vals.into_iter().enumerate() {
-        t.write_scalar_from_f64(i, v);
-    }
-    let typed = if dtype == crate::tensor::DTYPE_F64 {
-        host
-    } else {
-        let c = crate::tensor::precision_cast::convert_untaped(host, dtype);
-        tensor_free(host);
-        c
-    };
-    if device > 0 {
-        let up = nsl_tensor_to_device(typed, device as i64);
-        tensor_free(typed);
-        up
-    } else {
-        typed
     }
 }
 
@@ -2346,23 +2314,16 @@ pub(crate) fn run_backward_core_strict(
                     accumulate_grad(&mut grad_map, *a, grad_a);
                 }
             }
-            TapeOp::IndexWrite { a, out, region, keep, src, src_shape, src_dtype, src_device } => {
+            TapeOp::IndexWrite { a, out, region, keep } => {
                 // `out` is produced by this op alone and every op that read
                 // it ran later in the forward, so its gradient is complete;
                 // nothing looks it up again (a written parameter's gradient
                 // is read under its entry id, below).
                 if let Some(g) = grad_map.remove(out) {
-                    let (grad_a, grad_src) = index_write_backward(g, region, *keep, *src != 0);
+                    let grad_a = index_write_backward(g, region, *keep);
                     tensor_free(g);
                     accumulate_grad(&mut grad_map, *a, grad_a);
-                    if *src != 0 {
-                        let grad_src = index_write_src_grad(grad_src, src_shape, *src_dtype, *src_device);
-                        accumulate_grad(&mut grad_map, *src, grad_src);
-                    }
                 }
-            }
-            TapeOp::Checkpoint { .. } => {
-                // Checkpoint ops handled by rematerialization pass
             }
         }
     }

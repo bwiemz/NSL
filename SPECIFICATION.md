@@ -147,9 +147,7 @@ kernel matmul_naive(A, B, C, M, K, N):
 `quant` blocks implement `int8` and `int4`. A block quantizes each tensor
 field of the model (and of its sub-models) and stores the dequantized f32
 result in a copy of the model; there is no packed inference. `default: awq4`,
-`gptq4` and `gptq8` are refused: the runtime holds a GPTQ routine and a
-per-group round-to-nearest packer named AWQ, and neither is wired to the
-language.
+`gptq4` and `gptq8` are refused: neither method is implemented.
 
 ```python
 quant static qm from m:

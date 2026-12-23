@@ -21,8 +21,7 @@
 //! rather than per iteration.  The Finding 10/14 forward-to-backward
 //! cache halves the per-iteration cost (one cast set per dispatch
 //! instead of two), but the per-loop accumulation hazard remains.
-//! Mitigations: (a) ensure the lowered loop body emits per-iteration
-//! `nsl_tensor_scope_begin`/`scope_end` boundaries; (b) longer term,
+//! Mitigations: (a) free the casts per iteration of the lowered loop; (b) longer term,
 //! a v7 on-device cast kernel + a model-weight-pinned W shadow buffer
 //! lifts the cost out of the loop entirely.
 //!

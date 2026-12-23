@@ -1,8 +1,8 @@
 # nsl-runtime architecture
 
 This is the contributor-level map of `crates/nsl-runtime`. It extends
-`crates/nsl-runtime/ARCHITECTURE.md` (the FFI safety contract and the facade
-table — read that first; nothing there is repeated here) and
+`crates/nsl-runtime/ARCHITECTURE.md` (the FFI safety contract and the module
+map — read that first; nothing there is repeated here) and
 `docs/architecture/compiler-state.md` (the machine-checked inventory of every
 `thread_local!` in the workspace, including the runtime's own). The
 host-facing ABI rules live in `docs/abi/README.md`.
@@ -20,13 +20,12 @@ The crate is the **C-ABI boundary**. Generated code knows nothing about Rust
 types: it calls `extern "C"` functions by symbol name with `i64` handles and
 raw pointers. Measured on the current tree:
 
-- ~134K lines under `src/`, ~17K lines across 71 integration-test files
-  under `tests/`, one criterion bench (`benches/tape.rs`).
-- 813 `extern "C"` entry points (794 `pub extern "C" fn` plus 19
-  `pub unsafe extern "C" fn`), 813 `no_mangle` attributes (810
-  `#[unsafe(no_mangle)]`, 3 legacy `#[no_mangle]`). The count matters because
-  the codegen declares each one in a `RUNTIME_FUNCTIONS*` table and the two
-  sides are tied together only by name — see "Where to add a new X".
+- ~131K lines under `src/`, integration tests under `tests/`, one criterion
+  bench (`benches/tape.rs`).
+- ~700 `#[unsafe(no_mangle)]` `extern "C"` entry points. Compiled code reaches
+  the ones with a row in `nsl-abi`'s table; the rest are the C API and test
+  hooks. The two sides are tied together only by name — see "Where to add a
+  new X".
 
 The one contract every entry point upholds (ownership, nullability,
 lifetimes, layout, sentinel errors, "panics are aborts") is stated in
@@ -164,13 +163,12 @@ compile error when the dtype is known. Two operands of different dtypes are
 never promoted. The checker refuses them when both dtypes are known, and
 `require_same_dtype` refuses them at run time through `fatal::mixed_dtypes`
 (the CPU's old "f32 wins" rule is gone). Typed accessors (`data_f64`,
-`data_f32`, `data_f16_bits`, ...) assert the dtype they read. Kernels that need bf16 or
+`data_f32`, ...) assert the dtype they read. Kernels that need bf16 or
 fp8 storage live behind explicit modes (`src/sr_bf16.rs`, `src/fp8.rs`,
 `src/tensor/precision_cast.rs`) rather than changing the default. FP8 is
 simulated in f32: `nsl_fp8_cast` rounds `x / scale` onto the OCP E4M3 or E5M2
 grid (`fp8::round_to_fp8`: ties to even, subnormals, saturating at the
-format's maximum) and stores the dequantized value; the KV-cache E4M3 bytes
-(`kv_compress::quantize`) are encoded with the same rounding. A program converts
+format's maximum) and stores the dequantized value. A program converts
 explicitly with `.to(f32 | f64 | fp16 | bf16)`, which lowers to
 `nsl_tensor_to_dtype` (`precision_cast.rs`): a converted copy (the source
 itself when the dtype already matches), rounded once to nearest even, and
@@ -348,9 +346,7 @@ the live `TAPE`.
 **How source-AD bypasses the tape.** Under `--source-ad` the codegen
 (`crates/nsl-codegen/src/source_ad.rs`, `wengert.rs`, `wengert_lower.rs`)
 derives the backward at compile time and emits it as ordinary Cranelift code.
-The runtime's role shrinks to: `src/backward_context.rs`
-(`nsl_backward_ctx_new/save/load/free`, a per-grad-block slot table for
-saved-for-backward tensors) and `src/tensor/ad_ops.rs` (the primitive
+The runtime's role shrinks to `src/tensor/ad_ops.rs` (the primitive
 backward steps the lowering calls — comparisons, ternary select, scatter-add,
 log-softmax, inverse RoPE). `nsl_tape_start` is never emitted on that path,
 `is_recording()` stays false, and `maybe_record` is a no-op. The `[tape-ad]`
@@ -516,7 +512,7 @@ tells the emitted epoch loop where to continue. `epochs` is the run total; a
 budget already spent refuses rather than exiting 0 having done nothing.
 
 **ZeRO** (`src/zero.rs`). `ZeROStage` 1/2/3; `nsl_zero_init(stage,
-world_size)`, `nsl_zero_partition[_bytes]` (`partition_params_balanced`),
+world_size)`, `nsl_zero_partition_bytes` (`partition_params_balanced`),
 `nsl_zero_owns_param`, `nsl_zero_reduce_grads`, `nsl_zero_step`,
 `nsl_zero_sync_params`. Stage 3 adds a per-parameter residency table
 (`ParameterResidency`, `nsl_zero3_note_param`, `nsl_zero3_residency`) and the
@@ -559,9 +555,7 @@ so strided per-rank shards stay disjoint and complete.
 `nsl_load_csv`, and `nsl_load_mmap(path, dtype)`, which memory-maps a raw
 little-endian file (`memmap2`) into a borrowed tensor (`owns_data = 0`).
 Token corpora are `DTYPE_U16_TOKEN` streams; the loader's fast path
-(`supports_flat_value_dtype`) is exactly f64, f32 and u16 tokens. `src/data/`
-holds the sharded/GDS/multimodal pipeline pieces (`shards.rs`, `gds.rs`,
-`pipeline.rs`).
+(`supports_flat_value_dtype`) is exactly f64, f32 and u16 tokens.
 
 **Tokenizers.** `src/tokenizer.rs` wraps the Hugging Face `tokenizers` crate
 (byte-level and BPE) behind boxed `TokenizerKind` handles.
@@ -581,15 +575,12 @@ harness was the reader; it is gone, and nothing generated calls these.
 
 ## Serving and interop
 
-**Serving** (`src/serving/`). `scheduler.rs`, `request.rs`, `preemption.rs`
-and `ragged.rs` implement continuous batching; `ffi.rs` exposes
-`nsl_serve_init`, `nsl_serve_enqueue`, `nsl_serve_step`,
-`nsl_serve_record_token`, `nsl_serve_drain_completed`, `nsl_serve_has_work`.
-`src/paged_kv/` (`block_alloc.rs`, `page_table.rs`, `cow.rs`, `manager.rs`)
-is the paged KV cache with copy-on-write block sharing; `src/speculative/`
-(`draft.rs`, `verify.rs`, `tree.rs`, `lookahead.rs`, `ffi.rs`) is speculative
-decoding; `src/kv_compress/`, `src/disaggregated/`, `src/elastic/` are the
-remaining `inference` facade members.
+**Serving** (`src/serving/`) holds only `nsl_serve_init` and
+`nsl_serve_destroy`; generation in a serve block is `src/cfie/`, one sequence
+at a time. `src/paged_kv/` (`block_alloc.rs`, `page_table.rs`, `manager.rs`) is
+the paged KV cache, `src/speculative/` (`verify.rs`, `ffi.rs`) the draft
+verification step, and `src/disaggregated/` the router and worker loops of a
+serve block with more than one prefill or decode worker.
 
 **The stable C API** (`src/c_api/mod.rs`). This is the surface a C/C++/Python
 host uses against a shared library built by `nsl build --shared`:
@@ -724,9 +715,9 @@ byte for byte, so formatting is part of the contract.
 timing under `cuda`, a host `NanoClock` otherwise) feeds `nsl run --monitor`
 and `--profile`; `src/kernel_profiler.rs` and `src/profiling.rs` are the
 older per-kernel and phase timers; `src/muon_prof.rs` (`NSL_MUON_PROF`) is
-the Muon scope profiler; `src/tensor_trace.rs` / `src/trace_diff.rs` record
-and diff tensor-op traces; `src/inspect/` is the `nsl debug` inspection
-surface.
+the Muon scope profiler; `src/tensor_trace.rs` records the
+tensor-op trace of `nsl run --trace-ops`, which `nsl debug` reads and
+diffs; `src/inspect/` writes the `@inspect` dumps.
 
 **Health.** `src/health/` (`collector.rs`, `ffi.rs`) accumulates loss EMA,
 slope, gradient norm and NaN/Inf window counts through
@@ -849,7 +840,7 @@ the same handle (the export entry points now take shared references).
 Everything else was test-side:
 tests holding a handle across a call, an unaligned test buffer for
 `ShmHeader`, stack tensors handed out through `&T` rather than `&mut T`.
-Three `tensor::activation` / `flash_attention` / `context_parallel` tests
+Three `tensor::activation` / `flash_attention` tests
 assert bit-exact float results and fail under Miri's deliberately
 perturbed float operations; those are not findings.
 `tensor::alias_tests` is the standing gate that came out of it: one

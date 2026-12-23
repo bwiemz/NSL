@@ -164,13 +164,6 @@ pub extern "C" fn nsl_qtensor_free(ptr: i64) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nsl_qtensor_addref(ptr: i64) {
-    if ptr == 0 { return; }
-    let qt = QuantizedTensor::from_ptr(ptr);
-    qt.refcount.fetch_add(1, Ordering::SeqCst);
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn nsl_qtensor_release(ptr: i64) {
     if ptr == 0 { return; }
     let qt = QuantizedTensor::from_ptr(ptr);
@@ -281,9 +274,8 @@ fn dequantize_val(q: u8, scale: f32, zp: u8) -> f64 {
 
 /// The elements of a tensor in logical (row-major) order, read on the host.
 ///
-/// Every quantizer entry point (`nsl_qtensor_quantize`, `nsl_awq_quantize`,
-/// `nsl_gptq_quantize`, ...) sees its weight through this and nothing else,
-/// because each of them used to get the same two things wrong:
+/// `nsl_qtensor_quantize` sees its weight through this and nothing else,
+/// because it used to get two things wrong:
 ///
 /// - **A strided view was read in storage order.** `w.transpose(0, 1)` shares
 ///   its parent's buffer and differs only in strides, so reading elements

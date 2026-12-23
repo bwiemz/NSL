@@ -4,8 +4,7 @@
 //! the `stage_for_host_read` guard, a GPU-resident tensor here dereferenced a
 //! CUDA device pointer on the CPU — a segfault, not a wrong answer. The live
 //! path: tape-AD backward for `TapeOp::Fp8MatMul` hands GPU gradients
-//! straight into `calibrate_gradient_scale` and `nsl_fp8_cast`
-//! (`autodiff/backward.rs`), so `@fp8_compute` + `--tape-ad` + GPU crashed at
+//! straight into `nsl_fp8_cast` (`autodiff/backward.rs`), so `@fp8_compute` + `--tape-ad` + GPU crashed at
 //! the first backward step. Source AD refuses `@fp8_compute` and points at
 //! tape AD, which made this the only path — and it didn't survive.
 //!
@@ -19,13 +18,11 @@
 #![cfg(feature = "cuda")]
 
 use nsl_runtime::fp8::{
-    fp8_matmul_e5m2_backward, nsl_fp8_cast, nsl_fp8_compute_scale, nsl_fp8_gradient_scale,
-    nsl_fp8_matmul_training, nsl_mxfp8_quantize, nsl_nvfp4_quantize, FP8_FORMAT_E4M3,
-    FP8_FORMAT_E5M2,
+    nsl_fp8_cast, nsl_fp8_matmul_training, FP8_FORMAT_E4M3,
 };
 use nsl_runtime::list::{nsl_list_free, nsl_list_get, nsl_list_new, nsl_list_push};
 use nsl_runtime::tensor::{
-    nsl_tensor_data_ptr, nsl_tensor_free, nsl_tensor_transpose, nsl_tensor_zeros_on,
+    nsl_tensor_data_ptr, nsl_tensor_free, nsl_tensor_zeros_on,
 };
 use nsl_runtime::{nsl_cuda_init, nsl_test_cuda_d2h, nsl_test_cuda_h2d};
 
@@ -142,92 +139,6 @@ fn fp8_cast_of_a_gpu_tensor_matches_the_cpu_run() {
     nsl_tensor_free(cpu);
 }
 
-/// The scalar probes (`nsl_fp8_compute_scale`, `nsl_fp8_gradient_scale`)
-/// on GPU tensors: no segfault, exact agreement with the CPU run.
-#[test]
-#[ignore = "requires CUDA GPU"]
-fn fp8_scale_probes_of_gpu_tensors_match_the_cpu_run() {
-    pin_full_f32();
-    if !cuda_available() {
-        return;
-    }
-    let vals = det_seq(52, 33);
-    let gpu = gpu_tensor(&vals, &[33]);
-    let cpu = cpu_tensor(&vals, &[33]);
-
-    // Not bit-equal by contract: the D2H staging copy follows the runtime
-    // dtype convention (CPU=f64), so the staged arm computes amax/fp8_max in
-    // f64 while the native-f32 CPU arm rounds the division in f32. Same
-    // values in, difference bounded by one ulp of the f32 division.
-    let s_gpu = nsl_fp8_compute_scale(gpu, FP8_FORMAT_E5M2);
-    let s_cpu = nsl_fp8_compute_scale(cpu, FP8_FORMAT_E5M2);
-    assert!(
-        (s_gpu - s_cpu).abs() <= s_cpu.abs() * 1e-6,
-        "compute_scale diverged between devices beyond f32 rounding: {s_gpu} vs {s_cpu}"
-    );
-    assert_eq!(
-        nsl_fp8_gradient_scale(gpu),
-        nsl_fp8_gradient_scale(cpu),
-        "gradient_scale diverged between devices"
-    );
-
-    nsl_tensor_free(gpu);
-    nsl_tensor_free(cpu);
-}
-
-/// `fp8_matmul_e5m2_backward` with GPU operands, one of them a zero-copy
-/// transposed view — the exact call shape the tape backward produces
-/// (`tensor_transpose(saved_b)` fed straight in). Pre-fix this was the
-/// segfault site; the view half is the wrong-gradient hazard.
-#[test]
-#[ignore = "requires CUDA GPU"]
-fn fp8_e5m2_backward_with_gpu_view_operands_matches_the_cpu_run() {
-    pin_full_f32();
-    if !cuda_available() {
-        return;
-    }
-    let (m, k, n) = (3usize, 4usize, 5usize);
-    let g_vals = det_seq(53, m * n);
-    let b_vals = det_seq(54, k * n); // B is [k,n]; backward multiplies by B^T
-
-    let g_gpu = gpu_tensor(&g_vals, &[m as i64, n as i64]);
-    let b_gpu = gpu_tensor(&b_vals, &[k as i64, n as i64]);
-    let g_cpu = cpu_tensor(&g_vals, &[m as i64, n as i64]);
-    let b_cpu = cpu_tensor(&b_vals, &[k as i64, n as i64]);
-
-    let scale_g = nsl_fp8_gradient_scale(g_cpu) as f32;
-    let scale_b = nsl_fp8_gradient_scale(b_cpu) as f32;
-
-    let bt_gpu = nsl_tensor_transpose(b_gpu, 0, 1); // zero-copy [n,k] view
-    let bt_cpu = nsl_tensor_transpose(b_cpu, 0, 1);
-
-    let out_gpu = fp8_matmul_e5m2_backward(g_gpu, bt_gpu, scale_g, scale_b);
-    let out_cpu = fp8_matmul_e5m2_backward(g_cpu, bt_cpu, scale_g, scale_b);
-
-    let got = read_gpu(out_gpu, m * k);
-    let expect = read_cpu(out_cpu, m * k);
-    assert_all_finite("E5M2 backward, GPU run", &got);
-    assert_all_finite("E5M2 backward, CPU run", &expect);
-    let max_diff = got
-        .iter()
-        .zip(expect.iter())
-        .map(|(x, y)| (x - y).abs())
-        .fold(0.0f32, f32::max);
-    assert!(
-        max_diff < 1e-4,
-        "E5M2 backward diverged between devices (max_abs_diff={max_diff:.3e})"
-    );
-
-    nsl_tensor_free(out_gpu);
-    nsl_tensor_free(out_cpu);
-    nsl_tensor_free(bt_gpu);
-    nsl_tensor_free(bt_cpu);
-    nsl_tensor_free(g_gpu);
-    nsl_tensor_free(b_gpu);
-    nsl_tensor_free(g_cpu);
-    nsl_tensor_free(b_cpu);
-}
-
 /// The full production path: `nsl_fp8_matmul_training` on GPU tensors under
 /// tape recording, then `nsl_tape_backward`. This is the exact sequence that
 /// segfaulted (backward reaches `calibrate_gradient_scale(g)` with a GPU
@@ -300,36 +211,3 @@ fn tape_fp8_training_backward_on_gpu_matches_the_cpu_run() {
     }
 }
 
-/// The block quantizers on GPU tensors: no segfault, device round-trip,
-/// values bit-identical to the CPU run.
-#[test]
-#[ignore = "requires CUDA GPU"]
-fn block_quantizers_on_gpu_tensors_match_the_cpu_run() {
-    pin_full_f32();
-    if !cuda_available() {
-        return;
-    }
-    let vals = det_seq(57, 64);
-    let gpu = gpu_tensor(&vals, &[64]);
-    let cpu = cpu_tensor(&vals, &[64]);
-
-    let mx_gpu = nsl_mxfp8_quantize(gpu, 32, FP8_FORMAT_E4M3);
-    let mx_cpu = nsl_mxfp8_quantize(cpu, 32, FP8_FORMAT_E4M3);
-    assert_eq!(
-        read_gpu(mx_gpu, 64),
-        read_cpu(mx_cpu, 64),
-        "mxfp8 diverged between devices"
-    );
-
-    let nv_gpu = nsl_nvfp4_quantize(gpu, 64, 1);
-    let nv_cpu = nsl_nvfp4_quantize(cpu, 64, 1);
-    assert_eq!(
-        read_gpu(nv_gpu, 64),
-        read_cpu(nv_cpu, 64),
-        "nvfp4 diverged between devices"
-    );
-
-    for t in [mx_gpu, mx_cpu, nv_gpu, nv_cpu, gpu, cpu] {
-        nsl_tensor_free(t);
-    }
-}
