@@ -13,8 +13,12 @@ pub fn module_prefix(path: &Path, base_dir: &Path) -> String {
             .replace(['/', '\\'], "_");
     }
 
-    // Try stdlib roots
+    // Try stdlib roots, as the resolver canonicalized the path: the prefix
+    // of a standard-library module must not depend on how its root is
+    // written (`NSL_STDLIB_PATH=../stdlib`), since the compiler looks some
+    // of its functions up by it (`nsl_optim_schedulers__constant_lr`).
     for root in crate::resolver::stdlib_roots() {
+        let root = root.canonicalize().unwrap_or(root);
         if let Ok(rel) = path.strip_prefix(&root) {
             return rel
                 .with_extension("")

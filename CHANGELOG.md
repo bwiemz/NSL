@@ -2238,6 +2238,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Codebase audit (2026-12): one meaning per name across the modules of a program. -->
+- **Two modules of a program can define the same name, and each gets its own definition.** The compiler looked functions, models, structs and enums up by bare name across the whole program.
+  - A model of your own named like one in an imported file stopped the build. The common case: your own `MLP` beside `from nsl.nn.layers import Linear`, whose file has an `MLP(in, hidden, out)`. Two library modules' `Scale` models did not link.
+  - When the two definitions took the same parameters, the program silently used the wrong one: another module's function or struct layout, and under `--source-ad` the wrong method's gradient (a loss that went to infinity). A function of the user's named `mse_loss` or `relu` was differentiated as the builtin, and one named `constant_lr` replaced the learning-rate schedule.
+  - `from m import f as g` was accepted and `g` was then undefined. It now works.
+  - The loader renames before type checking: all but one definition of a shared name become `<module prefix>__<name>`, along with every reference. The entry module keeps its names. Errors print names as written, and an `@export` function keeps its C name.
+  - `crates/nsl-cli/tests/module_names_gate.rs` covers each case. Six of its eight tests fail on the previous compiler.
+
 <!-- Daily audit (2026-12-23): ints and floats mixed inside containers. -->
 - **An int and a float mixed inside a tuple or a nested literal no longer print as other numbers.** A slot holds a float by its bits, and these cases read one type as the other with no error:
   - `let p: (float, int) = (1, 2)`, and the same tuple as an argument or a returned value: each element is now stored as the tuple's type says.
