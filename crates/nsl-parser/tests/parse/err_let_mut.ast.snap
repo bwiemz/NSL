@@ -2,11 +2,9 @@
 source: crates/nsl-parser/tests/goldens.rs
 input_file: crates/nsl-parser/tests/parse/err_let_mut.nsl
 ---
-diagnostics: 2
-  parse error: expected pattern, found Mut
-    --> 2:5-2:8 expected pattern
-  parse error: expected newline or end of statement, found identifier
-    --> 2:9-2:16 here
+diagnostics: 1
+  parse error: `let` variables are mutable already
+    --> 2:5-2:8 remove `mut`
 
 ast:
 Module {
@@ -15,13 +13,18 @@ Module {
             kind: VarDecl {
                 is_const: false,
                 pattern: Pattern {
-                    kind: Wildcard,
-                    span: 2:5-2:8,
+                    kind: Ident(`counter`),
+                    span: 2:9-2:16,
                 },
                 type_ann: None,
-                value: None,
+                value: Some(
+                    Expr {
+                        kind: IntLiteral(0),
+                        span: 2:19-2:20,
+                    },
+                ),
             },
-            span: 2:1-2:8,
+            span: 2:1-2:20,
         },
         Stmt {
             kind: Assign {

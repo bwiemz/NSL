@@ -4664,6 +4664,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Removed
 
+<!-- Base-language audit (2026-12-22): syntax the compiler never supported. -->
+- **Syntax and decorators the compiler never supported are refused in the parser and the checker, and the code behind them is gone.**
+  - Why: these were parsed, carried through the AST and partly checked. Most then had no effect, and a few failed later with an unrelated error.
+  - Removed syntax:
+    - type parameters. `fn id<T>` failed with "undefined type `T`". `struct Box<T>` worked for an int; a float stopped the code generator and a string printed as an address. `Box<int>` as an annotation never matched a `Box`;
+    - `trait`, `pub` and `priv`, which had no effect;
+    - union types `A | B`, which no value was assignable to, and struct patterns `let {x, y} = p`, which bound nothing;
+    - `async fn`, `await` and `yield`. A call to an `async fn` ran to completion like any other call, and the other two never compiled;
+    - `tokenizer` blocks. They were parsed, checked and dropped. `nsl.tokenize.tokenizer` and `bpe_train` are the tokenizer API, and `spec/07-tokenization.nsl.md` now documents those;
+    - a name on a `train` or `distill` block, which was dropped without a word.
+  - Refused decorators: `@fuse_graph`, `@no_fuse`, `@no_trace`, `@trace_breakpoint`, `@shape_assert`, `@perf_budget`, `@target`, `@shared`, `@shard`, `@grammar`, `@multimodal`. Generated code is the same without them, so removing the line is enough.
+  - Block words (`model`, `train`, `kernel`, `dataset`, `serve` and the rest) are ordinary names outside a block header, and any keyword can follow a dot. `pass` is accepted as an empty body.
+  - Two type annotations that were accepted and meant something else:
+    - a misspelled dtype, as in `Tensor<[2], flaot>`, is an error. It matched every dtype, so the dtype checks were off for that tensor;
+    - `_` in a shape matches any size. It was read as a size named `_`, so `Tensor<[_, _], f32>` refused a 2x3 tensor.
+  - The lexer reads the source as bytes instead of building a list of characters first, and the parser does not clone tokens. Over the stdlib, examples and models, lexing went from 123 to 131 MiB/s (+6%) and parsing from 22.1 to 26.9 million tokens/s (+21%), medians of five interleaved rounds.
+  - The lexer, parser and AST are 5,008 lines, down from 7,877.
+  - All 492 `.nsl` files in the repository were checked by the old and the new compiler. Eight are newly refused: seven examples and a fuzz seed, each written to show a removed construct. Seven fixtures that use `pass` are newly accepted. No model, recipe or stdlib file changes.
 <!-- Codebase audit (2026-12-22): kernel variants and BitNet code no compiled program could reach. -->
 - **The CSHA pipelined kernels (Tier B.1 forward, Tier B.2 backward) and the BitNet code are gone. No compiled program could use either.** Everything is preserved at commit `968e394`.
   - CSHA Tier B.1 and B.2 were selected at fusion level 2 or higher. The compiler builds training kernels at level 1 only, because the Tier B.1 forward saves no activations for the backward. Removed: both emitters, their runtime pre-pass and launch paths, their shared-memory layouts, and their tests.

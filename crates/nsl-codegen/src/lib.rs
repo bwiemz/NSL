@@ -141,7 +141,6 @@ pub mod moe;
 pub mod moe_hf_pack;
 pub mod param_roles;
 pub mod pipeline;
-pub mod tensor_parallel;
 
 // --- Cost model, fusion & analysis ---------------------------------------
 pub mod autotune;

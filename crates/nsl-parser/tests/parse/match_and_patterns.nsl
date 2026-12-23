@@ -20,8 +20,6 @@ match score:
         print(x)
     case [first, *rest]:
         print(first)
-    case {x, y: (p, q), ..others}:
-        print(x * p * q)
     case Shape.Rect(w, h):
         print(w * h)
     case -1:

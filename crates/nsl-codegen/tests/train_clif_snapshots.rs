@@ -381,10 +381,9 @@ fn no_two_entries_produce_the_same_clif() {
 /// `TypeRegistry::struct_layouts`, so its iteration order is their
 /// declaration order (`FuncId`, hence every `fn0 = u0:N` reference and the
 /// object's symbol order) and their definition order (the `function u0:N`
-/// header). While that map was a `HashMap`, six builds of
-/// `examples/m5_generic_instantiation_check.nsl` (four structs) gave five
-/// distinct object files (bugs.md 2026-09-02); it is a `BTreeMap` now, and
-/// the order is the name order.
+/// header). While that map was a `HashMap`, six builds of a program with
+/// four structs gave five distinct object files (bugs.md 2026-09-02); it is
+/// a `BTreeMap` now, and the order is the name order.
 ///
 /// Six structs declared out of name order: a walk in source order or in
 /// hash order (719 permutations of 720) fails on the first compile, so the

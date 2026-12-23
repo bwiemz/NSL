@@ -237,16 +237,6 @@ fn collect_pattern_syms(pattern: &nsl_ast::pattern::Pattern, out: &mut HashSet<S
                 collect_pattern_syms(p, out);
             }
         }
-        PatternKind::Struct { fields, .. } => {
-            for f in fields {
-                if let Some(p) = &f.pattern {
-                    collect_pattern_syms(p, out);
-                }
-            }
-        }
-        PatternKind::Guarded { pattern, .. } | PatternKind::Typed { pattern, .. } => {
-            collect_pattern_syms(pattern, out);
-        }
         PatternKind::Literal(_) | PatternKind::Wildcard | PatternKind::Rest(None) => {}
     }
 }

@@ -53,10 +53,10 @@ fn count_stmt(counts: &mut HashMap<Symbol, u32>, stmt: &Stmt) {
             count_expr(counts, value);
         }
         StmtKind::Expr(expr) => count_expr(counts, expr),
-        StmtKind::Return(Some(expr)) | StmtKind::Yield(Some(expr)) => {
+        StmtKind::Return(Some(expr)) => {
             count_expr(counts, expr);
         }
-        StmtKind::Return(None) | StmtKind::Yield(None) => {}
+        StmtKind::Return(None) => {}
         StmtKind::If {
             condition,
             then_block,
@@ -101,8 +101,7 @@ fn count_stmt(counts: &mut HashMap<Symbol, u32>, stmt: &Stmt) {
         StmtKind::FnDef(_)
         | StmtKind::ModelDef(_)
         | StmtKind::StructDef(_)
-        | StmtKind::EnumDef(_)
-        | StmtKind::TraitDef(_) => {}
+        | StmtKind::EnumDef(_) => {}
         // Skip imports
         StmtKind::Import(_) | StmtKind::FromImport(_) => {}
         // Decorated: count uses in the inner statement
@@ -234,18 +233,7 @@ fn count_expr(counts: &mut HashMap<Symbol, u32>, expr: &Expr) {
                 count_expr(counts, e);
             }
         }
-        ExprKind::Paren(e) | ExprKind::Await(e) => count_expr(counts, e),
-        ExprKind::MatchExpr { subject, arms } => {
-            count_expr(counts, subject);
-            for arm in arms {
-                if let Some(guard) = &arm.guard {
-                    count_expr(counts, guard);
-                }
-                for stmt in &arm.body.stmts {
-                    count_stmt(counts, stmt);
-                }
-            }
-        }
+        ExprKind::Paren(e) => count_expr(counts, e),
         ExprKind::Error => {}
     }
 }

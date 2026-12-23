@@ -466,77 +466,6 @@ impl Compiler<'_> {
                         self.free_tensor_temporaries(builder, state, Some(tuple_val));
                         self.free_linear_consumes(builder, state, Some(tuple_val));
                     }
-                    PatternKind::Struct { fields, .. } => {
-                        // Top-level struct destructuring: let { x, y } = expr
-                        let struct_val = if let Some(expr) = value {
-                            self.compile_expr(builder, state, expr)?
-                        } else {
-                            return Err(CodegenError::new("struct destructuring requires a value"));
-                        };
-                        let struct_ty = value.as_ref().map(|expr| self.node_type(expr.id).clone());
-                        for field in fields {
-                            let field_name = self.resolve_sym(field.name).to_string();
-                            if !self.string_pool.contains_key(field_name.as_str()) {
-                                self.intern_string(&field_name)?;
-                            }
-                            let key_str = self.compile_string_literal(builder, &field_name)?;
-                            let field_ty =
-                                self.destructure_field_type(struct_ty.as_ref(), field.name);
-                            let mut field_val = self.compile_call_by_name(
-                                builder,
-                                "nsl_dict_get_str",
-                                &[struct_val, key_str],
-                            )?;
-                            if field_ty.as_ref().map(|ty| ty.is_tensor()).unwrap_or(false) {
-                                field_val = self.compile_call_by_name(
-                                    builder,
-                                    "nsl_tensor_clone",
-                                    &[field_val],
-                                )?;
-                            }
-                            if let Some(ref pat) = field.pattern {
-                                match &pat.kind {
-                                    PatternKind::Ident(sym) => {
-                                        let var = builder.declare_var(cl_types::I64);
-                                        builder.def_var(var, field_val);
-                                        state.variables.insert(*sym, (var, cl_types::I64));
-                                        if let Some(field_ty) = field_ty.clone() {
-                                            state.variable_types.insert(*sym, field_ty);
-                                        }
-                                    }
-                                    PatternKind::Tuple(nested) | PatternKind::List(nested) => {
-                                        self.compile_destructure_patterns(
-                                            builder,
-                                            state,
-                                            nested,
-                                            field_val,
-                                            field_ty.as_ref(),
-                                        )?;
-                                    }
-                                    PatternKind::Wildcard => {}
-                                    _ => {
-                                        return Err(CodegenError::new(format!(
-                                            "unsupported pattern in struct field '{}'",
-                                            field_name
-                                        )));
-                                    }
-                                }
-                            } else {
-                                let var = builder.declare_var(cl_types::I64);
-                                builder.def_var(var, field_val);
-                                state.variables.insert(field.name, (var, cl_types::I64));
-                                if let Some(field_ty) = field_ty {
-                                    state.variable_types.insert(field.name, field_ty);
-                                }
-                            }
-                        }
-                        // Review F2 on 67b9ba13 — same statement-end drain as
-                        // the tuple/list destructure arm above; the bound
-                        // field values are clones (never listed) and the
-                        // struct value itself is kept defensively.
-                        self.free_tensor_temporaries(builder, state, Some(struct_val));
-                        self.free_linear_consumes(builder, state, Some(struct_val));
-                    }
                     _ => {
                         return Err(CodegenError::new(
                             "only ident, tuple, list, and struct patterns supported",
@@ -827,11 +756,9 @@ impl Compiler<'_> {
             StmtKind::StructDef(_)
             | StmtKind::ModelDef(_)
             | StmtKind::EnumDef(_)
-            | StmtKind::TraitDef(_)
             | StmtKind::Import(_)
             | StmtKind::FromImport(_)
-            | StmtKind::DatasetDef(_)
-            | StmtKind::TokenizerDef(_) => {}
+            | StmtKind::DatasetDef(_) => {}
 
             StmtKind::DatatypeDef(_) => {
                 // M23: custom datatype codegen — implemented in Task 9
@@ -1003,12 +930,6 @@ impl Compiler<'_> {
                         }
                     }
                 }
-            }
-
-            _ => {
-                return Err(CodegenError::new(
-                    "unsupported statement in M3 codegen".to_string(),
-                ));
             }
         }
         Ok(())
@@ -2272,7 +2193,7 @@ impl Compiler<'_> {
                 }
                 self.walk_expr_model_touch(v, model_sym, acc)
             }
-            S::Expr(e) | S::Return(Some(e)) | S::Yield(Some(e)) => {
+            S::Expr(e) | S::Return(Some(e)) => {
                 self.walk_expr_model_touch(e, model_sym, acc)
             }
             S::If {
@@ -2422,7 +2343,7 @@ impl Compiler<'_> {
                 self.walk_expr_model_touch(left, model_sym, acc);
                 self.walk_expr_model_touch(right, model_sym, acc);
             }
-            E::UnaryOp { operand, .. } | E::Paren(operand) | E::Await(operand) => {
+            E::UnaryOp { operand, .. } | E::Paren(operand) => {
                 self.walk_expr_model_touch(operand, model_sym, acc)
             }
             E::Pipe { left, right } => {

@@ -1,288 +1,232 @@
+use nsl_ast::block::GradBlock;
 use nsl_ast::decl::Decorator;
+use nsl_ast::expr::{Expr, ExprKind, MatchArm};
 use nsl_ast::operator::AssignOp;
+use nsl_ast::pattern::Pattern;
 use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_ast::Span;
 use nsl_lexer::TokenKind;
 
 use crate::expr::{parse_args, parse_expr};
 use crate::parser::Parser;
+use crate::{block, decl};
 
 /// Parse a single statement.
 ///
 /// Every statement — top-level, in a block, in a `train:`/`distill:` body,
-/// in a `datatype` method, behind `pub`/`priv` — comes through here, so
-/// this is where statement nesting is counted; `parse_block` counts the
-/// blocks between statements, and the two together bound every
-/// statement-level recursion.
+/// in a `datatype` method — comes through here, so this is where statement
+/// nesting is counted; `Parser::block` counts the blocks between statements,
+/// and the two together bound every statement-level recursion.
 pub fn parse_stmt(p: &mut Parser) -> Stmt {
     if !p.enter_nesting("statement") {
         let span = p.current_span();
-        return Stmt {
-            kind: StmtKind::Expr(nsl_ast::expr::Expr {
-                kind: nsl_ast::expr::ExprKind::Error,
-                span,
-                id: p.next_node_id(),
-            }),
-            span,
-            id: p.next_node_id(),
-        };
+        return p.stmt(StmtKind::Expr(p.expr(ExprKind::Error, span)), span);
     }
-    let stmt = parse_stmt_nested(p);
+    let start = p.current_span();
+    let (kind, is_line) = parse_stmt_kind(p);
+    let span = match &kind {
+        StmtKind::Decorated { stmt, .. } => start.merge(stmt.span),
+        _ => p.since(start),
+    };
+    let stmt = p.stmt(kind, span);
+    if is_line {
+        p.expect_end_of_stmt();
+    }
     p.leave_nesting();
     stmt
 }
 
-fn parse_stmt_nested(p: &mut Parser) -> Stmt {
-    // Handle decorators
-    if p.at(&TokenKind::At) {
-        return parse_decorated_stmt(p);
-    }
-
-    p.skip_newlines();
-
+/// A statement, and whether it is one line rather than a header and a body:
+/// a line must be followed by the end of the line.
+fn parse_stmt_kind(p: &mut Parser) -> (StmtKind, bool) {
+    let block = |kind| (kind, false);
+    let line = |kind| (kind, true);
     match p.peek() {
+        TokenKind::At => {
+            let decorators = parse_decorators(p);
+            let stmt = Box::new(parse_stmt(p));
+            block(StmtKind::Decorated { decorators, stmt })
+        }
         TokenKind::Let | TokenKind::Const => parse_var_decl(p),
-        TokenKind::Fn | TokenKind::Async => crate::decl::parse_fn_def_stmt(p),
-        TokenKind::Model => crate::decl::parse_model_def_stmt(p),
-        TokenKind::Agent => refuse_removed_agent_block(p),
-        TokenKind::Struct => crate::decl::parse_struct_def_stmt(p),
-        TokenKind::Enum => crate::decl::parse_enum_def_stmt(p),
-        TokenKind::Trait => crate::decl::parse_trait_def_stmt(p),
-        TokenKind::If => parse_if_stmt(p),
-        TokenKind::For => parse_for_stmt(p),
-        TokenKind::While => parse_while_stmt(p),
-        TokenKind::Match => parse_match_stmt(p),
-        TokenKind::Return => parse_return_stmt(p),
-        TokenKind::Break => parse_break_stmt(p),
-        TokenKind::Continue => parse_continue_stmt(p),
-        TokenKind::Yield => parse_yield_stmt(p),
-        TokenKind::Import => crate::decl::parse_import_stmt(p),
-        TokenKind::From => crate::decl::parse_from_import_stmt(p),
-        TokenKind::Train => crate::block::parse_train_block_stmt(p),
-        TokenKind::Distill => crate::block::parse_distill_block_stmt(p),
-        TokenKind::Grad => crate::block::parse_grad_block_stmt(p),
-        TokenKind::Quant => crate::block::parse_quant_block_stmt(p),
-        TokenKind::Kernel => crate::block::parse_kernel_def_stmt(p),
-        TokenKind::Tokenizer => crate::block::parse_tokenizer_def_stmt(p),
-        TokenKind::Dataset => crate::block::parse_dataset_def_stmt(p),
-        TokenKind::Datatype => crate::block::parse_datatype_def_stmt(p),
-        TokenKind::Serve => crate::block::parse_serve_block_stmt(p),
-        TokenKind::Pub | TokenKind::Priv => parse_visibility_prefixed(p),
-        _ => parse_expr_or_assign(p),
+        TokenKind::Fn => block(StmtKind::FnDef(decl::parse_fn_def(p))),
+        TokenKind::Struct => block(decl::parse_struct_def(p)),
+        TokenKind::Enum => block(decl::parse_enum_def(p)),
+        TokenKind::If => block(parse_if(p)),
+        TokenKind::For => block(parse_for(p)),
+        TokenKind::While => block(parse_while(p)),
+        TokenKind::Match => block(parse_match(p)),
+        TokenKind::Import => line(decl::parse_import(p)),
+        TokenKind::From => line(decl::parse_from_import(p)),
+        TokenKind::Return => {
+            p.advance();
+            line(StmtKind::Return((!p.at_line_end()).then(|| parse_expr(p))))
+        }
+        TokenKind::Break => {
+            p.advance();
+            line(StmtKind::Break)
+        }
+        TokenKind::Continue => {
+            p.advance();
+            line(StmtKind::Continue)
+        }
+        // An empty statement. A bare name does nothing either, so this
+        // takes no meaning from a variable called `pass`.
+        TokenKind::Ident(_) if p.word() == "pass" && p.is_last_on_line() => {
+            let span = p.advance().span;
+            line(StmtKind::Expr(p.expr(ExprKind::NoneLiteral, span)))
+        }
+        TokenKind::Ident(_) => match parse_word_stmt(p) {
+            Some(kind) => block(kind),
+            None => line(parse_expr_or_assign(p)),
+        },
+        _ => line(parse_expr_or_assign(p)),
     }
 }
 
-/// The refusal an `agent` block gets. The agents subsystem (M56) was removed
-/// in the Phase 0.6 scope freeze, but `agent` stays a reserved keyword: an old
-/// program that still declares an agent fails here, with a message that says
-/// why, instead of reparsing `agent Name:` as an identifier expression and
-/// getting a syntax error that does not.
-const AGENT_REMOVED: &str = "`agent` blocks were removed with the agents subsystem (M56) in the \
-     Phase 0.6 scope freeze; the code is preserved at tag \
-     `attic/scope-freeze-2026-10`. Remove the block";
+/// A statement headed by a word that is a keyword only there: `model Net:`,
+/// `train(...):`. `None` when the word is a name after all.
+fn parse_word_stmt(p: &mut Parser) -> Option<StmtKind> {
+    // `word Name` is never an expression, and neither is `word:`.
+    let before_name = matches!(p.peek_at(1), TokenKind::Ident(_));
+    let named = before_name || matches!(p.peek_at(1), TokenKind::Colon);
+    let parse: fn(&mut Parser) -> StmtKind = match p.word() {
+        "model" if named => decl::parse_model_def,
+        "kernel" if named => block::parse_kernel_def,
+        "quant" if named => block::parse_quant_block,
+        "dataset" if named => block::parse_dataset_def,
+        "datatype" if named => block::parse_datatype_def,
+        "serve" if named => block::parse_serve_block,
+        "train" if before_name || p.at_block_header() => block::parse_train_block,
+        "distill" if before_name || p.at_block_header() => block::parse_distill_block,
+        "grad" if p.at_block_header() => |p| parse_grad_block(p, p.current_span(), None),
+        word => {
+            let reason = removed_word(word)?;
+            let next = p.peek_at(1);
+            if !named && next.keyword().is_none() && crate::expr::literal(next).is_none() {
+                return None;
+            }
+            let word = word.to_string();
+            return Some(refuse_removed_word(p, &word, reason));
+        }
+    };
+    Some(parse(p))
+}
 
-fn refuse_removed_agent_block(p: &mut Parser) -> Stmt {
-    let keyword = p.current_span();
-    p.diagnostics.push(
-        nsl_errors::Diagnostic::error(AGENT_REMOVED)
-            .with_label(keyword, "`agent` is reserved but no longer declares anything"),
-    );
+/// Why a statement that starts with `word` is refused. These were keywords,
+/// and a program that still uses one gets the reason rather than the syntax
+/// error that an unknown name followed by another would give.
+fn removed_word(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "agent" => {
+            "`agent` blocks were removed with the agents subsystem (M56) in the \
+             Phase 0.6 scope freeze; the code is preserved at tag \
+             `attic/scope-freeze-2026-10`. Remove the block"
+        }
+        "tokenizer" => {
+            "`tokenizer` blocks were removed: nothing read them, so the tokenizer a \
+             program described was never built. Import `nsl.tokenize.tokenizer` instead"
+        }
+        "trait" => {
+            "`trait` was removed: nothing could implement or use one. Remove the block"
+        }
+        "async" => {
+            "`async` functions were removed: a call to one ran to completion before it \
+             returned, like any other. Remove the word"
+        }
+        "yield" => "`yield` was removed: it never compiled. Return a list instead",
+        "pub" | "priv" => {
+            "`pub` and `priv` were removed: they had no effect, and every top-level \
+             name of a module can be imported. Remove the word"
+        }
+        _ => return None,
+    })
+}
+
+fn refuse_removed_word(p: &mut Parser, word: &str, reason: &str) -> StmtKind {
+    let start = p.current_span();
+    p.error(reason, start, &format!("`{word}` is no longer part of the language"));
+    p.advance();
+    if let "pub" | "priv" | "async" = word {
+        // The rest is an ordinary declaration.
+        return parse_stmt(p).kind;
+    }
     // The header and its indented body are one refused construct. Dropping
     // both keeps every field and method in the body from reporting an error
     // of its own, and leaves the parser on the statement after the block.
     p.skip_to_next_line();
-    let span = keyword.merge(p.prev_span());
-    Stmt {
-        kind: StmtKind::Expr(nsl_ast::expr::Expr {
-            kind: nsl_ast::expr::ExprKind::Error,
-            span,
-            id: p.next_node_id(),
-        }),
-        span,
-        id: p.next_node_id(),
-    }
+    StmtKind::Expr(p.expr(ExprKind::Error, p.since(start)))
 }
 
-fn parse_var_decl(p: &mut Parser) -> Stmt {
+fn parse_var_decl(p: &mut Parser) -> (StmtKind, bool) {
     let start = p.current_span();
-    let is_const = p.at(&TokenKind::Const);
-    p.advance(); // consume let/const
-
+    let is_const = matches!(p.advance().kind, TokenKind::Const);
+    if p.word() == "mut" && matches!(p.peek_at(1), TokenKind::Ident(_)) {
+        let span = p.advance().span;
+        p.error("`let` variables are mutable already", span, "remove `mut`");
+    }
     let pattern = crate::pattern::parse_pattern(p);
-
-    let type_ann = if p.eat(&TokenKind::Colon) {
-        Some(crate::types::parse_type(p))
-    } else {
-        None
-    };
-
+    let type_ann = p
+        .eat(&TokenKind::Colon)
+        .then(|| crate::types::parse_type(p));
+    let mut value = None;
     if p.eat(&TokenKind::Eq) {
-        // Check for `let pattern = grad(targets): body`
-        if p.at(&TokenKind::Grad) {
-            p.advance(); // consume 'grad'
-            p.expect(&TokenKind::LeftParen);
-            let targets = parse_expr(p);
-            p.expect(&TokenKind::RightParen);
-            p.expect(&TokenKind::Colon);
-            let body = p.parse_block();
-            let span = start.merge(body.span);
-            return Stmt {
-                kind: StmtKind::GradBlock(nsl_ast::block::GradBlock {
-                    outputs: Some(pattern),
-                    targets,
-                    body: body.clone(),
-                    span,
-                }),
-                span,
-                id: p.next_node_id(),
-            };
+        // `let loss, grads = grad(targets):`
+        if p.word() == "grad" && p.at_block_header() {
+            return (parse_grad_block(p, start, Some(pattern)), false);
         }
-
-        let value = Some(parse_expr(p));
-        let span = value
-            .as_ref()
-            .map(|v| start.merge(v.span))
-            .or(type_ann.as_ref().map(|t| start.merge(t.span)))
-            .unwrap_or(start.merge(pattern.span));
-        p.expect_end_of_stmt();
-
-        Stmt {
-            kind: StmtKind::VarDecl {
-                is_const,
-                pattern,
-                type_ann,
-                value,
-            },
-            span,
-            id: p.next_node_id(),
-        }
-    } else {
-        let span = type_ann
-            .as_ref()
-            .map(|t| start.merge(t.span))
-            .unwrap_or(start.merge(pattern.span));
-        p.expect_end_of_stmt();
-
-        Stmt {
-            kind: StmtKind::VarDecl {
-                is_const,
-                pattern,
-                type_ann,
-                value: None,
-            },
-            span,
-            id: p.next_node_id(),
-        }
+        value = Some(parse_expr(p));
     }
+    (StmtKind::VarDecl { is_const, pattern, type_ann, value }, true)
 }
 
-fn parse_if_stmt(p: &mut Parser) -> Stmt {
-    let start = p.current_span();
-    p.advance(); // consume 'if'
+/// `grad(targets):` and a body, with the names `let` binds its results to.
+fn parse_grad_block(p: &mut Parser, start: Span, outputs: Option<Pattern>) -> StmtKind {
+    p.advance(); // grad
+    p.expect(&TokenKind::LeftParen);
+    let targets = parse_expr(p);
+    p.expect(&TokenKind::RightParen);
+    let body = p.colon_block();
+    StmtKind::GradBlock(GradBlock { outputs, targets, span: start.merge(body.span), body })
+}
 
+fn parse_if(p: &mut Parser) -> StmtKind {
+    p.advance(); // if
     let condition = parse_expr(p);
-    p.expect(&TokenKind::Colon);
-    let then_block = p.parse_block();
+    let then_block = p.colon_block();
 
     let mut elif_clauses = Vec::new();
-    p.skip_newlines();
-    while p.at(&TokenKind::Elif) {
-        p.advance();
-        let cond = parse_expr(p);
-        p.expect(&TokenKind::Colon);
-        let block = p.parse_block();
-        elif_clauses.push((cond, block));
-        p.skip_newlines();
+    while p.eat_on_next_line(&TokenKind::Elif) {
+        let condition = parse_expr(p);
+        elif_clauses.push((condition, p.colon_block()));
     }
-
-    p.skip_newlines();
-    let else_block = if p.at(&TokenKind::Else) {
-        p.advance();
-        p.expect(&TokenKind::Colon);
-        Some(p.parse_block())
-    } else {
-        None
-    };
-
-    let end = else_block
-        .as_ref()
-        .map(|b| b.span)
-        .or(elif_clauses.last().map(|(_, b)| b.span))
-        .unwrap_or(then_block.span);
-
-    Stmt {
-        kind: StmtKind::If {
-            condition,
-            then_block,
-            elif_clauses,
-            else_block,
-        },
-        span: start.merge(end),
-        id: p.next_node_id(),
-    }
+    let else_block = p
+        .eat_on_next_line(&TokenKind::Else)
+        .then(|| p.colon_block());
+    StmtKind::If { condition, then_block, elif_clauses, else_block }
 }
 
-fn parse_for_stmt(p: &mut Parser) -> Stmt {
-    let start = p.current_span();
-    p.advance(); // consume 'for'
-
+fn parse_for(p: &mut Parser) -> StmtKind {
+    p.advance(); // for
     let pattern = crate::pattern::parse_pattern(p);
     p.expect(&TokenKind::In);
     let iterable = parse_expr(p);
-    p.expect(&TokenKind::Colon);
-    let body = p.parse_block();
-
-    Stmt {
-        kind: StmtKind::For {
-            pattern,
-            iterable,
-            body: body.clone(),
-        },
-        span: start.merge(body.span),
-        id: p.next_node_id(),
-    }
+    StmtKind::For { pattern, iterable, body: p.colon_block() }
 }
 
-fn parse_while_stmt(p: &mut Parser) -> Stmt {
-    let start = p.current_span();
-    p.advance(); // consume 'while'
-
-    // Check for while-let
-    if p.at(&TokenKind::Let) {
-        p.advance();
+fn parse_while(p: &mut Parser) -> StmtKind {
+    p.advance(); // while
+    if p.eat(&TokenKind::Let) {
         let pattern = crate::pattern::parse_pattern(p);
         p.expect(&TokenKind::Eq);
         let expr = parse_expr(p);
-        p.expect(&TokenKind::Colon);
-        let body = p.parse_block();
-        return Stmt {
-            kind: StmtKind::WhileLet {
-                pattern,
-                expr,
-                body: body.clone(),
-            },
-            span: start.merge(body.span),
-            id: p.next_node_id(),
-        };
+        return StmtKind::WhileLet { pattern, expr, body: p.colon_block() };
     }
-
     let condition = parse_expr(p);
-    p.expect(&TokenKind::Colon);
-    let body = p.parse_block();
-
-    Stmt {
-        kind: StmtKind::While {
-            condition,
-            body: body.clone(),
-        },
-        span: start.merge(body.span),
-        id: p.next_node_id(),
-    }
+    StmtKind::While { condition, body: p.colon_block() }
 }
 
-fn parse_match_stmt(p: &mut Parser) -> Stmt {
-    let start = p.current_span();
-    p.advance(); // consume 'match'
-
+fn parse_match(p: &mut Parser) -> StmtKind {
+    p.advance(); // match
     let subject = parse_expr(p);
     p.expect(&TokenKind::Colon);
     p.skip_newlines();
@@ -291,122 +235,21 @@ fn parse_match_stmt(p: &mut Parser) -> Stmt {
 
     let mut arms = Vec::new();
     while p.at(&TokenKind::Case) {
-        let arm_start = p.current_span();
-        p.advance(); // consume 'case'
-
+        let start = p.advance().span;
         let pattern = crate::pattern::parse_pattern(p);
-
-        // Optional guard: `if condition`
-        let guard = if p.at(&TokenKind::If) {
-            p.advance();
-            Some(parse_expr(p))
-        } else {
-            None
-        };
-
-        // case Pattern: \n INDENT stmts DEDENT
-        p.expect(&TokenKind::Colon);
-        let body = p.parse_block();
-
-        arms.push(nsl_ast::expr::MatchArm {
-            pattern,
-            guard,
-            body: body.clone(),
-            span: arm_start.merge(body.span),
-        });
+        let guard = p.eat(&TokenKind::If).then(|| parse_expr(p));
+        let body = p.colon_block();
+        arms.push(MatchArm { pattern, guard, body, span: p.since(start) });
         p.skip_newlines();
     }
-
     p.eat(&TokenKind::Dedent);
-
-    Stmt {
-        kind: StmtKind::Match { subject, arms },
-        span: start.merge(p.prev_span()),
-        id: p.next_node_id(),
-    }
-}
-
-fn parse_return_stmt(p: &mut Parser) -> Stmt {
-    let start = p.current_span();
-    p.advance(); // consume 'return'
-
-    let value = if !p.at(&TokenKind::Newline)
-        && !p.at(&TokenKind::Eof)
-        && !p.at(&TokenKind::Dedent)
-    {
-        Some(parse_expr(p))
-    } else {
-        None
-    };
-
-    let span = value
-        .as_ref()
-        .map(|v| start.merge(v.span))
-        .unwrap_or(start);
-    p.expect_end_of_stmt();
-
-    Stmt {
-        kind: StmtKind::Return(value),
-        span,
-        id: p.next_node_id(),
-    }
-}
-
-fn parse_break_stmt(p: &mut Parser) -> Stmt {
-    let span = p.current_span();
-    p.advance();
-    p.expect_end_of_stmt();
-    Stmt {
-        kind: StmtKind::Break,
-        span,
-        id: p.next_node_id(),
-    }
-}
-
-fn parse_continue_stmt(p: &mut Parser) -> Stmt {
-    let span = p.current_span();
-    p.advance();
-    p.expect_end_of_stmt();
-    Stmt {
-        kind: StmtKind::Continue,
-        span,
-        id: p.next_node_id(),
-    }
-}
-
-fn parse_yield_stmt(p: &mut Parser) -> Stmt {
-    let start = p.current_span();
-    p.advance(); // consume 'yield'
-
-    let value = if !p.at(&TokenKind::Newline)
-        && !p.at(&TokenKind::Eof)
-        && !p.at(&TokenKind::Dedent)
-    {
-        Some(parse_expr(p))
-    } else {
-        None
-    };
-
-    let span = value
-        .as_ref()
-        .map(|v| start.merge(v.span))
-        .unwrap_or(start);
-    p.expect_end_of_stmt();
-
-    Stmt {
-        kind: StmtKind::Yield(value),
-        span,
-        id: p.next_node_id(),
-    }
+    StmtKind::Match { subject, arms }
 }
 
 /// Check whether an expression is a valid assignment target.
-fn is_valid_assign_target(expr: &nsl_ast::expr::Expr) -> bool {
-    use nsl_ast::expr::ExprKind;
+fn is_valid_assign_target(expr: &Expr) -> bool {
     match &expr.kind {
-        ExprKind::Ident(_)
-        | ExprKind::MemberAccess { .. }
-        | ExprKind::Subscript { .. } => true,
+        ExprKind::Ident(_) | ExprKind::MemberAccess { .. } | ExprKind::Subscript { .. } => true,
         ExprKind::TupleLiteral(items) | ExprKind::ListLiteral(items) => {
             items.iter().all(is_valid_assign_target)
         }
@@ -414,126 +257,39 @@ fn is_valid_assign_target(expr: &nsl_ast::expr::Expr) -> bool {
     }
 }
 
-fn parse_expr_or_assign(p: &mut Parser) -> Stmt {
-    let start = p.current_span();
-    let expr = parse_expr(p);
-
-    // Check for assignment operators
+fn parse_expr_or_assign(p: &mut Parser) -> StmtKind {
+    let target = parse_expr(p);
     let op = match p.peek() {
-        TokenKind::Eq => Some(AssignOp::Assign),
-        TokenKind::PlusEq => Some(AssignOp::AddAssign),
-        TokenKind::MinusEq => Some(AssignOp::SubAssign),
-        TokenKind::StarEq => Some(AssignOp::MulAssign),
-        TokenKind::SlashEq => Some(AssignOp::DivAssign),
-        _ => None,
+        TokenKind::Eq => AssignOp::Assign,
+        TokenKind::PlusEq => AssignOp::AddAssign,
+        TokenKind::MinusEq => AssignOp::SubAssign,
+        TokenKind::StarEq => AssignOp::MulAssign,
+        TokenKind::SlashEq => AssignOp::DivAssign,
+        _ => return StmtKind::Expr(target),
     };
-
-    if let Some(op) = op {
-        // Validate that the target is assignable
-        if !is_valid_assign_target(&expr) {
-            p.diagnostics.push(
-                nsl_errors::Diagnostic::error("invalid assignment target")
-                    .with_label(expr.span, "not assignable"),
-            );
-        }
-        p.advance(); // consume assignment operator
-        let value = parse_expr(p);
-        let span = start.merge(value.span);
-        p.expect_end_of_stmt();
-        Stmt {
-            kind: StmtKind::Assign {
-                target: expr,
-                op,
-                value,
-            },
-            span,
-            id: p.next_node_id(),
-        }
-    } else {
-        let span = start.merge(expr.span);
-        p.expect_end_of_stmt();
-        Stmt {
-            kind: StmtKind::Expr(expr),
-            span,
-            id: p.next_node_id(),
-        }
+    if !is_valid_assign_target(&target) {
+        p.error("invalid assignment target", target.span, "not assignable");
     }
+    p.advance();
+    StmtKind::Assign { target, op, value: parse_expr(p) }
 }
 
-fn parse_decorated_stmt(p: &mut Parser) -> Stmt {
-    let start = p.current_span();
-    let mut decorators = Vec::new();
-
-    while p.at(&TokenKind::At) {
-        decorators.push(parse_decorator(p));
-        p.skip_newlines();
-    }
-
-    let stmt = parse_stmt(p);
-    let span = start.merge(stmt.span);
-
-    Stmt {
-        kind: StmtKind::Decorated {
-            decorators,
-            stmt: Box::new(stmt),
-        },
-        span,
-        id: p.next_node_id(),
-    }
-}
-
-fn parse_decorator(p: &mut Parser) -> Decorator {
-    let start = p.current_span();
-    p.advance(); // consume @
-
-    let mut name = Vec::new();
-    let (first, _) = p.expect_ident();
-    name.push(first);
-    while p.eat(&TokenKind::Dot) {
-        let (segment, _) = p.expect_ident();
-        name.push(segment);
-    }
-
-    let args = if p.at(&TokenKind::LeftParen) {
-        p.advance();
-        let args = parse_args(p);
-        p.expect(&TokenKind::RightParen);
-        Some(args)
-    } else {
-        None
-    };
-
-    Decorator {
-        name,
-        args,
-        span: start.merge(p.prev_span()),
-    }
-}
-
-fn parse_visibility_prefixed(p: &mut Parser) -> Stmt {
-    // pub/priv before a declaration — just skip it for now and parse the next stmt
-    let start = p.current_span();
-    p.advance(); // consume pub/priv
-
+/// `@name(args)` lines, each on its own line above what they decorate.
+pub fn parse_decorators(p: &mut Parser) -> Vec<Decorator> {
     let mut decorators = Vec::new();
     while p.at(&TokenKind::At) {
-        decorators.push(parse_decorator(p));
+        let start = p.advance().span;
+        let mut name = vec![p.expect_ident().0];
+        while p.eat(&TokenKind::Dot) {
+            name.push(p.expect_name().0);
+        }
+        let args = p.eat(&TokenKind::LeftParen).then(|| {
+            let args = parse_args(p);
+            p.expect(&TokenKind::RightParen);
+            args
+        });
+        decorators.push(Decorator { name, args, span: p.since(start) });
         p.skip_newlines();
     }
-
-    let inner = parse_stmt(p);
-
-    if decorators.is_empty() {
-        // Just return the inner stmt (visibility handling is for later phases)
-        inner
-    } else {
-        Stmt {
-            kind: StmtKind::Decorated {
-                decorators,
-                stmt: Box::new(inner),
-            },
-            span: start.merge(p.prev_span()),
-            id: p.next_node_id(),
-        }
-    }
+    decorators
 }

@@ -18,8 +18,6 @@ pub enum OwnershipState {
     Owned,
     /// Tensor has been consumed (moved). Any subsequent use is an error.
     Consumed { at: Span, by: String },
-    /// Tensor is @shared — refcounted, multiple uses allowed.
-    Shared,
     /// Tensor is a borrow (&T) — read-only access, cannot be consumed or mutated.
     Borrowed,
 }
@@ -27,10 +25,6 @@ pub enum OwnershipState {
 impl OwnershipState {
     pub fn is_consumed(&self) -> bool {
         matches!(self, OwnershipState::Consumed { .. })
-    }
-
-    pub fn is_shared(&self) -> bool {
-        matches!(self, OwnershipState::Shared)
     }
 }
 
@@ -89,14 +83,9 @@ impl<'a> OwnershipChecker<'a> {
         self.interner.resolve(sym.0).unwrap_or("<unknown>")
     }
 
-    /// Register a new tensor binding as Owned (or Shared if @shared annotated).
-    pub fn register_binding(&mut self, sym: Symbol, span: Span, is_shared: bool) {
-        let state = if is_shared {
-            OwnershipState::Shared
-        } else {
-            OwnershipState::Owned
-        };
-        self.states.insert(sym, state);
+    /// Register a new tensor binding, which the scope owns.
+    pub fn register_binding(&mut self, sym: Symbol, span: Span) {
+        self.states.insert(sym, OwnershipState::Owned);
         self.tensor_bindings.insert(sym, span);
         if self.loop_depth > 0
             && let Some(set) = self.loop_defined.last_mut()
@@ -105,7 +94,8 @@ impl<'a> OwnershipChecker<'a> {
         }
     }
 
-    /// Record that a tensor binding is consumed (moved) at the given span.
+    /// Record that a tensor binding is consumed (moved) at the given span:
+    /// every use of an owned tensor is a move.
     pub fn consume(&mut self, sym: Symbol, at: Span, by: &str) {
         if !self.tensor_bindings.contains_key(&sym) {
             return;
@@ -114,9 +104,6 @@ impl<'a> OwnershipChecker<'a> {
         let name = self.resolve_sym(sym).to_string();
 
         match self.states.get(&sym) {
-            Some(OwnershipState::Shared) => {
-                // @shared — always valid
-            }
             Some(OwnershipState::Consumed { at: prev_span, by: prev_by }) => {
                 self.diagnostics.push(
                     Diagnostic::error(format!("use of moved tensor '{name}'"))
@@ -172,17 +159,6 @@ impl<'a> OwnershipChecker<'a> {
                 );
             }
         }
-    }
-
-    /// Record a use of a tensor. For Owned tensors, use = consume (move semantics).
-    pub fn use_binding(&mut self, sym: Symbol, at: Span, context: &str) {
-        if !self.tensor_bindings.contains_key(&sym) {
-            return;
-        }
-        if let Some(OwnershipState::Shared) = self.states.get(&sym) {
-            return; // always valid
-        }
-        self.consume(sym, at, context);
     }
 
     /// Check that all owned tensors are consumed by end of scope.
@@ -253,7 +229,7 @@ impl<'a> OwnershipChecker<'a> {
         if_span: Span,
     ) {
         for (&sym, before_state) in before {
-            if before_state.is_shared() || before_state.is_consumed() {
+            if before_state.is_consumed() {
                 continue;
             }
             let consumed: Vec<bool> = branches
@@ -277,7 +253,7 @@ impl<'a> OwnershipChecker<'a> {
         // Merge: only mark consumed when BOTH branches consumed (symmetric).
         // If asymmetric, leave as Owned to avoid cascading false positives.
         for (&sym, before_state) in before {
-            if before_state.is_shared() || before_state.is_consumed() {
+            if before_state.is_consumed() {
                 continue;
             }
             let consumed_in_all = branches
@@ -336,7 +312,7 @@ mod tests {
         let x = Symbol(interner.get_or_intern("x"));
         let mut checker = OwnershipChecker::new(&interner);
 
-        checker.register_binding(x, sp(), false);
+        checker.register_binding(x, sp());
         checker.consume(x, sp(), "relu");
         assert!(checker.diagnostics.is_empty());
 
@@ -346,39 +322,15 @@ mod tests {
     }
 
     #[test]
-    fn test_shared_multi_use() {
-        let mut interner = Interner::new();
-        let x = Symbol(interner.get_or_intern("x"));
-        let mut checker = OwnershipChecker::new(&interner);
-
-        checker.register_binding(x, sp(), true);
-        checker.consume(x, sp(), "relu");
-        checker.consume(x, sp(), "gelu");
-        checker.consume(x, sp(), "sigmoid");
-        assert!(checker.diagnostics.is_empty());
-    }
-
-    #[test]
     fn test_unconsumed_linear_error() {
         let mut interner = Interner::new();
         let x = Symbol(interner.get_or_intern("x"));
         let mut checker = OwnershipChecker::new(&interner);
 
-        checker.register_binding(x, sp(), false);
+        checker.register_binding(x, sp());
         checker.check_unconsumed();
         assert_eq!(checker.diagnostics.len(), 1);
         assert!(checker.diagnostics[0].message.contains("not consumed"));
-    }
-
-    #[test]
-    fn test_unconsumed_shared_ok() {
-        let mut interner = Interner::new();
-        let x = Symbol(interner.get_or_intern("x"));
-        let mut checker = OwnershipChecker::new(&interner);
-
-        checker.register_binding(x, sp(), true);
-        checker.check_unconsumed();
-        assert!(checker.diagnostics.is_empty());
     }
 
     #[test]
@@ -387,7 +339,7 @@ mod tests {
         let x = Symbol(interner.get_or_intern("x"));
         let mut checker = OwnershipChecker::new(&interner);
 
-        checker.register_binding(x, sp(), false);
+        checker.register_binding(x, sp());
         checker.enter_loop();
         checker.consume(x, sp(), "relu");
         checker.exit_loop();
@@ -403,23 +355,8 @@ mod tests {
         let mut checker = OwnershipChecker::new(&interner);
 
         checker.enter_loop();
-        checker.register_binding(y, sp(), false);
+        checker.register_binding(y, sp());
         checker.consume(y, sp(), "relu");
-        checker.exit_loop();
-
-        assert!(checker.diagnostics.is_empty());
-    }
-
-    #[test]
-    fn test_loop_shared_outer_ok() {
-        let mut interner = Interner::new();
-        let x = Symbol(interner.get_or_intern("x"));
-        let mut checker = OwnershipChecker::new(&interner);
-
-        checker.register_binding(x, sp(), true);
-        checker.enter_loop();
-        checker.consume(x, sp(), "relu");
-        checker.consume(x, sp(), "gelu");
         checker.exit_loop();
 
         assert!(checker.diagnostics.is_empty());
@@ -443,10 +380,10 @@ mod tests {
         let x = Symbol(interner.get_or_intern("x"));
         let mut checker = OwnershipChecker::new(&interner);
 
-        checker.register_binding(x, sp(), false);
+        checker.register_binding(x, sp());
         checker.consume(x, sp(), "relu");
 
-        checker.register_binding(x, sp(), false);
+        checker.register_binding(x, sp());
         checker.consume(x, sp(), "gelu");
 
         assert!(checker.diagnostics.is_empty());
@@ -501,33 +438,6 @@ mod tests {
         assert!(
             !checker.states.contains_key(&model_ptr),
             "model self should not be in ownership states"
-        );
-    }
-
-    #[test]
-    fn test_model_forward_multiple_calls_pattern() {
-        // Simulate model.forward(x) called multiple times in a loop.
-        // The model weights are @shared (or each input is borrowed). Verify that
-        // a @shared weight can be used repeatedly without being consumed.
-        let mut interner = Interner::new();
-        let weight = Symbol(interner.get_or_intern("weight"));
-        let mut checker = OwnershipChecker::new(&interner);
-
-        // Model fields are @shared (refcounted) so they can be used across calls
-        checker.register_binding(weight, sp(), true); // is_shared = true
-
-        checker.enter_loop();
-        // Simulate forward() using weight multiple times per iteration
-        checker.consume(weight, sp(), "forward_matmul");
-        checker.consume(weight, sp(), "forward_matmul");
-        checker.consume(weight, sp(), "forward_matmul");
-        checker.exit_loop();
-
-        // No errors: @shared tensors can be consumed (refcount-managed) any number of times
-        assert!(
-            checker.diagnostics.is_empty(),
-            "model weights @shared should support multiple forward calls: {:?}",
-            checker.diagnostics
         );
     }
 }

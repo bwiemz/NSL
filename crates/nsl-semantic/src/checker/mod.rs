@@ -20,25 +20,6 @@ use nsl_ast::{Module, NodeId, Symbol};
 use nsl_errors::{Diagnostic, Span};
 use nsl_lexer::Interner;
 
-/// Custom dtype IDs start at 256 to avoid collision with built-in dtype codes.
-const DTYPE_CUSTOM_START: u16 = 256;
-
-/// Semantic metadata for a user-defined `datatype` block.
-// Parsed out of a `datatype` block and held for the codegen side, which
-// reads the same facts off the AST today. Kept so the checker's view of a
-// custom dtype stays complete rather than shrinking to what one consumer
-// happens to need.
-#[allow(dead_code)]
-struct CustomDtypeSemanticInfo {
-    dtype_id: u16,
-    bit_width: u8,
-    block_size: Option<u32>,
-    has_pack: bool,
-    has_unpack: bool,
-    has_pack_ptx: bool,
-    has_unpack_ptx: bool,
-}
-
 use crate::resolve::TypeResolver;
 use crate::scope::*;
 use crate::shapes;
@@ -60,8 +41,6 @@ pub struct TypeChecker<'a> {
     current_callees: Vec<String>,
     /// Pre-resolved types for imported symbols (from other modules).
     import_types: HashMap<Symbol, Type>,
-    /// Registry of user-defined `datatype` blocks validated in this module.
-    custom_datatypes: HashMap<String, CustomDtypeSemanticInfo>,
     /// WRGA: `@wrga(...)` configs captured during semantic analysis (one per
     /// decorated model or let-binding). Consumed by `nsl-codegen::wrga::run`.
     pub wrga_configs: Vec<crate::wrga::WrgaConfig>,
@@ -128,7 +107,6 @@ impl<'a> TypeChecker<'a> {
             current_return_type: None,
             current_callees: Vec::new(),
             import_types: HashMap::new(),
-            custom_datatypes: HashMap::new(),
             wrga_configs: Vec::new(),
             freeze_configs: Vec::new(),
             adapter_configs: Vec::new(),
@@ -209,23 +187,6 @@ impl<'a> TypeChecker<'a> {
                 StmtKind::EnumDef(enum_def) => {
                     self.declare_symbol(enum_def.name, Type::Unknown, stmt.span, true, false);
                 }
-                StmtKind::TraitDef(trait_def) => {
-                    self.declare_symbol(
-                        trait_def.name,
-                        Type::Trait {
-                            name: trait_def.name,
-                            type_params: trait_def.type_params.iter().map(|tp| tp.name).collect(),
-                            type_args: Vec::new(),
-                            methods: Vec::new(),
-                        },
-                        stmt.span,
-                        true,
-                        false,
-                    );
-                }
-                StmtKind::TokenizerDef(def) => {
-                    self.declare_symbol(def.name, Type::Unknown, stmt.span, true, false);
-                }
                 StmtKind::DatasetDef(def) => {
                     self.declare_symbol(def.name, Type::Unknown, stmt.span, true, false);
                 }
@@ -281,7 +242,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 TypeExprKind::FixedArray { element_type, .. } => named_in(element_type, out),
                 TypeExprKind::Borrow(inner) => named_in(inner, out),
-                TypeExprKind::Tuple(items) | TypeExprKind::Union(items) => {
+                TypeExprKind::Tuple(items) => {
                     for t in items {
                         named_in(t, out);
                     }
@@ -355,9 +316,6 @@ impl<'a> TypeChecker<'a> {
         let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Model);
         let prev = self.current_scope;
         self.current_scope = scope;
-        for tp in &model_def.type_params {
-            self.declare_symbol(tp.name, Type::TypeVar(tp.name), tp.span, true, false);
-        }
         for param in &model_def.params {
             let param_ty = param
                 .type_ann
@@ -381,8 +339,6 @@ impl<'a> TypeChecker<'a> {
         self.current_scope = prev;
         Type::Model {
             name: model_def.name,
-            type_params: model_def.type_params.iter().map(|tp| tp.name).collect(),
-            type_args: Vec::new(),
             fields,
             methods,
         }
@@ -422,20 +378,9 @@ impl<'a> TypeChecker<'a> {
             .as_ref()
             .map(|t| self.resolve_type(t))
             .unwrap_or(Type::Void);
-        let effect = if let Some(eff_expr) = &fn_def.return_effect {
-            let mut resolver = TypeResolver {
-                interner: self.interner,
-                scopes: self.scopes,
-                diagnostics: &mut self.diagnostics,
-            };
-            resolver.resolve_effect_expr(eff_expr, self.current_scope)
-        } else {
-            Effect::Inferred
-        };
         Type::Function {
             params,
             ret: Box::new(ret),
-            effect,
         }
     }
 
@@ -468,42 +413,6 @@ impl<'a> TypeChecker<'a> {
             diagnostics: &mut self.diagnostics,
         };
         resolver.resolve(type_expr, self.current_scope)
-    }
-
-    fn check_type_param_bounds(&mut self, type_params: &[TypeParam]) {
-        for type_param in type_params {
-            for bound in &type_param.bounds {
-                let bound_ty = self.resolve_type(bound);
-                let unknown_non_trait = if matches!(bound_ty, Type::Unknown) {
-                    match &bound.kind {
-                        TypeExprKind::Named(sym) | TypeExprKind::Generic { name: sym, .. } => self
-                            .scopes
-                            .lookup(self.current_scope, *sym)
-                            .map(|(_, info)| matches!(info.ty, Type::Unknown))
-                            .unwrap_or(false),
-                        _ => false,
-                    }
-                } else {
-                    false
-                };
-
-                if matches!(bound_ty, Type::Trait { .. } | Type::Error) {
-                    continue;
-                }
-
-                if matches!(bound_ty, Type::Unknown) && !unknown_non_trait {
-                    continue;
-                }
-
-                self.diagnostics.push(
-                    Diagnostic::error(format!(
-                        "type parameter '{}' bound must reference a trait",
-                        self.resolve_name(type_param.name),
-                    ))
-                    .with_label(bound.span, "this bound is not a trait"),
-                );
-            }
-        }
     }
 
     fn declare_symbol(
@@ -612,10 +521,6 @@ impl<'a> TypeChecker<'a> {
                         self.declare_pattern_with_const(p, &Type::Unknown, is_const);
                     }
                 }
-            }
-            PatternKind::Typed { pattern, type_ann } => {
-                let ann_ty = self.resolve_type(type_ann);
-                self.declare_pattern_with_const(pattern, &ann_ty, is_const);
             }
             PatternKind::Wildcard => {} // Don't bind anything
             PatternKind::Rest(Some(sym)) => {

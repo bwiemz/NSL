@@ -7420,10 +7420,6 @@ impl<'a> WengertExtractor<'a> {
             decline("the call passes more arguments than it declares");
             return None;
         }
-        if fn_def.is_async {
-            decline("it is async");
-            return None;
-        }
         if let Err(why) =
             body_is_extractable(&fn_def.body.stmts, &function_own_names(fn_def), self.interner)
         {

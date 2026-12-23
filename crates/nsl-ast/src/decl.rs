@@ -7,25 +7,10 @@ use crate::{Span, Symbol};
 #[derive(Debug, Clone, Serialize)]
 pub struct FnDef {
     pub name: Symbol,
-    pub type_params: Vec<TypeParam>,
-    pub effect_params: Vec<Symbol>,
     pub params: Vec<Param>,
     pub return_type: Option<TypeExpr>,
-    pub return_effect: Option<EffectExpr>,
     pub body: Block,
-    pub is_async: bool,
     pub span: Span,
-}
-
-/// Syntactic effect annotation (before resolution).
-#[derive(Debug, Clone, Serialize)]
-pub enum EffectExpr {
-    /// Effect variable: `E`
-    Var(Symbol),
-    /// Concrete effect name: `IO`, `RANDOM`, etc.
-    Named(Symbol),
-    /// Union: `E1 | E2` or `E | {IO}`
-    Union(Vec<EffectExpr>),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -38,16 +23,8 @@ pub struct Param {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct TypeParam {
-    pub name: Symbol,
-    pub bounds: Vec<TypeExpr>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub struct ModelDef {
     pub name: Symbol,
-    pub type_params: Vec<TypeParam>,
     pub params: Vec<Param>,
     pub members: Vec<ModelMember>,
     pub span: Span,
@@ -68,7 +45,6 @@ pub enum ModelMember {
 #[derive(Debug, Clone, Serialize)]
 pub struct StructDef {
     pub name: Symbol,
-    pub type_params: Vec<TypeParam>,
     pub fields: Vec<StructField>,
     pub span: Span,
 }
@@ -84,7 +60,6 @@ pub struct StructField {
 #[derive(Debug, Clone, Serialize)]
 pub struct EnumDef {
     pub name: Symbol,
-    pub type_params: Vec<TypeParam>,
     pub variants: Vec<EnumVariant>,
     pub span: Span,
 }
@@ -94,14 +69,6 @@ pub struct EnumVariant {
     pub name: Symbol,
     pub fields: Vec<TypeExpr>,
     pub value: Option<Expr>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct TraitDef {
-    pub name: Symbol,
-    pub type_params: Vec<TypeParam>,
-    pub methods: Vec<FnDef>,
     pub span: Span,
 }
 

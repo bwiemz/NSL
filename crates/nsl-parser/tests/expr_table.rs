@@ -37,6 +37,9 @@ cases! { expr;
     comparisons_share_a_level: "a < b == c" => "(== (< a b) c)";
     le_then_ge: "a <= b >= c" => "(>= (<= a b) c)";
     not_equal: "a != b" => "(!= a b)";
+    not_in: "a not in b" => "(not (in a b))";
+    not_in_binds_tighter_than_and: "a not in b and c" => "(and (not (in a b)) c)";
+    not_in_is_the_negated_membership_test: "x + 1 not in xs" => "(not (in (+ x 1) xs))";
     greater_than: "a > b" => "(> a b)";
     greater_or_equal: "a >= b" => "(>= a b)";
     bit_and_binds_tighter_than_bit_or: "a | b & c" => "(| a (& b c))";
@@ -67,6 +70,24 @@ cases! { expr;
 }
 
 cases! { expr;
+    conditional: "a if c else b" => "(ifexpr c a b)";
+    conditional_binds_looser_than_or: "a or b if c and d else e" => "(ifexpr (and c d) (or a b) e)";
+    conditional_binds_looser_than_pipe: "x |> f if c else y" => "(ifexpr c (|> x f) y)";
+    conditional_nests_to_the_right: "a if c else b if d else e" => "(ifexpr c a (ifexpr d b e))";
+    conditional_as_an_argument: "f(a if c else b, k=1 if d else 2)" => "(call f (ifexpr c a b) k=(ifexpr d 1 2))";
+    conditional_in_parentheses: "(a if c else b) + 1" => "(+ (paren (ifexpr c a b)) 1)";
+    comprehension_filter_is_not_a_conditional: "[x for x in xs if x > 0]" => "(listcomp x (for x xs (if (> x 0))))";
+    float_without_a_fraction: "2. * x" => "(* 2.0 x)";
+    float_without_an_integer_part: ".5 + x" => "(+ 0.5 x)";
+    range_after_an_integer: "2..n" => "(.. 2 n)";
+}
+
+cases! { expr;
+    a_member_may_be_called_like_a_keyword: "m.train.none" => "(. (. m train) none)";
+    a_block_word_is_a_name: "train + model * step" => "(+ train (* model step))";
+}
+
+cases! { expr;
     unary_minus: "-x" => "(neg x)";
     double_unary_minus: "- -x" => "(neg (neg x))";
     triple_unary_minus: "- - - x" => "(neg (neg (neg x)))";
@@ -78,8 +99,6 @@ cases! { expr;
     subtract_a_negation: "a - -b" => "(- a (neg b))";
     multiply_by_a_negative_literal: "2 * -3" => "(* 2 (neg 3))";
     zero_minus_one_is_binary: "0 - 1" => "(- 0 1)";
-    await_takes_a_postfix_chain: "await a.b" => "(await (. a b))";
-    await_a_call: "await f(x)" => "(await (call f x))";
 }
 
 cases! { expr;

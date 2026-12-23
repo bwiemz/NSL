@@ -438,7 +438,7 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
                 }
             }
 
-            StmtKind::Return(Some(e)) | StmtKind::Yield(Some(e)) => {
+            StmtKind::Return(Some(e)) => {
                 let t = self.taint_of(e);
                 self.escape_all(&t);
             }
@@ -517,9 +517,7 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             | StmtKind::ModelDef(_)
             | StmtKind::StructDef(_)
             | StmtKind::EnumDef(_)
-            | StmtKind::TraitDef(_)
             | StmtKind::KernelDef(_)
-            | StmtKind::TokenizerDef(_)
             | StmtKind::DatasetDef(_)
             | StmtKind::DatatypeDef(_)
             | StmtKind::Import(_)
@@ -527,7 +525,6 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             | StmtKind::Break
             | StmtKind::Continue
             | StmtKind::Return(None)
-            | StmtKind::Yield(None)
             | StmtKind::VarDecl { value: None, .. } => {}
 
             // Block STATEMENTS are a different matter. `train(...)`,
@@ -678,19 +675,6 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             // produce. Returning an empty taint here lost a parameter handed
             // straight back by one arm (`case 0 => t`), so a later
             // `self.buf = v` recorded nothing.
-            ExprKind::MatchExpr { subject, arms } => {
-                let t = self.taint_of(subject);
-                // Pattern bindings alias the subject and are not tracked.
-                self.escape_all(&t);
-                let mut out = Taint::new();
-                for arm in arms {
-                    if let Some(g) = &arm.guard {
-                        self.visit_reads(g);
-                    }
-                    out.extend(self.block_result_taint(&arm.body));
-                }
-                out
-            }
 
             ExprKind::BlockExpr(b) => self.block_result_taint(b),
 
@@ -717,12 +701,6 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
                 Taint::new()
             }
 
-            ExprKind::Await(inner) => {
-                let t = self.taint_of(inner);
-                // An awaited value crosses a suspension point we do not model.
-                self.escape_all(&t);
-                Taint::new()
-            }
 
             ExprKind::FString(parts) => {
                 for p in parts {
@@ -896,7 +874,7 @@ fn collect_stmt_idents(s: &Stmt, f: &mut impl FnMut(Symbol)) {
             collect_expr_idents(target, f);
             collect_expr_idents(value, f);
         }
-        StmtKind::Return(Some(e)) | StmtKind::Yield(Some(e)) | StmtKind::Expr(e) => {
+        StmtKind::Return(Some(e)) | StmtKind::Expr(e) => {
             collect_expr_idents(e, f)
         }
         StmtKind::If {
@@ -944,7 +922,7 @@ fn collect_stmt_idents(s: &Stmt, f: &mut impl FnMut(Symbol)) {
 fn collect_expr_idents(e: &Expr, f: &mut impl FnMut(Symbol)) {
     match &e.kind {
         ExprKind::Ident(sym) => f(*sym),
-        ExprKind::Paren(i) | ExprKind::UnaryOp { operand: i, .. } | ExprKind::Await(i) => {
+        ExprKind::Paren(i) | ExprKind::UnaryOp { operand: i, .. } => {
             collect_expr_idents(i, f)
         }
         ExprKind::MemberAccess { object, .. } => collect_expr_idents(object, f),
@@ -980,15 +958,6 @@ fn collect_expr_idents(e: &Expr, f: &mut impl FnMut(Symbol)) {
             collect_expr_idents(condition, f);
             collect_expr_idents(then_expr, f);
             collect_expr_idents(else_expr, f);
-        }
-        ExprKind::MatchExpr { subject, arms } => {
-            collect_expr_idents(subject, f);
-            for a in arms {
-                if let Some(g) = &a.guard {
-                    collect_expr_idents(g, f);
-                }
-                collect_block_idents(&a.body, f);
-            }
         }
         ExprKind::ListComp {
             element,

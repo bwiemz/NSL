@@ -1,6 +1,6 @@
 ---
 source: crates/nsl-parser/tests/goldens.rs
-input_file: crates/nsl-parser/tests/parse/quant_tokenizer_dataset.nsl
+input_file: crates/nsl-parser/tests/parse/quant_dataset.nsl
 ---
 diagnostics: none
 
@@ -10,7 +10,6 @@ Module {
         Stmt {
             kind: QuantBlock(
                 QuantBlock {
-                    kind: Static,
                     name: `qm`,
                     source: `m`,
                     default_dtype: Some(Int4),
@@ -30,77 +29,35 @@ Module {
             span: 2:1-6:1,
         },
         Stmt {
-            kind: TokenizerDef(
-                TokenizerDef {
-                    name: `tok`,
-                    config: [
-                        Arg {
-                            name: Some(`algorithm`),
-                            value: Expr {
-                                kind: Ident(`bpe`),
-                                span: 6:25-6:28,
-                            },
-                            span: 6:15-6:28,
-                        },
-                        Arg {
-                            name: Some(`vocab_size`),
-                            value: Expr {
-                                kind: IntLiteral(128),
-                                span: 6:41-6:44,
-                            },
-                            span: 6:30-6:44,
-                        },
-                    ],
-                    body: [
-                        Padding {
-                            entries: [
-                                KeyValueEntry {
-                                    key: `side`,
-                                    value: Expr {
-                                        kind: Ident(`left`),
-                                        span: 8:16-8:20,
-                                    },
-                                    span: 8:9-8:20,
-                                },
-                            ],
-                            span: 7:5-10:1,
-                        },
-                    ],
-                    span: 6:1-10:1,
-                },
-            ),
-            span: 6:1-10:1,
-        },
-        Stmt {
             kind: DatasetDef(
                 DatasetDef {
                     name: `demo`,
                     source: Expr {
                         kind: StringLiteral("demo"),
-                        span: 10:14-10:20,
+                        span: 6:14-6:20,
                     },
                     body: [
                         KeyValueEntry {
                             key: `source`,
                             value: Expr {
                                 kind: StringLiteral("data.bin"),
-                                span: 11:14-11:24,
+                                span: 7:14-7:24,
                             },
-                            span: 11:5-11:24,
+                            span: 7:5-7:24,
                         },
                         KeyValueEntry {
                             key: `batch_size`,
                             value: Expr {
                                 kind: IntLiteral(8),
-                                span: 12:18-12:19,
+                                span: 8:18-8:19,
                             },
-                            span: 12:5-12:19,
+                            span: 8:5-8:19,
                         },
                     ],
-                    span: 10:1-14:1,
+                    span: 6:1-10:1,
                 },
             ),
-            span: 10:1-14:1,
+            span: 6:1-10:1,
         },
         Stmt {
             kind: DatatypeDef(
@@ -117,18 +74,18 @@ Module {
                                     type_ann: Some(
                                         TypeExpr {
                                             kind: Named(`f32`),
-                                            span: 17:18-17:21,
+                                            span: 13:18-13:21,
                                         },
                                     ),
                                     default: None,
                                     is_variadic: false,
-                                    span: 17:11-17:21,
+                                    span: 13:11-13:21,
                                 },
                             ],
                             return_type: Some(
                                 TypeExpr {
                                     kind: Named(`uint8`),
-                                    span: 17:26-17:31,
+                                    span: 13:26-13:31,
                                 },
                             ),
                             body: [
@@ -138,15 +95,15 @@ Module {
                                             kind: BinaryOp {
                                                 left: Expr {
                                                     kind: Ident(`value`),
-                                                    span: 18:12-18:17,
+                                                    span: 14:12-14:17,
                                                 },
                                                 op: Gt,
                                                 right: Expr {
                                                     kind: FloatLiteral(0.0),
-                                                    span: 18:20-18:23,
+                                                    span: 14:20-14:23,
                                                 },
                                             },
-                                            span: 18:12-18:23,
+                                            span: 14:12-14:23,
                                         },
                                         then_block: Block {
                                             stmts: [
@@ -155,14 +112,14 @@ Module {
                                                         Some(
                                                             Expr {
                                                                 kind: IntLiteral(1),
-                                                                span: 19:20-19:21,
+                                                                span: 15:20-15:21,
                                                             },
                                                         ),
                                                     ),
-                                                    span: 19:13-19:21,
+                                                    span: 15:13-15:21,
                                                 },
                                             ],
-                                            span: 19:13-20:9,
+                                            span: 15:13-16:9,
                                         },
                                         elif_clauses: [],
                                         else_block: Some(
@@ -173,21 +130,21 @@ Module {
                                                             Some(
                                                                 Expr {
                                                                     kind: IntLiteral(0),
-                                                                    span: 21:20-21:21,
+                                                                    span: 17:20-17:21,
                                                                 },
                                                             ),
                                                         ),
-                                                        span: 21:13-21:21,
+                                                        span: 17:13-17:21,
                                                     },
                                                 ],
-                                                span: 21:13-23:5,
+                                                span: 17:13-19:5,
                                             },
                                         ),
                                     },
-                                    span: 18:9-23:5,
+                                    span: 14:9-19:5,
                                 },
                             ],
-                            span: 17:5-23:5,
+                            span: 13:5-19:5,
                         },
                         DatatypeMethod {
                             kind: Unpack,
@@ -197,18 +154,18 @@ Module {
                                     type_ann: Some(
                                         TypeExpr {
                                             kind: Named(`uint8`),
-                                            span: 23:21-23:26,
+                                            span: 19:21-19:26,
                                         },
                                     ),
                                     default: None,
                                     is_variadic: false,
-                                    span: 23:13-23:26,
+                                    span: 19:13-19:26,
                                 },
                             ],
                             return_type: Some(
                                 TypeExpr {
                                     kind: Named(`f32`),
-                                    span: 23:31-23:34,
+                                    span: 19:31-19:34,
                                 },
                             ),
                             body: [
@@ -217,21 +174,20 @@ Module {
                                         Some(
                                             Expr {
                                                 kind: FloatLiteral(0.0),
-                                                span: 24:16-24:19,
+                                                span: 20:16-20:19,
                                             },
                                         ),
                                     ),
-                                    span: 24:9-24:19,
+                                    span: 20:9-20:19,
                                 },
                             ],
-                            span: 23:5-26:1,
+                            span: 19:5-22:1,
                         },
                     ],
-                    ptx_blocks: [],
-                    span: 14:1-26:1,
+                    span: 10:1-22:1,
                 },
             ),
-            span: 14:1-26:1,
+            span: 10:1-22:1,
         },
         Stmt {
             kind: ServeBlock(
@@ -243,9 +199,9 @@ Module {
                             type_ann: None,
                             value: Expr {
                                 kind: IntLiteral(2),
-                                span: 27:16-27:17,
+                                span: 23:16-23:17,
                             },
-                            span: 27:5-28:1,
+                            span: 23:5-24:1,
                         },
                     ],
                     sub_blocks: [],
@@ -258,51 +214,34 @@ Module {
                                     type_ann: None,
                                     default: None,
                                     is_variadic: false,
-                                    span: 30:17-30:23,
+                                    span: 26:17-26:23,
                                 },
                             ],
                             return_type: None,
                             body: Block {
                                 stmts: [
                                     Stmt {
-                                        kind: VarDecl {
-                                            is_const: false,
-                                            pattern: Pattern {
-                                                kind: Ident(`x`),
-                                                span: 31:13-31:14,
-                                            },
-                                            type_ann: None,
-                                            value: Some(
-                                                Expr {
-                                                    kind: IntLiteral(0),
-                                                    span: 31:17-31:18,
-                                                },
-                                            ),
-                                        },
-                                        span: 31:9-31:18,
-                                    },
-                                    Stmt {
-                                        kind: Yield(
+                                        kind: Return(
                                             Some(
                                                 Expr {
-                                                    kind: Ident(`x`),
-                                                    span: 32:15-32:16,
+                                                    kind: Ident(`prompt`),
+                                                    span: 27:16-27:22,
                                                 },
                                             ),
                                         ),
-                                        span: 32:9-32:16,
+                                        span: 27:9-27:22,
                                     },
                                 ],
-                                span: 31:9-33:1,
+                                span: 27:9-28:1,
                             },
-                            span: 30:5-33:1,
+                            span: 26:5-28:1,
                         },
                     ],
-                    span: 26:1-33:1,
+                    span: 22:1-28:1,
                 },
             ),
-            span: 26:1-33:1,
+            span: 22:1-28:1,
         },
     ],
-    span: 2:1-33:1,
+    span: 2:1-28:1,
 }

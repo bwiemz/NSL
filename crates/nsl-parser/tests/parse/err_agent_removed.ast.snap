@@ -4,7 +4,7 @@ input_file: crates/nsl-parser/tests/parse/err_agent_removed.nsl
 ---
 diagnostics: 1
   parse error: `agent` blocks were removed with the agents subsystem (M56) in the Phase 0.6 scope freeze; the code is preserved at tag `attic/scope-freeze-2026-10`. Remove the block
-    --> 4:1-4:6 `agent` is reserved but no longer declares anything
+    --> 4:1-4:6 `agent` is no longer part of the language
 
 ast:
 Module {

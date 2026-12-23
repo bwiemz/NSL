@@ -16,10 +16,10 @@ Module {
                     ],
                     items: Module,
                     alias: None,
-                    span: 2:1-3:1,
+                    span: 2:1-2:16,
                 },
             ),
-            span: 2:1-3:1,
+            span: 2:1-2:16,
         },
         Stmt {
             kind: Import(
@@ -30,10 +30,10 @@ Module {
                     ],
                     items: Module,
                     alias: Some(`math`),
-                    span: 3:1-4:1,
+                    span: 3:1-3:24,
                 },
             ),
-            span: 3:1-4:1,
+            span: 3:1-3:24,
         },
         Stmt {
             kind: Import(
@@ -62,10 +62,10 @@ Module {
                         ],
                     ),
                     alias: None,
-                    span: 4:1-5:1,
+                    span: 4:1-4:43,
                 },
             ),
-            span: 4:1-5:1,
+            span: 4:1-4:43,
         },
         Stmt {
             kind: FromImport(
@@ -84,10 +84,10 @@ Module {
                             },
                         ],
                     ),
-                    span: 5:1-6:1,
+                    span: 5:1-5:35,
                 },
             ),
-            span: 5:1-6:1,
+            span: 5:1-5:35,
         },
         Stmt {
             kind: FromImport(
@@ -111,10 +111,10 @@ Module {
                             },
                         ],
                     ),
-                    span: 6:1-7:1,
+                    span: 6:1-6:57,
                 },
             ),
-            span: 6:1-7:1,
+            span: 6:1-6:57,
         },
         Stmt {
             kind: FromImport(
@@ -124,10 +124,10 @@ Module {
                         `attention`,
                     ],
                     items: Glob,
-                    span: 7:1-8:1,
+                    span: 7:1-7:31,
                 },
             ),
-            span: 7:1-8:1,
+            span: 7:1-7:31,
         },
         Stmt {
             kind: Import(
@@ -138,10 +138,10 @@ Module {
                     ],
                     items: Module,
                     alias: None,
-                    span: 8:1-9:1,
+                    span: 8:1-8:17,
                 },
             ),
-            span: 8:1-9:1,
+            span: 8:1-8:17,
         },
         Stmt {
             kind: FromImport(
@@ -159,11 +159,11 @@ Module {
                             },
                         ],
                     ),
-                    span: 9:1-10:1,
+                    span: 9:1-9:27,
                 },
             ),
-            span: 9:1-10:1,
+            span: 9:1-9:27,
         },
     ],
-    span: 2:1-10:1,
+    span: 2:1-9:27,
 }

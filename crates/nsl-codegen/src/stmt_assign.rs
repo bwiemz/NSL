@@ -46,21 +46,6 @@ impl Compiler<'_> {
                     self.collect_pattern_bound_symbols(item, targets);
                 }
             }
-            PatternKind::Struct { fields, rest } => {
-                for field in fields {
-                    if let Some(pattern) = &field.pattern {
-                        self.collect_pattern_bound_symbols(pattern, targets);
-                    } else {
-                        targets.insert(field.name);
-                    }
-                }
-                if let Some(rest_sym) = rest {
-                    targets.insert(*rest_sym);
-                }
-            }
-            PatternKind::Guarded { pattern, .. } | PatternKind::Typed { pattern, .. } => {
-                self.collect_pattern_bound_symbols(pattern, targets);
-            }
             PatternKind::Rest(Some(sym)) => {
                 targets.insert(*sym);
             }
@@ -325,20 +310,6 @@ impl Compiler<'_> {
         }
     }
 
-    pub(crate) fn destructure_field_type(
-        &self,
-        container_ty: Option<&Type>,
-        field: nsl_ast::Symbol,
-    ) -> Option<Type> {
-        match container_ty? {
-            Type::Dict(_, value_ty) => Some((**value_ty).clone()),
-            Type::Struct { fields, .. } | Type::Model { fields, .. } => fields
-                .iter()
-                .find_map(|(name, ty)| (*name == field).then(|| ty.clone())),
-            _ => None,
-        }
-    }
-
     pub(crate) fn compile_destructure_patterns(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -403,101 +374,6 @@ impl Compiler<'_> {
                         nested_val,
                         nested_ty.as_ref(),
                     )?;
-                }
-                PatternKind::Struct { fields, .. } => {
-                    // Extract the i-th element (the struct/dict), then destructure fields
-                    let call = builder.ins().call(get_ref, &[container_val, idx]);
-                    let struct_val = builder.inst_results(call)[0];
-                    let struct_ty =
-                        self.destructure_element_type(container_ty, i, rest_index, patterns.len());
-                    for field in fields {
-                        let field_name = self.resolve_sym(field.name).to_string();
-                        // Ensure string is in pool, then get pointer for dict lookup
-                        if !self.string_pool.contains_key(field_name.as_str()) {
-                            self.intern_string(&field_name)?;
-                        }
-                        let key_str = self.compile_string_literal(builder, &field_name)?;
-                        let field_ty = self.destructure_field_type(struct_ty.as_ref(), field.name);
-                        let mut field_val = self.compile_call_by_name(
-                            builder,
-                            "nsl_dict_get_str",
-                            &[struct_val, key_str],
-                        )?;
-                        if field_ty.as_ref().map(|ty| ty.is_tensor()).unwrap_or(false) {
-                            field_val = self.compile_call_by_name(
-                                builder,
-                                "nsl_tensor_clone",
-                                &[field_val],
-                            )?;
-                        }
-                        if let Some(ref pat) = field.pattern {
-                            // Nested pattern: { x: (a, b) } → destructure the field value
-                            match &pat.kind {
-                                PatternKind::Ident(sym) => {
-                                    let var = builder.declare_var(cl_types::I64);
-                                    builder.def_var(var, field_val);
-                                    state.variables.insert(*sym, (var, cl_types::I64));
-                                    if let Some(field_ty) = field_ty.clone() {
-                                        state.variable_types.insert(*sym, field_ty);
-                                    }
-                                }
-                                PatternKind::Tuple(nested) | PatternKind::List(nested) => {
-                                    self.compile_destructure_patterns(
-                                        builder,
-                                        state,
-                                        nested,
-                                        field_val,
-                                        field_ty.as_ref(),
-                                    )?;
-                                }
-                                PatternKind::Wildcard => {}
-                                _ => {
-                                    return Err(CodegenError::new(format!(
-                                        "unsupported nested pattern in struct field '{}'",
-                                        field_name
-                                    )));
-                                }
-                            }
-                        } else {
-                            // Simple field binding: { name } binds `name` to the value
-                            let var = builder.declare_var(cl_types::I64);
-                            builder.def_var(var, field_val);
-                            state.variables.insert(field.name, (var, cl_types::I64));
-                            if let Some(field_ty) = field_ty {
-                                state.variable_types.insert(field.name, field_ty);
-                            }
-                        }
-                    }
-                }
-                PatternKind::Typed { pattern, .. } => {
-                    // Type annotation is semantic-only — recurse into the inner pattern
-                    let call = builder.ins().call(get_ref, &[container_val, idx]);
-                    let elem = builder.inst_results(call)[0];
-                    let elem_ty =
-                        self.destructure_element_type(container_ty, i, rest_index, patterns.len());
-                    match &pattern.kind {
-                        PatternKind::Ident(sym) => {
-                            let var = builder.declare_var(cl_types::I64);
-                            builder.def_var(var, elem);
-                            state.variables.insert(*sym, (var, cl_types::I64));
-                            if let Some(elem_ty) = elem_ty {
-                                state.variable_types.insert(*sym, elem_ty);
-                            }
-                        }
-                        PatternKind::Tuple(nested) | PatternKind::List(nested) => {
-                            self.compile_destructure_patterns(
-                                builder,
-                                state,
-                                nested,
-                                elem,
-                                elem_ty.as_ref(),
-                            )?;
-                        }
-                        PatternKind::Wildcard => {}
-                        _ => {
-                            return Err(CodegenError::new("unsupported typed pattern variant"));
-                        }
-                    }
                 }
                 PatternKind::Rest(rest_sym) => {
                     let lo = builder.ins().iconst(cl_types::I64, i as i64);
@@ -1253,7 +1129,6 @@ impl Compiler<'_> {
         match &expr.kind {
             ExprKind::Ident(_) => false,
             ExprKind::MemberAccess { .. } => false,
-            ExprKind::MatchExpr { .. } => false,
             ExprKind::BlockExpr(_) => false,
             ExprKind::Paren(inner) => self.loop_binding_rhs_is_owning(inner),
             ExprKind::IfExpr {

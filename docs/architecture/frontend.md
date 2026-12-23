@@ -37,10 +37,10 @@ rest of the file still parses.
        renders each diagnostic against the file it came from (codespan-reporting)
 ```
 
-Sizes (`wc -l`): `nsl-errors/src` 285 lines; `nsl-lexer/src` 1,452
-(`lexer.rs` 571); `nsl-ast/src` 1,698; `nsl-parser/src` 4,919, of which
-`block.rs` (train, distill, quant, kernel, tokenizer, dataset, datatype,
-serve) is 1,366 and `expr.rs` 770.
+Sizes (`wc -l`): `nsl-errors/src` 285 lines; `nsl-lexer/src` 1,170
+(`lexer.rs` 446); `nsl-ast/src` 1,387; `nsl-parser/src` 2,464, of which
+`block.rs` (train, distill, quant, kernel, dataset, datatype, serve) is 559
+and `expr.rs` 357.
 
 ---
 
@@ -135,34 +135,31 @@ front (the parser indexes into it with `pos`).
 ### Tokens (`token.rs`, `keywords.rs`)
 
 `Token { kind: TokenKind, span: Span }`. `TokenKind` is one flat enum
-(244-line file) grouped by comment banners: literals (`IntLiteral(i64)`,
+grouped by comment banners: literals (`IntLiteral(i64)`,
 `FloatLiteral(f64)`, `StringLiteral(String)`, the five f-string kinds),
-`Ident(Symbol)`, keywords (variable, function, control-flow, ML-block, module,
-literal, logical, type, compound-type groups), operators, delimiters,
-punctuation, the three synthetic indentation kinds `Newline` / `Indent` /
-`Dedent`, and `DocComment(String)`, `Eof`, `Error(String)`.
+`Ident(Symbol)`, keywords, operators, delimiters, the three synthetic
+indentation kinds `Newline` / `Indent` / `Dedent`, and `DocComment(String)`,
+`Eof`, `Error(String)`.
 
 `nsl_lexer::Symbol` is `string_interner::DefaultSymbol` itself; the AST
 crate wraps it in its own `nsl_ast::Symbol` newtype (see below).
 
 `keywords.rs::lookup_keyword(&str) -> Option<TokenKind>` is a single
-`match`; adding a keyword is one arm there plus one variant in `TokenKind`.
-Keywords are reserved everywhere — `tokenizer` is a keyword, so a program
-that uses it as a variable name fails to parse (see the `EXPECTED_SKIPS`
-list in `crates/nsl-cli/tests/fmt_roundtrip.rs` for a real example).
+`match` over the 27 reserved words. A keyword is a word the grammar needs
+everywhere: `let`, `fn`, `if`, `in`, `and`, … The words that open a domain
+block (`model`, `train`, `distill`, `grad`, `quant`, `kernel`, `dataset`,
+`datatype`, `serve`) and the names of their sections are **not** keywords.
+They lex as `Ident`, and `stmt::parse_word_stmt` recognises them by their
+text where a block can start, so `cfg.model`, a parameter called `device` and
+`let grad = …` need no escape.
 
 `impl Display for TokenKind` is what the parser's "expected X, found Y"
-messages print; kinds without an explicit arm fall back to `Debug` (so an
-unmapped operator shows as e.g. `DoubleStar` — add a `Display` arm when you
-add a token that users will see in messages).
+messages print: the source text for operators and keywords
+(`TokenKind::keyword` is the inverse of `lookup_keyword`).
 
-Two kinds are declared but never produced by the lexer: `Underscore` and
-`Hash`. `_` goes down the identifier path in `scan_token` and comes out as
-`Ident("_")`, and `#` always starts a comment. The `TokenKind::Underscore`
-arms in `crates/nsl-parser/src/pattern.rs` and `types.rs` are therefore
-dead: `case _:` parses today as `PatternKind::Ident("_")` (the
-`match_and_patterns.ast.snap` golden shows `Ident(`_`)`), and wildcard
-semantics are resolved downstream by name.
+`_` has no token of its own; it lexes as `Ident("_")`. `parse_dim` turns it
+into `DimExpr::Wildcard`, `resolve_known_dtype` reads it as "any dtype", and in
+a pattern it is a binding like any other name.
 
 ### The scanning loop (`lexer.rs`, `cursor.rs`)
 
@@ -180,12 +177,11 @@ knows the `FileId`, so every span the lexer builds is in the right file.
 close every still-open block (`IndentTracker::finalize`), and exactly one
 `Eof`. The parser relies on that `Eof` being present and last.
 
-`scan_token` is one big `match` on the current char. Operators use
-`cursor.eat` for their longest-match second/third character (`-` then `>` is
-`Arrow`, `.` `.` `=` is `DotDotEq`, `|` `>` is `Pipe`, bare `|` is `Bar`).
-Brackets call `IndentTracker::open_bracket` / `close_bracket` as a side
-effect of being emitted. `push_token(kind, start)` computes the span from
-`start` to the cursor's current position.
+`scan_token` is one `match` on the current char. Operators and delimiters
+come from the table in `punctuation`, which returns the longest one the
+remaining text starts with. Brackets call `IndentTracker::open_bracket` /
+`close_bracket` as a side effect of being emitted. `push_token(kind, start)`
+computes the span from `start` to the cursor's current position.
 
 ### Indentation: `Newline`, `Indent`, `Dedent` (`indent.rs`)
 
@@ -225,15 +221,15 @@ tokenized and then dropped; nothing in the AST carries them today. A line
 starting `#[` (attribute syntax) is skipped whole with a "for now" comment in
 `scan_token`. A `\` immediately before a newline sets `line_continuation`,
 which suppresses the `Newline` and skips the next line's indentation; a `\`
-anywhere else is a `Backslash` token.
+anywhere else is an unexpected character.
 
 ### Identifiers, keywords, f-strings
 
 An identifier starts with an ASCII letter or `_` and continues with
 `char::is_alphanumeric` (so Unicode letters are accepted after the first
 char but not as it; a non-ASCII first char is an "unexpected character"
-error). `lex_identifier` builds a `String`, `lookup_keyword` decides keyword
-vs. `Ident`, and identifiers are interned with `get_or_intern`.
+error). `lookup_keyword` decides keyword vs. `Ident` on the slice of source
+text, and identifiers are interned with `get_or_intern`.
 
 `f"..."` / `f'...'` (and triple-quoted forms) are a token *sequence*:
 `FStringStart`, then `FStringText(String)` and
@@ -254,14 +250,13 @@ literal" and return `TokenKind::Error`. Escapes (`lex_escape`): `\n \t \r \\
 reported *and* the character is kept (`\q` yields `q`), so the token is
 still a `StringLiteral`.
 
-`lex_number` dispatches on `0x`/`0o`/`0b` to `lex_hex`/`lex_octal`/
-`lex_binary`, else `lex_decimal`. Underscores are allowed anywhere in the
-digits and stripped before parsing. Two lookahead rules keep the grammar
-unambiguous: a `.` is part of a float only if a digit follows (so `1..5` is
-a range and `1.abs()` is a member access), and `e`/`E` is an exponent only
-if digits (optionally signed) follow (so `123east` is `123` then an
-identifier). Overflow of `i64`/`f64` parsing is a diagnostic plus an `Error`
-token.
+`lex_number` handles `0x`/`0o`/`0b` and decimal. Underscores are allowed
+anywhere in the digits and stripped before parsing. Two lookahead rules keep
+the grammar unambiguous: a `.` belongs to the number unless another `.` or a
+name follows (so `2.` and `.5` are floats, `1..5` is a range and `1.abs()` a
+member access), and `e`/`E` is an exponent only if digits (optionally signed)
+follow (so `123east` is `123` then an identifier). Overflow of `i64`/`f64`
+parsing is a diagnostic plus an `Error` token.
 
 ### Error recovery in the lexer
 
@@ -304,13 +299,13 @@ declaration structs (`FnDef`, `ModelDef`, `StructDef`, `Decorator`, `Param`,
 
 | File | Types | Notes |
 |------|-------|-------|
-| `stmt.rs` | `Stmt`, `Block`, `StmtKind` | `StmtKind` has 29 variants: `VarDecl`, the declaration wrappers (`FnDef`, `ModelDef`, `StructDef`, `EnumDef`, `TraitDef`), control flow (`If` with `elif_clauses: Vec<(Expr, Block)>`, `For`, `While`, `WhileLet`, `Match`, `Break`, `Continue`, `Return`, `Yield`), `Assign { target, op: AssignOp, value }`, `Import`/`FromImport`, the ML blocks (`TrainBlock`, `DistillBlock`, `GradBlock`, `QuantBlock`, `KernelDef`, `TokenizerDef`, `DatasetDef`, `DatatypeDef`, `ServeBlock`), `Decorated { decorators, stmt: Box<Stmt> }`, and `Expr`. |
-| `expr.rs` | `Expr`, `ExprKind`, `FStringPart`, `SubscriptKind`, `Arg`, `LambdaParam`, `CompGenerator`, `MatchArm` | `ExprKind` has literals, `Ident`/`SelfRef`, `BinaryOp`/`UnaryOp`/`Pipe`, `MemberAccess`/`Subscript`/`Call`, `Lambda`, `BlockExpr`, `ListComp`, `IfExpr`, `MatchExpr`, `Range`, `Paren`, `Await`, and `Error`. `Arg { name: Option<Symbol>, value, span }` is both call arguments and decorator/config kwargs. |
+| `stmt.rs` | `Stmt`, `Block`, `StmtKind` | `VarDecl`, the declaration wrappers (`FnDef`, `ModelDef`, `StructDef`, `EnumDef`), control flow (`If` with `elif_clauses: Vec<(Expr, Block)>`, `For`, `While`, `WhileLet`, `Match`, `Break`, `Continue`, `Return`), `Assign { target, op: AssignOp, value }`, `Import`/`FromImport`, the ML blocks (`TrainBlock`, `DistillBlock`, `GradBlock`, `QuantBlock`, `KernelDef`, `DatasetDef`, `DatatypeDef`, `ServeBlock`), `Decorated { decorators, stmt: Box<Stmt> }`, and `Expr`. |
+| `expr.rs` | `Expr`, `ExprKind`, `FStringPart`, `SubscriptKind`, `Arg`, `LambdaParam`, `CompGenerator`, `MatchArm` | `ExprKind` has literals, `Ident`/`SelfRef`, `BinaryOp`/`UnaryOp`/`Pipe`, `MemberAccess`/`Subscript`/`Call`, `Lambda`, `BlockExpr`, `ListComp`, `IfExpr`, `Range`, `Paren`, and `Error`. `IfExpr` is both `a if c else b` and the block form; `a not in b` is `UnaryOp(Not, BinaryOp(In))`. `Arg { name: Option<Symbol>, value, span }` is both call arguments and decorator/config kwargs. |
 | `operator.rs` | `BinOp` (20 variants incl. `MatMul`, `FloorDiv`, `Is`, `In`, `BitOr`, `BitAnd`), `UnaryOp { Neg, Not }`, `AssignOp` | The parser's `pratt::token_to_binop` maps tokens onto `BinOp`. |
-| `types.rs` | `TypeExpr`, `TypeExprKind`, `DimExpr`, `DimValue`, `DeviceExpr` | Tensor-shaped types: `Tensor { shape: Vec<DimExpr>, dtype, device }`, `Param`, `Buffer`, `Sparse`; plus `Named`, `Generic`, `Function` (with optional `EffectExpr`), `Union`, `Tuple`, `Wildcard`, `FixedArray`, `Borrow`. `DimExpr` covers concrete, symbolic, named, bounded and wildcard dims. |
-| `pattern.rs` | `Pattern`, `PatternKind`, `FieldPattern` | `Ident`, `Wildcard`, `Literal(Box<Expr>)`, `Tuple`, `List`, `Struct { fields, rest }`, `Constructor { path, args }`, `Or`, `Guarded`, `Rest`, `Typed`. |
-| `decl.rs` | `FnDef`, `Param`, `TypeParam`, `EffectExpr`, `ModelDef`, `ModelMember`, `StructDef`, `StructField`, `EnumDef`, `EnumVariant`, `TraitDef`, `Decorator`, `ImportStmt`, `FromImportStmt`, `ImportItems`, `ImportItem` | `ModelMember::{LayerDecl { decorators, .. }, Method(FnDef, Vec<Decorator>)}` carry member-level decorators. |
-| `block.rs` | `TrainBlock`, `TrainSection`, `CallbackDef`, `DistillBlock`, `GradBlock`, `QuantBlock` (+ `QuantKind`, `QuantDtype`, `QuantGranularity`, `CalibrationConfig`), `KernelDef`, `KeyValueEntry`, `TokenizerDef`/`TokenizerStmt`, `DatasetDef`, `DatatypeDef`/`DatatypeMethod`/`DatatypePtxBlock`, `ServeBlock`/`ServeConfigEntry`/`ServeSubBlock`/`EndpointDef`, `WrgaBlock`/`WrgaMode` | The ML-specific statement payloads. |
+| `types.rs` | `TypeExpr`, `TypeExprKind`, `DimExpr`, `DimValue`, `DeviceExpr` | Tensor-shaped types: `Tensor { shape: Vec<DimExpr>, dtype, device }`, `Param`, `Buffer`; plus `Named`, `Generic`, `Function`, `Tuple`, `Wildcard`, `FixedArray`, `Borrow`. `Generic` is `list<T>`, `dict<K, V>` or `Optional<T>`: a user type takes no arguments. `DimExpr` covers concrete, symbolic, named, bounded and wildcard dims. |
+| `pattern.rs` | `Pattern`, `PatternKind` | `Ident`, `Wildcard`, `Literal(Box<Expr>)`, `Tuple`, `List`, `Constructor { path, args }`, `Or`, `Rest`. A guard is on the `MatchArm`. |
+| `decl.rs` | `FnDef`, `Param`, `ModelDef`, `ModelMember`, `StructDef`, `StructField`, `EnumDef`, `EnumVariant`, `Decorator`, `ImportStmt`, `FromImportStmt`, `ImportItems`, `ImportItem` | `ModelMember::{LayerDecl { decorators, .. }, Method(FnDef, Vec<Decorator>)}` carry member-level decorators. |
+| `block.rs` | `TrainBlock`, `TrainSection`, `CallbackDef`, `DistillBlock`, `GradBlock`, `QuantBlock` (+ `QuantDtype`, `QuantGranularity`, `CalibrationConfig`), `KernelDef`, `KeyValueEntry`, `DatasetDef`, `DatatypeDef`/`DatatypeMethod`, `ServeBlock`/`ServeConfigEntry`/`ServeSubBlock`/`EndpointDef`, `WrgaBlock`/`WrgaMode` | The ML-specific statement payloads. |
 
 Some things worth knowing about `block.rs`:
 
@@ -391,24 +386,26 @@ pub struct Parser<'a> {
 }
 ```
 
-Token inspection: `peek()`, `peek_token()`, `peek_at(offset)`, `at(&kind)`
-(compares `mem::discriminant`, so `at(&TokenKind::Ident(_))` needs a sample
-symbol but matches any identifier), `at_any(&[..])`, `current_span()`,
-`prev_span()`. Consumption: `advance()`, `eat(&kind) -> bool`,
-`expect(&kind) -> Span`, `expect_ident() -> (Symbol, Span)`,
-`expect_ident_or_keyword()` (import paths may contain keywords such as
-`nsl.quant`), `skip_newlines()` (skips `Newline` **and** `DocComment`),
-`expect_end_of_stmt()`. Helpers: `next_node_id()`, `intern(&str)`,
-`resolve(Symbol)`.
+Token inspection: `peek()` and `peek_at(offset)` return a `&'a TokenKind`
+(borrowed from the token slice, not from the parser, so a caller can hold one
+while it advances), `at(&kind)` compares `mem::discriminant`, and `word()` is
+the text of the identifier under the cursor. Consumption: `advance()`,
+`eat(&kind) -> bool`, `expect(&kind) -> Span`, `expect_ident()`,
+`expect_name()` (after a dot, where a keyword is a name too), `skip_newlines()`
+(skips `Newline` **and** `DocComment`), `expect_end_of_stmt()`. The shapes that
+every file needs are helpers here: `comma_list(close, item)`,
+`optional_args(item)`, `body(entry)` (`:` and indented entries), `colon_block()`
+(`:` and indented statements). `expr`, `stmt`, `pattern` and `ty` build a node
+from a kind and a span, and `since(start)` is the span from `start` to the
+last token consumed.
 
 The grammar itself is free functions taking `&mut Parser`, one file per
 family (`stmt.rs`, `expr.rs`, `types.rs`, `pattern.rs`, `decl.rs`,
-`block.rs`), plus `Parser::parse_block` in `parser.rs` because
-every family needs it.
+`block.rs`).
 
 `advance()` never steps past the `Eof` token: consuming `Eof` returns it
 again. The reason is `EOF_TOKEN`, a sentinel with `Span::DUMMY` in
-`FileId(0)` that `peek_token` returns for an out-of-range `pos`; any
+`FileId(0)` that stands in for an out-of-range `pos`; any
 `Span::merge` of that with a span from a real file (every imported module
 is `FileId(1)` or higher) would panic. The parse fuzz target found this on
 `let x = f(` followed by a newline. The test harness in
@@ -447,67 +444,70 @@ best-effort tree (`nsl fmt`, `nsl check --dump-tokens`) keep going.
 ### Statements and blocks (`stmt.rs`, `parser.rs`)
 
 `stmt::parse_stmt` is the single statement entry (top level, block bodies,
-train/distill bodies, datatype methods, after `pub`/`priv` all route through
-it). It wraps `parse_stmt_nested`, a `match p.peek()` dispatch: `@` goes to
-`parse_decorated_stmt`; each statement keyword to its `parse_*_stmt` in
-`stmt.rs`, `decl.rs` or `block.rs`; `Pub`/`Priv` to
-`parse_visibility_prefixed` (which currently **drops** the visibility and
-returns the inner statement); anything else to `parse_expr_or_assign`,
-which parses an expression and then checks for an assignment operator.
+train/distill bodies, datatype methods all route through it). It counts the
+nesting, records the span and, for a statement that is one line rather than a
+header and a body, calls `expect_end_of_stmt`; `parse_stmt_kind` is the
+`match p.peek()` dispatch. `@` parses decorators and the statement under
+them; each keyword goes to its `parse_*` function in `stmt.rs` or `decl.rs`;
+an identifier goes to `parse_word_stmt`; anything else to
+`parse_expr_or_assign`, which parses an expression and then checks for an
+assignment operator.
 
-`agent` is still a keyword but no longer starts a declaration: the agents
-subsystem (M56) was removed in the Phase 0.6 scope freeze. Its dispatch arm,
-`refuse_removed_agent_block`, reports one error naming the removal and the
-attic tag `attic/scope-freeze-2026-10`, then skips the header line and its
-indented body (`skip_to_next_line`), so an old program fails with the reason
-instead of reparsing `agent Name:` as an expression statement
-(`err_agent_removed.nsl`, `refusal_table.rs`).
+`parse_word_stmt` decides whether a word such as `model` or `train` opens a
+block. `word Name` and `word:` are never expressions, and `train(...)` is a
+block when a `:` follows its closing parenthesis (`Parser::at_block_header`),
+so `train(x)` is still a call. `pass` alone on its line is the empty
+statement; anywhere else it is a name.
 
-Statement parsers follow one pattern: record `start = p.current_span()`,
-consume the keyword, parse the pieces, and for a line statement call
-`p.expect_end_of_stmt()`, for a suite call `p.parse_block()`. The node's
-span is `start.merge(<last piece>.span)`.
+Words that used to be keywords (`agent`, `tokenizer`, `trait`, `async`,
+`yield`, `pub`, `priv`) are refused by `removed_word` where a statement could
+start with them, with one error that says why. `refuse_removed_word` then
+skips the block (header and indented body), or parses the declaration that a
+prefix such as `pub` stood in front of. Used as a name, such a word is a name.
 
-`Parser::parse_block` (with `parse_block_nested`) is the suite grammar:
-`skip_newlines`, `expect(Indent)`, statements until `Dedent`/`Eof`,
-`eat(Dedent)`. Its span runs from the (empty) `Indent` span to the token at
-the close. `match` is the one statement that reads `Indent`/`Dedent` itself
-(`parse_match_stmt`) because its body is `case` arms, not statements.
+`Parser::block` is the suite grammar: `skip_newlines`, `expect(Indent)`,
+statements until `Dedent`/`Eof`, `eat(Dedent)`. `match` is the one statement
+that reads `Indent`/`Dedent` itself (`parse_match`) because its body is
+`case` arms, not statements.
 
 `expect_end_of_stmt` accepts `Newline`, `Eof`, `Dedent`, or "the previous
 token was a `Dedent`" (a statement ending in a block has already consumed
 its newline), otherwise reports and calls `synchronize`.
 
-One special case worth knowing: `parse_var_decl` peeks for `let x =
+One special case worth knowing: `parse_var_decl` looks for `let x =
 grad(targets):` and builds a `GradBlock` with `outputs: Some(pattern)`
 instead of a `VarDecl`.
 
 ### Expressions: Pratt (`expr.rs`, `pratt.rs`)
 
-`expr::parse_expr(p)` is `parse_expr_bp(p, 0)`. `parse_expr_bp_nested`
-parses a prefix/atom with `parse_prefix_or_atom`, then loops:
+`expr::parse_expr(p)` is `parse_expr_bp(p, 0)`: a prefix or atom from
+`parse_prefix_or_atom`, then `parse_operator` for as long as it finds one that
+binds at least as tightly as `min_bp`:
 
-1. **postfix** — if `pratt::postfix_binding_power(peek)` (`.`, `[`, `(` at
-   30) is at least `min_bp`, `parse_postfix` builds `MemberAccess`,
-   `Subscript` (via `parse_subscript`, which handles slices and multi-dim
-   indices into `SubscriptKind`) or `Call` (via `parse_args`);
-2. **pipe** `|>` — its own branch because it builds `ExprKind::Pipe`, not
-   `BinaryOp`;
-3. **range** `..` / `..=` — its own branch because the end is optional
-   (`can_start_expr` decides) and it builds `ExprKind::Range`;
-4. **infix** — `infix_binding_power` plus `token_to_binop` build `BinaryOp`.
+1. **postfix** — `.` builds `MemberAccess`, `[` builds `Subscript` (via
+   `parse_subscript`, which handles slices and multi-dim indices into
+   `SubscriptKind`), `(` builds `Call` (via `parse_args`); no operator binds
+   tighter, so these ignore `min_bp`;
+2. **conditional** — `a if c else b`, only at `min_bp` 0. The iterable and the
+   conditions of a comprehension are parsed one level up
+   (`parse_expr_before_if`), because an `if` there starts the next clause;
+3. **range** `..` / `..=` — the end is optional (`can_start_expr` decides) and
+   it builds `ExprKind::Range`;
+4. **infix** — `infix_binding_power` plus `token_to_binop` build `BinaryOp`, or
+   `Pipe` for `|>`. `not in` is read as one operator with the power of `in`.
 
 Binding powers (`pratt.rs`; `(left, right)`, left < right is
 left-associative):
 
 | Operators | bp | |
 |-----------|----|-|
-| `\|>` | 2, 3 | lowest |
+| `a if c else b` | 0 | lowest; the `else` branch may hold another |
+| `\|>` | 2, 3 | |
 | `or` | 4, 5 | |
 | `and` | 6, 7 | |
-| `is`, `in` | 8, 9 | |
+| `is`, `in`, `not in` | 8, 9 | |
 | `==` `!=` `<` `>` `<=` `>=` | 10, 11 | |
-| `\|` | 12, 13 | bit-or / union |
+| `\|` | 12, 13 | |
 | `&` | 14, 15 | |
 | `..` `..=` | 16, 17 | |
 | `+` `-` | 18, 19 | |
@@ -516,33 +516,31 @@ left-associative):
 | `**` | 25, 24 | right-associative |
 | prefix `-` | 24 | so `-a**b` is `-(a**b)` |
 | prefix `not` | 8 | tighter than `and`, looser than comparisons |
-| `await` | 27 | hard-coded in `parse_prefix_or_atom` |
-| `.` `[` `(` | 30 | postfix |
+| `.` `[` `(` | | postfix, tighter than any of these |
 
 Atoms (`parse_prefix_or_atom`): literals, `FStringStart` →
 `parse_fstring`, identifiers, `self`, `(` → `parse_paren_or_tuple`,
 `[` → `parse_list_or_comp`, `{` → `parse_dict`, `|` → `parse_lambda`
-(`|x, y| body`; lambda parameter types use `types::parse_primary_type` so
-`|` is not eaten as a union), `if` → `parse_if_expr`, `await`.
-`can_start_expr` is the "could an expression begin here" predicate the range
-branch and `return`/`yield` use; keep it in sync with the atom list.
+(`|x, y| body`; lambda parameter types use `types::parse_primary_type`, which
+stops at `|`), `if` → `parse_if_expr` (the block form).
+`can_start_expr` is the "could an expression begin here" predicate for the
+end of a range and the bounds of a slice; keep it in sync with the atom list.
 
 ### Types and patterns (`types.rs`, `pattern.rs`)
 
-`types::parse_type` parses `parse_primary_type` then folds `A | B | C` into
-one `Union`. `parse_primary_type_nested` handles names, generics, and the
-tensor family by name (`Tensor<[B, S], f32, cuda>` via `parse_tensor_type`,
-`parse_dim_list`, `parse_dim_expr`, `parse_device_expr`), `&T` borrows,
-`[T; N]` fixed arrays, and `(A, B) -> C | E` via `parse_function_or_tuple_type`.
-`parse_type_no_borrow` and `reject_borrow_in_type` implement the "no `&T`
-in return position / nested" rule with a diagnostic rather than a grammar
-restriction. `pattern::parse_pattern` parses `parse_primary_pattern` and
-folds `a | b` into `Or`; `Typed` and `Guarded` come from the callers.
+`types::parse_primary_type` handles names, generics, and the tensor family by
+name (`Tensor<[B, S], f32, cuda>` via `parse_tensor_type`), `&T` borrows,
+`[T; N]` fixed arrays, tuples `(A, B)` and functions `(A, B) -> C`.
+`parse_type` is that plus the refusal of `A | B`: NSL has no union types.
+`parse_type_no_borrow` implements the "no `&T` in return position / nested"
+rule with a diagnostic rather than a grammar restriction.
+`pattern::parse_pattern` parses `parse_primary_pattern` and folds `a | b` into
+`Or`.
 
 ### Nesting limit
 
 `MAX_NESTING = 128` (`parser.rs`). `enter_nesting(what)` / `leave_nesting()`
-are paired at five sites — `parse_stmt`, `parse_expr_bp`, `parse_block`,
+are paired at five sites — `parse_stmt`, `parse_expr_bp`, `Parser::block`,
 `parse_primary_type`, `parse_primary_pattern` — so every recursion into the
 grammar is counted once. On overflow the first call records the error
 ("`what` nested more than 128 levels deep"), moves `pos` onto the input's
@@ -560,11 +558,11 @@ fuzzers.
 - `Parser::expect` / `expect_ident`: skip one token.
 - `Parser::expect_end_of_stmt` → `Parser::synchronize`: skip tokens until a
   `Newline`, `Dedent`, `Eof`, **or a statement keyword** (`let`, `fn`,
-  `model`, `if`, `for`, `return`, `train`, `agent`, …). Stopping *before*
+  `if`, `for`, `return`, …). Stopping *before*
   the keyword is what lets the next `parse_stmt` pick it up; the list is in
   `synchronize` and must be extended when a statement keyword is added.
 - `Parser::skip_to_next_line`: for body loops that do not parse statements
-  (tokenizer sections, dataset entries, key-value blocks). `synchronize`
+  (dataset fields, quant config, key-value blocks). `synchronize`
   parked in front of a keyword such loops have no arm for, and the loop
   pushed the same diagnostic until the process ran out of memory (found by
   the fuzzer); this helper always consumes through the newline and the
@@ -578,21 +576,14 @@ fuzzers.
 
 ### Decorators and config namespaces
 
-Statement-level decorators: `parse_decorated_stmt` collects one or more
-`parse_decorator` results (each `@` + dotted ident path + optional
-`(args)` via `parse_args`, so `@a.b(x=1)` gives `name = [a, b]`), skips
-newlines, parses the next statement with `parse_stmt`, and wraps it in
-`StmtKind::Decorated`. `@a` then `@b` then `fn` therefore gives one
-`Decorated` with two decorators; `pub @a fn` goes through
-`parse_visibility_prefixed` and yields the same shape.
-
-Member-level decorators are parsed by **inline copies** of the same loop in
-`decl.rs::parse_model_def_stmt` (into `ModelMember`) and
-`block.rs::parse_kernel_def_stmt` (into
-`KernelDef.decorators`). `block.rs::parse_datatype_def_stmt` is different:
-`@pack`, `@unpack`, `@backward @pack`, `@pack_ptx`, `@unpack_ptx` and
-`@arithmetic_ptx` are *structural* there and become `DatatypeMethod` / `DatatypePtxBlock`
-directly, not `Decorator` nodes.
+`stmt::parse_decorators` reads one or more decorators: `@`, a dotted name and
+optional `(args)` via `parse_args`, so `@a.b(x=1)` gives `name = [a, b]`.
+Before a statement they become `StmtKind::Decorated`, so `@a` then `@b` then
+`fn` gives one `Decorated` with two decorators. `decl.rs` and `block.rs` call
+the same function for the members of a model (`ModelMember`) and for kernels
+(`KernelDef.decorators`). A `datatype` block is different: `@pack` and
+`@unpack` are *structural* there and become `DatatypeMethod`s, not `Decorator`
+nodes.
 
 The parser treats every decorator name as opaque. The closed namespace is
 `nsl_semantic::decorator_registry` (`find`, `unimplemented_refusal`,
@@ -671,7 +662,7 @@ Run `cargo test -p nsl-lexer --test goldens`. To add one: drop the `.nsl` in
 review`.
 
 **Parser goldens** — `crates/nsl-parser/tests/goldens.rs` over
-`crates/nsl-parser/tests/parse/*.nsl` (21 fixtures, seven of them `err_*`)
+`crates/nsl-parser/tests/parse/*.nsl` (22 fixtures, eight of them `err_*`)
 with `<stem>.ast.snap`: lexer then parser diagnostics, then the `Debug`
 module with `NodeId`s dropped, symbols resolved, and spans as
 `line:col-line:col`. Same `err_` contract and workflow;
@@ -681,12 +672,11 @@ module with `NodeId`s dropped, symbols resolved, and spans as
 `recovery.rs` (three independent errors are all reported and their
 neighbours reach the AST; lexer error tokens do not stop the parser; the two
 known swallow cases), `body_recovery.rs` (one diagnostic per bad line in
-tokenizer/dataset/key-value bodies, under a 10 s deadline so a non-progress
+dataset and quant bodies, under a 10 s deadline so a non-progress
 regression fails instead of OOM-killing the test process),
 `nesting_limit.rs` (every nesting shape parses at `MAX_NESTING`, one past it
 is refused with one diagnostic, the cascade is dropped).
-Unit tests inside `src/block.rs` (serve/tokenizer/dataset) and
-`src/types.rs` (borrow types). `cargo test -p nsl-parser`.
+Unit tests inside `src/types.rs` (borrow types). `cargo test -p nsl-parser`.
 
 **Table tests** (`crates/nsl-parser/tests/*_table.rs`): one `#[test]` per
 construct, each pinning how a line or two of source parses in the compact
@@ -696,7 +686,7 @@ renders as its kind alone). `expr_table.rs` covers every precedence row
 against its neighbours, associativity, unary and postfix binding, slices,
 collection literals, comprehensions, lambdas, f-strings and literal forms;
 `stmt_table.rs` bindings, assignments, control flow, `fn`/`struct`/`enum`/
-`trait`/`model` declarations, decorators and imports; `type_table.rs` and
+`model` declarations, block words used as names, decorators and imports; `type_table.rs` and
 `pattern_table.rs` every annotation and pattern form. `refusal_table.rs`
 pins, for one malformed line followed by `let after = 0`, the first
 diagnostic and whether `let after = 0` still reached the module — only the
@@ -717,8 +707,8 @@ cargo +nightly fuzz run lex   -- -max_len=4096 -timeout=10 -rss_limit_mb=4096
 ```
 
 The committed seed corpus is `fuzz/corpus/lex/*.nsl` (8) and
-`fuzz/corpus/parse/*.nsl` (15, including the reproducers for the crashes
-above: `deep_nesting.nsl`, `unclosed_call.nsl`, `tokenizer_body_keyword.nsl`).
+`fuzz/corpus/parse/*.nsl` (16, including the reproducers for the crashes
+above: `deep_nesting.nsl`, `unclosed_call.nsl`, `body_keyword.nsl`).
 `crates/nsl-parser/tests/fuzz_seeds.rs` runs the same invariants over those
 seeds on stable, so a regression on a known crash is caught in CI; a new
 crash becomes a regression test by copying its reproducer into the corpus
@@ -758,17 +748,15 @@ nsl-lexer` (bytes/s), `cargo bench -p nsl-parser` (tokens/s); baselines via
 ### A new token kind (operator or keyword)
 
 1. Add the variant to `TokenKind` in `crates/nsl-lexer/src/token.rs`, in
-   the matching banner group, and a `Display` arm so parser messages print
-   it as source text rather than its `Debug` name.
+   the matching banner group, and its text to the table behind `Display`.
 2. Keyword: add the arm to `lookup_keyword` in
-   `crates/nsl-lexer/src/keywords.rs`. Remember it becomes reserved
-   everywhere; grep the corpus (`stdlib/`, `examples/`, `models/`) for the
-   word used as a name first, and if it may appear in import paths add it to
-   `Parser::expect_ident_or_keyword`.
-   Operator: add the arm to `scan_token` in `crates/nsl-lexer/src/lexer.rs`,
-   using `cursor.eat` for the longer match *before* the shorter one (see
-   `-` → `->`/`-=`/`-`). A token that opens or closes a bracket must call
-   `self.indent.open_bracket()` / `close_bracket()`.
+   `crates/nsl-lexer/src/keywords.rs`. It becomes reserved everywhere except
+   after a dot, so first ask whether it has to be one: a word that only opens
+   a block belongs in `stmt::parse_word_stmt` instead, and stays usable as a
+   name.
+   Operator: add a row to `punctuation` in `crates/nsl-lexer/src/lexer.rs`,
+   among the rows of its length. A token that opens or closes a bracket must
+   also be named in the `match` around the call, which counts brackets.
 3. If it can begin an expression, add it to `can_start_expr` in
    `crates/nsl-parser/src/expr.rs`; if it is a statement keyword, add it to
    `Parser::synchronize` in `parser.rs` so recovery stops before it.
@@ -787,15 +775,16 @@ nsl-lexer` (bytes/s), `cargo bench -p nsl-parser` (tokens/s); baselines via
    bodies or decorator vectors, add the arm to `Collector::collect_stmt` in
    `decorator_walk.rs` and, if it can be decorated, to `host_of_inner` (and
    a `DecoratorHost` variant if the position is new).
-2. Parser: write `parse_<x>_stmt(p: &mut Parser) -> Stmt` in `block.rs` or
-   `decl.rs` following the pattern (record `start`, consume keyword, pieces,
-   `p.parse_block()` for a suite or `p.expect_end_of_stmt()` for a line,
-   `span: start.merge(...)`, `id: p.next_node_id()`). Dispatch it from
-   `parse_stmt_nested` in `stmt.rs`. Do not add your own nesting counter;
-   `parse_stmt` and `parse_block` already count. If the body is not a
+2. Parser: write `parse_<x>(p: &mut Parser) -> StmtKind` in `block.rs` or
+   `decl.rs` (record `start`, consume the word, parse the pieces, then
+   `p.colon_block()` for statements or `p.body(..)` for other entries).
+   `parse_stmt` gives it its span and id. Dispatch it from `parse_word_stmt`
+   or `parse_stmt_kind` in `stmt.rs`. Do not add your own nesting counter;
+   `parse_stmt` and `Parser::block` already count. If the body is not a
    statement suite (key-value lines), every loop iteration that reports must
    call `skip_to_next_line`.
-3. Keyword: steps 1–3 of the token recipe, including `synchronize`.
+3. If it needs a keyword: steps 1–3 of the token recipe, including
+   `synchronize`.
 4. Tests: a fixture in `crates/nsl-parser/tests/parse/` (a clean one and,
    for the error shapes, an `err_*` one) and their `.ast.snap`; a case in
    `crates/nsl-parser/tests/stmt_table.rs` and, for each malformed spelling
@@ -810,14 +799,13 @@ nsl-lexer` (bytes/s), `cargo bench -p nsl-parser` (tokens/s); baselines via
 
 1. Binary operator: token (recipe above), a `BinOp` variant in
    `crates/nsl-ast/src/operator.rs`, an `infix_binding_power` row and a
-   `token_to_binop` arm in `crates/nsl-parser/src/pratt.rs`. The Pratt loop
-   in `parse_expr_bp_nested` then handles it; pick the `(l, r)` pair from
+   `token_to_binop` arm in `crates/nsl-parser/src/pratt.rs`.
+   `parse_operator` then handles it; pick the `(l, r)` pair from
    the table above (`l < r` left-assoc, `l > r` right-assoc) and leave gaps
-   between rows. A form that is not a plain `BinaryOp` (like `|>` and `..`)
-   gets its own branch in that loop *before* the generic infix branch.
-2. Prefix operator: `prefix_binding_power` in `pratt.rs` and an arm in
-   `parse_prefix_or_atom`. Postfix: `postfix_binding_power` and an arm in
-   `parse_postfix`.
+   between rows. A form that is not a plain `BinaryOp` (like `..`)
+   gets its own branch there *before* the generic infix one.
+2. Prefix operator: a row in `prefix_operator` in `pratt.rs`. Postfix: an arm
+   in the first `match` of `parse_operator`.
 3. New atom (a literal or bracketed form): an arm in
    `parse_prefix_or_atom`, an entry in `can_start_expr`, an `ExprKind`
    variant in `crates/nsl-ast/src/expr.rs`, and an arm in `walk_expr` in
@@ -843,8 +831,7 @@ nsl-lexer` (bytes/s), `cargo bench -p nsl-parser` (tokens/s); baselines via
    that host's parser in `block.rs` and give it a typed AST node rather than
    a `Decorator`.
 3. If it is allowed on a construct that has no decorator carrier today, add
-   a `Vec<Decorator>` to that node, parse it with the same loop shape as
-   `decl.rs::parse_model_def_stmt`, add a `DecoratorHost` variant and a
+   a `Vec<Decorator>` to that node, fill it with `stmt::parse_decorators`, add a `DecoratorHost` variant and a
    `Collector` arm in `decorator_walk.rs` so the namespace gate sees it, and
    note in `visitor.rs` that the generic walk skips it.
 4. Tests: a parser golden only if syntax changed; otherwise semantic tests

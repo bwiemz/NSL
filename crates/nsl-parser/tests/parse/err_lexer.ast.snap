@@ -13,7 +13,7 @@ diagnostics: 6
     --> 4:11-4:12 here
   parse error: expected expression, found error: unterminated string
     --> 5:9-5:22 expected expression
-  parse error: expected expression, found error: invalid hex literal
+  parse error: expected expression, found error: expected hex digits after '0x'
     --> 6:9-6:11 expected expression
 
 ast:
