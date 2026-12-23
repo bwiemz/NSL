@@ -1481,8 +1481,11 @@ pub extern "C" fn nsl_tensor_free(tensor_ptr: i64) {
             // Poison the magic before the drop so a use-after-free is caught
             // by `from_ptr`'s check — and reported as a use-after-free rather
             // than as "not a tensor", for as long as the allocator leaves the
-            // freed chunk's first word alone.
-            (*(tensor_ptr as *mut NslTensor)).magic = TENSOR_FREED;
+            // freed chunk's first word alone. `nsl_tensor_free_if_valid`
+            // relies on it too, to leave a tensor alone that is gone. The
+            // write is volatile because the optimiser removes a plain store
+            // to memory that is about to be freed.
+            std::ptr::write_volatile(&raw mut (*(tensor_ptr as *mut NslTensor)).magic, TENSOR_FREED);
             drop(Box::from_raw(tensor_ptr as *mut NslTensor));
         }
     }

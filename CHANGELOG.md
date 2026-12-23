@@ -2242,6 +2242,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **`nsl run --trace-ops` records a trace again, and `nsl debug` reads it.** Nothing started the recorder, so a traced run recorded nothing, wrote no file and never warned.
   - A traced run now writes `trace.nsltrace` when the program ends, and warns at the first operation whose output is NaN or infinite. What follows is mostly its consequence, so it is not repeated.
   - `nsl debug trace.nsltrace --find-nan` names the operation (`div`) where it printed a number. `--diff` reports a trace that went NaN where the other did not; it called the two identical.
+<!-- Codebase audit (2026-12-22): two memory bugs that an optimised runtime exposed. -->
+- **An optimised runtime catches a tensor that is used after it was freed.** Freeing a tensor overwrites the marker in its first word, and every handle check reads that marker. In a release build the optimiser removed the write, because the memory was about to be freed. On Windows a freed tensor therefore still looked alive: using it went unnoticed, and a second free of it corrupted the heap. On Linux the allocator overwrites that word itself, which hid the problem. The write is volatile now, also for the gradient context of the C API.
+- **With `-w`, `let z = x @ m.w` no longer makes `z` and `x` one tensor that is freed twice.** When the weight is the identity the compiler drops the matmul, and it handed out `x` itself as the result. Reassigning `z` freed `x`, and the next use of `x` aborted with "invalid tensor handle". The result is a copy now.
 
 - **Weight streaming: the first prefetch into a new arena slot no longer races the kernels of the memory's previous owner.**
   - Under `--weight-stream --stream-arena --stream-prefetch`, the backward's first prefetch fills an arena slot allocated on the spot. `alloc_managed` hands out a caching-allocator block that the compute stream freed, and that block's previous owner may still have kernels queued. That is safe for compute-stream work, which runs after them, but the prefetch's HtoD runs on the non-blocking transfer stream.
@@ -3839,6 +3842,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+<!-- Codebase audit (2026-12-22): test-suite time and repository size. -->
+- **Dev and test builds optimise the runtime and Cranelift, so the test suite runs much faster.** Hundreds of tests start the debug `nsl` to compile a program and then run it, and all of that ran unoptimised. `attn_layout_gate` takes 63 s instead of 353 s, `pass_trace_gate` 11 s instead of 21 s. A clean build takes 84 s instead of 59 s (4 cores), and a rebuild after an edit in the runtime takes 0.3 s longer. Debug assertions and overflow checks stay on.
+- **The 69 MB calibration fixture `calib_small.safetensors` is no longer in the repository.** The tests that read it generate it on first use, into Cargo's temporary test directory, in about 10 s. The bytes are identical, and a test checks that the generator still reproduces the small fixture that stays committed. The checkout shrinks from 148 MB to 79 MB; the git history keeps the old file.
 <!-- Codebase audit (2026-12-22): CPU kernels use the machine, with the same bits. -->
 - **CPU kernels are 1.5 to 5 times as fast: they use several threads, matmul uses AVX2, and fused chains no longer run an interpreter per element. Results are bit-identical, with one exception.**
   - Why: every CPU kernel ran on one thread and was compiled for the oldest x86-64 CPU. A fused chain such as `sqrt(relu(a))` looked up its op codes again for every element, which made fusing slower than not fusing.

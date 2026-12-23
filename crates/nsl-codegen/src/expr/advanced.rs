@@ -843,14 +843,15 @@ impl Compiler<'_> {
 
             // M52b: Identity layer elimination — if one operand is a near-identity weight, skip the matmul
             if op == BinOp::MatMul
-                && let Some(pass_through) = self.try_identity_elim(state, lhs, rhs)
+                && let Some(operand) = self.try_identity_elim(state, lhs, rhs)
             {
-                // ELTLS: try_identity_elim returns one of the existing
-                // operands unchanged — no new ownership entry is needed
-                // because the operand retains its previously-registered
-                // state (BorrowedWeight for the weight or whatever the
-                // other operand was).
-                return Ok(pass_through);
+                // The caller owns the result and frees the operands, as after
+                // the matmul, so it needs a tensor of its own. Handing out the
+                // operand itself freed it twice.
+                let result = self.compile_call_by_name(builder, "nsl_tensor_clone_traced", &[operand])?;
+                self.set_ownership(builder, state, result, Ownership::Owned);
+                state.cleanup.tensor_temporaries.push(result);
+                return Ok(result);
             }
 
             // Tensor-tensor ops (normal runtime path)

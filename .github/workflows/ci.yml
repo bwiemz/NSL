@@ -97,7 +97,10 @@ jobs:
           # spends 2.5 min untarring 10 GB onto a 14 GB disk, and cargo then
           # rebuilds anyway because the profile fingerprint changed. Bumping
           # the key starts cold once and saves a small cache from then on.
-          key: ${{ runner.os }}-cargo-v2-${{ hashFiles('**/Cargo.lock') }}
+          # `v3` is the same case: the dev profile in Cargo.toml now optimises
+          # a few dependencies. Bump it whenever that profile changes, because
+          # the rest of the key does not see it.
+          key: ${{ runner.os }}-cargo-v3-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Build
         run: cargo build --workspace

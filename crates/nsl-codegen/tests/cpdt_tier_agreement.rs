@@ -2,7 +2,7 @@
 //! helpers power the passive `[cpdt] weight-aware tier agreement: X%`
 //! diagnostic emitted from `invoke_cpdt_if_enabled`.
 
-use std::path::PathBuf;
+use std::path::Path;
 
 use nsl_codegen::cpdt_tier_apply::{
     compute_tier_agreement, plan_map, plan_map_noweights, ParamPrecision, PrecisionConfig,
@@ -10,15 +10,13 @@ use nsl_codegen::cpdt_tier_apply::{
 };
 use nsl_codegen::weight_aware::WeightMap;
 
-fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/cpdt_calibration")
-        .join(format!("{name}.safetensors"))
-}
+#[path = "common/cpdt_fixture_file.rs"]
+mod cpdt_fixture_file;
+use cpdt_fixture_file::fixture_file;
 
 #[test]
 fn plan_map_noweights_produces_same_layer_set_as_plan_map() {
-    let wm = WeightMap::load(&fixture("calib_tiny")).unwrap();
+    let wm = WeightMap::load(&fixture_file("calib_tiny")).unwrap();
     let cfg = PrecisionConfig {
         n_layers: 2,
         ..Default::default()
@@ -43,7 +41,7 @@ fn tier_agreement_full_on_calib_tiny() {
     // On calib_tiny every tensor is kind-overridden (L=2 → every layer is
     // first-or-last; norms + embeddings also override), so weights-present
     // and weights-absent agree on every tensor.
-    let wm = WeightMap::load(&fixture("calib_tiny")).unwrap();
+    let wm = WeightMap::load(&fixture_file("calib_tiny")).unwrap();
     let cfg = PrecisionConfig {
         n_layers: 2,
         ..Default::default()
@@ -66,7 +64,7 @@ fn tier_agreement_full_on_calib_small_by_construction() {
     // above T0 and all generic attn+ffn_gate_up go High, leaving ffn_down as
     // the sole Medium population. The test now asserts corpus-wide primary-
     // tier non-degeneracy (§6 rule) plus per-fixture sanity; see spec §4.2.
-    let wm_small = WeightMap::load(&fixture("calib_small")).unwrap();
+    let wm_small = WeightMap::load(&fixture_file("calib_small")).unwrap();
     let plan_small = plan_map(
         &wm_small,
         &PrecisionConfig { n_layers: 8, ..Default::default() },
@@ -159,7 +157,7 @@ fn tier_counts_of(plan: &PrecisionPlan) -> TierCounts {
 /// Returns `None` if the file is absent so the canary test can skip the
 /// corpus-union check gracefully.
 fn try_load_plan_medium() -> Option<PrecisionPlan> {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/cpdt_calibration/calib_medium.safetensors");
     if !p.is_file() {
         return None;
@@ -176,7 +174,7 @@ fn try_load_plan_medium() -> Option<PrecisionPlan> {
 fn tier_agreement_ignores_unmatched_layers() {
     // Construct two PrecisionPlans with one shared and one unique tensor each
     // to confirm compute_tier_agreement only scores the intersection.
-    let wm = WeightMap::load(&fixture("calib_tiny")).unwrap();
+    let wm = WeightMap::load(&fixture_file("calib_tiny")).unwrap();
     let cfg = PrecisionConfig {
         n_layers: 2,
         ..Default::default()
@@ -247,7 +245,7 @@ fn tier_agreement_skips_zero_byte_tensors() {
 
 #[test]
 fn plan_map_noweights_applies_embedding_stochastic_rounding_flag() {
-    let wm = WeightMap::load(&fixture("calib_tiny")).unwrap();
+    let wm = WeightMap::load(&fixture_file("calib_tiny")).unwrap();
     let cfg = PrecisionConfig {
         n_layers: 2,
         embedding_stochastic_rounding: true,
@@ -276,7 +274,7 @@ fn disagreement_source_matches_numel_collision() {
     // should fail the test.
     let fixtures = [("calib_tiny", 2u32), ("calib_small", 8u32)];
     for (fix, n_layers) in fixtures {
-        let wm = WeightMap::load(&fixture(fix)).unwrap();
+        let wm = WeightMap::load(&fixture_file(fix)).unwrap();
         let cfg = PrecisionConfig {
             n_layers,
             ..Default::default()

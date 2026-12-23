@@ -102,6 +102,7 @@ experimental-cpdt = []
 nsl-runtime = { path = "../nsl-runtime", features = ["interop"] }
 insta = { version = "1.40", features = ["yaml"] }
 tempfile = "3"
+rand = "0.10"
 libloading = "0.9"
 assert_cmd = "2"
 nsl-test = { path = "../nsl-test" }
