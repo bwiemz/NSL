@@ -2238,6 +2238,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- --source-ad repeatability (2026-12-23): numbers in a source-AD step. -->
+- **`--source-ad` keeps numbers and tensors apart, so `examples/codeforge_nano.nsl` prints the same losses on every run.**
+  - `full([1], 64.0)` was passed the address of a tensor holding 64.0 instead of the number, and filled the tensor with that address. Addresses change from run to run, and so did the loss. `full([4], 64)` and `arange` with a step had the same fault, and `arange`'s step was dropped.
+  - A whole number used with a tensor (`x * 2`, `x / x.shape[1]`, `if n > 1:`) reached the runtime as a tensor handle and stopped the program: `handle 0x2: not an address a tensor can live at`. Its type now reaches the backward pass, and comparisons and branches turn it into a tensor as arithmetic already did.
+  - `6 / 4` is 1.5 under source AD too; it was 1.
+  - The rule giving each value its type was written three times, in the extractor, the lowering and the memory planner, and did not agree. It is now one function, `wengert::result_type`. A runtime call that would turn an integer or a handle into a float argument is a compile error instead.
+
 <!-- Daily audit (2026-12-23): ints and floats mixed inside containers. -->
 - **An int and a float mixed inside a tuple or a nested literal no longer print as other numbers.** A slot holds a float by its bits, and these cases read one type as the other with no error:
   - `let p: (float, int) = (1, 2)`, and the same tuple as an argument or a returned value: each element is now stored as the tuple's type says.
