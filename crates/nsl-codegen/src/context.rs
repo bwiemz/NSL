@@ -342,6 +342,8 @@ pub struct FuncState {
     /// inside model methods. Default is `StructPointer` (existing behavior).
     /// Set to `WeightPtrsArray` by the @export method compiler (Task 6).
     pub self_resolution: SelfResolution,
+    /// Strings, lists, dicts, structs and closures that names here own.
+    pub(crate) owned: crate::owned_locals::OwnedSlots,
 }
 
 impl Default for FuncState {
@@ -380,6 +382,7 @@ impl FuncState {
             dict_loop_rebind: HashSet::new(),
             dict_loop_predeclared: HashSet::new(),
             self_resolution: SelfResolution::StructPointer,
+            owned: Default::default(),
         }
     }
 

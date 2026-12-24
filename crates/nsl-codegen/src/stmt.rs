@@ -252,6 +252,7 @@ impl Compiler<'_> {
         stmt: &Stmt,
     ) -> Result<(), CodegenError> {
         self.compile_stmt_dispatch(builder, state, stmt)
+            .and_then(|()| self.store_owned(builder, state, stmt))
             .map_err(|e| e.with_span_if_unset(stmt.span))
     }
 
@@ -581,6 +582,7 @@ impl Compiler<'_> {
                     {
                         self.emit_return_local_sweep(builder, state);
                     }
+                    self.free_owned(builder, state)?;
                     self.cleanup_active_loop_batches(builder, state);
                     // Stop and free any DataLoaders created in this scope
                     self.teardown_dataloaders(builder, state);
@@ -610,6 +612,7 @@ impl Compiler<'_> {
                     if !state.flags.in_dtype_method && !state.flags.in_tape_region {
                         self.emit_return_local_sweep(builder, state);
                     }
+                    self.free_owned(builder, state)?;
                     self.cleanup_active_loop_batches(builder, state);
                     // Stop and free any DataLoaders created in this scope
                     self.teardown_dataloaders(builder, state);
