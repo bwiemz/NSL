@@ -620,6 +620,8 @@ impl<'a> TypeChecker<'a> {
                 return Type::List(ret.clone());
             }
 
+            self.refuse_tensor_builtin_numbers(&name, args, &arg_types);
+
             // `range` takes ints. Its parameters are typed `Unknown` (it is
             // variadic), so a float bound passed the checker and reached
             // `nsl_range` as an f64: a verifier error with no span.
@@ -724,6 +726,9 @@ impl<'a> TypeChecker<'a> {
                             };
                         }
                         "transpose" => {
+                            for (arg, ty) in args.iter().zip(&arg_types) {
+                                self.refuse_tensor_where_number("a transpose() dimension", &arg.value, ty);
+                            }
                             if let Type::Tensor { shape, dtype, device } = &obj_ty {
                                 if shape.rank() >= 2 && args.len() >= 2 {
                                     let d0 = match &args[0].value.kind {
@@ -799,7 +804,22 @@ impl<'a> TypeChecker<'a> {
 
                 *ret.clone()
             }
-            Type::Model { name, .. } => {
+            Type::Model { name, methods, .. } => {
+                // `m(x)` on a model instance runs its `forward`, and is what
+                // that returns. (Typed as the model, the result of
+                // `float(m(x))` was the tensor's address.)
+                if let ExprKind::Ident(sym) = &callee.kind
+                    && !self.model_ctor_params.contains_key(sym)
+                    && !self.imported_models.contains(sym)
+                    && let Some((_, Type::Function { ret, .. })) =
+                        methods.iter().find(|(method, _)| self.resolve_name(*method) == "forward")
+                {
+                    // Without a return annotation the type is not known.
+                    return match ret.as_ref() {
+                        Type::Void => Type::Unknown,
+                        ret => ret.clone(),
+                    };
+                }
                 // A constructor call passes one argument per model parameter.
                 // A mismatch used to reach code generation and fail
                 // Cranelift's verifier on the call's argument count.
@@ -864,9 +884,11 @@ impl<'a> TypeChecker<'a> {
         let Some(first) = args.first() else {
             return;
         };
+        let what = format!("{func}(): a shape dimension");
         if let ExprKind::ListLiteral(elems) = &first.value.kind {
             for elem in elems {
                 let ty = self.type_map.get(&elem.id).cloned().unwrap_or(Type::Unknown);
+                self.refuse_tensor_where_number(&what, elem, &ty);
                 if is_float_scalar(&ty) {
                     self.diagnostics.push(
                         Diagnostic::error(format!(
@@ -878,7 +900,12 @@ impl<'a> TypeChecker<'a> {
             }
             return;
         }
-        if let Some(Type::List(elem)) = self.type_map.get(&first.value.id).cloned()
+        let shape_ty = self.type_map.get(&first.value.id).cloned().unwrap_or(Type::Unknown);
+        self.refuse_tensor_where_number(&format!("{func}(): a shape"), &first.value, &shape_ty);
+        if let Type::List(elem) = &shape_ty {
+            self.refuse_tensor_where_number(&what, &first.value, elem);
+        }
+        if let Type::List(elem) = shape_ty
             && is_float_scalar(&elem)
         {
             self.diagnostics.push(
@@ -901,6 +928,76 @@ impl<'a> TypeChecker<'a> {
                 Diagnostic::error(format!("{what} must be an int, not a float"))
                     .with_label(expr.span, float_where_int_hint(expr)),
             );
+        }
+    }
+
+    /// Refuse a tensor where a plain number is required (`what` names the
+    /// position). A tensor is a handle at run time, so it would be read as its
+    /// address.
+    pub(crate) fn refuse_tensor_where_number(&mut self, what: &str, expr: &Expr, ty: &Type) {
+        if ty.is_tensor() {
+            self.diagnostics.push(
+                Diagnostic::error(format!("{what} must be a number, not a tensor")).with_label(
+                    expr.span,
+                    "for a tensor of one element, take its value first: `int(t)` or `t.item()`",
+                ),
+            );
+        }
+    }
+
+    /// The arguments of a builtin that are plain numbers but whose parameter
+    /// is untyped (the builtin is variadic, or also takes tensors).
+    fn refuse_tensor_builtin_numbers(&mut self, name: &str, args: &[Arg], arg_types: &[Type]) {
+        let numbers: std::ops::Range<usize> = match name {
+            "range" | "arange" => 0..args.len(),
+            "manual_seed" => 0..1,
+            "full" | "argmax" | "cumsum" | "lt_scalar" | "topk" | "multinomial" | "gather" => 1..2,
+            "sum" | "mean" | "reduce_max" | "clamp" => 1..3,
+            "assert_eq" => {
+                if arg_types.iter().any(Type::is_tensor) {
+                    let at = args[0].value.span.merge(args[args.len() - 1].value.span);
+                    self.diagnostics.push(
+                        Diagnostic::error("assert_eq() cannot compare tensors".to_string()).with_label(
+                            at,
+                            "use `assert_close` for tensors, or `t.item()` for a tensor of one element",
+                        ),
+                    );
+                }
+                return;
+            }
+            _ => return,
+        };
+        for i in numbers {
+            if let (Some(arg), Some(ty)) = (args.get(i), arg_types.get(i)) {
+                self.refuse_tensor_where_number(&format!("this {name}() argument"), &arg.value, ty);
+            }
+        }
+    }
+
+    /// The positions of a subscript are numbers. On a tensor, `t[i]` is
+    /// `tensor_subscript`'s to refuse, so only slice bounds are checked here.
+    pub(crate) fn refuse_tensor_positions(
+        &mut self,
+        kind: &nsl_ast::expr::SubscriptKind,
+        tensor_object: bool,
+    ) {
+        use nsl_ast::expr::SubscriptKind;
+        let positions: Vec<&Expr> = match kind {
+            SubscriptKind::Index(e) if !tensor_object => vec![e],
+            SubscriptKind::Index(_) => vec![],
+            SubscriptKind::Slice { lower, upper, step } => {
+                [lower, upper, step].into_iter().flatten().collect()
+            }
+            SubscriptKind::MultiDim(dims) => {
+                for d in dims {
+                    self.refuse_tensor_positions(d, tensor_object);
+                }
+                vec![]
+            }
+        };
+        for e in positions {
+            let ty = self.type_map.get(&e.id).cloned().unwrap_or(Type::Unknown);
+            self.refuse_tensor_where_number("an index", e, &ty);
         }
     }
 

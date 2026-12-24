@@ -227,7 +227,21 @@ pub extern "C" fn nsl_tensor_where(cond_ptr: i64, true_ptr: i64, false_ptr: i64)
     release_cpu_input(cond_contig, cond_cpu);
     release_cpu_input(true_contig, true_cpu);
     release_cpu_input(false_contig, false_cpu);
-    publish_cpu_result_to_device(result, device, "ad_where")
+    let out = publish_cpu_result_to_device(result, device, "ad_where");
+    if crate::autodiff::is_recording() {
+        // The backward reads the condition: it says which branch each
+        // element's gradient goes back to.
+        NslTensor::from_ptr(cond_ptr).refcount.fetch_add(1, Ordering::SeqCst);
+        crate::autodiff::maybe_record(crate::autodiff::TapeOp::Where {
+            a: true_ptr,
+            b: false_ptr,
+            out,
+            saved_cond: cond_ptr,
+            a_shape: crate::autodiff::tape_shape(NslTensor::from_ptr_ref(true_ptr)),
+            b_shape: crate::autodiff::tape_shape(NslTensor::from_ptr_ref(false_ptr)),
+        });
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -277,6 +291,7 @@ pub extern "C" fn nsl_tensor_pad_zero(
     pad_before: i64,
     pad_after: i64,
 ) -> i64 {
+    autodiff::refuse_without_backward_rule(tensor_ptr, "nsl_tensor_pad_zero");
     let (t_contig, t_cpu, source_device) = prepare_cpu_input(tensor_ptr);
     let tensor = NslTensor::from_ptr(t_cpu);
     let ndim = tensor.ndim as usize;
@@ -406,6 +421,7 @@ pub extern "C" fn nsl_tensor_gather_backward(
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_scatter_add(src_ptr: i64, indices_ptr: i64, dim: i64) -> i64 {
     let _ = dim; // reserved for future generalisation
+    autodiff::refuse_without_backward_rule(src_ptr, "nsl_tensor_scatter_add");
     let (src_contig, src_cpu, source_device) = prepare_cpu_input(src_ptr);
     let src = NslTensor::from_ptr(src_cpu);
 
@@ -1330,6 +1346,7 @@ fn logsoftmax_base_offset(
 /// For lower-rank tensors the last two dims are used similarly.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_repeat(tensor_ptr: i64, kernel: i64) -> i64 {
+    autodiff::refuse_without_backward_rule(tensor_ptr, "nsl_tensor_repeat");
     let (t_contig, t_cpu, source_device) = prepare_cpu_input(tensor_ptr);
     let tensor = NslTensor::from_ptr(t_cpu);
     let ndim = tensor.ndim as usize;

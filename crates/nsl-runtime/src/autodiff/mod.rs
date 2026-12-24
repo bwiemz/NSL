@@ -104,6 +104,14 @@ pub enum TapeOp {
     Conv2d { input: i64, weight: i64, bias: i64, out: i64, saved_input: i64, saved_weight: i64, stride_h: usize, stride_w: usize, pad_h: usize, pad_w: usize },
     MaxPool2d { a: i64, out: i64, saved_argmax: Vec<usize>, input_shape: TapeShape },
     RotateHalf { a: i64, out: i64 },
+    /// `out = cumsum(a, dim)`, `dim` non-negative. Backward: the running sum
+    /// of the gradient taken from the far end of `dim`.
+    Cumsum { a: i64, out: i64, dim: i64 },
+    /// `out = where(cond, a, b)`: `a`'s element where `cond` is non-zero, else
+    /// `b`'s; either branch may have one element, read at every position. Only
+    /// the branches have gradients, and `saved_cond` says which of the two
+    /// each element of the output's gradient goes back to.
+    Where { a: i64, b: i64, out: i64, saved_cond: i64, a_shape: TapeShape, b_shape: TapeShape },
     BiasAdd { tensor: i64, bias: i64, out: i64 },
     Unsqueeze { input: i64, out: i64, input_shape: TapeShape },
     Expand { input: i64, out: i64, original_shape: TapeShape },
@@ -170,6 +178,39 @@ fn storage_owner(ptr: i64) -> i64 {
 }
 
 impl Tape {
+    /// Whether the tensor at `ptr` is a parameter, or came out of a chain of
+    /// recorded ops that began at one.
+    fn depends_on_params(&self, ptr: i64) -> bool {
+        if self.param_set.contains(&ptr) {
+            return true;
+        }
+        let id_of = |p: i64| NslTensor::from_ptr_ref(p).tape_id;
+        let mut dependent: HashSet<i64> =
+            self.param_set.iter().filter(|&&p| p != 0).map(|&p| id_of(p)).collect();
+        for op in &self.ops {
+            let mut on_params = false;
+            op.for_each_input_id(|input| on_params |= dependent.contains(&input));
+            if !on_params {
+                continue;
+            }
+            // `FlashAttention` keeps its output's pointer (`assign_ids`), and
+            // the output has no id until another op is recorded on it.
+            if let TapeOp::FlashAttention { out, .. } = op {
+                if *out == ptr {
+                    return true;
+                }
+                // Not 0, the id of an absent operand such as no bias.
+                if id_of(*out) != 0 {
+                    dependent.insert(id_of(*out));
+                }
+            } else {
+                dependent.insert(op.out_id());
+            }
+        }
+        // A tensor no op has seen has no id yet (0), and depends on nothing.
+        dependent.contains(&id_of(ptr))
+    }
+
     fn new() -> Self {
         Tape {
             ops: Vec::new(),
@@ -265,6 +306,8 @@ impl TapeOp {
             TapeOp::Conv2d { .. } => "Conv2d",
             TapeOp::MaxPool2d { .. } => "MaxPool2d",
             TapeOp::RotateHalf { .. } => "RotateHalf",
+            TapeOp::Cumsum { .. } => "Cumsum",
+            TapeOp::Where { .. } => "Where",
             TapeOp::BiasAdd { .. } => "BiasAdd",
             TapeOp::Unsqueeze { .. } => "Unsqueeze",
             TapeOp::Expand { .. } => "Expand",
@@ -278,7 +321,8 @@ impl TapeOp {
         match self {
             TapeOp::Add { a, b, out, .. } | TapeOp::Sub { a, b, out, .. }
             | TapeOp::Mul { a, b, out, .. } | TapeOp::Div { a, b, out, .. }
-            | TapeOp::MatMul { a, b, out, .. } | TapeOp::Fp8MatMul { a, b, out, .. } => {
+            | TapeOp::MatMul { a, b, out, .. } | TapeOp::Fp8MatMul { a, b, out, .. }
+            | TapeOp::Where { a, b, out, .. } => {
                 *a = tape.get_or_assign_id(*a); *b = tape.get_or_assign_id(*b); *out = tape.get_or_assign_id(*out);
             }
             TapeOp::Neg { a, out } | TapeOp::Cast { a, out, .. } | TapeOp::MulScalar { a, out, .. } | TapeOp::AddScalar { a, out }
@@ -290,7 +334,8 @@ impl TapeOp {
             | TapeOp::Sin { a, out, .. } | TapeOp::Cos { a, out, .. }
             | TapeOp::Sigmoid { a, out, .. } | TapeOp::Tanh { a, out, .. } | TapeOp::Softmax { a, out, .. }
             | TapeOp::LogSoftmax { a, out, .. } | TapeOp::Slice { a, out, .. } | TapeOp::Dropout { a, out, .. }
-            | TapeOp::RotateHalf { a, out, .. } | TapeOp::MaxPool2d { a, out, .. } => {
+            | TapeOp::RotateHalf { a, out, .. } | TapeOp::MaxPool2d { a, out, .. }
+            | TapeOp::Cumsum { a, out, .. } => {
                 *a = tape.get_or_assign_id(*a); *out = tape.get_or_assign_id(*out);
             }
             TapeOp::EmbeddingLookup { weight, indices, out, .. } => {
@@ -325,6 +370,100 @@ impl TapeOp {
             // write, which a pointer could not name.
             TapeOp::IndexWrite { .. } => {}
         }
+    }
+
+    /// The id of the value the op produced. (`FlashAttention` keeps the raw
+    /// pointer: see `assign_ids`.)
+    fn out_id(&self) -> i64 {
+        match self {
+            TapeOp::Add { out, .. } | TapeOp::Sub { out, .. } | TapeOp::Mul { out, .. }
+            | TapeOp::Div { out, .. } | TapeOp::MatMul { out, .. } | TapeOp::Fp8MatMul { out, .. }
+            | TapeOp::Neg { out, .. } | TapeOp::Cast { out, .. } | TapeOp::MulScalar { out, .. }
+            | TapeOp::AddScalar { out, .. } | TapeOp::Transpose { out, .. }
+            | TapeOp::SumReduce { out, .. } | TapeOp::MeanReduce { out, .. }
+            | TapeOp::ReduceMax { out, .. } | TapeOp::Gather { out, .. } | TapeOp::Exp { out, .. }
+            | TapeOp::Log { out, .. } | TapeOp::Sqrt { out, .. } | TapeOp::Abs { out, .. }
+            | TapeOp::Clamp { out, .. } | TapeOp::ReLU { out, .. } | TapeOp::GELU { out, .. }
+            | TapeOp::SiLU { out, .. } | TapeOp::Sin { out, .. } | TapeOp::Cos { out, .. }
+            | TapeOp::Sigmoid { out, .. } | TapeOp::Tanh { out, .. } | TapeOp::Softmax { out, .. }
+            | TapeOp::LogSoftmax { out, .. } | TapeOp::Slice { out, .. }
+            | TapeOp::Reshape { out, .. } | TapeOp::Cat { out, .. }
+            | TapeOp::EmbeddingLookup { out, .. } | TapeOp::LayerNorm { out, .. }
+            | TapeOp::RMSNorm { out, .. } | TapeOp::Dropout { out, .. }
+            | TapeOp::Conv2d { out, .. } | TapeOp::MaxPool2d { out, .. }
+            | TapeOp::RotateHalf { out, .. } | TapeOp::Cumsum { out, .. }
+            | TapeOp::Where { out, .. } | TapeOp::BiasAdd { out, .. }
+            | TapeOp::Unsqueeze { out, .. } | TapeOp::Expand { out, .. }
+            | TapeOp::Stack { out, .. } | TapeOp::FlashAttention { out, .. }
+            | TapeOp::IndexWrite { out, .. } => *out,
+        }
+    }
+
+    /// Calls `f` with the id of each value the op's backward gives a gradient.
+    /// Indices and conditions have none.
+    fn for_each_input_id(&self, mut f: impl FnMut(i64)) {
+        match self {
+            TapeOp::Add { a, b, .. } | TapeOp::Sub { a, b, .. } | TapeOp::Mul { a, b, .. }
+            | TapeOp::Div { a, b, .. } | TapeOp::MatMul { a, b, .. }
+            | TapeOp::Fp8MatMul { a, b, .. } | TapeOp::Where { a, b, .. } => {
+                f(*a);
+                f(*b);
+            }
+            TapeOp::Neg { a, .. } | TapeOp::Cast { a, .. } | TapeOp::MulScalar { a, .. }
+            | TapeOp::AddScalar { a, .. } | TapeOp::Transpose { a, .. }
+            | TapeOp::SumReduce { a, .. } | TapeOp::MeanReduce { a, .. }
+            | TapeOp::ReduceMax { a, .. } | TapeOp::Gather { a, .. } | TapeOp::Exp { a, .. }
+            | TapeOp::Log { a, .. } | TapeOp::Sqrt { a, .. } | TapeOp::Abs { a, .. }
+            | TapeOp::Clamp { a, .. } | TapeOp::ReLU { a, .. } | TapeOp::GELU { a, .. }
+            | TapeOp::SiLU { a, .. } | TapeOp::Sin { a, .. } | TapeOp::Cos { a, .. }
+            | TapeOp::Sigmoid { a, .. } | TapeOp::Tanh { a, .. } | TapeOp::Softmax { a, .. }
+            | TapeOp::LogSoftmax { a, .. } | TapeOp::Slice { a, .. } | TapeOp::Reshape { a, .. }
+            | TapeOp::Dropout { a, .. } | TapeOp::MaxPool2d { a, .. }
+            | TapeOp::RotateHalf { a, .. } | TapeOp::Cumsum { a, .. }
+            | TapeOp::IndexWrite { a, .. } => f(*a),
+            TapeOp::EmbeddingLookup { weight, .. } => f(*weight),
+            TapeOp::LayerNorm { input, weight, bias, .. }
+            | TapeOp::Conv2d { input, weight, bias, .. } => {
+                f(*input);
+                f(*weight);
+                f(*bias);
+            }
+            TapeOp::RMSNorm { input, weight, .. } => {
+                f(*input);
+                f(*weight);
+            }
+            TapeOp::BiasAdd { tensor, bias, .. } => {
+                f(*tensor);
+                f(*bias);
+            }
+            TapeOp::Unsqueeze { input, .. } | TapeOp::Expand { input, .. } => f(*input),
+            TapeOp::Cat { inputs, .. } | TapeOp::Stack { inputs, .. } => {
+                inputs.iter().copied().for_each(f)
+            }
+            TapeOp::FlashAttention { q, k, v, .. } => {
+                f(*q);
+                f(*k);
+                f(*v);
+            }
+        }
+    }
+}
+
+/// Abort when a tensor that depends on a parameter goes into `op`, which has
+/// no backward rule: recording nothing would cut the graph there, and every
+/// parameter upstream would silently get a zero gradient. Anything else is a
+/// constant and passes, also one built inside the block (a mask).
+pub(crate) fn refuse_without_backward_rule(input_ptr: i64, op: &str) {
+    if !is_recording() {
+        return;
+    }
+    if TAPE.with(|t| t.borrow().depends_on_params(input_ptr)) {
+        crate::nsl_log!(ERROR, "tape-ad",
+            "nsl: `{op}` has no backward rule, so inside a grad/train block the gradient of \
+             everything computed before it would silently be zero. Apply it outside the block, \
+             or use operations that are differentiable."
+        );
+        std::process::abort();
     }
 }
 
@@ -658,6 +797,9 @@ fn for_each_saved_ref(op: &TapeOp, mut f: impl FnMut(i64)) {
             f(*saved_input);
             f(*saved_weight);
         }
+        TapeOp::Where { saved_cond, .. } => {
+            f(*saved_cond);
+        }
         TapeOp::FlashAttention { saved_q, saved_k, saved_v, out, logsumexp, .. } => {
             f(*saved_q);
             f(*saved_k);
@@ -681,6 +823,7 @@ fn for_each_saved_ref(op: &TapeOp, mut f: impl FnMut(i64)) {
         | TapeOp::Cat { .. }
         | TapeOp::MaxPool2d { .. }
         | TapeOp::RotateHalf { .. }
+        | TapeOp::Cumsum { .. }
         | TapeOp::BiasAdd { .. }
         | TapeOp::Unsqueeze { .. }
         | TapeOp::Expand { .. }

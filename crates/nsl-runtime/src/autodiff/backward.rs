@@ -1432,6 +1432,112 @@ fn maxpool2d_backward_host(grad_ptr: i64, input_shape: &[i64], argmax: &[usize])
     out_ptr
 }
 
+/// [`TapeOp::Cumsum`] backward: element `i` of the input is part of every
+/// prefix from `i` on, so its gradient is `sum(g[j] for j >= i)` along `dim`.
+fn cumsum_backward(g: i64, dim: usize) -> i64 {
+    let device = NslTensor::from_ptr_ref(g).device;
+    let g_host = if device > 0 { nsl_tensor_to_device(g, 0) } else { g };
+    // A fresh row-major copy to sum in (the gradient may be a view).
+    let grad = tensor_clone(g_host);
+    if g_host != g {
+        tensor_free(g_host);
+    }
+    let t = NslTensor::from_ptr_ref(grad);
+    let shape = shape_vec_of(grad);
+    let outer = shape[..dim].iter().product::<i64>() as usize;
+    let size = shape[dim] as usize;
+    let inner = shape[dim + 1..].iter().product::<i64>() as usize;
+    for o in 0..outer {
+        for k in 0..inner {
+            let mut running = 0.0;
+            for i in (0..size).rev() {
+                let at = (o * size + i) * inner + k;
+                running += t.read_scalar_as_f64(at);
+                t.write_scalar_from_f64(at, running);
+            }
+        }
+    }
+    if device > 0 {
+        let up = nsl_tensor_to_device(grad, device as i64);
+        tensor_free(grad);
+        up
+    } else {
+        grad
+    }
+}
+
+/// [`TapeOp::Where`] backward for the branch operand of shape `shape`: the
+/// output's gradient `g` where `cond` picked that branch (`picked`), 0
+/// elsewhere. A one-element operand was read at every position, so its
+/// gradient is the sum of those.
+fn where_backward(g: i64, cond: i64, picked: bool, shape: &[i64]) -> i64 {
+    let device = NslTensor::from_ptr_ref(g).device;
+    let to_host = |p: i64| {
+        if NslTensor::from_ptr_ref(p).device > 0 {
+            nsl_tensor_to_device(p, 0)
+        } else {
+            p
+        }
+    };
+    let (g_host, cond_host) = (to_host(g), to_host(cond));
+    let grad = crate::tensor::with_row_major([g_host, cond_host], |[g_rm, cond_rm]| {
+        let g = NslTensor::from_ptr_ref(g_rm);
+        let cond = NslTensor::from_ptr_ref(cond_rm);
+        let grad = create_tensor_with_shape_dtype(shape, 0.0, g.dtype);
+        let t = NslTensor::from_ptr_ref(grad);
+        let full = t.len == g.len;
+        let mut sum = 0.0;
+        for i in 0..g.len as usize {
+            let at = if cond.len == 1 { 0 } else { i };
+            if (cond.read_scalar_as_f64(at) != 0.0) != picked {
+                continue;
+            }
+            if full {
+                t.write_scalar_from_f64(i, g.read_scalar_as_f64(i));
+            } else {
+                sum += g.read_scalar_as_f64(i);
+            }
+        }
+        if !full {
+            t.write_scalar_from_f64(0, sum);
+        }
+        grad
+    });
+    if g_host != g {
+        tensor_free(g_host);
+    }
+    if cond_host != cond {
+        tensor_free(cond_host);
+    }
+    if device > 0 {
+        let up = nsl_tensor_to_device(grad, device as i64);
+        tensor_free(grad);
+        up
+    } else {
+        grad
+    }
+}
+
+/// A parameter's gradient, dense and row-major. The `Transpose` arm (every
+/// stdlib `Linear` weight: `x @ w.transpose(0, 1)`) and the `Reshape` arm
+/// after it hand on views, and what reads gradients past this point (the
+/// optimizer kernels) reads storage in order. Consumes `grad`.
+fn dense_grad(grad: i64) -> i64 {
+    let t = NslTensor::from_ptr_ref(grad);
+    // The device copy kernels exist for f32 and bf16; a device gradient of
+    // another dtype stays the view it was.
+    let copyable = t.device == 0
+        || t.dtype == crate::tensor::DTYPE_F32
+        || t.dtype == crate::tensor::DTYPE_BF16;
+    if t.strides_are_row_major() || !copyable {
+        return grad;
+    }
+    let _untaped = super::TapePause::new();
+    let dense = crate::tensor::nsl_tensor_contiguous(grad);
+    tensor_free(grad);
+    dense
+}
+
 /// The first version of tape id `id` along the chain of in-place writes
 /// `written_from` (each write's new id to the id it replaced).
 fn entry_version(written_from: &HashMap<i64, i64>, mut id: i64) -> i64 {
@@ -2312,6 +2418,22 @@ pub(crate) fn run_backward_core_strict(
                     accumulate_grad(&mut grad_map, *a, neg_rotated);
                 }
             }
+            TapeOp::Cumsum { a, out, dim } => {
+                if let Some(&g) = grad_map.get(out) {
+                    let grad_a = cumsum_backward(g, *dim as usize);
+                    accumulate_grad(&mut grad_map, *a, grad_a);
+                }
+            }
+            TapeOp::Where { a, b, out, saved_cond, a_shape, b_shape } => {
+                if let Some(&g) = grad_map.get(out) {
+                    let grad_a = where_backward(g, *saved_cond, true, a_shape);
+                    let grad_b = where_backward(g, *saved_cond, false, b_shape);
+                    tensor_free(*saved_cond);
+                    *saved_cond = 0;
+                    accumulate_grad(&mut grad_map, *a, grad_a);
+                    accumulate_grad(&mut grad_map, *b, grad_b);
+                }
+            }
             TapeOp::Reshape { a, out, input_shape } => {
                 if let Some(&g) = grad_map.get(out) {
                     // Reshape the gradient back to the input's shape. The
@@ -2362,7 +2484,7 @@ pub(crate) fn run_backward_core_strict(
             crate::nsl_log!(INFO, "tape-dump", "[tape-dump] param ptr={ptr:#x} tape_id={} len={} -> grad len={:?}", t.tape_id, t.len, glen);
         }
         if let Some(grad) = grad_map.remove(&key) {
-            crate::list::nsl_list_push(result_list, grad);
+            crate::list::nsl_list_push(result_list, dense_grad(grad));
         } else {
             // No gradient computed for this param — return zeros_like
             zeros_fallbacks += 1;

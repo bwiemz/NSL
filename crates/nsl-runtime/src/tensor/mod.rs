@@ -1097,7 +1097,10 @@ pub extern "C" fn nsl_tensor_item(tensor_ptr: i64) -> f64 {
     let tensor = NslTensor::from_ptr(tensor_ptr);
     if tensor.len != 1 {
         let shape: Vec<i64> = (0..tensor.ndim as usize).map(|i| unsafe { *tensor.shape.add(i) }).collect();
-        crate::nsl_log!(ERROR, "nsl", "nsl: .item() requires a scalar tensor (got {} elements, shape={:?}, ndim={})",
+        crate::nsl_log!(ERROR, "nsl", "nsl: a tensor used as one number or one true/false value (`.item()`, `int()`, \
+             `float()`, `bool()`, a condition) must have exactly one element (got {} elements, shape={:?}, ndim={}); \
+             reduce it first, for example with `sum` or `mean` (to ask whether there is a tensor at all, \
+             write `!= none`)",
             tensor.len, shape, tensor.ndim
         );
         std::process::abort();
@@ -2424,10 +2427,97 @@ pub extern "C" fn nsl_tensor_ones_like(tensor_ptr: i64) -> i64 {
 
 // === Gradient utilities ===
 
+/// Calls `f` with the storage offset of each element of a host tensor, in
+/// row-major order of its shape, through its strides: a gradient can be a
+/// transposed or sliced view, whose elements are not `data[0 .. len]`. With
+/// `once_per_cell`, a broadcast (stride 0) dimension is visited only once, so
+/// an in-place write touches no element twice.
+fn for_each_element_offset(t: &NslTensor, once_per_cell: bool, mut f: impl FnMut(usize)) {
+    let ndim = t.ndim as usize;
+    let strides: Vec<i64> = (0..ndim).map(|d| unsafe { *t.strides.add(d) }).collect();
+    let dims: Vec<i64> = (0..ndim)
+        .map(|d| {
+            let size = unsafe { *t.shape.add(d) };
+            if once_per_cell && strides[d] == 0 { size.min(1) } else { size }
+        })
+        .collect();
+    let mut at = vec![0i64; ndim];
+    let mut offset = 0i64;
+    // A rank-0 tensor has one element (the empty product).
+    for _ in 0..dims.iter().product::<i64>() {
+        f(offset as usize);
+        for d in (0..ndim).rev() {
+            at[d] += 1;
+            offset += strides[d];
+            if at[d] < dims[d] {
+                break;
+            }
+            offset -= strides[d] * dims[d];
+            at[d] = 0;
+        }
+    }
+}
+
+/// Adds the square of every element of a host tensor to `acc`. One running
+/// accumulator, so a list of gradients sums in the order it always has.
+fn add_sum_sq_host(t: &NslTensor, acc: &mut f64) {
+    let len = t.len as usize;
+    if t.strides_are_row_major() && t.dtype == DTYPE_F32 {
+        for i in 0..len {
+            let v = unsafe { *t.data_f32().add(i) } as f64;
+            *acc += v * v;
+        }
+    } else if t.strides_are_row_major() && t.dtype == DTYPE_F64 {
+        for i in 0..len {
+            let v = unsafe { *t.data_f64().add(i) };
+            *acc += v * v;
+        }
+    } else {
+        // Views, and the 16-bit float dtypes (2-byte elements).
+        for_each_element_offset(t, false, |o| {
+            let v = t.read_scalar_as_f64(o);
+            *acc += v * v;
+        });
+    }
+}
+
+/// Multiplies every element of a host tensor by `scale`, in place.
+fn scale_host_in_place(t: &NslTensor, scale: f64) {
+    let len = t.len as usize;
+    if t.strides_are_row_major() && t.dtype == DTYPE_F32 {
+        let s = scale as f32;
+        for i in 0..len {
+            unsafe { *t.data_f32().add(i) *= s };
+        }
+    } else if t.strides_are_row_major() && t.dtype == DTYPE_F64 {
+        for i in 0..len {
+            unsafe { *t.data_f64().add(i) *= scale };
+        }
+    } else if t.dtype == DTYPE_F32 {
+        let s = scale as f32;
+        for_each_element_offset(t, true, |o| unsafe { *t.data_f32().add(o) *= s });
+    } else if t.dtype == DTYPE_F64 {
+        for_each_element_offset(t, true, |o| unsafe { *t.data_f64().add(o) *= scale });
+    } else {
+        for_each_element_offset(t, true, |o| {
+            t.write_scalar_from_f64(o, t.read_scalar_as_f64(o) * scale)
+        });
+    }
+}
+
+/// Whether two gradient handles name exactly the same elements.
+fn same_elements(a: &NslTensor, b: &NslTensor) -> bool {
+    a.data == b.data
+        && a.ndim == b.ndim
+        && (0..a.ndim as usize).all(|d| unsafe {
+            *a.shape.add(d) == *b.shape.add(d) && *a.strides.add(d) == *b.strides.add(d)
+        })
+}
+
 /// Sum of squared elements: `Σ x²`, returned as f64.
 ///
-/// Supports both f32 and f64 dtypes.  GPU tensors are transferred to
-/// CPU for the reduction (mirrors `nsl_clip_grad_norm`).  Used by FASE
+/// GPU tensors are transferred to CPU for the reduction (mirrors
+/// `nsl_clip_grad_norm`); views are read through their strides.  Used by FASE
 /// Deferred's two-phase gradient clipping to compute the global L2 norm.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_sum_sq(tensor_ptr: i64) -> f64 {
@@ -2466,19 +2556,8 @@ pub extern "C" fn nsl_tensor_sum_sq(tensor_ptr: i64) -> f64 {
         (tensor_ptr, false)
     };
 
-    let cpu_tensor = NslTensor::from_ptr(cpu_ptr);
     let mut acc: f64 = 0.0;
-    if cpu_tensor.dtype == 1 {
-        for i in 0..cpu_tensor.len as usize {
-            let v = unsafe { *cpu_tensor.data_f32().add(i) } as f64;
-            acc += v * v;
-        }
-    } else {
-        for i in 0..cpu_tensor.len as usize {
-            let v = unsafe { *cpu_tensor.data_f64().add(i) };
-            acc += v * v;
-        }
-    }
+    add_sum_sq_host(NslTensor::from_ptr(cpu_ptr), &mut acc);
 
     if was_gpu {
         nsl_tensor_free(cpu_ptr);
@@ -2611,18 +2690,7 @@ pub extern "C" fn nsl_clip_grad_norm(grad_list_ptr: i64, max_norm: f64) {
     let mut sum_sq: f64 = 0.0;
     for &(ptr, _) in &cpu_grads {
         if ptr == 0 { continue; }
-        let tensor = NslTensor::from_ptr(ptr);
-        if tensor.dtype == 1 {
-            for i in 0..tensor.len as usize {
-                let val = unsafe { *tensor.data_f32().add(i) } as f64;
-                sum_sq += val * val;
-            }
-        } else {
-            for i in 0..tensor.len as usize {
-                let val = unsafe { *tensor.data_f64().add(i) };
-                sum_sq += val * val;
-            }
-        }
+        add_sum_sq_host(NslTensor::from_ptr(ptr), &mut sum_sq);
     }
     let norm = sum_sq.sqrt();
 
@@ -2637,32 +2705,46 @@ pub extern "C" fn nsl_clip_grad_norm(grad_list_ptr: i64, max_norm: f64) {
     let scale = max_norm / (norm + 1e-8);
 
     // Scale the original tensors (GPU or CPU)
+    let mut scaled_on_host: Vec<i64> = Vec::new();
     for (g, &(cpu_ptr, was_gpu)) in cpu_grads.iter().enumerate() {
         let tensor_ptr = unsafe { *list.data.add(g) };
         if tensor_ptr == 0 || cpu_ptr == 0 { continue; }
         let tensor = NslTensor::from_ptr(tensor_ptr);
-        // PRE-EXISTING LIMITATION, made loud rather than silent.
+        if !was_gpu {
+            // A host gradient is scaled where it lies, through its strides.
+            // The same elements listed twice (tied weights) count twice in
+            // the norm but must be scaled once.
+            if scaled_on_host
+                .iter()
+                .any(|&done| same_elements(NslTensor::from_ptr_ref(done), tensor))
+            {
+                continue;
+            }
+            scaled_on_host.push(tensor_ptr);
+            scale_host_in_place(tensor, scale);
+            continue;
+        }
+        // PRE-EXISTING LIMITATION of device gradients, made loud rather than
+        // silent.
         //
-        // The GPU write-back below materializes the gradient into a contiguous
-        // CPU copy, scales it, and pushes it back with `nsl_tensor_copy_data`,
-        // which is itself stride-blind. For a NON-CONTIGUOUS gradient that
-        // writes `len` dense floats over `data[0 .. len]` of the shared base
-        // buffer, so it scales the wrong elements and clobbers whatever else
-        // aliases that region — silent gradient corruption, not an error.
+        // The write-back below scales a CPU copy and pushes it back with
+        // `nsl_tensor_copy_data`, which is stride-blind. For a NON-CONTIGUOUS
+        // device gradient that writes `len` dense floats over `data[0 .. len]`
+        // of the shared base buffer, so it scales the wrong elements and
+        // clobbers whatever else aliases that region — silent gradient
+        // corruption, not an error.
         //
-        // Every gradient produced by source-AD and by the optimizers is a fresh
-        // dense allocation, so this is latent today; a strided in-place scale is
-        // the real fix and is deliberately not attempted here. Until then, say
-        // so instead of corrupting memory quietly.
-        // The `|| (ndim == 1 && strides[0] != 1)` clause that used to be here
-        // is redundant since the rank-1 fix: `is_contiguous()` covers it.
+        // Backward hands out dense f32 and bf16 gradients, so this is latent;
+        // a strided in-place scale on the device is the real fix and is
+        // deliberately not attempted here. Until then, say so instead of
+        // corrupting memory quietly.
         if !tensor.is_contiguous() {
             static WARNED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 crate::nsl_log!(WARN, "nsl", 
-                    "[nsl] warning: clip_grad_norm received a NON-CONTIGUOUS gradient \
-                     (slot {g}, ndim {}); the host write-back is stride-blind and would \
+                    "[nsl] warning: clip_grad_norm received a NON-CONTIGUOUS device gradient \
+                     (slot {g}, ndim {}); the device write-back is stride-blind and would \
                      scale the wrong elements of the shared buffer. Skipping this \
                      gradient's rescale — the clipped norm is therefore not exact. \
                      Gradients are expected to be dense allocations; please report the \
@@ -2673,34 +2755,13 @@ pub extern "C" fn nsl_clip_grad_norm(grad_list_ptr: i64, max_norm: f64) {
             // The epilogue below frees every `was_gpu` copy, so do NOT free here.
             continue;
         }
-        if was_gpu {
-            // Scale the CPU copy, then copy back to GPU
-            let cpu_t = NslTensor::from_ptr(cpu_ptr);
-            if cpu_t.dtype == 1 {
-                let s = scale as f32;
-                for i in 0..cpu_t.len as usize {
-                    unsafe { *cpu_t.data_f32().add(i) *= s; }
-                }
-            } else {
-                for i in 0..cpu_t.len as usize {
-                    unsafe { *cpu_t.data_f64().add(i) *= scale; }
-                }
-            }
-            // Convert the scaled CPU copy back through the standard device transfer path
-            // so GPU f32 gradients don't receive an oversized raw f64 memcpy.
-            let scaled_gpu = nsl_tensor_to_device(cpu_ptr, tensor.device as i64);
-            nsl_tensor_copy_data(tensor_ptr, scaled_gpu);
-            nsl_tensor_free(scaled_gpu);
-        } else if tensor.dtype == 1 {
-            let scale_f32 = scale as f32;
-            for i in 0..tensor.len as usize {
-                unsafe { *tensor.data_f32().add(i) *= scale_f32; }
-            }
-        } else {
-            for i in 0..tensor.len as usize {
-                unsafe { *tensor.data_f64().add(i) *= scale; }
-            }
-        }
+        // Scale the CPU copy, then copy back to GPU
+        scale_host_in_place(NslTensor::from_ptr(cpu_ptr), scale);
+        // Convert the scaled CPU copy back through the standard device transfer path
+        // so GPU f32 gradients don't receive an oversized raw f64 memcpy.
+        let scaled_gpu = nsl_tensor_to_device(cpu_ptr, tensor.device as i64);
+        nsl_tensor_copy_data(tensor_ptr, scaled_gpu);
+        nsl_tensor_free(scaled_gpu);
     }
 
     // Free temporary CPU copies
@@ -6366,6 +6427,121 @@ mod tests {
         assert_ne!(result, ptr, "FBIP should not trigger during autodiff recording");
         nsl_tensor_free(result);
         nsl_tensor_free(ptr);
+    }
+
+    /// A `rows` x `cols` f32 tensor holding 1.0, 2.0, ... in storage order.
+    fn make_counting_f32(rows: i64, cols: i64) -> i64 {
+        let shape_list = crate::list::nsl_list_new();
+        crate::list::nsl_list_push(shape_list, rows);
+        crate::list::nsl_list_push(shape_list, cols);
+        let ptr = nsl_tensor_zeros(shape_list);
+        crate::list::nsl_list_free(shape_list);
+        let t = NslTensor::from_ptr(ptr);
+        for i in 0..t.len as usize {
+            t.write_scalar_from_f64(i, (i + 1) as f64);
+        }
+        ptr
+    }
+
+    fn row_major_values(ptr: i64) -> Vec<f64> {
+        let dense = shape_ops::nsl_tensor_contiguous(ptr);
+        let t = NslTensor::from_ptr_ref(dense);
+        let values = (0..t.len as usize).map(|i| t.read_scalar_as_f64(i)).collect();
+        nsl_tensor_free(dense);
+        values
+    }
+
+    /// The norm and the scaling walk a transposed gradient through its
+    /// strides, in every float width; the base buffer changes only there.
+    #[test]
+    fn clip_scales_a_transposed_gradient_in_every_float_dtype() {
+        use super::precision_cast::nsl_tensor_to_dtype;
+        // 0 = f64, 1 = f32, 2 = f16, 3 = bf16.
+        for dtype in [0, 1, 2, 3] {
+            let source = make_counting_f32(2, 3);
+            let base = if dtype == 1 { source } else { nsl_tensor_to_dtype(source, dtype) };
+            let view = shape_ops::nsl_tensor_transpose(base, 0, 1);
+            assert!(!NslTensor::from_ptr_ref(view).is_contiguous());
+            let norm = 91.0f64.sqrt();
+            assert!((nsl_tensor_sum_sq(view) - 91.0).abs() < 1e-9, "dtype {dtype}");
+
+            let list = crate::list::nsl_list_new();
+            crate::list::nsl_list_push(list, view);
+            nsl_clip_grad_norm(list, 1.0);
+
+            let tolerance = if dtype >= 2 { 4e-3 } else { 1e-6 };
+            for (i, got) in row_major_values(base).iter().enumerate() {
+                let want = (i + 1) as f64 / norm;
+                assert!((got - want).abs() < tolerance, "dtype {dtype}: [{i}] = {got}, want {want}");
+            }
+            crate::list::nsl_list_free(list);
+            nsl_tensor_free(view);
+            if base != source {
+                nsl_tensor_free(base);
+            }
+            nsl_tensor_free(source);
+        }
+    }
+
+    /// A column of a larger buffer: every second element, nothing else.
+    #[test]
+    fn clip_scales_only_the_elements_of_a_strided_view() {
+        let base = make_counting_f32(3, 2);
+        let column = NslTensor::new_view_i64(base, &[3, 1], &[2, 1], 2, 3);
+        let list = crate::list::nsl_list_new();
+        crate::list::nsl_list_push(list, column);
+        nsl_clip_grad_norm(list, 1.0);
+        // The column is 1, 3, 5: norm sqrt(35).
+        let got = row_major_values(base);
+        for (i, value) in got.iter().enumerate() {
+            let want = (i + 1) as f64 / if i % 2 == 0 { 35.0f64.sqrt() } else { 1.0 };
+            assert!((value - want).abs() < 1e-6, "[{i}] = {value}, want {want}");
+        }
+        crate::list::nsl_list_free(list);
+        nsl_tensor_free(column);
+        nsl_tensor_free(base);
+    }
+
+    /// Tied parameters share one gradient: it counts once per slot in the
+    /// norm, and is scaled once.
+    #[test]
+    fn clip_scales_a_repeated_gradient_once() {
+        let grad = make_counting_f32(1, 2);
+        let list = crate::list::nsl_list_new();
+        crate::list::nsl_list_push(list, grad);
+        crate::list::nsl_list_push(list, grad);
+        nsl_clip_grad_norm(list, 1.0);
+        // Two slots of [1, 2]: norm sqrt(10).
+        let got = row_major_values(grad);
+        assert!((got[0] - 1.0 / 10.0f64.sqrt()).abs() < 1e-6, "{got:?}");
+        assert!((got[1] - 2.0 / 10.0f64.sqrt()).abs() < 1e-6, "{got:?}");
+        crate::list::nsl_list_free(list);
+        nsl_tensor_free(grad);
+    }
+
+    /// A broadcast view shows one stored value at several positions. It counts
+    /// each in the norm and is scaled once.
+    #[test]
+    fn clip_scales_a_broadcast_gradient_once() {
+        let one = make_counting_f32(1, 1);
+        let wide = NslTensor::new_view_i64(one, &[1, 4], &[1, 0], 2, 4);
+        assert!((nsl_tensor_sum_sq(wide) - 4.0).abs() < 1e-9);
+        let list = crate::list::nsl_list_new();
+        crate::list::nsl_list_push(list, wide);
+        nsl_clip_grad_norm(list, 1.0);
+        assert!((NslTensor::from_ptr_ref(one).read_scalar_as_f64(0) - 0.5).abs() < 1e-6);
+        crate::list::nsl_list_free(list);
+        nsl_tensor_free(wide);
+        nsl_tensor_free(one);
+    }
+
+    #[test]
+    fn sum_sq_of_an_empty_tensor_is_zero() {
+        let empty = make_counting_f32(0, 3);
+        let view = shape_ops::nsl_tensor_transpose(empty, 0, 1);
+        assert_eq!(nsl_tensor_sum_sq(view), 0.0);
+        nsl_tensor_free(view);
+        nsl_tensor_free(empty);
     }
 
     #[test]
