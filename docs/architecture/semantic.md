@@ -82,38 +82,39 @@ Line counts are `wc -l` at the time of writing.
 
 | Module (`crates/nsl-semantic/src/`) | Lines | Responsibility |
 |---|---|---|
-| `lib.rs` | 310 | Driver: `analyze`, `analyze_with_imports`, `AnalysisResult`, `FunctionOwnershipInfo`, `ImportTypes`; decorator-namespace walk. |
-| `checker/mod.rs` | 489 | `TypeChecker` struct, `TypeMap`, `check_module`, `collect_top_level_decls`, scope/symbol helpers, pattern binding. |
-| `checker/stmt.rs` | 1543 | `check_stmt`: statement dispatch and the big `StmtKind::Decorated` arm that validates ~34 decorator names by `dname == "..."`. |
-| `checker/expr.rs` | 601 | `check_expr`: literal/ident/call/subscript/lambda/match typing; the single `type_map.insert(expr.id, ty)` site. |
-| `checker/ops.rs` | 705 | Binary/unary ops, `check_call` (builtin special cases, reshape proof, arity/assignability), `check_member_access` (tensor/str/list method table). |
-| `checker/decl.rs` | 358 | `check_fn_def`, struct/enum/trait defs, `check_import`/`check_from_import`; registers each fn with the `EffectChecker`. |
-| `checker/model.rs` | 511 | `check_model_def`: two-pass field/method collection, `self` typing, member-level decorators (`@shard`, `@moe`, `@pipeline`, …). |
-| `checker/block.rs` | 1114 | `check_train_block`, `check_distill_block`, `check_serve_block`, `check_tokenizer_def`, `check_dataset_def`; `DATA_SECTION_KEYS`. |
-| `checker/tests.rs` | 3157 | Unit tests written against source snippets (see Tests and gates). |
-| `types.rs` | 731 | `Type`, `Dim`, `Shape`, `DType`, `Device`, `Effect`; `is_assignable`, `wider_dtype`, `display_type`. |
-| `scope.rs` | 255 | `ScopeMap` arena, `ScopeId`, `Scope`, `ScopeKind`, `SymbolInfo`. |
-| `resolve.rs` | 755 | `TypeResolver`: syntactic `TypeExpr` → semantic `Type`, generic instantiation, dtype/device/shape/effect resolution. |
-| `builtins.rs` | 1362 | `register_builtins`: the root-scope table of builtin functions and their `Type::Function` signatures. |
+| `lib.rs` | 318 | Driver: `analyze`, `analyze_with_imports`, `AnalysisResult`, `FunctionOwnershipInfo`, `ImportTypes`; decorator-namespace walk. |
+| `checker/mod.rs` | 600 | `TypeChecker` struct, `TypeMap`, `check_module`, `collect_top_level_decls`, scope/symbol helpers, pattern binding. |
+| `checker/stmt.rs` | 1271 | `check_stmt`: statement dispatch and the big `StmtKind::Decorated` arm that validates ~34 decorator names by `dname == "..."`. |
+| `checker/expr.rs` | 512 | `check_expr`: literal/ident/call/subscript/lambda typing; the single `type_map.insert(expr.id, ty)` site. |
+| `checker/ops.rs` | 1260 | Binary/unary ops, `check_call` (builtin special cases, reshape proof, arity/assignability), `check_member_access` (tensor/str/list method table). |
+| `checker/containers.rs` | 714 | Container and value typing: `iterated_type`, `tuple_element`, `tensor_subscript`, comparison and membership rules, `map`/`filter` arguments, reductions, `check_match_pattern`. |
+| `checker/decl.rs` | 321 | `check_fn_def`, struct/enum defs, `check_import`/`check_from_import`; registers each fn with the `EffectChecker`. |
+| `checker/model.rs` | 294 | `check_model_def`: two-pass field/method collection, `self` typing, member-level decorators (`@moe`, `@pipeline`, …). |
+| `checker/block.rs` | 1045 | `check_train_block`, `check_distill_block`, `check_serve_block`, `check_dataset_def`; `DATA_SECTION_KEYS`. |
+| `checker/tests.rs` | 2801 | Unit tests written against source snippets (see Tests and gates). |
+| `types.rs` | 673 | `Type`, `Dim`, `Shape`, `DType`, `Device`; `is_assignable`, `wider_dtype`, `display_type`. |
+| `scope.rs` | 268 | `ScopeMap` arena, `ScopeId`, `Scope`, `ScopeKind`, `SymbolInfo`. |
+| `resolve.rs` | 369 | `TypeResolver`: syntactic `TypeExpr` → semantic `Type`: names, `list`/`dict`/`Optional`, dtypes, devices, shapes. |
+| `builtins.rs` | 1263 | `register_builtins`: the root-scope table of builtin functions and their `Type::Function` signatures. |
 | `shapes.rs` | 507 | `check_elementwise` (broadcasting), `check_matmul`, `reshape_mismatch`, `unify_dim`, `fmt_shape`/`fmt_dim`. |
-| `train_config.rs` | 359 | The `train(...)` header contract: `TRAIN_CONFIG_KEYS`, `resolve_train_config`, `ResolvedTrainConfig`, `TrainConfigPurpose`. |
-| `optim_config.rs` | 1387 | The `optimizer:`/`scheduler:`/`callbacks:` section contract: `OptimizerKind`, `ResolvedOptimizer`, `ResolvedScheduler`, `resolve_optim_config`, `VALID_ROLES`, `CALLBACK_NAMES`. |
-| `decorator_registry.rs` | 256 | `KNOWN_DECORATORS`, `UNIMPLEMENTED_DECORATORS`, `find`, `unimplemented_refusal`, `suggest`. |
-| `effects.rs` | 663 | `EffectSet` bitset, `classify_builtin_effects`, `EffectChecker` (register → propagate → validate), `CheckpointPolicy`. |
-| `ownership.rs` | 533 | `OwnershipChecker`: per-binding `OwnershipState`, consume/use/borrow rules, branch symmetry, loop handling. |
-| `ownership_walker.rs` | 392 | `analyze_ownership`: AST walk that drives `OwnershipChecker` per fn body; emits `FunctionOwnershipInfo`. |
-| `export.rs` | 1318 | `@export` validation (C-ABI subset), `WeightIndexMap`. |
+| `train_config.rs` | 594 | The `train(...)` header contract: `TRAIN_CONFIG_KEYS`, `resolve_train_config`, `ResolvedTrainConfig`, `TrainConfigPurpose`. |
+| `optim_config.rs` | 1557 | The `optimizer:`/`scheduler:`/`callbacks:` section contract: `OptimizerKind`, `ResolvedOptimizer`, `ResolvedScheduler`, `resolve_optim_config`, `VALID_ROLES`, `CALLBACK_NAMES`. |
+| `decorator_registry.rs` | 472 | `KNOWN_DECORATORS`, `UNIMPLEMENTED_DECORATORS`, `find`, `unimplemented_refusal`, `suggest`. |
+| `effects.rs` | 556 | `EffectSet` bitset, `classify_builtin_effects`, `EffectChecker` (register → propagate → validate), `CheckpointPolicy`. |
+| `ownership.rs` | 443 | `OwnershipChecker`: per-binding `OwnershipState`, consume rules, branch symmetry, loop handling. |
+| `ownership_walker.rs` | 377 | `analyze_ownership`: AST walk that drives `OwnershipChecker` per fn body; emits `FunctionOwnershipInfo`. |
+| `export.rs` | 1323 | `@export` validation (C-ABI subset), `WeightIndexMap`. |
 | `determinism.rs` | 166 | `scan_module`: calls that draw random numbers or use GPU atomics (CLI-driven). |
 | `nan_analysis.rs` | 594 | `NanAnalyzer`: `log`/`sqrt`/division risk walk (CLI-driven). |
-| `cftp.rs` | 536 | `@fase`, `@pca`, `@fused_lm_ce` validators and their config structs. |
+| `cftp.rs` | 528 | `@fase`, `@pca`, `@fused_lm_ce` validators and their config structs. |
 | `cpkd.rs` | 219 | `@fused_kl_ce` on `distill` blocks. |
-| `csha.rs` | 190 | `@csha(level=, target=, disable=)` → `CshaConfig`. |
+| `csha.rs` | 163 | `@csha(level=, target=, disable=)` → `CshaConfig`. |
 | `wrga.rs` | 707 | `@wrga`, `@freeze`, `@adapter` validators; `validate_wrga_custom_adapters`. |
-| `cep.rs` | 619 | `@cep_prune`, `@cep_search` validators. |
-| `cpdt.rs` | 380 | `@cpdt(mode=, cluster=, …)` validator. |
-| `wggo.rs` | 431 | `@wggo` validator. |
-| `cfie.rs` | 568 | `@cfie` serve-block config. |
-| `moe.rs`, `pipeline.rs`, `speculative.rs`, `context_parallel.rs`, `fp8.rs`, `perf_budget.rs`, `target.rs`, `vmap.rs`, `inspect.rs` | 24–491 each | One `validate_<name>_decorator` per model- or statement-level decorator. (`@kv_compress`, `@sparse` and `@layout` had validators here; all three decorators are refused and the validators are gone.) |
+| `cep.rs` | 608 | `@cep_prune`, `@cep_search` validators. |
+| `cpdt.rs` | 374 | `@cpdt(mode=, cluster=, …)` validator. |
+| `cfie.rs` | 597 | `@cfie` serve-block config. |
+| `quant_requests.rs` | 220 | Refuses `quant`-block and `@quantize` requests the toolchain cannot honour (`check_quant_block_requests`, `validate_quantize_decorator`). |
+| `moe.rs`, `pipeline.rs`, `speculative.rs`, `context_parallel.rs`, `fp8.rs`, `vmap.rs`, `inspect.rs` | 57–320 each | One `validate_<name>_decorator` per model- or statement-level decorator. (`@kv_compress`, `@sparse` and `@layout` had validators here; all three decorators are refused and the validators are gone.) |
 
 `benches/analyze.rs` benchmarks `analyze` over `examples/*.nsl`
 (`cargo bench -p nsl-semantic`).
