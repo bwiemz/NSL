@@ -58,6 +58,7 @@ impl Compiler<'_> {
             }
         }
         collect_fn_defs(self, stmts, &mut defs);
+        self.build_stored_refs(stmts, &defs);
 
         for (model, methods) in &self.models.model_method_bodies {
             for (method, def) in methods {
@@ -80,6 +81,58 @@ impl Compiler<'_> {
                 );
             }
         }
+    }
+
+    /// Which stores need a reference of their own; see
+    /// [`crate::stored_refs`].
+    fn build_stored_refs(
+        &mut self,
+        stmts: &[Stmt],
+        functions: &std::collections::HashMap<String, nsl_ast::decl::FnDef>,
+    ) {
+        let models: Vec<&nsl_ast::decl::ModelDef> =
+            stmts.iter().filter_map(model_def_from_stmt).collect();
+        let local_models: std::collections::HashSet<String> = models
+            .iter()
+            .map(|md| self.resolve_sym(md.name).to_string())
+            .collect();
+        let mut local: std::collections::HashMap<String, &nsl_ast::decl::FnDef> =
+            functions.iter().map(|(name, def)| (name.clone(), def)).collect();
+        let mut imported = std::collections::HashMap::new();
+        for (model, methods) in &self.models.model_method_bodies {
+            for (method, def) in methods {
+                let key = crate::escape::method_key(model, method);
+                if local_models.contains(model) {
+                    local.insert(key, def);
+                } else {
+                    imported.insert(key, def);
+                }
+            }
+        }
+        // A function of an imported module, when one module declares the
+        // name and this one does not.
+        let mut declared_twice = std::collections::HashSet::new();
+        for fns in self.compile_options.imported_model.functions.by_module.values() {
+            for (name, def) in fns {
+                if !local.contains_key(name) && imported.insert(name.clone(), def).is_some() {
+                    declared_twice.insert(name.clone());
+                }
+            }
+        }
+        imported.retain(|name, _| !declared_twice.contains(name));
+
+        let interner = self.interner;
+        let resolve = |sym: nsl_ast::Symbol| {
+            interner.resolve(sym.0).unwrap_or("<unknown>").to_string()
+        };
+        let program = crate::stored_refs::Program {
+            local,
+            imported,
+            stmts,
+            models,
+            constructors: self.types.struct_layouts.keys().cloned().collect(),
+        };
+        self.stored_refs = crate::stored_refs::StoredRefs::analyze(program, &resolve);
     }
 
     // ── Pass 2: Compile function bodies ─────────────────────────────

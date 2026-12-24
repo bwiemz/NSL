@@ -742,6 +742,7 @@ const NOT_A_PASS: &[(&str, &str)] = &[
          admission, applied=>published, tape staleness, dependency order) \
          lives in pass_manager, not here",
     ),
+    ("stored_refs", "which containers need a reference to a stored tensor - an AST analysis like escape"),
     ("test_helpers", "test-only helpers"),
     (
         "tied_embed_fusion",

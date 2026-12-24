@@ -354,6 +354,7 @@ impl Compiler<'_> {
                             {
                                 return Ok(result);
                             }
+                            self.hold_if_kept(builder, state, &name, 0, left, left_val);
                             self.compile_call_by_name(builder, &name, &[left_val])
                         } else {
                             Err(CodegenError::new("pipe target is not a function"))
@@ -362,9 +363,12 @@ impl Compiler<'_> {
                     ExprKind::Call { callee, args } => {
                         let func_name = self.expr_as_func_name(callee);
                         if let Some(name) = func_name {
+                            self.hold_if_kept(builder, state, &name, 0, left, left_val);
                             let mut arg_vals = vec![left_val];
-                            for arg in args {
-                                arg_vals.push(self.compile_expr(builder, state, &arg.value)?);
+                            for (i, arg) in args.iter().enumerate() {
+                                let v = self.compile_expr(builder, state, &arg.value)?;
+                                self.hold_if_kept(builder, state, &name, i + 1, &arg.value, v);
+                                arg_vals.push(v);
                             }
                             self.compile_call_by_name(builder, &name, &arg_vals)
                         } else {

@@ -571,8 +571,35 @@ impl Compiler<'_> {
             }
         };
         let val = self.coerce(builder, val, cl_type);
+        if self.node_type(target.id).is_tensor() && cl_type == cl_types::I64 {
+            self.hold_in_field(builder, state, (object, offset), value, val, op)?;
+        }
         builder.ins().store(trusted, val, object, offset);
         self.assign_container_store_tail(builder, state, val);
+        Ok(())
+    }
+
+    /// A field keeps the tensor stored in it. A computed tensor is moved in.
+    /// A named one gets a reference for the field, which the next store to
+    /// the field releases, so a loop that updates a field neither reads a
+    /// freed tensor nor strands the one it replaced.
+    fn hold_in_field(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        (object, offset): (Value, i32),
+        value: &nsl_ast::expr::Expr,
+        val: Value,
+        op: AssignOp,
+    ) -> Result<(), CodegenError> {
+        use crate::ownership_expr::Ownership;
+        let computed = op.binary().is_some()
+            || matches!(self.get_ownership(state, val), Ownership::Owned)
+            || self.expr_call_returns_owning_ref(value)
+            || state.cleanup.tensor_temporaries.contains(&val);
+        let slot = builder.ins().iadd_imm_s(object, i64::from(offset));
+        let retain = builder.ins().iconst(cl_types::I8, i64::from(!computed));
+        self.compile_call_by_name(builder, "nsl_tensor_slot_hold", &[slot, val, retain])?;
         Ok(())
     }
 

@@ -1363,6 +1363,34 @@ pub extern "C" fn nsl_tensor_retain(tensor_ptr: i64) {
     }
 }
 
+/// By field address, the tensor a struct or model field took its own
+/// reference to when it was stored there by name.
+static FIELD_REFS: std::sync::Mutex<std::collections::BTreeMap<i64, i64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Called before `tensor` is stored in the field at `slot`. With `retain`
+/// the tensor stays its owner's too, and the field takes a reference;
+/// without, the caller gives the field one. The reference the field took for
+/// what it held before is released.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_tensor_slot_hold(slot: i64, tensor: i64, retain: i8) {
+    let previous = {
+        let mut held = FIELD_REFS.lock().unwrap_or_else(|e| e.into_inner());
+        if retain != 0 && tensor != 0 {
+            nsl_tensor_retain(tensor);
+            held.insert(slot, tensor)
+        } else if held.get(&slot) == Some(&tensor) {
+            // The same tensor again (updated in place): keep the reference.
+            None
+        } else {
+            held.remove(&slot)
+        }
+    };
+    if let Some(previous) = previous {
+        nsl_tensor_free(previous);
+    }
+}
+
 /// Free a HOST (device==0) tensor's data buffer, routing PINNED buffers
 /// (optimizer-state offload, P0.2) to `cuMemFreeHost` via the pinned
 /// registry. Everything else takes the plain heap free. Pinned buffers

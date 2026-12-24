@@ -89,8 +89,10 @@ impl Compiler<'_> {
             // Module alias call: math.clamp(...) -> call "clamp"
             if matches!(obj_type, Type::Module { .. }) {
                 let mut arg_vals = Vec::new();
-                for arg in args {
-                    arg_vals.push(self.compile_expr(builder, state, &arg.value)?);
+                for (i, arg) in args.iter().enumerate() {
+                    let v = self.compile_expr(builder, state, &arg.value)?;
+                    self.hold_if_kept(builder, state, &member_name, i, &arg.value, v);
+                    arg_vals.push(v);
                 }
                 let result = self.compile_call_by_name(builder, &member_name, &arg_vals)?;
                 self.register_ffi_result_ownership(
@@ -3442,6 +3444,24 @@ impl Compiler<'_> {
         self.compile_call_by_name(builder, rt_fn, &[val])
     }
 
+    /// A constructor, or a function that returns a container holding its
+    /// argument, gets a tensor the container can keep; see
+    /// [`crate::stored_refs`].
+    pub(crate) fn hold_if_kept(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        callee: &str,
+        index: usize,
+        arg: &Expr,
+        val: Value,
+    ) {
+        if self.stored_refs.keeps(callee, index) {
+            let outlives = self.stored_refs.outlives(arg.id);
+            self.store_in_new_container(builder, state, arg, val, outlives);
+        }
+    }
+
     /// Compile a call to a name present in `registry.functions` (user
     /// fns, imported stdlib fns, struct constructors, @vmap variants) or
     /// `registry.runtime_fns` — escape-aware argument lowering + the
@@ -3468,6 +3488,7 @@ impl Compiler<'_> {
             } else {
                 self.compile_expr(builder, state, &arg.value)?
             };
+            self.hold_if_kept(builder, state, func_name, i, &arg.value, v);
             arg_vals.push(v);
         }
         let result = self.compile_call_by_name(builder, func_name, &arg_vals)?;

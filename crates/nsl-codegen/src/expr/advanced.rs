@@ -1026,6 +1026,7 @@ impl Compiler<'_> {
             } else {
                 self.compile_expr(builder, state, &arg.value)?
             };
+            self.hold_if_kept(builder, state, &escape_key, i, &arg.value, v);
             arg_vals.push(v);
         }
 
