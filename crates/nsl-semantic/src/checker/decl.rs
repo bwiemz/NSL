@@ -279,7 +279,7 @@ impl<'a> TypeChecker<'a> {
                         .or_else(|| self.import_types.get(&local_name))
                         .cloned()
                         .unwrap_or(Type::Unknown);
-                    self.declare_symbol(local_name, ty, item.span, true, false);
+                    self.declare_import(local_name, ty, item.span);
                 }
             }
             ImportItems::Glob => {
@@ -288,10 +288,18 @@ impl<'a> TypeChecker<'a> {
                     .map(|(sym, ty)| (*sym, ty.clone()))
                     .collect();
                 for (sym, ty) in entries {
-                    self.declare_symbol(sym, ty, import.span, true, false);
+                    self.declare_import(sym, ty, import.span);
                 }
             }
         }
+    }
+
+    /// Declare a name an import brought in.
+    fn declare_import(&mut self, name: Symbol, ty: Type, span: Span) {
+        if matches!(ty, Type::Model { .. }) {
+            self.imported_models.insert(name);
+        }
+        self.declare_symbol(name, ty, span, true, false);
     }
 
     pub(crate) fn check_from_import(&mut self, import: &FromImportStmt) {
@@ -304,7 +312,7 @@ impl<'a> TypeChecker<'a> {
                         .or_else(|| self.import_types.get(&local_name))
                         .cloned()
                         .unwrap_or(Type::Unknown);
-                    self.declare_symbol(local_name, ty, item.span, true, false);
+                    self.declare_import(local_name, ty, item.span);
                 }
             }
             ImportItems::Glob => {
@@ -313,7 +321,7 @@ impl<'a> TypeChecker<'a> {
                     .map(|(sym, ty)| (*sym, ty.clone()))
                     .collect();
                 for (sym, ty) in entries {
-                    self.declare_symbol(sym, ty, import.span, true, false);
+                    self.declare_import(sym, ty, import.span);
                 }
             }
         }
