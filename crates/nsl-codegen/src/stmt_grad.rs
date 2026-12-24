@@ -40,13 +40,10 @@ impl Compiler<'_> {
         self.compile_call_by_name(builder, "nsl_tape_start", &[param_list])?;
 
         // Compile step body stmts
-        // Suppress tensor temporary cleanup — tape holds raw pointers to intermediates.
         state.flags.in_tape_region = true;
         for stmt in &step_body.stmts {
             self.compile_stmt(builder, state, stmt)?;
         }
-        // ELTLS: free tape-held tensors before clearing the tape flag.
-        self.free_tape_held_tensors(builder, state);
         state.flags.in_tape_region = false;
 
         // Find loss variable — look for "loss" in state.variables by name
@@ -397,7 +394,11 @@ impl Compiler<'_> {
         for (i, stmt) in grad.body.stmts.iter().enumerate() {
             if i == grad.body.stmts.len() - 1 {
                 if let StmtKind::Expr(ref expr) = stmt.kind {
-                    loss_val = Some(self.compile_expr(builder, state, expr)?);
+                    let loss = self.compile_expr(builder, state, expr)?;
+                    // The loss outlives this statement: `a.sum() * 2.0` is
+                    // not a temporary of it.
+                    self.consume_ownership(state, loss);
+                    loss_val = Some(loss);
                 } else {
                     self.compile_stmt(builder, state, stmt)?;
                 }
@@ -406,8 +407,6 @@ impl Compiler<'_> {
             }
         }
         state.pop_fn_binding_scope();
-        // ELTLS: free tape-held tensors before clearing the tape flag.
-        self.free_tape_held_tensors(builder, state);
         state.flags.in_tape_region = false;
 
         let loss_tensor = loss_val.ok_or_else(|| {

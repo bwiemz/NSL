@@ -5,7 +5,7 @@
 //! exactly once after definition are "single-use" — the codegen can
 //! emit in-place op variants and skip clones for these.
 
-use nsl_ast::expr::{Expr, ExprKind, SubscriptKind};
+use nsl_ast::expr::{Expr, ExprKind};
 use nsl_ast::stmt::{Block, Stmt, StmtKind};
 use nsl_ast::Symbol;
 use std::collections::HashMap;
@@ -135,38 +135,8 @@ fn count_expr(counts: &mut HashMap<Symbol, u32>, expr: &Expr) {
         ExprKind::MemberAccess { object, .. } => count_expr(counts, object),
         ExprKind::Subscript { object, index } => {
             count_expr(counts, object);
-            match index.as_ref() {
-                SubscriptKind::Index(e) => count_expr(counts, e),
-                SubscriptKind::Slice { lower, upper, step } => {
-                    if let Some(e) = lower {
-                        count_expr(counts, e);
-                    }
-                    if let Some(e) = upper {
-                        count_expr(counts, e);
-                    }
-                    if let Some(e) = step {
-                        count_expr(counts, e);
-                    }
-                }
-                SubscriptKind::MultiDim(dims) => {
-                    for d in dims {
-                        match d {
-                            SubscriptKind::Index(e) => count_expr(counts, e),
-                            SubscriptKind::Slice { lower, upper, step } => {
-                                if let Some(e) = lower {
-                                    count_expr(counts, e);
-                                }
-                                if let Some(e) = upper {
-                                    count_expr(counts, e);
-                                }
-                                if let Some(e) = step {
-                                    count_expr(counts, e);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+            for e in index.exprs() {
+                count_expr(counts, e);
             }
         }
         ExprKind::Call { callee, args } => {

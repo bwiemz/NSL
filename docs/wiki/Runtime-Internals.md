@@ -150,7 +150,7 @@ The canonical anti-pattern: a backward implementation calls `ones_like(*a)` to g
 
 ### Tape scoping
 
-`nsl_tape_start(param_list)` begins recording; `nsl_tape_stop()` ends the forward pass. Tensors promoted to `TapeHeld` ownership during the forward pass (see [ELTLS ownership](#ownership-side-channel-strict-unknown-fallback) below) are freed after `nsl_tape_backward` completes. The tape itself does not own any tensor storage — it records identities and references.
+`nsl_tape_start(param_list)` begins recording; `nsl_tape_stop()` ends the forward pass. Each recorded op holds a reference to every tensor its backward reads, so generated code may free an intermediate at the end of its statement. `nsl_tape_stop` drops what the backward has not already released.
 
 Strongly prefer AOT autodiff via `--source-ad` when possible. The tape is unused in that path; see [Optimization-Passes § AOT autodiff](Optimization-Passes.md#aot-autodiff--the-wengertlist).
 
@@ -186,14 +186,13 @@ Do not add per-op consume variants. Extend `fbip_flags.rs` with new bit definiti
 
 Source: [`crates/nsl-codegen/src/ownership_expr.rs`](../../crates/nsl-codegen/src/ownership_expr.rs), [`crates/nsl-codegen/src/compiler/ownership_api.rs`](../../crates/nsl-codegen/src/compiler/ownership_api.rs)
 
-The ELTLS (Expression-Level Tensor Lifetime System) tracks tensor ownership via a `HashMap<ir::Value, Ownership>` side-channel populated by producer sites. The `Ownership` enum has five variants:
+The ELTLS (Expression-Level Tensor Lifetime System) tracks tensor ownership via a `HashMap<ir::Value, Ownership>` side-channel populated by producer sites. The `Ownership` enum has four variants:
 
 ```rust
 pub enum Ownership {
     Owned,
     BorrowedFromVar(Variable),
     BorrowedWeight,
-    TapeHeld,
     Unknown,
 }
 ```
@@ -212,7 +211,7 @@ pub fn get_ownership(&self, state: &FuncState, val: ir::Value) -> Ownership {
 - Consumer wants to store the tensor in a variable → emit `nsl_tensor_retain`.
 - Consumer is the final use in a statement → leave it alone; the function epilog sweep (`nsl_tensor_free_if_valid`) will handle it.
 
-In `promote_to_tape_held`, an `Unknown` value is given `nsl_tensor_retain` before being promoted to `TapeHeld`, because the originating producer scope may end before the tape region exits. Silent-free on `Unknown` is the root cause of a class of use-after-free bugs; the strict fallback was introduced explicitly to prevent recurrence.
+Silent-free on `Unknown` is the root cause of a class of use-after-free bugs; the strict fallback was introduced explicitly to prevent recurrence.
 
 Every `Unknown` hit at a consumer increments `state.cleanup.unknown_ownership_count`, which is observable as a rollout metric.
 

@@ -523,6 +523,12 @@ fn slice_ref(a: &Arr, dim: usize, start: usize, end: usize) -> Arr {
     Arr { shape, data }
 }
 
+/// `a` without its axis `dim`, which has length 1.
+fn select_ref(mut a: Arr, dim: usize) -> Arr {
+    assert_eq!(a.shape.remove(dim), 1);
+    a
+}
+
 /// Equal-shape `parts` stacked along a new output axis `dim`.
 fn stack_ref(parts: &[&Arr], dim: usize) -> Arr {
     let inner = &parts[0].shape;
@@ -995,6 +1001,15 @@ fn base_certs() -> Vec<Cert> {
             oracle: oracle!(|e| slice_ref(get(e, "x"), 1, 1, 4)), known: tape_only!("source AD does not extract `.slice`"), prelude: "" },
         Cert { name: "slice_mid", inputs: X_234.to_vec(), expr: "x.slice(1, 1, 3)", wrt: &["x"], out_shape: &[2, 2, 4],
             oracle: oracle!(|e| slice_ref(get(e, "x"), 1, 1, 3)), known: tape_only!("source AD does not extract `.slice`"), prelude: "" },
+        // `select`, `t[i]` and `t[a:b, i]` drop the axis they index.
+        Cert { name: "select_dim0", inputs: X_34.to_vec(), expr: "x.select(0, 1)", wrt: &["x"], out_shape: &[4],
+            oracle: oracle!(|e| select_ref(slice_ref(get(e, "x"), 0, 1, 2), 0)), known: tape_only!("source AD does not extract `.select`"), prelude: "" },
+        Cert { name: "select_neg", inputs: X_234.to_vec(), expr: "x.select(-2, -1)", wrt: &["x"], out_shape: &[2, 4],
+            oracle: oracle!(|e| select_ref(slice_ref(get(e, "x"), 1, 2, 3), 1)), known: tape_only!("source AD does not extract `.select`"), prelude: "" },
+        Cert { name: "index_row", inputs: X_34.to_vec(), expr: "x[-1]", wrt: &["x"], out_shape: &[4],
+            oracle: oracle!(|e| select_ref(slice_ref(get(e, "x"), 0, 2, 3), 0)), known: tape_only!("source AD does not extract a tensor subscript"), prelude: "" },
+        Cert { name: "index_mixed", inputs: X_234.to_vec(), expr: "x[:, 1, 1:3]", wrt: &["x"], out_shape: &[2, 2],
+            oracle: oracle!(|e| select_ref(slice_ref(&slice_ref(get(e, "x"), 2, 1, 3), 1, 1, 2), 1)), known: tape_only!("source AD does not extract a tensor subscript"), prelude: "" },
         Cert { name: "stack_dim0", inputs: AB_34.to_vec(), expr: "stack([a, b], 0)", wrt: &["a", "b"], out_shape: &[2, 3, 4],
             oracle: oracle!(|e| stack_ref(&[get(e, "a"), get(e, "b")], 0)), known: tape_only!("source AD does not extract `stack`"), prelude: "" },
         Cert { name: "stack_dim1", inputs: AB_34.to_vec(), expr: "stack([a, b], 1)", wrt: &["a", "b"], out_shape: &[3, 2, 4],
@@ -1767,7 +1782,7 @@ cert_tests! {
     sdpa_packed, sdpa_packed_docs, sdpa_packed_batch, sdpa_packed_scale,
     cast_f64_round_trip, cast_f64_square,
     reduce_max_dim1, reduce_max_dim0, reduce_max_keepdim_last, reduce_max_keepdim_mid, reduce_max_mid,
-    slice_dim1, slice_dim0, slice_neg, slice_mid,
+    slice_dim1, slice_dim0, slice_neg, slice_mid, select_dim0, select_neg, index_row, index_mixed,
     stack_dim0, stack_dim1, stack_neg,
     bias_add, bias_add_3d, maxpool2d, maxpool2d_overlap, maxpool2d_pad, dropout_seeded,
     sum_dim_keepdim_mid, mean_dim_keepdim_mid,

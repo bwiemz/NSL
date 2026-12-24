@@ -511,7 +511,7 @@ impl Compiler<'_> {
 
     // ── M38b: Ownership-aware helpers ──────────────────────────────
 
-    fn track_tensor_temporary(state: &mut FuncState, value: Value) {
+    pub(crate) fn track_tensor_temporary(state: &mut FuncState, value: Value) {
         if !state.cleanup.tensor_temporaries.contains(&value) {
             state.cleanup.tensor_temporaries.push(value);
         }
@@ -705,7 +705,7 @@ impl Compiler<'_> {
                 }
                 false
             }
-            _ => false,
+            _ => self.is_tensor_copy_subscript(expr),
         }
     }
 

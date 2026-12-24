@@ -130,6 +130,7 @@ impl<'a> TypeChecker<'a> {
             }
             StmtKind::Assign { target, op, value } => {
                 let target_ty = self.check_expr(target);
+                let target_ty = self.tensor_element_target(target).unwrap_or(target_ty);
                 let value_ty = self.check_expr(value);
 
                 // Check const violation

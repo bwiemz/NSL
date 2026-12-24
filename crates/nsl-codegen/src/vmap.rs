@@ -391,6 +391,11 @@ impl<'a> VmapTransformer<'a> {
             }
 
             ExprKind::Subscript { object, index } => {
+                // `x[i]` names an axis of one example, which is the next
+                // axis of the batch.
+                if self.classify_expr(object) == BatchStatus::Variant {
+                    return Err(VmapError::UnsupportedOp { op: "x[i]".into(), span: expr.span });
+                }
                 self.transform_expr(object)?;
                 // index is SubscriptKind, not Expr — recurse into its variants
                 match index.as_mut() {
@@ -571,6 +576,14 @@ pub enum VmapError {
     },
     /// An unsupported operation was found in the vmap body.
     UnsupportedOp { op: String, span: Span },
+}
+
+impl VmapError {
+    pub fn span(&self) -> Span {
+        match self {
+            VmapError::BatchMismatch { span, .. } | VmapError::UnsupportedOp { span, .. } => *span,
+        }
+    }
 }
 
 impl std::fmt::Display for VmapError {

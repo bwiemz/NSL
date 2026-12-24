@@ -244,10 +244,7 @@ impl Compiler<'_> {
             }
             ExprKind::Subscript { object, index } => {
                 self.collect_strings_in_expr(object)?;
-                if let nsl_ast::expr::SubscriptKind::Index(idx_expr) = index.as_ref() {
-                    self.collect_strings_in_expr(idx_expr)?;
-                }
-                Ok(())
+                index.exprs().into_iter().try_for_each(|e| self.collect_strings_in_expr(e))
             }
             ExprKind::ListComp {
                 element,

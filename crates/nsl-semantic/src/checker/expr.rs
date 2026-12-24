@@ -133,15 +133,7 @@ impl<'a> TypeChecker<'a> {
                     // not define); member access on a fields-empty Model is
                     // lenient (`checker::ops.rs`), as in the for-loop arm.
                     Type::FixedModelArray { element_model, .. } => self.element_model_type(*element_model),
-                    // Multi-dim element read `t[i, j, ...]` lowers to
-                    // nsl_tensor_get, which returns the element as f64 — the
-                    // expression is a Float scalar. Single-index and slice
-                    // subscripts on tensors keep their legacy Unknown typing
-                    // (their codegen paths predate tensor element access).
-                    Type::Tensor { .. } => match index.as_ref() {
-                        SubscriptKind::MultiDim(_) => Type::Float,
-                        _ => Type::Unknown,
-                    },
+                    ty if ty.is_tensor() => self.tensor_subscript(&obj_ty, index, expr.span),
                     _ => Type::Unknown,
                 }
             }

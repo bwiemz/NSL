@@ -102,7 +102,6 @@ Line counts are `wc -l` at the time of writing.
 | `effects.rs` | 663 | `EffectSet` bitset, `classify_builtin_effects`, `EffectChecker` (register → propagate → validate), `CheckpointPolicy`. |
 | `ownership.rs` | 533 | `OwnershipChecker`: per-binding `OwnershipState`, consume/use/borrow rules, branch symmetry, loop handling. |
 | `ownership_walker.rs` | 392 | `analyze_ownership`: AST walk that drives `OwnershipChecker` per fn body; emits `FunctionOwnershipInfo`. |
-| `ownership_autodiff.rs` | 253 | `classify_backward_access`: which tape ops need inputs/outputs alive for backward. |
 | `export.rs` | 1318 | `@export` validation (C-ABI subset), `WeightIndexMap`. |
 | `determinism.rs` | 166 | `scan_module`: calls that draw random numbers or use GPU atomics (CLI-driven). |
 | `nan_analysis.rs` | 594 | `NanAnalyzer`: `log`/`sqrt`/division risk walk (CLI-driven). |
@@ -438,11 +437,6 @@ call, `&T → T` allowed for reads) are the type-level half; the walker is
 the flow-sensitive half. Output is `FunctionOwnershipInfo { linear_params,
 shared_params }` per function, which `crates/nsl-codegen/src/func.rs` reads
 to decide parameter ownership at the ABI.
-
-`ownership_autodiff.rs` is a small table (`classify_backward_access`)
-used by codegen's tape planner to know which tensors the backward of each
-op reads; it lives here so the classification sits next to the ownership
-rules.
 
 ### Agents (M56) — removed
 

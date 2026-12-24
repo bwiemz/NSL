@@ -94,12 +94,8 @@ pub struct TensorCleanupState {
     ///
     /// Invariant: for every v in owned_temporaries,
     ///   expr_ownership[v] == Ownership::Owned.
-    /// Promotion to TapeHeld removes from this Vec.
     /// Consumption by a linear-last-use FFI removes from this Vec.
     pub owned_temporaries: Vec<ir::Value>,
-
-    /// ELTLS: Values in TapeHeld state, freed at tape-region exit.
-    pub tape_held: Vec<ir::Value>,
 
     /// ELTLS: per-function counter of consumer sites that hit Unknown.
     /// Goal: zero for hot-path functions after full rollout.
@@ -129,7 +125,6 @@ impl TensorCleanupState {
             in_scoped_loop: false,
             expr_ownership: HashMap::new(),
             owned_temporaries: Vec::new(),
-            tape_held: Vec::new(),
             unknown_ownership_count: 0,
             dispatch_fresh: std::collections::HashSet::new(),
         }
