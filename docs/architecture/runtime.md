@@ -566,13 +566,6 @@ configuration NSL's shipped tokenizers use; `tests/` in `nsl-cli`
 (`tokbench_reference_encoder_gate.rs`) pins that it matches the reference
 encoder token for token.
 
-**Calibration data** (`src/calibration_data.rs`). `load(path)` /
-`peek_shape(path)` read either the NSL-native `.bin` (magic `NSLB`; its
-header is `nsl_abi::wire::calibration_bin`, shared with the compiler's
-compile-time geometry peek) or a
-safetensors archive with a `calibration` tensor. The compiler's calibration
-harness was the reader; it is gone, and nothing generated calls these.
-
 ## Serving and interop
 
 **Serving** (`src/serving/`) holds only `nsl_serve_init` and

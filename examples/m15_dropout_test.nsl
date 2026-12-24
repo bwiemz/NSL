@@ -1,5 +1,5 @@
 let x = ones([2, 3])
-let d = dropout(x, 0.5, 1)
+let d = dropout(x, 0.5, true)
 print(d)
-let d2 = dropout(x, 0.5, 0)
+let d2 = dropout(x, 0.5, false)
 print(d2)

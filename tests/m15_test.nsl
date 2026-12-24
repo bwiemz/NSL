@@ -262,14 +262,14 @@ fn test_rmsnorm_scaled():
 @test
 fn test_dropout_eval_mode():
     let x = ones([2, 3])
-    let y = dropout(x, 0.5, 0)
+    let y = dropout(x, 0.5, false)
     # In eval mode (training=0), dropout is identity
     assert_close(y, ones([2, 3]), 0.001, 0.001)
 
 @test
 fn test_dropout_zero_rate():
     let x = full([3, 4], 3.0)
-    let y = dropout(x, 0.0, 1)
+    let y = dropout(x, 0.0, true)
     # Zero drop rate → identity even in training
     assert_close(y, full([3, 4], 3.0), 0.001, 0.001)
 

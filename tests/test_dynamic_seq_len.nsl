@@ -22,7 +22,7 @@ model TransformerBlock(d_model: int, n_heads: int, n_kv_heads: int, head_dim: in
     ffn: SwiGLUFFN = SwiGLUFFN(d_model, d_ff)
 
     fn forward(self, x: Tensor) -> Tensor:
-        let h = x + self.attn.forward(self.attn_norm.forward(x))
+        let h = x + self.attn.forward(self.attn_norm.forward(x), false)
         return h + self.ffn.forward(self.ffn_norm.forward(h))
 
 model TinyCoder:

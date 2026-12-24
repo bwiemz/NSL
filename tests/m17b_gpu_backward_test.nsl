@@ -1,69 +1,68 @@
-# M17b GPU Backward Pass Tests
-# These tests verify that autodiff backward works on GPU tensors.
-# Requires CUDA — skip if no GPU available.
+# M17b GPU backward pass tests: every gradient taken on the GPU has to match
+# the one taken on the CPU. Needs a compiler built with CUDA, and a GPU.
 
-# Test 1: GPU relu backward
+# Test 1: relu
 let x1 = randn([64, 64])
 let gx1 = x1.to(cuda)
-tape_start()
-let y1 = relu(gx1)
-let loss1 = sum(y1)
-backward(loss1)
-tape_stop()
+let (loss1, grad1) = grad(x1):
+    sum(relu(x1))
+let (gloss1, ggrad1) = grad(gx1):
+    sum(relu(gx1))
+assert_close(ggrad1.to(cpu), grad1, 0.0001, 0.0001)
 print("Test 1 GPU relu backward: PASS")
 
-# Test 2: GPU sigmoid backward
+# Test 2: sigmoid
 let x2 = randn([32, 32])
 let gx2 = x2.to(cuda)
-tape_start()
-let y2 = sigmoid(gx2)
-let loss2 = sum(y2)
-backward(loss2)
-tape_stop()
+let (loss2, grad2) = grad(x2):
+    sum(sigmoid(x2))
+let (gloss2, ggrad2) = grad(gx2):
+    sum(sigmoid(gx2))
+assert_close(ggrad2.to(cpu), grad2, 0.0001, 0.0001)
 print("Test 2 GPU sigmoid backward: PASS")
 
-# Test 3: GPU tanh backward
+# Test 3: tanh
 let x3 = randn([32, 32])
 let gx3 = x3.to(cuda)
-tape_start()
-let y3 = tanh(gx3)
-let loss3 = sum(y3)
-backward(loss3)
-tape_stop()
+let (loss3, grad3) = grad(x3):
+    sum(tanh(x3))
+let (gloss3, ggrad3) = grad(gx3):
+    sum(tanh(gx3))
+assert_close(ggrad3.to(cpu), grad3, 0.0001, 0.0001)
 print("Test 3 GPU tanh backward: PASS")
 
-# Test 4: GPU matmul backward
+# Test 4: matmul
 let a = randn([16, 32])
 let b = randn([32, 8])
 let ga = a.to(cuda)
 let gb = b.to(cuda)
-tape_start()
-let c = ga @ gb
-let loss4 = sum(c)
-backward(loss4)
-tape_stop()
+let (loss4, grad4) = grad(a):
+    sum(a @ b)
+let (gloss4, ggrad4) = grad(ga):
+    sum(ga @ gb)
+assert_close(ggrad4.to(cpu), grad4, 0.0001, 0.0001)
 print("Test 4 GPU matmul backward: PASS")
 
-# Test 5: GPU chained ops backward (matmul + relu + sum)
+# Test 5: a chain (matmul, relu, mean)
 let w = randn([16, 8])
 let inp = randn([4, 16])
 let gw = w.to(cuda)
 let ginp = inp.to(cuda)
-tape_start()
-let h = relu(ginp @ gw)
-let loss5 = mean(h)
-backward(loss5)
-tape_stop()
+let (loss5, grad5) = grad(w):
+    mean(relu(inp @ w))
+let (gloss5, ggrad5) = grad(gw):
+    mean(relu(ginp @ gw))
+assert_close(ggrad5.to(cpu), grad5, 0.0001, 0.0001)
 print("Test 5 GPU chained ops backward: PASS")
 
-# Test 6: GPU element-wise backward (add, mul)
+# Test 6: elementwise (add, mul)
 let p = randn([64])
 let q = randn([64])
 let gp = p.to(cuda)
 let gq = q.to(cuda)
-tape_start()
-let r = gp * gq + gp
-let loss6 = sum(r)
-backward(loss6)
-tape_stop()
+let (loss6, grad6) = grad(p):
+    sum(p * q + p)
+let (gloss6, ggrad6) = grad(gp):
+    sum(gp * gq + gp)
+assert_close(ggrad6.to(cpu), grad6, 0.0001, 0.0001)
 print("Test 6 GPU elementwise backward: PASS")

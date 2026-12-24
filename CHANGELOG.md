@@ -2244,6 +2244,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - A whole number used with a tensor (`x * 2`, `x / x.shape[1]`, `if n > 1:`) reached the runtime as a tensor handle and stopped the program: `handle 0x2: not an address a tensor can live at`. Its type now reaches the backward pass, and comparisons and branches turn it into a tensor as arithmetic already did.
   - `6 / 4` is 1.5 under source AD too; it was 1.
   - The rule giving each value its type was written three times, in the extractor, the lowering and the memory planner, and did not agree. It is now one function, `wengert::result_type`. A runtime call that would turn an integer or a handle into a float argument is a compile error instead.
+<!-- Codebase audit (2026-12): programs the language had left behind. -->
+- **Eight example, test and benchmark programs compile again, and a test keeps every program in the repository compiling.**
+  - They still used `tape_start()`, an integer `dropout` flag, or `GroupedQueryAttention.forward` without its `training` argument. Nothing compiled them, so nobody noticed.
+  - `tests/m17b_gpu_backward_test.nsl` now compares each GPU gradient with the CPU's. It used to print PASS without checking anything.
+  - `benchmarks/bench_optimal_config.nsl` is now `models/coder50m/bench_optimal_config.nsl`, next to the model it imports.
+  - `crates/nsl-cli/tests/programs_compile_gate.rs` compiles everything in `examples/`, `tests/`, `benchmarks/` and `models/`. It lists the 17 programs written to be refused.
 <!-- Tensor indexing (2026-12-23): rows, slices and loops over a tensor. -->
 - **`t[i]`, `t[a:b]` and `for row in t` work on a tensor.** They passed `nsl check` and then read the tensor as a list, which crashed.
   - An index drops its axis and a slice keeps it, on any axes: `t[-1]`, `t[2:5]`, `t[:, 0]`, `t[1:3, -2:]`. Each is a new tensor. `t[i, j]`, with an index for every axis, still reads a float, and now accepts negative indices, as does `t[i, j] = v`.
@@ -4712,6 +4718,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   fields.
 
 ### Removed
+
+<!-- Codebase audit (2026-12): what the calibration harness left in the runtime. -->
+- **The runtime half of the calibration harness.** `nsl_calib_write_sidecar`, the four `nsl_calibration_*` functions, and the two file formats in `nsl_abi::wire` that only they used. Nothing has called them since the harness was removed. The `base64` dependency of `nsl-runtime` goes with them.
 
 <!-- Codebase audit (2026-12): the runtime half. -->
 - **Runtime functions that nothing could call: about 15,700 lines of `nsl-runtime` and 91 rows of the runtime ABI (702 to 611).**
