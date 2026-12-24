@@ -13,6 +13,7 @@ mod mangling;
 mod resolver;
 mod standalone;
 mod stdlib_reference;
+mod unique_names;
 
 use std::process;
 

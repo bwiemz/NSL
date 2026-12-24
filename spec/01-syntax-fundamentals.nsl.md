@@ -371,6 +371,11 @@ pub import models.attention.{scaled_dot_product as sdp}
 import nsl.nn.flash_attention as flash_attn
 ```
 
+Two modules of a program may define the same name. Each module's code means
+its own definition or the one it imports, and `from m import f as g` imports
+`f` under the name `g`: a program can define its own `MLP` and still import
+`Linear` from `nsl.nn.layers`, which has an `MLP` of its own.
+
 ## Design Tensions & Tradeoffs
 
 1. **Indentation vs Braces**: We chose indentation for Python familiarity, but this

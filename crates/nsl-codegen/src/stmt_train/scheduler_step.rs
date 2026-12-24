@@ -79,7 +79,7 @@ impl Compiler<'_> {
         if let Some(sched) = scheduler {
             use nsl_semantic::optim_config::ResolvedScheduler;
 
-            let mangled = format!("nsl__optim__schedulers__{}", sched.fn_name());
+            let mangled = format!("nsl_optim_schedulers__{}", sched.fn_name());
 
             // Find the actual function name (check functions/runtime_fns
             // with fallback).
