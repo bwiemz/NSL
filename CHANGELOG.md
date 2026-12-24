@@ -2238,6 +2238,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Silent wrong results (2026-12-24): tensors as numbers, missing gradients, unclipped weights. -->
+- **`grad_clip` now clips `Linear` weights, and a tensor used as a number gives its value. Training runs that use `grad_clip` under tape AD will have different loss curves.**
+  - `int(t)`, `float(t)` and `bool(t)` returned the tensor's memory address, and `if t:`, `while`, `and`, `or`, `not` and `assert` on a tensor were always true. They now read the one element of a one-element tensor; any other size stops with a message. `if self.cache:` on a field still `none` is false, and `== none` / `!= none` work on tensors.
+  - The compiler now refuses a tensor where only a plain number works: a shape, an index or slice bound, a range bound, a dimension argument, a seed, and `assert_eq` (which compared addresses).
+  - Under tape AD, a transposed weight (`x @ w.transpose(0, 1)`, every stdlib `Linear`) got a gradient that `grad_clip` skipped with a warning. Backward now returns row-major gradients and clipping reads views through their strides; results match PyTorch's `clip_grad_norm_`.
+  - `cumsum` and `nsl_tensor_where` had no backward rule, so every parameter behind them silently got zeros. They have one now. `pad_zero`, `repeat` and `scatter_add` stop with an error when a parameter's value reaches them inside a `grad` or `train` block.
+  - `m(x)` on a model instance has `forward`'s declared return type (it was typed as the model).
+  - Still not covered: where the compiler has no type for a value (an unannotated function or lambda parameter), these conversions and conditions still read the address.
+
 <!-- Codebase audit (2026-12-24): names bound to a field's tensor. -->
 - **`let t = b.t` keeps its tensor, and leaves the field its own.**
   - In a function, a `let` that read a struct's tensor field freed the field's tensor on return. The next read of the field stopped the program with `invalid tensor handle`.
