@@ -133,10 +133,10 @@ pub(crate) unsafe fn checked_free(ptr: *mut u8, size: usize) {
 /// memory stays at its end. The padding it adds when the heap grows stays
 /// small: close to an address-space limit, growing needs that much room too.
 ///
-/// The threads besides the main one share a single arena. glibc would otherwise
-/// give each its own, 64 MB of address space apiece, for allocations as small
-/// as a matmul's packing buffers, and a program near an address-space limit
-/// then runs out.
+/// There are at most two arenas. glibc would otherwise give each allocating
+/// thread its own, 64 MB of address space apiece, for allocations as small as a
+/// matmul's packing buffers, and a program near an address-space limit then
+/// runs out.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const MALLOC_SETTINGS: [(libc::c_int, &str, &str, libc::c_int); 4] = [
     (libc::M_MMAP_THRESHOLD, "MALLOC_MMAP_THRESHOLD_", "glibc.malloc.mmap_threshold", 32 << 20),
