@@ -3935,6 +3935,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+<!-- CPU performance (2026-12-24): allocator settings and kernel threads. -->
+- **Compiled programs on Linux keep freed tensor memory and reuse their kernel threads.**
+  - Why: glibc returned each large buffer to the kernel as soon as it was freed, so every training step page-faulted its tensors in again, and every large kernel started and joined new threads.
+  - At start, a program sets glibc's mmap threshold to 32 MiB, its trim threshold to 128 MiB, its top padding to 1 MiB and its arena count to 2. A `MALLOC_*` or `GLIBC_TUNABLES` setting of your own is left alone.
+  - The cost: up to 128 MiB of freed memory stays resident (a softmax benchmark's peak went from 65 to 81 MB).
+  - Kernel threads are started once, at the first large kernel. Shared libraries, forked children and systems other than Linux start threads per call, as before.
+  - Measured on a 4-core machine: 100 MLP training steps 6.7 → 5.2 s; address space at 4 threads 408 → 40 MB.
+  - Results have the same bits.
+
 <!-- Codebase audit (2026-12-22): test-suite time and repository size. -->
 - **Dev and test builds optimise the runtime and Cranelift, so the test suite runs much faster.** Hundreds of tests start the debug `nsl` to compile a program and then run it, and all of that ran unoptimised. `attn_layout_gate` takes 63 s instead of 353 s, `pass_trace_gate` 11 s instead of 21 s. A clean build takes 84 s instead of 59 s (4 cores), and a rebuild after an edit in the runtime takes 0.3 s longer. Debug assertions and overflow checks stay on.
 - **The 69 MB calibration fixture `calib_small.safetensors` is no longer in the repository.** The tests that read it generate it on first use, into Cargo's temporary test directory, in about 10 s. The bytes are identical, and a test checks that the generator still reproduces the small fixture that stays committed. The checkout shrinks from 148 MB to 79 MB; the git history keeps the old file.
