@@ -2238,6 +2238,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Codebase audit (2026-12-24): names bound to a field's tensor. -->
+- **`let t = b.t` keeps its tensor, and leaves the field its own.**
+  - In a function, a `let` that read a struct's tensor field freed the field's tensor on return. The next read of the field stopped the program with `invalid tensor handle`.
+  - After `let old = self.h`, a store such as `self.h = new` freed the tensor `old` still named. `old` then showed whatever was allocated there next, with no error.
+  - The name now takes a reference of its own, given back when it is rebound or goes out of scope. A model field the program never assigns to is still only borrowed, so weights cost nothing extra.
 <!-- Temporaries that were never freed (2026-12-23). -->
 - **Programs no longer keep tensors, shapes and strings they are finished with.**
   - A tensor passed to a standard-library or imported function was never freed, so `mse_loss(m.forward(x), y)` kept the forward output of every training step. The same held for a function that passed its argument on to a builtin, such as `return mean(p)` or `print(t)`. The compiler now reads the bodies of imported functions, and knows which builtins only read their arguments.

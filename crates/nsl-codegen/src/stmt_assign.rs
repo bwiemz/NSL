@@ -153,6 +153,12 @@ impl Compiler<'_> {
             }
         }
 
+        // A name that took its own reference to a field's tensor owns it.
+        if self.field_read_takes_reference(expr) {
+            state.non_owning_symbols.remove(&target_sym);
+            return;
+        }
+
         // A bare member access on a model instance hands out the model's own
         // field handle (no retain) — e.g. `let alias = m.w`. The binding is a
         // borrow: freeing it would free the weight itself. Marking it
@@ -170,6 +176,29 @@ impl Compiler<'_> {
         }
 
         state.non_owning_symbols.remove(&target_sym);
+    }
+
+    /// Whether a name bound to `expr`, a read of a tensor field, takes its own
+    /// reference to the tensor. A struct's field always gives one. A model's
+    /// field gives one when the program stores into a field of that name: the
+    /// store releases what the field held, while `let old = self.h` may still
+    /// be in use. Any other model field stays a borrow (see
+    /// `update_non_owning_binding`).
+    pub(crate) fn field_read_takes_reference(&self, expr: &nsl_ast::expr::Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.field_read_takes_reference(inner),
+            ExprKind::MemberAccess { object, member } => {
+                self.node_type(expr.id).is_tensor()
+                    && match self.node_type(object.id).strip_borrow() {
+                        Type::Struct { .. } => true,
+                        Type::Model { .. } => {
+                            self.stored_refs.field_reassigned(self.resolve_sym(*member))
+                        }
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
     }
 
     /// M36: Try to compile a tensor creation as a slab-managed allocation.
@@ -1016,8 +1045,8 @@ impl Compiler<'_> {
 
     /// Does this RHS hand back a reference the binding OWNS?
     /// False for the raw-pointer-copy forms: ident references (no retain),
-    /// member access (model weights / struct fields share the stored
-    /// handle), and subscripts of a list, a tuple or a value of unknown
+    /// member access that shares the stored handle (see
+    /// `field_read_takes_reference`), and subscripts of a list, a tuple or a value of unknown
     /// type — compile_subscript lowers those through nsl_list_get, which
     /// shares the stored element with no retain. A dict subscript clones a
     /// tensor, and a tensor subscript makes one. Match/block expressions do
@@ -1027,7 +1056,7 @@ impl Compiler<'_> {
     pub(crate) fn loop_binding_rhs_is_owning(&self, expr: &nsl_ast::expr::Expr) -> bool {
         match &expr.kind {
             ExprKind::Ident(_) => false,
-            ExprKind::MemberAccess { .. } => false,
+            ExprKind::MemberAccess { .. } => self.field_read_takes_reference(expr),
             ExprKind::BlockExpr(_) => false,
             ExprKind::Paren(inner) => self.loop_binding_rhs_is_owning(inner),
             ExprKind::IfExpr {

@@ -338,6 +338,17 @@ impl Compiler<'_> {
                             );
                         }
 
+                        // `let old = b.t`: a store to the field, or this
+                        // function's own cleanup, must not free the tensor
+                        // under the other holder.
+                        if let Some(expr) = value
+                            && self.field_read_takes_reference(expr)
+                            && builder.func.dfg.value_type(init_val) == cl_types::I64
+                            && !state.flags.in_dtype_method
+                        {
+                            self.compile_call_by_name(builder, "nsl_tensor_retain", &[init_val])?;
+                        }
+
                         // The checker recorded the declared type; `let x: float = 3`
                         // holds a float, whatever the type of its initializer.
                         let declared = match (self.node_type(pattern.id), value) {
