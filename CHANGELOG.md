@@ -2245,6 +2245,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - `from m import f as g` was accepted and `g` was then undefined. It now works.
   - The loader renames before type checking: all but one definition of a shared name become `<module prefix>__<name>`, along with every reference. The entry module keeps its names. Errors print names as written, and an `@export` function keeps its C name.
   - `crates/nsl-cli/tests/module_names_gate.rs` covers each case. Six of its eight tests fail on the previous compiler.
+<!-- Tensor indexing (2026-12-23): rows, slices and loops over a tensor. -->
+- **`t[i]`, `t[a:b]` and `for row in t` work on a tensor.** They passed `nsl check` and then read the tensor as a list, which crashed.
+  - An index drops its axis and a slice keeps it, on any axes: `t[-1]`, `t[2:5]`, `t[:, 0]`, `t[1:3, -2:]`. Each is a new tensor. `t[i, j]`, with an index for every axis, still reads a float, and now accepts negative indices, as does `t[i, j] = v`.
+  - `for row in t` and comprehensions visit the rows. A value of unknown type is asked whether it is a list or a tensor.
+  - Clear errors for what is not supported: a slice step, a tensor or string as an index, unpacking a tensor, assigning to a row or slice, and subscripting a batched value inside `@vmap`. An `@vmap` rewrite that failed was logged and the function run unbatched; it is now a compile error.
+  - A subscript of a tensor under `--source-ad` sends the block to the tape, as `tensor_slice` does.
+- **`.select()` has a gradient.** It was not recorded, so everything before it silently got zero. `select` and `slice` now share one copy, which moves whole runs instead of single elements.
+- **Control flow inside a `grad` block or a tape-AD `step` compiles.** A tensor made in a loop, an `if` or a conditional expression was given a second reference, dropped at the end of the block, where the value is out of reach: `uses value from non-dominating inst`. Each recorded op already holds what its backward reads, so the second reference is gone. It was also released only once for a tensor used twice, so `d * d` in a tape-AD `step` leaked `d` every step.
+- **A `grad` loss that ends in an operator, `x.sum() * 2.0`, is no longer freed before it can be read.**
+- **A list keeps the tensors put in it.** `xs.append(t)` and `xs[i] = t` stored a handle the list did not own, so `t` was freed when its statement ended or its name was bound again, and `xs[0]` then read other data or stopped the program. Lists themselves are not freed yet, so neither are the tensors in them.
+- **A nested loop frees its last tensors.** Each run of an inner loop lost the last value of every `let` in it.
+- A comprehension whose element or condition makes a temporary tensor compiles, and frees it before the next element.
+- A lambda captures the variables in every part of a subscript, `t[i:, k - 1]`, and a string may appear in any part.
 
 <!-- Daily audit (2026-12-23): ints and floats mixed inside containers. -->
 - **An int and a float mixed inside a tuple or a nested literal no longer print as other numbers.** A slot holds a float by its bits, and these cases read one type as the other with no error:

@@ -85,7 +85,16 @@ Full reference for all of the above: [`spec/01-syntax-fundamentals.nsl.md`](../.
 ```python
 let x: Tensor<[32, 768], fp32, cpu> = randn([32, 768])
 let y: Tensor<[batch="B", heads="H", seq="S"], fp8>
+
+print(x[0], x[-1], x[2:5], x[:, 0], x[1:3, -2:])  # new tensors; an index drops its axis
+for row in x:                                      # x[0], x[1], ...
+    print(row.sum().item())
+print(x[0, 1])                                     # an index for every axis: a float
+x[0, 1] = 2.0                                      # writes that element
 ```
+
+Gradients flow through rows and slices. `x[0, 1]` is a plain number, like
+`.item()`, so none flows through it; `x[0][1]` is a tensor.
 
 Full reference: [`spec/02-tensor-type-system.nsl.md`](../../spec/02-tensor-type-system.nsl.md).
 

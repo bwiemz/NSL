@@ -7008,6 +7008,15 @@ impl<'a> WengertExtractor<'a> {
 
             // Subscript: list[index] — non-differentiable metadata access
             ExprKind::Subscript { object, index } => {
+                // `t[i]` and `t[a:b]` of a tensor carry gradient, and there is
+                // no adjoint rule for a copied range: the tape has one.
+                if self
+                    .type_map
+                    .and_then(|types| types.get(&object.id))
+                    .is_some_and(|ty| ty.is_tensor())
+                {
+                    return None;
+                }
                 // G6.1.2 — paper §3.2 closure: pre-register all nested
                 // model contexts implied by this chain before recursing.
                 // See `preregister_chain_contexts` for the rationale —

@@ -4,7 +4,7 @@
 //! so a loop over a billion integers allocates nothing. Everything else is a
 //! runtime list walked by index (a string becomes the list of its
 //! characters, a dict the list of its keys), whose slots are read back as
-//! the element's type.
+//! the element's type, or a tensor, which gives a copy of each row.
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types as cl_types;
@@ -12,7 +12,7 @@ use cranelift_codegen::ir::{Block, InstBuilder, Value};
 use cranelift_frontend::{FunctionBuilder, Variable};
 
 use nsl_ast::expr::{Arg, Expr, ExprKind};
-use nsl_semantic::types::Type;
+use nsl_semantic::types::{Shape, Type};
 
 use crate::compiler::Compiler;
 use crate::context::FuncState;
@@ -22,9 +22,27 @@ pub(crate) struct Iteration {
     cursor: Variable,
     stop: Value,
     step: Step,
-    /// The list being indexed; `None` when the cursor is the element itself.
-    list: Option<Value>,
+    source: Source,
     elem: Type,
+}
+
+/// What the cursor indexes.
+#[derive(Clone, Copy)]
+enum Source {
+    /// Nothing: the cursor is the element.
+    Range,
+    List(Value),
+    /// A tensor this iteration holds a reference to.
+    Rows(Value),
+    /// A value of unknown type: a list, or a tensor.
+    Untyped(Value),
+}
+
+impl Iteration {
+    /// Is each element a new tensor, for whoever runs the loop to free?
+    pub(crate) fn makes_rows(&self) -> bool {
+        matches!(self.source, Source::Rows(_))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -35,7 +53,7 @@ enum Step {
 }
 
 impl Compiler<'_> {
-    fn compile_int(
+    pub(crate) fn compile_int(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
@@ -143,10 +161,31 @@ impl Compiler<'_> {
         let cursor = builder.declare_var(cl_types::I64);
         if let Some((start, stop, step)) = self.compile_range_bounds(builder, state, iterable)? {
             builder.def_var(cursor, start);
-            return Ok(Iteration { cursor, stop, step, list: None, elem: Type::Int });
+            return Ok(Iteration { cursor, stop, step, source: Source::Range, elem: Type::Int });
+        }
+        let start = builder.ins().iconst(cl_types::I64, 0);
+        builder.def_var(cursor, start);
+        let step = Step::Constant(1);
+        let ty = self.node_type(iterable.id).clone();
+        if let Some((_, dtype, device)) = ty.as_tensor_parts() {
+            let elem = Type::Tensor { shape: Shape::unknown(), dtype: *dtype, device };
+            // The loop holds the tensor itself: its body may rebind the name
+            // it came from. Listed as a temporary, it is also freed by a
+            // `return` from the body.
+            let tensor = self.compile_nested_expr(builder, state, iterable)?;
+            if !state.cleanup.tensor_temporaries.contains(&tensor) {
+                self.compile_call_by_name(builder, "nsl_tensor_retain", &[tensor])?;
+                Self::track_tensor_temporary(state, tensor);
+            }
+            let stop = self.compile_call_by_name(builder, "nsl_tensor_shape_dim", &[tensor, start])?;
+            return Ok(Iteration { cursor, stop, step, source: Source::Rows(tensor), elem });
         }
         let value = self.compile_expr(builder, state, iterable)?;
-        let (list, elem) = match self.node_type(iterable.id).clone() {
+        if ty.is_indeterminate() {
+            let stop = self.compile_call_by_name(builder, "nsl_value_len", &[value])?;
+            return Ok(Iteration { cursor, stop, step, source: Source::Untyped(value), elem: Type::Unknown });
+        }
+        let (list, elem) = match ty {
             Type::Str => {
                 let whole = self.compile_string_literal(builder, "")?;
                 let chars = self.compile_call_by_name(builder, "nsl_str_split", &[value, whole])?;
@@ -160,9 +199,21 @@ impl Compiler<'_> {
             _ => (value, Type::Unknown),
         };
         let stop = self.compile_call_by_name(builder, "nsl_list_len", &[list])?;
-        let start = builder.ins().iconst(cl_types::I64, 0);
-        builder.def_var(cursor, start);
-        Ok(Iteration { cursor, stop, step: Step::Constant(1), list: Some(list), elem })
+        Ok(Iteration { cursor, stop, step, source: Source::List(list), elem })
+    }
+
+    /// Let go of what `begin_iteration` took, after the loop's last block.
+    pub(crate) fn end_iteration(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        it: &Iteration,
+    ) -> Result<(), CodegenError> {
+        if let Source::Rows(tensor) = it.source {
+            state.cleanup.tensor_temporaries.retain(|&v| v != tensor);
+            self.compile_call_by_name(builder, "nsl_tensor_free", &[tensor])?;
+        }
+        Ok(())
     }
 
     /// Is there an element at the cursor?
@@ -189,9 +240,42 @@ impl Compiler<'_> {
         it: &Iteration,
     ) -> Result<Value, CodegenError> {
         let cursor = builder.use_var(it.cursor);
-        let Some(list) = it.list else { return Ok(cursor) };
-        let slot = self.compile_call_by_name(builder, "nsl_list_get", &[list, cursor])?;
+        let (get, list) = match it.source {
+            Source::Range => return Ok(cursor),
+            Source::Rows(tensor) => {
+                let axis = builder.ins().iconst(cl_types::I64, 0);
+                return self.compile_call_by_name(builder, "nsl_tensor_select", &[tensor, axis, cursor]);
+            }
+            Source::List(list) => ("nsl_list_get", list),
+            Source::Untyped(value) => ("nsl_value_get", value),
+        };
+        let slot = self.compile_call_by_name(builder, get, &[list, cursor])?;
         Ok(self.read_slot(builder, slot, &it.elem))
+    }
+
+    /// Bind a tensor's row to the loop's name, as `let row = t[i]` at the top
+    /// of the body would: the name owns it, and the next row frees it.
+    pub(crate) fn bind_row(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        name: nsl_ast::Symbol,
+        it: &Iteration,
+        row: Value,
+    ) {
+        let slot = state.variables.get(&name).filter(|(_, ty)| *ty == cl_types::I64);
+        if let Some((var, _)) = slot.copied() {
+            self.eltls_clear_old_slot(builder, state, name);
+            builder.def_var(var, row);
+        } else {
+            let var = builder.declare_var(cl_types::I64);
+            builder.def_var(var, row);
+            state.variables.insert(name, (var, cl_types::I64));
+        }
+        state.variable_types.insert(name, it.elem.clone());
+        state.non_owning_symbols.remove(&name);
+        state.dataloader_symbols.remove(&name);
+        state.set_closure_info(name, None);
     }
 
     /// Emit a loop running `body` once per element. `body` gets the element

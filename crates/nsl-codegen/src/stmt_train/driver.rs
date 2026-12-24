@@ -1510,7 +1510,7 @@ impl Compiler<'_> {
                 // Moved to `stmt_train/plan_csha_prune.rs` byte-for-byte (roadmap A1);
                 // TrainPlan step 5 splits the emission from the two plans.
                 self.plan_csha(&extractor, &model_type_name)?;
-                self.emit_tape_region_close(builder, state, &extractor, &primal_vars);
+                self.close_tape_region(state, &extractor, &primal_vars);
                 let sched = self.run_wggo_prune(&mut extractor, &wggo_applied)?;
 
                 // Task 4: WRGA driver + CPDT planning.
@@ -2469,9 +2469,7 @@ impl Compiler<'_> {
             let (grads, loss) =
                 self.compile_tape_backward(builder, state, step_body, param_list)?;
             // The epilogue owns the loss's last reference on this path too:
-            // the tape region's promote-to-tape-held retain is cancelled by
-            // free_tape_held_tensors, leaving exactly the born reference —
-            // and the step-var sweep skips `loss` (pre-declared for the
+            // `loss` holds exactly the born reference, and the step-var sweep skips `loss` (pre-declared for the
             // callback plumbing, so it sits in vars_before_step). Without
             // this the tape path stranded one loss tensor per step.
             (grads, loss, true, std::collections::HashSet::new())
