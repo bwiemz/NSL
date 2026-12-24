@@ -376,6 +376,87 @@ print(m.c)
     ]);
 }
 
+/// `let old = b.t` used to share the field's reference: a function's cleanup
+/// then freed the struct's own tensor, and a store to the field freed `old`.
+#[test]
+fn a_name_read_from_a_field_keeps_its_tensor() {
+    check(&[
+        ("struct_field_in_fn", r#"struct Box:
+    t: Tensor
+fn total(b: Box) -> float:
+    let t = b.t
+    return t.sum().item()
+let x = ones([4])
+let b = Box(t=x * 2.0)
+let s = total(b) + total(b)
+let z = x * 7.0
+print(b.t)
+"#, 2.0, 1),
+        ("struct_field_in_parens", r#"struct Box:
+    t: Tensor
+fn total(b: Box) -> float:
+    let t = (b.t)
+    return t.sum().item()
+let x = ones([4])
+let b = Box(t=x * 2.0)
+let s = total(b) + total(b)
+let z = x * 7.0
+print(b.t)
+"#, 2.0, 1),
+        ("struct_field_replaced", r#"struct Box:
+    t: Tensor
+let x = ones([4])
+let b = Box(t=x)
+let w = x * 2.0
+b.t = w
+w = x * 3.0
+let old = b.t
+b.t = w
+let z = x * 7.0
+print(old)
+"#, 2.0, 1),
+        ("model_field_replaced_in_method", r#"model Cell:
+    h: Tensor = ones([4]) * 2.0
+    fn swap(self, t: Tensor) -> Tensor:
+        let old = self.h
+        self.h = t
+        return old
+let x = ones([4])
+let m = Cell()
+for i in 0..4:
+    let w = x * 2.0
+    let old = m.swap(w)
+    let z = x * 7.0
+    print(old)
+"#, 2.0, 4),
+        ("model_field_replaced_by_a_callee", r#"model Cell:
+    h: Tensor = ones([4]) * 2.0
+    fn put(self, t: Tensor):
+        self.h = t
+let x = ones([4])
+let m = Cell()
+for i in 0..4:
+    let w = x * 2.0
+    let old = m.h
+    m.put(w)
+    let z = x * 7.0
+    print(old)
+"#, 2.0, 4),
+        ("replaced_on_one_path", r#"struct Box:
+    t: Tensor
+let x = ones([4])
+let b = Box(t=x * 2.0)
+for i in 0..4:
+    let w = x * 2.0
+    let old = b.t
+    if i % 2 == 0:
+        b.t = w
+    let z = x * 7.0
+    print(old)
+"#, 2.0, 4),
+    ]);
+}
+
 /// Build `source` and run it with 150 MB of address space. One thread and one
 /// allocator arena keep the baseline far below that on any machine.
 #[cfg(target_os = "linux")]
@@ -438,6 +519,44 @@ for i in 0..300:
     h = h + 1.0
     let s = [h]
     let y = tensor_cat(s, 0)
+print("done")
+"#,
+    );
+}
+
+/// The reference a name takes when it reads a field is given back each time
+/// round the loop.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_name_read_from_a_field_in_a_loop_is_released() {
+    runs_in_150_mb(
+        r#"struct Box:
+    t: Tensor
+model M:
+    c: Tensor = zeros([262144])
+    fn step(self) -> float:
+        let old = self.c
+        let n = old + 1.0
+        self.c = n
+        return old.sum().item()
+fn total(b: Box) -> float:
+    let t = b.t
+    return t.sum().item()
+let m = M()
+let x = ones([262144])
+let b = Box(t=x)
+let last = x
+let s = 0.0
+for i in 0..300:
+    s += m.step()
+    let old = m.c
+    let n = old + 1.0
+    m.c = n
+    let w = x * 2.0
+    let held = b.t
+    b.t = w
+    last = m.c
+    s += held.sum().item() + total(b)
 print("done")
 "#,
     );

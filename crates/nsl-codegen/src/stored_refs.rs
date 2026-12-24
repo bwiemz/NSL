@@ -13,6 +13,9 @@
 //!   appended, stored or assigned somewhere, or one that is read after the
 //!   element's name is rebound.
 //!
+//! * [`StoredRefs::field_reassigned`]: some statement stores into a field of
+//!   this name, which releases the tensor the field held.
+//!
 //! A callee that appends its parameter, or stores it in a field, takes the
 //! reference there, so it does not `keep` it. A container handed to such a
 //! callee does outlive its elements' names. A reference taken for a
@@ -56,6 +59,8 @@ pub struct StoredRefs {
     /// every argument.
     constructors: HashSet<String>,
     outlives: HashSet<NodeId>,
+    /// Field names a statement of the program assigns to.
+    reassigned_fields: HashSet<String>,
 }
 
 /// What [`StoredRefs::analyze`] reads.
@@ -89,6 +94,11 @@ impl StoredRefs {
         self.outlives.contains(&element)
     }
 
+    /// Whether the program stores into a field named `field`, on any object.
+    pub fn field_reassigned(&self, field: &str) -> bool {
+        self.reassigned_fields.contains(field)
+    }
+
     pub fn analyze(program: Program<'_>, resolve: &dyn Fn(Symbol) -> String) -> Self {
         let Program { local, imported, stmts, models, constructors } = program;
         let mut refs = StoredRefs {
@@ -112,6 +122,9 @@ impl StoredRefs {
                     facts: Facts::of(&def.body.stmts, resolve),
                 });
             }
+        }
+        for body in &bodies {
+            refs.reassigned_fields.extend(body.facts.assigned_fields.iter().map(|&f| resolve(f)));
         }
         // A model's constructor stores the values of its field initializers.
         for model in &models {
@@ -229,6 +242,8 @@ struct Facts {
     returned: Vec<Expr>,
     /// Assigned to a name, field or element that already exists.
     stored: Vec<Expr>,
+    /// The fields assigned to.
+    assigned_fields: Vec<Symbol>,
     /// Passed to `append`, `push` or `insert`.
     appended: Vec<Expr>,
     /// A model's field initializers.
@@ -289,6 +304,9 @@ impl Visitor for Collect<'_> {
                         .entry(name)
                         .or_default()
                         .push((stmt.span.start.0, stmt.span.end.0));
+                }
+                if let ExprKind::MemberAccess { member, .. } = target.kind {
+                    self.facts.assigned_fields.push(member);
                 }
                 self.facts.stored.push(value.clone());
             }
