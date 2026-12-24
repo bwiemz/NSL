@@ -1,0 +1,591 @@
+//! Which names own a heap value that nothing else can reach, so that it can be
+//! freed: a string, list, tuple, dict literal, struct or capturing closure.
+//!
+//! An owning `let` gets a slot beside the variable. The slot holds the value
+//! only when its expression allocated it, and is freed when the same `let`
+//! (or an assignment to the name) runs again, and before the function returns.
+//!
+//! The rule is an allowlist. A name owns its values only when every use of it
+//! reads the value and cannot keep its address. Any other use (an alias, a
+//! return, an argument to a function, an element of a container, a capture)
+//! leaves the name alone, which leaks as before. A use this walk allows by
+//! mistake is a use after free, so a form it does not know is not allowed.
+
+use std::collections::{HashMap, HashSet};
+
+use cranelift_codegen::ir::types as cl_types;
+use cranelift_codegen::ir::InstBuilder;
+use cranelift_frontend::{FunctionBuilder, Variable};
+use nsl_ast::expr::{Arg, Expr, ExprKind, FStringPart, SubscriptKind};
+use nsl_ast::operator::{AssignOp, BinOp};
+use nsl_ast::pattern::{Pattern, PatternKind};
+use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_ast::visitor::{walk_expr, walk_stmt, Visitor};
+use nsl_ast::{NodeId, Symbol};
+use nsl_semantic::types::Type;
+
+use crate::compiler::Compiler;
+use crate::context::FuncState;
+use crate::dict_lifetime::collect_pattern_syms;
+use crate::error::CodegenError;
+
+/// What a slot holds, which decides how it is freed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Heap {
+    Str,
+    /// A list or a tuple. Freeing it leaves its elements alone.
+    List,
+    /// A dict and its keys, not its values.
+    Dict,
+    Struct,
+    Closure,
+}
+
+impl Heap {
+    fn free_fn(self) -> &'static str {
+        match self {
+            Heap::Str => "nsl_string_free",
+            Heap::List => "nsl_list_free",
+            Heap::Dict => "nsl_dict_free",
+            Heap::Struct | Heap::Closure => "nsl_free",
+        }
+    }
+}
+
+/// A `let` or assignment that writes a slot.
+#[derive(Debug, Clone, Copy)]
+struct Store {
+    name: Symbol,
+    slot: usize,
+    /// The statement's value is newly allocated, so the slot takes it.
+    /// Otherwise the slot is cleared: a literal, or a value made elsewhere.
+    fresh: bool,
+}
+
+#[derive(Debug, Default)]
+struct Plan {
+    /// One per owning `let` site, in source order.
+    slots: Vec<Heap>,
+    /// By statement.
+    stores: HashMap<NodeId, Store>,
+}
+
+/// A function body's slots.
+#[derive(Default)]
+pub(crate) struct OwnedSlots {
+    plan: Plan,
+    vars: Vec<Variable>,
+}
+
+/// What the walk asks the compiler.
+struct Facts<'a> {
+    node_type: &'a dyn Fn(NodeId) -> Type,
+    name: &'a dyn Fn(Symbol) -> String,
+    is_user_function: &'a dyn Fn(&str) -> bool,
+}
+
+impl Facts<'_> {
+    /// The type codegen dispatches this expression on.
+    fn ty(&self, expr: &Expr) -> Type {
+        (self.node_type)(expr.id)
+    }
+
+    /// `str(x)` and `f"{x}"` hand a string, borrowed or not, back as it is.
+    fn passes_through(&self, expr: &Expr) -> bool {
+        *self.ty(expr).strip_borrow() == Type::Str
+    }
+
+    /// The builtin `builtin`, not a function the program defines by that name.
+    fn calls_builtin(&self, callee: Symbol, builtins: &[&str]) -> bool {
+        let name = (self.name)(callee);
+        builtins.contains(&name.as_str()) && !(self.is_user_function)(&name)
+    }
+
+    /// What `expr` allocates, when its value is always new and unshared.
+    fn allocates(&self, expr: &Expr) -> Option<Heap> {
+        let text_of = |value: &Expr| {
+            if self.passes_through(value) {
+                self.allocates(value).filter(|heap| *heap == Heap::Str)
+            } else {
+                Some(Heap::Str)
+            }
+        };
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.allocates(inner),
+            ExprKind::ListLiteral(_)
+            | ExprKind::ListComp { .. }
+            | ExprKind::TupleLiteral(_)
+            | ExprKind::Range { .. } => Some(Heap::List),
+            ExprKind::DictLiteral(_) => Some(Heap::Dict),
+            // The slot stays empty when the lambda captures nothing and is a
+            // bare function pointer.
+            ExprKind::Lambda { .. } => Some(Heap::Closure),
+            ExprKind::FString(parts) => match parts.as_slice() {
+                [FStringPart::Expr(value)] => text_of(value),
+                _ => (parts.len() >= 2).then_some(Heap::Str),
+            },
+            ExprKind::BinaryOp { left, op: BinOp::Add | BinOp::Mul, right } => {
+                (self.ty(left) == Type::Str || self.ty(right) == Type::Str).then_some(Heap::Str)
+            }
+            ExprKind::Call { callee, args } => match &callee.kind {
+                ExprKind::Ident(sym) => {
+                    if self.calls_builtin(*sym, &["str"]) {
+                        match args.as_slice() {
+                            [arg] => text_of(&arg.value),
+                            _ => None,
+                        }
+                    } else {
+                        // A struct's constructor, which carries its name.
+                        match self.ty(expr) {
+                            Type::Struct { name, .. } if name == *sym => {
+                                Some(Heap::Struct)
+                            }
+                            _ => None,
+                        }
+                    }
+                }
+                ExprKind::MemberAccess { object, member } if self.ty(object) == Type::Str => {
+                    match (self.name)(*member).as_str() {
+                        "upper" | "lower" | "strip" | "replace" | "join" => Some(Heap::Str),
+                        "split" => Some(Heap::List),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            ExprKind::Subscript { object, index } => match (self.ty(object), &**index) {
+                (Type::Str, SubscriptKind::Index(_) | SubscriptKind::Slice { .. }) => {
+                    Some(Heap::Str)
+                }
+                (Type::List(_), SubscriptKind::Slice { .. }) => Some(Heap::List),
+                _ => None,
+            },
+            ExprKind::MemberAccess { object, member } => {
+                (self.ty(object).is_tensor() && (self.name)(*member) == "shape")
+                    .then_some(Heap::List)
+            }
+            _ => None,
+        }
+    }
+}
+
+struct Binding {
+    stmt: NodeId,
+    name: Symbol,
+    is_let: bool,
+    heap: Option<Heap>,
+}
+
+struct Scan<'a, 'f> {
+    facts: &'a Facts<'f>,
+    bindings: Vec<Binding>,
+    /// Names used in a way that may keep the value's address.
+    escaped: HashSet<Symbol>,
+    /// Lists a `for` walks.
+    iterated: HashSet<Symbol>,
+    /// Every name bound in the body.
+    bound: HashSet<Symbol>,
+    /// Callees taken for what their name says: a builtin, or a struct.
+    named_callees: HashSet<Symbol>,
+    /// Inside a lambda, a nested function or a block expression, where no use
+    /// counts as a read.
+    capturing: u32,
+    /// A `train`, `grad`, `distill`, `quant` or `serve` block, whose lowering
+    /// this walk does not follow.
+    opaque: bool,
+}
+
+impl Scan<'_, '_> {
+    /// A use of `expr` that reads it and keeps nothing.
+    fn read(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.read(inner),
+            ExprKind::Ident(sym) => {
+                if self.capturing > 0 {
+                    self.escaped.insert(*sym);
+                }
+            }
+            _ => self.visit_expr(expr),
+        }
+    }
+
+    fn bind(&mut self, pattern: &Pattern) {
+        let mut syms = HashSet::new();
+        collect_pattern_syms(pattern, &mut syms);
+        self.bound.extend(syms.iter().copied());
+        self.escaped.extend(syms);
+    }
+
+    /// The iterable of a `for` or a comprehension. A list's elements are
+    /// copied out one by one.
+    fn walk_over(&mut self, iterable: &Expr) {
+        match &iterable.kind {
+            ExprKind::Ident(sym) if matches!(self.facts.ty(iterable), Type::List(_)) => {
+                self.iterated.insert(*sym);
+                self.read(iterable);
+            }
+            _ => self.visit_expr(iterable),
+        }
+    }
+
+    fn call(&mut self, callee: &Expr, args: &[Arg]) {
+        match &callee.kind {
+            ExprKind::Ident(sym) if self.facts.calls_builtin(*sym, &["print", "len", "str", "int", "float"]) => {
+                self.named_callees.insert(*sym);
+                let is_str = self.facts.calls_builtin(*sym, &["str"]);
+                for arg in args {
+                    if is_str && self.facts.passes_through(&arg.value) {
+                        self.visit_expr(&arg.value);
+                    } else {
+                        self.read(&arg.value);
+                    }
+                }
+            }
+            ExprKind::MemberAccess { object, member } => {
+                let method = (self.facts.name)(*member);
+                let (reads_object, reads_args) = match self.facts.ty(object) {
+                    Type::Str => {
+                        let known = matches!(
+                            method.as_str(),
+                            "upper" | "lower" | "strip" | "split" | "join" | "replace" | "find"
+                                | "startswith" | "endswith" | "contains"
+                        );
+                        (known, known)
+                    }
+                    // What is appended is kept by the list.
+                    Type::List(_) => (matches!(method.as_str(), "append" | "push" | "len"), false),
+                    _ => (false, false),
+                };
+                if reads_object {
+                    self.read(object);
+                } else {
+                    self.visit_expr(object);
+                }
+                for arg in args {
+                    if reads_args {
+                        self.read(&arg.value);
+                    } else {
+                        self.visit_expr(&arg.value);
+                    }
+                }
+            }
+            // Calling a closure reads it.
+            _ => {
+                self.read(callee);
+                for arg in args {
+                    self.visit_expr(&arg.value);
+                }
+            }
+        }
+    }
+}
+
+impl Visitor for Scan<'_, '_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::TrainBlock(_)
+            | StmtKind::GradBlock(_)
+            | StmtKind::DistillBlock(_)
+            | StmtKind::QuantBlock(_)
+            | StmtKind::ServeBlock(_) => self.opaque = true,
+            StmtKind::VarDecl { pattern, value, .. } => {
+                if let PatternKind::Ident(sym) = &pattern.kind {
+                    self.bound.insert(*sym);
+                    if self.capturing > 0 {
+                        self.escaped.insert(*sym);
+                    }
+                    self.bindings.push(Binding {
+                        stmt: stmt.id,
+                        name: *sym,
+                        is_let: true,
+                        heap: value.as_ref().and_then(|v| self.facts.allocates(v)),
+                    });
+                } else {
+                    self.bind(pattern);
+                }
+                if let Some(value) = value {
+                    self.visit_expr(value);
+                }
+            }
+            StmtKind::Assign { target, op, value } => {
+                if let ExprKind::Ident(sym) = &target.kind {
+                    if *op != AssignOp::Assign || self.capturing > 0 {
+                        self.escaped.insert(*sym);
+                    }
+                    self.bindings.push(Binding {
+                        stmt: stmt.id,
+                        name: *sym,
+                        is_let: false,
+                        heap: self.facts.allocates(value),
+                    });
+                } else {
+                    // `xs[i] = v` and `p.a = v` read the object.
+                    self.visit_expr(target);
+                }
+                self.visit_expr(value);
+            }
+            StmtKind::For { pattern, iterable, body } => {
+                self.bind(pattern);
+                self.walk_over(iterable);
+                self.visit_block(body);
+            }
+            StmtKind::WhileLet { pattern, .. } => {
+                self.bind(pattern);
+                walk_stmt(self, stmt);
+            }
+            StmtKind::Match { arms, .. } => {
+                for arm in arms {
+                    self.bind(&arm.pattern);
+                }
+                walk_stmt(self, stmt);
+            }
+            StmtKind::FnDef(def) => {
+                self.bound.insert(def.name);
+                self.bound.extend(def.params.iter().map(|p| p.name));
+                self.capturing += 1;
+                walk_stmt(self, stmt);
+                self.capturing -= 1;
+            }
+            _ => walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_pattern(&mut self, pattern: &Pattern) {
+        self.bind(pattern);
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        match &expr.kind {
+            // A use none of the arms below claimed.
+            ExprKind::Ident(sym) => {
+                self.escaped.insert(*sym);
+            }
+            ExprKind::Lambda { params, .. } => {
+                self.bound.extend(params.iter().map(|p| p.name));
+                self.capturing += 1;
+                walk_expr(self, expr);
+                self.capturing -= 1;
+            }
+            ExprKind::BlockExpr(_) => {
+                self.capturing += 1;
+                walk_expr(self, expr);
+                self.capturing -= 1;
+            }
+            // An element, a field or a slice is copied out of its holder.
+            ExprKind::Subscript { object, index } => {
+                self.read(object);
+                for part in index.exprs() {
+                    self.read(part);
+                }
+            }
+            ExprKind::MemberAccess { object, .. } => self.read(object),
+            // Not `and` / `or`, which can hand an operand back.
+            ExprKind::BinaryOp {
+                left,
+                op:
+                    BinOp::Add
+                    | BinOp::Mul
+                    | BinOp::Eq
+                    | BinOp::NotEq
+                    | BinOp::Lt
+                    | BinOp::Gt
+                    | BinOp::LtEq
+                    | BinOp::GtEq
+                    | BinOp::In,
+                right,
+            } => {
+                self.read(left);
+                self.read(right);
+            }
+            ExprKind::FString(parts) => {
+                for part in parts {
+                    if let FStringPart::Expr(value) = part {
+                        if parts.len() >= 2 || !self.facts.passes_through(value) {
+                            self.read(value);
+                        } else {
+                            self.visit_expr(value);
+                        }
+                    }
+                }
+            }
+            ExprKind::ListComp { element, generators } => {
+                for generator in generators {
+                    self.walk_over(&generator.iterable);
+                    self.bind(&generator.pattern);
+                    for condition in &generator.conditions {
+                        self.visit_expr(condition);
+                    }
+                }
+                self.visit_expr(element);
+            }
+            ExprKind::Call { callee, args } => {
+                if let ExprKind::Ident(sym) = &callee.kind
+                    && self.facts.allocates(expr) == Some(Heap::Struct)
+                {
+                    self.named_callees.insert(*sym);
+                }
+                self.call(callee, args);
+            }
+            _ => walk_expr(self, expr),
+        }
+    }
+}
+
+fn plan(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> Plan {
+    let mut scan = Scan {
+        facts,
+        bindings: Vec::new(),
+        escaped: HashSet::new(),
+        iterated: HashSet::new(),
+        bound: HashSet::new(),
+        named_callees: HashSet::new(),
+        capturing: 0,
+        opaque: false,
+    };
+    for stmt in body {
+        scan.visit_stmt(stmt);
+    }
+    // A local or parameter called `print`, or after a struct, is not the thing
+    // of that name.
+    let shadowed = |sym: &Symbol| scan.bound.contains(sym) || params.contains(sym);
+    let mut seen = HashSet::new();
+    if scan.opaque
+        || scan.named_callees.iter().any(shadowed)
+        // Slots are found by statement.
+        || !scan.bindings.iter().all(|b| seen.insert(b.stmt))
+    {
+        return Plan::default();
+    }
+
+    // What each name holds, or `None` when two of its values disagree.
+    let mut heaps: HashMap<Symbol, Option<Heap>> = HashMap::new();
+    let mut lets: HashMap<Symbol, usize> = HashMap::new();
+    let mut assigned = HashSet::new();
+    for binding in &scan.bindings {
+        if let Some(heap) = binding.heap {
+            let entry = heaps.entry(binding.name).or_insert(Some(heap));
+            if *entry != Some(heap) {
+                *entry = None;
+            }
+        }
+        if binding.is_let {
+            *lets.entry(binding.name).or_default() += 1;
+        } else {
+            assigned.insert(binding.name);
+        }
+    }
+    let owns = |name: &Symbol| -> Option<Heap> {
+        let heap = (*heaps.get(name)?)?;
+        if scan.escaped.contains(name) || params.contains(name) {
+            return None;
+        }
+        // An assignment must write the one slot its name has. It must not free
+        // a list that a `for` may still be walking, and closure dispatch is
+        // only followed through a `let`.
+        if assigned.contains(name)
+            && (lets.get(name) != Some(&1) || scan.iterated.contains(name) || heap == Heap::Closure)
+        {
+            return None;
+        }
+        Some(heap)
+    };
+
+    let mut plan = Plan::default();
+    // A `let` comes before the assignments to its name.
+    let mut slot_of: HashMap<Symbol, usize> = HashMap::new();
+    for binding in &scan.bindings {
+        let Some(heap) = owns(&binding.name) else { continue };
+        let fresh = binding.heap.is_some();
+        let slot = if binding.is_let {
+            // Without an assignment, a `let` of a shared value writes nothing.
+            if !fresh && !assigned.contains(&binding.name) {
+                continue;
+            }
+            plan.slots.push(heap);
+            slot_of.insert(binding.name, plan.slots.len() - 1);
+            plan.slots.len() - 1
+        } else {
+            let Some(&slot) = slot_of.get(&binding.name) else { continue };
+            slot
+        };
+        plan.stores.insert(binding.stmt, Store { name: binding.name, slot, fresh });
+    }
+    plan
+}
+
+impl Compiler<'_> {
+    /// Before the statements of a body: an empty slot for each owning `let` in
+    /// it. The entry block must be current.
+    pub(crate) fn open_owned_slots(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        body: &[Stmt],
+    ) {
+        let plan = {
+            let facts = Facts {
+                node_type: &|id| self.node_type(id).clone(),
+                name: &|sym| self.resolve_sym(sym).to_string(),
+                is_user_function: &|name| self.registry.functions.contains_key(name),
+            };
+            plan(body, &state.param_symbols, &facts)
+        };
+        state.owned.vars = plan
+            .slots
+            .iter()
+            .map(|_| {
+                let var = builder.declare_var(cl_types::I64);
+                let empty = builder.ins().iconst(cl_types::I64, 0);
+                builder.def_var(var, empty);
+                var
+            })
+            .collect();
+        state.owned.plan = plan;
+    }
+
+    /// After a statement: if it writes a slot, free what the slot held and
+    /// hand it the new value.
+    pub(crate) fn store_owned(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        stmt: &Stmt,
+    ) -> Result<(), CodegenError> {
+        let Some(store) = state.owned.plan.stores.get(&stmt.id).copied() else {
+            return Ok(());
+        };
+        if state.current_block.is_some_and(|b| crate::types::is_block_filled(builder, b)) {
+            return Ok(());
+        }
+        let Some(&(var, cl_type)) = state.variables.get(&store.name) else {
+            return Ok(());
+        };
+        let heap = state.owned.plan.slots[store.slot];
+        let slot = state.owned.vars[store.slot];
+        let old = builder.use_var(slot);
+        self.compile_call_by_name(builder, heap.free_fn(), &[old])?;
+        let keep = store.fresh
+            && cl_type == cl_types::I64
+            && (heap != Heap::Closure || state.closure_info.contains_key(&store.name));
+        let new = if keep {
+            builder.use_var(var)
+        } else {
+            builder.ins().iconst(cl_types::I64, 0)
+        };
+        builder.def_var(slot, new);
+        Ok(())
+    }
+
+    /// Before a return: free what the slots hold.
+    pub(crate) fn free_owned(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &FuncState,
+    ) -> Result<(), CodegenError> {
+        for (heap, var) in state.owned.plan.slots.iter().zip(&state.owned.vars) {
+            let value = builder.use_var(*var);
+            self.compile_call_by_name(builder, heap.free_fn(), &[value])?;
+        }
+        Ok(())
+    }
+}

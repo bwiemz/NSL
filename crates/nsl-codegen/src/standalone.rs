@@ -220,6 +220,7 @@ impl Compiler<'_> {
             self.emit_dtype_registration(&mut builder, stmts)?;
 
             // 5. Execute user's top-level code
+            self.open_owned_slots(&mut builder, &mut state, &top_level);
             for stmt in &top_level {
                 self.compile_stmt(&mut builder, &mut state, stmt)?;
             }
@@ -234,6 +235,7 @@ impl Compiler<'_> {
 
                 // Stop and free any DataLoaders before implicit main() return
                 self.teardown_dataloaders(&mut builder, &mut state);
+                self.free_owned(&mut builder, &state)?;
 
                 let zero = builder.ins().iconst(cl_types::I32, 0);
                 builder.ins().return_(&[zero]);

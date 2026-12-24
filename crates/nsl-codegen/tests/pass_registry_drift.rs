@@ -702,6 +702,7 @@ const NOT_A_PASS: &[(&str, &str)] = &[
     ("matmul_mma", "tensor-core matmul emitter"),
     ("moe", "mixture-of-experts kernels and HF packing"),
     ("param_roles", "Parameter role classification (Muon routing + weight-decay groups)"),
+    ("owned_locals", "frees the strings and containers that names own; codegen bookkeeping"),
     ("ownership", "ownership infrastructure"),
     (
         "parameter_plan",

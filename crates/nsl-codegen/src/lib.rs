@@ -66,6 +66,7 @@ pub mod expr;
 pub mod ffi_ownership;
 pub mod func;
 pub mod linker;
+mod owned_locals;
 pub mod ownership;
 pub mod ownership_expr;
 pub mod standalone;

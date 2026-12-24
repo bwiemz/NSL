@@ -2238,6 +2238,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Memory held by names (2026-12-24). -->
+- **Strings, lists, tuples, dicts, structs and closures bound to a name are freed.** Each stayed allocated until the program exited, so a loop making one per step grew without limit.
+  - The value is freed when its `let` runs again, when the name is assigned, and when the function returns. 300000 passes making a 1 KB string now run in 13 MB; they ran out of memory before.
+  - A name is only freed when every use of it reads the value: subscripts, fields, `len`, `print`, `str`, `int`, `float`, string methods, `append` on it, `+` / `*` / comparisons, a `for` over it, calling it.
+  - Any other use keeps the value until exit, as before: a second name for it, `return`, an argument to your own function, an element of another list or struct, a lambda that captures it.
+  - Still held until exit: what your own function returns (`let xs = make()`), the strings inside a list (including the pieces of `split`), and anything in a function with a `train`, `grad`, `distill`, `quant` or `serve` block.
+
 <!-- Temporaries that were never freed (2026-12-23). -->
 - **Programs no longer keep tensors, shapes and strings they are finished with.**
   - A tensor passed to a standard-library or imported function was never freed, so `mse_loss(m.forward(x), y)` kept the forward output of every training step. The same held for a function that passed its argument on to a builtin, such as `return mean(p)` or `print(t)`. The compiler now reads the bodies of imported functions, and knows which builtins only read their arguments.

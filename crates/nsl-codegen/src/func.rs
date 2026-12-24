@@ -178,6 +178,7 @@ impl Compiler<'_> {
                 state.ownership.lowering = Some(lowering);
             }
 
+            self.open_owned_slots(&mut builder, &mut state, &fn_def.body.stmts);
             for stmt in &fn_def.body.stmts {
                 self.compile_stmt(&mut builder, &mut state, stmt)?;
             }
@@ -193,6 +194,7 @@ impl Compiler<'_> {
                 // (see emit_return_local_sweep; filters on state.param_symbols,
                 // populated from fn_def.params at function entry above).
                 self.emit_return_local_sweep(&mut builder, &mut state);
+                self.free_owned(&mut builder, &state)?;
                 // Stop and free any DataLoaders before implicit function return
                 self.teardown_dataloaders(&mut builder, &mut state);
                 // @no_grad: resume tape before implicit return

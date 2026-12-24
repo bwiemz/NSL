@@ -734,6 +734,7 @@ impl Compiler<'_> {
                         self.current_method_model_name = Some(model_name.clone());
                         // Compile method body
                         let mut body_err: Option<CodegenError> = None;
+                        self.open_owned_slots(&mut builder, &mut state, &rewritten_stmts);
                         for stmt in &rewritten_stmts {
                             if let Err(e) = self.compile_stmt(&mut builder, &mut state, stmt) {
                                 body_err = Some(e);
@@ -748,6 +749,7 @@ impl Compiler<'_> {
                         // Add implicit return if body doesn't end with one
                         let current = state.current_block.unwrap_or(entry);
                         if !crate::types::is_block_filled(&builder, current) {
+                            self.free_owned(&mut builder, &state)?;
                             if sig.returns.is_empty() {
                                 builder.ins().return_(&[]);
                             } else {
@@ -885,6 +887,7 @@ impl Compiler<'_> {
 
                         // Compile method body statements.
                         let mut body_err: Option<CodegenError> = None;
+                        self.open_owned_slots(&mut builder, &mut state, &fn_def.body.stmts);
                         for stmt in &fn_def.body.stmts {
                             if let Err(e) = self.compile_stmt(&mut builder, &mut state, stmt) {
                                 body_err = Some(e);
@@ -899,6 +902,7 @@ impl Compiler<'_> {
                         // Add implicit return if body doesn't end with one.
                         let current = state.current_block.unwrap_or(entry);
                         if !crate::types::is_block_filled(&builder, current) {
+                            self.free_owned(&mut builder, &state)?;
                             if sig.returns.is_empty() {
                                 builder.ins().return_(&[]);
                             } else {
