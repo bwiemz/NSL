@@ -9,6 +9,7 @@ use smallvec::{smallvec, SmallVec};
 use crate::elementwise::{self, Kernel, CHEAP, HALF};
 use crate::memory::{checked_alloc, checked_alloc_zeroed};
 use crate::par::Shared;
+use crate::vmath;
 use crate::tensor::{
     bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits, NslTensor, DTYPE_BF16,
     DTYPE_FP16,
@@ -511,12 +512,18 @@ trait FusedScalar: Copy + Send + Sync + 'static {
 
 /// The op is chosen once per block, not once per element, so that each arm
 /// is a plain loop the compiler can vectorise.
+///
+/// Every arm computes what the unfused op computes, with the same function,
+/// so that a chain has the same bits fused or not. `$exp`, `$tanh` and
+/// `$sigmoid` are the `vmath` functions for f32 and libm for f64.
 macro_rules! fused_scalar {
-    ($t:ident, $gelu:path) => {
+    ($t:ident, $exp:path, $tanh:path, $sigmoid:path, $gelu:path) => {
         impl FusedScalar for $t {
             const ZEROS: &'static [$t] = &[0.0; FUSED_BLOCK];
 
+            #[inline(always)]
             fn apply(op: i64, acc: &mut [$t], rhs: &[$t]) {
+                #[inline(always)]
                 fn each(acc: &mut [$t], rhs: &[$t], f: impl Fn($t, $t) -> $t) {
                     for (x, &r) in acc.iter_mut().zip(rhs) {
                         *x = f(*x, r);
@@ -527,16 +534,16 @@ macro_rules! fused_scalar {
                     FUSED_OP_MUL => each(acc, rhs, |x, r| x * r),
                     FUSED_OP_SUB => each(acc, rhs, |x, r| x - r),
                     FUSED_OP_DIV => each(acc, rhs, |x, r| x / r),
-                    FUSED_OP_RELU => each(acc, rhs, |x, _| x.max(0.0)),
-                    FUSED_OP_SIGMOID => each(acc, rhs, |x, _| 1.0 / (1.0 + (-x).exp())),
-                    FUSED_OP_TANH => each(acc, rhs, |x, _| x.tanh()),
+                    FUSED_OP_RELU => each(acc, rhs, |x, _| if x > 0.0 { x } else { 0.0 }),
+                    FUSED_OP_SIGMOID => each(acc, rhs, |x, _| $sigmoid(x)),
+                    FUSED_OP_TANH => each(acc, rhs, |x, _| $tanh(x)),
                     FUSED_OP_NEG => each(acc, rhs, |x, _| -x),
-                    FUSED_OP_EXP => each(acc, rhs, |x, _| x.exp()),
+                    FUSED_OP_EXP => each(acc, rhs, |x, _| $exp(x)),
                     FUSED_OP_LOG => each(acc, rhs, |x, _| x.ln()),
                     FUSED_OP_SQRT => each(acc, rhs, |x, _| x.sqrt()),
                     FUSED_OP_ABS => each(acc, rhs, |x, _| x.abs()),
                     FUSED_OP_GELU => each(acc, rhs, |x, _| $gelu(x)),
-                    FUSED_OP_SILU => each(acc, rhs, |x, _| x * (1.0 / (1.0 + (-x).exp()))),
+                    FUSED_OP_SILU => each(acc, rhs, |x, _| x * $sigmoid(x)),
                     _ => {}
                 }
             }
@@ -544,20 +551,64 @@ macro_rules! fused_scalar {
     };
 }
 
-fused_scalar!(f32, crate::tensor::activation::gelu_f32);
-fused_scalar!(f64, crate::tensor::activation::gelu_f64);
+fused_scalar!(f32, vmath::exp_f32, vmath::tanh_f32, vmath::sigmoid_f32, crate::tensor::activation::gelu_f32);
+fused_scalar!(f64, f64::exp, f64::tanh, sigmoid_f64, crate::tensor::activation::gelu_f64);
 
-/// Rough cost of a chain, in ns per element.
-fn fused_chain_ns(ops: &[i64]) -> usize {
-    let libm = [FUSED_OP_SIGMOID, FUSED_OP_TANH, FUSED_OP_EXP, FUSED_OP_LOG, FUSED_OP_GELU, FUSED_OP_SILU];
-    ops.iter().map(|op| if libm.contains(op) { 10 } else { 1 }).sum::<usize>().max(1)
+#[inline(always)]
+fn sigmoid_f64(x: f64) -> f64 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// Rough cost of a chain over f32 or f64 elements, in ns per element.
+fn fused_chain_ns<T: FusedScalar>(ops: &[i64]) -> usize {
+    let transcendental =
+        [FUSED_OP_SIGMOID, FUSED_OP_TANH, FUSED_OP_EXP, FUSED_OP_GELU, FUSED_OP_SILU];
+    // f32 runs them as vector loops, f64 as libm calls.
+    let cost = if std::mem::size_of::<T>() == 4 { 1 } else { 10 };
+    ops.iter()
+        .map(|op| match *op {
+            FUSED_OP_LOG => 10,
+            op if transcendental.contains(&op) => cost,
+            _ => 1,
+        })
+        .sum::<usize>()
+        .max(1)
 }
 
 /// Runs `ops` over a block that holds the left operand of the first op.
 /// `rhs` is that op's right operand; later ops see zeros.
+#[inline(always)]
 fn run_fused_chain<T: FusedScalar>(acc: &mut [T], mut rhs: Option<&[T]>, ops: &[i64]) {
     for &op in ops {
         T::apply(op, acc, rhs.take().unwrap_or(T::ZEROS));
+    }
+}
+
+/// One thread's blocks of a fused chain.
+struct FusedBlocks<'a, T> {
+    a: Shared<T>,
+    b: Option<Shared<T>>,
+    out: Shared<T>,
+    range: std::ops::Range<usize>,
+    ops: &'a [i64],
+}
+
+impl<T: FusedScalar> vmath::Vectorised for FusedBlocks<'_, T> {
+    /// `fused_buffer`'s caller vouches for the operands, and `out`'s blocks
+    /// in `range` belong to this thread.
+    #[inline(always)]
+    fn run(self) {
+        let FusedBlocks { a, b, out, range, ops } = self;
+        for start in range.clone().step_by(FUSED_BLOCK) {
+            let n = FUSED_BLOCK.min(range.end - start);
+            // SAFETY: see above; the copy initialises the block of `out`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(a.at(start), out.at(start), n);
+                let acc = std::slice::from_raw_parts_mut(out.at(start), n);
+                let rhs = b.as_ref().map(|b| std::slice::from_raw_parts(b.at(start) as *const T, n));
+                run_fused_chain(acc, rhs, ops);
+            }
+        }
     }
 }
 
@@ -568,18 +619,8 @@ fn run_fused_chain<T: FusedScalar>(acc: &mut [T], mut rhs: Option<&[T]>, ops: &[
 unsafe fn fused_buffer<T: FusedScalar>(a: *const T, b: Option<*const T>, len: usize, ops: &[i64]) -> *mut c_void {
     let out = Shared(checked_alloc(len * std::mem::size_of::<T>()) as *mut T);
     let (a, b) = (Shared(a as *mut T), b.map(|b| Shared(b as *mut T)));
-    crate::par::split(len, fused_chain_ns(ops), |r| {
-        for start in r.clone().step_by(FUSED_BLOCK) {
-            let n = FUSED_BLOCK.min(r.end - start);
-            // SAFETY: the caller vouches for the operands; the blocks of
-            // `out` are disjoint, and the copy initialises each one.
-            unsafe {
-                std::ptr::copy_nonoverlapping(a.at(start), out.at(start), n);
-                let acc = std::slice::from_raw_parts_mut(out.at(start), n);
-                let rhs = b.as_ref().map(|b| std::slice::from_raw_parts(b.at(start) as *const T, n));
-                run_fused_chain(acc, rhs, ops);
-            }
-        }
+    crate::par::split(len, fused_chain_ns::<T>(ops), |range| {
+        vmath::vectorised(FusedBlocks { a, b, out, range, ops });
     });
     out.0 as *mut c_void
 }
@@ -1088,6 +1129,33 @@ mod fused_guard_tests {
         }
     }
 
+    /// Fused and unfused go through the same functions, also where those take
+    /// their unusual paths, and also while the tape records (which unfuses).
+    #[test]
+    fn a_fused_chain_has_the_bits_of_its_separate_ops_on_awkward_values() {
+        let specials = [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0, -0.0, 1e-40, -1e-40, 88.8, -104.0, 1e30];
+        let awkward = |i: usize| if i.is_multiple_of(3) { specials[i / 3 % specials.len()] } else { vals(i) };
+        for dtype in [DTYPE_F32, DTYPE_F64] {
+            let a = filled(&[1_037], dtype, awkward);
+            for op in FUSED_OP_RELU..=FUSED_OP_SILU {
+                let got = fused1(a, &[op]);
+                let want = fused_chain_unfused(a, None, &[op]);
+                assert!(contents(got) == contents(want), "op {op}, dtype {dtype}");
+                let params = ops(&[a]);
+                crate::autodiff::nsl_tape_start(params);
+                let taped = fused1(a, &[op]);
+                let taped_contents = contents(taped);
+                crate::autodiff::nsl_tape_stop();
+                assert!(contents(got) == taped_contents, "op {op}, dtype {dtype}, recording");
+                nsl_list_free(params);
+                for t in [got, want, taped] {
+                    nsl_tensor_free(t);
+                }
+            }
+            nsl_tensor_free(a);
+        }
+    }
+
     /// The f32 fast paths are unchanged: same-shape contiguous f32 operands
     /// still run the fused loops.
     #[test]
@@ -1098,7 +1166,7 @@ mod fused_guard_tests {
         let (dtype, shape, bits) = contents(got);
         assert_eq!((dtype, shape), (DTYPE_F32, vec![6]));
         for (i, &g) in bits.iter().enumerate() {
-            let want = (vals(i) as f32 - vals(i + 3) as f32).tanh();
+            let want = vmath::tanh_f32(vals(i) as f32 - vals(i + 3) as f32);
             assert_eq!(f32::from_bits(g as u32), want, "element {i}");
         }
         for t in [got, a, b] {

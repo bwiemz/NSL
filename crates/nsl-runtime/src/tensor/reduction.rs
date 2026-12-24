@@ -4,8 +4,8 @@ use std::ffi::c_void;
 use std::sync::atomic::Ordering;
 
 use crate::autodiff;
-use crate::par::Shared;
 use crate::memory::checked_alloc;
+use crate::par::Shared;
 
 use super::creation::create_scalar_tensor_dtype;
 use super::{nsl_tensor_contiguous, nsl_tensor_free, NslTensor};
@@ -903,60 +903,27 @@ pub extern "C" fn nsl_tensor_softmax(tensor_ptr: i64, dim: i64) -> i64 {
     let strides = NslTensor::compute_strides(shape, ndim);
 
     // Normalize dim
-    let d = if dim < 0 { (ndim + dim) as usize } else { dim as usize };
+    let d = if dim < 0 { ndim + dim } else { dim };
+    if d < 0 || d >= ndim {
+        crate::nsl_log!(ERROR, "nsl", "nsl: softmax: dim {} out of range for {}D tensor", dim, ndim);
+        std::process::abort();
+    }
+    let extents = crate::vmath::axis_extents(&crate::cpu::get_shape_vec(a), d as usize);
 
-    let a_shape: Vec<i64> = (0..ndim as usize).map(|i| unsafe { *a.shape.add(i) }).collect();
-    let a_strides: Vec<i64> = (0..ndim as usize).map(|i| unsafe { *a.strides.add(i) }).collect();
-    let dim_size = a_shape[d] as usize;
-    let step = a_strides[d] as usize;
-    let num_slices = (len as usize) / dim_size;
-
-    // Offset of a slice's first element: the slice's number spelled out in
-    // the other axes.
-    let slice_start = |slice: usize| {
-        let (mut remaining, mut offset) = (slice, 0);
-        for axis in (0..ndim as usize).rev().filter(|&axis| axis != d) {
-            offset += remaining % (a_shape[axis] as usize) * (a_strides[axis] as usize);
-            remaining /= a_shape[axis] as usize;
-        }
-        offset
-    };
     macro_rules! softmax_host {
-        ($t:ty, $src:expr) => {{
-            let src = Shared($src);
-            let buf = Shared(checked_alloc((len as usize) * std::mem::size_of::<$t>()) as *mut $t);
-            // About 10 ns per element, most of it `exp`.
-            crate::par::split(num_slices, 10 * dim_size, |slices| {
-                for slice in slices {
-                    let start = slice_start(slice);
-                    let at = |k: usize| start + k * step;
-                    // SAFETY: every element belongs to one slice, and every
-                    // slice to one thread.
-                    unsafe {
-                        let mut max = <$t>::NEG_INFINITY;
-                        for k in 0..dim_size {
-                            let v = *src.at(at(k));
-                            if v > max { max = v; }
-                        }
-                        let mut sum: $t = 0.0;
-                        for k in 0..dim_size {
-                            let e = (*src.at(at(k)) - max).exp();
-                            *buf.at(at(k)) = e;
-                            sum += e;
-                        }
-                        for k in 0..dim_size {
-                            *buf.at(at(k)) /= sum;
-                        }
-                    }
-                }
-            });
-            buf.0 as *mut c_void
+        ($t:ty, $src:expr, $ns:expr) => {{
+            let src = [$src as *const $t];
+            let dst = checked_alloc((len as usize) * std::mem::size_of::<$t>()) as *mut $t;
+            // SAFETY: the extents are those of the row-major `a_c`, and `dst`
+            // is new.
+            unsafe { crate::vmath::apply_to_slices(src, dst, extents, $ns, crate::vmath::Softmax) };
+            dst as *mut c_void
         }};
     }
     let data = if a.dtype == 1 {
-        softmax_host!(f32, a.data_f32())
+        softmax_host!(f32, a.data_f32(), 2)
     } else {
-        softmax_host!(f64, a.data_f64())
+        softmax_host!(f64, a.data_f64(), 10)
     };
 
     let result = Box::new(NslTensor::new(

@@ -18,6 +18,8 @@ mod alias_tests;
 mod elementwise_tests;
 #[cfg(test)]
 mod parallel_tests;
+#[cfg(test)]
+mod transcendental_tests;
 
 // Re-export everything from sub-modules so the public API is unchanged.
 pub use creation::*;

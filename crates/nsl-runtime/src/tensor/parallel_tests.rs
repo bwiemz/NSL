@@ -2,6 +2,7 @@
 //! the bits of the same op on small pieces, which stay on one thread.
 
 use super::activation::*;
+use super::ad_ops::nsl_tensor_logsoftmax;
 use super::arithmetic::{nsl_tensor_add, nsl_tensor_div, nsl_tensor_matmul, nsl_tensor_mul, nsl_tensor_sub};
 use super::reduction::{nsl_tensor_softmax, nsl_tensor_sum};
 use super::shape_ops::{nsl_tensor_contiguous, nsl_tensor_expand, nsl_tensor_transpose};
@@ -47,8 +48,9 @@ fn same_by_rows(name: &str, rows: usize, cols: usize, dtype: u16, op: &dyn Fn(i6
 
 #[test]
 fn threaded_ops_have_the_bits_of_the_single_threaded_ones() {
-    // 160,000 elements at 10 ns or more each is well over two threads' worth.
-    let (rows, cols) = (160, 1000);
+    // 400,000 elements at 1 ns or more each is four threads' worth for every
+    // op here.
+    let (rows, cols) = (400, 1000);
     for dtype in [0, 1] {
         let unary: [(&str, extern "C" fn(i64) -> i64); 6] = [
             ("exp", nsl_tensor_exp),
@@ -63,6 +65,7 @@ fn threaded_ops_have_the_bits_of_the_single_threaded_ones() {
         }
         same_by_rows("gelu_backward", rows, cols, dtype, &|x| nsl_tensor_gelu_backward(x, x));
         same_by_rows("softmax", rows, cols, dtype, &|x| nsl_tensor_softmax(x, -1));
+        same_by_rows("log_softmax", rows, cols, dtype, &|x| nsl_tensor_logsoftmax(x, -1));
     }
 }
 

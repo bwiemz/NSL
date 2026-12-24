@@ -369,6 +369,12 @@ multiply-add where the CPU has it. A result is therefore the same alone or in a
 batch and from a view or a contiguous copy, but its last bits can differ
 between a CPU with FMA and one without.
 
+The f32 `exp` and `tanh` of tensor ops, and what is built from them (sigmoid,
+SiLU, GELU, softmax, log-softmax), do not come from libm: `src/vmath.rs`
+computes them in plain arithmetic that vectorises, runs each loop with AVX-512
+or AVX2 where the CPU has it, and gets the same bits either way. f64 stays on
+libm.
+
 **The driver state is a per-device value.** `cuda::context::CudaContext`
 holds the `CUdevice`, the primary `CUcontext`, a `ModuleCache` (PTX modules
 keyed by an FNV-1a hash of the text, resolved functions keyed by (module
