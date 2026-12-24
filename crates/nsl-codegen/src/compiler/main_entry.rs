@@ -729,7 +729,10 @@ impl Compiler<'_> {
     /// VmapTransformer, and returns full [`VmapResult`]s (batched FnDef +
     /// batched name + matmul rewrites).
     /// Must be called before compile_user_functions().
-    pub fn apply_vmap_transforms(&self, module: &nsl_ast::Module) -> Vec<crate::vmap::VmapResult> {
+    pub fn apply_vmap_transforms(
+        &self,
+        module: &nsl_ast::Module,
+    ) -> Result<Vec<crate::vmap::VmapResult>, CodegenError> {
         let mut results = Vec::new();
 
         for stmt in &module.stmts {
@@ -749,19 +752,17 @@ impl Compiler<'_> {
                 let name = self.resolve_sym(fn_def.name).to_string();
                 if let Some(config) = self.features.vmap_configs.get(&name).cloned() {
                     let mut transformer = crate::vmap::VmapTransformer::new(self.interner, &config);
-                    match transformer.transform(fn_def) {
-                        Ok(result) => {
-                            results.push(result);
-                        }
-                        Err(e) => {
-                            nsl_log::nsl_log!(ERROR, "codegen", "vmap transform error for '{}': {}", name, e);
-                        }
-                    }
+                    // Running the function unbatched instead would give
+                    // wrong values.
+                    let result = transformer
+                        .transform(fn_def)
+                        .map_err(|e| CodegenError::new(format!("`{name}`: {e}")).with_span(e.span()))?;
+                    results.push(result);
                 }
             }
         }
 
-        results
+        Ok(results)
     }
 
     /// M39b: Register batched function variants produced by [`apply_vmap_transforms`].

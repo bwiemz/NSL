@@ -310,6 +310,69 @@ impl Compiler<'_> {
         )))
     }
 
+    /// Whether `expr` is a subscript of a tensor that makes a new tensor: a
+    /// row `t[i]`, a range `t[a:b]`, or both, `t[:, 0]`. (`t[i, j]`, an index
+    /// for every axis, reads a float.)
+    pub(crate) fn is_tensor_copy_subscript(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Subscript { object, index } => {
+                self.node_type(object.id).is_tensor() && !indexes_one_element(index)
+            }
+            _ => false,
+        }
+    }
+
+    /// `t[...]` for the subscripts of `is_tensor_copy_subscript`: one
+    /// `select` or `slice` per axis named, the result an owned tensor.
+    fn compile_tensor_copy(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        tensor: Value,
+        index: &SubscriptKind,
+    ) -> Result<Value, CodegenError> {
+        let axes = match index {
+            SubscriptKind::MultiDim(axes) => axes.as_slice(),
+            one => std::slice::from_ref(one),
+        };
+        let mut copy: Option<Value> = None;
+        let mut axis = 0;
+        for (i, part) in axes.iter().enumerate() {
+            let last = i + 1 == axes.len();
+            let source = copy.unwrap_or(tensor);
+            let at = builder.ins().iconst(cl_types::I64, axis);
+            let next = match part {
+                SubscriptKind::Index(index) => {
+                    let index = self.compile_int(builder, state, index)?;
+                    self.compile_call_by_name(builder, "nsl_tensor_select", &[source, at, index])?
+                }
+                // `:` keeps the axis whole; only `t[:]` has to copy for it.
+                SubscriptKind::Slice { lower: None, upper: None, .. } if !last || copy.is_some() => {
+                    axis += 1;
+                    continue;
+                }
+                SubscriptKind::Slice { lower, upper, step: None } => {
+                    let start = match lower {
+                        Some(e) => self.compile_int(builder, state, e)?,
+                        None => builder.ins().iconst(cl_types::I64, 0),
+                    };
+                    let end = match upper {
+                        Some(e) => self.compile_int(builder, state, e)?,
+                        None => builder.ins().iconst(cl_types::I64, i64::MAX),
+                    };
+                    axis += 1;
+                    self.compile_call_by_name(builder, "nsl_tensor_slice", &[source, at, start, end])?
+                }
+                _ => return Err(CodegenError::new("a tensor slice has no step")),
+            };
+            // Each step's input but the tensor itself is a temporary.
+            if let Some(done) = copy.replace(next) {
+                Self::track_tensor_temporary(state, done);
+            }
+        }
+        copy.ok_or_else(|| CodegenError::new("an empty subscript"))
+    }
+
     pub(crate) fn compile_subscript(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -318,6 +381,10 @@ impl Compiler<'_> {
         index: &SubscriptKind,
         full_expr: &Expr,
     ) -> Result<Value, CodegenError> {
+        if self.is_tensor_copy_subscript(full_expr) {
+            let tensor = self.compile_nested_expr(builder, state, object)?;
+            return self.compile_tensor_copy(builder, state, tensor, index);
+        }
         let obj_val = self.compile_expr(builder, state, object)?;
         match index {
             SubscriptKind::Index(idx_expr) => {
@@ -402,8 +469,9 @@ impl Compiler<'_> {
                             Type::Tuple(_) => self.node_type(full_expr.id).clone(),
                             _ => Type::Unknown,
                         };
-                        let slot =
-                            self.compile_call_by_name(builder, "nsl_list_get", &[obj_val, idx_val])?;
+                        // Untyped, the object may be a tensor as well.
+                        let get = if obj_type.is_indeterminate() { "nsl_value_get" } else { "nsl_list_get" };
+                        let slot = self.compile_call_by_name(builder, get, &[obj_val, idx_val])?;
                         Ok(self.read_slot(builder, slot, &elem_ty))
                     }
                 }
@@ -427,10 +495,10 @@ impl Compiler<'_> {
                 };
 
                 let obj_type = self.node_type(object.id).clone();
-                let fn_name = if matches!(obj_type, Type::Str) {
-                    "nsl_str_slice"
-                } else {
-                    "nsl_list_slice"
+                let fn_name = match obj_type {
+                    Type::Str => "nsl_str_slice",
+                    ty if ty.is_indeterminate() => "nsl_value_slice",
+                    _ => "nsl_list_slice",
                 };
                 let fid = self.registry.runtime_fns[fn_name].0;
                 let fref = self.module.declare_func_in_func(fid, builder.func);
@@ -451,8 +519,7 @@ impl Compiler<'_> {
                 for dim in dims {
                     let SubscriptKind::Index(idx_expr) = dim else {
                         return Err(CodegenError::new(
-                            "mixed index/slice in multi-dim tensor subscript is not \
-                             supported; use tensor_slice for range views",
+                            "`x[a:b, i]` needs `x` to be declared a Tensor",
                         ));
                     };
                     let idx_raw = self.compile_expr(builder, state, idx_expr)?;
@@ -605,4 +672,10 @@ impl Compiler<'_> {
         }
         None
     }
+}
+
+/// Whether a subscript of a tensor names one element: `t[i, j]`.
+fn indexes_one_element(index: &SubscriptKind) -> bool {
+    matches!(index, SubscriptKind::MultiDim(axes)
+        if axes.iter().all(|axis| matches!(axis, SubscriptKind::Index(_))))
 }

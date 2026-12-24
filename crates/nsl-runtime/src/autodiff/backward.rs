@@ -1944,11 +1944,23 @@ pub(crate) fn run_backward_core_strict(
                     accumulate_grad(&mut grad_map, *a, grad_a);
                 }
             }
-            TapeOp::Slice { a, out, dim, start, input_shape } => {
+            TapeOp::Slice { a, out, dim, start, input_shape, dropped } => {
                 // Backward: create zeros with original input shape, copy grad into [start, start+slice_len)
                 if let Some(&g) = grad_map.get(out) {
                     let d = reduced_dim(*dim, input_shape);
-                    let grad_a = slice_backward(g, input_shape, d, *start as usize);
+                    let grad_a = if *dropped {
+                        let kept = crate::list::nsl_list_new();
+                        for (i, &size) in input_shape.iter().enumerate() {
+                            crate::list::nsl_list_push(kept, if i == d { 1 } else { size });
+                        }
+                        let g = crate::tensor::nsl_tensor_reshape(g, kept);
+                        crate::list::nsl_list_free(kept);
+                        let grad_a = slice_backward(g, input_shape, d, *start as usize);
+                        tensor_free(g);
+                        grad_a
+                    } else {
+                        slice_backward(g, input_shape, d, *start as usize)
+                    };
                     accumulate_grad(&mut grad_map, *a, grad_a);
                 }
             }

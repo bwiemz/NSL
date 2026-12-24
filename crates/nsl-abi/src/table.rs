@@ -213,6 +213,10 @@ macro_rules! for_each_runtime_fn {
             [collections] nsl_zip(i64, i64) -> i64 = hof::nsl_zip;
             [collections] nsl_sorted(i64, i64) -> i64 = value::nsl_sorted;
             [collections] nsl_value_to_str(i64, i64) -> i64 = value::nsl_value_to_str;
+            // Subscripts and loops over a value of unknown type
+            [collections] nsl_value_get(i64, i64) -> i64 = value::nsl_value_get;
+            [collections] nsl_value_len(i64) -> i64 = value::nsl_value_len;
+            [collections] nsl_value_slice(i64, i64, i64, i64) -> i64 = value::nsl_value_slice;
             [collections] nsl_value_eq(i64, i64, i64) -> i8 = value::nsl_value_eq;
             [collections] nsl_str_cmp(i64, i64) -> i64 = value::nsl_str_cmp;
             [collections] nsl_reversed(i64) -> i64 = hof::nsl_reversed;
@@ -1342,6 +1346,6 @@ mod tests {
     fn table_is_the_recorded_size() {
         // The count is pinned so a row dropped by a bad merge is noticed; move
         // it with a row that is deliberately added or removed.
-        assert_eq!(RUNTIME_ABI.len(), 604);
+        assert_eq!(RUNTIME_ABI.len(), 607);
     }
 }

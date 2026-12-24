@@ -496,7 +496,7 @@ fn compile_returning_plan_impl(
     compiler.declare_runtime_functions()?;
     compiler.declare_user_functions(&ast.stmts)?;
     // M39b: Apply vmap AST transforms and register batched function variants
-    let vmap_results = compiler.apply_vmap_transforms(ast);
+    let vmap_results = compiler.apply_vmap_transforms(ast)?;
     compiler.register_batched_functions(&vmap_results);
     compiler.compile_datatype_defs(&ast.stmts)?;
     compiler.compile_kernels(&ast.stmts)?;
@@ -672,7 +672,7 @@ fn compile_standalone_best_effort_plan(
         compiler.collect_models(&ast.stmts)?;
         compiler.declare_runtime_functions()?;
         compiler.declare_user_functions(&ast.stmts)?;
-        let vmap_results = compiler.apply_vmap_transforms(ast);
+        let vmap_results = compiler.apply_vmap_transforms(ast)?;
         compiler.register_batched_functions(&vmap_results);
         compiler.compile_datatype_defs(&ast.stmts)?;
         compiler.compile_kernels(&ast.stmts)?;
@@ -719,7 +719,7 @@ pub fn compile_test(
     compiler.declare_runtime_functions()?;
     compiler.declare_user_functions(&ast.stmts)?;
     // M39b: Apply vmap AST transforms and register batched function variants
-    let vmap_results = compiler.apply_vmap_transforms(ast);
+    let vmap_results = compiler.apply_vmap_transforms(ast)?;
     compiler.register_batched_functions(&vmap_results);
     compiler.compile_datatype_defs(&ast.stmts)?;
     compiler.compile_kernels(&ast.stmts)?;
@@ -943,7 +943,7 @@ pub fn compile_module_with_imports_best_effort_plans(
         compiler.declare_runtime_functions()?;
         compiler.declare_imported_functions(imported_fns)?;
         compiler.declare_user_functions_with_linkage(&ast.stmts, Linkage::Export)?;
-        let vmap_results = compiler.apply_vmap_transforms(ast);
+        let vmap_results = compiler.apply_vmap_transforms(ast)?;
         compiler.register_batched_functions(&vmap_results);
         compiler.compile_datatype_defs(&ast.stmts)?;
         compiler.compile_kernels(&ast.stmts)?;
@@ -1248,7 +1248,7 @@ fn compile_entry_impl(
     // `malloc` of the program's own would replace the C library's.
     compiler.declare_user_functions(&ast.stmts)?;
     // M39b: Apply vmap AST transforms and register batched function variants
-    let vmap_results = compiler.apply_vmap_transforms(ast);
+    let vmap_results = compiler.apply_vmap_transforms(ast)?;
     compiler.register_batched_functions(&vmap_results);
     compiler.compile_datatype_defs(&ast.stmts)?;
     compiler.compile_kernels(&ast.stmts)?;
