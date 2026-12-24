@@ -2238,6 +2238,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Temporaries that were never freed (2026-12-23). -->
+- **Programs no longer keep tensors, shapes and strings they are finished with.**
+  - A tensor passed to a standard-library or imported function was never freed, so `mse_loss(m.forward(x), y)` kept the forward output of every training step. The same held for a function that passed its argument on to a builtin, such as `return mean(p)` or `print(t)`. The compiler now reads the bodies of imported functions, and knows which builtins only read their arguments.
+  - A shape written in place, as in `zeros([4, 4])`, `x.reshape([2, 8])`, `x.expand([..])` or `full([..], v)`, was kept on every call.
+  - The strings made on the way to another one were kept: the pieces of an f-string, the inner results of `"a" + str(i) + "b"`, and the lines built by `print`.
+
+  Peak memory of a 16×16 linear model that reshapes its output and builds an f-string in `on_epoch`, at 100,000 and 400,000 steps: 182 MB and 718 MB before, 13 MB and 40 MB after. What still grows there is the f-string bound to a variable.
+  - Not yet freed: a string, list, dict, struct or closure that is bound to a variable.
 <!-- --source-ad repeatability (2026-12-23): numbers in a source-AD step. -->
 - **`--source-ad` keeps numbers and tensors apart, so `examples/codeforge_nano.nsl` prints the same losses on every run.**
   - `full([1], 64.0)` was passed the address of a tensor holding 64.0 instead of the number, and filled the tensor with that address. Addresses change from run to run, and so did the loss. `full([4], 64)` and `arange` with a step had the same fault, and `arange`'s step was dropped.

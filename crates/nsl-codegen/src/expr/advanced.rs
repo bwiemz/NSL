@@ -1056,7 +1056,10 @@ impl Compiler<'_> {
                     ));
                 }
                 let shape_val = self.compile_expr(builder, state, &args[0].value)?;
-                self.compile_call_by_name(builder, "nsl_tensor_reshape", &[obj_val, shape_val])
+                let result =
+                    self.compile_call_by_name(builder, "nsl_tensor_reshape", &[obj_val, shape_val])?;
+                self.free_shape_literal(builder, &args[0].value, shape_val)?;
+                Ok(result)
             }
             "transpose" => {
                 if args.len() != 2 {
@@ -1177,7 +1180,10 @@ impl Compiler<'_> {
                     ));
                 }
                 let shape_val = self.compile_expr(builder, state, &args[0].value)?;
-                self.compile_call_by_name(builder, "nsl_tensor_expand", &[obj_val, shape_val])
+                let result =
+                    self.compile_call_by_name(builder, "nsl_tensor_expand", &[obj_val, shape_val])?;
+                self.free_shape_literal(builder, &args[0].value, shape_val)?;
+                Ok(result)
             }
             "contiguous" => self.compile_call_by_name(builder, "nsl_tensor_contiguous", &[obj_val]),
             "slice" => {

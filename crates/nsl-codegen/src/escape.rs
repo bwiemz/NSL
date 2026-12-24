@@ -59,9 +59,10 @@
 //!
 //! Every axis defaults to "escapes":
 //!
-//!   * an unknown callee (imported model, function pointer, indirect call)
-//!     escapes every argument,
-//!   * a callee we have no body for escapes every argument,
+//!   * an unknown callee (function pointer, indirect call, a name two
+//!     imported modules declare) escapes every argument,
+//!   * a callee we have no body for escapes every argument, except the
+//!     builtins [`builtin_effect`] lists as keeping none,
 //!   * the expression walker is an EXHAUSTIVE match over `ExprKind` with no
 //!     catch-all, so a new variant is a compile error rather than a silently
 //!     missed escape,
@@ -86,13 +87,18 @@
 //! an adversarial review found a concrete use-after-free without it; see the
 //! regression tests at the bottom of this file, each named for its path.
 //!
+//! Imported functions and model methods are read from their modules' own
+//! source; see [`Modules`].
+//!
 //! Set `NSL_NO_ESCAPE_ANALYSIS=1` to force the old blanket-refusal behaviour.
 
 use std::collections::{HashMap, HashSet};
 
 use nsl_ast::decl::FnDef;
 use nsl_ast::expr::{Expr, ExprKind, SubscriptKind};
+use nsl_ast::pattern::Pattern;
 use nsl_ast::stmt::{Block, Stmt, StmtKind};
+use nsl_ast::visitor::{walk_block, Visitor};
 use nsl_ast::Symbol;
 
 /// Tensor methods whose result may alias the receiver's storage. A value
@@ -191,9 +197,83 @@ fn has_self_param<R: Fn(Symbol) -> String>(key: &str, def: &FnDef, resolve: &R) 
             .is_some_and(|p| resolve(p.name) == "self")
 }
 
+/// Which module each analysed body was written in, so a call written inside
+/// it resolves the way that module's own compile resolves it.
+///
+/// Bodies not listed here belong to the module being compiled. A free
+/// function of an imported module is keyed [`imported_key`]; the module
+/// being compiled calls it by its bare name, which [`EscapeAnalysis`]
+/// answers for once the analysis settles.
+#[derive(Debug, Clone, Default)]
+pub struct Modules {
+    /// Analysis key -> the imported module whose source it is.
+    pub module_of: HashMap<String, String>,
+    /// Imported module -> the free functions it declares (name -> key).
+    pub declares: HashMap<String, HashMap<String, String>>,
+    /// Every free-function name an imported module declares: `Some(key)`
+    /// when exactly one does, `None` when several do (such a call cannot be
+    /// attributed, so it escapes everything).
+    pub imported: HashMap<String, Option<String>>,
+    /// Names the program declares: functions, struct and model
+    /// constructors. A call to one of them is not a call to the builtin of
+    /// that name, whether or not its body is analysed. A constructor keeps
+    /// its arguments, and so may a function reached through `import *` from
+    /// a module whose bodies this compile does not have.
+    pub declared: HashSet<String>,
+}
+
+/// The analysis key of free function `name` declared by imported `module`.
+/// Never contains `::`, which marks a model method.
+pub fn imported_key(module: &str, name: &str) -> String {
+    format!("{name}@{module}")
+}
+
+impl Modules {
+    /// Where a call to `name`, written in the body keyed `from`, goes:
+    /// `Some(key)` for an analysed body, `None` for a builtin or an unknown
+    /// callee. The second value says whether `name` may be a builtin — false
+    /// when some imported module declares it, since then the call may go to
+    /// that function instead.
+    fn resolve_call(
+        &self,
+        defs: &HashMap<String, FnDef>,
+        from: &str,
+        name: &str,
+    ) -> (Option<String>, bool) {
+        match self.module_of.get(from) {
+            // Written in the module being compiled: its own functions are
+            // declared last and win, then the imported ones by bare name.
+            None => {
+                if defs.contains_key(name) {
+                    return (Some(name.to_string()), false);
+                }
+                match self.imported.get(name) {
+                    Some(Some(key)) => (Some(key.clone()), false),
+                    Some(None) => (None, false),
+                    None => (None, !self.declared.contains(name)),
+                }
+            }
+            // Written in an imported module: only that module's own functions
+            // are certain to be the ones it calls. A name another imported
+            // module declares might or might not be visible there, so it is
+            // unknown.
+            Some(module) => {
+                if let Some(key) = self.declares.get(module).and_then(|d| d.get(name)) {
+                    return (Some(key.clone()), false);
+                }
+                (
+                    None,
+                    !self.imported.contains_key(name) && !self.declared.contains(name),
+                )
+            }
+        }
+    }
+}
+
 /// Escape facts for every function and model method with a visible body.
 ///
-/// Method keys are `"Model::method"`; free-function keys are the bare name.
+/// Method keys are `"Model::method"`; free-function keys are the bare name,
+/// or [`imported_key`] for a function of an imported module.
 #[derive(Debug, Clone, Default)]
 pub struct EscapeAnalysis {
     infos: HashMap<String, EscapeInfo>,
@@ -264,6 +344,18 @@ impl EscapeAnalysis {
     where
         R: Fn(Symbol) -> String,
     {
+        Self::analyze_in_modules(defs, &Modules::default(), resolve)
+    }
+
+    /// [`Self::analyze`] over bodies from several modules; see [`Modules`].
+    pub fn analyze_in_modules<R>(
+        defs: &HashMap<String, FnDef>,
+        modules: &Modules,
+        resolve: &R,
+    ) -> Self
+    where
+        R: Fn(Symbol) -> String,
+    {
         if std::env::var("NSL_NO_ESCAPE_ANALYSIS").as_deref() == Ok("1") {
             return Self::disabled();
         }
@@ -293,6 +385,9 @@ impl EscapeAnalysis {
                     resolve,
                     defs,
                     infos: &infos,
+                    modules,
+                    key: key.as_str(),
+                    bound: bound_names(&def.body),
                     params: def
                         .params
                         .iter()
@@ -347,11 +442,58 @@ impl EscapeAnalysis {
             }
         }
 
+        // The module being compiled calls an imported function by its bare
+        // name. Its own functions keep theirs.
+        for (name, key) in &modules.imported {
+            if let Some(key) = key
+                && !defs.contains_key(name)
+                && let Some(info) = infos.get(key).cloned()
+            {
+                infos.insert(name.clone(), info);
+            }
+        }
+
         Self {
             infos,
             enabled: true,
         }
     }
+}
+
+/// What a builtin that keeps none of its arguments does with them.
+#[derive(PartialEq)]
+enum BuiltinEffect {
+    /// Reads them; the result is unrelated to every one of them.
+    Reads,
+    /// May hand an argument straight back, so the result aliases it.
+    MayReturnArgument,
+}
+
+/// `None` for a name whose arguments it may keep (or that is not listed).
+fn builtin_effect(name: &str) -> Option<BuiltinEffect> {
+    match name {
+        // `contiguous` and `unsqueeze` hold a count on their source; `str` of
+        // a string and `int` of a tensor are their argument itself.
+        "contiguous" | "unsqueeze" | "int" | "float" | "str" | "bool" => {
+            Some(BuiltinEffect::MayReturnArgument)
+        }
+        "print" | "len" => Some(BuiltinEffect::Reads),
+        _ if crate::expr::builtin_returns_owned_ref(name) => Some(BuiltinEffect::Reads),
+        _ => None,
+    }
+}
+
+/// Every name a pattern inside `body` binds.
+fn bound_names(body: &Block) -> HashSet<Symbol> {
+    struct Bound(HashSet<Symbol>);
+    impl Visitor for Bound {
+        fn visit_pattern(&mut self, pattern: &Pattern) {
+            crate::dict_lifetime::collect_pattern_syms(pattern, &mut self.0);
+        }
+    }
+    let mut bound = Bound(HashSet::new());
+    walk_block(&mut bound, body);
+    bound.0
 }
 
 /// Which parameters a value may alias. Empty = aliases nothing (a fresh value).
@@ -361,6 +503,13 @@ struct Walker<'a, R: Fn(Symbol) -> String> {
     resolve: &'a R,
     defs: &'a HashMap<String, FnDef>,
     infos: &'a HashMap<String, EscapeInfo>,
+    modules: &'a Modules,
+    /// The key of the body being walked.
+    key: &'a str,
+    /// Every name a pattern in the walked body binds (locals, loop and match
+    /// variables): a call to one of them is a call to that value, not to a
+    /// builtin of the same name.
+    bound: HashSet<Symbol>,
     /// Parameter symbol -> declared index.
     params: HashMap<Symbol, usize>,
     /// Local symbol -> the parameters it may alias.
@@ -762,9 +911,20 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
     fn taint_of_call(&mut self, callee: &Expr, args: &[nsl_ast::expr::Arg]) -> Taint {
         // Resolve the callee to an analysis key and, for method calls, to the
         // receiver expression.
+        // For a plain call, `called` is the name as written and `key` the body
+        // it reaches, if analysed; `maybe_builtin` is false when an imported
+        // function of that name could be the callee.
+        let mut called: Option<String> = None;
+        let mut maybe_builtin = false;
         let (key, method_name, receiver): (Option<String>, Option<String>, Option<&Expr>) =
             match &callee.kind {
-                ExprKind::Ident(sym) => (Some((self.resolve)(*sym)), None, None),
+                ExprKind::Ident(sym) => {
+                    let name = (self.resolve)(*sym);
+                    let (key, builtin) = self.modules.resolve_call(self.defs, self.key, &name);
+                    maybe_builtin = builtin;
+                    called = Some(name);
+                    (key, None, None)
+                }
                 ExprKind::MemberAccess { object, member } => {
                     let m = (self.resolve)(*member);
                     // A method call's key needs the receiver's model type,
@@ -793,9 +953,33 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
 
         let name_for_blacklist = method_name
             .clone()
-            .or_else(|| key.clone())
+            .or_else(|| called.clone())
             .unwrap_or_default();
         let is_retaining = RETAINING_BUILTINS.contains(&name_for_blacklist.as_str());
+
+        // Some builtins only read their arguments, so none of them escapes
+        // through the call. Without this, `fn l(p): return mean(p)` made `p`
+        // escape, and every caller stranded the tensor it passed — one per
+        // training step for a loss written that way. The name must not be a
+        // function anywhere in reach (that one is the callee) or a parameter
+        // or local of the walked body (a lambda bound to `exp` is a call to
+        // the lambda, not the builtin).
+        if let ExprKind::Ident(sym) = &callee.kind
+            && maybe_builtin
+            && !is_retaining
+            && !self.params.contains_key(sym)
+            && !self.bound.contains(sym)
+            && let Some(effect) = called.as_deref().and_then(builtin_effect)
+        {
+            let mut result = Taint::new();
+            for a in args {
+                let t = self.taint_of(&a.value);
+                if effect == BuiltinEffect::MayReturnArgument {
+                    result.extend(t);
+                }
+            }
+            return result;
+        }
 
         // Decide each argument. Argument indices exclude a method receiver,
         // which the parser DOES materialise as `params[0]` named "self", so
@@ -994,14 +1178,60 @@ mod tests {
     /// keying scheme `analyze` expects, then run the analysis.
     fn analyze_src(src: &str) -> EscapeAnalysis {
         let mut interner = Interner::new();
-        let (tokens, lex_diags) = nsl_lexer::tokenize(src, nsl_errors::FileId(0), &mut interner);
+        let defs = parse_defs(src, &mut interner);
+        let resolve = |sym: Symbol| {
+            interner.resolve(sym.0).unwrap_or("<unknown>").to_string()
+        };
+        EscapeAnalysis::analyze(&defs, &resolve)
+    }
+
+    /// `main` compiled with the imported modules `deps`, keyed as
+    /// `build_escape_analysis` keys them.
+    fn analyze_with_imports(main: &str, deps: &[(&str, &str)]) -> EscapeAnalysis {
+        analyze_declaring(main, deps, &[])
+    }
+
+    /// [`analyze_with_imports`] in a program that also declares `declared`
+    /// without the analysis having their bodies.
+    fn analyze_declaring(main: &str, deps: &[(&str, &str)], declared: &[&str]) -> EscapeAnalysis {
+        let mut interner = Interner::new();
+        let mut defs = parse_defs(main, &mut interner);
+        let mut modules = Modules {
+            declared: declared.iter().map(|n| n.to_string()).collect(),
+            ..Modules::default()
+        };
+        for (module, src) in deps {
+            for (name, def) in parse_defs(src, &mut interner) {
+                let key = imported_key(module, &name);
+                modules
+                    .declares
+                    .entry(module.to_string())
+                    .or_default()
+                    .insert(name.clone(), key.clone());
+                modules.module_of.insert(key.clone(), module.to_string());
+                modules
+                    .imported
+                    .entry(name)
+                    .and_modify(|k| *k = None)
+                    .or_insert(Some(key.clone()));
+                defs.insert(key, def);
+            }
+        }
+        let resolve = |sym: Symbol| {
+            interner.resolve(sym.0).unwrap_or("<unknown>").to_string()
+        };
+        EscapeAnalysis::analyze_in_modules(&defs, &modules, &resolve)
+    }
+
+    fn parse_defs(src: &str, interner: &mut Interner) -> HashMap<String, FnDef> {
+        let (tokens, lex_diags) = nsl_lexer::tokenize(src, nsl_errors::FileId(0), interner);
         assert!(
             !lex_diags
                 .iter()
                 .any(|d| matches!(d.level, nsl_errors::Level::Error)),
             "lex errors: {lex_diags:?}"
         );
-        let parsed = nsl_parser::parse(&tokens, &mut interner);
+        let parsed = nsl_parser::parse(&tokens, interner);
         assert!(
             !parsed
                 .diagnostics
@@ -1030,10 +1260,92 @@ mod tests {
                 _ => {}
             }
         }
-        let resolve = |sym: Symbol| {
-            interner.resolve(sym.0).unwrap_or("<unknown>").to_string()
-        };
-        EscapeAnalysis::analyze(&defs, &resolve)
+        defs
+    }
+
+    #[test]
+    fn a_builtin_that_reads_its_argument_does_not_keep_it() {
+        let a = analyze_src(
+            "fn l(p: Tensor) -> Tensor:\n    return mean(p)\nfn show(p: Tensor):\n    print(p)\n",
+        );
+        assert!(a.param_is_captive("l", 0));
+        assert!(a.param_is_captive("show", 0));
+    }
+
+    #[test]
+    fn a_builtin_that_can_hand_its_argument_back_keeps_the_alias() {
+        for body in ["contiguous(p)", "unsqueeze(p, 0)", "str(p)", "int(p)"] {
+            let a = analyze_src(&format!("fn f(p: Tensor) -> Tensor:\n    return {body}\n"));
+            assert!(!a.param_is_captive("f", 0), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_not_that_builtin_still_keeps_its_argument() {
+        // A parameter, a loop variable and a user function named like one.
+        let a = analyze_src("fn f(mean, p: Tensor):\n    let r = mean(p)\n");
+        assert!(!a.param_is_captive("f", 1));
+        let a = analyze_src("fn f(fns, p: Tensor):\n    for mean in fns:\n        mean(p)\n");
+        assert!(!a.param_is_captive("f", 1));
+        let a = analyze_src(
+            "fn mean(t: Tensor) -> Tensor:\n    return t\nfn f(p: Tensor) -> Tensor:\n    return mean(p)\n",
+        );
+        assert!(!a.param_is_captive("f", 0));
+    }
+
+    #[test]
+    fn an_imported_function_is_judged_by_its_body() {
+        let a = analyze_with_imports(
+            "fn step(p: Tensor, y: Tensor) -> Tensor:\n    return loss(p, y)\n",
+            &[(
+                "lib",
+                "fn loss(p: Tensor, y: Tensor) -> Tensor:\n    return mean(diff(p, y))\nfn diff(a: Tensor, b: Tensor) -> Tensor:\n    return a - b\nfn same(t: Tensor) -> Tensor:\n    return t\n",
+            )],
+        );
+        assert!(a.param_is_captive("loss", 0));
+        assert!(a.param_is_captive("loss", 1));
+        assert!(a.param_is_captive("step", 0));
+        assert!(!a.param_is_captive("same", 0));
+    }
+
+    #[test]
+    fn a_name_two_imported_modules_declare_keeps_its_arguments() {
+        let a = analyze_with_imports(
+            "fn f(p: Tensor):\n    g(p)\n",
+            &[
+                ("a", "fn g(t: Tensor):\n    print(t)\n"),
+                ("b", "fn g(t: Tensor):\n    print(t)\n"),
+            ],
+        );
+        assert!(!a.param_is_captive("g", 0));
+        assert!(!a.param_is_captive("f", 0));
+    }
+
+    #[test]
+    fn a_declared_name_is_not_the_builtin_of_that_name() {
+        // A struct or model constructor keeps its arguments, and so may a
+        // function this compile only knows by name.
+        let src = "fn keep(p: Tensor) -> Tensor:\n    return mean(p)\n";
+        assert!(analyze_src(src).param_is_captive("keep", 0));
+        assert!(!analyze_declaring(src, &[], &["mean"]).param_is_captive("keep", 0));
+        // Written inside an imported module too.
+        let a = analyze_declaring("", &[("lib", src)], &["mean"]);
+        assert!(!a.param_is_captive("keep", 0));
+    }
+
+    #[test]
+    fn a_call_inside_an_imported_module_reaches_its_own_function() {
+        // `lib`'s `keep` returns its argument; the module being compiled has
+        // an unrelated `keep` that only reads it.
+        let a = analyze_with_imports(
+            "fn keep(t: Tensor):\n    print(t)\n",
+            &[(
+                "lib",
+                "fn keep(t: Tensor) -> Tensor:\n    return t\nfn use(t: Tensor) -> Tensor:\n    return keep(t)\n",
+            )],
+        );
+        assert!(a.param_is_captive("keep", 0));
+        assert!(!a.param_is_captive("use", 0));
     }
 
     /// The load-bearing indexing fact: the parser materialises `self` as an

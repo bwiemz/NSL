@@ -60,9 +60,52 @@ impl Compiler<'_> {
         collect_fn_defs(self, stmts, &mut defs);
         self.build_stored_refs(stmts, &defs);
 
+        // The free functions of the imported modules (the standard library
+        // included). Without their bodies every argument passed to one
+        // escaped, so `mse_loss(m.forward(x), y)` stranded the forward
+        // output on every training step.
+        let imported = &self.compile_options.imported_model.functions;
+        let mut modules = crate::escape::Modules::default();
+        // Everything a call can reach by name besides a builtin. The function
+        // table holds this module's functions, the constructors and the
+        // imported functions; the layouts and the imported modules add what
+        // is only reached from inside an imported body.
+        modules.declared.extend(self.registry.functions.keys().cloned());
+        modules.declared.extend(self.types.struct_layouts.keys().cloned());
+        modules.declared.extend(imported.declared_names.iter().cloned());
+        for (module, fns) in &imported.by_module {
+            let declares = modules.declares.entry(module.clone()).or_default();
+            for (name, def) in fns {
+                let key = crate::escape::imported_key(module, name);
+                declares.insert(name.clone(), key.clone());
+                modules.module_of.insert(key.clone(), module.clone());
+                modules
+                    .imported
+                    .entry(name.clone())
+                    .and_modify(|k| *k = None)
+                    .or_insert(Some(key.clone()));
+                defs.insert(key, def.clone());
+            }
+        }
+
+        // A model declared in this module is walked here; an imported one in
+        // the module that declares it.
+        let local_models: std::collections::HashSet<String> = stmts
+            .iter()
+            .filter_map(model_def_from_stmt)
+            .map(|md| self.resolve_sym(md.name).to_string())
+            .collect();
         for (model, methods) in &self.models.model_method_bodies {
+            let module = imported
+                .model_modules
+                .get(model)
+                .filter(|_| !local_models.contains(model));
             for (method, def) in methods {
-                defs.insert(crate::escape::method_key(model, method), def.clone());
+                let key = crate::escape::method_key(model, method);
+                if let Some(module) = module {
+                    modules.module_of.insert(key.clone(), module.clone());
+                }
+                defs.insert(key, def.clone());
             }
         }
 
@@ -70,7 +113,7 @@ impl Compiler<'_> {
         let resolve = |sym: nsl_ast::Symbol| {
             interner.resolve(sym.0).unwrap_or("<unknown>").to_string()
         };
-        self.escape = crate::escape::EscapeAnalysis::analyze(&defs, &resolve);
+        self.escape = crate::escape::EscapeAnalysis::analyze_in_modules(&defs, &modules, &resolve);
 
         if std::env::var("NSL_DEBUG_ESCAPE").as_deref() == Ok("1") {
             nsl_log::nsl_log!(INFO, "escape", "[escape] analysed {} functions/methods", self.escape.len());

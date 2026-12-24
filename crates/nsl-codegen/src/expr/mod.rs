@@ -20,6 +20,150 @@ use nsl_ast::expr::{Expr, ExprKind};
 use nsl_ast::operator::UnaryOp;
 use nsl_semantic::types::Type;
 
+/// Free-function builtins whose result is always an owning reference: a fresh
+/// tensor, or a view that holds its own count on its source. None of them
+/// keeps its arguments. A missing entry costs a leak; a wrong one, a
+/// use-after-free.
+pub(crate) fn builtin_returns_owned_ref(name: &str) -> bool {
+    matches!(
+        name,
+        "exp"
+            | "log"
+            | "sqrt"
+            | "abs"
+            | "sign"
+            | "neg"
+            | "zeros"
+            | "ones"
+            | "full"
+            | "rand"
+            | "randn"
+            | "arange"
+            | "zeros_like"
+            | "relu"
+            | "gelu"
+            | "silu"
+            | "sigmoid"
+            | "tensor_sin"
+            | "tensor_cos"
+            | "rotate_half"
+            | "rope"
+            | "tanh"
+            | "softmax"
+            | "log_softmax"
+            | "mean"
+            | "sum"
+            // The attention family always finishes on a fresh
+            // `nsl_tensor_matmul(attn_weights, v)` (or the fused
+            // flash kernel's fresh output), so the result is an
+            // owning ref. Their absence here made
+            // `return scaled_dot_product_attention(...)` take
+            // the Unknown-ownership arm in stmt.rs's Return
+            // handler, which RETAINS — double-owning the result
+            // so the caller's single free left one reference
+            // behind. That stranded one attention output per
+            // call (caught by fn_lifetime_leak_gate).
+            //
+            // NOTE: this allowlist is hand-maintained and drifts
+            // silently — a missing fresh-result builtin costs a
+            // leak, never a crash, so nothing fails loudly. New
+            // fresh-result builtins belong here.
+            | "scaled_dot_product_attention"
+            | "scaled_dot_product_attention_masked"
+            | "scaled_dot_product_attention_packed"
+            // The free-function forms of the shape/view and
+            // materialise family (roadmap item 1 residual,
+            // 2026-07-28). Each entry verified against its
+            // runtime implementation, because a wrong entry
+            // here is a use-after-free rather than a leak:
+            // - contiguous → nsl_tensor_contiguous: fresh
+            //   tensor, or the receiver AFTER
+            //   refcount.fetch_add(1) when already contiguous
+            //   — a counted reference either way.
+            // - unsqueeze → nsl_tensor_unsqueeze: view via
+            //   new_view_i64 (fresh handle + root refcount
+            //   bump).
+            // - tensor_slice → nsl_tensor_slice: fresh output
+            //   on both the CPU (publish) and GPU
+            //   (gpu_slice_f32_with_shape / device-roundtrip)
+            //   paths. NOTE the spelling: the free-function
+            //   form is `tensor_slice(t, d, s, e)`
+            //   (expr/calls.rs early return; builtins.rs) —
+            //   there is no free function named `slice`, and
+            //   a `"slice"` entry here is dead (review
+            //   finding on 734c548e).
+            // - stack/tensor_cat → nsl_tensor_{stack,cat}:
+            //   fresh output, CPU and GPU paths.
+            // - cumsum → nsl_tensor_cumsum, argmax →
+            //   nsl_tensor_argmax: fresh via
+            //   create_tensor_with_shape_rs*.
+            // - causal_mask → nsl_tensor_causal_mask: fresh
+            //   via publish.
+            // Measured before this entry: the method chain
+            // `x.transpose(0,1).contiguous().sum()` retained
+            // 1 block/call while the free-function spelling
+            // `contiguous(x.transpose(0,1)).sum()` retained 2
+            // — same runtime call, different books.
+            | "contiguous"
+            | "unsqueeze"
+            | "tensor_slice"
+            | "stack"
+            | "tensor_cat"
+            | "cumsum"
+            | "argmax"
+            | "causal_mask"
+            // The stdlib RETURN-position builtins (Coder-50M
+            // TransformerBlock residual, 2026-07-28). A
+            // compiled fn's Return arm retains any result it
+            // cannot prove owning, so `return rmsnorm(...)` /
+            // `return dropout(...)` double-owned their fresh
+            // outputs: the caller's single free left rc=1 and
+            // the block stranded — 4 blocks per TB call (two
+            // RMSNorm outputs + two eval-dropout clones), 32
+            // of Coder-50M's +33 blocks/forward. Same class
+            // as the scaled_dot_product_attention entry
+            // above. Per-runtime verification:
+            // - rmsnorm → nsl_tensor_rmsnorm: fresh via
+            //   gpu_rmsnorm_f32 / publish on CPU; frees its
+            //   own contiguous/device temps.
+            // - dropout → nsl_tensor_dropout: eval/p==0
+            //   returns nsl_tensor_clone, which ALWAYS
+            //   allocates ("clone always allocates to
+            //   maintain memory accounting invariants");
+            //   training paths are fresh kernel outputs. The
+            //   codegen-level `.clone()` FBIP elision does
+            //   not apply — this free-function form always
+            //   reaches the runtime FFI.
+            // - layernorm/bias_add/embedding_lookup →
+            //   publish-fresh on every path; gather → fresh
+            //   on GPU and CPU (create_tensor_with_shape).
+            | "rmsnorm"
+            | "dropout"
+            | "layernorm"
+            | "bias_add"
+            | "gather"
+            | "embedding_lookup"
+            // The remaining sampling family (device-blind
+            // sampling fix, 2026-07-28). `return
+            // multinomial(x, 1)` / `return lt_scalar(x, p)`
+            // took the Unknown arm and double-owned — 1
+            // strand per call each (sampling_device_gate).
+            // Per-runtime verification:
+            // - lt_scalar → nsl_tensor_lt_scalar: fresh via
+            //   create_tensor_with_shape_rs_dtype; the GPU
+            //   arm returns the fresh upload from
+            //   redirect_gpu_input_to_host.
+            // - multinomial → nsl_tensor_multinomial: fresh
+            //   via create_tensor_with_shape_rs; GPU arm as
+            //   above.
+            // `topk` is deliberately ABSENT: it returns a
+            // DICT handle, not a tensor — listing it would
+            // hand the dict to nsl_tensor_free.
+            | "lt_scalar"
+            | "multinomial"
+    )
+}
+
 /// Whether a tensor method's result is an OWNING reference the caller must
 /// release.
 ///
@@ -531,144 +675,7 @@ impl Compiler<'_> {
             // statement ownership paths.
             ExprKind::Call { callee, .. } => {
                 if let ExprKind::Ident(sym) = &callee.kind {
-                    let name = self.resolve_sym(*sym);
-                    return matches!(
-                        name,
-                        "exp"
-                            | "log"
-                            | "sqrt"
-                            | "abs"
-                            | "sign"
-                            | "neg"
-                            | "zeros"
-                            | "ones"
-                            | "full"
-                            | "rand"
-                            | "randn"
-                            | "arange"
-                            | "zeros_like"
-                            | "relu"
-                            | "gelu"
-                            | "silu"
-                            | "sigmoid"
-                            | "tensor_sin"
-                            | "tensor_cos"
-                            | "rotate_half"
-                            | "rope"
-                            | "tanh"
-                            | "softmax"
-                            | "log_softmax"
-                            | "mean"
-                            | "sum"
-                            // The attention family always finishes on a fresh
-                            // `nsl_tensor_matmul(attn_weights, v)` (or the fused
-                            // flash kernel's fresh output), so the result is an
-                            // owning ref. Their absence here made
-                            // `return scaled_dot_product_attention(...)` take
-                            // the Unknown-ownership arm in stmt.rs's Return
-                            // handler, which RETAINS — double-owning the result
-                            // so the caller's single free left one reference
-                            // behind. That stranded one attention output per
-                            // call (caught by fn_lifetime_leak_gate).
-                            //
-                            // NOTE: this allowlist is hand-maintained and drifts
-                            // silently — a missing fresh-result builtin costs a
-                            // leak, never a crash, so nothing fails loudly. New
-                            // fresh-result builtins belong here.
-                            | "scaled_dot_product_attention"
-                            | "scaled_dot_product_attention_masked"
-                            | "scaled_dot_product_attention_packed"
-                            // The free-function forms of the shape/view and
-                            // materialise family (roadmap item 1 residual,
-                            // 2026-07-28). Each entry verified against its
-                            // runtime implementation, because a wrong entry
-                            // here is a use-after-free rather than a leak:
-                            // - contiguous → nsl_tensor_contiguous: fresh
-                            //   tensor, or the receiver AFTER
-                            //   refcount.fetch_add(1) when already contiguous
-                            //   — a counted reference either way.
-                            // - unsqueeze → nsl_tensor_unsqueeze: view via
-                            //   new_view_i64 (fresh handle + root refcount
-                            //   bump).
-                            // - tensor_slice → nsl_tensor_slice: fresh output
-                            //   on both the CPU (publish) and GPU
-                            //   (gpu_slice_f32_with_shape / device-roundtrip)
-                            //   paths. NOTE the spelling: the free-function
-                            //   form is `tensor_slice(t, d, s, e)`
-                            //   (expr/calls.rs early return; builtins.rs) —
-                            //   there is no free function named `slice`, and
-                            //   a `"slice"` entry here is dead (review
-                            //   finding on 734c548e).
-                            // - stack/tensor_cat → nsl_tensor_{stack,cat}:
-                            //   fresh output, CPU and GPU paths.
-                            // - cumsum → nsl_tensor_cumsum, argmax →
-                            //   nsl_tensor_argmax: fresh via
-                            //   create_tensor_with_shape_rs*.
-                            // - causal_mask → nsl_tensor_causal_mask: fresh
-                            //   via publish.
-                            // Measured before this entry: the method chain
-                            // `x.transpose(0,1).contiguous().sum()` retained
-                            // 1 block/call while the free-function spelling
-                            // `contiguous(x.transpose(0,1)).sum()` retained 2
-                            // — same runtime call, different books.
-                            | "contiguous"
-                            | "unsqueeze"
-                            | "tensor_slice"
-                            | "stack"
-                            | "tensor_cat"
-                            | "cumsum"
-                            | "argmax"
-                            | "causal_mask"
-                            // The stdlib RETURN-position builtins (Coder-50M
-                            // TransformerBlock residual, 2026-07-28). A
-                            // compiled fn's Return arm retains any result it
-                            // cannot prove owning, so `return rmsnorm(...)` /
-                            // `return dropout(...)` double-owned their fresh
-                            // outputs: the caller's single free left rc=1 and
-                            // the block stranded — 4 blocks per TB call (two
-                            // RMSNorm outputs + two eval-dropout clones), 32
-                            // of Coder-50M's +33 blocks/forward. Same class
-                            // as the scaled_dot_product_attention entry
-                            // above. Per-runtime verification:
-                            // - rmsnorm → nsl_tensor_rmsnorm: fresh via
-                            //   gpu_rmsnorm_f32 / publish on CPU; frees its
-                            //   own contiguous/device temps.
-                            // - dropout → nsl_tensor_dropout: eval/p==0
-                            //   returns nsl_tensor_clone, which ALWAYS
-                            //   allocates ("clone always allocates to
-                            //   maintain memory accounting invariants");
-                            //   training paths are fresh kernel outputs. The
-                            //   codegen-level `.clone()` FBIP elision does
-                            //   not apply — this free-function form always
-                            //   reaches the runtime FFI.
-                            // - layernorm/bias_add/embedding_lookup →
-                            //   publish-fresh on every path; gather → fresh
-                            //   on GPU and CPU (create_tensor_with_shape).
-                            | "rmsnorm"
-                            | "dropout"
-                            | "layernorm"
-                            | "bias_add"
-                            | "gather"
-                            | "embedding_lookup"
-                            // The remaining sampling family (device-blind
-                            // sampling fix, 2026-07-28). `return
-                            // multinomial(x, 1)` / `return lt_scalar(x, p)`
-                            // took the Unknown arm and double-owned — 1
-                            // strand per call each (sampling_device_gate).
-                            // Per-runtime verification:
-                            // - lt_scalar → nsl_tensor_lt_scalar: fresh via
-                            //   create_tensor_with_shape_rs_dtype; the GPU
-                            //   arm returns the fresh upload from
-                            //   redirect_gpu_input_to_host.
-                            // - multinomial → nsl_tensor_multinomial: fresh
-                            //   via create_tensor_with_shape_rs; GPU arm as
-                            //   above.
-                            // `topk` is deliberately ABSENT: it returns a
-                            // DICT handle, not a tensor — listing it would
-                            // hand the dict to nsl_tensor_free.
-                            | "lt_scalar"
-                            | "multinomial"
-                    );
+                    return builtin_returns_owned_ref(self.resolve_sym(*sym));
                 }
                 // Method-form calls. `y.sum()` parses as Call with a
                 // MemberAccess callee — the Ident arm above never matched it,

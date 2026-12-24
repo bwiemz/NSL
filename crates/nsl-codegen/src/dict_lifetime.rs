@@ -222,7 +222,7 @@ impl Visitor for DictLocalScan<'_> {
     }
 }
 
-fn collect_pattern_syms(pattern: &nsl_ast::pattern::Pattern, out: &mut HashSet<Symbol>) {
+pub(crate) fn collect_pattern_syms(pattern: &nsl_ast::pattern::Pattern, out: &mut HashSet<Symbol>) {
     match &pattern.kind {
         PatternKind::Ident(s) | PatternKind::Rest(Some(s)) => {
             out.insert(*s);

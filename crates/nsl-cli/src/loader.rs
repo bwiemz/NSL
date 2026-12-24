@@ -102,6 +102,20 @@ impl ModuleGraph {
             let stdlib = resolver::is_stdlib(path);
             let own = out.by_module.entry(module.clone()).or_default();
             for stmt in &self.modules[path].ast.stmts {
+                let declared = match &stmt.kind {
+                    StmtKind::Decorated { stmt: inner, .. } => &inner.kind,
+                    kind => kind,
+                };
+                let declared = match declared {
+                    StmtKind::FnDef(def) => Some(def.name),
+                    StmtKind::StructDef(def) => Some(def.name),
+                    StmtKind::ModelDef(def) => Some(def.name),
+                    _ => None,
+                };
+                if let Some(name) = declared {
+                    let name = interner.resolve(name.0).unwrap_or("<unknown>");
+                    out.declared_names.insert(name.to_string());
+                }
                 match &stmt.kind {
                     StmtKind::FnDef(fn_def) => {
                         let name = interner.resolve(fn_def.name.0).unwrap_or("<unknown>").to_string();

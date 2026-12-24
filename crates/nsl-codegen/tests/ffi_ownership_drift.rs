@@ -2,7 +2,7 @@
 //! (2026-07-29). The recurring bug class of the ownership campaign was
 //! silent divergence between:
 //!
-//!   1. the owning-ref Ident ALLOWLIST (`expr_result_is_owned_temporary`,
+//!   1. the owning-ref Ident ALLOWLIST (`builtin_returns_owned_ref`,
 //!      nsl-codegen/src/expr/mod.rs) — three separate leak cycles came
 //!      from names missing here (`scaled_dot_product_attention`, then
 //!      `rmsnorm`/`dropout`, then `lt_scalar`/`multinomial`), and one
@@ -133,15 +133,16 @@ fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// Extract the Ident-allowlist names from the `return matches!(` block in
-/// expr/mod.rs. Comment lines are skipped BEFORE quote extraction — the
+/// Extract the Ident-allowlist names from the `matches!(` block of
+/// `builtin_returns_owned_ref` in expr/mod.rs. Comment lines are skipped BEFORE quote extraction — the
 /// block's comments quote names (`a "slice" entry here is dead`) that
 /// must not count.
 fn parse_allowlist() -> BTreeSet<String> {
     let src = std::fs::read_to_string(manifest_dir().join("src/expr/mod.rs"))
         .expect("read expr/mod.rs");
     let start = src
-        .find("return matches!(")
+        .find("fn builtin_returns_owned_ref")
+        .and_then(|at| src[at..].find("matches!(").map(|o| at + o))
         .expect("allowlist matches! block not found — if it moved, update this gate");
     let block = &src[start..];
     let mut names = BTreeSet::new();
@@ -150,7 +151,7 @@ fn parse_allowlist() -> BTreeSet<String> {
     // a naive find(");") mistakes for the end.
     for line in block.lines() {
         let t = line.trim();
-        if t == ");" {
+        if t == ");" || t == ")" {
             break;
         }
         if t.starts_with("//") {

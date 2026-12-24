@@ -192,12 +192,15 @@ impl Compiler<'_> {
             return self.compile_string_literal(builder, "");
         }
 
-        let concat_id = self.registry.runtime_fns["nsl_str_concat"].0;
-        let mut result: Option<Value> = None;
+        // Each piece and each partial result is freed as soon as the next
+        // concatenation has copied it, when nothing else can hold it: a
+        // number's text, a nested f-string. A string the program already
+        // holds, and the literal pieces, are left alone.
+        let mut result: Option<(Value, bool)> = None;
 
         for part in parts {
-            let part_str = match part {
-                FStringPart::Text(s) => self.compile_string_literal(builder, s)?,
+            let (part_str, part_fresh) = match part {
+                FStringPart::Text(s) => (self.compile_string_literal(builder, s)?, false),
                 FStringPart::Expr(expr) => {
                     // Nested, so an owning result (`f"{t.sum()}"`) is freed
                     // at the end of the statement, as `print` does.
@@ -206,26 +209,73 @@ impl Compiler<'_> {
                     // An expression the checker could not type but the
                     // emission can (the fresh result of a tensor-returning
                     // call): the same rescue `print` makes.
-                    if expr_type.is_indeterminate()
+                    let text = if expr_type.is_indeterminate()
                         && self.expr_result_is_owned_tensor(builder, state, expr, val)
                     {
                         self.compile_call_by_name(builder, "nsl_tensor_to_str", &[val])?
                     } else {
                         self.value_to_string(builder, val, &expr_type)?
-                    }
+                    };
+                    (text, text != val || self.string_expr_is_fresh(state, expr))
                 }
             };
 
             result = Some(match result {
-                None => part_str,
-                Some(prev) => {
-                    let concat_ref = self.module.declare_func_in_func(concat_id, builder.func);
-                    let call = builder.ins().call(concat_ref, &[prev, part_str]);
-                    builder.inst_results(call)[0]
+                None => (part_str, part_fresh),
+                Some((prev, prev_fresh)) => {
+                    let joined =
+                        self.compile_call_by_name(builder, "nsl_str_concat", &[prev, part_str])?;
+                    self.free_string_if(builder, prev, prev_fresh)?;
+                    self.free_string_if(builder, part_str, part_fresh)?;
+                    (joined, true)
                 }
             });
         }
-        Ok(result.unwrap())
+        Ok(result.expect("parts is not empty").0)
+    }
+
+    /// True when `expr` always evaluates to a new string that nothing but
+    /// its consumer can reach: a concatenation, an f-string that builds one,
+    /// or `str()` of something that is not a string already. A consumer that
+    /// only reads it (a further concatenation, `print`) frees it afterwards.
+    pub(crate) fn string_expr_is_fresh(&self, state: &FuncState, expr: &Expr) -> bool {
+        // Converting a value that is not a string makes a new one; a string
+        // is passed through as it is.
+        let converted = |value: &Expr| {
+            *self.node_type(value.id).strip_borrow() != Type::Str
+                || self.string_expr_is_fresh(state, value)
+        };
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.string_expr_is_fresh(state, inner),
+            ExprKind::FString(parts) => match parts.as_slice() {
+                [FStringPart::Expr(value)] => converted(value),
+                _ => parts.len() >= 2,
+            },
+            ExprKind::BinaryOp { left, op: nsl_ast::operator::BinOp::Add, right } => {
+                self.node_type(left.id) == &Type::Str || self.node_type(right.id) == &Type::Str
+            }
+            ExprKind::Call { callee, args } => {
+                // The builtin `str`, not a local or a function of that name.
+                matches!(&callee.kind, ExprKind::Ident(sym)
+                    if self.resolve_sym(*sym) == "str" && !state.variables.contains_key(sym))
+                    && !self.registry.functions.contains_key("str")
+                    && matches!(args.as_slice(), [arg] if converted(&arg.value))
+            }
+            _ => false,
+        }
+    }
+
+    /// Free `text` when `fresh` says this expression alone owns it.
+    pub(crate) fn free_string_if(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        text: Value,
+        fresh: bool,
+    ) -> Result<(), CodegenError> {
+        if fresh {
+            self.compile_call_by_name(builder, "nsl_string_free", &[text])?;
+        }
+        Ok(())
     }
 
     pub(crate) fn value_to_string(

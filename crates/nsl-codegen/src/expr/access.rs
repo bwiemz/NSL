@@ -557,7 +557,13 @@ impl Compiler<'_> {
                 "{target_type}() takes exactly 1 argument"
             )));
         }
-        let val = self.compile_expr(builder, state, &args[0].value)?;
+        // `str(x * 2)` copies what it needs, so the temporary is freed with
+        // the statement. The other conversions may return their argument.
+        let val = if target_type == "str" {
+            self.compile_nested_expr(builder, state, &args[0].value)?
+        } else {
+            self.compile_expr(builder, state, &args[0].value)?
+        };
         let src_type = self.node_type(args[0].value.id).clone();
 
         match target_type {

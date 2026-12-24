@@ -120,8 +120,11 @@ pub fn walk_stmt(v: &mut impl Visitor, stmt: &Stmt) {
             }
         }
         StmtKind::For {
-            iterable, body, ..
+            pattern,
+            iterable,
+            body,
         } => {
+            v.visit_pattern(pattern);
             v.visit_expr(iterable);
             v.visit_block(body);
         }
