@@ -500,9 +500,7 @@ impl Compiler<'_> {
             if args.is_empty() {
                 return Err(CodegenError::new("assert() requires at least 1 argument"));
             }
-            let cond_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let cond_type = self.node_type(args[0].value.id).clone();
-            let cond_i8 = self.truth(builder, cond_val, &cond_type)?;
+            let cond_i8 = self.compile_condition(builder, state, &args[0].value)?;
             let msg = if args.len() > 1 {
                 self.compile_nested_expr(builder, state, &args[1].value)?
             } else {
@@ -3659,7 +3657,7 @@ impl Compiler<'_> {
             let kept = if func_name == "map" {
                 returned
             } else {
-                let holds = this.truth(builder, returned, &function.ret)?;
+                let holds = this.truth(builder, state, returned, &function.ret)?;
                 let accepted = builder.create_block();
                 builder.ins().brif(holds, accepted, &[], next, &[]);
                 builder.switch_to_block(accepted);

@@ -100,3 +100,39 @@ fn fused_rmsnorm_backward_handles_a_strided_gradient() {
         assert!((f - t).abs() < 1e-5, "fused {fused:?}\n tape {tape:?}");
     }
 }
+
+/// The tape backward reads the upstream gradient without copying it first, so
+/// an arm must follow its strides: here it is a `[2, 3]` view of a `[3, 2]`
+/// gradient.
+#[test]
+fn tape_backward_reads_a_strided_upstream_gradient() {
+    let got = run(
+        "strided_upstream",
+        &["--tape-ad"],
+        "let x = arange(0.0, 6.0).reshape([2, 3]) * 0.1\n\
+         let w = arange(1.0, 7.0).reshape([3, 2])\n\
+         let (l, g) = grad(x):\n\
+         \x20   sum(exp(x).transpose(0, 1) * w)\n\
+         print(g)\n\
+         print(exp(x) * w.transpose(0, 1))\n",
+    );
+    assert_eq!(got.len(), 12, "{got:?}");
+    assert_eq!(got[..6], got[6..], "d/dx sum(exp(x)^T * w) = exp(x) * w^T");
+}
+
+/// A batch of no inputs against one weight: the loss is 0 and so is every
+/// entry of the weight's gradient. The backward read past an empty buffer.
+#[test]
+fn weight_gradient_of_an_empty_batch_is_zero() {
+    let got = run(
+        "empty_batch",
+        &["--tape-ad"],
+        "let x = zeros([0, 3, 4])\n\
+         let w = ones([4, 2])\n\
+         let (l, g) = grad(w):\n\
+         \x20   sum(x @ w)\n\
+         print(l)\n\
+         print(g)\n",
+    );
+    assert_eq!(got, [0.0; 9]);
+}

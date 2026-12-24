@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::memory::checked_alloc;
 use crate::tensor::NslTensor;
@@ -51,19 +52,37 @@ pub const FP8_FORMAT_E5M2: i64 = 1;
 static FP8_SCALES: std::sync::LazyLock<std::sync::Mutex<HashMap<i64, f32>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
+/// The number of entries in `FP8_SCALES`, so that a program with none, which
+/// is every program without FP8, does not take its lock on each tensor free.
+/// Written only while the lock is held. `Relaxed` is enough: a thread can only
+/// ask about a tensor whose pointer it received after the scale was set, and
+/// that hand-over orders the count's store before the load. While the entry
+/// stays, every later count is at least 1.
+static FP8_SCALE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
 /// Register scale for an FP8 tensor.
 pub fn set_fp8_scale(tensor_ptr: i64, scale: f32) {
-    FP8_SCALES.lock().unwrap().insert(tensor_ptr, scale);
+    let mut scales = FP8_SCALES.lock().unwrap();
+    scales.insert(tensor_ptr, scale);
+    FP8_SCALE_COUNT.store(scales.len(), Ordering::Relaxed);
 }
 
 /// Retrieve scale (returns 1.0 if unregistered — safe default).
 pub fn get_fp8_scale(tensor_ptr: i64) -> f32 {
+    if FP8_SCALE_COUNT.load(Ordering::Relaxed) == 0 {
+        return 1.0;
+    }
     *FP8_SCALES.lock().unwrap().get(&tensor_ptr).unwrap_or(&1.0)
 }
 
 /// Remove scale entry (on tensor free).
 pub fn remove_fp8_scale(tensor_ptr: i64) {
-    FP8_SCALES.lock().unwrap().remove(&tensor_ptr);
+    if FP8_SCALE_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut scales = FP8_SCALES.lock().unwrap();
+    scales.remove(&tensor_ptr);
+    FP8_SCALE_COUNT.store(scales.len(), Ordering::Relaxed);
 }
 
 // ---------------------------------------------------------------------------
@@ -394,6 +413,18 @@ mod tests {
         assert_eq!(get_fp8_scale(999), 1.0); // default
         remove_fp8_scale(42);
         assert_eq!(get_fp8_scale(42), 1.0); // removed
+    }
+
+    /// The count that lets a free skip the lock must not drop an entry that is
+    /// still there, whatever else is removed around it.
+    #[test]
+    fn test_scale_survives_other_removals() {
+        set_fp8_scale(4242, 0.25);
+        set_fp8_scale(4242, 0.125); // replaced, not counted twice
+        remove_fp8_scale(4243); // never registered
+        assert_eq!(get_fp8_scale(4242), 0.125);
+        remove_fp8_scale(4242);
+        assert_eq!(get_fp8_scale(4242), 1.0);
     }
 
     #[test]

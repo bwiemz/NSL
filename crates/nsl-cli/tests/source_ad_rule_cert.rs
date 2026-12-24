@@ -600,6 +600,30 @@ fn seeded_dropout_ref(x: &Arr, m: &Arr, p: f64) -> Arr {
 // The certificates
 // ---------------------------------------------------------------------------
 
+/// The mask of the `where` certificates: zeros and nonzeros in no simple pattern.
+const WHERE_MASK: &str =
+    "relu((arange(0.0, 12.0) - 2.0) * (arange(0.0, 12.0) - 5.0) * (arange(0.0, 12.0) - 8.0)).reshape([3, 4])";
+
+fn running_sum(v: &[f64]) -> Vec<f64> {
+    v.iter()
+        .scan(0.0, |total, x| {
+            *total += x;
+            Some(*total)
+        })
+        .collect()
+}
+
+/// `where(m, a, b)`; either branch may hold one value for every position.
+fn select_ref_masked(m: &Arr, a: &Arr, b: &Arr) -> Arr {
+    let at = |t: &Arr, i: usize| t.data[if t.data.len() == 1 { 0 } else { i }];
+    Arr {
+        shape: m.shape.clone(),
+        data: (0..m.data.len())
+            .map(|i| if m.data[i] != 0.0 { at(a, i) } else { at(b, i) })
+            .collect(),
+    }
+}
+
 macro_rules! oracle {
     (|$env:ident| $body:expr) => {{
         fn f($env: &Env) -> Arr {
@@ -677,6 +701,17 @@ fn base_certs() -> Vec<Cert> {
             oracle: oracle!(|e| matmul(get(e, "a"), get(e, "b"))), known: &[], prelude: "" },
         Cert { name: "matmul_3d_3d", inputs: vec![inp("a", &[2, 3, 4]), inp("b", &[2, 4, 5])], expr: "a @ b", wrt: &["a", "b"], out_shape: &[2, 3, 5],
             oracle: oracle!(|e| matmul(get(e, "a"), get(e, "b"))), known: &[], prelude: "" },
+        // --- running sum and select (tape-only rules) -------------------
+        Cert { name: "cumsum_dim0", inputs: X_34.to_vec(), expr: "cumsum(x, 0)", wrt: &["x"], out_shape: &[3, 4],
+            oracle: oracle!(|e| along_dim(get(e, "x"), 0, running_sum)), known: tape_only!("source AD does not extract cumsum"), prelude: "" },
+        Cert { name: "cumsum_dim1", inputs: X_34.to_vec(), expr: "cumsum(x, 1)", wrt: &["x"], out_shape: &[3, 4],
+            oracle: oracle!(|e| along_dim(get(e, "x"), 1, running_sum)), known: tape_only!("source AD does not extract cumsum"), prelude: "" },
+        Cert { name: "cumsum_mid", inputs: X_234.to_vec(), expr: "cumsum(x, 1)", wrt: &["x"], out_shape: &[2, 3, 4],
+            oracle: oracle!(|e| along_dim(get(e, "x"), 1, running_sum)), known: tape_only!("source AD does not extract cumsum"), prelude: "" },
+        Cert { name: "where_select", inputs: vec![inp("x", &[3, 4]), inp("y", &[3, 4]), idx("m", &[3, 4], WHERE_MASK)], expr: "nsl_tensor_where(m, x, y)", wrt: &["x", "y"], out_shape: &[3, 4],
+            oracle: oracle!(|e| select_ref_masked(get(e, "m"), get(e, "x"), get(e, "y"))), known: tape_only!("source AD does not extract nsl_tensor_where"), prelude: "" },
+        Cert { name: "where_scalar_branch", inputs: vec![inp("x", &[3, 4]), inp("s", &[1]), idx("m", &[3, 4], WHERE_MASK)], expr: "nsl_tensor_where(m, x, s)", wrt: &["x", "s"], out_shape: &[3, 4],
+            oracle: oracle!(|e| select_ref_masked(get(e, "m"), get(e, "x"), get(e, "s"))), known: tape_only!("source AD does not extract nsl_tensor_where"), prelude: "" },
         // --- unary -------------------------------------------------------
         Cert { name: "neg", inputs: X_34.to_vec(), expr: "-x", wrt: &["x"], out_shape: &[3, 4],
             oracle: oracle!(|e| unary(get(e, "x"), |a| -a)), known: &[], prelude: "" },
@@ -1127,6 +1162,8 @@ const LAYOUT_VARIANTS: &[(&str, Layout, Known)] = &[
     ("unsqueeze", Layout::ViewGrad(1, 2), &[]),
     ("expand", Layout::ViewGrad(0, 1), &[]),
     ("stack_dim0", Layout::ViewGrad(0, 2), &[]),
+    ("cumsum_dim1", Layout::ViewGrad(0, 1), &[]),
+    ("where_select", Layout::ViewGrad(0, 1), &[]),
     ("add_row", Layout::ViewIn, &[]),
     ("sub_row", Layout::ViewIn, &[]),
     ("mul_col", Layout::ViewIn, &[]),
@@ -1168,6 +1205,8 @@ const LAYOUT_VARIANTS: &[(&str, Layout, Known)] = &[
     ("bias_add", Layout::ViewIn, &[]),
     ("unsqueeze", Layout::ViewIn, &[]),
     ("stack_dim0", Layout::ViewIn, &[]),
+    ("cumsum_dim1", Layout::ViewIn, &[]),
+    ("where_select", Layout::ViewIn, &[]),
 ];
 
 /// Leak a runtime string into the `'static` table (once per process:
@@ -1801,4 +1840,6 @@ cert_tests! {
     log_softmax_last_vin, slice_dim1_vin, reshape_vin, cat_dim1_vin, embedding_vin, layernorm_vin,
     rmsnorm_vin, dropout_seeded_vin, conv2d_vin, maxpool2d_vin, rotate_half_vin, bias_add_vin,
     unsqueeze_vin, stack_dim0_vin,
+    cumsum_dim0, cumsum_dim1, cumsum_mid, where_select, where_scalar_branch,
+    cumsum_dim1_vgrad, where_select_vgrad, cumsum_dim1_vin, where_select_vin,
 }
