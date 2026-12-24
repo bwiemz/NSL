@@ -1,4 +1,4 @@
-use cranelift_codegen::ir::{InstBuilder, Value};
+use cranelift_codegen::ir::{types as cl_types, InstBuilder, Value};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 
@@ -68,6 +68,33 @@ impl Compiler<'_> {
         Ok(list_ptr)
     }
 
+    /// Give a container its own reference to `val`, the value of `expr`, if it
+    /// is a tensor. A temporary (`x * 2.0`) is moved into the container, so
+    /// the statement's cleanup no longer frees it. Anything a name, a model or
+    /// another container also holds is retained: the name may be rebound, or
+    /// go out of scope, while the container is still in use.
+    pub(crate) fn hand_to_container(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        expr: &Expr,
+        val: Value,
+    ) {
+        use crate::ownership_expr::Ownership;
+        if !self.node_type(expr.id).is_tensor() || builder.func.dfg.value_type(val) != cl_types::I64 {
+            return;
+        }
+        let ownership = self.get_ownership(state, val);
+        if matches!(ownership, Ownership::Owned) || self.expr_call_returns_owning_ref(expr) {
+            self.consume_ownership(state, val);
+            return;
+        }
+        let _ = self.compile_call_by_name(builder, "nsl_tensor_retain", &[val]);
+        if matches!(ownership, Ownership::Unknown) {
+            self.note_unknown_fallback(state, val);
+        }
+    }
+
     pub(crate) fn compile_tuple_literal(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -93,37 +120,9 @@ impl Compiler<'_> {
             let val = self.compile_expr(builder, state, elem)?;
             let slot = self.element_slot(builder, val, elem_ty);
             builder.ins().call(push_ref, &[tuple_ptr, slot]);
-            // The tuple takes its own reference to each tensor element, using
-            // the same ownership discrimination as the return-statement and
-            // assignment transfer sites (stmt.rs):
-            //   - Owned temporaries (e.g. `x * 2.0`) transfer INTO the tuple —
-            //     without this the statement/return temporaries sweep freed
-            //     them while the tuple still held their handles ("bad magic
-            //     0xDEAD" on first use of a returned tuple).
-            //   - Borrowed values (a bare variable/param/weight read) are
-            //     RETAINED: the tuple's reference must be independent, or a
-            //     pass-through like `return (x, x * 2.0)` leaves the caller
-            //     holding two owned aliases of a refcount-1 tensor — a
-            //     double-free once both are swept (worst in train steps).
-            // Worst case now is a leak when a locally-built tuple is dropped
+            // Worst case is a leak, when a locally-built tuple is dropped
             // unused (the accepted tradeoff in this ownership model).
-            if self.node_type(elem.id).is_tensor() {
-                use crate::ownership_expr::Ownership;
-                match self.get_ownership(state, val) {
-                    Ownership::Owned => self.consume_ownership(state, val),
-                    Ownership::BorrowedFromVar(_)
-                    | Ownership::BorrowedWeight
-                    | Ownership::TapeHeld => {
-                        let _ =
-                            self.compile_call_by_name(builder, "nsl_tensor_retain", &[val]);
-                    }
-                    Ownership::Unknown => {
-                        let _ =
-                            self.compile_call_by_name(builder, "nsl_tensor_retain", &[val]);
-                        self.note_unknown_fallback(state, val);
-                    }
-                }
-            }
+            self.hand_to_container(builder, state, elem, val);
         }
         Ok(tuple_ptr)
     }
@@ -323,6 +322,7 @@ impl Compiler<'_> {
     ) -> Result<(), CodegenError> {
         let Some((generator, inner)) = generators.split_first() else {
             let val = self.compile_expr(builder, state, element)?;
+            self.hand_to_container(builder, state, element, val);
             let slot = self.to_slot(builder, val);
             self.compile_call_by_name(builder, "nsl_list_push", &[result, slot])?;
             return Ok(());
@@ -331,15 +331,38 @@ impl Compiler<'_> {
         self.predeclare_pattern(builder, state, &generator.pattern);
         self.for_each(builder, state, &it, |this, builder, state, value, next| {
             this.bind_iteration_element(builder, state, &generator.pattern, &it, value)?;
+            // A row of a tensor is this loop's to free, once nothing the
+            // comprehension built can still refer to it: a list or tuple of
+            // rows keeps them.
+            let next = if it.makes_rows() && !this.node_type(element.id).holds_handles() {
+                builder.create_block()
+            } else {
+                next
+            };
             for condition in &generator.conditions {
+                let temporaries = state.cleanup.tensor_temporaries.len();
                 let holds = this.compile_condition(builder, state, condition)?;
+                this.free_condition_temporaries(builder, state, temporaries, holds);
                 let accepted = builder.create_block();
                 builder.ins().brif(holds, accepted, &[], next, &[]);
                 builder.switch_to_block(accepted);
                 builder.seal_block(accepted);
                 state.current_block = Some(accepted);
             }
-            this.compile_generators(builder, state, element, inner, result)
-        })
+            // What one element's expression allocates is freed before the
+            // next element, not at the end of the statement.
+            state.cleanup.temp_scope_stack.push(state.cleanup.tensor_temporaries.len());
+            this.compile_generators(builder, state, element, inner, result)?;
+            this.cleanup_loop_scope(builder, state);
+            if it.makes_rows() && !this.node_type(element.id).holds_handles() {
+                builder.ins().jump(next, &[]);
+                builder.switch_to_block(next);
+                builder.seal_block(next);
+                state.current_block = Some(next);
+                this.compile_call_by_name(builder, "nsl_tensor_free", &[value])?;
+            }
+            Ok(())
+        })?;
+        self.end_iteration(builder, state, &it)
     }
 }

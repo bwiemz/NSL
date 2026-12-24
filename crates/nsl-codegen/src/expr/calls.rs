@@ -3324,22 +3324,19 @@ impl Compiler<'_> {
     /// (see `dispatch_fresh` in TensorCleanupState).
     ///
     /// Deliberate refusals:
-    ///   - inside tape regions nothing registers: promote_to_tape_held
-    ///     retains None-entry values and free_tensor_temporaries frees
-    ///     tracked ones unconditionally — an Owned entry here would skip
-    ///     that retain while the statement-end free still runs, a double
-    ///     free. Tape choreography stays byte-identical to pre-v2a.
+    ///   - inside tape regions nothing registers. This dates from when a
+    ///     region retained each unregistered operand until its end; it no
+    ///     longer does, but the train step's own variable sweep has not
+    ///     been checked against more registrations.
     ///   - an existing expr_ownership entry wins (arms that classify
-    ///     their own results — set_ownership_from_op, Borrowed
-    ///     propagation — are never second-guessed; this also keeps the
-    ///     TapeHeld→Owned debug_assert unreachable).
+    ///     their own results — tensor operators, Borrowed propagation —
+    ///     are never second-guessed).
     ///   - blanket registration inside `compile_call_by_name` itself
     ///     (the "thread state through all 867 sites" v2 sketch) is
     ///     UNSOUND and was rejected: stmt.rs/func.rs machinery emits
     ///     table-listed FFIs (clone, to_device) whose lifetimes it
-    ///     manages manually, and registering those Owned flips the
-    ///     promote-retain balance inside train regions into double
-    ///     frees. The dispatch boundary is exactly the layer whose
+    ///     manages manually, and registering those Owned would free them
+    ///     twice. The dispatch boundary is exactly the layer whose
     ///     results are handed to expression consumers, so ownership
     ///     claims here are safe by construction.
     pub(crate) fn register_dispatch_result_ownership(

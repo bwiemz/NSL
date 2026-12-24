@@ -523,16 +523,6 @@ impl Compiler<'_> {
                                     &[val],
                                 );
                             }
-                            Ownership::TapeHeld => {
-                                nsl_log::nsl_log!(WARN, "codegen", 
-                                    "ELTLS warning: returning TapeHeld tensor — semantic error"
-                                );
-                                let _ = self.compile_call_by_name(
-                                    builder,
-                                    "nsl_tensor_retain",
-                                    &[val],
-                                );
-                            }
                             Ownership::Unknown => {
                                 let _ = self.compile_call_by_name(
                                     builder,
@@ -545,6 +535,7 @@ impl Compiler<'_> {
                     }
                     // Free intermediate tensor temporaries before returning (keep return value)
                     self.free_tensor_temporaries(builder, state, Some(val));
+                    self.free_enclosing_loop_temporaries(builder, state);
                     // M38b: Free linear tensors consumed during the return expression
                     self.free_linear_consumes(builder, state, Some(val));
                     // Free non-parameter tensor locals (see emit_return_local_sweep).
@@ -614,6 +605,7 @@ impl Compiler<'_> {
                     }
                     builder.ins().return_(&[val]);
                 } else {
+                    self.free_enclosing_loop_temporaries(builder, state);
                     // Bare `return`: same local sweep as the implicit path.
                     if !state.flags.in_dtype_method && !state.flags.in_tape_region {
                         self.emit_return_local_sweep(builder, state);
@@ -1098,6 +1090,25 @@ impl Compiler<'_> {
         inserted
     }
 
+    /// Where a loop has ended: free what its predeclared `let`s last held.
+    /// An enclosing loop would otherwise zero the slots, and lose one tensor
+    /// for each, every time it reached this loop again.
+    pub(crate) fn free_loop_lets(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        predeclared: &[nsl_ast::Symbol],
+    ) {
+        for &sym in predeclared {
+            let Some((var, cl_types::I64)) = state.variables.get(&sym).copied() else { continue };
+            state.eltls_loop_predeclared.insert(sym);
+            self.eltls_clear_old_slot(builder, state, sym);
+            state.eltls_loop_predeclared.remove(&sym);
+            let none = builder.ins().iconst(cl_types::I64, 0);
+            builder.def_var(var, none);
+        }
+    }
+
     /// The symbol an expression names when it is a bare identifier, through
     /// any parentheses.
     fn bare_ident(expr: &nsl_ast::expr::Expr) -> Option<nsl_ast::Symbol> {
@@ -1114,10 +1125,8 @@ impl Compiler<'_> {
     /// (symbol not yet in state.variables), parameters, non-owning symbols,
     /// borrowed batch handles, and non-tensor variables.
     ///
-    /// Deliberately does NOT touch tape_held — if the old value had an active
-    /// tape lease, the nsl_tensor_free here just decrements the variable-slot
-    /// refcount and the tape's retained lease keeps the storage alive until
-    /// free_tape_held_tensors runs at tape-region exit.
+    /// Safe while a tape records: an op holds its own reference to each value
+    /// its backward reads.
     pub(crate) fn eltls_clear_old_slot(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -1181,7 +1190,6 @@ impl Compiler<'_> {
         state.cleanup.expr_ownership.remove(&old_val);
         state.cleanup.owned_temporaries.retain(|&v| v != old_val);
         state.cleanup.tensor_temporaries.retain(|&v| v != old_val);
-        // DO NOT touch state.cleanup.tape_held — see doc comment above.
     }
 
     /// Free intermediate tensor temporaries accumulated during expression compilation.
@@ -1311,6 +1319,15 @@ impl Compiler<'_> {
         }
     }
 
+    /// Before a `return` from inside loops: free the temporaries of the loop
+    /// statements themselves, such as the tensor a `for` walks. They stay
+    /// listed, for the path that leaves each loop normally.
+    fn free_enclosing_loop_temporaries(&mut self, builder: &mut FunctionBuilder, state: &FuncState) {
+        for temp in state.cleanup.tensor_temporaries.clone() {
+            let _ = self.compile_call_by_name(builder, "nsl_tensor_free", &[temp]);
+        }
+    }
+
     /// Free the tensor temporaries a loop CONDITION registered during one
     /// evaluation, inside the block that evaluates it (the loop header),
     /// and drain them from `tensor_temporaries` so the loop statement's
@@ -1346,31 +1363,6 @@ impl Compiler<'_> {
                 break;
             }
             let _ = self.compile_call_by_name(builder, "nsl_tensor_free", &[*temp]);
-        }
-    }
-
-    /// ELTLS: free all TapeHeld tensors accumulated during the current tape
-    /// region. Called after nsl_tape_backward runs and before the block's
-    /// normal scope cleanup. See spec §7.3.
-    ///
-    /// Tape-held tensors were promoted by set_ownership_from_op or
-    /// promote_to_tape_held when a DataRequired op touched them during
-    /// forward pass. The tape holds raw pointers to their data for backward;
-    /// we must not free until backward completes.
-    pub(crate) fn free_tape_held_tensors(
-        &mut self,
-        builder: &mut FunctionBuilder,
-        state: &mut FuncState,
-    ) {
-        let held = std::mem::take(&mut state.cleanup.tape_held);
-        for val in held {
-            if let Some(block) = state.current_block
-                && is_block_filled(builder, block)
-            {
-                break;
-            }
-            let _ = self.compile_call_by_name(builder, "nsl_tensor_free", &[val]);
-            state.cleanup.expr_ownership.remove(&val);
         }
     }
 

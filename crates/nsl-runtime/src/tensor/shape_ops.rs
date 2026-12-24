@@ -339,88 +339,139 @@ pub extern "C" fn nsl_tensor_unsqueeze(tensor_ptr: i64, dim: i64) -> i64 {
     out_ptr
 }
 
-/// Extract a hyperplane at `index` along `dim`, removing that dimension.
+/// The hyperplane at `index` along `dim`, without that dimension: `t[i]` is
+/// `select(0, i)`. A negative index counts from the end.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_select(tensor_ptr: i64, dim: i64, index: i64) -> i64 {
-    // GPU redirect: transfer to CPU, operate, transfer result back.
-    let t = NslTensor::from_ptr(tensor_ptr);
-    if t.device > 0 {
-        let cpu_t = super::nsl_tensor_to_device(tensor_ptr, 0);
-        let result = nsl_tensor_select(cpu_t, dim, index);
-        let gpu_result = super::nsl_tensor_to_device(result, t.device as i64);
-        super::nsl_tensor_free(cpu_t);
-        super::nsl_tensor_free(result);
-        return gpu_result;
+    let (axis, size) = axis_and_size(tensor_ptr, dim, "select");
+    let start = if index < 0 { index + size } else { index };
+    if !(0..size).contains(&start) {
+        crate::nsl_log!(ERROR, "nsl", "nsl: tensor index out of bounds (index {index} for dim {axis} of size {size})");
+        std::process::abort();
     }
+    copy_axis_range(tensor_ptr, axis, start, 1, true)
+}
 
-    let tensor = NslTensor::from_ptr(tensor_ptr);
-    super::assert_elementwise_byte_copy(tensor.dtype, "nsl_tensor_select");
+/// `dim` as an axis of the tensor, and that axis's size.
+fn axis_and_size(tensor_ptr: i64, dim: i64, op: &str) -> (usize, i64) {
+    let tensor = NslTensor::from_ptr_ref(tensor_ptr);
+    let axis = if dim < 0 { tensor.ndim + dim } else { dim };
+    if !(0..tensor.ndim).contains(&axis) {
+        crate::nsl_log!(ERROR, "nsl", "nsl: {op}: dim {dim} is out of range for a tensor of {} dimension(s)", tensor.ndim);
+        std::process::abort();
+    }
+    (axis as usize, unsafe { *tensor.shape.add(axis as usize) })
+}
+
+/// A copy of `len` positions of `axis` from `start` on, which must be in
+/// range. `drop_axis` leaves the axis, then of length 1, out of the result.
+fn copy_axis_range(tensor_ptr: i64, axis: usize, start: i64, len: i64, drop_axis: bool) -> i64 {
+    let tensor = NslTensor::from_ptr_ref(tensor_ptr);
+    let out = if tensor.device > 0 {
+        copy_axis_range_on_device(tensor_ptr, axis, start, len, drop_axis)
+    } else {
+        copy_axis_range_on_host(tensor, axis, start, len, drop_axis)
+    };
+    if autodiff::is_recording() {
+        autodiff::maybe_record(autodiff::TapeOp::Slice {
+            a: tensor_ptr,
+            out,
+            dim: axis as i64,
+            start,
+            input_shape: autodiff::tape_shape(tensor),
+            dropped: drop_axis,
+        });
+    }
+    out
+}
+
+fn copy_axis_range_on_host(tensor: &NslTensor, axis: usize, start: i64, len: i64, drop_axis: bool) -> i64 {
+    super::assert_elementwise_byte_copy(tensor.dtype, "slice");
     let ndim = tensor.ndim as usize;
+    let strides: Vec<i64> = (0..ndim).map(|i| unsafe { *tensor.strides.add(i) }).collect();
+    let mut dims: Vec<i64> = (0..ndim).map(|i| unsafe { *tensor.shape.add(i) }).collect();
+    dims[axis] = len;
+    let total: i64 = dims.iter().product();
 
-    // Normalize dim
-    let d = if dim < 0 { (tensor.ndim + dim) as usize } else { dim as usize };
-    if d >= ndim {
-        crate::nsl_log!(ERROR, "nsl", "nsl: select dim {} out of range for ndim {}", dim, ndim);
-        std::process::abort();
+    // The trailing axes that lie packed in the source are copied as one run;
+    // the axes before them are stepped over.
+    let mut run = 1;
+    let mut stepped = ndim;
+    while stepped > 0 && (strides[stepped - 1] == run || dims[stepped - 1] == 1) {
+        stepped -= 1;
+        run *= dims[stepped];
     }
-
-    let dim_size = unsafe { *tensor.shape.add(d) };
-
-    // Normalize index
-    let idx = if index < 0 { index + dim_size } else { index };
-    if idx < 0 || idx >= dim_size {
-        crate::nsl_log!(ERROR, "nsl", "nsl: select index {} out of range for dim {} size {}",
-            index, dim, dim_size
-        );
-        std::process::abort();
-    }
-    let idx = idx as usize;
-
-    // Build output shape: old shape minus the selected dimension
-    let out_ndim = (ndim - 1) as i64;
-    let out_shape = checked_alloc((ndim - 1) * std::mem::size_of::<i64>()) as *mut i64;
-    let mut out_axis = 0;
-    for i in 0..ndim {
-        if i != d {
-            unsafe { *out_shape.add(out_axis) = *tensor.shape.add(i) };
-            out_axis += 1;
+    let size = tensor.element_size();
+    let data = alloc_preserved_dtype_buffer(tensor.dtype, total as usize);
+    if total > 0 {
+        let mut at = vec![0i64; stepped];
+        let mut from = start * strides[axis];
+        for block in 0..(total / run) as usize {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (tensor.data as *const u8).add(from as usize * size),
+                    (data as *mut u8).add(block * run as usize * size),
+                    run as usize * size,
+                );
+            }
+            for i in (0..stepped).rev() {
+                at[i] += 1;
+                from += strides[i];
+                if at[i] < dims[i] {
+                    break;
+                }
+                from -= strides[i] * dims[i];
+                at[i] = 0;
+            }
         }
     }
 
-    let out_strides = NslTensor::compute_strides(out_shape, out_ndim);
-    let out_len = NslTensor::total_elements(out_shape, out_ndim);
-
-    let in_strides: Vec<i64> = (0..ndim).map(|i| unsafe { *tensor.strides.add(i) }).collect();
-    let base_offset = idx * in_strides[d] as usize;
-
-    let out_stride_vec: Vec<i64> = (0..ndim - 1).map(|i| unsafe { *out_strides.add(i) }).collect();
-    let axis_map: Vec<usize> = (0..ndim).filter(|&i| i != d).collect();
-
-    let data = alloc_preserved_dtype_buffer(tensor.dtype, out_len as usize);
-    for flat in 0..out_len as usize {
-        let mut remaining = flat;
-        let mut in_offset = base_offset;
-        for (oa, &ia) in axis_map.iter().enumerate() {
-            let i = remaining / out_stride_vec[oa] as usize;
-            remaining %= out_stride_vec[oa] as usize;
-            in_offset += i * in_strides[ia] as usize;
-        }
-        unsafe { copy_preserved_dtype_element(tensor, in_offset, data, flat) };
+    if drop_axis {
+        dims.remove(axis);
     }
+    let shape = checked_alloc(dims.len() * std::mem::size_of::<i64>()) as *mut i64;
+    unsafe { std::ptr::copy_nonoverlapping(dims.as_ptr(), shape, dims.len()) };
+    let ndim = dims.len() as i64;
+    let strides = NslTensor::compute_strides(shape, ndim);
+    NslTensor::publish(Box::new(NslTensor::new(data, shape, strides, ndim, total, tensor.device, tensor.dtype, 1, 0)))
+}
 
-    let out = Box::new(NslTensor::new(
-        data,
-        out_shape,
-        out_strides,
-        out_ndim,
-        out_len,
-        tensor.device,
-        tensor.dtype,
-        1,
-        0,
-    ));
-    // NO tape recording -- select is used internally for stack backward
-    NslTensor::publish(out)
+#[cfg(not(feature = "cuda"))]
+fn copy_axis_range_on_device(_: i64, _: usize, _: i64, _: i64, _: bool) -> i64 {
+    crate::fatal::cuda_not_compiled()
+}
+
+/// The device kernel copies f32. Anything else that is not being
+/// differentiated, and an empty range, goes through the host.
+#[cfg(feature = "cuda")]
+fn copy_axis_range_on_device(tensor_ptr: i64, axis: usize, start: i64, len: i64, drop_axis: bool) -> i64 {
+    let tensor = NslTensor::from_ptr_ref(tensor_ptr);
+    let through_host = len == 0 || (drop_axis && tensor.dtype != super::DTYPE_F32 && !autodiff::is_recording());
+    let _untaped = autodiff::TapePause::new();
+    if through_host {
+        let host = super::nsl_tensor_to_device(tensor_ptr, 0);
+        let copy = copy_axis_range_on_host(NslTensor::from_ptr_ref(host), axis, start, len, drop_axis);
+        let out = super::nsl_tensor_to_device(copy, tensor.device as i64);
+        super::nsl_tensor_free(host);
+        super::nsl_tensor_free(copy);
+        return out;
+    }
+    crate::cuda::assert_gpu_f32(tensor, "nsl_tensor_slice", "input");
+    let kept = crate::cuda::gpu_slice_f32_with_shape(tensor_ptr, axis, start as usize, len as usize);
+    if !drop_axis {
+        return kept;
+    }
+    let dims = super::get_shape_vec(NslTensor::from_ptr_ref(kept));
+    let shape = crate::list::nsl_list_new();
+    for (i, &dim) in dims.iter().enumerate() {
+        if i != axis {
+            crate::list::nsl_list_push(shape, dim);
+        }
+    }
+    let out = nsl_tensor_reshape(kept, shape);
+    crate::list::nsl_list_free(shape);
+    super::nsl_tensor_free(kept);
+    out
 }
 
 /// Stack a list of same-shape tensors along a NEW dimension at position `dim`.
@@ -720,133 +771,14 @@ pub extern "C" fn nsl_tensor_causal_mask(seq_len: i64) -> i64 {
     NslTensor::publish(out)
 }
 
-/// Slice a tensor along a dimension: extract elements [start, end) along dim.
+/// Positions `[start, end)` of `dim`. A negative bound counts from the end,
+/// and a bound past either end stops there.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_slice(tensor_ptr: i64, dim: i64, start: i64, end: i64) -> i64 {
-    // GPU: native on-device slice kernel (no CPU round-trip)
-    let t = NslTensor::from_ptr(tensor_ptr);
-    if t.device > 0 {
-        #[cfg(feature = "cuda")]
-        {
-            let d = if dim < 0 { (t.ndim + dim) as usize } else { dim as usize };
-            let s = if start < 0 { (unsafe { *t.shape.add(d) } + start) as usize } else { start as usize };
-            let dim_size = unsafe { *t.shape.add(d) };
-            let e = if end < 0 { (dim_size + end) as usize }
-                    else if end > dim_size { dim_size as usize }
-                    else { end as usize };
-            let slice_len = e.saturating_sub(s);
-            if slice_len == 0 {
-                // Empty slice: fall back to CPU path for correct empty tensor
-                // handling. Tape paused: an empty slice carries no gradient,
-                // so recording nothing (out becomes a leaf) is correct.
-                let _pause = autodiff::TapePause::new();
-                let cpu_t = super::nsl_tensor_to_device(tensor_ptr, 0);
-                let result = nsl_tensor_slice(cpu_t, dim, start, end);
-                let gpu_result = super::nsl_tensor_to_device(result, t.device as i64);
-                super::nsl_tensor_free(cpu_t);
-                super::nsl_tensor_free(result);
-                return gpu_result;
-            }
-            // Same asymmetry as `nsl_tensor_contiguous`: the CPU arm below is
-            // already dtype-aware (`assert_elementwise_byte_copy` +
-            // `alloc_preserved_dtype_buffer`) but is unreachable for a device
-            // tensor, so `device > 0` alone routed fp16/bf16 into a kernel
-            // that reads 4 bytes per element. Refuse here rather than at the
-            // top of the GPU arm: the zero-length branch above round-trips
-            // through the host and is dtype-correct for any dtype, and there
-            // is no reason to reject an empty bf16 slice.
-            crate::cuda::assert_gpu_f32(t, "nsl_tensor_slice", "input");
-            let result = crate::cuda::gpu_slice_f32_with_shape(tensor_ptr, d, s, slice_len);
-            // Tape record on the GPU arm — mirrors the CPU record site
-            // (identity-only fields, normalized start, raw dim).
-            if autodiff::is_recording() {
-                let input_shape = autodiff::tape_shape(t);
-                autodiff::maybe_record(autodiff::TapeOp::Slice {
-                    a: tensor_ptr,
-                    out: result,
-                    dim,
-                    start: s as i64,
-                    input_shape,
-                });
-            }
-            return result;
-        }
-        #[cfg(not(feature = "cuda"))]
-        { crate::fatal::cuda_not_compiled(); }
-    }
-
-    let tensor = NslTensor::from_ptr(tensor_ptr);
-    super::assert_elementwise_byte_copy(tensor.dtype, "nsl_tensor_slice");
-    let ndim = tensor.ndim as usize;
-
-    let d = if dim < 0 { (tensor.ndim + dim) as usize } else { dim as usize };
-    assert!(d < ndim, "nsl_tensor_slice: dim {dim} out of range for ndim {ndim}");
-
-    let dim_size = unsafe { *tensor.shape.add(d) };
-
-    let s = if start < 0 { (dim_size + start).max(0) } else { start.min(dim_size) };
-    let e = if end < 0 { (dim_size + end).max(0) } else { end.min(dim_size) };
-    let slice_len = (e - s).max(0);
-
-    let out_shape = checked_alloc(ndim * std::mem::size_of::<i64>()) as *mut i64;
-    for i in 0..ndim {
-        if i == d {
-            unsafe { *out_shape.add(i) = slice_len };
-        } else {
-            unsafe { *out_shape.add(i) = *tensor.shape.add(i) };
-        }
-    }
-    let out_strides = NslTensor::compute_strides(out_shape, tensor.ndim);
-    let out_len = NslTensor::total_elements(out_shape, tensor.ndim);
-
-    let in_strides: Vec<i64> = (0..ndim)
-        .map(|i| unsafe { *tensor.strides.add(i) })
-        .collect();
-    let o_strides: Vec<i64> = (0..ndim)
-        .map(|i| unsafe { *out_strides.add(i) })
-        .collect();
-
-    let data = alloc_preserved_dtype_buffer(tensor.dtype, out_len as usize);
-    for flat in 0..out_len as usize {
-        let mut remaining = flat;
-        let mut in_offset: usize = 0;
-        for axis in 0..ndim {
-            let idx = remaining / o_strides[axis] as usize;
-            remaining %= o_strides[axis] as usize;
-            if axis == d {
-                in_offset += (idx + s as usize) * in_strides[axis] as usize;
-            } else {
-                in_offset += idx * in_strides[axis] as usize;
-            }
-        }
-        unsafe { copy_preserved_dtype_element(tensor, in_offset, data, flat) };
-    }
-
-    let out = Box::new(NslTensor::new(
-        data,
-        out_shape,
-        out_strides,
-        tensor.ndim,
-        out_len,
-        tensor.device,
-        tensor.dtype,
-        1,
-        0,
-    ));
-    let out_ptr = NslTensor::publish(out);
-
-    if autodiff::is_recording() {
-        let input_shape = autodiff::tape_shape(tensor);
-        autodiff::maybe_record(autodiff::TapeOp::Slice {
-            a: tensor_ptr,
-            out: out_ptr,
-            dim,
-            start: s,
-            input_shape,
-        });
-    }
-
-    out_ptr
+    let (axis, size) = axis_and_size(tensor_ptr, dim, "slice");
+    let clamp = |bound: i64| if bound < 0 { (size + bound).max(0) } else { bound.min(size) };
+    let (start, end) = (clamp(start), clamp(end));
+    copy_axis_range(tensor_ptr, axis, start, (end - start).max(0), false)
 }
 
 /// Concatenate a list of tensors along a dimension.

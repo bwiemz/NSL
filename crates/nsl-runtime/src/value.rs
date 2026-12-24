@@ -20,8 +20,9 @@ use std::cmp::Ordering;
 use std::ffi::{c_char, CStr};
 use std::fmt::Write;
 
-use crate::list::{nsl_list_new, nsl_list_push, NslList};
+use crate::list::{nsl_list_get, nsl_list_len, nsl_list_new, nsl_list_push, nsl_list_slice, NslList};
 use crate::string::nsl_str_from_rust;
+use crate::tensor::{nsl_tensor_select, nsl_tensor_shape_dim, nsl_tensor_slice, TENSOR_MAGIC};
 
 type Desc<'a> = &'a [u8];
 
@@ -39,6 +40,40 @@ fn text<'a>(slot: i64) -> std::borrow::Cow<'a, str> {
 fn items<'a>(slot: i64) -> &'a [i64] {
     let list = NslList::from_ptr(slot);
     unsafe { std::slice::from_raw_parts(list.data, list.len as usize) }
+}
+
+/// Is `value`, a list or a tensor, a tensor? A tensor starts with its magic
+/// number. A list starts with the address of its slots, and an address that
+/// is a multiple of 8 cannot end in that number.
+fn is_tensor(value: i64) -> bool {
+    const { assert!(!TENSOR_MAGIC.is_multiple_of(8)) };
+    value != 0 && unsafe { *(value as *const u32) } == TENSOR_MAGIC
+}
+
+/// `value[index]` where the compiler could not tell a list from a tensor.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_value_get(value: i64, index: i64) -> i64 {
+    if is_tensor(value) { nsl_tensor_select(value, 0, index) } else { nsl_list_get(value, index) }
+}
+
+/// How many elements a loop over `value`, a list or a tensor, has.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_value_len(value: i64) -> i64 {
+    if is_tensor(value) { nsl_tensor_shape_dim(value, 0) } else { nsl_list_len(value) }
+}
+
+/// `value[low:high:step]` of a list or a tensor; an absent bound is
+/// `i64::MIN`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_value_slice(value: i64, low: i64, high: i64, step: i64) -> i64 {
+    if !is_tensor(value) {
+        return nsl_list_slice(value, low, high, step);
+    }
+    if step != i64::MIN {
+        crate::fatal::die(crate::fatal::Fatal::Unsupported, "a tensor slice has no step");
+    }
+    let or = |bound: i64, absent: i64| if bound == i64::MIN { absent } else { bound };
+    nsl_tensor_slice(value, 0, or(low, 0), or(high, i64::MAX))
 }
 
 /// The part of `d` after its first complete descriptor.

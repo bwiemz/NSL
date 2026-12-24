@@ -111,7 +111,7 @@ fn int_literal(expr: &Expr) -> Option<i64> {
 }
 
 impl TypeChecker<'_> {
-    fn error(&mut self, message: impl Into<String>, span: Span, label: impl Into<String>) {
+    pub(crate) fn error(&mut self, message: impl Into<String>, span: Span, label: impl Into<String>) {
         self.diagnostics.push(Diagnostic::error(message.into()).with_label(span, label.into()));
     }
 
@@ -272,6 +272,10 @@ impl TypeChecker<'_> {
             // The element is the model the array was declared with, fields
             // and methods included, exactly as `blocks[i]` resolves it.
             Type::FixedModelArray { element_model, .. } => self.element_model_type(*element_model),
+            // The rows, `t[0]` to `t[-1]`.
+            t if t.is_tensor() => tensor_with_dims(t, |dims| {
+                dims.remove(0);
+            }),
             Type::Int | Type::Float | Type::Bool => {
                 self.error(
                     format!("cannot loop over {}", self.describe(ty)),
@@ -282,6 +286,89 @@ impl TypeChecker<'_> {
             }
             _ => Type::Unknown,
         }
+    }
+
+    /// `t[...]`: an index takes one position of its axis away, a slice keeps a
+    /// range of it, and axes not mentioned are kept whole. An index for each
+    /// of several axes, `t[i, j]`, reads one element, a float.
+    pub(crate) fn tensor_subscript(&mut self, tensor: &Type, index: &SubscriptKind, span: Span) -> Type {
+        let axes = match index {
+            SubscriptKind::MultiDim(axes) => axes.as_slice(),
+            one => std::slice::from_ref(one),
+        };
+        for axis in axes {
+            match axis {
+                SubscriptKind::Index(index) => {
+                    let ty = self.type_map.get(&index.id).cloned().unwrap_or(Type::Unknown);
+                    // A float has been refused already (`refuse_float_subscript`).
+                    if !ty.is_indeterminate() && ty != Type::Bool && dtype_rank(&ty).0 == 0 {
+                        self.error(
+                            format!("a tensor index must be an int, not {}", self.describe(&ty)),
+                            index.span,
+                            "`gather` and `embedding_lookup` index by a tensor",
+                        );
+                        return Type::Error;
+                    }
+                }
+                SubscriptKind::Slice { step: Some(step), .. } => {
+                    self.error("a tensor slice has no step", step.span, "take every position with `a:b`");
+                    return Type::Error;
+                }
+                SubscriptKind::Slice { .. } | SubscriptKind::MultiDim(_) => {}
+            }
+        }
+        if axes.len() > 1 && axes.iter().all(|axis| matches!(axis, SubscriptKind::Index(_))) {
+            return Type::Float;
+        }
+        let rank = tensor.as_tensor_parts().map_or(0, |(shape, ..)| shape.rank());
+        if rank != 0 && axes.len() > rank {
+            self.error(
+                format!("{} subscripts for a tensor of {rank} dimension(s)", axes.len()),
+                span,
+                "too many subscripts",
+            );
+            return Type::Error;
+        }
+        tensor_with_dims(tensor, |dims| {
+            let mut at = 0;
+            for axis in axes {
+                match axis {
+                    SubscriptKind::Index(_) => {
+                        dims.remove(at);
+                    }
+                    SubscriptKind::Slice { lower: None, upper: None, .. } => at += 1,
+                    _ => {
+                        dims[at] = Dim::Wildcard;
+                        at += 1;
+                    }
+                }
+            }
+        })
+    }
+
+    /// The type of `t[...]` as the target of an assignment, if `t` is a
+    /// tensor: one element, which is a number. (Read, `t[i]` is a row.)
+    pub(crate) fn tensor_element_target(&mut self, target: &Expr) -> Option<Type> {
+        let ExprKind::Subscript { object, index } = &target.kind else { return None };
+        let object_ty = self.type_map.get(&object.id).filter(|ty| ty.is_tensor())?;
+        let rank = object_ty.as_tensor_parts().map_or(0, |(shape, ..)| shape.rank());
+        let axes = match index.as_ref() {
+            SubscriptKind::MultiDim(axes) => axes.as_slice(),
+            one => std::slice::from_ref(one),
+        };
+        let by_index = axes.iter().all(|axis| matches!(axis, SubscriptKind::Index(_)));
+        if !by_index || (rank != 0 && axes.len() != rank) {
+            self.error(
+                "an assignment into a tensor writes one element",
+                target.span,
+                match rank {
+                    0 | 1 => "give one index for each dimension".to_string(),
+                    _ => format!("give an index for each of its {rank} dimensions"),
+                },
+            );
+            return Some(Type::Error);
+        }
+        Some(Type::Float)
     }
 
     /// The model type an array of `name` holds.
@@ -613,4 +700,15 @@ impl TypeChecker<'_> {
             ),
         }
     }
+}
+
+/// A tensor like `tensor` whose shape, where it is known, `change` edits. It
+/// is a value of its own, not the parameter or buffer it was read from.
+fn tensor_with_dims(tensor: &Type, change: impl FnOnce(&mut Vec<Dim>)) -> Type {
+    let Some((shape, dtype, device)) = tensor.as_tensor_parts() else { return Type::Unknown };
+    let mut dims = shape.dims.clone();
+    if !dims.is_empty() {
+        change(&mut dims);
+    }
+    Type::Tensor { shape: Shape { dims }, dtype: *dtype, device }
 }

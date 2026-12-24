@@ -200,6 +200,10 @@ pub fn tape_cert_status(op: &TapeOp) -> TapeCertStatus {
             "slice_dim0",
             "slice_neg",
             "slice_mid",
+            "select_dim0",
+            "select_neg",
+            "index_row",
+            "index_mixed",
             "slice_dim1_vgrad",
             "slice_dim1_vin",
         ]),
@@ -472,6 +476,7 @@ fn tape_cert_samples() -> Vec<TapeOp> {
             dim: 0,
             start: 0,
             input_shape: s(),
+            dropped: false,
         },
         TapeOp::Reshape {
             a: 0,

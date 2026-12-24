@@ -176,7 +176,7 @@ driver runs it:
    `src/stmt_train/plan_wggo.rs`: `plan_wggo`, which also folds the
    wrapper's pre-plan and publishes the `WggoOverrides`), CSHA and the
    WGGO prune (`src/stmt_train/plan_csha_prune.rs`: `plan_csha`, then the
-   tape-region close `emit_tape_region_close`, then `run_wggo_prune`), WRGA (with
+   tape-region close `close_tape_region`, then `run_wggo_prune`), WRGA (with
    the tape) and CPDT (both in `src/stmt_train/plan_wrga_cpdt.rs`:
    `run_wrga_and_plan_cpdt`; the plan's adapter sites — the override
    diagnostics, the adapter init side-table and the adapter-tensor loads

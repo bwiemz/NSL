@@ -104,6 +104,17 @@ pub enum SubscriptKind {
     MultiDim(Vec<SubscriptKind>),
 }
 
+impl SubscriptKind {
+    /// Every expression written between the brackets, in order.
+    pub fn exprs(&self) -> Vec<&Expr> {
+        match self {
+            SubscriptKind::Index(index) => vec![index],
+            SubscriptKind::Slice { lower, upper, step } => [lower, upper, step].into_iter().flatten().collect(),
+            SubscriptKind::MultiDim(axes) => axes.iter().flat_map(SubscriptKind::exprs).collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Arg {
     pub name: Option<Symbol>,

@@ -17,7 +17,7 @@ impl Compiler<'_> {
     /// ELTLS: compute the FBIP-3 flag byte for a tensor binary op from operand
     /// ownership. Returns a Cranelift I8 constant Value. In a future task
     /// only operands with `Ownership::Owned` will have their relinquish bit
-    /// set — `BorrowedFromVar`, `BorrowedWeight`, `TapeHeld`, and `Unknown`
+    /// set — `BorrowedFromVar`, `BorrowedWeight`, and `Unknown`
     /// will all leave the bit clear.
     ///
     /// Currently returns 0 unconditionally. The reason is that the autodiff

@@ -31,8 +31,8 @@
 //! "thread `state` through all ~867 `compile_call_by_name` sites"
 //! sketch was REJECTED as unsound, not deferred: stmt.rs/func.rs
 //! machinery emits table-listed FFIs (clone, to_device) whose lifetimes
-//! it manages manually, and blanket Owned registration there flips the
-//! promote_to_tape_held retain balance into double frees.
+//! it manages manually, and blanket Owned registration there would free
+//! them twice.
 //!
 //! Known limits, stated plainly: the name→FFI edge in EXPECTED is
 //! hand-asserted, not derived from dispatch — a wrong claim naming a

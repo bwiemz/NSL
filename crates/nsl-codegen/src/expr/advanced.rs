@@ -5,7 +5,7 @@ use cranelift_codegen::ir::{AbiParam, BlockArg, InstBuilder, MemFlagsData, Value
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::{Linkage, Module};
 
-use nsl_ast::expr::{Expr, ExprKind, FStringPart, SubscriptKind};
+use nsl_ast::expr::{Expr, ExprKind, FStringPart};
 use nsl_ast::operator::BinOp;
 use nsl_ast::stmt::{Block, Stmt, StmtKind};
 use nsl_ast::Symbol;
@@ -508,22 +508,8 @@ impl Compiler<'_> {
             }
             ExprKind::Subscript { object, index } => {
                 self.collect_free_vars(object, param_syms, state, out, seen);
-                match index.as_ref() {
-                    SubscriptKind::Index(e) => {
-                        self.collect_free_vars(e, param_syms, state, out, seen)
-                    }
-                    SubscriptKind::Slice { lower, upper, step } => {
-                        if let Some(e) = lower {
-                            self.collect_free_vars(e, param_syms, state, out, seen);
-                        }
-                        if let Some(e) = upper {
-                            self.collect_free_vars(e, param_syms, state, out, seen);
-                        }
-                        if let Some(e) = step {
-                            self.collect_free_vars(e, param_syms, state, out, seen);
-                        }
-                    }
-                    _ => {}
+                for e in index.exprs() {
+                    self.collect_free_vars(e, param_syms, state, out, seen);
                 }
             }
             ExprKind::FString(parts) => {
@@ -778,18 +764,7 @@ impl Compiler<'_> {
             // operands have their relinquish bit set so the runtime can take
             // the in-place path.
             let result = self.compile_traced_call(builder, rt_name, &[lhs, rhs, flags])?;
-            // ELTLS: route through set_ownership_from_op so DataRequired
-            // ops inside a tape region promote the result AND inputs to
-            // TapeHeld (wired by Task 15). Outside a tape region this
-            // behaves like set_ownership(result, Owned).
-            self.set_ownership_from_op(
-                builder,
-                state,
-                result,
-                &[lhs, rhs],
-                Ownership::Owned,
-                rt_name,
-            );
+            self.set_ownership(builder, state, result, Ownership::Owned);
             // Keep the legacy push during rollout — Task 13's
             // consume_ownership will remove consumed operands from both
             // queues when consumers are wired.
@@ -818,31 +793,19 @@ impl Compiler<'_> {
             // The tensor operand is `lhs` (ARG A), which matches the
             // caller's lhs, so the caller's `flags` can be passed through
             // directly.
-            let (result, rt_name): (Value, &'static str) = match op {
-                BinOp::Add => (
-                    self.compile_traced_call(builder, "nsl_tensor_add_scalar", &[lhs, scalar, flags])?,
-                    "nsl_tensor_add_scalar",
-                ),
-                BinOp::Mul => (
-                    self.compile_traced_call(builder, "nsl_tensor_mul_scalar", &[lhs, scalar, flags])?,
-                    "nsl_tensor_mul_scalar",
-                ),
+            let result = match op {
+                BinOp::Add => self.compile_traced_call(builder, "nsl_tensor_add_scalar", &[lhs, scalar, flags])?,
+                BinOp::Mul => self.compile_traced_call(builder, "nsl_tensor_mul_scalar", &[lhs, scalar, flags])?,
                 BinOp::Sub => {
                     // tensor - scalar = tensor + (-scalar)
                     let neg = builder.ins().fneg(scalar);
-                    (
-                        self.compile_traced_call(builder, "nsl_tensor_add_scalar", &[lhs, neg, flags])?,
-                        "nsl_tensor_add_scalar",
-                    )
+                    self.compile_traced_call(builder, "nsl_tensor_add_scalar", &[lhs, neg, flags])?
                 }
                 BinOp::Div => {
                     // tensor / scalar = tensor * (1/scalar)
                     let one = builder.ins().f64const(1.0);
                     let inv = builder.ins().fdiv(one, scalar);
-                    (
-                        self.compile_traced_call(builder, "nsl_tensor_mul_scalar", &[lhs, inv, flags])?,
-                        "nsl_tensor_mul_scalar",
-                    )
+                    self.compile_traced_call(builder, "nsl_tensor_mul_scalar", &[lhs, inv, flags])?
                 }
                 _ => {
                     return Err(CodegenError::new(format!(
@@ -850,16 +813,7 @@ impl Compiler<'_> {
                     )))
                 }
             };
-            // ELTLS: only the tensor operand (lhs) is tracked for
-            // ownership; the scalar value is not a tensor pointer.
-            self.set_ownership_from_op(
-                builder,
-                state,
-                result,
-                &[lhs],
-                Ownership::Owned,
-                rt_name,
-            );
+            self.set_ownership(builder, state, result, Ownership::Owned);
             state.cleanup.tensor_temporaries.push(result);
             Ok(result)
         } else {
@@ -879,15 +833,9 @@ impl Compiler<'_> {
             // `(caller_flags & 0x02) >> 1` when the policy is refined.
             let remapped_flags = builder.ins().iconst(cl_types::I8, 0);
             let _ = flags; // not used until remap is active
-            let (result, rt_name): (Value, &'static str) = match op {
-                BinOp::Add => (
-                    self.compile_traced_call(builder, "nsl_tensor_add_scalar", &[rhs, scalar, remapped_flags])?,
-                    "nsl_tensor_add_scalar",
-                ),
-                BinOp::Mul => (
-                    self.compile_traced_call(builder, "nsl_tensor_mul_scalar", &[rhs, scalar, remapped_flags])?,
-                    "nsl_tensor_mul_scalar",
-                ),
+            let result = match op {
+                BinOp::Add => self.compile_traced_call(builder, "nsl_tensor_add_scalar", &[rhs, scalar, remapped_flags])?,
+                BinOp::Mul => self.compile_traced_call(builder, "nsl_tensor_mul_scalar", &[rhs, scalar, remapped_flags])?,
                 BinOp::Sub => {
                     // scalar - tensor = neg(tensor) + scalar.
                     // neg_tensor is a fresh intermediate NOT tracked in
@@ -904,7 +852,7 @@ impl Compiler<'_> {
                     )?;
                     // Free the intermediate neg_tensor (consumed by add_scalar)
                     self.compile_call_by_name(builder, "nsl_tensor_free", &[neg_tensor])?;
-                    (result, "nsl_tensor_add_scalar")
+                    result
                 }
                 _ => {
                     return Err(CodegenError::new(format!(
@@ -912,16 +860,7 @@ impl Compiler<'_> {
                     )))
                 }
             };
-            // ELTLS: only the tensor operand (rhs) is tracked; the scalar
-            // is not a tensor pointer.
-            self.set_ownership_from_op(
-                builder,
-                state,
-                result,
-                &[rhs],
-                Ownership::Owned,
-                rt_name,
-            );
+            self.set_ownership(builder, state, result, Ownership::Owned);
             state.cleanup.tensor_temporaries.push(result);
             Ok(result)
         }
@@ -1327,6 +1266,7 @@ impl Compiler<'_> {
                     Type::List(elem) => elem.as_ref().clone(),
                     _ => Type::Unknown,
                 };
+                self.hand_to_container(builder, state, &arg.value, val);
                 let slot = self.element_slot(builder, val, &elem);
                 self.compile_call_by_name(builder, "nsl_list_push", &[obj_val, slot])
             }
