@@ -1377,8 +1377,8 @@ pub struct ImportedFunctions {
     /// library included), by name, with the module that declares each. A
     /// call from the module being compiled to a function the builtin table
     /// has no rule for is inlined from here; `fused_kl_ce` reaches its
-    /// composite this way. A name declared by more than one imported module
-    /// is left out: such a call cannot be attributed.
+    /// composite this way. The module loader makes every name of a program
+    /// identify one definition (`nsl-cli`'s `unique_names`).
     pub by_name: std::collections::HashMap<String, ImportedFnBody>,
     /// The same functions per module: `module -> name -> body`. A call
     /// written inside an imported body resolves against its own module's
@@ -1395,6 +1395,8 @@ pub struct ImportedFunctions {
 pub struct ImportedFnBody {
     /// The declaring module (its path, as the module loader names it).
     pub module: String,
+    /// Declared by the standard library, whose losses source AD knows by name.
+    pub stdlib: bool,
     pub def: nsl_ast::decl::FnDef,
 }
 

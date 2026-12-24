@@ -67,6 +67,9 @@ predicates = "3"
 criterion.workspace = true
 # fmt_roundtrip: scrubs spans/ids out of the AST Debug form
 regex = "1"
+# module_names_gate: reads the symbols of an object file; the version
+# nsl-codegen already carries
+object = { version = "0.39", default-features = false, features = ["read"] }
 
 [[bench]]
 name = "frontend"
