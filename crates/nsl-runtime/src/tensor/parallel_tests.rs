@@ -3,7 +3,8 @@
 
 use super::activation::*;
 use super::arithmetic::{nsl_tensor_add, nsl_tensor_div, nsl_tensor_matmul, nsl_tensor_mul, nsl_tensor_sub};
-use super::reduction::nsl_tensor_softmax;
+use super::reduction::{nsl_tensor_softmax, nsl_tensor_sum};
+use super::shape_ops::{nsl_tensor_contiguous, nsl_tensor_expand, nsl_tensor_transpose};
 use super::{nsl_tensor_free, NslTensor};
 use crate::cpu::create_tensor_with_shape_rs_dtype;
 
@@ -156,6 +157,100 @@ fn a_batched_matmul_over_no_batches_is_empty() {
         let out = nsl_tensor_matmul(a, b, 0);
         assert_eq!(crate::cpu::get_shape_vec(NslTensor::from_ptr_ref(out)), [0, 2, 4]);
         assert_eq!(NslTensor::from_ptr_ref(out).len, 0);
+        for p in [a, b, out] {
+            nsl_tensor_free(p);
+        }
+    }
+}
+
+/// Matmul reads a transposed or expanded operand through its strides, so it
+/// must give what the contiguous copy of that view gives.
+#[test]
+fn matmul_of_a_view_equals_matmul_of_its_copy() {
+    let same = |name: &str, a: i64, b: i64| {
+        let (a_copy, b_copy) = (nsl_tensor_contiguous(a), nsl_tensor_contiguous(b));
+        let (got, want) = (nsl_tensor_matmul(a, b, 0), nsl_tensor_matmul(a_copy, b_copy, 0));
+        assert_eq!(bits(got), bits(want), "{name}");
+        for p in [a_copy, b_copy, got, want] {
+            nsl_tensor_free(p);
+        }
+    };
+    let expanded = |p: i64, shape: &[i64]| {
+        let list = crate::list::nsl_list_new();
+        for &d in shape {
+            crate::list::nsl_list_push(list, d);
+        }
+        let view = nsl_tensor_expand(p, list);
+        crate::list::nsl_list_free(list);
+        view
+    };
+    for dtype in [0, 1] {
+        // Few and many rows: the two kinds of kernel.
+        for m in [1, 40] {
+            let x = tensor(&[m, 300], dtype, wave);
+            let w = tensor(&[70, 300], dtype, |i| wave(i + 3));
+            let w_t = nsl_tensor_transpose(w, 0, 1);
+            same("a transposed weight", x, w_t);
+
+            let y = tensor(&[2, 300, m], dtype, |i| wave(i + 7));
+            let y_t = nsl_tensor_transpose(y, 1, 2);
+            same("batched and transposed on the left", y_t, w_t);
+
+            let row = tensor(&[1, 300], dtype, |i| wave(i + 9));
+            let rows = expanded(row, &[m, 300]);
+            same("one row, expanded", rows, w_t);
+
+            let one = tensor(&[300, 1], dtype, |i| wave(i + 13));
+            let columns = expanded(one, &[300, 33]);
+            same("one column, expanded", x, columns);
+
+            for p in [w_t, y_t, rows, columns, x, w, y, row, one] {
+                nsl_tensor_free(p);
+            }
+        }
+    }
+}
+
+/// The gradient through a transposed operand, checked against its closed form:
+/// for `sum(x @ w^T)`, `dw[j, l]` is the sum of column `l` of `x`. Small whole
+/// numbers, so every step is exact.
+#[test]
+fn matmul_of_a_view_has_the_right_gradient() {
+    let (m, k, n) = (5usize, 300usize, 7usize);
+    let whole = |i: usize| (i % 7) as f64 - 3.0;
+    for dtype in [0, 1] {
+        let x = tensor(&[m as i64, k as i64], dtype, whole);
+        let w = tensor(&[n as i64, k as i64], dtype, |i| whole(i + 1));
+        let params = crate::list::nsl_list_new();
+        crate::list::nsl_list_push(params, w);
+        crate::autodiff::nsl_tape_start(params);
+        let w_t = nsl_tensor_transpose(w, 0, 1);
+        let product = nsl_tensor_matmul(x, w_t, 0);
+        let loss = nsl_tensor_sum(product);
+        let grads = crate::autodiff::nsl_tape_backward(loss, params);
+        crate::autodiff::nsl_tape_stop();
+
+        // The gradient may itself be a view; copy it into row-major order.
+        let dw = NslTensor::from_ptr_ref(nsl_tensor_contiguous(crate::list::nsl_list_get(grads, 0)));
+        assert_eq!(crate::cpu::get_shape_vec(dw), [n as i64, k as i64]);
+        for j in 0..n {
+            for l in 0..k {
+                let want: f64 = (0..m).map(|i| whole(i * k + l)).sum();
+                assert_eq!(dw.read_scalar_as_f64(j * k + l), want, "dtype {dtype} dw[{j}, {l}]");
+            }
+        }
+    }
+}
+
+/// An inner dimension of 0 makes every element an empty sum.
+#[test]
+fn a_matmul_over_an_empty_inner_dimension_is_zeros() {
+    for dtype in [0, 1] {
+        let a = create_tensor_with_shape_rs_dtype(&[2, 0], dtype);
+        let b = create_tensor_with_shape_rs_dtype(&[0, 3], dtype);
+        let out = nsl_tensor_matmul(a, b, 0);
+        assert_eq!(crate::cpu::get_shape_vec(NslTensor::from_ptr_ref(out)), [2, 3]);
+        assert_eq!(bits(out), [0; 6]);
         for p in [a, b, out] {
             nsl_tensor_free(p);
         }

@@ -1,17 +1,17 @@
 //! The weight gradient of a batched matmul against one weight matrix.
 
-use crate::cpu::{batched_matmul_f32, batched_matmul_f64, matmul_row_ns};
+use crate::cpu_matmul::{self, BatchDim, Operand};
 use crate::par::Shared;
 use crate::tensor::strided_copy::layout;
-use crate::tensor::{nsl_tensor_contiguous, nsl_tensor_free, NslTensor};
+use crate::tensor::NslTensor;
 
 /// Products of the batch formed together, when one alone is too little work to
 /// keep the threads busy.
 const GROUP: usize = 8;
 
-/// A product of at least this many rough nanoseconds (`matmul_row_ns` per row)
-/// is threaded by its rows, so it is formed alone.
-const OWN_THREADS_NS: usize = 400_000;
+/// A product of at least this many multiply-adds is threaded on its own, so it
+/// is formed alone.
+const OWN_THREADS_MACS: usize = 3_200_000;
 
 /// `d/dW sum(G * (X @ W))` for `X: [B, T, d]` with `B >= 2` and one weight
 /// `W: [d, o]` or `[1, d, o]`: the sum over `b` of `X_b^T @ G_b`, in `W`'s
@@ -25,7 +25,9 @@ const OWN_THREADS_NS: usize = 400_000;
 /// `None` when the operands are not of this form, or live on a device.
 pub(crate) fn summed_weight_grad(x_t: i64, g: i64, w_shape: &[i64]) -> Option<i64> {
     let (x_header, g_header) = (NslTensor::from_ptr_ref(x_t), NslTensor::from_ptr_ref(g));
-    let (&[batch, d, t], &[g_batch, g_t, o]) = (layout(x_header).0, layout(g_header).0) else {
+    let ((&[batch, d, t], x_strides), (&[g_batch, g_t, o], g_strides)) =
+        (layout(x_header), layout(g_header))
+    else {
         return None;
     };
     let weight_matches = matches!(*w_shape, [rows, cols] | [1, rows, cols] if rows == d && cols == o);
@@ -46,33 +48,43 @@ pub(crate) fn summed_weight_grad(x_t: i64, g: i64, w_shape: &[i64]) -> Option<i6
     if d * o == 0 {
         return Some(result);
     }
-    let group = if d.saturating_mul(matmul_row_ns(t, o)) >= OWN_THREADS_NS { 1 } else { batch.min(GROUP) };
+    let group = if d.saturating_mul(t).saturating_mul(o) >= OWN_THREADS_MACS { 1 } else { batch.min(GROUP) };
 
-    let (x_c, g_c) = (nsl_tensor_contiguous(x_t), nsl_tensor_contiguous(g));
-    let (x, g, out) = (NslTensor::from_ptr_ref(x_c), NslTensor::from_ptr_ref(g_c), NslTensor::from_ptr_ref(result));
+    // Both operands are read where they lie, through their strides.
+    let dims = |count: usize| {
+        [BatchDim { extent: count, a_step: x_strides[0] as isize, b_step: g_strides[0] as isize }]
+    };
+    let (x_rs, x_cs) = (x_strides[1] as isize, x_strides[2] as isize);
+    let (g_rs, g_cs) = (g_strides[1] as isize, g_strides[2] as isize);
+    let out = NslTensor::from_ptr_ref(result);
     if dtype == 1 {
-        let (x, g) = (x.data_f32(), g.data_f32());
+        let (x, g) = (x_header.data_f32() as *const f32, g_header.data_f32() as *const f32);
         sum_products(batch, group, d, o, out.data_f32(), |total| total as f32, |first, count, into| {
-            // SAFETY: `first + count <= batch` matrices of each operand.
-            let (x, g) = unsafe { (x.add(first * d * t), g.add(first * t * o)) };
-            batched_matmul_f32(x, g, into, count, |j| (j, j), d, t, o);
+            // SAFETY: `first + count <= batch` matrices of each operand, and
+            // `into` holds `count` products.
+            unsafe {
+                let a = Operand { data: x.offset(first as isize * x_strides[0] as isize), rs: x_rs, cs: x_cs };
+                let b = Operand { data: g.offset(first as isize * g_strides[0] as isize), rs: g_rs, cs: g_cs };
+                cpu_matmul::matmul(a, b, into, &dims(count), d, t, o);
+            }
         });
     } else {
-        let (x, g) = (x.data_f64(), g.data_f64());
+        let (x, g) = (x_header.data_f64() as *const f64, g_header.data_f64() as *const f64);
         sum_products(batch, group, d, o, out.data_f64(), |total| total, |first, count, into| {
             // SAFETY: as above.
-            let (x, g) = unsafe { (x.add(first * d * t), g.add(first * t * o)) };
-            batched_matmul_f64(x, g, into, count, |j| (j, j), d, t, o);
+            unsafe {
+                let a = Operand { data: x.offset(first as isize * x_strides[0] as isize), rs: x_rs, cs: x_cs };
+                let b = Operand { data: g.offset(first as isize * g_strides[0] as isize), rs: g_rs, cs: g_cs };
+                cpu_matmul::matmul(a, b, into, &dims(count), d, t, o);
+            }
         });
     }
-    nsl_tensor_free(x_c);
-    nsl_tensor_free(g_c);
     Some(result)
 }
 
 /// `out[d, o]` = the sum of the `batch` products, each cell added in `f64` in
-/// batch order. `products(first, count, into)` adds products `first..first +
-/// count` to the zeroed matrices at `into`.
+/// batch order. `products(first, count, into)` writes products `first..first +
+/// count` to the matrices at `into`.
 fn sum_products<T: Copy + Default + Into<f64> + Send>(
     batch: usize,
     group: usize,
@@ -87,7 +99,6 @@ fn sum_products<T: Copy + Default + Into<f64> + Send>(
     let mut buffer = vec![T::default(); group * cells];
     for first in (0..batch).step_by(group) {
         let count = group.min(batch - first);
-        buffer.fill(T::default());
         products(first, count, buffer.as_mut_ptr());
         let (sums, parts) = (Shared(total.as_mut_ptr()), Shared(buffer.as_mut_ptr()));
         crate::par::split(d, o * count, |rows| {
@@ -117,7 +128,7 @@ mod tests {
     use super::*;
     use crate::autodiff::grad_utils::reduce_grad_for_broadcast;
     use crate::cpu::create_tensor_with_shape_rs_dtype;
-    use crate::tensor::{nsl_tensor_matmul, nsl_tensor_transpose};
+    use crate::tensor::{nsl_tensor_free, nsl_tensor_matmul, nsl_tensor_transpose};
 
     /// Values whose sum depends on the order of the additions, zeros of both
     /// signs among them.

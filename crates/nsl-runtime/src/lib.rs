@@ -85,6 +85,7 @@ pub mod fatal;
 mod abi_check;
 pub mod tensor;
 pub(crate) mod cpu;
+mod cpu_matmul;
 mod elementwise;
 mod par;
 pub(crate) mod cuda;
