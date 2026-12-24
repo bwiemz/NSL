@@ -38,7 +38,7 @@ Every module is declared at the crate root (`nsl_runtime::foo`). By subsystem:
 | Autodiff and training | `autodiff`, `grad_context`, `checkpoint`, `zero`, `fase_step`, `fase_bc`, `muon` |
 | Reduced precision | `fp8`, `mxfp8`, `quantize`, `packing`, `sr_bf16` |
 | Attention | `flash_attention`, `sdpa_gqa`, `pca_rope_runtime`, `pca_tier_b_runtime` |
-| Data and tokenization | `dataloader`, `data_source`, `tokenizer`, `sampling`, `calibration_data` |
+| Data and tokenization | `dataloader`, `data_source`, `tokenizer`, `sampling` |
 | Serving | `cfie`, `serving`, `paged_kv`, `speculative`, `disaggregated` |
 | Parallelism | `tensor_parallel`, `pipeline`, `moe` |
 | PEFT adapters | `fused_adapter` |

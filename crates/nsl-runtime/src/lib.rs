@@ -221,15 +221,6 @@ pub mod weight_stream;
 /// Item 3: cross-checks the compiled ParameterPlan against the three
 /// residency tables (`weight_stream` / `zero` / `sr_bf16`) at run time.
 pub mod param_plan;
-pub mod calibration_sidecar;
-pub use calibration_sidecar::{nsl_calib_write_sidecar, AwqProjectionDescriptor, WggoLayerDescriptor};
-
-// Calibration-data loader: .bin and .safetensors dispatch (unconditional)
-pub mod calibration_data;
-pub use calibration_data::{
-    nsl_calibration_load, nsl_calibration_batch_at,
-    nsl_calibration_count, nsl_calibration_free,
-};
 
 // M18b: Interop modules (feature-gated)
 #[cfg(feature = "interop")]
