@@ -1013,27 +1013,32 @@ pub extern "C" fn nsl_tensor_get(tensor_ptr: i64, indices_list: i64) -> f64 {
         );
         std::process::abort();
     }
+    let offset = element_offset(tensor, indices, |_| ());
+    tensor.read_scalar_as_f64(offset)
+}
+
+/// Where element `[i, j, ...]` lies in the tensor's storage; a negative index
+/// counts from the end. `visit` sees each index as a position of its axis.
+fn element_offset(tensor: &NslTensor, indices: &NslList, mut visit: impl FnMut(usize)) -> usize {
     if indices.len != tensor.ndim {
         crate::nsl_log!(ERROR, "nsl", "nsl: tensor index dimension mismatch (got {}, expected {})",
             indices.len, tensor.ndim
         );
         std::process::abort();
     }
-
-    let mut offset: usize = 0;
-    for i in 0..tensor.ndim as usize {
-        let idx = unsafe { *indices.data.add(i) };
-        let dim_size = unsafe { *tensor.shape.add(i) };
-        if idx < 0 || idx >= dim_size {
-            crate::nsl_log!(ERROR, "nsl", "nsl: tensor index out of bounds (index {} for dim {} of size {})",
-                idx, i, dim_size
-            );
+    let mut offset = 0;
+    for axis in 0..tensor.ndim as usize {
+        let index = unsafe { *indices.data.add(axis) };
+        let size = unsafe { *tensor.shape.add(axis) };
+        let at = if index < 0 { index + size } else { index };
+        if !(0..size).contains(&at) {
+            crate::nsl_log!(ERROR, "nsl", "nsl: tensor index out of bounds (index {index} for dim {axis} of size {size})");
             std::process::abort();
         }
-        offset += (idx as usize) * (unsafe { *tensor.strides.add(i) } as usize);
+        visit(at as usize);
+        offset += at as usize * unsafe { *tensor.strides.add(axis) } as usize;
     }
-
-    tensor.read_scalar_as_f64(offset)
+    offset
 }
 
 /// `t[i, j, ...] = value`. Inside a grad or train block the write is
@@ -1076,27 +1081,8 @@ fn tensor_set_impl(tensor_ptr: i64, indices_list: i64, value: f64, keep: f64) {
     let indices = NslList::from_ptr(indices_list);
 
     refuse_host_write_to_device(tensor);
-    if indices.len != tensor.ndim {
-        crate::nsl_log!(ERROR, "nsl", "nsl: tensor index dimension mismatch (got {}, expected {})",
-            indices.len, tensor.ndim
-        );
-        std::process::abort();
-    }
-
-    let mut offset: usize = 0;
     let mut region = Vec::with_capacity(tensor.ndim as usize);
-    for i in 0..tensor.ndim as usize {
-        let idx = unsafe { *indices.data.add(i) };
-        let dim_size = unsafe { *tensor.shape.add(i) };
-        if idx < 0 || idx >= dim_size {
-            crate::nsl_log!(ERROR, "nsl", "nsl: tensor index out of bounds (index {} for dim {} of size {})",
-                idx, i, dim_size
-            );
-            std::process::abort();
-        }
-        offset += (idx as usize) * (unsafe { *tensor.strides.add(i) } as usize);
-        region.push((idx as usize, idx as usize + 1));
-    }
+    let offset = element_offset(tensor, indices, |at| region.push((at, at + 1)));
 
     autodiff::record_index_write(tensor_ptr, &region, keep);
     NslTensor::from_ptr_ref(tensor_ptr).write_scalar_from_f64(offset, value);

@@ -521,6 +521,13 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
                 } else {
+                    if ty.is_tensor() {
+                        self.error(
+                            "a tensor cannot be unpacked",
+                            pattern.span,
+                            "name it, and take its rows by index: `t[0]`",
+                        );
+                    }
                     for p in pats {
                         self.declare_pattern_with_const(p, &Type::Unknown, is_const);
                     }

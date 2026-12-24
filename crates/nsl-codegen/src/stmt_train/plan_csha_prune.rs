@@ -13,7 +13,7 @@
 //! Moved out of `compile_train_block_inner` (roadmap A1). TrainPlan step 5
 //! splits it in three, in the order the driver calls them:
 //! - [`Compiler::plan_csha`], the scheduled CSHA planner;
-//! - `emit_tape_region_close` (in `forward_lowering.rs`, since it opens the
+//! - `close_tape_region` (in `forward_lowering.rs`, since it opens the
 //!   forward lowering), the one part that emits: the ELTLS free, the flag
 //!   clear and the debug dump, which reads the VarMap;
 //! - [`Compiler::run_wggo_prune`], the prune, returning the scheduler handle

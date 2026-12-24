@@ -112,6 +112,27 @@ impl Type {
         }
     }
 
+    /// Can a value of this type hold a reference to another value, other than
+    /// being a tensor itself? True where the type is not known.
+    pub fn holds_handles(&self) -> bool {
+        !self.is_tensor()
+            && !matches!(
+                self.strip_borrow(),
+                Type::Int
+                    | Type::Float
+                    | Type::Bool
+                    | Type::Str
+                    | Type::Void
+                    | Type::F32
+                    | Type::F64
+                    | Type::Int8
+                    | Type::Int16
+                    | Type::Int32
+                    | Type::Int64
+                    | Type::Uint8
+            )
+    }
+
     /// Returns true if this is an error or unknown (suppresses cascading).
     pub fn is_indeterminate(&self) -> bool {
         match self {

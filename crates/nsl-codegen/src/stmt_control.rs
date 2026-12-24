@@ -396,6 +396,7 @@ impl Compiler<'_> {
         builder.switch_to_block(exit_block);
         builder.seal_block(exit_block);
         state.current_block = Some(exit_block);
+        self.free_loop_lets(builder, state, &predecl_syms);
         Ok(())
     }
 
@@ -473,6 +474,7 @@ impl Compiler<'_> {
         builder.switch_to_block(exit_block);
         builder.seal_block(exit_block);
         state.current_block = Some(exit_block);
+        self.free_loop_lets(builder, state, &predecl_syms);
         Ok(())
     }
 
@@ -515,7 +517,21 @@ impl Compiler<'_> {
         }
 
         let iteration = self.begin_iteration(builder, state, iterable)?;
-        self.predeclare_pattern(builder, state, pattern);
+        // The rows of a tensor are owned by the loop's name, like a `let` of
+        // the body; any other element is a borrow from the list.
+        let row = match &pattern.kind {
+            PatternKind::Ident(name) if iteration.makes_rows() => Some(*name),
+            PatternKind::Wildcard => None,
+            _ if iteration.makes_rows() => {
+                return Err(CodegenError::new(
+                    "a tensor's row cannot be unpacked; name it and index it",
+                ));
+            }
+            _ => None,
+        };
+        if row.is_none() {
+            self.predeclare_pattern(builder, state, pattern);
+        }
 
         let header_block = builder.create_block();
         let body_block = builder.create_block();
@@ -530,7 +546,14 @@ impl Compiler<'_> {
         // generated rebind-free site never fires. Give them their own
         // reference first — see materialize_non_owning_aliases_before_loop.
         self.materialize_non_owning_aliases_before_loop(builder, state, body, Some(pattern))?;
-        let predecl_syms = self.eltls_predeclare_loop_lets_checked(builder, state, body);
+        let mut predecl_syms = self.eltls_predeclare_loop_lets_checked(builder, state, body);
+        if let Some(name) = row {
+            if self.sym_bindings_all_owning_in_block(body, name) {
+                predecl_syms.extend(self.eltls_predeclare_loop_lets(builder, state, &[name]));
+            } else if !state.variables.contains_key(&name) {
+                self.predeclare_pattern(builder, state, pattern);
+            }
+        }
 
         builder.ins().jump(header_block, &[]);
 
@@ -543,7 +566,13 @@ impl Compiler<'_> {
         builder.seal_block(body_block);
         state.current_block = Some(body_block);
         let element = self.iteration_element(builder, &iteration)?;
-        self.bind_iteration_element(builder, state, pattern, &iteration, element)?;
+        match row {
+            Some(name) => self.bind_row(builder, state, name, &iteration, element),
+            None if iteration.makes_rows() => {
+                self.compile_call_by_name(builder, "nsl_tensor_free", &[element])?;
+            }
+            None => self.bind_iteration_element(builder, state, pattern, &iteration, element)?,
+        }
 
         let context = LoopContext { continue_block: increment_block, exit_block, batch_var: None };
         self.compile_loop_body(builder, state, body, context, &predecl_syms)?;
@@ -559,7 +588,8 @@ impl Compiler<'_> {
         builder.switch_to_block(exit_block);
         builder.seal_block(exit_block);
         state.current_block = Some(exit_block);
-        Ok(())
+        self.free_loop_lets(builder, state, &predecl_syms);
+        self.end_iteration(builder, state, &iteration)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -654,6 +684,7 @@ impl Compiler<'_> {
         builder.switch_to_block(exit_block);
         builder.seal_block(exit_block);
         state.current_block = Some(exit_block);
+        self.free_loop_lets(builder, state, &predecl_syms);
         Ok(())
     }
 
@@ -777,6 +808,7 @@ impl Compiler<'_> {
         builder.seal_block(exit_block);
         builder.switch_to_block(exit_block);
         state.current_block = Some(exit_block);
+        self.free_loop_lets(builder, state, &predecl_syms);
 
         if let Some(prev_binding) = prev_binding {
             state.variables.insert(loop_var_sym, prev_binding);

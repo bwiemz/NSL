@@ -393,8 +393,6 @@ impl Compiler<'_> {
         for stmt in &step_body.stmts {
             self.compile_stmt(builder, state, stmt)?;
         }
-        // ELTLS: free tape-held tensors before clearing the tape flag.
-        self.free_tape_held_tensors(builder, state);
         state.flags.in_tape_region = false;
 
         // Find loss variable
