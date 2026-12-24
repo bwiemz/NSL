@@ -1388,6 +1388,10 @@ pub struct ImportedFunctions {
     /// The module that declares each imported model, by model name, so a
     /// call written inside one of its methods resolves in that module.
     pub model_modules: std::collections::HashMap<String, String>,
+    /// Every function, struct and model name the imported modules declare,
+    /// decorated or not, so escape analysis never takes a call to one of
+    /// them for the builtin of the same name.
+    pub declared_names: std::collections::HashSet<String>,
 }
 
 /// An imported free function: its body and the module that declares it.

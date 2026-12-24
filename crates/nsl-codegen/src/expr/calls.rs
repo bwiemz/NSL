@@ -617,13 +617,16 @@ impl Compiler<'_> {
                 )));
             }
             let shape_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            if self.creation_is_f64(call_expr) {
+            let result = if self.creation_is_f64(call_expr) {
                 let f64_tag = builder.ins().iconst(cl_types::I64, 0);
                 let rt_name = format!("nsl_tensor_{func_name}_dtype");
-                return self.compile_call_by_name(builder, &rt_name, &[shape_val, f64_tag]);
-            }
-            let rt_name = format!("nsl_tensor_{func_name}");
-            return self.compile_call_by_name(builder, &rt_name, &[shape_val]);
+                self.compile_call_by_name(builder, &rt_name, &[shape_val, f64_tag])?
+            } else {
+                let rt_name = format!("nsl_tensor_{func_name}");
+                self.compile_call_by_name(builder, &rt_name, &[shape_val])?
+            };
+            self.free_shape_literal(builder, &args[0].value, shape_val)?;
+            return Ok(result);
         }
         if func_name == "full" {
             if args.len() != 2 {
@@ -633,15 +636,18 @@ impl Compiler<'_> {
             }
             let shape_val = self.compile_nested_expr(builder, state, &args[0].value)?;
             let fill_val = self.compile_nested_expr(builder, state, &args[1].value)?;
-            if self.creation_is_f64(call_expr) {
+            let result = if self.creation_is_f64(call_expr) {
                 let f64_tag = builder.ins().iconst(cl_types::I64, 0);
-                return self.compile_call_by_name(
+                self.compile_call_by_name(
                     builder,
                     "nsl_tensor_full_dtype",
                     &[shape_val, fill_val, f64_tag],
-                );
-            }
-            return self.compile_call_by_name(builder, "nsl_tensor_full", &[shape_val, fill_val]);
+                )?
+            } else {
+                self.compile_call_by_name(builder, "nsl_tensor_full", &[shape_val, fill_val])?
+            };
+            self.free_shape_literal(builder, &args[0].value, shape_val)?;
+            return Ok(result);
         }
         if func_name == "arange" {
             if args.is_empty() || args.len() > 3 {
@@ -3381,18 +3387,30 @@ impl Compiler<'_> {
     ) -> Result<Value, CodegenError> {
         let [arg] = args else {
             // Several values print on one line, separated by spaces.
+            // Every partial line and every converted value is this call's
+            // own and is freed once copied or printed.
             let mut line = self.compile_string_literal(builder, "")?;
+            let mut line_fresh = false;
             for (i, arg) in args.iter().enumerate() {
                 if i > 0 {
                     let space = self.compile_string_literal(builder, " ")?;
-                    line = self.compile_call_by_name(builder, "nsl_str_concat", &[line, space])?;
+                    let joined =
+                        self.compile_call_by_name(builder, "nsl_str_concat", &[line, space])?;
+                    self.free_string_if(builder, line, line_fresh)?;
+                    (line, line_fresh) = (joined, true);
                 }
                 let val = self.compile_nested_expr(builder, state, &arg.value)?;
                 let ty = self.node_type(arg.value.id).clone();
                 let text = self.value_to_string(builder, val, &ty)?;
-                line = self.compile_call_by_name(builder, "nsl_str_concat", &[line, text])?;
+                let text_fresh = text != val || self.string_expr_is_fresh(state, &arg.value);
+                let joined = self.compile_call_by_name(builder, "nsl_str_concat", &[line, text])?;
+                self.free_string_if(builder, line, line_fresh)?;
+                self.free_string_if(builder, text, text_fresh)?;
+                (line, line_fresh) = (joined, true);
             }
-            return self.compile_call_by_name(builder, "nsl_print_str", &[line]);
+            let printed = self.compile_call_by_name(builder, "nsl_print_str", &[line])?;
+            self.free_string_if(builder, line, line_fresh)?;
+            return Ok(printed);
         };
 
         // Nested compile so an owning arg result (`print(y.sum())`) is
@@ -3408,7 +3426,9 @@ impl Compiler<'_> {
             t if t.is_tensor() => "nsl_tensor_print",
             Type::List(_) | Type::Tuple(_) | Type::Dict(..) => {
                 let text = self.value_to_string(builder, val, &arg_type)?;
-                return self.compile_call_by_name(builder, "nsl_print_str", &[text]);
+                let printed = self.compile_call_by_name(builder, "nsl_print_str", &[text])?;
+                self.free_string_if(builder, text, text != val)?;
+                return Ok(printed);
             }
             _ => {
                 // For Unknown types, check the Cranelift value type
@@ -3442,7 +3462,29 @@ impl Compiler<'_> {
             }
         };
 
-        self.compile_call_by_name(builder, rt_fn, &[val])
+        let printed = self.compile_call_by_name(builder, rt_fn, &[val])?;
+        // `print(f"step {i}")`: the text is this call's own.
+        if rt_fn == "nsl_print_str" {
+            let fresh = self.string_expr_is_fresh(state, &arg.value);
+            self.free_string_if(builder, val, fresh)?;
+        }
+        Ok(printed)
+    }
+
+    /// Free a shape written in place, as in `zeros([4, 4])` or
+    /// `x.reshape([2, 8])`, once the call that read it has returned. The
+    /// runtime copies the dimensions out and keeps nothing, so nothing else
+    /// can reach the list; it used to leak on every call.
+    pub(crate) fn free_shape_literal(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        shape: &Expr,
+        shape_val: Value,
+    ) -> Result<(), CodegenError> {
+        if matches!(shape.kind, ExprKind::ListLiteral(_)) {
+            self.compile_call_by_name(builder, "nsl_list_free", &[shape_val])?;
+        }
+        Ok(())
     }
 
     /// Compile a call to a name present in `registry.functions` (user

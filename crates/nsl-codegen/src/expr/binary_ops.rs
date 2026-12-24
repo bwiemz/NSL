@@ -75,16 +75,22 @@ impl Compiler<'_> {
             && (matches!(left_type, Type::Str) || matches!(right_type, Type::Str))
         {
             // Convert non-string operand to string if needed
+            let (lhs_val, rhs_val) = (lhs, rhs);
             if !matches!(left_type, Type::Str) {
                 lhs = self.value_to_string(builder, lhs, &left_type)?;
             }
             if !matches!(right_type, Type::Str) {
                 rhs = self.value_to_string(builder, rhs, &right_type)?;
             }
-            let concat_id = self.registry.runtime_fns["nsl_str_concat"].0;
-            let concat_ref = self.module.declare_func_in_func(concat_id, builder.func);
-            let call = builder.ins().call(concat_ref, &[lhs, rhs]);
-            return Ok(builder.inst_results(call)[0]);
+            let joined = self.compile_call_by_name(builder, "nsl_str_concat", &[lhs, rhs])?;
+            // An operand only this expression holds (a number's text, an
+            // inner `a + b`) is freed once copied; `"x" + str(i) + "y"` used
+            // to strand both inner strings on every evaluation.
+            let lhs_fresh = lhs != lhs_val || self.string_expr_is_fresh(state, left);
+            let rhs_fresh = rhs != rhs_val || self.string_expr_is_fresh(state, right);
+            self.free_string_if(builder, lhs, lhs_fresh)?;
+            self.free_string_if(builder, rhs, rhs_fresh)?;
+            return Ok(joined);
         }
 
         // String repeat with *

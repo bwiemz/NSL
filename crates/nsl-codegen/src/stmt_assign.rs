@@ -542,7 +542,12 @@ impl Compiler<'_> {
             );
         }
         if matches!((ty, op), (Type::Str, nsl_ast::operator::BinOp::Add)) {
-            return self.compile_call_by_name(builder, "nsl_str_concat", &[old, new]);
+            let joined = self.compile_call_by_name(builder, "nsl_str_concat", &[old, new])?;
+            // `old` is still the element's; only a new right-hand side is this
+            // statement's own.
+            let fresh = self.string_expr_is_fresh(state, value);
+            self.free_string_if(builder, new, fresh)?;
+            return Ok(joined);
         }
         self.compile_scalar_binop(builder, state, op, old, new, ty, true)
     }
