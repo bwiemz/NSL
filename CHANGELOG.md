@@ -2246,6 +2246,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - What a struct or list holds is not reclaimed when the container is dropped, because structs and lists are not freed yet. A loop that keeps building containers around named tensors and storing them now uses that memory; before, it read freed tensors.
   - Not covered: a call through a function value or a lambda (`let f = wrap`, then `f(x * 2.0)`). The callee is not known at the call, so its argument is still freed there.
 
+<!-- Codebase audit (2026-12): programs the language had left behind. -->
+- **Eight example, test and benchmark programs compile again, and a test keeps every program in the repository compiling.**
+  - They still used `tape_start()`, an integer `dropout` flag, or `GroupedQueryAttention.forward` without its `training` argument. Nothing compiled them, so nobody noticed.
+  - `tests/m17b_gpu_backward_test.nsl` now compares each GPU gradient with the CPU's. It used to print PASS without checking anything.
+  - `benchmarks/bench_optimal_config.nsl` is now `models/coder50m/bench_optimal_config.nsl`, next to the model it imports.
+  - `crates/nsl-cli/tests/programs_compile_gate.rs` compiles everything in `examples/`, `tests/`, `benchmarks/` and `models/`. It lists the 17 programs written to be refused.
 <!-- Tensor indexing (2026-12-23): rows, slices and loops over a tensor. -->
 - **`t[i]`, `t[a:b]` and `for row in t` work on a tensor.** They passed `nsl check` and then read the tensor as a list, which crashed.
   - An index drops its axis and a slice keeps it, on any axes: `t[-1]`, `t[2:5]`, `t[:, 0]`, `t[1:3, -2:]`. Each is a new tensor. `t[i, j]`, with an index for every axis, still reads a float, and now accepts negative indices, as does `t[i, j] = v`.
@@ -4714,6 +4720,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   fields.
 
 ### Removed
+
+<!-- Codebase audit (2026-12): what the calibration harness left in the runtime. -->
+- **The runtime half of the calibration harness.** `nsl_calib_write_sidecar`, the four `nsl_calibration_*` functions, and the two file formats in `nsl_abi::wire` that only they used. Nothing has called them since the harness was removed. The `base64` dependency of `nsl-runtime` goes with them.
 
 <!-- Codebase audit (2026-12): the runtime half. -->
 - **Runtime functions that nothing could call: about 15,700 lines of `nsl-runtime` and 91 rows of the runtime ABI (702 to 611).**
