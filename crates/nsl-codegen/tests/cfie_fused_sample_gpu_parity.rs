@@ -9,10 +9,6 @@
 //! CPU mirror.  Softmax internals use ex2/rsqrt.approx so probabilities
 //! are never asserted — only the sampled/argmax token.
 //!
-//! The grammar-masked test splices the DFA mask .global into the
-//! sampler module and finalizes — the repo's first real
-//! cuModuleGetGlobal binding.
-//!
 //! Run (GPU required, one file at a time — CUDA driver singleton +
 //! process-global CFIE engine):
 //!
@@ -22,8 +18,6 @@
 #![cfg(feature = "cuda")]
 
 use nsl_codegen::cfie_fused_sample::{emit_program, LmHeadShape, SamplingParams, SamplingStrategy};
-use nsl_codegen::cfie_grammar::{compile, GrammarSpec};
-use nsl_codegen::cfie_grammar_ptx::{emit_mask_global, mask_bytes, splice_mask_into_module};
 use nsl_codegen::cfie_sample_ptx::{cpu_reference, emit, FusedSampleKernelConfig};
 use nsl_runtime::cfie::engine::{
     nsl_cfie_engine_destroy, nsl_cfie_engine_finalize, nsl_cfie_launch_fused_sample,
