@@ -50,22 +50,40 @@ impl Compiler<'_> {
             let val = self.compile_expr(builder, state, elem)?;
             let slot = self.element_slot(builder, val, &elem_ty);
             builder.ins().call(push_ref, &[list_ptr, slot]);
-            // An OWNED tensor element transfers INTO the list (review F1 on
-            // 67b9ba13): the element handle outlives this statement, but the
-            // statement-end sweep freed it under the list — reads then hit
-            // freed memory (silent wrong values, list reads being raw).
-            // Consume-only, deliberately NOT the tuple literal's
-            // retain-for-borrowed: nothing ever frees list-held elements, so
-            // a retain here would leak one reference per borrowed element;
-            // borrowed stores keep the pre-existing borrow semantics.
-            if self.node_type(elem.id).is_tensor() {
-                use crate::ownership_expr::Ownership;
-                if matches!(self.get_ownership(state, val), Ownership::Owned) {
-                    self.consume_ownership(state, val);
-                }
-            }
+            // A computed tensor moves into the list: the statement-end sweep
+            // freed it under the list and reads then hit freed memory. A
+            // named one is retained only when the list outlives the name,
+            // since nothing releases what a list holds.
+            let outlives = self.stored_refs.outlives(elem.id);
+            self.store_in_new_container(builder, state, elem, val, outlives);
         }
         Ok(list_ptr)
+    }
+
+    /// An argument or element of a struct, model, list or dict being built,
+    /// `val` being the value of `expr`. A computed tensor is moved in, so the
+    /// statement's cleanup leaves it alone. A named one is retained when the
+    /// container `outlives` the name; otherwise it is only borrowed, and a
+    /// reference taken here would never be released.
+    pub(crate) fn store_in_new_container(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        expr: &Expr,
+        val: Value,
+        outlives: bool,
+    ) {
+        use crate::ownership_expr::Ownership;
+        if !self.node_type(expr.id).is_tensor() || builder.func.dfg.value_type(val) != cl_types::I64 {
+            return;
+        }
+        if outlives
+            || matches!(self.get_ownership(state, val), Ownership::Owned)
+            || self.expr_call_returns_owning_ref(expr)
+            || state.cleanup.tensor_temporaries.contains(&val)
+        {
+            self.hand_to_container(builder, state, expr, val);
+        }
     }
 
     /// Give a container its own reference to `val`, the value of `expr`, if it
@@ -157,18 +175,9 @@ impl Compiler<'_> {
             let val_val = self.compile_expr(builder, state, val_expr)?;
             let slot = self.element_slot(builder, val_val, &value_ty);
             builder.ins().call(set_ref, &[dict_ptr, key_val, slot]);
-            // Same OWNED-element transfer as list literals above (review F1
-            // on 67b9ba13): pre-fix, `let d = {"a": t * 2.0}` left the temp
-            // in the sweep's reach and the next statement freed it — the
-            // read then CLONED reused memory, a silent wrong value. No
-            // retain for borrows: per the borrow-store convention
-            // (dict_lifetime.rs) nothing ever releases dict-held values.
-            if self.node_type(val_expr.id).is_tensor() {
-                use crate::ownership_expr::Ownership;
-                if matches!(self.get_ownership(state, val_val), Ownership::Owned) {
-                    self.consume_ownership(state, val_val);
-                }
-            }
+            // As for list elements above.
+            let outlives = self.stored_refs.outlives(val_expr.id);
+            self.store_in_new_container(builder, state, val_expr, val_val, outlives);
         }
         Ok(dict_ptr)
     }

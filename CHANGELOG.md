@@ -2238,6 +2238,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Tensors held by containers (2026-12-24). -->
+- **A struct, model, list or dict no longer ends up holding a freed tensor.** A later read printed whatever had been allocated there since, or stopped with `invalid tensor handle`.
+  - A computed tensor given to a constructor, or to a function that returns it inside a container (`Box(t=x * 2.0)`, `wrap(x * 2.0)`), now moves there. It used to be freed at the end of the statement.
+  - A field takes its own reference to a tensor stored by name (`b.t = w`, `self.c = n`) and releases it when the field is overwritten, so a loop that updates state does not grow.
+  - A list, struct or dict takes a reference to a named tensor only when it outlives the name: it is appended or assigned somewhere, handed to a function that does that, or read after the name is rebound.
+  - What a struct or list holds is not reclaimed when the container is dropped, because structs and lists are not freed yet. A loop that keeps building containers around named tensors and storing them now uses that memory; before, it read freed tensors.
+  - Not covered: a call through a function value or a lambda (`let f = wrap`, then `f(x * 2.0)`). The callee is not known at the call, so its argument is still freed there.
+
 <!-- Tensor indexing (2026-12-23): rows, slices and loops over a tensor. -->
 - **`t[i]`, `t[a:b]` and `for row in t` work on a tensor.** They passed `nsl check` and then read the tensor as a list, which crashed.
   - An index drops its axis and a slice keeps it, on any axes: `t[-1]`, `t[2:5]`, `t[:, 0]`, `t[1:3, -2:]`. Each is a new tensor. `t[i, j]`, with an index for every axis, still reads a float, and now accepts negative indices, as does `t[i, j] = v`.

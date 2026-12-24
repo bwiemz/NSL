@@ -710,6 +710,9 @@ pub struct Compiler<'a> {
     /// parameter escapes = the historical blanket refusal) until
     /// `build_escape_analysis` runs.
     pub escape: crate::escape::EscapeAnalysis,
+    /// Where a stored tensor needs a reference of its own, built with
+    /// `escape`; see [`crate::stored_refs`].
+    pub(crate) stored_refs: crate::stored_refs::StoredRefs,
     /// The undecorated free functions of the module being compiled, by
     /// name: the bodies source AD inlines when a `train`, `distill` or
     /// `grad` block calls one (see `WengertExtractor::set_user_fn_bodies`).
@@ -1292,6 +1295,7 @@ impl<'a> Compiler<'a> {
             passes: crate::pass_manager::PassManager::begin(),
             registry: FunctionRegistry::new(),
             escape: crate::escape::EscapeAnalysis::disabled(),
+            stored_refs: Default::default(),
             free_fn_bodies: HashMap::new(),
             types: TypeRegistry::new(),
             models: ModelMetadata::new(),

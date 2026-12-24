@@ -59,6 +59,7 @@ pub(crate) mod dict_lifetime;
 pub mod dynamic_shapes;
 pub mod error;
 pub mod escape;
+mod stored_refs;
 pub mod ew_chain_fusion;
 pub mod ew_chain_ptx;
 pub mod expr;
