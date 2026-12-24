@@ -5,7 +5,7 @@ let a = zeros([4, 4])
 print("Test 1 zeros: PASS")
 
 # Test 2: ones creates working tensors
-let b = ones([3, 3])
+let b = ones([4, 4])
 print("Test 2 ones: PASS")
 
 # Test 3: arithmetic works
@@ -35,7 +35,7 @@ print("Test 7 arange: PASS")
 
 # Test 8: reduction ops
 let t = ones([4, 4])
-let s = sum(t)
+let total = sum(t)
 let m = mean(t)
 print("Test 8 reductions: PASS")
 
@@ -48,8 +48,7 @@ print("Test 9 activations: PASS")
 
 # Test 10: autodiff with f32
 let w = randn([4, 4])
-tape_start()
-let out = sum(w * w)
-backward(out)
-tape_stop()
+let (loss, grads) = grad(w):
+    sum(w * w)
+assert_close(grads, w * 2.0, 0.0001, 0.0001)
 print("Test 10 autodiff f32: PASS")
