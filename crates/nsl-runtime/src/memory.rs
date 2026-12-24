@@ -127,6 +127,54 @@ pub(crate) unsafe fn checked_free(ptr: *mut u8, size: usize) {
     }
 }
 
+/// For each of four glibc allocator settings, the value a program runs with:
+/// allocations up to 32 MiB come from the heap instead of being mapped and
+/// unmapped one by one (32 MiB is glibc's ceiling), and up to 128 MiB of free
+/// memory stays at its end. The padding it adds when the heap grows stays
+/// small: close to an address-space limit, growing needs that much room too.
+///
+/// The threads besides the main one share a single arena. glibc would otherwise
+/// give each its own, 64 MB of address space apiece, for allocations as small
+/// as a matmul's packing buffers, and a program near an address-space limit
+/// then runs out.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const MALLOC_SETTINGS: [(libc::c_int, &str, &str, libc::c_int); 4] = [
+    (libc::M_MMAP_THRESHOLD, "MALLOC_MMAP_THRESHOLD_", "glibc.malloc.mmap_threshold", 32 << 20),
+    (libc::M_TRIM_THRESHOLD, "MALLOC_TRIM_THRESHOLD_", "glibc.malloc.trim_threshold", 128 << 20),
+    (libc::M_TOP_PAD, "MALLOC_TOP_PAD_", "glibc.malloc.top_pad", 1 << 20),
+    (libc::M_ARENA_MAX, "MALLOC_ARENA_MAX", "glibc.malloc.arena_max", 2),
+];
+
+/// Keeps freed tensor buffers in the process: by default glibc hands much of
+/// that memory back to the kernel, and the next training step page-faults it in
+/// again. A setting the user made through `MALLOC_*` or `GLIBC_TUNABLES` stays.
+/// Does nothing with another C library.
+pub(crate) fn keep_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let tunables = std::env::var_os("GLIBC_TUNABLES").unwrap_or_default();
+        let is_set = |variable: &str| std::env::var_os(variable).is_some();
+        for (parameter, value) in settings_left_to_us(is_set, &tunables.to_string_lossy()) {
+            // SAFETY: mallopt takes any two integers and refuses what it cannot
+            // apply.
+            unsafe { libc::mallopt(parameter, value) };
+        }
+    }
+}
+
+/// The entries of `MALLOC_SETTINGS` the user has set neither as an environment
+/// variable nor in `tunables`, a list of `name=value` separated by colons.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn settings_left_to_us(
+    is_set: impl Fn(&str) -> bool,
+    tunables: &str,
+) -> impl Iterator<Item = (libc::c_int, libc::c_int)> {
+    MALLOC_SETTINGS.into_iter().filter_map(move |(parameter, variable, tunable, value)| {
+        let tuned = tunables.split(':').any(|entry| entry.split_once('=').is_some_and(|(name, _)| name == tunable));
+        (!is_set(variable) && !tuned).then_some((parameter, value))
+    })
+}
+
 /// CPU heap peak tracking — test-only, gated behind the `test-hooks`
 /// cargo feature.  Used by the FASE item #5 peak-memory regression test
 /// to measure the allocator high-watermark of a compiled NSL program.
@@ -269,5 +317,34 @@ mod tests {
         // Reset zeros the watermark.
         nsl_cpu_peak_reset();
         assert_eq!(nsl_cpu_peak_bytes(), 0);
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+mod malloc_setting_tests {
+    use super::*;
+
+    fn left(variables: &[&str], tunables: &str) -> Vec<libc::c_int> {
+        settings_left_to_us(|name| variables.contains(&name), tunables).map(|(parameter, _)| parameter).collect()
+    }
+
+    #[test]
+    fn each_setting_is_left_to_the_user_who_made_it() {
+        let [mmap, trim, pad, arenas] =
+            [libc::M_MMAP_THRESHOLD, libc::M_TRIM_THRESHOLD, libc::M_TOP_PAD, libc::M_ARENA_MAX];
+        assert_eq!(left(&[], ""), [mmap, trim, pad, arenas]);
+        assert_eq!(left(&["MALLOC_MMAP_THRESHOLD_"], ""), [trim, pad, arenas]);
+        assert_eq!(left(&["MALLOC_TRIM_THRESHOLD_"], ""), [mmap, pad, arenas]);
+        assert_eq!(left(&["MALLOC_TOP_PAD_"], ""), [mmap, trim, arenas]);
+        assert_eq!(left(&["MALLOC_ARENA_MAX"], ""), [mmap, trim, pad]);
+        assert_eq!(left(&[], "glibc.malloc.mmap_threshold=1"), [trim, pad, arenas]);
+        assert_eq!(left(&[], "glibc.malloc.trim_threshold=1"), [mmap, pad, arenas]);
+        assert_eq!(left(&[], "glibc.malloc.arena_max=8"), [mmap, trim, pad]);
+        assert_eq!(left(&[], "glibc.malloc.check=1:glibc.malloc.top_pad=0:glibc.cpu.x=1"), [mmap, trim, arenas]);
+        assert_eq!(left(&["MALLOC_TOP_PAD_"], "glibc.malloc.trim_threshold=1"), [mmap, arenas]);
+        // Other settings, and names that only look like one of the four.
+        for tunables in ["glibc.malloc.top_pad", "glibc.malloc.top_padding=1", "x.glibc.malloc.top_pad=1"] {
+            assert_eq!(left(&["MALLOC_ARENA_TEST"], tunables), [mmap, trim, pad, arenas], "{tunables}");
+        }
     }
 }

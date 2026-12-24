@@ -206,6 +206,23 @@ message on allocation failure. `memory::peak` tracks a CPU high-water mark
 (`nsl_cpu_peak_bytes`); `memory::stats` are `#[cfg(test)]` counters the fuzz
 harness (`src/fuzz.rs`) balances after every random op sequence.
 
+With glibc, a compiled program also raises `mallopt`'s mmap threshold (32 MiB),
+trim threshold (128 MiB) and top pad (1 MiB) at start, so that the buffers one
+training step frees are still mapped for the next one instead of being
+page-faulted in again. So up to 128 MiB of freed memory can stay resident. It
+also caps glibc at two arenas, so that threads which allocate little (a
+matmul's packing buffers) do not each reserve 64 MB of address space. A value
+set through `MALLOC_*` or `GLIBC_TUNABLES` is left alone, and a shared library
+leaves its host's allocator alone.
+
+**Kernel threads** (`src/par.rs`). On Linux a compiled program (one whose
+`main` ran `nsl_args_init`) keeps a pool of threads from its first large kernel
+on. Anything else starts threads for each kernel: the host of a shared library
+may unload it, and a worker left waiting inside would then run code that is
+gone. Windows and macOS builds do too, since a program is not yet told from a
+library there. A forked child and a caller that finds the pool busy start
+threads as well, and a split made inside a split runs on the thread it is on.
+
 **Slabs** (`src/slab.rs`). `nsl_slab_alloc` / `nsl_slab_offset` carve a
 host slab; `nsl_gpu_slab_init` / `nsl_gpu_slab_destroy` reserve one device
 region that parameter tensors are placed into with `slab_managed = 1`, so
