@@ -229,7 +229,7 @@ pub const FIRST_MOMENT_DTYPE_UNSUPPORTED: &str = "first_moment_dtype is \
     --muon-state-dtype bf16";
 
 /// A fully validated scheduler section, defaults applied. The lowering
-/// passes these as f64 constants to `nsl__optim__schedulers__<fn_name>`
+/// passes these as f64 constants to `nsl_optim_schedulers__<fn_name>`
 /// after the auto-injected `(base_lr, step)` prefix — kwarg order here
 /// matches the stdlib signatures exactly.
 #[derive(Debug, Clone, PartialEq)]
