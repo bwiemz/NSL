@@ -68,7 +68,15 @@ rest of the file is bridges from semantic decorator configs into codegen
 newtypes (`module_data_to_wrga_inputs`, `module_data_to_fused_ce_configs`, ...); the
 single-file twins live in `src/analysis_bridges.rs` so `profile` can reuse
 them. Multi-file programs go through `src/loader.rs` (`ModuleData`) and the
-import resolver in `src/resolver.rs`.
+import resolver in `src/resolver.rs`. Before any module is type-checked,
+`src/unique_names.rs` renames, because the compiler looks functions, models,
+structs and enums up by bare name across the whole program: of two
+definitions with one name, all but one become `<module prefix>__<name>`
+(the entry module keeps its names, then the standard library's functions win
+over the user's other modules), with every reference to them. It also
+renames a function of the user's modules named like a builtin, and carries
+out `from m import f as g`. Diagnostics and code-generation errors print the
+names as written.
 
 **How `nsl run` executes.** There is no JIT. `commands/build/run.rs`
 `build_to_temp` compiles the program exactly as `nsl build` would — Cranelift

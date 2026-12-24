@@ -5828,6 +5828,16 @@ impl<'a> WengertExtractor<'a> {
                     let module = self.current_module().map(str::to_string);
                     return self.inline_user_fn(&func_name, module, &fn_def, args, &input_vars);
                 }
+                // The same for a function imported from another of the user's
+                // modules: the names in the table below are the builtins' and
+                // the standard library's.
+                if !self.synth_call_names.contains_key(&callee.id)
+                    && let ExprKind::Ident(callee_sym) = &callee.kind
+                    && !self.symbol_to_var.contains_key(callee_sym)
+                    && let Some(body) = self.imported_fns.by_name.get(&func_name).filter(|b| !b.stdlib).cloned()
+                {
+                    return self.inline_user_fn(&func_name, Some(body.module), &body.def, args, &input_vars);
+                }
 
                 let result = self.alloc_var();
                 let primal_op = match func_name.as_str() {

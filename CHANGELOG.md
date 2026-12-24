@@ -2244,6 +2244,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - A whole number used with a tensor (`x * 2`, `x / x.shape[1]`, `if n > 1:`) reached the runtime as a tensor handle and stopped the program: `handle 0x2: not an address a tensor can live at`. Its type now reaches the backward pass, and comparisons and branches turn it into a tensor as arithmetic already did.
   - `6 / 4` is 1.5 under source AD too; it was 1.
   - The rule giving each value its type was written three times, in the extractor, the lowering and the memory planner, and did not agree. It is now one function, `wengert::result_type`. A runtime call that would turn an integer or a handle into a float argument is a compile error instead.
+<!-- Codebase audit (2026-12): one meaning per name across the modules of a program. -->
+- **Two modules of a program can define the same name, and each gets its own definition.** The compiler looked functions, models, structs and enums up by bare name across the whole program.
+  - A model of your own named like one in an imported file stopped the build. The common case: your own `MLP` beside `from nsl.nn.layers import Linear`, whose file has an `MLP(in, hidden, out)`. Two library modules' `Scale` models did not link.
+  - When the two definitions took the same parameters, the program silently used the wrong one: another module's function or struct layout, and under `--source-ad` the wrong method's gradient (a loss that went to infinity). A function of the user's named `mse_loss` or `relu` was differentiated as the builtin, and one named `constant_lr` replaced the learning-rate schedule.
+  - `from m import f as g` was accepted and `g` was then undefined. It now works.
+  - The loader renames before type checking: all but one definition of a shared name become `<module prefix>__<name>`, along with every reference. The entry module keeps its names. Errors print names as written, and an `@export` function keeps its C name.
+  - `crates/nsl-cli/tests/module_names_gate.rs` covers each case. Six of its eight tests fail on the previous compiler.
 <!-- Codebase audit (2026-12): programs the language had left behind. -->
 - **Eight example, test and benchmark programs compile again, and a test keeps every program in the repository compiling.**
   - They still used `tape_start()`, an integer `dropout` flag, or `GroupedQueryAttention.forward` without its `training` argument. Nothing compiled them, so nobody noticed.

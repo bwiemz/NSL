@@ -53,6 +53,13 @@ pub(crate) fn stdlib_roots() -> Vec<PathBuf> {
     roots
 }
 
+/// Whether a resolved module belongs to the standard library.
+pub(crate) fn is_stdlib(module: &Path) -> bool {
+    stdlib_roots()
+        .iter()
+        .any(|root| module.starts_with(root.canonicalize().as_deref().unwrap_or(root)))
+}
+
 /// Resolve an import path (e.g., `[utils]` or `[nsl, math]`) to a filesystem path.
 ///
 /// Resolution order:

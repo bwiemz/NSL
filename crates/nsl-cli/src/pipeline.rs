@@ -94,17 +94,23 @@ pub(crate) fn exit_on_codegen_error(
     e: &CodegenError,
     context: Option<&str>,
 ) -> ! {
+    let restore = crate::unique_names::restore_text;
     match e.span {
         Some(span) if source_map.contains_span(span) => {
-            source_map.emit_diagnostic(&e.to_diagnostic());
+            let mut diag = e.to_diagnostic();
+            diag.message = restore(&diag.message);
+            diag.notes.iter_mut().for_each(|n| *n = restore(n));
+            diag.labels.iter_mut().for_each(|l| l.message = restore(&l.message));
+            source_map.emit_diagnostic(&diag);
         }
         _ => {
+            let message = restore(&e.to_string());
             match context {
-                Some(ctx) => nsl_log::nsl_log!(ERROR, "cli", "codegen error {ctx}: {e}"),
-                None => nsl_log::nsl_log!(ERROR, "cli", "codegen error: {e}"),
+                Some(ctx) => nsl_log::nsl_log!(ERROR, "cli", "codegen error {ctx}: {message}"),
+                None => nsl_log::nsl_log!(ERROR, "cli", "codegen error: {message}"),
             }
             for note in &e.notes {
-                nsl_log::nsl_log!(ERROR, "cli", "  = note: {note}");
+                nsl_log::nsl_log!(ERROR, "cli", "  = note: {}", restore(note));
             }
         }
     }

@@ -91,29 +91,24 @@ impl ModuleGraph {
     /// the entry, for source AD to inline
     /// (`ImportedModelOptions::functions`).
     ///
-    /// Imported functions are registered with codegen under their bare
-    /// name, whichever module they come from, so a name two modules both
-    /// declare cannot be attributed to one body; such names are left out of
-    /// the by-name view. Each module's own table keeps them: a call written
-    /// inside that module resolves there.
+    /// A name identifies one of them: see [`crate::unique_names`].
     pub fn imported_functions(&self, interner: &Interner) -> nsl_codegen::ImportedFunctions {
         let mut out = nsl_codegen::ImportedFunctions::default();
-        let mut ambiguous: HashSet<String> = HashSet::new();
         for path in &self.dep_order {
             if *path == self.entry {
                 continue;
             }
             let module = path.display().to_string();
+            let stdlib = resolver::is_stdlib(path);
             let own = out.by_module.entry(module.clone()).or_default();
             for stmt in &self.modules[path].ast.stmts {
                 match &stmt.kind {
                     StmtKind::FnDef(fn_def) => {
                         let name = interner.resolve(fn_def.name.0).unwrap_or("<unknown>").to_string();
                         own.insert(name.clone(), fn_def.clone());
-                        let body = nsl_codegen::ImportedFnBody { module: module.clone(), def: fn_def.clone() };
-                        if out.by_name.insert(name.clone(), body).is_some() {
-                            ambiguous.insert(name);
-                        }
+                        let body =
+                            nsl_codegen::ImportedFnBody { module: module.clone(), stdlib, def: fn_def.clone() };
+                        out.by_name.insert(name, body);
                     }
                     StmtKind::ModelDef(model_def) => {
                         let name = interner.resolve(model_def.name.0).unwrap_or("<unknown>").to_string();
@@ -123,16 +118,13 @@ impl ModuleGraph {
                 }
             }
         }
-        for name in &ambiguous {
-            out.by_name.remove(name);
-        }
         out
     }
 }
 
 /// Represents a discovered import — either `from X import Y` or `import X as alias`.
 #[derive(Clone)]
-enum ImportInfo {
+pub(crate) enum ImportInfo {
     From(FromImportStmt),
     Alias {
         // Carried so an alias import keeps its originating statement for
@@ -428,6 +420,18 @@ pub fn load_all_modules(
     // Phase 2: Topological sort
     let dep_order = topological_sort(&entry_path, &parsed)?;
 
+    // Compute module prefix for name mangling.
+    let base_dir = entry_path.parent().unwrap_or(Path::new("."));
+    let module_prefix = |path: &Path| crate::mangling::module_prefix(path, base_dir);
+
+    let names = crate::unique_names::make_unique(
+        &dep_order,
+        &mut parsed,
+        interner,
+        module_prefix,
+        resolver::is_stdlib,
+    );
+
     // Phase 3: Analyze in dependency order
     let mut modules: HashMap<PathBuf, ModuleData> = HashMap::new();
 
@@ -468,7 +472,9 @@ pub fn load_all_modules(
         );
 
         for diag in &analysis.diagnostics {
-            source_map.emit_diagnostic(diag);
+            let mut diag = diag.clone();
+            names.restore(path, &mut diag, interner);
+            source_map.emit_diagnostic(&diag);
         }
         let has_errors = analysis.diagnostics.iter().any(|d| d.level == Level::Error);
         if has_errors {
@@ -492,14 +498,8 @@ pub fn load_all_modules(
 
         let dep_paths: Vec<PathBuf> = imports.iter().map(|(p, _)| p.clone()).collect();
 
-        // Compute module prefix for name mangling.
         // Entry module gets empty prefix (no mangling).
-        let base_dir = entry_path.parent().unwrap_or(Path::new("."));
-        let module_prefix = if *path == entry_path {
-            String::new()
-        } else {
-            crate::mangling::module_prefix(path, base_dir)
-        };
+        let module_prefix = if *path == entry_path { String::new() } else { module_prefix(path) };
 
         let param_names = nsl_semantic::declared_param_names(&ast.stmts, interner);
 
