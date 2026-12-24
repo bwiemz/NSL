@@ -356,10 +356,24 @@ tests prove which path a run took.
 ## CUDA backend
 
 All of it lives under `src/cuda/` behind `feature = "cuda"`; `src/cpu.rs`
-is the host fallback. A large host loop whose items are independent (matmul
-rows, activation elements, softmax slices) runs on several threads through
-`src/par.rs`; every split gives the same bits, so `NSL_CPU_THREADS` is a
-speed setting only.
+and `src/cpu_matmul.rs` are the host fallback. A large host loop whose items are
+independent (tiles of a matmul, activation elements, softmax slices) runs on
+several threads through `src/par.rs`; every split gives the same bits, so
+`NSL_CPU_THREADS` is a speed setting only.
+
+Host matmul reads its operands through their strides, so a transposed weight is
+not copied first. It uses the `matrixmultiply` kernels, which are picked for
+the CPU at run time, and its own loops for products of a few rows. Both add an
+element's products in the order of `k`, in blocks of 256, fused with
+multiply-add where the CPU has it. A result is therefore the same alone or in a
+batch and from a view or a contiguous copy, but its last bits can differ
+between a CPU with FMA and one without.
+
+The f32 `exp` and `tanh` of tensor ops, and what is built from them (sigmoid,
+SiLU, GELU, softmax, log-softmax), do not come from libm: `src/vmath.rs`
+computes them in plain arithmetic that vectorises, runs each loop with AVX-512
+or AVX2 where the CPU has it, and gets the same bits either way. f64 stays on
+libm.
 
 **The driver state is a per-device value.** `cuda::context::CudaContext`
 holds the `CUdevice`, the primary `CUcontext`, a `ModuleCache` (PTX modules

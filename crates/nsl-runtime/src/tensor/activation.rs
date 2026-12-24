@@ -6,16 +6,22 @@ use std::sync::atomic::Ordering;
 
 use crate::autodiff;
 use crate::memory::checked_alloc;
-use crate::par::{self, Shared};
+use crate::vmath;
 
 use super::{nsl_tensor_contiguous, nsl_tensor_free, NslTensor};
 
 // === Elementwise loops ===
 
-/// Rough cost of one element in ns, which decides when threads are worth it.
-const CHEAP: usize = 1;
-/// The same for a function that calls `exp`, `ln` or `tanh`.
-const LIBM: usize = 10;
+/// Rough cost of one element in ns, f32 then f64, which decides when threads
+/// are worth it.
+type Cost = [usize; 2];
+const CHEAP: Cost = [1, 1];
+/// `exp`, `tanh` and what is built from them: `vmath` loops for f32, a libm
+/// call for f64.
+const EXP: Cost = [1, 10];
+const TANH: Cost = [2, 20];
+/// A libm call for either dtype.
+const LIBM: Cost = [10, 10];
 
 /// A new tensor with the last operand's shape and dtype. Each element is
 /// computed from the operands' elements at the same position. The operands
@@ -26,7 +32,7 @@ const LIBM: usize = 10;
 /// it in registers and vectorise the loop.
 fn map_new<const N: usize>(
     operands: [i64; N],
-    ns: usize,
+    [f32_ns, f64_ns]: Cost,
     f32_op: impl Fn([f32; N]) -> f32 + Sync + Copy,
     f64_op: impl Fn([f64; N]) -> f64 + Sync + Copy,
 ) -> i64 {
@@ -34,27 +40,17 @@ fn map_new<const N: usize>(
     let like = NslTensor::from_ptr_ref(rows[N - 1]);
     let len = like.len as usize;
     let data = if like.dtype == super::DTYPE_F32 {
-        let src = rows.map(|p| Shared(NslTensor::from_ptr_ref(p).data_f32()));
-        let dst = Shared(checked_alloc(len * std::mem::size_of::<f32>()) as *mut f32);
-        // SAFETY: every buffer has `len` elements and each `i` is written once.
-        par::split(len, ns, |r| {
-            let (src, dst, op) = (src, dst, f32_op);
-            for i in r {
-                unsafe { *dst.at(i) = op(src.map(|p| *p.at(i))) };
-            }
-        });
-        dst.0 as *mut c_void
+        let src = rows.map(|p| NslTensor::from_ptr_ref(p).data_f32() as *const f32);
+        let dst = checked_alloc(len * std::mem::size_of::<f32>()) as *mut f32;
+        // SAFETY: every operand has `len` elements and `dst` is new.
+        unsafe { vmath::map_into(src, dst, len, f32_ns, f32_op) };
+        dst as *mut c_void
     } else {
-        let src = rows.map(|p| Shared(NslTensor::from_ptr_ref(p).data_f64()));
-        let dst = Shared(checked_alloc(len * std::mem::size_of::<f64>()) as *mut f64);
+        let src = rows.map(|p| NslTensor::from_ptr_ref(p).data_f64() as *const f64);
+        let dst = checked_alloc(len * std::mem::size_of::<f64>()) as *mut f64;
         // SAFETY: as above.
-        par::split(len, ns, |r| {
-            let (src, dst, op) = (src, dst, f64_op);
-            for i in r {
-                unsafe { *dst.at(i) = op(src.map(|p| *p.at(i))) };
-            }
-        });
-        dst.0 as *mut c_void
+        unsafe { vmath::map_into(src, dst, len, f64_ns, f64_op) };
+        dst as *mut c_void
     };
     let shape = NslTensor::copy_shape(like.shape, like.ndim);
     let strides = NslTensor::compute_strides(shape, like.ndim);
@@ -70,29 +66,17 @@ fn map_new<const N: usize>(
 /// Replaces every element of an f32 or f64 host tensor.
 fn map_in_place(
     t: &NslTensor,
-    ns: usize,
+    [f32_ns, f64_ns]: Cost,
     f32_op: impl Fn(f32) -> f32 + Sync + Copy,
     f64_op: impl Fn(f64) -> f64 + Sync + Copy,
 ) {
     let len = t.len as usize;
-    // SAFETY: the buffer has `len` elements and each `i` is read and written
-    // by one thread.
+    // SAFETY: the tensor holds `len` elements of its dtype, and the caller of
+    // an in-place op has no other use for them meanwhile.
     if t.dtype == super::DTYPE_F32 {
-        let d = Shared(t.data_f32());
-        par::split(len, ns, |r| {
-            let (d, op) = (d, f32_op);
-            for i in r {
-                unsafe { *d.at(i) = op(*d.at(i)) };
-            }
-        });
+        unsafe { vmath::map_in_place(t.data_f32(), len, f32_ns, f32_op) };
     } else {
-        let d = Shared(t.data_f64());
-        par::split(len, ns, |r| {
-            let (d, op) = (d, f64_op);
-            for i in r {
-                unsafe { *d.at(i) = op(*d.at(i)) };
-            }
-        });
+        unsafe { vmath::map_in_place(t.data_f64(), len, f64_ns, f64_op) };
     }
 }
 
@@ -171,8 +155,8 @@ macro_rules! unary_op {
 }
 
 unary_op!(
-    nsl_tensor_exp, nsl_tensor_exp_inplace, exp_f32_ptx, "nsl_exp_f32\0", LIBM,
-    f32::exp, f64::exp,
+    nsl_tensor_exp, nsl_tensor_exp_inplace, exp_f32_ptx, "nsl_exp_f32\0", EXP,
+    vmath::exp_f32, f64::exp,
     tape: Some((Saves::Output, |a, out| autodiff::TapeOp::Exp { a, out, saved_out: out })), trace: Exp
 );
 unary_op!(
@@ -202,31 +186,32 @@ unary_op!(
     tape: Some((Saves::Input, |a, out| autodiff::TapeOp::ReLU { a, out, saved_a: a })), trace: Relu
 );
 unary_op!(
-    nsl_tensor_gelu, nsl_tensor_gelu_inplace, gelu_f32_ptx, "nsl_gelu_f32\0", 2 * LIBM,
+    nsl_tensor_gelu, nsl_tensor_gelu_inplace, gelu_f32_ptx, "nsl_gelu_f32\0", TANH,
     gelu_f32, gelu_f64,
     tape: Some((Saves::Input, |a, out| autodiff::TapeOp::GELU { a, out, saved_a: a }))
 );
 unary_op!(
-    nsl_tensor_silu, nsl_tensor_silu_inplace, silu_f32_ptx, "nsl_silu_f32\0", LIBM,
-    |x: f32| x * (1.0 / (1.0 + (-x).exp())), |x: f64| x * (1.0 / (1.0 + (-x).exp())),
+    nsl_tensor_silu, nsl_tensor_silu_inplace, silu_f32_ptx, "nsl_silu_f32\0", EXP,
+    |x: f32| x * vmath::sigmoid_f32(x), |x: f64| x * (1.0 / (1.0 + (-x).exp())),
     tape: Some((Saves::Input, |a, out| autodiff::TapeOp::SiLU { a, out, saved_a: a }))
 );
 unary_op!(
-    nsl_tensor_sigmoid, nsl_tensor_sigmoid_inplace, sigmoid_f32_ptx, "nsl_sigmoid_f32\0", LIBM,
-    |x: f32| 1.0 / (1.0 + (-x).exp()), |x: f64| 1.0 / (1.0 + (-x).exp()),
+    nsl_tensor_sigmoid, nsl_tensor_sigmoid_inplace, sigmoid_f32_ptx, "nsl_sigmoid_f32\0", EXP,
+    vmath::sigmoid_f32, |x: f64| 1.0 / (1.0 + (-x).exp()),
     tape: Some((Saves::Output, |a, out| autodiff::TapeOp::Sigmoid { a, out, saved_out: out })), trace: Sigmoid
 );
 unary_op!(
-    nsl_tensor_tanh_act, nsl_tensor_tanh_inplace, tanh_f32_ptx, "nsl_tanh_f32\0", 2 * LIBM,
-    f32::tanh, f64::tanh,
+    nsl_tensor_tanh_act, nsl_tensor_tanh_inplace, tanh_f32_ptx, "nsl_tanh_f32\0", TANH,
+    vmath::tanh_f32, f64::tanh,
     tape: Some((Saves::Output, |a, out| autodiff::TapeOp::Tanh { a, out, saved_out: out })), trace: Tanh
 );
 unary_op!(@inplace nsl_tensor_neg_inplace, neg_f32_ptx, "nsl_neg_f32\0", CHEAP, |x: f32| -x, |x: f64| -x);
 
 /// The tanh approximation of GELU, the form every device computes.
+#[inline(always)]
 pub(crate) fn gelu_f32(x: f32) -> f32 {
     let c = (2.0_f32 / std::f32::consts::PI).sqrt();
-    0.5 * x * (1.0 + (c * (x + 0.044715 * x * x * x)).tanh())
+    0.5 * x * (1.0 + vmath::tanh_f32(c * (x + 0.044715 * x * x * x)))
 }
 
 pub(crate) fn gelu_f64(x: f64) -> f64 {
@@ -379,16 +364,23 @@ pub extern "C" fn nsl_tensor_silu_backward(grad_ptr: i64, x_ptr: i64) -> i64 {
     // (Rust emits no FMA), so byte-identical.
     map_new(
         [grad_ptr, x_ptr],
-        LIBM,
-        |[g, x]| {
-            let s = 1.0 / (1.0 + (-x).exp());
-            g * (s * (1.0 + x * (1.0 - s)))
-        },
-        |[g, x]| {
-            let s = 1.0 / (1.0 + (-x).exp());
-            g * (s * (1.0 + x * (1.0 - s)))
-        },
+        EXP,
+        |[g, x]| g * silu_deriv_f32(x),
+        |[g, x]| g * silu_deriv_f64(x),
     )
+}
+
+/// silu'(x) = s * (1 + x * (1 - s)), with s = sigmoid(x).
+#[inline(always)]
+pub(crate) fn silu_deriv_f32(x: f32) -> f32 {
+    let s = vmath::sigmoid_f32(x);
+    s * (1.0 + x * (1.0 - s))
+}
+
+#[inline(always)]
+pub(crate) fn silu_deriv_f64(x: f64) -> f64 {
+    let s = 1.0 / (1.0 + (-x).exp());
+    s * (1.0 + x * (1.0 - s))
 }
 
 /// P5 item 20 slice B — fused SwiGLU GATE backward:
@@ -457,15 +449,9 @@ pub extern "C" fn nsl_tensor_swiglu_gate_backward(
     // t = g*u (one rounding), then the exact silu-backward order.
     map_new(
         [grad_ptr, up_ptr, x_ptr],
-        LIBM,
-        |[g, u, x]| {
-            let s = 1.0 / (1.0 + (-x).exp());
-            g * u * (s * (1.0 + x * (1.0 - s)))
-        },
-        |[g, u, x]| {
-            let s = 1.0 / (1.0 + (-x).exp());
-            g * u * (s * (1.0 + x * (1.0 - s)))
-        },
+        EXP,
+        |[g, u, x]| g * u * silu_deriv_f32(x),
+        |[g, u, x]| g * u * silu_deriv_f64(x),
     )
 }
 
@@ -583,16 +569,19 @@ pub extern "C" fn nsl_tensor_tanh_backward(grad_ptr: i64, y_ptr: i64) -> i64 {
 /// Derivative of the CPU forward gelu's TANH approximation
 /// (`0.5·x·(1+tanh(k))`, `k = √(2/π)·(x + 0.044715x³)`):
 ///   gelu'(x) = 0.5·(1+tanh(k)) + 0.5·x·sech²(k)·√(2/π)·(1 + 3·0.044715·x²)
-#[inline]
-fn gelu_tanh_deriv_f32(x: f32) -> f32 {
+#[inline(always)]
+pub(crate) fn gelu_tanh_deriv_f32(x: f32) -> f32 {
     let c = (2.0_f32 / std::f32::consts::PI).sqrt();
     let k = c * (x + 0.044715_f32 * x * x * x);
-    let t = k.tanh();
+    let t = vmath::tanh_f32(k);
     let sech2 = 1.0_f32 - t * t;
-    0.5_f32 * (1.0_f32 + t) + 0.5_f32 * x * sech2 * c * (1.0_f32 + 3.0_f32 * 0.044715_f32 * x * x)
+    // `x * x` overflows from about 1.8e19. `sech2` is 0 long before that, so
+    // capping the factor changes nothing but 0 * inf, which would be NaN.
+    let inner_deriv = (1.0_f32 + 3.0_f32 * 0.044715_f32 * x * x).min(f32::MAX);
+    0.5_f32 * (1.0_f32 + t) + 0.5_f32 * x * sech2 * c * inner_deriv
 }
-#[inline]
-fn gelu_tanh_deriv_f64(x: f64) -> f64 {
+#[inline(always)]
+pub(crate) fn gelu_tanh_deriv_f64(x: f64) -> f64 {
     let c = (2.0_f64 / std::f64::consts::PI).sqrt();
     let k = c * (x + 0.044715 * x * x * x);
     let t = k.tanh();
@@ -648,7 +637,7 @@ pub extern "C" fn nsl_tensor_gelu_backward(grad_ptr: i64, x_ptr: i64) -> i64 {
             #[cfg(not(feature = "cuda"))]
             { crate::fatal::cuda_not_compiled(); }
         } else {
-            map_new([x_ptr], 2 * LIBM, |[x]| gelu_tanh_deriv_f32(x), |[x]| gelu_tanh_deriv_f64(x))
+            map_new([x_ptr], TANH, |[x]| gelu_tanh_deriv_f32(x), |[x]| gelu_tanh_deriv_f64(x))
         };
         let out = crate::tensor::nsl_tensor_mul(grad_ptr, deriv, 0);
         nsl_tensor_free(deriv);
@@ -674,7 +663,7 @@ pub extern "C" fn nsl_tensor_gelu_backward(grad_ptr: i64, x_ptr: i64) -> i64 {
     }
     map_new(
         [grad_ptr, x_ptr],
-        2 * LIBM,
+        TANH,
         |[g, x]| g * gelu_tanh_deriv_f32(x),
         |[g, x]| g * gelu_tanh_deriv_f64(x),
     )

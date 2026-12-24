@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 
+use crate::tensor::reduction::around_axis;
+use crate::tensor::strided_copy::{copy_strided, layout, row_major_strides};
 use crate::tensor::{
     nsl_tensor_add as tensor_add,
     nsl_tensor_clone as tensor_clone,
@@ -11,7 +13,7 @@ use crate::tensor::{
     NslTensor,
 };
 
-use super::TAPE;
+use super::{TapePause, TAPE};
 
 /// Create a tensor of ones with the same shape and device as the given tensor.
 pub(crate) fn ones_like(tensor_ptr: i64) -> i64 {
@@ -242,12 +244,18 @@ pub(crate) fn reduce_grad_for_broadcast(grad_ptr: i64, orig_shape: &[i64]) -> i6
         return tensor_clone(grad_ptr);
     }
 
-    let mut result = tensor_clone(grad_ptr);
-
-    // Sum along dimensions that were broadcast (where orig was 1 but grad > 1)
-    // We also need to handle leading dims that don't exist in orig (padded with 1)
+    // Sum along the dimensions that were broadcast (where orig was 1 but grad
+    // is not), including leading dims orig does not have (padded with 1). A
+    // sum only reads its input, so a host gradient is not copied first (a
+    // device one is, as it always was). An empty broadcast dim is summed too
+    // on the host: it gives the zeros of the original shape. The pause keeps
+    // these sums off the tape of a caller that is recording, where the
+    // gradient they start from has no producer.
+    let _untaped = TapePause::new();
+    let host = grad.device == 0;
+    let mut result = if host { grad_ptr } else { tensor_clone(grad_ptr) };
     for d in 0..grad_ndim {
-        if orig_padded[d] == 1 && grad_shape[d] > 1 {
+        if orig_padded[d] == 1 && (grad_shape[d] > 1 || (grad_shape[d] == 0 && host)) {
             let old = result;
             // Sum along dim d, keepdim=true to maintain ndim
             result = nsl_tensor_sum_dim(result, d as i64, 1);
@@ -255,6 +263,11 @@ pub(crate) fn reduce_grad_for_broadcast(grad_ptr: i64, orig_shape: &[i64]) -> i6
                 tensor_free(old);
             }
         }
+    }
+    // Nothing to sum: the caller owns the result, and the squeeze below
+    // rewrites its header, so it has to be a tensor of its own.
+    if result == grad_ptr {
+        result = tensor_clone(grad_ptr);
     }
 
     // If orig had fewer dims, squeeze the leading dims. After the keepdim
@@ -340,59 +353,44 @@ fn broadcast_grad_along_dim_host(grad_ptr: i64, input_shape: &[i64], dim: usize)
     let ndim = input_shape.len();
     let grad_dtype = grad.dtype;
 
+    assert!(grad_dtype <= 1, "broadcast_grad_along_dim: gradient dtype {grad_dtype} is not f32 or f64");
+
     // Create output with input_shape, matching grad dtype
     let out_ptr = create_tensor_with_shape_dtype(input_shape, 0.0, grad_dtype);
     let out = NslTensor::from_ptr(out_ptr);
 
-    // Row-major strides from the shapes (the gradient is row-major here)
-    let out_strides: Vec<usize> = {
-        let mut s = vec![1usize; ndim];
-        for d in (0..ndim.saturating_sub(1)).rev() {
-            s[d] = s[d + 1] * input_shape[d + 1] as usize;
-        }
-        s
-    };
-
-    let grad_ndim = grad.ndim as usize;
-    let grad_shape: Vec<usize> = (0..grad_ndim)
-        .map(|i| unsafe { *grad.shape.add(i) } as usize)
-        .collect();
-    let grad_strides: Vec<usize> = {
-        let mut s = vec![1usize; grad_ndim];
-        for d in (0..grad_ndim.saturating_sub(1)).rev() {
-            s[d] = s[d + 1] * grad_shape[d + 1];
-        }
-        s
-    };
-
-    let total = out.len as usize;
-    for flat_idx in 0..total {
-        let mut remaining = flat_idx;
-        let mut indices = vec![0usize; ndim];
-        for d in 0..ndim {
-            indices[d] = remaining / out_strides[d];
-            remaining %= out_strides[d];
-        }
-
-        let mut grad_idx = 0usize;
-        let mut gi = 0usize;
-        for (d, &idx) in indices.iter().enumerate().take(ndim) {
+    // Read the gradient with its own axes, standing still along `dim`: a
+    // keepdim gradient still has that (size-1) axis, a squeezed one does not.
+    let (grad_shape, _) = layout(grad);
+    let grad_strides = row_major_strides(grad_shape);
+    let keepdim = grad_shape.len() == ndim;
+    let mut gi = 0;
+    let src_strides: Vec<i64> = (0..ndim)
+        .map(|d| {
             if d == dim {
-                // A keepdim grad still has this (size-1) dim: step past its
-                // stride, or every later dim reads the wrong one.
-                if grad_ndim == ndim {
-                    gi += 1;
-                }
-                continue;
+                gi += usize::from(keepdim);
+                0
+            } else {
+                gi += 1;
+                grad_strides[gi - 1]
             }
-            grad_idx += idx * grad_strides[gi];
-            gi += 1;
-        }
+        })
+        .collect();
 
-        if grad_dtype == 1 {
-            unsafe { *out.data_f32().add(flat_idx) = *grad.data_f32().add(grad_idx); }
-        } else {
-            unsafe { *out.data_f64().add(flat_idx) = *grad.data_f64().add(grad_idx); }
+    if out.len > 0 {
+        let last: i64 = input_shape.iter().zip(&src_strides).map(|(&n, &step)| (n - 1) * step).sum();
+        assert!(last < grad.len, "broadcast_grad_along_dim: the gradient is smaller than the reduced shape");
+        // SAFETY: the largest source offset is `last`, inside the gradient by
+        // the assert, and the output is a new row-major buffer of `input_shape`.
+        unsafe {
+            copy_strided(
+                grad.data as *const u8,
+                &src_strides,
+                out.data as *mut u8,
+                &row_major_strides(input_shape),
+                input_shape,
+                grad.element_size(),
+            );
         }
     }
 
@@ -434,67 +432,33 @@ fn scatter_grad_to_argmax_host(
     argmax: &[usize],
 ) -> i64 {
     let grad = NslTensor::from_ptr(grad_ptr);
-    let ndim = input_shape.len();
     let grad_dtype = grad.dtype;
     // Create zero output with input_shape, matching grad dtype
     let out_ptr = create_tensor_with_shape_dtype(input_shape, 0.0, grad_dtype);
     let out = NslTensor::from_ptr(out_ptr);
+    // A maximum over an empty axis has nowhere to send its gradient.
+    if out.len == 0 {
+        return out_ptr;
+    }
 
-    // Row-major strides from the shapes (the gradient is row-major here)
-    let out_strides: Vec<usize> = {
-        let mut s = vec![1usize; ndim];
-        for d in (0..ndim.saturating_sub(1)).rev() {
-            s[d] = s[d + 1] * input_shape[d + 1] as usize;
-        }
-        s
+    // Gradient `c` belongs to lane `c` of the reduction, kept axis or not.
+    let (outer, n, inner) = around_axis(input_shape, dim);
+    assert!(argmax.len() == outer * inner, "reduce_max backward: one position per output");
+    let lanes = argmax.iter().enumerate().take(grad.len as usize);
+    let at = |c: usize, k: usize| {
+        assert!(k < n, "reduce_max backward: position {k} past the axis");
+        (c / inner * n + k) * inner + c % inner
     };
-
-    let grad_ndim = grad.ndim as usize;
-    let grad_shape: Vec<usize> = (0..grad_ndim)
-        .map(|i| unsafe { *grad.shape.add(i) } as usize)
-        .collect();
-    let grad_strides: Vec<usize> = {
-        let mut s = vec![1usize; grad_ndim];
-        for d in (0..grad_ndim.saturating_sub(1)).rev() {
-            s[d] = s[d + 1] * grad_shape[d + 1];
+    // `+=` onto the zeros, so a -0.0 gradient lands as +0.0.
+    // SAFETY (both loops): `c` is below `grad.len`, and `at` is below
+    // `outer * n * inner`, the output's size.
+    if grad_dtype == 1 {
+        for (c, &k) in lanes {
+            unsafe { *out.data_f32().add(at(c, k)) += *grad.data_f32().add(c) };
         }
-        s
-    };
-
-    let grad_total = grad.len as usize;
-    for (grad_flat, &max_idx) in argmax.iter().enumerate().take(grad_total) {
-        let mut remaining = grad_flat;
-        let mut grad_indices = vec![0usize; grad_ndim];
-        for d in 0..grad_ndim {
-            grad_indices[d] = remaining / grad_strides[d];
-            remaining %= grad_strides[d];
-        }
-
-        let mut out_offset = 0usize;
-        let mut gi = 0usize;
-        for (d, &os) in out_strides.iter().enumerate().take(ndim) {
-            if d == dim {
-                out_offset += max_idx * os;
-                // A keepdim grad still has this (size-1) dim: step past its
-                // index, or every later dim reads the wrong one (they all
-                // read the kept dim's 0, and over a non-last dim the whole
-                // gradient landed in the last dim's first slot). Mirrors
-                // broadcast_grad_along_dim.
-                if grad_ndim == ndim {
-                    gi += 1;
-                }
-            } else {
-                out_offset += grad_indices[gi] * os;
-                gi += 1;
-            }
-        }
-
-        if grad_dtype == 1 {
-            let g_val = unsafe { *grad.data_f32().add(grad_flat) };
-            unsafe { *out.data_f32().add(out_offset) += g_val };
-        } else {
-            let g_val = unsafe { *grad.data_f64().add(grad_flat) };
-            unsafe { *out.data_f64().add(out_offset) += g_val };
+    } else {
+        for (c, &k) in lanes {
+            unsafe { *out.data_f64().add(at(c, k)) += *grad.data_f64().add(c) };
         }
     }
 
@@ -572,4 +536,106 @@ pub(crate) fn scatter_gather_grad(
     }
     tensor_free(grad_c);
     out_ptr
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::create_tensor_with_shape_rs_dtype;
+    use crate::tensor::nsl_tensor_reduce_to_shape;
+
+    fn counting(shape: &[i64]) -> i64 {
+        let p = create_tensor_with_shape_rs_dtype(shape, 1);
+        let t = NslTensor::from_ptr_ref(p);
+        for i in 0..t.len as usize {
+            unsafe { *t.data_f32().add(i) = i as f32 };
+        }
+        p
+    }
+
+    fn read(p: i64) -> (Vec<i64>, Vec<f64>) {
+        let t = NslTensor::from_ptr_ref(p);
+        let values = (0..t.len as usize).map(|i| t.read_scalar_as_f64(i)).collect();
+        (crate::tensor::get_shape_vec(t), values)
+    }
+
+    fn refcount(p: i64) -> i64 {
+        NslTensor::from_ptr_ref(p).refcount.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The sums read the gradient without copying it, so it must come out as it
+    /// went in, and the result must never be the gradient itself: its header is
+    /// rewritten and it is handed to a second owner.
+    #[test]
+    fn reducing_a_broadcast_leaves_the_gradient_alone() {
+        let cases: [(&[i64], &[i64], &[f64]); 6] = [
+            (&[2, 3], &[2, 3], &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0]),
+            (&[2, 3], &[3], &[3.0, 5.0, 7.0]),
+            (&[2, 3], &[2, 1], &[3.0, 12.0]),
+            (&[2, 3], &[1], &[15.0]),
+            (&[2, 3], &[], &[15.0]),
+            // Nothing to sum, only leading ones to drop.
+            (&[1, 3], &[3], &[0.0, 1.0, 2.0]),
+        ];
+        for (from, to, want) in cases {
+            let target = create_tensor_with_shape_rs_dtype(to, 1);
+            for by_target in [false, true] {
+                // `reduce_to_shape` may hand back the gradient when the
+                // shapes already agree, with a reference for the caller.
+                let grad = counting(from);
+                let before = read(grad);
+                let out = if by_target {
+                    nsl_tensor_reduce_to_shape(grad, target)
+                } else {
+                    reduce_grad_for_broadcast(grad, to)
+                };
+                assert_eq!(read(out), (to.to_vec(), want.to_vec()), "{from:?} to {to:?}");
+                assert_eq!(read(grad), before, "{from:?} to {to:?}");
+                if out != grad {
+                    assert_eq!((refcount(grad), refcount(out)), (1, 1), "{from:?} to {to:?}");
+                } else {
+                    assert!(by_target && from == to && refcount(grad) == 2, "{from:?} to {to:?}");
+                }
+                tensor_free(out);
+                tensor_free(grad);
+            }
+            tensor_free(target);
+        }
+    }
+
+    /// A batch of nothing broadcast against a weight: its gradient is zeros of
+    /// the weight's shape. It used to keep the empty buffer under that shape.
+    #[test]
+    fn reducing_an_empty_batch_gives_zeros() {
+        let grad = counting(&[0, 4, 2]);
+        let out = reduce_grad_for_broadcast(grad, &[4, 2]);
+        assert_eq!(read(out), (vec![4, 2], vec![0.0; 8]));
+        assert_eq!(NslTensor::from_ptr_ref(out).len, 8);
+        tensor_free(out);
+        tensor_free(grad);
+    }
+
+    #[test]
+    fn broadcast_and_scatter_undo_a_reduction() {
+        // grad of a reduction of [2, 3, 2] along axis 1, squeezed and kept.
+        for shape in [&[2i64, 2][..], &[2, 1, 2][..]] {
+            let grad = counting(shape);
+            let back = broadcast_grad_along_dim(grad, &[2, 3, 2], 1);
+            let want = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 2.0, 3.0, 2.0, 3.0, 2.0, 3.0];
+            assert_eq!(read(back), (vec![2, 3, 2], want.to_vec()));
+            let spread = scatter_grad_to_argmax(grad, &[2, 3, 2], 1, &[2, 0, 1, 1]);
+            let mut want = [0.0; 12];
+            (want[4], want[1], want[8], want[9]) = (0.0, 1.0, 2.0, 3.0);
+            assert_eq!(read(spread), (vec![2, 3, 2], want.to_vec()));
+            for p in [grad, back, spread] {
+                tensor_free(p);
+            }
+        }
+        // A maximum over an empty axis reports position 0, which is not there.
+        let grad = counting(&[3]);
+        let spread = scatter_grad_to_argmax(grad, &[3, 0], 1, &[0, 0, 0]);
+        assert_eq!(read(spread), (vec![3, 0], vec![]));
+        tensor_free(spread);
+        tensor_free(grad);
+    }
 }

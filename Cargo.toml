@@ -157,6 +157,8 @@ debug = 1
 # 162 s, most of it for crates that run only during the build.
 [profile.dev.package]
 nsl-runtime = { opt-level = 2 }
+# The CPU matmul kernels: unoptimised, they make debug-built programs crawl.
+matrixmultiply = { opt-level = 3 }
 cranelift-codegen = { opt-level = 1 }
 cranelift-frontend = { opt-level = 1 }
 regalloc2 = { opt-level = 1 }

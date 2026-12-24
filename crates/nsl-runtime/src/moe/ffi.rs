@@ -713,8 +713,7 @@ pub extern "C" fn nsl_moe_dispatch_full_v3(
                 0 => {}
                 1 => {
                     for v in intermediate.iter_mut() {
-                        let s = 1.0_f32 / (1.0_f32 + (-*v).exp());
-                        *v *= s;
+                        *v *= crate::vmath::sigmoid_f32(*v);
                     }
                 }
                 2 => {
@@ -727,7 +726,7 @@ pub extern "C" fn nsl_moe_dispatch_full_v3(
                     for v in intermediate.iter_mut() {
                         let x = *v;
                         let inner = SQRT_2_OVER_PI * (x + GELU_CUBIC * x * x * x);
-                        *v = 0.5_f32 * x * (1.0_f32 + inner.tanh());
+                        *v = 0.5_f32 * x * (1.0_f32 + crate::vmath::tanh_f32(inner));
                     }
                 }
                 3 => {
@@ -1142,8 +1141,7 @@ pub extern "C" fn nsl_moe_dispatch_full_v4(
                     // SwiGLU = silu(gate) * up
                     for j in 0..intermediate_dim_us {
                         let g = gate_scratch[j];
-                        let s = 1.0_f32 / (1.0_f32 + (-g).exp());
-                        up_scratch[j] *= g * s;
+                        up_scratch[j] *= g * crate::vmath::sigmoid_f32(g);
                     }
                 }
                 2 => {
@@ -1155,7 +1153,7 @@ pub extern "C" fn nsl_moe_dispatch_full_v4(
                     for j in 0..intermediate_dim_us {
                         let x = gate_scratch[j];
                         let inner = SQRT_2_OVER_PI * (x + GELU_CUBIC * x * x * x);
-                        let gelu_x = 0.5_f32 * x * (1.0_f32 + inner.tanh());
+                        let gelu_x = 0.5_f32 * x * (1.0_f32 + crate::vmath::tanh_f32(inner));
                         up_scratch[j] *= gelu_x;
                     }
                 }

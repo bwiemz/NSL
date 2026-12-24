@@ -6,10 +6,12 @@
 //! repeat (avgpool backward), and inverse RoPE rotation.
 
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
 use std::sync::atomic::Ordering;
 
 use crate::autodiff;
 use crate::memory::{checked_alloc, checked_alloc_zeroed};
+use crate::vmath::{self, SliceOp};
 
 use super::{nsl_tensor_contiguous, nsl_tensor_free, nsl_tensor_to_device, NslTensor};
 
@@ -963,15 +965,11 @@ pub extern "C" fn nsl_cross_entropy_backward(
     let c = unsafe { *logits.shape.add(1) } as usize; // num classes
     let dtype = logits.dtype;
 
-    let mut num_valid = 0usize;
-    for i in 0..n {
-        if targets.read_index(i) >= 0 {
-            num_valid += 1;
-        }
-    }
+    let target_of: Vec<i64> = (0..n).map(|i| targets.read_index(i)).collect();
+    let num_valid = target_of.iter().filter(|&&t| t >= 0).count();
     let denom = num_valid.max(1) as f64;
 
-    // Compute softmax along last dim, then subtract 1.0 at target positions
+    // Softmax along the last dim, then subtract 1.0 at the target positions.
     let elem_size = if dtype == 1 { std::mem::size_of::<f32>() } else { std::mem::size_of::<f64>() };
     let out_data = checked_alloc(n * c * elem_size);
 
@@ -986,72 +984,16 @@ pub extern "C" fn nsl_cross_entropy_backward(
         1.0
     };
 
+    let rows = CrossEntropyRows { targets: &target_of, scale: go / denom };
     if dtype == 1 {
-        let src = logits.data_f32();
-        let dst = out_data as *mut f32;
-        for i in 0..n {
-            // Find max for numerical stability
-            let mut max_val = f32::NEG_INFINITY;
-            for j in 0..c {
-                let v = unsafe { *src.add(i * c + j) };
-                if v > max_val { max_val = v; }
-            }
-            // Compute softmax
-            let mut sum_exp = 0.0f32;
-            for j in 0..c {
-                let v = unsafe { *src.add(i * c + j) };
-                let e = (v - max_val).exp();
-                unsafe { *dst.add(i * c + j) = e; }
-                sum_exp += e;
-            }
-            let target_raw = targets.read_index(i);
-            let valid = target_raw >= 0;
-            let target_idx = target_raw as usize;
-            let scale = (go / denom) as f32;
-            for j in 0..c {
-                let sm = unsafe { *dst.add(i * c + j) } / sum_exp;
-                let one_hot = if valid && j == target_idx { 1.0f32 } else { 0.0f32 };
-                unsafe {
-                    *dst.add(i * c + j) = if valid {
-                        (sm - one_hot) * scale
-                    } else {
-                        0.0
-                    };
-                }
-            }
-        }
+        let src = [logits.data_f32() as *const f32];
+        // SAFETY: the logits are contiguous and hold at least `n` rows of `c`,
+        // and `out_data` is a new buffer of that size.
+        unsafe { vmath::apply_to_slices(src, out_data as *mut f32, [n, c, 1], 3, rows) };
     } else {
-        let src = logits.data_f64();
-        let dst = out_data as *mut f64;
-        for i in 0..n {
-            let mut max_val = f64::NEG_INFINITY;
-            for j in 0..c {
-                let v = unsafe { *src.add(i * c + j) };
-                if v > max_val { max_val = v; }
-            }
-            let mut sum_exp = 0.0f64;
-            for j in 0..c {
-                let v = unsafe { *src.add(i * c + j) };
-                let e = (v - max_val).exp();
-                unsafe { *dst.add(i * c + j) = e; }
-                sum_exp += e;
-            }
-            let target_raw = targets.read_index(i);
-            let valid = target_raw >= 0;
-            let target_idx = target_raw as usize;
-            let scale = go / denom;
-            for j in 0..c {
-                let sm = unsafe { *dst.add(i * c + j) } / sum_exp;
-                let one_hot = if valid && j == target_idx { 1.0 } else { 0.0 };
-                unsafe {
-                    *dst.add(i * c + j) = if valid {
-                        (sm - one_hot) * scale
-                    } else {
-                        0.0
-                    };
-                }
-            }
-        }
+        let src = [logits.data_f64() as *const f64];
+        // SAFETY: as above.
+        unsafe { vmath::apply_to_slices(src, out_data as *mut f64, [n, c, 1], 12, rows) };
     }
 
     let shape_ptr = checked_alloc(2 * std::mem::size_of::<i64>()) as *mut i64;
@@ -1079,6 +1021,45 @@ pub extern "C" fn nsl_cross_entropy_backward(
     nsl_tensor_free(grad_out_c);
     publish_cpu_result_to_device(result, out_device, "ad_cross_entropy_backward")
 }
+
+/// The host rows of `nsl_cross_entropy_backward`: `(softmax(row) - one_hot) *
+/// scale`, and zeros for a row whose target is negative. A target of `C` or
+/// more has no position to subtract at.
+#[derive(Clone, Copy)]
+struct CrossEntropyRows<'a> {
+    targets: &'a [i64],
+    scale: f64,
+}
+
+macro_rules! cross_entropy_rows {
+    ($t:ty) => {
+        impl SliceOp<$t, 1> for CrossEntropyRows<'_> {
+            #[inline(always)]
+            fn apply<'d>(
+                self,
+                row: usize,
+                logits: [&[$t]; 1],
+                out: &'d mut [MaybeUninit<$t>],
+            ) -> &'d mut [$t] {
+                let Ok(target) = usize::try_from(self.targets[row]) else {
+                    return vmath::fill(out, |_| 0.0);
+                };
+                let scale = self.scale as $t;
+                let out = vmath::Softmax.apply(row, logits, out);
+                let at_target = out.get(target).map(|&p| (p - 1.0) * scale);
+                for v in out.iter_mut() {
+                    *v *= scale;
+                }
+                if let Some(v) = at_target {
+                    out[target] = v;
+                }
+                out
+            }
+        }
+    };
+}
+cross_entropy_rows!(f32);
+cross_entropy_rows!(f64);
 
 // ---------------------------------------------------------------------------
 // 5d. nsl_mse_backward — MSE gradient: grad_output * 2 * (pred - target) / N
@@ -1244,62 +1225,25 @@ pub extern "C" fn nsl_tensor_logsoftmax(tensor_ptr: i64, dim: i64) -> i64 {
         std::process::abort();
     }
 
-    let a_shape: Vec<i64> = (0..ndim).map(|i| unsafe { *a.shape.add(i) }).collect();
-    let a_strides: Vec<i64> = (0..ndim).map(|i| unsafe { *a.strides.add(i) }).collect();
-    let dim_size = a_shape[d] as usize;
-    let num_slices = len / dim_size;
-
+    let extents = vmath::axis_extents(&crate::cpu::get_shape_vec(a), d);
     let dtype = a.dtype;
     let shape = NslTensor::copy_shape(a.shape, a.ndim);
     let strides = NslTensor::compute_strides(shape, a.ndim);
 
-    let data: *mut c_void = if dtype == 1 {
-        let buf = checked_alloc(len * std::mem::size_of::<f32>()) as *mut f32;
-        for slice_idx in 0..num_slices {
-            let base = logsoftmax_base_offset(slice_idx, &a_shape, &a_strides, d);
-            // Find max for numerical stability
-            let mut max_val = f32::NEG_INFINITY;
-            for k in 0..dim_size {
-                let v = unsafe { *a.data_f32().add(base + k * a_strides[d] as usize) };
-                if v > max_val { max_val = v; }
-            }
-            // log-sum-exp
-            let mut log_sum = 0.0_f32;
-            for k in 0..dim_size {
-                let v = unsafe { *a.data_f32().add(base + k * a_strides[d] as usize) };
-                log_sum += (v - max_val).exp();
-            }
-            let log_sum = log_sum.ln() + max_val;
-            // output[i] = x[i] - log_sum
-            for k in 0..dim_size {
-                let offset = base + k * a_strides[d] as usize;
-                let v = unsafe { *a.data_f32().add(offset) };
-                unsafe { *buf.add(offset) = v - log_sum };
-            }
-        }
-        buf as *mut c_void
+    macro_rules! log_softmax_host {
+        ($t:ty, $src:expr, $ns:expr) => {{
+            let src = [$src as *const $t];
+            let dst = checked_alloc(len * std::mem::size_of::<$t>()) as *mut $t;
+            // SAFETY: the extents are those of the row-major `a_c`, and `dst`
+            // is new.
+            unsafe { vmath::apply_to_slices(src, dst, extents, $ns, vmath::LogSoftmax) };
+            dst as *mut c_void
+        }};
+    }
+    let data = if dtype == 1 {
+        log_softmax_host!(f32, a.data_f32(), 2)
     } else {
-        let buf = checked_alloc(len * std::mem::size_of::<f64>()) as *mut f64;
-        for slice_idx in 0..num_slices {
-            let base = logsoftmax_base_offset(slice_idx, &a_shape, &a_strides, d);
-            let mut max_val = f64::NEG_INFINITY;
-            for k in 0..dim_size {
-                let v = unsafe { *a.data_f64().add(base + k * a_strides[d] as usize) };
-                if v > max_val { max_val = v; }
-            }
-            let mut log_sum = 0.0_f64;
-            for k in 0..dim_size {
-                let v = unsafe { *a.data_f64().add(base + k * a_strides[d] as usize) };
-                log_sum += (v - max_val).exp();
-            }
-            let log_sum = log_sum.ln() + max_val;
-            for k in 0..dim_size {
-                let offset = base + k * a_strides[d] as usize;
-                let v = unsafe { *a.data_f64().add(offset) };
-                unsafe { *buf.add(offset) = v - log_sum };
-            }
-        }
-        buf as *mut c_void
+        log_softmax_host!(f64, a.data_f64(), 10)
     };
 
     let result = Box::new(NslTensor::new(data, shape, strides, a.ndim, a.len, a.device, dtype, 1, 0));
@@ -1312,27 +1256,6 @@ pub extern "C" fn nsl_tensor_logsoftmax(tensor_ptr: i64, dim: i64) -> i64 {
         });
     }
     out
-}
-
-/// Compute the base offset (in element units) for a reduction slice, skipping
-/// dimension `d`.  This mirrors the base-offset calculation in softmax.
-#[inline]
-fn logsoftmax_base_offset(
-    slice_idx: usize,
-    a_shape: &[i64],
-    a_strides: &[i64],
-    d: usize,
-) -> usize {
-    let ndim = a_shape.len();
-    let mut remaining = slice_idx;
-    let mut base = 0usize;
-    for axis in (0..ndim).rev() {
-        if axis == d { continue; }
-        let idx = remaining % a_shape[axis] as usize;
-        remaining /= a_shape[axis] as usize;
-        base += idx * a_strides[axis] as usize;
-    }
-    base
 }
 
 // ---------------------------------------------------------------------------
@@ -2598,8 +2521,12 @@ pub extern "C" fn nsl_tensor_reduce_to_shape(grad_ptr: i64, target_ptr: i64) -> 
         });
     if trailing_match {
         let extra = g_ndim - t_ndim;
-        let mut result = super::nsl_tensor_clone(grad_ptr);
-        // Sum over dim 0, `extra` times (each sum reduces ndim by 1 if keepdim=0)
+        // Sum over dim 0, `extra` times (each sum reduces ndim by 1 if
+        // keepdim=0). On the host the first one reads the gradient itself (a
+        // sum does not write to its input); a device gradient is copied first,
+        // as it always was. Untaped, as in `reduce_grad_for_broadcast`.
+        let _untaped = crate::autodiff::TapePause::new();
+        let mut result = if grad.device > 0 { super::nsl_tensor_clone(grad_ptr) } else { grad_ptr };
         for _ in 0..extra {
             let old = result;
             result = super::reduction::nsl_tensor_sum_dim(result, 0, 0); // keepdim=0
