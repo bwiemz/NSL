@@ -6,7 +6,7 @@ use crate::ad_rules::{
 };
 use crate::csha_apply::FusionMark;
 use crate::wengert::{
-    type_for_op, CompareKind, NormEps, OpId, PrimalOp, SubgraphId, VarId, WengertList, WengertOp,
+    result_type, type_for_op, CompareKind, NormEps, OpId, PrimalOp, SubgraphId, VarId, WengertList, WengertOp,
     WengertType,
 };
 use std::collections::{HashMap, HashSet};
@@ -913,21 +913,16 @@ impl AdjointGenerator {
             }
         }
 
-        // Build var_types for the adjoint graph from its ops.
+        // Build var_types for the adjoint graph from its ops. A number or a
+        // list the forward pass made (the 2 of `x * 2`, a norm's run-time eps)
+        // keeps its type: untyped, it would lower as a tensor pointer.
         let mut adjoint_var_types = HashMap::new();
         for op in &self.adjoint_ops {
-            adjoint_var_types.insert(op.result, type_for_op(&op.op));
-        }
-        // A primal Scalar the adjoint reads (a norm's run-time eps, `NormEps::
-        // Var`) keeps its type: untyped, it would lower as a tensor pointer.
-        for op in &self.adjoint_ops {
-            for v in &op.inputs {
-                if !adjoint_var_types.contains_key(v)
-                    && self.primal_var_types.get(v) == Some(&WengertType::Scalar)
-                {
-                    adjoint_var_types.insert(*v, WengertType::Scalar);
-                }
+            for v in op.inputs.iter().filter(|&&v| !self.is_tensor_var(v)) {
+                adjoint_var_types.insert(*v, self.primal_var_types[v]);
             }
+            let ty = result_type(op, &adjoint_var_types);
+            adjoint_var_types.insert(op.result, ty);
         }
         WengertList {
             ops: self.adjoint_ops.clone(),
@@ -3847,7 +3842,7 @@ impl<'a> WengertExtractor<'a> {
 
     /// Push a WengertOp and auto-tag its result VarId with the correct WengertType.
     fn push_op(&mut self, op: WengertOp) {
-        let ty = type_for_op(&op.op);
+        let ty = result_type(&op, &self.list.var_types);
         self.list.var_types.insert(op.result, ty);
         self.list.ops.push(op);
     }
