@@ -3935,6 +3935,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+<!-- CPU performance (2026-12-24): matrix multiply, math functions, elementwise ops, copies and reductions. -->
+- **Tensor code on the CPU is much faster. The last bits of some results change.**
+  - Why: matmul was a loop without packing or fused multiply-add, `exp` and `tanh` went to libm one element at a time, and broadcasting, transposes and axis sums did per-element bookkeeping, some with a heap allocation per element.
+  - Matmul uses packed, fused multiply-add kernels (the `matrixmultiply` crate, plus NSL's own loops for products of a few rows) and reads transposed or expanded operands where they lie.
+  - f32 `exp`, `tanh`, sigmoid, SiLU, GELU, softmax and log-softmax are vectorised (AVX2 or AVX-512, picked at run time). Fused, unfused, forward and backward paths share one function each.
+  - Broadcasting `+ - * /`, the scalar and in-place ops, `bias_add` and `layernorm` are vectorised and threaded. Transpose, slicing, `cat`, `stack` and per-axis `sum`, `mean` and `reduce_max` share one strided-copy engine or no longer allocate per element.
+  - Under tape AD, the weight gradient of `[B, T, d] @ [d, o]` is summed batch by batch instead of first building `[B, d, o]`.
+  - **What changes in results.** Matmul (f32 and f64) and the f32 functions above can differ from earlier releases in the last bits, so training curves will not match old runs exactly. Matmul results can also differ between CPUs with and without fused multiply-add. Every result is still the same for every `NSL_CPU_THREADS` value. f64 `exp` and `tanh` are unchanged.
+  - Fixed along the way: a gradient through an empty batch is zeros in the parameter's shape (matmul crashed); `layernorm` reads a transposed weight or bias in index order, and refuses one shorter than the input's last dimension; the mean of an empty transposed tensor no longer reads freed memory; `softmax` with an out-of-range dim reports an error instead of panicking.
+  - Measured on a 4-core AVX-512 machine: 100 MLP training steps 6.7 → 1.6 s, 30 steps of a small transformer 4.5 → 1.1 s, thirty 1024×1024 matmuls 0.99 → 0.34 s. Compiled programs grow by 160 to 620 KB.
+
 <!-- Codebase audit (2026-12-22): test-suite time and repository size. -->
 - **Dev and test builds optimise the runtime and Cranelift, so the test suite runs much faster.** Hundreds of tests start the debug `nsl` to compile a program and then run it, and all of that ran unoptimised. `attn_layout_gate` takes 63 s instead of 353 s, `pass_trace_gate` 11 s instead of 21 s. A clean build takes 84 s instead of 59 s (4 cores), and a rebuild after an edit in the runtime takes 0.3 s longer. Debug assertions and overflow checks stay on.
 - **The 69 MB calibration fixture `calib_small.safetensors` is no longer in the repository.** The tests that read it generate it on first use, into Cargo's temporary test directory, in about 10 s. The bytes are identical, and a test checks that the generator still reproduces the small fixture that stays committed. The checkout shrinks from 148 MB to 79 MB; the git history keeps the old file.
