@@ -250,23 +250,11 @@ pub static UNIMPLEMENTED_DECORATORS: &[(&str, &str)] = &[
     ),
     // ---- validated, then read by nothing (removed 2026-12) -----------
     (
-        "grammar",
-        "@grammar is not implemented: its arguments were validated and then \
-         dropped, and generation was never constrained by the grammar. Remove \
-         the decorator",
-    ),
-    (
         "medusa",
         "@medusa is not implemented: no Medusa head is built or trained, and \
          the decorator's arguments were validated and then dropped. For \
          speculative decoding use a draft model in the serve block's \
          `speculative:` section. Remove the decorator",
-    ),
-    (
-        "multimodal",
-        "@multimodal is not implemented: its arguments were validated and \
-         then dropped, and no image or audio encoder was generated. Remove \
-         the decorator",
     ),
     // ---- accepted, then ignored by the kernel that runs (2026-12) -----
     (

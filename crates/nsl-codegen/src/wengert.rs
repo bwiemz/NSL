@@ -167,6 +167,26 @@ pub fn type_for_op(op: &PrimalOp) -> WengertType {
     }
 }
 
+/// The type of `op`'s result, given the types of what it reads. Arithmetic on
+/// whole numbers makes a number, not a tensor: a whole one, except that `/`
+/// is true division, as everywhere in the language.
+pub fn result_type(op: &WengertOp, var_types: &HashMap<VarId, WengertType>) -> WengertType {
+    let stamped = var_types.get(&op.result).copied();
+    match &op.op {
+        PrimalOp::Add | PrimalOp::Sub | PrimalOp::Mul | PrimalOp::Div
+            if op.inputs.iter().all(|v| var_types.get(v) == Some(&WengertType::Integer)) =>
+        {
+            if matches!(op.op, PrimalOp::Div) { WengertType::Scalar } else { WengertType::Integer }
+        }
+        // The extractor says what a literal is.
+        PrimalOp::Constant(_) => stamped.unwrap_or(type_for_op(&op.op)),
+        // A scalar leaf (a norm's run-time eps, `NormEps::Var`): as a tensor,
+        // its f64 would be read as a pointer.
+        PrimalOp::Param(_) | PrimalOp::Input(_) if stamped == Some(WengertType::Scalar) => WengertType::Scalar,
+        _ => type_for_op(&op.op),
+    }
+}
+
 /// Does this `PrimalOp` produce a tensor that (zero-copy) aliases one of
 /// its inputs' storage — a "view"? CSLA weight-streaming's `view_of`
 /// chain (stmt.rs) uses this to keep a param resident whenever a view of

@@ -6,7 +6,7 @@
 use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::wengert::{
-    type_for_op, CompareKind, ConvGradKind, PrimalOp, VarId, WengertList, WengertOp, WengertType,
+    CompareKind, ConvGradKind, PrimalOp, VarId, WengertList, WengertOp, WengertType,
 };
 use crate::CodegenError;
 use cranelift_codegen::ir::{condcodes::IntCC, types as cl_types, BlockArg, InstBuilder, Value};
@@ -1069,43 +1069,7 @@ fn compile_wengert_ops_range_inner(
                 }
             }
         }
-        // Infer result type: for binary ops, if both inputs are Integer, result is Integer.
-        // For Constants, preserve the extractor's type (it may have overridden
-        // the default Tensor to Integer for IntLiteral).
-        let result_type = match &op.op {
-            PrimalOp::Add | PrimalOp::Sub | PrimalOp::Mul | PrimalOp::Div => {
-                let a_ty = var_types
-                    .get(&op.inputs[0])
-                    .copied()
-                    .unwrap_or(WengertType::Tensor);
-                let b_ty = var_types
-                    .get(&op.inputs[1])
-                    .copied()
-                    .unwrap_or(WengertType::Tensor);
-                if a_ty == WengertType::Integer && b_ty == WengertType::Integer {
-                    WengertType::Integer
-                } else {
-                    WengertType::Tensor
-                }
-            }
-            PrimalOp::Constant(_) => {
-                // Preserve the extractor's type annotation (Integer for IntLiteral,
-                // Tensor for adjoint seeds, Scalar for float literals).
-                var_types
-                    .get(&op.result)
-                    .copied()
-                    .unwrap_or(type_for_op(&op.op))
-            }
-            // A scalar leaf (a norm's run-time eps, `NormEps::Var`) stays
-            // Scalar: re-typing it Tensor here would hand its f64 to a later
-            // consumer as a tensor pointer.
-            PrimalOp::Param(_) | PrimalOp::Input(_)
-                if var_types.get(&op.result) == Some(&WengertType::Scalar) =>
-            {
-                WengertType::Scalar
-            }
-            _ => type_for_op(&op.op),
-        };
+        let result_type = crate::wengert::result_type(op, var_types);
         if should_cleanup_result(&op.op, result_type) {
             owned_values.push((op.result, result_val, result_type));
         }
@@ -1168,8 +1132,7 @@ fn compile_wengert_ops_range_inner(
 /// input produces nothing — resolution seeds from `seed_resolved`, the
 /// primal_vars key set), `FreeTensor` interception (result becomes a
 /// resolved Integer, nothing owned — absent from real primal tapes but
-/// modeled for faithfulness), the Add/Sub/Mul/Div both-Integer fold,
-/// `Constant` extractor-type preservation, `should_cleanup_result`.
+/// modeled for faithfulness), `wengert::result_type`, `should_cleanup_result`.
 /// The FASE hook never fires on primal tapes (stmt.rs passes None), so no
 /// hook interaction is modeled. The `sdpa_extra_owned` u32::MAX sentinel
 /// entries are compiler-side extras, not tape results — callers exclude
@@ -1190,34 +1153,7 @@ pub fn infer_primal_owned(
             var_types.insert(op.result, WengertType::Integer);
             continue;
         }
-        let result_type = match &op.op {
-            PrimalOp::Add | PrimalOp::Sub | PrimalOp::Mul | PrimalOp::Div => {
-                let a_ty = var_types
-                    .get(&op.inputs[0])
-                    .copied()
-                    .unwrap_or(WengertType::Tensor);
-                let b_ty = var_types
-                    .get(&op.inputs[1])
-                    .copied()
-                    .unwrap_or(WengertType::Tensor);
-                if a_ty == WengertType::Integer && b_ty == WengertType::Integer {
-                    WengertType::Integer
-                } else {
-                    WengertType::Tensor
-                }
-            }
-            PrimalOp::Constant(_) => var_types
-                .get(&op.result)
-                .copied()
-                .unwrap_or(type_for_op(&op.op)),
-            // As in `compile_wengert_ops_range`: a scalar leaf stays Scalar.
-            PrimalOp::Param(_) | PrimalOp::Input(_)
-                if var_types.get(&op.result) == Some(&WengertType::Scalar) =>
-            {
-                WengertType::Scalar
-            }
-            _ => type_for_op(&op.op),
-        };
+        let result_type = crate::wengert::result_type(op, &var_types);
         resolved.insert(op.result);
         if should_cleanup_result(&op.op, result_type) {
             owned.insert(op.result, result_type);
@@ -1249,6 +1185,18 @@ fn call(
     name: &str,
     args: &[Value],
 ) -> Result<Value, CodegenError> {
+    // A call widens an integer to a float parameter. Here an integer may be a
+    // tensor's address, which would silently become the number.
+    if let Some((_, sig)) = compiler.registry.runtime_fns.get(name)
+        && let Some(at) = sig.params.iter().zip(args).position(|(param, &arg)| {
+            param.value_type.is_float() && builder.func.dfg.value_type(arg).is_int()
+        })
+    {
+        return Err(CodegenError::new(format!(
+            "internal: source AD passed an integer or a tensor as the number that argument {} of {name} is",
+            at + 1
+        )));
+    }
     compiler.compile_call_by_name(builder, name, args)
 }
 
@@ -1493,6 +1441,38 @@ fn scalar_operand_f64(
         return Ok(builder.ins().fcvt_from_sint(cl_types::F64, val));
     }
     call(compiler, builder, "nsl_tensor_item", &[val])
+}
+
+/// Input `i` of `op` as the number it holds, whatever holds it.
+fn number_input(
+    compiler: &mut Compiler,
+    builder: &mut FunctionBuilder,
+    op: &WengertOp,
+    inputs: &[Value],
+    var_types: &HashMap<VarId, WengertType>,
+    i: usize,
+) -> Result<Value, CodegenError> {
+    let Some((&val, var)) = inputs.get(i).zip(op.inputs.get(i)) else {
+        return Err(CodegenError::new(format!("internal: {:?} has no input {i}", op.op)));
+    };
+    let ty = var_types.get(var).copied().unwrap_or(WengertType::Tensor);
+    scalar_operand_f64(compiler, builder, val, ty)
+}
+
+/// As [`number_input`], cut to a whole number.
+fn whole_number_input(
+    compiler: &mut Compiler,
+    builder: &mut FunctionBuilder,
+    op: &WengertOp,
+    inputs: &[Value],
+    var_types: &HashMap<VarId, WengertType>,
+    i: usize,
+) -> Result<Value, CodegenError> {
+    if op.inputs.get(i).and_then(|v| var_types.get(v)) == Some(&WengertType::Integer) {
+        return Ok(inputs[i]);
+    }
+    let number = number_input(compiler, builder, op, inputs, var_types, i)?;
+    Ok(builder.ins().fcvt_to_sint(cl_types::I64, number))
 }
 
 /// Option 3a — emit the fused CSHA forward FFI under a backward-dispatcher
@@ -2809,7 +2789,9 @@ fn lower_single_op(
                 .copied()
                 .unwrap_or(WengertType::Tensor);
             if a_ty == WengertType::Integer && b_ty == WengertType::Integer {
-                Ok(builder.ins().sdiv(inputs[0], inputs[1]))
+                let a = builder.ins().fcvt_from_sint(cl_types::F64, inputs[0]);
+                let b = builder.ins().fcvt_from_sint(cl_types::F64, inputs[1]);
+                Ok(builder.ins().fdiv(a, b))
             } else {
                 let (a, free_a) = promote_to_tensor(
                     compiler,
@@ -4684,14 +4666,22 @@ fn lower_single_op(
         }
 
         // === Control flow (2 ops) ===
+        // A number among the operands (`if n > 1:` on a shape) is made a
+        // tensor, as for arithmetic.
         PrimalOp::Select => {
-            // inputs: [cond, true_val, false_val]
-            call(
-                compiler,
-                builder,
-                "nsl_tensor_where",
-                &[inputs[0], inputs[1], inputs[2]],
-            )
+            let partner = inputs.iter().zip(&op.inputs).find_map(|(&v, var)| {
+                tensor_partner(v, var_types.get(var).copied().unwrap_or(WengertType::Tensor))
+            });
+            let mut args = Vec::with_capacity(3);
+            for (&v, var) in inputs.iter().zip(&op.inputs) {
+                let ty = var_types.get(var).copied().unwrap_or(WengertType::Tensor);
+                args.push(promote_to_tensor(compiler, builder, v, ty, partner)?);
+            }
+            let result = call(compiler, builder, "nsl_tensor_where", &[args[0].0, args[1].0, args[2].0])?;
+            for (v, owned) in args {
+                free_tensor_if_owned(compiler, builder, v, owned)?;
+            }
+            Ok(result)
         }
         PrimalOp::Condition(cmp) => {
             let cmp_val = builder.ins().iconst(
@@ -4705,12 +4695,15 @@ fn lower_single_op(
                     CompareKind::NotEq => 5,
                 },
             );
-            call(
-                compiler,
-                builder,
-                "nsl_tensor_compare",
-                &[inputs[0], inputs[1], cmp_val],
-            )
+            let ty = |i: usize| var_types.get(&op.inputs[i]).copied().unwrap_or(WengertType::Tensor);
+            let (a, free_a) =
+                promote_to_tensor(compiler, builder, inputs[0], ty(0), tensor_partner(inputs[1], ty(1)))?;
+            let (b, free_b) =
+                promote_to_tensor(compiler, builder, inputs[1], ty(1), tensor_partner(inputs[0], ty(0)))?;
+            let result = call(compiler, builder, "nsl_tensor_compare", &[a, b, cmp_val])?;
+            free_tensor_if_owned(compiler, builder, a, free_a)?;
+            free_tensor_if_owned(compiler, builder, b, free_b)?;
+            Ok(result)
         }
         // Paper §5.3 checkpointing-aware backward marker (cycle-10 Task 2).
         //
@@ -4869,40 +4862,24 @@ fn lower_single_op(
                 }
                 // Tensor construction (non-differentiable, used for shape/position computation)
                 "arange" => {
-                    // arange(start, stop) or arange(stop) — extract f64 from inputs
-                    // and call nsl_tensor_arange(start, stop, step=1.0).
-                    // Inputs may be Tensor (i64 ptr), Scalar (f64), or Integer (i64).
-                    let mut to_f64 = |builder: &mut FunctionBuilder,
-                                      val: Value,
-                                      idx: usize|
-                     -> Result<Value, CodegenError> {
-                        let vty = op
-                            .inputs
-                            .get(idx)
-                            .and_then(|vid| var_types.get(vid).copied())
-                            .unwrap_or(WengertType::Tensor);
-                        match vty {
-                            WengertType::Scalar => Ok(val),
-                            WengertType::Integer => {
-                                Ok(builder.ins().fcvt_from_sint(cl_types::F64, val))
-                            }
-                            _ => call(compiler, builder, "nsl_tensor_item", &[val]),
+                    let mut bounds = Vec::with_capacity(3);
+                    for i in 0..inputs.len() {
+                        bounds.push(number_input(compiler, builder, op, &inputs, var_types, i)?);
+                    }
+                    let zero = builder.ins().f64const(0.0);
+                    let one = builder.ins().f64const(1.0);
+                    let bounds = match bounds[..] {
+                        [stop] => [zero, stop, one],
+                        [start, stop] => [start, stop, one],
+                        [start, stop, step] => [start, stop, step],
+                        _ => {
+                            return Err(CodegenError::new(format!(
+                                "arange takes 1 to 3 arguments, got {}",
+                                inputs.len()
+                            )));
                         }
                     };
-                    let step = builder.ins().f64const(1.0);
-                    if inputs.len() >= 2 {
-                        let start = to_f64(builder, inputs[0], 0)?;
-                        let stop = to_f64(builder, inputs[1], 1)?;
-                        call(compiler, builder, "nsl_tensor_arange", &[start, stop, step])
-                    } else if inputs.len() == 1 {
-                        let zero = builder.ins().f64const(0.0);
-                        let stop = to_f64(builder, inputs[0], 0)?;
-                        call(compiler, builder, "nsl_tensor_arange", &[zero, stop, step])
-                    } else {
-                        Err(CodegenError::new(
-                            "arange requires at least 1 argument".to_string(),
-                        ))
-                    }
+                    call(compiler, builder, "nsl_tensor_arange", &bounds)
                 }
                 "reduce_to_shape" => {
                     // inputs = [grad, target_param]
@@ -5223,71 +5200,20 @@ fn lower_single_op(
                         &[inputs[0], inputs[1]],
                     )
                 }
-                "zeros" | "ones" | "full" | "randn" | "zeros_like" | "ones_like" => {
+                "full" => {
+                    let value = number_input(compiler, builder, op, &inputs, var_types, 1)?;
+                    call(compiler, builder, "nsl_tensor_full", &[inputs[0], value])
+                }
+                "zeros" | "ones" | "randn" | "zeros_like" | "ones_like" => {
                     let rt_name = format!("nsl_tensor_{}", name);
                     call(compiler, builder, &rt_name, &inputs)
                 }
                 // Scalar type conversion
-                "int" => {
-                    // Convert to i64. Input may be:
-                    //   - Scalar (f64): convert with fcvt_to_sint
-                    //   - Tensor: extract f64 via nsl_tensor_item, then convert
-                    //   - Integer (i64): already an integer, pass through
-                    let input_ty = op
-                        .inputs
-                        .first()
-                        .and_then(|vid| var_types.get(vid).copied())
-                        .unwrap_or(WengertType::Tensor);
-                    match input_ty {
-                        WengertType::Integer => Ok(inputs[0]),
-                        WengertType::Scalar => {
-                            Ok(builder.ins().fcvt_to_sint(cl_types::I64, inputs[0]))
-                        }
-                        _ => {
-                            // Tensor or List — extract f64 first
-                            let f64_val = call(compiler, builder, "nsl_tensor_item", &[inputs[0]])?;
-                            Ok(builder.ins().fcvt_to_sint(cl_types::I64, f64_val))
-                        }
-                    }
-                }
-                "float" => {
-                    // float() converts to f64 scalar. Input may be:
-                    //   - Integer (i64): convert with fcvt_from_sint
-                    //   - Scalar (f64): pass through
-                    //   - Tensor: extract f64 via nsl_tensor_item
-                    let input_ty = op
-                        .inputs
-                        .first()
-                        .and_then(|vid| var_types.get(vid).copied())
-                        .unwrap_or(WengertType::Tensor);
-                    match input_ty {
-                        WengertType::Scalar => Ok(inputs[0]),
-                        WengertType::Integer => {
-                            Ok(builder.ins().fcvt_from_sint(cl_types::F64, inputs[0]))
-                        }
-                        _ => {
-                            // Tensor — extract f64
-                            call(compiler, builder, "nsl_tensor_item", &[inputs[0]])
-                        }
-                    }
-                }
+                "int" => whole_number_input(compiler, builder, op, &inputs, var_types, 0),
+                "float" => number_input(compiler, builder, op, &inputs, var_types, 0),
                 "subscript" => {
                     // inputs[0] = list/shape, inputs[1] = index
-                    // Index may be Scalar (f64 from Constant), Integer (i64), or Tensor.
-                    let idx_ty = op
-                        .inputs
-                        .get(1)
-                        .and_then(|vid| var_types.get(vid).copied())
-                        .unwrap_or(WengertType::Tensor);
-                    let idx = match idx_ty {
-                        WengertType::Integer => inputs[1],
-                        WengertType::Scalar => builder.ins().fcvt_to_sint(cl_types::I64, inputs[1]),
-                        _ => {
-                            // Tensor — extract f64 then convert to i64
-                            let f64_val = call(compiler, builder, "nsl_tensor_item", &[inputs[1]])?;
-                            builder.ins().fcvt_to_sint(cl_types::I64, f64_val)
-                        }
-                    };
+                    let idx = whole_number_input(compiler, builder, op, &inputs, var_types, 1)?;
                     // nsl_list_get returns raw i64 (dimension value, NOT tensor pointer).
                     call(compiler, builder, "nsl_list_get", &[inputs[0], idx])
                 }

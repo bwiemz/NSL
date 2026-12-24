@@ -148,7 +148,7 @@ fn result_type(list: &WengertList, op: &crate::wengert::WengertOp) -> WengertTyp
     list.var_types
         .get(&op.result)
         .copied()
-        .unwrap_or_else(|| crate::wengert::type_for_op(&op.op))
+        .unwrap_or_else(|| crate::wengert::result_type(op, &list.var_types))
 }
 
 /// Analyze the transient-memory arena over the forward + adjoint tapes.

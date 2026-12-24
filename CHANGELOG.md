@@ -2238,6 +2238,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- --source-ad repeatability (2026-12-23): numbers in a source-AD step. -->
+- **`--source-ad` keeps numbers and tensors apart, so `examples/codeforge_nano.nsl` prints the same losses on every run.**
+  - `full([1], 64.0)` was passed the address of a tensor holding 64.0 instead of the number, and filled the tensor with that address. Addresses change from run to run, and so did the loss. `full([4], 64)` and `arange` with a step had the same fault, and `arange`'s step was dropped.
+  - A whole number used with a tensor (`x * 2`, `x / x.shape[1]`, `if n > 1:`) reached the runtime as a tensor handle and stopped the program: `handle 0x2: not an address a tensor can live at`. Its type now reaches the backward pass, and comparisons and branches turn it into a tensor as arithmetic already did.
+  - `6 / 4` is 1.5 under source AD too; it was 1.
+  - The rule giving each value its type was written three times, in the extractor, the lowering and the memory planner, and did not agree. It is now one function, `wengert::result_type`. A runtime call that would turn an integer or a handle into a float argument is a compile error instead.
 <!-- Tensors held by containers (2026-12-24). -->
 - **A struct, model, list or dict no longer ends up holding a freed tensor.** A later read printed whatever had been allocated there since, or stopped with `invalid tensor handle`.
   - A computed tensor given to a constructor, or to a function that returns it inside a container (`Box(t=x * 2.0)`, `wrap(x * 2.0)`), now moves there. It used to be freed at the end of the statement.
@@ -2245,7 +2251,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - A list, struct or dict takes a reference to a named tensor only when it outlives the name: it is appended or assigned somewhere, handed to a function that does that, or read after the name is rebound.
   - What a struct or list holds is not reclaimed when the container is dropped, because structs and lists are not freed yet. A loop that keeps building containers around named tensors and storing them now uses that memory; before, it read freed tensors.
   - Not covered: a call through a function value or a lambda (`let f = wrap`, then `f(x * 2.0)`). The callee is not known at the call, so its argument is still freed there.
-
 <!-- Codebase audit (2026-12): one meaning per name across the modules of a program. -->
 - **Two modules of a program can define the same name, and each gets its own definition.** The compiler looked functions, models, structs and enums up by bare name across the whole program.
   - A model of your own named like one in an imported file stopped the build. The common case: your own `MLP` beside `from nsl.nn.layers import Linear`, whose file has an `MLP(in, hidden, out)`. Two library modules' `Scale` models did not link.
