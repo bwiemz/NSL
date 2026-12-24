@@ -11,6 +11,7 @@ pub mod fbip_flags;
 pub mod fused_chain;
 pub mod precision_cast;
 pub mod int8_blockwise;
+pub(crate) mod strided_copy;
 #[cfg(test)]
 mod alias_tests;
 #[cfg(test)]
@@ -842,7 +843,6 @@ impl NslTensor {
             return nsl_tensor_clone(ptr);
         }
 
-        let ndim = tensor.ndim as usize;
         let len = tensor.len as usize;
         let elem_size = tensor.element_size();
         assert_elementwise_byte_copy(tensor.dtype, "nsl_tensor_contiguous");
@@ -851,30 +851,19 @@ impl NslTensor {
         let new_strides = NslTensor::compute_strides(new_shape, tensor.ndim);
         let new_data = checked_alloc(len * elem_size);
 
-        let shape_vec: Vec<i64> = (0..ndim).map(|i| unsafe { *tensor.shape.add(i) }).collect();
-        let src_strides: Vec<i64> = (0..ndim).map(|i| unsafe { *tensor.strides.add(i) }).collect();
-
-        for flat in 0..len {
-            let mut remaining = flat;
-            let mut src_offset = 0_usize;
-            for d in 0..ndim {
-                let stride_in_flat: usize = if d + 1 < ndim {
-                    shape_vec[d + 1..].iter().map(|&s| s as usize).product()
-                } else {
-                    1
-                };
-                let idx = remaining / stride_in_flat;
-                remaining %= stride_in_flat;
-                src_offset += idx * (src_strides[d] as usize);
-            }
-
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    (tensor.data as *const u8).add(src_offset * elem_size),
-                    new_data.add(flat * elem_size),
-                    elem_size,
-                );
-            }
+        let (shape, src_strides) = strided_copy::layout(tensor);
+        assert_eq!(NslTensor::total_elements(new_shape, tensor.ndim), tensor.len, "make_contiguous: len");
+        // SAFETY: the tensor's strides address its buffer for every index of
+        // its shape, and `new_data` has a row-major slot for each.
+        unsafe {
+            strided_copy::copy_strided(
+                tensor.data as *const u8,
+                src_strides,
+                new_data,
+                &strided_copy::row_major_strides(shape),
+                shape,
+                elem_size,
+            );
         }
 
         let result = Box::new(NslTensor::new(
@@ -982,11 +971,6 @@ pub(crate) fn with_row_major<const N: usize, R>(
 /// Helper: get the shape of a tensor as a Vec<i64>.
 pub(crate) fn get_shape_vec(tensor: &NslTensor) -> Vec<i64> {
     crate::cpu::get_shape_vec(tensor)
-}
-
-/// Helper: get the strides of a tensor as a Vec<usize>.
-pub(crate) fn get_strides_vec(tensor: &NslTensor) -> Vec<usize> {
-    crate::cpu::get_strides_vec(tensor)
 }
 
 /// Helper: create a tensor with a given shape (Rust slice).

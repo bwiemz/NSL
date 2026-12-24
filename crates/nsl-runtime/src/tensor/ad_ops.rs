@@ -2581,8 +2581,12 @@ pub extern "C" fn nsl_tensor_reduce_to_shape(grad_ptr: i64, target_ptr: i64) -> 
         });
     if trailing_match {
         let extra = g_ndim - t_ndim;
-        let mut result = super::nsl_tensor_clone(grad_ptr);
-        // Sum over dim 0, `extra` times (each sum reduces ndim by 1 if keepdim=0)
+        // Sum over dim 0, `extra` times (each sum reduces ndim by 1 if
+        // keepdim=0). On the host the first one reads the gradient itself (a
+        // sum does not write to its input); a device gradient is copied first,
+        // as it always was. Untaped, as in `reduce_grad_for_broadcast`.
+        let _untaped = crate::autodiff::TapePause::new();
+        let mut result = if grad.device > 0 { super::nsl_tensor_clone(grad_ptr) } else { grad_ptr };
         for _ in 0..extra {
             let old = result;
             result = super::reduction::nsl_tensor_sum_dim(result, 0, 0); // keepdim=0

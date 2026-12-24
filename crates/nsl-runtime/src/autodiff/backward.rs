@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 
 use crate::list::NslList;
+use crate::tensor::strided_copy::{copy_strided, layout, row_major_strides};
 use crate::tensor::{
     nsl_tensor_clone as tensor_clone,
     nsl_tensor_cos as tensor_cos,
@@ -30,7 +31,22 @@ use super::grad_utils::{
     create_tensor_with_shape_dtype_device, ones_like, reduce_grad_for_broadcast, reshape_to_shape,
     scatter_gather_grad, scatter_grad_to_argmax,
 };
+use super::matmul_grad::summed_weight_grad;
 use super::{ones_from_shape, TapeOp, TAPE};
+
+/// The upstream gradient as an operand of an op that only reads its inputs
+/// (arithmetic and matmul with no relinquish flag, and the reductions). On the
+/// host that is the gradient itself with one more reference, so nothing is
+/// copied; a device gradient is copied, as these arms have always done there.
+/// Free the result either way.
+fn read_operand(grad_ptr: i64) -> i64 {
+    if NslTensor::from_ptr_ref(grad_ptr).device > 0 {
+        tensor_clone(grad_ptr)
+    } else {
+        nsl_tensor_retain(grad_ptr);
+        grad_ptr
+    }
+}
 
 /// Read a tensor's shape into an owned Vec (for capture before an eager free).
 /// A recorded dim as an axis of a tensor with `input_shape`'s rank. Forwards
@@ -655,51 +671,38 @@ fn cat_backward(grad_ptr: i64, dim: usize, split_sizes: &[i64]) -> Vec<i64> {
         return gpu_results;
     }
 
-    let ndim = grad.ndim as usize;
     let grad_dtype = grad.dtype;
-
-    let grad_shape: Vec<i64> = (0..ndim)
-        .map(|i| unsafe { *grad.shape.add(i) })
-        .collect();
-    let grad_strides: Vec<usize> = (0..ndim)
-        .map(|i| unsafe { *grad.strides.add(i) } as usize)
-        .collect();
+    assert!(grad_dtype <= 1, "cat backward: gradient dtype {grad_dtype} is not f32 or f64");
+    let elem = grad.element_size();
+    let (grad_shape, grad_strides) = layout(grad);
 
     let mut results = Vec::with_capacity(split_sizes.len());
-    let mut offset: usize = 0;
+    let mut offset: i64 = 0;
 
     for &split_size in split_sizes {
-        let mut piece_shape = grad_shape.clone();
+        let mut piece_shape = grad_shape.to_vec();
         piece_shape[dim] = split_size;
 
         let piece_ptr = create_tensor_with_shape_dtype(&piece_shape, 0.0, grad_dtype);
         let piece = NslTensor::from_ptr(piece_ptr);
-        let piece_strides: Vec<usize> = (0..ndim)
-            .map(|i| unsafe { *piece.strides.add(i) } as usize)
-            .collect();
-
-        let piece_total = piece.len as usize;
-        for flat in 0..piece_total {
-            let mut remaining = flat;
-            let mut grad_offset: usize = 0;
-            for axis in 0..ndim {
-                let idx = remaining / piece_strides[axis];
-                remaining %= piece_strides[axis];
-                if axis == dim {
-                    grad_offset += (idx + offset) * grad_strides[axis];
-                } else {
-                    grad_offset += idx * grad_strides[axis];
-                }
-            }
-            if grad_dtype == 1 {
-                unsafe { *piece.data_f32().add(flat) = *grad.data_f32().add(grad_offset) };
-            } else {
-                unsafe { *piece.data_f64().add(flat) = *grad.data_f64().add(grad_offset) };
+        assert!(offset + split_size <= grad_shape[dim], "cat backward: pieces are longer than the gradient");
+        if piece.len > 0 {
+            // SAFETY: the piece is the gradient's box from `offset` on along
+            // `dim`, inside it by the assert, and a new row-major buffer.
+            unsafe {
+                copy_strided(
+                    (grad.data as *const u8).add((offset * grad_strides[dim]) as usize * elem),
+                    grad_strides,
+                    piece.data as *mut u8,
+                    &row_major_strides(&piece_shape),
+                    &piece_shape,
+                    elem,
+                );
             }
         }
 
         results.push(piece_ptr);
-        offset += split_size as usize;
+        offset += split_size;
     }
 
     results
@@ -1612,9 +1615,9 @@ pub(crate) fn run_backward_core_strict(
             TapeOp::Sub { a, b, out, a_shape, b_shape } => {
                 if let Some(&g) = grad_map.get(out) {
                     let ga = reduce_grad_for_broadcast(g, a_shape);
-                    let g_clone = tensor_clone(g);
-                    let gb_full = tensor_neg(g_clone);
-                    tensor_free(g_clone); // free the clone; tensor_neg created a new tensor
+                    let g_in = read_operand(g);
+                    let gb_full = tensor_neg(g_in);
+                    tensor_free(g_in);
                     let gb = reduce_grad_for_broadcast(gb_full, b_shape);
                     if gb != gb_full { tensor_free(gb_full); }
                     accumulate_grad(&mut grad_map, *a, ga);
@@ -1624,17 +1627,17 @@ pub(crate) fn run_backward_core_strict(
             TapeOp::Mul { a, b, out, saved_a, saved_b, a_shape, b_shape } => {
                 if let Some(&g) = grad_map.get(out) {
                     // d/da(a*b) = g * b, d/db(a*b) = g * a
-                    let g_clone1 = tensor_clone(g);
-                    let g_clone2 = tensor_clone(g);
-                    let grad_a_full = tensor_mul(g_clone1, *saved_b, 0);
-                    let grad_b_full = tensor_mul(g_clone2, *saved_a, 0);
+                    let g1 = read_operand(g);
+                    let g2 = read_operand(g);
+                    let grad_a_full = tensor_mul(g1, *saved_b, 0);
+                    let grad_b_full = tensor_mul(g2, *saved_a, 0);
                     // Eagerly free saved tensors
                     tensor_free(*saved_a);
                     tensor_free(*saved_b);
                     *saved_a = 0;
                     *saved_b = 0;
-                    tensor_free(g_clone1);
-                    tensor_free(g_clone2);
+                    tensor_free(g1);
+                    tensor_free(g2);
                     let grad_a = reduce_grad_for_broadcast(grad_a_full, a_shape);
                     let grad_b = reduce_grad_for_broadcast(grad_b_full, b_shape);
                     if grad_a != grad_a_full { tensor_free(grad_a_full); }
@@ -1645,31 +1648,31 @@ pub(crate) fn run_backward_core_strict(
             }
             TapeOp::Div { a, b, out, saved_a, saved_b, a_shape, b_shape } => {
                 if let Some(&g) = grad_map.get(out) {
-                    let g_clone1 = tensor_clone(g);
-                    let g_clone2 = tensor_clone(g);
-
                     // d/da(a/b) = g / b
-                    let grad_a_full = tensor_div(g_clone1, *saved_b, 0);
-                    tensor_free(g_clone1);
+                    let g1 = read_operand(g);
+                    let grad_a_full = tensor_div(g1, *saved_b, 0);
+                    tensor_free(g1);
                     let grad_a = reduce_grad_for_broadcast(grad_a_full, a_shape);
                     if grad_a != grad_a_full { tensor_free(grad_a_full); }
                     accumulate_grad(&mut grad_map, *a, grad_a);
 
                     // d/db(a/b) = -g * a / b^2
-                    let neg_g = tensor_neg(g_clone2);
-                    tensor_free(g_clone2);
+                    let g2 = read_operand(g);
+                    let neg_g = tensor_neg(g2);
+                    tensor_free(g2);
                     let neg_ga = tensor_mul(neg_g, *saved_a, 0);
-                    // Clone one operand to avoid aliasing: tensor_mul(b, b)
-                    // with FBIP would mutate b in-place while reading it,
-                    // causing a data race on GPU.
-                    let b_clone = tensor_clone(*saved_b);
-                    let b_sq = tensor_mul(b_clone, *saved_b, 0);
+                    // On a device one operand of b * b is a copy: aliased
+                    // operands there have raced before. The host kernel only
+                    // reads them.
+                    let b_in = read_operand(*saved_b);
+                    let b_sq = tensor_mul(b_in, *saved_b, 0);
                     // Eagerly free saved tensors after last use
                     tensor_free(*saved_a);
                     tensor_free(*saved_b);
                     *saved_a = 0;
                     *saved_b = 0;
                     let grad_b_full = tensor_div(neg_ga, b_sq, 0);
+                    tensor_free(b_in);
                     tensor_free(neg_g);
                     tensor_free(neg_ga);
                     tensor_free(b_sq);
@@ -1691,12 +1694,15 @@ pub(crate) fn run_backward_core_strict(
                     tensor_free(*saved_b);
                     *saved_a = 0;
                     *saved_b = 0;
-                    let g_clone1 = tensor_clone(g);
-                    let g_clone2 = tensor_clone(g);
-                    let grad_a = reduce_matmul_grad(tensor_matmul(g_clone1, b_t, 0), &a_orig_shape);
-                    let grad_b = reduce_matmul_grad(tensor_matmul(a_t, g_clone2, 0), &b_orig_shape);
-                    tensor_free(g_clone1);
-                    tensor_free(g_clone2);
+                    let g1 = read_operand(g);
+                    let g2 = read_operand(g);
+                    let grad_a = reduce_matmul_grad(tensor_matmul(g1, b_t, 0), &a_orig_shape);
+                    // A batch of inputs against one weight is summed as it is
+                    // multiplied, without the `[B, d, o]` of every product.
+                    let grad_b = summed_weight_grad(a_t, g2, &b_orig_shape)
+                        .unwrap_or_else(|| reduce_matmul_grad(tensor_matmul(a_t, g2, 0), &b_orig_shape));
+                    tensor_free(g1);
+                    tensor_free(g2);
                     tensor_free(b_t);
                     tensor_free(a_t);
                     accumulate_grad(&mut grad_map, *a, grad_a);
@@ -1715,17 +1721,17 @@ pub(crate) fn run_backward_core_strict(
             }
             TapeOp::Neg { a, out } => {
                 if let Some(&g) = grad_map.get(out) {
-                    let g_clone = tensor_clone(g);
-                    let neg = tensor_neg(g_clone);
-                    tensor_free(g_clone);
+                    let g_in = read_operand(g);
+                    let neg = tensor_neg(g_in);
+                    tensor_free(g_in);
                     accumulate_grad(&mut grad_map, *a, neg);
                 }
             }
             TapeOp::MulScalar { a, scalar, out } => {
                 if let Some(&g) = grad_map.get(out) {
-                    let g_clone = tensor_clone(g);
-                    let scaled = tensor_mul_scalar(g_clone, *scalar, 0);
-                    tensor_free(g_clone);
+                    let g_in = read_operand(g);
+                    let scaled = tensor_mul_scalar(g_in, *scalar, 0);
+                    tensor_free(g_in);
                     accumulate_grad(&mut grad_map, *a, scaled);
                 }
             }
@@ -1823,28 +1829,28 @@ pub(crate) fn run_backward_core_strict(
             TapeOp::Exp { a, out, saved_out } => {
                 // d/da(exp(a)) = exp(a) = saved_out
                 if let Some(&g) = grad_map.get(out) {
-                    let g_clone = tensor_clone(g);
-                    let grad_a = tensor_mul(g_clone, *saved_out, 0);
-                    tensor_free(g_clone);
+                    let g_in = read_operand(g);
+                    let grad_a = tensor_mul(g_in, *saved_out, 0);
+                    tensor_free(g_in);
                     accumulate_grad(&mut grad_map, *a, grad_a);
                 }
             }
             TapeOp::Log { a, out, saved_a } => {
                 // d/da(log(a)) = 1/a
                 if let Some(&g) = grad_map.get(out) {
-                    let g_clone = tensor_clone(g);
-                    let grad_a = tensor_div(g_clone, *saved_a, 0);
-                    tensor_free(g_clone);
+                    let g_in = read_operand(g);
+                    let grad_a = tensor_div(g_in, *saved_a, 0);
+                    tensor_free(g_in);
                     accumulate_grad(&mut grad_map, *a, grad_a);
                 }
             }
             TapeOp::Sqrt { a, out, saved_out } => {
                 // d/da(sqrt(a)) = 1 / (2 * sqrt(a)) = 1 / (2 * saved_out)
                 if let Some(&g) = grad_map.get(out) {
-                    let g_clone = tensor_clone(g);
+                    let g_in = read_operand(g);
                     let two_sqrt = tensor_mul_scalar(*saved_out, 2.0, 0);
-                    let grad_a = tensor_div(g_clone, two_sqrt, 0);
-                    tensor_free(g_clone);
+                    let grad_a = tensor_div(g_in, two_sqrt, 0);
+                    tensor_free(g_in);
                     tensor_free(two_sqrt);
                     accumulate_grad(&mut grad_map, *a, grad_a);
                 }
@@ -1852,10 +1858,10 @@ pub(crate) fn run_backward_core_strict(
             TapeOp::Abs { a, out, saved_a } => {
                 // d/da(abs(a)) = sign(a)
                 if let Some(&g) = grad_map.get(out) {
-                    let g_clone = tensor_clone(g);
+                    let g_in = read_operand(g);
                     let sign = tensor_sign(*saved_a);
-                    let grad_a = tensor_mul(g_clone, sign, 0);
-                    tensor_free(g_clone);
+                    let grad_a = tensor_mul(g_in, sign, 0);
+                    tensor_free(g_in);
                     tensor_free(sign);
                     accumulate_grad(&mut grad_map, *a, grad_a);
                 }
@@ -2125,21 +2131,24 @@ pub(crate) fn run_backward_core_strict(
 
                     // Right-align original shape with grad shape
                     let offset = grad_shape.len() - original_shape.len();
-                    let mut result = tensor_clone(g);
-
-                    // Sum along broadcast dims (iterate in reverse to keep dim indices stable)
+                    // Sum along broadcast dims (iterate in reverse to keep dim
+                    // indices stable). A sum only reads its input, so the
+                    // gradient is not copied first; on the host a dim expanded
+                    // to size 0 is summed too, to the zeros of the original
+                    // shape.
+                    let host = grad_t.device == 0;
+                    let mut summed = read_operand(g);
                     for d in (0..grad_shape.len()).rev() {
                         let orig_d = if d >= offset { original_shape[d - offset] } else { 1 };
-                        if orig_d == 1 && grad_shape[d] > 1 {
-                            let old = result;
-                            result = nsl_tensor_sum_dim(result, d as i64, 1); // keepdim=1
+                        if orig_d == 1 && (grad_shape[d] > 1 || (grad_shape[d] == 0 && host)) {
+                            let old = summed;
+                            summed = nsl_tensor_sum_dim(summed, d as i64, 1); // keepdim=1
                             tensor_free(old);
                         }
                     }
-                    // Reshape to original shape
-                    let old = result;
-                    result = reshape_to_shape(result, original_shape);
-                    if old != result { tensor_free(old); }
+                    // Reshape to original shape (always a copy of its own)
+                    let result = reshape_to_shape(summed, original_shape);
+                    tensor_free(summed);
 
                     accumulate_grad(&mut grad_map, *input, result);
                 }

@@ -10,6 +10,7 @@ use crate::tensor::{
 pub mod backward;
 pub mod cert_status;
 pub mod grad_utils;
+mod matmul_grad;
 
 pub use backward::*;
 pub use cert_status::{TapeCertStatus, tape_cert_inventory, tape_cert_status};

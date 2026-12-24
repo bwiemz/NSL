@@ -8,7 +8,223 @@ use crate::par::Shared;
 use crate::memory::checked_alloc;
 
 use super::creation::create_scalar_tensor_dtype;
-use super::{get_strides_vec, nsl_tensor_contiguous, nsl_tensor_free, NslTensor};
+use super::{nsl_tensor_contiguous, nsl_tensor_free, NslTensor};
+
+/// Output cells an axis reduction folds side by side: a stretch of a row of
+/// results when other axes follow the reduced one, otherwise a few whole lanes
+/// of it, so that their additions can overlap.
+const LANE_BLOCK: usize = 512;
+const ROW_BLOCK: usize = 8;
+
+/// The output cells `first..first + cols`. Lane `j` of the block reduces
+/// `x[base + j * lane_step + k * k_step]` over `k`.
+struct Block {
+    first: usize,
+    cols: usize,
+    base: usize,
+    lane_step: usize,
+    k_step: usize,
+}
+
+impl Block {
+    /// The `k`-th element of lane `j`.
+    fn get<T: Copy>(&self, x: &[T], j: usize, k: usize) -> T {
+        x[self.base + j * self.lane_step + k * self.k_step]
+    }
+
+    /// Call `step(j, value)` with the `k`-th element of every lane `j`.
+    #[inline(always)]
+    fn at_k<T: Copy>(&self, x: &[T], k: usize, mut step: impl FnMut(usize, T)) {
+        let start = self.base + k * self.k_step;
+        if self.lane_step == 1 {
+            for (j, &v) in x[start..start + self.cols].iter().enumerate() {
+                step(j, v);
+            }
+        } else {
+            for j in 0..self.cols {
+                step(j, x[start + j * self.lane_step]);
+            }
+        }
+    }
+}
+
+/// Reduce the middle axis of an `outer x n x inner` box: `fold` gets blocks
+/// that together cover the `outer * inner` output cells, on several threads
+/// when there is enough work. A cell is never split, and folds its `n`
+/// elements in order, so the result does not depend on the threads. `scratch`
+/// makes each thread's accumulators.
+fn for_each_block<S>(
+    outer: usize,
+    n: usize,
+    inner: usize,
+    scratch: impl Fn() -> S + Sync,
+    fold: impl Fn(Block, &mut S) + Sync,
+) {
+    crate::par::split(outer * inner, n.max(1), |cells| {
+        let mut acc = scratch();
+        let mut first = cells.start;
+        while first < cells.end {
+            let left = cells.end - first;
+            let block = if inner == 1 {
+                Block { first, cols: ROW_BLOCK.min(left), base: first * n, lane_step: n, k_step: 1 }
+            } else {
+                let (o, i) = (first / inner, first % inner);
+                let cols = LANE_BLOCK.min(inner - i).min(left);
+                Block { first, cols, base: o * n * inner + i, lane_step: 1, k_step: inner }
+            };
+            first += block.cols;
+            fold(block, &mut acc);
+        }
+    });
+}
+
+/// Sum the middle axis of `x`. Every cell is added up in `f64`, from the first
+/// element of the axis to the last, and handed to `put` with its index.
+///
+/// Where NaNs meet, the last one of the lane is kept. The addition alone does
+/// not say which: the compiler orders the operands of a vectorised add as it
+/// likes, so the sign and payload would depend on where the cell falls in its
+/// block, and that on the number of threads.
+fn sum_lanes<T: Copy + Sync + Into<f64>>(
+    x: &[T],
+    outer: usize,
+    n: usize,
+    inner: usize,
+    put: impl Fn(usize, f64) + Sync,
+) {
+    for_each_block(outer, n, inner, || [0.0f64; LANE_BLOCK], |block, acc| {
+        let acc = &mut acc[..block.cols];
+        acc.fill(0.0);
+        for k in 0..n {
+            block.at_k(x, k, |j, v| acc[j] += v.into());
+        }
+        for (j, &total) in acc.iter().enumerate() {
+            let mut total = total;
+            if total.is_nan() {
+                // No NaN on the lane: an infinity met the opposite one.
+                let mut back = (0..n).rev().map(|k| block.get(x, j, k).into());
+                if let Some(last) = back.find(|v: &f64| v.is_nan()) {
+                    // Quieted, as an addition would have left it.
+                    total = f64::from_bits(last.to_bits() | 1 << 51);
+                }
+            }
+            put(block.first + j, total);
+        }
+    });
+}
+
+/// Maximum of the middle axis of `x` into `out`, and where it was into
+/// `argmax` if the backward pass will ask. The first of equal values wins, NaN
+/// never does, and a lane with nothing above `floor` reports index 0.
+fn max_lanes<T: Copy + PartialOrd + Send + Sync>(
+    x: &[T],
+    (outer, n, inner): (usize, usize, usize),
+    floor: T,
+    out: Shared<T>,
+    argmax: Option<Shared<usize>>,
+) {
+    let scratch = || ([floor; LANE_BLOCK], [0usize; LANE_BLOCK]);
+    for_each_block(outer, n, inner, scratch, |block, (best, at)| {
+        let best = &mut best[..block.cols];
+        best.fill(floor);
+        match argmax {
+            None => {
+                for k in 0..n {
+                    block.at_k(x, k, |j, v| {
+                        if v > best[j] {
+                            best[j] = v;
+                        }
+                    });
+                }
+            }
+            Some(argmax) => {
+                let at = &mut at[..block.cols];
+                at.fill(0);
+                for k in 0..n {
+                    block.at_k(x, k, |j, v| {
+                        if v > best[j] {
+                            best[j] = v;
+                            at[j] = k;
+                        }
+                    });
+                }
+                for (j, &k) in at.iter().enumerate() {
+                    // SAFETY: `argmax` has one slot per cell, and each cell is
+                    // in one block.
+                    unsafe { *argmax.at(block.first + j) = k };
+                }
+            }
+        }
+        for (j, &v) in best.iter().enumerate() {
+            // SAFETY: as above, for `out`.
+            unsafe { *out.at(block.first + j) = v };
+        }
+    });
+}
+
+/// `shape` seen as `outer x n x inner` around axis `d`.
+pub(crate) fn around_axis(shape: &[i64], d: usize) -> (usize, usize, usize) {
+    let size = |dims: &[i64]| dims.iter().map(|&s| s as usize).product::<usize>();
+    (size(&shape[..d]), shape[d] as usize, size(&shape[d + 1..]))
+}
+
+/// The shape a reduction of axis `d` leaves.
+fn reduced_shape(shape: &[i64], d: usize, keepdim: bool) -> Vec<i64> {
+    let mut out = shape.to_vec();
+    if keepdim {
+        out[d] = 1;
+    } else {
+        out.remove(d);
+    }
+    out
+}
+
+/// The elements of a row-major host tensor.
+///
+/// # Safety
+/// `data` must be the tensor's data pointer, typed by its dtype.
+unsafe fn elements<'a, T>(data: *const T, tensor: &NslTensor) -> &'a [T] {
+    match tensor.len as usize {
+        0 => &[],
+        // SAFETY: the caller's contract; a row-major tensor holds `len`
+        // consecutive elements.
+        len => unsafe { std::slice::from_raw_parts(data, len) },
+    }
+}
+
+/// The CPU sum along axis `d` of a row-major tensor; with `mean`, divided by
+/// the length of the axis.
+fn sum_axis(tensor: &NslTensor, shape: &[i64], d: usize, keepdim: bool, mean: bool) -> i64 {
+    let (outer, n, inner) = around_axis(shape, d);
+    let result_ptr =
+        crate::cpu::create_tensor_with_shape_rs_dtype(&reduced_shape(shape, d, keepdim), tensor.dtype);
+    let result = NslTensor::from_ptr(result_ptr);
+    assert_eq!((tensor.len as usize, result.len as usize), (outer * n * inner, outer * inner));
+
+    if tensor.dtype == 1 {
+        let out = Shared(result.data_f32());
+        // SAFETY: an f32 tensor's data.
+        let x = unsafe { elements(tensor.data_f32(), tensor) };
+        sum_lanes(x, outer, n, inner, |cell, total| {
+            let sum = total as f32;
+            let value = if mean { sum / n as f32 } else { sum };
+            // SAFETY: `cell` is below `result.len`, and written once.
+            unsafe { *out.at(cell) = value };
+        });
+    } else if tensor.len > 0 || (mean && result.len > 0) {
+        // `data_f64` refuses any other dtype; an empty sum is already the
+        // zeros the result was made of.
+        let out = Shared(result.data_f64());
+        // SAFETY: an f64 tensor's data.
+        let x = unsafe { elements(tensor.data_f64(), tensor) };
+        sum_lanes(x, outer, n, inner, |cell, total| {
+            let value = if mean { total / n as f64 } else { total };
+            // SAFETY: as above.
+            unsafe { *out.at(cell) = value };
+        });
+    }
+    result_ptr
+}
 
 /// Global sum reduction (backward compatible wrapper).
 #[unsafe(no_mangle)]
@@ -110,68 +326,7 @@ pub extern "C" fn nsl_tensor_sum_dim(tensor_ptr: i64, dim: i64, keepdim: i64) ->
         std::process::abort();
     }
 
-    let in_strides = get_strides_vec(tensor);
-
-    // Compute output shape
-    let out_shape: Vec<i64> = if keepdim_bool {
-        input_shape.iter().enumerate()
-            .map(|(i, &s)| if i == d { 1 } else { s })
-            .collect()
-    } else {
-        input_shape.iter().enumerate()
-            .filter(|&(i, _)| i != d)
-            .map(|(_, &s)| s)
-            .collect()
-    };
-
-    let result_ptr = crate::cpu::create_tensor_with_shape_rs_dtype(&out_shape, tensor.dtype);
-    let result = NslTensor::from_ptr(result_ptr);
-    let out_strides = get_strides_vec(result);
-
-    // Iterate all elements of input, accumulate into output. f32 cells are
-    // accumulated in f64 and narrowed once at the end, for the reason the
-    // global arm gives: a long reduced dimension is the same running sum.
-    let mut acc_f32_as_f64: Vec<f64> =
-        if tensor.dtype == 1 { vec![0.0; result.len as usize] } else { Vec::new() };
-    let total_in = tensor.len as usize;
-    for flat_in in 0..total_in {
-        // Decompose flat_in into multi-index using input strides
-        let mut remaining = flat_in;
-        let mut indices = vec![0usize; ndim];
-        for dd in 0..ndim {
-            if in_strides[dd] == 0 {
-                indices[dd] = 0; // broadcast dimension (stride=0)
-            } else {
-                indices[dd] = remaining / in_strides[dd];
-                remaining %= in_strides[dd];
-            }
-        }
-
-        // Compute output flat index (skip or collapse the reduced dim)
-        let mut out_flat = 0usize;
-        let mut oi = 0usize;
-        for (dd, &idx) in indices.iter().enumerate().take(ndim) {
-            if dd == d {
-                if keepdim_bool {
-                    // dim is kept as size 1, index=0
-                    oi += 1;
-                }
-                continue;
-            }
-            out_flat += idx * out_strides[oi];
-            oi += 1;
-        }
-
-        if tensor.dtype == 1 {
-            acc_f32_as_f64[out_flat] += unsafe { *tensor.data_f32().add(flat_in) } as f64;
-        } else {
-            let val = unsafe { *tensor.data_f64().add(flat_in) };
-            unsafe { *result.data_f64().add(out_flat) += val };
-        }
-    }
-    for (i, v) in acc_f32_as_f64.iter().enumerate() {
-        unsafe { *result.data_f32().add(i) = *v as f32 };
-    }
+    let result_ptr = sum_axis(tensor, &input_shape, d, keepdim_bool, false);
 
     nsl_tensor_free(t_c);
     if autodiff::is_recording() {
@@ -251,8 +406,10 @@ pub extern "C" fn nsl_tensor_mean_dim(tensor_ptr: i64, dim: i64, keepdim: i64) -
     if dim == -1 {
         // Global reduction
         if tensor.len == 0 {
+            // Read before the free: the copy of a view dies with it.
+            let dtype = tensor.dtype;
             nsl_tensor_free(t_c);
-            return create_scalar_tensor_dtype(0.0, tensor.dtype);
+            return create_scalar_tensor_dtype(0.0, dtype);
         }
         let num_elements = tensor.len;
         // f64 accumulation for f32 data — see the global sum above.
@@ -292,39 +449,20 @@ pub extern "C" fn nsl_tensor_mean_dim(tensor_ptr: i64, dim: i64, keepdim: i64) -
     }
 
     let dim_size = input_shape[d];
-
-    // Sum first, then divide
-    let sum_ptr = nsl_tensor_sum_dim(tensor_ptr, dim, keepdim);
-
-    // Remove the SumReduce tape entry that sum_dim just recorded (we want MeanReduce instead)
-    if autodiff::is_recording() {
-        crate::autodiff::pop_last_op();
-    }
-
-    // Divide by dim_size
-    let result = NslTensor::from_ptr(sum_ptr);
-    if result.dtype == 1 {
-        for i in 0..result.len as usize {
-            unsafe { *result.data_f32().add(i) /= dim_size as f32 };
-        }
-    } else {
-        for i in 0..result.len as usize {
-            unsafe { *result.data_f64().add(i) /= dim_size as f64 };
-        }
-    }
+    let result_ptr = sum_axis(tensor, &input_shape, d, keepdim_bool, true);
 
     nsl_tensor_free(t_c);
     if autodiff::is_recording() {
         autodiff::maybe_record(autodiff::TapeOp::MeanReduce {
             a: tensor_ptr,
-            out: sum_ptr,
+            out: result_ptr,
             dim,
             keepdim: keepdim_bool,
             num_elements: dim_size,
             input_shape,
         });
     }
-    sum_ptr
+    result_ptr
 }
 
 /// Reduce max along a dimension.
@@ -405,82 +543,26 @@ pub extern "C" fn nsl_tensor_reduce_max(tensor_ptr: i64, dim: i64, keepdim: i64)
         std::process::abort();
     }
 
-    let in_strides = get_strides_vec(tensor);
-
-    // Compute output shape
-    let out_shape: Vec<i64> = if keepdim_bool {
-        input_shape.iter().enumerate()
-            .map(|(i, &s)| if i == d { 1 } else { s })
-            .collect()
-    } else {
-        input_shape.iter().enumerate()
-            .filter(|&(i, _)| i != d)
-            .map(|(_, &s)| s)
-            .collect()
-    };
-
-    let result_ptr = crate::cpu::create_tensor_with_shape_rs_dtype(&out_shape, tensor.dtype);
+    let lanes = around_axis(&input_shape, d);
+    let result_ptr = crate::cpu::create_tensor_with_shape_rs_dtype(
+        &reduced_shape(&input_shape, d, keepdim_bool),
+        tensor.dtype,
+    );
     let result = NslTensor::from_ptr(result_ptr);
-    let out_strides = get_strides_vec(result);
     let out_total = result.len as usize;
+    assert_eq!((tensor.len as usize, out_total), (lanes.0 * lanes.1 * lanes.2, lanes.0 * lanes.2));
 
-    // Initialize with -inf
+    // Only the backward pass reads the positions.
+    let mut argmax = if autodiff::is_recording() { vec![0usize; out_total] } else { Vec::new() };
+    let found = (!argmax.is_empty()).then_some(Shared(argmax.as_mut_ptr()));
     if tensor.dtype == 1 {
-        for i in 0..out_total {
-            unsafe { *result.data_f32().add(i) = f32::NEG_INFINITY };
-        }
-    } else {
-        for i in 0..out_total {
-            unsafe { *result.data_f64().add(i) = f64::NEG_INFINITY };
-        }
-    }
-
-    // Track argmax per output position
-    let mut argmax = vec![0usize; out_total];
-
-    // Iterate all elements of input
-    let total_in = tensor.len as usize;
-    for flat_in in 0..total_in {
-        let mut remaining = flat_in;
-        let mut indices = vec![0usize; ndim];
-        for dd in 0..ndim {
-            if in_strides[dd] == 0 {
-                indices[dd] = 0; // broadcast dimension (stride=0)
-            } else {
-                indices[dd] = remaining / in_strides[dd];
-                remaining %= in_strides[dd];
-            }
-        }
-
-        // Compute output flat index
-        let mut out_flat = 0usize;
-        let mut oi = 0usize;
-        for (dd, &idx) in indices.iter().enumerate().take(ndim) {
-            if dd == d {
-                if keepdim_bool {
-                    oi += 1;
-                }
-                continue;
-            }
-            out_flat += idx * out_strides[oi];
-            oi += 1;
-        }
-
-        if tensor.dtype == 1 {
-            let val = unsafe { *tensor.data_f32().add(flat_in) };
-            let cur = unsafe { *result.data_f32().add(out_flat) };
-            if val > cur {
-                unsafe { *result.data_f32().add(out_flat) = val };
-                argmax[out_flat] = indices[d];
-            }
-        } else {
-            let val = unsafe { *tensor.data_f64().add(flat_in) };
-            let cur = unsafe { *result.data_f64().add(out_flat) };
-            if val > cur {
-                unsafe { *result.data_f64().add(out_flat) = val };
-                argmax[out_flat] = indices[d];
-            }
-        }
+        // SAFETY: an f32 tensor's data.
+        let x = unsafe { elements(tensor.data_f32(), tensor) };
+        max_lanes(x, lanes, f32::NEG_INFINITY, Shared(result.data_f32()), found);
+    } else if out_total > 0 {
+        // SAFETY: an f64 tensor's data (`data_f64` refuses any other dtype).
+        let x = unsafe { elements(tensor.data_f64(), tensor) };
+        max_lanes(x, lanes, f64::NEG_INFINITY, Shared(result.data_f64()), found);
     }
 
     nsl_tensor_free(t_c);
@@ -902,4 +984,208 @@ pub extern "C" fn nsl_tensor_softmax(tensor_ptr: i64, dim: i64) -> i64 {
     #[cfg(feature = "interop")]
     crate::trace::record(crate::trace::OpType::Softmax, &[tensor_ptr], result, vec![("axis".to_string(), crate::trace::AttrValue::Int(dim))]);
     result
+}
+
+#[cfg(test)]
+mod lane_tests {
+    use super::*;
+    use crate::cpu::create_tensor_with_shape_rs_dtype;
+    use crate::tensor::nsl_tensor_transpose;
+
+    /// Values whose sum depends on the order of the additions, with a few NaNs
+    /// and both zeros among them.
+    fn value(i: usize) -> f64 {
+        match i % 97 {
+            13 => -0.0,
+            29 => f64::NAN,
+            _ => (((i * 7919) % 2003) as f64 - 1001.0) * if i.is_multiple_of(11) { 1.0e7 } else { 1.0e-3 },
+        }
+    }
+
+    fn filled(shape: &[i64], dtype: u16) -> i64 {
+        let p = create_tensor_with_shape_rs_dtype(shape, dtype);
+        let t = NslTensor::from_ptr_ref(p);
+        for i in 0..t.len as usize {
+            t.write_scalar_from_f64(i, value(i));
+        }
+        p
+    }
+
+    fn bits(p: i64) -> Vec<u64> {
+        let t = NslTensor::from_ptr_ref(p);
+        (0..t.len as usize).map(|i| t.read_scalar_as_f64(i).to_bits()).collect()
+    }
+
+    fn shape_of(p: i64) -> Vec<i64> {
+        crate::tensor::get_shape_vec(NslTensor::from_ptr_ref(p))
+    }
+
+    /// The elements of a tensor in row-major order, through its strides.
+    fn logical(p: i64) -> Vec<f64> {
+        let t = NslTensor::from_ptr_ref(p);
+        let (shape, strides) = crate::tensor::strided_copy::layout(t);
+        (0..t.len)
+            .map(|flat| {
+                let (mut rest, mut at) = (flat, 0);
+                for (&n, &step) in shape.iter().zip(strides).rev() {
+                    at += rest % n * step;
+                    rest /= n;
+                }
+                t.read_scalar_as_f64(at as usize)
+            })
+            .collect()
+    }
+
+    /// Sum, mean and max of every lane, and where each max is, one lane at a time.
+    fn one_lane_at_a_time(x: &[f64], shape: &[i64], d: usize, dtype: u16) -> ([Vec<u64>; 3], Vec<usize>) {
+        let (outer, n, inner) = around_axis(shape, d);
+        let narrow = |v: f64| if dtype == 1 { v as f32 as f64 } else { v };
+        let (mut sums, mut means, mut maxes, mut positions) = (vec![], vec![], vec![], vec![]);
+        for o in 0..outer {
+            for i in 0..inner {
+                let (mut total, mut best, mut at) = (0.0f64, f64::NEG_INFINITY, 0);
+                for k in 0..n {
+                    let v = x[(o * n + k) * inner + i];
+                    total += v;
+                    if v > best {
+                        (best, at) = (v, k);
+                    }
+                }
+                let mean = if dtype == 1 { (total as f32 / n as f32) as f64 } else { total / n as f64 };
+                sums.push(narrow(total).to_bits());
+                means.push(mean.to_bits());
+                maxes.push(best.to_bits());
+                positions.push(at);
+            }
+        }
+        ([sums, means, maxes], positions)
+    }
+
+    fn check(p: i64, what: &str) {
+        let (shape, dtype) = (shape_of(p), NslTensor::from_ptr_ref(p).dtype);
+        let x = logical(p);
+        for d in 0..shape.len() {
+            let (want, positions) = one_lane_at_a_time(&x, &shape, d, dtype);
+            for keepdim in [false, true] {
+                let ops: [extern "C" fn(i64, i64, i64) -> i64; 3] =
+                    [nsl_tensor_sum_dim, nsl_tensor_mean_dim, nsl_tensor_reduce_max];
+                for (name, (op, want)) in ["sum", "mean", "max"].iter().zip(ops.iter().zip(&want)) {
+                    // The dim may be counted from the end.
+                    let dim = if keepdim { d as i64 - shape.len() as i64 } else { d as i64 };
+                    // A sum of dim -1 is the global one.
+                    if dim == -1 && *name != "max" {
+                        continue;
+                    }
+                    let out = op(p, dim, keepdim as i64);
+                    assert_eq!(shape_of(out), reduced_shape(&shape, d, keepdim), "{what} {name} {shape:?} dim {d}");
+                    assert!(bits(out) == *want, "{what} {name} of {shape:?} along {d}, dtype {dtype}");
+                    nsl_tensor_free(out);
+                }
+            }
+            // The positions the backward pass asks for.
+            let lanes = around_axis(&shape, d);
+            let values: Vec<f64> = x.clone();
+            let mut out = vec![0.0f64; lanes.0 * lanes.2];
+            let mut at = vec![usize::MAX; lanes.0 * lanes.2];
+            max_lanes(
+                &values,
+                lanes,
+                f64::NEG_INFINITY,
+                Shared(out.as_mut_ptr()),
+                Some(Shared(at.as_mut_ptr())),
+            );
+            assert_eq!(at, positions, "{what} argmax of {shape:?} along {d}");
+        }
+    }
+
+    /// Every NaN of a lane has its own payload, so the bits say which one the
+    /// sum kept: the last, in a vectorised stretch of a row as in its
+    /// remainder, and for any number of threads.
+    #[test]
+    fn the_last_nan_of_a_lane_survives() {
+        // Lanes side by side (the middle case splits them over several
+        // blocks), and lanes each in one run.
+        for (outer, n, inner) in [(1, 2, 9), (2, 3, 1301), (19, 5, 1)] {
+            for dtype in [0, 1] {
+                let p = create_tensor_with_shape_rs_dtype(&[outer as i64, n as i64, inner as i64], dtype);
+                let t = NslTensor::from_ptr_ref(p);
+                let nan = |k: usize| {
+                    let sign: f32 = if k % 2 == 1 { -1.0 } else { 1.0 };
+                    match dtype {
+                        1 => f32::from_bits(0x7fc0_0001 + k as u32).copysign(sign) as f64,
+                        _ => f64::from_bits(0x7ff8_0000_0000_0001 + k as u64).copysign(sign.into()),
+                    }
+                };
+                for flat in 0..t.len as usize {
+                    let k = flat / inner % n;
+                    if dtype == 1 {
+                        unsafe { *t.data_f32().add(flat) = nan(k) as f32 };
+                    } else {
+                        unsafe { *t.data_f64().add(flat) = nan(k) };
+                    }
+                }
+                for op in [nsl_tensor_sum_dim, nsl_tensor_mean_dim] {
+                    let out = op(p, 1, 0);
+                    assert!(
+                        bits(out) == vec![nan(n - 1).to_bits(); outer * inner],
+                        "[{outer}, {n}, {inner}], dtype {dtype}"
+                    );
+                    nsl_tensor_free(out);
+                }
+                nsl_tensor_free(p);
+            }
+        }
+    }
+
+    /// The mean of everything, of a view that holds nothing: the row-major
+    /// copy it reads is freed before the result is made. Valgrind and Miri see
+    /// a read of that copy's header after the free.
+    #[test]
+    fn global_mean_of_an_empty_view_keeps_the_dtype() {
+        for dtype in [0, 1] {
+            let p = create_tensor_with_shape_rs_dtype(&[0, 3], dtype);
+            let view = nsl_tensor_transpose(p, 0, 1);
+            let out = nsl_tensor_mean_dim(view, -1, 0);
+            assert_eq!(NslTensor::from_ptr_ref(out).dtype, dtype);
+            assert_eq!(bits(out), [0]);
+            for t in [out, view, p] {
+                nsl_tensor_free(t);
+            }
+        }
+    }
+
+    #[test]
+    fn reductions_have_the_bits_of_one_lane_at_a_time() {
+        let shapes: &[&[i64]] = &[
+            &[1],
+            &[5],
+            &[3, 4],
+            &[2, 3, 4],
+            &[4, 1, 5],
+            &[2, 3, 2, 3],
+            // Lanes longer than one block of either kind.
+            &[3, 1300],
+            &[1300, 3],
+            &[2, 37, 9],
+            // Large enough for several threads.
+            &[3, 200_000],
+            &[2000, 700],
+            // Nothing to reduce, or nothing to write.
+            &[0, 3],
+            &[3, 0],
+            &[2, 0, 3],
+        ];
+        for shape in shapes {
+            for dtype in [0, 1] {
+                let p = filled(shape, dtype);
+                check(p, "packed");
+                if shape.len() >= 2 {
+                    let t = nsl_tensor_transpose(p, 0, shape.len() as i64 - 1);
+                    check(t, "transposed");
+                    nsl_tensor_free(t);
+                }
+                nsl_tensor_free(p);
+            }
+        }
+    }
 }
