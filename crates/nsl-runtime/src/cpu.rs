@@ -6,6 +6,7 @@ use std::ops::Range;
 
 use smallvec::{smallvec, SmallVec};
 
+use crate::elementwise::{self, Kernel, CHEAP, HALF};
 use crate::memory::{checked_alloc, checked_alloc_zeroed};
 use crate::par::Shared;
 use crate::tensor::{
@@ -21,7 +22,7 @@ use crate::tensor::{
 /// element, recomputed the trailing-dim products twice per dim (once for the
 /// `/`, once for the `%`) — O(len · ndim²) with a division in it, on a path
 /// whose whole point at small shapes is the fixed cost.
-struct BroadcastPlan {
+pub(crate) struct BroadcastPlan {
     out_shape: SmallVec<[i64; 4]>,
     a_strides: SmallVec<[usize; 4]>,
     b_strides: SmallVec<[usize; 4]>,
@@ -35,7 +36,16 @@ impl BroadcastPlan {
     /// Right-align both shapes (NumPy rules) and derive the output. Aborts
     /// with the established message on a dim that neither matches nor is 1;
     /// `what` is the path's suffix in it (`""`, `" f16"`).
-    fn new(a: &NslTensor, b: &NslTensor, what: &str) -> Self {
+    pub(crate) fn new(a: &NslTensor, b: &NslTensor, what: &str) -> Self {
+        // The common case needs no padding or merging.
+        if a.shape_eq(b) {
+            let out_shape: SmallVec<[i64; 4]> = (0..a.ndim as usize).map(|i| unsafe { *a.shape.add(i) }).collect();
+            let out_len = out_shape.iter().product::<i64>() as usize;
+            let strides = Self::operand_strides(&out_shape);
+            let (a_strides, b_strides) = (strides.clone(), strides);
+            return BroadcastPlan { out_shape, a_strides, b_strides, out_len, same_shape: true };
+        }
+
         let a_ndim = a.ndim as usize;
         let b_ndim = b.ndim as usize;
         let out_ndim = a_ndim.max(b_ndim);
@@ -67,23 +77,24 @@ impl BroadcastPlan {
         }
         let out_len = out_shape.iter().product::<i64>() as usize;
 
-        // Contiguous operand strides, zeroed where the operand broadcasts.
-        let operand_strides = |shape: &[i64]| -> SmallVec<[usize; 4]> {
-            let mut strides: SmallVec<[usize; 4]> = smallvec![0; out_ndim];
-            let mut s = 1usize;
-            for i in (0..out_ndim).rev() {
-                if shape[i] > 1 {
-                    strides[i] = s;
-                }
-                s *= shape[i] as usize;
-            }
-            strides
-        };
-        let a_strides = operand_strides(&a_shape);
-        let b_strides = operand_strides(&b_shape);
-        let same_shape = a_ndim == out_ndim && b_ndim == out_ndim && a_shape == out_shape && b_shape == out_shape;
+        let a_strides = Self::operand_strides(&a_shape);
+        let b_strides = Self::operand_strides(&b_shape);
 
-        BroadcastPlan { out_shape, a_strides, b_strides, out_len, same_shape }
+        BroadcastPlan { out_shape, a_strides, b_strides, out_len, same_shape: false }
+    }
+
+    /// Contiguous strides of an operand whose shape, padded to the output's
+    /// rank, is `shape`: zero where it broadcasts.
+    fn operand_strides(shape: &[i64]) -> SmallVec<[usize; 4]> {
+        let mut strides: SmallVec<[usize; 4]> = smallvec![0; shape.len()];
+        let mut s = 1usize;
+        for i in (0..shape.len()).rev() {
+            if shape[i] > 1 {
+                strides[i] = s;
+            }
+            s *= shape[i] as usize;
+        }
+        strides
     }
 
     fn out_ndim(&self) -> usize {
@@ -108,11 +119,9 @@ impl BroadcastPlan {
     /// wraps, producing exactly the `(a_idx, b_idx)` that decomposing
     /// `out_idx` by division would.
     ///
-    /// Operands of the same shape need no odometer; a large pair is shared
-    /// among threads, each taking a range of elements in order. `visit` should
-    /// own what it uses (`move`): each thread then works on a local copy, and
-    /// the compiler can keep the pointers in registers and vectorise the loop.
-    #[inline]
+    /// The kernels walk whole runs instead ([`Runs`]); the tests hold the two
+    /// to the same indices.
+    #[cfg(test)]
     fn for_each(&self, visit: impl Fn(usize, usize, usize) + Sync + Copy) {
         if self.same_shape {
             crate::par::split(self.out_len, 1, |r| {
@@ -144,15 +153,205 @@ impl BroadcastPlan {
             }
         }
     }
+
+    /// The walk as straight runs. Dims of one element are dropped, and
+    /// neighbours that the same operands broadcast along are merged, so that
+    /// e.g. `[b, t, d] + [d]` is `b * t` runs of `d` elements.
+    fn runs(&self) -> Runs {
+        let mut dims: SmallVec<[(usize, usize, usize); 4]> = SmallVec::new();
+        for d in 0..self.out_ndim() {
+            let size = self.out_shape[d] as usize;
+            if size == 1 {
+                continue;
+            }
+            let (a, b) = (self.a_strides[d], self.b_strides[d]);
+            match dims.last_mut() {
+                // Merged, the dim steps by the inner one's strides.
+                Some(last) if (last.1 != 0) == (a != 0) && (last.2 != 0) == (b != 0) => {
+                    *last = (last.0 * size, a, b);
+                }
+                _ => dims.push((size, a, b)),
+            }
+        }
+        // Only the operands' own last dims are left innermost, with stride 1.
+        let (len, a_step, b_step) = dims.pop().unwrap_or((1, 1, 1));
+        Runs { len, a_step, b_step, outer: dims }
+    }
+
+    /// `out = op(a, b)` over contiguous operands of the planned shapes, `cost`
+    /// as in [`elementwise::split`], on several threads when it is large.
+    ///
+    /// # Safety
+    /// `a` and `b` hold the operands' elements and `out` room for `out_len`,
+    /// overlapping neither.
+    pub(crate) unsafe fn apply<T: Copy + Send>(
+        &self,
+        a: *const T,
+        b: *const T,
+        out: *mut T,
+        cost: usize,
+        op: impl Fn(T, T) -> T + Sync + Copy,
+    ) {
+        if self.same_shape {
+            // SAFETY: the caller's contract; every index is the output's.
+            return unsafe { elementwise::zip(a, b, out, self.out_len, cost, op) };
+        }
+        let runs = self.runs();
+        let (a, b, out) = (Shared(a as *mut T), Shared(b as *mut T), Shared(out));
+        elementwise::split(self.out_len, cost, &|range| {
+            let (a, b, out) = (a, b, out);
+            elementwise::widest(Broadcast { runs: &runs, range, a: a.0, b: b.0, out: out.0, op });
+        });
+    }
 }
 
-/// Elementwise binary op with NumPy-style broadcasting (f64 path).
+/// A broadcast walk as runs of consecutive output elements.
+struct Runs {
+    /// Elements in a run.
+    len: usize,
+    /// How far each operand moves from one element of a run to the next: 0 if
+    /// it broadcasts along the run, else 1.
+    a_step: usize,
+    b_step: usize,
+    /// The dims around the run, outermost first: size and the two strides.
+    outer: SmallVec<[(usize, usize, usize); 4]>,
+}
+
+impl Runs {
+    /// The pieces that make up the output elements in `range`, which may start
+    /// and end inside a run.
+    fn pieces(&self, range: Range<usize>) -> Pieces<'_> {
+        let mut coord: SmallVec<[usize; 4]> = smallvec![0; self.outer.len()];
+        let (mut a_at, mut b_at, mut offset) = (0, 0, 0);
+        if !range.is_empty() {
+            offset = range.start % self.len;
+            let mut run = range.start / self.len;
+            for d in (0..self.outer.len()).rev() {
+                let (size, a, b) = self.outer[d];
+                coord[d] = run % size;
+                run /= size;
+                a_at += coord[d] * a;
+                b_at += coord[d] * b;
+            }
+        }
+        Pieces { runs: self, coord, a_at, b_at, offset, at: range.start, end: range.end }
+    }
+}
+
+/// One stretch of a run: output `out + i` reads `a + i * a_step` and
+/// `b + i * b_step`, for `i < len`.
+#[derive(Debug, Clone, Copy)]
+struct Piece {
+    out: usize,
+    a: usize,
+    b: usize,
+    len: usize,
+}
+
+struct Pieces<'a> {
+    runs: &'a Runs,
+    /// Where the current run is along each outer dim, and where it starts in
+    /// each operand.
+    coord: SmallVec<[usize; 4]>,
+    a_at: usize,
+    b_at: usize,
+    /// Elements of the current run before the next piece.
+    offset: usize,
+    at: usize,
+    end: usize,
+}
+
+impl Iterator for Pieces<'_> {
+    type Item = Piece;
+
+    #[inline]
+    fn next(&mut self) -> Option<Piece> {
+        if self.at >= self.end {
+            return None;
+        }
+        let runs = self.runs;
+        let len = (runs.len - self.offset).min(self.end - self.at);
+        let piece = Piece {
+            out: self.at,
+            a: self.a_at + self.offset * runs.a_step,
+            b: self.b_at + self.offset * runs.b_step,
+            len,
+        };
+        self.at += len;
+        self.offset = 0;
+        for d in (0..runs.outer.len()).rev() {
+            let (size, a, b) = runs.outer[d];
+            self.coord[d] += 1;
+            self.a_at += a;
+            self.b_at += b;
+            if self.coord[d] < size {
+                break;
+            }
+            self.a_at -= a * size;
+            self.b_at -= b * size;
+            self.coord[d] = 0;
+        }
+        Some(piece)
+    }
+}
+
+/// One thread's share of a broadcast op.
+struct Broadcast<'a, T, F> {
+    runs: &'a Runs,
+    range: Range<usize>,
+    a: *const T,
+    b: *const T,
+    out: *mut T,
+    op: F,
+}
+
+impl<T: Copy, F: Fn(T, T) -> T + Copy> Kernel for Broadcast<'_, T, F> {
+    #[inline(always)]
+    fn run(self) {
+        let Broadcast { runs, range, a, b, out, op } = self;
+        let pieces = runs.pieces(range);
+        // SAFETY (all three loops): `BroadcastPlan::apply`'s contract. The
+        // plan's indices are in bounds, and each thread has its own range of
+        // the output.
+        match (runs.a_step, runs.b_step) {
+            (0, _) => {
+                for p in pieces {
+                    unsafe {
+                        let x = *a.add(p.a);
+                        elementwise::map_run(b.add(p.b), out.add(p.out), p.len, |y| op(x, y));
+                    }
+                }
+            }
+            (_, 0) => {
+                for p in pieces {
+                    unsafe {
+                        let y = *b.add(p.b);
+                        elementwise::map_run(a.add(p.a), out.add(p.out), p.len, |x| op(x, y));
+                    }
+                }
+            }
+            _ => {
+                for p in pieces {
+                    unsafe { elementwise::zip_run(a.add(p.a), b.add(p.b), out.add(p.out), p.len, op) };
+                }
+            }
+        }
+    }
+}
+
+/// Elementwise binary op with NumPy-style broadcasting: `f64_op` for f64,
+/// `f32_op` for f32, f16 and bf16.
 ///
-/// Generic over `op`, so that each operation gets its own loop. Through a
-/// function pointer the loop makes a call per element unless the optimiser
+/// Generic over the ops, so that each operation gets its own loops. Through a
+/// function pointer a loop makes a call per element unless the optimiser
 /// happens to copy it for each caller, which cost a factor of 2.7 when it
 /// stopped doing so.
-pub(crate) fn tensor_elementwise_op(a_ptr: i64, b_ptr: i64, op: impl Fn(f64, f64) -> f64 + Sync + Copy) -> i64 {
+pub(crate) fn tensor_elementwise_op(
+    a_ptr: i64,
+    b_ptr: i64,
+    f32_op: impl Fn(f32, f32) -> f32 + Sync + Copy,
+    f64_op: impl Fn(f64, f64) -> f64 + Sync + Copy,
+) -> i64 {
     let a = NslTensor::from_ptr_ref(a_ptr);
     let b = NslTensor::from_ptr_ref(b_ptr);
 
@@ -164,12 +363,10 @@ pub(crate) fn tensor_elementwise_op(a_ptr: i64, b_ptr: i64, op: impl Fn(f64, f64
         crate::fatal::mixed_dtypes("tensor_elementwise_op", a.dtype, b.dtype);
     }
     if a.dtype == DTYPE_FP16 || a.dtype == DTYPE_BF16 {
-        let op_f32 = move |x: f32, y: f32| op(x as f64, y as f64) as f32;
-        return tensor_elementwise_op_f16_impl(a_ptr, b_ptr, a.dtype, op_f32);
+        return tensor_elementwise_op_f16_impl(a_ptr, b_ptr, a.dtype, f32_op);
     }
     if a.dtype == 1 {
-        let op_f32 = move |x: f32, y: f32| op(x as f64, y as f64) as f32;
-        return tensor_elementwise_op_f32_impl(a_ptr, b_ptr, op_f32);
+        return tensor_elementwise_op_f32_impl(a_ptr, b_ptr, f32_op);
     }
     if a.dtype != 0 {
         crate::fatal::unsupported_dtype("tensor_elementwise_op", a.dtype);
@@ -178,11 +375,8 @@ pub(crate) fn tensor_elementwise_op(a_ptr: i64, b_ptr: i64, op: impl Fn(f64, f64
     let plan = BroadcastPlan::new(a, b, "");
     let (shape, strides) = plan.alloc_out_shape_strides();
     let data = checked_alloc(plan.out_len * std::mem::size_of::<f64>()) as *mut f64;
-    let (pa, pb, out) = (Shared(a.data_f64()), Shared(b.data_f64()), Shared(data));
-    // SAFETY: the plan's indices are in bounds and visit each output once.
-    plan.for_each(move |flat, a_idx, b_idx| unsafe {
-        *out.at(flat) = op(*pa.at(a_idx), *pb.at(b_idx));
-    });
+    // SAFETY: the operands are contiguous and `data` has `out_len` elements.
+    unsafe { plan.apply(a.data_f64(), b.data_f64(), data, CHEAP, f64_op) };
 
     let result = Box::new(NslTensor::new(
         data as *mut c_void,
@@ -209,11 +403,8 @@ pub(crate) fn tensor_elementwise_op_f32_impl(a_ptr: i64, b_ptr: i64, op: impl Fn
     let data = checked_alloc(plan.out_len * std::mem::size_of::<f32>()) as *mut f32;
 
     // Both operands are f32 (`tensor_elementwise_op` refuses mixed dtypes).
-    let (pa, pb, out) = (Shared(a.data_f32()), Shared(b.data_f32()), Shared(data));
-    // SAFETY: the plan's indices are in bounds and visit each output once.
-    plan.for_each(move |flat, a_idx, b_idx| unsafe {
-        *out.at(flat) = op(*pa.at(a_idx), *pb.at(b_idx));
-    });
+    // SAFETY: the operands are contiguous and `data` has `out_len` elements.
+    unsafe { plan.apply(a.data_f32(), b.data_f32(), data, CHEAP, op) };
 
     let result = Box::new(NslTensor::new(
         data as *mut c_void,
@@ -253,8 +444,6 @@ pub(crate) fn tensor_elementwise_op_f16_impl(
     let widen = move |bits: u16| -> f32 {
         if out_dtype == DTYPE_FP16 { f16_bits_to_f32(bits) } else { bf16_bits_to_f32(bits) }
     };
-    let (pa, pb, out) = (Shared(a.data as *mut u16), Shared(b.data as *mut u16), Shared(data));
-
     let narrow = move |v: f32| -> u16 {
         if out_dtype == DTYPE_FP16 {
             f32_to_f16_bits(v)
@@ -263,10 +452,12 @@ pub(crate) fn tensor_elementwise_op_f16_impl(
         }
     };
 
-    // SAFETY: the plan's indices are in bounds and visit each output once.
-    plan.for_each(move |flat, a_idx, b_idx| unsafe {
-        *out.at(flat) = narrow(op(widen(*pa.at(a_idx)), widen(*pb.at(b_idx))));
-    });
+    // SAFETY: the operands are contiguous and `data` has `out_len` elements.
+    unsafe {
+        plan.apply(a.data as *const u16, b.data as *const u16, data, HALF, move |x, y| {
+            narrow(op(widen(x), widen(y)))
+        })
+    };
 
     let result = Box::new(NslTensor::new(
         data as *mut c_void,
@@ -809,7 +1000,7 @@ mod broadcast_plan_tests {
         for j in 0..3 {
             unsafe { *tb.data_f64().add(j) = 10.0 * (j + 1) as f64 };
         }
-        let out = tensor_elementwise_op(a, b, |x, y| x + y);
+        let out = tensor_elementwise_op(a, b, |x, y| x + y, |x, y| x + y);
         let t = NslTensor::from_ptr(out);
         assert_eq!(t.ndim, 2);
         assert_eq!(unsafe { std::slice::from_raw_parts(t.shape, 2) }, &[2, 3]);
@@ -819,6 +1010,56 @@ mod broadcast_plan_tests {
         nsl_tensor_free(out);
         nsl_tensor_free(b);
         nsl_tensor_free(a);
+    }
+
+    /// The run iterator against the per-element walk above, however the output
+    /// is cut into ranges.
+    #[test]
+    fn runs_visit_what_the_odometer_visits_for_any_range() {
+        let cases: &[(&[i64], &[i64])] = &[
+            (&[2, 3], &[3]),
+            (&[2, 1], &[1, 3]),
+            (&[4, 1, 3], &[2, 1]),
+            (&[], &[2, 2]),
+            (&[2, 2], &[]),
+            (&[3, 4, 5], &[4, 5]),
+            (&[3, 4, 5], &[3, 1, 1]),
+            (&[3, 4, 5], &[1, 4, 1]),
+            (&[2, 1, 3, 1, 2], &[1, 4, 1, 5, 1]),
+            (&[2, 3, 1], &[2, 1, 4]),
+            (&[1, 1], &[1, 5]),
+            (&[1, 1], &[1]),
+            (&[0, 3], &[3]),
+            (&[3, 0], &[1, 1]),
+        ];
+        for &(sa, sb) in cases {
+            let a = create_tensor_with_shape_rs_dtype(sa, 0);
+            let b = create_tensor_with_shape_rs_dtype(sb, 0);
+            let plan = BroadcastPlan::new(NslTensor::from_ptr(a), NslTensor::from_ptr(b), "");
+            let want = std::sync::Mutex::new(Vec::new());
+            plan.for_each(|flat, ai, bi| want.lock().unwrap().push((flat, ai, bi)));
+            let want = want.into_inner().unwrap();
+
+            let runs = plan.runs();
+            let n = plan.out_len;
+            for step in [1, 2, 3, 5, 7, n.max(1)] {
+                let mut got = Vec::new();
+                let mut start = 0;
+                loop {
+                    let end = n.min(start + step);
+                    for p in runs.pieces(start..end) {
+                        got.extend((0..p.len).map(|i| (p.out + i, p.a + i * runs.a_step, p.b + i * runs.b_step)));
+                    }
+                    start = end;
+                    if start >= n {
+                        break;
+                    }
+                }
+                assert_eq!(got, want, "{sa:?} x {sb:?} in ranges of {step}");
+            }
+            nsl_tensor_free(a);
+            nsl_tensor_free(b);
+        }
     }
 }
 
