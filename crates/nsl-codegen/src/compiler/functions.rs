@@ -186,6 +186,20 @@ impl Compiler<'_> {
             nsl_semantic::types::Type::Model { name, .. } => Some(resolve(*name)),
             _ => None,
         };
+        let reads_function = |callee: &nsl_ast::expr::Expr| {
+            use nsl_semantic::types::Type;
+            let nsl_ast::expr::ExprKind::MemberAccess { object, member } = &callee.kind else {
+                return false;
+            };
+            let (Type::Struct { fields, .. } | Type::Model { fields, .. }) =
+                self.node_type(object.id).strip_borrow()
+            else {
+                return false;
+            };
+            fields.iter().any(|(name, ty)| {
+                name == member && matches!(ty.strip_borrow(), Type::Function { .. })
+            })
+        };
         let program = crate::stored_refs::Program {
             local,
             imported,
@@ -198,6 +212,7 @@ impl Compiler<'_> {
                 is_tensor: &is_tensor,
                 declares_tensor: &declares_tensor,
                 model_of: &model_of,
+                reads_function: &reads_function,
             },
         };
         let refs = crate::stored_refs::StoredRefs::analyze(program, &resolve);

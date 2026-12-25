@@ -2277,6 +2277,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - This applies to a list bound to a literal or comprehension that only holds values typed as tensors, whose name is only appended to, indexed, assigned by index, iterated, measured, printed or passed to `stack` / `tensor_cat`, and whose elements are only read.
   - Any other use keeps the list's tensors, as before: returning it or an element, binding an element to a name, passing either to a function, storing either in a struct, dict or tuple, slicing, `sorted`, `enumerate`, `zip`, `map`, a closure that captures it, writing the list inside a loop over it, or a loop variable name used a second time in the function.
   - A tensor put in such a list from a call through a function value or a pipe, or from a function that cannot be shown to hand its caller a tensor of its own (among them most imported ones), is still kept.
+  - No list is freed with its tensors in a module that has a lambda (or analyses an imported function with one) or calls a function value: what such a call returns may carry no reference of its own.
 
 <!-- Codebase audit (2026-12-25): names bound by grad and destructuring. -->
 - **Loops that use `grad` or take tuples apart no longer grow without bound.**

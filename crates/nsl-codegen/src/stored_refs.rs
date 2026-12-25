@@ -32,7 +32,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use nsl_ast::decl::{FnDef, ModelDef, ModelMember};
+use nsl_ast::decl::{FnDef, ModelDef, ModelMember, Param};
 use nsl_ast::expr::{Expr, ExprKind};
 use nsl_ast::pattern::{Pattern, PatternKind};
 use nsl_ast::stmt::{Stmt, StmtKind};
@@ -84,6 +84,8 @@ pub struct StoredRefs {
     /// Those of them whose reference is sure also where the value returned
     /// comes out of another call: see [`StoredRefs::hands_own_reference`].
     own_returns: HashSet<String>,
+    /// See [`StoredRefs::runs_function_values`].
+    function_values: bool,
 }
 
 /// The types of the module being compiled, for [`StoredRefs::analyze`].
@@ -100,6 +102,9 @@ pub(crate) struct Types<'a> {
     pub declares_tensor: &'a dyn Fn(Option<&TypeExpr>) -> bool,
     /// The model a value of this module is an instance of.
     pub model_of: &'a dyn Fn(&Expr) -> Option<String>,
+    /// Whether `x.f` reads a function out of a field, so that calling it calls
+    /// a function value rather than a method.
+    pub reads_function: &'a dyn Fn(&Expr) -> bool,
 }
 
 /// What [`StoredRefs::analyze`] reads.
@@ -171,6 +176,14 @@ impl StoredRefs {
     /// function that is not known here may lend.
     pub fn hands_own_reference(&self, function: &str) -> bool {
         self.own_returns.contains(function)
+    }
+
+    /// Whether this module, or a body it analyses, has a lambda or calls some
+    /// other function value. What such a call returns may be a tensor it was
+    /// only lent, and whatever takes it for its own releases a reference of
+    /// someone else's: nothing may then rest on a count being exact.
+    pub fn runs_function_values(&self) -> bool {
+        self.function_values
     }
 
     /// Whether `value`, returned from `body`, is a reference of the caller's
@@ -272,6 +285,17 @@ impl StoredRefs {
         for body in &bodies {
             refs.reassigned_fields.extend(body.facts.assigned_fields.iter().map(|&f| resolve(f)));
         }
+        // Only a body of this module can be asked what its callee is, and an
+        // imported module asks of its own when it is compiled. A nested
+        // function has no body of its own in `bodies`.
+        refs.function_values = has_lambda(stmts, &[])
+            || imported.values().any(|def| has_lambda(&def.body.stmts, &def.params))
+            || bodies
+                .iter()
+                .filter(|body| body.local)
+                .map(|body| &body.facts)
+                .chain(&function_facts(stmts, resolve))
+                .any(|facts| facts.calls_a_value(&types));
         // Keys with a body that returns something it was lent. An imported
         // and a local function may share one.
         let mut lending = HashSet::new();
@@ -533,6 +557,44 @@ struct Body {
     facts: Facts,
 }
 
+/// Whether a lambda is written in `stmts` or in a default of `params`.
+fn has_lambda(stmts: &[Stmt], params: &[Param]) -> bool {
+    struct Lambdas(bool);
+    impl Visitor for Lambdas {
+        fn visit_expr(&mut self, expr: &Expr) {
+            self.0 |= matches!(expr.kind, ExprKind::Lambda { .. });
+            walk_expr(self, expr);
+        }
+    }
+    let mut lambdas = Lambdas(false);
+    for stmt in stmts {
+        lambdas.visit_stmt(stmt);
+    }
+    for default in params.iter().filter_map(|param| param.default.as_ref()) {
+        lambdas.visit_expr(default);
+    }
+    lambdas.0
+}
+
+/// The facts of every function `stmts` declare, nested ones too.
+fn function_facts(stmts: &[Stmt], resolve: &dyn Fn(Symbol) -> String) -> Vec<Facts> {
+    struct Functions<'a>(Vec<Facts>, &'a dyn Fn(Symbol) -> String);
+    impl Visitor for Functions<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if let StmtKind::FnDef(def) = &stmt.kind {
+                let params: Vec<Symbol> = def.params.iter().map(|p| p.name).collect();
+                self.0.push(Facts::of(&def.body.stmts, &params, self.1));
+            }
+            walk_stmt(self, stmt);
+        }
+    }
+    let mut functions = Functions(Vec::new(), resolve);
+    for stmt in stmts {
+        functions.visit_stmt(stmt);
+    }
+    functions.0
+}
+
 /// The places in one body where a value goes somewhere.
 #[derive(Default)]
 struct Facts {
@@ -593,6 +655,20 @@ impl Facts {
             collect.visit_stmt(stmt);
         }
         collect.facts
+    }
+
+    /// Whether a call here is of a function value: of a local or of what an
+    /// expression gives, that is no model, or of a function held in a field.
+    fn calls_a_value(&self, types: &Types<'_>) -> bool {
+        self.calls.iter().any(|(callee, _)| {
+            let callee = unparen(callee);
+            let value = match &callee.kind {
+                ExprKind::Ident(name) => self.is_local(*name),
+                ExprKind::MemberAccess { .. } => (types.reads_function)(callee),
+                _ => true,
+            };
+            value && (types.model_of)(callee).is_none()
+        })
     }
 
     fn is_local(&self, name: Symbol) -> bool {

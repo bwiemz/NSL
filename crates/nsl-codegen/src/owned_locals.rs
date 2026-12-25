@@ -635,10 +635,12 @@ impl Compiler<'_> {
                 returns_new_closure: &|name| self.registry.new_closure_fns.contains(name),
                 reads_argument: &|name, i| self.escape.param_is_captive(name, i),
             };
-            // Under linear types a use gives a reference up, and a dtype
-            // method's values are bits.
-            let release_tensors =
-                !self.features.linear_types_enabled && !state.flags.in_dtype_method;
+            // Under linear types a use gives a reference up, a dtype method's
+            // values are bits, and a function value can leave a reference
+            // count short of what holds the tensor.
+            let release_tensors = !self.features.linear_types_enabled
+                && !state.flags.in_dtype_method
+                && !self.stored_refs.runs_function_values();
             plan(body, &state.param_symbols, &facts, release_tensors)
         };
         state.owned.vars = plan

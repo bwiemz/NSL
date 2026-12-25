@@ -1347,3 +1347,236 @@ print("done")
         );
     }
 }
+
+/// What an untyped lambda returns carries no reference. A local bound to it
+/// releases one all the same, which a list that never released its own made up
+/// for: with such a call anywhere, no list is freed with its tensors.
+#[test]
+fn a_local_holding_what_a_lambda_lent_keeps_the_list() {
+    // return another name after the local
+    let program = |functions: &str| {
+        format!(
+            r#"{functions}
+fn run() -> float:
+    let t = ones([2]) * 3.0
+    for i in range(3):
+        let xs = [f(t)]
+        xs.append(f(t))
+        xs[0] = f(t)
+        print(xs[0])
+    print(churn())
+    print(t)
+    return t.sum().item()
+
+print(run())
+"#
+        )
+    };
+    let expected = r#"tensor([3.0, 3.0])
+tensor([3.0, 3.0])
+tensor([3.0, 3.0])
+720
+tensor([3.0, 3.0])
+6"#;
+    prints_after_churn(
+        &program(
+            r#"fn f(z: Tensor) -> Tensor:
+    let g = |v| v
+    let y = g(z)
+    return z
+"#,
+        ),
+        expected,
+    );
+    // return a name bound to the parameter
+    prints_after_churn(
+        &program(
+            r#"fn lend(v: Tensor) -> Tensor:
+    let g = |w| w
+    return g(v)
+
+fn f(z: Tensor) -> Tensor:
+    let y = z
+    let q = lend(y)
+    return y
+"#,
+        ),
+        expected,
+    );
+    // a nested function named like a top-level one
+    prints_after_churn(
+        &program(
+            r#"fn h(v: Tensor) -> Tensor:
+    return v * 1.0
+
+fn f(z: Tensor) -> Tensor:
+    fn h(v: Tensor) -> Tensor:
+        let k = |w| w
+        return k(v)
+    return h(z)
+"#,
+        ),
+        expected,
+    );
+    // return an element of a lent list
+    prints_after_churn(
+        r#"fn lend(v: Tensor) -> Tensor:
+    let g = |w| w
+    return g(v)
+
+fn f(ps: List<Tensor>) -> Tensor:
+    let q = lend(ps[0])
+    return ps[0]
+
+fn run() -> float:
+    let ps = [ones([2]) * 3.0]
+    for i in range(3):
+        let xs = [f(ps)]
+        xs.append(f(ps))
+        print(xs[0])
+    print(churn())
+    print(ps[0])
+    return ps[0].sum().item()
+
+print(run())
+"#,
+        expected,
+    );
+    // a method
+    prints_after_churn(
+        r#"model M:
+    w: Tensor = ones([2])
+
+    fn lend(self, v: Tensor) -> Tensor:
+        let g = |w| w
+        return g(v)
+
+    fn forward(self, x: Tensor) -> Tensor:
+        let q = self.lend(x)
+        return x
+
+fn run() -> float:
+    let t = ones([2]) * 3.0
+    let m = M()
+    for i in range(3):
+        let xs = [m(t)]
+        xs.append(m.forward(t))
+        print(xs[0])
+    print(churn())
+    print(t)
+    return t.sum().item()
+
+print(run())
+"#,
+        expected,
+    );
+    // the local itself is in the list
+    prints_after_churn(
+        r#"fn lend(v: Tensor) -> Tensor:
+    let g = |w| w
+    return g(v)
+
+fn run(t: Tensor) -> float:
+    let y = lend(t)
+    let xs = [y]
+    xs.append(y)
+    print(xs[0])
+    return 1.0
+
+fn outer() -> float:
+    let t = ones([2]) * 3.0
+    let ps = [t, t]
+    print(run(ps[0]))
+    print(run(ps[0]))
+    print(churn())
+    print(ps[0])
+    return t.sum().item()
+
+print(outer())
+"#,
+        r#"tensor([3.0, 3.0])
+1
+tensor([3.0, 3.0])
+1
+720
+tensor([3.0, 3.0])
+6"#,
+    );
+}
+
+/// An imported function cannot see the lambda passed to it, only that it, or
+/// a function nested in it, calls a value: a parameter or a struct's field.
+#[test]
+fn a_library_calling_a_function_value_keeps_its_lists() {
+    let plain = r#"fn keep(f: (Tensor) -> Tensor, x: Tensor) -> float:
+    let y = f(x)
+    let xs = [y]
+    xs.append(y)
+    print(xs[0])
+    return 1.0
+"#;
+    let nested = r#"fn keep(f: (Tensor) -> Tensor, x: Tensor) -> float:
+    fn inner(g: (Tensor) -> Tensor, v: Tensor) -> float:
+        let y = g(v)
+        let xs = [y]
+        xs.append(y)
+        print(xs[0])
+        return 1.0
+    return inner(f, x)
+"#;
+    let field = r#"struct Held:
+    act: (Tensor) -> Tensor
+
+fn run(held: Held, x: Tensor) -> float:
+    let y = held.act(x)
+    let xs = [y]
+    xs.append(y)
+    print(xs[0])
+    return 1.0
+
+fn keep(f: (Tensor) -> Tensor, x: Tensor) -> float:
+    return run(Held(act=f), x)
+"#;
+    let source = format!(
+        r#"from lib import keep
+
+{CHURN}fn lend(v: Tensor) -> Tensor:
+    let inner = |w| w
+    return inner(v)
+
+fn outer() -> float:
+    let t = ones([2]) * 3.0
+    let g = |w: Tensor| lend(w)
+    print(keep(g, t))
+    print(keep(g, t))
+    print(churn())
+    print(t)
+    return t.sum().item()
+
+print(outer())
+"#
+    );
+    for library in [plain, nested, field] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lib.nsl"), library).unwrap();
+        let out = nsl(dir.path(), &source, &["run"]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{:?}\n{stdout}\n{}\nlibrary:\n{library}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            stdout.trim_end(),
+            r#"tensor([3.0, 3.0])
+1
+tensor([3.0, 3.0])
+1
+720
+tensor([3.0, 3.0])
+6"#,
+            "library:\n{library}"
+        );
+    }
+}
