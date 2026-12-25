@@ -701,6 +701,7 @@ const NOT_A_PASS: &[(&str, &str)] = &[
     ),
     ("matmul_mma", "tensor-core matmul emitter"),
     ("moe", "mixture-of-experts kernels and HF packing"),
+    ("native_optim", "calls the runtime kernel from the top of a stdlib optimizer step"),
     ("param_roles", "Parameter role classification (Muon routing + weight-decay groups)"),
     ("owned_locals", "frees the strings and containers that names own; codegen bookkeeping"),
     ("ownership", "ownership infrastructure"),

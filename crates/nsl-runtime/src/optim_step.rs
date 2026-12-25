@@ -12,32 +12,32 @@
 //! the ops. For anything else it returns 0 without touching an operand, and
 //! the function's own body runs.
 //!
-//! The results must equal the tensor ops' to the bit, so each operation here
-//! rounds where theirs does:
-//! - a scalar operand is narrowed to the element type before it is used
-//!   (`add_scalar`, `mul_scalar`);
-//! - a tensor-tensor op widens both sides to f64 and rounds the result once
-//!   (`cpu::tensor_elementwise_op`);
+//! The results must equal the tensor ops' to the bit, NaNs included, so each
+//! operation here is theirs:
+//! - `+ - * /` are [`Float`]'s, in the element type, with the operands in the
+//!   order the op takes them: of two NaNs, the first one survives a `+` or `*`;
+//! - a scalar operand is narrowed to the element type before it is used, and
+//!   is the second operand (`add_scalar`, `mul_scalar`);
 //! - nothing is fused into a multiply-add, and no two scalars are folded
 //!   together.
 //!
+//! So, as for those ops, the bits depend on neither the vector width nor the
+//! number of threads.
+//!
 //! A change to the arithmetic of those ops, or to a stdlib step, has to be
-//! made here too. `nsl-cli/tests/native_optim_gate.rs` compares the two, bit
-//! for bit.
+//! made here too. `nsl-cli/tests/native_optim_gate.rs` and this module's tests
+//! compare the two, bit for bit.
 
-use std::ops::{Add, Mul};
-
+use crate::elementwise::{self, Float, Kernel};
 use crate::par::Shared;
 use crate::power::nsl_pow_float;
 use crate::tensor::{NslTensor, DTYPE_F32, DTYPE_F64};
 
-/// f32 or f64, computing as the tensor ops do for that dtype.
-trait Elem: Copy + Send + Sync + Add<Output = Self> + Mul<Output = Self> {
+/// f32 or f64.
+trait Elem: Float + Send + Sync {
     /// A scalar operand, as `add_scalar` and `mul_scalar` read it.
     fn scalar(s: f64) -> Self;
     fn sqrt(self) -> Self;
-    fn widen(self) -> f64;
-    fn narrow(v: f64) -> Self;
 }
 
 impl Elem for f32 {
@@ -48,14 +48,6 @@ impl Elem for f32 {
     #[inline(always)]
     fn sqrt(self) -> Self {
         f32::sqrt(self)
-    }
-    #[inline(always)]
-    fn widen(self) -> f64 {
-        self as f64
-    }
-    #[inline(always)]
-    fn narrow(v: f64) -> Self {
-        v as f32
     }
 }
 
@@ -68,36 +60,6 @@ impl Elem for f64 {
     fn sqrt(self) -> Self {
         f64::sqrt(self)
     }
-    #[inline(always)]
-    fn widen(self) -> f64 {
-        self
-    }
-    #[inline(always)]
-    fn narrow(v: f64) -> Self {
-        v
-    }
-}
-
-// The tensor-tensor ops.
-
-#[inline(always)]
-fn add<T: Elem>(a: T, b: T) -> T {
-    T::narrow(a.widen() + b.widen())
-}
-
-#[inline(always)]
-fn sub<T: Elem>(a: T, b: T) -> T {
-    T::narrow(a.widen() - b.widen())
-}
-
-#[inline(always)]
-fn mul<T: Elem>(a: T, b: T) -> T {
-    T::narrow(a.widen() * b.widen())
-}
-
-#[inline(always)]
-fn div<T: Elem>(a: T, b: T) -> T {
-    T::narrow(a.widen() / b.widen())
 }
 
 /// The operands of one step, checked to be safe to work on in place.
@@ -194,14 +156,14 @@ impl<T: Elem> Adam<T> {
     /// One element: the new `(param, m, v)`.
     #[inline(always)]
     fn step(&self, p: T, g: T, m: T, v: T) -> (T, T, T) {
-        let m = add(m * self.beta1, g * self.one_minus_beta1);
-        let v = add(v * self.beta2, mul(g * self.one_minus_beta2, g));
-        let m_hat = m * self.unbias_m;
-        let v_hat = v * self.unbias_v;
-        let update = div(m_hat * self.lr, v_hat.sqrt() + self.eps);
+        let m = m.times(self.beta1).plus(g.times(self.one_minus_beta1));
+        let v = v.times(self.beta2).plus(g.times(self.one_minus_beta2).times(g));
+        let m_hat = m.times(self.unbias_m);
+        let v_hat = v.times(self.unbias_v);
+        let update = m_hat.times(self.lr).over(v_hat.sqrt().plus(self.eps));
         let p = match self.keep {
-            Some(keep) => sub(p * keep, update),
-            None => sub(p, update),
+            Some(keep) => p.times(keep).minus(update),
+            None => p.minus(update),
         };
         (p, m, v)
     }
@@ -231,26 +193,63 @@ impl<T: Elem> Sgd<T> {
     /// One element: the new `(param, velocity)`.
     #[inline(always)]
     fn step(&self, p: T, g: T, velocity: T) -> (T, T) {
-        let velocity = add(velocity * self.momentum, g * self.one_minus_dampening);
-        let update = if self.nesterov { add(g, velocity * self.momentum) } else { velocity };
+        let velocity = velocity.times(self.momentum).plus(g.times(self.one_minus_dampening));
+        let update = if self.nesterov { g.plus(velocity.times(self.momentum)) } else { velocity };
         let p = match self.keep {
-            Some(keep) => sub(p * keep, update * self.lr),
-            None => sub(p, update * self.lr),
+            Some(keep) => p.times(keep).minus(update.times(self.lr)),
+            None => p.minus(update.times(self.lr)),
         };
         (p, velocity)
     }
 }
 
-/// Rough cost of one element, for `par::split`.
-const ADAM_NS: usize = 2;
-const SGD_NS: usize = 1;
+/// Rough cost in ns of 1024 elements, for [`elementwise::split`].
+const ADAM_COST: usize = 2 * elementwise::CHEAP;
+const SGD_COST: usize = elementwise::CHEAP;
+
+/// The elements of an Adam step that one thread takes.
+struct AdamRun<'a, T> {
+    step: Adam<T>,
+    p: &'a mut [T],
+    g: &'a [T],
+    m: &'a mut [T],
+    v: &'a mut [T],
+}
+
+impl<T: Elem> Kernel for AdamRun<'_, T> {
+    #[inline(always)]
+    fn run(self) {
+        let AdamRun { step, p, g, m, v } = self;
+        for (((p, &g), m), v) in p.iter_mut().zip(g).zip(m).zip(v) {
+            (*p, *m, *v) = step.step(*p, g, *m, *v);
+        }
+    }
+}
+
+/// The elements of an SGD step that one thread takes.
+struct SgdRun<'a, T> {
+    step: Sgd<T>,
+    p: &'a mut [T],
+    g: &'a [T],
+    velocity: &'a mut [T],
+}
+
+impl<T: Elem> Kernel for SgdRun<'_, T> {
+    #[inline(always)]
+    fn run(self) {
+        let SgdRun { step, p, g, velocity } = self;
+        for ((p, &g), velocity) in p.iter_mut().zip(g).zip(velocity) {
+            (*p, *velocity) = step.step(*p, g, *velocity);
+        }
+    }
+}
 
 /// # Safety
 /// `ops` must be what [`in_place_operands`] returned for tensors of element
 /// type `T` that are still alive.
-unsafe fn adam<T: Elem>(ops: Operands<4>, s: Adam<T>) {
+unsafe fn adam<T: Elem>(ops: Operands<4>, step: Adam<T>) {
     let [p, g, m, v] = ops.data.map(|d| Shared(d as *mut T));
-    crate::par::split(ops.len, ADAM_NS, move |r| {
+    elementwise::split(ops.len, ADAM_COST, &|r| {
         let n = r.len();
         // SAFETY: each buffer holds `len` aligned elements, no two overlap,
         // and every thread has its own range of them.
@@ -262,29 +261,25 @@ unsafe fn adam<T: Elem>(ops: Operands<4>, s: Adam<T>) {
                 std::slice::from_raw_parts_mut(v.at(r.start), n),
             )
         };
-        for (((p, &g), m), v) in p.iter_mut().zip(g).zip(m).zip(v) {
-            (*p, *m, *v) = s.step(*p, g, *m, *v);
-        }
+        elementwise::widest(AdamRun { step, p, g, m, v });
     });
 }
 
 /// # Safety
 /// As for [`adam`].
-unsafe fn sgd<T: Elem>(ops: Operands<3>, s: Sgd<T>) {
-    let [p, g, v] = ops.data.map(|d| Shared(d as *mut T));
-    crate::par::split(ops.len, SGD_NS, move |r| {
+unsafe fn sgd<T: Elem>(ops: Operands<3>, step: Sgd<T>) {
+    let [p, g, velocity] = ops.data.map(|d| Shared(d as *mut T));
+    elementwise::split(ops.len, SGD_COST, &|r| {
         let n = r.len();
         // SAFETY: as in `adam`.
-        let (p, g, v) = unsafe {
+        let (p, g, velocity) = unsafe {
             (
                 std::slice::from_raw_parts_mut(p.at(r.start), n),
                 std::slice::from_raw_parts(g.at(r.start), n),
-                std::slice::from_raw_parts_mut(v.at(r.start), n),
+                std::slice::from_raw_parts_mut(velocity.at(r.start), n),
             )
         };
-        for ((p, &g), v) in p.iter_mut().zip(g).zip(v) {
-            (*p, *v) = s.step(*p, g, *v);
-        }
+        elementwise::widest(SgdRun { step, p, g, velocity });
     });
 }
 

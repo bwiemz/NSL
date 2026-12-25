@@ -3944,6 +3944,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+<!-- CPU performance (2026-12-25): native optimizer steps. -->
+- **Training with the stdlib `Adam`, `AdamW` and `SGD` is faster on the CPU. Results have the same bits.**
+  - Why: the stdlib writes each step as tensor expressions. An AdamW step allocates 15 tensors the size of the parameter and makes 18 passes over memory.
+  - `adam_step`, `adamw_step` and `sgd_step` now update their tensors in place in one pass, vectorised (AVX2 or AVX-512, picked at run time) and threaded, with the tensor ops' own arithmetic. Every element has the bits it had before, NaNs included, for every `NSL_CPU_THREADS` value.
+  - Only a step that is exactly the program a kernel implements gets one. An edited or copied step is compiled as written.
+  - The tensor ops still run for GPU, f16, bf16 or strided operands, while a tape or an ONNX trace is recording, and under `--trace-ops`, `--debug-training` or `--training-reference`. `nn.Linear` weights take the kernels under tape AD (the default) and `--source-ad`.
+  - Measured on a 4-core AVX-512 machine against main at #933, AdamW, batch 256, whole-program time at 4 threads (median of 9 runs). The printed losses are identical.
+
+    | | time before | time after | peak RSS before | peak RSS after |
+    |---|---:|---:|---:|---:|
+    | 100 steps, 784-512-512-10 MLP (0.67M parameters) | 1.56 s | 0.97 s | 31.5 MB | 28.5 MB |
+    | 50 steps, 784-1536-1536-10 MLP (3.6M parameters) | 3.37 s | 2.33 s | 135 MB | 117 MB |
+
+  - The step alone, on 4k to 4M elements: AdamW is 5 to 10 times as fast, SGD 5 to 15 times. A compiled MLP training program grows by 26 KB.
+
 <!-- CPU performance (2026-12-24): matrix multiply, math functions, elementwise ops, copies and reductions. -->
 - **Tensor code on the CPU is much faster. The last bits of some results change.**
   - Why: matmul was a loop without packing or fused multiply-add, `exp` and `tanh` went to libm one element at a time, and broadcasting, transposes and axis sums did per-element bookkeeping, some with a heap allocation per element.

@@ -16,20 +16,32 @@ fn tensor(shape: &[i64], dtype: u16, value: impl Fn(usize) -> f64) -> i64 {
     let t = NslTensor::from_ptr_ref(p);
     for i in 0..t.len as usize {
         match dtype {
-            DTYPE_F32 => unsafe { *t.data_f32().add(i) = value(i) as f32 },
+            DTYPE_F32 => unsafe { *t.data_f32().add(i) = narrow(value(i)) },
             _ => unsafe { *t.data_f64().add(i) = value(i) },
         }
     }
     p
 }
 
-/// The elements' bits. Which NaN an op returns is the compiler's choice, so
-/// every NaN compares as one.
+/// `x as f32`, except that a NaN keeps its quiet bit and the top of its
+/// payload.
+fn narrow(x: f64) -> f32 {
+    if !x.is_nan() {
+        return x as f32;
+    }
+    let sign = (x.to_bits() >> 32) as u32 & 0x8000_0000;
+    f32::from_bits(sign | 0x7f80_0000 | ((x.to_bits() >> 29) as u32 & 0x007f_ffff))
+}
+
+/// The elements' bits, so that a NaN's sign and payload count too.
 fn bits(p: i64) -> Vec<u64> {
     let t = NslTensor::from_ptr_ref(p);
     (0..t.len as usize)
-        .map(|i| t.read_scalar_as_f64(i))
-        .map(|x| if x.is_nan() { u64::MAX } else { x.to_bits() })
+        .map(|i| match t.dtype {
+            DTYPE_F32 => u64::from(unsafe { *t.data_f32().add(i) }.to_bits()),
+            DTYPE_F64 => unsafe { *t.data_f64().add(i) }.to_bits(),
+            _ => t.read_scalar_as_f64(i).to_bits(),
+        })
         .collect()
 }
 
@@ -45,11 +57,18 @@ fn free(all: &[i64]) {
     all.iter().for_each(|&p| nsl_tensor_free(p));
 }
 
+/// A NaN that says where it came from: `kind` 0 is quiet, 1 negative and 2
+/// signalling.
+fn nan(kind: u64, tag: u64) -> f64 {
+    let head = [0x7ff8_0000_0000_0000, 0xfff8_0000_0000_0000, 0x7ff0_0000_0000_0000];
+    f64::from_bits(head[kind as usize] | (tag << 29))
+}
+
 /// Ordinary values, with every special one among them. `salt` shifts which
 /// element gets what, so that the specials of two tensors meet in many ways.
 fn mixed(salt: usize) -> impl Fn(usize) -> f64 {
     move |i| match (i * (salt + 1) + salt) % 29 {
-        0 => f64::NAN,
+        0 => nan((i % 3) as u64, salt as u64 + 1),
         1 => f64::INFINITY,
         2 => f64::NEG_INFINITY,
         3 => 0.0,
@@ -61,6 +80,23 @@ fn mixed(salt: usize) -> impl Fn(usize) -> f64 {
         9 => -4.0e-320,
         10 => 1.0e-20,
         _ => (((i + salt * 31) * 7919) % 20011) as f64 / 1000.0 - 10.0,
+    }
+}
+
+/// How many elements it takes for four tensors to hold every combination of
+/// [`meeting`]'s values.
+const MEETINGS: usize = 6 * 6 * 6 * 6;
+
+/// The first elements of the `slot`th operand: its own three NaNs, zero, a
+/// number and infinity, in every combination with the other operands' ones.
+/// Past those, [`mixed`].
+fn meeting(slot: u32) -> impl Fn(usize) -> f64 {
+    move |i| {
+        let tag = 16 + u64::from(slot);
+        if i >= MEETINGS {
+            return mixed(slot as usize)(i);
+        }
+        [nan(0, tag), nan(1, tag), nan(2, tag), 0.0, -1.5, f64::INFINITY][i / 6usize.pow(slot) % 6]
     }
 }
 
@@ -128,8 +164,9 @@ fn chain_sgd(p: i64, g: i64, velocity: i64, lr: f64, mu: f64, damp: f64, wd: f64
     }
 }
 
-/// Enough elements for several threads, and not a multiple of a vector width.
-const LEN: i64 = 200_003;
+/// Enough elements for both kernels to use several threads, and not a multiple
+/// of a vector width.
+const LEN: i64 = 400_003;
 
 #[test]
 fn adam_has_the_bits_of_the_tensor_ops() {
@@ -142,14 +179,22 @@ fn adam_has_the_bits_of_the_tensor_ops() {
         (0.1, 0.8, 0.95, 1.0e-3, f64::NAN),
         // beta1 = 1 makes the bias correction infinite, eps = 0 the divide 0/0.
         (0.5, 1.0, 0.0, 0.0, 0.1),
+        // A NaN scalar meets a NaN element: the element's survives.
+        (nan(1, 1001), 0.9, 0.99, 1.0e-8, 0.1),
+        (0.1, nan(0, 1002), 0.99, nan(1, 1003), 0.1),
+        (0.1, 0.9, nan(2, 1004), 1.0e-8, 0.0),
     ];
     for dtype in [DTYPE_F32, DTYPE_F64] {
         for (lr, b1, b2, eps, wd) in hypers {
-            let p = tensor(&[LEN], dtype, mixed(0));
-            let g = tensor(&[LEN], dtype, mixed(1));
-            let m = tensor(&[LEN], dtype, mixed(2));
-            // Mostly a second moment's non-negative values, specials included.
-            let v = tensor(&[LEN], dtype, |i| mixed(3)(i).abs() * if i % 101 == 0 { -1.0 } else { 1.0 });
+            let p = tensor(&[LEN], dtype, meeting(0));
+            let g = tensor(&[LEN], dtype, meeting(1));
+            let m = tensor(&[LEN], dtype, meeting(2));
+            // Past the meetings, mostly a second moment's non-negative values,
+            // specials included.
+            let v = tensor(&[LEN], dtype, |i| {
+                let x = meeting(3)(i);
+                if i < MEETINGS || i % 101 == 0 { x } else { x.abs() }
+            });
             let (q, n, w) = (copy(p), copy(m), copy(v));
             for t in [1.0, 2.0, 1000.0] {
                 assert_eq!(nsl_optim_adam_step(p, g, m, v, lr, b1, b2, eps, wd, t), 1);
@@ -168,13 +213,19 @@ fn adam_has_the_bits_of_the_tensor_ops() {
 #[test]
 fn sgd_has_the_bits_of_the_tensor_ops() {
     // (lr, momentum, dampening, weight_decay)
-    let hypers = [(0.01, 0.9, 0.0, 0.0), (0.01, 0.9, 0.1, 0.01), (0.5, 0.0, 0.0, f64::NAN)];
+    let hypers = [
+        (0.01, 0.9, 0.0, 0.0),
+        (0.01, 0.9, 0.1, 0.01),
+        (0.5, 0.0, 0.0, f64::NAN),
+        (nan(1, 1001), nan(0, 1002), 0.1, 0.01),
+        (0.1, 0.9, nan(2, 1003), 0.0),
+    ];
     for dtype in [DTYPE_F32, DTYPE_F64] {
         for (lr, mu, damp, wd) in hypers {
             for nesterov in [false, true] {
-                let p = tensor(&[LEN], dtype, mixed(0));
-                let g = tensor(&[LEN], dtype, mixed(1));
-                let vel = tensor(&[LEN], dtype, mixed(2));
+                let p = tensor(&[LEN], dtype, meeting(0));
+                let g = tensor(&[LEN], dtype, meeting(1));
+                let vel = tensor(&[LEN], dtype, meeting(2));
                 let (q, w) = (copy(p), copy(vel));
                 for step in 0..3 {
                     let n = i8::from(nesterov);

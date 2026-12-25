@@ -8,7 +8,8 @@
 //!
 //! Which path ran shows in the number of tensors freed
 //! (`NSL_DEBUG_MEM_TRACE=1` prints one line each): the ops free several per
-//! parameter and step, a kernel none.
+//! parameter and step, a kernel none. So a run in which every step was native
+//! frees exactly what a run whose steps do nothing frees.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -49,6 +50,12 @@ fn edited_stdlib(files: &[&str], from: &str, to: &str) -> tempfile::TempDir {
 /// The reference: every step computes what it did, as tensor ops.
 fn tensor_op_stdlib() -> tempfile::TempDir {
     edited_stdlib(&["adam", "adamw", "sgd"], "    copy_data(", "    let unused = 0.0\n    copy_data(")
+}
+
+/// Steps that return before doing anything, so that what a run of these frees
+/// is what the rest of the program does.
+fn idle_stdlib() -> tempfile::TempDir {
+    edited_stdlib(&["adam", "adamw", "sgd"], "    copy_data(", "    return\n    copy_data(")
 }
 
 struct Run {
@@ -218,9 +225,82 @@ for step in range(0, 3):
     same_as_tensor_ops(&source, &[]);
 }
 
-/// Train blocks, on a model whose gradients are dense under both autodiff
-/// modes and, for f32, on `nn.Linear`, whose weight gradients the tape leaves
-/// strided.
+/// The bits of every NaN, which printing does not show: each step on tensors
+/// whose first elements meet NaNs of different signs and payloads in every
+/// combination, saved and compared byte for byte.
+#[test]
+fn nan_signs_and_payloads_match_too() {
+    const LEN: usize = 6 * 6 * 6 * 6;
+    // A safetensors file of f32 vectors `p`, `g`, `m` and `v`.
+    let mut header = String::new();
+    let mut data = Vec::new();
+    for (slot, name) in ["p", "g", "m", "v"].into_iter().enumerate() {
+        let tag = 16 + slot as u32;
+        // A quiet, a negative and a signalling NaN of this operand's own.
+        let values = [0x7fc0_0000 | tag, 0xffc0_0000 | tag, 0x7f80_0000 | tag, 0, (-1.5_f32).to_bits(), f32::INFINITY.to_bits()];
+        let start = data.len();
+        for i in 0..LEN {
+            data.extend_from_slice(&values[i / 6_usize.pow(slot as u32) % 6].to_le_bytes());
+        }
+        let comma = if slot == 0 { "" } else { "," };
+        header.push_str(&format!(
+            "{comma}\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{LEN}],\"data_offsets\":[{start},{}]}}",
+            data.len()
+        ));
+    }
+    let header = format!("{{{header}}}");
+    let mut file = (header.len() as u64).to_le_bytes().to_vec();
+    file.extend_from_slice(header.as_bytes());
+    file.extend_from_slice(&data);
+
+    let steps = [
+        ("adamw", "adamw_step(p, g, m, v, 0.001, 0.9, 0.999, 1.0e-8, 0.01, t)"),
+        ("adam", "adam_step(p, g, m, v, 0.001, 0.9, 0.999, 1.0e-8, 0.0, t)"),
+        ("sgd", "sgd_step(p, g, m, 0.05, 0.9, 0.1, 0.01, false)"),
+        ("nesterov", "sgd_step(p, g, m, 0.05, 0.9, 0.0, 0.0, true)"),
+    ];
+    let mut source = String::from(IMPORTS);
+    for (name, call) in steps {
+        source.push_str(&format!(
+            "
+fn {name}():
+    let d = load_safetensors(\"in.safetensors\")
+    let p = d[\"p\"]
+    let g = d[\"g\"]
+    let m = d[\"m\"]
+    let v = d[\"v\"]
+    for step in range(0, 2):
+        let t = float(step + 1)
+        {call}
+    save_safetensors({{\"p\": p, \"m\": m, \"v\": v}}, \"{name}.safetensors\")
+
+{name}()
+"
+        ));
+    }
+
+    let outputs = |stdlib: &Path| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("in.safetensors"), &file).unwrap();
+        std::fs::write(dir.path().join("steps.nsl"), &source).unwrap();
+        Command::cargo_bin("nsl")
+            .unwrap()
+            .env("NSL_STDLIB_PATH", stdlib)
+            .current_dir(dir.path())
+            .args(["run", "steps.nsl", "--target", "cpu"])
+            .assert()
+            .success();
+        steps.map(|(name, _)| std::fs::read(dir.path().join(format!("{name}.safetensors"))).unwrap())
+    };
+    let reference = tensor_op_stdlib();
+    let (native, ops) = (outputs(&shipped_stdlib()), outputs(reference.path()));
+    for ((name, _), (got, want)) in steps.iter().zip(native.iter().zip(&ops)) {
+        assert!(got == want, "{name}: the saved bits differ");
+    }
+}
+
+/// Train blocks, on a model whose weights are all `Tensor` fields and, for f32,
+/// with an `nn.Linear` head.
 fn train_program(dtype: &str, optimizer: &str, extra: &str, decorator: &str) -> String {
     let (head, head_forward, head_weight) = if dtype == "f32" {
         ("head: Linear = Linear(7, 3)", "self.head.forward(h)", "m.head.w[i, j]")
@@ -284,16 +364,15 @@ fn train_blocks_match_under_both_autodiff_modes() {
         ("f64", "SGD(lr = 0.02, momentum = 0.9, dampening = 0.1, nesterov = true)", "", ""),
         ("f64", "AdamW(lr = 0.01, weight_decay = 0.01)", "", ""),
     ];
+    let idle = idle_stdlib();
     for (dtype, optimizer, extra, decorator) in cases {
         let source = train_program(dtype, optimizer, extra, decorator);
-        for ad in ["--tape-ad", "--source-ad"] {
-            let (native, ops) = same_as_tensor_ops(&source, &[ad]);
-            assert!(
-                native.tensor_frees < ops.tensor_frees,
-                "{optimizer} {ad}: no step ran natively ({} frees against {})",
-                native.tensor_frees,
-                ops.tensor_frees
-            );
+        // No flag is tape AD, the default.
+        for ad in [&[][..], &["--source-ad"]] {
+            let (native, ops) = same_as_tensor_ops(&source, ad);
+            let none = run(&source, idle.path(), ad).tensor_frees;
+            assert_eq!(native.tensor_frees, none, "{optimizer} {ad:?}: a step ran as tensor ops");
+            assert!(ops.tensor_frees > none, "{optimizer} {ad:?}: the frees do not tell the paths apart");
         }
     }
 }
