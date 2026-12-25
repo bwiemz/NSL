@@ -11,8 +11,41 @@ unsafe impl Send for ArgvPtr {}
 
 static ARGS: Mutex<(i32, ArgvPtr)> = Mutex::new((0, ArgvPtr(std::ptr::null())));
 
+/// Whether this code is part of the program itself, not of a shared library
+/// loaded into it.
+#[cfg(target_os = "linux")]
+fn in_the_program() -> bool {
+    let object_of = |address: *const libc::c_void| {
+        // SAFETY: `Dl_info` is plain data, and `dladdr` only fills it in.
+        unsafe {
+            let mut info: libc::Dl_info = std::mem::zeroed();
+            (libc::dladdr(address, &mut info) != 0).then_some(info.dli_fbase)
+        }
+    };
+    // SAFETY: reads the auxiliary vector. The program's headers are part of it.
+    let program = object_of(unsafe { libc::getauxval(libc::AT_PHDR) } as *const libc::c_void);
+    // A function of this crate's own: no symbol of the program can stand in for it.
+    program.is_some() && program == object_of(in_the_program as *const libc::c_void)
+}
+
+/// Elsewhere the two are not told apart yet, and a shared library built from a
+/// script exports a `main` its host may call (`/EXPORT:main` on Windows). So
+/// nothing that a library must not do is done there.
+#[cfg(not(target_os = "linux"))]
+fn in_the_program() -> bool {
+    false
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_args_init(argc: i32, argv: i64) {
+    // How the allocator and the kernel threads behave is for a program to
+    // decide. A shared library built from a script has a `main` too, which its
+    // host may call.
+    if in_the_program() {
+        crate::memory::keep_freed_memory();
+        crate::par::keep_workers();
+    }
+
     let mut args = ARGS.lock().unwrap();
     *args = (argc, ArgvPtr(argv as *const *const c_char));
 
@@ -616,4 +649,14 @@ pub extern "C" fn nsl_args() -> i64 {
         nsl_list_push(list, copy as i64);
     }
     list
+}
+
+#[cfg(test)]
+mod program_tests {
+    /// A test binary is a program. Outside Linux the answer has to be no even
+    /// so: see `in_the_program`.
+    #[test]
+    fn only_linux_says_this_is_the_program() {
+        assert_eq!(super::in_the_program(), cfg!(target_os = "linux"));
+    }
 }
