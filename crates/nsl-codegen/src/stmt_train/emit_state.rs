@@ -13,7 +13,7 @@
 //! micro-batch produces: its gradient list, its loss, its `should_step`
 //! flag, and the CSLA window's pending save.
 //!
-//! Every field is a `Value` or a `Variable`, so the struct is `Copy`. An
+//! Every field is a `Value`, a `Variable` or a flag, so the struct is `Copy`. An
 //! emitter destructures it the way it destructured its `Inputs`, and its
 //! body, and so the CLIF it emits, does not change. The CLIF snapshots are
 //! the proof, as for every earlier step.
@@ -50,6 +50,10 @@ pub(crate) struct EmitState {
     pub(crate) moment_fill_latch: Option<Value>,
 
     // ── Accumulation and the CSLA window ─────────────────────────────────
+    /// Whether the source-AD hook accumulates the block's gradients: a
+    /// deferred window whose step body was extracted. The driver clears it
+    /// for a block that falls back to the tape.
+    pub(crate) source_ad_hook: bool,
     /// The gradient accumulation buffers, when `grad_accumulation_steps > 1`.
     pub(crate) accum_list: Option<Value>,
     /// The CSLA window's `(saves_outer, dicts)` lists.

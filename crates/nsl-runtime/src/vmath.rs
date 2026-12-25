@@ -9,10 +9,18 @@
 //! the body of a vector loop or in its tail, with SSE2, AVX2 or AVX-512.
 //!
 //! Every f32 `exp` and `tanh` of a tensor op goes through here, forward,
-//! backward and fused, so that those paths agree to the bit. f64 stays on libm.
+//! backward and fused, so that those paths agree to the bit. f64 stays on libm,
+//! through [`exp_f64`] where a value may underflow.
+//!
+//! Neither `exp` lets a result underflow to zero in the hardware. Underflowing,
+//! like computing a denormal, takes a microcoded assist of some hundred cycles,
+//! and a causal mask's -1e9 does it for half the scores of every attention row.
+//! The backward of f32 `log_softmax` is the exception: see
+//! [`exp_f32_underflowing`].
 
 use std::mem::MaybeUninit;
 
+use crate::elementwise::Float;
 use crate::par::{self, Shared};
 
 // === The functions ===
@@ -30,9 +38,30 @@ const ROUNDER: f32 = 12_582_912.0;
 const EXP_MAX: f32 = 89.0;
 const EXP_MIN: f32 = -104.0;
 
+/// The largest input whose `exp` is zero: the first f32 below -150 ln 2, where
+/// e^x is half the smallest denormal.
+const EXP_ZERO: f32 = f32::from_bits(0xc2cf_f1b5);
+
+/// The same for f64: the first f64 below -1075 ln 2.
+const EXP_ZERO_F64: f64 = f64::from_bits(0xc087_4910_d52d_3052);
+
 /// e^x, within 1 ulp of the exact value over all of f32.
 #[inline(always)]
 pub(crate) fn exp_f32(x: f32) -> f32 {
+    exp_f32_with::<true>(x)
+}
+
+/// [`exp_f32`] with a zero result left to underflow in the hardware, for the
+/// one loop that has to compile as it did: f32 `log_softmax`'s backward. Which
+/// NaN its sum of the gradients keeps is the compiler's choice, and with a
+/// compare in the `exp` beside it the AVX2 copy kept another one.
+#[inline(always)]
+pub(crate) fn exp_f32_underflowing(x: f32) -> f32 {
+    exp_f32_with::<false>(x)
+}
+
+#[inline(always)]
+fn exp_f32_with<const EXACT_ZERO: bool>(x: f32) -> f32 {
     // A NaN stays one here and is dealt with at the end.
     let c = x.clamp(EXP_MIN, EXP_MAX);
     // e^c = 2^k * e^r, with k the nearest integer to c / ln 2.
@@ -52,8 +81,19 @@ pub(crate) fn exp_f32(x: f32) -> f32 {
     // holds, and the product is what overflows or becomes denormal.
     let half = k >> 1;
     let two_to = |e: i32| f32::from_bits((e.wrapping_add(127) as u32) << 23);
-    let value = y * two_to(half) * two_to(k.wrapping_sub(half));
+    // Where the result is zero it is multiplied by zero: exact, where the
+    // power of two would underflow.
+    let rest = if EXACT_ZERO && x <= EXP_ZERO { 0.0 } else { two_to(k.wrapping_sub(half)) };
+    let value = y * two_to(half) * rest;
     if x.is_nan() { x } else { value }
+}
+
+/// libm's `exp`, asked for the exact zero of -inf wherever the result would be
+/// zero. (The choice is of the argument: the compiler may move an `exp` out of
+/// a branch, and would then underflow before choosing.)
+#[inline(always)]
+pub(crate) fn exp_f64(x: f64) -> f64 {
+    if x <= EXP_ZERO_F64 { f64::NEG_INFINITY } else { x }.exp()
 }
 
 /// Below this `tanh` is a polynomial, above it a formula in `exp`.
@@ -274,6 +314,21 @@ pub(crate) fn fill<T>(dst: &mut [MaybeUninit<T>], value: impl Fn(usize) -> T) ->
     unsafe { &mut *(dst as *mut [MaybeUninit<T>] as *mut [T]) }
 }
 
+/// [`fill`] with `value` of each element of `x`, which is at least as long as
+/// `dst`. A loop over the pair runs in vector registers to the end of a short
+/// slice; `fill` indexing `x` compiled to one that left the last 64 elements or
+/// fewer to scalar code, which is all of a 64-score attention row.
+#[inline(always)]
+pub(crate) fn fill_from<'d, T: Copy>(dst: &'d mut [MaybeUninit<T>], x: &[T], value: impl Fn(T) -> T) -> &'d mut [T] {
+    let x = &x[..dst.len()];
+    for (d, &x) in dst.iter_mut().zip(x) {
+        d.write(value(x));
+    }
+    // SAFETY: `x` is as long as `dst`, so every element was just written, and
+    // `MaybeUninit<T>` has the layout of `T`.
+    unsafe { &mut *(dst as *mut [MaybeUninit<T>] as *mut [T]) }
+}
+
 /// An op on one slice of a tensor along an axis, its elements side by side.
 pub(crate) trait SliceOp<T, const N: usize>: Copy + Send + Sync {
     /// Fills `dst` from the operands' slices, all of `dst`'s length, and hands
@@ -440,7 +495,7 @@ pub(crate) fn softmax_f32<'d>(x: &[f32], out: &'d mut [MaybeUninit<f32>]) -> &'d
     let x = &x[..out.len()];
     let max = max_f32(x);
     // Shifted by the maximum, so that no exp overflows.
-    let out = fill(out, |i| exp_f32(x[i] - max));
+    let out = fill_from(out, x, |v| exp_f32(v - max));
     let sum = sum_f32(out, |e| e);
     for v in out.iter_mut() {
         *v /= sum;
@@ -467,7 +522,13 @@ impl SliceOp<f64, 1> for LogSoftmax {
     fn apply<'d>(self, _: usize, [x]: [&[f64]; 1], out: &'d mut [MaybeUninit<f64>]) -> &'d mut [f64] {
         let x = &x[..out.len()];
         let max = x.iter().fold(f64::NEG_INFINITY, |m, &v| if v > m { v } else { m });
-        let sum = x.iter().fold(0.0, |sum, &v| sum + (v - max).exp());
+        // The NaN of a score and that of inf - inf differ, and left to the
+        // compiler which one the sum keeps changes with the code around it.
+        // It is written out as the release build had it: the last of the
+        // whole groups of four, the first after them.
+        let (fours, rest) = x.split_at(x.len() & !3);
+        let sum = fours.iter().fold(0.0, |sum: f64, &v| exp_f64(v - max).plus(sum));
+        let sum = rest.iter().fold(sum, |sum, &v| sum.plus(exp_f64(v - max)));
         let log_sum = sum.ln() + max;
         fill(out, |i| x[i] - log_sum)
     }
@@ -489,7 +550,7 @@ impl SliceOp<f64, 1> for Softmax {
     fn apply<'d>(self, _: usize, [x]: [&[f64]; 1], out: &'d mut [MaybeUninit<f64>]) -> &'d mut [f64] {
         let x = &x[..out.len()];
         let max = x.iter().fold(f64::NEG_INFINITY, |m, &v| if v > m { v } else { m });
-        let out = fill(out, |i| (x[i] - max).exp());
+        let out = fill(out, |i| exp_f64(x[i] - max));
         let sum = out.iter().fold(0.0, |sum, &e| sum + e);
         for v in out.iter_mut() {
             *v /= sum;
@@ -611,6 +672,9 @@ mod tests {
         for x in [f32::NEG_INFINITY, -f32::MAX, -1e10, -104.0, -103.98] {
             assert_eq!(exp_f32(x).to_bits(), 0, "exp({x:e})");
         }
+        // The bound is the last input with a zero.
+        assert_eq!(exp_f32(EXP_ZERO).to_bits(), 0);
+        assert_eq!(exp_f32(f32::from_bits(EXP_ZERO.to_bits() - 1)).to_bits(), 1);
         for x in [f32::INFINITY, f32::MAX, 1e10, 89.0, 88.722_84] {
             assert_eq!(exp_f32(x), f32::INFINITY, "exp({x:e})");
         }
@@ -665,13 +729,13 @@ mod tests {
     }
 
     /// One slice, computed with the given instructions.
-    struct OneSlice<'a, Op> {
-        x: &'a [f32],
-        out: &'a mut [MaybeUninit<f32>],
+    struct OneSlice<'a, T, Op> {
+        x: &'a [T],
+        out: &'a mut [MaybeUninit<T>],
         op: Op,
     }
 
-    impl<Op: SliceOp<f32, 1>> Vectorised for OneSlice<'_, Op> {
+    impl<T: Copy, Op: SliceOp<T, 1>> Vectorised for OneSlice<'_, T, Op> {
         #[inline(always)]
         fn run(self) {
             self.op.apply(0, [self.x], self.out);
@@ -748,6 +812,89 @@ mod tests {
             check(&x, [outer, len, inner], "softmax", Softmax);
             check(&x, [outer, len, inner], "log_softmax", LogSoftmax);
         }
+    }
+
+    /// Whether running `f` underflowed, by the CPU's sticky flag. That is what
+    /// takes the assist.
+    #[cfg(target_arch = "x86_64")]
+    fn underflows(f: impl FnOnce()) -> bool {
+        use std::arch::asm;
+        let (mut before, mut after) = (0_u32, 0_u32);
+        // SAFETY: MXCSR is stored to and loaded from a local u32. Only its
+        // exception flags, the low six bits, are cleared.
+        unsafe {
+            asm!("stmxcsr [{}]", in(reg) &mut before, options(nostack));
+            let clear = before & !0x3f;
+            asm!("ldmxcsr [{}]", in(reg) &clear, options(nostack));
+        }
+        f();
+        // SAFETY: as above.
+        unsafe { asm!("stmxcsr [{}]", in(reg) &mut after, options(nostack)) };
+        after & 0x10 != 0
+    }
+
+    /// An exp whose result is zero computes it without underflowing, on every
+    /// instruction set, and so do softmax and log_softmax of masked scores.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn an_exp_of_zero_underflows_nowhere() {
+        use std::hint::black_box;
+        // The flag is seen when there is something to see: e^-100 is denormal.
+        assert!(underflows(|| {
+            black_box(exp_f32(black_box(-100.0)));
+        }));
+        for isa in Isa::supported() {
+            for x in [EXP_ZERO, -104.0, -1e9, -f32::MAX, f32::NEG_INFINITY] {
+                let xs = [x; 35];
+                let mut out = [MaybeUninit::new(1.0_f32); 35];
+                let op = |[x]: [f32; 1]| exp_f32(x);
+                assert!(!underflows(|| {
+                    // SAFETY: the CPU has every ISA of `supported`.
+                    unsafe { run_on(isa, Map { src: [black_box(&xs[..])], dst: &mut out, op }) };
+                    black_box(&out);
+                }), "{isa:?} exp({x:e})");
+                // SAFETY: initialised above.
+                assert!(out.iter().all(|v| unsafe { v.assume_init() }.to_bits() == 0), "{isa:?} exp({x:e})");
+            }
+            // A causal mask's row of scores.
+            let row: Vec<f32> = (0..64).map(|i| if i < 20 { i as f32 / 10.0 } else { -1e9 }).collect();
+            assert!(!underflows(|| {
+                black_box(slice_bits(isa, black_box(&row), Softmax));
+                black_box(slice_bits(isa, black_box(&row), LogSoftmax));
+            }), "{isa:?} f32");
+            let row: Vec<f64> = row.iter().map(|&v| f64::from(v)).collect();
+            assert!(!underflows(|| {
+                let mut out = vec![MaybeUninit::new(0.0_f64); row.len()];
+                // SAFETY: the CPU has every ISA of `supported`.
+                unsafe {
+                    run_on(isa, OneSlice { x: black_box(&row), out: &mut out, op: Softmax });
+                    black_box(&out);
+                    run_on(isa, OneSlice { x: black_box(&row), out: &mut out, op: LogSoftmax });
+                    black_box(&out);
+                }
+            }), "{isa:?} f64");
+        }
+        for x in [EXP_ZERO_F64, -1e9, f64::MIN, f64::NEG_INFINITY] {
+            assert!(!underflows(|| {
+                black_box(exp_f64(black_box(x)));
+            }), "exp_f64({x:e})");
+        }
+    }
+
+    /// `exp_f64` is libm's `exp`, around its bound and everywhere else.
+    #[test]
+    fn exp_f64_has_the_bits_of_libm() {
+        let at = EXP_ZERO_F64.to_bits();
+        let near = (at - 4096..at + 4096).map(f64::from_bits);
+        let spread = (0..=u64::MAX).step_by(18_446_744_073_709).map(f64::from_bits);
+        let edges = [0.0, -0.0, 1.0, -708.4, -745.0, -746.0, -1e9, 709.8, 1e9, f64::MIN, f64::MAX];
+        let special = [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -f64::NAN, f64::from_bits(1)];
+        for x in near.chain(spread).chain(edges).chain(special) {
+            let want = std::hint::black_box(x).exp();
+            assert_eq!(exp_f64(x).to_bits(), want.to_bits(), "exp({x:e})");
+        }
+        // The bound is the last input with a zero.
+        assert_eq!(exp_f64(f64::from_bits(at - 1)).to_bits(), 1);
     }
 
     #[test]

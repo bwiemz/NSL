@@ -727,44 +727,45 @@ function <main>(i32, i64) -> i32 <callconv> {
     sig387 = (i64) <callconv>
     sig388 = (i64) <callconv>
     sig389 = (i8) <callconv>
-    sig390 = (f64, i64) -> f64 <callconv>
+    sig390 = (i64, i64) <callconv>
     sig391 = (f64, i64) -> f64 <callconv>
-    sig392 = (i64) <callconv>
-    sig393 = (i64, i64, i64, i64, f64, f64, f64, f64, f64, f64, f64, f64, f64, i64, i64, f64) <callconv>
-    sig394 = (i64) <callconv>
+    sig392 = (f64, i64) -> f64 <callconv>
+    sig393 = (i64) <callconv>
+    sig394 = (i64, i64, i64, i64, f64, f64, f64, f64, f64, f64, f64, f64, f64, i64, i64, f64) <callconv>
     sig395 = (i64) <callconv>
     sig396 = (i64) <callconv>
     sig397 = (i64) <callconv>
-    sig398 = () <callconv>
-    sig399 = (i8) <callconv>
-    sig400 = () <callconv>
-    sig401 = (i64) <callconv>
+    sig398 = (i64) <callconv>
+    sig399 = () <callconv>
+    sig400 = (i8) <callconv>
+    sig401 = () <callconv>
     sig402 = (i64) <callconv>
     sig403 = (i64) <callconv>
-    sig404 = (i64, i64) -> i64 <callconv>
-    sig405 = (i64, f64) <callconv>
-    sig406 = (f64, i64) -> f64 <callconv>
+    sig404 = (i64) <callconv>
+    sig405 = (i64, i64) -> i64 <callconv>
+    sig406 = (i64, f64) <callconv>
     sig407 = (f64, i64) -> f64 <callconv>
-    sig408 = (i64) <callconv>
-    sig409 = (i64, i64, i64, i64, f64, f64, f64, f64, f64, f64, f64, f64, f64, i64, i64, f64) <callconv>
-    sig410 = (i64) <callconv>
+    sig408 = (f64, i64) -> f64 <callconv>
+    sig409 = (i64) <callconv>
+    sig410 = (i64, i64, i64, i64, f64, f64, f64, f64, f64, f64, f64, f64, f64, i64, i64, f64) <callconv>
     sig411 = (i64) <callconv>
-    sig412 = (i64, i64) -> i64 <callconv>
-    sig413 = (i64) <callconv>
-    sig414 = (i64, i64) -> i64 <callconv>
-    sig415 = (i64) <callconv>
+    sig412 = (i64) <callconv>
+    sig413 = (i64, i64) -> i64 <callconv>
+    sig414 = (i64) <callconv>
+    sig415 = (i64, i64) -> i64 <callconv>
     sig416 = (i64) <callconv>
     sig417 = (i64) <callconv>
     sig418 = (i64) <callconv>
-    sig419 = (i64, i64) -> i64 <callconv>
-    sig420 = (i64) <callconv>
+    sig419 = (i64) <callconv>
+    sig420 = (i64, i64) -> i64 <callconv>
     sig421 = (i64) <callconv>
-    sig422 = (i64) -> i64 <callconv>
-    sig423 = (i64) <callconv>
+    sig422 = (i64) <callconv>
+    sig423 = (i64) -> i64 <callconv>
     sig424 = (i64) <callconv>
     sig425 = (i64) <callconv>
     sig426 = (i64) <callconv>
     sig427 = (i64) <callconv>
+    sig428 = (i64) <callconv>
     fn0 = nsl_args_init sig0
     fn1 = nsl_set_exec_fingerprint sig1
     fn2 = nsl_set_matmul_config sig2
@@ -1155,44 +1156,45 @@ function <main>(i32, i64) -> i32 <callconv> {
     fn387 = nsl_tensor_free sig387
     fn388 = nsl_tensor_free sig388
     fn389 = nsl_set_training_mode sig389
-    fn390 = nsl_bias_correction_inv sig390
+    fn390 = nsl_train_fold_tied_grads sig390
     fn391 = nsl_bias_correction_inv sig391
-    fn392 = nsl_accum_materialize sig392
-    fn393 = nsl_fase_fused_adamw_step_multi_keep_mp sig393
-    fn394 = nsl_accum_mark_fresh sig394
-    fn395 = nsl_tensor_print sig395
-    fn396 = nsl_tensor_free sig396
-    fn397 = nsl_dict_free_tensor_values sig397
-    fn398 = nsl_gpu_set_persistent_pool sig398
-    fn399 = nsl_gpu_set_alloc_surface sig399
-    fn400 = nsl_gpu_drain_cache sig400
-    fn401 = nsl_debug_gpu_mem sig401
-    fn402 = nsl_debug_gpu_alloc_summary sig402
-    fn403 = nsl_accum_materialize sig403
-    fn404 = nsl_list_get sig404
-    fn405 = nsl_tensor_mul_scalar_inplace sig405
-    fn406 = nsl_bias_correction_inv sig406
+    fn392 = nsl_bias_correction_inv sig392
+    fn393 = nsl_accum_materialize sig393
+    fn394 = nsl_fase_fused_adamw_step_multi_keep_mp sig394
+    fn395 = nsl_accum_mark_fresh sig395
+    fn396 = nsl_tensor_print sig396
+    fn397 = nsl_tensor_free sig397
+    fn398 = nsl_dict_free_tensor_values sig398
+    fn399 = nsl_gpu_set_persistent_pool sig399
+    fn400 = nsl_gpu_set_alloc_surface sig400
+    fn401 = nsl_gpu_drain_cache sig401
+    fn402 = nsl_debug_gpu_mem sig402
+    fn403 = nsl_debug_gpu_alloc_summary sig403
+    fn404 = nsl_accum_materialize sig404
+    fn405 = nsl_list_get sig405
+    fn406 = nsl_tensor_mul_scalar_inplace sig406
     fn407 = nsl_bias_correction_inv sig407
-    fn408 = nsl_accum_materialize sig408
-    fn409 = nsl_fase_fused_adamw_step_multi_keep_mp sig409
-    fn410 = nsl_accum_mark_fresh sig410
-    fn411 = nsl_list_free sig411
-    fn412 = nsl_list_get sig412
-    fn413 = nsl_tensor_free sig413
-    fn414 = nsl_list_get sig414
-    fn415 = nsl_tensor_free sig415
-    fn416 = nsl_list_free sig416
+    fn408 = nsl_bias_correction_inv sig408
+    fn409 = nsl_accum_materialize sig409
+    fn410 = nsl_fase_fused_adamw_step_multi_keep_mp sig410
+    fn411 = nsl_accum_mark_fresh sig411
+    fn412 = nsl_list_free sig412
+    fn413 = nsl_list_get sig413
+    fn414 = nsl_tensor_free sig414
+    fn415 = nsl_list_get sig415
+    fn416 = nsl_tensor_free sig416
     fn417 = nsl_list_free sig417
-    fn418 = nsl_accum_forget sig418
-    fn419 = nsl_list_get sig419
-    fn420 = nsl_tensor_free sig420
-    fn421 = nsl_list_free sig421
-    fn422 = nsl_tensor_sum sig422
-    fn423 = nsl_tensor_print sig423
-    fn424 = nsl_tensor_free sig424
-    fn425 = nsl_dataloader_stop sig425
-    fn426 = nsl_dataloader_free sig426
-    fn427 = nsl_tensor_free_if_valid sig427
+    fn418 = nsl_list_free sig418
+    fn419 = nsl_accum_forget sig419
+    fn420 = nsl_list_get sig420
+    fn421 = nsl_tensor_free sig421
+    fn422 = nsl_list_free sig422
+    fn423 = nsl_tensor_sum sig423
+    fn424 = nsl_tensor_print sig424
+    fn425 = nsl_tensor_free sig425
+    fn426 = nsl_dataloader_stop sig426
+    fn427 = nsl_dataloader_free sig427
+    fn428 = nsl_tensor_free_if_valid sig428
 
 block0(v0: i32, v1: i64):
     call fn0(v0, v1)
@@ -1208,33 +1210,33 @@ block0(v0: i32, v1: i64):
     v11 = iconst.i64 1
     v12 = call fn2(v5, v6, v7, v8, v9, v10, v11)  ; v5 = 0, v6 = 0, v7 = 0x1.0000000000000p9, v8 = 1, v9 = 0, v10 = 64, v11 = 1
     v13 = call fn3()
-    v872 -> v13
-    v886 -> v13
+    v873 -> v13
     v887 -> v13
-    v960 -> v13
+    v888 -> v13
     v961 -> v13
     v962 -> v13
     v963 -> v13
     v964 -> v13
-    v145 -> v872
+    v965 -> v13
+    v145 -> v873
     v144 -> v145
-    v873 -> v145
+    v874 -> v145
     v14 = iconst.i64 128
     v15 = f64const 0.0
     v16 = f64const 0x1.0000000000000p0
     v17 = fcvt_from_sint.f64 v14  ; v14 = 128
     v18 = call fn4(v15, v17, v16)  ; v15 = 0.0, v16 = 0x1.0000000000000p0
-    v874 -> v18
-    v888 -> v18
+    v875 -> v18
     v889 -> v18
-    v971 -> v18
+    v890 -> v18
     v972 -> v18
     v973 -> v18
     v974 -> v18
     v975 -> v18
-    v147 -> v874
+    v976 -> v18
+    v147 -> v875
     v146 -> v147
-    v875 -> v147
+    v876 -> v147
     v19 = symbol_value.i64 gv1
     v20 = iconst.i64 61
     v21 = iconst.i64 0
@@ -1244,12 +1246,12 @@ block0(v0: i32, v1: i64):
     v24 = iconst.i64 0
     v25 = iconst.i64 0
     v26 = call fn8(v23, v25, v19, v20)  ; v25 = 0, v20 = 61
-    v870 -> v26
-    v884 -> v26
+    v871 -> v26
     v885 -> v26
-    v143 -> v870
+    v886 -> v26
+    v143 -> v871
     v142 -> v143
-    v871 -> v143
+    v872 -> v143
     call fn9(v26)
     v27 = iconst.i64 0
     call fn10()
@@ -1335,14 +1337,14 @@ block3:
     call fn32(v29)
     v85 = iconst.i64 0
     v86 = f64const 0x1.0624dd2f1a9fcp-9
-    v876 -> v86
-    v890 -> v86
-    v911 -> v86
-    v827 -> v876
-    v826 -> v827
-    v877 -> v827
+    v877 -> v86
+    v891 -> v86
+    v912 -> v86
+    v828 -> v877
+    v827 -> v828
+    v878 -> v828
     v87 = iconst.i64 0
-    v883 -> v87
+    v884 -> v87
     v88 = symbol_value.i64 gv2
     v89 = iconst.i64 164
     v90 = call fn33(v88, v89)  ; v89 = 164
@@ -1373,10 +1375,10 @@ block6:
     v104 = iconst.i64 1
     jump block7(v103, v87)  ; v103 = 0, v87 = 0
 
-block7(v105: i64, v869: i64):
-    v878 -> v105
-    v879 -> v878
-    v880 -> v878
+block7(v105: i64, v870: i64):
+    v879 -> v105
+    v880 -> v879
+    v881 -> v879
     v106 = icmp slt v105, v104  ; v104 = 1
     brif v106, block8, block10
 
@@ -1385,14 +1387,14 @@ block8:
     v108 = iconst.i64 0
     call fn40(v26)
     v109 = iconst.i64 0
-    jump block12(v869)
+    jump block12(v870)
 
 block12(v137: i64):
     v136 -> v137
-    v855 -> v137
+    v856 -> v137
     v110 = call fn41(v26)
     v141 -> v110
-    v861 -> v110
+    v862 -> v110
     v111 = iconst.i64 0
     v112 = icmp eq v110, v111  ; v111 = 0
     brif v112, block11, block13
@@ -1471,7 +1473,7 @@ block16:
     call fn58(v174)  ; v174 = 1
     v175 = iconst.i64 0
     v176 = symbol_value.i64 gv7
-    v177 = call fn59(v141, v176)
+    v177 = call fn59(v110, v176)
     v178 = call fn60(v177)
     v179 = iconst.i64 0
     v180 = call fn61(v178, v179)  ; v179 = 0
@@ -1571,7 +1573,7 @@ block16:
     v260 = iconst.i64 0
     v261 = call fn105(v249, v258)
     v262 = symbol_value.i64 gv8
-    v263 = call fn106(v141, v262)
+    v263 = call fn106(v110, v262)
     v264 = iconst.i64 0
     v265 = call fn107(v250, v264)  ; v264 = 0
     v266 = iconst.i64 1
@@ -2282,202 +2284,204 @@ block16:
     v823 = srem v821, v822  ; v822 = 2
     v824 = iconst.i64 0
     v825 = icmp eq v823, v824  ; v824 = 0
+    call fn390(v32, v91)
+    v826 = iconst.i64 0
     brif v825, block17, block18
 
 block17:
-    v828 = f64const 0.0
     v829 = f64const 0.0
-    v830 = f64const 0x1.47ae147ae147bp-7
-    v831 = iconst.i8 0
-    v832 = f64const 0x1.ccccccccccccdp-1
-    v833 = f64const 0x1.e666666666666p-1
-    v834 = f64const 0x1.5798ee2308c3ap-27
-    v835 = iconst.i64 1
-    v836 = iadd.i64 v136, v835  ; v835 = 1
-    v837 = iconst.i64 2
-    v838 = sdiv v836, v837  ; v837 = 2
-    v839 = f64const 0x1.ccccccccccccdp-1
-    v840 = f64const 0x1.e666666666666p-1
-    v841 = call fn390(v839, v838)  ; v839 = 0x1.ccccccccccccdp-1
-    v842 = call fn391(v840, v838)  ; v840 = 0x1.e666666666666p-1
-    call fn392(v91)
-    v843 = iconst.i64 0
+    v830 = f64const 0.0
+    v831 = f64const 0x1.47ae147ae147bp-7
+    v832 = iconst.i8 0
+    v833 = f64const 0x1.ccccccccccccdp-1
+    v834 = f64const 0x1.e666666666666p-1
+    v835 = f64const 0x1.5798ee2308c3ap-27
+    v836 = iconst.i64 1
+    v837 = iadd.i64 v136, v836  ; v836 = 1
+    v838 = iconst.i64 2
+    v839 = sdiv v837, v838  ; v838 = 2
+    v840 = f64const 0x1.ccccccccccccdp-1
+    v841 = f64const 0x1.e666666666666p-1
+    v842 = call fn391(v840, v839)  ; v840 = 0x1.ccccccccccccdp-1
+    v843 = call fn392(v841, v839)  ; v841 = 0x1.e666666666666p-1
+    call fn393(v91)
     v844 = iconst.i64 0
     v845 = iconst.i64 0
-    v846 = f64const 0x1.0000000000000p0
-    v847 = f64const 0x1.ccccccccccccdp-1
-    v848 = f64const 0x1.9999999999998p-4
-    v849 = f64const 0x1.e666666666666p-1
-    v850 = f64const 0x1.99999999999a0p-5
-    v851 = f64const 0x1.5798ee2308c3ap-27
-    v852 = f64const 0x1.47ae147ae147bp-7
-    call fn393(v32, v69, v70, v91, v827, v847, v848, v849, v850, v851, v852, v841, v842, v844, v845, v846)  ; v827 = 0x1.0624dd2f1a9fcp-9, v847 = 0x1.ccccccccccccdp-1, v848 = 0x1.9999999999998p-4, v849 = 0x1.e666666666666p-1, v850 = 0x1.99999999999a0p-5, v851 = 0x1.5798ee2308c3ap-27, v852 = 0x1.47ae147ae147bp-7, v844 = 0, v845 = 0, v846 = 0x1.0000000000000p0
-    v853 = iconst.i64 0
-    call fn394(v91)
+    v846 = iconst.i64 0
+    v847 = f64const 0x1.0000000000000p0
+    v848 = f64const 0x1.ccccccccccccdp-1
+    v849 = f64const 0x1.9999999999998p-4
+    v850 = f64const 0x1.e666666666666p-1
+    v851 = f64const 0x1.99999999999a0p-5
+    v852 = f64const 0x1.5798ee2308c3ap-27
+    v853 = f64const 0x1.47ae147ae147bp-7
+    call fn394(v32, v69, v70, v91, v828, v848, v849, v850, v851, v852, v853, v842, v843, v845, v846, v847)  ; v828 = 0x1.0624dd2f1a9fcp-9, v848 = 0x1.ccccccccccccdp-1, v849 = 0x1.9999999999998p-4, v850 = 0x1.e666666666666p-1, v851 = 0x1.99999999999a0p-5, v852 = 0x1.5798ee2308c3ap-27, v853 = 0x1.47ae147ae147bp-7, v845 = 0, v846 = 0, v847 = 0x1.0000000000000p0
     v854 = iconst.i64 0
+    call fn395(v91)
+    v855 = iconst.i64 0
     jump block18
 
 block18:
-    v856 = iconst.i64 1
-    v857 = iadd.i64 v137, v856  ; v856 = 1
-    call fn395(v281)
-    v858 = iconst.i64 0
+    v857 = iconst.i64 1
+    v858 = iadd.i64 v137, v857  ; v857 = 1
     call fn396(v281)
     v859 = iconst.i64 0
+    call fn397(v281)
     v860 = iconst.i64 0
-    call fn397(v110)
-    v862 = iconst.i64 0
+    v861 = iconst.i64 0
+    call fn398(v110)
     v863 = iconst.i64 0
-    call fn398()
     v864 = iconst.i64 0
-    call fn399(v29)
+    call fn399()
     v865 = iconst.i64 0
-    call fn400()
+    call fn400(v29)
     v866 = iconst.i64 0
-    call fn401(v857)
+    call fn401()
     v867 = iconst.i64 0
-    call fn402(v857)
+    call fn402(v858)
     v868 = iconst.i64 0
-    jump block12(v857)
+    call fn403(v858)
+    v869 = iconst.i64 0
+    jump block12(v858)
 
 block11:
     jump block9
 
 block9:
-    v881 = iconst.i64 1
-    v882 = iadd.i64 v105, v881  ; v881 = 1
-    jump block7(v882, v137)
+    v882 = iconst.i64 1
+    v883 = iadd.i64 v105, v882  ; v882 = 1
+    jump block7(v883, v137)
 
 block10:
-    v891 = iconst.i64 2
-    v892 = srem.i64 v869, v891  ; v891 = 2
-    v893 = iconst.i64 0
-    v894 = icmp sgt v892, v893  ; v893 = 0
-    brif v894, block19, block20
+    v892 = iconst.i64 2
+    v893 = srem.i64 v870, v892  ; v892 = 2
+    v894 = iconst.i64 0
+    v895 = icmp sgt v893, v894  ; v894 = 0
+    brif v895, block19, block20
 
 block19:
-    call fn403(v91)
-    v895 = iconst.i64 0
-    v896 = f64const 0x1.0000000000000p1
-    v897 = fcvt_from_sint.f64 v892
-    v898 = fdiv v896, v897  ; v896 = 0x1.0000000000000p1
-    v899 = iconst.i64 0
-    jump block21(v899)  ; v899 = 0
+    call fn404(v91)
+    v896 = iconst.i64 0
+    v897 = f64const 0x1.0000000000000p1
+    v898 = fcvt_from_sint.f64 v893
+    v899 = fdiv v897, v898  ; v897 = 0x1.0000000000000p1
+    v900 = iconst.i64 0
+    jump block21(v900)  ; v900 = 0
 
-block21(v900: i64):
-    v901 = icmp slt v900, v68  ; v68 = 8
-    brif v901, block22, block23
+block21(v901: i64):
+    v902 = icmp slt v901, v68  ; v68 = 8
+    brif v902, block22, block23
 
 block22:
-    v902 = call fn404(v91, v900)
-    call fn405(v902, v898)
-    v903 = iconst.i64 0
-    v904 = iconst.i64 1
-    v905 = iadd.i64 v900, v904  ; v904 = 1
-    jump block21(v905)
+    v903 = call fn405(v91, v901)
+    call fn406(v903, v899)
+    v904 = iconst.i64 0
+    v905 = iconst.i64 1
+    v906 = iadd.i64 v901, v905  ; v905 = 1
+    jump block21(v906)
 
 block23:
-    v906 = isub.i64 v869, v892
-    v907 = iconst.i64 1
-    v908 = iadd v906, v907  ; v907 = 1
-    v909 = iconst.i8 1
-    v910 = iconst.i64 0
-    brif v909, block24, block25  ; v909 = 1
+    v907 = isub.i64 v870, v893
+    v908 = iconst.i64 1
+    v909 = iadd v907, v908  ; v908 = 1
+    v910 = iconst.i8 1
+    v911 = iconst.i64 0
+    brif v910, block24, block25  ; v910 = 1
 
 block24:
-    v912 = f64const 0.0
     v913 = f64const 0.0
-    v914 = f64const 0x1.47ae147ae147bp-7
-    v915 = iconst.i8 0
-    v916 = f64const 0x1.ccccccccccccdp-1
-    v917 = f64const 0x1.e666666666666p-1
-    v918 = f64const 0x1.5798ee2308c3ap-27
-    v919 = iconst.i64 1
-    v920 = iadd.i64 v908, v919  ; v919 = 1
-    v921 = iconst.i64 2
-    v922 = sdiv v920, v921  ; v921 = 2
-    v923 = f64const 0x1.ccccccccccccdp-1
-    v924 = f64const 0x1.e666666666666p-1
-    v925 = call fn406(v923, v922)  ; v923 = 0x1.ccccccccccccdp-1
-    v926 = call fn407(v924, v922)  ; v924 = 0x1.e666666666666p-1
-    call fn408(v91)
-    v927 = iconst.i64 0
+    v914 = f64const 0.0
+    v915 = f64const 0x1.47ae147ae147bp-7
+    v916 = iconst.i8 0
+    v917 = f64const 0x1.ccccccccccccdp-1
+    v918 = f64const 0x1.e666666666666p-1
+    v919 = f64const 0x1.5798ee2308c3ap-27
+    v920 = iconst.i64 1
+    v921 = iadd.i64 v909, v920  ; v920 = 1
+    v922 = iconst.i64 2
+    v923 = sdiv v921, v922  ; v922 = 2
+    v924 = f64const 0x1.ccccccccccccdp-1
+    v925 = f64const 0x1.e666666666666p-1
+    v926 = call fn407(v924, v923)  ; v924 = 0x1.ccccccccccccdp-1
+    v927 = call fn408(v925, v923)  ; v925 = 0x1.e666666666666p-1
+    call fn409(v91)
     v928 = iconst.i64 0
     v929 = iconst.i64 0
-    v930 = f64const 0x1.0000000000000p0
-    v931 = f64const 0x1.ccccccccccccdp-1
-    v932 = f64const 0x1.9999999999998p-4
-    v933 = f64const 0x1.e666666666666p-1
-    v934 = f64const 0x1.99999999999a0p-5
-    v935 = f64const 0x1.5798ee2308c3ap-27
-    v936 = f64const 0x1.47ae147ae147bp-7
-    call fn409(v32, v69, v70, v91, v86, v931, v932, v933, v934, v935, v936, v925, v926, v928, v929, v930)  ; v86 = 0x1.0624dd2f1a9fcp-9, v931 = 0x1.ccccccccccccdp-1, v932 = 0x1.9999999999998p-4, v933 = 0x1.e666666666666p-1, v934 = 0x1.99999999999a0p-5, v935 = 0x1.5798ee2308c3ap-27, v936 = 0x1.47ae147ae147bp-7, v928 = 0, v929 = 0, v930 = 0x1.0000000000000p0
-    v937 = iconst.i64 0
-    call fn410(v91)
+    v930 = iconst.i64 0
+    v931 = f64const 0x1.0000000000000p0
+    v932 = f64const 0x1.ccccccccccccdp-1
+    v933 = f64const 0x1.9999999999998p-4
+    v934 = f64const 0x1.e666666666666p-1
+    v935 = f64const 0x1.99999999999a0p-5
+    v936 = f64const 0x1.5798ee2308c3ap-27
+    v937 = f64const 0x1.47ae147ae147bp-7
+    call fn410(v32, v69, v70, v91, v86, v932, v933, v934, v935, v936, v937, v926, v927, v929, v930, v931)  ; v86 = 0x1.0624dd2f1a9fcp-9, v932 = 0x1.ccccccccccccdp-1, v933 = 0x1.9999999999998p-4, v934 = 0x1.e666666666666p-1, v935 = 0x1.99999999999a0p-5, v936 = 0x1.5798ee2308c3ap-27, v937 = 0x1.47ae147ae147bp-7, v929 = 0, v930 = 0, v931 = 0x1.0000000000000p0
     v938 = iconst.i64 0
+    call fn411(v91)
+    v939 = iconst.i64 0
     jump block25
 
 block25:
     jump block20
 
 block20:
-    call fn411(v32)
-    v939 = iconst.i64 0
+    call fn412(v32)
     v940 = iconst.i64 0
-    jump block26(v940)  ; v940 = 0
+    v941 = iconst.i64 0
+    jump block26(v941)  ; v941 = 0
 
-block26(v941: i64):
-    v942 = icmp slt v941, v68  ; v68 = 8
-    brif v942, block27, block28
+block26(v942: i64):
+    v943 = icmp slt v942, v68  ; v68 = 8
+    brif v943, block27, block28
 
 block27:
-    v943 = call fn412(v69, v941)
-    call fn413(v943)
-    v944 = iconst.i64 0
-    v945 = call fn414(v70, v941)
-    call fn415(v945)
-    v946 = iconst.i64 0
-    v947 = iconst.i64 1
-    v948 = iadd.i64 v941, v947  ; v947 = 1
-    jump block26(v948)
+    v944 = call fn413(v69, v942)
+    call fn414(v944)
+    v945 = iconst.i64 0
+    v946 = call fn415(v70, v942)
+    call fn416(v946)
+    v947 = iconst.i64 0
+    v948 = iconst.i64 1
+    v949 = iadd.i64 v942, v948  ; v948 = 1
+    jump block26(v949)
 
 block28:
-    call fn416(v69)
-    v949 = iconst.i64 0
-    call fn417(v70)
+    call fn417(v69)
     v950 = iconst.i64 0
-    call fn418(v91)
+    call fn418(v70)
     v951 = iconst.i64 0
+    call fn419(v91)
     v952 = iconst.i64 0
-    jump block29(v952)  ; v952 = 0
+    v953 = iconst.i64 0
+    jump block29(v953)  ; v953 = 0
 
-block29(v953: i64):
-    v954 = icmp slt v953, v68  ; v68 = 8
-    brif v954, block30, block31
+block29(v954: i64):
+    v955 = icmp slt v954, v68  ; v68 = 8
+    brif v955, block30, block31
 
 block30:
-    v955 = call fn419(v91, v953)
-    call fn420(v955)
-    v956 = iconst.i64 0
-    v957 = iconst.i64 1
-    v958 = iadd.i64 v953, v957  ; v957 = 1
-    jump block29(v958)
+    v956 = call fn420(v91, v954)
+    call fn421(v956)
+    v957 = iconst.i64 0
+    v958 = iconst.i64 1
+    v959 = iadd.i64 v954, v958  ; v958 = 1
+    jump block29(v959)
 
 block31:
-    call fn421(v91)
-    v959 = iconst.i64 0
-    v965 = load.i64 notrap aligned v13+24
-    v966 = call fn422(v965)
-    call fn423(v966)
-    v967 = iconst.i64 0
-    call fn424(v966)
+    call fn422(v91)
+    v960 = iconst.i64 0
+    v966 = load.i64 notrap aligned v13+24
+    v967 = call fn423(v966)
+    call fn424(v967)
     v968 = iconst.i64 0
-    call fn425(v26)
+    call fn425(v967)
     v969 = iconst.i64 0
     call fn426(v26)
     v970 = iconst.i64 0
-    call fn427(v18)
-    v976 = iconst.i64 0
-    v977 = iconst.i32 0
-    return v977  ; v977 = 0
+    call fn427(v26)
+    v971 = iconst.i64 0
+    call fn428(v18)
+    v977 = iconst.i64 0
+    v978 = iconst.i32 0
+    return v978  ; v978 = 0
 }

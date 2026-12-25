@@ -32,6 +32,7 @@ use crate::tensor::{
 };
 
 use super::activity::{out_key, tensor_key, Plan};
+use super::kernels::{AddRows, LayerNormBackward};
 use super::grad_utils::{
     accumulate_grad, broadcast_grad_along_dim, create_tensor_with_shape_dtype,
     create_tensor_with_shape_dtype_device, ones_like, reduce_grad_for_broadcast, reshape_to_shape,
@@ -52,6 +53,84 @@ fn read_operand(grad_ptr: i64) -> i64 {
         nsl_tensor_retain(grad_ptr);
         grad_ptr
     }
+}
+
+/// The upstream gradient `g`, filed under `key`, for a rule that passes it on
+/// as it is, or as a view of it. When this op is the last to need it and
+/// nothing else refers to it, `g` itself is taken out of `grads`, otherwise a
+/// row-major copy is made. Either way the result is row-major, no one else sees
+/// its buffer, and it is the caller's to free.
+fn hand_on(grads: &mut HashMap<i64, i64>, plan: &Plan, key: i64, g: i64) -> i64 {
+    if plan.last_read(key) && held_alone(NslTensor::from_ptr_ref(g)) {
+        grads.remove(&key);
+        // As the copy would, it goes on without a tape id.
+        NslTensor::from_ptr(g).tape_id = 0;
+        g
+    } else {
+        tensor_clone(g)
+    }
+}
+
+/// Whether `t` is a row-major host tensor whose buffer only the holder of its
+/// one reference can reach: its own, or that of a tensor it is the only view
+/// of.
+fn held_alone(t: &NslTensor) -> bool {
+    let sole = |t: &NslTensor| t.refcount.load(std::sync::atomic::Ordering::SeqCst) == 1;
+    if t.device != 0 || !sole(t) || !t.strides_are_row_major() {
+        return false;
+    }
+    if t.data_owner == 0 {
+        return t.owns_data != 0;
+    }
+    // A view of part of a larger buffer is copied: the copy frees the rest.
+    let owner = NslTensor::from_ptr_ref(t.data_owner);
+    owner.data_owner == 0 && owner.owns_data != 0 && sole(owner) && owner.len == t.len
+}
+
+/// The gradient of `bias_add`'s bias, which ran along the last dimension of the
+/// output: the output's gradient `g` summed over every other one, on `g`'s
+/// device.
+fn bias_backward(g: i64) -> i64 {
+    let device = NslTensor::from_ptr_ref(g).device;
+    // Transfer to CPU if on GPU
+    let g_host = if device > 0 { nsl_tensor_to_device(g, 0) } else { g };
+    let g_t = NslTensor::from_ptr_ref(g_host);
+    if g_t.ndim < 1 {
+        crate::nsl_log!(ERROR, "nsl", "nsl: BiasAdd backward got a 0-d gradient");
+        std::process::abort();
+    }
+    // The sum over every leading dimension. (It read dims 0 and 1 as rows and
+    // columns, which is right only in 2-D.)
+    let cols = unsafe { *g_t.shape.add(g_t.ndim as usize - 1) } as usize;
+    let rows = (g_t.len as usize).checked_div(cols).unwrap_or(0);
+
+    let grad_bias = crate::cpu::create_tensor_with_shape_rs_dtype(&[cols as i64], g_t.dtype);
+    let grad_bias_t = NslTensor::from_ptr_ref(grad_bias);
+    // Element (i, j) is read at `i * cols + j`: a strided gradient view (a
+    // `.transpose` after the op) must be made row-major first.
+    crate::tensor::with_row_major([g_host], |[g_rm]| {
+        let g_t = NslTensor::from_ptr_ref(g_rm);
+        use std::slice::{from_raw_parts as part, from_raw_parts_mut as part_mut};
+        // SAFETY: `g_t` is row-major with `rows * cols` elements, the new sums
+        // hold `cols` of its dtype, and neither pointer is null.
+        unsafe {
+            if g_t.dtype == 1 {
+                let (rows, sums) = (part(g_t.data_f32(), rows * cols), part_mut(grad_bias_t.data_f32(), cols));
+                vmath::vectorised(AddRows { rows, sums });
+            } else {
+                let (rows, sums) = (part(g_t.data_f64(), rows * cols), part_mut(grad_bias_t.data_f64(), cols));
+                vmath::vectorised(AddRows { rows, sums });
+            }
+        }
+    });
+    if device == 0 {
+        return grad_bias;
+    }
+    tensor_free(g_host);
+    // Transfer bias grad to GPU if needed
+    let up = nsl_tensor_to_device(grad_bias, device as i64);
+    tensor_free(grad_bias);
+    up
 }
 
 /// Read a tensor's shape into an owned Vec (for capture before an eager free).
@@ -437,8 +516,8 @@ macro_rules! log_softmax_backward_slice {
         }
     };
 }
-log_softmax_backward_slice!(f32, vmath::exp_f32);
-log_softmax_backward_slice!(f64, f64::exp);
+log_softmax_backward_slice!(f32, vmath::exp_f32_underflowing);
+log_softmax_backward_slice!(f64, vmath::exp_f64);
 
 /// Slice backward: create zeros with input_shape, copy grad into the [start, start+slice_len) region along dim.
 fn slice_backward(grad_ptr: i64, input_shape: &[i64], dim: usize, start: usize) -> i64 {
@@ -606,87 +685,69 @@ fn layernorm_backward_host(
     inv_std_ptr: i64,
     weight_ptr: i64,
 ) -> (i64, i64, i64) {
-    let grad = NslTensor::from_ptr(grad_ptr);
-    let input = NslTensor::from_ptr(input_ptr);
-    let mean_t = NslTensor::from_ptr(mean_ptr);   // always f64
-    let inv_std_t = NslTensor::from_ptr(inv_std_ptr); // always f64
-    let weight = NslTensor::from_ptr(weight_ptr);
+    let grad = NslTensor::from_ptr_ref(grad_ptr);
+    let input = NslTensor::from_ptr_ref(input_ptr);
+    let mean_t = NslTensor::from_ptr_ref(mean_ptr);   // always f64
+    let inv_std_t = NslTensor::from_ptr_ref(inv_std_ptr); // always f64
+    let weight = NslTensor::from_ptr_ref(weight_ptr);
     let out_device = grad.device;
 
-    let in_dtype = input.dtype;
     let total = input.len as usize;
     let ndim = input.ndim as usize;
     let n = unsafe { *input.shape.add(ndim - 1) } as usize;
-    let num_rows = total / n;
-    let nf = n as f64;
-
-    let read_grad = |i: usize| -> f64 {
-        if grad.dtype == 1 { unsafe { *grad.data_f32().add(i) as f64 } } else { unsafe { *grad.data_f64().add(i) } }
-    };
-    let read_weight = |i: usize| -> f64 {
-        if weight.dtype == 1 { unsafe { *weight.data_f32().add(i) as f64 } } else { unsafe { *weight.data_f64().add(i) } }
-    };
-    let read_input = |i: usize| -> f64 {
-        if in_dtype == 1 { unsafe { *input.data_f32().add(i) as f64 } } else { unsafe { *input.data_f64().add(i) } }
-    };
+    let num_rows = total.checked_div(n).unwrap_or(0);
+    assert_eq!(grad.len, input.len, "backward: the gradient and the saved input differ in size");
+    assert!(weight.len as usize >= n && mean_t.len as usize >= num_rows && inv_std_t.len as usize >= num_rows);
 
     // grad_input: same shape as input (matches input dtype)
     let dx_ptr = create_tensor_with_shape_dtype_device(
         &(0..ndim).map(|i| unsafe { *input.shape.add(i) }).collect::<Vec<_>>(),
-        0.0, in_dtype, out_device,
+        0.0, input.dtype, out_device,
     );
-    let dx = NslTensor::from_ptr(dx_ptr);
+    let dx = NslTensor::from_ptr_ref(dx_ptr);
 
     // grad_weight and grad_bias: shape [N], match weight dtype
     let dw_ptr = create_tensor_with_shape_dtype_device(&[n as i64], 0.0, weight.dtype, out_device);
-    let dw = NslTensor::from_ptr(dw_ptr);
+    let dw = NslTensor::from_ptr_ref(dw_ptr);
     let db_ptr = create_tensor_with_shape_dtype_device(&[n as i64], 0.0, weight.dtype, out_device);
-    let db = NslTensor::from_ptr(db_ptr);
+    let db = NslTensor::from_ptr_ref(db_ptr);
 
-    let write_dx = |i: usize, val: f64| {
-        if in_dtype == 1 { unsafe { *dx.data_f32().add(i) = val as f32 } }
-        else { unsafe { *dx.data_f64().add(i) = val } }
-    };
-    let write_dw = |i: usize, val: f64| {
-        if dw.dtype == 1 { unsafe { *dw.data_f32().add(i) = (*dw.data_f32().add(i) as f64 + val) as f32 } }
-        else { unsafe { *dw.data_f64().add(i) += val } }
-    };
-    let write_db = |i: usize, val: f64| {
-        if db.dtype == 1 { unsafe { *db.data_f32().add(i) = (*db.data_f32().add(i) as f64 + val) as f32 } }
-        else { unsafe { *db.data_f64().add(i) += val } }
-    };
-
-    for row in 0..num_rows {
-        let base = row * n;
-        let mean_val = unsafe { *mean_t.data_f64().add(row) };
-        let inv_std_val = unsafe { *inv_std_t.data_f64().add(row) };
-
-        let mut sum_dnorm = 0.0_f64;
-        let mut sum_dnorm_norm = 0.0_f64;
-
-        for j in 0..n {
-            let g = read_grad(base + j);
-            let w = read_weight(j);
-            let x = read_input(base + j);
-            let normalized = (x - mean_val) * inv_std_val;
-            let d_normalized = g * w;
-            sum_dnorm += d_normalized;
-            sum_dnorm_norm += d_normalized * normalized;
-
-            write_dw(j, g * normalized);
-            write_db(j, g);
-        }
-
-        for j in 0..n {
-            let g = read_grad(base + j);
-            let w = read_weight(j);
-            let x = read_input(base + j);
-            let normalized = (x - mean_val) * inv_std_val;
-            let d_normalized = g * w;
-            let d_x = (1.0 / nf) * inv_std_val * (nf * d_normalized - sum_dnorm - normalized * sum_dnorm_norm);
-            write_dx(base + j, d_x);
-        }
+    // With no elements there is nothing to add to the zeros, and the pointer
+    // of an empty DLPack import may be null, which no slice can be made of.
+    if total == 0 {
+        return (dx_ptr, dw_ptr, db_ptr);
     }
+
+    /// Binds `$p` to the elements of `$t`, an f32 or f64 tensor.
+    macro_rules! elements {
+        ($t:expr, |$p:ident| $body:expr) => {
+            if $t.dtype == 1 {
+                let $p = $t.data_f32();
+                $body
+            } else {
+                let $p = $t.data_f64();
+                $body
+            }
+        };
+    }
+    elements!(grad, |g| elements!(input, |x| elements!(weight, |w| {
+        // SAFETY: the operands are row-major and hold the elements named (the
+        // asserts above), dx, dw and db are new, with the dtypes of `x` and
+        // `w`, and a tensor with elements has no null pointer.
+        unsafe {
+            use std::slice::{from_raw_parts as part, from_raw_parts_mut as part_mut};
+            vmath::vectorised(LayerNormBackward {
+                grad: part(g as *const _, total),
+                input: part(x as *const _, total),
+                weight: part(w as *const _, n),
+                mean: part(mean_t.data_f64(), num_rows),
+                inv_std: part(inv_std_t.data_f64(), num_rows),
+                dx: part_mut(dx.data.cast(), total),
+                dw: part_mut(dw.data.cast(), n),
+                db: part_mut(db.data.cast(), n),
+            });
+        }
+    })));
 
     (dx_ptr, dw_ptr, db_ptr)
 }
@@ -1754,10 +1815,11 @@ pub(crate) fn run_backward_core_strict(
             }
             TapeOp::Transpose { a, out, dim0, dim1 } => {
                 if let Some(&g) = grad_map.get(out) {
-                    // Backward of transpose(dim0, dim1) is transpose(dim0, dim1) again
-                    let g_clone = tensor_clone(g);
-                    let grad_a = tensor_transpose(g_clone, *dim0, *dim1);
-                    tensor_free(g_clone);
+                    // Backward of transpose(dim0, dim1) is transpose(dim0, dim1) again,
+                    // a view that keeps its source alive.
+                    let g_in = hand_on(&mut grad_map, &plan, *out, g);
+                    let grad_a = tensor_transpose(g_in, *dim0, *dim1);
+                    tensor_free(g_in);
                     accumulate_grad(&mut grad_map, *a, grad_a);
                 }
             }
@@ -2225,57 +2287,12 @@ pub(crate) fn run_backward_core_strict(
                 // grad_tensor = upstream grad (same shape as tensor [M, N])
                 // grad_bias = sum(upstream grad, dim=0) -> [N]
                 if let Some(&g) = grad_map.get(out) {
+                    // The bias's gradient first: `g` is handed on below.
+                    let grad_bias = plan.wants(*bias).then(|| bias_backward(g));
                     // grad for tensor is just the upstream gradient
-                    let grad_tensor = plan.wants(*tensor).then(|| tensor_clone(g));
+                    let grad_tensor = plan.wants(*tensor).then(|| hand_on(&mut grad_map, &plan, *out, g));
                     accumulate_side(&mut grad_map, *tensor, grad_tensor);
-
-                    // grad for bias = sum over batch dim (rows)
-                    let g_t_raw = crate::tensor::NslTensor::from_ptr(g);
-                    let g_device_bias = g_t_raw.device;
-                    // Transfer to CPU if on GPU
-                    let (g_bias_cpu, g_bias_free) = if g_device_bias > 0 {
-                        (nsl_tensor_to_device(g, 0), true)
-                    } else { (g, false) };
-                    let g_t = crate::tensor::NslTensor::from_ptr(g_bias_cpu);
-                    if g_t.ndim < 1 {
-                        crate::nsl_log!(ERROR, "nsl", "nsl: BiasAdd backward got a 0-d gradient");
-                        std::process::abort();
-                    }
-                    // The bias ran along the last dimension; its gradient
-                    // is the sum over every leading one. (It read dims 0 and
-                    // 1 as rows and columns, which is right only in 2-D.)
-                    let cols = unsafe { *g_t.shape.add(g_t.ndim as usize - 1) } as usize;
-                    let rows = if cols == 0 { 0 } else { g_t.len as usize / cols };
-
-                    let g_dtype = g_t.dtype;
-                    let grad_bias = crate::cpu::create_tensor_with_shape_rs_dtype(&[cols as i64], g_dtype);
-                    let grad_bias_t = crate::tensor::NslTensor::from_ptr(grad_bias);
-                    // Element (i, j) is read at `i * cols + j`: a strided
-                    // gradient view (a `.transpose` after the op) must be
-                    // made row-major first.
-                    crate::tensor::with_row_major([g_bias_cpu], |[g_rm]| {
-                        let g_t = crate::tensor::NslTensor::from_ptr(g_rm);
-                        for i in 0..rows {
-                            for j in 0..cols {
-                                if g_dtype == 1 {
-                                    let gv = unsafe { *g_t.data_f32().add(i * cols + j) };
-                                    unsafe { *grad_bias_t.data_f32().add(j) += gv };
-                                } else {
-                                    let gv = unsafe { *g_t.data_f64().add(i * cols + j) };
-                                    unsafe { *grad_bias_t.data_f64().add(j) += gv };
-                                }
-                            }
-                        }
-                    });
-                    if g_bias_free { tensor_free(g_bias_cpu); }
-
-                    // Transfer bias grad to GPU if needed
-                    let final_grad_bias = if g_device_bias > 0 {
-                        let gpu_gb = nsl_tensor_to_device(grad_bias, g_device_bias as i64);
-                        tensor_free(grad_bias);
-                        gpu_gb
-                    } else { grad_bias };
-                    accumulate_wanted(&mut grad_map, &plan, *bias, final_grad_bias);
+                    accumulate_side(&mut grad_map, *bias, grad_bias);
                 }
             }
             TapeOp::Fp8MatMul { a, b, out, saved_a, saved_b, scale_a, scale_b, k_dim, device } => {
@@ -2539,5 +2556,286 @@ pub extern "C" fn nsl_debug_grad_checksum(grads_list: i64, num_params: i64) {
             i, sum_abs, sum_signed, len, status
         );
         if needs_free { tensor_free(actual_ptr); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::autodiff::kernels::tests::{bits, column_sums_one_at_a_time, layernorm_one_at_a_time, values, Element};
+    use crate::autodiff::{nsl_tape_backward, nsl_tape_start, nsl_tape_stop};
+    use crate::list::{nsl_list_free, nsl_list_get, nsl_list_new, nsl_list_push};
+    use crate::tensor::{nsl_tensor_bias_add, nsl_tensor_contiguous, nsl_tensor_reshape, nsl_tensor_sum};
+
+    /// A new tensor of this shape holding `x` in row-major order.
+    fn tensor<T: Element>(shape: &[i64], x: &[T]) -> i64 {
+        let dtype = if std::mem::size_of::<T>() == 4 { 1 } else { 0 };
+        let ptr = crate::cpu::create_tensor_with_shape_rs_dtype(shape, dtype);
+        let t = NslTensor::from_ptr_ref(ptr);
+        assert_eq!(t.len as usize, x.len());
+        // SAFETY: a new tensor of `x.len()` elements of `x`'s type.
+        unsafe { std::ptr::copy_nonoverlapping(x.as_ptr(), t.data.cast(), x.len()) };
+        ptr
+    }
+
+    /// A strided view of shape `[rows, cols]` whose elements are `x` read
+    /// down the columns of the buffer.
+    fn strided<T: Element>(rows: usize, cols: usize, x: &[T]) -> i64 {
+        let flat = tensor(&[cols as i64, rows as i64], x);
+        let view = tensor_transpose(flat, 0, 1);
+        tensor_free(flat);
+        view
+    }
+
+    /// The elements of a tensor in row-major order.
+    fn elements<T: Element>(ptr: i64) -> Vec<T> {
+        let dense = nsl_tensor_contiguous(ptr);
+        let t = NslTensor::from_ptr_ref(dense);
+        // SAFETY: a row-major tensor of `len` elements of `T`.
+        let out = unsafe { std::slice::from_raw_parts(t.data as *const T, t.len as usize) }.to_vec();
+        tensor_free(dense);
+        out
+    }
+
+    fn list(items: &[i64]) -> i64 {
+        let list = nsl_list_new();
+        for &item in items {
+            nsl_list_push(list, item);
+        }
+        list
+    }
+
+    #[test]
+    fn the_upstream_gradient_is_handed_on_only_when_nothing_else_holds_it() {
+        let one = [TapeOp::Neg { a: 1, out: 2 }];
+        let two = [TapeOp::Neg { a: 1, out: 2 }, TapeOp::Neg { a: 1, out: 2 }];
+        let plan = |ops: &[TapeOp], requested: &[i64]| Plan::new(ops, requested.iter().copied().collect());
+        let data: Vec<f32> = values(12, 3, 3);
+        let check = |g: i64, plan: &Plan, moved: bool, what: &str| {
+            let mut grads = HashMap::from([(2, g)]);
+            let before = bits(&elements::<f32>(g));
+            let out = hand_on(&mut grads, plan, 2, g);
+            assert_eq!(out == g, moved, "{what}");
+            assert_eq!(grads.contains_key(&2), !moved, "{what}");
+            assert_eq!(bits(&elements::<f32>(out)), before, "{what}");
+            assert!(NslTensor::from_ptr_ref(out).strides_are_row_major(), "{what}");
+            tensor_free(out);
+            if !moved {
+                tensor_free(g);
+            }
+        };
+        let fresh = || tensor(&[4, 3], &data);
+        check(fresh(), &plan(&one, &[1]), true, "the last reader of its own tensor");
+        check(fresh(), &plan(&one, &[1, 2]), false, "the caller asked for it");
+        check(fresh(), &plan(&two, &[1]), false, "another op has still to read it");
+
+        let held = fresh();
+        nsl_tensor_retain(held);
+        check(held, &plan(&one, &[1]), false, "someone else holds the tensor");
+        tensor_free(held);
+
+        check(strided(4, 3, &data), &plan(&one, &[1]), false, "a strided view");
+
+        for owner_kept in [false, true] {
+            let owner = fresh();
+            let view = nsl_tensor_reshape(owner, list(&[3, 4]));
+            if !owner_kept {
+                tensor_free(owner);
+            }
+            check(view, &plan(&one, &[1]), !owner_kept, "a row-major view");
+            if owner_kept {
+                assert_eq!(bits(&elements::<f32>(owner)), bits(&data));
+                tensor_free(owner);
+            }
+        }
+    }
+
+    fn check_bias_backward<T: Element>() {
+        let mut seed = 11;
+        for cols in [1, 3, 8, 17, 33] {
+            for rows in [1, 2, 5] {
+                for special in [0, 2 * cols as u64, 2] {
+                    seed += 1;
+                    let data: Vec<T> = values(rows * cols, seed, special);
+                    let (r, c) = (rows as i64, cols as i64);
+                    for g in [tensor(&[r, c], &data), tensor(&[1, r, c], &data), strided(rows, cols, &data)] {
+                        let want = column_sums_one_at_a_time(&elements::<T>(g), cols);
+                        let got = bias_backward(g);
+                        assert_eq!(
+                            bits(&elements::<T>(got)),
+                            bits(&want),
+                            "{rows} rows of {cols}, specials every {special}"
+                        );
+                        tensor_free(got);
+                        tensor_free(g);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bias_add_backward_has_the_bits_of_the_plain_sum() {
+        check_bias_backward::<f32>();
+        check_bias_backward::<f64>();
+    }
+
+    fn check_layernorm_backward<T: Element>() {
+        let mut seed = 500;
+        for n in [1, 7, 16, 33] {
+            for rows in [2, 5] {
+                for special in [0, 3 * n as u64, 2] {
+                    seed += 10;
+                    let (g, x) = (values::<T>(rows * n, seed, special), values::<T>(rows * n, seed + 1, special));
+                    let w: Vec<T> = values(n, seed + 2, special);
+                    let mean: Vec<f64> = values(rows, seed + 3, 0);
+                    let inv_std: Vec<f64> = values(rows, seed + 4, 0);
+                    let grad = strided(rows, n, &g);
+                    let input = strided(rows, n, &x);
+                    let weight = tensor(&[n as i64], &w);
+                    let mean_t = tensor(&[rows as i64], &mean);
+                    let inv_std_t = tensor(&[rows as i64], &inv_std);
+                    let want = layernorm_one_at_a_time(
+                        &elements::<T>(grad),
+                        &elements::<T>(input),
+                        &w,
+                        &mean,
+                        &inv_std,
+                    );
+                    let (dx, dw, db) = layernorm_backward(grad, input, mean_t, inv_std_t, weight);
+                    let got = [dx, dw, db].map(|t| bits(&elements::<T>(t)));
+                    assert_eq!(
+                        got,
+                        [bits(&want.0), bits(&want.1), bits(&want.2)],
+                        "{rows} rows of {n}, specials every {special}"
+                    );
+                    for t in [grad, input, weight, mean_t, inv_std_t, dx, dw, db] {
+                        tensor_free(t);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn layernorm_backward_of_strided_operands_has_the_bits_of_the_plain_loop() {
+        check_layernorm_backward::<f32>();
+        check_layernorm_backward::<f64>();
+    }
+
+    /// A DLPack import of an empty array has a null data pointer, which no
+    /// slice may be made of.
+    #[test]
+    fn layernorm_backward_of_an_empty_imported_input_reads_nothing() {
+        use crate::dlpack::{DLDataType, DLDevice, DLManagedTensor, DLTensor, KDL_CPU};
+        let mut shape = [0_i64, 4];
+        let mut managed = DLManagedTensor {
+            dl_tensor: DLTensor {
+                data: std::ptr::null_mut(),
+                device: DLDevice { device_type: KDL_CPU, device_id: 0 },
+                ndim: 2,
+                dtype: DLDataType { code: 2, bits: 32, lanes: 1 },
+                shape: shape.as_mut_ptr(),
+                strides: std::ptr::null_mut(),
+                byte_offset: 0,
+            },
+            manager_ctx: std::ptr::null_mut(),
+            deleter: None,
+        };
+        let input = crate::dlpack::nsl_dlpack_import(std::ptr::from_mut(&mut managed) as i64);
+        assert!(NslTensor::from_ptr_ref(input).data.is_null());
+        let grad = tensor::<f32>(&[0, 4], &[]);
+        let weight = tensor(&[4], &[1.0_f32; 4]);
+        let mean = tensor::<f64>(&[0], &[]);
+        let inv_std = tensor::<f64>(&[0], &[]);
+        let (dx, dw, db) = layernorm_backward(grad, input, mean, inv_std, weight);
+        assert!(elements::<f32>(dx).is_empty());
+        assert_eq!(elements::<f32>(dw), [0.0; 4]);
+        assert_eq!(elements::<f32>(db), [0.0; 4]);
+        for t in [input, grad, weight, mean, inv_std, dx, dw, db] {
+            tensor_free(t);
+        }
+    }
+
+    /// `bias_add` and `transpose` pass the gradient of their output on. Here it
+    /// is handed over, copied because it is a strided view, summed from two
+    /// readers, and asked for itself.
+    fn check_passed_on<T: Element>() {
+        let (rows, cols) = (5, 9);
+        let shape = [rows as i64, cols as i64];
+        for special in [0, 7] {
+            let x = tensor(&shape, &values::<T>(rows * cols, 1, special));
+            let b = tensor(&[cols as i64], &values::<T>(cols, 2, special));
+            let d = tensor(&shape, &values::<T>(rows * cols, 3, special));
+            let e = tensor(&shape, &values::<T>(rows * cols, 4, special));
+            let c = tensor(&[cols as i64, rows as i64], &values::<T>(rows * cols, 5, special));
+            // Backward of the loss: runs `forward` on `y = x + b`, and returns
+            // the gradients of x, b and, if asked for, y.
+            let run = |forward: &dyn Fn(i64) -> i64, ask_for_y: bool| -> Vec<Vec<T>> {
+                let params = list(&[x, b]);
+                nsl_tape_start(params);
+                let y = nsl_tensor_bias_add(x, b);
+                let loss = forward(y);
+                let asked = if ask_for_y { list(&[x, b, y]) } else { list(&[x, b]) };
+                let grads = nsl_tape_backward(loss, asked);
+                nsl_tape_stop();
+                let out = (0..2 + i64::from(ask_for_y))
+                    .map(|i| {
+                        let grad = nsl_list_get(grads, i);
+                        let out = elements::<T>(grad);
+                        tensor_free(grad);
+                        out
+                    })
+                    .collect();
+                for list in [params, asked, grads] {
+                    nsl_list_free(list);
+                }
+                out
+            };
+            let times = |a: i64, b: i64| nsl_tensor_sum(tensor_mul(a, b, 0));
+            let check = |forward: &dyn Fn(i64) -> i64, want_y: Vec<T>, what: &str| {
+                let want_b = bits(&column_sums_one_at_a_time(&want_y, cols));
+                for ask_for_y in [false, true] {
+                    let got = run(forward, ask_for_y);
+                    for (got, want) in [(&got[0], bits(&want_y)), (&got[1], want_b.clone())] {
+                        assert_eq!(bits(got), want, "{what}, y asked for: {ask_for_y}");
+                    }
+                    if ask_for_y {
+                        assert_eq!(bits(&got[2]), bits(&want_y), "{what}, y itself");
+                    }
+                }
+            };
+            // The upstream gradient as the rules of `mul` and `sum` give it.
+            let one = tensor(&shape, &vec![T::narrow(1.0); rows * cols]);
+            let seeded = |t: i64| {
+                let product = tensor_mul(one, t, 0);
+                let out = elements::<T>(product);
+                tensor_free(product);
+                out
+            };
+            check(&|y| times(y, d), seeded(d), "one reader");
+            let both = {
+                let (de, ee) = (tensor(&shape, &seeded(d)), tensor(&shape, &seeded(e)));
+                crate::tensor::nsl_tensor_add(ee, de, 0)
+            };
+            check(
+                &|y| crate::tensor::nsl_tensor_add(times(y, d), times(y, e), 0),
+                elements::<T>(both),
+                "two readers",
+            );
+            let c_t = {
+                let t = tensor_transpose(c, 0, 1);
+                let out = elements::<T>(t);
+                tensor_free(t);
+                tensor(&shape, &out)
+            };
+            check(&|y| times(tensor_transpose(y, 0, 1), c), seeded(c_t), "a transpose");
+        }
+    }
+
+    #[test]
+    fn gradients_passed_on_keep_their_bits_wherever_they_are_also_held() {
+        check_passed_on::<f32>();
+        check_passed_on::<f64>();
     }
 }

@@ -567,7 +567,7 @@ macro_rules! fused_scalar {
 }
 
 fused_scalar!(f32, vmath::exp_f32, vmath::tanh_f32, vmath::sigmoid_f32, crate::tensor::activation::gelu_f32);
-fused_scalar!(f64, f64::exp, f64::tanh, sigmoid_f64, crate::tensor::activation::gelu_f64);
+fused_scalar!(f64, crate::vmath::exp_f64, f64::tanh, sigmoid_f64, crate::tensor::activation::gelu_f64);
 
 #[inline(always)]
 fn sigmoid_f64(x: f64) -> f64 {

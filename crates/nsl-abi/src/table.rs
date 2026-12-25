@@ -718,6 +718,15 @@ macro_rules! for_each_runtime_fn {
             // a GPU-parameter train — the left-operand device-reconciliation rule
             // would otherwise silently drag the whole graph to the host.
             [training] nsl_train_input_device_guard(i64, i64) -> () = tensor::nsl_train_input_device_guard;
+            // Tied parameters under --source-ad with a deferred accumulation
+            // window: moves each repeat's gradient to the tensor's first slot
+            // (param_list, accum_list).
+            [training] nsl_train_fold_tied_grads(i64, i64) -> () = tensor::nsl_train_fold_tied_grads;
+            // A parameter the step reads under another name under --source-ad:
+            // its slot (tensor_ptr, param_list), and the refusal where no
+            // gradient can be added for it.
+            [training] nsl_train_param_slot(i64, i64) -> i64 = tensor::nsl_train_param_slot;
+            [training] nsl_train_param_alias_guard(i64, i64) -> () = tensor::nsl_train_param_alias_guard;
             // Checkpoint I/O (M14)
             [training] nsl_model_save(i64, i64, i64, i64) -> () = checkpoint::nsl_model_save;
             [training] nsl_model_load(i64, i64, i64) -> () = checkpoint::nsl_model_load;
@@ -1398,10 +1407,11 @@ mod tests {
     fn table_is_the_recorded_size() {
         // The count is pinned so a row dropped by a bad merge is noticed; move
         // it with a row that is deliberately added or removed.
-        // 642 on main (608, the retain-if-sole row, the two closure reference
-        // rows, the two optimizer step rows, nine format and dataloader rows,
-        // three tuple rows and seventeen array operation rows) and this
-        // change's two rows for lists that hold their tensors.
-        assert_eq!(RUNTIME_ABI.len(), 644);
+        // 647: 625 before the array operations (608, the retain-if-sole row, the
+        // two closure reference rows, the two optimizer step rows, nine format
+        // and dataloader rows and three tuple rows), the seventeen array
+        // operation rows, the three aliased-parameter rows and the two rows
+        // for lists that hold their tensors.
+        assert_eq!(RUNTIME_ABI.len(), 647);
     }
 }
