@@ -608,6 +608,49 @@ print("done")
     );
 }
 
+/// A loop that declares a name must not empty its slot when the loop is
+/// reached again: a later binding of the name, after the loop, left the
+/// reference it took there.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_name_bound_again_after_its_loop_keeps_no_extra_reference() {
+    runs_in_150_mb(
+        &TAPE_AD,
+        r#"
+# A second loop, and a branch of an `if` expression, bind the name again.
+fn two_loops(x: Tensor) -> float:
+    let total = 0.0
+    for j in range(3):
+        for i in range(1):
+            let a = x
+            total = total + a.sum().item()
+        for i in range(1):
+            let a = x
+            total = total + a.sum().item()
+    return total
+
+fn loop_then_if(x: Tensor) -> float:
+    let total = 0.0
+    for j in range(3):
+        for i in range(1):
+            let a = x
+            total = total + a.sum().item()
+        let v = if j >= 0:
+            let a = x
+            a.sum().item()
+        else:
+            0.0
+        total = total + v
+    return total
+
+let x = ones([100000])
+for k in range(200):
+    let s = two_loops(x * 2.0) + loop_then_if(x * 2.0)
+print("done")
+"#,
+    );
+}
+
 /// In a loop the branch may run without running the `let`: what it released
 /// last time is not released again.
 #[test]

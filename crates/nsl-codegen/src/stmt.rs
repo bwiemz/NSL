@@ -1022,8 +1022,10 @@ impl Compiler<'_> {
     }
 
     /// ELTLS Task 16.1: pre-declare the collected loop-body let-ident
-    /// symbols in the current (pre-loop) scope. Each slot is initialized
-    /// to an i64 zero, which nsl_tensor_free_if_valid treats as a no-op.
+    /// symbols in the current (pre-loop) scope. Each slot reads as an i64
+    /// zero, which nsl_tensor_free_if_valid treats as a no-op, until a
+    /// binding (see below for the names that are not emptied again when an
+    /// enclosing loop comes round).
     /// Also records the symbol in state.eltls_loop_predeclared so that
     /// eltls_clear_old_slot unlocks the slot-free path without requiring
     /// a variable_types entry (which is only recorded once the VarDecl
@@ -1055,7 +1057,13 @@ impl Compiler<'_> {
                 continue;
             }
             let var = builder.declare_var(cl_types::I64);
-            builder.def_var(var, zero);
+            // A name that takes a reference at every binding is not emptied
+            // here: a later binding of it, after this loop, leaves one in the
+            // slot when an enclosing loop comes round, for the next binding
+            // to release. Before any binding it reads as zero.
+            if state.owning_names.get(&sym) != Some(&true) {
+                builder.def_var(var, zero);
+            }
             state.variables.insert(sym, (var, cl_types::I64));
             state.eltls_loop_predeclared.insert(sym);
             inserted.push(sym);
