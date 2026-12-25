@@ -725,6 +725,8 @@ macro_rules! for_each_runtime_fn {
             // A parameter the step reads under another name under --source-ad:
             // its slot (tensor_ptr, param_list), and the refusal where no
             // gradient can be added for it.
+            [training] nsl_train_optim_params(i64, i64) -> i64 = tensor::nsl_train_optim_params;
+            [training] nsl_train_optim_params_free(i64, i64) -> () = tensor::nsl_train_optim_params_free;
             [training] nsl_train_param_slot(i64, i64) -> i64 = tensor::nsl_train_param_slot;
             [training] nsl_train_param_alias_guard(i64, i64) -> () = tensor::nsl_train_param_alias_guard;
             // Checkpoint I/O (M14)
@@ -1407,10 +1409,11 @@ mod tests {
     fn table_is_the_recorded_size() {
         // The count is pinned so a row dropped by a bad merge is noticed; move
         // it with a row that is deliberately added or removed.
-        // 646: 625 before the array operations (608, the retain-if-sole row, the
+        // 648: 625 before the array operations (608, the retain-if-sole row, the
         // two closure reference rows, the two optimizer step rows, nine format
         // and dataloader rows and three tuple rows), the seventeen array
-        // operation rows, the three aliased-parameter rows and nsl_tape_begin.
-        assert_eq!(RUNTIME_ABI.len(), 646);
+        // operation rows, the three aliased-parameter rows, nsl_tape_begin and
+        // the two optimizer parameter list rows.
+        assert_eq!(RUNTIME_ABI.len(), 648);
     }
 }

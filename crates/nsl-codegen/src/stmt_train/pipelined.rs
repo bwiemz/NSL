@@ -365,6 +365,13 @@ impl Compiler<'_> {
             state.current_block = Some(exit);
         }
 
+        // A tensor under two names is stepped once.
+        let optim_params = self.compile_call_by_name(
+            builder,
+            "nsl_train_optim_params",
+            &[param_list, state_list_1],
+        )?;
+
         // ── 5. Declare step parameter and step counter ──────────────────
         let step_param_var = builder.declare_var(cl_types::I64);
         let init_null = builder.ins().iconst(cl_types::I64, 0);
@@ -549,7 +556,7 @@ impl Compiler<'_> {
             state.current_block = Some(opt_body);
 
             let param_val =
-                self.compile_call_by_name(builder, "nsl_list_get", &[param_list, idx])?;
+                self.compile_call_by_name(builder, "nsl_list_get", &[optim_params, idx])?;
             let grad_val =
                 self.compile_call_by_name(builder, "nsl_list_get", &[grads_list, idx])?;
             let s1 = self.compile_call_by_name(builder, "nsl_list_get", &[state_list_1, idx])?;
@@ -712,6 +719,11 @@ impl Compiler<'_> {
             state.current_block = Some(cl_exit);
         }
         self.compile_call_by_name(builder, "nsl_list_free", &[grads_list])?;
+        self.compile_call_by_name(
+            builder,
+            "nsl_train_optim_params_free",
+            &[optim_params, param_list],
+        )?;
         self.compile_call_by_name(builder, "nsl_list_free", &[param_list])?;
         self.compile_call_by_name(builder, "nsl_list_free", &[state_list_1])?;
         if num_state_buffers >= 2 {

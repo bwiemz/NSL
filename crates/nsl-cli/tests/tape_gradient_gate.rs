@@ -1173,3 +1173,153 @@ print(g2)
         "tensor([12.0, 12.0, 12.0])\ntensor([81.0, 81.0, 81.0])",
     );
 }
+
+// ── one tensor under two names ──────────────────────────────────────────
+
+/// Weight decay (and the momentum it feeds) was applied once per name.
+/// The expected values are PyTorch's gradients of the one tensor under each
+/// optimizer's update rule (`torch.optim.AdamW` itself for AdamW; decoupled
+/// decay for SGD and Lion, as `nsl.optim` has them).
+#[test]
+fn a_tensor_under_two_names_is_stepped_once() {
+    let mut source = String::from(
+        r#"
+model Net(p: Tensor):
+    a: Tensor = p
+    b: Tensor = p
+    fn forward(self, x: Tensor, y: Tensor) -> Tensor:
+        return self.a * x + self.a * self.b * y * 0.25
+
+let x = tensor([1.0, 1.0])
+let y = tensor([2.0, 2.0])
+"#,
+    );
+    for (i, (optimizer, header)) in [
+        ("AdamW(lr = 0.1, weight_decay = 0.5)", "epochs = 3"),
+        ("AdamW(lr = 0.1, weight_decay = 0.5)", "epochs = 6, grad_accumulation = 2"),
+        ("SGD(lr = 0.1, weight_decay = 0.5)", "epochs = 3"),
+        ("SGD(lr = 0.1, momentum = 0.9, weight_decay = 0.5)", "epochs = 3"),
+        ("Lion(lr = 0.1, weight_decay = 0.5)", "epochs = 3"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        source.push_str(&format!(
+            r#"
+let m{i} = Net(tensor([2.0, 3.0]))
+train(model = m{i}, {header}):
+    optimizer: {optimizer}
+    step(batch):
+        let loss = sum(m{i}.forward(x, y))
+print(m{i}.a)
+print(m{i}.b)
+"#
+        ));
+    }
+    let each_twice = |values: &[&str]| -> String {
+        values.iter().map(|v| format!("tensor({v})\ntensor({v})\n")).collect()
+    };
+    prints(
+        &BOTH_AD,
+        &source,
+        &each_twice(&[
+            "[1.4303696, 2.287674]",
+            "[1.4303696, 2.2876742]",
+            "[0.97099996, 1.5851249]",
+            "[0.26449996, 0.64462495]",
+            "[1.4294999, 2.286875]",
+        ]),
+    );
+}
+
+/// Muon's orthogonalized step and the clipped paths have their own update
+/// code. Each must leave a tied weight exactly where it leaves one field.
+#[test]
+fn a_tied_weight_trains_like_one_weight() {
+    let program = |tied: bool, optimizer: &str, header: &str| {
+        let (second, read, print) = if tied {
+            ("    b: Tensor = p\n", "self.b", "print(m.b)\n")
+        } else {
+            ("", "self.a", "print(m.a)\n")
+        };
+        format!(
+            r#"
+model Net(p: Tensor):
+    a: Tensor = p
+{second}    fn forward(self, x: Tensor) -> Tensor:
+        let h = x @ self.a
+        return h * (x @ {read}) * 0.25 + h
+
+let x = tensor([[1.0, 0.5], [0.25, 2.0]])
+let m = Net(tensor([[2.0, 3.0, 1.0], [0.5, -1.0, 4.0]]))
+train(model = m, {header}):
+    optimizer: {optimizer}
+    step(batch):
+        let loss = sum(m.forward(x))
+print(m.a)
+{print}"#
+        )
+    };
+    for (optimizer, header) in [
+        ("Muon(lr = 0.1, momentum = 0.9, weight_decay = 0.5)", "epochs = 3"),
+        ("AdamW(lr = 0.1, weight_decay = 0.5)", "epochs = 3, grad_clip = 1.0"),
+        (
+            "AdamW(lr = 0.1, weight_decay = 0.5)",
+            "epochs = 4, grad_accumulation = 2, grad_clip = 1.0",
+        ),
+    ] {
+        for flags in BOTH_AD {
+            let [tied, single] = [true, false].map(|tied| {
+                let dir = tempfile::tempdir().unwrap();
+                let mut args = vec!["run"];
+                args.extend(flags);
+                let out = nsl(dir.path(), &program(tied, optimizer, header), &args);
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8(out.stdout).unwrap()
+            });
+            assert_eq!(tied, single, "{optimizer} {header} {flags:?}");
+        }
+    }
+}
+
+/// A resumed run steps the tied weight as the uninterrupted one does, and
+/// the checkpoint keeps both names.
+#[test]
+fn a_tied_weight_resumes_from_a_checkpoint() {
+    let program = |header: &str| {
+        format!(
+            r#"
+model Net(p: Tensor):
+    a: Tensor = p
+    b: Tensor = p
+    fn forward(self, x: Tensor, y: Tensor) -> Tensor:
+        return self.a * x + self.a * self.b * y * 0.25
+
+let x = tensor([1.0, 1.0])
+let y = tensor([2.0, 2.0])
+let m = Net(tensor([2.0, 3.0]))
+train(model = m, {header}):
+    optimizer: AdamW(lr = 0.1, weight_decay = 0.5)
+    step(batch):
+        let loss = sum(m.forward(x, y))
+print(m.a)
+print(m.b)
+"#
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let first = program(r#"epochs = 1, checkpoint_save = "ck.nslm", checkpoint_every = 1"#);
+    let out = nsl(dir.path(), &first, &["run"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let resumed = program(r#"epochs = 3, checkpoint_load = "ck.nslm""#);
+    let out = nsl(dir.path(), &resumed, &["run"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "tensor([1.4303696, 2.287674])\ntensor([1.4303696, 2.287674])\n"
+    );
+}

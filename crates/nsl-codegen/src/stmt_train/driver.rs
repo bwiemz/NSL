@@ -779,9 +779,16 @@ impl Compiler<'_> {
 
         // TrainPlan step 3 (roadmap A1): the setup handles above, as the one
         // value the late emitters take next to `&plan`.
+        // A tensor under two names is stepped once.
+        let optim_params = self.compile_call_by_name(
+            builder,
+            "nsl_train_optim_params",
+            &[param_list, state_list_1],
+        )?;
         let mut emit = EmitState {
             source_ad_hook: fase_deferred && self.features.source_ad_enabled,
             param_list,
+            optim_params,
             num_params_val,
             mode_table_base,
             cpdt_precision_dtypes,
@@ -3018,6 +3025,12 @@ impl Compiler<'_> {
         if param_dtype.is_some() {
             self.compile_call_by_name(builder, "nsl_param_store_f32", &[param_list])?;
         }
+
+        self.compile_call_by_name(
+            builder,
+            "nsl_train_optim_params_free",
+            &[optim_params, param_list],
+        )?;
 
         // Free the block's lists, sweep the trailing CSLA window, restore
         // streamed weights, print the graphs banner (stmt_train/teardown.rs).
