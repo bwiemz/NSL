@@ -550,8 +550,9 @@ fn reads_number(op: &WengertOp, i: usize) -> bool {
 fn takes_tensor(op: &WengertOp, i: usize) -> bool {
     use PrimalOp as P;
     match &op.op {
-        P::Clamp { .. } | P::Matmul | P::Concat { .. } | P::MSELoss | P::L1Loss => true,
-        P::Sum { .. } | P::Mean { .. } | P::Softmax { .. } | P::LogSoftmax { .. }
+        P::Matmul | P::Concat { .. } | P::MSELoss | P::L1Loss => true,
+        // A clamp's bounds are on the op; only its first input is a tensor.
+        P::Clamp { .. } | P::Sum { .. } | P::Mean { .. } | P::Softmax { .. } | P::LogSoftmax { .. }
         | P::Transpose { .. } | P::Embedding | P::LayerNorm { .. } | P::RMSNorm { .. }
         | P::CrossEntropyLoss => i == 0,
         P::Passthrough(name) => {

@@ -42,6 +42,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **Fixed: under `--source-ad`, arithmetic in a `grad` block on a number from outside it failed to compile or stopped with `invalid tensor handle`** (`sum(n * x)`, `sum(x * (s))`, `sum(x * float(k))`). Source AD now types such a number by what holds it and computes with it; where it is used as something fixed when the graph is built (a dim, a `causal` or `training` flag), the block runs on the tape, with a warning.
 - **Fixed: under `--source-ad`, `clamp` passed the gradient of a value exactly at a bound** (`clamp(x, 0.0, 1.0)` at `x = 0.0`), where tape AD and PyTorch give 0.
 - **Fixed: under `--source-ad`, a `grad` block kept a tensor for each literal in it, and one for its backward pass, every time it ran.** A `train` step still does.
+- **Fixed: under `--source-ad`, `scaled_dot_product_attention` with a whole-number scale (`(q, k, v, 2)`) stopped in the backward pass with `invalid tensor handle`.**
 - **Fixed: the result of a call written in parentheses and used once was never freed** (`(y.min()) + z`).
 <!-- Codebase audit (2026-12-22): the native link step. -->
 - **`nsl build` is 2-7x faster and its programs are 20-30x smaller on Linux.**

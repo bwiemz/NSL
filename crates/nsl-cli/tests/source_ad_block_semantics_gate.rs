@@ -373,6 +373,28 @@ print(g)
     compiled(program, &[0., 1., 0., 0.]);
 }
 
+/// A bound of `clamp` and a scale of attention may be written as whole
+/// numbers. The first fell back to the tape; the second stopped the backward
+/// pass on an invalid tensor handle.
+#[test]
+fn whole_numbers_where_a_call_fixes_a_number() {
+    let program = r#"
+let x = arange(0.0, 6.0) * 0.5 - 1.0
+let (l, g) = grad(x):
+    sum(clamp(x, 0, 1) * x)
+print(g)
+let q = (arange(0.0, 24.0) * 0.07 - 0.5).reshape([1, 2, 3, 4])
+let w = (arange(0.0, 24.0) * 0.01).reshape([1, 2, 3, 4])
+let (l2, g2) = grad(q):
+    sum(scaled_dot_product_attention(q, q, q, 2) * w)
+print(g2)
+"#;
+    let (tape, source) = both(program);
+    assert!(source.ok, "run failed:\n{}", source.stderr);
+    assert!(!source.stderr.contains(FELL_BACK), "fell back:\n{}", source.stderr);
+    assert_close(&source.numbers, &tape.numbers, "--source-ad", &source.stderr);
+}
+
 const MODEL: &str = r#"
 model M:
     w: Tensor = arange(1.0, 5.0) * 0.1
