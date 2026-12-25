@@ -2271,6 +2271,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- Reusing a name of another type as a `for` or `while let` variable and reading it afterwards is now a compile error. It printed a pointer, gave a wrong value, stopped with `invalid tensor handle` or failed with a verifier error. Reuse that is not read afterwards, or of the same type, works as before. Inside an enclosing loop such a reuse is refused at the loop itself.
+- Unpacking `let (a, b) = ...` in a block into an outer name of another type is now a compile error, as a plain `let` already was.
+
 - `neg` and `clamp` work on numbers (`neg(2.0)`, `clamp(x, 0.0, 1.0)`); they failed to compile. `neg(3)` stopped the program with `invalid tensor handle`.
 - `neg`, `clamp`, `exp`, `log`, `sqrt`, `sin`, `cos`, `abs`, `reduce_max` and `gather` given a string, list, bool (for `neg`/`clamp`) or other non-number is now a compile error naming the argument. It used to stop the program, or fail to compile with a verifier error.
 

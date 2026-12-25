@@ -144,6 +144,10 @@ impl ScopeMap {
         None
     }
 
+    pub fn parent(&self, scope: ScopeId) -> Option<ScopeId> {
+        self.scopes[scope.0 as usize].parent
+    }
+
     /// Get the ScopeKind.
     pub fn kind(&self, scope: ScopeId) -> ScopeKind {
         self.scopes[scope.0 as usize].kind

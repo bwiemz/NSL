@@ -110,8 +110,10 @@ impl<'a> TypeChecker<'a> {
                 Type::Str
             }
             ExprKind::Ident(sym) => {
-                if let Some((_sid, info)) = self.scopes.lookup(self.current_scope, *sym) {
-                    info.ty.clone()
+                if let Some((sid, info)) = self.scopes.lookup(self.current_scope, *sym) {
+                    let ty = info.ty.clone();
+                    self.refuse_retyped_use(sid, *sym, &ty, expr.span);
+                    ty
                 } else {
                     let name = self.resolve_name(*sym);
                     let mut error = Diagnostic::error(format!("undefined variable `{name}`"))

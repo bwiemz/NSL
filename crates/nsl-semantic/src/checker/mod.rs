@@ -30,6 +30,13 @@ use crate::types::*;
 /// Maps each expression NodeId to its resolved Type.
 pub type TypeMap = HashMap<NodeId, Type>;
 
+/// See `TypeChecker::retyped_by_loop`.
+struct LoopRetype {
+    function: Option<ScopeId>,
+    ty: Type,
+    at: Span,
+}
+
 pub struct TypeChecker<'a> {
     pub interner: &'a mut Interner,
     pub scopes: &'a mut ScopeMap,
@@ -38,6 +45,12 @@ pub struct TypeChecker<'a> {
     pub effect_checker: crate::effects::EffectChecker,
     current_scope: ScopeId,
     current_return_type: Option<Type>,
+    /// Variables that a later `for` or `while let` reused for a value of
+    /// another type, by the scope that declares them: the function the loop
+    /// was in, the type the loop gave the name, and where it did so. Code
+    /// generation leaves the loop's value behind, so the name cannot be used
+    /// again until it is declared again.
+    retyped_by_loop: HashMap<(ScopeId, Symbol), LoopRetype>,
     /// M51: Tracks callee function names during function body checking
     /// for effect call graph construction.
     current_callees: Vec<String>,
@@ -111,6 +124,7 @@ impl<'a> TypeChecker<'a> {
             effect_checker: crate::effects::EffectChecker::new(),
             current_scope: ScopeId::ROOT,
             current_return_type: None,
+            retyped_by_loop: HashMap::new(),
             current_callees: Vec::new(),
             import_types: HashMap::new(),
             wrga_configs: Vec::new(),
@@ -438,6 +452,7 @@ impl<'a> TypeChecker<'a> {
             is_used: false,
             is_builtin: false,
         };
+        self.retyped_by_loop.remove(&(self.current_scope, name));
         if self.scopes.declare(self.current_scope, name, info.clone()).is_err() {
             // NSL allows rebinding (Python-like semantics), so update the existing binding
             if let Some(existing) = self.scopes.lookup_mut(self.current_scope, name) {

@@ -44,6 +44,9 @@ impl<'a> TypeChecker<'a> {
             self.refuse_retyping_outer(*name, &ty, pattern.span);
         }
         self.declare_pattern_with_const(pattern, &ty, is_const);
+        if !matches!(pattern.kind, PatternKind::Ident(_)) {
+            self.refuse_retyping_by_pattern(pattern);
+        }
     }
 
     /// C5 step 3: a creation builtin (`zeros`, `ones`, `rand`, `randn`,
