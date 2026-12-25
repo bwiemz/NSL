@@ -190,6 +190,7 @@ impl Compiler<'_> {
 
             reaching_loader_sets.push(state.dataloader_symbols.clone());
             reaching_loader_var_sets.push(state.cleanup.dataloader_vars.clone());
+            self.release_branch_locals(builder, state, &incoming_variables, &result_sem_ty)?;
             builder.ins().jump(merge_block, &[BlockArg::Value(then_val)]);
         } else {
             state.cleanup.tensor_temporaries.truncate(temp_base_len);
@@ -270,6 +271,7 @@ impl Compiler<'_> {
 
             reaching_loader_sets.push(state.dataloader_symbols.clone());
             reaching_loader_var_sets.push(state.cleanup.dataloader_vars.clone());
+            self.release_branch_locals(builder, state, &incoming_variables, &result_sem_ty)?;
             builder.ins().jump(merge_block, &[BlockArg::Value(else_val)]);
         } else {
             state.cleanup.tensor_temporaries.truncate(temp_base_len);

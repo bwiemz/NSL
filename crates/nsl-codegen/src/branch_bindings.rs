@@ -15,6 +15,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use cranelift_codegen::ir::types as cl_types;
+use cranelift_frontend::{FunctionBuilder, Variable};
 use nsl_ast::expr::{Expr, ExprKind};
 use nsl_ast::pattern::{Pattern, PatternKind};
 use nsl_ast::stmt::{Block, Stmt, StmtKind};
@@ -24,6 +26,7 @@ use nsl_semantic::types::Type;
 
 use crate::compiler::Compiler;
 use crate::context::FuncState;
+use crate::error::CodegenError;
 use crate::tuple_ownership::unparen;
 
 struct Scan<'a, 'c> {
@@ -164,8 +167,17 @@ impl Visitor for Scan<'_, '_> {
     }
 
     fn visit_expr(&mut self, expr: &Expr) {
-        if !matches!(expr.kind, ExprKind::Lambda { .. }) {
-            walk_expr(self, expr);
+        match &expr.kind {
+            ExprKind::Lambda { .. } => {}
+            // The branches of an `if` expression are blocks, which may rebind.
+            ExprKind::IfExpr { condition, then_expr, else_expr } => {
+                self.visit_expr(condition);
+                self.under_control(|scan| {
+                    scan.visit_expr(then_expr);
+                    scan.visit_expr(else_expr);
+                });
+            }
+            _ => walk_expr(self, expr),
         }
     }
 
@@ -212,6 +224,41 @@ impl Compiler<'_> {
             && !state.flags.in_dtype_method
             && self.node_type(value.id).is_tensor()
             && self.binding_borrows(state, unparen(value))
+    }
+
+    /// At the end of a branch of an `if` expression, whose names are dropped
+    /// there: release what the owning ones among them hold. `result` is the
+    /// type of the branch's value, which already has its own reference where
+    /// it is a tensor; one that could hold a name's tensor without a
+    /// reference keeps them all.
+    pub(crate) fn release_branch_locals(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        incoming: &HashMap<Symbol, (Variable, cranelift_codegen::ir::Type)>,
+        result: &Type,
+    ) -> Result<(), CodegenError> {
+        if result.holds_handles() {
+            return Ok(());
+        }
+        let mut locals: Vec<_> = state
+            .variables
+            .iter()
+            .filter(|(name, (_, ty))| {
+                *ty == cl_types::I64
+                    && !incoming.contains_key(name)
+                    && state.owning_names.get(name) == Some(&true)
+                    && !state.non_owning_symbols.contains(name)
+                    && !state.param_symbols.contains(name)
+            })
+            .map(|(&name, &(var, _))| (name, var))
+            .collect();
+        locals.sort_by_key(|&(name, _)| self.resolve_sym(name));
+        for (_, var) in locals {
+            let value = builder.use_var(var);
+            self.compile_call_by_name(builder, "nsl_tensor_free_if_valid", &[value])?;
+        }
+        Ok(())
     }
 
     /// The `let`s anywhere in a loop body that borrow for an owning name, for

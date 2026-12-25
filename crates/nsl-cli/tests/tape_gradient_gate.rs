@@ -533,6 +533,81 @@ print("done")
     );
 }
 
+/// The branches of an `if` expression are blocks. A name one of them rebound
+/// freed what it had borrowed, on the other path too.
+#[test]
+fn an_if_expression_that_rebinds_a_borrowed_name_keeps_the_tensor() {
+    prints(
+        &BOTH_AD,
+        r#"
+fn rebound(v: Tensor, c: bool) -> float:
+    let a = v
+    let y = if c:
+        a = a * 2.0
+        a.sum().item()
+    else:
+        a.sum().item()
+    return y
+
+fn loss(w: Tensor, x: Tensor, c: bool) -> Tensor:
+    let a = w
+    let y = if c:
+        a = a * 2.0
+        sum(a * x)
+    else:
+        sum(a * x)
+    return y + sum(a * w)
+
+let w = full([3], 3.0)
+let x = full([3], 2.0)
+for i in range(2):
+    print(rebound(w, false))
+    print(rebound(w, true))
+print(w)
+let (l1, g1) = grad(w):
+    loss(w, x, true)
+print(l1.item())
+print(g1)
+let (l2, g2) = grad(w):
+    loss(w, x, false)
+print(l2.item())
+print(g2)
+"#,
+        "9\n18\n9\n18\ntensor([3.0, 3.0, 3.0])\n90\ntensor([16.0, 16.0, 16.0])\n\
+         45\ntensor([8.0, 8.0, 8.0])",
+    );
+}
+
+/// A name declared in such a branch is gone after it, so the reference it
+/// takes to what it borrows is released there.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_name_declared_in_an_if_expression_releases_what_it_borrowed() {
+    runs_in_150_mb(
+        &TAPE_AD,
+        r#"
+fn f(x: Tensor, c: bool) -> float:
+    let t = x * 2.0
+    let y = if c:
+        let a = t
+        if c:
+            a = a * 2.0
+        a.sum().item()
+    else:
+        let a = t
+        if c:
+            a = a * 2.0
+        a.sum().item()
+    return y
+
+let x = ones([100000])
+for i in range(400):
+    let s = f(x, false) + f(x, true)
+print("done")
+"#,
+    );
+}
+
 // ── the grad target rebound in its own block ────────────────────────────
 
 /// The gradient is that of the value the target had on entry.
