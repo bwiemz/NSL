@@ -16,6 +16,7 @@
 use std::collections::{HashMap, HashSet};
 
 use cranelift_codegen::ir::types as cl_types;
+use cranelift_codegen::ir::InstBuilder;
 use cranelift_frontend::{FunctionBuilder, Variable};
 use nsl_ast::expr::{Expr, ExprKind};
 use nsl_ast::pattern::{Pattern, PatternKind};
@@ -257,6 +258,10 @@ impl Compiler<'_> {
         for (_, var) in locals {
             let value = builder.use_var(var);
             self.compile_call_by_name(builder, "nsl_tensor_free_if_valid", &[value])?;
+            // In a loop, a `let` under an `if` in the branch may not run next
+            // time: the slot must not still name what was just released.
+            let zero = builder.ins().iconst(cl_types::I64, 0);
+            builder.def_var(var, zero);
         }
         Ok(())
     }

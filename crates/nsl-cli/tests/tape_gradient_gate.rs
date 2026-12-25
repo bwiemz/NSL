@@ -608,6 +608,37 @@ print("done")
     );
 }
 
+/// In a loop the branch may run without running the `let`: what it released
+/// last time is not released again.
+#[test]
+fn a_branch_that_skips_its_let_does_not_release_the_name_twice() {
+    prints(
+        &TAPE_AD,
+        r#"
+fn f(x: Tensor) -> float:
+    let total = 0.0
+    let keep = x
+    for i in range(20):
+        let y = if i % 3 < 2:
+            if i % 3 == 0:
+                let a = keep
+                if i < 0:
+                    a = x * 2.0
+                total = total + a.sum().item()
+            x * 3.0
+        else:
+            x * 1.0
+        total = total + y.sum().item()
+    return total
+
+let x = ones([4])
+print(f(x))
+print(x.sum().item())
+"#,
+        "220\n4\n",
+    );
+}
+
 // ── the grad target rebound in its own block ────────────────────────────
 
 /// The gradient is that of the value the target had on entry.
