@@ -182,6 +182,14 @@ impl Compiler<'_> {
                 crate::tuple_ownership::declares_tuple(fn_def.return_type.as_ref());
             state.returns_tensor =
                 self.declares_tensor(fn_def.return_type.as_ref());
+
+            // A stdlib optimizer step: try the native kernel first. Such a
+            // module is this one function, so there is no other to mistake
+            // for it.
+            if let Some(kernel) = self.native_step {
+                self.emit_native_step(&mut builder, &mut state, entry, kernel)?;
+            }
+
             self.open_owned_slots(&mut builder, &mut state, &fn_def.body.stmts);
             for stmt in &fn_def.body.stmts {
                 self.compile_stmt(&mut builder, &mut state, stmt)?;

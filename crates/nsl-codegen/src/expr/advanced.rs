@@ -63,6 +63,26 @@ impl Compiler<'_> {
         result
     }
 
+    /// Emit the runtime call behind `tensor.to(..)`. Its result is one
+    /// reference of its own, whether the runtime converted, moved or handed
+    /// the receiver back with its count raised. So it is tracked like a tensor
+    /// operator's result: whatever keeps it takes it, and otherwise the
+    /// statement releases it. Tracking it only where the position asks for
+    /// that left it behind in the others, such as an argument to a function
+    /// that stores or returns its parameter.
+    fn compile_cast_call(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        ffi: &str,
+        args: &[Value],
+    ) -> Result<Value, CodegenError> {
+        let result = self.compile_call_by_name(builder, ffi, args)?;
+        self.set_ownership(builder, state, result, Ownership::Owned);
+        Self::track_tensor_temporary(state, result);
+        Ok(result)
+    }
+
     pub(crate) fn compile_if_expr(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -699,7 +719,7 @@ impl Compiler<'_> {
             } else {
                 self.compile_expr(builder, state, &arg.value)?
             };
-            self.hold_if_kept(builder, state, &escape_key, i, &arg.value, v);
+            self.hold_if_kept(builder, state, &escape_key, i, &arg.value, v)?;
             arg_vals.push(v);
         }
 
@@ -752,7 +772,10 @@ impl Compiler<'_> {
                     && lowering.decide_clone(sym) == crate::ownership::CloneDecision::Eliminate
                     && !state.flags.in_tape_region
                 {
-                    return Ok(obj_val); // elide clone — linear single-owner
+                    // Elide the copy, not the reference: the result is
+                    // released like any other clone, and so is the source.
+                    self.compile_call_by_name(builder, "nsl_tensor_retain", &[obj_val])?;
+                    return Ok(obj_val);
                 }
                 // FBIP Phase 2 used to skip the clone here whenever the source
                 // binding was textually single-use (`uc.is_single_use(sym)`),
@@ -792,8 +815,9 @@ impl Compiler<'_> {
                     if let Some(dtype_id) = self.resolve_custom_dtype(&arg_name) {
                         // .to(CustomDtype) -- convert to custom dtype
                         let id_val = builder.ins().iconst(cl_types::I64, dtype_id as i64);
-                        return self.compile_call_by_name(
+                        return self.compile_cast_call(
                             builder,
+                            state,
                             "nsl_tensor_to_custom_dtype",
                             &[obj_val, id_val],
                         );
@@ -811,8 +835,9 @@ impl Compiler<'_> {
                     };
                     if let Some(tag) = tag {
                         let tag_val = builder.ins().iconst(cl_types::I64, tag as i64);
-                        return self.compile_call_by_name(
+                        return self.compile_cast_call(
                             builder,
+                            state,
                             "nsl_tensor_to_dtype",
                             &[obj_val, tag_val],
                         );
@@ -820,7 +845,7 @@ impl Compiler<'_> {
                 }
                 // Fall through: device transfer (.to(cuda), .to(cpu), etc.)
                 let device_val = self.compile_expr(builder, state, &args[0].value)?;
-                self.compile_call_by_name(builder, "nsl_tensor_to_device", &[obj_val, device_val])
+                self.compile_cast_call(builder, state, "nsl_tensor_to_device", &[obj_val, device_val])
             }
             // M18a shape ops
             "unsqueeze" => {

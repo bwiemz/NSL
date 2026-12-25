@@ -2247,6 +2247,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - `x = x` on a tensor, and `x = v` where `v` stands for the tensor `x` holds (a `case v:` of `match x`), freed it before taking its reference, and the next read stopped with `invalid tensor handle`. `x = x` and `let x = x` on a value of unknown type read freed memory.
   - Still kept, where some were released and could still be in use: tensors taken out of a list (`let [a, b] = xs`), tensors of a tuple stored in a list, dict or struct, or passed to a function value or to a parameter without a tuple type, tensors of a tuple whose element types are not all known, and tensors a function with unannotated parameters computes and returns in a tuple. Code that does this on every call grows with each call.
   - A function declared `-> Tensor` that returns a parameter with no type annotation now hands the caller a reference of its own; `let y = same(x)` could free `x`.
+<!-- Codebase audit (2026-12-25): tensor casts. -->
+- **Casting a tensor to the dtype it already has no longer frees it while it is still in use.**
+  - `x.to(f32)` on an f32 tensor could show another tensor's values or stop with `invalid tensor handle`.
+  - Packing into a custom dtype from fp16 or from a transposed view now stores the correct values, and packing from an integer or fp8 tensor is refused.
+  - `stack([...])` and `tensor_cat([...])` no longer keep the tensors computed inside the brackets.
+
 <!-- Codebase audit (2026-12-25): function values. -->
 - **A closure that captures a variable no longer crashes when it leaves the name it was bound to.**
   - Copying it, passing it to a function, storing it in a list, dict, tuple or struct field, returning it, or capturing it in another closure segfaulted or died with no output. Every function value is now called the same way.
@@ -3958,6 +3964,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+<!-- CPU performance (2026-12-25): native optimizer steps. -->
+- **Training with the stdlib `Adam`, `AdamW` and `SGD` is faster on the CPU. Results have the same bits.**
+  - Why: the stdlib writes each step as tensor expressions. An AdamW step allocates 15 tensors the size of the parameter and makes 18 passes over memory.
+  - `adam_step`, `adamw_step` and `sgd_step` now update their tensors in place in one pass, vectorised (AVX2 or AVX-512, picked at run time) and threaded, with the tensor ops' own arithmetic. Every element has the bits it had before, NaNs included, for every `NSL_CPU_THREADS` value.
+  - Only a step that is exactly the program a kernel implements gets one. An edited or copied step is compiled as written.
+  - The tensor ops still run for GPU, f16, bf16 or strided operands, while a tape or an ONNX trace is recording, and under `--trace-ops`, `--debug-training` or `--training-reference`. `nn.Linear` weights take the kernels under tape AD (the default) and `--source-ad`.
+  - Measured on a 4-core AVX-512 machine, AdamW, batch 256, whole-program time at 4 threads (median of 9 runs). The printed losses are identical.
+
+    | | time before | time after | peak RSS before | peak RSS after |
+    |---|---:|---:|---:|---:|
+    | 100 steps, 784-512-512-10 MLP (0.67M parameters) | 1.23 s | 0.91 s | 32 MB | 29 MB |
+    | 50 steps, 784-1536-1536-10 MLP (3.6M parameters) | 3.77 s | 2.91 s | 144 MB | 118 MB |
+
+  - The step alone, on 4k to 4M elements: AdamW is 5 to 10 times as fast, SGD 5 to 15 times. A compiled MLP training program grows by 26 KB.
 <!-- CPU memory (2026-12-25): tape backward computes what is asked for. -->
 - **Tape-AD backward computes only the gradients you ask for, and frees intermediate gradients once they have been read. Gradients have the same bits.**
   - Why: backward computed a gradient for every value on the tape, including the first layer's input batch (a matmul as large as the forward's), masks and targets, and held each intermediate gradient until the end.
