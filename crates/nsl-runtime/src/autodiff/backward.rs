@@ -3,6 +3,7 @@ use std::ffi::c_void;
 use std::mem::MaybeUninit;
 
 use crate::list::NslList;
+use crate::tensor::halfprec;
 use crate::tensor::strided_copy::{copy_strided, layout, row_major_strides};
 use crate::tensor::activation::{
     gelu_tanh_deriv_f32, gelu_tanh_deriv_f64, silu_deriv_f32, silu_deriv_f64,
@@ -36,7 +37,7 @@ use super::kernels::{AddRows, LayerNormBackward};
 use super::grad_utils::{
     accumulate_grad, broadcast_grad_along_dim, create_tensor_with_shape_dtype,
     create_tensor_with_shape_dtype_device, ones_like, reduce_grad_for_broadcast, reshape_to_shape,
-    scatter_gather_grad, scatter_grad_to_argmax,
+    scatter_gather_grad, scatter_grad_to_argmax, widen_grad,
 };
 use super::matmul_grad::summed_weight_grad;
 use super::{ones_from_shape, TapeOp, TAPE};
@@ -1239,7 +1240,14 @@ fn conv2d_backward_source_ad(
         pad_w as usize,
     );
     let grad = materialize_conv_output_grad(grad_ptr, input_ptr, weight_ptr, sh, sw, ph, pw);
-    let result = conv2d_backward(grad, input_ptr, weight_ptr, sh, sw, ph, pw);
+    let result = if halfprec::all_half([grad, input_ptr, weight_ptr]).is_some() {
+        // f16 and bf16 compute in f32; each gradient is rounded once.
+        let ([g, x, w], wide) = halfprec::Widened::new([grad, input_ptr, weight_ptr]);
+        let (dx, dw, db) = conv2d_backward(g, x, w, sh, sw, ph, pw);
+        (wide.narrow(dx), wide.narrow(dw), wide.narrow(db))
+    } else {
+        conv2d_backward(grad, input_ptr, weight_ptr, sh, sw, ph, pw)
+    };
     if grad != grad_ptr {
         tensor_free(grad);
     }
@@ -1624,7 +1632,7 @@ pub(crate) fn run_backward_core_strict(
     let mut grad_map: HashMap<i64, i64> = HashMap::new();
 
     // Seed: gradient of loss w.r.t. itself = ones_like(loss)
-    let seed = ones_like(loss_ptr);
+    let seed = widen_grad(ones_like(loss_ptr));
     grad_map.insert(tensor_key(loss_ptr), seed);
 
     // In-place writes: each version id to the one it replaced.
@@ -1657,6 +1665,7 @@ pub(crate) fn run_backward_core_strict(
             continue;
         }
         let key = out_key(op);
+        super::widen_saved_refs(op);
         match op {
             TapeOp::Add { a, b, out, a_shape, b_shape } => {
                 if let Some(&g) = grad_map.get(out) {
@@ -2443,14 +2452,27 @@ pub(crate) fn run_backward_core_strict(
             let glen = grad_map.get(&key).map(|g| crate::tensor::NslTensor::from_ptr(*g).len);
             crate::nsl_log!(INFO, "tape-dump", "[tape-dump] param ptr={ptr:#x} tape_id={} len={} -> grad len={:?}", t.tape_id, t.len, glen);
         }
+        // An f16 or bf16 parameter's gradient has its dtype.
+        let half = halfprec::host_half(*ptr);
         if let Some(grad) = grad_map.remove(&key) {
-            crate::list::nsl_list_push(result_list, dense_grad(grad));
+            let grad = dense_grad(grad);
+            let grad = match half {
+                Some(dtype) => halfprec::narrow(grad, dtype),
+                None => grad,
+            };
+            crate::list::nsl_list_push(result_list, grad);
         } else {
             // No gradient computed for this param — return zeros_like
             zeros_fallbacks += 1;
-            let shape_list = tensor_shape(*ptr);
-            let zeros = tensor_zeros(shape_list);
-            crate::list::nsl_list_free(shape_list);
+            let zeros = match half {
+                Some(dtype) => halfprec::filled(NslTensor::from_ptr_ref(*ptr), dtype, 0.0),
+                None => {
+                    let shape_list = tensor_shape(*ptr);
+                    let zeros = tensor_zeros(shape_list);
+                    crate::list::nsl_list_free(shape_list);
+                    zeros
+                }
+            };
             crate::list::nsl_list_push(result_list, zeros);
         }
     }

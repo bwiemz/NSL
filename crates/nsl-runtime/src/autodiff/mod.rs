@@ -862,6 +862,90 @@ fn for_each_saved_ref(op: &TapeOp, mut f: impl FnMut(i64)) {
     }
 }
 
+/// Give `op`'s rule f32 copies of the f16 and bf16 values it saved: the rules
+/// compute in f32, and a parameter's gradient is rounded once at the end. Each
+/// copy replaces the op's reference to the original, so it is released like
+/// any saved tensor. Indices and GPU-only operands stay as they are.
+fn widen_saved_refs(op: &mut TapeOp) {
+    let widen = |saved: &mut i64| {
+        if crate::tensor::halfprec::host_half(*saved).is_some() {
+            let wide = crate::tensor::halfprec::widen(*saved);
+            tensor_free(*saved);
+            *saved = wide;
+        }
+    };
+    match op {
+        TapeOp::Mul { saved_a, saved_b, .. }
+        | TapeOp::Div { saved_a, saved_b, .. }
+        | TapeOp::MatMul { saved_a, saved_b, .. } => {
+            widen(saved_a);
+            widen(saved_b);
+        }
+        TapeOp::Exp { saved_out, .. }
+        | TapeOp::Sqrt { saved_out, .. }
+        | TapeOp::Sigmoid { saved_out, .. }
+        | TapeOp::Tanh { saved_out, .. }
+        | TapeOp::Softmax { saved_out, .. }
+        | TapeOp::LogSoftmax { saved_out, .. } => widen(saved_out),
+        TapeOp::Log { saved_a, .. }
+        | TapeOp::Abs { saved_a, .. }
+        | TapeOp::Clamp { saved_a, .. }
+        | TapeOp::ReLU { saved_a, .. }
+        | TapeOp::GELU { saved_a, .. }
+        | TapeOp::SiLU { saved_a, .. }
+        | TapeOp::Sin { saved_a, .. }
+        | TapeOp::Cos { saved_a, .. } => widen(saved_a),
+        TapeOp::LayerNorm { saved_input, saved_mean, saved_inv_std, saved_weight, .. } => {
+            widen(saved_input);
+            widen(saved_mean);
+            widen(saved_inv_std);
+            widen(saved_weight);
+        }
+        TapeOp::RMSNorm { saved_input, saved_rms, saved_weight, .. } => {
+            widen(saved_input);
+            widen(saved_rms);
+            widen(saved_weight);
+        }
+        TapeOp::Dropout { saved_mask, .. } => widen(saved_mask),
+        TapeOp::Conv2d { saved_input, saved_weight, .. } => {
+            widen(saved_input);
+            widen(saved_weight);
+        }
+        TapeOp::Where { saved_cond, .. } => widen(saved_cond),
+        TapeOp::Partials { da, db, .. } => {
+            widen(da);
+            widen(db);
+        }
+        // Only shapes and indices are read, or the op is GPU-only.
+        TapeOp::Gather { .. }
+        | TapeOp::EmbeddingLookup { .. }
+        | TapeOp::Fp8MatMul { .. }
+        | TapeOp::FlashAttention { .. } => {}
+        // Nothing saved.
+        TapeOp::Add { .. }
+        | TapeOp::Sub { .. }
+        | TapeOp::Neg { .. }
+        | TapeOp::Cast { .. }
+        | TapeOp::MulScalar { .. }
+        | TapeOp::AddScalar { .. }
+        | TapeOp::Transpose { .. }
+        | TapeOp::SumReduce { .. }
+        | TapeOp::MeanReduce { .. }
+        | TapeOp::ReduceMax { .. }
+        | TapeOp::Slice { .. }
+        | TapeOp::Reshape { .. }
+        | TapeOp::Cat { .. }
+        | TapeOp::MaxPool2d { .. }
+        | TapeOp::RotateHalf { .. }
+        | TapeOp::Cumsum { .. }
+        | TapeOp::BiasAdd { .. }
+        | TapeOp::Unsqueeze { .. }
+        | TapeOp::Expand { .. }
+        | TapeOp::Stack { .. }
+        | TapeOp::IndexWrite { .. } => {}
+    }
+}
+
 /// Release saved tensor refcounts held by tape ops.
 /// Must be called before clearing ops to prevent refcount leaks.
 pub(crate) fn release_tape_op_refs(ops: &[TapeOp]) {
