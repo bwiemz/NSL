@@ -356,6 +356,25 @@ macro_rules! for_each_runtime_fn {
             [tensor] nsl_tensor_argmax(i64, i64) -> i64 = sampling::nsl_tensor_argmax;
             [tensor] nsl_tensor_cumsum(i64, i64) -> i64 = sampling::nsl_tensor_cumsum;
             [tensor] nsl_tensor_lt_scalar(i64, f64) -> i64 = sampling::nsl_tensor_lt_scalar;
+            // NumPy / PyTorch array ops: exact comparisons, `//` `%` `**`, rounding,
+            // min / max and their indices, construction.
+            [tensor] nsl_tensor_compare_exact(i64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_compare_exact;
+            [tensor] nsl_tensor_compare_number(i64, f64, i64) -> i64 = tensor::array_ops::nsl_tensor_compare_number;
+            [tensor] nsl_tensor_elementwise_pair(i64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_elementwise_pair;
+            [tensor] nsl_tensor_elementwise_number(i64, f64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_elementwise_number;
+            [tensor] nsl_tensor_rounding(i64, i64) -> i64 = tensor::array_ops::nsl_tensor_rounding;
+            [tensor] nsl_tensor_resolve_dim(i64, i64) -> i64 = tensor::array_ops::nsl_tensor_resolve_dim;
+            [tensor] nsl_tensor_matrix_t(i64) -> i64 = tensor::array_ops::nsl_tensor_matrix_t;
+            [tensor] nsl_tensor_extreme(i64, i64, i64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_extreme;
+            [tensor] nsl_tensor_arg_extreme(i64, i64, i64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_arg_extreme;
+            [tensor] nsl_tensor_from_values(i64, i64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_from_values;
+            [tensor] nsl_tensor_from_list(i64, i64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_from_list;
+            [tensor] nsl_tensor_full_like(i64, f64) -> i64 = tensor::array_ops::nsl_tensor_full_like;
+            [tensor] nsl_tensor_one_hot(i64, i64) -> i64 = tensor::array_ops::nsl_tensor_one_hot;
+            [tensor] nsl_tensor_randint(i64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_randint;
+            [tensor] nsl_tensor_randperm(i64) -> i64 = tensor::array_ops::nsl_tensor_randperm;
+            [tensor] nsl_tensor_eye(i64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_eye;
+            [tensor] nsl_tensor_linspace(f64, f64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_linspace;
             // Tensor mutation (M19)
             // BatchNorm + AvgPool2d (proper implementations replacing approximations)
             [tensor] nsl_tensor_batchnorm(i64, i64, i64, f64, i64) -> i64 = tensor::ad_ops::nsl_tensor_batchnorm;
@@ -1347,6 +1366,6 @@ mod tests {
     fn table_is_the_recorded_size() {
         // The count is pinned so a row dropped by a bad merge is noticed; move
         // it with a row that is deliberately added or removed.
-        assert_eq!(RUNTIME_ABI.len(), 608);
+        assert_eq!(RUNTIME_ABI.len(), 625);
     }
 }

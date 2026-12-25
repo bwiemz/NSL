@@ -729,6 +729,31 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         );
     }
 
+    // NumPy / PyTorch array builtins. Variadic here; the checker binds their
+    // arguments and computes their types (`checker/array_ops.rs`). `floor`,
+    // `ceil` and `round` also take a number.
+    for name in &["ceil", "round"] {
+        def(
+            name,
+            Type::Function {
+                params: vec![Type::Unknown],
+                ret: Box::new(Type::Float),
+            },
+        );
+    }
+    for name in &[
+        "tensor", "zeros_like", "ones_like", "full_like", "one_hot", "randint", "randperm", "eye",
+        "linspace", "argmin",
+    ] {
+        def(
+            name,
+            Type::Function {
+                params: vec![Type::Unknown],
+                ret: Box::new(tensor_ret.clone()),
+            },
+        );
+    }
+
     // Type conversion functions
     def(
         "int",

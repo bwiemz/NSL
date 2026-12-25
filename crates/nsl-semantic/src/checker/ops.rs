@@ -24,6 +24,11 @@ impl<'a> TypeChecker<'a> {
                 {
                     return Type::Error;
                 }
+                if (lty.is_tensor() || rty.is_tensor())
+                    && let Some(mask) = self.tensor_comparison(&lty, &rty, span)
+                {
+                    return mask;
+                }
                 self.check_comparable(&lty, op, &rty, span);
                 Type::Bool
             }
@@ -587,6 +592,9 @@ impl<'a> TypeChecker<'a> {
             let user_declared = !self.names_builtin(*sym);
             if !user_declared {
             let name = self.interner.resolve(sym.0).unwrap_or("").to_string();
+            if let Some(ty) = self.check_array_builtin(&name, args, &arg_types, span) {
+                return ty;
+            }
             if matches!(name.as_str(), "len" | "abs" | "min" | "max" | "sum" | "mean")
                 && let Some(ty) = self.check_reduction(&name, &arg_types, span)
             {
@@ -670,6 +678,12 @@ impl<'a> TypeChecker<'a> {
             }
 
             // Tensor reduction / manipulation builtins — always return tensor-like
+            if name == "gather"
+                && let Some(first_arg_ty) = arg_types.first()
+                && first_arg_ty.is_tensor()
+            {
+                return Self::view_result_type(first_arg_ty);
+            }
             if matches!(name.as_str(), "mean" | "sum" | "reduce_max" | "gather" | "clamp" | "neg")
                 && let Some(first_arg_ty) = arg_types.first()
                 && (first_arg_ty.is_tensor() || first_arg_ty.is_indeterminate())
@@ -684,6 +698,9 @@ impl<'a> TypeChecker<'a> {
             let obj_ty = self.type_map.get(&object.id).cloned().unwrap_or(Type::Unknown);
             if obj_ty.is_tensor() {
                 let method_name = self.interner.resolve(member.0).unwrap_or("").to_string();
+                if let Some(ty) = self.check_array_method(&obj_ty, &method_name, args, &arg_types, span) {
+                    return ty;
+                }
                 if let Type::Tensor { dtype, device, .. } = &obj_ty {
                     match method_name.as_str() {
                         "reshape" => {
@@ -1062,6 +1079,18 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// `x.T`: a matrix's sizes swapped, a vector's or a scalar's as they are.
+    fn transposed_type(obj_ty: &Type) -> Type {
+        match obj_ty.as_tensor_parts() {
+            Some((shape, dtype, device)) if shape.dims.len() <= 2 => {
+                let mut dims = shape.dims.clone();
+                dims.reverse();
+                Type::Tensor { shape: Shape { dims }, dtype: *dtype, device }
+            }
+            _ => Self::view_result_type(obj_ty),
+        }
+    }
+
     /// Result type of a shape-CHANGING tensor view method (`expand`,
     /// `unsqueeze`, `select`, `slice`): tensor-like, receiver's dtype and
     /// device, unknown shape. Param/Buffer receivers keep their wrapper type
@@ -1152,7 +1181,7 @@ impl<'a> TypeChecker<'a> {
                     "shape" => Type::List(Box::new(Type::Int)),
                     "ndim" => Type::Int,
                     "dtype" | "device" => Type::Unknown,
-                    "T" => obj_ty.clone(), // transpose
+                    "T" => Self::transposed_type(&obj_ty),
                     "sum" => Type::Function {
                         params: vec![],
                         ret: Box::new(Type::Tensor {

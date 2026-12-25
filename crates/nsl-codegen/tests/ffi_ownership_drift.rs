@@ -126,6 +126,25 @@ fn expected() -> BTreeMap<&'static str, Expected> {
     // Sampling family (PR #426)
     m.insert("lt_scalar", Ffi("nsl_tensor_lt_scalar"));
     m.insert("multinomial", Ffi("nsl_tensor_multinomial"));
+    // The NumPy / PyTorch array builtins.
+    m.insert(
+        "tensor",
+        Exception("nsl_tensor_from_values for a literal, nsl_tensor_from_list for a list; both fresh"),
+    );
+    m.insert("ones_like", Ffi("nsl_tensor_ones_like"));
+    m.insert("full_like", Ffi("nsl_tensor_full_like"));
+    m.insert("one_hot", Ffi("nsl_tensor_one_hot"));
+    m.insert("randint", Ffi("nsl_tensor_randint"));
+    m.insert("randperm", Ffi("nsl_tensor_randperm"));
+    m.insert("eye", Ffi("nsl_tensor_eye"));
+    m.insert("linspace", Ffi("nsl_tensor_linspace"));
+    m.insert("max", Ffi("nsl_tensor_extreme"));
+    m.insert("min", Ffi("nsl_tensor_extreme"));
+    m.insert("argmin", Ffi("nsl_tensor_arg_extreme"));
+    m.insert("reduce_max", Ffi("nsl_tensor_reduce_max"));
+    m.insert("floor", Ffi("nsl_tensor_rounding"));
+    m.insert("ceil", Ffi("nsl_tensor_rounding"));
+    m.insert("round", Ffi("nsl_tensor_rounding"));
     m
 }
 

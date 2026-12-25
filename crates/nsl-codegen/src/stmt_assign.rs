@@ -1056,7 +1056,9 @@ impl Compiler<'_> {
     pub(crate) fn loop_binding_rhs_is_owning(&self, expr: &nsl_ast::expr::Expr) -> bool {
         match &expr.kind {
             ExprKind::Ident(_) => false,
-            ExprKind::MemberAccess { .. } => self.field_read_takes_reference(expr),
+            ExprKind::MemberAccess { .. } => {
+                self.is_tensor_transpose_property(expr) || self.field_read_takes_reference(expr)
+            }
             ExprKind::BlockExpr(_) => false,
             ExprKind::Paren(inner) => self.loop_binding_rhs_is_owning(inner),
             ExprKind::IfExpr {

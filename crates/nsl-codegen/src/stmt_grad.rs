@@ -163,10 +163,10 @@ impl Compiler<'_> {
         self.register_source_ad_model_instances(&mut extractor, state);
 
         for sym in self.variables_in_name_order(state) {
-            extractor.register_input(sym);
+            extractor.register_captured(sym);
         }
 
-        if !extractor.extract_stmts(&grad.body.stmts) {
+        if !extractor.extract_stmts(&grad.body.stmts) || extractor.computes_on_captured_number() {
             // Same contract as the train-block site: a recorded refusal
             // (e.g. unresolvable dropout probability) aborts the compile —
             // the tape fallback would silently reintroduce the default the

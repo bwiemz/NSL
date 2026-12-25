@@ -2792,6 +2792,10 @@ pub struct WengertExtractor<'a> {
     /// `extract_stmts` as well as propagated as `None`, so no caller that
     /// tolerates a failed sub-extraction can carry on past it.
     refused_f64: bool,
+    /// The variables a grad block reads from outside (`register_captured`),
+    /// and those of them the block reads as numbers.
+    captured: HashSet<VarId>,
+    captured_numbers: HashSet<VarId>,
     list: WengertList,
     /// Maps AST symbol -> WengertList VarId.
     symbol_to_var: HashMap<nsl_ast::Symbol, VarId>,
@@ -3512,6 +3516,8 @@ impl<'a> WengertExtractor<'a> {
                 var_types: HashMap::new(),
             },
             refused_f64: false,
+            captured: HashSet::new(),
+            captured_numbers: HashSet::new(),
             symbol_to_var: HashMap::new(),
             next_var: 0,
             is_static: true,
@@ -4570,6 +4576,79 @@ impl<'a> WengertExtractor<'a> {
         self.register_input_with_rank(sym, None);
     }
 
+    /// Register a variable a grad block reads from outside it, as an input.
+    pub fn register_captured(&mut self, sym: nsl_ast::Symbol) {
+        self.register_input(sym);
+        if let Some(&var) = self.symbol_to_var.get(&sym) {
+            self.captured.insert(var);
+        }
+    }
+
+    /// Record that `expr`, the identifier holding `var`, reads a number
+    /// captured from outside the block.
+    fn note_captured_number(&mut self, expr: &nsl_ast::expr::Expr, var: VarId) {
+        use nsl_semantic::types::Type;
+        let number = matches!(
+            self.type_map.and_then(|tm| tm.get(&expr.id)),
+            Some(
+                Type::Int
+                    | Type::Float
+                    | Type::Bool
+                    | Type::Int32
+                    | Type::Int64
+                    | Type::F32
+                    | Type::F64
+            )
+        );
+        if number && self.captured.contains(&var) {
+            self.captured_numbers.insert(var);
+        }
+    }
+
+    /// Whether the extracted block does tensor arithmetic on a number captured
+    /// from outside it. Every input is lowered as a tensor, so the number's
+    /// register would be read as one; such a block belongs on the tape. This
+    /// looks at the operations, not the source, so a number that reaches one
+    /// through parentheses, a `let` or an inlined function's parameter counts.
+    pub fn computes_on_captured_number(&self) -> bool {
+        use PrimalOp as P;
+        let computes = |op: &PrimalOp| match op {
+            P::Passthrough(name) => matches!(name.as_str(), "int" | "float"),
+            P::Add
+            | P::Sub
+            | P::Mul
+            | P::Div
+            | P::Neg
+            | P::Matmul
+            | P::Exp
+            | P::Log
+            | P::Sqrt
+            | P::Abs
+            | P::Relu
+            | P::Sigmoid
+            | P::Tanh
+            | P::Gelu
+            | P::Silu
+            | P::Clamp { .. }
+            | P::Sum { .. }
+            | P::Mean { .. }
+            | P::Softmax { .. }
+            | P::LogSoftmax { .. }
+            | P::Transpose { .. }
+            | P::CrossEntropyLoss
+            | P::MSELoss
+            | P::L1Loss => true,
+            _ => false,
+        };
+        let captured = |input| self.captured_numbers.contains(input);
+        !self.captured_numbers.is_empty()
+            && self
+                .list
+                .ops
+                .iter()
+                .any(|op| computes(&op.op) && op.inputs.iter().any(captured))
+    }
+
     /// CFTP v10 (item 5): register an input symbol AND record its
     /// declared tensor rank when the compiler can derive it from the
     /// enclosing AST type annotation.  See
@@ -5022,6 +5101,9 @@ impl<'a> WengertExtractor<'a> {
         match &expr.kind {
             ExprKind::Ident(sym) => {
                 let found = self.symbol_to_var.get(sym).copied();
+                if let Some(var) = found {
+                    self.note_captured_number(expr, var);
+                }
                 if found.is_none() {
                     let name = self.interner.resolve(sym.0).unwrap_or("?").to_string();
                     self.note_inline_decline(format!(
@@ -5071,6 +5153,16 @@ impl<'a> WengertExtractor<'a> {
             }
 
             // Field access: self.w, m.w, block.attn → treat as a parameter reference
+            // `x.T` of a tensor is not a model field named `T`.
+            ExprKind::MemberAccess { object, member }
+                if self.interner.resolve(member.0) == Some("T")
+                    && self
+                        .type_map
+                        .is_some_and(|tm| tm.get(&object.id).is_some_and(|ty| ty.is_tensor())) =>
+            {
+                None
+            }
+
             ExprKind::MemberAccess { object, member } => {
                 // G6.1.2 — paper §3.2 closure: pre-register all nested
                 // model contexts implied by this MemberAccess chain
@@ -5305,6 +5397,16 @@ impl<'a> WengertExtractor<'a> {
             }
 
             ExprKind::BinaryOp { left, op, right } => {
+                // A mask of tensors is the tape's: its comparison broadcasts
+                // and compares exactly, which `Condition` below does not.
+                let of_tensors = self.type_map.is_some_and(|tm| {
+                    [left, right]
+                        .iter()
+                        .any(|e| tm.get(&e.id).is_some_and(|ty| ty.is_tensor()))
+                });
+                if op.is_comparison() && of_tensors {
+                    return None;
+                }
                 let l = self.extract_expr(left)?;
                 let r = self.extract_expr(right)?;
                 let result = self.alloc_var();
@@ -6334,6 +6436,11 @@ impl<'a> WengertExtractor<'a> {
                     // FULL reduction for all of them. The general path takes
                     // only these two arities, so neither does this.
                     "sum" | "mean" => {
+                        // Named arguments may be out of order, and this binds
+                        // by position.
+                        if args.iter().any(|a| a.name.is_some()) {
+                            return None;
+                        }
                         let dim = match args.len() {
                             1 => None,
                             3 => {
