@@ -3949,6 +3949,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+<!-- CPU memory (2026-12-25): tape backward computes what is asked for. -->
+- **Tape-AD backward computes only the gradients you ask for, and frees intermediate gradients once they have been read. Gradients have the same bits.**
+  - Why: backward computed a gradient for every value on the tape, including the first layer's input batch (a matmul as large as the forward's), masks and targets, and held each intermediate gradient until the end.
+  - Applies to `grad` blocks and `train` under the default tape AD. `--source-ad` is unaffected.
+  - Peak memory on the CPU: a 24-layer MLP (width 256, batch 1024) went from 141 to 77 MB, a 2-block transformer from 53 to 34 MB, one `Linear(2048, 256)` from 41 to 30 MB, and that last one also runs about a quarter faster. A small 784-512-512-10 MLP uses the same memory.
+  - An error raised only while computing a gradient nobody asked for is no longer reached. An f64 program that looks up an embedding table and also uses it as a weight (a tied output layer) no longer stops with `operands have different dtypes` when the table's gradient is not requested.
+
 <!-- CPU performance (2026-12-24): allocator settings and kernel threads. -->
 - **Compiled programs on Linux keep freed tensor memory and reuse their kernel threads.**
   - Why: glibc returned each large buffer to the kernel as soon as it was freed, so every training step page-faulted its tensors in again, and every large kernel started and joined new threads.
