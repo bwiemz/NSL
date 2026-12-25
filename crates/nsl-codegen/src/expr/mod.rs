@@ -1,5 +1,6 @@
 pub(crate) mod access;
 mod advanced;
+mod array_ops;
 mod binary_ops;
 mod calls;
 mod literals;
@@ -19,6 +20,15 @@ use crate::types::is_float_type;
 use nsl_ast::expr::{Expr, ExprKind};
 use nsl_ast::operator::{BinOp, UnaryOp};
 use nsl_semantic::types::Type;
+
+/// `expr` without the parentheses around it: `(x.max(0))` owns its result as
+/// `x.max(0)` does.
+fn unparenthesized(mut expr: &Expr) -> &Expr {
+    while let ExprKind::Paren(inner) = &expr.kind {
+        expr = inner;
+    }
+    expr
+}
 
 /// Free-function builtins whose result is always an owning reference: a fresh
 /// tensor, or a view that holds its own count on its source. None of them
@@ -161,6 +171,24 @@ pub(crate) fn builtin_returns_owned_ref(name: &str) -> bool {
             // hand the dict to nsl_tensor_free.
             | "lt_scalar"
             | "multinomial"
+            // The NumPy / PyTorch array builtins (`tensor/array_ops.rs`), all
+            // fresh. `max`, `min`, `floor`, `ceil` and `round` of numbers
+            // are numbers, which the callers' tensor-type filter leaves out.
+            | "tensor"
+            | "ones_like"
+            | "full_like"
+            | "one_hot"
+            | "randint"
+            | "randperm"
+            | "eye"
+            | "linspace"
+            | "max"
+            | "min"
+            | "argmin"
+            | "reduce_max"
+            | "floor"
+            | "ceil"
+            | "round"
     )
 }
 
@@ -226,6 +254,9 @@ pub(crate) fn tensor_method_returns_owned_ref(method: &str) -> Option<bool> {
         // ── Reductions and elementwise maths: freshly allocated results. ──
         "sum" | "mean" | "exp" | "log" | "sqrt" | "abs" | "relu" | "gelu" | "silu"
         | "sigmoid" | "tanh" | "softmax" | "log_softmax" => true,
+        // `nsl_tensor_{extreme,arg_extreme,rounding}` (`tensor/array_ops.rs`)
+        // allocate their results.
+        "max" | "min" | "argmax" | "argmin" | "floor" | "ceil" | "round" => true,
 
         // ── Shape / view family (`tensor/shape_ops.rs`). ──
         //
@@ -711,7 +742,7 @@ impl Compiler<'_> {
     }
 
     fn expr_result_is_owned_temporary(&self, expr: &Expr) -> bool {
-        match &expr.kind {
+        match &unparenthesized(expr).kind {
             // Only calls whose result is a reference of the caller's own are
             // eligible. Broad call tracking interferes with training lowering
             // because some calls alias existing buffers (model .to() returns
@@ -760,8 +791,20 @@ impl Compiler<'_> {
                 }
                 false
             }
-            _ => self.is_tensor_copy_subscript(expr),
+            // `x.T` is a view with its own reference, as `x.transpose(0, 1)`.
+            ExprKind::MemberAccess { .. } => self.is_tensor_transpose_property(expr),
+            _ => self.is_tensor_copy_subscript(unparenthesized(expr)),
         }
+    }
+
+    /// Whether `expr` is `x.T` of a tensor, which hands back a reference of
+    /// its own, unlike a read of a field.
+    pub(crate) fn is_tensor_transpose_property(&self, expr: &Expr) -> bool {
+        matches!(
+            &unparenthesized(expr).kind,
+            ExprKind::MemberAccess { object, member }
+                if self.resolve_sym(*member) == "T" && self.node_type(object.id).is_tensor()
+        )
     }
 
     /// True when `expr` is a call whose result is guaranteed to be an OWNING
@@ -775,6 +818,7 @@ impl Compiler<'_> {
     /// tape path (mse_loss's `return mean(...)`) and a per-call leak for any
     /// user fn returning another user fn's result.
     pub(crate) fn expr_call_returns_owning_ref(&self, expr: &Expr) -> bool {
+        let expr = unparenthesized(expr);
         if self.expr_result_is_owned_temporary(expr) {
             return true;
         }
@@ -918,7 +962,7 @@ impl Compiler<'_> {
         // requirement matters: dispatch_fresh is keyed by Cranelift Value,
         // and a variable READ can be the same SSA value as its defining
         // statement's RHS — but an Ident expr never enters here as owning.
-        let dispatch_fresh_call = matches!(expr.kind, ExprKind::Call { .. })
+        let dispatch_fresh_call = matches!(unparenthesized(expr).kind, ExprKind::Call { .. })
             && state.cleanup.dispatch_fresh.contains(&value);
         if !self.expr_call_returns_owning_ref(expr) && !dispatch_fresh_call {
             return false;

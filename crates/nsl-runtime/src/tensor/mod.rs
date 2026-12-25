@@ -10,6 +10,7 @@ pub mod ad_ops;
 pub mod fbip_flags;
 pub mod fused_chain;
 pub mod precision_cast;
+pub mod array_ops;
 pub mod int8_blockwise;
 pub(crate) mod strided_copy;
 #[cfg(test)]
@@ -30,6 +31,7 @@ pub use activation::*;
 pub use trig::*;
 pub use ad_ops::*;
 pub use fused_chain::*;
+pub use array_ops::*;
 
 use std::cell::Cell;
 use std::collections::HashMap;

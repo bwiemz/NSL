@@ -29,6 +29,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - Each `for` over a `TensorLoader` starts at its first batch and keeps its own place and order, so loops nest, and a validation or logging loop in a callback or after the train block does not move the train block's epoch.
   - A data loader handle stored in a list, tuple or dict, printed, indexed, passed to a function, or made inside a train callback is refused at compile time (it crashed, or printed garbage).
 
+<!-- NumPy / PyTorch tensor operations (2026-12-25): comparisons, operators, reductions, construction. -->
+- **Tensors take the comparisons, operators, reductions and constructors NumPy and PyTorch users write.**
+  - Comparisons broadcast and give a 0/1 tensor: `t > 2.0`, `t == u`, `(preds == labels).sum()`. There is no bool tensor, so a mask is f32 (f64 for f64 operands) and multiplies values directly. A one-element mask is a condition (`if loss < best:`).
+  - `t ** s`, `t % s`, `t // s`, `s / t`, their tensor-tensor forms and `%=`, `//=`. `%` and `//` round as Python's do. `//` passes no gradient.
+  - `floor`, `ceil` and `round` (halves to even) take tensors and numbers.
+  - `sum`, `mean`, `max`, `min`, `argmax`, `argmin` work as functions and methods with `dim` and `keepdim` (`x.sum(0)`, `x.mean(dim=1, keepdim=true)`). A `max()` over everything shares its gradient among ties; along a dim the first one takes it. `x.argmax()` looks at the flattened tensor, as in PyTorch; `argmax(x)` still looks along the last dim.
+  - `tensor(..)` from a number, a nested list literal or a list; `zeros_like`, `ones_like`, `full_like`, `one_hot`, `randint`, `randperm` (both seeded by `manual_seed`), `eye`, `linspace`; `x.T` of a matrix.
+  - The checker types reductions with the reduced shape when `dim` is a literal, where it gave the input's.
+  - Gradients are tape AD's. Under `--source-ad`, a grad block using an operation source AD does not lower runs on the tape, with a warning. The operations compute on the host, so GPU operands are copied there and back.
+- **Fixed: `x.sum(0)` and `x.mean(1)` on a parameter with no type annotation ignored the argument and reduced the whole tensor.** On a typed tensor they were refused.
+- **Fixed: under `--source-ad`, arithmetic in a `grad` block on a number from outside it failed to compile or stopped with `invalid tensor handle`** (`sum(n * x)`, `sum(x * (s))`, `sum(x * float(k))`). Such a block runs on the tape, with a warning.
+- **Fixed: the result of a call written in parentheses and used once was never freed** (`(y.min()) + z`).
 <!-- Codebase audit (2026-12-22): the native link step. -->
 - **`nsl build` is 2-7x faster and its programs are 20-30x smaller on Linux.**
   - Why: nearly all of `nsl build`'s time is the link. It copied the whole runtime archive, debug info included, into every program.

@@ -268,6 +268,12 @@ impl Compiler<'_> {
             return match member_name.as_str() {
                 "shape" => self.compile_call_by_name(builder, "nsl_tensor_shape", &[obj_val]),
                 "ndim" => self.compile_call_by_name(builder, "nsl_tensor_ndim", &[obj_val]),
+                "T" => {
+                    // A temporary being transposed (`(a @ b).T`) is this
+                    // statement's to free; the result holds its own reference.
+                    self.track_owned_tensor_expr_result(builder, state, object, obj_val);
+                    self.compile_call_by_name(builder, "nsl_tensor_matrix_t", &[obj_val])
+                }
                 _ => Err(CodegenError::new(format!(
                     "unknown tensor property '.{member_name}'"
                 ))),

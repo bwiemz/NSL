@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 
+use crate::tensor::precision_cast::convert_untaped;
 use crate::tensor::reduction::around_axis;
 use crate::tensor::strided_copy::{copy_strided, layout, row_major_strides};
+use crate::tensor::{DTYPE_BF16, DTYPE_F32, DTYPE_FP16};
 use crate::tensor::{
     nsl_tensor_add as tensor_add,
     nsl_tensor_clone as tensor_clone,
@@ -414,6 +416,17 @@ pub(crate) fn scatter_grad_to_argmax(
         tensor_free(cpu_g);
         tensor_free(cpu_out);
         return gpu_out;
+    }
+    // The host loop adds f32 or f64. The gradient of an fp16 / bf16
+    // `x.max(1)` goes through f32, which holds each of its values.
+    let half = grad.dtype;
+    if matches!(half, DTYPE_FP16 | DTYPE_BF16) {
+        let wide = convert_untaped(grad_ptr, DTYPE_F32);
+        let spread = scatter_grad_to_argmax(wide, input_shape, dim, argmax);
+        let out = convert_untaped(spread, half);
+        tensor_free(wide);
+        tensor_free(spread);
+        return out;
     }
     // The loop reads gradient element i linearly against `argmax[i]` (indexed
     // by the output's LOGICAL position); a strided gradient view (the output

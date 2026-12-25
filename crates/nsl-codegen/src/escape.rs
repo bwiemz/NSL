@@ -500,7 +500,8 @@ fn builtin_effect(name: &str) -> Option<BuiltinEffect> {
     match name {
         // `contiguous` and `unsqueeze` hold a count on their source; `str` of
         // a string and `int` of a tensor are their argument itself.
-        "contiguous" | "unsqueeze" | "int" | "float" | "str" | "bool" => {
+        // `max` / `min` of strings hand back one of them.
+        "contiguous" | "unsqueeze" | "int" | "float" | "str" | "bool" | "max" | "min" => {
             Some(BuiltinEffect::MayReturnArgument)
         }
         "print" | "len" => Some(BuiltinEffect::Reads),

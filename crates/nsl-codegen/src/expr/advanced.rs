@@ -406,6 +406,12 @@ impl Compiler<'_> {
         left_is_tensor: bool,
         right_is_tensor: bool,
     ) -> Result<Value, CodegenError> {
+        // Comparisons, `**`, `//`, `%` and `s / t`.
+        if let Some(result) = self.compile_tensor_operator(
+            builder, state, lhs, rhs, op, left_is_tensor, right_is_tensor,
+        )? {
+            return Ok(result);
+        }
         if left_is_tensor && right_is_tensor {
             // M52b: Try constant folding if both operands are known weights
             if let Some(folded) = self.try_weight_fold(builder, state, lhs, rhs, op)? {
@@ -738,10 +744,10 @@ impl Compiler<'_> {
         // (`m.forward(x).sum()`) must register as a temporary or it strands.
         let obj_val = self.compile_nested_expr(builder, state, object)?;
         match method {
-            // M46: Full reductions (no dim arg) don't have 1-arg deterministic variants;
-            // deterministic swap only applies to the 3-arg sum_dim/mean_dim in calls.rs.
-            "sum" => self.compile_traced_call(builder, "nsl_tensor_sum", &[obj_val]),
-            "mean" => self.compile_traced_call(builder, "nsl_tensor_mean", &[obj_val]),
+            // Reductions (with `dim` and `keepdim`) and rounding.
+            "sum" | "mean" | "max" | "min" | "argmax" | "argmin" | "floor" | "ceil" | "round" => {
+                self.compile_array_method(builder, state, obj_val, method, args)
+            }
             "reshape" => {
                 if args.len() != 1 {
                     return Err(CodegenError::new(
