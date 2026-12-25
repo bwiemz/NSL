@@ -45,6 +45,9 @@ pub struct TypeChecker<'a> {
     pub effect_checker: crate::effects::EffectChecker,
     current_scope: ScopeId,
     current_return_type: Option<Type>,
+    /// The scope that the innermost train or distill block being checked
+    /// stands in.
+    train_block: Option<ScopeId>,
     /// Variables that a later `for` or `while let` reused for a value of
     /// another type, by the scope that declares them: the function the loop
     /// was in, the type the loop gave the name, and where it did so. Code
@@ -129,6 +132,7 @@ impl<'a> TypeChecker<'a> {
             effect_checker: crate::effects::EffectChecker::new(),
             current_scope: ScopeId::ROOT,
             current_return_type: None,
+            train_block: None,
             retyped_by_loop: HashMap::new(),
             untyped_params: HashMap::new(),
             callee: None,

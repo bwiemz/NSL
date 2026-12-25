@@ -89,7 +89,9 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             StmtKind::Return(expr) => {
-                if self.scopes.enclosing_function(self.current_scope).is_none() {
+                if self.leaves_train_block(false) {
+                    self.refuse_leaving_train_block("return", stmt.span);
+                } else if self.scopes.enclosing_function(self.current_scope).is_none() {
                     self.diagnostics.push(
                         Diagnostic::error("`return` outside of function")
                             .with_label(stmt.span, "not inside a function"),
@@ -129,7 +131,9 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             StmtKind::Break => {
-                if !self.scopes.is_in_loop(self.current_scope) {
+                if self.leaves_train_block(true) {
+                    self.refuse_leaving_train_block("break", stmt.span);
+                } else if !self.scopes.is_in_loop(self.current_scope) {
                     self.diagnostics.push(
                         Diagnostic::error("`break` outside of loop")
                             .with_label(stmt.span, "not inside a loop"),
@@ -137,7 +141,9 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             StmtKind::Continue => {
-                if !self.scopes.is_in_loop(self.current_scope) {
+                if self.leaves_train_block(true) {
+                    self.refuse_leaving_train_block("continue", stmt.span);
+                } else if !self.scopes.is_in_loop(self.current_scope) {
                     self.diagnostics.push(
                         Diagnostic::error("`continue` outside of loop")
                             .with_label(stmt.span, "not inside a loop"),
@@ -1099,8 +1105,16 @@ impl<'a> TypeChecker<'a> {
                 self.check_stmt(stmt);
             }
             // ML blocks: walk children for name resolution but defer validation
-            StmtKind::TrainBlock(train) => self.check_train_block(train),
-            StmtKind::DistillBlock(distill) => self.check_distill_block(distill),
+            StmtKind::TrainBlock(train) => {
+                let outside = self.train_block.replace(self.current_scope);
+                self.check_train_block(train);
+                self.train_block = outside;
+            }
+            StmtKind::DistillBlock(distill) => {
+                let outside = self.train_block.replace(self.current_scope);
+                self.check_distill_block(distill);
+                self.train_block = outside;
+            }
             StmtKind::GradBlock(grad) => {
                 self.check_expr(&grad.targets);
                 self.check_block(&grad.body, ScopeKind::Block);

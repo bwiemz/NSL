@@ -2271,6 +2271,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- A `train` or `distill` block now compiles inside a function, a model method, `for`, `while`, `if` and `match`. It used to fail with a missing optimizer function or "no struct layout found" for a model passed as a parameter or bound by a loop. `nsl run --monitor` now finds such a block too.
+- `return`, `break` and `continue` that would jump out of a train block are compile errors. Set a variable inside the block and test it afterwards. A loop inside the step can still use `break` and `continue`.
+- A train step or callback that rebinds a name holding a borrowed tensor (such as `let pred = model.w` outside the block) now releases only its own reference.
+
 - A train step that binds `loss` when a `loss` already exists outside the train block no longer leaves that name pointing at a freed tensor. After training it holds the last step's loss; reading it used to abort with `invalid tensor handle`, and rebinding it could free an unrelated tensor.
 - The `step` and `loss` parameters of `on_step` / `on_epoch` callbacks no longer change how outer variables of the same names are released after the train block.
 

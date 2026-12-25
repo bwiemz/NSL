@@ -10,6 +10,38 @@ use super::*;
 const DATA_SECTION_KEYS: &[&str] = &["source"];
 
 impl<'a> TypeChecker<'a> {
+    /// True when a train or distill block lies between the current scope and
+    /// what `return` would leave, or `break` and `continue` when
+    /// `stops_at_loop`.
+    pub(crate) fn leaves_train_block(&self, stops_at_loop: bool) -> bool {
+        let Some(outside) = self.train_block else {
+            return false;
+        };
+        let mut scope = Some(self.current_scope);
+        while let Some(id) = scope {
+            if id == outside {
+                return true;
+            }
+            match self.scopes.kind(id) {
+                ScopeKind::Function | ScopeKind::Method | ScopeKind::Lambda => return false,
+                ScopeKind::Loop if stops_at_loop => return false,
+                _ => scope = self.scopes.parent(id),
+            }
+        }
+        false
+    }
+
+    /// A train block sets up its optimizer before the first epoch and takes
+    /// it down after the last, so control cannot jump out of it.
+    pub(crate) fn refuse_leaving_train_block(&mut self, keyword: &str, span: Span) {
+        self.diagnostics.push(
+            Diagnostic::error(format!("`{keyword}` cannot leave a train block")).with_label(
+                span,
+                "the block runs all of its epochs; set a variable here and test it after the block",
+            ),
+        );
+    }
+
     pub(crate) fn check_train_block(&mut self, train: &TrainBlock) {
         // Check config expressions (model=, epochs=, etc.)
         for arg in &train.config {

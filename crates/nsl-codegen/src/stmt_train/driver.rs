@@ -455,7 +455,7 @@ impl Compiler<'_> {
         // Callbacks bind their parameters as borrowed names.
         let saved_param_symbols = state.param_symbols.clone();
         let outer_loss = self.interner.get("loss").map(nsl_ast::Symbol);
-        let lent_loss = self.own_lent_loss(builder, state, outer_loss)?;
+        let lent = self.own_lent_names(builder, state, train)?;
 
         // ── 1. Extract config from train(...) args ──────────────────────
         // Moved to `stmt_train/config.rs` byte-for-byte (roadmap A1). The
@@ -476,6 +476,7 @@ impl Compiler<'_> {
             param_dtype,
             gemm_mxfp8,
         } = self.extract_train_config(builder, train)?;
+        self.record_model_types(state, &train.config);
 
         // ── 2. Resolve the optimizer/scheduler/callbacks contract ───────
         // Moved to `stmt_train/contract.rs` byte-for-byte (roadmap A1). The
@@ -3060,8 +3061,11 @@ impl Compiler<'_> {
         state.dataloader_symbols = saved_dataloader_symbols;
         state.borrowed_batch_symbols = saved_borrowed_batch_symbols;
         state.param_symbols = saved_param_symbols;
-        if let Some(sym) = lent_loss {
-            state.non_owning_symbols.insert(sym);
+        // A block that is skipped never took the references above, so inside
+        // an `if` or a loop those names stay borrowed: freeing one would free
+        // what lent it.
+        if state.flags.conditional_depth > 0 || !state.loop_stack.is_empty() {
+            state.non_owning_symbols.extend(lent);
         }
 
         // Phase 5 Task 7: clear train-scope @inspect context on exit.
@@ -3078,30 +3082,66 @@ impl Compiler<'_> {
 }
 
 impl Compiler<'_> {
-    /// Give a tensor `loss` that only borrows a reference of its own for the
-    /// length of a train block, so that the step can rebind it like any other.
-    /// The name is returned so that it can be marked borrowed again: the block
-    /// may not have run, and then the reference is never given back.
-    fn own_lent_loss(
+    /// The names from outside a train block that only borrow a tensor and
+    /// that its step or a callback rebinds. Each takes a reference of its
+    /// own for the block, as a loop does before its body, so that a rebind
+    /// releases what the name held.
+    fn own_lent_names(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        loss: Option<nsl_ast::Symbol>,
-    ) -> Result<Option<nsl_ast::Symbol>, CodegenError> {
-        let Some(sym) = loss else {
-            return Ok(None);
-        };
-        let lent = state.non_owning_symbols.contains(&sym) || state.param_symbols.contains(&sym);
-        let tensor = state.variable_types.get(&sym).is_some_and(|ty| ty.is_tensor());
-        match state.variables.get(&sym).copied() {
-            Some((var, cl_types::I64)) if lent && tensor => {
+        train: &nsl_ast::block::TrainBlock,
+    ) -> Result<Vec<nsl_ast::Symbol>, CodegenError> {
+        use nsl_ast::block::TrainSection;
+        let mut bodies = Vec::new();
+        for section in &train.sections {
+            match section {
+                TrainSection::Step { body, .. } => bodies.push(body),
+                TrainSection::Callbacks(callbacks) => bodies.extend(callbacks.iter().map(|c| &c.body)),
+                _ => {}
+            }
+        }
+        let mut rebound = std::collections::HashSet::new();
+        for body in &bodies {
+            self.collect_assignment_targets_from_block(body, &mut rebound);
+        }
+        let mut lent: Vec<_> = rebound
+            .into_iter()
+            .filter(|sym| state.non_owning_symbols.contains(sym))
+            .collect();
+        lent.sort_by_key(|&sym| self.resolve_sym(sym).to_string());
+        for &sym in &lent {
+            // A parameter is never released, and a name that some rebind
+            // leaves borrowed cannot be.
+            if state.param_symbols.contains(&sym)
+                || !state.variable_types.get(&sym).is_some_and(|ty| ty.is_tensor())
+                || !bodies.iter().all(|body| self.sym_bindings_all_owning_in_block(body, sym))
+            {
+                continue;
+            }
+            if let Some(&(var, cl_types::I64)) = state.variables.get(&sym) {
                 let value = builder.use_var(var);
                 self.compile_call_by_name(builder, "nsl_tensor_retain", &[value])?;
                 state.non_owning_symbols.remove(&sym);
-                state.param_symbols.remove(&sym);
-                Ok(Some(sym))
             }
-            _ => Ok(None),
+        }
+        Ok(lent)
+    }
+}
+
+impl Compiler<'_> {
+    /// Record the type of each model a train or distill header names that
+    /// has none recorded, as a function parameter does not: the parameter
+    /// list is built from the model's type.
+    pub(crate) fn record_model_types(&self, state: &mut FuncState, header: &[nsl_ast::expr::Arg]) {
+        for arg in header {
+            let nsl_ast::expr::ExprKind::Ident(sym) = arg.value.kind else {
+                continue;
+            };
+            let ty = self.node_type(arg.value.id);
+            if matches!(ty, Type::Model { .. }) && !state.variable_types.contains_key(&sym) {
+                state.variable_types.insert(sym, ty.clone());
+            }
         }
     }
 }
