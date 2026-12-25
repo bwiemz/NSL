@@ -853,30 +853,103 @@ print(m.w)
     );
 }
 
-/// The backward would read the new values where it saved the old ones.
+/// The backward reads the values the forward saved, not those copied over
+/// them: here both factors of a product, an exponential's output, and the
+/// target itself. PyTorch refuses some of these and gives the same gradients
+/// for the rest.
 #[test]
-fn copy_data_over_a_saved_tensor_is_refused() {
-    let source = r#"
+fn copy_data_over_a_saved_tensor_keeps_what_the_backward_reads() {
+    prints(
+        &BOTH_AD,
+        r#"
 let w = tensor([1.0, 2.0, 3.0])
 let (l, g) = grad(w):
     let y = w * w
     let z = y * y
     copy_data(y, tensor([10.0, 20.0, 30.0]))
-    sum(z)
+    sum(z) + sum(y)
+print(l.item())
 print(g)
-"#;
-    for flags in BOTH_AD {
-        let dir = tempfile::tempdir().unwrap();
-        let mut args = vec!["run"];
-        args.extend(flags);
-        let out = nsl(dir.path(), source, &args);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            !out.status.success() && stderr.contains("an earlier `Mul` saved"),
-            "{flags:?}: {:?}\n{stderr}",
-            out.status
-        );
-    }
+
+# Saved twice, written twice, through a view of the target.
+let v = tensor([[1.0, 2.0], [3.0, 4.0]])
+let (l2, g2) = grad(v):
+    let flat = v.reshape([4])
+    let a = sum(flat * flat)
+    let b = sum(flat * flat)
+    copy_data(flat, tensor([0.0, 0.0, 0.0, 0.0]))
+    copy_data(flat, tensor([1.0, 1.0, 1.0, 1.0]))
+    a + b + sum(flat)
+print(l2.item())
+print(g2)
+
+# Under @no_grad too.
+@no_grad
+fn poke(t: Tensor):
+    copy_data(t, t * 0.0)
+
+let u = tensor([1.0, 2.0, 3.0])
+let (l3, g3) = grad(u):
+    let x = ones([3]) * 2.0
+    let y = x * u
+    poke(x)
+    sum(y) + sum(x)
+print(l3.item())
+print(g3)
+"#,
+        "158\ntensor([4.0, 32.0, 108.0])\n64\ntensor([[4.0, 8.0], [12.0, 16.0]])\n\
+         12\ntensor([2.0, 2.0, 2.0])",
+    );
+}
+
+/// An average of the weights updated inside the step: the gradient saw the
+/// values from before the update, which PyTorch needs too.
+#[test]
+fn a_train_step_may_copy_over_a_weight_the_forward_read() {
+    prints(
+        &BOTH_AD,
+        r#"
+model Net:
+    w: Tensor = full([2], 2.0)
+    ema: Tensor = full([2], 2.0)
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return sum(x * self.w) + sum(x * self.ema) * 0.0
+
+let m = Net()
+let x = full([2], 1.0)
+
+train(model = m, epochs = 3):
+    optimizer: SGD(lr = 0.1)
+    step(batch):
+        let loss = m(x)
+        copy_data(m.ema, m.ema * 0.9 + m.w * 0.1)
+
+print(m.w)
+print(m.ema)
+"#,
+        "tensor([1.6999999, 1.6999999])\ntensor([1.971, 1.971])",
+    );
+}
+
+/// A saved value is kept aside once per step and released with the tape.
+#[test]
+#[cfg(target_os = "linux")]
+fn copying_over_saved_tensors_in_a_loop_releases_the_copies() {
+    runs_in_150_mb(
+        &TAPE_AD,
+        r#"
+let w = ones([100000])
+for i in range(1000):
+    let (l, g) = grad(w):
+        let y = w * 2.0
+        let s = sum(y * y) + sum(y * y)
+        copy_data(y, w)
+        copy_data(y, w)
+        s + sum(y)
+print("done")
+"#,
+    );
 }
 
 // ── topk ────────────────────────────────────────────────────────────────
