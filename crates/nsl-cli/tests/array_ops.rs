@@ -456,7 +456,9 @@ fn bad_values_stop_the_program() {
                 "print(one_hot(tensor([0]), 9223372036854775807))",
                 "is too large",
             ),
-            ("print(eye(1000000))", "out of memory"),
+            // Countable in bytes but beyond any address space. A smaller size
+            // can be granted lazily (macOS does), and the program then runs.
+            ("print(eye(1000000000))", "out of memory"),
         ],
     );
 }
