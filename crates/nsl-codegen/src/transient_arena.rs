@@ -457,6 +457,25 @@ impl ConstEntry {
     }
 }
 
+/// `dims` with its single `-1` replaced by what `n` elements leave for it;
+/// `None` unless there is exactly one `-1`, the other entries are positive and
+/// divide `n`.
+fn resolve_minus_one(dims: &[i64], n: u64) -> Option<Vec<i64>> {
+    let at = dims.iter().position(|&d| d == -1)?;
+    let mut known = 1u64;
+    for (i, &d) in dims.iter().enumerate() {
+        if i != at {
+            known = known.checked_mul(u64::try_from(d).ok().filter(|&d| d > 0)?)?;
+        }
+    }
+    if !n.is_multiple_of(known) {
+        return None;
+    }
+    let mut out = dims.to_vec();
+    out[at] = i64::try_from(n / known).ok().filter(|&d| d > 0)?;
+    Some(out)
+}
+
 /// Checked product of validated-positive dims; empty (rank 0) = 1 element.
 /// Bounded by `i64::MAX` — beyond that the byte math downstream (`pack`
 /// multiplies by `elem_bytes` unchecked) could wrap, and no real tensor is
@@ -647,6 +666,12 @@ impl<'a> SizeProp<'a> {
                     Some(Num(*f))
                 }
             }
+            // `-1` in a shape list is a negation of a constant.
+            PrimalOp::Neg => match self.const_of(*op.inputs.first()?)? {
+                Int(n) => n.checked_neg().map(Int),
+                Num(f) => Some(Num(-*f)),
+                List(_) => None,
+            },
             // Arithmetic on folded scalar values. NOT gated on the result's
             // Wengert type for Add/Sub/Mul: `batch_size * seq_len` defaults
             // to Tensor in `type_for_op` (the Integer-vs-tensor choice
@@ -1091,18 +1116,21 @@ impl<'a> SizeProp<'a> {
                 _ => None,
             },
 
-            // inputs = [table, indices]; indices must be rank-1 at runtime
-            // (anything else aborts), so out = [numel(indices), cols].
+            // inputs = [table, indices]; indices may have any rank and
+            // out = indices.shape + [cols]. With only the id COUNT known,
+            // only the element count survives.
             PrimalOp::Embedding => {
                 let table = match self.input_info(op, 0)? {
                     Shape(t) if t.len() == 2 => t,
                     _ => return None,
                 };
-                let n = self.input_info(op, 1)?.numel()?;
-                if n > i64::MAX as u64 {
-                    return None;
+                match self.input_info(op, 1)? {
+                    Shape(mut dims) => {
+                        dims.push(table[1]);
+                        Some(Shape(dims))
+                    }
+                    Numel(n) => n.checked_mul(table[1] as u64).map(Numel),
                 }
-                Some(Shape(vec![n as i64, table[1]]))
             }
 
             // Declared shape is true_val's, but the BUFFER is max(len)
@@ -1197,7 +1225,24 @@ impl<'a> SizeProp<'a> {
                             _ => Some(Shape(dims)),
                         };
                     }
-                    n_in.map(Numel)
+                    let n_in = n_in?;
+                    // A constant list with one `-1`: the runtime resolves it
+                    // from the input count, and so can this.
+                    if let Some(ConstEntry::List(dims)) = self.const_of(op.inputs[1])
+                        && let Some(dims) = resolve_minus_one(dims, n_in)
+                    {
+                        return Some(Shape(dims));
+                    }
+                    // A one-element list names a rank-1 result even when its
+                    // value is only known at run time (`ids.reshape([b * s])`).
+                    let rank_one = self.op_of.get(&op.inputs[1]).is_some_and(|list| {
+                        matches!(&list.op, PrimalOp::Passthrough(n) if n == "list")
+                            && list.inputs.len() == 1
+                    });
+                    match i64::try_from(n_in) {
+                        Ok(n) if rank_one => Some(Shape(vec![n])),
+                        _ => Some(Numel(n_in)),
+                    }
                 }
                 "expand" => {
                     let dims = self.static_list_dims(*op.inputs.get(1)?)?;
@@ -2387,13 +2432,15 @@ mod shape_prop_tests {
 
     #[test]
     fn embedding_takes_indices_numel_and_table_cols() {
-        // Real forward entry: dict_get [2,1024] -> runtime flatten (numel
-        // survives) -> embedding vs table [49152, 512] -> [2048, 512].
+        // Real forward entry: dict_get [2,1024] -> runtime flatten to
+        // `[b * s]` (a one-element list, so rank 1 is known although its
+        // value is not) -> embedding vs table [49152, 512] -> [2048, 512].
         let fwd = list(vec![
             op(0, 0, PrimalOp::Input("batch".into()), vec![]),
             op(1, 1, PrimalOp::Passthrough("dict_get:input_ids".into()), vec![0]),
-            op(2, 2, PrimalOp::Param("l".into()), vec![]),
-            op(3, 3, PrimalOp::Passthrough("reshape".into()), vec![1, 2]),
+            op(2, 2, PrimalOp::Input("n".into()), vec![]),
+            op(6, 6, PrimalOp::Passthrough("list".into()), vec![2]),
+            op(3, 3, PrimalOp::Passthrough("reshape".into()), vec![1, 6]),
             op(4, 4, PrimalOp::Param("embed".into()), vec![]),
             op(5, 5, PrimalOp::Embedding, vec![4, 3]),
         ]);
@@ -2404,6 +2451,42 @@ mod shape_prop_tests {
             &[],
         );
         assert_eq!(k.get(&5), Some(&Shape(vec![2048, 512])));
+    }
+
+    #[test]
+    fn embedding_appends_table_cols_to_the_indices_shape() {
+        let fwd = list(vec![
+            op(0, 0, PrimalOp::Input("ids".into()), vec![]),
+            op(1, 1, PrimalOp::Param("embed".into()), vec![]),
+            op(2, 2, PrimalOp::Embedding, vec![1, 0]),
+            // ids through a reshape whose shape is only known at run time:
+            // the count survives, the dims do not.
+            op(3, 3, PrimalOp::Param("shape".into()), vec![]),
+            op(4, 4, PrimalOp::Passthrough("reshape".into()), vec![0, 3]),
+            op(5, 5, PrimalOp::Embedding, vec![1, 4]),
+        ]);
+        let k = run(&fwd, &list(vec![]), &[(0, vec![8, 32]), (1, vec![100, 16])], &[]);
+        assert_eq!(k.get(&2), Some(&Shape(vec![8, 32, 16])));
+        assert_eq!(k.get(&5), Some(&Numel(8 * 32 * 16)));
+    }
+
+    #[test]
+    fn a_minus_one_in_a_constant_shape_list_is_resolved() {
+        let fwd = list(vec![
+            op(0, 0, PrimalOp::Input("x".into()), vec![]),
+            op(1, 1, PrimalOp::Constant(1.0), vec![]),
+            op(2, 2, PrimalOp::Neg, vec![1]),
+            op(3, 3, PrimalOp::Constant(4.0), vec![]),
+            op(4, 4, PrimalOp::Passthrough("list".into()), vec![2, 3]),
+            op(5, 5, PrimalOp::Passthrough("reshape".into()), vec![0, 4]),
+            // 24 elements do not split into rows of 5: only the count.
+            op(6, 6, PrimalOp::Constant(5.0), vec![]),
+            op(7, 7, PrimalOp::Passthrough("list".into()), vec![2, 6]),
+            op(8, 8, PrimalOp::Passthrough("reshape".into()), vec![0, 7]),
+        ]);
+        let k = run(&fwd, &list(vec![]), &[(0, vec![2, 3, 4])], &[]);
+        assert_eq!(k.get(&5), Some(&Shape(vec![6, 4])));
+        assert_eq!(k.get(&8), Some(&Numel(24)));
     }
 
     #[test]
