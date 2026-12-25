@@ -9,6 +9,7 @@ use nsl_semantic::types::Type;
 use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::error::CodegenError;
+use crate::tuple_ownership::unparen;
 use crate::types::{is_float_type, is_int_type, pointer_type};
 
 impl Compiler<'_> {
@@ -27,12 +28,15 @@ impl Compiler<'_> {
         Ok(builder.ins().symbol_value(pointer_type(), gv))
     }
 
+    /// `takes_tensors`: the list is freed with its tensors, so it takes a
+    /// reference of its own to each.
     pub(crate) fn compile_list_literal(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
         elements: &[Expr],
         list_ty: &Type,
+        takes_tensors: bool,
     ) -> Result<Value, CodegenError> {
         // `[1, 2.5]` is a list of floats: each element is stored as the
         // list's element type, not as its own.
@@ -51,10 +55,14 @@ impl Compiler<'_> {
             let val = self.compile_expr(builder, state, elem)?;
             let slot = self.element_slot(builder, val, &elem_ty);
             builder.ins().call(push_ref, &[list_ptr, slot]);
+            if takes_tensors {
+                self.hand_to_tensor_list(builder, state, elem, val)?;
+                continue;
+            }
             // A computed tensor moves into the list: the statement-end sweep
             // freed it under the list and reads then hit freed memory. A
             // named one is retained only when the list outlives the name,
-            // since nothing releases what a list holds.
+            // since nothing releases what such a list holds.
             let outlives = self.stored_refs.outlives(elem.id);
             self.store_in_new_container(builder, state, elem, val, outlives);
         }
@@ -134,6 +142,41 @@ impl Compiler<'_> {
         if matches!(ownership, Ownership::Unknown) {
             self.note_unknown_fallback(state, val);
         }
+    }
+
+    /// Give a list that is freed with its tensors its reference to `val`, the
+    /// value of `expr`, stored in it. Only a new tensor this statement holds is
+    /// moved in. Everything else is retained: a name may still be registered as
+    /// owned by the statement that bound it, and an element of another list
+    /// stays that list's.
+    pub(crate) fn hand_to_tensor_list(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        expr: &Expr,
+        val: Value,
+    ) -> Result<(), CodegenError> {
+        use crate::ownership_expr::Ownership;
+        if !self.node_type(expr.id).is_tensor() || builder.func.dfg.value_type(val) != cl_types::I64 {
+            return Ok(());
+        }
+        if self.is_new_tensor(expr)
+            && (matches!(self.get_ownership(state, val), Ownership::Owned)
+                || self.expr_call_returns_owning_ref(expr))
+        {
+            self.consume_ownership(state, val);
+            return Ok(());
+        }
+        // The result of a call or an `if` may be due to be released as a
+        // temporary: the list's reference is not that one.
+        if matches!(
+            unparen(expr).kind,
+            ExprKind::Call { .. } | ExprKind::IfExpr { .. }
+        ) {
+            self.consume_ownership(state, val);
+        }
+        self.compile_call_by_name(builder, "nsl_tensor_retain", &[val])?;
+        Ok(())
     }
 
     pub(crate) fn compile_tuple_literal(
@@ -390,6 +433,7 @@ impl Compiler<'_> {
         state: &mut FuncState,
         element: &Expr,
         generators: &[nsl_ast::expr::CompGenerator],
+        takes_tensors: bool,
     ) -> Result<Value, CodegenError> {
         if generators.is_empty() {
             return Err(CodegenError::new(
@@ -397,7 +441,7 @@ impl Compiler<'_> {
             ));
         }
         let result_list = self.compile_call_by_name(builder, "nsl_list_new", &[])?;
-        self.compile_generators(builder, state, element, generators, result_list)?;
+        self.compile_generators(builder, state, element, generators, result_list, takes_tensors)?;
         Ok(result_list)
     }
 
@@ -411,10 +455,15 @@ impl Compiler<'_> {
         element: &Expr,
         generators: &[nsl_ast::expr::CompGenerator],
         result: Value,
+        takes_tensors: bool,
     ) -> Result<(), CodegenError> {
         let Some((generator, inner)) = generators.split_first() else {
             let val = self.compile_expr(builder, state, element)?;
-            self.hand_to_container(builder, state, element, val);
+            if takes_tensors {
+                self.hand_to_tensor_list(builder, state, element, val)?;
+            } else {
+                self.hand_to_container(builder, state, element, val);
+            }
             let slot = self.to_slot(builder, val);
             self.compile_call_by_name(builder, "nsl_list_push", &[result, slot])?;
             return Ok(());
@@ -444,7 +493,7 @@ impl Compiler<'_> {
             // What one element's expression allocates is freed before the
             // next element, not at the end of the statement.
             state.cleanup.temp_scope_stack.push(state.cleanup.tensor_temporaries.len());
-            this.compile_generators(builder, state, element, inner, result)?;
+            this.compile_generators(builder, state, element, inner, result, takes_tensors)?;
             this.cleanup_loop_scope(builder, state);
             if it.makes_rows() && !this.node_type(element.id).holds_handles() {
                 builder.ins().jump(next, &[]);

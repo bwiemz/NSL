@@ -175,6 +175,9 @@ macro_rules! for_each_runtime_fn {
             [collections] nsl_list_set(i64, i64, i64) -> () = list::nsl_list_set;
             [collections] nsl_list_contains(i64, i64, i64) -> i8 = value::nsl_list_contains;
             [collections] nsl_list_free(i64) -> () = list::nsl_list_free;
+            // A list of tensors that holds a reference to each element
+            [collections] nsl_list_release_tensors(i64) -> () = list::nsl_list_release_tensors;
+            [collections] nsl_list_replace_tensor(i64, i64, i64) -> () = list::nsl_list_replace_tensor;
             // Tuples
             [collections] nsl_tuple_mark(i64, i64, i64) -> () = list::nsl_tuple_mark;
             [collections] nsl_tuple_retain(i64) -> () = list::nsl_tuple_retain;
@@ -1404,10 +1407,11 @@ mod tests {
     fn table_is_the_recorded_size() {
         // The count is pinned so a row dropped by a bad merge is noticed; move
         // it with a row that is deliberately added or removed.
-        // 645: 625 before the array operations (608, the retain-if-sole row, the
+        // 647: 625 before the array operations (608, the retain-if-sole row, the
         // two closure reference rows, the two optimizer step rows, nine format
         // and dataloader rows and three tuple rows), the seventeen array
-        // operation rows and the three aliased-parameter rows.
-        assert_eq!(RUNTIME_ABI.len(), 645);
+        // operation rows, the three aliased-parameter rows and the two rows
+        // for lists that hold their tensors.
+        assert_eq!(RUNTIME_ABI.len(), 647);
     }
 }

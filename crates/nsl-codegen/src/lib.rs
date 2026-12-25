@@ -60,6 +60,7 @@ pub(crate) mod dict_lifetime;
 pub mod dynamic_shapes;
 pub mod error;
 pub mod escape;
+mod new_tensors;
 mod stored_refs;
 mod tuple_ownership;
 pub mod ew_chain_fusion;
