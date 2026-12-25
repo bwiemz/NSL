@@ -144,6 +144,25 @@ print("done")
     }
 }
 
+/// Source AD makes a scalar tensor for every literal of a `grad` block, and
+/// one the backward pass starts from.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_grad_loop_releases_its_literals() {
+    let terms = vec!["0.5"; 40].join(" + ");
+    let source = format!(
+        r#"let w = arange(1.0, 5.0)
+for i in range(60000):
+    let (loss, g) = grad(w):
+        sum(w * ({terms}))
+print("done")
+"#
+    );
+    for flags in BOTH_AD {
+        runs_in_150_mb_with(flags, &source);
+    }
+}
+
 /// `grad` in a function a loop calls.
 #[test]
 #[cfg(target_os = "linux")]

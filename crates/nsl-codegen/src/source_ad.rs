@@ -1269,17 +1269,16 @@ impl AdjointGenerator {
                 self.emit_op(PrimalOp::Mul, vec![y_bar, sign])
             }
 
-            // --- Clamp backward: grad * (min <= x <= max) ---
-            // Derivative is 1 when x is in [min, max], 0 outside.
-            // Implemented as chained Selects: pass grad only if x >= min AND x <= max.
+            // --- Clamp backward: grad * (min < x < max) ---
+            // At a bound the gradient is 0, as the tape's and PyTorch's is.
             AdjointExpr::ClampBackward(y_bar, x, min, max) => {
                 let zero = self.emit_constant(0.0);
                 let min_val = self.emit_constant(min);
                 let max_val = self.emit_constant(max);
-                let ge_min = self.emit_op(PrimalOp::Condition(CompareKind::GtEq), vec![x, min_val]);
-                let le_max = self.emit_op(PrimalOp::Condition(CompareKind::LtEq), vec![x, max_val]);
-                let pass_if_le_max = self.emit_op(PrimalOp::Select, vec![le_max, y_bar, zero]);
-                self.emit_op(PrimalOp::Select, vec![ge_min, pass_if_le_max, zero])
+                let above_min = self.emit_op(PrimalOp::Condition(CompareKind::Gt), vec![x, min_val]);
+                let below_max = self.emit_op(PrimalOp::Condition(CompareKind::Lt), vec![x, max_val]);
+                let pass_if_below = self.emit_op(PrimalOp::Select, vec![below_max, y_bar, zero]);
+                self.emit_op(PrimalOp::Select, vec![above_min, pass_if_below, zero])
             }
 
             // --- Softmax backward: s * (grad - dot(grad, s)) where s = softmax output ---
@@ -5154,7 +5153,7 @@ impl<'a> WengertExtractor<'a> {
         match &expr.kind {
             ExprKind::Ident(sym) => {
                 if let Some(var) = self.symbol_to_var.get(sym).copied() {
-                    return self.read_binding(*sym, var);
+                    return self.read_binding(*sym, var, expr);
                 }
                 let found = self.module_const(*sym);
                 if found.is_none() {

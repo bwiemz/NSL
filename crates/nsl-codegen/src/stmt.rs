@@ -3317,40 +3317,20 @@ impl Compiler<'_> {
         }
     }
 
-    /// What the variable `sym` holds, from its machine type and its declared
-    /// or inferred one.
+    /// What the variable `sym` holds, from its machine type and the type
+    /// recorded for it. A read in the block has the checker's type to go by
+    /// as well (`WengertExtractor::read_binding`).
     fn source_ad_leaf_kind(&self, state: &FuncState, sym: nsl_ast::Symbol) -> crate::source_ad::LeafKind {
         use crate::source_ad::LeafKind;
-        let machine = state.variables[&sym].1;
-        if machine == cl_types::F64 {
-            return LeafKind::Float;
-        }
-        if machine == cl_types::I8 {
-            return LeafKind::Opaque("a `bool`");
-        }
-        if machine != cl_types::I64 {
-            return LeafKind::Opaque("a number of a narrow type");
-        }
-        let mut ty = state.variable_types.get(&sym);
-        while let Some(Type::Borrow(inner)) = ty {
-            ty = Some(inner);
-        }
-        match ty {
-            Some(Type::Int | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::Int4 | Type::Uint8) => {
-                LeafKind::Int
-            }
-            Some(Type::List(element)) if matches!(**element, Type::Int | Type::Int32 | Type::Int64) => {
-                LeafKind::IntList
-            }
-            Some(Type::Dict(..)) => LeafKind::Dict,
-            Some(Type::Str) => LeafKind::Opaque("a `str`"),
-            Some(Type::List(_)) => LeafKind::Opaque("a list"),
-            Some(Type::Tuple(_)) => LeafKind::Opaque("a tuple"),
-            Some(Type::Function { .. }) => LeafKind::Opaque("a function"),
-            Some(Type::Struct { .. }) => LeafKind::Opaque("a struct"),
-            // Including a model: its fields are read by its name, and a
-            // function it is passed to is left to the tape by the inliner.
-            _ => LeafKind::Tensor,
+        match state.variables[&sym].1 {
+            cl_types::F64 => LeafKind::Float,
+            cl_types::I8 => LeafKind::Narrow("a `bool`"),
+            cl_types::I64 => state
+                .variable_types
+                .get(&sym)
+                .and_then(LeafKind::of_type)
+                .unwrap_or(LeafKind::Tensor),
+            _ => LeafKind::Narrow("a number of a narrow type"),
         }
     }
 

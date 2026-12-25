@@ -309,6 +309,70 @@ print(g2)
     assert_eq!(source.stderr.matches(FELL_BACK).count(), 2, "fallbacks:\n{}", source.stderr);
 }
 
+/// A `for`, a `match` and a parameter bind a name without codegen recording
+/// its type, so what it has on record is an earlier binding's, or nothing. A
+/// block that read a tensor as an `int` printed its address, and one that read
+/// an `int` as a tensor stopped on an invalid handle.
+#[test]
+fn a_name_bound_again_is_read_as_what_it_now_holds() {
+    let program = r#"
+fn scaled(x: Tensor, s: int) -> Tensor:
+    let (l, g) = grad(x):
+        sum(x * s)
+    return g
+let base = arange(1.0, 5.0)
+print(scaled(base, 9))
+let k = 2
+print(k)
+for k in [full([4], 3.0)]:
+    let (l, g) = grad(base):
+        sum(base * k)
+    print(g)
+let n = full([4], 2.0)
+for n in range(2, 4):
+    let (l, g) = grad(base):
+        sum(base * n)
+    print(g)
+let t = full([4], 7.0)
+let j = 3
+print(j)
+match t:
+    case j:
+        let (l, g) = grad(base):
+            sum(base * j)
+        print(g)
+match 5:
+    case q:
+        let (l, g) = grad(base):
+            sum(base * q)
+        print(g)
+for (a, b) in [(2, 3.0)]:
+    let (l, g) = grad(base):
+        sum(base * a * b)
+    print(g)
+for r in [6]:
+    let (l, g) = grad(base):
+        sum(base * r)
+    print(g)
+"#;
+    let (tape, source) = both(program);
+    assert!(source.ok, "run failed:\n{}", source.stderr);
+    assert!(!source.stderr.contains(FELL_BACK), "fell back:\n{}", source.stderr);
+    assert_close(&source.numbers, &tape.numbers, "--source-ad", &source.stderr);
+}
+
+/// A value exactly at a bound of `clamp` has no gradient on the tape.
+#[test]
+fn a_value_at_a_clamp_bound_has_no_gradient() {
+    let program = r#"
+let x = arange(0.0, 4.0) * 0.5
+let (l, g) = grad(x):
+    sum(clamp(x, 0.0, 1.0))
+print(g)
+"#;
+    compiled(program, &[0., 1., 0., 0.]);
+}
+
 const MODEL: &str = r#"
 model M:
     w: Tensor = arange(1.0, 5.0) * 0.1

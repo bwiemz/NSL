@@ -29,9 +29,44 @@ pub enum LeafKind {
     Int,
     IntList,
     Dict,
+    /// A `bool` or a number in a register narrower than a word: reading it
+    /// refuses the block.
+    Narrow(&'static str),
     /// A value no op of the graph takes (a `str`, a tuple, a closure, ...):
     /// reading it refuses the block.
     Opaque(&'static str),
+}
+
+impl LeafKind {
+    /// What a word-sized variable of type `ty` holds; `None` where the type is
+    /// not known.
+    pub(crate) fn of_type(ty: &Type) -> Option<LeafKind> {
+        use Type as T;
+        Some(match unborrowed(ty) {
+            T::Unknown | T::Error | T::Void => return None,
+            T::Int | T::Int4 | T::Int8 | T::Int16 | T::Int32 | T::Int64 | T::Uint8 => LeafKind::Int,
+            T::List(element) if matches!(**element, T::Int | T::Int32 | T::Int64) => LeafKind::IntList,
+            T::List(_) => LeafKind::Opaque("a list"),
+            T::Dict(..) => LeafKind::Dict,
+            T::Tuple(_) => LeafKind::Opaque("a tuple"),
+            T::Str => LeafKind::Opaque("a `str`"),
+            T::Function { .. } => LeafKind::Opaque("a function"),
+            T::Struct { .. } => LeafKind::Opaque("a struct"),
+            T::Enum { .. } => LeafKind::Opaque("an enum"),
+            T::QuantizedTensor => LeafKind::Opaque("a quantized tensor"),
+            T::NoneType => LeafKind::Opaque("`none`"),
+            T::Optional(inner) => match LeafKind::of_type(inner) {
+                Some(LeafKind::Tensor) => LeafKind::Tensor,
+                _ => LeafKind::Opaque("an optional value"),
+            },
+            T::Bool | T::Float | T::F64 | T::F32 | T::Fp16 | T::Bf16 | T::Fp8E4m3 | T::Fp8E5m2 => {
+                LeafKind::Opaque("a number or `bool` held as a word")
+            }
+            // Including a model: its fields are read by its name, and a
+            // function it is passed to is left to the tape by the inliner.
+            _ => LeafKind::Tensor,
+        })
+    }
 }
 
 /// What a model or struct field holds.
@@ -86,7 +121,7 @@ impl WengertExtractor<'_> {
             LeafKind::Float => Some(WengertType::Scalar),
             LeafKind::Int => Some(WengertType::Integer),
             LeafKind::IntList => Some(WengertType::List),
-            LeafKind::Tensor | LeafKind::Dict | LeafKind::Opaque(_) => None,
+            LeafKind::Tensor | LeafKind::Dict | LeafKind::Narrow(_) | LeafKind::Opaque(_) => None,
         };
         if let Some(ty) = ty {
             self.list.var_types.insert(leaf, ty);
@@ -115,8 +150,12 @@ impl WengertExtractor<'_> {
         self.refuse("it branches on a value known only at run time".to_string())
     }
 
-    /// A read of `sym`, which resolved to `var`.
-    pub(super) fn read_binding(&mut self, sym: Symbol, var: VarId) -> Option<VarId> {
+    /// A read of `sym` at `expr`, which resolved to `var`. A value bound
+    /// outside the block gets its type here: a `for`, a `match` or a parameter
+    /// rebinds a name without codegen recording a type, so what it recorded
+    /// may be an earlier binding's. The checker types this use of the name.
+    pub(super) fn read_binding(&mut self, sym: Symbol, var: VarId, expr: &Expr) -> Option<VarId> {
+        let checked = self.type_map.and_then(|types| types.get(&expr.id)).and_then(LeafKind::of_type);
         let Some(outer) = self.block.as_mut().and_then(|b| b.outer.get_mut(&sym)) else {
             return Some(var);
         };
@@ -124,11 +163,25 @@ impl WengertExtractor<'_> {
             return Some(var);
         }
         outer.read = true;
-        if let LeafKind::Opaque(what) = outer.kind {
-            let name = self.name_of(sym);
-            self.refuse(format!("it reads `{name}`, {what}, which source AD does not compute with"));
-            return None;
-        }
+        let kind = match (outer.kind, checked) {
+            // The variable's own register says these.
+            (LeafKind::Float | LeafKind::Narrow(_), _) => outer.kind,
+            (_, Some(checked)) => checked,
+            (LeafKind::Tensor | LeafKind::Dict, None) => outer.kind,
+            (_, None) => LeafKind::Opaque("a value of unknown type"),
+        };
+        let ty = match kind {
+            LeafKind::Float => WengertType::Scalar,
+            LeafKind::Int => WengertType::Integer,
+            LeafKind::IntList => WengertType::List,
+            LeafKind::Tensor | LeafKind::Dict => WengertType::Tensor,
+            LeafKind::Narrow(what) | LeafKind::Opaque(what) => {
+                let name = self.name_of(sym);
+                self.refuse(format!("it reads `{name}`, {what}, which source AD does not compute with"));
+                return None;
+            }
+        };
+        self.list.var_types.insert(var, ty);
         Some(var)
     }
 

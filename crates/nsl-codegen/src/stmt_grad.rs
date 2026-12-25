@@ -12,7 +12,7 @@
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types as cl_types;
-use cranelift_codegen::ir::{BlockArg, InstBuilder};
+use cranelift_codegen::ir::{BlockArg, InstBuilder, Opcode, ValueDef};
 use cranelift_frontend::FunctionBuilder;
 
 use nsl_ast::expr::ExprKind;
@@ -379,11 +379,44 @@ impl Compiler<'_> {
                     &grad_lowered.owned_values,
                     &retained_adjoint_vars,
                 )?;
+                self.free_constant_tensors(builder, &adjoint, full_vars, &grad_lowered)?;
             }
         }
 
         self.free_wengert_owned_values(builder, &full_lowered.owned_values, &retained_full_vars)?;
+        self.free_constant_tensors(builder, extractor.wengert_list(), &primal_vars, &full_lowered)?;
         Ok(Some((loss_tensor, grad_tensor)))
+    }
+
+    /// Free the scalar tensors a lowering of `list` made for its constants (a
+    /// literal, the adjoint's seed). They are in no owned set, so each was
+    /// kept, once every time the block ran. `seeded` holds what the lowering
+    /// was handed. Whoever keeps one of these (as the loss or the gradient)
+    /// has taken its own reference.
+    fn free_constant_tensors(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        list: &crate::wengert::WengertList,
+        seeded: &crate::wengert_lower::VarMap,
+        lowered: &crate::wengert_lower::LoweredWengert,
+    ) -> Result<(), CodegenError> {
+        for op in &list.ops {
+            if !matches!(op.op, crate::wengert::PrimalOp::Constant(_)) || seeded.contains_key(&op.result) {
+                continue;
+            }
+            let Some(&value) = lowered.var_map.get(&op.result) else {
+                continue;
+            };
+            // A tensor is the result of a call; a number, of a constant.
+            let tensor = matches!(
+                builder.func.dfg.value_def(value),
+                ValueDef::Result(inst, _) if builder.func.dfg.insts[inst].opcode() == Opcode::Call
+            );
+            if tensor && !lowered.owned_values.iter().any(|&(_, owned, _)| owned == value) {
+                self.compile_call_by_name(builder, "nsl_tensor_free", &[value])?;
+            }
+        }
+        Ok(())
     }
 
     /// `sum + grad` where `value` is the tensor `target`, else `sum`; frees
