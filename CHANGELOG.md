@@ -4027,6 +4027,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+<!-- Optimizer defaults follow the spec (2026-12-25). -->
+- **An optimizer argument a program leaves out now takes the value in the spec** (`spec/05`'s table). For `Adam` and `AdamW` these are also PyTorch's defaults; `SGD`'s are too except `lr`, which is 0.01 here and 0.001 in PyTorch. Results of programs that rely on a default change. Values a program writes are never changed.
+
+  | optimizer | before | now |
+  |---|---|---|
+  | `AdamW` | `lr=0.01`, `weight_decay=0.0` | `lr=1e-3`, `weight_decay=0.01` |
+  | `Adam` | `lr=0.01` | `lr=1e-3` |
+  | `Lion` | `lr=0.01`, `beta2=0.999` | `lr=1e-4`, `beta2=0.99` |
+  | `SOAP` | `lr=0.01`, `beta1=0.9`, `beta2=0.999` | `lr=1e-3`, `beta1=0.95`, `beta2=0.95` |
+  | `SGD` | `lr=0.01`, `momentum=0.0` | unchanged (`spec/05`'s table said `momentum=0.9`; corrected) |
+  | `Muon` | `lr=0.02`, `momentum=0.95`, `nesterov=true` | unchanged |
+
+  - To keep the old behaviour, write the old value of each argument the program leaves out: `AdamW(lr=0.01, weight_decay=0.0)`, `Adam(lr=0.01)`, `Lion(lr=0.01, beta2=0.999)`, `SOAP(lr=0.01, beta1=0.9, beta2=0.999)`.
+  - `AdamW`'s weight decay applies to every parameter, norms and biases included; `no_decay=["vector"]` exempts them.
+  - `one_cycle` without `max_lr` peaks at 10x the optimizer's lr, so its peak moves with the default.
+  - `checkpoint_load` (`Adam`, `AdamW`) refuses a checkpoint saved under an old default rather than continue it with the new one. A changed `weight_decay` has no override: write `weight_decay=0.0`, or start from the weights with `model_load`. A changed `lr` is refused unless `NSL_RESUME_ALLOW_TRAJECTORY_DRIFT=1`. The refusal names the difference and says which values to write. A `.optim` sidecar with no train-config record still resumes, with the warning that the check is SKIPPED: write the old values by hand.
+  - `models/coder50m/pretrain_tiny.nsl` and `pretrain_cpu_test.nsl` now write `weight_decay=0.0`, so they train as before.
+  - `nsl check --training-report=json` prints the program's optimizer hyperparameters. It printed the planner's placeholders.
 <!-- CPU training step (2026-12-25): masked softmax and the hottest backward rules. -->
 - **A CPU transformer training step is faster, with bit-identical results.** On a small batched transformer (two blocks, width 128, 8 × 64 tokens), a step goes from 32 ms to 24 ms at one thread and from 27 ms to 20 ms at four.
   - `exp`, `softmax` and `log_softmax` no longer take a floating-point assist where the result is zero, as it is for a causal mask's -1e9. The backward of f32 `log_softmax` is unchanged.

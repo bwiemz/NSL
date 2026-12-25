@@ -360,7 +360,7 @@ fn train_blocks_match_under_both_autodiff_modes() {
         ("f32", "SGD(lr = 0.02, momentum = 0.9, weight_decay = 0.01)", "", ""),
         ("f32", "Adam(lr = 0.01, beta1 = 0.8, beta2 = 0.99, eps = 1.0e-6)", "", ""),
         ("f32", "AdamW(lr = 0.01, weight_decay = 0.01)", ", grad_clip = 0.5", ""),
-        ("f32", "AdamW(lr = 0.01)", ", grad_accumulation = 4", "@fase(mode = off)"),
+        ("f32", "AdamW(lr = 0.01, weight_decay = 0.0)", ", grad_accumulation = 4", "@fase(mode = off)"),
         ("f64", "SGD(lr = 0.02, momentum = 0.9, dampening = 0.1, nesterov = true)", "", ""),
         ("f64", "AdamW(lr = 0.01, weight_decay = 0.01)", "", ""),
     ];

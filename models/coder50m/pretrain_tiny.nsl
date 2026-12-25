@@ -15,7 +15,7 @@ from nsl.nn.losses import mse_loss
 
 print("Starting tiny train test...")
 train(model=m, epochs=3):
-    optimizer: AdamW(lr=0.01)
+    optimizer: AdamW(lr=0.01, weight_decay=0.0)
     step(batch):
         let pred = m.forward(x)
         let loss = mse_loss(pred, y)
