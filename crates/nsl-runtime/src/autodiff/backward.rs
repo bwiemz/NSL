@@ -1585,6 +1585,20 @@ fn tape_backward_impl(loss_ptr: i64, param_list: i64, strict: bool) -> i64 {
     result
 }
 
+/// Zeros in host memory for the gradient of `tensor`: f64 for an f64 tensor,
+/// whose optimizer state and other gradient parts are f64, else f32.
+fn host_zeros_for(tensor: i64) -> i64 {
+    let t = crate::tensor::NslTensor::from_ptr_ref(tensor);
+    let shape_list = tensor_shape(tensor);
+    let zeros = if t.dtype == 0 {
+        crate::tensor::creation::nsl_tensor_zeros_dtype(shape_list, 0)
+    } else {
+        tensor_zeros(shape_list)
+    };
+    crate::list::nsl_list_free(shape_list);
+    zeros
+}
+
 /// Pure backward core: replay `ops` in reverse against `loss_ptr` to produce
 /// a gradient per parameter in `param_ptrs`, returned as an NslList in the
 /// same order as `param_ptrs`.
@@ -2060,9 +2074,7 @@ pub(crate) fn run_backward_core_strict(
                     let vocab_size = unsafe { *w.shape.add(0) } as usize;
                     let embed_dim = unsafe { *w.shape.add(1) } as usize;
 
-                    let w_shape_list = tensor_shape(*saved_weight);
-                    let grad_w = tensor_zeros(w_shape_list);
-                    crate::list::nsl_list_free(w_shape_list);
+                    let grad_w = host_zeros_for(*saved_weight);
 
                     let grad_w_t = crate::tensor::NslTensor::from_ptr(grad_w);
                     let grad_w_dtype = grad_w_t.dtype;
@@ -2448,10 +2460,7 @@ pub(crate) fn run_backward_core_strict(
         } else {
             // No gradient computed for this param — return zeros_like
             zeros_fallbacks += 1;
-            let shape_list = tensor_shape(*ptr);
-            let zeros = tensor_zeros(shape_list);
-            crate::list::nsl_list_free(shape_list);
-            crate::list::nsl_list_push(result_list, zeros);
+            crate::list::nsl_list_push(result_list, host_zeros_for(*ptr));
         }
     }
 

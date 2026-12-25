@@ -1422,3 +1422,77 @@ print(m.w)
         "tensor([0.5, 1.5])",
     );
 }
+
+// ── f64 ─────────────────────────────────────────────────────────────────
+
+/// The embedding rule made an f32 gradient for an f64 table. The values are
+/// PyTorch's, to the last f64 digit.
+#[test]
+fn an_f64_embedding_gets_an_f64_gradient() {
+    prints(
+        &BOTH_AD,
+        r#"
+let table = tensor([[1.0, 2.0], [3.0, 4.0]]).to(f64)
+let ids = tensor([1, 0, 1])
+let (l, g) = grad(table):
+    sum(embedding_lookup(table, ids) @ table) * 0.1
+print(g)
+"#,
+        "tensor([[1.0, 1.4000000000000001], [1.6, 2.4000000000000004]])",
+    );
+}
+
+/// A parameter the loss does not reach (and every later name of a tied one)
+/// got f32 zeros, and the optimizer aborted on the mix. Tape AD only: a
+/// `--source-ad` train step on an f64 model aborts for another reason (its
+/// seed gradient is f32).
+#[test]
+fn f64_parameters_train_with_or_without_a_gradient() {
+    prints(
+        &TAPE_AD,
+        r#"
+let ids = tensor([1, 0, 1])
+
+model Net:
+    table: Tensor = tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]).to(f64)
+    unused: Tensor = tensor([1.0, 2.0]).to(f64)
+
+let m = Net()
+train(model = m, epochs = 2):
+    optimizer: SGD(lr = 0.1)
+    step(batch):
+        let e = embedding_lookup(m.table, ids)
+        let loss = sum(e * e) * 0.3
+print(m.table)
+print(m.unused)
+
+model Pair:
+    w: Tensor = tensor([1.0, 2.0]).to(f64)
+    unused: Tensor = tensor([1.0, 2.0]).to(f64)
+
+let p = Pair()
+train(model = p, epochs = 2):
+    optimizer: AdamW(lr = 0.1, weight_decay = 0.01)
+    step(batch):
+        let loss = sum(p.w * tensor([1.0, 1.0]).to(f64))
+print(p.w)
+print(p.unused)
+
+model Tied(v: Tensor):
+    a: Tensor = v
+    b: Tensor = v
+
+let t = Tied(tensor([1.0, 2.0]).to(f64))
+train(model = t, epochs = 2):
+    optimizer: AdamW(lr = 0.1, weight_decay = 0.01)
+    step(batch):
+        let loss = sum(t.a * t.b)
+print(t.b)
+"#,
+        "tensor([[0.8835999999999999, 1.7671999999999999], [2.3232, 3.0976], [5.0, 6.0]])\n\
+         tensor([1.0, 2.0])\n\
+         tensor([0.7981010019990007, 1.7961020019990006])\n\
+         tensor([0.998001, 1.996002])\n\
+         tensor([0.7985190271685215, 1.7962725886447977])",
+    );
+}
