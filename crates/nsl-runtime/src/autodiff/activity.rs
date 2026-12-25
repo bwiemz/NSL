@@ -75,6 +75,13 @@ impl Plan {
         runs
     }
 
+    /// Whether the op now running is the last to read the gradient filed under
+    /// `key` and the caller did not ask for it: `spent` will be true once it
+    /// has run.
+    pub(super) fn last_read(&self, key: i64) -> bool {
+        self.readers.get(&key) == Some(&1) && !self.requested.contains(&key)
+    }
+
     /// Note that an op whose output is filed under `key` has run. True when
     /// its gradient can be freed: no op left reads it and the caller did not
     /// ask for it.
