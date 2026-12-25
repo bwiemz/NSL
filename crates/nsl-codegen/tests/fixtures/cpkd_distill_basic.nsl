@@ -32,7 +32,7 @@ let x = randn([16, 32])
 let targets = zeros([16])
 
 distill(teacher = teacher, student = student, epochs = 1):
-    optimizer: AdamW(lr = 0.001)
+    optimizer: AdamW(lr = 0.001, weight_decay = 0.0)
     step(batch):
         let t_logits = teacher.forward(x)
         let s_logits = student.forward(x)

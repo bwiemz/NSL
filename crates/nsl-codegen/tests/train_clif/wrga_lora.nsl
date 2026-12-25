@@ -17,7 +17,7 @@ let x = ones([4, 8])
 let y = zeros([4, 8])
 
 train(model = m, epochs = 1):
-    optimizer: AdamW(lr = 0.01)
+    optimizer: AdamW(lr = 0.01, weight_decay = 0.0)
     step(batch):
         let pred = m.forward(x)
         let d = pred - y

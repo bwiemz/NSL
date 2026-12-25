@@ -356,8 +356,8 @@ fn distill_schedule_unit_reaches_the_training_loop() {
                 &format!("epochs = 8, grad_accumulation = 2{unit})"),
             )
             .replace(
-                "    optimizer: AdamW(lr = 0.001)\n",
-                "    optimizer: AdamW(lr = 0.05)\n    scheduler: warmup_cosine(warmup_steps = 0, total_steps = 1, min_lr = 0.0)\n",
+                "    optimizer: AdamW(lr = 0.001, weight_decay = 0.0)\n",
+                "    optimizer: AdamW(lr = 0.05, weight_decay = 0.0)\n    scheduler: warmup_cosine(warmup_steps = 0, total_steps = 1, min_lr = 0.0)\n",
             );
         assert!(src.contains("scheduler:") && src.contains("epochs = 8"), "fixture knobs not found");
         let file = write_temp_fixture(&format!("schedunit_{tag}"), &src);

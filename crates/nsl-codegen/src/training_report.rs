@@ -230,13 +230,32 @@ fn extract_fase_config(train: &TrainBlock, interner: &Interner) -> FaseConfig {
 
     let optimizer = extract_optimizer(train, interner);
 
-    FaseConfig {
+    let mut config = FaseConfig {
         optimizer,
         accumulation,
         grad_clip,
         allow_v_approx: true,
         ..Default::default()
+    };
+    // The JSON report prints the recipe's hyperparameters, so take them
+    // from the resolver the compile uses: what the program wrote, and the
+    // optimizer's own defaults for the rest. A block the resolver refuses
+    // does not compile, and keeps the planner's placeholders.
+    if let Ok(resolved) = nsl_semantic::optim_config::resolve_optim_config(
+        &train.sections,
+        train.span,
+        &|sym| resolve(interner, sym).to_string(),
+        nsl_semantic::train_config::TrainConfigPurpose::UserTrainBlock,
+    ) {
+        let o = resolved.optimizer;
+        config.lr = o.lr;
+        config.beta1 = o.beta1;
+        config.beta2 = o.beta2;
+        config.eps = o.eps;
+        config.weight_decay = o.weight_decay;
+        config.momentum = o.momentum;
     }
+    config
 }
 
 fn extract_optimizer(train: &TrainBlock, interner: &Interner) -> FaseOptimizer {
@@ -506,6 +525,34 @@ mod tests {
             "expected model_name == Some(\"m\"), got {:?}",
             block.model_name
         );
+    }
+
+    /// The recipe in the report carries the hyperparameters the compile
+    /// would use, including the defaults of the arguments left out.
+    #[test]
+    fn the_report_recipe_carries_the_optimizers_values() {
+        for (optimizer, lr, beta2, weight_decay) in [
+            ("AdamW()", 1e-3, 0.999, 0.01),
+            ("Lion()", 1e-4, 0.99, 0.0),
+            ("AdamW(lr = 0.05, weight_decay = 0.0)", 0.05, 0.999, 0.0),
+        ] {
+            let source = format!(
+                "train(model = m, epochs = 1, grad_accumulation = 2):\n    \
+                 optimizer: {optimizer}\n    step(batch):\n        let loss = batch\n"
+            );
+            let mut interner = nsl_lexer::Interner::new();
+            let (tokens, _) =
+                nsl_lexer::tokenize(&source, nsl_errors::FileId(0), &mut interner);
+            let parsed = nsl_parser::parse(&tokens, &mut interner);
+            let report =
+                build_report(&parsed.module, &interner, std::path::Path::new("d.nsl"));
+            let recipe = &report.train_blocks[0].fase.plan.recipe;
+            assert_eq!(
+                (recipe.lr, recipe.beta2, recipe.weight_decay),
+                (lr, beta2, weight_decay),
+                "{optimizer}"
+            );
+        }
     }
 
     /// A source file with no train blocks should yield an empty report.

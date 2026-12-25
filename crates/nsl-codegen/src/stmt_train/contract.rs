@@ -123,7 +123,7 @@ impl Compiler<'_> {
     ) -> Result<TrainContract<'ast>, CodegenError> {
         // Same ONE-resolver pattern as the header above: nsl-semantic owns
         // the closed per-optimizer kwarg tables, the scheduler name/kwarg
-        // tables WITH their defaults, the Muon spec-default backfill, and
+        // tables WITH their defaults (per optimizer and per scheduler), and
         // the no_decay role validation. The old inline parse here matched
         // known kwargs with `_ => {}` (a typo'd `lrr=` silently trained at
         // the default lr), dropped known kwargs whose literal shape didn't
@@ -180,7 +180,7 @@ impl Compiler<'_> {
                     // Fully consumed by resolve_optim_config above —
                     // constructor name, per-optimizer kwarg namespace,
                     // literal/range validation, no_decay roles, and the
-                    // Muon spec-default backfill all live in the resolver.
+                    // per-optimizer defaults all live in the resolver.
                 }
                 TrainSection::Step { param, body } => {
                     step_body = Some((body, *param));
@@ -255,7 +255,7 @@ impl Compiler<'_> {
             )));
         }
 
-        // (Missing-optimizer refusal, the Muon spec-default backfill, and
+        // (Missing-optimizer refusal, the per-optimizer defaults, and
         // the adamw_lr x lr guard all moved into resolve_optim_config —
         // they now fire at `nsl check` time too, and identically on the
         // pipelined path.)
