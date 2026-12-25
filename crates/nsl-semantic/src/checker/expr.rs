@@ -1,5 +1,20 @@
 use super::*;
 
+/// The layer names a PyTorch user reaches for that are not builtins: where the
+/// stdlib has one, and that it does not where it has none.
+fn missing_layer_note(name: &str) -> Option<String> {
+    let module = match name {
+        "Linear" | "Embedding" => "nsl.nn.layers",
+        "LayerNorm" => "nsl.nn.norms",
+        "Dropout" => "nsl.nn.dropout",
+        "Conv1d" | "Conv2d" | "BatchNorm" | "MultiheadAttention" => {
+            return Some(format!("`{name}` is not implemented; NSL has no such layer"));
+        }
+        _ => return None,
+    };
+    Some(format!("`{name}` is a stdlib layer: `from {module} import {name}`"))
+}
+
 impl<'a> TypeChecker<'a> {
     // ===== Expression checking =====
 
@@ -45,6 +60,33 @@ impl<'a> TypeChecker<'a> {
         self.check_expr(expr)
     }
 
+    /// The format spec of an f-string field must parse and suit its value.
+    /// The compiler checks values whose type is not known here.
+    fn check_format_spec(&mut self, spec: &str, ty: &Type, span: nsl_errors::Span) {
+        use nsl_abi::format_spec::{FormatSpec, ValueClass};
+        let mut ty = ty;
+        while let Type::Borrow(inner) = ty {
+            ty = inner;
+        }
+        let class = match ty {
+            Type::Int | Type::Int4 | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 => {
+                Some(ValueClass::Int)
+            }
+            Type::Float | Type::F32 | Type::F64 => Some(ValueClass::Float),
+            Type::Str => Some(ValueClass::Str),
+            Type::Bool => Some(ValueClass::Bool),
+            _ => None,
+        };
+        let checked = FormatSpec::parse(spec).and_then(|parsed| match class {
+            Some(class) => parsed.check(class),
+            None => Ok(()),
+        });
+        if let Err(why) = checked {
+            self.diagnostics
+                .push(Diagnostic::error(why).with_label(span, "formatted here"));
+        }
+    }
+
     pub fn check_expr(&mut self, expr: &Expr) -> Type {
         let ty = match &expr.kind {
             ExprKind::IntLiteral(_) => Type::Int,
@@ -53,9 +95,16 @@ impl<'a> TypeChecker<'a> {
             ExprKind::BoolLiteral(_) => Type::Bool,
             ExprKind::NoneLiteral => Type::NoneType,
             ExprKind::FString(parts) => {
+                let mut field = None;
                 for part in parts {
-                    if let FStringPart::Expr(e) = part {
-                        self.check_expr(e);
+                    match part {
+                        FStringPart::Expr(e) => field = Some((self.check_expr(e), e.span)),
+                        FStringPart::Spec(spec) => {
+                            if let Some((ty, span)) = &field {
+                                self.check_format_spec(spec, ty, *span);
+                            }
+                        }
+                        FStringPart::Text(_) => {}
                     }
                 }
                 Type::Str
@@ -65,10 +114,12 @@ impl<'a> TypeChecker<'a> {
                     info.ty.clone()
                 } else {
                     let name = self.resolve_name(*sym);
-                    self.diagnostics.push(
-                        Diagnostic::error(format!("undefined variable `{name}`"))
-                            .with_label(expr.span, "not found in scope"),
-                    );
+                    let mut error = Diagnostic::error(format!("undefined variable `{name}`"))
+                        .with_label(expr.span, "not found in scope");
+                    if let Some(note) = missing_layer_note(&name) {
+                        error = error.with_note(note);
+                    }
+                    self.diagnostics.push(error);
                     Type::Error
                 }
             }

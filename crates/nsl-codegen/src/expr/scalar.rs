@@ -212,7 +212,14 @@ impl Compiler<'_> {
         let to = nsl_type_to_cl(self.node_type(call.id));
         Ok(Some(match (name, args) {
             ("len", [arg]) => {
-                let value = self.compile_expr(builder, state, &arg.value)?;
+                let value = self.compile_loader_handle(builder, state, &arg.value)?;
+                // A loader's length is its batches per epoch. Its static type
+                // is a list, which it is not.
+                if self.expr_is_dataloader_handle(state, &arg.value) {
+                    let batches =
+                        self.compile_call_by_name(builder, "nsl_dataloader_total_batches", &[value])?;
+                    return Ok(Some(batches));
+                }
                 match &types[0] {
                     Type::FixedModelArray { size, .. } => builder.ins().iconst(cl_types::I64, *size),
                     Type::Str => self.compile_call_by_name(builder, "nsl_str_len", &[value])?,

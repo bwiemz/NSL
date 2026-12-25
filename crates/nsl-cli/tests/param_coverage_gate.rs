@@ -434,8 +434,8 @@ fn snapshot_pairs<'a>(section: &'a str, end: &str, prefix: &str) -> Vec<(String,
         .collect()
 }
 
-/// `tensor([[a, b], [c, d]])` -> [a, b, c, d]. `print` writes each f32
-/// widened to f64 in shortest round-trip form, so this recovers it exactly.
+/// `tensor([[a, b], [c, d]])` -> [a, b, c, d]. `print` writes each f32 in the
+/// shortest form that reads back to it, so this recovers it exactly.
 fn parse_printed_tensor(line: &str) -> Vec<f32> {
     let inner = line
         .strip_prefix("tensor(")
@@ -444,12 +444,7 @@ fn parse_printed_tensor(line: &str) -> Vec<f32> {
     inner
         .split(|c: char| c == ',' || c == '[' || c == ']' || c.is_whitespace())
         .filter(|t| !t.is_empty())
-        .map(|t| {
-            let v: f64 = t.parse().unwrap_or_else(|e| panic!("{t:?} in {line:?}: {e}"));
-            let f = v as f32;
-            assert!(f as f64 == v || v.is_nan(), "{t} is not an f32 value");
-            f
-        })
+        .map(|t| t.parse::<f32>().unwrap_or_else(|e| panic!("{t:?} in {line:?}: {e}")))
         .collect()
 }
 

@@ -32,6 +32,7 @@ macro_rules! refusals {
 
 refusals! {
     let_without_a_name: "let = 1" => "error: expected pattern, found =", true;
+    nested_format_spec: "print(f\"{a:{w}}\")" => "error: a format spec ends at `}` and cannot contain `{}`", true;
     let_without_a_value: "let x = " => "error: expected expression, found newline", true;
     let_mut_is_not_nsl: "let mut x = 1" => "error: `let` variables are mutable already", true;
     let_type_missing: "let x: = 1" => "error: expected type, found =", true;

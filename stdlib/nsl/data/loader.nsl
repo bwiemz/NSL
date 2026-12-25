@@ -1,8 +1,9 @@
 ## Data loading and input pipelines.
 ##
-## The loading operations themselves (`DataLoader`, `load_jsonl`, `load_csv`,
-## …) are compiler intrinsics callable without importing this module; what
-## lives here is the version marker a program can branch on.
+## The loading operations themselves (`DataLoader`, `TensorLoader`,
+## `load_csv_tensor`, `load_jsonl`, `load_csv`, …) are compiler intrinsics
+## callable without importing this module; what lives here is the version
+## marker a program can branch on.
 
 # NeuralScript Data Pipeline Module (nsl.data)
 #
@@ -21,6 +22,29 @@
 #       dtype: 0=f64, 1=f32, 2=i32, 3=u16
 #       u16 (dtype=3) is the primary pathway for pre-tokenized LLM datasets.
 #       Zero-copy: data points directly into the mapped file.
+#
+#   load_csv_tensor(path, has_header=detected) -> Tensor
+#       A numeric CSV as an f32 tensor of shape [rows, columns]. Without
+#       `has_header=`, a first line with no number in it is a header and an
+#       all-numeric one is data; a mixed one is an error. Any field that is
+#       not a number, or a row of another length, is an error.
+#
+#   TensorLoader(x, y=none, batch_size=..., shuffle=false, drop_last=false,
+#                seed=none) -> loader
+#       Mini-batches of `x` (and `y`) along dim 0. The two need the same
+#       number of rows; their other dimensions and dtypes are independent.
+#       Each batch has keys "x" and, with `y`, "y": `batch.x`, `batch["y"]`.
+#       `len(loader)` is the number of batches per epoch; the last one is
+#       short unless `drop_last=true`. `shuffle=true` draws a new row order
+#       each epoch from `seed=` (else the program's `manual_seed`/`--seed`,
+#       else a fixed default). The tensors must be in host memory; a train
+#       step moves float batches to the model's device.
+#       Each `for` over the loader is an iteration of its own, from the first
+#       batch and, when shuffling, in its own order: loops nest, and one in a
+#       callback does not disturb the train block. (A `DataLoader` has one
+#       stream, which only one loop or train block can read at a time.)
+#       A train block trains on a loader made in its `data:` section
+#       (`let loader = TensorLoader(...)`) or on the only one in scope.
 #
 #   DataLoader(data, labels=none, batch_size=32, seq_len=128, shuffle=false,
 #              num_workers=1, prefetch=2, packing=false,

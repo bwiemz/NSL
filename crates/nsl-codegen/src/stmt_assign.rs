@@ -669,7 +669,7 @@ impl Compiler<'_> {
             };
             return self.compile_assign(builder, state, target, AssignOp::Assign, &desugared);
         }
-        let new_val = self.compile_expr(builder, state, value)?;
+        let new_val = self.compile_loader_handle(builder, state, value)?;
         match &target.kind {
             nsl_ast::expr::ExprKind::Ident(sym) => {
                 let (var, cl_type) = *state.variables.get(sym).ok_or_else(|| {
@@ -1045,8 +1045,13 @@ impl Compiler<'_> {
     pub(crate) fn loop_binding_rhs_is_owning(&self, expr: &nsl_ast::expr::Expr) -> bool {
         match &expr.kind {
             ExprKind::Ident(_) => false,
-            ExprKind::MemberAccess { .. } => {
-                self.is_tensor_transpose_property(expr) || self.field_read_takes_reference(expr)
+            // `x.T` hands back a view of its own, and `batch.x` on a dict clones
+            // the entry, as `batch["x"]` does.
+            ExprKind::MemberAccess { object, .. } => {
+                self.is_tensor_transpose_property(expr)
+                    || self.field_read_takes_reference(expr)
+                    || (matches!(self.node_type(object.id), nsl_semantic::types::Type::Dict(_, _))
+                        && self.node_type(expr.id).is_tensor())
             }
             ExprKind::BlockExpr(_) => false,
             ExprKind::Paren(inner) => self.loop_binding_rhs_is_owning(inner),

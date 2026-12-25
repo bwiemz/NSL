@@ -7,10 +7,11 @@ use std::ffi::c_void;
 use std::fs;
 use std::io::{BufRead, BufReader};
 
+use crate::cpu::create_tensor_with_shape_rs_dtype;
 use crate::list::{nsl_list_new, nsl_list_push};
 use crate::memory::checked_alloc;
 use crate::string::nsl_str_from_rust;
-use crate::tensor::{DTYPE_U16_TOKEN, NslTensor};
+use crate::tensor::{DTYPE_F32, DTYPE_U16_TOKEN, NslTensor};
 
 /// Convert a (ptr, len) pair from the NSL ABI into a Rust `String`.
 unsafe fn str_from_ptr_len(ptr: i64, len: i64) -> String {
@@ -191,6 +192,135 @@ pub extern "C" fn nsl_load_csv(
 }
 
 // ---------------------------------------------------------------------------
+// CSV matrix
+// ---------------------------------------------------------------------------
+
+/// The f32 value of one CSV field, or why it has none.
+fn csv_number(field: &str) -> Result<f32, &'static str> {
+    let text = field.trim();
+    if text.is_empty() {
+        return Err("is empty");
+    }
+    let value: f32 = text.parse().map_err(|_| "is not a number")?;
+    // `parse` returns infinity for a finite number too large for f32.
+    let digits = text.trim_start_matches(['+', '-']);
+    if value.is_infinite() && digits.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+        return Err("does not fit in f32");
+    }
+    Ok(value)
+}
+
+/// The fields of a numeric CSV's row. A number cannot hold a comma, so the
+/// line splits at every comma and a field may be quoted whole. Any other quote
+/// stays in its field, which is then not a number (`parse_csv_line` would drop
+/// it and read `1"2"` as 12).
+fn csv_row_fields(line: &str) -> impl Iterator<Item = &str> {
+    line.split(',').map(|field| {
+        let field = field.trim();
+        field
+            .strip_prefix('"')
+            .and_then(|inner| inner.strip_suffix('"'))
+            .unwrap_or(field)
+    })
+}
+
+/// Whether the first line of a CSV is a header, when the caller did not say.
+fn csv_has_header(line: &str) -> Result<bool, String> {
+    // A header's names may be quoted and hold commas.
+    let fields: Vec<String> = parse_csv_line(line)
+        .iter()
+        .map(|f| f.trim().to_string())
+        .collect();
+    let numbers = fields.iter().filter(|f| f.parse::<f32>().is_ok()).count();
+    if numbers == 0 {
+        return Ok(true);
+    }
+    // What a table with unnamed columns is written with: a header that would
+    // otherwise be read as one more row of data.
+    let column_numbers =
+        fields.len() >= 3 && fields.iter().enumerate().all(|(i, f)| *f == i.to_string());
+    if numbers == fields.len() && !column_numbers {
+        return Ok(false);
+    }
+    let why = if column_numbers {
+        "looks like column numbers"
+    } else {
+        "is partly numeric"
+    };
+    Err(format!(
+        "the first line {why}, so it may be a header or a row; pass has_header=true or has_header=false"
+    ))
+}
+
+/// Parse a numeric CSV into its values, row-major, and its column count.
+/// `has_header`: `None` detects it (see `csv_has_header`).
+fn parse_csv_matrix(text: &str, has_header: Option<bool>) -> Result<(Vec<f32>, usize, usize), String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = text
+        .lines()
+        .enumerate()
+        .map(|(i, line)| (i + 1, line))
+        .filter(|(_, line)| !line.trim().is_empty())
+        .peekable();
+    if let Some(&(_, first)) = lines.peek() {
+        let header = match has_header {
+            Some(header) => header,
+            None => csv_has_header(first)?,
+        };
+        if header {
+            lines.next();
+        }
+    }
+
+    let mut values = Vec::new();
+    let (mut rows, mut cols, mut first_row) = (0, 0, 0);
+    for (line_no, line) in lines {
+        let mut n = 0;
+        for field in csv_row_fields(line) {
+            n += 1;
+            values.push(csv_number(field).map_err(|why| {
+                format!("line {line_no}, column {n}: `{}` {why}", field.trim())
+            })?);
+        }
+        if rows == 0 {
+            (cols, first_row) = (n, line_no);
+        } else if n != cols {
+            return Err(format!(
+                "line {line_no} has {n} field(s), but line {first_row} has {cols}"
+            ));
+        }
+        rows += 1;
+    }
+    if rows == 0 {
+        return Err("has no rows of data".to_string());
+    }
+    Ok((values, rows, cols))
+}
+
+/// `load_csv_tensor(path, has_header=)`: a numeric CSV as an f32 tensor of
+/// shape `[rows, columns]`. Any problem with the file ends the program: a
+/// partial or padded matrix would train on wrong data.
+///
+/// `has_header`: 1 = the first line is a header, 0 = it is data, -1 = detect.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_load_csv_tensor(path_ptr: i64, path_len: i64, has_header: i64) -> i64 {
+    let path = unsafe { str_from_ptr_len(path_ptr, path_len) };
+    let has_header = (has_header >= 0).then_some(has_header != 0);
+    let parsed = fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read it: {e}"))
+        .and_then(|text| parse_csv_matrix(&text, has_header));
+    let (values, rows, cols) = parsed.unwrap_or_else(|why| {
+        crate::nsl_log!(ERROR, "nsl", "nsl: load_csv_tensor: '{path}': {why}");
+        std::process::abort();
+    });
+
+    let tensor = create_tensor_with_shape_rs_dtype(&[rows as i64, cols as i64], DTYPE_F32);
+    let data = NslTensor::from_ptr(tensor).data as *mut f32;
+    unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), data, values.len()) };
+    tensor
+}
+
+// ---------------------------------------------------------------------------
 // Memory-mapped binary reader
 // ---------------------------------------------------------------------------
 
@@ -279,6 +409,64 @@ pub extern "C" fn nsl_load_mmap(path_ptr: i64, path_len: i64, dtype: i64) -> i64
 mod tests {
     use super::*;
     use std::io::Write;
+
+    fn matrix(text: &str, has_header: Option<bool>) -> (Vec<f32>, usize, usize) {
+        parse_csv_matrix(text, has_header).unwrap()
+    }
+
+    fn refusal(text: &str, has_header: Option<bool>) -> String {
+        parse_csv_matrix(text, has_header).unwrap_err()
+    }
+
+    #[test]
+    fn csv_matrix_reads_rows_and_detects_the_header() {
+        let want = (vec![1.0, 2.5, -3.0, 4e3], 2, 2);
+        assert_eq!(matrix("1,2.5\n-3,4e3\n", None), want);
+        // Named columns, CRLF, a BOM, blank lines, spaces and quotes.
+        assert_eq!(matrix("\u{feff}a,b\r\n\r\n 1 , 2.5\r\n\"-3\",\"4e3\"\r\n\r\n", None), want);
+        // Saying so wins over detection.
+        assert_eq!(matrix("1,2\n3,4\n", Some(true)), (vec![3.0, 4.0], 1, 2));
+        assert_eq!(matrix("0,1,2\n3,4,5\n", Some(false)).1, 2);
+        // One column is still a matrix.
+        assert_eq!(matrix("y\n1\n0\n", None), (vec![1.0, 0.0], 2, 1));
+        assert!(matrix("nan,inf\n", Some(false)).0[0].is_nan());
+    }
+
+    #[test]
+    fn csv_matrix_refuses_what_it_cannot_read_exactly() {
+        assert_eq!(refusal("a,b\n1,2\n3\n", None), "line 3 has 1 field(s), but line 2 has 2");
+        assert_eq!(refusal("1,2\n3,x\n", None), "line 2, column 2: `x` is not a number");
+        assert_eq!(refusal("1,2\n3,\n", None), "line 2, column 2: `` is empty");
+        assert_eq!(refusal("1\n1e39\n", None), "line 2, column 1: `1e39` does not fit in f32");
+        assert_eq!(refusal("a,b\n", None), "has no rows of data");
+        assert_eq!(refusal("", None), "has no rows of data");
+        assert!(refusal("id,2020\n1,2\n", None).contains("is partly numeric"));
+        assert!(refusal("0,1,2\n3,4,5\n", None).contains("looks like column numbers"));
+        assert_eq!(refusal("a,b\n1,2\n", Some(false)), "line 1, column 1: `a` is not a number");
+        // A stray quote is not dropped, joining the digits around it.
+        assert_eq!(refusal("1\n1\"2\"\n", None), "line 2, column 1: `1\"2\"` is not a number");
+        assert_eq!(refusal("1\n\"1\"2\n", None), "line 2, column 1: `\"1\"2` is not a number");
+        assert_eq!(refusal("1,2\n\"1,5\",2\n", None), "line 2, column 1: `\"1` is not a number");
+    }
+
+    #[test]
+    fn csv_tensor_has_the_files_shape_and_values() {
+        let dir = std::env::temp_dir().join(format!("nsl_test_csv_matrix_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.csv");
+        fs::write(&path, "x0,x1,y\n0.1,2,0\n-3.5,4,1\n").unwrap();
+        let path = path.to_str().unwrap();
+
+        let tensor_ptr =
+            nsl_load_csv_tensor(path.as_ptr() as i64, path.len() as i64, -1);
+        let t = NslTensor::from_ptr(tensor_ptr);
+        assert_eq!((t.ndim, t.len, t.dtype), (2, 6, DTYPE_F32));
+        assert_eq!(unsafe { (*t.shape, *t.shape.add(1)) }, (2, 3));
+        let values = unsafe { std::slice::from_raw_parts(t.data as *const f32, 6) };
+        assert_eq!(values, [0.1, 2.0, 0.0, -3.5, 4.0, 1.0]);
+        crate::tensor::nsl_tensor_free(tensor_ptr);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn test_load_jsonl() {

@@ -285,6 +285,11 @@ macro_rules! for_each_runtime_fn {
             // Tensor display
             [tensor] nsl_tensor_print(i64) -> () = tensor::nsl_tensor_print;
             [tensor] nsl_tensor_to_str(i64) -> i64 = tensor::nsl_tensor_to_str;
+            // f-string format specs: (value, spec C string) -> str.
+            [strings] nsl_format_int(i64, i64) -> i64 = format_value::nsl_format_int;
+            [strings] nsl_format_float(f64, i64) -> i64 = format_value::nsl_format_float;
+            [strings] nsl_format_str(i64, i64) -> i64 = format_value::nsl_format_str;
+            [strings] nsl_format_tensor(i64, i64) -> i64 = format_value::nsl_format_tensor;
             // Tensor memory
             [tensor] nsl_tensor_clone(i64) -> i64 = tensor::nsl_tensor_clone;
             [tensor] nsl_tensor_clone_traced(i64) -> i64 = tensor::nsl_tensor_clone_traced;
@@ -740,6 +745,8 @@ macro_rules! for_each_runtime_fn {
             // Data sources (M19)
             [training] nsl_load_jsonl(i64, i64, i64, i64) -> i64 = data_source::nsl_load_jsonl;
             [training] nsl_load_csv(i64, i64, i64, i64) -> i64 = data_source::nsl_load_csv;
+            // (path_ptr, path_len, has_header: 1/0/-1 = detect) -> f32 [rows, cols].
+            [training] nsl_load_csv_tensor(i64, i64, i64) -> i64 = data_source::nsl_load_csv_tensor;
             [training] nsl_load_mmap(i64, i64, i64) -> i64 = data_source::nsl_load_mmap;
             // DataLoader (M19)
             [training] nsl_dataloader_create(i64, i64, i64, i64) -> i64 = dataloader::nsl_dataloader_create;
@@ -748,6 +755,13 @@ macro_rules! for_each_runtime_fn {
             [training] nsl_dataloader_reset(i64) -> () = dataloader::nsl_dataloader_reset;
             [training] nsl_dataloader_stop(i64) -> () = dataloader::nsl_dataloader_stop;
             [training] nsl_dataloader_free(i64) -> () = dataloader::nsl_dataloader_free;
+            // Batches per epoch, `len(loader)`.
+            [training] nsl_dataloader_total_batches(i64) -> i64 = dataloader::nsl_dataloader_total_batches;
+            // A `for` loop over a loader: begin -> iteration, next(loader,
+            // iteration, index) -> batch dict or 0, end.
+            [training] nsl_dataloader_iter_begin(i64) -> i64 = dataloader::nsl_dataloader_iter_begin;
+            [training] nsl_dataloader_iter_next(i64, i64, i64) -> i64 = dataloader::nsl_dataloader_iter_next;
+            [training] nsl_dataloader_iter_end(i64, i64) -> () = dataloader::nsl_dataloader_iter_end;
             // Item 8: resumable data position. `slot` is the loader's next DELIVERY
             // slot (not a batch count — the ragged-packed-tail sentinel makes those
             // differ), `identity` fingerprints the corpus + geometry it indexes.
@@ -1377,6 +1391,6 @@ mod tests {
     fn table_is_the_recorded_size() {
         // The count is pinned so a row dropped by a bad merge is noticed; move
         // it with a row that is deliberately added or removed.
-        assert_eq!(RUNTIME_ABI.len(), 630); // 613 on main and this change's rows
+        assert_eq!(RUNTIME_ABI.len(), 639); // 622 on main and this change's rows
     }
 }

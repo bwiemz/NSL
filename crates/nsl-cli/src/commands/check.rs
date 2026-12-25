@@ -51,6 +51,25 @@ pub(crate) fn run_check(file: &PathBuf, dump_tokens: bool, dump_ast: bool, dump_
         }
     }
 
+    // Imported names must exist in the modules they name.
+    let missing = crate::loader::missing_imports(
+        &parse_result.module.stmts,
+        file,
+        &mut interner,
+        &mut |dep, interner| {
+            let source = std::fs::read_to_string(dep).ok()?;
+            let id = source_map.add_file(dep.display().to_string(), source.clone());
+            let (tokens, lexed) = nsl_lexer::tokenize(&source, id, interner);
+            let parsed = nsl_parser::parse(&tokens, interner);
+            // A module that does not parse says nothing about its names.
+            let broken = lexed.iter().chain(&parsed.diagnostics).any(|d| d.level == Level::Error);
+            (!broken).then_some(parsed.module.stmts)
+        },
+    );
+    for diag in &missing {
+        source_map.emit_diagnostic(diag);
+    }
+
     // Semantic analysis (with ownership checking when --linear-types is active)
     let analysis = nsl_semantic::analyze_with_imports(
         &parse_result.module, &mut interner, &std::collections::HashMap::new(), linear_types,
@@ -73,6 +92,7 @@ pub(crate) fn run_check(file: &PathBuf, dump_tokens: bool, dump_ast: bool, dump_
         .iter()
         .chain(parse_result.diagnostics.iter())
         .chain(analysis.diagnostics.iter())
+        .chain(missing.iter())
         .filter(|d| d.level == Level::Error)
         .count();
 

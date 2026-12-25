@@ -699,7 +699,7 @@ impl Renamer {
             ExprKind::FString(parts) => {
                 for part in parts {
                     match part {
-                        FStringPart::Text(_) => {}
+                        FStringPart::Text(_) | FStringPart::Spec(_) => {}
                         FStringPart::Expr(e) => self.expr(e),
                     }
                 }

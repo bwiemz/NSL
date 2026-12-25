@@ -105,6 +105,11 @@ impl Compiler<'_> {
                 );
                 return Ok(result);
             }
+            if self.expr_is_dataloader_handle(state, object) {
+                return Err(CodegenError::new(format!(
+                    "a data loader has no method `{member_name}`; iterate it with `for batch in loader:`"
+                )));
+            }
             if matches!(obj_type, Type::Str) {
                 return self.compile_str_method_call(builder, state, object, &member_name, args);
             }
@@ -2872,6 +2877,11 @@ impl Compiler<'_> {
             );
         }
 
+        // load_csv_tensor("path", has_header=) -> f32 [rows, cols]
+        if func_name == "load_csv_tensor" {
+            return self.compile_load_csv_tensor(builder, state, args);
+        }
+
         // load_mmap("path", dtype)
         if func_name == "load_mmap" {
             let path_val = self.compile_nested_expr(builder, state, &args[0].value)?;
@@ -2888,6 +2898,23 @@ impl Compiler<'_> {
             );
         }
 
+        // A new loader is a handle, not the list its type says: it may only
+        // stand where `compile_loader_handle` allows one. Taking the flag also
+        // keeps it from covering the constructor's arguments.
+        if (func_name == "DataLoader" || func_name == "TensorLoader")
+            && !std::mem::take(&mut state.flags.loader_handle_ok)
+        {
+            return Err(CodegenError::new(format!(
+                "a data loader cannot be stored in a value; bind it with \
+                 `let loader = {func_name}(...)` and iterate it with `for batch in loader:`"
+            )));
+        }
+
+        // TensorLoader(x, y, batch_size=, shuffle=, drop_last=, seed=)
+        if func_name == "TensorLoader" {
+            return self.compile_tensor_loader(builder, state, args);
+        }
+
         // M19: DataLoader intrinsic
 
         // DataLoader(data, batch_size=32, seq_len=128, ...)
@@ -2897,7 +2924,7 @@ impl Compiler<'_> {
                 || !state.loop_stack.is_empty()
             {
                 return Err(CodegenError::new(
-                    "DataLoader creation is only supported in straight-line function scope; move it out of conditionals and loops",
+                    "DataLoader creation is only supported in straight-line function scope; move it out of conditionals, loops and train callbacks",
                 ));
             }
             let data_expr = &args[0].value;
@@ -2955,28 +2982,8 @@ impl Compiler<'_> {
                             BOOL_KEYS.join(", ")
                         )));
                     }
-                    // A module `const` with a literal value is a
-                    // compile-time constant like the literal it names.
-                    let folded;
-                    let kind = match &arg.value.kind {
-                        ExprKind::Ident(sym) => match self.types.module_consts.get(sym) {
-                            Some(crate::compiler::ModuleConst::Int(v)) => {
-                                folded = ExprKind::IntLiteral(*v);
-                                &folded
-                            }
-                            Some(crate::compiler::ModuleConst::Bool(v)) => {
-                                folded = ExprKind::BoolLiteral(*v);
-                                &folded
-                            }
-                            Some(crate::compiler::ModuleConst::Float(v)) => {
-                                folded = ExprKind::FloatLiteral(*v);
-                                &folded
-                            }
-                            _ => &arg.value.kind,
-                        },
-                        other => other,
-                    };
-                    match kind {
+                    let folded = self.folded_constant(&arg.value);
+                    match folded.as_ref().unwrap_or(&arg.value.kind) {
                         ExprKind::IntLiteral(v) if wants_int => {
                             if *v < 0 {
                                 return Err(CodegenError::new(format!(
@@ -3390,6 +3397,9 @@ impl Compiler<'_> {
         state: &mut FuncState,
         args: &[nsl_ast::expr::Arg],
     ) -> Result<Value, CodegenError> {
+        for arg in args {
+            self.refuse_loader_value(state, &arg.value, "printed")?;
+        }
         let [arg] = args else {
             // Several values print on one line, separated by spaces.
             // Every partial line and every converted value is this call's
@@ -3583,6 +3593,195 @@ impl Compiler<'_> {
         }
     }
 
+    /// The literal a module `const` argument names, for the loader
+    /// constructors, whose options are compile-time constants.
+    fn folded_constant(&self, expr: &Expr) -> Option<ExprKind> {
+        let ExprKind::Ident(sym) = &expr.kind else {
+            return None;
+        };
+        Some(match self.types.module_consts.get(sym)? {
+            crate::compiler::ModuleConst::Int(v) => ExprKind::IntLiteral(*v),
+            crate::compiler::ModuleConst::Bool(v) => ExprKind::BoolLiteral(*v),
+            crate::compiler::ModuleConst::Float(v) => ExprKind::FloatLiteral(*v),
+            _ => return None,
+        })
+    }
+
+    fn compile_load_csv_tensor(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        args: &[nsl_ast::expr::Arg],
+    ) -> Result<Value, CodegenError> {
+        let error = |message: &str| CodegenError::new(format!("load_csv_tensor(): {message}"));
+        let (path, header) = match args {
+            [path] if path.name.is_none() => (&path.value, None),
+            [path, header]
+                if path.name.is_none()
+                    && header.name.is_none_or(|n| self.resolve_sym(n) == "has_header") =>
+            {
+                (&path.value, Some(&header.value))
+            }
+            _ => return Err(error("takes a path and an optional `has_header=true|false`")),
+        };
+        if !matches!(self.node_type(path.id).strip_borrow(), Type::Str) {
+            return Err(error("the path must be a string"));
+        }
+        let path_val = self.compile_nested_expr(builder, state, path)?;
+        let path_len = self.compile_call_by_name(builder, "nsl_str_len", &[path_val])?;
+        let header_val = match header {
+            None => builder.ins().iconst(cl_types::I64, -1),
+            Some(expr) => {
+                if !matches!(self.node_type(expr.id).strip_borrow(), Type::Bool) {
+                    return Err(error("`has_header` must be true or false"));
+                }
+                let flag = self.compile_expr(builder, state, expr)?;
+                if builder.func.dfg.value_type(flag) == cl_types::I64 {
+                    flag
+                } else {
+                    builder.ins().uextend(cl_types::I64, flag)
+                }
+            }
+        };
+        self.compile_call_by_name(builder, "nsl_load_csv_tensor", &[path_val, path_len, header_val])
+    }
+
+    /// `TensorLoader(x, y, batch_size=, shuffle=, drop_last=, seed=)`: batches
+    /// of rows of `x` (and `y`) along dim 0, as dicts `{x, y}`.
+    fn compile_tensor_loader(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        args: &[nsl_ast::expr::Arg],
+    ) -> Result<Value, CodegenError> {
+        let error = |message: String| CodegenError::new(format!("TensorLoader(): {message}"));
+        if state.flags.conditional_depth > 0
+            || state.flags.in_dataloader_batch_scope
+            || !state.loop_stack.is_empty()
+        {
+            return Err(CodegenError::new(
+                "TensorLoader creation is only supported in straight-line function scope; move it out of conditionals, loops and train callbacks",
+            ));
+        }
+
+        let mut tensors: [Option<&Expr>; 2] = [None, None];
+        let mut config = serde_json::Map::new();
+        config.insert("rows".into(), true.into());
+        let mut positional = 0;
+        for arg in args {
+            let key = match arg.name {
+                Some(name) => self.resolve_sym(name).to_string(),
+                None => {
+                    let key = ["x", "y"].get(positional).ok_or_else(|| {
+                        error("takes at most two tensors, `x` and `y`; name the options".into())
+                    })?;
+                    positional += 1;
+                    key.to_string()
+                }
+            };
+            if let Some(slot) = ["x", "y"].iter().position(|k| *k == key) {
+                if tensors[slot].replace(&arg.value).is_some() {
+                    return Err(error(format!("`{key}` given more than once")));
+                }
+                continue;
+            }
+            if config.contains_key(&key) {
+                return Err(error(format!("keyword argument '{key}' given more than once")));
+            }
+            let folded = self.folded_constant(&arg.value);
+            let kind = folded.as_ref().unwrap_or(&arg.value.kind);
+            let value: serde_json::Value = match (key.as_str(), kind) {
+                ("batch_size", ExprKind::IntLiteral(v)) if *v >= 1 => (*v).into(),
+                ("seed", ExprKind::IntLiteral(v)) => (*v).into(),
+                ("shuffle" | "drop_last", ExprKind::BoolLiteral(v)) => (*v).into(),
+                ("batch_size", _) => {
+                    return Err(error("`batch_size` takes a positive integer constant".into()));
+                }
+                ("seed", _) => return Err(error("`seed` takes an integer constant".into())),
+                ("shuffle" | "drop_last", _) => {
+                    return Err(error(format!("`{key}` takes `true` or `false`")));
+                }
+                _ => {
+                    return Err(error(format!(
+                        "unknown keyword argument '{key}' (known: x, y, batch_size, shuffle, drop_last, seed)"
+                    )));
+                }
+            };
+            config.insert(key, value);
+        }
+        if !config.contains_key("batch_size") {
+            return Err(error("needs `batch_size=`".into()));
+        }
+        if tensors[0].is_none() {
+            return Err(error("needs the tensor `x`".into()));
+        }
+
+        // The runtime takes its own references, so a temporary argument is
+        // released at the end of this statement as usual.
+        let mut values = [builder.ins().iconst(cl_types::I64, 0); 2];
+        for (slot, (name, tensor)) in ["x", "y"].into_iter().zip(tensors).enumerate() {
+            let Some(expr) = tensor else { continue };
+            let ty = self.node_type(expr.id).strip_borrow().clone();
+            if matches!(ty, Type::NoneType) && name == "y" {
+                continue;
+            }
+            if !ty.is_tensor() && !ty.is_indeterminate() {
+                return Err(error(format!(
+                    "`{name}` must be a tensor, got {}",
+                    nsl_semantic::types::display_type(&ty)
+                )));
+            }
+            values[slot] = self.compile_nested_expr(builder, state, expr)?;
+        }
+
+        let config_json = serde_json::Value::Object(config).to_string();
+        let config_ptr = self.compile_string_literal(builder, &config_json)?;
+        let config_len = builder.ins().iconst(cl_types::I64, config_json.len() as i64);
+        let loader = self.compile_call_by_name(
+            builder,
+            "nsl_dataloader_create",
+            &[values[0], values[1], config_ptr, config_len],
+        )?;
+        self.compile_call_by_name(builder, "nsl_dataloader_start", &[loader])?;
+        state.cleanup.dataloader_vars.push(loader);
+        state.cleanup.row_loader_vars.insert(loader);
+        Ok(loader)
+    }
+
+    /// Refuse `what` on a data loader handle. The handle is not the list its
+    /// static type says it is, so reading it as one crashed or printed
+    /// garbage.
+    pub(crate) fn refuse_loader_value(
+        &self,
+        state: &FuncState,
+        expr: &Expr,
+        what: &str,
+    ) -> Result<(), CodegenError> {
+        if self.expr_is_dataloader_handle(state, expr) {
+            return Err(CodegenError::new(format!(
+                "a data loader cannot be {what}; iterate it with `for batch in loader:` in the \
+                 function that creates it (`len(loader)` is its number of batches)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Compile `expr` where a data loader handle may stand (see
+    /// `loader_handle_ok`). Anywhere else a handle is refused: it would be
+    /// stored or passed on as the list it is not.
+    pub(crate) fn compile_loader_handle(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        expr: &Expr,
+    ) -> Result<Value, CodegenError> {
+        let saved = state.flags.loader_handle_ok;
+        state.flags.loader_handle_ok = self.expr_is_dataloader_handle(state, expr);
+        let value = self.compile_expr(builder, state, expr);
+        state.flags.loader_handle_ok = saved;
+        value
+    }
+
     /// Compile a call to a name present in `registry.functions` (user
     /// fns, imported stdlib fns, struct constructors, @vmap variants) or
     /// `registry.runtime_fns` — escape-aware argument lowering + the
@@ -3599,6 +3798,7 @@ impl Compiler<'_> {
         // Closures made for this call that the callee does not keep.
         let mut closures = Vec::new();
         for (i, arg) in args.iter().enumerate() {
+            self.refuse_loader_value(state, &arg.value, "passed to a function")?;
             // A fresh argument may only be released at statement end when
             // the callee's matching parameter is PROVEN not to escape —
             // otherwise a member-assign / nsl_list_push inside the callee

@@ -158,6 +158,7 @@ const RETAINING_BUILTINS: &[&str] = &[
     "checkpoint_save",
     "dataloader",
     "DataLoader",
+    "TensorLoader",
     "register_buffer",
     "register_parameter",
     "cache_put",

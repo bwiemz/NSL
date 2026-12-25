@@ -692,7 +692,7 @@ impl Compiler<'_> {
         iterable: &nsl_ast::expr::Expr,
         body: &nsl_ast::stmt::Block,
     ) -> Result<(), CodegenError> {
-        let dl_val = self.compile_expr(builder, state, iterable)?;
+        let dl_val = self.compile_loader_handle(builder, state, iterable)?;
 
         // Extract loop variable symbol (must be simple ident)
         let loop_var_sym = match &pattern.kind {
@@ -704,6 +704,14 @@ impl Compiler<'_> {
             }
         };
 
+        // This loop's own iteration: a TensorLoader loop has a position and
+        // row order of its own, so loops nest and leave a train block's epoch
+        // alone. A token loader's loops share its stream.
+        let iteration = self.compile_call_by_name(builder, "nsl_dataloader_iter_begin", &[dl_val])?;
+        let index_var = builder.declare_var(cl_types::I64);
+        let first = builder.ins().iconst(cl_types::I64, 0);
+        builder.def_var(index_var, first);
+
         // Declare cranelift variable for the batch pointer
         let batch_var = builder.declare_var(cl_types::I64);
         let zero = builder.ins().iconst(cl_types::I64, 0);
@@ -714,6 +722,8 @@ impl Compiler<'_> {
         let prev_var_type = state.variable_types.get(&loop_var_sym).cloned();
         let prev_loader_symbol = state.dataloader_symbols.contains(&loop_var_sym);
         let prev_borrowed_symbol = state.borrowed_batch_symbols.contains(&loop_var_sym);
+        // In the body the name is a batch, whatever it named outside.
+        state.dataloader_symbols.remove(&loop_var_sym);
 
         // Create blocks: header, body, cleanup, break_exit, exhausted_exit, exit
         let header_block = builder.create_block();
@@ -744,11 +754,15 @@ impl Compiler<'_> {
 
         builder.ins().jump(header_block, &[]);
 
-        // Header: call nsl_dataloader_next_batch, branch on null
+        // Header: fetch the loop's next batch, branch on null
         builder.switch_to_block(header_block);
         state.current_block = Some(header_block);
-        let batch_ptr =
-            self.compile_call_by_name(builder, "nsl_dataloader_next_batch", &[dl_val])?;
+        let index = builder.use_var(index_var);
+        let batch_ptr = self.compile_call_by_name(
+            builder,
+            "nsl_dataloader_iter_next",
+            &[dl_val, iteration, index],
+        )?;
         builder.def_var(batch_var, batch_ptr);
         let is_null = builder.ins().icmp_imm_s(IntCC::Equal, batch_ptr, 0);
         builder
@@ -780,23 +794,26 @@ impl Compiler<'_> {
         state.current_block = Some(cleanup_block);
         let batch_to_free = builder.use_var(batch_var);
         self.compile_call_by_name(builder, "nsl_dict_free_tensor_values", &[batch_to_free])?;
+        let index = builder.use_var(index_var);
+        let next = builder.ins().iadd_imm_s(index, 1);
+        builder.def_var(index_var, next);
         builder.ins().jump(header_block, &[]);
 
-        // Break exit: end tensor scope, free the current batch dict, then stop the DataLoader
+        // Break exit: end tensor scope, free the current batch dict, then end the iteration
         builder.switch_to_block(break_exit_block);
         builder.seal_block(break_exit_block);
         state.current_block = Some(break_exit_block);
         let batch_to_free = builder.use_var(batch_var);
         self.compile_call_by_name(builder, "nsl_dict_free_tensor_values", &[batch_to_free])?;
-        self.compile_call_by_name(builder, "nsl_dataloader_reset", &[dl_val])?;
+        self.compile_call_by_name(builder, "nsl_dataloader_iter_end", &[dl_val, iteration])?;
         builder.ins().jump(exit_block, &[]);
 
-        // Exit on natural exhaustion: reset the dataloader for potential next epoch
+        // Exit on natural exhaustion
         builder.seal_block(header_block);
         builder.switch_to_block(exhausted_exit_block);
         builder.seal_block(exhausted_exit_block);
         state.current_block = Some(exhausted_exit_block);
-        self.compile_call_by_name(builder, "nsl_dataloader_reset", &[dl_val])?;
+        self.compile_call_by_name(builder, "nsl_dataloader_iter_end", &[dl_val, iteration])?;
         builder.ins().jump(exit_block, &[]);
 
         builder.seal_block(exit_block);

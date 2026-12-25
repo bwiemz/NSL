@@ -196,7 +196,8 @@ impl Compiler<'_> {
             ExprKind::FString(parts) => {
                 for part in parts {
                     match part {
-                        nsl_ast::expr::FStringPart::Text(s) => {
+                        nsl_ast::expr::FStringPart::Text(s)
+                        | nsl_ast::expr::FStringPart::Spec(s) => {
                             self.intern_string(s)?;
                         }
                         nsl_ast::expr::FStringPart::Expr(e) => {

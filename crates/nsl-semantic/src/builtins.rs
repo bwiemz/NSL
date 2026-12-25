@@ -260,26 +260,6 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         },
     );
 
-    // NN layer constructors
-    for name in &[
-        "Linear",
-        "Conv2d",
-        "Conv1d",
-        "LayerNorm",
-        "BatchNorm",
-        "Dropout",
-        "Embedding",
-        "MultiheadAttention",
-    ] {
-        def(
-            name,
-            Type::Function {
-                params: vec![Type::Unknown],
-                ret: Box::new(Type::Unknown),
-            },
-        );
-    }
-
     // Training mode
     def(
         "is_training",
@@ -908,6 +888,13 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
         },
     );
     def(
+        "load_csv_tensor",
+        Type::Function {
+            params: vec![Type::Unknown],
+            ret: Box::new(tensor_ret.clone()),
+        },
+    );
+    def(
         "load_mmap",
         Type::Function {
             params: vec![Type::Unknown, Type::Unknown],
@@ -918,13 +905,15 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
     // We type the constructor return as List<Dict<Str, Tensor>> so that for-loop iteration
     // naturally produces Dict<Str, Tensor> as the element type.
     let batch_dict = Type::Dict(Box::new(Type::Str), Box::new(tensor_ret.clone()));
-    def(
-        "DataLoader",
-        Type::Function {
-            params: vec![Type::Unknown, Type::Unknown],
-            ret: Box::new(Type::List(Box::new(batch_dict))),
-        },
-    );
+    for name in ["DataLoader", "TensorLoader"] {
+        def(
+            name,
+            Type::Function {
+                params: vec![Type::Unknown, Type::Unknown],
+                ret: Box::new(Type::List(Box::new(batch_dict.clone()))),
+            },
+        );
+    }
 
     // Sampling intrinsics (M19)
     def(
