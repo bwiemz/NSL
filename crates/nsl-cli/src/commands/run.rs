@@ -431,6 +431,7 @@ pub(crate) fn dispatch(args: crate::args::RunArgs) {
                     ..Default::default()
                 },
                 linear_types_enabled: linear_types, // Task 20: nsl run now exposes --linear-types
+                program_writes_lambda: false,
                 // Semantic-analysis facts: all empty here. `run_build_inner` /
                 // `run_run` route through `run_build_single` (build.rs) which
                 // overwrites them from semantic analysis via

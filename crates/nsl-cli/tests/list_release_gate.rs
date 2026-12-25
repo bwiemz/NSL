@@ -1504,66 +1504,40 @@ tensor([3.0, 3.0])
     );
 }
 
-/// An imported function cannot see the lambda passed to it, only that it, or
-/// a function nested in it, calls a value: a parameter or a struct's field.
+/// A module cannot see the lambdas of the others, so the whole program is
+/// asked: one that imports the lender, and one a lambda is passed to.
 #[test]
-fn a_library_calling_a_function_value_keeps_its_lists() {
-    let plain = r#"fn keep(f: (Tensor) -> Tensor, x: Tensor) -> float:
-    let y = f(x)
-    let xs = [y]
-    xs.append(y)
-    print(xs[0])
-    return 1.0
+fn a_lambda_in_another_module_keeps_the_list() {
+    let lender = r#"fn lend(v: Tensor) -> Tensor:
+    let g = |w| w
+    return g(v)
 "#;
-    let nested = r#"fn keep(f: (Tensor) -> Tensor, x: Tensor) -> float:
-    fn inner(g: (Tensor) -> Tensor, v: Tensor) -> float:
-        let y = g(v)
-        let xs = [y]
-        xs.append(y)
-        print(xs[0])
-        return 1.0
-    return inner(f, x)
-"#;
-    let field = r#"struct Held:
-    act: (Tensor) -> Tensor
+    let program = |imports: &str, defines: &str, call: &str| {
+        format!(
+            r#"{imports}
 
-fn run(held: Held, x: Tensor) -> float:
-    let y = held.act(x)
-    let xs = [y]
-    xs.append(y)
-    print(xs[0])
-    return 1.0
-
-fn keep(f: (Tensor) -> Tensor, x: Tensor) -> float:
-    return run(Held(act=f), x)
-"#;
-    let source = format!(
-        r#"from lib import keep
-
-{CHURN}fn lend(v: Tensor) -> Tensor:
-    let inner = |w| w
-    return inner(v)
-
-fn outer() -> float:
+{CHURN}{defines}fn outer() -> float:
     let t = ones([2]) * 3.0
-    let g = |w: Tensor| lend(w)
-    print(keep(g, t))
-    print(keep(g, t))
+    print({call})
+    print({call})
     print(churn())
     print(t)
     return t.sum().item()
 
 print(outer())
 "#
-    );
-    for library in [plain, nested, field] {
+        )
+    };
+    let run = |files: &[(&str, &str)], source: &str| {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("lib.nsl"), library).unwrap();
-        let out = nsl(dir.path(), &source, &["run"]);
+        for (name, text) in files {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        let out = nsl(dir.path(), source, &["run"]);
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
             out.status.success(),
-            "{:?}\n{stdout}\n{}\nlibrary:\n{library}",
+            "{:?}\n{stdout}\n{}\nprogram:\n{source}",
             out.status,
             String::from_utf8_lossy(&out.stderr)
         );
@@ -1576,7 +1550,50 @@ tensor([3.0, 3.0])
 720
 tensor([3.0, 3.0])
 6"#,
-            "library:\n{library}"
+            "program:\n{source}"
         );
-    }
+    };
+    // the list's module imports the lender
+    run(
+        &[
+            ("alib.nsl", lender),
+            (
+                "blib.nsl",
+                r#"from alib import lend
+
+fn keep(x: Tensor) -> float:
+    let y = lend(x)
+    let xs = [y]
+    xs.append(y)
+    print(xs[0])
+    return 1.0
+"#,
+            ),
+        ],
+        &program("from blib import keep", "", "keep(t)"),
+    );
+    // the list's module is handed the lender
+    run(
+        &[(
+            "lib.nsl",
+            r#"struct Held:
+    act: (Tensor) -> Tensor
+
+fn run(held: Held, x: Tensor) -> float:
+    let y = held.act(x)
+    let xs = [y]
+    xs.append(y)
+    print(xs[0])
+    return 1.0
+
+fn keep(f: (Tensor) -> Tensor, x: Tensor) -> float:
+    return run(Held(act=f), x)
+"#,
+        )],
+        &program(
+            "from lib import keep",
+            &format!("{lender}\n"),
+            "keep(|w: Tensor| lend(w), t)",
+        ),
+    );
 }

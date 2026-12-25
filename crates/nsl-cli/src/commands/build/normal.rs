@@ -317,6 +317,10 @@ fn run_build_multi(
         let all_modules: Vec<&nsl_ast::Module> =
             graph.dep_order.iter().map(|p| &graph.modules[p].ast).collect();
         crate::pipeline::bind_weights_file(&mut bound, &all_modules, &interner, entry);
+        // A lambda of one module can lend to any other.
+        bound.program_writes_lambda = all_modules
+            .iter()
+            .any(|module| nsl_codegen::writes_lambda(&module.stmts));
         bound
     };
     let options = &bound_options;
