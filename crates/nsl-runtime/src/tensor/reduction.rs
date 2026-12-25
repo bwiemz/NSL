@@ -9,7 +9,10 @@ use crate::par::{self, Shared};
 use crate::vmath::{vectorised, Vectorised};
 
 use super::creation::create_scalar_tensor_dtype;
-use super::{nsl_tensor_contiguous, nsl_tensor_free, with_row_major, NslTensor};
+use super::halfprec;
+use super::{
+    nsl_tensor_contiguous, nsl_tensor_free, with_row_major, NslTensor, DTYPE_BF16, DTYPE_FP16,
+};
 
 /// Output cells an axis reduction folds side by side: a stretch of a row of
 /// results when other axes follow the reduced one, otherwise a few whole lanes
@@ -298,7 +301,7 @@ fn sum_all_on<T: Copy + Sync + Into<f64>>(
     total
 }
 
-/// `sum_all` of the elements of a host tensor, f32 or f64, in row-major order
+/// `sum_all` of the elements of a host float tensor, in row-major order
 /// of its shape. A view laid out otherwise is copied first: an expanded one
 /// holds fewer than `len` elements.
 pub(crate) fn sum_tensor(tensor_ptr: i64, term: impl Fn(f64) -> f64 + Copy + Sync) -> f64 {
@@ -312,6 +315,12 @@ pub(crate) fn sum_tensor(tensor_ptr: i64, term: impl Fn(f64) -> f64 + Copy + Syn
     } else if tensor.dtype == 1 {
         // SAFETY: a row-major f32 tensor's data.
         sum_all(unsafe { elements(tensor.data_f32(), tensor) }, term)
+    } else if tensor.dtype == DTYPE_FP16 {
+        // SAFETY: a row-major f16 tensor's data.
+        sum_all(unsafe { elements(tensor.data as *const half::f16, tensor) }, term)
+    } else if tensor.dtype == DTYPE_BF16 {
+        // SAFETY: a row-major bf16 tensor's data.
+        sum_all(unsafe { elements(tensor.data as *const half::bf16, tensor) }, term)
     } else {
         // SAFETY: a row-major f64 tensor's data.
         sum_all(unsafe { elements(tensor.data_f64(), tensor) }, term)
@@ -337,6 +346,23 @@ fn sum_axis(tensor: &NslTensor, shape: &[i64], d: usize, keepdim: bool, mean: bo
             // SAFETY: `cell` is below `result.len`, and written once.
             unsafe { *out.at(cell) = value };
         });
+    } else if halfprec::is_half(tensor.dtype) {
+        // Added up in f64 and rounded once.
+        let (out, dtype) = (Shared(result.data as *mut u16), tensor.dtype);
+        let put = move |cell: usize, total: f64| {
+            let value = if mean { total / n as f64 } else { total };
+            // SAFETY: `cell` is below `result.len`, and written once.
+            unsafe { *out.at(cell) = halfprec::bits(value, dtype) };
+        };
+        if tensor.dtype == DTYPE_FP16 {
+            // SAFETY: an f16 tensor's data.
+            let x = unsafe { elements(tensor.data as *const half::f16, tensor) };
+            sum_lanes(x, outer, n, inner, put);
+        } else {
+            // SAFETY: a bf16 tensor's data.
+            let x = unsafe { elements(tensor.data as *const half::bf16, tensor) };
+            sum_lanes(x, outer, n, inner, put);
+        }
     } else if tensor.len > 0 || (mean && result.len > 0) {
         // `data_f64` refuses any other dtype; an empty sum is already the
         // zeros the result was made of.
@@ -661,6 +687,16 @@ pub extern "C" fn nsl_tensor_reduce_max(tensor_ptr: i64, dim: i64, keepdim: i64)
         // SAFETY: an f32 tensor's data.
         let x = unsafe { elements(tensor.data_f32(), tensor) };
         max_lanes(x, lanes, f32::NEG_INFINITY, Shared(result.data_f32()), found);
+    } else if tensor.dtype == DTYPE_FP16 {
+        // SAFETY: an f16 tensor's data, and the result's.
+        let x = unsafe { elements(tensor.data as *const half::f16, tensor) };
+        let out = Shared(result.data as *mut half::f16);
+        max_lanes(x, lanes, half::f16::NEG_INFINITY, out, found);
+    } else if tensor.dtype == DTYPE_BF16 {
+        // SAFETY: a bf16 tensor's data, and the result's.
+        let x = unsafe { elements(tensor.data as *const half::bf16, tensor) };
+        let out = Shared(result.data as *mut half::bf16);
+        max_lanes(x, lanes, half::bf16::NEG_INFINITY, out, found);
     } else if out_total > 0 {
         // SAFETY: an f64 tensor's data (`data_f64` refuses any other dtype).
         let x = unsafe { elements(tensor.data_f64(), tensor) };
@@ -918,6 +954,10 @@ pub extern "C" fn nsl_tensor_gather(tensor_ptr: i64, dim: i64, indices_ptr: i64)
             if tensor.dtype == 1 {
                 let val = unsafe { *tensor.data_f32().add(in_base + k) };
                 unsafe { *result.data_f32().add(out_base + k) = val };
+            } else if halfprec::is_half(tensor.dtype) {
+                // The 16 bits as they are.
+                let from = unsafe { *(tensor.data as *const u16).add(in_base + k) };
+                unsafe { *(result.data as *mut u16).add(out_base + k) = from };
             } else {
                 let val = unsafe { *tensor.data_f64().add(in_base + k) };
                 unsafe { *result.data_f64().add(out_base + k) = val };
@@ -997,6 +1037,11 @@ pub extern "C" fn nsl_tensor_softmax(tensor_ptr: i64, dim: i64) -> i64 {
             return gpu_result;
         }
     }
+    if let Some(dtype) = halfprec::host_half(tensor_ptr) {
+        let result = halfprec::in_f32(dtype, [tensor_ptr], |[x]| nsl_tensor_softmax(x, dim));
+        record_softmax(tensor_ptr, result, dim);
+        return result;
+    }
     let a_c = nsl_tensor_contiguous(tensor_ptr);
     let a = NslTensor::from_ptr(a_c);
     let len = a.len;
@@ -1041,6 +1086,12 @@ pub extern "C" fn nsl_tensor_softmax(tensor_ptr: i64, dim: i64) -> i64 {
     ));
     let result = NslTensor::publish(result);
     nsl_tensor_free(a_c);
+    record_softmax(tensor_ptr, result, dim);
+    result
+}
+
+/// The tape and trace records of a host softmax.
+fn record_softmax(tensor_ptr: i64, result: i64, dim: i64) {
     if autodiff::is_recording() {
         NslTensor::from_ptr(result).refcount.fetch_add(1, Ordering::SeqCst);
         autodiff::maybe_record(autodiff::TapeOp::Softmax {
@@ -1052,7 +1103,6 @@ pub extern "C" fn nsl_tensor_softmax(tensor_ptr: i64, dim: i64) -> i64 {
     }
     #[cfg(feature = "interop")]
     crate::trace::record(crate::trace::OpType::Softmax, &[tensor_ptr], result, vec![("axis".to_string(), crate::trace::AttrValue::Int(dim))]);
-    result
 }
 
 #[cfg(test)]

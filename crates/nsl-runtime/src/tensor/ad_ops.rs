@@ -13,6 +13,7 @@ use crate::autodiff;
 use crate::memory::{checked_alloc, checked_alloc_zeroed};
 use crate::vmath::{self, SliceOp};
 
+use super::halfprec;
 use super::{nsl_tensor_contiguous, nsl_tensor_free, nsl_tensor_to_device, NslTensor};
 
 #[inline]
@@ -62,6 +63,10 @@ fn release_cpu_input(contig_ptr: i64, cpu_ptr: i64) {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_compare(a_ptr: i64, b_ptr: i64, cmp_kind: i64) -> i64 {
     super::require_same_dtype("nsl_tensor_compare", a_ptr, b_ptr);
+    if let Some(dtype) = halfprec::all_half([a_ptr, b_ptr]) {
+        // The mask has the operands' dtype.
+        return halfprec::in_f32(dtype, [a_ptr, b_ptr], |[a, b]| nsl_tensor_compare(a, b, cmp_kind));
+    }
     let (a_contig, a_cpu, a_device) = prepare_cpu_input(a_ptr);
     let (b_contig, b_cpu, _b_device) = prepare_cpu_input(b_ptr);
     let a = NslTensor::from_ptr_ref(a_cpu);
@@ -194,6 +199,7 @@ pub extern "C" fn nsl_tensor_where(cond_ptr: i64, true_ptr: i64, false_ptr: i64)
         match t.dtype {
             1 => unsafe { *t.data_f32().add(i) as f64 },
             0 => unsafe { *t.data_f64().add(i) },
+            super::DTYPE_FP16 | super::DTYPE_BF16 => t.read_scalar_as_f64(i),
             other => crate::fatal::unsupported_dtype("nsl_tensor_where", other),
         }
     };
@@ -208,6 +214,19 @@ pub extern "C" fn nsl_tensor_where(cond_ptr: i64, true_ptr: i64, false_ptr: i64)
                 read(fv, if fv_scalar { 0 } else { i })
             };
             unsafe { *buf.add(i) = val as f32 };
+        }
+        buf as *mut c_void
+    } else if halfprec::is_half(dtype) {
+        // Picks the stored bits of one operand or the other.
+        let buf = checked_alloc(len * std::mem::size_of::<u16>()) as *mut u16;
+        for i in 0..len {
+            let ci = if cond_scalar { 0 } else { i };
+            let (from, j) = if read(cond, ci) != 0.0_f64 {
+                (tv, if tv_scalar { 0 } else { i })
+            } else {
+                (fv, if fv_scalar { 0 } else { i })
+            };
+            unsafe { *buf.add(i) = *(from.data as *const u16).add(j) };
         }
         buf as *mut c_void
     } else {
@@ -251,7 +270,7 @@ pub extern "C" fn nsl_tensor_where(cond_ptr: i64, true_ptr: i64, false_ptr: i64)
 // ---------------------------------------------------------------------------
 
 /// Create a 0-dimensional scalar tensor holding a single value.
-/// `dtype`: 0 = f64, 1 = f32 (any other value gives f64). A scalar combined
+/// `dtype`: 0 = f64, 1 = f32, 2 = f16, 3 = bf16 (any other value gives f64). A scalar combined
 /// with a tensor must be in the tensor's dtype: mixed operands are refused
 /// (C5 step 4).
 #[unsafe(no_mangle)]
@@ -260,6 +279,11 @@ pub extern "C" fn nsl_tensor_scalar(val: f64, dtype: i64) -> i64 {
         let buf = checked_alloc(std::mem::size_of::<f32>()) as *mut f32;
         unsafe { *buf = val as f32 };
         (buf as *mut c_void, 1)
+    } else if dtype == i64::from(super::DTYPE_FP16) || dtype == i64::from(super::DTYPE_BF16) {
+        let buf = checked_alloc(std::mem::size_of::<u16>()) as *mut u16;
+        let dtype = dtype as u16;
+        unsafe { *buf = halfprec::bits(val, dtype) };
+        (buf as *mut c_void, dtype)
     } else {
         let buf = checked_alloc(std::mem::size_of::<f64>()) as *mut f64;
         unsafe { *buf = val };
@@ -294,6 +318,11 @@ pub extern "C" fn nsl_tensor_pad_zero(
     pad_after: i64,
 ) -> i64 {
     autodiff::refuse_without_backward_rule(tensor_ptr, "nsl_tensor_pad_zero");
+    if let Some(dtype) = halfprec::host_half(tensor_ptr) {
+        return halfprec::in_f32(dtype, [tensor_ptr], |[x]| {
+            nsl_tensor_pad_zero(x, dim, pad_before, pad_after)
+        });
+    }
     let (t_contig, t_cpu, source_device) = prepare_cpu_input(tensor_ptr);
     let tensor = NslTensor::from_ptr(t_cpu);
     let ndim = tensor.ndim as usize;
@@ -424,6 +453,11 @@ pub extern "C" fn nsl_tensor_gather_backward(
 pub extern "C" fn nsl_tensor_scatter_add(src_ptr: i64, indices_ptr: i64, dim: i64) -> i64 {
     let _ = dim; // reserved for future generalisation
     autodiff::refuse_without_backward_rule(src_ptr, "nsl_tensor_scatter_add");
+    if let Some(dtype) = halfprec::host_half(src_ptr) {
+        return halfprec::in_f32(dtype, [src_ptr], |[src]| {
+            nsl_tensor_scatter_add(src, indices_ptr, dim)
+        });
+    }
     let (src_contig, src_cpu, source_device) = prepare_cpu_input(src_ptr);
     let src = NslTensor::from_ptr(src_cpu);
 
@@ -525,6 +559,12 @@ pub extern "C" fn nsl_embedding_backward(
     indices_ptr: i64,
     weight_ptr: i64,
 ) -> i64 {
+    // Rows that share a token are added up in f32.
+    if let Some(dtype) = halfprec::host_half(grad_ptr) {
+        return halfprec::in_f32(dtype, [grad_ptr], |[grad]| {
+            nsl_embedding_backward(grad, indices_ptr, weight_ptr)
+        });
+    }
     let grad_c = nsl_tensor_contiguous(grad_ptr);
     let idx_c = nsl_tensor_contiguous(indices_ptr);
     let weight_c = nsl_tensor_contiguous(weight_ptr);
@@ -707,6 +747,19 @@ pub extern "C" fn nsl_embedding_backward_accum(
     // The scatter adds rows into the accumulator: a fresh one
     // (`crate::accum_fresh`) is zeroed first.
     crate::accum_fresh::materialize(acc_ptr);
+    // An f16 or bf16 accumulator: added up in f32 and rounded once.
+    if let Some(dtype) = halfprec::host_half(acc_ptr) {
+        super::require_same_dtype("nsl_embedding_backward_accum", acc_ptr, grad_ptr);
+        let wide = halfprec::unrecorded(|| halfprec::widen(acc_ptr));
+        halfprec::with_f32([grad_ptr], |[grad]| {
+            nsl_embedding_backward_accum(wide, grad, indices_ptr, scale);
+            0
+        });
+        let rounded = halfprec::narrow(wide, dtype);
+        super::nsl_tensor_copy_data(acc_ptr, rounded);
+        nsl_tensor_free(rounded);
+        return;
+    }
     {
         let acc = NslTensor::from_ptr_ref(acc_ptr);
         let grad = NslTensor::from_ptr_ref(grad_ptr);
@@ -808,6 +861,11 @@ pub extern "C" fn nsl_cross_entropy_backward(
     logits_ptr: i64,
     targets_ptr: i64,
 ) -> i64 {
+    if let Some(dtype) = halfprec::host_half(logits_ptr) {
+        return halfprec::in_f32(dtype, [logits_ptr], |[logits]| {
+            nsl_cross_entropy_backward(grad_output_ptr, logits, targets_ptr)
+        });
+    }
     let logits_c = nsl_tensor_contiguous(logits_ptr);
     let targets_c = nsl_tensor_contiguous(targets_ptr);
     let grad_out_c = nsl_tensor_contiguous(grad_output_ptr);
@@ -978,7 +1036,8 @@ pub extern "C" fn nsl_cross_entropy_backward(
         match grad_out.dtype {
             1 => (unsafe { *grad_out.data_f32() }) as f64,
             crate::tensor::DTYPE_I32 => unsafe { *(grad_out.data as *const i32) as f64 },
-            _ => unsafe { *grad_out.data_f64() },
+            // f64, and an f16 or bf16 loss's scalar.
+            _ => grad_out.read_scalar_as_f64(0),
         }
     } else {
         1.0
@@ -1078,10 +1137,7 @@ fn scalar_grad_output(grad_output_ptr: i64, who: &str) -> f64 {
     };
     let go = NslTensor::from_ptr_ref(grad_out_cpu);
     let go_scalar = if go.len == 1 {
-        match go.dtype {
-            1 => (unsafe { *go.data_f32() }) as f64,
-            _ => unsafe { *go.data_f64() },
-        }
+        go.read_scalar_as_f64(0)
     } else {
         // Non-scalar grad_output is not expected for a scalar loss; log and
         // fall back to 1.0 rather than corrupting the gradient silently.
@@ -1114,6 +1170,11 @@ pub extern "C" fn nsl_mse_backward(
     pred_ptr: i64,
     target_ptr: i64,
 ) -> i64 {
+    if let Some(dtype) = halfprec::all_half([pred_ptr, target_ptr]) {
+        return halfprec::in_f32(dtype, [pred_ptr, target_ptr], |[p, t]| {
+            nsl_mse_backward(grad_output_ptr, p, t)
+        });
+    }
     let diff = super::arithmetic::nsl_tensor_sub(pred_ptr, target_ptr, 0);
     let n = NslTensor::from_ptr_ref(diff).len;
     if n <= 0 {
@@ -1146,6 +1207,11 @@ pub extern "C" fn nsl_l1_backward(
     pred_ptr: i64,
     target_ptr: i64,
 ) -> i64 {
+    if let Some(dtype) = halfprec::all_half([pred_ptr, target_ptr]) {
+        return halfprec::in_f32(dtype, [pred_ptr, target_ptr], |[p, t]| {
+            nsl_l1_backward(grad_output_ptr, p, t)
+        });
+    }
     let diff = super::arithmetic::nsl_tensor_sub(pred_ptr, target_ptr, 0);
     let n = NslTensor::from_ptr_ref(diff).len;
     if n <= 0 {
@@ -1213,6 +1279,11 @@ pub extern "C" fn nsl_tensor_logsoftmax(tensor_ptr: i64, dim: i64) -> i64 {
             return gpu_result;
         }
     }
+    if let Some(dtype) = halfprec::host_half(tensor_ptr) {
+        let out = halfprec::in_f32(dtype, [tensor_ptr], |[x]| nsl_tensor_logsoftmax(x, dim));
+        record_log_softmax(tensor_ptr, out, dim);
+        return out;
+    }
     let a_c = nsl_tensor_contiguous(tensor_ptr);
     let a = NslTensor::from_ptr(a_c);
     let len = a.len as usize;
@@ -1249,13 +1320,18 @@ pub extern "C" fn nsl_tensor_logsoftmax(tensor_ptr: i64, dim: i64) -> i64 {
     let result = Box::new(NslTensor::new(data, shape, strides, a.ndim, a.len, a.device, dtype, 1, 0));
     let out = NslTensor::publish(result);
     nsl_tensor_free(a_c);
+    record_log_softmax(tensor_ptr, out, dim);
+    out
+}
+
+/// Tape record of a host log-softmax.
+fn record_log_softmax(tensor_ptr: i64, out: i64, dim: i64) {
     if autodiff::is_recording() {
         NslTensor::from_ptr(out).refcount.fetch_add(1, Ordering::SeqCst);
         autodiff::maybe_record(autodiff::TapeOp::LogSoftmax {
             a: tensor_ptr, out, saved_out: out, dim,
         });
     }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1270,6 +1346,9 @@ pub extern "C" fn nsl_tensor_logsoftmax(tensor_ptr: i64, dim: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_repeat(tensor_ptr: i64, kernel: i64) -> i64 {
     autodiff::refuse_without_backward_rule(tensor_ptr, "nsl_tensor_repeat");
+    if let Some(dtype) = halfprec::host_half(tensor_ptr) {
+        return halfprec::in_f32(dtype, [tensor_ptr], |[x]| nsl_tensor_repeat(x, kernel));
+    }
     let (t_contig, t_cpu, source_device) = prepare_cpu_input(tensor_ptr);
     let tensor = NslTensor::from_ptr(t_cpu);
     let ndim = tensor.ndim as usize;
@@ -1388,6 +1467,9 @@ pub extern "C" fn nsl_tensor_repeat(tensor_ptr: i64, kernel: i64) -> i64 {
 /// without re-applying the cos/sin (the caller handles that).
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_rope_inverse(tensor_ptr: i64, dim: i64) -> i64 {
+    if let Some(dtype) = halfprec::host_half(tensor_ptr) {
+        return halfprec::in_f32(dtype, [tensor_ptr], |[x]| nsl_tensor_rope_inverse(x, dim));
+    }
     let _ = dim; // dim is reserved; currently always operates on the last dim
     let t_c = nsl_tensor_contiguous(tensor_ptr);
     let source_device = NslTensor::from_ptr(t_c).device;
@@ -1474,6 +1556,13 @@ pub extern "C" fn nsl_tensor_rope_inverse(tensor_ptr: i64, dim: i64) -> i64 {
 pub extern "C" fn nsl_tensor_batchnorm(
     input_ptr: i64, gamma_ptr: i64, beta_ptr: i64, eps: f64, _training: i64,
 ) -> i64 {
+    if let Some(dtype) = halfprec::host_half(input_ptr) {
+        super::require_same_dtype("nsl_tensor_batchnorm", input_ptr, gamma_ptr);
+        super::require_same_dtype("nsl_tensor_batchnorm", input_ptr, beta_ptr);
+        return halfprec::in_f32(dtype, [input_ptr, gamma_ptr, beta_ptr], |[x, gamma, beta]| {
+            nsl_tensor_batchnorm(x, gamma, beta, eps, _training)
+        });
+    }
     let t_c = nsl_tensor_contiguous(input_ptr);
     let inp = NslTensor::from_ptr(t_c);
     let g = NslTensor::from_ptr(gamma_ptr);
@@ -1594,6 +1683,11 @@ pub extern "C" fn nsl_tensor_batchnorm(
 pub extern "C" fn nsl_tensor_avgpool2d(
     input_ptr: i64, kernel_h: i64, kernel_w: i64, stride: i64, padding: i64,
 ) -> i64 {
+    if let Some(dtype) = halfprec::host_half(input_ptr) {
+        return halfprec::in_f32(dtype, [input_ptr], |[x]| {
+            nsl_tensor_avgpool2d(x, kernel_h, kernel_w, stride, padding)
+        });
+    }
     let t_c = nsl_tensor_contiguous(input_ptr);
     let inp = NslTensor::from_ptr(t_c);
     let ndim = inp.ndim as usize;
@@ -2398,7 +2492,8 @@ mod tests {
 ///
 /// A tensor of at most one element is returned as zeros of the same shape
 /// (there is nothing to save by broadcasting, and `expand` cannot produce a
-/// 0-d result from a one-element source). `src` is not consumed.
+/// 0-d result from a one-element source). `src` is not consumed. A host f16
+/// or bf16 operand gets a stub of its own dtype.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_shape_stub(src_ptr: i64) -> i64 {
     let (device, len) = {
@@ -2406,14 +2501,22 @@ pub extern "C" fn nsl_tensor_shape_stub(src_ptr: i64) -> i64 {
         (src.device as i64, src.len)
     };
     let shape_list = super::nsl_tensor_shape(src_ptr);
+    let half = halfprec::host_half(src_ptr);
+    let zeros = |shape| {
+        let zeros = super::nsl_tensor_zeros_on(shape, device);
+        match half {
+            Some(dtype) => halfprec::unrecorded(|| halfprec::narrow(zeros, dtype)),
+            None => zeros,
+        }
+    };
     if len <= 1 {
-        let out = super::nsl_tensor_zeros_on(shape_list, device);
+        let out = zeros(shape_list);
         crate::list::nsl_list_free(shape_list);
         return out;
     }
     let one_shape = crate::list::nsl_list_new();
     crate::list::nsl_list_push(one_shape, 1);
-    let one = super::nsl_tensor_zeros_on(one_shape, device);
+    let one = zeros(one_shape);
     let stub = super::nsl_tensor_expand(one, shape_list);
     // The view holds its own reference to the one-element buffer.
     nsl_tensor_free(one);

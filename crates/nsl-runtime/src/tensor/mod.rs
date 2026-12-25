@@ -12,6 +12,7 @@ pub mod fused_chain;
 pub mod precision_cast;
 pub mod array_ops;
 pub mod int8_blockwise;
+pub(crate) mod halfprec;
 pub(crate) mod strided_copy;
 #[cfg(test)]
 mod alias_tests;
@@ -721,6 +722,7 @@ impl NslTensor {
             DTYPE_I32 => unsafe { *(self.data as *const i32).add(i) as i64 },
             1 => unsafe { *(self.data as *const f32).add(i) as i64 },
             0 => unsafe { *(self.data as *const f64).add(i) as i64 },
+            DTYPE_FP16 | DTYPE_BF16 => self.read_scalar_as_f64(i) as i64,
             _ => crate::fatal::die(crate::fatal::Fatal::UnsupportedDtype, &format!("read_index() unsupported for dtype {}", self.dtype)),
         }
     }
@@ -2242,6 +2244,16 @@ pub extern "C" fn nsl_tensor_add_inplace(dst_ptr: i64, src_ptr: i64) {
     unsafe {
         if dst.dtype == DTYPE_F32 {
             elementwise::zip_in_place(dst.data_f32(), src.data_f32(), len, CHEAP, |d, s| s.plus(d));
+        } else if dst.dtype == DTYPE_FP16 {
+            let (d, s) = (dst.data as *mut u16, src.data as *const u16);
+            elementwise::zip_in_place(d, s, len, CHEAP, |d, s| {
+                f32_to_f16_bits(f16_bits_to_f32(s) + f16_bits_to_f32(d))
+            });
+        } else if dst.dtype == DTYPE_BF16 {
+            let (d, s) = (dst.data as *mut u16, src.data as *const u16);
+            elementwise::zip_in_place(d, s, len, CHEAP, |d, s| {
+                f32_to_bf16_bits(bf16_bits_to_f32(s) + bf16_bits_to_f32(d))
+            });
         } else if len > 0 {
             elementwise::zip_in_place(dst.data_f64(), src.data_f64(), len, CHEAP, |d, s| s.plus(d));
         }
@@ -2355,6 +2367,10 @@ pub extern "C" fn nsl_tensor_mul_scalar_inplace(tensor_ptr: i64, scalar: f64) {
         if tensor.dtype == DTYPE_F32 {
             let s = scalar as f32;
             elementwise::map_in_place(tensor.data_f32(), len, CHEAP, move |v| v.times(s));
+        } else if halfprec::is_half(tensor.dtype) {
+            // In f32 with the number at f32 precision, rounded once.
+            let s = scalar as f32;
+            elementwise::map_dtype_in_place(tensor, move |v| v.times(s), move |v| v.times(scalar));
         } else if len > 0 {
             elementwise::map_in_place(tensor.data_f64(), len, CHEAP, move |v| v.times(scalar));
         }
@@ -2470,6 +2486,13 @@ pub extern "C" fn nsl_tensor_zeros_like(tensor_ptr: i64) -> i64 {
             nsl_list_push(shape_list, *tensor.shape.add(i));
         }
     }
+    // A host f16 or bf16 template gets zeros of its own dtype, as PyTorch's
+    // zeros_like: gradient buffers and optimizer state are built from the
+    // parameter, and the in-place ops refuse a mix of dtypes.
+    if tensor.device == 0 && halfprec::is_half(tensor.dtype) {
+        crate::list::nsl_list_free(shape_list);
+        return halfprec::filled(tensor, tensor.dtype, 0.0);
+    }
     // An f64 template (CPU only: no device holds f64) gets f64 zeros -- its
     // operand's dtype (C5 step 3); every other template keeps f32 zeros.
     let result = if tensor.dtype == 0 && tensor.device == 0 {
@@ -2482,10 +2505,14 @@ pub extern "C" fn nsl_tensor_zeros_like(tensor_ptr: i64) -> i64 {
 }
 
 /// Create a ones tensor with the same shape and device as the input tensor
-/// (and f64 for an f64 template, as `nsl_tensor_zeros_like`).
+/// (and the same dtype for a host f64, f16 or bf16 template, as
+/// `nsl_tensor_zeros_like`).
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_ones_like(tensor_ptr: i64) -> i64 {
     let t = NslTensor::from_ptr(tensor_ptr);
+    if t.device == 0 && halfprec::is_half(t.dtype) {
+        return halfprec::filled(t, t.dtype, 1.0);
+    }
     if t.device == 0 {
         let shape_list = nsl_list_new();
         for i in 0..t.ndim as usize {
@@ -3283,9 +3310,13 @@ pub extern "C" fn nsl_tensor_layernorm(
         }
     }
 
-    let input_ref = NslTensor::from_ptr_ref(input_ptr);
+    // f16 and bf16 compute in f32; the tape record below names the caller's
+    // tensors.
+    let ([x_ptr, w_ptr, b_ptr], half) =
+        halfprec::Widened::new([input_ptr, weight_ptr, bias_ptr]);
+    let input_ref = NslTensor::from_ptr_ref(x_ptr);
     let need_contig = !input_ref.is_contiguous();
-    let effective_input_ptr = if need_contig { NslTensor::make_contiguous(input_ptr) } else { input_ptr };
+    let effective_input_ptr = if need_contig { NslTensor::make_contiguous(x_ptr) } else { x_ptr };
 
     let input = NslTensor::from_ptr_ref(effective_input_ptr);
 
@@ -3310,7 +3341,7 @@ pub extern "C" fn nsl_tensor_layernorm(
 
     // The row loop reads `n` consecutive values of the weight and the bias,
     // so strided ones are copied first.
-    with_row_major([weight_ptr, bias_ptr], |[w_rm, b_rm]| {
+    with_row_major([w_ptr, b_ptr], |[w_rm, b_rm]| {
         if num_rows == 0 {
             return;
         }
@@ -3345,7 +3376,7 @@ pub extern "C" fn nsl_tensor_layernorm(
         1,
         0,
     ));
-    let out_ptr = NslTensor::publish(out);
+    let out_ptr = half.narrow(NslTensor::publish(out));
 
     if let Some((mean_data, inv_std_data)) = stats {
         let per_row = |data: *mut f64| {
@@ -3426,12 +3457,15 @@ pub extern "C" fn nsl_tensor_rmsnorm(input_ptr: i64, weight_ptr: i64, eps: f64) 
         }
     }
 
-    let input_ref = NslTensor::from_ptr_ref(input_ptr);
+    // f16 and bf16 compute in f32; the tape record below names the caller's
+    // tensors.
+    let ([x_ptr, w_ptr], half) = halfprec::Widened::new([input_ptr, weight_ptr]);
+    let input_ref = NslTensor::from_ptr_ref(x_ptr);
     let need_contig = !input_ref.is_contiguous();
-    let effective_input_ptr = if need_contig { NslTensor::make_contiguous(input_ptr) } else { input_ptr };
+    let effective_input_ptr = if need_contig { NslTensor::make_contiguous(x_ptr) } else { x_ptr };
 
     let input = NslTensor::from_ptr_ref(effective_input_ptr);
-    let weight = NslTensor::from_ptr_ref(weight_ptr);
+    let weight = NslTensor::from_ptr_ref(w_ptr);
 
     let total = input.len as usize;
     let ndim = input.ndim as usize;
@@ -3485,7 +3519,7 @@ pub extern "C" fn nsl_tensor_rmsnorm(input_ptr: i64, weight_ptr: i64, eps: f64) 
         1,
         0,
     ));
-    let out_ptr = NslTensor::publish(out);
+    let out_ptr = half.narrow(NslTensor::publish(out));
 
     let rms_tensor = Box::new(NslTensor::new(
         rms_data as *mut c_void,
@@ -3533,6 +3567,11 @@ pub extern "C" fn nsl_rmsnorm_dgamma_backward(
     gamma_ptr: i64,
     eps: f64,
 ) -> i64 {
+    if let Some(dtype) = halfprec::all_half([dy_ptr, x_ptr, gamma_ptr]) {
+        return halfprec::in_f32(dtype, [dy_ptr, x_ptr, gamma_ptr], |[dy, x, g]| {
+            nsl_rmsnorm_dgamma_backward(dy, x, g, eps)
+        });
+    }
     // Read only by the cuda device-dispatch below; the CPU arm re-binds `x`
     // from its contiguous copy.
     #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
@@ -3703,6 +3742,12 @@ pub extern "C" fn nsl_rmsnorm_dx_backward_add(
     res_ptr: i64,
     eps: f64,
 ) -> i64 {
+    if let Some(dtype) = halfprec::all_half([dy_ptr, x_ptr, gamma_ptr, res_ptr]) {
+        let operands = [dy_ptr, x_ptr, gamma_ptr, res_ptr];
+        return halfprec::in_f32(dtype, operands, |[dy, x, g, res]| {
+            nsl_rmsnorm_dx_backward_add(dy, x, g, res, eps)
+        });
+    }
     let x = NslTensor::from_ptr(x_ptr);
     let r = NslTensor::from_ptr(res_ptr);
     // Fallback for any shape/device/dtype mismatch: the exact decomposed
@@ -3746,6 +3791,11 @@ pub extern "C" fn nsl_rmsnorm_dx_backward(
     gamma_ptr: i64,
     eps: f64,
 ) -> i64 {
+    if let Some(dtype) = halfprec::all_half([dy_ptr, x_ptr, gamma_ptr]) {
+        return halfprec::in_f32(dtype, [dy_ptr, x_ptr, gamma_ptr], |[dy, x, g]| {
+            nsl_rmsnorm_dx_backward(dy, x, g, eps)
+        });
+    }
     let x = NslTensor::from_ptr(x_ptr);
 
     #[cfg(feature = "cuda")]
@@ -3894,7 +3944,10 @@ pub extern "C" fn nsl_tensor_dropout(tensor_ptr: i64, p: f64, training: i8) -> i
         }
     }
 
-    let a = NslTensor::from_ptr(tensor_ptr);
+    // f16 and bf16 compute in f32; the tape record below names the caller's
+    // tensor.
+    let ([x_ptr], half) = halfprec::Widened::new([tensor_ptr]);
+    let a = NslTensor::from_ptr(x_ptr);
     let len = a.len as usize;
     let ndim = a.ndim;
     let in_dtype = a.dtype;
@@ -3915,7 +3968,7 @@ pub extern "C" fn nsl_tensor_dropout(tensor_ptr: i64, p: f64, training: i8) -> i
     // The loops read the input linearly while stamping row-major strides on
     // out and mask: read a row-major view (`nsl_tensor_dropout_fwd_mask`'s
     // CPU arm does the same). The tape record below names the caller's tensor.
-    with_row_major([tensor_ptr], |[a_rm]| {
+    with_row_major([x_ptr], |[a_rm]| {
         let a = NslTensor::from_ptr(a_rm);
         // SAFETY, in both arms: `i < len`, which the input and both new
         // buffers hold, and no two calls share an `i`.
@@ -3946,7 +3999,7 @@ pub extern "C" fn nsl_tensor_dropout(tensor_ptr: i64, p: f64, training: i8) -> i
         1,
         0,
     ));
-    let result_ptr = NslTensor::publish(result);
+    let result_ptr = half.narrow(NslTensor::publish(result));
 
     let mask_tensor = Box::new(NslTensor::new(
         mask_data as *mut c_void,
@@ -4022,6 +4075,17 @@ pub extern "C" fn nsl_tensor_dropout_fwd_mask(tensor_ptr: i64, p: f64) -> i64 {
                 crate::fatal::cuda_not_compiled();
             }
         }
+    }
+
+    if let Some(dtype) = halfprec::host_half(tensor_ptr) {
+        // Drawn and scaled in f32; the output and the mask are then in the
+        // input's dtype, which the backward's `Mul` needs.
+        let list = halfprec::with_f32([tensor_ptr], |[x]| nsl_tensor_dropout_fwd_mask(x, p));
+        for i in 0..2 {
+            let wide = crate::list::nsl_list_get(list, i);
+            crate::list::nsl_list_set(list, i, halfprec::narrow(wide, dtype));
+        }
+        return list;
     }
 
     // Read from a contiguous view: the loops below index linearly while
@@ -4173,8 +4237,13 @@ pub extern "C" fn nsl_tensor_dropout_apply(tensor_ptr: i64, key_ptr: i64, p: f64
             crate::fatal::cuda_not_compiled();
         }
     }
-    // CPU: `key_ptr` is the f32 or f64 mask `nsl_tensor_dropout_fwd_mask` drew,
-    // in the input's dtype and row-major.
+    if let Some(dtype) = halfprec::all_half([tensor_ptr, key_ptr]) {
+        return halfprec::in_f32(dtype, [tensor_ptr, key_ptr], |[x, key]| {
+            nsl_tensor_dropout_apply(x, key, p)
+        });
+    }
+    // CPU: `key_ptr` is the mask `nsl_tensor_dropout_fwd_mask` drew, in the
+    // input's dtype and row-major.
     let c_ptr = nsl_tensor_contiguous(tensor_ptr);
     let a = NslTensor::from_ptr(c_ptr);
     let mask = NslTensor::from_ptr(key_ptr);
@@ -4250,6 +4319,11 @@ pub extern "C" fn nsl_tensor_dropout_bwd(grad_ptr: i64, key_ptr: i64, p: f64) ->
         );
         std::process::abort();
     }
+    if let Some(dtype) = halfprec::all_half([grad_ptr, key_ptr]) {
+        return halfprec::in_f32(dtype, [grad_ptr, key_ptr], |[g, key]| {
+            nsl_tensor_dropout_bwd(g, key, p)
+        });
+    }
     let scale = 1.0 / (1.0 - p);
     if NslTensor::from_ptr(key_ptr).device == 0 {
         let masked = arithmetic::nsl_tensor_mul(grad_ptr, key_ptr, 0);
@@ -4315,7 +4389,12 @@ pub extern "C" fn nsl_tensor_conv2d(
         { crate::fatal::cuda_not_compiled(); }
     }
 
-    let weight = NslTensor::from_ptr(weight_ptr);
+    // f16 and bf16 compute in f32; the tape record below names the caller's
+    // tensors.
+    let ([x_ptr, w_ptr, b_ptr], half) =
+        halfprec::Widened::new([input_ptr, weight_ptr, bias_ptr]);
+    let input = NslTensor::from_ptr(x_ptr);
+    let weight = NslTensor::from_ptr(w_ptr);
 
     let n = unsafe { *input.shape.add(0) } as usize;
     let c_in = unsafe { *input.shape.add(1) } as usize;
@@ -4359,7 +4438,7 @@ pub extern "C" fn nsl_tensor_conv2d(
     // buffers (and the bias linearly): a transposed input or weight is a
     // strided view, so read row-major ones. Both AD modes run this forward;
     // the tape record below names the caller's tensors.
-    with_row_major([input_ptr, weight_ptr, bias_ptr], |[x_rm, w_rm, b_rm]| {
+    with_row_major([x_ptr, w_ptr, b_ptr], |[x_rm, w_rm, b_rm]| {
         let input = NslTensor::from_ptr_ref(x_rm);
         let weight = NslTensor::from_ptr_ref(w_rm);
         let read_input = |idx: usize| -> f64 {
@@ -4422,7 +4501,7 @@ pub extern "C" fn nsl_tensor_conv2d(
         1,
         0,
     ));
-    let result_ptr = NslTensor::publish(result);
+    let result_ptr = half.narrow(NslTensor::publish(result));
 
     if autodiff::is_recording() {
         NslTensor::from_ptr(input_ptr).refcount.fetch_add(1, Ordering::SeqCst);
@@ -4473,6 +4552,11 @@ pub extern "C" fn nsl_tensor_maxpool2d(
         { crate::fatal::cuda_not_compiled(); }
     }
 
+    // f16 and bf16 compute in f32; the tape record below names the caller's
+    // tensor.
+    let ([x_ptr], half) = halfprec::Widened::new([input_ptr]);
+    let input = NslTensor::from_ptr(x_ptr);
+
     let n = unsafe { *input.shape.add(0) } as usize;
     let c = unsafe { *input.shape.add(1) } as usize;
     let h = unsafe { *input.shape.add(2) } as usize;
@@ -4507,7 +4591,7 @@ pub extern "C" fn nsl_tensor_maxpool2d(
     // backward scatters into a fresh row-major gradient: read a row-major
     // view of a strided input, or both the output and the argmax slots are
     // in storage order.
-    with_row_major([input_ptr], |[x_rm]| {
+    with_row_major([x_ptr], |[x_rm]| {
         let input = NslTensor::from_ptr_ref(x_rm);
         let read_input = |idx: usize| -> f64 {
             if in_dtype == 1 { unsafe { *input.data_f32().add(idx) as f64 } }
@@ -4555,7 +4639,7 @@ pub extern "C" fn nsl_tensor_maxpool2d(
         1,
         0,
     ));
-    let result_ptr = NslTensor::publish(result);
+    let result_ptr = half.narrow(NslTensor::publish(result));
 
     if autodiff::is_recording() {
         // No refcount bump on the input: `a` is identity-only (a tape_id
@@ -4612,6 +4696,11 @@ pub extern "C" fn nsl_tensor_bias_add(tensor_ptr: i64, bias_ptr: i64) -> i64 {
         { crate::fatal::cuda_not_compiled(); }
     }
 
+    // f16 and bf16 compute in f32; the tape and trace records below name the
+    // caller's tensors.
+    let ([x_ptr, c_ptr], half) = halfprec::Widened::new([tensor_ptr, bias_ptr]);
+    let tensor = NslTensor::from_ptr(x_ptr);
+
     let rows = if cols == 0 { 0 } else { tensor.len as usize / cols };
 
     let in_dtype = tensor.dtype;
@@ -4630,7 +4719,7 @@ pub extern "C" fn nsl_tensor_bias_add(tensor_ptr: i64, bias_ptr: i64) -> i64 {
     // Element (i, j) is read at `i * cols + j` and the bias linearly, which
     // is wrong for a strided view (a transposed tensor): read row-major
     // ones. The tape record below names the caller's tensors.
-    with_row_major([tensor_ptr, bias_ptr], |[t_rm, b_rm]| {
+    with_row_major([x_ptr, c_ptr], |[t_rm, b_rm]| {
         let tensor = NslTensor::from_ptr_ref(t_rm);
         let bias = NslTensor::from_ptr_ref(b_rm);
         // `x + b` with `b` broadcast over every leading dim.
@@ -4659,7 +4748,7 @@ pub extern "C" fn nsl_tensor_bias_add(tensor_ptr: i64, bias_ptr: i64) -> i64 {
         1,
         0,
     ));
-    let out_ptr = NslTensor::publish(out);
+    let out_ptr = half.narrow(NslTensor::publish(out));
 
     if autodiff::is_recording() {
         // No refcount bumps — identity-only fields (tape_ids after assign_ids)

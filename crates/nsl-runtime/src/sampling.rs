@@ -13,6 +13,7 @@ use crate::cpu::{create_tensor_with_shape_rs, create_tensor_with_shape_rs_dtype,
 use crate::dict::{nsl_dict_new, nsl_dict_set_str};
 use crate::par::{self, Shared};
 use crate::string::nsl_str_from_rust;
+use crate::tensor::halfprec;
 use crate::tensor::{nsl_tensor_free, nsl_tensor_to_device, NslTensor};
 
 // ---------------------------------------------------------------------------
@@ -200,6 +201,7 @@ pub extern "C" fn nsl_tensor_topk(tensor_ptr: i64, k: i64, dim: i64) -> i64 {
     // Helper: read tensor element as f64 regardless of dtype
     let read_val = |idx: usize| -> f64 {
         if in_dtype == 1 { unsafe { *tensor.data_f32().add(idx) as f64 } }
+        else if halfprec::is_half(in_dtype) { tensor.read_scalar_as_f64(idx) }
         else { unsafe { *tensor.data_f64().add(idx) } }
     };
 
@@ -226,6 +228,8 @@ pub extern "C" fn nsl_tensor_topk(tensor_ptr: i64, k: i64, dim: i64) -> i64 {
     let write_val = |out_idx: usize, val: f64| {
         if in_dtype == 1 {
             unsafe { *NslTensor::from_ptr(values_ptr).data_f32().add(out_idx) = val as f32 };
+        } else if halfprec::is_half(in_dtype) {
+            NslTensor::from_ptr_ref(values_ptr).write_scalar_from_f64(out_idx, val);
         } else {
             unsafe { *NslTensor::from_ptr(values_ptr).data_f64().add(out_idx) = val };
         }
@@ -345,6 +349,7 @@ pub extern "C" fn nsl_tensor_multinomial(tensor_ptr: i64, num_samples: i64) -> i
 
     let read_val = |idx: usize| -> f64 {
         if in_dtype == 1 { unsafe { *tensor.data_f32().add(idx) as f64 } }
+        else if halfprec::is_half(in_dtype) { tensor.read_scalar_as_f64(idx) }
         else { unsafe { *tensor.data_f64().add(idx) } }
     };
 
@@ -432,6 +437,7 @@ pub extern "C" fn nsl_tensor_argmax(tensor_ptr: i64, dim: i64) -> i64 {
 
     let read_val = |idx: usize| -> f64 {
         if in_dtype == 1 { unsafe { *tensor.data_f32().add(idx) as f64 } }
+        else if halfprec::is_half(in_dtype) { tensor.read_scalar_as_f64(idx) }
         else { unsafe { *tensor.data_f64().add(idx) } }
     };
 
@@ -529,6 +535,7 @@ fn cumsum_on_host(tensor_ptr: i64, dim: i64) -> i64 {
 
     let read_val = |idx: usize| -> f64 {
         if in_dtype == 1 { unsafe { *tensor.data_f32().add(idx) as f64 } }
+        else if halfprec::is_half(in_dtype) { tensor.read_scalar_as_f64(idx) }
         else { unsafe { *tensor.data_f64().add(idx) } }
     };
 
@@ -543,6 +550,9 @@ fn cumsum_on_host(tensor_ptr: i64, dim: i64) -> i64 {
     let write_val = |idx: usize, val: f64| {
         if in_dtype == 1 {
             unsafe { *NslTensor::from_ptr(result_ptr).data_f32().add(idx) = val as f32 };
+        } else if halfprec::is_half(in_dtype) {
+            // The running sum is f64; each output is rounded once.
+            NslTensor::from_ptr_ref(result_ptr).write_scalar_from_f64(idx, val);
         } else {
             unsafe { *NslTensor::from_ptr(result_ptr).data_f64().add(idx) = val };
         }
@@ -627,7 +637,14 @@ pub extern "C" fn nsl_tensor_lt_scalar(tensor_ptr: i64, scalar: f64) -> i64 {
     let result_ptr = create_tensor_with_shape_rs_dtype(&shape, in_dtype);
     let result_tensor = NslTensor::from_ptr(result_ptr);
 
-    if in_dtype == 1 {
+    if halfprec::is_half(in_dtype) {
+        // PyTorch compares with the number as the dtype holds it.
+        let s = halfprec::round_scalar(scalar, in_dtype);
+        for i in 0..len {
+            let below = tensor.read_scalar_as_f64(i) < s;
+            result_tensor.write_scalar_from_f64(i, if below { 1.0 } else { 0.0 });
+        }
+    } else if in_dtype == 1 {
         let data = tensor.data_f32();
         let result_data = result_tensor.data_f32();
         let s_f32 = scalar as f32;

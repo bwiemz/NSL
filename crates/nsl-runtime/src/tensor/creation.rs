@@ -169,6 +169,21 @@ pub(crate) fn create_scalar_tensor(value: f64) -> i64 {
 pub(crate) fn create_scalar_tensor_dtype(value: f64, dtype: u16) -> i64 {
     if dtype == 1 {
         create_scalar_tensor(value)
+    } else if super::halfprec::is_half(dtype) {
+        let data = checked_alloc(std::mem::size_of::<u16>()) as *mut c_void;
+        let tensor = Box::new(NslTensor::new(
+            data,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+            1,
+            0,
+            dtype,
+            1,
+            0,
+        ));
+        tensor.write_scalar_from_f64(0, super::halfprec::round_scalar(value, dtype));
+        NslTensor::publish(tensor)
     } else {
         let data = checked_alloc(std::mem::size_of::<f64>()) as *mut f64;
         unsafe { *data = value };
