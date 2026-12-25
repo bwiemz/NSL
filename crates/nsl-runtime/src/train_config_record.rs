@@ -85,25 +85,30 @@ pub fn trajectory_diff(saved: &str, live: &str) -> Vec<FieldDiff> {
 pub use crate::exec_fingerprint::render as render_diffs;
 
 /// A program that leaves `lr` or `weight_decay` out resolves it differently
-/// since 2026-12, so a refusal can name a change the user did not make. When a
-/// difference is exactly that (old default saved, new default now), say how to
-/// continue the saved run; otherwise add nothing.
-fn changed_default_hint(diffs: &[FieldDiff]) -> &'static str {
-    let is_old_to_new = |d: &FieldDiff| {
-        matches!(
-            (d.key.as_str(), d.saved.as_str(), d.live.as_str()),
-            ("wd", "0", "0.01") | ("lr", "0.01", "0.001")
-        )
-    };
-    if diffs.iter().any(is_old_to_new) {
+/// since 2026-12, so a refusal can name a change the user did not make. Where a
+/// difference is exactly that (old default saved, new default now), say which
+/// values continue the saved run, and only those: a program that writes its own
+/// lr must not be told to write another. Empty otherwise.
+fn changed_default_hint(saved: &str, live: &str) -> String {
+    let written: Vec<&str> = trajectory_diff(saved, live)
+        .into_iter()
+        .chain(moment_diff(saved, live))
+        .filter_map(|d| match (d.key.as_str(), d.saved.as_str(), d.live.as_str()) {
+            ("lr", "0.01", "0.001") => Some("lr=0.01"),
+            ("wd", "0", "0.01") => Some("weight_decay=0.0"),
+            _ => None,
+        })
+        .collect();
+    if written.is_empty() {
+        return String::new();
+    }
+    format!(
         "\nIf the optimizer call did not change: the defaults of arguments it \
          leaves out did. AdamW's weight_decay is now 0.01 (was 0), and the lr \
-         of Adam and AdamW is now 0.001 (was 0.01). Write the checkpoint's \
-         values in the call (e.g. lr=0.01, weight_decay=0.0 for AdamW) to \
-         continue the saved run."
-    } else {
-        ""
-    }
+         of Adam and AdamW is now 0.001 (was 0.01). To continue the saved run, \
+         write its values in the call: {}.",
+        written.join(", ")
+    )
 }
 
 /// The resume-side policy. Called from `nsl_train_checkpoint_load` inside
@@ -130,7 +135,7 @@ pub fn check_on_resume(saved: &str) {
              override for this class; use `model_load(...)` for a \
              weights-only warm start under a new configuration.{}",
             render(&moment),
-            changed_default_hint(&moment)
+            changed_default_hint(saved, &live)
         );
         std::process::abort();
     }
@@ -148,8 +153,9 @@ pub fn check_on_resume(saved: &str) {
              The resume continues under the NEW values. Note: the schedule \
              is recomputed from (base_lr, restored step, schedule \
              constants) every step, so a changed warmup/total re-interprets \
-             the restored step counter under the new schedule.",
-            render(&traj)
+             the restored step counter under the new schedule.{}",
+            render(&traj),
+            changed_default_hint(saved, &live)
         );
         return;
     }
@@ -161,7 +167,7 @@ pub fn check_on_resume(saved: &str) {
          configuration — the resume contract is 're-run the file UNCHANGED \
          with checkpoint_load= added'.{}",
         render(&traj),
-        changed_default_hint(&traj)
+        changed_default_hint(saved, &live)
     );
     std::process::abort();
 }
@@ -231,13 +237,21 @@ mod tests {
         let (moment, traj) = (moment_diff(saved, live), trajectory_diff(saved, live));
         assert_eq!(moment.iter().map(|d| d.key.as_str()).collect::<Vec<_>>(), ["wd"]);
         assert_eq!(traj.iter().map(|d| d.key.as_str()).collect::<Vec<_>>(), ["lr"]);
-        for diffs in [&moment, &traj] {
-            assert!(changed_default_hint(diffs).contains("weight_decay=0.0"));
-        }
+        let hint = changed_default_hint(saved, live);
+        assert!(hint.ends_with("write its values in the call: lr=0.01, weight_decay=0.0."), "{hint}");
+
+        // A program that writes its own lr and leaves weight_decay out is told
+        // about weight_decay alone.
+        let own = saved.replace("lr=0.01", "lr=0.0003");
+        let hint = changed_default_hint(&own, &live.replace("lr=0.001", "lr=0.0003"));
+        assert!(hint.ends_with("write its values in the call: weight_decay=0.0."), "{hint}");
+        // And the other way round (a bare `Adam()`, or weight_decay written).
+        let hint = changed_default_hint(saved, &saved.replace("lr=0.01", "lr=0.001"));
+        assert!(hint.ends_with("write its values in the call: lr=0.01."), "{hint}");
+
         // Any other change gets no hint.
         let other = saved.replace("lr=0.01", "lr=0.02").replace("wd=0", "wd=0.1");
-        assert_eq!(changed_default_hint(&moment_diff(saved, &other)), "");
-        assert_eq!(changed_default_hint(&trajectory_diff(saved, &other)), "");
+        assert_eq!(changed_default_hint(saved, &other), "");
     }
 
     #[test]

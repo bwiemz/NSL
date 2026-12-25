@@ -4015,7 +4015,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 ### Changed
 
 <!-- Optimizer defaults follow the spec (2026-12-25). -->
-- **An optimizer argument a program leaves out now takes the value in the spec** (`spec/05`'s table; for `Adam`, `AdamW` and `SGD` also PyTorch's). Results of programs that rely on a default change. Values a program writes are never changed.
+- **An optimizer argument a program leaves out now takes the value in the spec** (`spec/05`'s table). For `Adam` and `AdamW` these are also PyTorch's defaults; `SGD`'s are too except `lr`, which is 0.01 here and 0.001 in PyTorch. Results of programs that rely on a default change. Values a program writes are never changed.
 
   | optimizer | before | now |
   |---|---|---|

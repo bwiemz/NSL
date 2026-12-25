@@ -86,9 +86,10 @@ impl OptimizerKind {
     }
 
     /// The values of the arguments a program leaves out: spec/05's optimizer
-    /// table, which for Adam, AdamW and SGD is also PyTorch's. The checkpoint
-    /// record renders resolved values, so changing an entry makes resume treat
-    /// a saved run of a program that omits it as a different configuration.
+    /// table. For Adam and AdamW it is also PyTorch's, and for SGD except `lr`
+    /// (PyTorch: 1e-3). The checkpoint record renders resolved values, so
+    /// changing an entry makes resume treat a saved run of a program that omits
+    /// it as a different configuration.
     fn defaults(self) -> Defaults {
         // `eps` (1e-8), `dampening` (0) and `ns_steps` (5) are the same for
         // every optimizer that takes them. An entry for an argument the

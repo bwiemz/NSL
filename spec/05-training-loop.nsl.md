@@ -88,8 +88,9 @@ section below.)
 
 ## Built-in Optimizers
 
-An argument the program leaves out takes the value shown here. For `Adam`,
-`AdamW` and `SGD` these are also PyTorch's defaults.
+An argument the program leaves out takes the value shown here. For `Adam` and
+`AdamW` these are also PyTorch's defaults. `SGD`'s are too except `lr`, which
+is 0.001 in PyTorch.
 
 | Optimizer | Constructor                                                          | Description                              |
 |-----------|----------------------------------------------------------------------|------------------------------------------|

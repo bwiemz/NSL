@@ -355,7 +355,7 @@ fn resume_across_the_changed_adamw_defaults_is_refused() {
     assert!(
         b.stderr.contains("OPTIMIZER CONFIGURATION")
             && b.stderr.contains("wd: checkpoint 0 -> this run 0.01")
-            && b.stderr.contains("lr=0.01, weight_decay=0.0 for AdamW"),
+            && b.stderr.contains("in the call: lr=0.01, weight_decay=0.0."),
         "{}",
         b.stderr
     );
