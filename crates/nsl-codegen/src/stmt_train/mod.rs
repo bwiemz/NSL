@@ -145,6 +145,7 @@
 
 pub(crate) mod adapter_sites;
 pub(crate) mod adjoint_tape_opt;
+pub(crate) mod alias_grads;
 pub(crate) mod ccr_adjoint_frees;
 pub(crate) mod config;
 pub(crate) mod model_params;

@@ -11,6 +11,7 @@ mod activity;
 pub mod backward;
 pub mod cert_status;
 pub mod grad_utils;
+mod kernels;
 mod matmul_grad;
 
 pub use backward::*;

@@ -39,7 +39,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - The checker types reductions with the reduced shape when `dim` is a literal, where it gave the input's.
   - Gradients are tape AD's. Under `--source-ad`, a grad block using an operation source AD does not lower runs on the tape, with a warning. The operations compute on the host, so GPU operands are copied there and back.
 - **Fixed: `x.sum(0)` and `x.mean(1)` on a parameter with no type annotation ignored the argument and reduced the whole tensor.** On a typed tensor they were refused.
-- **Fixed: under `--source-ad`, arithmetic in a `grad` block on a number from outside it failed to compile or stopped with `invalid tensor handle`** (`sum(n * x)`, `sum(x * (s))`, `sum(x * float(k))`). Such a block runs on the tape, with a warning.
+- **Fixed: under `--source-ad`, arithmetic in a `grad` block on a number from outside it failed to compile or stopped with `invalid tensor handle`** (`sum(n * x)`, `sum(x * (s))`, `sum(x * float(k))`). Source AD now types such a number by what holds it and computes with it; where it is used as something fixed when the graph is built (a dim, a `causal` or `training` flag), the block runs on the tape, with a warning.
 - **Fixed: the result of a call written in parentheses and used once was never freed** (`(y.min()) + z`).
 <!-- Codebase audit (2026-12-22): the native link step. -->
 - **`nsl build` is 2-7x faster and its programs are 20-30x smaller on Linux.**
@@ -2279,6 +2279,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - `return`, `break` or `continue` out of a `grad` block or a train step left the tape recording: later in-place writes were refused and every later operation was kept. These are now compile errors. A `break` or `continue` of a loop inside the block is unchanged.
   - `copy_data` overwrote its destination without recording it, so gradients through the copy were wrong. It is now recorded as a write of the whole tensor, and refused, like an element write, over a tensor that an earlier operation saved for the backward pass.
   - The values `topk` picks had no gradient; they now carry it back to the elements picked, as in PyTorch. `topk` of a 1D expanded view also read past the tensor and now reads its elements.
+<!-- --source-ad gradient correctness (2026-12-25): blocks the extractor misread. -->
+- **`--source-ad` no longer returns wrong gradients, with no error, for `grad` and `train` blocks it misread.**
+  - Why: source AD builds its graph from the block's text. Where the text meant something else at run time (a weight under another name, a list or tuple index, a local sharing a name with an outer variable, a rebinding the graph did not hold), the gradient was wrong or zero.
+  - Now compiled to match tape AD: aliases and tied weights of the target, a weight read under a name bound outside the train step or under a `@freeze`-d field tied to it, numbers captured from outside, locals and `const`s that share a name with outer variables, compile-time `if`s, and method scopes. A tied weight is stepped once, including under `grad_accumulation`.
+  - Now falls back to tape AD with a warning: list, tuple and dict subscripts (int lists still compile), tuple unpacking, `match`, assignments to outer names, calls of closures held in variables, run-time `if`s that do more than choose numbers, and computed numbers used as shapes or other values fixed when the graph is built. Some blocks that used to compile now fall back. With `--layerwise-accum`, `--fuse-lm-head require` or WGGO layer pruning, a train step that cannot be extracted is a build error.
+  - Stops at run time, with a message: a train step that reads a weight under such an outer or frozen name while using `--checkpoint-blocks`, `--layerwise-accum`, `--weight-stream`, `--transient-arena`, `--csha`, a fused LM loss, or a bf16/MXFP8 storage plan.
+  - A tensor read out of a dict gets its gradient: `d = {"k": w}; grad(w): sum(d.k * w)` gives `2w`, as PyTorch does, where tape AD gives `w`.
+- **Fixed: a train step that `--source-ad` handed to tape AD never updated its weights under `grad_accumulation`.**
+- **Fixed: a `for` loop over a model's layers left its variable bound to a layer.** A loop variable with the same name as a model took that model's place after the loop, in both AD modes, and gave a wrong gradient under `--source-ad`.
+- **Fixed: under `--source-ad`, `clamp` passed the gradient of a value exactly at a bound** (`clamp(x, 0.0, 1.0)` at `x = 0.0`), where tape AD and PyTorch give 0.
+- **Fixed: under `--source-ad`, a `grad` block kept a tensor for each literal in it, and one for its backward pass, every time it ran.** A `train` step still does.
+- **Fixed: under `--source-ad`, `scaled_dot_product_attention` with a whole-number scale (`(q, k, v, 2)`) stopped in the backward pass with `invalid tensor handle`.**
 
 <!-- Codebase audit (2026-12-25): names bound by grad and destructuring. -->
 - **Loops that use `grad` or take tuples apart no longer grow without bound.**
@@ -4022,6 +4034,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   restored to their pre-700bfaa8 structural assertions now that R7 is retired.
 
 ### Changed
+
+<!-- CPU training step (2026-12-25): masked softmax and the hottest backward rules. -->
+- **A CPU transformer training step is faster, with bit-identical results.** On a small batched transformer (two blocks, width 128, 8 × 64 tokens), a step goes from 32 ms to 24 ms at one thread and from 27 ms to 20 ms at four.
+  - `exp`, `softmax` and `log_softmax` no longer take a floating-point assist where the result is zero, as it is for a causal mask's -1e9. The backward of f32 `log_softmax` is unchanged.
+  - f32 `softmax` computes the `exp` of short rows in vector registers; a row of 64 was computed one element at a time.
+  - The backward passes of `layernorm`, of `bias_add`'s bias and of batched matmul weights are built for AVX-512 and AVX2.
+  - The backward passes of `transpose` and `bias_add` pass the incoming gradient on without copying it when nothing else needs it.
 
 <!-- CPU performance (2026-12-25): native optimizer steps. -->
 - **Training with the stdlib `Adam`, `AdamW` and `SGD` is faster on the CPU. Results have the same bits.**

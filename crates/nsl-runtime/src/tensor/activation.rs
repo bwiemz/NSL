@@ -156,7 +156,7 @@ macro_rules! unary_op {
 
 unary_op!(
     nsl_tensor_exp, nsl_tensor_exp_inplace, exp_f32_ptx, "nsl_exp_f32\0", EXP,
-    vmath::exp_f32, f64::exp,
+    vmath::exp_f32, vmath::exp_f64,
     tape: Some((Saves::Output, |a, out| autodiff::TapeOp::Exp { a, out, saved_out: out })), trace: Exp
 );
 unary_op!(

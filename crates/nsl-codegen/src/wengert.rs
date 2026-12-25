@@ -180,9 +180,17 @@ pub fn result_type(op: &WengertOp, var_types: &HashMap<VarId, WengertType>) -> W
         }
         // The extractor says what a literal is.
         PrimalOp::Constant(_) => stamped.unwrap_or(type_for_op(&op.op)),
-        // A scalar leaf (a norm's run-time eps, `NormEps::Var`): as a tensor,
-        // its f64 would be read as a pointer.
-        PrimalOp::Param(_) | PrimalOp::Input(_) if stamped == Some(WengertType::Scalar) => WengertType::Scalar,
+        // A leaf that holds a number or a list of numbers (a captured
+        // `float`/`int`, a numeric model field, a shape): as a tensor, its
+        // bits would be read as a pointer.
+        PrimalOp::Param(_) | PrimalOp::Input(_)
+            if matches!(
+                stamped,
+                Some(WengertType::Scalar | WengertType::Integer | WengertType::List)
+            ) =>
+        {
+            stamped.unwrap_or(WengertType::Tensor)
+        }
         _ => type_for_op(&op.op),
     }
 }
