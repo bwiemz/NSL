@@ -502,6 +502,7 @@ impl<'a> TypeChecker<'a> {
     }
 
     pub(crate) fn check_call(&mut self, callee: &Expr, args: &[Arg], span: Span) -> Type {
+        self.callee = Some(callee.id);
         let callee_ty = self.check_expr(callee);
 
         let arg_types: Vec<Type> = if matches!(callee.kind, ExprKind::Ident(sym) if self.names_builtin(sym)
@@ -1193,6 +1194,48 @@ impl<'a> TypeChecker<'a> {
             },
             other => other.clone(),
         }
+    }
+
+    /// Refuse to read a property or a field of a parameter that has no
+    /// type: what it holds is not known, so the read cannot be compiled. A
+    /// parameter a dict may reach still has its keys read by name.
+    pub(crate) fn refuse_read_of_untyped(
+        &mut self,
+        object: &Expr,
+        member: Symbol,
+        span: Span,
+    ) -> bool {
+        let mut object = object;
+        while let ExprKind::Paren(inner) = &object.kind {
+            object = inner;
+        }
+        let ExprKind::Ident(sym) = object.kind else {
+            return false;
+        };
+        let Some((scope, _)) = self.scopes.lookup(self.current_scope, sym) else {
+            return false;
+        };
+        let Some(&no_dict) = self.untyped_params.get(&(scope, sym)) else {
+            return false;
+        };
+        let name = self.resolve_name(sym).to_string();
+        let member = self.resolve_name(member).to_string();
+        let tensor = matches!(member.as_str(), "T" | "shape" | "ndim" | "data" | "dtype" | "device");
+        if !tensor && !no_dict {
+            return false;
+        }
+        let annotate = if tensor {
+            format!("annotate the parameter: `{name}: Tensor`")
+        } else {
+            format!("annotate `{name}` with the model or struct it holds")
+        };
+        self.diagnostics.push(
+            Diagnostic::error(format!(
+                "cannot read `{name}.{member}`: parameter `{name}` has no type annotation"
+            ))
+            .with_label(span, annotate),
+        );
+        true
     }
 
     pub(crate) fn check_member_access(&mut self, object: &Expr, member: Symbol, span: Span) -> Type {

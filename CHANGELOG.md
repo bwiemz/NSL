@@ -2271,6 +2271,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- Reading `.T`, `.shape`, `.ndim` or `.data` of a parameter with no type annotation (including `.T` inside `@`), or a field of a model or struct passed to one, is now a compile error that asks for the annotation. It used to segfault, and `nsl run` only exited with code 1. Where the compiler cannot tell what a value is (for example a copy of such a parameter), reading a name from anything but a dict now stops with a message.
+- A function without a return type that returns a value now reports that the return type is missing instead of a Cranelift verifier error. Model methods are not affected.
+- `d["key"]` on a value of unknown type that holds a dict now reads the key instead of treating the dict as a list and crashing.
+- `nsl run` now reports a program killed by a signal (`terminated by signal 11 (segmentation fault)`) and exits with 128 plus the signal number.
+
 - Reusing a name of another type as a `for` or `while let` variable and reading it afterwards is now a compile error. It printed a pointer, gave a wrong value, stopped with `invalid tensor handle` or failed with a verifier error. Reuse that is not read afterwards, or of the same type, works as before. Inside an enclosing loop such a reuse is refused at the loop itself.
 - Unpacking `let (a, b) = ...` in a block into an outer name of another type is now a compile error, as a plain `let` already was.
 

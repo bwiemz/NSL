@@ -111,6 +111,20 @@ impl<'a> TypeChecker<'a> {
                             ))
                             .with_label(expr.span, "wrong type"),
                         );
+                    } else if matches!(expected, Some(Type::Void))
+                        && ty != Type::Error
+                        // A method with no return type does hand a value back.
+                        && self
+                            .scopes
+                            .enclosing_function(self.current_scope)
+                            .is_some_and(|f| self.scopes.kind(f) == ScopeKind::Function)
+                    {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "this function returns a value but declares no return type",
+                            )
+                            .with_label(expr.span, "add one to the signature, such as `-> Tensor`"),
+                        );
                     }
                 }
             }
