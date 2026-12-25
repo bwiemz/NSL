@@ -703,6 +703,7 @@ const NOT_A_PASS: &[(&str, &str)] = &[
     ("moe", "mixture-of-experts kernels and HF packing"),
     ("param_roles", "Parameter role classification (Muon routing + weight-decay groups)"),
     ("owned_locals", "frees the strings and containers that names own; codegen bookkeeping"),
+    ("tuple_ownership", "the references codegen takes and gives up on tuples; codegen bookkeeping"),
     ("ownership", "ownership infrastructure"),
     (
         "parameter_plan",

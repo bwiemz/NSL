@@ -1,5 +1,5 @@
 //! Which names own a heap value that nothing else can reach, so that it can be
-//! freed: a string, list, tuple, dict literal, struct or capturing closure.
+//! freed: a string, list, dict literal, struct or capturing closure.
 //!
 //! An owning `let` gets a slot beside the variable. The slot holds the value
 //! only when its expression allocated it, and is freed when the same `let`
@@ -33,7 +33,8 @@ use crate::error::CodegenError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Heap {
     Str,
-    /// A list or a tuple. Freeing it leaves its elements alone.
+    /// Freeing it leaves its elements alone. (A tuple is reference counted,
+    /// see [`crate::tuple_ownership`].)
     List,
     /// A dict and its keys, not its values.
     Dict,
@@ -77,6 +78,18 @@ pub(crate) struct OwnedSlots {
     vars: Vec<Variable>,
 }
 
+impl OwnedSlots {
+    /// The statements that bind a closure which is freed with its name.
+    pub(crate) fn closure_lets(&self) -> HashSet<NodeId> {
+        self.plan
+            .stores
+            .iter()
+            .filter(|(_, store)| store.fresh && self.plan.slots[store.slot] == Heap::Closure)
+            .map(|(stmt, _)| *stmt)
+            .collect()
+    }
+}
+
 /// What the walk asks the compiler.
 struct Facts<'a> {
     node_type: &'a dyn Fn(NodeId) -> Type,
@@ -112,10 +125,9 @@ impl Facts<'_> {
         };
         match &expr.kind {
             ExprKind::Paren(inner) => self.allocates(inner),
-            ExprKind::ListLiteral(_)
-            | ExprKind::ListComp { .. }
-            | ExprKind::TupleLiteral(_)
-            | ExprKind::Range { .. } => Some(Heap::List),
+            ExprKind::ListLiteral(_) | ExprKind::ListComp { .. } | ExprKind::Range { .. } => {
+                Some(Heap::List)
+            }
             ExprKind::DictLiteral(_) => Some(Heap::Dict),
             // The slot stays empty when the lambda captures nothing and is a
             // bare function pointer.
@@ -541,6 +553,7 @@ impl Compiler<'_> {
             })
             .collect();
         state.owned.plan = plan;
+        self.open_tuple_slots(builder, state, body);
     }
 
     /// After a statement: if it writes a slot, free what the slot held and
@@ -582,6 +595,7 @@ impl Compiler<'_> {
         builder: &mut FunctionBuilder,
         state: &FuncState,
     ) -> Result<(), CodegenError> {
+        self.release_tuple_slots(builder, state)?;
         for (heap, var) in state.owned.plan.slots.iter().zip(&state.owned.vars) {
             let value = builder.use_var(*var);
             self.compile_call_by_name(builder, heap.free_fn(), &[value])?;

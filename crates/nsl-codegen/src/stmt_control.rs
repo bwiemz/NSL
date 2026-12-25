@@ -40,7 +40,6 @@ impl Compiler<'_> {
         if let Some(block) = else_block {
             self.collect_assignment_targets_from_block(block, &mut assigned_symbols);
         }
-        self.adopt_borrowed_destructured(builder, state, &assigned_symbols)?;
 
         let materialize: Vec<_> = assigned_symbols
             .into_iter()
@@ -117,13 +116,6 @@ impl Compiler<'_> {
 
         let mut assigned_symbols = std::collections::HashSet::new();
         self.collect_assignment_targets_from_block(body, &mut assigned_symbols);
-        let adopted = assigned_symbols
-            .iter()
-            .filter(|sym| loop_pattern.is_none_or(|p| !self.pattern_binds_sym(p, **sym)))
-            .filter(|sym| self.sym_bindings_all_owning_in_block(body, **sym))
-            .copied()
-            .collect();
-        self.adopt_borrowed_destructured(builder, state, &adopted)?;
 
         let materialize: Vec<_> = assigned_symbols
             .into_iter()

@@ -124,6 +124,13 @@ impl Compiler<'_> {
             &self.node_type(then_expr.id).clone(),
             &result_sem_ty,
         );
+        // Each arm of an `if` that yields a tuple hands on a reference.
+        if matches!(result_sem_ty.strip_borrow(), Type::Tuple(_))
+            && !self.hands_tuple_reference(state, then_expr)
+            && !state.current_block.is_some_and(|b| is_block_filled(builder, b))
+        {
+            self.compile_call_by_name(builder, "nsl_tuple_retain", &[then_val])?;
+        }
         let current_then = state.current_block.unwrap_or(then_block);
         let mut then_result_is_temp = false;
         let mut then_result_is_linear = false;
@@ -198,6 +205,13 @@ impl Compiler<'_> {
             &self.node_type(else_expr.id).clone(),
             &result_sem_ty,
         );
+        // Each arm of an `if` that yields a tuple hands on a reference.
+        if matches!(result_sem_ty.strip_borrow(), Type::Tuple(_))
+            && !self.hands_tuple_reference(state, else_expr)
+            && !state.current_block.is_some_and(|b| is_block_filled(builder, b))
+        {
+            self.compile_call_by_name(builder, "nsl_tuple_retain", &[else_val])?;
+        }
         let current_else = state.current_block.unwrap_or(else_block);
         let mut else_result_is_temp = false;
         let mut else_result_is_linear = false;
@@ -367,6 +381,9 @@ impl Compiler<'_> {
             .map_err(|e| {
                 CodegenError::new(format!("failed to declare lambda '{lambda_name}': {e}"))
             })?;
+
+        let captured: Vec<nsl_ast::Symbol> = captures.iter().map(|&(sym, _)| sym).collect();
+        self.retain_captured_tuples(builder, state, body, &captured)?;
 
         // Captured closures: the deferred body compiles with a fresh
         // FuncState, so the definer's closure metadata for any captured

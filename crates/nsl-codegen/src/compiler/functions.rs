@@ -133,17 +133,6 @@ impl Compiler<'_> {
         stmts: &[Stmt],
         functions: &std::collections::HashMap<String, nsl_ast::decl::FnDef>,
     ) {
-        // Which calls hand out a tuple of their own: the imported modules'
-        // were read with their types when they were loaded.
-        let mut returns = self.compile_options.imported_model.functions.tuple_returns.clone();
-        for name in functions.keys() {
-            returns.remove(name);
-        }
-        returns.extend(crate::tuple_ownership::tuple_returns(stmts, self.interner, self.type_map));
-        let nested = crate::tuple_ownership::nested_fn_names(stmts, self.interner);
-        returns.retain(|name, _| !nested.contains(name));
-        self.tuple_returns = returns;
-
         let models: Vec<&nsl_ast::decl::ModelDef> =
             stmts.iter().filter_map(model_def_from_stmt).collect();
         let local_models: std::collections::HashSet<String> = models
@@ -179,18 +168,32 @@ impl Compiler<'_> {
         let resolve = |sym: nsl_ast::Symbol| {
             interner.resolve(sym.0).unwrap_or("<unknown>").to_string()
         };
-        let source_of = |value: &nsl_ast::expr::Expr,
-                         direct: bool,
-                         local: &dyn Fn(nsl_ast::Symbol) -> bool| {
-            self.source_of(value, direct, local)
+        let untaken = |patterns: &[nsl_ast::pattern::Pattern], value: &nsl_ast::expr::Expr| {
+            let mut leaves = Vec::new();
+            let ty = Some(self.node_type(value.id));
+            crate::tuple_ownership::pattern_leaves(self, patterns, ty, &mut leaves);
+            leaves
+                .into_iter()
+                .filter(|(.., ty)| !ty.as_ref().is_some_and(nsl_semantic::types::Type::is_tensor))
+                .map(|(name, ..)| name)
+                .collect()
         };
+        let reads_tuple_tensor = |value: &nsl_ast::expr::Expr| self.reads_tuple_tensor(value);
+        let is_tensor = |value: &nsl_ast::expr::Expr| self.node_type(value.id).is_tensor();
+        let declares_tensor =
+            |declared: Option<&nsl_ast::types::TypeExpr>| self.declares_tensor(declared);
         let program = crate::stored_refs::Program {
             local,
             imported,
             stmts,
             models,
             constructors: self.types.struct_layouts.keys().cloned().collect(),
-            source_of: &source_of,
+            types: crate::stored_refs::Types {
+                untaken: &untaken,
+                reads_tuple_tensor: &reads_tuple_tensor,
+                is_tensor: &is_tensor,
+                declares_tensor: &declares_tensor,
+            },
         };
         let refs = crate::stored_refs::StoredRefs::analyze(program, &resolve);
         self.stored_refs = refs;
@@ -757,6 +760,10 @@ impl Compiler<'_> {
                         self.current_method_model_name = Some(model_name.clone());
                         // Compile method body
                         let mut body_err: Option<CodegenError> = None;
+                        state.tuples.returns_tuple =
+                            crate::tuple_ownership::declares_tuple(fn_def.return_type.as_ref());
+                        state.returns_tensor =
+                            self.declares_tensor(fn_def.return_type.as_ref());
                         self.open_owned_slots(&mut builder, &mut state, &rewritten_stmts);
                         for stmt in &rewritten_stmts {
                             if let Err(e) = self.compile_stmt(&mut builder, &mut state, stmt) {
@@ -910,6 +917,10 @@ impl Compiler<'_> {
 
                         // Compile method body statements.
                         let mut body_err: Option<CodegenError> = None;
+                        state.tuples.returns_tuple =
+                            crate::tuple_ownership::declares_tuple(fn_def.return_type.as_ref());
+                        state.returns_tensor =
+                            self.declares_tensor(fn_def.return_type.as_ref());
                         self.open_owned_slots(&mut builder, &mut state, &fn_def.body.stmts);
                         for stmt in &fn_def.body.stmts {
                             if let Err(e) = self.compile_stmt(&mut builder, &mut state, stmt) {

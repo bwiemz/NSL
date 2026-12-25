@@ -880,3 +880,285 @@ for c in [true, false]:
         &["tensor([3.0, 3.0])"; 4].join("\n"),
     );
 }
+
+/// Every holder of a tuple has a reference to it, so a tuple with more than one
+/// reader is still released when the last of them is done with it.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_shared_tuple_is_released_with_its_last_holder() {
+    runs_in_150_mb(
+        r#"fn two(w: Tensor) -> (Tensor, Tensor):
+    return (w * 2.0, w * 3.0)
+
+fn same(t: (Tensor, Tensor)) -> (Tensor, Tensor):
+    return t
+
+fn aliased(w: Tensor) -> (Tensor, Tensor):
+    let t = two(w)
+    let u = t
+    return u
+
+fn passed_through(w: Tensor):
+    let (a, b) = same(two(w))
+    let t = two(w)
+    let (c, d) = same(t)
+    let (e, f) = aliased(w)
+
+fn read_again(w: Tensor):
+    let t = two(w)
+    let x = t[0]
+    let y = t[1]
+    let u = t
+    let (a, b) = t
+    let (c, d) = u
+    let n = len(t)
+    let equal = t == u
+    t
+    two(w)
+
+fn through_closures(w: Tensor):
+    let held = two(w)
+    let get = |i: int| held
+    let (a, b) = get(0)
+    let make = |x: Tensor| (x * 2.0, x * 3.0)
+    let (c, d) = make(w)
+
+fn either(w: Tensor, k: int):
+    let t = two(w)
+    let (a, b) = t if k % 2 == 0 else two(w)
+
+model Twice:
+    k: float = 2.0
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return x * self.k
+
+    fn split(self, t: (Tensor, Tensor)):
+        let n = len(t)
+
+fn through_models(m: Twice, w: Tensor):
+    m.split(two(w))
+    let t = (m(w), m.forward(w))
+    let (a, b) = t
+    m.split(t)
+
+let m = Twice()
+let w = ones([300, 300])
+for i in 0..400:
+    through_models(m, w)
+    passed_through(w)
+    read_again(w)
+    through_closures(w)
+    either(w, i)
+    let t = two(w)
+    let u = t
+    let (a, b) = u
+    let (c, d) = t
+print("done")
+"#,
+    );
+}
+
+/// The names and tuples that share a tensor each keep it: nothing here may
+/// read freed memory when the others are bound again.
+#[test]
+fn a_shared_tuple_outlives_its_other_holders() {
+    prints(
+        r#"fn two(w: Tensor, k: float) -> (Tensor, Tensor):
+    return (w * k, w * (k + 1.0))
+
+fn same(t: (Tensor, Tensor)) -> (Tensor, Tensor):
+    return t
+
+fn keep(x: Tensor) -> Tensor:
+    return x
+
+fn total(t: (Tensor, Tensor)) -> float:
+    let (a, b) = t
+    return a.sum().item() + b.sum().item()
+
+fn read_again(w: Tensor) -> float:
+    let t = two(w, 2.0)
+    let u = same(t)
+    let x = t[1]
+    let (a, b) = t
+    let (a, b) = two(w, 10.0)
+    let (c, d) = t
+    t = two(w, 20.0)
+    let junk = w * 99.0
+    return total(u) + c.sum().item() + d.sum().item() + x.sum().item()
+
+fn captured(w: Tensor) -> float:
+    let s = 0.0
+    let last = |i: int| two(w, 100.0)
+    for i in 0..3:
+        let held = two(w, 1.0)
+        let get = |j: int| held
+        if i == 2:
+            last = get
+        held = two(w, 50.0)
+        let (a, b) = get(0)
+        s = s + a.sum().item() + b.sum().item()
+    let junk = w * 99.0
+    let (c, d) = last(0)
+    return s + c.sum().item() + d.sum().item()
+
+fn contained(w: Tensor) -> float:
+    let t = two(w, 2.0)
+    let xs = [two(w, 1.0)]
+    xs.append(t)
+    let by_name = {"a": t}
+    t = two(w, 90.0)
+    let s = 0.0
+    for i in 0..3:
+        for (a, b) in xs:
+            s = s + a.sum().item() + b.sum().item()
+        let (c, d) = xs[1]
+        let (e, f) = by_name["a"]
+        s = s + c.sum().item() + d.sum().item() + e.sum().item() + f.sum().item()
+    return s
+
+fn dropped(w: Tensor) -> float:
+    let t = (keep(w), w)
+    t = (w, keep(keep(w)))
+    let junk = w * 99.0
+    return w.sum().item()
+
+let w = ones([2])
+for i in 0..3:
+    print(read_again(w))
+    print(captured(w))
+    print(contained(w))
+    print(dropped(w))
+"#,
+        &["26\n24\n108\n2"; 3].join("\n"),
+    );
+}
+
+/// A reference is given up only where whoever takes the tuple apart knows what
+/// is in it. A parameter or a place with no type may keep what it is given with
+/// no reference of its own, so nothing here may be released.
+#[test]
+fn a_tuple_read_without_its_type_keeps_its_tensors() {
+    prints(
+        r#"fn two(w: Tensor) -> (Tensor, Tensor):
+    return (w * 2.0, w * 3.0)
+
+fn loose(w: Tensor) -> (Tensor, _):
+    return (w * 4.0, w * 5.0)
+
+fn lent(x) -> Tensor:
+    let y = x
+    return y
+
+fn itself(x) -> Tensor:
+    return x
+
+fn named_then_paired(v: Tensor) -> (Tensor, Tensor):
+    let y = itself(v)
+    return (y, v)
+
+model Keeper:
+    k: int = 0
+
+    fn keep(self, t, pairs: List<(Tensor, Tensor)>):
+        pairs.append(t)
+
+    fn parts(self, t, items: List<Tensor>):
+        let (a, b) = t
+        items.append(a)
+        items.append(b)
+
+    fn same(self, x) -> Tensor:
+        return x
+
+    fn forward(self, x) -> Tensor:
+        return x
+
+fn kept_by_a_method(w: Tensor, k: Keeper):
+    let pairs: List<(Tensor, Tensor)> = []
+    let items: List<Tensor> = []
+    k.keep(two(w), pairs)
+    for i in 0..2:
+        let t = two(w * 2.0)
+        k.keep(t, pairs)
+    k.parts((w * 6.0, w * 7.0), items)
+    let junk = (w * 99.0, w * 98.0)
+    for (a, b) in pairs:
+        print(a.sum().item() + b.sum().item())
+    let y: Tensor = items[0]
+    let z: Tensor = items[1]
+    print(y.sum().item() + z.sum().item())
+
+fn handed_back(w: Tensor, k: Keeper):
+    let v = w * 2.0
+    for i in 0..3:
+        let t = (k.same(v), k(v))
+        let u = (lent(v), w)
+        let (a, b) = (lent(v), v if i > 0 else lent(v))
+    let junk = (w * 99.0, w * 98.0)
+    print(v.sum().item())
+    for i in 0..3:
+        let (c, d) = named_then_paired(v)
+        let y = itself(v)
+    let other = (w * 99.0, w * 98.0)
+    print(v.sum().item())
+
+fn unknown_places(w: Tensor):
+    let items: List<Tensor> = []
+    for i in 0..2:
+        let (a, b) = loose(w)
+        items.append(b)
+        let [c, d] = [w * 8.0, 1]
+        items.append(c)
+    let junk = (w * 99.0, w * 98.0)
+    for x in items:
+        print(x.sum().item())
+
+let k = Keeper()
+let w = ones([2])
+kept_by_a_method(w, k)
+handed_back(w, k)
+unknown_places(w)
+"#,
+        "10\n20\n20\n26\n4\n4\n10\n16\n10\n16",
+    );
+}
+
+/// A parameter with no type, returned under `-> Tensor`, gets a reference for
+/// the caller, unless the body has bound the name to something of its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_untyped_parameter_is_returned_with_a_reference() {
+    runs_in_150_mb(
+        r#"fn itself(x) -> Tensor:
+    return x
+
+fn doubled(x) -> Tensor:
+    x = x * 2.0
+    return x
+
+fn shadowed(x) -> Tensor:
+    let x = x * 2.0
+    return x
+
+fn renamed(x) -> Tensor:
+    let y = x
+    let z = y
+    return z
+
+fn step(w: Tensor):
+    let e = renamed(w * 2.0)
+    let a = itself(w * 2.0)
+    let b = itself(w)
+    let c = doubled(w)
+    let d = shadowed(w)
+    let total = a.sum().item() + b.sum().item() + c.sum().item() + d.sum().item() + e.sum().item()
+
+let w = ones([300, 300])
+for i in 0..400:
+    step(w)
+print("done")
+"#,
+    );
+}

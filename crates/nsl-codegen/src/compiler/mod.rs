@@ -713,9 +713,6 @@ pub struct Compiler<'a> {
     /// Where a stored tensor needs a reference of its own, built with
     /// `escape`; see [`crate::stored_refs`].
     pub(crate) stored_refs: crate::stored_refs::StoredRefs,
-    /// The functions and methods that always return a tuple they have just
-    /// built, with what it holds; see [`crate::tuple_ownership`].
-    pub(crate) tuple_returns: HashMap<String, Vec<crate::tuple_ownership::Slot>>,
     /// The undecorated free functions of the module being compiled, by
     /// name: the bodies source AD inlines when a `train`, `distill` or
     /// `grad` block calls one (see `WengertExtractor::set_user_fn_bodies`).
@@ -1299,7 +1296,6 @@ impl<'a> Compiler<'a> {
             registry: FunctionRegistry::new(),
             escape: crate::escape::EscapeAnalysis::disabled(),
             stored_refs: Default::default(),
-            tuple_returns: Default::default(),
             free_fn_bodies: HashMap::new(),
             types: TypeRegistry::new(),
             models: ModelMetadata::new(),

@@ -134,14 +134,16 @@ impl Compiler<'_> {
 
         let push_id = self.registry.runtime_fns["nsl_list_push"].0;
         let push_ref = self.module.declare_func_in_func(push_id, builder.func);
+        let mut pushed = Vec::with_capacity(elements.len());
         for (elem, elem_ty) in elements.iter().zip(&elem_tys) {
             let val = self.compile_expr(builder, state, elem)?;
             let slot = self.element_slot(builder, val, elem_ty);
             builder.ins().call(push_ref, &[tuple_ptr, slot]);
-            // Worst case is a leak, when a locally-built tuple is dropped
-            // unused (the accepted tradeoff in this ownership model).
-            self.hand_to_container(builder, state, elem, val);
+            // The tuple's reference, given up with its last holder's.
+            self.hand_to_tuple(builder, state, elem, val)?;
+            pushed.push((elem, val));
         }
+        self.mark_tuple(builder, tuple_ptr, &pushed)?;
         Ok(tuple_ptr)
     }
 

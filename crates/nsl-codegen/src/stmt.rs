@@ -253,6 +253,7 @@ impl Compiler<'_> {
     ) -> Result<(), CodegenError> {
         self.compile_stmt_dispatch(builder, state, stmt)
             .and_then(|()| self.store_owned(builder, state, stmt))
+            .and_then(|()| self.store_tuple(builder, state, stmt))
             .map_err(|e| e.with_span_if_unset(stmt.span))
     }
 
@@ -404,7 +405,6 @@ impl Compiler<'_> {
 
                         // Record semantic type for step-variable cleanup
                         if let Some(expr) = value {
-                            state.borrowed_destructured.remove(&sym);
                             state.variable_types.insert(sym, declared);
                             // Function-valued binding (lambda, fn alias,
                             // call returning a fn): register scoped
@@ -536,6 +536,22 @@ impl Compiler<'_> {
                                 self.note_unknown_fallback(state, val);
                             }
                         }
+                    }
+                    // A parameter with no declared type is lent like any
+                    // other, and under `-> Tensor` the caller takes what comes
+                    // back for its own.
+                    if state.returns_tensor
+                        && val_is_ptr
+                        && ret_ty.is_indeterminate()
+                        && !state.flags.in_dtype_method
+                        && self.stored_refs.returns_param(e.id)
+                    {
+                        self.compile_call_by_name(builder, "nsl_tensor_retain", &[val])?;
+                    }
+                    // The caller gets a reference with the tuple, also where
+                    // the value returned is not tuple-typed.
+                    if state.tuples.returns_tuple && !self.hands_tuple_reference(state, e) {
+                        self.compile_call_by_name(builder, "nsl_tuple_retain", &[val])?;
                     }
                     // Free intermediate tensor temporaries before returning (keep return value)
                     self.free_tensor_temporaries(builder, state, Some(val));
@@ -949,7 +965,11 @@ impl Compiler<'_> {
         // compile_nested_expr so a discarded owning result (bare
         // `user_fn(x)`, `y.sum()`) registers as a temporary and the
         // sweep below frees it.
-        self.compile_nested_expr(builder, state, expr)?;
+        let value = self.compile_nested_expr(builder, state, expr)?;
+        // A tuple that nothing binds is given up here.
+        if self.is_tuple(expr) {
+            self.compile_call_by_name(builder, "nsl_tuple_release", &[value])?;
+        }
         self.free_tensor_temporaries(builder, state, None);
         // M38b: Free linear tensors consumed during this expression statement
         self.free_linear_consumes(builder, state, None);

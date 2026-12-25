@@ -272,7 +272,6 @@ impl Compiler<'_> {
             builder.def_var(var, row);
             state.variables.insert(name, (var, cl_types::I64));
         }
-        state.borrowed_destructured.remove(&name);
         state.variable_types.insert(name, it.elem.clone());
         state.non_owning_symbols.remove(&name);
         state.dataloader_symbols.remove(&name);
@@ -378,7 +377,14 @@ impl Compiler<'_> {
             }
             PatternKind::Tuple(parts) | PatternKind::List(parts) => {
                 let saved = state.variable_types.clone();
-                self.compile_destructure_patterns(builder, state, parts, element, Some(&it.elem))?;
+                self.compile_destructure_patterns(
+                    builder,
+                    state,
+                    parts,
+                    element,
+                    Some(&it.elem),
+                    false,
+                )?;
                 state.variable_types = saved;
                 let mut names = std::collections::HashSet::new();
                 self.collect_pattern_bound_symbols(pattern, &mut names);

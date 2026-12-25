@@ -153,7 +153,9 @@ impl Compiler<'_> {
                 self.node_type(object.id),
                 nsl_semantic::types::Type::Dict(_, _)
             );
-            if !is_dict {
+            // So does a tensor read out of a tuple, which takes a
+            // reference.
+            if !is_dict && !self.reads_tuple_tensor(expr) {
                 state.non_owning_symbols.insert(target_sym);
                 return;
             }
@@ -300,10 +302,6 @@ impl Compiler<'_> {
         Ok(Some(tensor))
     }
 
-    /// Recursively destructure patterns from a list/tuple value.
-    /// Each `PatternKind::Ident` binds a variable, `Wildcard` is skipped,
-    /// `Tuple`/`List` recurse into nested `nsl_list_get` calls, and
-    /// `Struct` destructures by field name via `nsl_dict_get`.
     pub(crate) fn destructure_element_type(
         &self,
         container_ty: Option<&Type>,
@@ -364,6 +362,11 @@ impl Compiler<'_> {
         }
     }
 
+    /// Recursively destructure patterns from a list/tuple value.
+    /// Each `PatternKind::Ident` binds a variable, `Wildcard` is skipped and
+    /// `Tuple`/`List` recurse into nested `nsl_list_get` calls. With `owning`
+    /// (a `let`) each name takes a reference of its own, see
+    /// [`crate::tuple_ownership`]; otherwise (a `for`) the names borrow.
     pub(crate) fn compile_destructure_patterns(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -371,6 +374,7 @@ impl Compiler<'_> {
         patterns: &[nsl_ast::pattern::Pattern],
         container_val: cranelift_codegen::ir::Value,
         container_ty: Option<&Type>,
+        owning: bool,
     ) -> Result<(), CodegenError> {
         let get_id = self.registry.runtime_fns["nsl_list_get"].0;
         let get_ref = self.module.declare_func_in_func(get_id, builder.func);
@@ -406,7 +410,11 @@ impl Compiler<'_> {
                     let call = builder.ins().call(get_ref, &[container_val, idx]);
                     let elem = builder.inst_results(call)[0];
                     let ty = self.destructure_element_type(container_ty, i, rest_index, patterns.len());
-                    self.bind_slot(builder, state, *sym, elem, ty);
+                    if owning {
+                        self.bind_element(builder, state, *sym, sub_pat.id, elem, ty)?;
+                    } else {
+                        self.bind_slot(builder, state, *sym, elem, ty);
+                    }
                 }
                 PatternKind::Wildcard => {}
                 PatternKind::Tuple(nested) | PatternKind::List(nested) => {
@@ -421,6 +429,7 @@ impl Compiler<'_> {
                         nested,
                         nested_val,
                         nested_ty.as_ref(),
+                        owning,
                     )?;
                 }
                 PatternKind::Rest(rest_sym) => {
@@ -442,9 +451,14 @@ impl Compiler<'_> {
 
                     if let Some(sym) = rest_sym {
                         let ty = self.destructure_rest_type(container_ty, i, patterns.len());
-                    self.bind_slot(builder, state, *sym, rest_val, ty);
+                        if owning {
+                            self.bind_rest(builder, state, *sym, sub_pat.id, rest_val, ty)?;
+                        } else {
+                            self.bind_slot(builder, state, *sym, rest_val, ty);
+                        }
                     } else {
-                        self.compile_call_by_name(builder, "nsl_list_free", &[rest_val])?;
+                        // With the references the slice took.
+                        self.compile_call_by_name(builder, "nsl_tuple_release", &[rest_val])?;
                     }
                 }
                 _ => {
@@ -745,21 +759,6 @@ impl Compiler<'_> {
                     }
                 }
                 builder.def_var(var, final_val);
-                // A name that borrowed its value from a tuple now holds one
-                // of its own, taken above, on every path from here.
-                if matches!(op, AssignOp::Assign)
-                    && state.flags.conditional_depth == 0
-                    && state.loop_stack.is_empty()
-                    && self.node_type(value.id).is_tensor()
-                    && !state.flags.in_dtype_method
-                    && state
-                        .borrowed_destructured
-                        .get(sym)
-                        .is_some_and(|(borrowed, _)| *borrowed == var)
-                {
-                    state.borrowed_destructured.remove(sym);
-                    state.variable_types.insert(*sym, self.node_type(value.id).clone());
-                }
                 if matches!(op, AssignOp::Assign) {
                     if self.expr_is_dataloader_handle(state, value) {
                         state.dataloader_symbols.insert(*sym);
@@ -1122,6 +1121,7 @@ impl Compiler<'_> {
             ExprKind::Subscript { object, .. } => {
                 matches!(self.node_type(object.id), nsl_semantic::types::Type::Dict(_, _))
                     || self.is_tensor_copy_subscript(expr)
+                    || self.reads_tuple_tensor(expr)
             }
             _ => true,
         }

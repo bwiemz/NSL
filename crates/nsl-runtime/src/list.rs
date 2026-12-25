@@ -2,11 +2,23 @@ use crate::memory::{checked_alloc, checked_realloc};
 
 const INITIAL_CAP: i64 = 8;
 
+/// A list, or a tuple. A tuple is shared by reference count: compiled code
+/// takes a reference for each holder and releases it (`nsl_tuple_retain`,
+/// `nsl_tuple_release`), and the tuple holds its own reference to the tensors
+/// and tuples a literal put in it (`nsl_tuple_mark`). A list takes no further
+/// references and marks nothing.
 #[repr(C)]
 pub struct NslList {
     pub(crate) data: *mut i64,
     pub(crate) len: i64,
     cap: i64,
+    /// References beyond the first.
+    shares: i64,
+    /// Of the first 64 slots, those holding a tensor this list has a
+    /// reference to.
+    tensors: u64,
+    /// Likewise for tuples.
+    tuples: u64,
 }
 
 impl NslList {
@@ -21,6 +33,9 @@ pub extern "C" fn nsl_list_new() -> i64 {
         data: checked_alloc((INITIAL_CAP as usize) * std::mem::size_of::<i64>()) as *mut i64,
         len: 0,
         cap: INITIAL_CAP,
+        shares: 0,
+        tensors: 0,
+        tuples: 0,
     });
     Box::into_raw(list) as i64
 }
@@ -73,6 +88,12 @@ pub extern "C" fn nsl_list_set(list_ptr: i64, index: i64, value: i64) {
     unsafe {
         *list.data.add(actual as usize) = value;
     }
+    // The reference to what the slot held is not given up: a parameter or a
+    // loop name may still be borrowing it.
+    if actual < 64 {
+        list.tensors &= !(1 << actual);
+        list.tuples &= !(1 << actual);
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -87,6 +108,21 @@ pub extern "C" fn nsl_list_slice(list_ptr: i64, lo: i64, hi: i64, step_val: i64)
     }
 
     let result = nsl_list_new();
+    // A copy of a slot the list has a reference for takes one of its own.
+    let copy = |i: i64| {
+        let value = unsafe { *list.data.add(i as usize) };
+        let held = |mask: u64| i < 64 && mask >> i & 1 != 0;
+        let at = NslList::from_ptr(result).len;
+        nsl_list_push(result, value);
+        if at < 64 && held(list.tensors) {
+            crate::tensor::nsl_tensor_retain(value);
+            NslList::from_ptr(result).tensors |= 1 << at;
+        }
+        if at < 64 && held(list.tuples) {
+            nsl_tuple_retain(value);
+            NslList::from_ptr(result).tuples |= 1 << at;
+        }
+    };
 
     if step > 0 {
         let mut low = if lo == i64::MIN { 0 } else { lo };
@@ -98,7 +134,7 @@ pub extern "C" fn nsl_list_slice(list_ptr: i64, lo: i64, hi: i64, step_val: i64)
 
         let mut i = low;
         while i < high {
-            nsl_list_push(result, unsafe { *list.data.add(i as usize) });
+            copy(i);
             i += step;
         }
     } else {
@@ -112,7 +148,7 @@ pub extern "C" fn nsl_list_slice(list_ptr: i64, lo: i64, hi: i64, step_val: i64)
         let mut i = low;
         while i > adj_high {
             if i >= 0 && i < len {
-                nsl_list_push(result, unsafe { *list.data.add(i as usize) });
+                copy(i);
             }
             i += step;
         }
@@ -121,15 +157,58 @@ pub extern "C" fn nsl_list_slice(list_ptr: i64, lo: i64, hi: i64, step_val: i64)
     result
 }
 
-/// Free an NslList and its backing data buffer.
-/// Does NOT free the elements — they are owned by whoever stored them.
+/// Give up one reference to an NslList; the last one frees it and its backing
+/// data buffer. Does NOT free the elements — they are owned by whoever stored
+/// them.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_list_free(list_ptr: i64) {
     if list_ptr == 0 {
+        return;
+    }
+    if NslList::from_ptr(list_ptr).shares > 0 {
+        NslList::from_ptr(list_ptr).shares -= 1;
         return;
     }
     let list = unsafe { Box::from_raw(list_ptr as *mut NslList) };
     let size = (list.cap as usize) * std::mem::size_of::<i64>();
     unsafe { crate::memory::checked_free(list.data as *mut u8, size); }
     // Box drops here, freeing the NslList struct
+}
+
+/// Record the references a tuple literal took: one bit per slot, for the
+/// tensors and for the tuples in it.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_tuple_mark(tuple_ptr: i64, tensors: i64, tuples: i64) {
+    let tuple = NslList::from_ptr(tuple_ptr);
+    tuple.tensors = tensors as u64;
+    tuple.tuples = tuples as u64;
+}
+
+/// One more holder of a tuple.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_tuple_retain(tuple_ptr: i64) {
+    if tuple_ptr != 0 {
+        NslList::from_ptr(tuple_ptr).shares += 1;
+    }
+}
+
+/// One holder of a tuple is done with it. The last one also gives up the
+/// tuple's references to what is in it.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_tuple_release(tuple_ptr: i64) {
+    if tuple_ptr == 0 {
+        return;
+    }
+    let tuple = NslList::from_ptr(tuple_ptr);
+    if tuple.shares == 0 {
+        for i in 0..tuple.len.min(64) {
+            let value = unsafe { *tuple.data.add(i as usize) };
+            if tuple.tensors >> i & 1 != 0 {
+                crate::tensor::nsl_tensor_free_if_valid(value);
+            } else if tuple.tuples >> i & 1 != 0 {
+                nsl_tuple_release(value);
+            }
+        }
+    }
+    nsl_list_free(tuple_ptr);
 }

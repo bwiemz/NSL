@@ -172,6 +172,10 @@ macro_rules! for_each_runtime_fn {
             [collections] nsl_list_set(i64, i64, i64) -> () = list::nsl_list_set;
             [collections] nsl_list_contains(i64, i64, i64) -> i8 = value::nsl_list_contains;
             [collections] nsl_list_free(i64) -> () = list::nsl_list_free;
+            // Tuples
+            [collections] nsl_tuple_mark(i64, i64, i64) -> () = list::nsl_tuple_mark;
+            [collections] nsl_tuple_retain(i64) -> () = list::nsl_tuple_retain;
+            [collections] nsl_tuple_release(i64) -> () = list::nsl_tuple_release;
             // String
             [collections] nsl_str_concat(i64, i64) -> i64 = string::nsl_str_concat;
             [collections] nsl_int_to_str(i64) -> i64 = string::nsl_int_to_str;
@@ -1347,6 +1351,6 @@ mod tests {
     fn table_is_the_recorded_size() {
         // The count is pinned so a row dropped by a bad merge is noticed; move
         // it with a row that is deliberately added or removed.
-        assert_eq!(RUNTIME_ABI.len(), 608);
+        assert_eq!(RUNTIME_ABI.len(), 611);
     }
 }

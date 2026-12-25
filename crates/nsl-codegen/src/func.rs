@@ -178,6 +178,10 @@ impl Compiler<'_> {
                 state.ownership.lowering = Some(lowering);
             }
 
+            state.tuples.returns_tuple =
+                crate::tuple_ownership::declares_tuple(fn_def.return_type.as_ref());
+            state.returns_tensor =
+                self.declares_tensor(fn_def.return_type.as_ref());
             self.open_owned_slots(&mut builder, &mut state, &fn_def.body.stmts);
             for stmt in &fn_def.body.stmts {
                 self.compile_stmt(&mut builder, &mut state, stmt)?;

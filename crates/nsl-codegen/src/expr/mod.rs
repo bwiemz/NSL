@@ -17,7 +17,7 @@ use crate::error::CodegenError;
 use crate::ownership_expr::Ownership;
 use crate::types::is_float_type;
 use nsl_ast::expr::{Expr, ExprKind};
-use nsl_ast::operator::UnaryOp;
+use nsl_ast::operator::{BinOp, UnaryOp};
 use nsl_semantic::types::Type;
 
 /// Free-function builtins whose result is always an owning reference: a fresh
@@ -347,8 +347,11 @@ impl Compiler<'_> {
         state: &mut FuncState,
         expr: &Expr,
     ) -> Result<Value, CodegenError> {
-        self.compile_expr_dispatch(builder, state, expr)
-            .map_err(|e| e.with_span_if_unset(expr.span))
+        let value = self
+            .compile_expr_dispatch(builder, state, expr)
+            .map_err(|e| e.with_span_if_unset(expr.span))?;
+        self.take_tuple_reference(builder, state, expr, value)?;
+        Ok(value)
     }
 
     fn compile_expr_dispatch(
@@ -440,6 +443,11 @@ impl Compiler<'_> {
             }
 
             ExprKind::BinaryOp { left, op, right } => {
+                // A comparison only reads; `+` keeps what is in its operands.
+                if matches!(op, BinOp::Eq | BinOp::NotEq) && self.is_tuple(left) {
+                    Self::read_tuple(state, left);
+                    Self::read_tuple(state, right);
+                }
                 self.compile_binary_op(builder, state, left, *op, right, expr)
             }
             ExprKind::UnaryOp { op, operand } => self.compile_unary_op(builder, state, *op, operand),
@@ -449,8 +457,10 @@ impl Compiler<'_> {
                 // output of the FFI the dispatch emitted — see
                 // register_dispatch_result_ownership for the proof shape.
                 let ffi_counter_before = self.ffi_emission_counter;
+                let passed = self.pass_tuples(state, callee, args.iter().map(|a| &a.value));
                 let result = self.compile_call(builder, state, callee, args, expr)?;
                 self.register_dispatch_result_ownership(builder, state, result, ffi_counter_before);
+                self.release_passed_tuples(builder, state, passed)?;
                 Ok(result)
             }
             ExprKind::MemberAccess { object, member } => {
@@ -480,7 +490,16 @@ impl Compiler<'_> {
                 self.compile_dict_literal(builder, state, pairs, &ty)
             }
             ExprKind::Range { .. } => self.compile_range_list(builder, state, expr),
-            ExprKind::FString(parts) => self.compile_fstring(builder, state, parts),
+            ExprKind::FString(parts) => {
+                for part in parts {
+                    if let nsl_ast::expr::FStringPart::Expr(value) = part
+                        && self.is_tuple(value)
+                    {
+                        Self::read_tuple(state, value);
+                    }
+                }
+                self.compile_fstring(builder, state, parts)
+            }
             ExprKind::Paren(inner) => self.compile_expr(builder, state, inner),
             ExprKind::IfExpr {
                 condition,
@@ -488,39 +507,15 @@ impl Compiler<'_> {
                 else_expr,
             } => self.compile_if_expr(builder, state, condition, then_expr, else_expr, expr),
             ExprKind::Pipe { left, right } => {
-                let left_val = self.compile_expr(builder, state, left)?;
-                match &right.kind {
-                    ExprKind::Ident(_) => {
-                        let func_name = self.expr_as_func_name(right);
-                        if let Some(name) = func_name {
-                            if let Some(result) =
-                                self.try_compile_model_tensor_pipe(builder, state, &name, left_val)?
-                            {
-                                return Ok(result);
-                            }
-                            self.hold_if_kept(builder, state, &name, 0, left, left_val);
-                            self.compile_call_by_name(builder, &name, &[left_val])
-                        } else {
-                            Err(CodegenError::new("pipe target is not a function"))
-                        }
-                    }
-                    ExprKind::Call { callee, args } => {
-                        let func_name = self.expr_as_func_name(callee);
-                        if let Some(name) = func_name {
-                            self.hold_if_kept(builder, state, &name, 0, left, left_val);
-                            let mut arg_vals = vec![left_val];
-                            for (i, arg) in args.iter().enumerate() {
-                                let v = self.compile_expr(builder, state, &arg.value)?;
-                                self.hold_if_kept(builder, state, &name, i + 1, &arg.value, v);
-                                arg_vals.push(v);
-                            }
-                            self.compile_call_by_name(builder, &name, &arg_vals)
-                        } else {
-                            Err(CodegenError::new("pipe call target is not a function"))
-                        }
-                    }
-                    _ => Err(CodegenError::new("unsupported pipe target")),
-                }
+                let (callee, rest) = match &right.kind {
+                    ExprKind::Call { callee, args } => (callee, args.as_slice()),
+                    _ => (right, &[][..]),
+                };
+                let args = std::iter::once(left.as_ref()).chain(rest.iter().map(|a| &a.value));
+                let passed = self.pass_tuples(state, callee, args);
+                let result = self.compile_pipe(builder, state, left, right)?;
+                self.release_passed_tuples(builder, state, passed)?;
+                Ok(result)
             }
 
             ExprKind::SelfRef => {
@@ -543,6 +538,49 @@ impl Compiler<'_> {
             }
 
             ExprKind::Error => Ok(builder.ins().iconst(cl_types::I64, 0)),
+        }
+    }
+
+    /// `left |> right`: `right` called with `left` as its first argument.
+    fn compile_pipe(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<Value, CodegenError> {
+        let left_val = self.compile_expr(builder, state, left)?;
+        match &right.kind {
+            ExprKind::Ident(_) => {
+                let func_name = self.expr_as_func_name(right);
+                if let Some(name) = func_name {
+                    if let Some(result) =
+                        self.try_compile_model_tensor_pipe(builder, state, &name, left_val)?
+                    {
+                        return Ok(result);
+                    }
+                    self.hold_if_kept(builder, state, &name, 0, left, left_val);
+                    self.compile_call_by_name(builder, &name, &[left_val])
+                } else {
+                    Err(CodegenError::new("pipe target is not a function"))
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                let func_name = self.expr_as_func_name(callee);
+                if let Some(name) = func_name {
+                    self.hold_if_kept(builder, state, &name, 0, left, left_val);
+                    let mut arg_vals = vec![left_val];
+                    for (i, arg) in args.iter().enumerate() {
+                        let v = self.compile_expr(builder, state, &arg.value)?;
+                        self.hold_if_kept(builder, state, &name, i + 1, &arg.value, v);
+                        arg_vals.push(v);
+                    }
+                    self.compile_call_by_name(builder, &name, &arg_vals)
+                } else {
+                    Err(CodegenError::new("pipe call target is not a function"))
+                }
+            }
+            _ => Err(CodegenError::new("unsupported pipe target")),
         }
     }
 
