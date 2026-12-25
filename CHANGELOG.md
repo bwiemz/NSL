@@ -2271,6 +2271,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- `neg` and `clamp` work on numbers (`neg(2.0)`, `clamp(x, 0.0, 1.0)`); they failed to compile. `neg(3)` stopped the program with `invalid tensor handle`.
+- `neg`, `clamp`, `exp`, `log`, `sqrt`, `sin`, `cos`, `abs`, `reduce_max` and `gather` given a string, list, bool (for `neg`/`clamp`) or other non-number is now a compile error naming the argument. It used to stop the program, or fail to compile with a verifier error.
+
 <!-- --source-ad gradient correctness (2026-12-25): blocks the extractor misread. -->
 - **`--source-ad` no longer returns wrong gradients, with no error, for `grad` and `train` blocks it misread.**
   - Why: source AD builds its graph from the block's text. Where the text meant something else at run time (a weight under another name, a list or tuple index, a local sharing a name with an outer variable, a rebinding the graph did not hold), the gradient was wrong or zero.

@@ -232,6 +232,21 @@ impl Compiler<'_> {
                 let value = self.coerce(builder, value, to);
                 if to.is_float() { builder.ins().fabs(value) } else { builder.ins().iabs(value) }
             }
+            ("neg", [arg]) if number(&types[0]) => {
+                let value = self.compile_nested_expr(builder, state, &arg.value)?;
+                let value = self.coerce(builder, value, to);
+                if to.is_float() { builder.ins().fneg(value) } else { builder.ins().ineg(value) }
+            }
+            // `min(max(x, lo), hi)`, as `torch.clamp`: `hi` wins when the
+            // bounds are the wrong way round, and NaN stays NaN.
+            ("clamp", [x, lo, hi]) if number(&types[0]) => {
+                let x = self.compile_nested_expr(builder, state, &x.value)?;
+                let lo = self.compile_nested_expr(builder, state, &lo.value)?;
+                let hi = self.compile_nested_expr(builder, state, &hi.value)?;
+                let raised = self.compile_extremum(builder, "max", x, lo, &types[0])?;
+                let best = self.compile_extremum(builder, "min", raised, hi, &types[0])?;
+                self.coerce(builder, best, to)
+            }
             ("sqrt" | "floor" | "ceil" | "round" | "log" | "exp" | "sin" | "cos", [arg])
                 if number(&types[0]) =>
             {
