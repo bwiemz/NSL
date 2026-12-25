@@ -3949,6 +3949,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+<!-- CPU performance (2026-12-25): native optimizer steps. -->
+- **Training with the stdlib `Adam`, `AdamW` and `SGD` is faster on the CPU. Results have the same bits.**
+  - Why: the stdlib writes each step as tensor expressions. An AdamW step allocates 15 tensors the size of the parameter and makes 18 passes over memory.
+  - `adam_step`, `adamw_step` and `sgd_step` now update their tensors in place in one pass, vectorised (AVX2 or AVX-512, picked at run time) and threaded, with the tensor ops' own arithmetic. Every element has the bits it had before, NaNs included, for every `NSL_CPU_THREADS` value.
+  - Only a step that is exactly the program a kernel implements gets one. An edited or copied step is compiled as written.
+  - The tensor ops still run for GPU, f16, bf16 or strided operands, while a tape or an ONNX trace is recording, and under `--trace-ops`, `--debug-training` or `--training-reference`. `nn.Linear` weights take the kernels under tape AD (the default) and `--source-ad`.
+  - Measured on a 4-core AVX-512 machine, AdamW, batch 256, whole-program time at 4 threads (median of 9 runs). The printed losses are identical.
+
+    | | time before | time after | peak RSS before | peak RSS after |
+    |---|---:|---:|---:|---:|
+    | 100 steps, 784-512-512-10 MLP (0.67M parameters) | 1.23 s | 0.91 s | 32 MB | 29 MB |
+    | 50 steps, 784-1536-1536-10 MLP (3.6M parameters) | 3.77 s | 2.91 s | 144 MB | 118 MB |
+
+  - The step alone, on 4k to 4M elements: AdamW is 5 to 10 times as fast, SGD 5 to 15 times. A compiled MLP training program grows by 26 KB.
 <!-- CPU memory (2026-12-25): tape backward computes what is asked for. -->
 - **Tape-AD backward computes only the gradients you ask for, and frees intermediate gradients once they have been read. Gradients have the same bits.**
   - Why: backward computed a gradient for every value on the tape, including the first layer's input batch (a matmul as large as the forward's), masks and targets, and held each intermediate gradient until the end.
