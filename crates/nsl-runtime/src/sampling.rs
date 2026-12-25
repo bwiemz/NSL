@@ -1,6 +1,7 @@
 //! Sampling primitives for NSL: topk, multinomial, argmax, cumsum, lt_scalar, RNG.
 
 use std::cell::RefCell;
+use std::ops::Range;
 
 use rand::RngExt;
 use rand::SeedableRng;
@@ -9,6 +10,7 @@ use rand_chacha::ChaCha12Rng;
 use crate::autodiff;
 use crate::cpu::{create_tensor_with_shape_rs, create_tensor_with_shape_rs_dtype, get_shape_vec, get_strides_vec};
 use crate::dict::{nsl_dict_new, nsl_dict_set_str};
+use crate::par::{self, Shared};
 use crate::string::nsl_str_from_rust;
 use crate::tensor::{nsl_tensor_free, nsl_tensor_to_device, NslTensor};
 
@@ -101,6 +103,56 @@ pub fn rng_restore(seed: [u8; 32], pos: u128) {
         let mut rng = ChaCha12Rng::from_seed(seed);
         rng.set_word_pos(pos);
         *r.borrow_mut() = rng;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Many draws at once
+// ---------------------------------------------------------------------------
+
+/// Runs `f` on ranges that together cover `0..items`, on several threads when
+/// it is worth it. `ns_per_item` is a rough cost of one item.
+///
+/// Each item takes `draws_per_item` draws of 64 bits (`random::<f64>()`) from
+/// the thread-local stream, after those of the items before it. The generator
+/// `f` is handed stands at the first draw of its range, so what `f` computes is
+/// what one loop over the items would, however they are shared among the
+/// threads. Afterwards the thread's stream stands where that loop would have
+/// left it.
+///
+/// `f` must make exactly that many draws per item, and take them from the
+/// generator it is handed: `rng_f64` is not available to it.
+pub(crate) fn split_draws(
+    items: usize,
+    draws_per_item: usize,
+    ns_per_item: usize,
+    f: impl Fn(Range<usize>, &mut ChaCha12Rng) + Sync,
+) {
+    split_draws_into(par::threads_for(items, ns_per_item), items, draws_per_item, f);
+}
+
+/// `split_draws` with the number of threads given.
+fn split_draws_into(
+    threads: usize,
+    items: usize,
+    draws_per_item: usize,
+    f: impl Fn(Range<usize>, &mut ChaCha12Rng) + Sync,
+) {
+    RNG.with(|r| {
+        if threads <= 1 {
+            return f(0..items, &mut r.borrow_mut());
+        }
+        // ChaCha is a counter-mode cipher: a copy of the generator can be put
+        // at any word of the stream. A 64-bit draw is two 32-bit words.
+        let start = r.borrow().clone();
+        let first = start.get_word_pos();
+        let words = |items: usize| 2 * (items * draws_per_item) as u128;
+        par::split_into(threads, items, |range| {
+            let mut rng = start.clone();
+            rng.set_word_pos(first + words(range.start));
+            f(range, &mut rng);
+        });
+        r.borrow_mut().set_word_pos(first + words(items));
     });
 }
 
@@ -249,6 +301,9 @@ pub extern "C" fn nsl_tensor_topk(tensor_ptr: i64, k: i64, dim: i64) -> i64 {
 // multinomial
 // ---------------------------------------------------------------------------
 
+/// Rough cost of one `multinomial` sample: a draw and a binary search.
+const MULTINOMIAL_NS: usize = 30;
+
 /// Sample from a 1D or 2D probability tensor. Probabilities need not sum to 1.
 /// Returns a tensor of sampled indices (as f64).
 /// For 1D input of shape [n], returns shape [num_samples].
@@ -314,9 +369,9 @@ pub extern "C" fn nsl_tensor_multinomial(tensor_ptr: i64, num_samples: i64) -> i
         assert!(total > 0.0, "multinomial: sum of probabilities must be > 0");
 
         let out_row_offset = b * num_samples;
-        RNG.with(|r| {
-            let mut rng = r.borrow_mut();
-            for s in 0..num_samples {
+        let out = Shared(result_data);
+        split_draws(num_samples, 1, MULTINOMIAL_NS, |samples, rng| {
+            for s in samples {
                 let u: f64 = rng.random::<f64>() * total;
                 // Binary search for first CDF entry >= u
                 let mut lo = 0_usize;
@@ -331,8 +386,10 @@ pub extern "C" fn nsl_tensor_multinomial(tensor_ptr: i64, num_samples: i64) -> i
                 }
                 // Clamp to valid range
                 let idx = lo.min(num_categories - 1);
+                // SAFETY: the result holds `num_samples` slots for row `b`,
+                // and each sample is in one range.
                 unsafe {
-                    *result_data.add(out_row_offset + s) = idx as f64;
+                    *out.at(out_row_offset + s) = idx as f64;
                 }
             }
         });
@@ -644,6 +701,81 @@ mod tests {
         let m = NslTensor::from_ptr(mn32);
         assert!((0..3).all(|i| unsafe { *m.data_f32().add(i) } == 1.0));
         assert_eq!(tag(nsl_tensor_multinomial(make_1d_tensor(&[0.0, 1.0]), 1)), 0);
+    }
+
+    /// The state after `words` 32-bit draws, got by drawing them: the
+    /// reference does not seek.
+    fn after_words(seed: u64, words: usize) -> ChaCha12Rng {
+        let mut rng = ChaCha12Rng::seed_from_u64(seed);
+        for _ in 0..words {
+            let _ = rng.random::<u32>();
+        }
+        rng
+    }
+
+    fn set_stream_state(state: &ChaCha12Rng) {
+        RNG.with(|r| *r.borrow_mut() = state.clone());
+    }
+
+    /// Every split of the draws among threads gives the values of one loop,
+    /// and leaves the stream where that loop would: from an even or an odd
+    /// word (a restored checkpoint may name either), across the generator's
+    /// 64-word buffer, for one draw per item or two.
+    #[test]
+    fn split_draws_is_one_loop_over_the_items() {
+        for before in [0, 1, 2, 15, 16, 17, 62, 63, 64, 65, 1001] {
+            for draws in [1, 2] {
+                for items in [0, 1, 2, 3, 31, 32, 33, 97, 1000] {
+                    let mut reference = after_words(11, before);
+                    let want: Vec<u64> = (0..items * draws).map(|_| reference.random::<u64>()).collect();
+                    let then = [reference.random::<u64>(), reference.random::<u64>()];
+                    for threads in [0, 1, 2, 3, 4, 7, 16] {
+                        set_stream_state(&after_words(11, before));
+                        let mut got = vec![0u64; items * draws];
+                        let out = Shared(got.as_mut_ptr());
+                        split_draws_into(threads, items, draws, |range, rng| {
+                            for i in range.start * draws..range.end * draws {
+                                // SAFETY: the ranges are disjoint and in `got`.
+                                unsafe { *out.at(i) = rng.random::<u64>() };
+                            }
+                        });
+                        let what = format!("{before} words, {draws} draws, {items} items, {threads} threads");
+                        assert!(got == want, "{what}");
+                        assert_eq!(rng_snapshot().1, (before + 2 * items * draws) as u128, "{what}");
+                        assert_eq!([rng_u64(), rng_u64()], then, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Enough samples for several threads: the indices and the stream after
+    /// them are those of one sample after another.
+    #[test]
+    fn multinomial_is_one_sample_after_another() {
+        let weights = [0.5, 0.0, 2.0, 1.0, 0.25];
+        let probs = make_1d_tensor(&weights);
+        let cdf: Vec<f64> = weights
+            .iter()
+            .scan(0.0, |sum, w| {
+                *sum += w;
+                Some(*sum)
+            })
+            .collect();
+        let samples = 100_003;
+        let mut reference = after_words(3, 5);
+        let want: Vec<f64> = (0..samples)
+            .map(|_| {
+                let u = reference.random::<f64>() * cdf[cdf.len() - 1];
+                cdf.iter().position(|&c| c >= u).unwrap() as f64
+            })
+            .collect();
+        set_stream_state(&after_words(3, 5));
+        let got = nsl_tensor_multinomial(probs, samples as i64);
+        assert!(read_1d(got) == want);
+        assert_eq!(rng_u64(), reference.random::<u64>());
+        nsl_tensor_free(got);
+        nsl_tensor_free(probs);
     }
 
     #[test]

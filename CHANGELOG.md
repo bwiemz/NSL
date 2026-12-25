@@ -2238,6 +2238,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Codebase audit (2026-12-25): function values. -->
+- **A closure that captures a variable no longer crashes when it leaves the name it was bound to.**
+  - Copying it, passing it to a function, storing it in a list, dict, tuple or struct field, returning it, or capturing it in another closure segfaulted or died with no output. Every function value is now called the same way.
+  - A closure holds a reference to each tensor it captured, so rebinding the original name no longer leaves it reading freed memory. A closure that never leaves the name or call it was made for is freed with what it captured. A tensor returned by a lambda belongs to the caller, which fixes a use-after-free with `|x| x`.
+  - Using a string or list method, or an enum variant that carries values, as a function value is now a compile error instead of a crash.
 <!-- Silent wrong results (2026-12-24): tensors as numbers, missing gradients, unclipped weights. -->
 - **`grad_clip` now clips `Linear` weights, and a tensor used as a number gives its value. Training runs that use `grad_clip` under tape AD will have different loss curves.**
   - `int(t)`, `float(t)` and `bool(t)` returned the tensor's memory address, and `if t:`, `while`, `and`, `or`, `not` and `assert` on a tensor were always true. They now read the one element of a one-element tensor; any other size stops with a message. `if self.cache:` on a field still `none` is false, and `== none` / `!= none` work on tensors.
@@ -3974,6 +3979,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - f32 `exp`, `tanh`, sigmoid, SiLU, GELU, softmax and log-softmax are vectorised (AVX2 or AVX-512, picked at run time). Fused, unfused, forward and backward paths share one function each.
   - Broadcasting `+ - * /`, the scalar and in-place ops, `bias_add` and `layernorm` are vectorised and threaded. Transpose, slicing, `cat`, `stack` and per-axis `sum`, `mean` and `reduce_max` share one strided-copy engine or no longer allocate per element.
   - Under tape AD, the weight gradient of `[B, T, d] @ [d, o]` is summed batch by batch instead of first building `[B, d, o]`.
+  - `rand`, `randn`, `multinomial` and CPU dropout draw on several threads, and give the same values as before. Sums of a whole tensor (`sum`, `mean`, `sum_sq`, the norm of `clip_grad_norm`) are vectorised and threaded. They add in fixed blocks, so an f64 result can differ from earlier releases in the last bits. An f32 result can differ too where large values of opposite sign cancel.
   - **What changes in results.** Matmul (f32 and f64) and the f32 functions above can differ from earlier releases in the last bits, so training curves will not match old runs exactly. Matmul results can also differ between CPUs with and without fused multiply-add. Every result is still the same for every `NSL_CPU_THREADS` value. f64 `exp` and `tanh` are unchanged.
   - Fixed along the way: a gradient through an empty batch is zeros in the parameter's shape (matmul crashed); `layernorm` reads a transposed weight or bias in index order, and refuses one shorter than the input's last dimension; the mean of an empty transposed tensor no longer reads freed memory; `softmax` with an out-of-range dim reports an error instead of panicking.
   - Measured on a 4-core AVX-512 machine: 100 MLP training steps 6.7 → 1.6 s, 30 steps of a small transformer 4.5 → 1.1 s, thirty 1024×1024 matmuls 0.99 → 0.34 s. Compiled programs grow by 160 to 620 KB.

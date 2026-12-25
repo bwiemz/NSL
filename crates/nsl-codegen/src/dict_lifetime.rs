@@ -77,6 +77,9 @@ struct DictLocalScan<'a> {
     /// `FRESH_DICT_BUILTINS` name check (the lambda-shadow variant of
     /// review HIGH-2).
     bound_anywhere: HashSet<Symbol>,
+    /// Inside a lambda, whose closure may outlive the function: a dict it
+    /// reads must not be freed when the function returns.
+    in_lambda: bool,
 }
 
 impl DictLocalScan<'_> {
@@ -201,7 +204,8 @@ impl Visitor for DictLocalScan<'_> {
             // The ONE allowed expression shape: candidate as the OBJECT of a
             // subscript READ. Walk the index normally; skip the object ident.
             ExprKind::Subscript { object, index }
-                if matches!(&**index, SubscriptKind::Index(_))
+                if !self.in_lambda
+                    && matches!(&**index, SubscriptKind::Index(_))
                     && matches!(&object.kind,
                                 ExprKind::Ident(s) if self.is_live_candidate(*s)) =>
             {
@@ -216,6 +220,11 @@ impl Visitor for DictLocalScan<'_> {
                 if self.candidates.contains_key(sym) {
                     self.vetoed.insert(*sym);
                 }
+            }
+            ExprKind::Lambda { .. } => {
+                let outer = std::mem::replace(&mut self.in_lambda, true);
+                walk_expr(self, expr);
+                self.in_lambda = outer;
             }
             _ => walk_expr(self, expr),
         }
@@ -387,6 +396,7 @@ pub(crate) fn collect_sweepable_dict_locals(
         vetoed: HashSet::new(),
         opaque_block_seen: false,
         bound_anywhere: HashSet::new(),
+        in_lambda: false,
     };
     for stmt in &body.stmts {
         scan.visit_stmt(stmt);

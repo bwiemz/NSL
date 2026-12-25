@@ -636,6 +636,7 @@ const NOT_A_PASS: &[(&str, &str)] = &[
     ("c_export_table", "C ABI export table"),
     ("c_header", "C header emission"),
     ("c_wrapper", "C wrapper emission"),
+    ("closure", "function values as heap objects - expression lowering"),
     ("compiler", "the driver itself"),
     ("context_parallel", "M34 @context_parallel - a parallelism feature, not an IR pass"),
     ("context", "compilation context types"),

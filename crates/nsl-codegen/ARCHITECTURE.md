@@ -29,7 +29,7 @@ subsystem, and this is the map:
 
 | Subsystem | Responsibility | Representative modules |
 |--------|----------------|------------------------|
-| `core` | The compilation pipeline itself | `compiler`, `stmt`, `expr`, `func`, `context`, `linker`, `c_header`, `c_wrapper`, `ownership`, `standalone` |
+| `core` | The compilation pipeline itself | `compiler`, `stmt`, `expr`, `func`, `closure`, `context`, `linker`, `c_header`, `c_wrapper`, `ownership`, `standalone` |
 | `gpu` | The CUDA/PTX backend & kernel lowering | `backend_ptx`, `kernel_ir`, `kir_verify` (re-exported from the `nsl-kir` leaf crate), `gpu_specs`, `gpu_target`, `kernel*`, `matmul_mma`, `ptxas_validation` |
 | `training` | Autodiff & training-time codegen | `ad_rules`, `source_ad`, `wengert`, `wengert_lower`, `vmap`, `training_report`, `native_optim` |
 | `quantization` | Reduced-precision execution | `weight_aware`, `pca_*` |

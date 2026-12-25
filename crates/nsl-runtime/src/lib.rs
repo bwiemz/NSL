@@ -74,6 +74,7 @@ pub mod io;
 pub mod dict;
 pub mod range;
 pub mod hof;
+pub mod closure;
 pub mod value;
 pub mod math;
 pub mod assert;

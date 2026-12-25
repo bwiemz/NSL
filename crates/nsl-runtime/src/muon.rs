@@ -43,7 +43,7 @@ const NS_C: f64 = 2.0315;
 const FROB_EPS: f64 = 0.000_000_1;
 
 /// CPU Frobenius-normalize: x / (sqrt(Σx²) + 1e-7), reference op order
-/// (materialized square, sequential sum, f64 host sqrt, scalar mul).
+/// (materialized square, `sum`, f64 host sqrt, scalar mul).
 /// There is no sync to remove on CPU, so this path stays reference-shaped.
 fn cpu_frobenius_scale(x_ptr: i64) -> i64 {
     use crate::muon_prof::{scope, Region};
