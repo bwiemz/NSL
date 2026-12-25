@@ -957,6 +957,21 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             .unwrap_or_default();
         let is_retaining = RETAINING_BUILTINS.contains(&name_for_blacklist.as_str());
 
+        // `map` and `filter` call the function they are given and drop it.
+        // Elements of the list can end up in the result.
+        if let ExprKind::Ident(sym) = &callee.kind
+            && maybe_builtin
+            && !self.params.contains_key(sym)
+            && !self.bound.contains(sym)
+            && matches!(called.as_deref(), Some("map" | "filter"))
+            && let [function, list] = args
+        {
+            self.visit_reads(&function.value);
+            let t = self.taint_of(&list.value);
+            self.escape_all(&t);
+            return Taint::new();
+        }
+
         // Some builtins only read their arguments, so none of them escapes
         // through the call. Without this, `fn l(p): return mean(p)` made `p`
         // escape, and every caller stranded the tensor it passed — one per
@@ -1270,6 +1285,21 @@ mod tests {
         );
         assert!(a.param_is_captive("l", 0));
         assert!(a.param_is_captive("show", 0));
+    }
+
+    #[test]
+    fn map_and_filter_call_their_function_and_drop_it() {
+        for builtin in ["map", "filter"] {
+            let a = analyze_src(&format!("fn f(g, xs):\n    return {builtin}(g, xs)\n"));
+            assert!(a.param_is_captive("f", 0), "{builtin}");
+            // The list's elements can end up in the result.
+            assert!(!a.param_is_captive("f", 1), "{builtin}");
+        }
+        // A function of the program's own that is called `map` may keep it.
+        let a = analyze_src(
+            "fn map(g, xs):\n    return [g]\nfn f(g, xs):\n    return map(g, xs)\n",
+        );
+        assert!(!a.param_is_captive("f", 0));
     }
 
     #[test]

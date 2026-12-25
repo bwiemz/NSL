@@ -353,6 +353,7 @@ impl Compiler<'_> {
         let var = builder.declare_var(cl_type);
         builder.def_var(var, val);
         state.variables.insert(sym, (var, cl_type));
+        state.pattern_bound_symbols.insert(sym);
         if let Some(ty) = ty {
             state.variable_types.insert(sym, ty);
         }
@@ -746,18 +747,6 @@ impl Compiler<'_> {
                         state.dataloader_symbols.remove(sym);
                     }
                     self.update_non_owning_binding(state, *sym, Some(value));
-                    // Same capture-count transfer/clear as the VarDecl arm
-                    // (review MEDIUM-1 on 44c011c1): a plain `f = <lambda>`
-                    // rebind previously left closure_info stale in BOTH
-                    // directions — a non-capturing rebind after a capturing
-                    // one made the call site read the bare fn pointer as a
-                    // closure struct (silent death), and a capturing rebind
-                    // was never recorded at all.
-                    if let Some(count) = self.registry.last_lambda_capture_count.take() {
-                        state.set_closure_info(*sym, Some(count));
-                    } else {
-                        state.set_closure_info(*sym, None);
-                    }
                 }
                 // Free intermediate tensor temporaries (keep final_val which is now owned by the variable)
                 self.free_tensor_temporaries(builder, state, Some(final_val));

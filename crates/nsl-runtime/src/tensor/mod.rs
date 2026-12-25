@@ -2451,22 +2451,13 @@ fn for_each_element_offset(t: &NslTensor, once_per_cell: bool, mut f: impl FnMut
     }
 }
 
-/// Adds the square of every element of a host tensor to `acc`. One running
-/// accumulator, so a list of gradients sums in the order it always has.
-fn add_sum_sq_host(t: &NslTensor, acc: &mut f64) {
-    let len = t.len as usize;
-    if t.strides_are_row_major() && t.dtype == DTYPE_F32 {
-        for i in 0..len {
-            let v = unsafe { *t.data_f32().add(i) } as f64;
-            *acc += v * v;
-        }
-    } else if t.strides_are_row_major() && t.dtype == DTYPE_F64 {
-        for i in 0..len {
-            let v = unsafe { *t.data_f64().add(i) };
-            *acc += v * v;
-        }
+/// Adds the sum of the squares of a host tensor's elements to `acc`.
+fn add_sum_sq_host(tensor_ptr: i64, acc: &mut f64) {
+    let t = NslTensor::from_ptr(tensor_ptr);
+    if t.dtype == DTYPE_F32 || t.dtype == DTYPE_F64 {
+        *acc += reduction::sum_tensor(tensor_ptr, |v| v * v);
     } else {
-        // Views, and the 16-bit float dtypes (2-byte elements).
+        // The 16-bit float dtypes (2-byte elements).
         for_each_element_offset(t, false, |o| {
             let v = t.read_scalar_as_f64(o);
             *acc += v * v;
@@ -2550,7 +2541,7 @@ pub extern "C" fn nsl_tensor_sum_sq(tensor_ptr: i64) -> f64 {
     };
 
     let mut acc: f64 = 0.0;
-    add_sum_sq_host(NslTensor::from_ptr(cpu_ptr), &mut acc);
+    add_sum_sq_host(cpu_ptr, &mut acc);
 
     if was_gpu {
         nsl_tensor_free(cpu_ptr);
@@ -2683,7 +2674,7 @@ pub extern "C" fn nsl_clip_grad_norm(grad_list_ptr: i64, max_norm: f64) {
     let mut sum_sq: f64 = 0.0;
     for &(ptr, _) in &cpu_grads {
         if ptr == 0 { continue; }
-        add_sum_sq_host(NslTensor::from_ptr(ptr), &mut sum_sq);
+        add_sum_sq_host(ptr, &mut sum_sq);
     }
     let norm = sum_sq.sqrt();
 
@@ -3693,6 +3684,22 @@ pub extern "C" fn nsl_rmsnorm_dx_backward(
 
 // === Dropout ===
 
+/// Rough cost of one element of a CPU dropout.
+const DROPOUT_NS: usize = 5;
+
+/// Calls `element(i, keep)` for every `i < len`, on several threads when it is
+/// worth it: `keep` is 1 when the `i`-th draw of the training stream is at
+/// least `p` and 0 otherwise, as in one loop over the elements.
+fn dropout_draws(len: usize, p: f64, element: impl Fn(usize, f64) + Sync) {
+    use rand::RngExt as _;
+    crate::sampling::split_draws(len, 1, DROPOUT_NS, |range, rng| {
+        for i in range {
+            let keep = if rng.random::<f64>() >= p { 1.0 } else { 0.0 };
+            element(i, keep);
+        }
+    });
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_dropout(tensor_ptr: i64, p: f64, training: i8) -> i64 {
     if training == 0 || p == 0.0 {
@@ -3764,26 +3771,21 @@ pub extern "C" fn nsl_tensor_dropout(tensor_ptr: i64, p: f64, training: i8) -> i
     // CPU arm does the same). The tape record below names the caller's tensor.
     with_row_major([tensor_ptr], |[a_rm]| {
         let a = NslTensor::from_ptr(a_rm);
+        // SAFETY, in both arms: `i < len`, which the input and both new
+        // buffers hold, and no two calls share an `i`.
+        let mask = Shared(mask_data);
         if in_dtype == 1 {
-            let out_data = out_data_raw as *mut f32;
-            for i in 0..len {
-                let rand_val = crate::sampling::rng_f64();
-                let keep = if rand_val >= p { 1.0_f64 } else { 0.0_f64 };
-                unsafe {
-                    *mask_data.add(i) = keep;
-                    *out_data.add(i) = (*a.data_f32().add(i) as f64 * keep * scale) as f32;
-                }
-            }
-        } else {
-            let out_data = out_data_raw as *mut f64;
-            for i in 0..len {
-                let rand_val = crate::sampling::rng_f64();
-                let keep = if rand_val >= p { 1.0 } else { 0.0 };
-                unsafe {
-                    *mask_data.add(i) = keep;
-                    *out_data.add(i) = *a.data_f64().add(i) * keep * scale;
-                }
-            }
+            let (x, out) = (Shared(a.data_f32()), Shared(out_data_raw as *mut f32));
+            dropout_draws(len, p, |i, keep| unsafe {
+                *mask.at(i) = keep;
+                *out.at(i) = (*x.at(i) as f64 * keep * scale) as f32;
+            });
+        } else if len > 0 {
+            let (x, out) = (Shared(a.data_f64()), Shared(out_data_raw as *mut f64));
+            dropout_draws(len, p, |i, keep| unsafe {
+                *mask.at(i) = keep;
+                *out.at(i) = *x.at(i) * keep * scale;
+            });
         }
     });
 
@@ -3897,30 +3899,26 @@ pub extern "C" fn nsl_tensor_dropout_fwd_mask(tensor_ptr: i64, p: f64) -> i64 {
 
     let scale = 1.0 / (1.0 - p);
 
+    // SAFETY, in both arms: `i < len`, which the input and both new buffers
+    // hold, and no two calls share an `i`.
     if in_dtype == 1 {
-        let out_data = out_data_raw as *mut f32;
-        let mask_data = mask_data_raw as *mut f32;
-        for i in 0..len {
-            let rand_val = crate::sampling::rng_f64();
-            let keep = if rand_val >= p { 1.0_f64 } else { 0.0_f64 };
-            unsafe {
-                *mask_data.add(i) = keep as f32;
-                // Same rounding as the tape-path kernel: one f64 product,
-                // one cast — keeps source-vs-tape forward bit-identical.
-                *out_data.add(i) = (*a.data_f32().add(i) as f64 * keep * scale) as f32;
-            }
-        }
-    } else {
-        let out_data = out_data_raw as *mut f64;
-        let mask_data = mask_data_raw as *mut f64;
-        for i in 0..len {
-            let rand_val = crate::sampling::rng_f64();
-            let keep = if rand_val >= p { 1.0 } else { 0.0 };
-            unsafe {
-                *mask_data.add(i) = keep;
-                *out_data.add(i) = *a.data_f64().add(i) * keep * scale;
-            }
-        }
+        let x = Shared(a.data_f32());
+        let out = Shared(out_data_raw as *mut f32);
+        let mask = Shared(mask_data_raw as *mut f32);
+        dropout_draws(len, p, |i, keep| unsafe {
+            *mask.at(i) = keep as f32;
+            // Same rounding as the tape-path kernel: one f64 product,
+            // one cast — keeps source-vs-tape forward bit-identical.
+            *out.at(i) = (*x.at(i) as f64 * keep * scale) as f32;
+        });
+    } else if len > 0 {
+        let x = Shared(a.data_f64());
+        let out = Shared(out_data_raw as *mut f64);
+        let mask = Shared(mask_data_raw as *mut f64);
+        dropout_draws(len, p, |i, keep| unsafe {
+            *mask.at(i) = keep;
+            *out.at(i) = *x.at(i) * keep * scale;
+        });
     }
     nsl_tensor_free(c_ptr);
 
@@ -3963,8 +3961,9 @@ pub extern "C" fn nsl_tensor_dropout_fwd_mask(tensor_ptr: i64, p: f64) -> i64 {
 /// (same counter claim, same kernel arithmetic) and `key` is the launch's
 /// counter base, threshold, scale and length (`cuda::gpu_dropout_key_f32`), from
 /// which `nsl_tensor_dropout_bwd` redraws the mask. On the CPU the draw comes
-/// from the thread-local sampling stream, which cannot be indexed by element,
-/// so `key` IS the mask, exactly as `nsl_tensor_dropout_fwd_mask` returns it.
+/// from the thread-local sampling stream, whose position this key does not
+/// keep, so `key` IS the mask, exactly as `nsl_tensor_dropout_fwd_mask`
+/// returns it.
 ///
 /// Contract: 0 < p < 1 (as `nsl_tensor_dropout_fwd_mask`).
 #[unsafe(no_mangle)]

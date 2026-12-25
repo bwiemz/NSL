@@ -153,7 +153,8 @@ pub extern "C" fn nsl_tensor_reduce_sum_deterministic(input: i64, dim: i64, keep
         }
     }
 
-    // CPU path: already deterministic (sequential loop)
+    // CPU path: already deterministic (the order of its additions is fixed,
+    // whatever the number of threads)
     crate::tensor::nsl_tensor_sum_dim(input, dim, keepdim)
 }
 
@@ -222,7 +223,7 @@ pub extern "C" fn nsl_tensor_reduce_mean_deterministic(input: i64, dim: i64, kee
         }
     }
 
-    // CPU path: already deterministic (sequential loop)
+    // CPU path: already deterministic (as the sum above)
     crate::tensor::nsl_tensor_mean_dim(input, dim, keepdim)
 }
 

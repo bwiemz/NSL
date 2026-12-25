@@ -124,6 +124,9 @@ macro_rules! for_each_runtime_fn {
             // Memory
             [memory] nsl_alloc(i64) -> i64 = memory::nsl_alloc;
             [memory] nsl_free(i64) -> () = memory::nsl_free;
+            // References to function values; see `nsl-runtime/src/closure.rs`.
+            [memory] nsl_closure_retain(i64) -> () = closure::nsl_closure_retain;
+            [memory] nsl_closure_release(i64) -> () = closure::nsl_closure_release;
 
             // ── io (was builtins/io.rs) ──
             // Print
@@ -1347,6 +1350,6 @@ mod tests {
     fn table_is_the_recorded_size() {
         // The count is pinned so a row dropped by a bad merge is noticed; move
         // it with a row that is deliberately added or removed.
-        assert_eq!(RUNTIME_ABI.len(), 608);
+        assert_eq!(RUNTIME_ABI.len(), 610); // 608 and the two closure reference rows
     }
 }
