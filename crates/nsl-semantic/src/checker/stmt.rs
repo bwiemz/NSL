@@ -87,6 +87,7 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             StmtKind::Return(expr) => {
+                self.refuse_leaving_tape("return", false, stmt.span);
                 if self.scopes.enclosing_function(self.current_scope).is_none() {
                     self.diagnostics.push(
                         Diagnostic::error("`return` outside of function")
@@ -113,6 +114,7 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             StmtKind::Break => {
+                self.refuse_leaving_tape("break", true, stmt.span);
                 if !self.scopes.is_in_loop(self.current_scope) {
                     self.diagnostics.push(
                         Diagnostic::error("`break` outside of loop")
@@ -121,6 +123,7 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             StmtKind::Continue => {
+                self.refuse_leaving_tape("continue", true, stmt.span);
                 if !self.scopes.is_in_loop(self.current_scope) {
                     self.diagnostics.push(
                         Diagnostic::error("`continue` outside of loop")
@@ -1087,7 +1090,14 @@ impl<'a> TypeChecker<'a> {
             StmtKind::DistillBlock(distill) => self.check_distill_block(distill),
             StmtKind::GradBlock(grad) => {
                 self.check_expr(&grad.targets);
-                self.check_block(&grad.body, ScopeKind::Block);
+                let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Block);
+                let prev = self.current_scope;
+                self.current_scope = scope;
+                self.tape_scopes.push((scope, "grad block"));
+                for s in &grad.body.stmts {
+                    self.check_stmt(s);
+                }
+                self.current_scope = prev;
 
                 // If there are output bindings, declare them in the enclosing scope
                 // For `let (loss, grads) = grad(w):`, loss is a scalar tensor, grads is a tensor

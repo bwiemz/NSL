@@ -8,6 +8,9 @@
 //! Rebinding the target of a `grad` block inside it freed the tensor the
 //! backward pass was still to read, and the gradient came out zero.
 //!
+//! `return`, `break` and `continue` could jump out of a `grad` block or a train
+//! step, leaving the tape recording for the rest of the program.
+//!
 //! A name bound to a borrowed tensor (a parameter, a weight, a list element)
 //! and rebound under an `if` was given an unrecorded copy there, taken or not.
 //! `match` arms and `let`s in branches freed the tensor the name had borrowed.
@@ -617,5 +620,101 @@ for i in range(400):
         sum(base * base)
 print("done")
 "#,
+    );
+}
+
+// ── jumping out of a block the tape records ─────────────────────────────
+
+#[test]
+fn a_jump_out_of_a_grad_block_or_train_step_is_refused() {
+    let in_grad = |jump: &str| {
+        format!(
+            r#"
+fn f(w: Tensor) -> Tensor:
+    for i in range(3):
+        let (l, g) = grad(w):
+            if i == 0:
+                {jump}
+            sum(w * w)
+        print(g)
+    return w
+
+print(f(ones([3])))
+"#
+        )
+    };
+    // The loop inside the block does not make `return` legal.
+    let from_inner_loop = r#"
+fn f(w: Tensor) -> Tensor:
+    let (l, g) = grad(w):
+        for i in range(3):
+            return w
+        sum(w * w)
+    return g
+
+print(f(ones([3])))
+"#;
+    let in_step = |jump: &str| {
+        format!(
+            r#"
+model Net:
+    w: Tensor = ones([3])
+
+let m = Net()
+
+for round in range(2):
+    train(model = m, epochs = 1):
+        optimizer: SGD(lr = 0.1)
+        step(batch):
+            if round == 0:
+                {jump}
+            let loss = sum(m.w * m.w)
+"#
+        )
+    };
+    for (source, keyword, what) in [
+        (in_grad("return w"), "return", "grad block"),
+        (in_grad("break"), "break", "grad block"),
+        (in_grad("continue"), "continue", "grad block"),
+        (from_inner_loop.to_string(), "return", "grad block"),
+        (in_step("break"), "break", "train step"),
+        (in_step("continue"), "continue", "train step"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = nsl(dir.path(), &source, &["check"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let expected = format!("`{keyword}` cannot leave a {what}");
+        assert!(
+            !out.status.success() && stderr.contains(&expected),
+            "expected {expected:?}:\n{stderr}\nprogram:\n{source}"
+        );
+    }
+}
+
+/// Jumps that stay inside the block, and the `return` of a function defined in
+/// it, are untouched.
+#[test]
+fn a_jump_within_a_grad_block_is_allowed() {
+    prints(
+        &BOTH_AD,
+        r#"
+let w = ones([3]) * 3.0
+let (l, g) = grad(w):
+    fn twice(a: int) -> int:
+        return a + a
+    let acc = zeros([3])
+    for i in range(10):
+        if i == 0:
+            continue
+        if i == twice(2):
+            break
+        acc = acc + w * w
+    sum(acc)
+print(g)
+let y = w * 1.0
+y[0] = 100.0
+print(y)
+"#,
+        "tensor([18.0, 18.0, 18.0])\ntensor([100.0, 3.0, 3.0])",
     );
 }

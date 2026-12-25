@@ -161,6 +161,28 @@ impl ScopeMap {
         None
     }
 
+    /// Which of `regions` a jump out of `scope` would leave on the way to the
+    /// end of its function, or with `to_loop` of its innermost loop.
+    pub fn leaves<T: Copy>(
+        &self,
+        scope: ScopeId,
+        regions: &[(ScopeId, T)],
+        to_loop: bool,
+    ) -> Option<T> {
+        let mut current = Some(scope);
+        while let Some(sid) = current {
+            if let Some(&(_, region)) = regions.iter().find(|(region, _)| *region == sid) {
+                return Some(region);
+            }
+            match self.scopes[sid.0 as usize].kind {
+                ScopeKind::Loop if to_loop => return None,
+                ScopeKind::Function | ScopeKind::Method | ScopeKind::Lambda => return None,
+                _ => current = self.scopes[sid.0 as usize].parent,
+            }
+        }
+        None
+    }
+
     /// Check if we are inside a loop scope.
     pub fn is_in_loop(&self, scope: ScopeId) -> bool {
         let mut current = Some(scope);
