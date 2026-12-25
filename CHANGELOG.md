@@ -2284,6 +2284,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - A tensor held by two model fields (tied weights) was stepped once per field, so weight decay was applied twice. It is now stepped once per optimizer step; checkpoints still record it under both names.
   - Parameters held in a `list`, `dict` or tuple model field were never trained and never saved. `train`, `model_save` and `model_load` on such a model are now a compile error naming the field; use `[Block; N]` or separate fields. A field that starts out empty (`= []`) or whose name starts with `_` is taken for state and allowed.
   - On the tape, an f64 parameter with no gradient, and an f64 embedding table, got an f32 zero gradient, and the optimizer or the next op aborted on the mixed dtypes. Both gradients are now f64.
+  - A `grad` target that was a list, tuple, model or number type-checked and then aborted, and a computed one (`grad(a * 1.0)`) returned zeros. Both are now compile errors: a target is a variable, a field, or an element of a list, tuple or dict.
 <!-- --source-ad gradient correctness (2026-12-25): blocks the extractor misread. -->
 - **`--source-ad` no longer returns wrong gradients, with no error, for `grad` and `train` blocks it misread.**
   - Why: source AD builds its graph from the block's text. Where the text meant something else at run time (a weight under another name, a list or tuple index, a local sharing a name with an outer variable, a rebinding the graph did not hold), the gradient was wrong or zero.

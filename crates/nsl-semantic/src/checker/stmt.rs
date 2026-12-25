@@ -3,6 +3,48 @@ use super::*;
 impl<'a> TypeChecker<'a> {
     // ===== Statement checking =====
 
+    /// A `grad` target is one stored tensor. The backward finds its gradient
+    /// by identity, so a computed tensor, which the block cannot name, got
+    /// zeros; a list, tuple, model or number is no tensor and aborted.
+    fn check_grad_target(&mut self, target: &Expr, ty: &Type) {
+        let mut expr = target;
+        while let ExprKind::Paren(inner) = &expr.kind {
+            expr = inner;
+        }
+        let stored = match &expr.kind {
+            ExprKind::Ident(_) | ExprKind::SelfRef => true,
+            // A field or a dict entry. A tensor's attributes are not stored.
+            ExprKind::MemberAccess { object, .. } => !self.is_tensor_node(object),
+            // An element of a list, tuple or dict. Indexing a tensor copies.
+            ExprKind::Subscript { object, index } => {
+                matches!(**index, SubscriptKind::Index(_)) && !self.is_tensor_node(object)
+            }
+            _ => false,
+        };
+        let problem = if !stored {
+            "a `grad` target must be a tensor the block can read by the same name: a variable, \
+             a field, or an element of a list, tuple or dict. A computed tensor is new, so the \
+             block never reads it and its gradient is zero; bind it with `let` first and use \
+             that name in the block"
+                .to_string()
+        } else if !may_be_tensor(ty) {
+            format!(
+                "a `grad` target must be one tensor, and this is `{}`. Differentiate one tensor \
+                 per `grad` block",
+                display_type(ty)
+            )
+        } else {
+            return;
+        };
+        self.diagnostics.push(
+            Diagnostic::error(problem).with_label(target.span, "not a tensor the block reads"),
+        );
+    }
+
+    fn is_tensor_node(&self, expr: &Expr) -> bool {
+        self.type_map.get(&expr.id).is_some_and(Type::is_tensor)
+    }
+
     pub(crate) fn check_stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
             StmtKind::VarDecl {
@@ -1089,7 +1131,8 @@ impl<'a> TypeChecker<'a> {
             StmtKind::TrainBlock(train) => self.check_train_block(train),
             StmtKind::DistillBlock(distill) => self.check_distill_block(distill),
             StmtKind::GradBlock(grad) => {
-                self.check_expr(&grad.targets);
+                let target_ty = self.check_expr(&grad.targets);
+                self.check_grad_target(&grad.targets, &target_ty);
                 let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Block);
                 let prev = self.current_scope;
                 self.current_scope = scope;
@@ -1276,6 +1319,21 @@ fn is_model_target(kind: &StmtKind) -> bool {
                     | ExprKind::MemberAccess { .. }
             )
         }
+        _ => false,
+    }
+}
+
+/// Whether a value of type `ty` can be a tensor. An undetermined type is left
+/// to the runtime, which refuses a handle that is no tensor.
+fn may_be_tensor(ty: &Type) -> bool {
+    match ty {
+        Type::Tensor { .. }
+        | Type::Param { .. }
+        | Type::Buffer { .. }
+        | Type::QuantizedTensor
+        | Type::Unknown
+        | Type::Error => true,
+        Type::Borrow(inner) | Type::Optional(inner) => may_be_tensor(inner),
         _ => false,
     }
 }

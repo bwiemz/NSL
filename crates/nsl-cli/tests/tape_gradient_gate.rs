@@ -586,23 +586,6 @@ f(false)
     );
 }
 
-/// The body cannot reach an unnamed target, so its gradient is zero.
-#[test]
-fn a_temporary_grad_target_lives_until_the_backward() {
-    prints(
-        &BOTH_AD,
-        r#"
-let w = ones([3]) * 3.0
-let (l, g) = grad(w * 2.0):
-    let y = w * w
-    sum(y)
-print(l.item())
-print(g)
-"#,
-        "27\ntensor([0.0, 0.0, 0.0])",
-    );
-}
-
 #[test]
 #[cfg(target_os = "linux")]
 fn grad_loops_release_the_reference_to_the_target() {
@@ -616,7 +599,8 @@ for i in range(400):
         x = x * 2.0
         let y = x * x
         sum(y)
-    let (l2, g2) = grad(w * 2.0):
+    let unread = w * 2.0
+    let (l2, g2) = grad(unread):
         sum(w * w)
     let base = ones([100000])
     let (l3, g3) = grad(base):
@@ -1494,5 +1478,103 @@ print(t.b)
          tensor([0.7981010019990007, 1.7961020019990006])\n\
          tensor([0.998001, 1.996002])\n\
          tensor([0.7985190271685215, 1.7962725886447977])",
+    );
+}
+
+// ── grad targets ────────────────────────────────────────────────────────
+
+/// A list, tuple, model or number as the target aborted with "invalid tensor
+/// handle" (or in the Cranelift verifier). A computed tensor gave zeros: the
+/// block has no name to read it by.
+#[test]
+fn a_grad_target_that_is_not_one_stored_tensor_is_a_compile_error() {
+    let prelude = r#"
+model M:
+    w: Tensor = ones([2])
+    fn get(self) -> Tensor:
+        return self.w
+
+struct S:
+    t: Tensor
+
+let a = ones([2])
+let b = ones([2])
+let l = [a, b]
+let pair = (a, b)
+let m = M()
+let s = S(t=a)
+let n = 3
+"#;
+    const COMPUTED: &str = "must be a tensor the block can read by the same name";
+    const NOT_A_TENSOR: &str = "must be one tensor, and this is";
+    for (target, message) in [
+        ("[a, b]", COMPUTED),
+        ("(a, b)", COMPUTED),
+        ("a * 1.0", COMPUTED),
+        ("w_of(a)", COMPUTED),
+        ("m.get()", COMPUTED),
+        ("a[0]", COMPUTED),
+        ("a[0..1]", COMPUTED),
+        ("3.0", COMPUTED),
+        ("m", NOT_A_TENSOR),
+        ("s", NOT_A_TENSOR),
+        ("l", NOT_A_TENSOR),
+        ("pair", NOT_A_TENSOR),
+        ("n", NOT_A_TENSOR),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = format!(
+            "fn w_of(x: Tensor) -> Tensor:\n    return x\n{prelude}\
+             let (loss, g) = grad({target}):\n    sum(a * b)\nprint(g)\n"
+        );
+        let out = nsl(dir.path(), &source, &["check"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains(message),
+            "grad({target}): {stderr}"
+        );
+    }
+}
+
+#[test]
+fn every_way_of_naming_a_stored_tensor_is_a_grad_target() {
+    prints(
+        &BOTH_AD,
+        r#"
+model M:
+    w: Tensor = ones([2])
+    fn own(self) -> Tensor:
+        let (l, g) = grad(self.w):
+            sum(self.w * 3.0)
+        return g
+
+struct S:
+    t: Tensor
+
+let a = ones([2])
+let l = [a]
+let pair = (a, a)
+let d = {"k": a}
+let ds = [{"k": a}]
+let s = S(t=a)
+let m = M()
+let (v1, g1) = grad(a):
+    sum(a * 2.0)
+let (v2, g2) = grad(l[0]):
+    sum(a * 2.0)
+let (v3, g3) = grad(pair[1]):
+    sum(a * 2.0)
+let (v4, g4) = grad(d.k):
+    sum(a * 2.0)
+let (v5, g5) = grad((ds[0]["k"])):
+    sum(a * 2.0)
+let (v6, g6) = grad(s.t):
+    sum(a * 2.0)
+let (v7, g7) = grad(m.w):
+    sum(m.w * 2.0)
+print(g1 + g2 + g3 + g4 + g5 + g6 + g7)
+print(m.own())
+"#,
+        "tensor([14.0, 14.0])\ntensor([3.0, 3.0])",
     );
 }
