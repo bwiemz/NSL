@@ -133,6 +133,17 @@ impl Compiler<'_> {
         stmts: &[Stmt],
         functions: &std::collections::HashMap<String, nsl_ast::decl::FnDef>,
     ) {
+        // Which calls hand out a tuple of their own: the imported modules'
+        // were read with their types when they were loaded.
+        let mut returns = self.compile_options.imported_model.functions.tuple_returns.clone();
+        for name in functions.keys() {
+            returns.remove(name);
+        }
+        returns.extend(crate::tuple_ownership::tuple_returns(stmts, self.interner, self.type_map));
+        let nested = crate::tuple_ownership::nested_fn_names(stmts, self.interner);
+        returns.retain(|name, _| !nested.contains(name));
+        self.tuple_returns = returns;
+
         let models: Vec<&nsl_ast::decl::ModelDef> =
             stmts.iter().filter_map(model_def_from_stmt).collect();
         let local_models: std::collections::HashSet<String> = models
@@ -168,14 +179,26 @@ impl Compiler<'_> {
         let resolve = |sym: nsl_ast::Symbol| {
             interner.resolve(sym.0).unwrap_or("<unknown>").to_string()
         };
+        let source_of = |value: &nsl_ast::expr::Expr,
+                         direct: bool,
+                         local: &dyn Fn(nsl_ast::Symbol) -> bool| {
+            self.source_of(value, direct, local)
+        };
         let program = crate::stored_refs::Program {
             local,
             imported,
             stmts,
             models,
             constructors: self.types.struct_layouts.keys().cloned().collect(),
+            source_of: &source_of,
         };
-        self.stored_refs = crate::stored_refs::StoredRefs::analyze(program, &resolve);
+        let refs = crate::stored_refs::StoredRefs::analyze(program, &resolve);
+        self.stored_refs = refs;
+        // Under linear types a use gives the reference up: nothing is
+        // released on rebinding.
+        if self.features.linear_types_enabled {
+            self.stored_refs.forget_bindings();
+        }
     }
 
     // ── Pass 2: Compile function bodies ─────────────────────────────

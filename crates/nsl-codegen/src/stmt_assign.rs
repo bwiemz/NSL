@@ -110,6 +110,12 @@ impl Compiler<'_> {
             StmtKind::Decorated { stmt, .. } => {
                 self.collect_assignment_targets_from_stmt(stmt, targets);
             }
+            StmtKind::GradBlock(grad) => {
+                if let Some(pattern) = &grad.outputs {
+                    self.collect_pattern_bound_symbols(pattern, targets);
+                }
+                self.collect_assignment_targets_from_block(&grad.body, targets);
+            }
             _ => {}
         }
     }
@@ -739,6 +745,21 @@ impl Compiler<'_> {
                     }
                 }
                 builder.def_var(var, final_val);
+                // A name that borrowed its value from a tuple now holds one
+                // of its own, taken above, on every path from here.
+                if matches!(op, AssignOp::Assign)
+                    && state.flags.conditional_depth == 0
+                    && state.loop_stack.is_empty()
+                    && self.node_type(value.id).is_tensor()
+                    && !state.flags.in_dtype_method
+                    && state
+                        .borrowed_destructured
+                        .get(sym)
+                        .is_some_and(|(borrowed, _)| *borrowed == var)
+                {
+                    state.borrowed_destructured.remove(sym);
+                    state.variable_types.insert(*sym, self.node_type(value.id).clone());
+                }
                 if matches!(op, AssignOp::Assign) {
                     if self.expr_is_dataloader_handle(state, value) {
                         state.dataloader_symbols.insert(*sym);
@@ -989,9 +1010,26 @@ impl Compiler<'_> {
                     }
                     return true;
                 }
-                // Destructuring patterns (`let (y, z) = pair`) bind shared
-                // tuple/list members — non-owning.
-                !self.pattern_binds_sym(pattern, sym)
+                // Destructuring (`let (y, z) = value`): owning where the
+                // name takes a reference of its own, see `tuple_ownership`.
+                if !self.pattern_binds_sym(pattern, sym) {
+                    return true;
+                }
+                let (nsl_ast::pattern::PatternKind::Tuple(patterns)
+                | nsl_ast::pattern::PatternKind::List(patterns)) = &pattern.kind
+                else {
+                    return false;
+                };
+                let ty = value.as_ref().map(|e| self.node_type(e.id));
+                let mut leaves = Vec::new();
+                crate::tuple_ownership::pattern_leaves(self, patterns, ty, &mut leaves);
+                let mut named = leaves.iter().filter(|(s, ..)| *s == sym).peekable();
+                // Not a leaf: a `*rest` name, which takes a list.
+                named.peek().is_some()
+                    && named.all(|(_, id, ty)| {
+                        ty.as_ref().is_some_and(Type::is_tensor)
+                            && self.stored_refs.releases_on_rebind(*id)
+                    })
             }
             StmtKind::Assign { target, value, .. } => {
                 if let ExprKind::Ident(s) = &target.kind
@@ -1031,11 +1069,25 @@ impl Compiler<'_> {
                     && self.sym_bindings_all_owning_in_block(&arm.body, sym)
             }),
             StmtKind::Decorated { stmt, .. } => self.sym_bindings_all_owning_in_stmt(stmt, sym),
+            // A grad block binds its outputs, each a reference of its own,
+            // and whatever its body's statements bind.
+            StmtKind::GradBlock(grad) => {
+                let outputs = match &grad.outputs {
+                    Some(pattern) if self.pattern_binds_sym(pattern, sym) => match &pattern.kind {
+                        nsl_ast::pattern::PatternKind::Tuple(parts) => parts
+                            .iter()
+                            .filter(|p| self.pattern_binds_sym(p, sym))
+                            .all(|p| self.stored_refs.releases_on_rebind(p.id)),
+                        _ => false,
+                    },
+                    _ => true,
+                };
+                outputs && self.sym_bindings_all_owning_in_block(&grad.body, sym)
+            }
             // Opaque block constructs compile their bodies against the SAME
             // FuncState but through their own lowering — this walker cannot
             // see their bindings. Presence of one vetoes the sym.
             StmtKind::TrainBlock(_)
-            | StmtKind::GradBlock(_)
             | StmtKind::DistillBlock(_)
             | StmtKind::QuantBlock(_)
             | StmtKind::ServeBlock(_) => false,

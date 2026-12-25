@@ -60,6 +60,8 @@ pub mod dynamic_shapes;
 pub mod error;
 pub mod escape;
 mod stored_refs;
+mod tuple_ownership;
+pub use tuple_ownership::{tuple_returns, Slot};
 pub mod ew_chain_fusion;
 pub mod ew_chain_ptx;
 pub mod expr;
@@ -1394,6 +1396,10 @@ pub struct ImportedFunctions {
     /// decorated or not, so escape analysis never takes a call to one of
     /// them for the builtin of the same name.
     pub declared_names: std::collections::HashSet<String>,
+    /// The functions and methods (`Model::method`) of the imported modules
+    /// that always return a tuple they have just built, with what it holds
+    /// ([`crate::tuple_returns`], read with the declaring module's types).
+    pub tuple_returns: std::collections::HashMap<String, Vec<crate::Slot>>,
 }
 
 /// An imported free function: its body and the module that declares it.

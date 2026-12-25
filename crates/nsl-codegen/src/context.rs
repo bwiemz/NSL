@@ -76,6 +76,10 @@ pub struct TensorCleanupState {
     /// Stack of scope markers into tensor_temporaries, pushed on loop entry, popped on exit.
     /// Used to emit cleanup at break/continue without corrupting compiler state.
     pub temp_scope_stack: Vec<usize>,
+    /// Temporaries below this index are still in use by an enclosing
+    /// statement (a `match` subject, while its arms run): a statement's end
+    /// does not free them.
+    pub temp_floor: usize,
     /// Non-loop batch dict variables that must be freed on explicit return.
     pub active_batch_vars: Vec<Variable>,
     /// True when inside a DataLoader for-loop with runtime scope tracking.
@@ -121,6 +125,7 @@ impl TensorCleanupState {
             tensor_temporaries: Vec::new(),
             dataloader_vars: Vec::new(),
             temp_scope_stack: Vec::new(),
+            temp_floor: 0,
             active_batch_vars: Vec::new(),
             in_scoped_loop: false,
             expr_ownership: HashMap::new(),
@@ -270,6 +275,12 @@ pub struct FuncState {
     closure_scope_undo: Vec<HashMap<Symbol, Option<usize>>>,
     pub param_symbols: HashSet<Symbol>,
     pub non_owning_symbols: HashSet<Symbol>,
+    /// Tensor names a destructuring bound to values it holds no reference to,
+    /// each with its variable and type. Where such a name is assigned a tensor
+    /// of its own, it takes a reference first and releases like any other
+    /// (see `adopt_borrowed_destructured`).
+    pub borrowed_destructured:
+        HashMap<Symbol, (cranelift_frontend::Variable, nsl_semantic::types::Type)>,
     pub dataloader_symbols: HashSet<Symbol>,
     pub borrowed_batch_symbols: HashSet<Symbol>,
     pub loop_stack: Vec<LoopContext>,
@@ -363,6 +374,7 @@ impl FuncState {
             closure_scope_undo: Vec::new(),
             param_symbols: HashSet::new(),
             non_owning_symbols: HashSet::new(),
+            borrowed_destructured: HashMap::new(),
             dataloader_symbols: HashSet::new(),
             borrowed_batch_symbols: HashSet::new(),
             loop_stack: Vec::new(),

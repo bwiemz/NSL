@@ -404,6 +404,7 @@ impl Compiler<'_> {
 
                         // Record semantic type for step-variable cleanup
                         if let Some(expr) = value {
+                            state.borrowed_destructured.remove(&sym);
                             state.variable_types.insert(sym, declared);
                             // Function-valued binding (lambda, fn alias,
                             // call returning a fn): register scoped
@@ -445,22 +446,13 @@ impl Compiler<'_> {
                         }
                     }
                     PatternKind::Tuple(sub_patterns) | PatternKind::List(sub_patterns) => {
-                        let tuple_val = if let Some(expr) = value {
-                            self.compile_expr(builder, state, expr)?
-                        } else {
+                        let Some(expr) = value else {
                             return Err(CodegenError::new(
                                 "tuple/list destructuring requires a value",
                             ));
                         };
-                        let tuple_ty = value.as_ref().map(|expr| self.node_type(expr.id).clone());
-
-                        self.compile_destructure_patterns(
-                            builder,
-                            state,
-                            sub_patterns,
-                            tuple_val,
-                            tuple_ty.as_ref(),
-                        )?;
+                        let tuple_val =
+                            self.compile_destructuring_let(builder, state, sub_patterns, expr)?;
                         // Review F2 on 67b9ba13: destructuring arms had no
                         // statement-end drain — a sub-expression temp (the
                         // inner `t * 2.0` of a tuple element `t * 2.0 + 1.0`;
@@ -587,11 +579,21 @@ impl Compiler<'_> {
                             | Type::Int64
                             | Type::Uint8
                     );
-                    if (ret_is_scalar || (val_is_ptr && ret_ty.is_tensor()))
-                        && !state.flags.in_dtype_method
-                        && !state.flags.in_tape_region
-                    {
-                        self.emit_return_local_sweep(builder, state);
+                    // The exception: a tuple built right here holds its own
+                    // reference to every tensor in it, so the locals can be
+                    // released, except those that may hold a tensor they
+                    // have no reference to.
+                    let kept = if self.returns_own_tuple(e) {
+                        self.stored_refs.borrowed_at_return(e.id).cloned()
+                    } else {
+                        None
+                    };
+                    if !state.flags.in_dtype_method && !state.flags.in_tape_region {
+                        if ret_is_scalar || (val_is_ptr && ret_ty.is_tensor()) {
+                            self.emit_return_local_sweep(builder, state);
+                        } else if let Some(kept) = kept {
+                            self.emit_local_sweep(builder, state, Some(&kept));
+                        }
                     }
                     self.free_owned(builder, state)?;
                     self.cleanup_active_loop_batches(builder, state);
@@ -1052,11 +1054,13 @@ impl Compiler<'_> {
         state: &mut FuncState,
         body: &nsl_ast::stmt::Block,
     ) -> Vec<nsl_ast::Symbol> {
-        let syms: Vec<_> = self
-            .eltls_collect_loop_let_idents(&body.stmts)
-            .into_iter()
-            .filter(|s| self.sym_bindings_all_owning_in_block(body, *s))
-            .collect();
+        let mut syms = self.eltls_collect_loop_let_idents(&body.stmts);
+        for sym in self.loop_owned_bindings(state, body) {
+            if !syms.contains(&sym) {
+                syms.push(sym);
+            }
+        }
+        syms.retain(|s| self.sym_bindings_all_owning_in_block(body, *s));
         let inserted = self.eltls_predeclare_loop_lets(builder, state, &syms);
 
         // Dict twin (dict_lifetime.rs): zero-predeclare scan-admitted
@@ -1228,6 +1232,30 @@ impl Compiler<'_> {
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
     ) {
+        self.emit_local_sweep(builder, state, None);
+    }
+
+    /// Whether `expr` is a tuple literal that holds its own reference to every
+    /// tensor in it, and holds nothing else that could reach a local's.
+    fn returns_own_tuple(&self, expr: &nsl_ast::expr::Expr) -> bool {
+        let ExprKind::TupleLiteral(items) = &crate::tuple_ownership::unparen(expr).kind else {
+            return false;
+        };
+        items.iter().all(|item| {
+            let ty = self.node_type(item.id);
+            ty.is_tensor()
+                || matches!(ty, Type::Int | Type::Float | Type::Bool | Type::Str)
+                || matches!(ty, Type::F32 | Type::F64 | Type::Int32 | Type::Int64)
+                || self.returns_own_tuple(item)
+        })
+    }
+
+    fn emit_local_sweep(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        except: Option<&std::collections::HashSet<nsl_ast::Symbol>>,
+    ) {
         // Name order: this sweep is a call per variable, and its order
         // is the function's text (see `variables_in_name_order`).
         let locals: Vec<_> = self
@@ -1235,14 +1263,17 @@ impl Compiler<'_> {
             .into_iter()
             .filter(|sym| !state.param_symbols.contains(sym))
             .filter(|sym| !state.non_owning_symbols.contains(sym))
+            .filter(|sym| except.is_none_or(|names| !names.contains(sym)))
             // Semantic-type filter: only tensor (or indeterminate) locals.
             // free_if_valid's pointer probes are NOT sufficient for plain
             // integers — a large 8-aligned int (e.g. a byte count from
             // gpu_peak_bytes()) passes the null/low/alignment checks and the
             // magic probe DEREFERENCES it, segfaulting on unmapped memory.
             .filter(|sym| {
+                // A function that returns a tuple releases only what is
+                // known to be a tensor.
                 matches!(state.variable_types.get(sym),
-                         Some(ty) if ty.is_tensor() || ty.is_indeterminate())
+                         Some(ty) if ty.is_tensor() || (except.is_none() && ty.is_indeterminate()))
             })
             .filter_map(|sym| {
                 let (var, cl_type) = state.variables[&sym];
@@ -1269,9 +1300,11 @@ impl Compiler<'_> {
         // returned/passed/stored-into); see dict_lifetime.rs for the veto
         // rules. An unscanned body has an empty set: status quo, the dict
         // strands (leak, not crash).
+        // Not where a tuple is returned: it may hold a string the dict owns.
         let dict_locals: Vec<_> = self
             .variables_in_name_order(state)
             .into_iter()
+            .filter(|_| except.is_none())
             .filter(|sym| state.sweepable_dict_locals.contains(sym))
             .filter(|sym| !state.param_symbols.contains(sym))
             .filter_map(|sym| {
@@ -1315,6 +1348,7 @@ impl Compiler<'_> {
             .last()
             .copied()
             .unwrap_or(0)
+            .max(state.cleanup.temp_floor)
             .min(state.cleanup.tensor_temporaries.len());
         let temps = state.cleanup.tensor_temporaries.split_off(start);
         // Tape ID identity: intermediates can now be safely freed during tape recording

@@ -87,13 +87,33 @@ pub struct ModuleGraph {
 }
 
 impl ModuleGraph {
+    /// The tuples the functions of every module but the entry hand out
+    /// (`ImportedFunctions::tuple_returns`). A library module is compiled
+    /// with these too: it takes apart what it imports like the entry does.
+    pub fn imported_tuple_returns(
+        &self,
+        interner: &Interner,
+    ) -> HashMap<String, Vec<nsl_codegen::Slot>> {
+        self.dep_order
+            .iter()
+            .filter(|path| **path != self.entry)
+            .flat_map(|path| {
+                let module = &self.modules[path];
+                nsl_codegen::tuple_returns(&module.ast.stmts, interner, &module.type_map)
+            })
+            .collect()
+    }
+
     /// The undecorated free functions and the models of every module but
     /// the entry, for source AD to inline
     /// (`ImportedModelOptions::functions`).
     ///
     /// A name identifies one of them: see [`crate::unique_names`].
     pub fn imported_functions(&self, interner: &Interner) -> nsl_codegen::ImportedFunctions {
-        let mut out = nsl_codegen::ImportedFunctions::default();
+        let mut out = nsl_codegen::ImportedFunctions {
+            tuple_returns: self.imported_tuple_returns(interner),
+            ..Default::default()
+        };
         for path in &self.dep_order {
             if *path == self.entry {
                 continue;

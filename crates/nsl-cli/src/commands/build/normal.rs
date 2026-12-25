@@ -325,7 +325,9 @@ fn run_build_multi(
     // model layouts are collected with: the entry's `@adapter` decorators go
     // with them (see `options_for_imported_module`).
     let entry_data = &graph.modules[&graph.entry];
-    let imported_options = crate::pipeline::options_for_imported_module(options, entry_data);
+    let mut imported_options = crate::pipeline::options_for_imported_module(options, entry_data);
+    imported_options.imported_model.functions.tuple_returns =
+        graph.imported_tuple_returns(&interner);
     let layout_options = crate::pipeline::options_for_imported_module(
         &nsl_codegen::CompileOptions::default(),
         entry_data,

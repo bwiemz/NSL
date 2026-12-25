@@ -21,17 +21,28 @@
 //! callee does outlive its elements' names. A reference taken for a
 //! container that is later dropped is never released, so both answers are
 //! "no" unless the program shows otherwise.
+//!
+//! The same walk answers what codegen needs before it lets a name release a
+//! tensor when it is bound again (see [`crate::tuple_ownership`]):
+//!
+//! * [`StoredRefs::releases_on_rebind`]: the name this pattern binds never
+//!   holds a tensor it has no reference to.
+//! * [`StoredRefs::destructure`]: who holds the tensors of the value a
+//!   `let (a, b) = value` takes apart.
+//! * [`StoredRefs::borrowed_at_return`]: the names a function that returns a
+//!   tuple of its own must not release.
 
 use std::collections::{HashMap, HashSet};
 
 use nsl_ast::decl::{FnDef, ModelDef, ModelMember};
 use nsl_ast::expr::{Expr, ExprKind};
-use nsl_ast::pattern::PatternKind;
+use nsl_ast::pattern::{Pattern, PatternKind};
 use nsl_ast::stmt::{Stmt, StmtKind};
 use nsl_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use nsl_ast::{NodeId, Symbol};
 
 use crate::escape::method_key;
+use crate::tuple_ownership::{unparen, Destructure, Slot, Source};
 
 #[derive(Debug, Clone, Default)]
 struct Callee {
@@ -61,7 +72,21 @@ pub struct StoredRefs {
     outlives: HashSet<NodeId>,
     /// Field names a statement of the program assigns to.
     reassigned_fields: HashSet<String>,
+    /// By the node of the destructured value.
+    destructures: HashMap<NodeId, Destructure>,
+    /// Binding patterns whose name may release its tensor when bound again.
+    releases: HashSet<NodeId>,
+    /// Pattern names a closure captures, or that something may hold without a
+    /// reference of its own: what they are bound to is never released early.
+    pinned: HashSet<NodeId>,
+    /// By the node of a returned value.
+    borrowed_at_return: HashMap<NodeId, HashSet<Symbol>>,
 }
+
+/// What a destructured value is. The flag says it is written in the `let`
+/// itself, and the last argument which names are variables there.
+pub(crate) type SourceOf<'a> =
+    dyn Fn(&Expr, bool, &dyn Fn(Symbol) -> bool) -> Source + 'a;
 
 /// What [`StoredRefs::analyze`] reads.
 pub struct Program<'a> {
@@ -76,6 +101,8 @@ pub struct Program<'a> {
     pub models: Vec<&'a ModelDef>,
     /// Every struct and model name in the program.
     pub constructors: HashSet<String>,
+    /// What a destructured value of this module is.
+    pub(crate) source_of: &'a SourceOf<'a>,
 }
 
 impl StoredRefs {
@@ -99,8 +126,37 @@ impl StoredRefs {
         self.reassigned_fields.contains(field)
     }
 
+    pub(crate) fn destructure(&self, value: NodeId) -> Option<&Destructure> {
+        self.destructures.get(&value)
+    }
+
+    /// Whether the name `pattern` binds holds a reference to every tensor it
+    /// is ever bound to in its body, so that binding it again may release the
+    /// one before.
+    pub fn releases_on_rebind(&self, pattern: NodeId) -> bool {
+        self.releases.contains(&pattern)
+    }
+
+    pub fn pinned(&self, pattern: NodeId) -> bool {
+        self.pinned.contains(&pattern)
+    }
+
+    /// The names that, where `returned` is returned, may hold a tensor they
+    /// have no reference to.
+    pub fn borrowed_at_return(&self, returned: NodeId) -> Option<&HashSet<Symbol>> {
+        self.borrowed_at_return.get(&returned)
+    }
+
+    /// Name no binding as one that may release what it holds.
+    pub(crate) fn forget_bindings(&mut self) {
+        self.destructures.clear();
+        self.releases.clear();
+        self.pinned.clear();
+        self.borrowed_at_return.clear();
+    }
+
     pub fn analyze(program: Program<'_>, resolve: &dyn Fn(Symbol) -> String) -> Self {
-        let Program { local, imported, stmts, models, constructors } = program;
+        let Program { local, imported, stmts, models, constructors, source_of } = program;
         let mut refs = StoredRefs {
             constructors,
             ..StoredRefs::default()
@@ -109,17 +165,19 @@ impl StoredRefs {
             key: None,
             local: true,
             params: Vec::new(),
-            facts: Facts::of(stmts, resolve),
+            facts: Facts::of(stmts, &[], resolve),
         }];
         for (is_local, defs) in [(false, &imported), (true, &local)] {
             for (key, def) in defs {
                 let params = def.params.iter().map(|p| resolve(p.name)).collect();
                 refs.callees.insert(key.clone(), Callee::new(params));
+                let params: Vec<Symbol> = def.params.iter().map(|p| p.name).collect();
+                let facts = Facts::of(&def.body.stmts, &params, resolve);
                 bodies.push(Body {
                     key: Some(key.clone()),
                     local: is_local,
-                    params: def.params.iter().map(|p| p.name).collect(),
-                    facts: Facts::of(&def.body.stmts, resolve),
+                    params,
+                    facts,
                 });
             }
         }
@@ -221,8 +279,154 @@ impl StoredRefs {
             }
             if !changed {
                 refs.outlives = outlives;
+                for body in bodies.iter().filter(|body| body.local) {
+                    let exposed = refs.exposed(&body.facts, resolve);
+                    refs.bindings(&body.facts, &exposed, source_of);
+                }
                 return refs;
             }
+        }
+    }
+}
+
+/// Builtins that copy what a list literal holds and keep nothing of it. Any
+/// other may hand on the pointers (`zip`, `enumerate`, `sorted`).
+const COPYING_BUILTINS: [&str; 5] = ["print", "len", "stack", "tensor_cat", "save_safetensors"];
+
+impl StoredRefs {
+    /// The names taken apart that something may hold without a reference of
+    /// its own: a list or dict literal, or a constructor, that no rule gives
+    /// one. Releasing such a name early would leave that holder, and whatever
+    /// reads through it, pointing at freed memory.
+    fn exposed(&self, facts: &Facts, resolve: &dyn Fn(Symbol) -> String) -> HashSet<Symbol> {
+        let mut exposed = HashSet::new();
+        if facts.taken_apart.is_empty() {
+            return exposed;
+        }
+        let walk = Walk {
+            refs: self,
+            facts,
+            resolve,
+        };
+        // Literals handed straight to a builtin that is done with them.
+        let mut consumed = HashSet::new();
+        for (callee, args) in &facts.calls {
+            let local_callee = match callee.kind {
+                ExprKind::Ident(sym) => {
+                    let name = resolve(sym);
+                    if !facts.is_local(sym)
+                        && !self.callees.contains_key(&name)
+                        && COPYING_BUILTINS.contains(&name.as_str())
+                    {
+                        consumed.extend(args.iter().map(|arg| unparen(arg).id));
+                    }
+                    facts.is_local(sym)
+                }
+                _ => false,
+            };
+            let keys = walk.callee_keys(callee);
+            for (i, arg) in args.iter().enumerate() {
+                if let ExprKind::Ident(name) = unparen(arg).kind
+                    && facts.taken_apart.contains(&name)
+                    && !self.outlives.contains(&arg.id)
+                    // A closure may build a container out of its argument.
+                    && (local_callee || keys.iter().any(|key| self.keeps(key, i)))
+                {
+                    exposed.insert(name);
+                }
+            }
+        }
+        for (literal, element, name) in &facts.elements {
+            if facts.taken_apart.contains(name)
+                && !self.outlives.contains(element)
+                && !consumed.contains(literal)
+            {
+                exposed.insert(*name);
+            }
+        }
+        exposed
+    }
+
+    /// Which names of a body may release what they hold.
+    fn bindings(&mut self, facts: &Facts, exposed: &HashSet<Symbol>, source_of: &SourceOf<'_>) {
+        let local = |name: Symbol| facts.is_local(name);
+        let mut borrows = facts.borrows.clone();
+        borrows.extend(&facts.captured);
+        borrows.extend(exposed);
+        for (patterns, value, at) in &facts.destructures {
+            let held = match unparen(value).kind {
+                ExprKind::Ident(name) => facts.tuple_read_once(name, *at),
+                _ => None,
+            };
+            let plan = match held {
+                Some(bound) => Destructure {
+                    source: source_of(bound, false, &local),
+                    owns_tuple: false,
+                },
+                None => Destructure {
+                    source: source_of(value, true, &local),
+                    owns_tuple: true,
+                },
+            };
+            match &plan.source {
+                Source::Borrowed => {}
+                Source::Fresh(slots) => unheld_names(patterns, slots, &mut borrows),
+                Source::Unknown => patterns.iter().for_each(|p| pattern_names(p, &mut borrows)),
+            }
+            self.destructures.insert(value.id, plan);
+        }
+        for (name, pattern) in &facts.patterns {
+            if !borrows.contains(name) {
+                self.releases.insert(*pattern);
+            }
+            if facts.captured.contains(name) || exposed.contains(name) {
+                self.pinned.insert(*pattern);
+            }
+        }
+        for returned in &facts.returned {
+            self.borrowed_at_return.insert(returned.id, borrows.clone());
+        }
+    }
+}
+
+/// Every name `pattern` binds.
+pub(crate) fn pattern_names(pattern: &Pattern, names: &mut HashSet<Symbol>) {
+    match &pattern.kind {
+        PatternKind::Ident(name) | PatternKind::Rest(Some(name)) => {
+            names.insert(*name);
+        }
+        PatternKind::Tuple(items)
+        | PatternKind::List(items)
+        | PatternKind::Or(items)
+        | PatternKind::Constructor { args: items, .. } => {
+            items.iter().for_each(|item| pattern_names(item, names));
+        }
+        PatternKind::Wildcard | PatternKind::Literal(_) | PatternKind::Rest(None) => {}
+    }
+}
+
+/// The names that take apart a tuple of the statement's own and are bound to a
+/// place it holds no reference for.
+fn unheld_names(patterns: &[Pattern], slots: &[Slot], names: &mut HashSet<Symbol>) {
+    let rest = patterns.iter().position(|p| matches!(p.kind, PatternKind::Rest(_)));
+    for (i, pattern) in patterns.iter().enumerate() {
+        let place = match rest {
+            Some(r) if i > r => slots.len().checked_sub(patterns.len() - i),
+            _ => Some(i),
+        };
+        let held = place.and_then(|place| slots.get(place));
+        match &pattern.kind {
+            PatternKind::Ident(name) if held != Some(&Slot::Tensor) => {
+                names.insert(*name);
+            }
+            // What is taken apart inside a tuple somebody else holds takes
+            // references of its own.
+            PatternKind::Tuple(nested) | PatternKind::List(nested) => {
+                if let Some(Slot::Tuple(inner)) = held {
+                    unheld_names(nested, inner, names);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -260,12 +464,35 @@ struct Facts {
     loops: Vec<(u32, u32)>,
     /// The last place each name is read.
     last_read: HashMap<Symbol, u32>,
+    /// How many places read each name.
+    reads: HashMap<Symbol, u32>,
+    params: HashSet<Symbol>,
+    /// Names bound so far, in source order: binding one again rebinds it.
+    declared: HashSet<Symbol>,
+    /// Names a `for`, `while let`, `match` or closure binds.
+    shadows: HashSet<Symbol>,
+    /// Names bound somewhere to a tensor they have no reference to.
+    borrows: HashSet<Symbol>,
+    /// Names a closure captures.
+    captured: HashSet<Symbol>,
+    /// Each name a `let` or a `grad` block binds, and the pattern's node.
+    patterns: Vec<(Symbol, NodeId)>,
+    /// Each `let (..) = value`: its patterns, the value, and where it starts.
+    destructures: Vec<(Vec<Pattern>, Expr, u32)>,
+    /// The names a destructuring `let` or a `grad` block binds.
+    taken_apart: HashSet<Symbol>,
+    /// Each element of a list or dict literal that is a name: the literal,
+    /// the element and the name.
+    elements: Vec<(NodeId, NodeId, Symbol)>,
 }
 
 impl Facts {
-    fn of(stmts: &[Stmt], resolve: &dyn Fn(Symbol) -> String) -> Self {
+    fn of(stmts: &[Stmt], params: &[Symbol], resolve: &dyn Fn(Symbol) -> String) -> Self {
         let mut collect = Collect {
-            facts: Facts::default(),
+            facts: Facts {
+                params: params.iter().copied().collect(),
+                ..Facts::default()
+            },
             resolve,
         };
         for stmt in stmts {
@@ -273,11 +500,149 @@ impl Facts {
         }
         collect.facts
     }
+
+    fn is_local(&self, name: Symbol) -> bool {
+        self.params.contains(&name)
+            || self.declared.contains(&name)
+            || self.shadows.contains(&name)
+    }
+
+    fn in_loop(&self, at: u32) -> bool {
+        self.loops.iter().any(|&(from, to)| from <= at && at < to)
+    }
+
+    /// `let name = (..)` (or a call) whose tuple nothing reads but the
+    /// destructuring at `at`, which runs once each time the `let` does: the
+    /// names it binds can take over what the tuple holds.
+    fn tuple_read_once(&self, name: Symbol, at: u32) -> Option<&Expr> {
+        // A parameter, or a `for` or `match` name, of the same spelling is
+        // another value: the read may be of that one.
+        if self.reads.get(&name) != Some(&1)
+            || self.params.contains(&name)
+            || self.shadows.contains(&name)
+            || self.reassigned.contains_key(&name)
+            || self.bound.get(&name)?.len() != 1
+        {
+            return None;
+        }
+        let (_, value, bound_at) = self.lets.iter().find(|(n, ..)| *n == name)?;
+        let same_loops = self
+            .loops
+            .iter()
+            .all(|&(from, to)| (from <= *bound_at && *bound_at < to) == (from <= at && at < to));
+        (same_loops
+            && matches!(unparen(value).kind, ExprKind::TupleLiteral(_) | ExprKind::Call { .. }))
+        .then_some(value)
+    }
 }
 
 struct Collect<'r> {
     facts: Facts,
     resolve: &'r dyn Fn(Symbol) -> String,
+}
+
+impl Collect<'_> {
+    fn declare(&mut self, name: Symbol, stmt: &Stmt) {
+        if !self.facts.declared.insert(name) {
+            self.facts
+                .reassigned
+                .entry(name)
+                .or_default()
+                .push((stmt.span.start.0, stmt.span.end.0));
+        }
+    }
+
+    /// The names a destructuring `let` or a `grad` block binds.
+    fn declare_pattern(&mut self, pattern: &Pattern, stmt: &Stmt) {
+        match &pattern.kind {
+            PatternKind::Ident(name) => {
+                self.declare(*name, stmt);
+                self.facts.patterns.push((*name, pattern.id));
+                self.facts.taken_apart.insert(*name);
+            }
+            PatternKind::Rest(Some(name)) => {
+                self.declare(*name, stmt);
+                self.facts.taken_apart.insert(*name);
+            }
+            PatternKind::Tuple(items) | PatternKind::List(items) => {
+                items.iter().for_each(|item| self.declare_pattern(item, stmt));
+            }
+            _ => {}
+        }
+    }
+
+    /// Which of a destructured name's tensors end up in a container is not
+    /// followed from the name back to what was built for it, so a struct or
+    /// container built in the value keeps references of its own.
+    fn stored_parts(&mut self, value: &Expr) {
+        match &unparen(value).kind {
+            ExprKind::TupleLiteral(items) | ExprKind::ListLiteral(items) => {
+                items.iter().for_each(|item| self.stored_parts(item));
+            }
+            ExprKind::Call { .. } | ExprKind::DictLiteral(_) | ExprKind::ListComp { .. } => {
+                self.facts.stored.push(value.clone());
+            }
+            _ => {}
+        }
+    }
+
+    /// The names of a `for`, `while let` or `match` pattern borrow. That
+    /// matters where a loop can bring the borrow back to an earlier statement.
+    fn borrow_pattern(&mut self, pattern: &Pattern, stmt: &Stmt) {
+        pattern_names(pattern, &mut self.facts.shadows);
+        if self.facts.in_loop(stmt.span.start.0) {
+            pattern_names(pattern, &mut self.facts.borrows);
+        }
+    }
+
+    fn elements<'e>(&mut self, literal: NodeId, items: impl Iterator<Item = &'e Expr>) {
+        for item in items {
+            if let ExprKind::Ident(name) = unparen(item).kind {
+                self.facts.elements.push((literal, item.id, name));
+            }
+        }
+    }
+
+    /// Whether a name bound to `value` has a reference of its own to the
+    /// tensor it gets.
+    fn owns(&self, value: &Expr) -> bool {
+        match &value.kind {
+            ExprKind::Paren(inner) => self.owns(inner),
+            ExprKind::IntLiteral(_)
+            | ExprKind::FloatLiteral(_)
+            | ExprKind::BoolLiteral(_)
+            | ExprKind::NoneLiteral
+            | ExprKind::BinaryOp { .. }
+            | ExprKind::UnaryOp { .. } => true,
+            ExprKind::Call { callee, .. } => match &callee.kind {
+                // A closure can return a tensor it captured.
+                ExprKind::Ident(function) => !self.facts.is_local(*function),
+                // An element read hands out what the container holds, and
+                // `.to()` may hand back the tensor it was called on.
+                ExprKind::MemberAccess { member, .. } => !matches!(
+                    (self.resolve)(*member).as_str(),
+                    "get" | "pop" | "first" | "last" | "remove" | "to"
+                ),
+                _ => false,
+            },
+            ExprKind::IfExpr { then_expr, else_expr, .. } => {
+                self.owns(then_expr) && self.owns(else_expr)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Every name read in an expression.
+struct Names(HashSet<Symbol>);
+
+impl Visitor for Names {
+    fn visit_expr(&mut self, expr: &Expr) {
+        if let ExprKind::Ident(name) = expr.kind {
+            self.0.insert(name);
+        }
+        walk_expr(self, expr);
+    }
 }
 
 impl Visitor for Collect<'_> {
@@ -290,14 +655,53 @@ impl Visitor for Collect<'_> {
             {
                 return;
             }
-            StmtKind::VarDecl { pattern, value: Some(value), .. } => {
-                if let PatternKind::Ident(name) = pattern.kind {
-                    self.facts.bound.entry(name).or_default().push(value.clone());
-                    self.facts.lets.push((name, value.clone(), stmt.span.start.0));
+            StmtKind::VarDecl { pattern, value: Some(value), .. } => match &pattern.kind {
+                PatternKind::Ident(name) => {
+                    // A name bound to what another holds is flagged by codegen
+                    // for the statements after it; only a loop runs an earlier
+                    // one again.
+                    let place = matches!(
+                        unparen(value).kind,
+                        ExprKind::Ident(_)
+                            | ExprKind::Subscript { .. }
+                            | ExprKind::MemberAccess { .. }
+                    );
+                    if !self.owns(value) && (!place || self.facts.in_loop(stmt.span.start.0)) {
+                        self.facts.borrows.insert(*name);
+                    }
+                    self.declare(*name, stmt);
+                    self.facts.patterns.push((*name, pattern.id));
+                    self.facts.bound.entry(*name).or_default().push(value.clone());
+                    self.facts.lets.push((*name, value.clone(), stmt.span.start.0));
+                }
+                PatternKind::Tuple(items) | PatternKind::List(items) => {
+                    self.declare_pattern(pattern, stmt);
+                    self.facts
+                        .destructures
+                        .push((items.clone(), value.clone(), stmt.span.start.0));
+                    self.stored_parts(value);
+                }
+                _ => {}
+            },
+            StmtKind::GradBlock(grad) => {
+                if let Some(outputs) = &grad.outputs {
+                    self.declare_pattern(outputs, stmt);
                 }
             }
             StmtKind::Assign { target, value, .. } => {
                 if let ExprKind::Ident(name) = target.kind {
+                    // An assigned tensor gets a reference, a name's or a
+                    // field's too; what else may hand out a borrow is read
+                    // from its shape, as for a `let`.
+                    let borrowed = match unparen(value).kind {
+                        ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => false,
+                        ExprKind::Subscript { .. } => self.facts.in_loop(stmt.span.start.0),
+                        _ => !self.owns(value),
+                    };
+                    if borrowed {
+                        self.facts.borrows.insert(name);
+                    }
+                    self.facts.declared.insert(name);
                     self.facts.bound.entry(name).or_default().push(value.clone());
                     self.facts
                         .reassigned
@@ -311,8 +715,17 @@ impl Visitor for Collect<'_> {
                 self.facts.stored.push(value.clone());
             }
             StmtKind::Return(Some(value)) => self.facts.returned.push(value.clone()),
-            StmtKind::For { .. } | StmtKind::While { .. } | StmtKind::WhileLet { .. } => {
+            StmtKind::For { pattern, .. } | StmtKind::WhileLet { pattern, .. } => {
+                self.borrow_pattern(pattern, stmt);
                 self.facts.loops.push((stmt.span.start.0, stmt.span.end.0));
+            }
+            // A training step and its callbacks run once a batch: a loop
+            // like any other.
+            StmtKind::While { .. } | StmtKind::TrainBlock(_) | StmtKind::DistillBlock(_) => {
+                self.facts.loops.push((stmt.span.start.0, stmt.span.end.0));
+            }
+            StmtKind::Match { arms, .. } => {
+                arms.iter().for_each(|arm| self.borrow_pattern(&arm.pattern, stmt));
             }
             _ => {}
         }
@@ -324,6 +737,16 @@ impl Visitor for Collect<'_> {
             ExprKind::Ident(name) => {
                 let last = self.facts.last_read.entry(*name).or_insert(0);
                 *last = (*last).max(expr.span.start.0);
+                *self.facts.reads.entry(*name).or_insert(0) += 1;
+            }
+            ExprKind::Lambda { params, body } => {
+                let mut names = Names(HashSet::new());
+                names.visit_expr(body);
+                for param in params {
+                    names.0.remove(&param.name);
+                }
+                self.facts.captured.extend(names.0);
+                self.facts.shadows.extend(params.iter().map(|param| param.name));
             }
             ExprKind::Call { callee, args } => {
                 let args: Vec<Expr> = args.iter().map(|a| a.value.clone()).collect();
@@ -334,6 +757,10 @@ impl Visitor for Collect<'_> {
                 } else {
                     self.facts.calls.push((callee.as_ref().clone(), args));
                 }
+            }
+            ExprKind::ListLiteral(items) => self.elements(expr.id, items.iter()),
+            ExprKind::DictLiteral(pairs) => {
+                self.elements(expr.id, pairs.iter().map(|(_, value)| value));
             }
             // `x |> f(y)` is `f(x, y)`. (The `f(y)` inside is visited as a
             // call too; storing functions rarely sit in a pipe.)

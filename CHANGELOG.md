@@ -2238,6 +2238,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Codebase audit (2026-12-25): names bound by grad and destructuring. -->
+- **Loops that use `grad` or take tuples apart no longer grow without bound.**
+  - The loss, the gradient and destructured tensors are released when their names are bound again, with tape AD and `--source-ad`. A 100-step `grad` loop went from 44 to 9 MB; a destructuring loop from 159 to 9 MB.
+  - This also fixes crashes when taking apart a list or a held tuple (also inside a `train` step) or matching on a temporary tensor, several use-after-free cases, and `grad` inside an `if` block now compiles.
+  - Tensors taken out of a tuple whose origin the compiler cannot see (a closure's result, a function that returns its argument) are now kept, where some were released and could still be in use. A function that does this on every call grows with each call.
+
 <!-- Codebase audit (2026-12-24): names bound to a field's tensor. -->
 - **`let t = b.t` keeps its tensor, and leaves the field its own.**
   - In a function, a `let` that read a struct's tensor field freed the field's tensor on return. The next read of the field stopped the program with `invalid tensor handle`.

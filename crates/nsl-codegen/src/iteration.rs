@@ -272,6 +272,7 @@ impl Compiler<'_> {
             builder.def_var(var, row);
             state.variables.insert(name, (var, cl_types::I64));
         }
+        state.borrowed_destructured.remove(&name);
         state.variable_types.insert(name, it.elem.clone());
         state.non_owning_symbols.remove(&name);
         state.dataloader_symbols.remove(&name);
@@ -355,7 +356,8 @@ impl Compiler<'_> {
     ///
     /// The list keeps its reference to a tensor element, so the bound name is
     /// a borrow: `variable_types`, which the end-of-scope sweep reads to find
-    /// tensors to free, is left as it was.
+    /// tensors to free, must not call it a tensor, whatever an earlier local
+    /// of the same name was.
     pub(crate) fn bind_iteration_element(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -371,12 +373,20 @@ impl Compiler<'_> {
                 let var = builder.declare_var(ty);
                 builder.def_var(var, element);
                 state.variables.insert(*sym, (var, ty));
+                self.mark_borrowed_binding(state, *sym, &it.elem);
                 Ok(())
             }
             PatternKind::Tuple(parts) | PatternKind::List(parts) => {
                 let saved = state.variable_types.clone();
                 self.compile_destructure_patterns(builder, state, parts, element, Some(&it.elem))?;
                 state.variable_types = saved;
+                let mut names = std::collections::HashSet::new();
+                self.collect_pattern_bound_symbols(pattern, &mut names);
+                for sym in names {
+                    // `it.elem` is the whole tuple's type: any part of it
+                    // may be a tensor.
+                    self.mark_borrowed_binding(state, sym, &Type::Unknown);
+                }
                 Ok(())
             }
             PatternKind::Wildcard => Ok(()),
