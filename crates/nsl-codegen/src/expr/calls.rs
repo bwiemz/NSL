@@ -13,13 +13,13 @@ use crate::context::FuncState;
 use crate::error::CodegenError;
 use crate::types::{is_float_type, is_int_type, nsl_type_to_cl, pointer_type};
 
-/// A function value being called: a plain function, or a closure with the
-/// values it captured.
+/// A function value being called (see [`crate::closure`]).
 pub(crate) struct Callee {
-    function: Value,
+    /// The value itself, which its code takes after the arguments.
+    value: Value,
+    code: Value,
     params: Vec<Type>,
     ret: Type,
-    captured: Vec<Value>,
 }
 
 fn tensor_unary_runtime_alias(func_name: &str, arity: usize) -> Option<&'static str> {
@@ -3714,6 +3714,8 @@ impl Compiler<'_> {
         args: &[nsl_ast::expr::Arg],
     ) -> Result<Value, CodegenError> {
         let mut arg_vals = Vec::new();
+        // Closures made for this call that the callee does not keep.
+        let mut closures = Vec::new();
         for (i, arg) in args.iter().enumerate() {
             self.refuse_loader_value(state, &arg.value, "passed to a function")?;
             // A fresh argument may only be released at statement end when
@@ -3723,16 +3725,23 @@ impl Compiler<'_> {
             // free becomes a use-after-free on the stored copy.
             // `param_is_captive` is false for every unknown callee, so an
             // un-analysed function keeps the historical blanket refusal.
-            let v = if self.escape.param_is_captive(func_name, i) {
+            let captive = self.escape.param_is_captive(func_name, i);
+            let v = if captive {
                 self.compile_nested_expr(builder, state, &arg.value)?
             } else {
                 self.compile_expr(builder, state, &arg.value)?
             };
+            if captive && self.expr_is_new_closure(state, &arg.value) {
+                closures.push(v);
+            }
             self.hold_if_kept(builder, state, func_name, i, &arg.value, v);
             arg_vals.push(v);
         }
         let result = self.compile_call_by_name(builder, func_name, &arg_vals)?;
         self.register_ffi_result_ownership(builder, state, func_name, result, &arg_vals);
+        for closure in closures {
+            self.release_closure(builder, closure)?;
+        }
         Ok(result)
     }
 
@@ -3764,25 +3773,11 @@ impl Compiler<'_> {
                 self.node_type(callee.id)
             )));
         };
-        let pointer = self.compile_expr(builder, state, callee)?;
-        let captures = match callee.kind {
-            ExprKind::Ident(sym) => state.closure_info.get(&sym).copied(),
-            // A lambda written in place says what it captured.
-            _ => self.registry.last_lambda_capture_count.take(),
-        };
-        let Some(captures) = captures else {
-            return Ok(Callee { function: pointer, params, ret: *ret, captured: Vec::new() });
-        };
-        // A closure is `{ function, number of captures, captured slots... }`.
-        let mut load = |offset: i32| {
-            builder.ins().load(cl_types::I64, MemFlagsData::trusted(), pointer, offset)
-        };
-        Ok(Callee {
-            function: load(0),
-            params,
-            ret: *ret,
-            captured: (0..captures).map(|i| load(16 + i as i32 * 8)).collect(),
-        })
+        let value = self.compile_expr(builder, state, callee)?;
+        let code = builder
+            .ins()
+            .load(cl_types::I64, MemFlagsData::trusted(), value, crate::closure::CODE);
+        Ok(Callee { value, code, params, ret: *ret })
     }
 
     pub(crate) fn call_callee(
@@ -3793,22 +3788,20 @@ impl Compiler<'_> {
     ) -> Value {
         let mut sig = self.module.make_signature();
         sig.call_conv = self.call_conv;
-        let mut values = Vec::with_capacity(args.len() + callee.captured.len());
+        let mut values = Vec::with_capacity(args.len() + 1);
         for (param, &arg) in callee.params.iter().zip(args) {
             let ty = nsl_type_to_cl(param);
             sig.params.push(AbiParam::new(ty));
             values.push(self.widen_arg(builder, arg, ty));
         }
-        for &slot in &callee.captured {
-            sig.params.push(AbiParam::new(cl_types::I64));
-            values.push(slot);
-        }
+        sig.params.push(AbiParam::new(pointer_type()));
+        values.push(callee.value);
         let is_void = matches!(callee.ret, Type::Void);
         if !is_void {
             sig.returns.push(AbiParam::new(nsl_type_to_cl(&callee.ret)));
         }
         let sig = builder.import_signature(sig);
-        let call = builder.ins().call_indirect(sig, callee.function, &values);
+        let call = builder.ins().call_indirect(sig, callee.code, &values);
         if is_void {
             builder.ins().iconst(cl_types::I64, 0)
         } else {
@@ -3823,19 +3816,46 @@ impl Compiler<'_> {
         callee: &Expr,
         args: &[nsl_ast::expr::Arg],
     ) -> Result<Value, CodegenError> {
-        let callee = self.compile_callee(builder, state, callee)?;
-        if args.len() != callee.params.len() {
-            return Err(CodegenError::new(format!(
-                "this function takes {} arguments, not {}",
-                callee.params.len(),
-                args.len()
-            )));
-        }
+        let function = self.compile_callee(builder, state, callee)?;
         let mut values = Vec::with_capacity(args.len());
         for arg in args {
             values.push(self.compile_expr(builder, state, &arg.value)?);
         }
-        Ok(self.call_callee(builder, &callee, &values))
+        self.finish_indirect_call(builder, state, callee, &function, &values)
+    }
+
+    /// The call itself, once the callee and the arguments have values.
+    pub(crate) fn finish_indirect_call(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        callee: &Expr,
+        function: &Callee,
+        args: &[Value],
+    ) -> Result<Value, CodegenError> {
+        if args.len() != function.params.len() {
+            return Err(CodegenError::new(format!(
+                "this function takes {} arguments, not {}",
+                function.params.len(),
+                args.len()
+            )));
+        }
+        let result = self.call_callee(builder, function, args);
+        self.registry.indirect_callees.insert(callee.id);
+        // A closure made to be called once, as in `make(k)(x)`.
+        if self.expr_is_new_closure(state, callee) {
+            self.release_closure(builder, function.value)?;
+        }
+        Ok(result)
+    }
+
+    /// Whether calling `callee` goes through a function value in a local,
+    /// whatever else its name may mean.
+    pub(crate) fn is_local_function_value(&self, state: &FuncState, callee: &Expr) -> bool {
+        matches!(&callee.kind, ExprKind::Ident(sym)
+            if state.live_fn_bindings.contains_key(sym)
+                && state.variables.contains_key(sym)
+                && matches!(self.node_type(callee.id), Type::Function { .. }))
     }
 
     /// `map(f, xs)` and `filter(f, xs)`.
@@ -3849,6 +3869,8 @@ impl Compiler<'_> {
         let [function, list] = args else {
             return Err(CodegenError::new(format!("{func_name}() takes exactly 2 arguments")));
         };
+        // A lambda written in the call is released when the loop is done.
+        let temporary = self.expr_is_new_closure(state, &function.value);
         let function = self.compile_callee(builder, state, &function.value)?;
         let it = self.begin_iteration(builder, state, &list.value)?;
         let result = self.compile_call_by_name(builder, "nsl_list_new", &[])?;
@@ -3858,6 +3880,10 @@ impl Compiler<'_> {
                 returned
             } else {
                 let holds = this.truth(builder, state, returned, &function.ret)?;
+                // A tensor a predicate returns is its caller's to free.
+                if function.ret.is_tensor() {
+                    this.compile_call_by_name(builder, "nsl_tensor_free", &[returned])?;
+                }
                 let accepted = builder.create_block();
                 builder.ins().brif(holds, accepted, &[], next, &[]);
                 builder.switch_to_block(accepted);
@@ -3869,6 +3895,9 @@ impl Compiler<'_> {
             this.compile_call_by_name(builder, "nsl_list_push", &[result, slot])?;
             Ok(())
         })?;
+        if temporary {
+            self.release_closure(builder, function.value)?;
+        }
         Ok(result)
     }
 

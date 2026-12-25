@@ -428,11 +428,11 @@ impl Compiler<'_> {
                     }
                     // Check if it's an enum variant
                     if let Some(tag) = self.lookup_enum_variant_tag(&name) {
+                        self.refuse_variant_constructor_value(expr, &name)?;
                         Ok(builder.ins().iconst(cl_types::I64, tag))
                     } else if let Some(&(func_id, _)) = self.registry.functions.get(&name) {
                         // A function used as a value: `map(f, xs)`.
-                        let func = self.module.declare_func_in_func(func_id, builder.func);
-                        Ok(builder.ins().func_addr(crate::types::pointer_type(), func))
+                        self.function_reference(builder, expr, func_id)
                     } else if self.types.module_bindings.contains(sym) {
                         Err(CodegenError::new(format!(
                             "'{name}' is bound at the module's top level, which a function or a \
@@ -497,6 +497,11 @@ impl Compiler<'_> {
             ExprKind::Pipe { left, right } => {
                 let left_val = self.compile_expr(builder, state, left)?;
                 match &right.kind {
+                    // `x |> f` where `f` holds a function.
+                    ExprKind::Ident(_) if self.is_local_function_value(state, right) => {
+                        let function = self.compile_callee(builder, state, right)?;
+                        self.finish_indirect_call(builder, state, right, &function, &[left_val])
+                    }
                     ExprKind::Ident(_) => {
                         let func_name = self.expr_as_func_name(right);
                         if let Some(name) = func_name {
@@ -742,16 +747,52 @@ impl Compiler<'_> {
         if self.expr_result_is_owned_temporary(expr) {
             return true;
         }
-        if let ExprKind::Call { callee, .. } = &expr.kind
-            && let ExprKind::Ident(sym) = &callee.kind
-        {
-            let name = self.resolve_sym(*sym);
-            // `m(x)` on a model instance is a call of its compiled `forward`.
-            return self.registry.functions.contains_key(name)
-                || (matches!(self.node_type(callee.id), Type::Model { .. })
-                    && self.node_type(expr.id).is_tensor());
+        if let ExprKind::Call { callee, .. } = &expr.kind {
+            // Every function value's code returns as a compiled function does.
+            if self.registry.indirect_callees.contains(&callee.id) {
+                return true;
+            }
+            if let ExprKind::Ident(sym) = &callee.kind {
+                let name = self.resolve_sym(*sym);
+                // `m(x)` on a model instance is a call of its compiled `forward`.
+                return self.registry.functions.contains_key(name)
+                    || (matches!(self.node_type(callee.id), Type::Model { .. })
+                        && self.node_type(expr.id).is_tensor());
+            }
         }
         false
+    }
+
+    /// The value of a registered function named by `expr`.
+    pub(crate) fn function_reference(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        expr: &Expr,
+        func_id: cranelift_module::FuncId,
+    ) -> Result<Value, CodegenError> {
+        let ty = self.node_type(expr.id);
+        if matches!(ty, Type::Function { .. }) || ty.is_indeterminate() {
+            return self.named_function_value(builder, func_id);
+        }
+        // A struct or model constructor named as something that is not a
+        // function: it cannot be called, so it is left as an address.
+        let func = self.module.declare_func_in_func(func_id, builder.func);
+        Ok(builder.ins().func_addr(crate::types::pointer_type(), func))
+    }
+
+    /// A variant that carries values has no function behind it: its tag used
+    /// as one would be called, or counted, as an address.
+    pub(crate) fn refuse_variant_constructor_value(
+        &self,
+        expr: &Expr,
+        name: &str,
+    ) -> Result<(), CodegenError> {
+        if matches!(self.node_type(expr.id), Type::Function { .. }) {
+            return Err(CodegenError::new(format!(
+                "enum variant '{name}' carries values, which compiled programs do not support yet"
+            )));
+        }
+        Ok(())
     }
 
     /// Mirror of the dispatcher's precedence for an indeterminate-typed

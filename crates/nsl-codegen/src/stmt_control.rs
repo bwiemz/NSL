@@ -458,6 +458,7 @@ impl Compiler<'_> {
             let var = builder.declare_var(ty);
             builder.def_var(var, val);
             state.variables.insert(sym, (var, ty));
+            state.pattern_bound_symbols.insert(sym);
         }
 
         let context = LoopContext { continue_block: header_block, exit_block, batch_var: None };
@@ -878,6 +879,7 @@ impl Compiler<'_> {
                 let var = builder.declare_var(ty);
                 builder.def_var(var, subject_val);
                 state.variables.insert(*name, (var, ty));
+                state.pattern_bound_symbols.insert(*name);
             }
             if let (Some(guard), Some(next)) = (&arm.guard, next_block) {
                 let holds = self.compile_condition(builder, state, guard)?;

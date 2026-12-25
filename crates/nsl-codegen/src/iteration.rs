@@ -275,7 +275,6 @@ impl Compiler<'_> {
         state.variable_types.insert(name, it.elem.clone());
         state.non_owning_symbols.remove(&name);
         state.dataloader_symbols.remove(&name);
-        state.set_closure_info(name, None);
     }
 
     /// Emit a loop running `body` once per element. `body` gets the element
@@ -371,6 +370,7 @@ impl Compiler<'_> {
                 let var = builder.declare_var(ty);
                 builder.def_var(var, element);
                 state.variables.insert(*sym, (var, ty));
+                state.pattern_bound_symbols.insert(*sym);
                 Ok(())
             }
             PatternKind::Tuple(parts) | PatternKind::List(parts) => {

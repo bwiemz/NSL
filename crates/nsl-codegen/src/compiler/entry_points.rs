@@ -952,6 +952,9 @@ pub fn compile_module_with_imports_best_effort_plans(
         // so source-AD's inline expansion sees the fused FFI call.
         crate::wrga_prescan::rewrite_model_method_bodies_with_adapter_sites(&mut compiler);
         compiler.compile_flash_attention_kernels(&ast.stmts)?;
+        // Library modules only: a step copied into the program itself is
+        // compiled as written.
+        compiler.native_step = compiler.native_step_kernel(&ast.stmts);
         compiler.compile_user_functions(&ast.stmts)?;
         compiler.compile_batched_functions(&vmap_results)?;
         compiler.compile_pending_lambdas()?;

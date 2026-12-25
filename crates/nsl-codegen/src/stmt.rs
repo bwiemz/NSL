@@ -268,10 +268,6 @@ impl Compiler<'_> {
             return Ok(());
         }
 
-        // Clear any stale lambda capture count from a previous statement
-        // (only VarDecl should consume this; if it leaks past a statement boundary it's a bug)
-        self.registry.last_lambda_capture_count = None;
-
         // ELTLS v2a: dispatch-fresh membership is a PER-STATEMENT fact
         // (see TensorCleanupState::dispatch_fresh) — a value that survives
         // into the next statement is variable-bound, and SSA use_var can
@@ -429,21 +425,6 @@ impl Compiler<'_> {
                         self.free_tensor_temporaries(builder, state, Some(init_val));
                         // M38b: Free linear tensors consumed during this let-binding's RHS
                         self.free_linear_consumes(builder, state, Some(init_val));
-
-                        // If the value was a closure lambda, record capture count for indirect call dispatch
-                        if let Some(count) = self.registry.last_lambda_capture_count.take() {
-                            state.set_closure_info(sym, Some(count));
-                        } else {
-                            // A rebind to anything that is NOT a capturing
-                            // lambda must clear the stale entry, or the call
-                            // site reads the new bare function pointer as a
-                            // closure struct (probed: silent death). The
-                            // scoped setter records an undo entry so a
-                            // block-local rebind cannot outlive its scope
-                            // (review HIGH on cb1bd16f: a dead if-arm's
-                            // rebind deleted the outer closure's entry).
-                            state.set_closure_info(sym, None);
-                        }
                     }
                     PatternKind::Tuple(sub_patterns) | PatternKind::List(sub_patterns) => {
                         let tuple_val = if let Some(expr) = value {
@@ -588,11 +569,14 @@ impl Compiler<'_> {
                             | Type::Int64
                             | Type::Uint8
                     );
-                    if (ret_is_scalar || (val_is_ptr && ret_ty.is_tensor()))
-                        && !state.flags.in_dtype_method
-                        && !state.flags.in_tape_region
-                    {
-                        self.emit_return_local_sweep(builder, state);
+                    if !state.flags.in_dtype_method && !state.flags.in_tape_region {
+                        if ret_is_scalar || (val_is_ptr && ret_ty.is_tensor()) {
+                            self.emit_return_local_sweep(builder, state);
+                        } else if let Some(held) = self.tensors_held_by_lambda(state, e) {
+                            // The other tensor locals may still be reachable
+                            // through something the closure captured.
+                            self.emit_return_local_sweep_of(builder, state, Some(&held));
+                        }
                     }
                     self.free_owned(builder, state)?;
                     self.cleanup_active_loop_batches(builder, state);
@@ -709,12 +693,14 @@ impl Compiler<'_> {
                     .functions
                     .insert(base_name.clone(), (func_id, sig.clone()));
 
-                // Compile the nested function body. closure_info now lives
-                // on FuncState (per-function), so the nested body's own
-                // closure metadata cannot touch this function's — the
-                // earlier compiler-global map needed a snapshot here
-                // (review HIGH on 44c011c1).
+                // Compile the nested function body. While it compiles, the
+                // name is this function, not a top-level one that returns
+                // only new closures.
+                let was_new_closure_fn = self.registry.new_closure_fns.remove(&base_name);
                 self.compile_fn_def(fn_def)?;
+                if was_new_closure_fn {
+                    self.registry.new_closure_fns.insert(base_name.clone());
+                }
 
                 // Remove temp entry and restore any previous function with the same name
                 self.registry.functions.remove(&base_name);
@@ -722,13 +708,10 @@ impl Compiler<'_> {
                     self.registry.functions.insert(base_name, prev);
                 }
 
-                // Bind function name as a variable holding the function pointer
-                let func_ref = self.module.declare_func_in_func(func_id, builder.func);
-                let addr = builder
-                    .ins()
-                    .func_addr(crate::types::pointer_type(), func_ref);
+                // Bind the name as a variable holding the function value
+                let value = self.named_function_value(builder, func_id)?;
                 let var = builder.declare_var(cl_types::I64);
-                builder.def_var(var, addr);
+                builder.def_var(var, value);
                 state.variables.insert(fn_def.name, (var, cl_types::I64));
                 // Scoped liveness for the shadow-dispatch guard — the
                 // flat `variables` entry above never unbinds, but the
@@ -1234,11 +1217,22 @@ impl Compiler<'_> {
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
     ) {
+        self.emit_return_local_sweep_of(builder, state, None);
+    }
+
+    /// The sweep, over `only` those names when given.
+    fn emit_return_local_sweep_of(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        only: Option<&std::collections::HashSet<nsl_ast::Symbol>>,
+    ) {
         // Name order: this sweep is a call per variable, and its order
         // is the function's text (see `variables_in_name_order`).
         let locals: Vec<_> = self
             .variables_in_name_order(state)
             .into_iter()
+            .filter(|sym| only.is_none_or(|only| only.contains(sym)))
             .filter(|sym| !state.param_symbols.contains(sym))
             .filter(|sym| !state.non_owning_symbols.contains(sym))
             // Semantic-type filter: only tensor (or indeterminate) locals.
@@ -1278,6 +1272,7 @@ impl Compiler<'_> {
         let dict_locals: Vec<_> = self
             .variables_in_name_order(state)
             .into_iter()
+            .filter(|sym| only.is_none_or(|only| only.contains(sym)))
             .filter(|sym| state.sweepable_dict_locals.contains(sym))
             .filter(|sym| !state.param_symbols.contains(sym))
             .filter_map(|sym| {

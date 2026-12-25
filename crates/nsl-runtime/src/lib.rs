@@ -74,6 +74,7 @@ pub mod io;
 pub mod dict;
 pub mod range;
 pub mod hof;
+pub mod closure;
 pub mod value;
 pub mod math;
 pub mod assert;
@@ -183,6 +184,8 @@ pub mod fase_bc;
 pub mod fase_step;
 pub mod accum_fresh;
 pub mod optim_groups;
+/// Native CPU kernels for the stdlib's Adam, AdamW and SGD steps.
+pub mod optim_step;
 pub mod muon;
 pub mod muon_batch;
 /// The CUDA engine's entry point at the crate root, so `nsl_muon_step_batch`

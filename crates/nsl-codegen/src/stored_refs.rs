@@ -354,6 +354,18 @@ impl Visitor for Collect<'_> {
     }
 }
 
+/// The names an expression mentions.
+struct Names(Vec<Expr>);
+
+impl Visitor for Names {
+    fn visit_expr(&mut self, expr: &Expr) {
+        if matches!(expr.kind, ExprKind::Ident(_)) {
+            self.0.push(expr.clone());
+        }
+        walk_expr(self, expr);
+    }
+}
+
 fn is_store_method(name: &str) -> bool {
     matches!(name, "append" | "push" | "insert")
 }
@@ -418,6 +430,16 @@ impl Walk<'_> {
                 }
             }
             ExprKind::ListComp { element, .. } => self.hold(element, marks),
+            // A closure may outlive this body, and with it the containers it
+            // captured or builds.
+            ExprKind::Lambda { body, .. } => {
+                self.value(body, marks);
+                let mut names = Names(Vec::new());
+                names.visit_expr(body);
+                for name in &names.0 {
+                    self.value(name, marks);
+                }
+            }
             ExprKind::Paren(inner) => self.value(inner, marks),
             ExprKind::IfExpr { then_expr, else_expr, .. } => {
                 self.value(then_expr, marks);
