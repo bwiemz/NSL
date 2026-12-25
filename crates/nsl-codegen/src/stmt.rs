@@ -3230,6 +3230,94 @@ impl Compiler<'_> {
         }
     }
 
+    /// Start extracting a grad block (`step_param` is `None`) or a train
+    /// step: every variable in scope becomes an input leaf typed by what it
+    /// holds, and the extractor learns what it must refuse
+    /// (`source_ad/block.rs`). A train step's leaves carry their tensor rank.
+    pub(crate) fn begin_source_ad_block(
+        &self,
+        extractor: &mut crate::source_ad::WengertExtractor<'_>,
+        state: &FuncState,
+        step_param: Option<nsl_ast::Symbol>,
+    ) {
+        extractor.begin_block(step_param);
+        extractor.set_module_consts(self.types.module_consts.clone());
+        extractor.set_field_leaves(self.source_ad_field_leaves());
+        for sym in self.variables_in_name_order(state) {
+            let rank = step_param
+                .and_then(|_| state.variable_types.get(&sym))
+                .and_then(resolvable_tensor_rank);
+            extractor.register_outer(sym, rank, self.source_ad_leaf_kind(state, sym));
+        }
+    }
+
+    /// What the variable `sym` holds, from its machine type and its declared
+    /// or inferred one.
+    fn source_ad_leaf_kind(&self, state: &FuncState, sym: nsl_ast::Symbol) -> crate::source_ad::LeafKind {
+        use crate::source_ad::LeafKind;
+        let machine = state.variables[&sym].1;
+        if machine == cl_types::F64 {
+            return LeafKind::Float;
+        }
+        if machine == cl_types::I8 {
+            return LeafKind::Opaque("a `bool`");
+        }
+        if machine != cl_types::I64 {
+            return LeafKind::Opaque("a number of a narrow type");
+        }
+        let mut ty = state.variable_types.get(&sym);
+        while let Some(Type::Borrow(inner)) = ty {
+            ty = Some(inner);
+        }
+        match ty {
+            Some(Type::Int | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::Int4 | Type::Uint8) => {
+                LeafKind::Int
+            }
+            Some(Type::List(element)) if matches!(**element, Type::Int | Type::Int32 | Type::Int64) => {
+                LeafKind::IntList
+            }
+            Some(Type::Dict(..)) => LeafKind::Dict,
+            Some(Type::Str) => LeafKind::Opaque("a `str`"),
+            Some(Type::List(_)) => LeafKind::Opaque("a list"),
+            Some(Type::Tuple(_)) => LeafKind::Opaque("a tuple"),
+            Some(Type::Function { .. }) => LeafKind::Opaque("a function"),
+            Some(Type::Struct { .. }) => LeafKind::Opaque("a struct"),
+            // Including a model: its fields are read by its name, and a
+            // function it is passed to is left to the tape by the inliner.
+            _ => LeafKind::Tensor,
+        }
+    }
+
+    /// What each field of each model and struct holds, for the leaf source
+    /// AD makes of it.
+    fn source_ad_field_leaves(
+        &self,
+    ) -> std::collections::HashMap<String, std::collections::HashMap<String, crate::source_ad::FieldLeaf>>
+    {
+        use crate::context::FieldKind;
+        use crate::source_ad::FieldLeaf;
+        self.types
+            .struct_layouts
+            .iter()
+            .map(|(name, layout)| {
+                let fields = layout
+                    .fields
+                    .iter()
+                    .map(|field| {
+                        let leaf = match field.kind {
+                            FieldKind::Tensor | FieldKind::Buffer | FieldKind::Nested => FieldLeaf::Tensor,
+                            FieldKind::Scalar if field.cl_type == cl_types::F64 => FieldLeaf::Float,
+                            FieldKind::Scalar if field.cl_type == cl_types::I64 => FieldLeaf::Int,
+                            FieldKind::Scalar => FieldLeaf::Opaque("a `bool` or a narrow number"),
+                        };
+                        (field.name.clone(), leaf)
+                    })
+                    .collect();
+                (name.clone(), fields)
+            })
+            .collect()
+    }
+
     /// The variables in scope, by name — the order for any walk over
     /// `state.variables` that emits as it goes.
     ///
@@ -3286,7 +3374,6 @@ impl Compiler<'_> {
         &self,
         extractor: &crate::source_ad::WengertExtractor<'_>,
         expr: &nsl_ast::expr::Expr,
-        allow_last_op_fallback: bool,
     ) -> Option<crate::wengert::VarId> {
         match &expr.kind {
             ExprKind::Ident(sym) => extractor.symbol_var_map().get(sym).copied(),
@@ -3302,7 +3389,6 @@ impl Compiler<'_> {
                         )
                     })
             }
-            _ if allow_last_op_fallback => extractor.wengert_list().ops.last().map(|op| op.result),
             _ => None,
         }
     }

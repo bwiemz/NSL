@@ -612,13 +612,15 @@ impl Compiler<'_> {
         let zero = builder.ins().iconst(cl_types::I64, 0);
         let elem_var = builder.declare_var(cl_types::I64);
         builder.def_var(elem_var, zero);
-        state
+        let shadowed_var = state
             .variables
             .insert(loop_var_sym, (elem_var, cl_types::I64));
 
-        // Register the loop variable's model type for method dispatch
+        // Register the loop variable's model type for method dispatch. Both
+        // bindings end with the loop: the name may be another model's, and
+        // `model_var_types` is one map for every function.
         let model_name = self.resolve_sym(element_model).to_string();
-        self.models.model_var_types.insert(loop_var_sym, model_name);
+        let shadowed_type = self.models.model_var_types.insert(loop_var_sym, model_name);
 
         // Counter variable
         let counter_var = builder.declare_var(cl_types::I64);
@@ -679,6 +681,13 @@ impl Compiler<'_> {
         builder.seal_block(exit_block);
         state.current_block = Some(exit_block);
         self.free_loop_lets(builder, state, &predecl_syms);
+        if let Some(outer) = shadowed_var {
+            state.variables.insert(loop_var_sym, outer);
+        }
+        match shadowed_type {
+            Some(name) => self.models.model_var_types.insert(loop_var_sym, name),
+            None => self.models.model_var_types.remove(&loop_var_sym),
+        };
         Ok(())
     }
 

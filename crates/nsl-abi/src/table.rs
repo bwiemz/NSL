@@ -687,6 +687,15 @@ macro_rules! for_each_runtime_fn {
             // a GPU-parameter train — the left-operand device-reconciliation rule
             // would otherwise silently drag the whole graph to the host.
             [training] nsl_train_input_device_guard(i64, i64) -> () = tensor::nsl_train_input_device_guard;
+            // Tied parameters under --source-ad with a deferred accumulation
+            // window: moves each repeat's gradient to the tensor's first slot
+            // (param_list, accum_list).
+            [training] nsl_train_fold_tied_grads(i64, i64) -> () = tensor::nsl_train_fold_tied_grads;
+            // A parameter the step reads under another name under --source-ad:
+            // its slot (tensor_ptr, param_list), and the refusal where no
+            // gradient can be added for it.
+            [training] nsl_train_param_slot(i64, i64) -> i64 = tensor::nsl_train_param_slot;
+            [training] nsl_train_param_alias_guard(i64, i64) -> () = tensor::nsl_train_param_alias_guard;
             // Checkpoint I/O (M14)
             [training] nsl_model_save(i64, i64, i64, i64) -> () = checkpoint::nsl_model_save;
             [training] nsl_model_load(i64, i64, i64) -> () = checkpoint::nsl_model_load;
@@ -1358,8 +1367,8 @@ mod tests {
     fn table_is_the_recorded_size() {
         // The count is pinned so a row dropped by a bad merge is noticed; move
         // it with a row that is deliberately added or removed.
-        // 608, the retain-if-sole row, the two closure reference rows and the two
-        // optimizer step rows.
-        assert_eq!(RUNTIME_ABI.len(), 613);
+        // 608, the retain-if-sole row, the two closure reference rows, the two
+        // optimizer step rows and the three aliased-parameter rows.
+        assert_eq!(RUNTIME_ABI.len(), 616);
     }
 }

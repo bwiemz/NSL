@@ -24,7 +24,6 @@ use nsl_semantic::types::Type;
 use crate::compiler::Compiler;
 use crate::stmt::ParamHookEntry;
 use crate::stmt::SURFACE_ACTIVATIONS;
-use crate::stmt::resolvable_tensor_rank;
 use crate::context::FuncState;
 use crate::error::CodegenError;
 use crate::stmt_train::csla_window::{
@@ -780,7 +779,8 @@ impl Compiler<'_> {
 
         // TrainPlan step 3 (roadmap A1): the setup handles above, as the one
         // value the late emitters take next to `&plan`.
-        let emit = EmitState {
+        let mut emit = EmitState {
+            source_ad_hook: fase_deferred && self.features.source_ad_enabled,
             param_list,
             num_params_val,
             mode_table_base,
@@ -980,7 +980,7 @@ impl Compiler<'_> {
         // adjoint lowering (accumulated into m_partial + freed immediately).
         // The downstream grads_list construction + accumulation loops are
         // skipped; grads_list is a null sentinel (i64 0).
-        let fase_hook_active = fase_deferred && self.features.source_ad_enabled;
+        let mut fase_hook_active = fase_deferred && self.features.source_ad_enabled;
 
         let mut csla_pending: Option<CslaPending> = None;
         let mut csla_loss_buffered = false;
@@ -1133,15 +1133,10 @@ impl Compiler<'_> {
             // preserves its pre-v10 conservative-fire behaviour on
             // unannotated `Tensor` params.  See
             // [`resolvable_tensor_rank`].
-            for sym in self.variables_in_name_order(state) {
-                let rank = state
-                    .variable_types
-                    .get(&sym)
-                    .and_then(resolvable_tensor_rank);
-                extractor.register_input_with_rank(sym, rank);
-            }
+            self.begin_source_ad_block(&mut extractor, state, Some(step_param_sym));
 
-            let extraction_ok = extractor.extract_stmts(&step_body.stmts);
+            let extraction_ok =
+                extractor.extract_stmts(&step_body.stmts) && extractor.validate_block();
 
             // Item 6: refuse a `@fused_lm_ce(enabled = true)` that fused
             // NOTHING.
@@ -1351,6 +1346,11 @@ impl Compiler<'_> {
                 }
                 // Source AD extraction failed — fall back to tape
                 nsl_log::nsl_log!(WARN, "nsl", "[nsl] source AD extraction failed, falling back to tape-based AD");
+                // The tape returns a gradient list: nothing was accumulated
+                // by a hook, so the loops below accumulate (and clip) it.
+                // Left set, they were skipped and a run under accumulation
+                // never changed a weight.
+                fase_hook_active = false;
 
                 // Undo training mode — tape path sets it itself
                 let false_val = builder.ins().iconst(cl_types::I8, 0);
@@ -1649,7 +1649,9 @@ impl Compiler<'_> {
                 // T7.1: thread CSHA backward claims into the generator so
                 // the reverse walk can route claimed ops through the fused
                 // backward dispatcher instead of per-op AD rules.
+                let mut csha_claimed = false;
                 if let Some(claims) = self.bus.take_csha_backward_claims() {
+                    csha_claimed = true;
                     generator.set_csha_claims(claims);
                 }
                 // Item 9: opt-in fused RMSNorm input-gradient lowering.
@@ -2246,6 +2248,18 @@ impl Compiler<'_> {
                         );
                     }
                 }
+                // A second backward, for a weight the step reads under another
+                // name, needs what the plain adjoint reads: nothing freed or
+                // moved during the forward, and no backward planned with it.
+                // Nor is it in the storage or slot plans made from this tape.
+                let alias_supported = ccr_plan.is_none()
+                    && !csla_active
+                    && !csha_claimed
+                    && self.lce_gif.is_none()
+                    && ws_fwd_plan.is_none()
+                    && !self.compile_options.memory.transient_arena
+                    && self.storage_out.is_empty()
+                    && self.mx_gemm.is_empty();
                 // A planned head's forward already wrote its weight gradient:
                 // the hook must name the same buffer for its parameter.
                 if let Some(g) = &self.lce_gif {
@@ -2457,6 +2471,19 @@ impl Compiler<'_> {
                         grad_vars,
                         loss_val,
                         loss_var_id,
+                        step_inputs: primal_facts.outer_tensor_inputs(),
+                        primal: &effective_primal,
+                        // Past every id of both tapes: the lowering looks
+                        // plans up by id.
+                        alias_first_var: effective_primal
+                            .ops
+                            .iter()
+                            .chain(adjoint.ops.iter())
+                            .map(|op| op.result + 1)
+                            .fold(start_var, u32::max),
+                        accum_list,
+                        accum_scale: fase_plan.recipe.accum_scale,
+                        alias_supported,
                         model_type_name: &model_type_name,
                         model_var_name: &model_var_name,
                         num_params_val,
@@ -2474,6 +2501,8 @@ impl Compiler<'_> {
             // this the tape path stranded one loss tensor per step.
             (grads, loss, true, std::collections::HashSet::new())
         };
+
+        emit.source_ad_hook = fase_hook_active;
 
         // 7e1b–7e1c. Per-step diagnostics: the debug gradient checksum, the
         // P0.3 grad-integrity scan and the health-monitor hooks.
@@ -2688,6 +2717,13 @@ impl Compiler<'_> {
                 should_step_var,
             },
         )?;
+
+        // A tied weight's gradient parts, each accumulated under its own
+        // name by the FASE hook, go to the one slot the tape would use. (The
+        // CSLA window updates layer by layer inside its backward, above.)
+        if fase_hook_active && !csla_active && let Some(accum) = accum_list {
+            self.compile_call_by_name(builder, "nsl_train_fold_tied_grads", &[param_list, accum])?;
+        }
 
         // ── 7e4–7g. Optimizer step ──────────────────────────────────────
         // Moved to `stmt_train/optimizer_step.rs` byte-for-byte (roadmap A1):

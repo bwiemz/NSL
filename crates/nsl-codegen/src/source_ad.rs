@@ -11,6 +11,9 @@ use crate::wengert::{
 };
 use std::collections::{HashMap, HashSet};
 
+mod block;
+pub use block::{FieldLeaf, LeafKind};
+
 // Cycle-10 §5.3 (Task 5): semantic-layer CheckpointPolicy. nsl-codegen
 // already depends on nsl-semantic via Cargo.toml; the loader (Task 6)
 // passes the per-function map collected by `EffectChecker` into
@@ -734,7 +737,14 @@ impl AdjointGenerator {
                 }
             }
 
-            let output_bar = self.get_or_create_adjoint(op.result);
+            // Ops are visited after every op that reads their result, so a
+            // result with no adjoint by now never gets one: the value is
+            // unused, or used only as a shape, a condition or an index. A
+            // rule applied to it anyway makes an adjoint nothing computes,
+            // which `accumulate_adjoint` then adds into a live gradient.
+            let Some(output_bar) = self.adjoint_of(op.result) else {
+                continue;
+            };
 
             // WRGA B.3 fused LoRA forward AD rule.
             //
@@ -3065,6 +3075,18 @@ pub struct WengertExtractor<'a> {
     /// `profiling::captures::size_hints_from_var_nodes` to resolve
     /// concrete typed shapes into byte sizes; never read by lowering.
     var_nodes: HashMap<VarId, nsl_ast::NodeId>,
+    /// The block being compiled, when the compiler said so (`begin_block`):
+    /// see `source_ad/block.rs` for what that refuses.
+    block: Option<block::BlockScope>,
+    /// The module's literal `const`s, for model methods.
+    module_consts: HashMap<nsl_ast::Symbol, crate::compiler::ModuleConst>,
+    /// What each model or struct field holds: `model type -> field -> kind`.
+    field_leaves: HashMap<String, HashMap<String, FieldLeaf>>,
+    /// The `dict_get` of each `(dict, key)` already read.
+    field_reads: HashMap<(VarId, String), VarId>,
+    /// Set by a `return` in the body being extracted: what follows it does
+    /// not run.
+    returned: bool,
 }
 
 /// Item 6: why a `cross_entropy` call under an active `@fused_lm_ce`
@@ -3477,6 +3499,18 @@ fn contains_return(stmts: &[nsl_ast::stmt::Stmt]) -> bool {
     })
 }
 
+/// Whether every statement of `block` binds or assigns one name.
+fn only_binds_names(block: &nsl_ast::stmt::Block) -> bool {
+    use nsl_ast::stmt::StmtKind;
+    block.stmts.iter().all(|stmt| match &stmt.kind {
+        StmtKind::VarDecl { pattern, value, .. } => {
+            value.is_some() && matches!(pattern.kind, nsl_ast::pattern::PatternKind::Ident(_))
+        }
+        StmtKind::Assign { target, .. } => matches!(target.kind, nsl_ast::expr::ExprKind::Ident(_)),
+        _ => false,
+    })
+}
+
 /// Whether every `return` of a function body is its last action: the body
 /// ends in a `return`, or in an if/else whose every arm does, and nothing
 /// before that returns. This is the shape the extraction's if/else merge
@@ -3556,6 +3590,11 @@ impl<'a> WengertExtractor<'a> {
             frozen_model_roots: HashSet::new(),
             frozen_input_vars: Vec::new(),
             var_nodes: HashMap::new(),
+            block: None,
+            module_consts: HashMap::new(),
+            field_leaves: HashMap::new(),
+            field_reads: HashMap::new(),
+            returned: false,
         }
     }
 
@@ -4839,6 +4878,9 @@ impl<'a> WengertExtractor<'a> {
                 );
                 return false;
             }
+            if self.returned {
+                break;
+            }
         }
         true
     }
@@ -4855,8 +4897,21 @@ impl<'a> WengertExtractor<'a> {
                 } else {
                     "?".to_string()
                 };
+                // A pattern's names would be left with the values they had.
+                if self.is_block()
+                    && !matches!(
+                        pattern.kind,
+                        nsl_ast::pattern::PatternKind::Ident(_)
+                            | nsl_ast::pattern::PatternKind::Wildcard
+                    )
+                {
+                    return self.refuse("it unpacks a value in a `let`".to_string());
+                }
                 if let Some(var) = self.extract_expr(val) {
                     if let nsl_ast::pattern::PatternKind::Ident(sym) = &pattern.kind {
+                        if !self.may_bind(*sym, true) {
+                            return false;
+                        }
                         self.symbol_to_var.insert(*sym, var);
                         let name = self.interner.resolve(sym.0).unwrap_or("?").to_string();
                         self.list.var_names.insert(var, name);
@@ -4873,8 +4928,12 @@ impl<'a> WengertExtractor<'a> {
             }
 
             StmtKind::Return(Some(expr)) => {
+                if self.is_block() && self.inline_frames.is_empty() {
+                    return self.refuse("it returns from inside the block".to_string());
+                }
                 if let Some(var) = self.extract_expr(expr) {
                     self.list.output = var;
+                    self.returned = self.is_block();
                     true
                 } else {
                     false
@@ -4943,6 +5002,9 @@ impl<'a> WengertExtractor<'a> {
                     let Some(var) = self.extract_expr(value) else {
                         return false;
                     };
+                    if !self.may_bind(*sym, false) {
+                        return false;
+                    }
                     self.symbol_to_var.insert(*sym, var);
                     return true;
                 };
@@ -4958,11 +5020,18 @@ impl<'a> WengertExtractor<'a> {
                         ));
                         return false;
                     }
+                    if self.is_block() {
+                        let name = self.interner.resolve(sym.0).unwrap_or("?").to_string();
+                        return self.refuse(format!("it updates `{name}`, which it has no value for"));
+                    }
                     return true;
                 };
                 let Some(rhs) = self.extract_expr(value) else {
                     return false;
                 };
+                if !self.may_bind(*sym, false) {
+                    return false;
+                }
                 let result = self.alloc_var();
                 self.push_op(WengertOp {
                     id: self.list.ops.len() as u32,
@@ -4976,8 +5045,20 @@ impl<'a> WengertExtractor<'a> {
                 true
             }
 
-            // Other statements pass through (decorated, etc.)
-            _ => true,
+            // A `let` without a value binds nothing.
+            StmtKind::VarDecl { value: None, .. } => true,
+
+            // Anything else (`match`, `while let`, `break`, a nested block or
+            // definition, a decorated statement) is not in the graph: the
+            // block may not be compiled as if it were not there.
+            _ => {
+                !self.is_block()
+                    || self.refuse(
+                        "it has a statement source AD does not extract (`match`, `while`, \
+                         `break`, `continue`, a decorator, or a nested block or definition)"
+                            .to_string(),
+                    )
+            }
         }
     }
 
@@ -5015,13 +5096,63 @@ impl<'a> WengertExtractor<'a> {
         result
     }
 
+    /// The `Param` or `Input` leaf registered under the compound name `name`.
+    fn leaf_named(&self, name: &str) -> Option<VarId> {
+        self.list
+            .var_names
+            .iter()
+            .filter(|(_, n)| n.as_str() == name)
+            .map(|(&var, _)| var)
+            .filter(|&var| {
+                self.list.ops.iter().any(|op| {
+                    op.result == var && matches!(op.op, PrimalOp::Param(_) | PrimalOp::Input(_))
+                })
+            })
+            .min()
+    }
+
+    /// `object.field` read out of the value `object`, a dict at run time.
+    fn extract_key_read(
+        &mut self,
+        object: &nsl_ast::expr::Expr,
+        expr: &nsl_ast::expr::Expr,
+        field: &str,
+        compound: Option<String>,
+    ) -> Option<VarId> {
+        if !self.may_read_key(object, expr, field) {
+            return None;
+        }
+        let dict = self.extract_expr(object)?;
+        let key = (dict, field.to_string());
+        if let Some(&var) = self.field_reads.get(&key) {
+            return Some(var);
+        }
+        let result = self.alloc_var();
+        if let Some(compound) = compound {
+            self.list.var_names.insert(result, compound);
+        }
+        self.push_op(WengertOp {
+            id: self.list.ops.len() as u32,
+            result,
+            op: PrimalOp::Passthrough(format!("dict_get:{field}")),
+            inputs: vec![dict],
+            saved_for_backward: false,
+            checkpointed: false,
+        });
+        self.field_reads.insert(key, result);
+        Some(result)
+    }
+
     /// Core expression extraction (formerly `extract_expr`; the attribution
     /// wrapper above now owns that name). Returns None on dynamic control
     /// flow.
     fn extract_expr_inner(&mut self, expr: &nsl_ast::expr::Expr) -> Option<VarId> {
         match &expr.kind {
             ExprKind::Ident(sym) => {
-                let found = self.symbol_to_var.get(sym).copied();
+                if let Some(var) = self.symbol_to_var.get(sym).copied() {
+                    return self.read_binding(*sym, var);
+                }
+                let found = self.module_const(*sym);
                 if found.is_none() {
                     let name = self.interner.resolve(sym.0).unwrap_or("?").to_string();
                     self.note_inline_decline(format!(
@@ -5048,7 +5179,9 @@ impl<'a> WengertExtractor<'a> {
                 );
                 let op = match member_name.as_str() {
                     "shape" | "ndim" => PrimalOp::Passthrough(member_name.clone()),
-                    _ if is_dict => PrimalOp::Passthrough(format!("dict_get:{member_name}")),
+                    _ if is_dict && self.may_read_key(object, expr, &member_name) => {
+                        PrimalOp::Passthrough(format!("dict_get:{member_name}"))
+                    }
                     _ => {
                         self.note_inline_decline(format!(
                             "it reads the field `.{member_name}` of a value whose type source \
@@ -5114,13 +5247,7 @@ impl<'a> WengertExtractor<'a> {
                 // Resolve the object prefix to a string
                 let obj_prefix = match &object.kind {
                     ExprKind::SelfRef => self.self_context.clone(),
-                    ExprKind::Ident(obj_sym) => self
-                        .symbol_name_overrides
-                        .get(obj_sym)
-                        .cloned()
-                        .or_else(|| {
-                            Some(self.interner.resolve(obj_sym.0).unwrap_or("?").to_string())
-                        }),
+                    ExprKind::Ident(obj_sym) => self.model_prefix(*obj_sym),
                     // Nested member access: self.attn.w_q -> resolve recursively
                     ExprKind::MemberAccess { .. } => {
                         // Try to extract the inner object as a compound name
@@ -5142,18 +5269,17 @@ impl<'a> WengertExtractor<'a> {
 
                 // shape/ndim already handled by early check above
 
-                if let Some(prefix) = obj_prefix {
+                let Some(prefix) = obj_prefix else {
+                    // A value this scope holds under its own name.
+                    if self.is_block() && matches!(object.kind, ExprKind::Ident(_)) {
+                        return self.extract_key_read(object, expr, &member_name_owned, None);
+                    }
+                    return None; // Can't resolve object prefix
+                };
+                {
                     // Reuse the synth-aware member_name resolved above.
                     let field_name = member_name_owned.clone();
                     let compound = format!("{}.{}", prefix, field_name);
-
-                    // Check if we already have this compound name registered
-                    // (search by name in var_names to handle cross-iteration reuse)
-                    for (vid, name) in &self.list.var_names {
-                        if name == &compound {
-                            return Some(*vid);
-                        }
-                    }
 
                     // Determine if this is a model parameter (prefix is a known model context)
                     // or a data access (e.g., batch.input_ids). Only model params get gradients.
@@ -5186,9 +5312,10 @@ impl<'a> WengertExtractor<'a> {
                         .cloned();
                     let is_model_param = parent_model.is_some() && nested_field_type.is_none();
 
-                    let var = self.alloc_var();
-                    self.symbol_to_var.insert(*member, var);
-                    self.list.var_names.insert(var, compound.clone());
+                    // One leaf per weight, however often it is read.
+                    if is_model_param && let Some(var) = self.leaf_named(&compound) {
+                        return Some(var);
+                    }
 
                     // G6.1.2 — when the field is a SINGULAR nested model
                     // (not a `[Model; N]` array), register the compound as
@@ -5220,6 +5347,11 @@ impl<'a> WengertExtractor<'a> {
                     }
 
                     if is_model_param {
+                        let leaf_type = self
+                            .field_leaf_type(parent_model.as_deref(), &field_name, expr)
+                            .ok()?;
+                        let var = self.alloc_var();
+                        self.list.var_names.insert(var, compound.clone());
                         // CFTP v10 (item 5): populate `known_ranks` when
                         // the enclosing model recorded a declared rank
                         // for this field (via `collection.rs`).  Without
@@ -5284,23 +5416,16 @@ impl<'a> WengertExtractor<'a> {
                                 checkpointed: false,
                             });
                         }
+                        if let Some(leaf_type) = leaf_type {
+                            self.list.var_types.insert(var, leaf_type);
+                        }
+                        Some(var)
                     } else {
                         // Data access (e.g., batch.input_ids) — emit a dict_get op
                         // that depends on the object value, not a disconnected leaf.
                         // This preserves the computation edge: batch -> dict_get -> tensor.
-                        let obj_var = self.extract_expr(object)?;
-                        self.push_op(WengertOp {
-                            id: self.list.ops.len() as u32,
-                            result: var,
-                            op: PrimalOp::Passthrough(format!("dict_get:{}", field_name)),
-                            inputs: vec![obj_var],
-                            saved_for_backward: false,
-                            checkpointed: false,
-                        });
+                        self.extract_key_read(object, expr, &field_name, Some(compound))
                     }
-                    Some(var)
-                } else {
-                    None // Can't resolve object prefix
                 }
             }
 
@@ -5349,6 +5474,14 @@ impl<'a> WengertExtractor<'a> {
             // `self_context` + `context_to_model_type` just as `ExprKind::MemberAccess`
             // with `SelfRef` would.
             ExprKind::Pipe { left, right } => {
+                // Otherwise `x |> f` calls `f`, which this graph does not.
+                if self.is_block() && !self.pipes_into_weight(right) {
+                    self.refuse(
+                        "it has a `|>` that is not a product with one of the model's weights"
+                            .to_string(),
+                    );
+                    return None;
+                }
                 let left_var = self.extract_expr(left)?;
 
                 // Try to resolve the RHS.  For a bare Ident we first attempt the
@@ -5376,7 +5509,6 @@ impl<'a> WengertExtractor<'a> {
                                     // Register as a Param leaf (or a frozen
                                     // Input leaf for CPKD teacher fields).
                                     let var = self.alloc_var();
-                                    self.symbol_to_var.insert(*sym, var);
                                     self.list.var_names.insert(var, compound.clone());
                                     // CFTP v10 (item 5): mirror the
                                     // MemberAccess-site rank plumbing so
@@ -5484,6 +5616,25 @@ impl<'a> WengertExtractor<'a> {
                 Some(result)
             }
 
+            ExprKind::UnaryOp { op: AstUnaryOp::Neg, operand }
+                if self.is_block() && matches!(operand.kind, ExprKind::IntLiteral(_)) =>
+            {
+                let ExprKind::IntLiteral(v) = operand.kind else {
+                    return None;
+                };
+                let result = self.alloc_var();
+                self.push_op(WengertOp {
+                    id: self.list.ops.len() as u32,
+                    result,
+                    op: PrimalOp::Constant(-v as f64),
+                    inputs: vec![],
+                    saved_for_backward: false,
+                    checkpointed: false,
+                });
+                self.list.var_types.insert(result, WengertType::Integer);
+                Some(result)
+            }
+
             ExprKind::UnaryOp { op, operand } => {
                 let input = self.extract_expr(operand)?;
                 let result = self.alloc_var();
@@ -5514,7 +5665,11 @@ impl<'a> WengertExtractor<'a> {
 
                     // Case 1: obj.method(args) where obj is an Ident (e.g., m.forward_train(...))
                     if let ExprKind::Ident(obj_sym) = &object.kind {
-                        let obj_type = self.model_instance_types.get(obj_sym).cloned();
+                        let obj_type = self
+                            .model_instance_types
+                            .get(obj_sym)
+                            .filter(|_| self.model_prefix(*obj_sym).is_some())
+                            .cloned();
                         if let Some(model_type) = obj_type {
                             let fn_def = self
                                 .model_method_bodies
@@ -5546,11 +5701,7 @@ impl<'a> WengertExtractor<'a> {
                     {
                         let obj_prefix = match &inner_obj.kind {
                             ExprKind::SelfRef => self.self_context.clone(),
-                            ExprKind::Ident(sym) => {
-                                self.symbol_name_overrides.get(sym).cloned().or_else(|| {
-                                    Some(self.interner.resolve(sym.0).unwrap_or("?").to_string())
-                                })
-                            }
+                            ExprKind::Ident(sym) => self.model_prefix(*sym),
                             _ => None,
                         };
                         if let Some(prefix) = obj_prefix {
@@ -5799,6 +5950,17 @@ impl<'a> WengertExtractor<'a> {
                     );
                     return None; // Complex callee -- can't extract
                 };
+
+                // A variable called by its name is the function it holds,
+                // whatever a builtin of that name computes.
+                if self.is_block()
+                    && !self.synth_call_names.contains_key(&callee.id)
+                    && let ExprKind::Ident(sym) = &callee.kind
+                    && self.symbol_to_var.contains_key(sym)
+                {
+                    self.refuse(format!("it calls `{func_name}`, a function held in a variable"));
+                    return None;
+                }
 
                 // Extract arguments
                 let mut input_vars = Vec::new();
@@ -7026,6 +7188,14 @@ impl<'a> WengertExtractor<'a> {
                 }
 
                 let obj = self.extract_expr(object)?;
+                if self.is_block() && !self.holds_int_list(obj) {
+                    self.refuse(
+                        "it indexes a value that is not a list of ints (a tuple, a list of \
+                         tensors or a dict)"
+                            .to_string(),
+                    );
+                    return None;
+                }
                 if let nsl_ast::expr::SubscriptKind::Index(idx_expr) = index.as_ref() {
                     let idx = self.extract_expr(idx_expr)?;
                     // Note: idx type is NOT overridden here — the subscript lowerer
@@ -7108,6 +7278,30 @@ impl<'a> WengertExtractor<'a> {
         elif_clauses: &[(nsl_ast::expr::Expr, nsl_ast::stmt::Block)],
         else_block: Option<&nsl_ast::stmt::Block>,
     ) -> bool {
+        // In a compiled block only the branch that runs is in the graph: a
+        // `Select` of both computes both, broadcasts their shapes together and
+        // passes a NaN from the branch not taken into the gradient. None of
+        // that reaches a choice between two numbers, which may be made at run
+        // time.
+        let mut choice_from = None;
+        if self.is_block() {
+            if let Some(taken) = self.static_value(condition) {
+                if taken != 0.0 {
+                    return self.extract_stmts(&then_block.stmts);
+                }
+                if let Some(((elif_condition, elif_block), rest)) = elif_clauses.split_first() {
+                    return self.extract_if(elif_condition, elif_block, rest, else_block);
+                }
+                return else_block.is_none_or(|block| self.extract_stmts(&block.stmts));
+            }
+            if !elif_clauses.is_empty()
+                || !only_binds_names(then_block)
+                || !else_block.is_none_or(only_binds_names)
+            {
+                return self.refuse_run_time_branch();
+            }
+        }
+
         // Extract the condition expression
         let cond_var = match self.extract_expr(condition) {
             Some(v) => v,
@@ -7117,6 +7311,9 @@ impl<'a> WengertExtractor<'a> {
         // Snapshot the current symbol -> var mapping before entering branches
         let snapshot = self.symbol_to_var.clone();
         let output_before = self.list.output;
+        if self.is_block() {
+            choice_from = Some(self.list.ops.len());
+        }
 
         // --- Extract then-branch ---
         if !self.extract_stmts(&then_block.stmts) {
@@ -7153,6 +7350,36 @@ impl<'a> WengertExtractor<'a> {
 
         let else_symbols = self.symbol_to_var.clone();
         let else_output = self.list.output;
+
+        if let Some(start) = choice_from {
+            // A float literal carries no type; it is a number all the same.
+            let constants: HashSet<VarId> = self
+                .list
+                .ops
+                .iter()
+                .filter(|op| matches!(op.op, PrimalOp::Constant(_)))
+                .map(|op| op.result)
+                .collect();
+            let number = |var: &VarId| {
+                constants.contains(var)
+                    || matches!(
+                        self.list.var_types.get(var),
+                        Some(WengertType::Scalar | WengertType::Integer)
+                    )
+            };
+            let changed = |sym: &nsl_ast::Symbol| {
+                then_symbols.get(sym) != snapshot.get(sym) || else_symbols.get(sym) != snapshot.get(sym)
+            };
+            let numbers = self.list.ops[start..].iter().all(|op| number(&op.result))
+                && then_symbols
+                    .iter()
+                    .chain(&else_symbols)
+                    .filter(|(sym, _)| changed(sym))
+                    .all(|(_, var)| number(var));
+            if !numbers {
+                return self.refuse_run_time_branch();
+            }
+        }
 
         // --- Merge branches with Select ops ---
         // Collect all symbols that exist in either branch
@@ -7252,6 +7479,11 @@ impl<'a> WengertExtractor<'a> {
             }
         };
 
+        // The loop variable is left in scope by the tape.
+        if !self.may_bind(loop_var_sym, false) {
+            return false;
+        }
+
         // 2. Resolve the iterable to get the context prefix and field name.
         // The iterable is `self.blocks` (MemberAccess { SelfRef, "blocks" })
         // or `m.blocks` (MemberAccess { Ident(m), "blocks" }).
@@ -7259,11 +7491,7 @@ impl<'a> WengertExtractor<'a> {
             ExprKind::MemberAccess { object, member } => {
                 let ctx = match &object.kind {
                     ExprKind::SelfRef => self.self_context.clone(),
-                    ExprKind::Ident(sym) => {
-                        self.symbol_name_overrides.get(sym).cloned().or_else(|| {
-                            Some(self.interner.resolve(sym.0).unwrap_or("?").to_string())
-                        })
-                    }
+                    ExprKind::Ident(sym) => self.model_prefix(*sym),
                     _ => None,
                 };
                 let fname = self.interner.resolve(member.0).unwrap_or("?").to_string();
@@ -7316,6 +7544,10 @@ impl<'a> WengertExtractor<'a> {
         };
 
         // 4. Unroll: for i in 0..size, expand loop body with adjusted context
+        // The loop variable may have the name of a model of the enclosing
+        // scope, which the code after the loop means again.
+        let shadowed_prefix = self.symbol_name_overrides.get(&loop_var_sym).cloned();
+        let shadowed_type = self.model_instance_types.get(&loop_var_sym).cloned();
         for i in 0..size {
             let iter_prefix = format!("{}.{}.{}", context_prefix, field_name, i);
 
@@ -7340,10 +7572,19 @@ impl<'a> WengertExtractor<'a> {
             }
 
             self.self_context = saved_self;
+            if self.returned {
+                break;
+            }
         }
 
-        // Clean up overrides
-        self.symbol_name_overrides.remove(&loop_var_sym);
+        match shadowed_prefix {
+            Some(prefix) => self.symbol_name_overrides.insert(loop_var_sym, prefix),
+            None => self.symbol_name_overrides.remove(&loop_var_sym),
+        };
+        match shadowed_type {
+            Some(ty) => self.model_instance_types.insert(loop_var_sym, ty),
+            None => self.model_instance_types.remove(&loop_var_sym),
+        };
         true
     }
 
@@ -7478,6 +7719,7 @@ impl<'a> WengertExtractor<'a> {
         let saved_self = self.self_context.take();
         let saved_output = self.list.output;
         let saved_decline = self.inline_decline.take();
+        let saved_returned = std::mem::replace(&mut self.returned, false);
         // `frozen_inline_depth` is deliberately left alone: a helper called
         // from inside the teacher's forward is still the teacher's forward.
         self.inline_frames.push(InlineFrame::Function { name: name.to_string(), module });
@@ -7513,6 +7755,7 @@ impl<'a> WengertExtractor<'a> {
         self.self_context = saved_self;
         self.list.output = saved_output;
         self.inline_decline = saved_decline;
+        self.returned = saved_returned;
 
         if !ok {
             decline(why.as_deref().unwrap_or(
@@ -7590,18 +7833,33 @@ impl<'a> WengertExtractor<'a> {
         // `batch` inside a model method do not overwrite caller bindings such
         // as the train-step batch dict.
         let saved_symbols = self.symbol_to_var.clone();
+        let saved_overrides = self.symbol_name_overrides.clone();
+        let saved_returned = std::mem::replace(&mut self.returned, false);
+        // A method sees its parameters, its locals and the module's consts,
+        // and nothing of the caller's: a caller's `let K = 100.0` is not the
+        // `K` the method means.
+        if self.is_block() {
+            self.symbol_to_var.clear();
+            self.symbol_name_overrides.clear();
+        }
 
         // Bind the pre-extracted argument VarIds to parameter symbols
         for (sym, name, var) in extracted_args {
             self.symbol_to_var.insert(sym, var);
-            self.list.var_names.insert(var, name);
+            // A weight passed on is still found by its own name (`m.w`).
+            if !self.list.var_names.get(&var).is_some_and(|known| known.contains('.')) {
+                self.list.var_names.insert(var, name);
+            }
         }
 
         // Save the output before extraction
         let saved_output = self.list.output;
 
         // Extract the method body
-        if !self.extract_stmts(&fn_def.body.stmts) {
+        let extracted = self.extract_stmts(&fn_def.body.stmts);
+        self.symbol_name_overrides = saved_overrides;
+        self.returned = saved_returned;
+        if !extracted {
             self.symbol_to_var = saved_symbols;
             self.list.output = saved_output;
             return None;
@@ -7776,11 +8034,7 @@ impl<'a> WengertExtractor<'a> {
             ExprKind::MemberAccess { object, member } => {
                 let obj_prefix = match &object.kind {
                     ExprKind::SelfRef => self.self_context.clone(),
-                    ExprKind::Ident(sym) => {
-                        self.symbol_name_overrides.get(sym).cloned().or_else(|| {
-                            Some(self.interner.resolve(sym.0).unwrap_or("?").to_string())
-                        })
-                    }
+                    ExprKind::Ident(sym) => self.model_prefix(*sym),
                     ExprKind::MemberAccess { .. } => self.resolve_member_access_prefix(object),
                     ExprKind::Subscript { .. } => self.resolve_member_access_prefix(object),
                     _ => None,
@@ -7792,11 +8046,7 @@ impl<'a> WengertExtractor<'a> {
             ExprKind::Subscript { object, index } => {
                 let obj_prefix = match &object.kind {
                     ExprKind::SelfRef => self.self_context.clone(),
-                    ExprKind::Ident(sym) => {
-                        self.symbol_name_overrides.get(sym).cloned().or_else(|| {
-                            Some(self.interner.resolve(sym.0).unwrap_or("?").to_string())
-                        })
-                    }
+                    ExprKind::Ident(sym) => self.model_prefix(*sym),
                     ExprKind::MemberAccess { .. } => self.resolve_member_access_prefix(object),
                     ExprKind::Subscript { .. } => self.resolve_member_access_prefix(object),
                     _ => None,

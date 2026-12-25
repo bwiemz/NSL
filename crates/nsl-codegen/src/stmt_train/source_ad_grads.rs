@@ -50,6 +50,17 @@ pub(crate) struct SourceAdGradsInputs<'a> {
     pub(crate) model_var_name: &'a str,
     pub(crate) num_params_val: Value,
     pub(crate) param_list: Value,
+    /// The outer tensors the step computes with.
+    pub(crate) step_inputs: &'a [crate::wengert::VarId],
+    /// The primal tape the forward was lowered from.
+    pub(crate) primal: &'a crate::wengert::WengertList,
+    /// A VarId above every one of the primal and adjoint tapes.
+    pub(crate) alias_first_var: crate::wengert::VarId,
+    /// The accumulation buffers and the scale the hook adds with.
+    pub(crate) accum_list: Option<Value>,
+    pub(crate) accum_scale: f64,
+    /// Whether a second backward can be lowered for an aliased weight.
+    pub(crate) alias_supported: bool,
 }
 
 impl Compiler<'_> {
@@ -79,6 +90,12 @@ impl Compiler<'_> {
             model_var_name,
             num_params_val,
             param_list,
+            step_inputs,
+            primal,
+            alias_first_var,
+            accum_list,
+            accum_scale,
+            alias_supported,
         } = inputs;
 
         // 8. Collect parameter gradients into grads_list (NslList)
@@ -217,10 +234,10 @@ impl Compiler<'_> {
             // dropped it.
 
             let scan_i_var = builder.declare_var(cl_types::I64);
-            let scan_match_count_var = builder.declare_var(cl_types::I64);
+            let scan_found_var = builder.declare_var(cl_types::I64);
             let scan_zero = builder.ins().iconst(cl_types::I64, 0);
             builder.def_var(scan_i_var, scan_zero);
-            builder.def_var(scan_match_count_var, scan_zero);
+            builder.def_var(scan_found_var, scan_zero);
 
             let scan_hdr = builder.create_block();
             let scan_body = builder.create_block();
@@ -258,13 +275,16 @@ impl Compiler<'_> {
                 "nsl_tensor_add",
                 &[old_grad, grad_val, flags_zero],
             )?;
-            let match_count = builder.use_var(scan_match_count_var);
-            let match_one = builder.ins().iconst(cl_types::I64, 1);
-            let next_match_count = builder.ins().iadd(match_count, match_one);
-            builder.def_var(scan_match_count_var, next_match_count);
+            let found = builder.ins().iconst(cl_types::I64, 1);
+            builder.def_var(scan_found_var, found);
             self.compile_call_by_name(builder, "nsl_tensor_free", &[old_grad])?;
             self.compile_call_by_name(builder, "nsl_list_set", &[grads_inner, si, summed_grad])?;
-            builder.ins().jump(scan_next, &[]);
+            // The first slot that holds the tensor, and no other: a tied
+            // weight is in the list once per name, and the tape gives the
+            // whole gradient to its first slot and zeros to the rest. Adding
+            // it to every slot made the optimizer step the tensor once per
+            // name with the full gradient.
+            builder.ins().jump(scan_exit, &[]);
 
             builder.switch_to_block(scan_next);
             builder.seal_block(scan_next);
@@ -276,8 +296,8 @@ impl Compiler<'_> {
             builder.seal_block(scan_hdr);
             builder.switch_to_block(scan_exit);
             builder.seal_block(scan_exit);
-            let match_count = builder.use_var(scan_match_count_var);
-            let matched = builder.ins().icmp_imm_s(IntCC::NotEqual, match_count, 0);
+            let found = builder.use_var(scan_found_var);
+            let matched = builder.ins().icmp_imm_s(IntCC::NotEqual, found, 0);
             let missing_msg = format!(
                 "source AD gradient could not be aligned with runtime param list: {}",
                 param_name,
@@ -310,6 +330,36 @@ impl Compiler<'_> {
             // all guarded by `!fase_hook_active`.
             builder.ins().iconst(cl_types::I64, 0)
         };
+
+        // A trained weight the step reads under an outer name, or under a
+        // frozen one: added into its slot if the run finds it is one.
+        let mut alias_candidates = step_inputs.to_vec();
+        alias_candidates.extend(
+            extractor
+                .named_param_var_ids()
+                .iter()
+                .filter(|(name, _)| self.is_frozen_param_path(name))
+                .map(|(_, vid)| *vid),
+        );
+        let (dest_list, scale) = match accum_list.filter(|_| fase_hook_active) {
+            Some(accum) => (accum, accum_scale),
+            None => (grads, 1.0),
+        };
+        self.emit_alias_gradients(
+            builder,
+            state,
+            crate::stmt_train::alias_grads::AliasGradInputs {
+                primal,
+                first_var: alias_first_var,
+                full_vars,
+                candidates: &alias_candidates,
+                param_list,
+                dest_list,
+                scale,
+                offload: fase_hook_active && self.compile_options.train.optim_state_offload,
+                supported: alias_supported,
+            },
+        )?;
 
         let mut retained_full_vars = std::collections::HashSet::new();
         retained_full_vars.insert(loss_var_id);

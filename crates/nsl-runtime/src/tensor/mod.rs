@@ -4816,6 +4816,66 @@ pub extern "C" fn nsl_grad_migrate_like(grad_ptr: i64, acc_ptr: i64) -> i64 {
     migrated
 }
 
+/// Give a tied parameter one accumulated gradient, in its first slot.
+///
+/// A tensor under two names (`m.head = m.embed`) is in `param_list` once per
+/// name. `--source-ad` with a deferred accumulation window knows each
+/// gradient's slot by name, so the parts land in different slots and the
+/// optimizer would step the tensor once per part. The tape, which keys on the
+/// tensor, puts the whole gradient in the first slot; this does the same
+/// before the optimizer reads the buffers.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_train_fold_tied_grads(param_list_ptr: i64, accum_list_ptr: i64) {
+    if param_list_ptr == 0 || accum_list_ptr == 0 {
+        return;
+    }
+    let params = crate::list::NslList::from_ptr(param_list_ptr);
+    let accum = crate::list::NslList::from_ptr(accum_list_ptr);
+    let len = params.len.min(accum.len).max(0) as usize;
+    let at = |list: &crate::list::NslList, i: usize| unsafe { *list.data.add(i) };
+    let mut first_slot = std::collections::HashMap::with_capacity(len);
+    for slot in 0..len {
+        let first = *first_slot.entry(at(params, slot)).or_insert(slot);
+        if first != slot {
+            let part = at(accum, slot);
+            nsl_tensor_scalar_mul_add_inplace(at(accum, first), part, 1.0);
+            nsl_tensor_mul_scalar_inplace(part, 0.0);
+        }
+    }
+}
+
+/// The first `param_list` slot holding `tensor_ptr`, or -1. A step input that
+/// is a parameter (`let w0 = m.w` outside the step), or a `@freeze`-frozen
+/// field tied to a trainable one, has its gradient added into that slot; the
+/// value is only compared, so any handle may be asked about.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_train_param_slot(tensor_ptr: i64, param_list_ptr: i64) -> i64 {
+    if tensor_ptr == 0 || param_list_ptr == 0 {
+        return -1;
+    }
+    let params = crate::list::NslList::from_ptr(param_list_ptr);
+    (0..params.len.max(0))
+        .find(|&i| unsafe { *params.data.add(i as usize) } == tensor_ptr)
+        .unwrap_or(-1)
+}
+
+/// Stop a `--source-ad` step that reads a parameter under another name where
+/// no second backward can be run for it (checkpointing, weight streaming, a
+/// backward planned with the forward): the gradient through that name would
+/// be lost.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_train_param_alias_guard(tensor_ptr: i64, param_list_ptr: i64) {
+    if nsl_train_param_slot(tensor_ptr, param_list_ptr) >= 0 {
+        crate::nsl_log!(ERROR, "nsl", "nsl: the train step reads a model parameter through a \
+             variable bound outside the step or a frozen field, which --source-ad cannot \
+             differentiate with these options: the parameter would lose that gradient. Read \
+             it through the model inside the step (`model.field`), or compile without \
+             --source-ad."
+        );
+        std::process::abort();
+    }
+}
+
 /// Refuse a host-resident dense-float step input on a GPU-parameter train.
 ///
 /// Item 2 (2026-08-25). Binary ops reconcile devices by moving the RIGHT

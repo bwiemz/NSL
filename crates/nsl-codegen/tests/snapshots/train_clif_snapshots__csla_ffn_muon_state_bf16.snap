@@ -2228,7 +2228,7 @@ block19:
     call fn81(v216)  ; v216 = 1
     v217 = iconst.i64 0
     v218 = symbol_value.i64 gv7
-    v219 = call fn82(v183, v218)
+    v219 = call fn82(v152, v218)
     v220 = call fn83(v219)
     v221 = iconst.i64 0
     v222 = call fn84(v220, v221)  ; v221 = 0
@@ -2328,7 +2328,7 @@ block19:
     v302 = iconst.i64 0
     v303 = call fn128(v291, v300)
     v304 = symbol_value.i64 gv8
-    v305 = call fn129(v183, v304)
+    v305 = call fn129(v152, v304)
     v306 = iconst.i64 0
     v307 = call fn130(v292, v306)  ; v306 = 0
     v308 = iconst.i64 1
