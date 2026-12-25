@@ -914,6 +914,13 @@ macro_rules! for_each_runtime_fn {
             // compile-time role flag + its runtime rank.
             // (param, static_exempt, exempt_non_rank2, wd) -> wd_for_this_param
             [optimizer] nsl_optim_param_wd(i64, i64, i64, f64) -> f64 = optim_groups::nsl_optim_param_wd;
+            // The stdlib `adam_step` / `adamw_step` / `sgd_step` on dense CPU
+            // tensors. Called only from the top of those functions; a 0 result
+            // means "not mine", and the function's body runs.
+            // (param, gradient, m, v, lr, beta1, beta2, eps, wd, t) -> handled
+            [optimizer] nsl_optim_adam_step(i64, i64, i64, i64, f64, f64, f64, f64, f64, f64) -> i64 = optim_step::nsl_optim_adam_step;
+            // (param, gradient, velocity, lr, momentum, dampening, wd, nesterov) -> handled
+            [optimizer] nsl_optim_sgd_step(i64, i64, i64, f64, f64, f64, f64, i8) -> i64 = optim_step::nsl_optim_sgd_step;
             // FASE Deferred two-phase grad clip: sum of squared elements, in-place scale.
             [optimizer] nsl_tensor_sum_sq(i64) -> f64 = tensor::nsl_tensor_sum_sq;
             [optimizer] nsl_tensor_mul_scalar_inplace(i64, f64) -> () = tensor::nsl_tensor_mul_scalar_inplace;
@@ -1351,6 +1358,8 @@ mod tests {
     fn table_is_the_recorded_size() {
         // The count is pinned so a row dropped by a bad merge is noticed; move
         // it with a row that is deliberately added or removed.
-        assert_eq!(RUNTIME_ABI.len(), 611); // 608, the retain-if-sole row and the two closure reference rows
+        // 608, the retain-if-sole row, the two closure reference rows and the two
+        // optimizer step rows.
+        assert_eq!(RUNTIME_ABI.len(), 613);
     }
 }
