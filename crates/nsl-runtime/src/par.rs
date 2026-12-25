@@ -3,7 +3,9 @@
 //! Only for loops whose items are independent, so that every split gives the
 //! same bits: an elementwise map, the rows of a matrix product, the slices of
 //! a softmax. A sum over the split axis does not qualify, because the order of
-//! its additions would depend on the number of threads.
+//! its additions would depend on the number of threads. It does qualify when
+//! it is cut into blocks of a fixed size, one item each, whose sums are added
+//! afterwards (`tensor::reduction::sum_all`).
 //!
 //! On Linux a program keeps a pool of workers for this: starting and joining
 //! threads on every call costs more than many of the kernels do. A shared
@@ -11,9 +13,10 @@
 //! and workers left inside would then run code that is gone. So does every
 //! build elsewhere, where the two are not told apart.
 //!
-//! The workers never call the allocator. glibc gives a thread that does an arena
-//! of its own, 64 MB of address space that stays with it for as long as it
-//! lives, and a program near an address-space limit then runs out.
+//! Workers allocate only a matmul's packing buffers. glibc would give each
+//! thread that allocates an arena of its own, 64 MB of address space that stays
+//! with it, and a program near an address-space limit then runs out; a program
+//! therefore runs with two arenas at most (`memory.rs`).
 //!
 //! A job is cut into one chunk per thread asked for. The workers and the caller
 //! each take the next chunk nobody has, so a worker that wakes late, or not at
@@ -57,11 +60,16 @@ fn cores() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
+/// How many threads `split` shares this work among; 0 or 1 is the caller only.
+pub(crate) fn threads_for(items: usize, ns_per_item: usize) -> usize {
+    let worth = items.saturating_mul(ns_per_item) / MIN_NS_PER_THREAD;
+    worth.min(items).min(max_threads())
+}
+
 /// Calls `f` on ranges that together cover `0..items`, in parallel when the
 /// work is worth it. `ns_per_item` is a rough cost of one item.
 pub(crate) fn split(items: usize, ns_per_item: usize, f: impl Fn(Range<usize>) + Sync) {
-    let worth = items.saturating_mul(ns_per_item) / MIN_NS_PER_THREAD;
-    split_into(worth.min(items).min(max_threads()), items, f);
+    split_into(threads_for(items, ns_per_item), items, f);
 }
 
 /// `split` with the number of threads given.

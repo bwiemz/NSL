@@ -5,10 +5,11 @@ use std::sync::atomic::Ordering;
 
 use crate::autodiff;
 use crate::memory::checked_alloc;
-use crate::par::Shared;
+use crate::par::{self, Shared};
+use crate::vmath::{vectorised, Vectorised};
 
 use super::creation::create_scalar_tensor_dtype;
-use super::{nsl_tensor_contiguous, nsl_tensor_free, NslTensor};
+use super::{nsl_tensor_contiguous, nsl_tensor_free, with_row_major, NslTensor};
 
 /// Output cells an axis reduction folds side by side: a stretch of a row of
 /// results when other axes follow the reduced one, otherwise a few whole lanes
@@ -192,6 +193,131 @@ unsafe fn elements<'a, T>(data: *const T, tensor: &NslTensor) -> &'a [T] {
     }
 }
 
+// === Sums of a whole tensor ===
+
+/// Elements of one partial sum. The blocks, the running sums inside one and
+/// the order in which all of those are added are fixed, so a result has the
+/// same bits for any number of threads and any width of register.
+const SUM_BLOCK: usize = 4096;
+/// Element `k` of a block goes to running sum `k % SUM_LANES`.
+const SUM_LANES: usize = 16;
+/// What `par::split` is told one block costs. It takes nearer 800 ns, but a
+/// sum waits for memory, whose bandwidth the threads share: each has to bring
+/// more than one with arithmetic to do.
+const SUM_BLOCK_NS: usize = 250;
+
+/// The sum of `term` of the elements of one block.
+#[inline(always)]
+fn sum_block<T: Copy + Into<f64>>(x: &[T], term: impl Fn(f64) -> f64) -> f64 {
+    let mut lanes = [0.0f64; SUM_LANES];
+    let chunks = x.chunks_exact(SUM_LANES);
+    let tail = chunks.remainder();
+    for chunk in chunks {
+        for (sum, &v) in lanes.iter_mut().zip(chunk) {
+            *sum += term(v.into());
+        }
+    }
+    for (sum, &v) in lanes.iter_mut().zip(tail) {
+        *sum += term(v.into());
+    }
+    // One half onto the other until one is left.
+    let mut width = SUM_LANES;
+    while width > 1 {
+        width /= 2;
+        for i in 0..width {
+            lanes[i] += lanes[i + width];
+        }
+    }
+    lanes[0]
+}
+
+/// `sums[b]` is the sum of block `b` of `x`.
+struct SumBlocks<'a, T, F> {
+    x: &'a [T],
+    sums: &'a mut [f64],
+    term: F,
+}
+
+impl<T: Copy + Into<f64>, F: Fn(f64) -> f64> Vectorised for SumBlocks<'_, T, F> {
+    #[inline(always)]
+    fn run(self) {
+        for (sum, block) in self.sums.iter_mut().zip(self.x.chunks(SUM_BLOCK)) {
+            *sum = sum_block(block, &self.term);
+        }
+    }
+}
+
+/// The sum of `term` of every element of `x`, in `f64`: `+0.0` for no
+/// elements, and for any that cancel. A NaN result is the first NaN that
+/// adding the terms in order would make.
+fn sum_all<T: Copy + Sync + Into<f64>>(x: &[T], term: impl Fn(f64) -> f64 + Copy + Sync) -> f64 {
+    let threads = par::threads_for(x.len().div_ceil(SUM_BLOCK), SUM_BLOCK_NS);
+    sum_all_on(threads, x, term)
+}
+
+/// `sum_all` with the number of threads given.
+fn sum_all_on<T: Copy + Sync + Into<f64>>(
+    threads: usize,
+    x: &[T],
+    term: impl Fn(f64) -> f64 + Copy + Sync,
+) -> f64 {
+    let blocks = x.len().div_ceil(SUM_BLOCK);
+    // A tensor of one block needs no buffer.
+    let mut one = [0.0f64];
+    let mut many = Vec::new();
+    let sums: &mut [f64] = if blocks <= 1 {
+        &mut one
+    } else {
+        many.resize(blocks, 0.0);
+        &mut many
+    };
+    let out = Shared(sums.as_mut_ptr());
+    par::split_into(threads.min(sums.len()), sums.len(), |range| {
+        // SAFETY: the ranges are disjoint and inside `sums`.
+        let sums = unsafe { std::slice::from_raw_parts_mut(out.at(range.start), range.len()) };
+        let x = &x[(range.start * SUM_BLOCK).min(x.len())..(range.end * SUM_BLOCK).min(x.len())];
+        vectorised(SumBlocks { x, sums, term });
+    });
+    // Not `Iterator::sum`, which starts from -0.0.
+    let total = sums.iter().fold(0.0, |total, &sum| total + sum);
+    if !total.is_nan() {
+        return total;
+    }
+    // Where two NaNs meet, which one an addition keeps depends on the order the
+    // compiler gave its operands, and the copies of the loop may differ in
+    // that. So add the terms again, one by one, until the first NaN: a term,
+    // or an infinity meeting the opposite one. Either way at most one operand
+    // of that addition is NaN.
+    let mut running = 0.0f64;
+    for &v in x {
+        running += term(v.into());
+        if running.is_nan() {
+            return running;
+        }
+    }
+    total
+}
+
+/// `sum_all` of the elements of a host tensor, f32 or f64, in row-major order
+/// of its shape. A view laid out otherwise is copied first: an expanded one
+/// holds fewer than `len` elements.
+pub(crate) fn sum_tensor(tensor_ptr: i64, term: impl Fn(f64) -> f64 + Copy + Sync) -> f64 {
+    let tensor = NslTensor::from_ptr(tensor_ptr);
+    if !tensor.strides_are_row_major() {
+        return with_row_major([tensor_ptr], |[row_major]| sum_tensor(row_major, term));
+    }
+    if tensor.len == 0 {
+        // Without asking for the data: `data_f64` refuses any other dtype.
+        0.0
+    } else if tensor.dtype == 1 {
+        // SAFETY: a row-major f32 tensor's data.
+        sum_all(unsafe { elements(tensor.data_f32(), tensor) }, term)
+    } else {
+        // SAFETY: a row-major f64 tensor's data.
+        sum_all(unsafe { elements(tensor.data_f64(), tensor) }, term)
+    }
+}
+
 /// The CPU sum along axis `d` of a row-major tensor; with `mean`, divided by
 /// the length of the axis.
 fn sum_axis(tensor: &NslTensor, shape: &[i64], d: usize, keepdim: bool, mean: bool) -> i64 {
@@ -292,19 +418,7 @@ pub extern "C" fn nsl_tensor_sum_dim(tensor_ptr: i64, dim: i64, keepdim: i64) ->
         // 16777216) and is already percent-level wrong on a few million
         // ordinary values — sum(w*w) over a [49152, 512] embedding read 5.7%
         // low.
-        let total = if tensor.dtype == 1 {
-            let mut s = 0.0_f64;
-            for i in 0..tensor.len as usize {
-                s += unsafe { *tensor.data_f32().add(i) } as f64;
-            }
-            s
-        } else {
-            let mut s = 0.0_f64;
-            for i in 0..tensor.len as usize {
-                s += unsafe { *tensor.data_f64().add(i) };
-            }
-            s
-        };
+        let total = sum_tensor(t_c, |v| v);
         let result = create_scalar_tensor_dtype(total, tensor.dtype);
         nsl_tensor_free(t_c);
         if autodiff::is_recording() {
@@ -413,19 +527,7 @@ pub extern "C" fn nsl_tensor_mean_dim(tensor_ptr: i64, dim: i64, keepdim: i64) -
         }
         let num_elements = tensor.len;
         // f64 accumulation for f32 data — see the global sum above.
-        let total = if tensor.dtype == 1 {
-            let mut s = 0.0_f64;
-            for i in 0..num_elements as usize {
-                s += unsafe { *tensor.data_f32().add(i) } as f64;
-            }
-            s / num_elements as f64
-        } else {
-            let mut s = 0.0_f64;
-            for i in 0..num_elements as usize {
-                s += unsafe { *tensor.data_f64().add(i) };
-            }
-            s / num_elements as f64
-        };
+        let total = sum_tensor(t_c, |v| v) / num_elements as f64;
         let result = create_scalar_tensor_dtype(total, tensor.dtype);
         nsl_tensor_free(t_c);
         if autodiff::is_recording() {
@@ -958,6 +1060,7 @@ mod lane_tests {
     use super::*;
     use crate::cpu::create_tensor_with_shape_rs_dtype;
     use crate::tensor::nsl_tensor_transpose;
+    use crate::vmath::{run_on, Isa};
 
     /// Values whose sum depends on the order of the additions, with a few NaNs
     /// and both zeros among them.
@@ -1117,6 +1220,209 @@ mod lane_tests {
             assert_eq!(bits(out), [0]);
             for t in [out, view, p] {
                 nsl_tensor_free(t);
+            }
+        }
+    }
+
+    /// `sum_all`'s blocks and lanes written out, one addition at a time.
+    fn summed_by_the_rule(x: &[f64], term: fn(f64) -> f64) -> f64 {
+        let total = x.chunks(SUM_BLOCK).fold(0.0, |total, block| {
+            let mut lanes = [0.0; SUM_LANES];
+            for (k, &v) in block.iter().enumerate() {
+                lanes[k % SUM_LANES] += term(v);
+            }
+            for width in [8, 4, 2, 1] {
+                for i in 0..width {
+                    lanes[i] += lanes[i + width];
+                }
+            }
+            total + lanes[0]
+        });
+        let mut in_order = x.iter().scan(0.0, |running: &mut f64, &v| {
+            *running += term(v);
+            Some(*running)
+        });
+        match in_order.find(|v| v.is_nan()) {
+            Some(first) if total.is_nan() => first,
+            _ => total,
+        }
+    }
+
+    const TERMS: [fn(f64) -> f64; 2] = [|v| v, |v| v * v];
+
+    /// Values of very different sizes, so that another order of additions
+    /// gives other bits.
+    fn uneven(len: usize) -> Vec<f32> {
+        (0..len).map(|i| (i as f32).sin() * 10f32.powi((i % 17) as i32 - 8)).collect()
+    }
+
+    #[test]
+    fn a_whole_sum_has_the_same_bits_for_any_threads_and_instruction_set() {
+        let block = SUM_BLOCK;
+        for len in [0, 1, 15, 16, 17, block - 1, block, block + 1, 3 * block + 5, 700 * block + 9] {
+            let x = uneven(len);
+            let wide: Vec<f64> = x.iter().map(|&v| f64::from(v) / 3.0).collect();
+            let narrow: Vec<f64> = x.iter().map(|&v| f64::from(v)).collect();
+            for term in TERMS {
+                for threads in [0, 1, 2, 3, 5, 8, 64] {
+                    let got = sum_all_on(threads, &x, term);
+                    let want = summed_by_the_rule(&narrow, term);
+                    assert_eq!(got.to_bits(), want.to_bits(), "f32, {len} elements, {threads} threads");
+                    let got = sum_all_on(threads, &wide, term);
+                    let want = summed_by_the_rule(&wide, term);
+                    assert_eq!(got.to_bits(), want.to_bits(), "f64, {len} elements, {threads} threads");
+                }
+                let blocks: Vec<u64> = x.chunks(block).map(|b| summed_by_the_rule(
+                    &b.iter().map(|&v| f64::from(v)).collect::<Vec<_>>(), term).to_bits()).collect();
+                for isa in Isa::supported() {
+                    let mut sums = vec![0.0; blocks.len()];
+                    // SAFETY: `supported` names only what the CPU has.
+                    unsafe { run_on(isa, SumBlocks { x: &x, sums: &mut sums, term }) };
+                    assert!(sums.iter().map(|v| v.to_bits()).eq(blocks.iter().copied()), "{isa:?}, {len}");
+                }
+            }
+            // Integers add up exactly in any order: no element is missed or
+            // counted twice.
+            let ints: Vec<f32> = (0..len).map(|i| (i % 1000) as f32 - 300.0).collect();
+            let exact: i64 = (0..len).map(|i| (i % 1000) as i64 - 300).sum();
+            assert_eq!(sum_all_on(3, &ints, |v| v), exact as f64, "{len}");
+        }
+    }
+
+    /// The global sum and mean of special values, as a tensor and as a view.
+    /// The results are what adding one element after another gives.
+    #[test]
+    fn a_whole_sum_keeps_nan_infinity_and_the_sign_of_zero() {
+        const INF: f64 = f64::INFINITY;
+        // Two NaNs that can be told apart, in f32 as in f64.
+        let first = f64::from_bits(0x7ff8_2000_0000_0000);
+        let second = f64::from_bits(0xfff8_4000_0000_0000);
+        // Long enough for several blocks, the NaNs in two of them.
+        let mut long = vec![1.0; 3 * SUM_BLOCK];
+        long[17] = first;
+        long[2 * SUM_BLOCK + 3] = second;
+        let cases: [(Vec<f64>, Option<f64>); 12] = [
+            (vec![], Some(0.0)),
+            (vec![-0.0; 3], Some(0.0)),
+            (vec![-0.0; 2 * SUM_BLOCK + 1], Some(0.0)),
+            (vec![1.0, -1.0], Some(0.0)),
+            (vec![1.0, INF, 2.0], Some(INF)),
+            (vec![-INF, 2.0], Some(-INF)),
+            (vec![INF, -INF], None),
+            (vec![first, 1.0, second], Some(first)),
+            (vec![second, 1.0, first], Some(second)),
+            // In the second and third running sums, which are added to each
+            // other in the other order.
+            (vec![1.0, first, second], Some(first)),
+            (vec![1.0, second, first], Some(second)),
+            (long, Some(first)),
+        ];
+        for (values, want) in &cases {
+            for dtype in [0, 1] {
+                let p = create_tensor_with_shape_rs_dtype(&[values.len() as i64, 1], dtype);
+                let t = NslTensor::from_ptr_ref(p);
+                for (i, &v) in values.iter().enumerate() {
+                    t.write_scalar_from_f64(i, v);
+                }
+                let view = nsl_tensor_transpose(p, 0, 1);
+                for x in [p, view] {
+                    let ops: [extern "C" fn(i64, i64, i64) -> i64; 2] = [nsl_tensor_sum_dim, nsl_tensor_mean_dim];
+                    for (op, mean) in ops.into_iter().zip([false, true]) {
+                        let out = op(x, -1, 0);
+                        assert_eq!(NslTensor::from_ptr_ref(out).dtype, dtype);
+                        let got = f64::from_bits(bits(out)[0]);
+                        let what = format!("{} values of dtype {dtype}: {got:?}", values.len());
+                        match *want {
+                            None => assert!(got.is_nan(), "{what}"),
+                            Some(w) if w.is_nan() => assert_eq!(got.to_bits(), w.to_bits(), "{what}"),
+                            Some(w) if mean && !values.is_empty() => {
+                                assert_eq!(got.to_bits(), (w / values.len() as f64).to_bits(), "{what}")
+                            }
+                            Some(w) => assert_eq!(got.to_bits(), w.to_bits(), "{what}"),
+                        }
+                        nsl_tensor_free(out);
+                    }
+                }
+                nsl_tensor_free(view);
+                nsl_tensor_free(p);
+            }
+        }
+    }
+
+    /// `sum`, `mean`, `sum_sq` and the norm `clip_grad_norm` scales by all add
+    /// by the one rule.
+    #[test]
+    fn every_whole_sum_of_a_tensor_adds_by_the_same_rule() {
+        let len = 3 * SUM_BLOCK + 5;
+        let first: Vec<f64> = uneven(len).iter().map(|&v| f64::from(v) / 3.0).collect();
+        let second: Vec<f64> = uneven(len + 40)[40..].iter().map(|&v| f64::from(v) / 7.0).collect();
+        let [a, b] = [&first, &second].map(|values| {
+            let p = create_tensor_with_shape_rs_dtype(&[len as i64], 0);
+            for (i, &v) in values.iter().enumerate() {
+                NslTensor::from_ptr_ref(p).write_scalar_from_f64(i, v);
+            }
+            p
+        });
+        let [sum, squares] = TERMS.map(|term| summed_by_the_rule(&first, term));
+
+        let out = nsl_tensor_sum_dim(a, -1, 0);
+        assert_eq!(bits(out), [sum.to_bits()], "sum");
+        nsl_tensor_free(out);
+        let out = nsl_tensor_mean_dim(a, -1, 0);
+        assert_eq!(bits(out), [(sum / len as f64).to_bits()], "mean");
+        nsl_tensor_free(out);
+        assert_eq!(crate::tensor::nsl_tensor_sum_sq(a).to_bits(), squares.to_bits(), "sum_sq");
+
+        let norm = (squares + summed_by_the_rule(&second, TERMS[1])).sqrt();
+        let scale = 1.0 / (norm + 1e-8);
+        let list = crate::list::nsl_list_new();
+        crate::list::nsl_list_push(list, a);
+        crate::list::nsl_list_push(list, b);
+        crate::tensor::nsl_clip_grad_norm(list, 1.0);
+        for (p, values) in [(a, &first), (b, &second)] {
+            assert!(bits(p).into_iter().eq(values.iter().map(|v| (v * scale).to_bits())), "clip_grad_norm");
+        }
+        crate::list::nsl_list_free(list);
+        nsl_tensor_free(a);
+        nsl_tensor_free(b);
+    }
+
+    /// `sum_sq` and `clip_grad_norm` take any host tensor. A view's elements
+    /// are those of its shape, not the `len` that follow its first: an
+    /// expanded view does not even hold that many.
+    #[test]
+    fn a_whole_sum_reads_a_view_by_its_shape() {
+        for dtype in [0, 1] {
+            let base = create_tensor_with_shape_rs_dtype(&[8], dtype);
+            for i in 0..8 {
+                NslTensor::from_ptr_ref(base).write_scalar_from_f64(i, (i + 1) as f64);
+            }
+            // Every other element: 1, 3, 5, 7.
+            let stepped = NslTensor::new_view_i64(base, &[4], &[2], 1, 4);
+            assert_eq!(crate::tensor::nsl_tensor_sum_sq(stepped), 84.0, "dtype {dtype}");
+            // Those four, a thousand times over.
+            let shape = crate::list::nsl_list_new();
+            crate::list::nsl_list_push(shape, 1000);
+            crate::list::nsl_list_push(shape, 4);
+            let expanded = crate::tensor::nsl_tensor_expand(stepped, shape);
+            assert_eq!(crate::tensor::nsl_tensor_sum_sq(expanded), 84_000.0, "dtype {dtype}");
+
+            // The view cannot be rescaled in place, but it counts in the norm
+            // that the other gradient is scaled by.
+            let dense = create_tensor_with_shape_rs_dtype(&[1], dtype);
+            NslTensor::from_ptr_ref(dense).write_scalar_from_f64(0, 1.0);
+            let list = crate::list::nsl_list_new();
+            crate::list::nsl_list_push(list, expanded);
+            crate::list::nsl_list_push(list, dense);
+            crate::tensor::nsl_clip_grad_norm(list, 1.0);
+            let scale = 1.0 / (84_001.0f64.sqrt() + 1e-8);
+            let want = if dtype == 1 { f64::from(scale as f32) } else { scale };
+            assert_eq!(NslTensor::from_ptr_ref(dense).read_scalar_as_f64(0), want, "dtype {dtype}");
+
+            crate::list::nsl_list_free(list);
+            crate::list::nsl_list_free(shape);
+            for p in [dense, expanded, stepped, base] {
+                nsl_tensor_free(p);
             }
         }
     }

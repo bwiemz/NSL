@@ -10,8 +10,9 @@
 //!   unless the caller only reads it ([`Compiler::read_tuple`]).
 //! * Whoever has the reference gives it up when it is done: a `let` or an
 //!   assignment when it runs again and at return; a destructuring or a call
-//!   that was given a value made for it, at once. Anything else (a list, a
-//!   field, a closure) keeps it, and the tuple stays.
+//!   that was given a value made for it, at once. A closure holds one for each
+//!   tuple it captured until it is freed (`crate::closure`). Anything else (a
+//!   list, a field) keeps it, and the tuple stays.
 //! * A tensor taken out of a tuple, by destructuring or `t[0]`, gets a
 //!   reference of its own, so its name releases it like any tensor local.
 //!
@@ -31,7 +32,7 @@ use nsl_ast::expr::{Expr, ExprKind, SubscriptKind};
 use nsl_ast::pattern::{Pattern, PatternKind};
 use nsl_ast::stmt::{Block, Stmt, StmtKind};
 use nsl_ast::types::{TypeExpr, TypeExprKind};
-use nsl_ast::visitor::{walk_expr, walk_stmt, Visitor};
+use nsl_ast::visitor::{walk_stmt, Visitor};
 use nsl_ast::{NodeId, Symbol};
 use nsl_semantic::types::{DType, Device, Shape, Type};
 
@@ -58,7 +59,7 @@ pub(crate) struct TupleState {
 
 /// Whether the type says what every place of a value holds, so that a name
 /// bound from it takes a reference of its own.
-fn settled(ty: &Type) -> bool {
+pub(crate) fn settled(ty: &Type) -> bool {
     match ty.strip_borrow() {
         Type::Unknown | Type::Error | Type::Void | Type::Optional(_) => false,
         Type::Tuple(items) => items.iter().all(settled),
@@ -124,12 +125,9 @@ pub(crate) fn pattern_leaves(
     }
 }
 
-/// The patterns and assignment targets of a body that bind a tuple, and the
-/// captures of its closures that nothing else can reach.
+/// The patterns and assignment targets of a body that bind a tuple.
 struct Sites<'a, 'c> {
     compiler: &'a Compiler<'c>,
-    /// The `let`s of closures that are freed with their name.
-    closures: HashSet<NodeId>,
     found: Vec<NodeId>,
 }
 
@@ -140,17 +138,6 @@ impl Visitor for Sites<'_, '_> {
             StmtKind::FnDef(_) => return,
             StmtKind::VarDecl { pattern, value: Some(value), .. } => match &pattern.kind {
                 PatternKind::Ident(_) => {
-                    if self.closures.contains(&stmt.id)
-                        && let ExprKind::Lambda { body, .. } = &unparen(value).kind
-                    {
-                        let reads = self.compiler.tuple_reads(body);
-                        self.found.extend(
-                            reads
-                                .into_iter()
-                                .map(|(_, read)| read)
-                                .filter(|read| settled_tuple(self.compiler.node_type(*read))),
-                        );
-                    }
                     let declared = match self.compiler.node_type(pattern.id) {
                         Type::Unknown | Type::Error => self.compiler.node_type(value.id),
                         ty => ty,
@@ -184,24 +171,6 @@ impl Visitor for Sites<'_, '_> {
     }
 }
 
-/// The tuple-typed names an expression reads, each with its first read.
-struct TupleReads<'a, 'c> {
-    compiler: &'a Compiler<'c>,
-    found: Vec<(Symbol, NodeId)>,
-}
-
-impl Visitor for TupleReads<'_, '_> {
-    fn visit_expr(&mut self, expr: &Expr) {
-        if let ExprKind::Ident(sym) = expr.kind
-            && self.compiler.is_tuple(expr)
-            && !self.found.iter().any(|(name, _)| *name == sym)
-        {
-            self.found.push((sym, expr.id));
-        }
-        walk_expr(self, expr);
-    }
-}
-
 impl Compiler<'_> {
     pub(crate) fn is_tuple(&self, expr: &Expr) -> bool {
         matches!(self.node_type(expr.id).strip_borrow(), Type::Tuple(_))
@@ -217,12 +186,6 @@ impl Compiler<'_> {
             && self.node_type(expr.id).is_tensor()
     }
 
-    fn tuple_reads(&self, expr: &Expr) -> Vec<(Symbol, NodeId)> {
-        let mut walk = TupleReads { compiler: self, found: Vec::new() };
-        walk.visit_expr(expr);
-        walk.found
-    }
-
     /// The value of `expr` is only read: no reference is taken for it.
     pub(crate) fn read_tuple(state: &mut FuncState, mut expr: &Expr) {
         state.tuples.reads.insert(expr.id);
@@ -236,6 +199,11 @@ impl Compiler<'_> {
     /// function takes its own reference to whatever it keeps of its
     /// arguments, and hands the caller one with the tuple it returns.
     pub(crate) fn calls_program_function(&self, state: &FuncState, callee: &Expr) -> bool {
+        // A call through a function value, wherever it was found: a struct's
+        // field, say. (Noted once the call is compiled.)
+        if self.registry.indirect_callees.contains(&callee.id) {
+            return true;
+        }
         match &unparen(callee).kind {
             ExprKind::Ident(sym) => {
                 if state.variables.contains_key(sym) {
@@ -253,11 +221,13 @@ impl Compiler<'_> {
         }
     }
 
-    /// Whether compiling `expr` hands the caller a reference to a tuple.
-    pub(crate) fn hands_tuple_reference(&self, state: &FuncState, expr: &Expr) -> bool {
+    /// Whether compiling `expr` hands the caller a reference to a tuple: only
+    /// where it is tuple-typed. A function takes one for a value it returns
+    /// that it knows to be a tuple. One of unknown type, such as a lambda
+    /// gives when it reads a list typed after it was made, comes back with
+    /// none, so whoever keeps it takes its own.
+    pub(crate) fn hands_tuple_reference(&self, expr: &Expr) -> bool {
         self.is_tuple(expr)
-            || matches!(&unparen(expr).kind, ExprKind::Call { callee, .. }
-                if self.calls_program_function(state, callee))
     }
 
     /// Run on every compiled expression.
@@ -443,8 +413,7 @@ impl Compiler<'_> {
         state: &mut FuncState,
         body: &[Stmt],
     ) {
-        let closures = state.owned.closure_lets();
-        let mut sites = Sites { compiler: self, closures, found: Vec::new() };
+        let mut sites = Sites { compiler: self, found: Vec::new() };
         for stmt in body {
             sites.visit_stmt(stmt);
         }
@@ -503,7 +472,7 @@ impl Compiler<'_> {
             return Ok(());
         };
         let bound = builder.use_var(var);
-        if !self.hands_tuple_reference(state, value) {
+        if !self.hands_tuple_reference(value) {
             self.compile_call_by_name(builder, "nsl_tuple_retain", &[bound])?;
         }
         self.hold_tuple(builder, state, site, bound)
@@ -518,27 +487,6 @@ impl Compiler<'_> {
         for var in &state.tuples.order {
             let value = builder.use_var(*var);
             self.compile_call_by_name(builder, "nsl_tuple_release", &[value])?;
-        }
-        Ok(())
-    }
-
-    /// A closure takes a reference to each tuple it captures. One that is
-    /// freed with its name gives it up then, any other keeps it.
-    pub(crate) fn retain_captured_tuples(
-        &mut self,
-        builder: &mut FunctionBuilder,
-        state: &mut FuncState,
-        body: &Expr,
-        captured: &[Symbol],
-    ) -> Result<(), CodegenError> {
-        for (sym, read) in self.tuple_reads(body) {
-            if captured.contains(&sym)
-                && let Some(&(var, cl_types::I64)) = state.variables.get(&sym)
-            {
-                let value = builder.use_var(var);
-                self.compile_call_by_name(builder, "nsl_tuple_retain", &[value])?;
-                self.hold_tuple(builder, state, read, value)?;
-            }
         }
         Ok(())
     }
@@ -709,7 +657,7 @@ impl Compiler<'_> {
                 // A list inside a literal that is taken apart outlives it.
                 let list = matches!(element, Some(Type::List(_)));
                 let unsure = element.is_none_or(Type::is_indeterminate);
-                self.bind_slot(builder, state, sym, item, ty.clone());
+                self.bind_slot(builder, state, sym, item, ty.clone(), true);
                 if tuple || list {
                     self.compile_call_by_name(builder, "nsl_tuple_retain", &[item])?;
                 }
@@ -734,7 +682,7 @@ impl Compiler<'_> {
         part: Value,
         ty: Option<Type>,
     ) -> Result<(), CodegenError> {
-        self.bind_slot(builder, state, sym, part, ty);
+        self.bind_slot(builder, state, sym, part, ty, true);
         self.hold_tuple(builder, state, pattern, part)
     }
 
@@ -762,11 +710,12 @@ impl Compiler<'_> {
         let cl_type = builder.func.dfg.value_type(val);
         let slot = state.variables.get(&sym).filter(|(_, t)| *t == cl_type).copied();
         match slot {
-            Some((var, _))
-                if self.owns_binding(state, pattern)
-                    && !state.dataloader_symbols.contains(&sym) =>
-            {
-                self.eltls_clear_old_slot(builder, state, sym);
+            // The name keeps its variable: with a new one, a path around
+            // this `let` would read it unset.
+            Some((var, _)) if !state.dataloader_symbols.contains(&sym) => {
+                if self.owns_binding(state, pattern) {
+                    self.eltls_clear_old_slot(builder, state, sym);
+                }
                 builder.def_var(var, val);
             }
             _ => {
@@ -776,7 +725,6 @@ impl Compiler<'_> {
             }
         }
         state.dataloader_symbols.remove(&sym);
-        state.set_closure_info(sym, None);
         if may_borrow {
             mark_borrowed_name(state, sym);
         } else {
@@ -815,7 +763,10 @@ impl Compiler<'_> {
             }
             // The name also holds borrowed values: nothing is released early.
             PatternKind::Ident(sym) => {
-                let var = builder.declare_var(cl_types::I64);
+                let var = match state.variables.get(sym) {
+                    Some(&(var, cl_types::I64)) if !state.dataloader_symbols.contains(sym) => var,
+                    _ => builder.declare_var(cl_types::I64),
+                };
                 builder.def_var(var, val);
                 state.variables.insert(*sym, (var, cl_types::I64));
             }

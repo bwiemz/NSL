@@ -2242,9 +2242,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **Loops that use `grad` or take tuples apart no longer grow without bound.**
   - The loss, the gradient and destructured tensors are released when their names are bound again, with tape AD and `--source-ad`. A 100-step `grad` loop went from 44 to 9 MB; a destructuring loop from 159 to 9 MB.
   - This also fixes crashes when taking apart a list or a held tuple (also inside a `train` step) or matching on a temporary tensor, several use-after-free cases, and `grad` inside an `if` block now compiles.
-  - Tuples are reference counted. A second name, a function that returns its argument, a closure's result or a second `let (a, b) = t` shares the tuple, and its tensors are released with its last holder; reading it again after taking it apart is safe.
+  - Tuples are reference counted. A second name, a function that returns its argument, a closure's result or a second `let (a, b) = t` shares the tuple, and its tensors are released with its last holder; reading it again after taking it apart is safe. A closure that captures a tuple holds it until the closure itself is freed, so it may be passed, stored or returned.
+  - A name that a destructuring `let` or `grad` bound again inside an `if` or `match` arm read as unset when the arm was not taken: `invalid tensor handle`, a build error, or a segfault.
+  - `x = x` on a tensor, and `x = v` where `v` stands for the tensor `x` holds (a `case v:` of `match x`), freed it before taking its reference, and the next read stopped with `invalid tensor handle`. `x = x` and `let x = x` on a value of unknown type read freed memory.
   - Still kept, where some were released and could still be in use: tensors taken out of a list (`let [a, b] = xs`), tensors of a tuple stored in a list, dict or struct, or passed to a function value or to a parameter without a tuple type, tensors of a tuple whose element types are not all known, and tensors a function with unannotated parameters computes and returns in a tuple. Code that does this on every call grows with each call.
   - A function declared `-> Tensor` that returns a parameter with no type annotation now hands the caller a reference of its own; `let y = same(x)` could free `x`.
+<!-- Codebase audit (2026-12-25): function values. -->
+- **A closure that captures a variable no longer crashes when it leaves the name it was bound to.**
+  - Copying it, passing it to a function, storing it in a list, dict, tuple or struct field, returning it, or capturing it in another closure segfaulted or died with no output. Every function value is now called the same way.
+  - A closure holds a reference to each tensor it captured, so rebinding the original name no longer leaves it reading freed memory. A closure that never leaves the name or call it was made for is freed with what it captured. A tensor returned by a lambda belongs to the caller, which fixes a use-after-free with `|x| x`.
+  - Using a string or list method, or an enum variant that carries values, as a function value is now a compile error instead of a crash.
 <!-- Silent wrong results (2026-12-24): tensors as numbers, missing gradients, unclipped weights. -->
 - **`grad_clip` now clips `Linear` weights, and a tensor used as a number gives its value. Training runs that use `grad_clip` under tape AD will have different loss curves.**
   - `int(t)`, `float(t)` and `bool(t)` returned the tensor's memory address, and `if t:`, `while`, `and`, `or`, `not` and `assert` on a tensor were always true. They now read the one element of a one-element tensor; any other size stops with a message. `if self.cache:` on a field still `none` is false, and `== none` / `!= none` work on tensors.
@@ -3951,6 +3958,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+<!-- CPU memory (2026-12-25): tape backward computes what is asked for. -->
+- **Tape-AD backward computes only the gradients you ask for, and frees intermediate gradients once they have been read. Gradients have the same bits.**
+  - Why: backward computed a gradient for every value on the tape, including the first layer's input batch (a matmul as large as the forward's), masks and targets, and held each intermediate gradient until the end.
+  - Applies to `grad` blocks and `train` under the default tape AD. `--source-ad` is unaffected.
+  - Peak memory on the CPU: a 24-layer MLP (width 256, batch 1024) went from 141 to 77 MB, a 2-block transformer from 53 to 34 MB, one `Linear(2048, 256)` from 41 to 30 MB, and that last one also runs about a quarter faster. A small 784-512-512-10 MLP uses the same memory.
+  - An error raised only while computing a gradient nobody asked for is no longer reached. An f64 program that looks up an embedding table and also uses it as a weight (a tied output layer) no longer stops with `operands have different dtypes` when the table's gradient is not requested.
+
 <!-- CPU performance (2026-12-24): allocator settings and kernel threads. -->
 - **Compiled programs on Linux keep freed tensor memory and reuse their kernel threads.**
   - Why: glibc returned each large buffer to the kernel as soon as it was freed, so every training step page-faulted its tensors in again, and every large kernel started and joined new threads.
@@ -3966,6 +3980,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - f32 `exp`, `tanh`, sigmoid, SiLU, GELU, softmax and log-softmax are vectorised (AVX2 or AVX-512, picked at run time). Fused, unfused, forward and backward paths share one function each.
   - Broadcasting `+ - * /`, the scalar and in-place ops, `bias_add` and `layernorm` are vectorised and threaded. Transpose, slicing, `cat`, `stack` and per-axis `sum`, `mean` and `reduce_max` share one strided-copy engine or no longer allocate per element.
   - Under tape AD, the weight gradient of `[B, T, d] @ [d, o]` is summed batch by batch instead of first building `[B, d, o]`.
+  - `rand`, `randn`, `multinomial` and CPU dropout draw on several threads, and give the same values as before. Sums of a whole tensor (`sum`, `mean`, `sum_sq`, the norm of `clip_grad_norm`) are vectorised and threaded. They add in fixed blocks, so an f64 result can differ from earlier releases in the last bits. An f32 result can differ too where large values of opposite sign cancel.
   - **What changes in results.** Matmul (f32 and f64) and the f32 functions above can differ from earlier releases in the last bits, so training curves will not match old runs exactly. Matmul results can also differ between CPUs with and without fused multiply-add. Every result is still the same for every `NSL_CPU_THREADS` value. f64 `exp` and `tanh` are unchanged.
   - Fixed along the way: a gradient through an empty batch is zeros in the parameter's shape (matmul crashed); `layernorm` reads a transposed weight or bias in index order, and refuses one shorter than the input's last dimension; the mean of an empty transposed tensor no longer reads freed memory; `softmax` with an out-of-range dim reports an error instead of panicking.
   - Measured on a 4-core AVX-512 machine: 100 MLP training steps 6.7 → 1.6 s, 30 steps of a small transformer 4.5 → 1.1 s, thirty 1024×1024 matmuls 0.99 → 0.34 s. Compiled programs grow by 160 to 620 KB.

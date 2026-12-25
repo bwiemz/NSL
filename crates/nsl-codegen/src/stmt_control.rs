@@ -460,6 +460,7 @@ impl Compiler<'_> {
             state.variables.insert(sym, (var, ty));
             let value_ty = self.node_type(expr.id).clone();
             self.mark_borrowed_binding(state, sym, &value_ty);
+            state.pattern_bound_symbols.insert(sym);
         }
 
         let context = LoopContext { continue_block: header_block, exit_block, batch_var: None };
@@ -874,6 +875,7 @@ impl Compiler<'_> {
                 });
                 // It holds no reference to the subject.
                 self.mark_borrowed_binding(state, *name, &subject_ty);
+                state.pattern_bound_symbols.insert(*name);
             }
             if let (Some(guard), Some(next)) = (&arm.guard, next_block) {
                 // Freed where the guard ran: a later arm does not pass

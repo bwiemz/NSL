@@ -7,6 +7,7 @@ use crate::tensor::{
     NslTensor,
 };
 
+mod activity;
 pub mod backward;
 pub mod cert_status;
 pub mod grad_utils;
@@ -401,7 +402,9 @@ impl TapeOp {
     }
 
     /// Calls `f` with the id of each value the op's backward gives a gradient.
-    /// Indices and conditions have none.
+    /// Indices and conditions have none. The backward skips an op none of
+    /// these lead to a requested value through, so a variant that leaves one
+    /// out silently loses its gradient.
     fn for_each_input_id(&self, mut f: impl FnMut(i64)) {
         match self {
             TapeOp::Add { a, b, .. } | TapeOp::Sub { a, b, .. } | TapeOp::Mul { a, b, .. }

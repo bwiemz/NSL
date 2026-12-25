@@ -53,6 +53,7 @@ pub mod builtins;
 pub(crate) mod c_export_table;
 pub mod c_header;
 pub mod c_wrapper;
+mod closure;
 pub mod compiler;
 pub mod context;
 pub(crate) mod dict_lifetime;

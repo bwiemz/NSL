@@ -1162,3 +1162,187 @@ print("done")
 "#,
     );
 }
+
+/// A closure holds the tuple it captured, however far it gets from the names
+/// that held the tuple and the closure: returned, captured by another closure
+/// (under another name or not), or stored.
+#[test]
+fn a_closure_keeps_the_tuple_it_captured() {
+    prints(
+        r#"fn two(w: Tensor) -> (Tensor, Tensor):
+    return (w * 2.0, w * 3.0)
+
+fn returned(w: Tensor) -> (int) -> float:
+    let t = two(w)
+    let f = |i: int| sum(t[i]).item()
+    let g = |i: int| f(i)
+    return g
+
+fn wrap(g: (int) -> float) -> (int) -> float:
+    let g2 = g
+    return |i: int| g2(i)
+
+fn renamed(w: Tensor) -> (int) -> float:
+    let t = two(w)
+    let f = |i: int| sum(t[i]).item()
+    return wrap(f)
+
+fn handed_back(w: Tensor) -> (int) -> (Tensor, Tensor):
+    let t = two(w)
+    return |i: int| t
+
+let a = returned(ones([4]))
+let b = renamed(ones([4]))
+let c = handed_back(ones([4]))
+let fs = [|i: int| 0.0]
+for k in range(3):
+    let t = two(ones([4]) * float(k + 1))
+    let f = |i: int| sum(t[i]).item()
+    let g = |i: int| f(i)
+    fs.append(g)
+let junk = ones([4]) * 100.0
+let junk2 = ones([4]) * 200.0
+print(a(0) + a(1))
+print(b(0) + b(1))
+let (x, y) = c(0)
+let (u, v) = c(0)
+print(x + y + u + v)
+for each in fs:
+    print(each(0) + each(1))
+"#,
+        "20\n20\ntensor([10.0, 10.0, 10.0, 10.0])\n0\n20\n40\n60",
+    );
+}
+
+/// The closure's reference goes when the closure does, and what a function
+/// value returns is destructured like any call's result.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_freed_closure_releases_the_tuples_it_captured() {
+    runs_in_150_mb(
+        r#"struct Box:
+    f: (Tensor) -> (Tensor, Tensor)
+
+fn two(w: Tensor) -> (Tensor, Tensor):
+    return (w * 2.0, w * 3.0)
+
+fn over(w: Tensor) -> (int) -> float:
+    let t = two(w)
+    return |i: int| sum(t[i]).item()
+
+fn nested(w: Tensor) -> float:
+    let t = two(w)
+    let f = |i: int| sum(t[i]).item()
+    let g = |i: int| f(i)
+    return g(0)
+
+fn step(w: Tensor, box: Box):
+    let kept = over(w)
+    let x = kept(0)
+    let y = over(w)(1)
+    let z = nested(w)
+    let t = two(w)
+    let sums = map(|i: int| sum(t[i]).item(), range(2))
+    let (a, b) = box.f(w)
+    let made = |i: int| two(w)
+    let (c, d) = made(0)
+    let held = two(w)
+    let get = |i: int| held
+    let (e, g) = get(0)
+
+let w = ones([300, 300])
+let box = Box(f=|x: Tensor| (x * 2.0, x * 3.0))
+for i in 0..400:
+    step(w, box)
+    let t = two(w)
+    let f = |j: int| sum(t[j]).item()
+    let g = |j: int| f(j)
+    let n = g(0)
+print("done")
+"#,
+    );
+}
+
+/// Assigning a name the value it already holds releases nothing.
+#[test]
+fn a_name_assigned_its_own_value_keeps_it() {
+    prints(
+        r#"fn assigned() -> float:
+    let x = ones([4]) * 2.0
+    x = x
+    x = (x)
+    match x:
+        case v:
+            x = v
+    let x = x
+    let junk = ones([4]) * 100.0
+    return x.sum().item()
+
+fn untyped(y) -> Tensor:
+    let x = y * 3.0
+    x = x
+    let x = x
+    let junk = y * 100.0
+    return x
+
+print(assigned())
+let z = ones([4]) * 2.0
+for i in 0..3:
+    z = z
+    let junk = ones([4]) * 100.0
+print(z)
+print(untyped(ones([4])))
+"#,
+        "8\ntensor([2.0, 2.0, 2.0, 2.0])\ntensor([3.0, 3.0, 3.0, 3.0])",
+    );
+}
+
+/// A name bound again in a branch that is not taken keeps what it held. A
+/// destructuring `let` and `grad` used to leave it unset there.
+#[test]
+fn a_name_bound_again_in_a_branch_not_taken_keeps_its_value() {
+    let source = r#"fn two(x: Tensor) -> (Tensor, Tensor):
+    return (x * 0.5, x + 1.0)
+
+fn param(c: bool, p: Tensor) -> float:
+    if c:
+        let (p, y) = two(p)
+    return p.sum().item()
+
+fn local(c: bool, p: Tensor) -> float:
+    let x = p * 3.0
+    let t = two(p)
+    let held = [p * 2.0]
+    let z = held[0]
+    let n = 7.0
+    if c:
+        let (x, z) = two(p)
+        let (n, m) = (9.0, 1.0)
+        let (a, t) = (p, two(p * 4.0))
+    let junk = ones([4]) * 100.0
+    let (u, v) = t
+    return x.sum().item() + z.sum().item() + held[0].sum().item() + u.sum().item() + n
+
+fn graded(c: bool) -> float:
+    let base = ones([4])
+    let g = base * 5.0
+    if c:
+        let (l, g) = grad(base):
+            sum(base * base)
+    return g.sum().item()
+
+let w = ones([4])
+for c in [false, true, false]:
+    print(param(c, w))
+    print(local(c, w))
+    print(graded(c))
+print(w)
+"#;
+    for flags in BOTH_AD {
+        prints_with(
+            flags,
+            source,
+            "4\n37\n20\n2\n35\n8\n4\n37\n20\ntensor([1.0, 1.0, 1.0, 1.0])",
+        );
+    }
+}

@@ -621,9 +621,9 @@ impl Collect<'_> {
 }
 
 /// Every name read in an expression.
-struct Names(HashSet<Symbol>);
+struct NameSet(HashSet<Symbol>);
 
-impl Visitor for Names {
+impl Visitor for NameSet {
     fn visit_expr(&mut self, expr: &Expr) {
         if let ExprKind::Ident(name) = expr.kind {
             self.0.insert(name);
@@ -733,7 +733,7 @@ impl Visitor for Collect<'_> {
                 *last = (*last).max(expr.span.start.0);
             }
             ExprKind::Lambda { params, body } => {
-                let mut names = Names(HashSet::new());
+                let mut names = NameSet(HashSet::new());
                 names.visit_expr(body);
                 for param in params {
                     names.0.remove(&param.name);
@@ -769,6 +769,18 @@ impl Visitor for Collect<'_> {
                 self.facts.calls.push((callee.clone(), args));
             }
             _ => {}
+        }
+        walk_expr(self, expr);
+    }
+}
+
+/// The names an expression mentions.
+struct Names(Vec<Expr>);
+
+impl Visitor for Names {
+    fn visit_expr(&mut self, expr: &Expr) {
+        if matches!(expr.kind, ExprKind::Ident(_)) {
+            self.0.push(expr.clone());
         }
         walk_expr(self, expr);
     }
@@ -838,6 +850,16 @@ impl Walk<'_> {
                 }
             }
             ExprKind::ListComp { element, .. } => self.hold(element, marks),
+            // A closure may outlive this body, and with it the containers it
+            // captured or builds.
+            ExprKind::Lambda { body, .. } => {
+                self.value(body, marks);
+                let mut names = Names(Vec::new());
+                names.visit_expr(body);
+                for name in &names.0 {
+                    self.value(name, marks);
+                }
+            }
             ExprKind::Paren(inner) => self.value(inner, marks),
             ExprKind::IfExpr { then_expr, else_expr, .. } => {
                 self.value(then_expr, marks);

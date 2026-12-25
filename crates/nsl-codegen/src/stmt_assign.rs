@@ -351,12 +351,20 @@ impl Compiler<'_> {
         sym: nsl_ast::Symbol,
         slot: Value,
         ty: Option<Type>,
+        keeps_var: bool,
     ) {
         let val = self.read_slot(builder, slot, ty.as_ref().unwrap_or(&Type::Unknown));
         let cl_type = builder.func.dfg.value_type(val);
-        let var = builder.declare_var(cl_type);
+        // For a `let` (`keeps_var`), a name bound again keeps its variable:
+        // with a new one, a path around the `let` would read it unset. Not
+        // for a loop's names, which `predeclare_pattern` gave one to share.
+        let var = match state.variables.get(&sym) {
+            Some(&(var, held)) if keeps_var && held == cl_type => var,
+            _ => builder.declare_var(cl_type),
+        };
         builder.def_var(var, val);
         state.variables.insert(sym, (var, cl_type));
+        state.pattern_bound_symbols.insert(sym);
         if let Some(ty) = ty {
             state.variable_types.insert(sym, ty);
         }
@@ -413,7 +421,7 @@ impl Compiler<'_> {
                     if owning {
                         self.bind_element(builder, state, *sym, sub_pat.id, elem, ty)?;
                     } else {
-                        self.bind_slot(builder, state, *sym, elem, ty);
+                        self.bind_slot(builder, state, *sym, elem, ty, false);
                     }
                 }
                 PatternKind::Wildcard => {}
@@ -454,7 +462,7 @@ impl Compiler<'_> {
                         if owning {
                             self.bind_rest(builder, state, *sym, sub_pat.id, rest_val, ty)?;
                         } else {
-                            self.bind_slot(builder, state, *sym, rest_val, ty);
+                            self.bind_slot(builder, state, *sym, rest_val, ty, false);
                         }
                     } else {
                         // With the references the slice took.
@@ -706,8 +714,10 @@ impl Compiler<'_> {
                 }
 
                 let final_val = self.coerce(builder, new_val, cl_type);
-                // ELTLS §6.5: clear the old tensor slot before overwriting.
-                self.eltls_clear_old_slot(builder, state, *sym);
+                // The name is being assigned the value it already holds, as
+                // by `x = x`, or `x = v` after `case v:`.
+                let same_value = builder.use_var(var) == final_val;
+                let mut took_reference = false;
 
                 // ELTLS §6.5: consult RHS ownership for Assign and emit the
                 // correct transfer/retain path for tensor-typed values.
@@ -736,6 +746,7 @@ impl Compiler<'_> {
                         {
                             own = Ownership::Owned;
                         }
+                        took_reference = true;
                         match own {
                             Ownership::Owned => {
                                 self.consume_ownership(state, final_val);
@@ -758,6 +769,13 @@ impl Compiler<'_> {
                         }
                     }
                 }
+                // ELTLS §6.5: release the old value before overwriting it --
+                // after the new one has its reference, since they may be one
+                // tensor. A value of unknown type gets no reference, so
+                // where it is the old one, that keeps its own.
+                if took_reference || !same_value {
+                    self.eltls_clear_old_slot(builder, state, *sym);
+                }
                 builder.def_var(var, final_val);
                 if matches!(op, AssignOp::Assign) {
                     if self.expr_is_dataloader_handle(state, value) {
@@ -766,18 +784,6 @@ impl Compiler<'_> {
                         state.dataloader_symbols.remove(sym);
                     }
                     self.update_non_owning_binding(state, *sym, Some(value));
-                    // Same capture-count transfer/clear as the VarDecl arm
-                    // (review MEDIUM-1 on 44c011c1): a plain `f = <lambda>`
-                    // rebind previously left closure_info stale in BOTH
-                    // directions — a non-capturing rebind after a capturing
-                    // one made the call site read the bare fn pointer as a
-                    // closure struct (silent death), and a capturing rebind
-                    // was never recorded at all.
-                    if let Some(count) = self.registry.last_lambda_capture_count.take() {
-                        state.set_closure_info(*sym, Some(count));
-                    } else {
-                        state.set_closure_info(*sym, None);
-                    }
                 }
                 // Free intermediate tensor temporaries (keep final_val which is now owned by the variable)
                 self.free_tensor_temporaries(builder, state, Some(final_val));

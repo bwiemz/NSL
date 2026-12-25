@@ -269,10 +269,6 @@ impl Compiler<'_> {
             return Ok(());
         }
 
-        // Clear any stale lambda capture count from a previous statement
-        // (only VarDecl should consume this; if it leaks past a statement boundary it's a bug)
-        self.registry.last_lambda_capture_count = None;
-
         // ELTLS v2a: dispatch-fresh membership is a PER-STATEMENT fact
         // (see TensorCleanupState::dispatch_fresh) — a value that survives
         // into the next statement is variable-bound, and SSA use_var can
@@ -306,6 +302,9 @@ impl Compiler<'_> {
                             builder.ins().iconst(cl_types::I64, 0)
                         };
 
+                        // Whether the new name got a reference of its own here.
+                        let mut took_reference = false;
+
                         // `let t = t0`, both tensors: the new name is a second
                         // OWNER of the tensor (it is swept, and freed on
                         // rebind, like any other tensor local), so it takes
@@ -338,6 +337,7 @@ impl Compiler<'_> {
                                 "nsl_tensor_retain",
                                 &[init_val],
                             );
+                            took_reference = true;
                         }
 
                         // `let old = b.t`: a store to the field, or this
@@ -349,6 +349,7 @@ impl Compiler<'_> {
                             && !state.flags.in_dtype_method
                         {
                             self.compile_call_by_name(builder, "nsl_tensor_retain", &[init_val])?;
+                            took_reference = true;
                         }
 
                         // The checker recorded the declared type; `let x: float = 3`
@@ -375,7 +376,11 @@ impl Compiler<'_> {
                                 )));
                             }
                             // ELTLS §6.5: unified slot clear before rebind.
-                            self.eltls_clear_old_slot(builder, state, sym);
+                            // Not for `let x = x` on a value that got no
+                            // reference above: that would free the new one.
+                            if took_reference || builder.use_var(var) != init_val {
+                                self.eltls_clear_old_slot(builder, state, sym);
+                            }
                             // Dict twin of the slot clear: scan-admitted
                             // loop-body dict locals free the previous
                             // iteration's dict (values + structure) here.
@@ -429,21 +434,6 @@ impl Compiler<'_> {
                         self.free_tensor_temporaries(builder, state, Some(init_val));
                         // M38b: Free linear tensors consumed during this let-binding's RHS
                         self.free_linear_consumes(builder, state, Some(init_val));
-
-                        // If the value was a closure lambda, record capture count for indirect call dispatch
-                        if let Some(count) = self.registry.last_lambda_capture_count.take() {
-                            state.set_closure_info(sym, Some(count));
-                        } else {
-                            // A rebind to anything that is NOT a capturing
-                            // lambda must clear the stale entry, or the call
-                            // site reads the new bare function pointer as a
-                            // closure struct (probed: silent death). The
-                            // scoped setter records an undo entry so a
-                            // block-local rebind cannot outlive its scope
-                            // (review HIGH on cb1bd16f: a dead if-arm's
-                            // rebind deleted the outer closure's entry).
-                            state.set_closure_info(sym, None);
-                        }
                     }
                     PatternKind::Tuple(sub_patterns) | PatternKind::List(sub_patterns) => {
                         let Some(expr) = value else {
@@ -550,7 +540,7 @@ impl Compiler<'_> {
                     }
                     // The caller gets a reference with the tuple, also where
                     // the value returned is not tuple-typed.
-                    if state.tuples.returns_tuple && !self.hands_tuple_reference(state, e) {
+                    if state.tuples.returns_tuple && !self.hands_tuple_reference(e) {
                         self.compile_call_by_name(builder, "nsl_tuple_retain", &[val])?;
                     }
                     // Free intermediate tensor temporaries before returning (keep return value)
@@ -595,10 +585,13 @@ impl Compiler<'_> {
                             | Type::Int64
                             | Type::Uint8
                     );
-                    // The exception: a tuple built right here holds its own
-                    // reference to every tensor in it, so the locals can be
-                    // released, except those that may hold a tensor they
-                    // have no reference to.
+                    // Two kinds of returned value hold references of their own,
+                    // so that locals can be released under them. A tuple built
+                    // right here holds one to every tensor in it: all locals
+                    // go, except those that may hold a tensor they have no
+                    // reference to. A lambda holds one to each tensor it
+                    // captured: those go, and no others, which may still be
+                    // reachable through something else it captured.
                     let kept = if self.returns_own_tuple(e) {
                         self.stored_refs.borrowed_at_return(e.id).cloned()
                     } else {
@@ -608,7 +601,9 @@ impl Compiler<'_> {
                         if ret_is_scalar || (val_is_ptr && ret_ty.is_tensor()) {
                             self.emit_return_local_sweep(builder, state);
                         } else if let Some(kept) = kept {
-                            self.emit_local_sweep(builder, state, Some(&kept));
+                            self.emit_local_sweep(builder, state, None, Some(&kept));
+                        } else if let Some(held) = self.tensors_held_by_lambda(state, e) {
+                            self.emit_local_sweep(builder, state, Some(&held), None);
                         }
                     }
                     self.free_owned(builder, state)?;
@@ -726,12 +721,14 @@ impl Compiler<'_> {
                     .functions
                     .insert(base_name.clone(), (func_id, sig.clone()));
 
-                // Compile the nested function body. closure_info now lives
-                // on FuncState (per-function), so the nested body's own
-                // closure metadata cannot touch this function's — the
-                // earlier compiler-global map needed a snapshot here
-                // (review HIGH on 44c011c1).
+                // Compile the nested function body. While it compiles, the
+                // name is this function, not a top-level one that returns
+                // only new closures.
+                let was_new_closure_fn = self.registry.new_closure_fns.remove(&base_name);
                 self.compile_fn_def(fn_def)?;
+                if was_new_closure_fn {
+                    self.registry.new_closure_fns.insert(base_name.clone());
+                }
 
                 // Remove temp entry and restore any previous function with the same name
                 self.registry.functions.remove(&base_name);
@@ -739,13 +736,10 @@ impl Compiler<'_> {
                     self.registry.functions.insert(base_name, prev);
                 }
 
-                // Bind function name as a variable holding the function pointer
-                let func_ref = self.module.declare_func_in_func(func_id, builder.func);
-                let addr = builder
-                    .ins()
-                    .func_addr(crate::types::pointer_type(), func_ref);
+                // Bind the name as a variable holding the function value
+                let value = self.named_function_value(builder, func_id)?;
                 let var = builder.declare_var(cl_types::I64);
-                builder.def_var(var, addr);
+                builder.def_var(var, value);
                 state.variables.insert(fn_def.name, (var, cl_types::I64));
                 // Scoped liveness for the shadow-dispatch guard — the
                 // flat `variables` entry above never unbinds, but the
@@ -1252,7 +1246,7 @@ impl Compiler<'_> {
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
     ) {
-        self.emit_local_sweep(builder, state, None);
+        self.emit_local_sweep(builder, state, None, None);
     }
 
     /// Whether `expr` is a tuple literal that holds its own reference to every
@@ -1270,10 +1264,13 @@ impl Compiler<'_> {
         })
     }
 
+    /// The sweep: over `only` those names when given, and over all but
+    /// `except` when a tuple is returned.
     fn emit_local_sweep(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
+        only: Option<&std::collections::HashSet<nsl_ast::Symbol>>,
         except: Option<&std::collections::HashSet<nsl_ast::Symbol>>,
     ) {
         // Name order: this sweep is a call per variable, and its order
@@ -1281,6 +1278,7 @@ impl Compiler<'_> {
         let locals: Vec<_> = self
             .variables_in_name_order(state)
             .into_iter()
+            .filter(|sym| only.is_none_or(|only| only.contains(sym)))
             .filter(|sym| !state.param_symbols.contains(sym))
             .filter(|sym| !state.non_owning_symbols.contains(sym))
             .filter(|sym| except.is_none_or(|names| !names.contains(sym)))
@@ -1325,6 +1323,7 @@ impl Compiler<'_> {
             .variables_in_name_order(state)
             .into_iter()
             .filter(|_| except.is_none())
+            .filter(|sym| only.is_none_or(|only| only.contains(sym)))
             .filter(|sym| state.sweepable_dict_locals.contains(sym))
             .filter(|sym| !state.param_symbols.contains(sym))
             .filter_map(|sym| {
