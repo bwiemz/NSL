@@ -2979,6 +2979,80 @@ impl Compiler<'_> {
         out
     }
 
+    /// Refuse `what` (`train`, `model_save`, `model_load`) on a model with
+    /// parameters in a `list`, `dict` or tuple: their number is only known at
+    /// run time, so they would be left untrained and unsaved without a word.
+    pub(crate) fn check_no_container_params(
+        &self,
+        what: &str,
+        type_name: &str,
+    ) -> Result<(), CodegenError> {
+        match self.container_param_path(type_name, type_name, 0) {
+            None => Ok(()),
+            Some(path) => Err(CodegenError::new(format!(
+                "{what}(): `{path}` holds parameters in a list, dict or tuple, which are never \
+                 trained or saved: a model's parameters are its tensor fields, its sub-models \
+                 and its `[Block; N]` arrays. Declare it as `[Block; N]` (or as separate fields), \
+                 or give it a name starting with `_` if it holds no parameters"
+            ))),
+        }
+    }
+
+    /// The first such field at or below `type_name`.
+    fn container_param_path(&self, prefix: &str, type_name: &str, depth: usize) -> Option<String> {
+        if depth > 16 {
+            return None;
+        }
+        if let Some(fields) = self.models.model_container_fields.get(type_name) {
+            for (field, elements) in fields {
+                if elements.iter().any(|e| self.type_holds_tensors(e, 0)) {
+                    return Some(format!("{prefix}.{field}"));
+                }
+            }
+        }
+        let layout = self.types.struct_layouts.get(type_name)?;
+        let field_types = self.models.model_field_types.get(type_name)?;
+        for field in &layout.fields {
+            let Some(field_type) = field_types.get(&field.name) else {
+                continue;
+            };
+            let path = format!("{prefix}.{}", field.name);
+            let found = match field_type.strip_prefix('[') {
+                Some(array) => {
+                    let element = array.split(';').next().unwrap_or("").trim();
+                    self.container_param_path(&format!("{path}.0"), element, depth + 1)
+                }
+                None => self.container_param_path(&path, field_type, depth + 1),
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+
+    /// Whether a value of the type `name` is a tensor or has one inside.
+    fn type_holds_tensors(&self, name: &str, depth: usize) -> bool {
+        if matches!(name, "Tensor" | "Param") {
+            return true;
+        }
+        if depth > 16 {
+            return false;
+        }
+        let in_fields = self.types.struct_layouts.get(name).is_some_and(|layout| {
+            layout
+                .fields
+                .iter()
+                .any(|f| matches!(f.kind, FieldKind::Tensor | FieldKind::Nested))
+        });
+        in_fields
+            || self.models.model_container_fields.get(name).is_some_and(|fields| {
+                fields
+                    .iter()
+                    .any(|(_, elements)| elements.iter().any(|e| self.type_holds_tensors(e, depth + 1)))
+            })
+    }
+
     pub(crate) fn enumerate_all_model_tensor_paths(&self, var_name: &str, type_name: &str) -> Vec<String> {
         let mut paths = Vec::new();
         self.enumerate_tensor_paths_recursive(var_name, type_name, &mut paths, 0, true);

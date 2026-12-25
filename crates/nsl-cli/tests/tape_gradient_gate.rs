@@ -1323,3 +1323,102 @@ print(m.b)
         "tensor([1.4303696, 2.287674])\ntensor([1.4303696, 2.287674])\n"
     );
 }
+
+// ── parameters in a list, dict or tuple field ───────────────────────────
+
+/// Such parameters were never trained and never saved, without a word.
+#[test]
+fn parameters_in_a_container_field_are_a_compile_error() {
+    let train = r#"
+train(model = m, epochs = 1):
+    optimizer: SGD(lr = 0.1)
+    step(batch):
+        let loss = sum(m.w * m.w)
+"#;
+    for (model, path) in [
+        ("    ws: list<Tensor> = [ones([2]), ones([2])]\n", "Net.ws"),
+        ("    layers: list<Blk> = [Blk(), Blk()]\n", "Net.layers"),
+        ("    d: dict<str, Tensor> = {\"a\": ones([2])}\n", "Net.d"),
+        ("    pair: (Tensor, Tensor) = (ones([2]), ones([2]))\n", "Net.pair"),
+        ("    n: list<list<Tensor>> = [[ones([2])]]\n", "Net.n"),
+        ("    sub: Holder = Holder()\n", "Net.sub.ws"),
+        ("    blocks: [Holder; 2] = Holder()\n", "Net.blocks.0.ws"),
+    ] {
+        let source = format!(
+            r#"
+model Blk:
+    w: Tensor = ones([2])
+
+model Holder:
+    w: Tensor = ones([2])
+    ws: list<Tensor> = [ones([2])]
+
+model Net:
+    w: Tensor = ones([2])
+{model}
+let m = Net()
+"#
+        );
+        let message = format!("train(): `{path}` holds parameters in a list, dict or tuple");
+        refused(&format!("{source}{train}"), &message);
+        for (surface, call) in [
+            ("model_save", "model_save(m, \"w.nslm\")\n"),
+            ("model_load", "model_load(m, \"w.nslm\")\n"),
+        ] {
+            refused(
+                &format!("{source}{call}"),
+                &format!("{surface}(): `{path}` holds parameters"),
+            );
+        }
+    }
+}
+
+#[test]
+fn an_imported_model_with_parameters_in_a_list_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("list_lib.nsl"),
+        "model Net:\n    w: Tensor = ones([2])\n    ws: list<Tensor> = [ones([2])]\n",
+    )
+    .unwrap();
+    let out = nsl(
+        dir.path(),
+        "from list_lib import Net\nlet m = Net()\nmodel_save(m, \"w.nslm\")\n",
+        &["run"],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("`Net.ws` holds parameters"),
+        "{stderr}"
+    );
+}
+
+/// Lists that hold no parameters: other element types, a list that starts
+/// out empty, and a field marked as state by its name.
+#[test]
+fn container_fields_without_parameters_are_allowed() {
+    prints(
+        &BOTH_AD,
+        r#"
+model Net:
+    w: Tensor = tensor([1.0, 2.0])
+    dims: list<int> = [2, 2]
+    names: dict<str, str> = {"a": "b"}
+    history: list<Tensor> = []
+    _cache: list<Tensor> = [ones([2])]
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return self.w * x + self._cache[0] * float(self.dims[0])
+
+let m = Net()
+train(model = m, epochs = 1):
+    optimizer: SGD(lr = 0.5)
+    step(batch):
+        let loss = sum(m.forward(ones([2])))
+model_save(m, "w.nslm")
+model_load(m, "w.nslm")
+print(m.w)
+"#,
+        "tensor([0.5, 1.5])",
+    );
+}

@@ -289,6 +289,7 @@ impl Compiler<'_> {
                 ))
             })?;
 
+        self.check_no_container_params("train", &model_type_name)?;
         // Build param_list by recursively collecting tensor fields (same as
         // non-pipelined path — handles nested sub-models and FixedArray fields).
         let num_slots = builder

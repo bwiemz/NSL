@@ -2225,6 +2225,7 @@ impl Compiler<'_> {
                     model_name
                 ))
             })?;
+        self.check_no_container_params("model_save", &model_name)?;
 
         // Collect recursive leaf tensor names so checkpoint headers stay stable
         // for nested sub-models and fixed arrays; then the adapter tensors.
@@ -2330,6 +2331,7 @@ impl Compiler<'_> {
                     model_name
                 ))
             })?;
+        self.check_no_container_params("model_load", &model_name)?;
 
         let mut tensor_names: Vec<String> = self
             .generate_param_metadata(&model_name, "", 0)

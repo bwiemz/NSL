@@ -434,6 +434,10 @@ impl Compiler<'_> {
             self.compile_options.imported_model.functions.no_grad_methods.iter().copied(),
         );
 
+        for (model, fields) in &self.compile_options.imported_model.functions.container_fields {
+            self.models.model_container_fields.entry(model.clone()).or_insert(fields.clone());
+        }
+
         // Store model method FnDef bodies for source AD inlining
         for md in &model_defs {
             let model_name = self.resolve_sym(md.name).to_string();

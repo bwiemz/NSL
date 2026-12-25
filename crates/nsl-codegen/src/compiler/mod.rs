@@ -203,6 +203,8 @@ impl FunctionRegistry {
 pub struct ModelMetadata {
     pub model_methods: HashMap<String, HashMap<String, String>>,
     pub model_field_types: HashMap<String, HashMap<String, String>>,
+    /// Each model's [`crate::container_fields`].
+    pub model_container_fields: HashMap<String, crate::ContainerFields>,
     pub model_var_types: HashMap<Symbol, String>,
     pub imported_model_names: HashSet<String>,
     /// Model method AST bodies for source AD inlining: model_type_name -> method_name -> FnDef
@@ -266,6 +268,7 @@ impl ModelMetadata {
         Self {
             model_methods: HashMap::new(),
             model_field_types: HashMap::new(),
+            model_container_fields: HashMap::new(),
             model_var_types: HashMap::new(),
             imported_model_names: HashSet::new(),
             model_method_bodies: HashMap::new(),
