@@ -206,6 +206,23 @@ message on allocation failure. `memory::peak` tracks a CPU high-water mark
 (`nsl_cpu_peak_bytes`); `memory::stats` are `#[cfg(test)]` counters the fuzz
 harness (`src/fuzz.rs`) balances after every random op sequence.
 
+With glibc, a compiled program also raises `mallopt`'s mmap threshold (32 MiB),
+trim threshold (128 MiB) and top pad (1 MiB) at start, so that the buffers one
+training step frees are still mapped for the next one instead of being
+page-faulted in again. So up to 128 MiB of freed memory can stay resident. It
+also caps glibc at two arenas, so that threads which allocate little (a
+matmul's packing buffers) do not each reserve 64 MB of address space. A value
+set through `MALLOC_*` or `GLIBC_TUNABLES` is left alone, and a shared library
+leaves its host's allocator alone.
+
+**Kernel threads** (`src/par.rs`). On Linux a compiled program (one whose
+`main` ran `nsl_args_init`) keeps a pool of threads from its first large kernel
+on. Anything else starts threads for each kernel: the host of a shared library
+may unload it, and a worker left waiting inside would then run code that is
+gone. Windows and macOS builds do too, since a program is not yet told from a
+library there. A forked child and a caller that finds the pool busy start
+threads as well, and a split made inside a split runs on the thread it is on.
+
 **Slabs** (`src/slab.rs`). `nsl_slab_alloc` / `nsl_slab_offset` carve a
 host slab; `nsl_gpu_slab_init` / `nsl_gpu_slab_destroy` reserve one device
 region that parameter tensors are placed into with `slab_managed = 1`, so
@@ -356,10 +373,24 @@ tests prove which path a run took.
 ## CUDA backend
 
 All of it lives under `src/cuda/` behind `feature = "cuda"`; `src/cpu.rs`
-is the host fallback. A large host loop whose items are independent (matmul
-rows, activation elements, softmax slices) runs on several threads through
-`src/par.rs`; every split gives the same bits, so `NSL_CPU_THREADS` is a
-speed setting only.
+and `src/cpu_matmul.rs` are the host fallback. A large host loop whose items are
+independent (tiles of a matmul, activation elements, softmax slices) runs on
+several threads through `src/par.rs`; every split gives the same bits, so
+`NSL_CPU_THREADS` is a speed setting only.
+
+Host matmul reads its operands through their strides, so a transposed weight is
+not copied first. It uses the `matrixmultiply` kernels, which are picked for
+the CPU at run time, and its own loops for products of a few rows. Both add an
+element's products in the order of `k`, in blocks of 256, fused with
+multiply-add where the CPU has it. A result is therefore the same alone or in a
+batch and from a view or a contiguous copy, but its last bits can differ
+between a CPU with FMA and one without.
+
+The f32 `exp` and `tanh` of tensor ops, and what is built from them (sigmoid,
+SiLU, GELU, softmax, log-softmax), do not come from libm: `src/vmath.rs`
+computes them in plain arithmetic that vectorises, runs each loop with AVX-512
+or AVX2 where the CPU has it, and gets the same bits either way. f64 stays on
+libm.
 
 **The driver state is a per-device value.** `cuda::context::CudaContext`
 holds the `CUdevice`, the primary `CUcontext`, a `ModuleCache` (PTX modules

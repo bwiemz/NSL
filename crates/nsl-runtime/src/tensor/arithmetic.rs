@@ -5,9 +5,13 @@ use std::sync::atomic::Ordering;
 
 use crate::autodiff;
 use crate::cpu::tensor_elementwise_op;
-use crate::memory::{checked_alloc, checked_alloc_zeroed};
+use crate::cpu_matmul::{BatchDim, Operand};
+use crate::elementwise::{self, Float, CHEAP};
+use crate::memory::checked_alloc;
 
-use super::{get_shape_vec, nsl_tensor_contiguous, nsl_tensor_free, nsl_tensor_to_device, NslTensor};
+#[cfg(feature = "cuda")]
+use super::get_shape_vec;
+use super::{nsl_tensor_contiguous, nsl_tensor_free, nsl_tensor_to_device, NslTensor};
 
 /// If `b` is on a different device than `a`, transfer `b` to `a`'s device.
 /// Returns `(effective_b_ptr, true)` if a transfer was made (caller must free),
@@ -95,32 +99,7 @@ pub extern "C" fn nsl_tensor_add(a: i64, b: i64, flags: u8) -> i64 {
         let ta = NslTensor::from_ptr(a);
         let tb = NslTensor::from_ptr_ref(b);
         if relinq_a && ta.shape_eq(tb) && ta.dtype == tb.dtype && tb.is_contiguous() {
-            let len = ta.len as usize;
-            if ta.dtype == crate::tensor::DTYPE_FP16 {
-                let da = ta.data as *mut u16;
-                let db = tb.data as *const u16;
-                for i in 0..len {
-                    let av = crate::tensor::f16_bits_to_f32(unsafe { *da.add(i) });
-                    let bv = crate::tensor::f16_bits_to_f32(unsafe { *db.add(i) });
-                    unsafe { *da.add(i) = crate::tensor::f32_to_f16_bits(av + bv) };
-                }
-            } else if ta.dtype == crate::tensor::DTYPE_BF16 {
-                let da = ta.data as *mut u16;
-                let db = tb.data as *const u16;
-                for i in 0..len {
-                    let av = crate::tensor::bf16_bits_to_f32(unsafe { *da.add(i) });
-                    let bv = crate::tensor::bf16_bits_to_f32(unsafe { *db.add(i) });
-                    unsafe { *da.add(i) = crate::tensor::f32_to_bf16_bits(av + bv) };
-                }
-            } else if ta.dtype == 1 {
-                let da = ta.data as *mut f32;
-                let db = tb.data as *const f32;
-                for i in 0..len { unsafe { *da.add(i) += *db.add(i) }; }
-            } else {
-                let da = ta.data as *mut f64;
-                let db = tb.data as *const f64;
-                for i in 0..len { unsafe { *da.add(i) += *db.add(i) }; }
-            }
+            elementwise::zip_dtype_in_place(ta, tb, Float::plus, Float::plus);
             // Ownership transfer: no refcount bump (see the GPU branch above).
             super::fbip_record_reuse();
             // FBIP-3 double-free-safe: even on the in-place-on-A branch, if B was
@@ -139,7 +118,7 @@ pub extern "C" fn nsl_tensor_add(a: i64, b: i64, flags: u8) -> i64 {
     // Ensure contiguous inputs for flat-indexed CPU ops
     let a_c = nsl_tensor_contiguous(a);
     let b_c = nsl_tensor_contiguous(b);
-    let result = tensor_elementwise_op(a_c, b_c, |x, y| x + y);
+    let result = tensor_elementwise_op(a_c, b_c, Float::plus, Float::plus);
     nsl_tensor_free(a_c);
     nsl_tensor_free(b_c);
     if autodiff::is_recording() {
@@ -207,32 +186,7 @@ pub extern "C" fn nsl_tensor_sub(a: i64, b: i64, flags: u8) -> i64 {
         let ta = NslTensor::from_ptr(a);
         let tb = NslTensor::from_ptr_ref(b);
         if relinq_a && ta.shape_eq(tb) && ta.dtype == tb.dtype && tb.is_contiguous() {
-            let len = ta.len as usize;
-            if ta.dtype == crate::tensor::DTYPE_FP16 {
-                let da = ta.data as *mut u16;
-                let db = tb.data as *const u16;
-                for i in 0..len {
-                    let av = crate::tensor::f16_bits_to_f32(unsafe { *da.add(i) });
-                    let bv = crate::tensor::f16_bits_to_f32(unsafe { *db.add(i) });
-                    unsafe { *da.add(i) = crate::tensor::f32_to_f16_bits(av - bv) };
-                }
-            } else if ta.dtype == crate::tensor::DTYPE_BF16 {
-                let da = ta.data as *mut u16;
-                let db = tb.data as *const u16;
-                for i in 0..len {
-                    let av = crate::tensor::bf16_bits_to_f32(unsafe { *da.add(i) });
-                    let bv = crate::tensor::bf16_bits_to_f32(unsafe { *db.add(i) });
-                    unsafe { *da.add(i) = crate::tensor::f32_to_bf16_bits(av - bv) };
-                }
-            } else if ta.dtype == 1 {
-                let da = ta.data as *mut f32;
-                let db = tb.data as *const f32;
-                for i in 0..len { unsafe { *da.add(i) -= *db.add(i) }; }
-            } else {
-                let da = ta.data as *mut f64;
-                let db = tb.data as *const f64;
-                for i in 0..len { unsafe { *da.add(i) -= *db.add(i) }; }
-            }
+            elementwise::zip_dtype_in_place(ta, tb, Float::minus, Float::minus);
             // Ownership transfer: no refcount bump.
             super::fbip_record_reuse();
             if relinq_b { nsl_tensor_free(b_orig); }
@@ -243,7 +197,7 @@ pub extern "C" fn nsl_tensor_sub(a: i64, b: i64, flags: u8) -> i64 {
     super::fbip_record_alloc();
     let a_c = nsl_tensor_contiguous(a);
     let b_c = nsl_tensor_contiguous(b);
-    let result = tensor_elementwise_op(a_c, b_c, |x, y| x - y);
+    let result = tensor_elementwise_op(a_c, b_c, Float::minus, Float::minus);
     nsl_tensor_free(a_c);
     nsl_tensor_free(b_c);
     if autodiff::is_recording() {
@@ -310,32 +264,7 @@ pub extern "C" fn nsl_tensor_mul(a: i64, b: i64, flags: u8) -> i64 {
         let ta = NslTensor::from_ptr(a);
         let tb = NslTensor::from_ptr_ref(b);
         if relinq_a && ta.shape_eq(tb) && ta.dtype == tb.dtype && tb.is_contiguous() {
-            let len = ta.len as usize;
-            if ta.dtype == crate::tensor::DTYPE_FP16 {
-                let da = ta.data as *mut u16;
-                let db = tb.data as *const u16;
-                for i in 0..len {
-                    let av = crate::tensor::f16_bits_to_f32(unsafe { *da.add(i) });
-                    let bv = crate::tensor::f16_bits_to_f32(unsafe { *db.add(i) });
-                    unsafe { *da.add(i) = crate::tensor::f32_to_f16_bits(av * bv) };
-                }
-            } else if ta.dtype == crate::tensor::DTYPE_BF16 {
-                let da = ta.data as *mut u16;
-                let db = tb.data as *const u16;
-                for i in 0..len {
-                    let av = crate::tensor::bf16_bits_to_f32(unsafe { *da.add(i) });
-                    let bv = crate::tensor::bf16_bits_to_f32(unsafe { *db.add(i) });
-                    unsafe { *da.add(i) = crate::tensor::f32_to_bf16_bits(av * bv) };
-                }
-            } else if ta.dtype == 1 {
-                let da = ta.data as *mut f32;
-                let db = tb.data as *const f32;
-                for i in 0..len { unsafe { *da.add(i) *= *db.add(i) }; }
-            } else {
-                let da = ta.data as *mut f64;
-                let db = tb.data as *const f64;
-                for i in 0..len { unsafe { *da.add(i) *= *db.add(i) }; }
-            }
+            elementwise::zip_dtype_in_place(ta, tb, Float::times, Float::times);
             // Ownership transfer: no refcount bump.
             super::fbip_record_reuse();
             if relinq_b { nsl_tensor_free(b_orig); }
@@ -346,7 +275,7 @@ pub extern "C" fn nsl_tensor_mul(a: i64, b: i64, flags: u8) -> i64 {
     super::fbip_record_alloc();
     let a_c = nsl_tensor_contiguous(a);
     let b_c = nsl_tensor_contiguous(b);
-    let result = tensor_elementwise_op(a_c, b_c, |x, y| x * y);
+    let result = tensor_elementwise_op(a_c, b_c, Float::times, Float::times);
     nsl_tensor_free(a_c);
     nsl_tensor_free(b_c);
     if autodiff::is_recording() {
@@ -422,32 +351,7 @@ pub extern "C" fn nsl_tensor_div(a: i64, b: i64, flags: u8) -> i64 {
         let ta = NslTensor::from_ptr(a);
         let tb = NslTensor::from_ptr_ref(b);
         if relinq_a && ta.shape_eq(tb) && ta.dtype == tb.dtype && tb.is_contiguous() {
-            let len = ta.len as usize;
-            if ta.dtype == crate::tensor::DTYPE_FP16 {
-                let da = ta.data as *mut u16;
-                let db = tb.data as *const u16;
-                for i in 0..len {
-                    let av = crate::tensor::f16_bits_to_f32(unsafe { *da.add(i) });
-                    let bv = crate::tensor::f16_bits_to_f32(unsafe { *db.add(i) });
-                    unsafe { *da.add(i) = crate::tensor::f32_to_f16_bits(av / bv) };
-                }
-            } else if ta.dtype == crate::tensor::DTYPE_BF16 {
-                let da = ta.data as *mut u16;
-                let db = tb.data as *const u16;
-                for i in 0..len {
-                    let av = crate::tensor::bf16_bits_to_f32(unsafe { *da.add(i) });
-                    let bv = crate::tensor::bf16_bits_to_f32(unsafe { *db.add(i) });
-                    unsafe { *da.add(i) = crate::tensor::f32_to_bf16_bits(av / bv) };
-                }
-            } else if ta.dtype == 1 {
-                let da = ta.data as *mut f32;
-                let db = tb.data as *const f32;
-                for i in 0..len { unsafe { *da.add(i) /= *db.add(i) }; }
-            } else {
-                let da = ta.data as *mut f64;
-                let db = tb.data as *const f64;
-                for i in 0..len { unsafe { *da.add(i) /= *db.add(i) }; }
-            }
+            elementwise::zip_dtype_in_place(ta, tb, Float::over, Float::over);
             // Ownership transfer: no refcount bump.
             super::fbip_record_reuse();
             if relinq_b { nsl_tensor_free(b_orig); }
@@ -458,7 +362,7 @@ pub extern "C" fn nsl_tensor_div(a: i64, b: i64, flags: u8) -> i64 {
     super::fbip_record_alloc();
     let a_c = nsl_tensor_contiguous(a);
     let b_c = nsl_tensor_contiguous(b);
-    let result = tensor_elementwise_op(a_c, b_c, |x, y| x / y);
+    let result = tensor_elementwise_op(a_c, b_c, Float::over, Float::over);
     nsl_tensor_free(a_c);
     nsl_tensor_free(b_c);
     if autodiff::is_recording() {
@@ -511,35 +415,7 @@ pub extern "C" fn nsl_tensor_neg(a_ptr: i64) -> i64 {
     let shape = NslTensor::copy_shape(a.shape, ndim);
     let strides = NslTensor::compute_strides(shape, ndim);
 
-    let data: *mut c_void = if a.dtype == crate::tensor::DTYPE_FP16 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<u16>()) as *mut u16;
-        let src = a.data as *const u16;
-        for i in 0..len as usize {
-            let v = crate::tensor::f16_bits_to_f32(unsafe { *src.add(i) });
-            unsafe { *buf.add(i) = crate::tensor::f32_to_f16_bits(-v) };
-        }
-        buf as *mut c_void
-    } else if a.dtype == crate::tensor::DTYPE_BF16 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<u16>()) as *mut u16;
-        let src = a.data as *const u16;
-        for i in 0..len as usize {
-            let v = crate::tensor::bf16_bits_to_f32(unsafe { *src.add(i) });
-            unsafe { *buf.add(i) = crate::tensor::f32_to_bf16_bits(-v) };
-        }
-        buf as *mut c_void
-    } else if a.dtype == 1 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        for i in 0..len as usize {
-            unsafe { *buf.add(i) = -(*a.data_f32().add(i)) };
-        }
-        buf as *mut c_void
-    } else {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
-        for i in 0..len as usize {
-            unsafe { *buf.add(i) = -(*a.data_f64().add(i)) };
-        }
-        buf as *mut c_void
-    };
+    let data = elementwise::map_dtype(a, |x| -x, |x| -x);
 
     let result = Box::new(NslTensor::new(
         data,
@@ -596,29 +472,8 @@ pub extern "C" fn nsl_tensor_add_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
     {
         let t = NslTensor::from_ptr(a_ptr);
         if t.dtype != crate::tensor::DTYPE_I32 && relinq_a {
-            let len = t.len as usize;
-            if t.dtype == crate::tensor::DTYPE_FP16 {
-                let d = t.data as *mut u16;
-                let sf = s as f32;
-                for i in 0..len {
-                    let v = crate::tensor::f16_bits_to_f32(unsafe { *d.add(i) });
-                    unsafe { *d.add(i) = crate::tensor::f32_to_f16_bits(v + sf) };
-                }
-            } else if t.dtype == crate::tensor::DTYPE_BF16 {
-                let d = t.data as *mut u16;
-                let sf = s as f32;
-                for i in 0..len {
-                    let v = crate::tensor::bf16_bits_to_f32(unsafe { *d.add(i) });
-                    unsafe { *d.add(i) = crate::tensor::f32_to_bf16_bits(v + sf) };
-                }
-            } else if t.dtype == 1 {
-                let d = t.data as *mut f32;
-                let sf = s as f32;
-                for i in 0..len { unsafe { *d.add(i) += sf }; }
-            } else {
-                let d = t.data as *mut f64;
-                for i in 0..len { unsafe { *d.add(i) += s }; }
-            }
+            let sf = s as f32;
+            elementwise::map_dtype_in_place(t, move |v| v.plus(sf), move |v| v.plus(s));
             // Ownership transfer: no refcount bump.
             super::fbip_record_reuse();
             return a_ptr;
@@ -634,45 +489,16 @@ pub extern "C" fn nsl_tensor_add_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
 
     // Output dtype: i32 inputs produce f32 (used for label arithmetic in cross_entropy)
     let out_dtype: u16 = if a.dtype == crate::tensor::DTYPE_I32 { 1 } else { a.dtype };
+    let sf = s as f32;
     let data: *mut c_void = if a.dtype == crate::tensor::DTYPE_I32 {
         // i32 → f32 with scalar add
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        let src = a.data as *const i32;
-        let sf = s as f32;
-        for i in 0..len as usize {
-            unsafe { *buf.add(i) = (*src.add(i) as f32) + sf };
-        }
-        buf as *mut c_void
-    } else if a.dtype == crate::tensor::DTYPE_FP16 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<u16>()) as *mut u16;
-        let src = a.data as *const u16;
-        let sf = s as f32;
-        for i in 0..len as usize {
-            let v = crate::tensor::f16_bits_to_f32(unsafe { *src.add(i) });
-            unsafe { *buf.add(i) = crate::tensor::f32_to_f16_bits(v + sf) };
-        }
-        buf as *mut c_void
-    } else if a.dtype == crate::tensor::DTYPE_BF16 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<u16>()) as *mut u16;
-        let src = a.data as *const u16;
-        let sf = s as f32;
-        for i in 0..len as usize {
-            let v = crate::tensor::bf16_bits_to_f32(unsafe { *src.add(i) });
-            unsafe { *buf.add(i) = crate::tensor::f32_to_bf16_bits(v + sf) };
-        }
-        buf as *mut c_void
-    } else if a.dtype == 1 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        for i in 0..len as usize {
-            unsafe { *buf.add(i) = *a.data_f32().add(i) + (s as f32) };
-        }
+        let n = len as usize;
+        let buf = checked_alloc(n * std::mem::size_of::<f32>()) as *mut f32;
+        // SAFETY: `a` holds `n` i32 values and `buf` is new room for `n` f32s.
+        unsafe { elementwise::map(a.data as *const i32, buf, n, CHEAP, move |v| v as f32 + sf) };
         buf as *mut c_void
     } else {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
-        for i in 0..len as usize {
-            unsafe { *buf.add(i) = *a.data_f64().add(i) + s };
-        }
-        buf as *mut c_void
+        elementwise::map_dtype(a, move |v| v.plus(sf), move |v| v.plus(s))
     };
 
     let result = Box::new(NslTensor::new(
@@ -730,30 +556,8 @@ pub extern "C" fn nsl_tensor_mul_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
     {
         let t = NslTensor::from_ptr(a_ptr);
         if t.dtype != crate::tensor::DTYPE_I32 && relinq_a {
-            let len = t.len as usize;
-            if t.dtype == crate::tensor::DTYPE_FP16 {
-                // f16 in-place scalar mul: widen to f32, multiply, narrow back.
-                let d = t.data as *mut u16;
-                let sf = s as f32;
-                for i in 0..len {
-                    let v = crate::tensor::f16_bits_to_f32(unsafe { *d.add(i) });
-                    unsafe { *d.add(i) = crate::tensor::f32_to_f16_bits(v * sf) };
-                }
-            } else if t.dtype == crate::tensor::DTYPE_BF16 {
-                let d = t.data as *mut u16;
-                let sf = s as f32;
-                for i in 0..len {
-                    let v = crate::tensor::bf16_bits_to_f32(unsafe { *d.add(i) });
-                    unsafe { *d.add(i) = crate::tensor::f32_to_bf16_bits(v * sf) };
-                }
-            } else if t.dtype == 1 {
-                let d = t.data as *mut f32;
-                let sf = s as f32;
-                for i in 0..len { unsafe { *d.add(i) *= sf }; }
-            } else {
-                let d = t.data as *mut f64;
-                for i in 0..len { unsafe { *d.add(i) *= s }; }
-            }
+            let sf = s as f32;
+            elementwise::map_dtype_in_place(t, move |v| v.times(sf), move |v| v.times(s));
             // Ownership transfer: no refcount bump.
             super::fbip_record_reuse();
             return a_ptr;
@@ -767,38 +571,8 @@ pub extern "C" fn nsl_tensor_mul_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
     let shape = NslTensor::copy_shape(a.shape, ndim);
     let strides = NslTensor::compute_strides(shape, ndim);
 
-    let data: *mut c_void = if a.dtype == crate::tensor::DTYPE_FP16 {
-        // f16 out-of-place scalar mul — same widen/narrow pattern as the in-place branch.
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<u16>()) as *mut u16;
-        let sf = s as f32;
-        let src = a.data as *const u16;
-        for i in 0..len as usize {
-            let v = crate::tensor::f16_bits_to_f32(unsafe { *src.add(i) });
-            unsafe { *buf.add(i) = crate::tensor::f32_to_f16_bits(v * sf) };
-        }
-        buf as *mut c_void
-    } else if a.dtype == crate::tensor::DTYPE_BF16 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<u16>()) as *mut u16;
-        let sf = s as f32;
-        let src = a.data as *const u16;
-        for i in 0..len as usize {
-            let v = crate::tensor::bf16_bits_to_f32(unsafe { *src.add(i) });
-            unsafe { *buf.add(i) = crate::tensor::f32_to_bf16_bits(v * sf) };
-        }
-        buf as *mut c_void
-    } else if a.dtype == 1 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        for i in 0..len as usize {
-            unsafe { *buf.add(i) = *a.data_f32().add(i) * (s as f32) };
-        }
-        buf as *mut c_void
-    } else {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
-        for i in 0..len as usize {
-            unsafe { *buf.add(i) = *a.data_f64().add(i) * s };
-        }
-        buf as *mut c_void
-    };
+    let sf = s as f32;
+    let data = elementwise::map_dtype(a, move |v| v.times(sf), move |v| v.times(s));
 
     let result = Box::new(NslTensor::new(
         data,
@@ -874,29 +648,8 @@ pub extern "C" fn nsl_tensor_div_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
     {
         let t = NslTensor::from_ptr(a_ptr);
         if t.dtype != crate::tensor::DTYPE_I32 && relinq_a {
-            let len = t.len as usize;
-            if t.dtype == crate::tensor::DTYPE_FP16 {
-                let d = t.data as *mut u16;
-                let sf = s as f32;
-                for i in 0..len {
-                    let v = crate::tensor::f16_bits_to_f32(unsafe { *d.add(i) });
-                    unsafe { *d.add(i) = crate::tensor::f32_to_f16_bits(v / sf) };
-                }
-            } else if t.dtype == crate::tensor::DTYPE_BF16 {
-                let d = t.data as *mut u16;
-                let sf = s as f32;
-                for i in 0..len {
-                    let v = crate::tensor::bf16_bits_to_f32(unsafe { *d.add(i) });
-                    unsafe { *d.add(i) = crate::tensor::f32_to_bf16_bits(v / sf) };
-                }
-            } else if t.dtype == 1 {
-                let d = t.data as *mut f32;
-                let sf = s as f32;
-                for i in 0..len { unsafe { *d.add(i) /= sf }; }
-            } else {
-                let d = t.data as *mut f64;
-                for i in 0..len { unsafe { *d.add(i) /= s }; }
-            }
+            let sf = s as f32;
+            elementwise::map_dtype_in_place(t, move |v| v / sf, move |v| v / s);
             // Ownership transfer: no refcount bump.
             super::fbip_record_reuse();
             return a_ptr;
@@ -910,37 +663,8 @@ pub extern "C" fn nsl_tensor_div_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
     let shape = NslTensor::copy_shape(a.shape, ndim);
     let strides = NslTensor::compute_strides(shape, ndim);
 
-    let data: *mut c_void = if a.dtype == crate::tensor::DTYPE_FP16 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<u16>()) as *mut u16;
-        let sf = s as f32;
-        let src = a.data as *const u16;
-        for i in 0..len as usize {
-            let v = crate::tensor::f16_bits_to_f32(unsafe { *src.add(i) });
-            unsafe { *buf.add(i) = crate::tensor::f32_to_f16_bits(v / sf) };
-        }
-        buf as *mut c_void
-    } else if a.dtype == crate::tensor::DTYPE_BF16 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<u16>()) as *mut u16;
-        let sf = s as f32;
-        let src = a.data as *const u16;
-        for i in 0..len as usize {
-            let v = crate::tensor::bf16_bits_to_f32(unsafe { *src.add(i) });
-            unsafe { *buf.add(i) = crate::tensor::f32_to_bf16_bits(v / sf) };
-        }
-        buf as *mut c_void
-    } else if a.dtype == 1 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        for i in 0..len as usize {
-            unsafe { *buf.add(i) = *a.data_f32().add(i) / (s as f32) };
-        }
-        buf as *mut c_void
-    } else {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
-        for i in 0..len as usize {
-            unsafe { *buf.add(i) = *a.data_f64().add(i) / s };
-        }
-        buf as *mut c_void
-    };
+    let sf = s as f32;
+    let data = elementwise::map_dtype(a, move |v| v / sf, move |v| v / s);
 
     let result = Box::new(NslTensor::new(
         data,
@@ -997,29 +721,8 @@ pub extern "C" fn nsl_tensor_sub_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
     {
         let t = NslTensor::from_ptr(a_ptr);
         if t.dtype != crate::tensor::DTYPE_I32 && relinq_a {
-            let len = t.len as usize;
-            if t.dtype == crate::tensor::DTYPE_FP16 {
-                let d = t.data as *mut u16;
-                let sf = s as f32;
-                for i in 0..len {
-                    let v = crate::tensor::f16_bits_to_f32(unsafe { *d.add(i) });
-                    unsafe { *d.add(i) = crate::tensor::f32_to_f16_bits(v - sf) };
-                }
-            } else if t.dtype == crate::tensor::DTYPE_BF16 {
-                let d = t.data as *mut u16;
-                let sf = s as f32;
-                for i in 0..len {
-                    let v = crate::tensor::bf16_bits_to_f32(unsafe { *d.add(i) });
-                    unsafe { *d.add(i) = crate::tensor::f32_to_bf16_bits(v - sf) };
-                }
-            } else if t.dtype == 1 {
-                let d = t.data as *mut f32;
-                let sf = s as f32;
-                for i in 0..len { unsafe { *d.add(i) -= sf }; }
-            } else {
-                let d = t.data as *mut f64;
-                for i in 0..len { unsafe { *d.add(i) -= s }; }
-            }
+            let sf = s as f32;
+            elementwise::map_dtype_in_place(t, move |v| v - sf, move |v| v - s);
             // Ownership transfer: no refcount bump.
             super::fbip_record_reuse();
             return a_ptr;
@@ -1033,37 +736,8 @@ pub extern "C" fn nsl_tensor_sub_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
     let shape = NslTensor::copy_shape(a.shape, ndim);
     let strides = NslTensor::compute_strides(shape, ndim);
 
-    let data: *mut c_void = if a.dtype == crate::tensor::DTYPE_FP16 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<u16>()) as *mut u16;
-        let sf = s as f32;
-        let src = a.data as *const u16;
-        for i in 0..len as usize {
-            let v = crate::tensor::f16_bits_to_f32(unsafe { *src.add(i) });
-            unsafe { *buf.add(i) = crate::tensor::f32_to_f16_bits(v - sf) };
-        }
-        buf as *mut c_void
-    } else if a.dtype == crate::tensor::DTYPE_BF16 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<u16>()) as *mut u16;
-        let sf = s as f32;
-        let src = a.data as *const u16;
-        for i in 0..len as usize {
-            let v = crate::tensor::bf16_bits_to_f32(unsafe { *src.add(i) });
-            unsafe { *buf.add(i) = crate::tensor::f32_to_bf16_bits(v - sf) };
-        }
-        buf as *mut c_void
-    } else if a.dtype == 1 {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
-        for i in 0..len as usize {
-            unsafe { *buf.add(i) = *a.data_f32().add(i) - (s as f32) };
-        }
-        buf as *mut c_void
-    } else {
-        let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
-        for i in 0..len as usize {
-            unsafe { *buf.add(i) = *a.data_f64().add(i) - s };
-        }
-        buf as *mut c_void
-    };
+    let sf = s as f32;
+    let data = elementwise::map_dtype(a, move |v| v - sf, move |v| v - s);
 
     let result = Box::new(NslTensor::new(
         data,
@@ -1127,23 +801,25 @@ pub extern "C" fn nsl_tensor_scalar_mul_add_inplace(m_ptr: i64, g_ptr: i64, s: f
                 return;
             }
         } else if m.dtype == crate::tensor::DTYPE_F32 {
-            let mp = m.data as *mut f32;
-            let gp = g.data as *const f32;
             let sf = s as f32;
-            for i in 0..n {
-                // Two SEPARATE f32 roundings via the explicit `t` temporary,
-                // matching mul_scalar's `mul.f32` then add_inplace's `add.f32`.
-                let t = unsafe { *gp.add(i) } * sf;
-                unsafe { *mp.add(i) += t };
-            }
+            // Two SEPARATE f32 roundings via the explicit `t` temporary,
+            // matching mul_scalar's `mul.f32` then add_inplace's `add.f32`.
+            // SAFETY: both hold `n` f32 values; `m` is this call's to write.
+            unsafe {
+                elementwise::zip_in_place(m.data as *mut f32, g.data as *const f32, n, CHEAP, move |m, g| {
+                    let t = g.times(sf);
+                    m.plus(t)
+                })
+            };
             return;
         } else if m.dtype == crate::tensor::DTYPE_F64 {
-            let mp = m.data as *mut f64;
-            let gp = g.data as *const f64;
-            for i in 0..n {
-                let t = unsafe { *gp.add(i) } * s;
-                unsafe { *mp.add(i) += t };
-            }
+            // SAFETY: as above, for f64.
+            unsafe {
+                elementwise::zip_in_place(m.data as *mut f64, g.data as *const f64, n, CHEAP, move |m, g| {
+                    let t = g.times(s);
+                    m.plus(t)
+                })
+            };
             return;
         }
     }
@@ -1485,14 +1161,13 @@ pub extern "C" fn nsl_tensor_matmul(a_ptr: i64, b_ptr: i64, flags: u8) -> i64 {
         }
     }
 
-    // Ensure contiguous inputs for flat-indexed matmul
-    let a_c = nsl_tensor_contiguous(a_ptr);
-    let b_c = nsl_tensor_contiguous(b_ptr);
-    // Shared, not `&mut`: `matmul(x, x)` (Muon's Newton-Schulz does it) makes
-    // `a_c == b_c`, and two `&mut` to one tensor is undefined behaviour the
+    // The CPU kernels read a view (a Linear's transposed weight, say) through
+    // its strides, so there is no contiguous copy to make here.
+    // Shared, not `&mut`: `matmul(x, x)` (Muon's Newton-Schulz does it) passes
+    // one tensor twice, and two `&mut` to one tensor is undefined behaviour the
     // moment the first is read again (Miri, roadmap C2). Both are only read.
-    let a = NslTensor::from_ptr_ref(a_c);
-    let b = NslTensor::from_ptr_ref(b_c);
+    let a = NslTensor::from_ptr_ref(a_ptr);
+    let b = NslTensor::from_ptr_ref(b_ptr);
 
     if a.ndim < 2 || b.ndim < 2 {
         crate::nsl_log!(ERROR, "nsl", "nsl: matmul requires at least 2D tensors (got {}D and {}D)",
@@ -1501,10 +1176,19 @@ pub extern "C" fn nsl_tensor_matmul(a_ptr: i64, b_ptr: i64, flags: u8) -> i64 {
         std::process::abort();
     }
 
-    let a_shape = get_shape_vec(a);
-    let b_shape = get_shape_vec(b);
+    // Read in place: a small product should not pay for copies of these.
     let a_nd = a.ndim as usize;
     let b_nd = b.ndim as usize;
+    // SAFETY: a tensor's `shape` and `strides` each hold `ndim` entries, and
+    // the operands live until the relinquish frees at the end.
+    let (a_shape, a_strides, b_shape, b_strides) = unsafe {
+        (
+            std::slice::from_raw_parts(a.shape, a_nd),
+            std::slice::from_raw_parts(a.strides, a_nd),
+            std::slice::from_raw_parts(b.shape, b_nd),
+            std::slice::from_raw_parts(b.strides, b_nd),
+        )
+    };
 
     let m = a_shape[a_nd - 2];
     let k = a_shape[a_nd - 1];
@@ -1518,56 +1202,43 @@ pub extern "C" fn nsl_tensor_matmul(a_ptr: i64, b_ptr: i64, flags: u8) -> i64 {
         std::process::abort();
     }
 
-    // Broadcast batch dimensions (all dims before last two)
-    let a_batch: Vec<i64> = a_shape[..a_nd - 2].to_vec();
-    let b_batch: Vec<i64> = b_shape[..b_nd - 2].to_vec();
-
-    // Compute broadcast batch shape
-    let max_batch_nd = a_batch.len().max(b_batch.len());
-    let mut out_batch: Vec<i64> = Vec::with_capacity(max_batch_nd);
+    // Broadcast the batch dimensions (all before the last two) into the output
+    // shape `[batch.., m, n]`.
+    let max_batch_nd = a_nd.max(b_nd) - 2;
+    let out_nd = max_batch_nd + 2;
+    let shape = checked_alloc(out_nd * std::mem::size_of::<i64>()) as *mut i64;
+    // Per batch dimension, outermost first: its extent, and how many elements
+    // of A and of B one step skips (0 where that operand broadcasts).
+    let mut batch_dims: Vec<BatchDim> = Vec::with_capacity(max_batch_nd);
+    let mut total_batch: i64 = 1;
     for i in 0..max_batch_nd {
-        let a_dim = if i < max_batch_nd - a_batch.len() { 1 } else { a_batch[i - (max_batch_nd - a_batch.len())] };
-        let b_dim = if i < max_batch_nd - b_batch.len() { 1 } else { b_batch[i - (max_batch_nd - b_batch.len())] };
+        let dim = |nd: usize, shape: &[i64], strides: &[i64]| {
+            (i + nd - 2).checked_sub(max_batch_nd).map_or((1, 0), |at| (shape[at], strides[at]))
+        };
+        let (a_dim, a_step) = dim(a_nd, a_shape, a_strides);
+        let (b_dim, b_step) = dim(b_nd, b_shape, b_strides);
         if a_dim != b_dim && a_dim != 1 && b_dim != 1 {
             crate::nsl_log!(ERROR, "nsl", "nsl: matmul batch dimension mismatch at dim {}: {} vs {}", i, a_dim, b_dim);
             std::process::abort();
         }
         // Not the larger one: 1 against 0 is 0.
-        out_batch.push(if a_dim == 1 { b_dim } else { a_dim });
+        let extent = if a_dim == 1 { b_dim } else { a_dim };
+        // SAFETY: `i < out_nd`.
+        unsafe { *shape.add(i) = extent };
+        total_batch *= extent;
+        batch_dims.push(BatchDim {
+            extent: extent as usize,
+            a_step: if a_dim == 1 { 0 } else { a_step as isize },
+            b_step: if b_dim == 1 { 0 } else { b_step as isize },
+        });
     }
-
-    // Build output shape: batch_dims + [m, n]
-    let out_nd = out_batch.len() + 2;
-    let mut out_shape_vec: Vec<i64> = out_batch.clone();
-    out_shape_vec.push(m);
-    out_shape_vec.push(n);
-
-    let total_batch: i64 = out_batch.iter().product();
-    let len = total_batch * m * n;
-
-    let shape = checked_alloc(out_nd * std::mem::size_of::<i64>()) as *mut i64;
-    for (i, &s) in out_shape_vec.iter().enumerate() {
-        unsafe { *shape.add(i) = s };
+    // SAFETY: the last two of the `out_nd` entries.
+    unsafe {
+        *shape.add(out_nd - 2) = m;
+        *shape.add(out_nd - 1) = n;
     }
     let strides = NslTensor::compute_strides(shape, out_nd as i64);
-
-    // Per batch dimension, innermost first: its extent, and how many matrices
-    // of A and of B one step skips (0 where that operand broadcasts).
-    let mut batch_dims: Vec<(usize, usize, usize)> = Vec::with_capacity(max_batch_nd);
-    let (mut a_step, mut b_step) = (1usize, 1usize);
-    for i in (0..max_batch_nd).rev() {
-        let extent = |batch: &[i64]| {
-            (i + batch.len()).checked_sub(max_batch_nd).map_or(1, |at| batch[at] as usize)
-        };
-        let (a_d, b_d) = (extent(&a_batch), extent(&b_batch));
-        batch_dims.push((
-            out_batch[i] as usize,
-            if a_d == 1 { 0 } else { a_step },
-            if b_d == 1 { 0 } else { b_step },
-        ));
-        a_step *= a_d;
-        b_step *= b_d;
-    }
+    let len = total_batch * m * n;
 
     // The operands share a dtype (checked at entry): f32 or f64.
     let out_dtype: u16 = match a.dtype {
@@ -1575,23 +1246,26 @@ pub extern "C" fn nsl_tensor_matmul(a_ptr: i64, b_ptr: i64, flags: u8) -> i64 {
         other => crate::fatal::unsupported_dtype("nsl_tensor_matmul", other),
     };
     let elem_size = if out_dtype == 1 { std::mem::size_of::<f32>() } else { std::mem::size_of::<f64>() };
-    let raw_data = checked_alloc_zeroed((len as usize) * elem_size);
+    // Not zeroed: the kernel writes every element without reading it first.
+    // Zeroing would cost a second page fault on a large result.
+    let raw_data = checked_alloc((len as usize) * elem_size);
 
-    // Which matrix of A and of B the `product`-th result needs.
-    let operand_matrices = |product: usize| {
-        let (mut in_a, mut in_b, mut rest) = (0, 0, product);
-        for &(extent, a_step, b_step) in &batch_dims {
-            in_a += rest % extent * a_step;
-            in_b += rest % extent * b_step;
-            rest /= extent;
-        }
-        (in_a, in_b)
-    };
     let (m, k, n) = (m as usize, k as usize, n as usize);
-    if out_dtype == 1 {
-        crate::cpu::batched_matmul_f32(a.data_f32(), b.data_f32(), raw_data as *mut f32, total_batch as usize, operand_matrices, m, k, n);
-    } else {
-        crate::cpu::batched_matmul_f64(a.data_f64(), b.data_f64(), raw_data as *mut f64, total_batch as usize, operand_matrices, m, k, n);
+    let (a_rs, a_cs) = (a_strides[a_nd - 2] as isize, a_strides[a_nd - 1] as isize);
+    let (b_rs, b_cs) = (b_strides[b_nd - 2] as isize, b_strides[b_nd - 1] as isize);
+    // SAFETY: the shapes, strides and batch steps are the operands' own, so
+    // they stay inside their data, and the result has `len` elements of its
+    // own: every batch matrix of `[m, n]`.
+    unsafe {
+        if out_dtype == 1 {
+            let a = Operand { data: a.data_f32() as *const f32, rs: a_rs, cs: a_cs };
+            let b = Operand { data: b.data_f32() as *const f32, rs: b_rs, cs: b_cs };
+            crate::cpu_matmul::matmul(a, b, raw_data as *mut f32, &batch_dims, m, k, n);
+        } else {
+            let a = Operand { data: a.data_f64() as *const f64, rs: a_rs, cs: a_cs };
+            let b = Operand { data: b.data_f64() as *const f64, rs: b_rs, cs: b_cs };
+            crate::cpu_matmul::matmul(a, b, raw_data as *mut f64, &batch_dims, m, k, n);
+        }
     }
 
     let result = Box::new(NslTensor::new(
@@ -1606,8 +1280,6 @@ pub extern "C" fn nsl_tensor_matmul(a_ptr: i64, b_ptr: i64, flags: u8) -> i64 {
         0,
     ));
     let result = NslTensor::publish(result);
-    nsl_tensor_free(a_c);
-    nsl_tensor_free(b_c);
     if autodiff::is_recording() {
         NslTensor::from_ptr(a_ptr).refcount.fetch_add(1, Ordering::SeqCst);
         NslTensor::from_ptr(b_ptr).refcount.fetch_add(1, Ordering::SeqCst);

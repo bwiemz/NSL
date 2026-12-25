@@ -570,12 +570,31 @@ impl Compiler<'_> {
         }
         // `str(x * 2)` copies what it needs, so the temporary is freed with
         // the statement. The other conversions may return their argument.
+        let base = state.cleanup.tensor_temporaries.len();
         let val = if target_type == "str" {
             self.compile_nested_expr(builder, state, &args[0].value)?
         } else {
             self.compile_expr(builder, state, &args[0].value)?
         };
         let src_type = self.node_type(args[0].value.id).clone();
+
+        // A tensor converts as the number its one element holds (the pointer
+        // itself is never the answer).
+        if target_type != "str" && self.is_tensor_value(builder, state, &args[0].value, val) {
+            self.track_owned_tensor_expr_result(builder, state, &args[0].value, val);
+            // `bool()` asks what a condition asks, so `none` is false.
+            if target_type == "bool" {
+                let holds = self.tensor_truth(builder, state, val)?;
+                self.free_condition_temporaries(builder, state, base, holds);
+                return Ok(holds);
+            }
+            let number = self.tensor_number(builder, val)?;
+            self.free_condition_temporaries(builder, state, base, number);
+            return Ok(match target_type {
+                "int" => builder.ins().fcvt_to_sint_sat(cl_types::I64, number),
+                _ => number,
+            });
+        }
 
         match target_type {
             "int" => match &src_type {

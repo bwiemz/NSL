@@ -362,25 +362,13 @@ impl Compiler<'_> {
 
         builder.switch_to_block(header_block);
         state.current_block = Some(header_block);
-        let cond_base = state.cleanup.tensor_temporaries.len();
-        let cond_raw = self.compile_expr(builder, state, condition)?;
-        let cond_ty = self.node_type(condition.id).clone();
-        let cond_val = self.truth(builder, cond_raw, &cond_ty)?;
-        // Free per-evaluation condition temporaries INSIDE the header
-        // block, after the branch scalar is computed and before the brif.
-        // The condition re-evaluates every iteration, but until now its
-        // temps sat in tensor_temporaries below the loop-scope mark and
-        // only the While STATEMENT's end-of-statement cleanup (in the
-        // exit block) ever freed them — which frees exactly ONE
-        // evaluation's values (the final one, whose SSA results dominate
-        // the exit); every earlier iteration's condition temps stranded,
-        // one block per tracked temp per evaluation (the deliberate
-        // exact-6 pin in nested_arg_temporaries_gate, now retired).
-        // Draining here means the header frees each evaluation's temps —
-        // including the final one — and the exit-block cleanup no longer
-        // sees them, so nothing double-frees. The brif consumes only the
-        // extracted scalar, never the freed handles.
-        self.free_condition_temporaries(builder, state, cond_base, cond_raw);
+        // `compile_condition` frees each evaluation's temporaries INSIDE the
+        // header block, before the brif. The condition re-evaluates every
+        // iteration, so a free at the end of the While statement (the exit
+        // block) would reach only the last evaluation's values and strand
+        // every earlier one. The brif consumes only the extracted scalar,
+        // never the freed handles.
+        let cond_val = self.compile_condition(builder, state, condition)?;
         builder
             .ins()
             .brif(cond_val, body_block, &[], exit_block, &[]);
@@ -452,7 +440,12 @@ impl Compiler<'_> {
         // freed-then-read bug, not a leak).
         self.free_condition_temporaries(builder, state, expr_base, val);
         let ty = self.node_type(expr.id).clone();
-        let cond = self.truth(builder, val, &ty)?;
+        let cond = if ty.is_tensor() {
+            // `while let` asks whether there is a value, not what it holds.
+            builder.ins().icmp_imm_s(IntCC::NotEqual, val, 0)
+        } else {
+            self.truth(builder, state, val, &ty)?
+        };
         builder.ins().brif(cond, body_block, &[], exit_block, &[]);
 
         // Body: update pattern variable with current value, execute body
