@@ -79,6 +79,10 @@ pub struct TensorCleanupState {
     /// Stack of scope markers into tensor_temporaries, pushed on loop entry, popped on exit.
     /// Used to emit cleanup at break/continue without corrupting compiler state.
     pub temp_scope_stack: Vec<usize>,
+    /// Temporaries below this index are still in use by an enclosing
+    /// statement (a `match` subject, while its arms run): a statement's end
+    /// does not free them.
+    pub temp_floor: usize,
     /// Non-loop batch dict variables that must be freed on explicit return.
     pub active_batch_vars: Vec<Variable>,
     /// True when inside a DataLoader for-loop with runtime scope tracking.
@@ -125,6 +129,7 @@ impl TensorCleanupState {
             dataloader_vars: Vec::new(),
             row_loader_vars: std::collections::HashSet::new(),
             temp_scope_stack: Vec::new(),
+            temp_floor: 0,
             active_batch_vars: Vec::new(),
             in_scoped_loop: false,
             expr_ownership: HashMap::new(),
@@ -264,6 +269,10 @@ pub struct FuncState {
     pub fn_binding_scopes: Vec<Vec<Symbol>>,
     pub param_symbols: HashSet<Symbol>,
     pub non_owning_symbols: HashSet<Symbol>,
+    /// The function is declared `-> Tensor`.
+    pub(crate) returns_tensor: bool,
+    /// The references this function holds to tuples.
+    pub(crate) tuples: crate::tuple_ownership::TupleState,
     /// Names a pattern bound (destructuring, `for`, `while let`, `match`).
     /// What they hold may belong to what it came from, so `return |x| ...`
     /// does not release them.
@@ -359,6 +368,8 @@ impl FuncState {
             fn_binding_scopes: Vec::new(),
             param_symbols: HashSet::new(),
             non_owning_symbols: HashSet::new(),
+            returns_tensor: false,
+            tuples: Default::default(),
             pattern_bound_symbols: HashSet::new(),
             dataloader_symbols: HashSet::new(),
             borrowed_batch_symbols: HashSet::new(),

@@ -2250,6 +2250,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Codebase audit (2026-12-25): names bound by grad and destructuring. -->
+- **Loops that use `grad` or take tuples apart no longer grow without bound.**
+  - The loss, the gradient and destructured tensors are released when their names are bound again, with tape AD and `--source-ad`. A 100-step `grad` loop went from 44 to 9 MB; a destructuring loop from 159 to 9 MB.
+  - This also fixes crashes when taking apart a list or a held tuple (also inside a `train` step) or matching on a temporary tensor, several use-after-free cases, and `grad` inside an `if` block now compiles.
+  - Tuples are reference counted. A second name, a function that returns its argument, a closure's result or a second `let (a, b) = t` shares the tuple, and its tensors are released with its last holder; reading it again after taking it apart is safe. A closure that captures a tuple holds it until the closure itself is freed, so it may be passed, stored or returned.
+  - A name that a destructuring `let` or `grad` bound again inside an `if` or `match` arm read as unset when the arm was not taken: `invalid tensor handle`, a build error, or a segfault.
+  - `x = x` on a tensor, and `x = v` where `v` stands for the tensor `x` holds (a `case v:` of `match x`), freed it before taking its reference, and the next read stopped with `invalid tensor handle`. `x = x` and `let x = x` on a value of unknown type read freed memory.
+  - Still kept, where some were released and could still be in use: tensors taken out of a list (`let [a, b] = xs`), tensors of a tuple stored in a list, dict or struct, or passed to a function value or to a parameter without a tuple type, tensors of a tuple whose element types are not all known, and tensors a function with unannotated parameters computes and returns in a tuple. Code that does this on every call grows with each call.
+  - A function declared `-> Tensor` that returns a parameter with no type annotation now hands the caller a reference of its own; `let y = same(x)` could free `x`.
 <!-- Loops over data loaders, and loops in train callbacks (2026-12-25). -->
 - **Loops over a `DataLoader` no longer run for ever, or zero times.**
   - A `for` over a `DataLoader` inside another over the same one, or inside `on_step` over the loader being trained on, ran for ever or crashed. It is now an error that says so: a token loader has one stream.

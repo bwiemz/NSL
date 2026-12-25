@@ -178,6 +178,11 @@ impl Compiler<'_> {
                 state.ownership.lowering = Some(lowering);
             }
 
+            state.tuples.returns_tuple =
+                crate::tuple_ownership::declares_tuple(fn_def.return_type.as_ref());
+            state.returns_tensor =
+                self.declares_tensor(fn_def.return_type.as_ref());
+
             // A stdlib optimizer step: try the native kernel first. Such a
             // module is this one function, so there is no other to mistake
             // for it.
