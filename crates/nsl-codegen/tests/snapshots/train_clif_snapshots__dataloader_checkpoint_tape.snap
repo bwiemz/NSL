@@ -220,7 +220,7 @@ function <main>(i32, i64) -> i32 <callconv> {
     fn50 = nsl_set_training_mode sig50
     fn51 = nsl_tape_start sig51
     fn52 = nsl_dict_get_str sig52
-    fn53 = nsl_tensor_clone sig53
+    fn53 = nsl_tensor_clone_traced sig53
     fn54 = colocated __nsl_model_Tiny_forward sig54
     fn55 = nsl_tensor_free sig55
     fn56 = nsl_tensor_sub sig56

@@ -296,12 +296,12 @@ function <model method '__nsl_model_Net_forward'>(i64, i64) -> i64 <callconv> {
     fn4 = nsl_tensor_free_if_valid sig4
 
 block0(v0: i64, v1: i64):
-    v2 = iconst.i64 0
-    v3 = iadd v0, v2  ; v2 = 0
-    v4 = iconst.i64 0
     call fn0(v1)
+    v2 = iconst.i64 0
+    v3 = iconst.i64 0
+    v4 = iadd v0, v3  ; v3 = 0
     v5 = iconst.i64 0
-    jump block1(v4, v1)  ; v4 = 0
+    jump block1(v5, v1)  ; v5 = 0
 
 block1(v6: i64, v13: i64):
     v7 = iconst.i64 2
@@ -311,7 +311,7 @@ block1(v6: i64, v13: i64):
 block2:
     v9 = iconst.i64 8
     v10 = imul.i64 v6, v9  ; v9 = 8
-    v11 = iadd.i64 v3, v10
+    v11 = iadd.i64 v4, v10
     v12 = load.i64 notrap aligned v11
     v14 = call fn1(v12, v13)
     call fn2(v13)
