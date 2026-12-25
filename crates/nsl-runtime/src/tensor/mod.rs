@@ -10,6 +10,7 @@ pub mod ad_ops;
 pub mod fbip_flags;
 pub mod fused_chain;
 pub mod precision_cast;
+pub mod array_ops;
 pub mod int8_blockwise;
 pub(crate) mod strided_copy;
 #[cfg(test)]
@@ -30,6 +31,7 @@ pub use activation::*;
 pub use trig::*;
 pub use ad_ops::*;
 pub use fused_chain::*;
+pub use array_ops::*;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -659,10 +661,20 @@ impl NslTensor {
         }
 
         if self.data_owner != 0 {
-            return NslTensor::from_ptr(self.data_owner).has_writable_storage();
+            let owner = NslTensor::from_ptr(self.data_owner);
+            // An owner that is itself a view is a read-only alias
+            // (`new_read_only_alias`).
+            return !self.views_read_only_alias() && owner.has_writable_storage();
         }
 
         false
+    }
+
+    /// True for a view of a read-only alias: a TensorLoader batch, or a
+    /// reshape, transpose or expansion of one.
+    #[inline]
+    pub(crate) fn views_read_only_alias(&self) -> bool {
+        self.data_owner != 0 && NslTensor::from_ptr(self.data_owner).data_owner != 0
     }
 
     #[inline]
@@ -939,6 +951,34 @@ impl NslTensor {
 
         NslTensor::publish(tensor)
     }
+
+    /// A tensor over the buffer of the row-major HOST tensor `source_ptr`
+    /// that nothing can write through: the root of a TensorLoader's
+    /// zero-copy batches, so an element write into a batch is refused instead
+    /// of changing the dataset. Takes over the caller's reference to
+    /// `source_ptr`.
+    ///
+    /// Views are otherwise rooted at the tensor that owns (or borrows) the
+    /// buffer, whose `data_owner` is 0, so "my owner is itself a view" is
+    /// what marks a view of one of these (`has_writable_storage`). The
+    /// alias itself is never handed to the program.
+    pub(crate) fn new_read_only_alias(source_ptr: i64) -> i64 {
+        let source = NslTensor::from_ptr(source_ptr);
+        debug_assert!(source.device == 0 && source.is_contiguous());
+        let shape = NslTensor::copy_shape(source.shape, source.ndim);
+        let strides = NslTensor::compute_strides(shape, source.ndim);
+        NslTensor::publish(Box::new(NslTensor::new(
+            source.data,
+            shape,
+            strides,
+            source.ndim,
+            source.len,
+            0,
+            source.dtype,
+            0,
+            source_ptr,
+        )))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -964,8 +1004,9 @@ impl NslTensor {
 /// private scratch, and a materializing `nsl_tensor_contiguous` records a
 /// Reshape edge for its copy when the tape is live.
 ///
-/// Host tensors only: on a device tensor `nsl_tensor_contiguous` launches a
-/// device copy, and the callers' loops read through host pointers.
+/// Host tensors only for a caller that reads through host pointers: on a
+/// device tensor `nsl_tensor_contiguous` launches a device copy. A device
+/// kernel may take such a copy (`nsl_tensor_embedding_lookup`).
 pub(crate) fn with_row_major<const N: usize, R>(
     ptrs: [i64; N],
     f: impl FnOnce([i64; N]) -> R,
@@ -1078,6 +1119,12 @@ fn tensor_set_impl(tensor_ptr: i64, indices_list: i64, value: f64, keep: f64) {
     let indices = NslList::from_ptr(indices_list);
 
     refuse_host_write_to_device(tensor);
+    if tensor.views_read_only_alias() {
+        crate::nsl_log!(ERROR, "nsl", "nsl: element write into a TensorLoader batch, which is a read-only view \
+             of the loader's data; copy it first (e.g. `batch.x.clone()`)"
+        );
+        std::process::abort();
+    }
     let mut region = Vec::with_capacity(tensor.ndim as usize);
     let offset = element_offset(tensor, indices, |at| region.push((at, at + 1)));
 
@@ -1185,10 +1232,22 @@ pub extern "C" fn nsl_tensor_item(tensor_ptr: i64) -> f64 {
 
 // === Display ===
 
+/// A tensor with more elements than this prints only the head and tail of
+/// each long dimension, as NumPy does (its default `threshold`).
+/// `NSL_PRINT_THRESHOLD` raises or lowers it.
+const PRINT_THRESHOLD: i64 = 1000;
+/// Entries kept at each end of a summarised dimension (NumPy's `edgeitems`).
+const PRINT_EDGE: usize = 3;
+
 /// The text `print(t)` shows for a tensor, without the newline: the value
 /// alone for a 0-d tensor, `tensor([...])` otherwise. One formatter for
 /// `nsl_tensor_print` and `nsl_tensor_to_str`, so `print(t)` and `f"{t}"`
 /// agree.
+///
+/// A value is written with the digits that identify it in its OWN dtype: an
+/// f32 (or bf16, f16) element as the shortest decimal that reads back to the
+/// same f32, so 0.1f32 shows as `0.1` and not as the f64 expansion
+/// `0.10000000149011612`.
 fn format_tensor(tensor_ptr: i64) -> String {
     use std::fmt::Write;
     let tensor = NslTensor::from_ptr_ref(tensor_ptr);
@@ -1204,11 +1263,9 @@ fn format_tensor(tensor_ptr: i64) -> String {
     let mut out = String::new();
     if tensor.ndim == 0 {
         if tensor.len > 0 {
-            write_float_value(&mut out, tensor.read_scalar_as_f64(0));
-        } else {
-            out.push_str("tensor([])");
+            return element_text(tensor.dtype, tensor.read_scalar_as_f64(0));
         }
-        return out;
+        return "tensor([])".to_string();
     }
 
     out.push_str("tensor(");
@@ -1220,9 +1277,17 @@ fn format_tensor(tensor_ptr: i64) -> String {
         tensor.strides,
         tensor.ndim,
         0,
+        tensor.len > print_threshold(),
     );
     let _ = write!(out, ")");
     out
+}
+
+fn print_threshold() -> i64 {
+    std::env::var("NSL_PRINT_THRESHOLD")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(PRINT_THRESHOLD)
 }
 
 #[unsafe(no_mangle)]
@@ -1237,6 +1302,17 @@ pub extern "C" fn nsl_tensor_to_str(tensor_ptr: i64) -> i64 {
     crate::string::nsl_str_from_rust(&format_tensor(tensor_ptr))
 }
 
+/// The text `print` shows for one element `v` of a tensor of `dtype`.
+pub(crate) fn element_text(dtype: u16, v: f64) -> String {
+    let mut out = String::new();
+    if matches!(dtype, DTYPE_F32 | DTYPE_BF16 | DTYPE_FP16) {
+        write_f32_value(&mut out, v as f32);
+    } else {
+        write_float_value(&mut out, v);
+    }
+    out
+}
+
 fn write_float_value(out: &mut String, v: f64) {
     use std::fmt::Write;
     if v == v.floor() && v.abs() < 1e15 {
@@ -1246,6 +1322,28 @@ fn write_float_value(out: &mut String, v: f64) {
     }
 }
 
+fn write_f32_value(out: &mut String, v: f32) {
+    use std::fmt::Write;
+    if v == v.floor() && v.abs() < 1e15 {
+        let _ = write!(out, "{:.1}", v);
+    } else {
+        let _ = write!(out, "{}", v);
+    }
+}
+
+/// The positions of a dimension of `size` entries to print; `None` stands for
+/// the elided middle.
+fn printed_positions(size: usize, summarize: bool) -> impl Iterator<Item = Option<usize>> {
+    let elide = summarize && size > 2 * PRINT_EDGE;
+    let head = if elide { PRINT_EDGE } else { size };
+    let tail = if elide { size - PRINT_EDGE..size } else { 0..0 };
+    (0..head)
+        .map(Some)
+        .chain(elide.then_some(None))
+        .chain(tail.map(Some))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_tensor_recursive(
     out: &mut String,
     data: *const u8,
@@ -1254,39 +1352,45 @@ fn write_tensor_recursive(
     strides: *mut i64,
     ndim: i64,
     dim: usize,
+    summarize: bool,
 ) {
     let size = unsafe { *shape.add(dim) } as usize;
     let stride = unsafe { *strides.add(dim) } as usize;
     let elem_size = dtype_element_size(dtype);
 
     out.push('[');
-    if dim as i64 == ndim - 1 {
-        for i in 0..size {
-            if i > 0 { out.push_str(", "); }
-            let val = match dtype {
-                DTYPE_U16_TOKEN => unsafe { *(data as *const u16).add(i * stride) as f64 },
-                DTYPE_I32 => unsafe { *(data as *const i32).add(i * stride) as f64 },
-                1 => unsafe { *(data as *const f32).add(i * stride) as f64 },
-                0 => unsafe { *(data as *const f64).add(i * stride) },
-                // Two-byte floats print their values (they printed `?`).
-                DTYPE_BF16 => {
-                    bf16_bits_to_f32(unsafe { *(data as *const u16).add(i * stride) }) as f64
-                }
-                DTYPE_FP16 => {
-                    f16_bits_to_f32(unsafe { *(data as *const u16).add(i * stride) }) as f64
-                }
-                _ => {
-                    out.push('?');
-                    continue;
-                }
-            };
-            write_float_value(out, val);
+    for (n, position) in printed_positions(size, summarize).enumerate() {
+        if n > 0 {
+            out.push_str(", ");
         }
-    } else {
-        for i in 0..size {
-            if i > 0 { out.push_str(", "); }
+        let Some(i) = position else {
+            out.push_str("...");
+            continue;
+        };
+        if dim as i64 != ndim - 1 {
             let offset_data = unsafe { data.add(i * stride * elem_size) };
-            write_tensor_recursive(out, offset_data, dtype, shape, strides, ndim, dim + 1);
+            write_tensor_recursive(out, offset_data, dtype, shape, strides, ndim, dim + 1, summarize);
+            continue;
+        }
+        match dtype {
+            DTYPE_F32 => write_f32_value(out, unsafe { *(data as *const f32).add(i * stride) }),
+            DTYPE_F64 => write_float_value(out, unsafe { *(data as *const f64).add(i * stride) }),
+            DTYPE_U16_TOKEN => {
+                write_float_value(out, unsafe { *(data as *const u16).add(i * stride) as f64 })
+            }
+            DTYPE_I32 => {
+                write_float_value(out, unsafe { *(data as *const i32).add(i * stride) as f64 })
+            }
+            // Two-byte floats print their values (they printed `?`).
+            DTYPE_BF16 => write_f32_value(
+                out,
+                bf16_bits_to_f32(unsafe { *(data as *const u16).add(i * stride) }),
+            ),
+            DTYPE_FP16 => write_f32_value(
+                out,
+                f16_bits_to_f32(unsafe { *(data as *const u16).add(i * stride) }),
+            ),
+            _ => out.push('?'),
         }
     }
     out.push(']');
@@ -1499,7 +1603,13 @@ pub extern "C" fn nsl_tensor_free(tensor_ptr: i64) {
                         checked_free(owner.strides as *mut u8, owner_shape_size);
                     }
                     crate::fp8::remove_fp8_scale(data_owner);
+                    // A read-only alias (`new_read_only_alias`) holds a
+                    // reference on the tensor whose buffer it shares.
+                    let source = owner.data_owner;
                     drop(Box::from_raw(data_owner as *mut NslTensor));
+                    if source != 0 {
+                        nsl_tensor_free(source);
+                    }
                 }
             } else if owns_data != 0 && slab_managed == 0 {
                 // This tensor owns its data and is NOT slab-managed — free the buffer.
@@ -2766,6 +2876,27 @@ pub extern "C" fn nsl_clip_grad_norm(grad_list_ptr: i64, max_norm: f64) {
 
 // === Embedding lookup ===
 
+/// The shape of `embedding_lookup`'s output: the indices' shape (any rank)
+/// followed by the table's row width. Returns `(shape, strides, ndim, len)`,
+/// shape and strides freshly allocated for the new tensor.
+pub(crate) fn embedding_output_shape(
+    indices: &NslTensor,
+    embed_dim: usize,
+) -> (*mut i64, *mut i64, i64, i64) {
+    let ndim = indices.ndim as usize + 1;
+    let shape = checked_alloc(ndim * std::mem::size_of::<i64>()) as *mut i64;
+    for i in 0..ndim - 1 {
+        unsafe { *shape.add(i) = *indices.shape.add(i) };
+    }
+    unsafe { *shape.add(ndim - 1) = embed_dim as i64 };
+    let strides = NslTensor::compute_strides(shape, ndim as i64);
+    let len = NslTensor::total_elements(shape, ndim as i64);
+    (shape, strides, ndim as i64, len)
+}
+
+/// Rows of the 2D table `weight` picked by `indices`: for indices of shape
+/// `[d0, .., dk]` the result is `[d0, .., dk, embed_dim]` (PyTorch's
+/// `nn.Embedding`).
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_embedding_lookup(weight_ptr: i64, indices_ptr: i64) -> i64 {
     let weight = NslTensor::from_ptr(weight_ptr);
@@ -2773,10 +2904,6 @@ pub extern "C" fn nsl_tensor_embedding_lookup(weight_ptr: i64, indices_ptr: i64)
 
     if weight.ndim != 2 {
         crate::nsl_log!(ERROR, "nsl", "nsl: embedding_lookup requires 2D weight tensor (got {}D)", weight.ndim);
-        std::process::abort();
-    }
-    if indices.ndim != 1 {
-        crate::nsl_log!(ERROR, "nsl", "nsl: embedding_lookup requires 1D indices tensor (got {}D)", indices.ndim);
         std::process::abort();
     }
 
@@ -2805,7 +2932,7 @@ pub extern "C" fn nsl_tensor_embedding_lookup(weight_ptr: i64, indices_ptr: i64)
     let mut host_iota = false;
     if indices.device == 0 && weight.ndim == 2 {
         let rows = unsafe { *weight.shape.add(0) };
-        let n = unsafe { *indices.shape.add(0) } as usize;
+        let n = indices.len as usize;
         // `read_index(i)` reads storage linearly: check the indices in their
         // logical order, which a strided (or expanded) view's storage is not.
         host_iota = with_row_major([indices_ptr], |[idx_rm]| {
@@ -2832,7 +2959,12 @@ pub extern "C" fn nsl_tensor_embedding_lookup(weight_ptr: i64, indices_ptr: i64)
     if weight.device > 0 {
         #[cfg(feature = "cuda")]
         {
-            let out_ptr = crate::cuda::gpu_embedding_lookup(weight_ptr, indices_ptr, host_iota);
+            // The kernel reads both operands linearly: a strided view (a
+            // transposed table, or ids after `.transpose(0, 1)`) has to be
+            // materialized first.
+            let out_ptr = with_row_major([weight_ptr, indices_ptr], |[w_rm, idx_rm]| {
+                crate::cuda::gpu_embedding_lookup(w_rm, idx_rm, host_iota)
+            });
             // Tape record on the GPU arm — mirrors the CPU record site below
             // (weight and indices saved with refcount bumps for backward).
             if autodiff::is_recording() {
@@ -2857,18 +2989,21 @@ pub extern "C" fn nsl_tensor_embedding_lookup(weight_ptr: i64, indices_ptr: i64)
 
     let vocab_size = unsafe { *weight.shape.add(0) } as usize;
     let embed_dim = unsafe { *weight.shape.add(1) } as usize;
-    let seq_len = unsafe { *indices.shape.add(0) } as usize;
+    let num_ids = indices.len as usize;
 
-    let out_ndim: i64 = 2;
-    let out_len = (seq_len * embed_dim) as i64;
-    let out_shape = checked_alloc(2 * std::mem::size_of::<i64>()) as *mut i64;
-    unsafe {
-        *out_shape.add(0) = seq_len as i64;
-        *out_shape.add(1) = embed_dim as i64;
-    }
-    let out_strides = NslTensor::compute_strides(out_shape, out_ndim);
+    let (out_shape, out_strides, out_ndim, out_len) = embedding_output_shape(indices, embed_dim);
     let out_dtype = weight.dtype;
-    let elem_size = if out_dtype == 1 { std::mem::size_of::<f32>() } else { std::mem::size_of::<f64>() };
+    // Rows are copied byte for byte, at the table's own element width (an
+    // fp16 table read at 8 bytes per element returned garbage). Block-packed
+    // layouts have no per-row bytes to copy.
+    assert_elementwise_byte_copy(out_dtype, "embedding_lookup");
+    if out_dtype == DTYPE_INT8_BLOCKWISE {
+        crate::fatal::die(
+            crate::fatal::Fatal::UnsupportedDtype,
+            "embedding_lookup: a blockwise-int8 table is not supported",
+        );
+    }
+    let elem_size = dtype_element_size(out_dtype);
     let out_data_raw = checked_alloc((out_len as usize) * elem_size);
 
     // The copy below takes row `idx` as the `embed_dim` elements at storage
@@ -2878,7 +3013,7 @@ pub extern "C" fn nsl_tensor_embedding_lookup(weight_ptr: i64, indices_ptr: i64)
     with_row_major([weight_ptr, indices_ptr], |[w_rm, idx_rm]| {
         let weight = NslTensor::from_ptr_ref(w_rm);
         let indices = NslTensor::from_ptr_ref(idx_rm);
-        for i in 0..seq_len {
+        for i in 0..num_ids {
             // Already validated above for host-resident indices, which is every
             // index reaching this CPU path. Kept as a defensive re-check because
             // the copy below is an unchecked raw pointer add.
@@ -5428,6 +5563,59 @@ pub fn test_tensor_tape_id(ptr: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The printed text of a new tensor of `shape` counting up from 0.
+    fn counting(shape: &[i64], dtype: u16) -> String {
+        let p = crate::cpu::create_tensor_with_shape_rs_dtype(shape, dtype);
+        let t = NslTensor::from_ptr(p);
+        for i in 0..t.len as usize {
+            t.write_scalar_from_f64(i, i as f64);
+        }
+        let text = format_tensor(p);
+        nsl_tensor_free(p);
+        text
+    }
+
+    #[test]
+    fn a_large_vector_prints_its_head_and_tail() {
+        assert_eq!(
+            counting(&[1001], DTYPE_F32),
+            "tensor([0.0, 1.0, 2.0, ..., 998.0, 999.0, 1000.0])"
+        );
+        // NumPy's threshold: 1000 elements still print whole.
+        let whole = counting(&[1000], DTYPE_F32);
+        assert!(!whole.contains("..."), "{whole}");
+        assert_eq!(whole.matches(", ").count(), 999);
+    }
+
+    #[test]
+    fn a_large_matrix_elides_rows_and_columns_but_not_short_dimensions() {
+        assert_eq!(
+            counting(&[100, 20], DTYPE_F64),
+            "tensor([[0.0, 1.0, 2.0, ..., 17.0, 18.0, 19.0], \
+             [20.0, 21.0, 22.0, ..., 37.0, 38.0, 39.0], \
+             [40.0, 41.0, 42.0, ..., 57.0, 58.0, 59.0], ..., \
+             [1940.0, 1941.0, 1942.0, ..., 1957.0, 1958.0, 1959.0], \
+             [1960.0, 1961.0, 1962.0, ..., 1977.0, 1978.0, 1979.0], \
+             [1980.0, 1981.0, 1982.0, ..., 1997.0, 1998.0, 1999.0]])"
+        );
+        let narrow = counting(&[501, 2], DTYPE_F32);
+        assert!(narrow.starts_with("tensor([[0.0, 1.0], [2.0, 3.0], [4.0, 5.0], ..., "), "{narrow}");
+    }
+
+    #[test]
+    fn f32_elements_print_the_digits_of_an_f32() {
+        let p = crate::cpu::create_tensor_with_shape_rs_dtype(&[3], DTYPE_F32);
+        let t = NslTensor::from_ptr(p);
+        for (i, v) in [0.1, -2.5, 3.0].into_iter().enumerate() {
+            t.write_scalar_from_f64(i, v);
+        }
+        assert_eq!(format_tensor(p), "tensor([0.1, -2.5, 3.0])");
+        nsl_tensor_free(p);
+        assert_eq!(element_text(DTYPE_F32, f64::from(0.1f32)), "0.1");
+        // An f64 keeps all of its own digits.
+        assert_eq!(element_text(DTYPE_F64, f64::from(0.1f32)), "0.10000000149011612");
+    }
 
     /// bf16 and f16 tensors print their values (they printed `?` for every
     /// element), and as the f32 tensor of the same values does.

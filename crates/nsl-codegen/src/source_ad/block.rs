@@ -302,6 +302,11 @@ impl WengertExtractor<'_> {
                 == Some(&FieldLeaf::Tensor)
     }
 
+    /// Whether `var` is a literal, or a name bound to one.
+    pub(super) fn is_constant(&self, var: VarId) -> bool {
+        self.list.ops.iter().any(|op| op.result == var && matches!(op.op, PrimalOp::Constant(_)))
+    }
+
     /// The value of a condition that is fixed at compile time: literals, the
     /// constants a parameter or local was bound to, and `not`, `and`, `or` and
     /// comparisons of them. Adds nothing to the graph.
@@ -371,38 +376,24 @@ impl WengertExtractor<'_> {
         self.validate_block().then_some(value)
     }
 
-    /// The checks of a whole graph: no number where an op takes a tensor (the
-    /// lowering would read its bits as a tensor handle). The elementwise
-    /// ops and comparisons are not listed: they make a tensor of a number
-    /// (`sqrt(float(head_dim))`, `if n > 1`).
+    /// The checks of a whole graph. A number stands where the lowering reads
+    /// one (`reads_number`), and a literal also where the op took it as the
+    /// graph was built and does not look again; where an op takes a tensor
+    /// (`takes_tensor`) its bits would be read as a handle. A number that is
+    /// not a literal (from outside the block, a field, or computed) is only
+    /// ever read: an op that did not read it would have baked something else.
+    /// A list of numbers likewise (`may_be_list`). This looks at the
+    /// operations, not the source, so a number that reaches one through
+    /// parentheses, a `let` or an inlined function's parameter counts.
     pub fn validate_block(&mut self) -> bool {
-        use PrimalOp as P;
-        let number = |var: &VarId| {
-            matches!(
-                self.list.var_types.get(var),
-                Some(WengertType::Scalar | WengertType::Integer | WengertType::List)
-            )
-        };
         let misplaced = self.list.ops.iter().any(|op| {
-            let tensors: &[VarId] = match &op.op {
-                P::Clamp { .. } | P::Matmul | P::Concat { .. } | P::MSELoss | P::L1Loss => {
-                    &op.inputs
+            op.inputs.iter().enumerate().any(|(i, var)| match self.list.var_types.get(var) {
+                Some(WengertType::Scalar | WengertType::Integer) => {
+                    !reads_number(op, i) && (takes_tensor(op, i) || !self.is_constant(*var))
                 }
-                P::Sum { .. } | P::Mean { .. } | P::Softmax { .. } | P::LogSoftmax { .. }
-                | P::Transpose { .. } | P::Embedding | P::LayerNorm { .. } | P::RMSNorm { .. }
-                | P::CrossEntropyLoss => op.inputs.get(..1).unwrap_or_default(),
-                P::Passthrough(name)
-                    if matches!(
-                        name.as_str(),
-                        "reshape" | "contiguous" | "squeeze" | "unsqueeze" | "expand" | "cos"
-                            | "sin" | "rotate_half"
-                    ) =>
-                {
-                    op.inputs.get(..1).unwrap_or_default()
-                }
-                _ => &[],
-            };
-            tensors.iter().any(number)
+                Some(WengertType::List) => !may_be_list(op, i),
+                Some(WengertType::Tensor) | None => false,
+            })
         });
         if misplaced {
             return self.refuse("a number is used where an op takes a tensor".to_string());
@@ -476,6 +467,62 @@ impl WengertExtractor<'_> {
             .filter(|op| self.list.var_types.get(&op.result) == Some(&WengertType::Tensor))
             .map(|op| op.result)
             .collect()
+    }
+}
+
+/// Whether the lowering of `op` makes a tensor of a number at input `i`, or
+/// reads it as a number.
+fn reads_number(op: &WengertOp, i: usize) -> bool {
+    use PrimalOp as P;
+    match &op.op {
+        P::Relu | P::Sigmoid | P::Tanh | P::Gelu | P::Silu | P::Exp | P::Log | P::Sqrt | P::Abs
+        | P::Neg | P::Add | P::Sub | P::Mul | P::Div | P::Select | P::Condition(_) => true,
+        // The eps.
+        P::RMSNorm { .. } => i == 2,
+        P::LayerNorm { .. } => i == 3,
+        // The scale.
+        P::ScaledDotProductAttention { .. } | P::ScaledDotProductAttentionPacked => i == 3,
+        P::Passthrough(name) => match name.as_str() {
+            "list" | "arange" => true,
+            "full" => i == 1,
+            "int" | "float" => i == 0,
+            "reshape" | "expand" | "squeeze" | "unsqueeze" | "subscript" => i > 0,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether input `i` of `op` is a tensor the lowering passes on as a handle.
+fn takes_tensor(op: &WengertOp, i: usize) -> bool {
+    use PrimalOp as P;
+    match &op.op {
+        P::Clamp { .. } | P::Matmul | P::Concat { .. } | P::MSELoss | P::L1Loss => true,
+        P::Sum { .. } | P::Mean { .. } | P::Softmax { .. } | P::LogSoftmax { .. }
+        | P::Transpose { .. } | P::Embedding | P::LayerNorm { .. } | P::RMSNorm { .. }
+        | P::CrossEntropyLoss => i == 0,
+        P::Passthrough(name) => {
+            i == 0
+                && matches!(
+                    name.as_str(),
+                    "reshape" | "contiguous" | "squeeze" | "unsqueeze" | "expand" | "cos" | "sin"
+                        | "rotate_half"
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Whether input `i` of `op` is read as a list of numbers.
+fn may_be_list(op: &WengertOp, i: usize) -> bool {
+    match &op.op {
+        PrimalOp::Passthrough(name) => match name.as_str() {
+            "list" => true,
+            "zeros" | "ones" | "full" | "randn" | "subscript" => i == 0,
+            "reshape" | "expand" => i == 1,
+            _ => false,
+        },
+        _ => false,
     }
 }
 

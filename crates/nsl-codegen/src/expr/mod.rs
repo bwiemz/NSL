@@ -1,5 +1,6 @@
 pub(crate) mod access;
 mod advanced;
+mod array_ops;
 mod binary_ops;
 mod calls;
 mod literals;
@@ -17,8 +18,17 @@ use crate::error::CodegenError;
 use crate::ownership_expr::Ownership;
 use crate::types::is_float_type;
 use nsl_ast::expr::{Expr, ExprKind};
-use nsl_ast::operator::UnaryOp;
+use nsl_ast::operator::{BinOp, UnaryOp};
 use nsl_semantic::types::Type;
+
+/// `expr` without the parentheses around it: `(x.max(0))` owns its result as
+/// `x.max(0)` does.
+fn unparenthesized(mut expr: &Expr) -> &Expr {
+    while let ExprKind::Paren(inner) = &expr.kind {
+        expr = inner;
+    }
+    expr
+}
 
 /// Free-function builtins whose result is always an owning reference: a fresh
 /// tensor, or a view that holds its own count on its source. None of them
@@ -161,6 +171,24 @@ pub(crate) fn builtin_returns_owned_ref(name: &str) -> bool {
             // hand the dict to nsl_tensor_free.
             | "lt_scalar"
             | "multinomial"
+            // The NumPy / PyTorch array builtins (`tensor/array_ops.rs`), all
+            // fresh. `max`, `min`, `floor`, `ceil` and `round` of numbers
+            // are numbers, which the callers' tensor-type filter leaves out.
+            | "tensor"
+            | "ones_like"
+            | "full_like"
+            | "one_hot"
+            | "randint"
+            | "randperm"
+            | "eye"
+            | "linspace"
+            | "max"
+            | "min"
+            | "argmin"
+            | "reduce_max"
+            | "floor"
+            | "ceil"
+            | "round"
     )
 }
 
@@ -226,6 +254,9 @@ pub(crate) fn tensor_method_returns_owned_ref(method: &str) -> Option<bool> {
         // ── Reductions and elementwise maths: freshly allocated results. ──
         "sum" | "mean" | "exp" | "log" | "sqrt" | "abs" | "relu" | "gelu" | "silu"
         | "sigmoid" | "tanh" | "softmax" | "log_softmax" => true,
+        // `nsl_tensor_{extreme,arg_extreme,rounding}` (`tensor/array_ops.rs`)
+        // allocate their results.
+        "max" | "min" | "argmax" | "argmin" | "floor" | "ceil" | "round" => true,
 
         // ── Shape / view family (`tensor/shape_ops.rs`). ──
         //
@@ -340,8 +371,11 @@ impl Compiler<'_> {
         state: &mut FuncState,
         expr: &Expr,
     ) -> Result<Value, CodegenError> {
-        self.compile_expr_dispatch(builder, state, expr)
-            .map_err(|e| e.with_span_if_unset(expr.span))
+        let value = self
+            .compile_expr_dispatch(builder, state, expr)
+            .map_err(|e| e.with_span_if_unset(expr.span))?;
+        self.take_tuple_reference(builder, state, expr, value)?;
+        Ok(value)
     }
 
     fn compile_expr_dispatch(
@@ -365,6 +399,13 @@ impl Compiler<'_> {
             ExprKind::NoneLiteral => Ok(builder.ins().iconst(cl_types::I64, 0)),
 
             ExprKind::Ident(sym) => {
+                if state.dataloader_symbols.contains(sym) && !state.flags.loader_handle_ok {
+                    return Err(CodegenError::new(format!(
+                        "`{}` is a data loader, which cannot be stored in a value; iterate it with \
+                         `for batch in {0}:` in the function that creates it",
+                        self.resolve_sym(*sym)
+                    )));
+                }
                 if let Some((var, _)) = state.variables.get(sym) {
                     let var = *var;
                     let val = builder.use_var(var);
@@ -433,6 +474,11 @@ impl Compiler<'_> {
             }
 
             ExprKind::BinaryOp { left, op, right } => {
+                // A comparison only reads; `+` keeps what is in its operands.
+                if matches!(op, BinOp::Eq | BinOp::NotEq) && self.is_tuple(left) {
+                    Self::read_tuple(state, left);
+                    Self::read_tuple(state, right);
+                }
                 self.compile_binary_op(builder, state, left, *op, right, expr)
             }
             ExprKind::UnaryOp { op, operand } => self.compile_unary_op(builder, state, *op, operand),
@@ -442,8 +488,10 @@ impl Compiler<'_> {
                 // output of the FFI the dispatch emitted — see
                 // register_dispatch_result_ownership for the proof shape.
                 let ffi_counter_before = self.ffi_emission_counter;
+                let passed = self.pass_tuples(state, callee, args.iter().map(|a| &a.value));
                 let result = self.compile_call(builder, state, callee, args, expr)?;
                 self.register_dispatch_result_ownership(builder, state, result, ffi_counter_before);
+                self.release_passed_tuples(builder, state, passed)?;
                 Ok(result)
             }
             ExprKind::MemberAccess { object, member } => {
@@ -473,7 +521,16 @@ impl Compiler<'_> {
                 self.compile_dict_literal(builder, state, pairs, &ty)
             }
             ExprKind::Range { .. } => self.compile_range_list(builder, state, expr),
-            ExprKind::FString(parts) => self.compile_fstring(builder, state, parts),
+            ExprKind::FString(parts) => {
+                for part in parts {
+                    if let nsl_ast::expr::FStringPart::Expr(value) = part
+                        && self.is_tuple(value)
+                    {
+                        Self::read_tuple(state, value);
+                    }
+                }
+                self.compile_fstring(builder, state, parts)
+            }
             ExprKind::Paren(inner) => self.compile_expr(builder, state, inner),
             ExprKind::IfExpr {
                 condition,
@@ -481,45 +538,15 @@ impl Compiler<'_> {
                 else_expr,
             } => self.compile_if_expr(builder, state, condition, then_expr, else_expr, expr),
             ExprKind::Pipe { left, right } => {
-                let left_val = self.compile_expr(builder, state, left)?;
-                match &right.kind {
-                    // `x |> f` where `f` holds a function.
-                    ExprKind::Ident(_) if self.is_local_function_value(state, right) => {
-                        let function = self.compile_callee(builder, state, right)?;
-                        self.hold_cast_for_function_value(builder, left, left_val)?;
-                        self.finish_indirect_call(builder, state, right, &function, &[left_val])
-                    }
-                    ExprKind::Ident(_) => {
-                        let func_name = self.expr_as_func_name(right);
-                        if let Some(name) = func_name {
-                            if let Some(result) =
-                                self.try_compile_model_tensor_pipe(builder, state, &name, left_val)?
-                            {
-                                return Ok(result);
-                            }
-                            self.hold_if_kept(builder, state, &name, 0, left, left_val)?;
-                            self.compile_call_by_name(builder, &name, &[left_val])
-                        } else {
-                            Err(CodegenError::new("pipe target is not a function"))
-                        }
-                    }
-                    ExprKind::Call { callee, args } => {
-                        let func_name = self.expr_as_func_name(callee);
-                        if let Some(name) = func_name {
-                            self.hold_if_kept(builder, state, &name, 0, left, left_val)?;
-                            let mut arg_vals = vec![left_val];
-                            for (i, arg) in args.iter().enumerate() {
-                                let v = self.compile_expr(builder, state, &arg.value)?;
-                                self.hold_if_kept(builder, state, &name, i + 1, &arg.value, v)?;
-                                arg_vals.push(v);
-                            }
-                            self.compile_call_by_name(builder, &name, &arg_vals)
-                        } else {
-                            Err(CodegenError::new("pipe call target is not a function"))
-                        }
-                    }
-                    _ => Err(CodegenError::new("unsupported pipe target")),
-                }
+                let (callee, rest) = match &right.kind {
+                    ExprKind::Call { callee, args } => (callee, args.as_slice()),
+                    _ => (right, &[][..]),
+                };
+                let args = std::iter::once(left.as_ref()).chain(rest.iter().map(|a| &a.value));
+                let passed = self.pass_tuples(state, callee, args);
+                let result = self.compile_pipe(builder, state, left, right)?;
+                self.release_passed_tuples(builder, state, passed)?;
+                Ok(result)
             }
 
             ExprKind::SelfRef => {
@@ -542,6 +569,55 @@ impl Compiler<'_> {
             }
 
             ExprKind::Error => Ok(builder.ins().iconst(cl_types::I64, 0)),
+        }
+    }
+
+    /// `left |> right`: `right` called with `left` as its first argument.
+    fn compile_pipe(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<Value, CodegenError> {
+        let left_val = self.compile_expr(builder, state, left)?;
+        match &right.kind {
+            // `x |> f` where `f` holds a function.
+            ExprKind::Ident(_) if self.is_local_function_value(state, right) => {
+                let function = self.compile_callee(builder, state, right)?;
+                self.hold_cast_for_function_value(builder, left, left_val)?;
+                self.finish_indirect_call(builder, state, right, &function, &[left_val])
+            }
+            ExprKind::Ident(_) => {
+                let func_name = self.expr_as_func_name(right);
+                if let Some(name) = func_name {
+                    if let Some(result) =
+                        self.try_compile_model_tensor_pipe(builder, state, &name, left_val)?
+                    {
+                        return Ok(result);
+                    }
+                    self.hold_if_kept(builder, state, &name, 0, left, left_val)?;
+                    self.compile_call_by_name(builder, &name, &[left_val])
+                } else {
+                    Err(CodegenError::new("pipe target is not a function"))
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                let func_name = self.expr_as_func_name(callee);
+                if let Some(name) = func_name {
+                    self.hold_if_kept(builder, state, &name, 0, left, left_val)?;
+                    let mut arg_vals = vec![left_val];
+                    for (i, arg) in args.iter().enumerate() {
+                        let v = self.compile_expr(builder, state, &arg.value)?;
+                        self.hold_if_kept(builder, state, &name, i + 1, &arg.value, v)?;
+                        arg_vals.push(v);
+                    }
+                    self.compile_call_by_name(builder, &name, &arg_vals)
+                } else {
+                    Err(CodegenError::new("pipe call target is not a function"))
+                }
+            }
+            _ => Err(CodegenError::new("unsupported pipe target")),
         }
     }
 
@@ -666,7 +742,7 @@ impl Compiler<'_> {
     }
 
     fn expr_result_is_owned_temporary(&self, expr: &Expr) -> bool {
-        match &expr.kind {
+        match &unparenthesized(expr).kind {
             // Only calls whose result is a reference of the caller's own are
             // eligible. Broad call tracking interferes with training lowering
             // because some calls alias existing buffers (model .to() returns
@@ -715,8 +791,20 @@ impl Compiler<'_> {
                 }
                 false
             }
-            _ => self.is_tensor_copy_subscript(expr),
+            // `x.T` is a view with its own reference, as `x.transpose(0, 1)`.
+            ExprKind::MemberAccess { .. } => self.is_tensor_transpose_property(expr),
+            _ => self.is_tensor_copy_subscript(unparenthesized(expr)),
         }
+    }
+
+    /// Whether `expr` is `x.T` of a tensor, which hands back a reference of
+    /// its own, unlike a read of a field.
+    pub(crate) fn is_tensor_transpose_property(&self, expr: &Expr) -> bool {
+        matches!(
+            &unparenthesized(expr).kind,
+            ExprKind::MemberAccess { object, member }
+                if self.resolve_sym(*member) == "T" && self.node_type(object.id).is_tensor()
+        )
     }
 
     /// True when `expr` is a call whose result is guaranteed to be an OWNING
@@ -730,6 +818,7 @@ impl Compiler<'_> {
     /// tape path (mse_loss's `return mean(...)`) and a per-call leak for any
     /// user fn returning another user fn's result.
     pub(crate) fn expr_call_returns_owning_ref(&self, expr: &Expr) -> bool {
+        let expr = unparenthesized(expr);
         if self.expr_result_is_owned_temporary(expr) {
             return true;
         }
@@ -873,7 +962,7 @@ impl Compiler<'_> {
         // requirement matters: dispatch_fresh is keyed by Cranelift Value,
         // and a variable READ can be the same SSA value as its defining
         // statement's RHS — but an Ident expr never enters here as owning.
-        let dispatch_fresh_call = matches!(expr.kind, ExprKind::Call { .. })
+        let dispatch_fresh_call = matches!(unparenthesized(expr).kind, ExprKind::Call { .. })
             && state.cleanup.dispatch_fresh.contains(&value);
         if !self.expr_call_returns_owning_ref(expr) && !dispatch_fresh_call {
             return false;

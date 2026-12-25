@@ -7,6 +7,10 @@
 //! the value came from. `nsl-runtime/src/closure.rs` describes the words and
 //! counts the references.
 //!
+//! A closure holds a reference of its own on every tensor, function value and
+//! tuple it captured (see [`crate::tuple_ownership`]), given up when the
+//! closure is freed, so it may be passed, stored or returned.
+//!
 //! A value with no captures is a static object. A named function's code is a
 //! thunk that takes the extra argument and calls it, so that no calling
 //! convention has to put up with an argument the callee did not declare.
@@ -30,6 +34,7 @@ use crate::compiler::{Compiler, PendingLambda};
 use crate::context::FuncState;
 use crate::dict_lifetime::collect_pattern_syms;
 use crate::error::CodegenError;
+use crate::tuple_ownership::settled;
 use crate::types::{is_block_filled, nsl_type_to_cl, pointer_type};
 
 /// Byte offsets in a function value.
@@ -44,6 +49,10 @@ const CAPTURES: i32 = 24;
 enum Held {
     Tensor,
     Function,
+    Tuple,
+    /// A tuple whose type does not say what is in it: the closure takes a
+    /// reference and never gives it up.
+    KeptTuple,
     Nothing,
 }
 
@@ -51,6 +60,8 @@ fn held(ty: &Type) -> Held {
     match ty.strip_borrow() {
         Type::Optional(inner) => held(inner),
         Type::Function { .. } => Held::Function,
+        ty @ Type::Tuple(_) if settled(ty) => Held::Tuple,
+        Type::Tuple(_) => Held::KeptTuple,
         ty if ty.is_tensor() => Held::Tensor,
         _ => Held::Nothing,
     }
@@ -228,8 +239,9 @@ impl Compiler<'_> {
         }
     }
 
-    /// The outer variables a lambda's body reads, tensors first and then
-    /// function values, which is how the object's `owned` word counts them.
+    /// The outer variables a lambda's body reads: tensors first, then
+    /// function values, then tuples, which is how the object's `owned` word
+    /// counts them.
     fn lambda_captures(
         &self,
         state: &FuncState,
@@ -381,6 +393,14 @@ impl Compiler<'_> {
         let lambda_name = format!("__nsl_lambda_{}", self.next_func_index());
 
         let captures = self.lambda_captures(state, params, body);
+        // The body would not know the value is a loader, and would read it as
+        // the list its type says (`len(loader)` returned garbage).
+        if let Some(sym) = captures.iter().map(|c| c.1).find(|sym| state.dataloader_symbols.contains(sym)) {
+            return Err(CodegenError::new(format!(
+                "a lambda cannot capture the data loader `{}`; use the loader in the function that creates it",
+                self.resolve_sym(sym)
+            )));
+        }
 
         // Build the Cranelift signature from the checker's Function type —
         // the SAME source every indirect call site lowers from. Hardcoding
@@ -441,7 +461,9 @@ impl Compiler<'_> {
         let one = builder.ins().iconst(cl_types::I64, 1);
         builder.ins().store(MemFlagsData::trusted(), one, closure, REFERENCES);
         let count = |of: Held| captures.iter().filter(|c| c.0 == of).count() as i64;
-        let owned = count(Held::Tensor) | (count(Held::Function) << 32);
+        let owned = count(Held::Tensor)
+            | (count(Held::Function) << 32)
+            | (count(Held::Tuple) << 48);
         let owned = builder.ins().iconst(cl_types::I64, owned);
         builder.ins().store(MemFlagsData::trusted(), owned, closure, OWNED);
 
@@ -456,6 +478,7 @@ impl Compiler<'_> {
             let retain = match held {
                 Held::Tensor => "nsl_tensor_retain",
                 Held::Function => "nsl_closure_retain",
+                Held::Tuple | Held::KeptTuple => "nsl_tuple_retain",
                 Held::Nothing => continue,
             };
             self.compile_call_by_name(builder, retain, &[value])?;

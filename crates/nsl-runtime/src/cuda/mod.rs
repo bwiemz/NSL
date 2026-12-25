@@ -6876,7 +6876,9 @@ pub(crate) fn gpu_embedding_lookup(weight_ptr: i64, indices_ptr: i64, host_iota:
 
     let vocab_size = unsafe { *weight.shape.add(0) } as u64;
     let embed_dim = unsafe { *weight.shape.add(1) } as u64;
-    let seq_len = unsafe { *indices.shape.add(0) } as u64;
+    // The number of ids, whatever the rank of `indices` (the kernel reads them
+    // linearly; the output shape is `indices.shape + [embed_dim]`).
+    let seq_len = indices.len as u64;
     // Host-resident indices are bounds-checked by `nsl_tensor_embedding_lookup`
     // before it dispatches here (it does NOT fall through to the CPU loop on
     // this arm — an earlier comment here claimed otherwise and was wrong).
@@ -6907,12 +6909,8 @@ pub(crate) fn gpu_embedding_lookup(weight_ptr: i64, indices_ptr: i64, host_iota:
         (t.data as u64, t.dtype)
     };
 
-    let out_shape = crate::memory::checked_alloc(2 * std::mem::size_of::<i64>()) as *mut i64;
-    unsafe {
-        *out_shape.add(0) = seq_len as i64;
-        *out_shape.add(1) = embed_dim as i64;
-    }
-    let out_strides = NslTensor::compute_strides(out_shape, 2);
+    let (out_shape, out_strides, out_ndim, out_len) =
+        crate::tensor::embedding_output_shape(indices, embed_dim as usize);
 
     let mut w_data = weight.data as u64;
     let mut i_data = indices_data;
@@ -6957,8 +6955,8 @@ pub(crate) fn gpu_embedding_lookup(weight_ptr: i64, indices_ptr: i64, host_iota:
         out_data,
         out_shape,
         out_strides,
-        2,
-        (seq_len * embed_dim) as i64,
+        out_ndim,
+        out_len,
         weight.device,
         1, // f32
         1,

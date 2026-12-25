@@ -4527,6 +4527,10 @@ impl<'a> WengertExtractor<'a> {
             );
             return None;
         }
+        if matches!(self.list.var_types.get(&var), Some(WengertType::Integer | WengertType::List)) {
+            self.refuse(format!("the eps of {op_name}() is not a float"));
+            return None;
+        }
         // A scalar operand: lowered as the raw f64 the caller binds (a field
         // load), not as a tensor pointer.
         self.list.var_types.insert(var, WengertType::Scalar);
@@ -5204,6 +5208,16 @@ impl<'a> WengertExtractor<'a> {
             }
 
             // Field access: self.w, m.w, block.attn → treat as a parameter reference
+            // `x.T` of a tensor is not a model field named `T`.
+            ExprKind::MemberAccess { object, member }
+                if self.interner.resolve(member.0) == Some("T")
+                    && self
+                        .type_map
+                        .is_some_and(|tm| tm.get(&object.id).is_some_and(|ty| ty.is_tensor())) =>
+            {
+                None
+            }
+
             ExprKind::MemberAccess { object, member } => {
                 // G6.1.2 — paper §3.2 closure: pre-register all nested
                 // model contexts implied by this MemberAccess chain
@@ -5430,6 +5444,16 @@ impl<'a> WengertExtractor<'a> {
             }
 
             ExprKind::BinaryOp { left, op, right } => {
+                // A mask of tensors is the tape's: its comparison broadcasts
+                // and compares exactly, which `Condition` below does not.
+                let of_tensors = self.type_map.is_some_and(|tm| {
+                    [left, right]
+                        .iter()
+                        .any(|e| tm.get(&e.id).is_some_and(|ty| ty.is_tensor()))
+                });
+                if op.is_comparison() && of_tensors {
+                    return None;
+                }
                 let l = self.extract_expr(left)?;
                 let r = self.extract_expr(right)?;
                 let result = self.alloc_var();
@@ -5616,17 +5640,18 @@ impl<'a> WengertExtractor<'a> {
                 Some(result)
             }
 
+            // `-N` is an integer literal too. Lowered as `Neg(Constant)` it
+            // became a tensor, and a shape list (`reshape([-1, d])`) then
+            // received that tensor's handle as a dimension.
             ExprKind::UnaryOp { op: AstUnaryOp::Neg, operand }
-                if self.is_block() && matches!(operand.kind, ExprKind::IntLiteral(_)) =>
+                if matches!(operand.kind, ExprKind::IntLiteral(_)) =>
             {
-                let ExprKind::IntLiteral(v) = operand.kind else {
-                    return None;
-                };
+                let value = Self::extract_int_literal(expr)?;
                 let result = self.alloc_var();
                 self.push_op(WengertOp {
                     id: self.list.ops.len() as u32,
                     result,
-                    op: PrimalOp::Constant(-v as f64),
+                    op: PrimalOp::Constant(value as f64),
                     inputs: vec![],
                     saved_for_backward: false,
                     checkpointed: false,
@@ -6496,6 +6521,11 @@ impl<'a> WengertExtractor<'a> {
                     // FULL reduction for all of them. The general path takes
                     // only these two arities, so neither does this.
                     "sum" | "mean" => {
+                        // Named arguments may be out of order, and this binds
+                        // by position.
+                        if args.iter().any(|a| a.name.is_some()) {
+                            return None;
+                        }
                         let dim = match args.len() {
                             1 => None,
                             3 => {
@@ -6583,6 +6613,18 @@ impl<'a> WengertExtractor<'a> {
                             // allocates an output AND a same-size mask per
                             // call and force-saves both.
                             return Some(input_vars[0]);
+                        }
+                        // The op emitted below always trains. A flag known
+                        // only at run time (a number from outside the block,
+                        // a field, a comparison) leaves a block to the tape.
+                        if self.is_block()
+                            && input_vars.get(2).is_some_and(|&flag| !self.is_constant(flag))
+                        {
+                            self.refuse(
+                                "it calls dropout() with a training flag known only at run time"
+                                    .to_string(),
+                            );
+                            return None;
                         }
                         // An unresolved p must REFUSE, not silently default:
                         // the old `.unwrap_or(0.1)` here is the exact bug
@@ -6732,6 +6774,16 @@ impl<'a> WengertExtractor<'a> {
                     // matmul, softmax, etc.) — see commit e8d5a76. That approach
                     // worked but prevented using the fused backward kernel.
                     "scaled_dot_product_attention" => {
+                        if self.is_block()
+                            && input_vars.get(4).is_some_and(|&flag| !self.is_constant(flag))
+                        {
+                            self.refuse(
+                                "it calls scaled_dot_product_attention() with a causal flag \
+                                 known only at run time"
+                                    .to_string(),
+                            );
+                            return None;
+                        }
                         // Causal flag: check whether input_vars[4] resolves to
                         // Constant(1.0) (the extracted form of BoolLiteral(true)).
                         // Default to causal=true to match the prior behavior

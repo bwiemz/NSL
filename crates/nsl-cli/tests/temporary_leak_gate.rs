@@ -98,6 +98,22 @@ print("done")
 
 /// A 1000-dimensional shape is an 8 KB list; 30000 rounds is 240 MB for each
 /// of the four calls that does not free its own.
+/// 1 MB values: `.T` bound to a name in a loop, and a call or `.T` written in
+/// parentheses and used once. 300 MB for each that is not freed.
+#[test]
+#[cfg(target_os = "linux")]
+fn transposes_and_parenthesized_values_are_freed() {
+    runs_in_150_mb(
+        r#"let m = ones([2, 131072])
+for i in range(300):
+    let a = (m * 2.0).T
+    let b = (m.floor()) + 1.0
+    let c = ((m * 2.0).T) + 1.0
+print("done")
+"#,
+    );
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn shapes_written_in_place_are_freed() {

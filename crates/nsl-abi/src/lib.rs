@@ -37,6 +37,7 @@
 //! its `cross_check` were deleted once the typed assertions covered every
 //! row (A3 step 6).
 
+pub mod format_spec;
 pub mod wire;
 pub mod capi;
 pub mod table;

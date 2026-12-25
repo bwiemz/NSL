@@ -1,3 +1,4 @@
+mod array_ops;
 mod block;
 mod decl;
 mod expr;

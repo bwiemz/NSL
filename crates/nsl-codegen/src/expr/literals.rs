@@ -1,6 +1,7 @@
 use cranelift_codegen::ir::{types as cl_types, InstBuilder, Value};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
+use nsl_abi::format_spec::{FormatSpec, ValueClass};
 
 use nsl_ast::expr::{Expr, ExprKind, FStringPart};
 use nsl_semantic::types::Type;
@@ -8,7 +9,7 @@ use nsl_semantic::types::Type;
 use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::error::CodegenError;
-use crate::types::pointer_type;
+use crate::types::{is_float_type, is_int_type, pointer_type};
 
 impl Compiler<'_> {
     pub(crate) fn compile_string_literal(
@@ -156,14 +157,16 @@ impl Compiler<'_> {
 
         let push_id = self.registry.runtime_fns["nsl_list_push"].0;
         let push_ref = self.module.declare_func_in_func(push_id, builder.func);
+        let mut pushed = Vec::with_capacity(elements.len());
         for (elem, elem_ty) in elements.iter().zip(&elem_tys) {
             let val = self.compile_expr(builder, state, elem)?;
             let slot = self.element_slot(builder, val, elem_ty);
             builder.ins().call(push_ref, &[tuple_ptr, slot]);
-            // Worst case is a leak, when a locally-built tuple is dropped
-            // unused (the accepted tradeoff in this ownership model).
-            self.hand_to_container(builder, state, elem, val);
+            // The tuple's reference, given up with its last holder's.
+            self.hand_to_tuple(builder, state, elem, val)?;
+            pushed.push((elem, val));
         }
+        self.mark_tuple(builder, tuple_ptr, &pushed)?;
         Ok(tuple_ptr)
     }
 
@@ -220,10 +223,14 @@ impl Compiler<'_> {
         // holds, and the literal pieces, are left alone.
         let mut result: Option<(Value, bool)> = None;
 
-        for part in parts {
+        let mut parts = parts.iter().peekable();
+        while let Some(part) = parts.next() {
             let (part_str, part_fresh) = match part {
                 FStringPart::Text(s) => (self.compile_string_literal(builder, s)?, false),
+                // Taken with the expression it follows.
+                FStringPart::Spec(_) => continue,
                 FStringPart::Expr(expr) => {
+                    self.refuse_loader_value(state, expr, "formatted into a string")?;
                     // Nested, so an owning result (`f"{t.sum()}"`) is freed
                     // at the end of the statement, as `print` does.
                     let val = self.compile_nested_expr(builder, state, expr)?;
@@ -231,14 +238,23 @@ impl Compiler<'_> {
                     // An expression the checker could not type but the
                     // emission can (the fresh result of a tensor-returning
                     // call): the same rescue `print` makes.
-                    let text = if expr_type.is_indeterminate()
-                        && self.expr_result_is_owned_tensor(builder, state, expr, val)
-                    {
-                        self.compile_call_by_name(builder, "nsl_tensor_to_str", &[val])?
+                    let owned_tensor = expr_type.is_indeterminate()
+                        && self.expr_result_is_owned_tensor(builder, state, expr, val);
+                    if let Some(FStringPart::Spec(spec)) = parts.peek() {
+                        parts.next();
+                        let text = self.compile_formatted(builder, val, &expr_type, owned_tensor, spec)?;
+                        if *expr_type.strip_borrow() == Type::Str && self.string_expr_is_fresh(state, expr) {
+                            self.compile_call_by_name(builder, "nsl_string_free", &[val])?;
+                        }
+                        (text, true)
                     } else {
-                        self.value_to_string(builder, val, &expr_type)?
-                    };
-                    (text, text != val || self.string_expr_is_fresh(state, expr))
+                        let text = if owned_tensor {
+                            self.compile_call_by_name(builder, "nsl_tensor_to_str", &[val])?
+                        } else {
+                            self.value_to_string(builder, val, &expr_type)?
+                        };
+                        (text, text != val || self.string_expr_is_fresh(state, expr))
+                    }
                 }
             };
 
@@ -254,6 +270,51 @@ impl Compiler<'_> {
             });
         }
         Ok(result.expect("parts is not empty").0)
+    }
+
+    /// `{value:spec}`: a new string.
+    fn compile_formatted(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        val: Value,
+        ty: &Type,
+        owned_tensor: bool,
+        spec: &str,
+    ) -> Result<Value, CodegenError> {
+        let error = |why: String| CodegenError::new(format!("f-string: {why}"));
+        let parsed = FormatSpec::parse(spec).map_err(error)?;
+        let ty = ty.strip_borrow();
+        let spec_ptr = self.compile_string_literal(builder, spec)?;
+        let (function, value) = if ty.is_tensor() || owned_tensor {
+            ("nsl_format_tensor", val)
+        } else if is_int_type(ty) {
+            parsed.check(ValueClass::Int).map_err(error)?;
+            ("nsl_format_int", self.coerce(builder, val, cl_types::I64))
+        } else if is_float_type(ty) {
+            parsed.check(ValueClass::Float).map_err(error)?;
+            ("nsl_format_float", self.coerce(builder, val, cl_types::F64))
+        } else if *ty == Type::Str {
+            parsed.check(ValueClass::Str).map_err(error)?;
+            ("nsl_format_str", val)
+        } else if *ty == Type::Bool {
+            parsed.check(ValueClass::Bool).map_err(error)?;
+            if parsed.kind == Some('d') {
+                ("nsl_format_int", builder.ins().uextend(cl_types::I64, val))
+            } else {
+                let text = self.compile_call_by_name(builder, "nsl_bool_to_str", &[val])?;
+                let formatted =
+                    self.compile_call_by_name(builder, "nsl_format_str", &[text, spec_ptr])?;
+                self.compile_call_by_name(builder, "nsl_string_free", &[text])?;
+                return Ok(formatted);
+            }
+        } else {
+            return Err(error(format!(
+                "a format spec formats a number, a string or a one-element tensor, not {}; \
+                 convert the value first, e.g. `{{float(v):{spec}}}`",
+                nsl_semantic::types::display_type(ty)
+            )));
+        };
+        self.compile_call_by_name(builder, function, &[value, spec_ptr])
     }
 
     /// True when `expr` always evaluates to a new string that nothing but

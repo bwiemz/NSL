@@ -9,12 +9,13 @@
 //! A named function, or a lambda that captures nothing, is a static object
 //! whose reference count is 0: it is never counted and never freed, and may
 //! be in read-only memory. A closure starts with one reference. It holds a
-//! reference of its own on each tensor and each function value it captured,
+//! reference of its own on each tensor, function value and tuple it captured,
 //! so those stay alive as long as the closure can be called.
 //!
-//! `owned` counts them: the low 32 bits are the number of tensor captures,
-//! which come first, and the high 32 bits the number of function captures,
-//! which come next. Any other capture is a plain copy.
+//! `owned` counts them, in the order the captures are laid out: the low 32
+//! bits are the number of tensor captures, the next 16 the number of function
+//! captures and the top 16 the number of tuple captures. Any other capture is
+//! a plain copy (or a tuple the closure never gives up).
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -70,13 +71,18 @@ pub extern "C" fn nsl_closure_release(value: i64) {
             unsafe {
                 let owned = (*(value as *const Header)).owned;
                 let tensors = (owned & u64::from(u32::MAX)) as usize;
-                let functions = (owned >> 32) as usize;
+                let functions = (owned >> 32 & 0xffff) as usize;
+                let tuples = (owned >> 48) as usize;
                 let captures = (value as *const u8).add(size_of::<Header>()) as *const i64;
                 for i in 0..tensors {
                     crate::tensor::nsl_tensor_free(*captures.add(i));
                 }
                 for i in tensors..tensors + functions {
                     pending.push(*captures.add(i));
+                }
+                // A tuple holds no function values it would have to release.
+                for i in tensors + functions..tensors + functions + tuples {
+                    crate::list::nsl_tuple_release(*captures.add(i));
                 }
             }
             crate::memory::nsl_free(value as *mut u8);
@@ -150,6 +156,31 @@ mod tests {
         let value = closure(&[tensor], &[]);
         nsl_closure_retain(value);
         nsl_closure_release(value);
+        assert_eq!(held(), 2);
+        nsl_closure_release(value);
+        assert_eq!(held(), 1);
+        crate::tensor::nsl_tensor_free(tensor);
+        crate::list::nsl_list_free(shape);
+    }
+
+    #[test]
+    fn a_captured_tuple_is_released_with_the_closure() {
+        let shape = crate::list::nsl_list_new();
+        crate::list::nsl_list_push(shape, 2);
+        let tensor = crate::tensor::nsl_tensor_zeros(shape);
+        let held = || crate::tensor::NslTensor::from_ptr(tensor).refcount.load(Ordering::SeqCst);
+        // A tuple with its own reference to the tensor, held here and by the
+        // closure.
+        let tuple = crate::list::nsl_list_new();
+        crate::list::nsl_list_push(tuple, tensor);
+        crate::tensor::nsl_tensor_retain(tensor);
+        crate::list::nsl_tuple_mark(tuple, 1, 0);
+        crate::list::nsl_tuple_retain(tuple);
+        let value = closure(&[], &[tuple]);
+        // SAFETY: `value` is the closure just made. Its one capture is a
+        // tuple, not a function value.
+        unsafe { *(value as *mut i64).add(2) = 1 << 48 };
+        crate::list::nsl_tuple_release(tuple);
         assert_eq!(held(), 2);
         nsl_closure_release(value);
         assert_eq!(held(), 1);

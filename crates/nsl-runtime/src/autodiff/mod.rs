@@ -145,6 +145,12 @@ pub enum TapeOp {
         region: Vec<(i64, i64)>,
         keep: f64,
     },
+    /// An elementwise op given by its partial derivatives, computed at record
+    /// time (`**`, `%`, a number divided by a tensor, `min` / `max` of a whole
+    /// tensor): the gradient of `a` is `out`'s times `da`, that of `b` is
+    /// `out`'s times `db`, each summed back over broadcast dimensions. A
+    /// partial of 0 (the handle) means that operand gets no gradient.
+    Partials { a: i64, b: i64, out: i64, da: i64, db: i64, a_shape: TapeShape, b_shape: TapeShape },
 }
 
 pub(crate) struct Tape {
@@ -172,11 +178,17 @@ pub(crate) struct Tape {
     pub(crate) written_storage: HashMap<i64, i64>,
 }
 
-/// The tensor that owns `ptr`'s data buffer: its `data_owner` when it is a
-/// view (`new_view_i64` points every view at the root owner), else itself.
+/// The tensor that owns `ptr`'s data buffer: the end of its `data_owner`
+/// chain. `new_view_i64` points a view straight at it; only a view of a
+/// read-only alias (a TensorLoader batch) has one step in between.
 fn storage_owner(ptr: i64) -> i64 {
-    let t = crate::tensor::NslTensor::from_ptr_ref(ptr);
-    if t.data_owner != 0 { t.data_owner } else { ptr }
+    let mut owner = ptr;
+    loop {
+        match crate::tensor::NslTensor::from_ptr_ref(owner).data_owner {
+            0 => return owner,
+            next => owner = next,
+        }
+    }
 }
 
 impl Tape {
@@ -316,6 +328,7 @@ impl TapeOp {
             TapeOp::Stack { .. } => "Stack",
             TapeOp::FlashAttention { .. } => "FlashAttention",
             TapeOp::IndexWrite { .. } => "IndexWrite",
+            TapeOp::Partials { .. } => "Partials",
         }
     }
 
@@ -324,7 +337,7 @@ impl TapeOp {
             TapeOp::Add { a, b, out, .. } | TapeOp::Sub { a, b, out, .. }
             | TapeOp::Mul { a, b, out, .. } | TapeOp::Div { a, b, out, .. }
             | TapeOp::MatMul { a, b, out, .. } | TapeOp::Fp8MatMul { a, b, out, .. }
-            | TapeOp::Where { a, b, out, .. } => {
+            | TapeOp::Where { a, b, out, .. } | TapeOp::Partials { a, b, out, .. } => {
                 *a = tape.get_or_assign_id(*a); *b = tape.get_or_assign_id(*b); *out = tape.get_or_assign_id(*out);
             }
             TapeOp::Neg { a, out } | TapeOp::Cast { a, out, .. } | TapeOp::MulScalar { a, out, .. } | TapeOp::AddScalar { a, out }
@@ -397,7 +410,7 @@ impl TapeOp {
             | TapeOp::Where { out, .. } | TapeOp::BiasAdd { out, .. }
             | TapeOp::Unsqueeze { out, .. } | TapeOp::Expand { out, .. }
             | TapeOp::Stack { out, .. } | TapeOp::FlashAttention { out, .. }
-            | TapeOp::IndexWrite { out, .. } => *out,
+            | TapeOp::IndexWrite { out, .. } | TapeOp::Partials { out, .. } => *out,
         }
     }
 
@@ -412,6 +425,13 @@ impl TapeOp {
             | TapeOp::Fp8MatMul { a, b, .. } | TapeOp::Where { a, b, .. } => {
                 f(*a);
                 f(*b);
+            }
+            // `b` is 0 for a one-operand op.
+            TapeOp::Partials { a, b, .. } => {
+                f(*a);
+                if *b != 0 {
+                    f(*b);
+                }
             }
             TapeOp::Neg { a, .. } | TapeOp::Cast { a, .. } | TapeOp::MulScalar { a, .. }
             | TapeOp::AddScalar { a, .. } | TapeOp::Transpose { a, .. }
@@ -643,6 +663,7 @@ fn tape_op_trace(op: &TapeOp) -> String {
         TapeOp::Neg { a, out } => format!("Neg a={a} out={out}"),
         TapeOp::Cast { a, out, src_dtype } => format!("Cast a={a} out={out} src_dtype={src_dtype}"),
         TapeOp::SumReduce { a, out, dim, .. } => format!("SumReduce a={a} out={out} dim={dim}"),
+        TapeOp::Partials { a, b, out, .. } => format!("Partials a={a} b={b} out={out}"),
         TapeOp::MeanReduce { a, out, dim, .. } => format!("MeanReduce a={a} out={out} dim={dim}"),
         TapeOp::Transpose { a, out, .. } => format!("Transpose a={a} out={out}"),
         TapeOp::Reshape { a, out, .. } => format!("Reshape a={a} out={out}"),
@@ -803,6 +824,10 @@ fn for_each_saved_ref(op: &TapeOp, mut f: impl FnMut(i64)) {
         }
         TapeOp::Where { saved_cond, .. } => {
             f(*saved_cond);
+        }
+        TapeOp::Partials { da, db, .. } => {
+            f(*da);
+            f(*db);
         }
         TapeOp::FlashAttention { saved_q, saved_k, saved_v, out, logsumexp, .. } => {
             f(*saved_q);

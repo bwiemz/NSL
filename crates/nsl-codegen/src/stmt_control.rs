@@ -458,6 +458,8 @@ impl Compiler<'_> {
             let var = builder.declare_var(ty);
             builder.def_var(var, val);
             state.variables.insert(sym, (var, ty));
+            let value_ty = self.node_type(expr.id).clone();
+            self.mark_borrowed_binding(state, sym, &value_ty);
             state.pattern_bound_symbols.insert(sym);
         }
 
@@ -701,7 +703,7 @@ impl Compiler<'_> {
         iterable: &nsl_ast::expr::Expr,
         body: &nsl_ast::stmt::Block,
     ) -> Result<(), CodegenError> {
-        let dl_val = self.compile_expr(builder, state, iterable)?;
+        let dl_val = self.compile_loader_handle(builder, state, iterable)?;
 
         // Extract loop variable symbol (must be simple ident)
         let loop_var_sym = match &pattern.kind {
@@ -713,6 +715,14 @@ impl Compiler<'_> {
             }
         };
 
+        // This loop's own iteration: a TensorLoader loop has a position and
+        // row order of its own, so loops nest and leave a train block's epoch
+        // alone. A token loader's loops share its stream.
+        let iteration = self.compile_call_by_name(builder, "nsl_dataloader_iter_begin", &[dl_val])?;
+        let index_var = builder.declare_var(cl_types::I64);
+        let first = builder.ins().iconst(cl_types::I64, 0);
+        builder.def_var(index_var, first);
+
         // Declare cranelift variable for the batch pointer
         let batch_var = builder.declare_var(cl_types::I64);
         let zero = builder.ins().iconst(cl_types::I64, 0);
@@ -723,6 +733,8 @@ impl Compiler<'_> {
         let prev_var_type = state.variable_types.get(&loop_var_sym).cloned();
         let prev_loader_symbol = state.dataloader_symbols.contains(&loop_var_sym);
         let prev_borrowed_symbol = state.borrowed_batch_symbols.contains(&loop_var_sym);
+        // In the body the name is a batch, whatever it named outside.
+        state.dataloader_symbols.remove(&loop_var_sym);
 
         // Create blocks: header, body, cleanup, break_exit, exhausted_exit, exit
         let header_block = builder.create_block();
@@ -753,11 +765,15 @@ impl Compiler<'_> {
 
         builder.ins().jump(header_block, &[]);
 
-        // Header: call nsl_dataloader_next_batch, branch on null
+        // Header: fetch the loop's next batch, branch on null
         builder.switch_to_block(header_block);
         state.current_block = Some(header_block);
-        let batch_ptr =
-            self.compile_call_by_name(builder, "nsl_dataloader_next_batch", &[dl_val])?;
+        let index = builder.use_var(index_var);
+        let batch_ptr = self.compile_call_by_name(
+            builder,
+            "nsl_dataloader_iter_next",
+            &[dl_val, iteration, index],
+        )?;
         builder.def_var(batch_var, batch_ptr);
         let is_null = builder.ins().icmp_imm_s(IntCC::Equal, batch_ptr, 0);
         builder
@@ -789,23 +805,26 @@ impl Compiler<'_> {
         state.current_block = Some(cleanup_block);
         let batch_to_free = builder.use_var(batch_var);
         self.compile_call_by_name(builder, "nsl_dict_free_tensor_values", &[batch_to_free])?;
+        let index = builder.use_var(index_var);
+        let next = builder.ins().iadd_imm_s(index, 1);
+        builder.def_var(index_var, next);
         builder.ins().jump(header_block, &[]);
 
-        // Break exit: end tensor scope, free the current batch dict, then stop the DataLoader
+        // Break exit: end tensor scope, free the current batch dict, then end the iteration
         builder.switch_to_block(break_exit_block);
         builder.seal_block(break_exit_block);
         state.current_block = Some(break_exit_block);
         let batch_to_free = builder.use_var(batch_var);
         self.compile_call_by_name(builder, "nsl_dict_free_tensor_values", &[batch_to_free])?;
-        self.compile_call_by_name(builder, "nsl_dataloader_reset", &[dl_val])?;
+        self.compile_call_by_name(builder, "nsl_dataloader_iter_end", &[dl_val, iteration])?;
         builder.ins().jump(exit_block, &[]);
 
-        // Exit on natural exhaustion: reset the dataloader for potential next epoch
+        // Exit on natural exhaustion
         builder.seal_block(header_block);
         builder.switch_to_block(exhausted_exit_block);
         builder.seal_block(exhausted_exit_block);
         state.current_block = Some(exhausted_exit_block);
-        self.compile_call_by_name(builder, "nsl_dataloader_reset", &[dl_val])?;
+        self.compile_call_by_name(builder, "nsl_dataloader_iter_end", &[dl_val, iteration])?;
         builder.ins().jump(exit_block, &[]);
 
         builder.seal_block(exit_block);
@@ -851,6 +870,10 @@ impl Compiler<'_> {
     ) -> Result<(), CodegenError> {
         let subject_ty = self.node_type(subject.id).clone();
         let subject_val = self.compile_expr(builder, state, subject)?;
+        // A subject made for this statement (`match x * 2.0:`) lives until
+        // the arms are done with it, not until their first statement ends.
+        let outer_floor = state.cleanup.temp_floor;
+        state.cleanup.temp_floor = state.cleanup.tensor_temporaries.len();
         let merge_block = builder.create_block();
 
         let mut exhausted = false;
@@ -864,17 +887,28 @@ impl Compiler<'_> {
             if let (Some(accepts), Some(next)) = (test, next_block) {
                 self.branch_or_skip(builder, state, accepts, next);
             }
+            // The arm's name is the arm's own: what it meant before comes
+            // back afterwards.
+            let mut shadowed = None;
             if let PatternKind::Ident(name) = &arm.pattern.kind
                 && test.is_none()
             {
                 let ty = builder.func.dfg.value_type(subject_val);
                 let var = builder.declare_var(ty);
                 builder.def_var(var, subject_val);
-                state.variables.insert(*name, (var, ty));
+                shadowed = state.variables.insert(*name, (var, ty)).map(|before| {
+                    (*name, before, state.variable_types.get(name).cloned())
+                });
+                // It holds no reference to the subject.
+                self.mark_borrowed_binding(state, *name, &subject_ty);
                 state.pattern_bound_symbols.insert(*name);
             }
             if let (Some(guard), Some(next)) = (&arm.guard, next_block) {
+                // Freed where the guard ran: a later arm does not pass
+                // through here.
+                let base = state.cleanup.tensor_temporaries.len();
                 let holds = self.compile_condition(builder, state, guard)?;
+                self.free_condition_temporaries(builder, state, base, holds);
                 self.branch_or_skip(builder, state, holds, next);
             }
 
@@ -885,6 +919,13 @@ impl Compiler<'_> {
             }
             state.pop_fn_binding_scope();
             state.flags.conditional_depth -= 1;
+            if let Some((name, before, ty)) = shadowed {
+                state.variables.insert(name, before);
+                match ty {
+                    Some(ty) => state.variable_types.insert(name, ty),
+                    None => state.variable_types.remove(&name),
+                };
+            }
             if let Some(block) = state.current_block
                 && !is_block_filled(builder, block)
             {
@@ -903,6 +944,10 @@ impl Compiler<'_> {
         builder.switch_to_block(merge_block);
         builder.seal_block(merge_block);
         state.current_block = Some(merge_block);
+        // What an arm left listed was made on that arm's path only.
+        state.cleanup.tensor_temporaries.truncate(state.cleanup.temp_floor);
+        state.cleanup.temp_floor = outer_floor;
+        self.free_tensor_temporaries(builder, state, None);
         Ok(())
     }
 

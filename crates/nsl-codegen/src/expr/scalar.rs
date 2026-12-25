@@ -212,7 +212,14 @@ impl Compiler<'_> {
         let to = nsl_type_to_cl(self.node_type(call.id));
         Ok(Some(match (name, args) {
             ("len", [arg]) => {
-                let value = self.compile_expr(builder, state, &arg.value)?;
+                let value = self.compile_loader_handle(builder, state, &arg.value)?;
+                // A loader's length is its batches per epoch. Its static type
+                // is a list, which it is not.
+                if self.expr_is_dataloader_handle(state, &arg.value) {
+                    let batches =
+                        self.compile_call_by_name(builder, "nsl_dataloader_total_batches", &[value])?;
+                    return Ok(Some(batches));
+                }
                 match &types[0] {
                     Type::FixedModelArray { size, .. } => builder.ins().iconst(cl_types::I64, *size),
                     Type::Str => self.compile_call_by_name(builder, "nsl_str_len", &[value])?,
@@ -225,12 +232,17 @@ impl Compiler<'_> {
                 let value = self.coerce(builder, value, to);
                 if to.is_float() { builder.ins().fabs(value) } else { builder.ins().iabs(value) }
             }
-            ("sqrt" | "floor" | "log" | "exp" | "sin" | "cos", [arg]) if number(&types[0]) => {
+            ("sqrt" | "floor" | "ceil" | "round" | "log" | "exp" | "sin" | "cos", [arg])
+                if number(&types[0]) =>
+            {
                 let value = self.compile_nested_expr(builder, state, &arg.value)?;
                 let value = self.coerce(builder, value, cl_types::F64);
                 match name {
                     "sqrt" => builder.ins().sqrt(value),
                     "floor" => builder.ins().floor(value),
+                    "ceil" => builder.ins().ceil(value),
+                    // Halves to even, as Python's `round`.
+                    "round" => builder.ins().nearest(value),
                     _ => self.compile_call_by_name(builder, &format!("nsl_{name}"), &[value])?,
                 }
             }

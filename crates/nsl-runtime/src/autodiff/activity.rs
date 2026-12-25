@@ -172,6 +172,16 @@ mod tests {
                 TapeOp::Where { a: 1, b: 2, out: 9, saved_cond: 7, a_shape: shape(), b_shape: shape() },
                 &[1, 2],
             ),
+            // The partial derivatives are saved values, not inputs. A
+            // one-operand op has no `b`.
+            (
+                TapeOp::Partials { a: 1, b: 2, out: 9, da: 7, db: 8, a_shape: shape(), b_shape: shape() },
+                &[1, 2],
+            ),
+            (
+                TapeOp::Partials { a: 1, b: 0, out: 9, da: 7, db: 0, a_shape: shape(), b_shape: shape() },
+                &[1],
+            ),
             (
                 TapeOp::Unsqueeze { input: 1, out: 9, input_shape: shape() },
                 &[1],

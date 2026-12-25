@@ -288,6 +288,27 @@ print(g3)
     );
 }
 
+/// A dropout flag chosen at run time (the graph's dropout always trains),
+/// and a whole number where the lowering reads a float.
+#[test]
+fn a_run_time_dropout_flag_and_a_whole_eps_go_to_the_tape() {
+    let program = r#"
+let base = arange(1.0, 5.0)
+let one = 1
+let (l1, g1) = grad(base):
+    sum(dropout(base, 0.5, one > 2) * 2.0)
+print(g1)
+let (l2, g2) = grad(base):
+    sum(rmsnorm(base, ones([4]), one) * base)
+print(g2)
+"#;
+    let (tape, source) = both(program);
+    assert!(source.ok, "run failed:\n{}", source.stderr);
+    assert_close(&source.numbers[..4], &[2., 2., 2., 2.], "dropout off", &source.stderr);
+    assert_close(&source.numbers, &tape.numbers, "--source-ad", &source.stderr);
+    assert_eq!(source.stderr.matches(FELL_BACK).count(), 2, "fallbacks:\n{}", source.stderr);
+}
+
 const MODEL: &str = r#"
 model M:
     w: Tensor = arange(1.0, 5.0) * 0.1

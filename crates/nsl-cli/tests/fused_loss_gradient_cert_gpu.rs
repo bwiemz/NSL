@@ -277,6 +277,8 @@ fn run_env(src: &str, tag: &str, env: &[(&str, &str)]) -> (String, String) {
         .arg(&prog)
         .current_dir(&tmp)
         .env("NSL_STDLIB_PATH", root.join("stdlib"))
+        // The weights are read back whole from what the fixture prints.
+        .env("NSL_PRINT_THRESHOLD", "1000000000")
         .envs(env.iter().copied())
         .output()
         .expect("spawn nsl run");

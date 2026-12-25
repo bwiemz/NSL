@@ -110,6 +110,12 @@ impl Compiler<'_> {
             StmtKind::Decorated { stmt, .. } => {
                 self.collect_assignment_targets_from_stmt(stmt, targets);
             }
+            StmtKind::GradBlock(grad) => {
+                if let Some(pattern) = &grad.outputs {
+                    self.collect_pattern_bound_symbols(pattern, targets);
+                }
+                self.collect_assignment_targets_from_block(&grad.body, targets);
+            }
             _ => {}
         }
     }
@@ -147,7 +153,9 @@ impl Compiler<'_> {
                 self.node_type(object.id),
                 nsl_semantic::types::Type::Dict(_, _)
             );
-            if !is_dict {
+            // So does a tensor read out of a tuple, which takes a
+            // reference.
+            if !is_dict && !self.reads_tuple_tensor(expr) {
                 state.non_owning_symbols.insert(target_sym);
                 return;
             }
@@ -294,10 +302,6 @@ impl Compiler<'_> {
         Ok(Some(tensor))
     }
 
-    /// Recursively destructure patterns from a list/tuple value.
-    /// Each `PatternKind::Ident` binds a variable, `Wildcard` is skipped,
-    /// `Tuple`/`List` recurse into nested `nsl_list_get` calls, and
-    /// `Struct` destructures by field name via `nsl_dict_get`.
     pub(crate) fn destructure_element_type(
         &self,
         container_ty: Option<&Type>,
@@ -347,10 +351,17 @@ impl Compiler<'_> {
         sym: nsl_ast::Symbol,
         slot: Value,
         ty: Option<Type>,
+        keeps_var: bool,
     ) {
         let val = self.read_slot(builder, slot, ty.as_ref().unwrap_or(&Type::Unknown));
         let cl_type = builder.func.dfg.value_type(val);
-        let var = builder.declare_var(cl_type);
+        // For a `let` (`keeps_var`), a name bound again keeps its variable:
+        // with a new one, a path around the `let` would read it unset. Not
+        // for a loop's names, which `predeclare_pattern` gave one to share.
+        let var = match state.variables.get(&sym) {
+            Some(&(var, held)) if keeps_var && held == cl_type => var,
+            _ => builder.declare_var(cl_type),
+        };
         builder.def_var(var, val);
         state.variables.insert(sym, (var, cl_type));
         state.pattern_bound_symbols.insert(sym);
@@ -359,6 +370,11 @@ impl Compiler<'_> {
         }
     }
 
+    /// Recursively destructure patterns from a list/tuple value.
+    /// Each `PatternKind::Ident` binds a variable, `Wildcard` is skipped and
+    /// `Tuple`/`List` recurse into nested `nsl_list_get` calls. With `owning`
+    /// (a `let`) each name takes a reference of its own, see
+    /// [`crate::tuple_ownership`]; otherwise (a `for`) the names borrow.
     pub(crate) fn compile_destructure_patterns(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -366,6 +382,7 @@ impl Compiler<'_> {
         patterns: &[nsl_ast::pattern::Pattern],
         container_val: cranelift_codegen::ir::Value,
         container_ty: Option<&Type>,
+        owning: bool,
     ) -> Result<(), CodegenError> {
         let get_id = self.registry.runtime_fns["nsl_list_get"].0;
         let get_ref = self.module.declare_func_in_func(get_id, builder.func);
@@ -401,7 +418,11 @@ impl Compiler<'_> {
                     let call = builder.ins().call(get_ref, &[container_val, idx]);
                     let elem = builder.inst_results(call)[0];
                     let ty = self.destructure_element_type(container_ty, i, rest_index, patterns.len());
-                    self.bind_slot(builder, state, *sym, elem, ty);
+                    if owning {
+                        self.bind_element(builder, state, *sym, sub_pat.id, elem, ty)?;
+                    } else {
+                        self.bind_slot(builder, state, *sym, elem, ty, false);
+                    }
                 }
                 PatternKind::Wildcard => {}
                 PatternKind::Tuple(nested) | PatternKind::List(nested) => {
@@ -416,6 +437,7 @@ impl Compiler<'_> {
                         nested,
                         nested_val,
                         nested_ty.as_ref(),
+                        owning,
                     )?;
                 }
                 PatternKind::Rest(rest_sym) => {
@@ -437,9 +459,14 @@ impl Compiler<'_> {
 
                     if let Some(sym) = rest_sym {
                         let ty = self.destructure_rest_type(container_ty, i, patterns.len());
-                    self.bind_slot(builder, state, *sym, rest_val, ty);
+                        if owning {
+                            self.bind_rest(builder, state, *sym, sub_pat.id, rest_val, ty)?;
+                        } else {
+                            self.bind_slot(builder, state, *sym, rest_val, ty, false);
+                        }
                     } else {
-                        self.compile_call_by_name(builder, "nsl_list_free", &[rest_val])?;
+                        // With the references the slice took.
+                        self.compile_call_by_name(builder, "nsl_tuple_release", &[rest_val])?;
                     }
                 }
                 _ => {
@@ -669,7 +696,7 @@ impl Compiler<'_> {
             };
             return self.compile_assign(builder, state, target, AssignOp::Assign, &desugared);
         }
-        let new_val = self.compile_expr(builder, state, value)?;
+        let new_val = self.compile_loader_handle(builder, state, value)?;
         match &target.kind {
             nsl_ast::expr::ExprKind::Ident(sym) => {
                 let (var, cl_type) = *state.variables.get(sym).ok_or_else(|| {
@@ -687,8 +714,10 @@ impl Compiler<'_> {
                 }
 
                 let final_val = self.coerce(builder, new_val, cl_type);
-                // ELTLS §6.5: clear the old tensor slot before overwriting.
-                self.eltls_clear_old_slot(builder, state, *sym);
+                // The name is being assigned the value it already holds, as
+                // by `x = x`, or `x = v` after `case v:`.
+                let same_value = builder.use_var(var) == final_val;
+                let mut took_reference = false;
 
                 // ELTLS §6.5: consult RHS ownership for Assign and emit the
                 // correct transfer/retain path for tensor-typed values.
@@ -717,6 +746,7 @@ impl Compiler<'_> {
                         {
                             own = Ownership::Owned;
                         }
+                        took_reference = true;
                         match own {
                             Ownership::Owned => {
                                 self.consume_ownership(state, final_val);
@@ -738,6 +768,13 @@ impl Compiler<'_> {
                             }
                         }
                     }
+                }
+                // ELTLS §6.5: release the old value before overwriting it --
+                // after the new one has its reference, since they may be one
+                // tensor. A value of unknown type gets no reference, so
+                // where it is the old one, that keeps its own.
+                if took_reference || !same_value {
+                    self.eltls_clear_old_slot(builder, state, *sym);
                 }
                 builder.def_var(var, final_val);
                 if matches!(op, AssignOp::Assign) {
@@ -978,9 +1015,26 @@ impl Compiler<'_> {
                     }
                     return true;
                 }
-                // Destructuring patterns (`let (y, z) = pair`) bind shared
-                // tuple/list members — non-owning.
-                !self.pattern_binds_sym(pattern, sym)
+                // Destructuring (`let (y, z) = value`): owning where the
+                // name takes a reference of its own, see `tuple_ownership`.
+                if !self.pattern_binds_sym(pattern, sym) {
+                    return true;
+                }
+                let (nsl_ast::pattern::PatternKind::Tuple(patterns)
+                | nsl_ast::pattern::PatternKind::List(patterns)) = &pattern.kind
+                else {
+                    return false;
+                };
+                let ty = value.as_ref().map(|e| self.node_type(e.id));
+                let mut leaves = Vec::new();
+                crate::tuple_ownership::pattern_leaves(self, patterns, ty, &mut leaves);
+                let mut named = leaves.iter().filter(|(s, ..)| *s == sym).peekable();
+                // Not a leaf: a `*rest` name, which takes a list.
+                named.peek().is_some()
+                    && named.all(|(_, id, ty)| {
+                        ty.as_ref().is_some_and(Type::is_tensor)
+                            && self.stored_refs.releases_on_rebind(*id)
+                    })
             }
             StmtKind::Assign { target, value, .. } => {
                 if let ExprKind::Ident(s) = &target.kind
@@ -1020,11 +1074,25 @@ impl Compiler<'_> {
                     && self.sym_bindings_all_owning_in_block(&arm.body, sym)
             }),
             StmtKind::Decorated { stmt, .. } => self.sym_bindings_all_owning_in_stmt(stmt, sym),
+            // A grad block binds its outputs, each a reference of its own,
+            // and whatever its body's statements bind.
+            StmtKind::GradBlock(grad) => {
+                let outputs = match &grad.outputs {
+                    Some(pattern) if self.pattern_binds_sym(pattern, sym) => match &pattern.kind {
+                        nsl_ast::pattern::PatternKind::Tuple(parts) => parts
+                            .iter()
+                            .filter(|p| self.pattern_binds_sym(p, sym))
+                            .all(|p| self.stored_refs.releases_on_rebind(p.id)),
+                        _ => false,
+                    },
+                    _ => true,
+                };
+                outputs && self.sym_bindings_all_owning_in_block(&grad.body, sym)
+            }
             // Opaque block constructs compile their bodies against the SAME
             // FuncState but through their own lowering — this walker cannot
             // see their bindings. Presence of one vetoes the sym.
             StmtKind::TrainBlock(_)
-            | StmtKind::GradBlock(_)
             | StmtKind::DistillBlock(_)
             | StmtKind::QuantBlock(_)
             | StmtKind::ServeBlock(_) => false,
@@ -1045,7 +1113,14 @@ impl Compiler<'_> {
     pub(crate) fn loop_binding_rhs_is_owning(&self, expr: &nsl_ast::expr::Expr) -> bool {
         match &expr.kind {
             ExprKind::Ident(_) => false,
-            ExprKind::MemberAccess { .. } => self.field_read_takes_reference(expr),
+            // `x.T` hands back a view of its own, and `batch.x` on a dict clones
+            // the entry, as `batch["x"]` does.
+            ExprKind::MemberAccess { object, .. } => {
+                self.is_tensor_transpose_property(expr)
+                    || self.field_read_takes_reference(expr)
+                    || (matches!(self.node_type(object.id), nsl_semantic::types::Type::Dict(_, _))
+                        && self.node_type(expr.id).is_tensor())
+            }
             ExprKind::BlockExpr(_) => false,
             ExprKind::Paren(inner) => self.loop_binding_rhs_is_owning(inner),
             ExprKind::IfExpr {
@@ -1059,6 +1134,7 @@ impl Compiler<'_> {
             ExprKind::Subscript { object, .. } => {
                 matches!(self.node_type(object.id), nsl_semantic::types::Type::Dict(_, _))
                     || self.is_tensor_copy_subscript(expr)
+                    || self.reads_tuple_tensor(expr)
             }
             _ => true,
         }

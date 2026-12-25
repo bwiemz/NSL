@@ -245,7 +245,7 @@ fn programs_without_a_meaning_are_refused() {
         (&missing, "P has 2 fields, but 1 were given"),
         (&compared, "cannot compare P and P"),
         ("let x = 7\nx /= 2\n", "`/=` gives float, but the target is int"),
-        ("print(zeros([2]).sum() > 0.5)\n", "`>` cannot compare tensors"),
+        ("print(zeros([2]) > \"a\")\n", "`>` cannot compare tensors"),
         ("print(\"a\" < 1)\n", "`<` cannot compare str and int"),
         ("print([1] < [2])\n", "`<` cannot compare list<int> and list<int>"),
         ("print(1 in [\"a\"])\n", "`in` cannot look for int"),

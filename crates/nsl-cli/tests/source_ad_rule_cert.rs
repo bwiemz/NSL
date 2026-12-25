@@ -712,6 +712,17 @@ fn base_certs() -> Vec<Cert> {
             oracle: oracle!(|e| select_ref_masked(get(e, "m"), get(e, "x"), get(e, "y"))), known: tape_only!("source AD does not extract nsl_tensor_where"), prelude: "" },
         Cert { name: "where_scalar_branch", inputs: vec![inp("x", &[3, 4]), inp("s", &[1]), idx("m", &[3, 4], WHERE_MASK)], expr: "nsl_tensor_where(m, x, s)", wrt: &["x", "s"], out_shape: &[3, 4],
             oracle: oracle!(|e| select_ref_masked(get(e, "m"), get(e, "x"), get(e, "s"))), known: tape_only!("source AD does not extract nsl_tensor_where"), prelude: "" },
+        // --- `**`, `%`, `s / t` and `max()` (`TapeOp::Partials`) --------
+        Cert { name: "pow_scalar", inputs: X_34.to_vec(), expr: "x ** 3", wrt: &["x"], out_shape: &[3, 4],
+            oracle: oracle!(|e| unary(get(e, "x"), |a| a.powf(3.0))), known: tape_only!("source AD does not extract `**`"), prelude: "" },
+        Cert { name: "pow_tensor", inputs: vec![pos("x", &[3, 4]), inp("y", &[4])], expr: "x ** y", wrt: &["x", "y"], out_shape: &[3, 4],
+            oracle: oracle!(|e| binary(get(e, "x"), get(e, "y"), f64::powf)), known: tape_only!("source AD does not extract `**`"), prelude: "" },
+        Cert { name: "mod_tensor", inputs: vec![inp("x", &[3, 4]), pos("y", &[4])], expr: "x % y", wrt: &["x", "y"], out_shape: &[3, 4],
+            oracle: oracle!(|e| binary(get(e, "x"), get(e, "y"), |a, b| a - (a / b).floor() * b)), known: tape_only!("source AD does not extract `%`"), prelude: "" },
+        Cert { name: "rdiv", inputs: X_POS.to_vec(), expr: "2.0 / x", wrt: &["x"], out_shape: &[3, 4],
+            oracle: oracle!(|e| unary(get(e, "x"), |a| 2.0 / a)), known: &[], prelude: "" },
+        Cert { name: "max_all", inputs: X_34.to_vec(), expr: "x.max()", wrt: &["x"], out_shape: &[],
+            oracle: oracle!(|e| scalar(get(e, "x").data.iter().copied().fold(f64::NEG_INFINITY, f64::max))), known: tape_only!("source AD does not extract tensor methods"), prelude: "" },
         // --- unary -------------------------------------------------------
         Cert { name: "neg", inputs: X_34.to_vec(), expr: "-x", wrt: &["x"], out_shape: &[3, 4],
             oracle: oracle!(|e| unary(get(e, "x"), |a| -a)), known: &[], prelude: "" },
@@ -1164,6 +1175,8 @@ const LAYOUT_VARIANTS: &[(&str, Layout, Known)] = &[
     ("stack_dim0", Layout::ViewGrad(0, 2), &[]),
     ("cumsum_dim1", Layout::ViewGrad(0, 1), &[]),
     ("where_select", Layout::ViewGrad(0, 1), &[]),
+    ("pow_tensor", Layout::ViewGrad(0, 1), &[]),
+    ("pow_tensor", Layout::ViewIn, &[]),
     ("add_row", Layout::ViewIn, &[]),
     ("sub_row", Layout::ViewIn, &[]),
     ("mul_col", Layout::ViewIn, &[]),
@@ -1842,4 +1855,5 @@ cert_tests! {
     unsqueeze_vin, stack_dim0_vin,
     cumsum_dim0, cumsum_dim1, cumsum_mid, where_select, where_scalar_branch,
     cumsum_dim1_vgrad, where_select_vgrad, cumsum_dim1_vin, where_select_vin,
+    pow_scalar, pow_tensor, mod_tensor, rdiv, max_all, pow_tensor_vgrad, pow_tensor_vin,
 }

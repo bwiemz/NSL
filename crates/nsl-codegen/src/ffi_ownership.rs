@@ -61,6 +61,17 @@ fn build_table() -> HashMap<&'static str, FfiOwnershipKind> {
     m.insert("nsl_tensor_sin", OwnedNewResult);
     m.insert("nsl_tensor_cos", OwnedNewResult);
     // Creation / conversion
+    m.insert("nsl_load_csv_tensor", OwnedNewResult);
+    // The loader's batch count, its `for`-loop iteration (a number, a batch
+    // dict) and the f-string format functions return no tensor.
+    m.insert("nsl_dataloader_total_batches", NotATensor);
+    m.insert("nsl_dataloader_iter_begin", NotATensor);
+    m.insert("nsl_dataloader_iter_next", NotATensor);
+    m.insert("nsl_dataloader_iter_end", NotATensor);
+    m.insert("nsl_format_int", NotATensor);
+    m.insert("nsl_format_float", NotATensor);
+    m.insert("nsl_format_str", NotATensor);
+    m.insert("nsl_format_tensor", NotATensor);
     m.insert("nsl_tensor_clone", OwnedNewResult);
     m.insert("nsl_tensor_clone_traced", OwnedNewResult);
     m.insert("nsl_tensor_contiguous", OwnedNewResult);
@@ -155,6 +166,26 @@ fn build_table() -> HashMap<&'static str, FfiOwnershipKind> {
     m.insert("nsl_tensor_sum_dim", OwnedNewResult);
     m.insert("nsl_tensor_mean_dim", OwnedNewResult);
     m.insert("nsl_tensor_argmax", OwnedNewResult);
+    // NumPy / PyTorch array operations (`tensor/array_ops.rs`): each returns
+    // a tensor it allocated, except `matrix_t`, whose result is a view or the
+    // retained receiver, counted either way. `resolve_dim` returns an int.
+    m.insert("nsl_tensor_compare_exact", OwnedNewResult);
+    m.insert("nsl_tensor_compare_number", OwnedNewResult);
+    m.insert("nsl_tensor_elementwise_pair", OwnedNewResult);
+    m.insert("nsl_tensor_elementwise_number", OwnedNewResult);
+    m.insert("nsl_tensor_rounding", OwnedNewResult);
+    m.insert("nsl_tensor_extreme", OwnedNewResult);
+    m.insert("nsl_tensor_arg_extreme", OwnedNewResult);
+    m.insert("nsl_tensor_from_values", OwnedNewResult);
+    m.insert("nsl_tensor_from_list", OwnedNewResult);
+    m.insert("nsl_tensor_full_like", OwnedNewResult);
+    m.insert("nsl_tensor_one_hot", OwnedNewResult);
+    m.insert("nsl_tensor_randint", OwnedNewResult);
+    m.insert("nsl_tensor_randperm", OwnedNewResult);
+    m.insert("nsl_tensor_eye", OwnedNewResult);
+    m.insert("nsl_tensor_linspace", OwnedNewResult);
+    m.insert("nsl_tensor_matrix_t", OwnedNewResult);
+    m.insert("nsl_tensor_resolve_dim", NotATensor);
     // Fresh on both paths (shape_ops.rs:355; #7b8483f2-review-verified) —
     // was one of the documented absences the old KNOWN-WRONG comment
     // carried.

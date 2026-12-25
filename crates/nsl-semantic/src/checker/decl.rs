@@ -75,8 +75,10 @@ impl<'a> TypeChecker<'a> {
             .lookup(self.current_scope, *sym)
             .is_none_or(|(_, info)| info.is_builtin);
         let name = self.interner.resolve(sym.0).unwrap_or("");
-        let creation =
-            matches!(name, "zeros" | "ones" | "rand" | "randn" | "empty" | "full" | "arange");
+        let creation = matches!(
+            name,
+            "zeros" | "ones" | "rand" | "randn" | "empty" | "full" | "arange" | "tensor" | "eye" | "linspace"
+        );
         let Type::Tensor { shape, device, .. } = &val_ty else {
             return val_ty;
         };

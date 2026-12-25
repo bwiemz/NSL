@@ -685,3 +685,34 @@ print(xs[0])
         ],
     );
 }
+
+/// A lambda over a list whose type is not known where the lambda is made
+/// returns a value of unknown type, with no reference for its caller.
+#[test]
+fn a_tuple_a_lambda_returns_untyped_stays_alive() {
+    let source = r#"
+fn run():
+    let w = ones([2])
+    let xs = []
+    let f = |i: int| xs[i]
+    xs.append((w * 2.0, w * 3.0))
+    for i in range(3):
+        let u: (Tensor, Tensor) = f(0)
+        print(u[0])
+    let junk = ones([2]) * 100.0
+    let kept = xs[0]
+    print(kept[1])
+
+run()
+"#;
+    assert_prints(
+        &[("main.nsl", source)],
+        "untyped_tuple_result",
+        &[
+            "tensor([2.0, 2.0])",
+            "tensor([2.0, 2.0])",
+            "tensor([2.0, 2.0])",
+            "tensor([3.0, 3.0])",
+        ],
+    );
+}

@@ -175,6 +175,10 @@ macro_rules! for_each_runtime_fn {
             [collections] nsl_list_set(i64, i64, i64) -> () = list::nsl_list_set;
             [collections] nsl_list_contains(i64, i64, i64) -> i8 = value::nsl_list_contains;
             [collections] nsl_list_free(i64) -> () = list::nsl_list_free;
+            // Tuples
+            [collections] nsl_tuple_mark(i64, i64, i64) -> () = list::nsl_tuple_mark;
+            [collections] nsl_tuple_retain(i64) -> () = list::nsl_tuple_retain;
+            [collections] nsl_tuple_release(i64) -> () = list::nsl_tuple_release;
             // String
             [collections] nsl_str_concat(i64, i64) -> i64 = string::nsl_str_concat;
             [collections] nsl_int_to_str(i64) -> i64 = string::nsl_int_to_str;
@@ -285,6 +289,11 @@ macro_rules! for_each_runtime_fn {
             // Tensor display
             [tensor] nsl_tensor_print(i64) -> () = tensor::nsl_tensor_print;
             [tensor] nsl_tensor_to_str(i64) -> i64 = tensor::nsl_tensor_to_str;
+            // f-string format specs: (value, spec C string) -> str.
+            [strings] nsl_format_int(i64, i64) -> i64 = format_value::nsl_format_int;
+            [strings] nsl_format_float(f64, i64) -> i64 = format_value::nsl_format_float;
+            [strings] nsl_format_str(i64, i64) -> i64 = format_value::nsl_format_str;
+            [strings] nsl_format_tensor(i64, i64) -> i64 = format_value::nsl_format_tensor;
             // Tensor memory
             [tensor] nsl_tensor_clone(i64) -> i64 = tensor::nsl_tensor_clone;
             [tensor] nsl_tensor_clone_traced(i64) -> i64 = tensor::nsl_tensor_clone_traced;
@@ -360,6 +369,25 @@ macro_rules! for_each_runtime_fn {
             [tensor] nsl_tensor_argmax(i64, i64) -> i64 = sampling::nsl_tensor_argmax;
             [tensor] nsl_tensor_cumsum(i64, i64) -> i64 = sampling::nsl_tensor_cumsum;
             [tensor] nsl_tensor_lt_scalar(i64, f64) -> i64 = sampling::nsl_tensor_lt_scalar;
+            // NumPy / PyTorch array ops: exact comparisons, `//` `%` `**`, rounding,
+            // min / max and their indices, construction.
+            [tensor] nsl_tensor_compare_exact(i64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_compare_exact;
+            [tensor] nsl_tensor_compare_number(i64, f64, i64) -> i64 = tensor::array_ops::nsl_tensor_compare_number;
+            [tensor] nsl_tensor_elementwise_pair(i64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_elementwise_pair;
+            [tensor] nsl_tensor_elementwise_number(i64, f64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_elementwise_number;
+            [tensor] nsl_tensor_rounding(i64, i64) -> i64 = tensor::array_ops::nsl_tensor_rounding;
+            [tensor] nsl_tensor_resolve_dim(i64, i64) -> i64 = tensor::array_ops::nsl_tensor_resolve_dim;
+            [tensor] nsl_tensor_matrix_t(i64) -> i64 = tensor::array_ops::nsl_tensor_matrix_t;
+            [tensor] nsl_tensor_extreme(i64, i64, i64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_extreme;
+            [tensor] nsl_tensor_arg_extreme(i64, i64, i64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_arg_extreme;
+            [tensor] nsl_tensor_from_values(i64, i64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_from_values;
+            [tensor] nsl_tensor_from_list(i64, i64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_from_list;
+            [tensor] nsl_tensor_full_like(i64, f64) -> i64 = tensor::array_ops::nsl_tensor_full_like;
+            [tensor] nsl_tensor_one_hot(i64, i64) -> i64 = tensor::array_ops::nsl_tensor_one_hot;
+            [tensor] nsl_tensor_randint(i64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_randint;
+            [tensor] nsl_tensor_randperm(i64) -> i64 = tensor::array_ops::nsl_tensor_randperm;
+            [tensor] nsl_tensor_eye(i64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_eye;
+            [tensor] nsl_tensor_linspace(f64, f64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_linspace;
             // Tensor mutation (M19)
             // BatchNorm + AvgPool2d (proper implementations replacing approximations)
             [tensor] nsl_tensor_batchnorm(i64, i64, i64, f64, i64) -> i64 = tensor::ad_ops::nsl_tensor_batchnorm;
@@ -730,6 +758,8 @@ macro_rules! for_each_runtime_fn {
             // Data sources (M19)
             [training] nsl_load_jsonl(i64, i64, i64, i64) -> i64 = data_source::nsl_load_jsonl;
             [training] nsl_load_csv(i64, i64, i64, i64) -> i64 = data_source::nsl_load_csv;
+            // (path_ptr, path_len, has_header: 1/0/-1 = detect) -> f32 [rows, cols].
+            [training] nsl_load_csv_tensor(i64, i64, i64) -> i64 = data_source::nsl_load_csv_tensor;
             [training] nsl_load_mmap(i64, i64, i64) -> i64 = data_source::nsl_load_mmap;
             // DataLoader (M19)
             [training] nsl_dataloader_create(i64, i64, i64, i64) -> i64 = dataloader::nsl_dataloader_create;
@@ -738,6 +768,13 @@ macro_rules! for_each_runtime_fn {
             [training] nsl_dataloader_reset(i64) -> () = dataloader::nsl_dataloader_reset;
             [training] nsl_dataloader_stop(i64) -> () = dataloader::nsl_dataloader_stop;
             [training] nsl_dataloader_free(i64) -> () = dataloader::nsl_dataloader_free;
+            // Batches per epoch, `len(loader)`.
+            [training] nsl_dataloader_total_batches(i64) -> i64 = dataloader::nsl_dataloader_total_batches;
+            // A `for` loop over a loader: begin -> iteration, next(loader,
+            // iteration, index) -> batch dict or 0, end.
+            [training] nsl_dataloader_iter_begin(i64) -> i64 = dataloader::nsl_dataloader_iter_begin;
+            [training] nsl_dataloader_iter_next(i64, i64, i64) -> i64 = dataloader::nsl_dataloader_iter_next;
+            [training] nsl_dataloader_iter_end(i64, i64) -> () = dataloader::nsl_dataloader_iter_end;
             // Item 8: resumable data position. `slot` is the loader's next DELIVERY
             // slot (not a batch count — the ragged-packed-tail sentinel makes those
             // differ), `identity` fingerprints the corpus + geometry it indexes.
@@ -1367,8 +1404,10 @@ mod tests {
     fn table_is_the_recorded_size() {
         // The count is pinned so a row dropped by a bad merge is noticed; move
         // it with a row that is deliberately added or removed.
-        // 608, the retain-if-sole row, the two closure reference rows, the two
-        // optimizer step rows and the three aliased-parameter rows.
-        assert_eq!(RUNTIME_ABI.len(), 616);
+        // 645: 625 before the array operations (608, the retain-if-sole row, the
+        // two closure reference rows, the two optimizer step rows, nine format
+        // and dataloader rows and three tuple rows), the seventeen array
+        // operation rows and the three aliased-parameter rows.
+        assert_eq!(RUNTIME_ABI.len(), 645);
     }
 }
