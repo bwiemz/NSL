@@ -3874,16 +3874,9 @@ fn lower_single_op(
                 // extract input (review finding: the plain arm's 1/sqrt(hd)
                 // re-derivation silently mis-scales dQ/dK for non-default
                 // scales — the packed op does not inherit that limitation).
-                // The adjoint context may or may not carry a var_types
-                // entry for the scale VarId — drive the conversion off the
-                // Cranelift VALUE TYPE instead (the decorated call site's
-                // scale_bits idiom): F64 = scalar, I64 = tensor pointer.
-                let scale_in = inputs[6];
-                let scale_item = if builder.func.dfg.value_type(scale_in) == cl_types::F64 {
-                    scale_in
-                } else {
-                    call(compiler, builder, "nsl_tensor_item", &[scale_in])?
-                };
+                // A float, a tensor or a whole number: an int is not a tensor
+                // pointer.
+                let scale_item = number_input(compiler, builder, op, &inputs, var_types, 6)?;
                 let scale_f32 = builder.ins().fdemote(cl_types::F32, scale_item);
                 let scale_bits_i32 = builder.ins().bitcast(
                     cl_types::I32,
@@ -3985,16 +3978,9 @@ fn lower_single_op(
                 let dim3 = builder.ins().iconst(cl_types::I64, 3);
                 let head_dim = call(compiler, builder, "nsl_tensor_shape_dim", &[q, dim3])?;
                 let scale_f64 = if inputs.len() > 5 {
-                    // The scale is a PRIMAL var, which the adjoint's
-                    // var_types does not carry: drive the conversion off the
-                    // Cranelift value type, as the packed arm does (F64 =
-                    // scalar, I64 = tensor pointer).
-                    let scale_in = inputs[5];
-                    if builder.func.dfg.value_type(scale_in) == cl_types::F64 {
-                        scale_in
-                    } else {
-                        call(compiler, builder, "nsl_tensor_item", &[scale_in])?
-                    }
+                    // A float, a tensor or a whole number: an int is not a
+                    // tensor pointer.
+                    number_input(compiler, builder, op, &inputs, var_types, 5)?
                 } else {
                     let hd_f64 = builder.ins().fcvt_from_sint(cl_types::F64, head_dim);
                     let hd_sqrt = builder.ins().sqrt(hd_f64);

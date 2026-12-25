@@ -2026,7 +2026,7 @@ block16:
     call fn60(v177)  ; v177 = 1
     v178 = iconst.i64 0
     v179 = symbol_value.i64 gv7
-    v180 = call fn61(v144, v179)
+    v180 = call fn61(v113, v179)
     v181 = call fn62(v180)
     v182 = iconst.i64 0
     v183 = call fn63(v181, v182)  ; v182 = 0
@@ -2126,7 +2126,7 @@ block16:
     v263 = iconst.i64 0
     v264 = call fn107(v252, v261)
     v265 = symbol_value.i64 gv8
-    v266 = call fn108(v144, v265)
+    v266 = call fn108(v113, v265)
     v267 = iconst.i64 0
     v268 = call fn109(v253, v267)  ; v267 = 0
     v269 = iconst.i64 1

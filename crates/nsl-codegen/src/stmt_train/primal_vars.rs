@@ -1,8 +1,8 @@
 //! Section 3 of the train block's source-AD arm: the initial `VarMap`.
 //! Every named input / parameter `VarId` of the extracted Wengert list is
 //! mapped to the Cranelift value already present in the function state —
-//! two name-order passes (symbol map, then `Input` leaves by name), the
-//! runtime device guard on every consumed tensor input, the step
+//! the `Input` leaves by name, the runtime guard on every consumed tensor
+//! input (its device, and that it is not a parameter), the step
 //! parameter, the nested model-parameter loads walked through the struct
 //! layout, and the frozen teacher inputs. The CPKD Distillation Build
 //! Report facts are collected here too, while the extractor is in scope.
@@ -34,8 +34,6 @@ use crate::error::CodegenError;
 /// What the VarMap build needs from the extractor and the function state,
 /// as data: every list in the order the emitter walks it.
 pub(crate) struct PrimalFacts {
-    /// The extractor's symbol map, sorted by `(VarId, name)`.
-    symbol_vars: Vec<(nsl_ast::Symbol, crate::wengert::VarId)>,
     /// The tape's `Input` leaves, in tape order.
     input_leaves: Vec<(crate::wengert::VarId, String)>,
     /// The `Input` leaves that get a device guard, in tape order: those whose
@@ -57,6 +55,14 @@ pub(crate) struct PrimalFacts {
     pub(crate) mapped: std::collections::HashSet<crate::wengert::VarId>,
 }
 
+impl PrimalFacts {
+    /// The outer tensors the step computes with, any of which the run may
+    /// find to be a trained weight (`stmt_train/alias_grads.rs`).
+    pub(crate) fn outer_tensor_inputs(&self) -> &[crate::wengert::VarId] {
+        &self.guarded_inputs
+    }
+}
+
 /// The emission handles the VarMap build reads; names are the driver's.
 pub(crate) struct PrimalVarsHandles {
     pub(crate) model_ptr: Value,
@@ -76,13 +82,6 @@ impl Compiler<'_> {
         layout: &StructLayout,
         model_type_name: &str,
     ) -> PrimalFacts {
-        let mut symbol_vars: Vec<(nsl_ast::Symbol, crate::wengert::VarId)> = extractor
-            .symbol_var_map()
-            .iter()
-            .map(|(sym, vid)| (*sym, *vid))
-            .collect();
-        symbol_vars.sort_by_key(|&(sym, vid)| (vid, self.resolve_sym(sym)));
-
         let input_leaves: Vec<(crate::wengert::VarId, String)> = extractor
             .wengert_list()
             .ops
@@ -160,11 +159,6 @@ impl Compiler<'_> {
         let state_names: std::collections::HashSet<&str> =
             state.variables.keys().map(|sym| self.resolve_sym(*sym)).collect();
         let mut mapped = std::collections::HashSet::new();
-        for &(sym, vid) in &symbol_vars {
-            if state.variables.contains_key(&sym) || state_names.contains(self.resolve_sym(sym)) {
-                mapped.insert(vid);
-            }
-        }
         for (vid, name) in &input_leaves {
             if state_names.contains(name.as_str()) {
                 mapped.insert(*vid);
@@ -182,7 +176,7 @@ impl Compiler<'_> {
             }
         }
 
-        PrimalFacts { symbol_vars, input_leaves, guarded_inputs, step_vid, named_params, frozen_inputs, mapped }
+        PrimalFacts { input_leaves, guarded_inputs, step_vid, named_params, frozen_inputs, mapped }
     }
 
     /// Build the initial primal `VarMap` from [`PrimalFacts`] and emit the
@@ -214,20 +208,8 @@ impl Compiler<'_> {
             })
             .collect();
 
-        // First pass: map symbol_var_map entries via Symbol match or name fallback
-        for &(sym, vid) in &facts.symbol_vars {
-            if primal_vars.contains_key(&vid) {
-                continue;
-            }
-            if let Some(&(cvar, _)) = state.variables.get(&sym) {
-                primal_vars.insert(vid, builder.use_var(cvar));
-            } else {
-                let name = self.resolve_sym(sym).to_string();
-                if let Some(&val) = state_vars_by_name.get(&name) {
-                    primal_vars.insert(vid, val);
-                }
-            }
-        }
+        // Only leaves take values from outside (a step local or constant
+        // that shares an outer variable's name is computed by the graph).
         // Second pass: map Input ops by name (catches inputs not in symbol_var_map)
         for (vid, name) in &facts.input_leaves {
             if let std::collections::hash_map::Entry::Vacant(entry) = primal_vars.entry(*vid)
