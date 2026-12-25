@@ -8,6 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+<!-- Mini-batched transformers (2026-12-25): N-D token ids, [batch, seq, dim] stdlib layers, reshape -1. -->
+- **The stdlib transformer can be mini-batched.**
+  - `Embedding.forward` / `embedding_lookup` take token ids of any shape and return `ids.shape + [width]`, so `[batch, seq]` ids give `[batch, seq, dim]`. Ids of rank 2 or more used to abort.
+  - `Attention.forward` and `TransformerBlock.forward` take `[seq, dim]` or `[batch, seq, dim]` (any number of leading dimensions), with a causal mask per sequence. They used to abort on a batch.
+  - `reshape` infers one dimension given as `-1`, e.g. `x.reshape([-1, 512])`. It used to abort.
+  - `Attention` and `PositionalEmbedding` stop with a message for a tensor without a sequence axis, and `Attention` for a `dim` its heads do not divide.
+  - Outputs, gradients and one SGD step of a batched block match PyTorch with the same weights (`batched_transformer_gate`).
+  - Under `--source-ad`, the stdlib `Attention` and `PositionalEmbedding` still run on the tape, with a message: source AD has no rule for `causal_mask` or `.slice()`.
+
 <!-- Tensor mini-batches, CSV matrices, format specs, checked imports (2026-12-25). -->
 - **An ordinary tabular training script can be written: CSV in, `TensorLoader` mini-batches, `{loss:.4f}` out.**
   - `load_csv_tensor(path, has_header=)` reads a numeric CSV as an f32 `[rows, columns]` tensor. A field that is not a number, a ragged row, or a first line that may be either a header or data is an error.
@@ -2269,6 +2278,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **`sum`, `mean`, `reduce_max` and `gather` no longer have the checked shape of their input.**
   - `b * sum(w)` was refused as a shape mismatch between `b` and `w`, and a reduced axis was still checked at its old size: `sum(w, 1, false) + v` was refused for the right `v` and accepted for a wrong one, which then stopped at run time.
   - A reduction of everything now fits any shape. One along a literal `dim`, with a literal `keepdim`, has its exact shape, so mismatches are still compile errors. In any other case, and for `gather`, the shape is checked at run time only.
+<!-- Mini-batched transformers (2026-12-25): wrong values found on the way. -->
+- **`PositionalEmbedding` gave every position the embedding of position 0 for a `[1, seq, dim]` input**, silently, and other wrong positions or an error for other batch sizes. It read the batch size as the sequence length.
+  - A table of one row (`max_seq = 1`) was also broadcast to every position of a longer sequence. A sequence longer than `max_seq` is now refused.
+- **`embedding_lookup` on an fp16 table returned unrelated memory on CPU.** It copied 8 bytes per 2-byte element.
+- **A negative integer literal under `--source-ad` became a tensor**, so a `-1` in a shape list put a tensor handle there.
+- **`reshape` accepted two negative dimensions whose product matched the size**, e.g. `[-2, -6]` on 12 elements. It now refuses any negative dimension except one `-1`.
+- **A shape list held in a variable and passed to `reshape` or `expand` is now freed.** `let s = x.shape` followed by `y.reshape(s)` kept one list per execution.
 <!-- Codebase audit (2026-12-25): tensor casts. -->
 - **Casting a tensor to the dtype it already has no longer frees it while it is still in use.**
   - `x.to(f32)` on an f32 tensor could show another tensor's values or stop with `invalid tensor handle`.

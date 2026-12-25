@@ -1002,8 +1002,9 @@ impl NslTensor {
 /// private scratch, and a materializing `nsl_tensor_contiguous` records a
 /// Reshape edge for its copy when the tape is live.
 ///
-/// Host tensors only: on a device tensor `nsl_tensor_contiguous` launches a
-/// device copy, and the callers' loops read through host pointers.
+/// Host tensors only for a caller that reads through host pointers: on a
+/// device tensor `nsl_tensor_contiguous` launches a device copy. A device
+/// kernel may take such a copy (`nsl_tensor_embedding_lookup`).
 pub(crate) fn with_row_major<const N: usize, R>(
     ptrs: [i64; N],
     f: impl FnOnce([i64; N]) -> R,
@@ -2873,6 +2874,27 @@ pub extern "C" fn nsl_clip_grad_norm(grad_list_ptr: i64, max_norm: f64) {
 
 // === Embedding lookup ===
 
+/// The shape of `embedding_lookup`'s output: the indices' shape (any rank)
+/// followed by the table's row width. Returns `(shape, strides, ndim, len)`,
+/// shape and strides freshly allocated for the new tensor.
+pub(crate) fn embedding_output_shape(
+    indices: &NslTensor,
+    embed_dim: usize,
+) -> (*mut i64, *mut i64, i64, i64) {
+    let ndim = indices.ndim as usize + 1;
+    let shape = checked_alloc(ndim * std::mem::size_of::<i64>()) as *mut i64;
+    for i in 0..ndim - 1 {
+        unsafe { *shape.add(i) = *indices.shape.add(i) };
+    }
+    unsafe { *shape.add(ndim - 1) = embed_dim as i64 };
+    let strides = NslTensor::compute_strides(shape, ndim as i64);
+    let len = NslTensor::total_elements(shape, ndim as i64);
+    (shape, strides, ndim as i64, len)
+}
+
+/// Rows of the 2D table `weight` picked by `indices`: for indices of shape
+/// `[d0, .., dk]` the result is `[d0, .., dk, embed_dim]` (PyTorch's
+/// `nn.Embedding`).
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_embedding_lookup(weight_ptr: i64, indices_ptr: i64) -> i64 {
     let weight = NslTensor::from_ptr(weight_ptr);
@@ -2880,10 +2902,6 @@ pub extern "C" fn nsl_tensor_embedding_lookup(weight_ptr: i64, indices_ptr: i64)
 
     if weight.ndim != 2 {
         crate::nsl_log!(ERROR, "nsl", "nsl: embedding_lookup requires 2D weight tensor (got {}D)", weight.ndim);
-        std::process::abort();
-    }
-    if indices.ndim != 1 {
-        crate::nsl_log!(ERROR, "nsl", "nsl: embedding_lookup requires 1D indices tensor (got {}D)", indices.ndim);
         std::process::abort();
     }
 
@@ -2912,7 +2930,7 @@ pub extern "C" fn nsl_tensor_embedding_lookup(weight_ptr: i64, indices_ptr: i64)
     let mut host_iota = false;
     if indices.device == 0 && weight.ndim == 2 {
         let rows = unsafe { *weight.shape.add(0) };
-        let n = unsafe { *indices.shape.add(0) } as usize;
+        let n = indices.len as usize;
         // `read_index(i)` reads storage linearly: check the indices in their
         // logical order, which a strided (or expanded) view's storage is not.
         host_iota = with_row_major([indices_ptr], |[idx_rm]| {
@@ -2939,7 +2957,12 @@ pub extern "C" fn nsl_tensor_embedding_lookup(weight_ptr: i64, indices_ptr: i64)
     if weight.device > 0 {
         #[cfg(feature = "cuda")]
         {
-            let out_ptr = crate::cuda::gpu_embedding_lookup(weight_ptr, indices_ptr, host_iota);
+            // The kernel reads both operands linearly: a strided view (a
+            // transposed table, or ids after `.transpose(0, 1)`) has to be
+            // materialized first.
+            let out_ptr = with_row_major([weight_ptr, indices_ptr], |[w_rm, idx_rm]| {
+                crate::cuda::gpu_embedding_lookup(w_rm, idx_rm, host_iota)
+            });
             // Tape record on the GPU arm — mirrors the CPU record site below
             // (weight and indices saved with refcount bumps for backward).
             if autodiff::is_recording() {
@@ -2964,18 +2987,21 @@ pub extern "C" fn nsl_tensor_embedding_lookup(weight_ptr: i64, indices_ptr: i64)
 
     let vocab_size = unsafe { *weight.shape.add(0) } as usize;
     let embed_dim = unsafe { *weight.shape.add(1) } as usize;
-    let seq_len = unsafe { *indices.shape.add(0) } as usize;
+    let num_ids = indices.len as usize;
 
-    let out_ndim: i64 = 2;
-    let out_len = (seq_len * embed_dim) as i64;
-    let out_shape = checked_alloc(2 * std::mem::size_of::<i64>()) as *mut i64;
-    unsafe {
-        *out_shape.add(0) = seq_len as i64;
-        *out_shape.add(1) = embed_dim as i64;
-    }
-    let out_strides = NslTensor::compute_strides(out_shape, out_ndim);
+    let (out_shape, out_strides, out_ndim, out_len) = embedding_output_shape(indices, embed_dim);
     let out_dtype = weight.dtype;
-    let elem_size = if out_dtype == 1 { std::mem::size_of::<f32>() } else { std::mem::size_of::<f64>() };
+    // Rows are copied byte for byte, at the table's own element width (an
+    // fp16 table read at 8 bytes per element returned garbage). Block-packed
+    // layouts have no per-row bytes to copy.
+    assert_elementwise_byte_copy(out_dtype, "embedding_lookup");
+    if out_dtype == DTYPE_INT8_BLOCKWISE {
+        crate::fatal::die(
+            crate::fatal::Fatal::UnsupportedDtype,
+            "embedding_lookup: a blockwise-int8 table is not supported",
+        );
+    }
+    let elem_size = dtype_element_size(out_dtype);
     let out_data_raw = checked_alloc((out_len as usize) * elem_size);
 
     // The copy below takes row `idx` as the `embed_dim` elements at storage
@@ -2985,7 +3011,7 @@ pub extern "C" fn nsl_tensor_embedding_lookup(weight_ptr: i64, indices_ptr: i64)
     with_row_major([weight_ptr, indices_ptr], |[w_rm, idx_rm]| {
         let weight = NslTensor::from_ptr_ref(w_rm);
         let indices = NslTensor::from_ptr_ref(idx_rm);
-        for i in 0..seq_len {
+        for i in 0..num_ids {
             // Already validated above for host-resident indices, which is every
             // index reaching this CPU path. Kept as a defensive re-check because
             // the copy below is an unchecked raw pointer add.

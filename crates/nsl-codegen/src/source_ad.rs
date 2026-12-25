@@ -5484,6 +5484,26 @@ impl<'a> WengertExtractor<'a> {
                 Some(result)
             }
 
+            // `-N` is an integer literal too. Lowered as `Neg(Constant)` it
+            // became a tensor, and a shape list (`reshape([-1, d])`) then
+            // received that tensor's handle as a dimension.
+            ExprKind::UnaryOp { op: AstUnaryOp::Neg, operand }
+                if matches!(operand.kind, ExprKind::IntLiteral(_)) =>
+            {
+                let value = Self::extract_int_literal(expr)?;
+                let result = self.alloc_var();
+                self.push_op(WengertOp {
+                    id: self.list.ops.len() as u32,
+                    result,
+                    op: PrimalOp::Constant(value as f64),
+                    inputs: vec![],
+                    saved_for_backward: false,
+                    checkpointed: false,
+                });
+                self.list.var_types.insert(result, WengertType::Integer);
+                Some(result)
+            }
+
             ExprKind::UnaryOp { op, operand } => {
                 let input = self.extract_expr(operand)?;
                 let result = self.alloc_var();

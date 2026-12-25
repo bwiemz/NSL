@@ -271,6 +271,11 @@ impl Scan<'_, '_> {
                     }
                     // What is appended is kept by the list.
                     Type::List(_) => (matches!(method.as_str(), "append" | "push" | "len"), false),
+                    // The runtime copies the dimensions out of a shape list
+                    // and keeps nothing (see `free_shape_literal`).
+                    ref ty if ty.is_tensor() => {
+                        (false, matches!(method.as_str(), "reshape" | "expand"))
+                    }
                     _ => (false, false),
                 };
                 if reads_object {

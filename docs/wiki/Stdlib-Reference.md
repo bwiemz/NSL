@@ -210,6 +210,11 @@ split into `num_heads` heads, scaled dot-product with a causal mask,
 then recombine and project out. `nsl.nn.gqa` is the production form —
 grouped-query, rotary, and fusible to a flash-attention kernel.
 
+`forward` takes `[seq_len, dim]` or a batch `[batch, seq_len, dim]` (any
+number of leading dimensions) and returns the same shape. Positions attend
+only to earlier positions of their own sequence, and no sequence sees
+another.
+
 The four projections are initialised `N(0, 1/dim)`. At unit variance
 (what they used to be) the attention logits of a unit-variance input
 have a standard deviation of about `dim`, the softmax is one-hot from
@@ -480,6 +485,9 @@ For rotary positions — what the GQA attention here uses — see
 The table is initialised `N(0, 0.02^2)`, the same scale as
 `nsl.nn.layers.Embedding`, so positions do not swamp the tokens they
 are added to.
+
+`x` is `[seq_len, dim]` or a batch `[batch, seq_len, dim]`; every sequence
+of the batch gets the same positions. `seq_len` may not exceed `max_seq`.
 
 #### `pe: Tensor`
 

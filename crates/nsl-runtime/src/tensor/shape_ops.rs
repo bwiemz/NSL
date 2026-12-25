@@ -131,6 +131,55 @@ pub extern "C" fn nsl_tensor_get_dtype(tensor_ptr: i64) -> i64 {
     NslTensor::from_ptr(tensor_ptr).dtype as i64
 }
 
+/// The dimensions a reshape of `len` elements to `requested` produces: one
+/// dimension may be `-1`, meaning "whatever is left" (NumPy and PyTorch
+/// semantics). Every other negative value, a second `-1`, a `-1` that could be
+/// any size (the others multiply to 0) and a size that does not match are
+/// errors.
+pub(crate) fn resolve_reshape_dims(requested: &[i64], len: i64) -> Result<Vec<i64>, String> {
+    let shown = || {
+        let dims: Vec<String> = requested.iter().map(i64::to_string).collect();
+        format!("[{}]", dims.join(", "))
+    };
+    let mut inferred = None;
+    let mut known: i64 = 1;
+    for (i, &dim) in requested.iter().enumerate() {
+        if dim == -1 {
+            if inferred.replace(i).is_some() {
+                return Err(format!(
+                    "cannot reshape into {}: only one dimension can be -1",
+                    shown()
+                ));
+            }
+        } else if dim < 0 {
+            return Err(format!(
+                "cannot reshape into {}: {dim} is not a valid dimension (only -1 may be negative)",
+                shown()
+            ));
+        } else {
+            known = known.checked_mul(dim).ok_or_else(|| {
+                format!("cannot reshape into {}: the dimensions overflow", shown())
+            })?;
+        }
+    }
+    let mut dims = requested.to_vec();
+    match inferred {
+        Some(_) if known == 0 && len == 0 => Err(format!(
+            "cannot reshape a tensor of 0 elements into {}: the size of the -1 dimension is ambiguous",
+            shown()
+        )),
+        Some(i) if known != 0 && len % known == 0 => {
+            dims[i] = len / known;
+            Ok(dims)
+        }
+        Some(_) => Err(format!("cannot reshape tensor of size {len} into shape {}", shown())),
+        None if known == len => Ok(dims),
+        None => Err(format!(
+            "cannot reshape tensor of size {len} into shape of size {known}"
+        )),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_reshape(tensor_ptr: i64, new_shape_list: i64) -> i64 {
     // Read-only, and NOT held across the calls below: `new_view_i64` /
@@ -141,21 +190,14 @@ pub extern "C" fn nsl_tensor_reshape(tensor_ptr: i64, new_shape_list: i64) -> i6
     let new_shape_nsl = NslList::from_ptr(new_shape_list);
     let new_ndim = new_shape_nsl.len;
 
-    // Extract shape values
-    let mut new_shape_vec = Vec::with_capacity(new_ndim as usize);
-    let mut new_len: i64 = 1;
-    for i in 0..new_ndim as usize {
-        let dim = unsafe { *new_shape_nsl.data.add(i) };
-        new_shape_vec.push(dim);
-        new_len *= dim;
-    }
-
-    if new_len != tensor.len {
-        crate::nsl_log!(ERROR, "nsl", "nsl: cannot reshape tensor of size {} into shape of size {}",
-            tensor.len, new_len
-        );
+    // The requested shape, with its one `-1` (if any) resolved.
+    let requested: Vec<i64> =
+        (0..new_ndim as usize).map(|i| unsafe { *new_shape_nsl.data.add(i) }).collect();
+    let new_shape_vec = resolve_reshape_dims(&requested, tensor.len).unwrap_or_else(|why| {
+        crate::nsl_log!(ERROR, "nsl", "nsl: {why}");
         std::process::abort();
-    }
+    });
+    let new_len = tensor.len;
 
     // Compute row-major strides for new shape
     let new_strides_vec = {
@@ -1300,5 +1342,34 @@ mod rotate_half_neg_tests {
         for p in [x1, x2, rot, composed, fused] {
             nsl_tensor_free(p);
         }
+    }
+}
+
+#[cfg(test)]
+mod reshape_dims_tests {
+    use super::resolve_reshape_dims;
+
+    #[test]
+    fn one_minus_one_takes_what_is_left() {
+        assert_eq!(resolve_reshape_dims(&[2, -1], 12), Ok(vec![2, 6]));
+        assert_eq!(resolve_reshape_dims(&[-1], 12), Ok(vec![12]));
+        assert_eq!(resolve_reshape_dims(&[3, -1, 2], 12), Ok(vec![3, 2, 2]));
+        // no elements: -1 is 0 as long as the rest does not multiply to 0
+        assert_eq!(resolve_reshape_dims(&[-1, 4], 0), Ok(vec![0, 4]));
+        assert_eq!(resolve_reshape_dims(&[], 1), Ok(vec![]));
+        assert_eq!(resolve_reshape_dims(&[3, 4], 12), Ok(vec![3, 4]));
+    }
+
+    #[test]
+    fn a_shape_that_cannot_be_inferred_or_filled_is_refused() {
+        let refusal = |dims: &[i64], len| resolve_reshape_dims(dims, len).unwrap_err();
+        assert!(refusal(&[-1, -1], 4).contains("only one dimension can be -1"));
+        // two negatives used to multiply to the right size and be accepted
+        assert!(refusal(&[-2, -6], 12).contains("-2 is not a valid dimension"));
+        assert!(refusal(&[5, -1], 12).contains("cannot reshape tensor of size 12 into shape [5, -1]"));
+        assert!(refusal(&[0, -1], 12).contains("cannot reshape"));
+        assert!(refusal(&[0, -1], 0).contains("ambiguous"));
+        assert!(refusal(&[5, 2], 12).contains("into shape of size 10"));
+        assert!(refusal(&[i64::MAX, 3], 12).contains("overflow"));
     }
 }
