@@ -2256,6 +2256,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - A `for` over a `DataLoader` after its train block ran zero times; it now starts from the first batch.
 - A loop inside `on_step` (with `break`, or over a loader) freed the step's loss twice: `invalid tensor handle`.
 - `let v = d.x` on a dict, inside a loop, kept one copy of the entry per iteration.
+<!-- Daily audit (2026-12-25): the checked shape of a reduction. -->
+- **`sum`, `mean`, `reduce_max` and `gather` no longer have the checked shape of their input.**
+  - `b * sum(w)` was refused as a shape mismatch between `b` and `w`, and a reduced axis was still checked at its old size: `sum(w, 1, false) + v` was refused for the right `v` and accepted for a wrong one, which then stopped at run time.
+  - A reduction of everything now fits any shape. One along a literal `dim`, with a literal `keepdim`, has its exact shape, so mismatches are still compile errors. In any other case, and for `gather`, the shape is checked at run time only.
 <!-- Codebase audit (2026-12-25): tensor casts. -->
 - **Casting a tensor to the dtype it already has no longer frees it while it is still in use.**
   - `x.to(f32)` on an f32 tensor could show another tensor's values or stop with `invalid tensor handle`.

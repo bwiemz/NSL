@@ -674,6 +674,17 @@ impl<'a> TypeChecker<'a> {
                 && let Some(first_arg_ty) = arg_types.first()
                 && (first_arg_ty.is_tensor() || first_arg_ty.is_indeterminate())
             {
+                // `clamp` and `neg` keep the shape of their input. The others
+                // do not, and `gather` has one its indices decide at run time.
+                if !matches!(name.as_str(), "clamp" | "neg")
+                    && let Some((shape, dtype, device)) = first_arg_ty.as_tensor_parts()
+                {
+                    let shape = match name.as_str() {
+                        "gather" => Shape::unknown(),
+                        _ => reduced_shape(shape, args),
+                    };
+                    return Type::Tensor { shape, dtype: *dtype, device };
+                }
                 return first_arg_ty.clone();
             }
             } // end !user_declared — by-name special cases yield to user declarations
@@ -1354,4 +1365,39 @@ pub(crate) fn conversion_hint(a: DType, b: DType) -> String {
         [x, y] => format!("convert one operand: {x} or {y}"),
         _ => unreachable!("two dtypes give at most two conversions"),
     }
+}
+
+/// The shape of `sum`, `mean` or `reduce_max` of a tensor of `shape`, called
+/// with `args`: `(tensor)` reduces every axis, `(tensor, dim, keepdim)` one.
+/// Unknown when it depends on a value that is not written out in the call.
+fn reduced_shape(shape: &Shape, args: &[Arg]) -> Shape {
+    let [_, dim, keepdim] = args else {
+        return Shape::unknown();
+    };
+    let axis = match &dim.value.kind {
+        ExprKind::IntLiteral(n) => usize::try_from(*n).ok(),
+        ExprKind::UnaryOp { op: UnaryOp::Neg, operand } => match operand.kind {
+            // Counted from the end.
+            ExprKind::IntLiteral(n) => {
+                usize::try_from(n).ok().and_then(|n| shape.rank().checked_sub(n))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let keep = match keepdim.value.kind {
+        ExprKind::BoolLiteral(keep) => Some(keep),
+        ExprKind::IntLiteral(n) => Some(n != 0),
+        _ => None,
+    };
+    let (Some(axis), Some(keep)) = (axis.filter(|&axis| axis < shape.rank()), keep) else {
+        return Shape::unknown();
+    };
+    let mut dims = shape.dims.clone();
+    if keep {
+        dims[axis] = Dim::Concrete(1);
+    } else {
+        dims.remove(axis);
+    }
+    Shape { dims }
 }
