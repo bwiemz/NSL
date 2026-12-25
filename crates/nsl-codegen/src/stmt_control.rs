@@ -458,6 +458,8 @@ impl Compiler<'_> {
             let var = builder.declare_var(ty);
             builder.def_var(var, val);
             state.variables.insert(sym, (var, ty));
+            let value_ty = self.node_type(expr.id).clone();
+            self.mark_borrowed_binding(state, sym, &value_ty);
             state.pattern_bound_symbols.insert(sym);
         }
 
@@ -859,6 +861,10 @@ impl Compiler<'_> {
     ) -> Result<(), CodegenError> {
         let subject_ty = self.node_type(subject.id).clone();
         let subject_val = self.compile_expr(builder, state, subject)?;
+        // A subject made for this statement (`match x * 2.0:`) lives until
+        // the arms are done with it, not until their first statement ends.
+        let outer_floor = state.cleanup.temp_floor;
+        state.cleanup.temp_floor = state.cleanup.tensor_temporaries.len();
         let merge_block = builder.create_block();
 
         let mut exhausted = false;
@@ -872,17 +878,28 @@ impl Compiler<'_> {
             if let (Some(accepts), Some(next)) = (test, next_block) {
                 self.branch_or_skip(builder, state, accepts, next);
             }
+            // The arm's name is the arm's own: what it meant before comes
+            // back afterwards.
+            let mut shadowed = None;
             if let PatternKind::Ident(name) = &arm.pattern.kind
                 && test.is_none()
             {
                 let ty = builder.func.dfg.value_type(subject_val);
                 let var = builder.declare_var(ty);
                 builder.def_var(var, subject_val);
-                state.variables.insert(*name, (var, ty));
+                shadowed = state.variables.insert(*name, (var, ty)).map(|before| {
+                    (*name, before, state.variable_types.get(name).cloned())
+                });
+                // It holds no reference to the subject.
+                self.mark_borrowed_binding(state, *name, &subject_ty);
                 state.pattern_bound_symbols.insert(*name);
             }
             if let (Some(guard), Some(next)) = (&arm.guard, next_block) {
+                // Freed where the guard ran: a later arm does not pass
+                // through here.
+                let base = state.cleanup.tensor_temporaries.len();
                 let holds = self.compile_condition(builder, state, guard)?;
+                self.free_condition_temporaries(builder, state, base, holds);
                 self.branch_or_skip(builder, state, holds, next);
             }
 
@@ -893,6 +910,13 @@ impl Compiler<'_> {
             }
             state.pop_fn_binding_scope();
             state.flags.conditional_depth -= 1;
+            if let Some((name, before, ty)) = shadowed {
+                state.variables.insert(name, before);
+                match ty {
+                    Some(ty) => state.variable_types.insert(name, ty),
+                    None => state.variable_types.remove(&name),
+                };
+            }
             if let Some(block) = state.current_block
                 && !is_block_filled(builder, block)
             {
@@ -911,6 +935,10 @@ impl Compiler<'_> {
         builder.switch_to_block(merge_block);
         builder.seal_block(merge_block);
         state.current_block = Some(merge_block);
+        // What an arm left listed was made on that arm's path only.
+        state.cleanup.tensor_temporaries.truncate(state.cleanup.temp_floor);
+        state.cleanup.temp_floor = outer_floor;
+        self.free_tensor_temporaries(builder, state, None);
         Ok(())
     }
 

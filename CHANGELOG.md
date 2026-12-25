@@ -8,18 +8,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
-<!-- NumPy / PyTorch tensor operations (2026-12-25): comparisons, operators, reductions, construction. -->
-- **Tensors take the comparisons, operators, reductions and constructors NumPy and PyTorch users write.**
-  - Comparisons broadcast and give a 0/1 tensor: `t > 2.0`, `t == u`, `(preds == labels).sum()`. There is no bool tensor, so a mask is f32 (f64 for f64 operands) and multiplies values directly. A one-element mask is a condition (`if loss < best:`).
-  - `t ** s`, `t % s`, `t // s`, `s / t`, their tensor-tensor forms and `%=`, `//=`. `%` and `//` round as Python's do. `//` passes no gradient.
-  - `floor`, `ceil` and `round` (halves to even) take tensors and numbers.
-  - `sum`, `mean`, `max`, `min`, `argmax`, `argmin` work as functions and methods with `dim` and `keepdim` (`x.sum(0)`, `x.mean(dim=1, keepdim=true)`). A `max()` over everything shares its gradient among ties; along a dim the first one takes it. `x.argmax()` looks at the flattened tensor, as in PyTorch; `argmax(x)` still looks along the last dim.
-  - `tensor(..)` from a number, a nested list literal or a list; `zeros_like`, `ones_like`, `full_like`, `one_hot`, `randint`, `randperm` (both seeded by `manual_seed`), `eye`, `linspace`; `x.T` of a matrix.
-  - The checker types reductions with the reduced shape when `dim` is a literal, where it gave the input's.
-  - Gradients are tape AD's. Under `--source-ad`, a grad block using an operation source AD does not lower runs on the tape, with a warning. The operations compute on the host, so GPU operands are copied there and back.
-- **Fixed: `x.sum(0)` and `x.mean(1)` on a parameter with no type annotation ignored the argument and reduced the whole tensor.** On a typed tensor they were refused.
-- **Fixed: under `--source-ad`, arithmetic in a `grad` block on a number from outside it failed to compile or stopped with `invalid tensor handle`** (`sum(n * x)`, `sum(x * (s))`, `sum(x * float(k))`). Such a block runs on the tape, with a warning.
-- **Fixed: the result of a call written in parentheses and used once was never freed** (`(y.min()) + z`).
 <!-- Tensor mini-batches, CSV matrices, format specs, checked imports (2026-12-25). -->
 - **An ordinary tabular training script can be written: CSV in, `TensorLoader` mini-batches, `{loss:.4f}` out.**
   - `load_csv_tensor(path, has_header=)` reads a numeric CSV as an f32 `[rows, columns]` tensor. A field that is not a number, a ragged row, or a first line that may be either a header or data is an error.
@@ -32,6 +20,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - Each `for` over a `TensorLoader` starts at its first batch and keeps its own place and order, so loops nest, and a validation or logging loop in a callback or after the train block does not move the train block's epoch.
   - A data loader handle stored in a list, tuple or dict, printed, indexed, passed to a function, or made inside a train callback is refused at compile time (it crashed, or printed garbage).
 
+<!-- NumPy / PyTorch tensor operations (2026-12-25): comparisons, operators, reductions, construction. -->
+- **Tensors take the comparisons, operators, reductions and constructors NumPy and PyTorch users write.**
+  - Comparisons broadcast and give a 0/1 tensor: `t > 2.0`, `t == u`, `(preds == labels).sum()`. There is no bool tensor, so a mask is f32 (f64 for f64 operands) and multiplies values directly. A one-element mask is a condition (`if loss < best:`).
+  - `t ** s`, `t % s`, `t // s`, `s / t`, their tensor-tensor forms and `%=`, `//=`. `%` and `//` round as Python's do. `//` passes no gradient.
+  - `floor`, `ceil` and `round` (halves to even) take tensors and numbers.
+  - `sum`, `mean`, `max`, `min`, `argmax`, `argmin` work as functions and methods with `dim` and `keepdim` (`x.sum(0)`, `x.mean(dim=1, keepdim=true)`). A `max()` over everything shares its gradient among ties; along a dim the first one takes it. `x.argmax()` looks at the flattened tensor, as in PyTorch; `argmax(x)` still looks along the last dim.
+  - `tensor(..)` from a number, a nested list literal or a list; `zeros_like`, `ones_like`, `full_like`, `one_hot`, `randint`, `randperm` (both seeded by `manual_seed`), `eye`, `linspace`; `x.T` of a matrix.
+  - The checker types reductions with the reduced shape when `dim` is a literal, where it gave the input's.
+  - Gradients are tape AD's. Under `--source-ad`, a grad block using an operation source AD does not lower runs on the tape, with a warning. The operations compute on the host, so GPU operands are copied there and back.
+- **Fixed: `x.sum(0)` and `x.mean(1)` on a parameter with no type annotation ignored the argument and reduced the whole tensor.** On a typed tensor they were refused.
+- **Fixed: under `--source-ad`, arithmetic in a `grad` block on a number from outside it failed to compile or stopped with `invalid tensor handle`** (`sum(n * x)`, `sum(x * (s))`, `sum(x * float(k))`). Such a block runs on the tape, with a warning.
+- **Fixed: the result of a call written in parentheses and used once was never freed** (`(y.min()) + z`).
 <!-- Codebase audit (2026-12-22): the native link step. -->
 - **`nsl build` is 2-7x faster and its programs are 20-30x smaller on Linux.**
   - Why: nearly all of `nsl build`'s time is the link. It copied the whole runtime archive, debug info included, into every program.
@@ -2262,6 +2262,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Codebase audit (2026-12-25): names bound by grad and destructuring. -->
+- **Loops that use `grad` or take tuples apart no longer grow without bound.**
+  - The loss, the gradient and destructured tensors are released when their names are bound again, with tape AD and `--source-ad`. A 100-step `grad` loop went from 44 to 9 MB; a destructuring loop from 159 to 9 MB.
+  - This also fixes crashes when taking apart a list or a held tuple (also inside a `train` step) or matching on a temporary tensor, several use-after-free cases, and `grad` inside an `if` block now compiles.
+  - Tuples are reference counted. A second name, a function that returns its argument, a closure's result or a second `let (a, b) = t` shares the tuple, and its tensors are released with its last holder; reading it again after taking it apart is safe. A closure that captures a tuple holds it until the closure itself is freed, so it may be passed, stored or returned.
+  - A name that a destructuring `let` or `grad` bound again inside an `if` or `match` arm read as unset when the arm was not taken: `invalid tensor handle`, a build error, or a segfault.
+  - `x = x` on a tensor, and `x = v` where `v` stands for the tensor `x` holds (a `case v:` of `match x`), freed it before taking its reference, and the next read stopped with `invalid tensor handle`. `x = x` and `let x = x` on a value of unknown type read freed memory.
+  - Still kept, where some were released and could still be in use: tensors taken out of a list (`let [a, b] = xs`), tensors of a tuple stored in a list, dict or struct, or passed to a function value or to a parameter without a tuple type, tensors of a tuple whose element types are not all known, and tensors a function with unannotated parameters computes and returns in a tuple. Code that does this on every call grows with each call.
+  - A function declared `-> Tensor` that returns a parameter with no type annotation now hands the caller a reference of its own; `let y = same(x)` could free `x`.
 <!-- Loops over data loaders, and loops in train callbacks (2026-12-25). -->
 - **Loops over a `DataLoader` no longer run for ever, or zero times.**
   - A `for` over a `DataLoader` inside another over the same one, or inside `on_step` over the loader being trained on, ran for ever or crashed. It is now an error that says so: a token loader has one stream.

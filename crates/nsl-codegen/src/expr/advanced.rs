@@ -144,6 +144,13 @@ impl Compiler<'_> {
             &self.node_type(then_expr.id).clone(),
             &result_sem_ty,
         );
+        // Each arm of an `if` that yields a tuple hands on a reference.
+        if matches!(result_sem_ty.strip_borrow(), Type::Tuple(_))
+            && !self.hands_tuple_reference(then_expr)
+            && !state.current_block.is_some_and(|b| is_block_filled(builder, b))
+        {
+            self.compile_call_by_name(builder, "nsl_tuple_retain", &[then_val])?;
+        }
         let current_then = state.current_block.unwrap_or(then_block);
         let mut then_result_is_temp = false;
         let mut then_result_is_linear = false;
@@ -218,6 +225,13 @@ impl Compiler<'_> {
             &self.node_type(else_expr.id).clone(),
             &result_sem_ty,
         );
+        // Each arm of an `if` that yields a tuple hands on a reference.
+        if matches!(result_sem_ty.strip_borrow(), Type::Tuple(_))
+            && !self.hands_tuple_reference(else_expr)
+            && !state.current_block.is_some_and(|b| is_block_filled(builder, b))
+        {
+            self.compile_call_by_name(builder, "nsl_tuple_retain", &[else_val])?;
+        }
         let current_else = state.current_block.unwrap_or(else_block);
         let mut else_result_is_temp = false;
         let mut else_result_is_linear = false;

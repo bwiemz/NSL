@@ -253,6 +253,7 @@ impl Compiler<'_> {
     ) -> Result<(), CodegenError> {
         self.compile_stmt_dispatch(builder, state, stmt)
             .and_then(|()| self.store_owned(builder, state, stmt))
+            .and_then(|()| self.store_tuple(builder, state, stmt))
             .map_err(|e| e.with_span_if_unset(stmt.span))
     }
 
@@ -302,6 +303,9 @@ impl Compiler<'_> {
                             builder.ins().iconst(cl_types::I64, 0)
                         };
 
+                        // Whether the new name got a reference of its own here.
+                        let mut took_reference = false;
+
                         // `let t = t0`, both tensors: the new name is a second
                         // OWNER of the tensor (it is swept, and freed on
                         // rebind, like any other tensor local), so it takes
@@ -334,6 +338,7 @@ impl Compiler<'_> {
                                 "nsl_tensor_retain",
                                 &[init_val],
                             );
+                            took_reference = true;
                         }
 
                         // `let old = b.t`: a store to the field, or this
@@ -345,6 +350,7 @@ impl Compiler<'_> {
                             && !state.flags.in_dtype_method
                         {
                             self.compile_call_by_name(builder, "nsl_tensor_retain", &[init_val])?;
+                            took_reference = true;
                         }
 
                         // The checker recorded the declared type; `let x: float = 3`
@@ -371,7 +377,11 @@ impl Compiler<'_> {
                                 )));
                             }
                             // ELTLS §6.5: unified slot clear before rebind.
-                            self.eltls_clear_old_slot(builder, state, sym);
+                            // Not for `let x = x` on a value that got no
+                            // reference above: that would free the new one.
+                            if took_reference || builder.use_var(var) != init_val {
+                                self.eltls_clear_old_slot(builder, state, sym);
+                            }
                             // Dict twin of the slot clear: scan-admitted
                             // loop-body dict locals free the previous
                             // iteration's dict (values + structure) here.
@@ -427,22 +437,13 @@ impl Compiler<'_> {
                         self.free_linear_consumes(builder, state, Some(init_val));
                     }
                     PatternKind::Tuple(sub_patterns) | PatternKind::List(sub_patterns) => {
-                        let tuple_val = if let Some(expr) = value {
-                            self.compile_expr(builder, state, expr)?
-                        } else {
+                        let Some(expr) = value else {
                             return Err(CodegenError::new(
                                 "tuple/list destructuring requires a value",
                             ));
                         };
-                        let tuple_ty = value.as_ref().map(|expr| self.node_type(expr.id).clone());
-
-                        self.compile_destructure_patterns(
-                            builder,
-                            state,
-                            sub_patterns,
-                            tuple_val,
-                            tuple_ty.as_ref(),
-                        )?;
+                        let tuple_val =
+                            self.compile_destructuring_let(builder, state, sub_patterns, expr)?;
                         // Review F2 on 67b9ba13: destructuring arms had no
                         // statement-end drain — a sub-expression temp (the
                         // inner `t * 2.0` of a tuple element `t * 2.0 + 1.0`;
@@ -527,6 +528,22 @@ impl Compiler<'_> {
                             }
                         }
                     }
+                    // A parameter with no declared type is lent like any
+                    // other, and under `-> Tensor` the caller takes what comes
+                    // back for its own.
+                    if state.returns_tensor
+                        && val_is_ptr
+                        && ret_ty.is_indeterminate()
+                        && !state.flags.in_dtype_method
+                        && self.stored_refs.returns_param(e.id)
+                    {
+                        self.compile_call_by_name(builder, "nsl_tensor_retain", &[val])?;
+                    }
+                    // The caller gets a reference with the tuple, also where
+                    // the value returned is not tuple-typed.
+                    if state.tuples.returns_tuple && !self.hands_tuple_reference(e) {
+                        self.compile_call_by_name(builder, "nsl_tuple_retain", &[val])?;
+                    }
                     // Free intermediate tensor temporaries before returning (keep return value)
                     self.free_tensor_temporaries(builder, state, Some(val));
                     self.free_enclosing_loop_temporaries(builder, state);
@@ -569,13 +586,25 @@ impl Compiler<'_> {
                             | Type::Int64
                             | Type::Uint8
                     );
+                    // Two kinds of returned value hold references of their own,
+                    // so that locals can be released under them. A tuple built
+                    // right here holds one to every tensor in it: all locals
+                    // go, except those that may hold a tensor they have no
+                    // reference to. A lambda holds one to each tensor it
+                    // captured: those go, and no others, which may still be
+                    // reachable through something else it captured.
+                    let kept = if self.returns_own_tuple(e) {
+                        self.stored_refs.borrowed_at_return(e.id).cloned()
+                    } else {
+                        None
+                    };
                     if !state.flags.in_dtype_method && !state.flags.in_tape_region {
                         if ret_is_scalar || (val_is_ptr && ret_ty.is_tensor()) {
                             self.emit_return_local_sweep(builder, state);
+                        } else if let Some(kept) = kept {
+                            self.emit_local_sweep(builder, state, None, Some(&kept));
                         } else if let Some(held) = self.tensors_held_by_lambda(state, e) {
-                            // The other tensor locals may still be reachable
-                            // through something the closure captured.
-                            self.emit_return_local_sweep_of(builder, state, Some(&held));
+                            self.emit_local_sweep(builder, state, Some(&held), None);
                         }
                     }
                     self.free_owned(builder, state)?;
@@ -935,8 +964,12 @@ impl Compiler<'_> {
         // create one without naming it.
         let saved = state.flags.loader_handle_ok;
         state.flags.loader_handle_ok = self.expr_is_dataloader_handle(state, expr);
-        self.compile_nested_expr(builder, state, expr)?;
+        let value = self.compile_nested_expr(builder, state, expr)?;
         state.flags.loader_handle_ok = saved;
+        // A tuple that nothing binds is given up here.
+        if self.is_tuple(expr) {
+            self.compile_call_by_name(builder, "nsl_tuple_release", &[value])?;
+        }
         self.free_tensor_temporaries(builder, state, None);
         // M38b: Free linear tensors consumed during this expression statement
         self.free_linear_consumes(builder, state, None);
@@ -1041,11 +1074,13 @@ impl Compiler<'_> {
         state: &mut FuncState,
         body: &nsl_ast::stmt::Block,
     ) -> Vec<nsl_ast::Symbol> {
-        let syms: Vec<_> = self
-            .eltls_collect_loop_let_idents(&body.stmts)
-            .into_iter()
-            .filter(|s| self.sym_bindings_all_owning_in_block(body, *s))
-            .collect();
+        let mut syms = self.eltls_collect_loop_let_idents(&body.stmts);
+        for sym in self.loop_owned_bindings(state, body) {
+            if !syms.contains(&sym) {
+                syms.push(sym);
+            }
+        }
+        syms.retain(|s| self.sym_bindings_all_owning_in_block(body, *s));
         let inserted = self.eltls_predeclare_loop_lets(builder, state, &syms);
 
         // Dict twin (dict_lifetime.rs): zero-predeclare scan-admitted
@@ -1217,15 +1252,32 @@ impl Compiler<'_> {
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
     ) {
-        self.emit_return_local_sweep_of(builder, state, None);
+        self.emit_local_sweep(builder, state, None, None);
     }
 
-    /// The sweep, over `only` those names when given.
-    fn emit_return_local_sweep_of(
+    /// Whether `expr` is a tuple literal that holds its own reference to every
+    /// tensor in it, and holds nothing else that could reach a local's.
+    fn returns_own_tuple(&self, expr: &nsl_ast::expr::Expr) -> bool {
+        let ExprKind::TupleLiteral(items) = &crate::tuple_ownership::unparen(expr).kind else {
+            return false;
+        };
+        items.iter().all(|item| {
+            let ty = self.node_type(item.id);
+            ty.is_tensor()
+                || matches!(ty, Type::Int | Type::Float | Type::Bool | Type::Str)
+                || matches!(ty, Type::F32 | Type::F64 | Type::Int32 | Type::Int64)
+                || self.returns_own_tuple(item)
+        })
+    }
+
+    /// The sweep: over `only` those names when given, and over all but
+    /// `except` when a tuple is returned.
+    fn emit_local_sweep(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
         only: Option<&std::collections::HashSet<nsl_ast::Symbol>>,
+        except: Option<&std::collections::HashSet<nsl_ast::Symbol>>,
     ) {
         // Name order: this sweep is a call per variable, and its order
         // is the function's text (see `variables_in_name_order`).
@@ -1235,14 +1287,17 @@ impl Compiler<'_> {
             .filter(|sym| only.is_none_or(|only| only.contains(sym)))
             .filter(|sym| !state.param_symbols.contains(sym))
             .filter(|sym| !state.non_owning_symbols.contains(sym))
+            .filter(|sym| except.is_none_or(|names| !names.contains(sym)))
             // Semantic-type filter: only tensor (or indeterminate) locals.
             // free_if_valid's pointer probes are NOT sufficient for plain
             // integers — a large 8-aligned int (e.g. a byte count from
             // gpu_peak_bytes()) passes the null/low/alignment checks and the
             // magic probe DEREFERENCES it, segfaulting on unmapped memory.
             .filter(|sym| {
+                // A function that returns a tuple releases only what is
+                // known to be a tensor.
                 matches!(state.variable_types.get(sym),
-                         Some(ty) if ty.is_tensor() || ty.is_indeterminate())
+                         Some(ty) if ty.is_tensor() || (except.is_none() && ty.is_indeterminate()))
             })
             .filter_map(|sym| {
                 let (var, cl_type) = state.variables[&sym];
@@ -1269,9 +1324,11 @@ impl Compiler<'_> {
         // returned/passed/stored-into); see dict_lifetime.rs for the veto
         // rules. An unscanned body has an empty set: status quo, the dict
         // strands (leak, not crash).
+        // Not where a tuple is returned: it may hold a string the dict owns.
         let dict_locals: Vec<_> = self
             .variables_in_name_order(state)
             .into_iter()
+            .filter(|_| except.is_none())
             .filter(|sym| only.is_none_or(|only| only.contains(sym)))
             .filter(|sym| state.sweepable_dict_locals.contains(sym))
             .filter(|sym| !state.param_symbols.contains(sym))
@@ -1316,6 +1373,7 @@ impl Compiler<'_> {
             .last()
             .copied()
             .unwrap_or(0)
+            .max(state.cleanup.temp_floor)
             .min(state.cleanup.tensor_temporaries.len());
         let temps = state.cleanup.tensor_temporaries.split_off(start);
         // Tape ID identity: intermediates can now be safely freed during tape recording
