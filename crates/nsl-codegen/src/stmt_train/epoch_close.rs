@@ -148,9 +148,12 @@ pub(crate) fn emit_epoch_close(
             // every streamed param evicted.
             let ws_guard =
                 c.emit_callback_residency_open(builder, &cb.body, model_sym, &cb_name)?;
+            // As for on_step: no loader may be created in a callback.
+            state.flags.conditional_depth += 1;
             for stmt in &cb.body.stmts {
                 c.compile_stmt(builder, state, stmt)?;
             }
+            state.flags.conditional_depth -= 1;
             c.emit_callback_residency_close(builder, ws_guard)?;
             // Scope the non_owning mark to this callback's body: it isn't
             // covered by the saved_variables/saved_variable_types restore

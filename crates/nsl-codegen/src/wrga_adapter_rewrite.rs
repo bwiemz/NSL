@@ -1035,6 +1035,7 @@ pub fn rewrite_expr(mut expr: Expr, ctx: &mut RewriteContext<'_>) -> Expr {
                 .into_iter()
                 .map(|p| match p {
                     FStringPart::Text(t) => FStringPart::Text(t),
+                    FStringPart::Spec(s) => FStringPart::Spec(s),
                     FStringPart::Expr(e) => FStringPart::Expr(rewrite_expr(e, ctx)),
                 })
                 .collect(),

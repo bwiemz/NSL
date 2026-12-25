@@ -61,6 +61,17 @@ fn build_table() -> HashMap<&'static str, FfiOwnershipKind> {
     m.insert("nsl_tensor_sin", OwnedNewResult);
     m.insert("nsl_tensor_cos", OwnedNewResult);
     // Creation / conversion
+    m.insert("nsl_load_csv_tensor", OwnedNewResult);
+    // The loader's batch count, its `for`-loop iteration (a number, a batch
+    // dict) and the f-string format functions return no tensor.
+    m.insert("nsl_dataloader_total_batches", NotATensor);
+    m.insert("nsl_dataloader_iter_begin", NotATensor);
+    m.insert("nsl_dataloader_iter_next", NotATensor);
+    m.insert("nsl_dataloader_iter_end", NotATensor);
+    m.insert("nsl_format_int", NotATensor);
+    m.insert("nsl_format_float", NotATensor);
+    m.insert("nsl_format_str", NotATensor);
+    m.insert("nsl_format_tensor", NotATensor);
     m.insert("nsl_tensor_clone", OwnedNewResult);
     m.insert("nsl_tensor_clone_traced", OwnedNewResult);
     m.insert("nsl_tensor_contiguous", OwnedNewResult);

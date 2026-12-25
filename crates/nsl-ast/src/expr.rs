@@ -91,6 +91,8 @@ pub enum ExprKind {
 pub enum FStringPart {
     Text(String),
     Expr(Expr),
+    /// The format spec of the expression before it (`.4f` in `{x:.4f}`).
+    Spec(String),
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -19,6 +19,8 @@ pub enum TokenKind {
     FStringText(String),
     FStringExprStart,
     FStringExprEnd,
+    /// The format spec after `:` in an f-string field (`.4f` in `{x:.4f}`).
+    FStringFormatSpec(String),
     FStringEnd,
 
     // === Identifiers ===

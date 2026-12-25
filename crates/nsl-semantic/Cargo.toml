@@ -15,6 +15,7 @@ workspace = true
 nsl-errors.workspace = true
 nsl-lexer.workspace = true
 nsl-ast.workspace = true
+nsl-abi.workspace = true
 
 [dev-dependencies]
 string-interner.workspace = true

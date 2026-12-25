@@ -3,6 +3,14 @@
 //! Spawns worker threads that produce batches in parallel, stores them in a
 //! reorder buffer keyed by batch ID, and yields them to the caller in
 //! deterministic (sequential) order.
+//!
+//! `TensorLoader(x, y)` is the same handle with a row source
+//! (`row_loader.rs`) in place of the token stream: its batches are built as
+//! they are asked for, and the epoch, slot, reset and resume machinery below
+//! applies to the train block over it unchanged. A `for` loop over it does not
+//! use that machinery: it goes through `nsl_dataloader_iter_*`, which gives it
+//! a position and order of its own. A token loader has one stream, which its
+//! `for` loops share.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -23,6 +31,7 @@ const DEFAULT_DP_SHUFFLE_SEED: u64 = 0x1970_D31A_10AD_5EED;
 use crate::cpu::create_tensor_with_shape_rs_dtype;
 use crate::dict::{nsl_dict_free_tensor_values, nsl_dict_new, nsl_dict_set_str};
 use crate::packing::{pack_rows, packed_batch_to_dict};
+use crate::row_loader::RowSource;
 use crate::string::nsl_str_from_rust;
 use crate::tensor::{DTYPE_I32, DTYPE_U16_TOKEN, NslTensor};
 
@@ -71,6 +80,8 @@ struct DataLoaderConfig {
     shard_by_rank: bool,
     /// Cross-rank shuffle seed (only load-bearing when sharding is active).
     seed: u64,
+    /// TensorLoader: `x`/`y` rows rather than a token stream.
+    over_rows: bool,
 }
 
 impl DataLoaderConfig {
@@ -80,7 +91,19 @@ impl DataLoaderConfig {
         let v: serde_json::Value =
             serde_json::from_str(text).expect("config must be valid JSON");
 
+        let over_rows = v["rows"].as_bool().unwrap_or(false);
+        // A TensorLoader shuffles by its `seed=`, else by the program's last
+        // `manual_seed` (or `--seed`), else the fixed constant.
+        let rows_seed = || {
+            v["seed"]
+                .as_i64()
+                .map(|s| s as u64)
+                .or_else(crate::sampling::last_seed)
+                .unwrap_or(DEFAULT_DP_SHUFFLE_SEED)
+        };
+
         DataLoaderConfig {
+            over_rows,
             batch_size: v["batch_size"].as_u64().unwrap_or(1) as usize,
             seq_len: v["seq_len"].as_u64().unwrap_or(128) as usize,
             shuffle: v["shuffle"].as_bool().unwrap_or(false),
@@ -97,10 +120,14 @@ impl DataLoaderConfig {
             // `--seed` store when the program set one, so `--seed` controls
             // the data ORDER too (it already controls init and dropout).
             // Unseeded runs keep the historical constant.
-            seed: v["seed"].as_u64().unwrap_or_else(|| {
-                crate::deterministic_ops::explicit_rng_seed()
-                    .unwrap_or(DEFAULT_DP_SHUFFLE_SEED)
-            }),
+            seed: if over_rows {
+                rows_seed()
+            } else {
+                v["seed"].as_u64().unwrap_or_else(|| {
+                    crate::deterministic_ops::explicit_rng_seed()
+                        .unwrap_or(DEFAULT_DP_SHUFFLE_SEED)
+                })
+            },
         }
     }
 }
@@ -127,6 +154,9 @@ struct DataLoader {
     expected_batch_id: Arc<AtomicUsize>,
     condvar: Arc<Condvar>,
     worker_handles: Vec<JoinHandle<()>>,
+    /// `next_batch` has said the epoch is over: whoever was reading it has
+    /// finished.
+    drained: bool,
     /// D3 v3: batches THIS rank yields per epoch = global_total_batches /
     /// world_size (FLOOR). Every rank yields exactly this many so all ranks
     /// reach the same number of gradient all-reduce/broadcast collectives —
@@ -150,6 +180,9 @@ struct DataLoader {
     /// the train block's epoch loop resets at the top of every epoch,
     /// including the first one after the resume.
     pending_resume: Option<(usize, usize)>,
+    /// Set for a TensorLoader; the token fields above are then unused and no
+    /// worker threads run.
+    rows: Option<RowSource>,
 }
 
 unsafe impl Send for DataLoader {}
@@ -292,13 +325,71 @@ impl DataLoader {
             reorder_buffer: Arc::new(Mutex::new(HashMap::new())),
             expected_batch_id: Arc::new(AtomicUsize::new(0)),
             condvar: Arc::new(Condvar::new()),
+            drained: false,
             worker_handles: Vec::new(),
             total_batches,
             global_total_batches,
             rank,
             epoch: Arc::new(AtomicUsize::new(0)),
             pending_resume: None,
+            rows: None,
         }
+    }
+
+    /// The loader behind `TensorLoader(x, y)`: batches of rows along dim 0.
+    fn over_rows(x: i64, y: i64, config: DataLoaderConfig) -> Self {
+        let source = RowSource::new(x, y);
+        let (rows, batch_size) = (source.rows, config.batch_size);
+        if batch_size == 0 {
+            crate::nsl_log!(ERROR, "nsl", "nsl: TensorLoader: batch_size must be at least 1");
+            std::process::abort();
+        }
+        let total_batches = if config.drop_last {
+            rows / batch_size
+        } else {
+            rows.div_ceil(batch_size)
+        };
+        // An epoch of nothing would leave a training loop that silently does
+        // nothing.
+        if total_batches == 0 {
+            crate::nsl_log!(ERROR, "nsl", "nsl: TensorLoader: drop_last=true leaves no batch of {batch_size} in {rows} \
+                 rows; lower batch_size or pass drop_last=false"
+            );
+            std::process::abort();
+        }
+        DataLoader {
+            data_tensor_ptr: 0,
+            data: std::ptr::null(),
+            data_len: 0,
+            data_dtype: 0,
+            labels_tensor_ptr: 0,
+            labels: std::ptr::null(),
+            labels_len: 0,
+            labels_dtype: 0,
+            has_labels: false,
+            config,
+            cursor: Arc::new(AtomicUsize::new(0)),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            reorder_buffer: Arc::new(Mutex::new(HashMap::new())),
+            expected_batch_id: Arc::new(AtomicUsize::new(0)),
+            condvar: Arc::new(Condvar::new()),
+            drained: false,
+            worker_handles: Vec::new(),
+            total_batches,
+            global_total_batches: total_batches,
+            rank: 0,
+            epoch: Arc::new(AtomicUsize::new(0)),
+            pending_resume: None,
+            rows: Some(source),
+        }
+    }
+
+    /// The shuffle key of epoch (or TensorLoader `for` loop) `n`, when
+    /// shuffling.
+    fn shuffle_key(&self, n: u64) -> Option<u64> {
+        self.config
+            .shuffle
+            .then(|| crate::sr_bf16::sr_mix64(self.config.seed, n))
     }
 
     /// Start (or restart) workers at delivery slot `start_slot`. Everything
@@ -309,6 +400,12 @@ impl DataLoader {
         let start_slot = start_slot.min(self.total_batches);
         self.cursor.store(start_slot, Ordering::Relaxed);
         self.expected_batch_id.store(start_slot, Ordering::Relaxed);
+
+        let shuffle_key = self.shuffle_key(self.epoch.load(Ordering::Relaxed) as u64);
+        if let Some(source) = &mut self.rows {
+            source.begin_epoch(shuffle_key);
+            return;
+        }
 
         // The epoch's order of sequence windows: batch `k` of the global
         // order reads the `batch_size` windows `window_order[k * batch_size
@@ -337,10 +434,6 @@ impl DataLoader {
         // ranks compute this identically, which is the only property the
         // sharded path requires of the key.
         let sharding = self.config.world_size > 1 && self.config.shard_by_rank;
-        let shuffle_key = self.config.shuffle.then(|| {
-            let epoch = self.epoch.load(Ordering::Relaxed) as u64;
-            crate::sr_bf16::sr_mix64(self.config.seed, epoch)
-        });
         let window_order = Arc::new(epoch_window_order(
             self.data_len,
             self.config.seq_len,
@@ -526,6 +619,21 @@ impl DataLoader {
             }
         };
         let c = &self.config;
+        if let Some(source) = &self.rows {
+            // A tag no token loader's first word (its batch size) can be.
+            for v in [
+                u64::MAX,
+                c.batch_size as u64,
+                c.shuffle as u64,
+                c.drop_last as u64,
+                c.seed,
+                self.total_batches as u64,
+            ] {
+                mix(&v.to_le_bytes());
+            }
+            source.mix_identity(&mut mix);
+            return h;
+        }
         for v in [
             c.batch_size as u64,
             c.seq_len as u64,
@@ -753,8 +861,12 @@ fn build_simple_batch(
 
 /// Create a new DataLoader.
 ///
-/// `data_tensor_ptr` — CPU-contiguous tensor containing the flat token stream
-/// `labels_tensor_ptr` — optional CPU-contiguous tensor with precomputed labels, or 0
+/// `data_tensor_ptr` — CPU-contiguous tensor containing the flat token stream,
+/// or, when the config has `"rows": true`, any host tensor `x` batched along
+/// dim 0 (the loader takes its own reference; the token form takes over the
+/// caller's)
+/// `labels_tensor_ptr` — optional CPU-contiguous tensor with precomputed
+/// labels (rows: the tensor `y`), or 0
 /// `config_ptr` — pointer to UTF-8 JSON config string (cast to i64)
 /// `config_len` — byte length of config string
 ///
@@ -768,7 +880,11 @@ pub extern "C" fn nsl_dataloader_create(
 ) -> i64 {
     let config =
         DataLoaderConfig::from_json(config_ptr as *const u8, config_len as usize);
-    let dl = DataLoader::new(data_tensor_ptr, labels_tensor_ptr, config);
+    let dl = if config.over_rows {
+        DataLoader::over_rows(data_tensor_ptr, labels_tensor_ptr, config)
+    } else {
+        DataLoader::new(data_tensor_ptr, labels_tensor_ptr, config)
+    };
     Box::into_raw(Box::new(dl)) as i64
 }
 
@@ -785,10 +901,23 @@ pub extern "C" fn nsl_dataloader_start(dl_ptr: i64) {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dataloader_next_batch(dl_ptr: i64) -> i64 {
     let dl = unsafe { &mut *(dl_ptr as *mut DataLoader) };
+    let batch = next_slot(dl);
+    dl.drained |= batch == 0;
+    batch
+}
+
+fn next_slot(dl: &mut DataLoader) -> i64 {
     let mut expected = dl.expected_batch_id.load(Ordering::Relaxed);
 
     if expected >= dl.total_batches {
         return 0;
+    }
+
+    if let Some(source) = &mut dl.rows {
+        let batch_size = dl.config.batch_size;
+        let dict_ptr = source.epoch_batch(expected * batch_size, batch_size);
+        dl.expected_batch_id.fetch_add(1, Ordering::Relaxed);
+        return dict_ptr;
     }
 
     // Wait until the expected batch is in the reorder buffer
@@ -831,11 +960,78 @@ pub extern "C" fn nsl_dataloader_next_batch(dl_ptr: i64) -> i64 {
     dict_ptr
 }
 
+/// Start a `for` loop over the loader. The returned number names the loop to
+/// `nsl_dataloader_iter_next` and `_end`: a TensorLoader loop's position and
+/// row order are its own; -1 is a token loader, whose loops share its stream.
+///
+/// A token loader that something is part way through reading (an enclosing
+/// `for`, or the train block whose callback this is) cannot be read by a
+/// second loop: one would take the other's batches and rewind it, for ever.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_dataloader_iter_begin(dl_ptr: i64) -> i64 {
+    let dl = unsafe { &mut *(dl_ptr as *mut DataLoader) };
+    if let Some(source) = &mut dl.rows {
+        return source.begin_loop() as i64;
+    }
+    if dl.drained {
+        // Read to the end, as after a train block: read that epoch again.
+        // Stepping the epoch back leaves this loop's end to advance it, so a
+        // later loop sees the order it would have seen.
+        if dl.pending_resume.is_none() {
+            let epoch = dl.epoch.load(Ordering::Relaxed);
+            dl.epoch.store(epoch.saturating_sub(1), Ordering::Relaxed);
+        }
+        nsl_dataloader_reset(dl_ptr);
+    } else if dl.expected_batch_id.load(Ordering::Relaxed) > 0 {
+        crate::nsl_log!(
+            ERROR,
+            "nsl",
+            "nsl: this DataLoader is already being read, by an enclosing `for` or by the \
+             train block; its loops share one stream. Use a second DataLoader, or a \
+             TensorLoader, whose loops are independent"
+        );
+        std::process::abort();
+    }
+    -1
+}
+
+/// Batch `index` (from 0) of a `for` loop, or 0 when the loop has had them all.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_dataloader_iter_next(dl_ptr: i64, iter: i64, index: i64) -> i64 {
+    if iter < 0 {
+        return nsl_dataloader_next_batch(dl_ptr);
+    }
+    let dl = unsafe { &mut *(dl_ptr as *mut DataLoader) };
+    let (index, batch_size) = (index as usize, dl.config.batch_size);
+    if index >= dl.total_batches {
+        return 0;
+    }
+    let key = dl.shuffle_key(iter as u64);
+    match &mut dl.rows {
+        Some(source) => source.loop_batch(iter as u64, key, index * batch_size, batch_size),
+        None => 0,
+    }
+}
+
+/// A `for` loop ended, by running out or by `break`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_dataloader_iter_end(dl_ptr: i64, iter: i64) {
+    if iter < 0 {
+        nsl_dataloader_reset(dl_ptr);
+        return;
+    }
+    let dl = unsafe { &mut *(dl_ptr as *mut DataLoader) };
+    if let Some(source) = &mut dl.rows {
+        source.end_loop(iter as u64);
+    }
+}
+
 /// Reset the dataloader for a new epoch: stop workers, clear state, restart.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dataloader_reset(dl_ptr: i64) {
     let dl = unsafe { &mut *(dl_ptr as *mut DataLoader) };
     dl.stop_workers();
+    dl.drained = false;
 
     // Clear any remaining batches in the reorder buffer
     {

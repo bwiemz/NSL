@@ -19,8 +19,9 @@ pub struct Lexer<'a> {
     /// Whether the previous line ended with a line continuation `\`.
     line_continuation: bool,
     /// F-string nesting state: each entry is the brace depth within an f-string expression.
-    /// Stack of (brace_depth, quote_char, is_triple_quoted) for nested f-string expressions.
-    fstring_stack: Vec<(u32, char, bool)>,
+    /// Stack of (brace_depth, quote_char, is_triple_quoted, bracket depth at the
+    /// expression's start) for nested f-string expressions.
+    fstring_stack: Vec<(u32, char, bool, u32)>,
 }
 
 impl<'a> Lexer<'a> {
@@ -73,32 +74,6 @@ impl<'a> Lexer<'a> {
     }
 
     fn scan_token(&mut self) {
-        // Handle f-string expression mode
-        if !self.fstring_stack.is_empty() {
-            if self.cursor.peek() == Some('}') {
-                let (depth, _quote, _is_triple) = self.fstring_stack.last_mut().unwrap();
-                if *depth == 0 {
-                    // End of f-string expression — resume text with the correct quote char
-                    let start = self.cursor.pos();
-                    self.cursor.advance();
-                    self.push_token(TokenKind::FStringExprEnd, start);
-                    let (_d, quote, is_triple) = self.fstring_stack.pop().unwrap();
-                    // Continue lexing the rest of the f-string text with the original quote
-                    self.lex_fstring_text_with_quote(quote, is_triple);
-                    return;
-                } else {
-                    *depth -= 1;
-                    // Fall through to normal token scanning for the `}`
-                }
-            } else if self.cursor.peek() == Some('{') {
-                // Nested brace in f-string expression
-                if let Some((depth, _, _)) = self.fstring_stack.last_mut() {
-                    *depth += 1;
-                }
-                // Fall through to normal `{` handling
-            }
-        }
-
         // Process indentation at line start
         if self.at_line_start {
             self.at_line_start = false;
@@ -119,6 +94,35 @@ impl<'a> Lexer<'a> {
 
         let start = self.cursor.pos();
         let ch = self.cursor.peek().unwrap();
+
+        // Handle f-string expression mode
+        if let Some(&(depth, quote, is_triple, brackets)) = self.fstring_stack.last() {
+            match ch {
+                '}' if depth == 0 => {
+                    // End of f-string expression — resume text with the correct quote char
+                    self.cursor.advance();
+                    self.push_token(TokenKind::FStringExprEnd, start);
+                    self.fstring_stack.pop();
+                    // Continue lexing the rest of the f-string text with the original quote
+                    self.lex_fstring_text_with_quote(quote, is_triple);
+                    return;
+                }
+                // A `:` of the field itself, not one inside brackets
+                // (`t[1:3]`, `{"a": 1}`), starts the format spec.
+                ':' if depth == 0 && self.indent.depth() == brackets => {
+                    self.lex_format_spec(quote);
+                    return;
+                }
+                // Nested braces in the expression; fall through to the
+                // normal handling of the character.
+                '{' | '}' => {
+                    if let Some(entry) = self.fstring_stack.last_mut() {
+                        entry.0 = if ch == '{' { depth + 1 } else { depth - 1 };
+                    }
+                }
+                _ => {}
+            }
+        }
 
         match ch {
             // Newlines
@@ -368,7 +372,7 @@ impl<'a> Lexer<'a> {
                         self.cursor.advance(); // consume {
                         self.push_token(TokenKind::FStringExprStart, brace_start);
                         // Push f-string state with brace depth 0 and the source quoting mode.
-                        self.fstring_stack.push((0, quote, is_triple));
+                        self.fstring_stack.push((0, quote, is_triple, self.indent.depth()));
                         return; // Return to main scan loop to lex the expression
                     }
                 }
@@ -400,6 +404,24 @@ impl<'a> Lexer<'a> {
                     text.push(c);
                 }
             }
+        }
+    }
+
+    /// `:spec}` after an f-string expression: the text up to the closing
+    /// brace, left for the next token.
+    fn lex_format_spec(&mut self, quote: char) {
+        let start = self.cursor.pos();
+        self.cursor.advance(); // consume ':'
+        let spec = self
+            .cursor
+            .eat_while(|c| !matches!(c, '{' | '}' | '\n' | '\r') && c != quote)
+            .to_string();
+        self.push_token(TokenKind::FStringFormatSpec(spec), start);
+        if self.cursor.peek() != Some('}') {
+            self.diagnostics.push(
+                Diagnostic::error("a format spec ends at `}` and cannot contain `{}`")
+                    .with_label(self.cursor.span_from(start), "format spec starts here"),
+            );
         }
     }
 

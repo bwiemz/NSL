@@ -907,16 +907,22 @@ impl Compiler<'_> {
                 "nsl_packed_batch_align_device",
                 &[batch_val, param_list],
             )?;
-            // Prefetch input_ids and labels from the batch dict
-            let k_ids = self.compile_string_literal(builder, "input_ids")?;
-            let k_lbl = self.compile_string_literal(builder, "labels")?;
-            let ids_tensor =
-                self.compile_call_by_name(builder, "nsl_dict_get_str", &[batch_val, k_ids])?;
-            let lbl_tensor =
-                self.compile_call_by_name(builder, "nsl_dict_get_str", &[batch_val, k_lbl])?;
-            let device_1 = builder.ins().iconst(cl_types::I64, 1);
-            self.compile_call_by_name(builder, "nsl_tensor_prefetch", &[ids_tensor, device_1])?;
-            self.compile_call_by_name(builder, "nsl_tensor_prefetch", &[lbl_tensor, device_1])?;
+            // Prefetch input_ids and labels from the batch dict. A
+            // TensorLoader batch has `x` and `y` instead, which the align call
+            // above has already moved.
+            let token_batch = has_dataloader
+                .is_some_and(|dl| !state.cleanup.row_loader_vars.contains(&dl));
+            if token_batch {
+                let k_ids = self.compile_string_literal(builder, "input_ids")?;
+                let k_lbl = self.compile_string_literal(builder, "labels")?;
+                let ids_tensor =
+                    self.compile_call_by_name(builder, "nsl_dict_get_str", &[batch_val, k_ids])?;
+                let lbl_tensor =
+                    self.compile_call_by_name(builder, "nsl_dict_get_str", &[batch_val, k_lbl])?;
+                let device_1 = builder.ins().iconst(cl_types::I64, 1);
+                self.compile_call_by_name(builder, "nsl_tensor_prefetch", &[ids_tensor, device_1])?;
+                self.compile_call_by_name(builder, "nsl_tensor_prefetch", &[lbl_tensor, device_1])?;
+            }
 
             // CFTP §4.3 / Tier A activation: probe batch for segment_ids +
             // doc_starts and stash their device pointers in the thread-local
@@ -2715,6 +2721,25 @@ impl Compiler<'_> {
             SchedulerStepInputs { plan: &plan, emit: &emit },
         )?;
 
+        // The names that hold what the step frees itself, noted before the
+        // callbacks: a loop in one can leave the same value under a new SSA
+        // name, so the sweep below cannot go by value alone, and freed the
+        // loss twice. Only looked up when there is such a loop: each lookup
+        // numbers a value.
+        let mut freed_by_step: std::collections::HashSet<nsl_ast::Symbol> =
+            std::collections::HashSet::new();
+        let callback_loops = callbacks
+            .iter()
+            .any(|cb| self.resolve_sym(cb.name) == "on_step" && has_loop(&cb.body));
+        if callback_loops {
+            for sym in self.variables_in_name_order(state) {
+                let val = builder.use_var(state.variables[&sym].0);
+                if wengert_freed_vals.contains(&val) || (source_ad_loss_owned && val == loss_val) {
+                    freed_by_step.insert(sym);
+                }
+            }
+        }
+
         // 7i. Callbacks: compile on_step body with step_count and loss bound
         for cb in &callbacks {
             let cb_name = self.resolve_sym(cb.name).to_string();
@@ -2749,6 +2774,9 @@ impl Compiler<'_> {
                             builder.def_var(var, loss_val);
                             state.variables.insert(param.name, (var, cl_types::I64));
                             state.param_symbols.insert(param.name);
+                            if source_ad_loss_owned && callback_loops {
+                                freed_by_step.insert(param.name);
+                            }
                         }
                         _ => {
                             // Unknown callback param — bind to zero
@@ -2771,10 +2799,13 @@ impl Compiler<'_> {
                 // launch on evicted, null data).
                 let ws_guard =
                     self.emit_callback_residency_open(builder, &cb.body, model_sym, &cb_name)?;
-                // Compile callback body
+                // Compile callback body. It runs every step, so it is not the
+                // straight-line code a loader may be created in.
+                state.flags.conditional_depth += 1;
                 for stmt in &cb.body.stmts {
                     self.compile_stmt(builder, state, stmt)?;
                 }
+                state.flags.conditional_depth -= 1;
                 self.emit_callback_residency_close(builder, ws_guard)?;
             }
         }
@@ -2833,6 +2864,7 @@ impl Compiler<'_> {
                 // model weight itself and use-after-free the next step.
                 .filter(|sym| !state.non_owning_symbols.contains(sym))
                 .filter(|sym| !state.borrowed_batch_symbols.contains(sym))
+                .filter(|sym| !freed_by_step.contains(sym))
                 .filter_map(|sym| {
                     let (var, _) = state.variables[&sym];
                     let sem_ty = state.variable_types.get(&sym);
@@ -2986,4 +3018,25 @@ impl Compiler<'_> {
 
         Ok(())
     }
+}
+
+/// Whether a block has a `for` or `while` anywhere in it.
+fn has_loop(block: &nsl_ast::stmt::Block) -> bool {
+    use nsl_ast::stmt::{Stmt, StmtKind};
+    use nsl_ast::visitor::{walk_stmt, Visitor};
+
+    struct Finds(bool);
+    impl Visitor for Finds {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt.kind {
+                StmtKind::For { .. } | StmtKind::While { .. } | StmtKind::WhileLet { .. } => {
+                    self.0 = true;
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+    }
+    let mut finds = Finds(false);
+    finds.visit_block(block);
+    finds.0
 }
