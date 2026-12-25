@@ -4,11 +4,14 @@ use cranelift_module::Module;
 use nsl_abi::format_spec::{FormatSpec, ValueClass};
 
 use nsl_ast::expr::{Expr, ExprKind, FStringPart};
+use nsl_ast::operator::{BinOp, UnaryOp};
 use nsl_semantic::types::Type;
 
 use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::error::CodegenError;
+use crate::expr::{builtin_returns_owned_ref, tensor_method_returns_owned_ref};
+use crate::tuple_ownership::unparen;
 use crate::types::{is_float_type, is_int_type, pointer_type};
 
 impl Compiler<'_> {
@@ -27,12 +30,15 @@ impl Compiler<'_> {
         Ok(builder.ins().symbol_value(pointer_type(), gv))
     }
 
+    /// `takes_tensors`: the list is freed with its tensors, so it takes a
+    /// reference of its own to each.
     pub(crate) fn compile_list_literal(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
         elements: &[Expr],
         list_ty: &Type,
+        takes_tensors: bool,
     ) -> Result<Value, CodegenError> {
         // `[1, 2.5]` is a list of floats: each element is stored as the
         // list's element type, not as its own.
@@ -51,10 +57,14 @@ impl Compiler<'_> {
             let val = self.compile_expr(builder, state, elem)?;
             let slot = self.element_slot(builder, val, &elem_ty);
             builder.ins().call(push_ref, &[list_ptr, slot]);
+            if takes_tensors {
+                self.hand_to_tensor_list(builder, state, elem, val)?;
+                continue;
+            }
             // A computed tensor moves into the list: the statement-end sweep
             // freed it under the list and reads then hit freed memory. A
             // named one is retained only when the list outlives the name,
-            // since nothing releases what a list holds.
+            // since nothing releases what such a list holds.
             let outlives = self.stored_refs.outlives(elem.id);
             self.store_in_new_container(builder, state, elem, val, outlives);
         }
@@ -133,6 +143,119 @@ impl Compiler<'_> {
         let _ = self.compile_call_by_name(builder, "nsl_tensor_retain", &[val]);
         if matches!(ownership, Ownership::Unknown) {
             self.note_unknown_fallback(state, val);
+        }
+    }
+
+    /// Give a list that is freed with its tensors its reference to `val`, the
+    /// value of `expr`, stored in it. Only a value this statement made and
+    /// alone holds is moved in. Everything else is retained: a name may still
+    /// be registered as owned by the statement that bound it, and a call of a
+    /// function value, or of a function that only lends, may hand back a
+    /// tensor with no reference for its caller.
+    pub(crate) fn hand_to_tensor_list(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        expr: &Expr,
+        val: Value,
+    ) -> Result<(), CodegenError> {
+        use crate::ownership_expr::Ownership;
+        if !self.node_type(expr.id).is_tensor() || builder.func.dfg.value_type(val) != cl_types::I64 {
+            return Ok(());
+        }
+        if self.hands_over_reference(state, expr)
+            && (matches!(self.get_ownership(state, val), Ownership::Owned)
+                || self.expr_call_returns_owning_ref(expr))
+        {
+            self.consume_ownership(state, val);
+            return Ok(());
+        }
+        // The result of a call or an `if` may be due to be released as a
+        // temporary although it was only lent: it keeps what it came with.
+        if matches!(
+            unparen(expr).kind,
+            ExprKind::Call { .. }
+                | ExprKind::Pipe { .. }
+                | ExprKind::IfExpr { .. }
+                | ExprKind::BlockExpr(_)
+        ) {
+            self.consume_ownership(state, val);
+        }
+        self.compile_call_by_name(builder, "nsl_tensor_retain", &[val])?;
+        Ok(())
+    }
+
+    /// Whether the value of `expr` is a reference that the statement holds and
+    /// nothing else does: a new tensor, or what a call is sure to hand over.
+    fn hands_over_reference(&self, state: &FuncState, expr: &Expr) -> bool {
+        match &unparen(expr).kind {
+            ExprKind::BinaryOp { op, .. } => !matches!(op, BinOp::And | BinOp::Or),
+            ExprKind::UnaryOp { op: UnaryOp::Neg, .. } => true,
+            ExprKind::Call { callee, .. } => self.call_hands_own_reference(state, callee),
+            ExprKind::MemberAccess { .. } => self.is_tensor_transpose_property(expr),
+            ExprKind::Subscript { .. } => self.is_tensor_copy_subscript(unparen(expr)),
+            ExprKind::IfExpr { then_expr, else_expr, .. } => {
+                !self.may_be_lent(state, then_expr) && !self.may_be_lent(state, else_expr)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the value of an `if` arm may come with no reference of its own.
+    fn may_be_lent(&self, state: &FuncState, expr: &Expr) -> bool {
+        match &unparen(expr).kind {
+            ExprKind::Call { callee, .. } => !self.call_hands_own_reference(state, callee),
+            ExprKind::Pipe { .. } | ExprKind::BlockExpr(_) => true,
+            ExprKind::IfExpr { then_expr, else_expr, .. } => {
+                self.may_be_lent(state, then_expr) || self.may_be_lent(state, else_expr)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a call of `callee` is sure to hand its caller a reference to
+    /// the tensor it returns: a builtin or tensor method that does, or a
+    /// function of the program all of whose returns do.
+    fn call_hands_own_reference(&self, state: &FuncState, callee: &Expr) -> bool {
+        // A function value may be any function.
+        if self.registry.indirect_callees.contains(&callee.id) {
+            return false;
+        }
+        let model = |ty: &Type| match ty.strip_borrow() {
+            Type::Model { name, .. } => Some(self.resolve_sym(*name).to_string()),
+            _ => None,
+        };
+        let own = |model: &str, method: &str| {
+            self.stored_refs.hands_own_reference(&crate::escape::method_key(model, method))
+        };
+        // `m(x)` runs the model's `forward`.
+        if let Some(name) = model(self.node_type(callee.id)) {
+            return own(&name, "forward");
+        }
+        match &unparen(callee).kind {
+            ExprKind::Ident(sym) => {
+                let name = self.resolve_sym(*sym);
+                if state.variables.contains_key(sym) {
+                    false
+                } else if self.registry.functions.contains_key(name) {
+                    self.stored_refs.hands_own_reference(name)
+                } else {
+                    builtin_returns_owned_ref(name)
+                }
+            }
+            ExprKind::MemberAccess { object, member } => {
+                let ty = self.node_type(object.id);
+                let method = self.resolve_sym(*member);
+                if ty.is_tensor()
+                    || (ty.is_indeterminate()
+                        && self.indeterminate_receiver_takes_tensor_dispatch(object))
+                {
+                    tensor_method_returns_owned_ref(method) == Some(true)
+                } else {
+                    model(ty).is_some_and(|name| own(&name, method))
+                }
+            }
+            _ => false,
         }
     }
 
@@ -390,6 +513,7 @@ impl Compiler<'_> {
         state: &mut FuncState,
         element: &Expr,
         generators: &[nsl_ast::expr::CompGenerator],
+        takes_tensors: bool,
     ) -> Result<Value, CodegenError> {
         if generators.is_empty() {
             return Err(CodegenError::new(
@@ -397,7 +521,7 @@ impl Compiler<'_> {
             ));
         }
         let result_list = self.compile_call_by_name(builder, "nsl_list_new", &[])?;
-        self.compile_generators(builder, state, element, generators, result_list)?;
+        self.compile_generators(builder, state, element, generators, result_list, takes_tensors)?;
         Ok(result_list)
     }
 
@@ -411,10 +535,15 @@ impl Compiler<'_> {
         element: &Expr,
         generators: &[nsl_ast::expr::CompGenerator],
         result: Value,
+        takes_tensors: bool,
     ) -> Result<(), CodegenError> {
         let Some((generator, inner)) = generators.split_first() else {
             let val = self.compile_expr(builder, state, element)?;
-            self.hand_to_container(builder, state, element, val);
+            if takes_tensors {
+                self.hand_to_tensor_list(builder, state, element, val)?;
+            } else {
+                self.hand_to_container(builder, state, element, val);
+            }
             let slot = self.to_slot(builder, val);
             self.compile_call_by_name(builder, "nsl_list_push", &[result, slot])?;
             return Ok(());
@@ -444,7 +573,7 @@ impl Compiler<'_> {
             // What one element's expression allocates is freed before the
             // next element, not at the end of the statement.
             state.cleanup.temp_scope_stack.push(state.cleanup.tensor_temporaries.len());
-            this.compile_generators(builder, state, element, inner, result)?;
+            this.compile_generators(builder, state, element, inner, result, takes_tensors)?;
             this.cleanup_loop_scope(builder, state);
             if it.makes_rows() && !this.node_type(element.id).holds_handles() {
                 builder.ins().jump(next, &[]);

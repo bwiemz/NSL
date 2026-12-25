@@ -182,6 +182,10 @@ impl Compiler<'_> {
         let is_tensor = |value: &nsl_ast::expr::Expr| self.node_type(value.id).is_tensor();
         let declares_tensor =
             |declared: Option<&nsl_ast::types::TypeExpr>| self.declares_tensor(declared);
+        let model_of = |value: &nsl_ast::expr::Expr| match self.node_type(value.id).strip_borrow() {
+            nsl_semantic::types::Type::Model { name, .. } => Some(resolve(*name)),
+            _ => None,
+        };
         let program = crate::stored_refs::Program {
             local,
             imported,
@@ -193,6 +197,7 @@ impl Compiler<'_> {
                 reads_tuple_tensor: &reads_tuple_tensor,
                 is_tensor: &is_tensor,
                 declares_tensor: &declares_tensor,
+                model_of: &model_of,
             },
         };
         let refs = crate::stored_refs::StoredRefs::analyze(program, &resolve);

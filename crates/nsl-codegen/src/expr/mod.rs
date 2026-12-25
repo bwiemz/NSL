@@ -499,7 +499,8 @@ impl Compiler<'_> {
             }
             ExprKind::ListLiteral(elements) => {
                 let ty = self.node_type(expr.id).clone();
-                self.compile_list_literal(builder, state, elements, &ty)
+                let takes = state.owned.takes_tensors(expr.id);
+                self.compile_list_literal(builder, state, elements, &ty, takes)
             }
             ExprKind::Subscript { object, index } => {
                 self.compile_subscript(builder, state, object, index, expr)
@@ -507,7 +508,10 @@ impl Compiler<'_> {
             ExprKind::ListComp {
                 element,
                 generators,
-            } => self.compile_list_comp(builder, state, element, generators),
+            } => {
+                let takes = state.owned.takes_tensors(expr.id);
+                self.compile_list_comp(builder, state, element, generators, takes)
+            }
             ExprKind::Lambda { params, body } => {
                 self.compile_lambda(builder, state, expr.id, params, body)
             }
@@ -882,7 +886,7 @@ impl Compiler<'_> {
     /// `nsl_tensor_free` on it — memory corruption, not a leak (review
     /// finding on 734c548e). Everything else genuinely falls through to
     /// tensor dispatch.
-    fn indeterminate_receiver_takes_tensor_dispatch(&self, object: &Expr) -> bool {
+    pub(crate) fn indeterminate_receiver_takes_tensor_dispatch(&self, object: &Expr) -> bool {
         if let ExprKind::Ident(sym) = &object.kind
             && self.models.model_var_types.contains_key(sym)
         {

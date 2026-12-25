@@ -41,6 +41,7 @@ use nsl_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use nsl_ast::{NodeId, Symbol};
 
 use crate::escape::method_key;
+use crate::expr::{builtin_returns_owned_ref, tensor_method_returns_owned_ref};
 use crate::tuple_ownership::unparen;
 
 #[derive(Debug, Clone, Default)]
@@ -80,6 +81,9 @@ pub struct StoredRefs {
     /// Functions and methods (`Model::method`) every `return` of which hands
     /// the caller a reference.
     hands_references: HashSet<String>,
+    /// Those of them whose reference is sure also where the value returned
+    /// comes out of another call: see [`StoredRefs::hands_own_reference`].
+    own_returns: HashSet<String>,
 }
 
 /// The types of the module being compiled, for [`StoredRefs::analyze`].
@@ -94,6 +98,8 @@ pub(crate) struct Types<'a> {
     pub is_tensor: &'a dyn Fn(&Expr) -> bool,
     /// Whether a function declared to return this returns a tensor.
     pub declares_tensor: &'a dyn Fn(Option<&TypeExpr>) -> bool,
+    /// The model a value of this module is an instance of.
+    pub model_of: &'a dyn Fn(&Expr) -> Option<String>,
 }
 
 /// What [`StoredRefs::analyze`] reads.
@@ -158,6 +164,80 @@ impl StoredRefs {
         !self.hands_references.contains(function)
     }
 
+    /// Whether every tensor the function returns is a reference of the
+    /// caller's own. Stricter than [`StoredRefs::may_lend`], which takes a
+    /// returned call at its word: what a function forwards from a function
+    /// value, or from a function that only lends, it was lent itself. A
+    /// function that is not known here may lend.
+    pub fn hands_own_reference(&self, function: &str) -> bool {
+        self.own_returns.contains(function)
+    }
+
+    /// Whether `value`, returned from `body`, is a reference of the caller's
+    /// own, given that the results of `self.own_returns` are. `globals` are
+    /// the names the top level binds.
+    fn is_own(
+        &self,
+        value: &Expr,
+        body: &Body,
+        globals: &HashSet<Symbol>,
+        types: &Types<'_>,
+        resolve: &dyn Fn(Symbol) -> String,
+        depth: u32,
+    ) -> bool {
+        // Two names can be bound to each other.
+        if depth > 8 {
+            return false;
+        }
+        let again =
+            |value: &Expr| self.is_own(value, body, globals, types, resolve, depth + 1);
+        let callee = match &unparen(value).kind {
+            ExprKind::Call { callee, .. } => callee,
+            ExprKind::Pipe { right, .. } => match &right.kind {
+                ExprKind::Call { callee, .. } => callee,
+                _ => right,
+            },
+            ExprKind::IfExpr { then_expr, else_expr, .. } => {
+                return again(then_expr) && again(else_expr);
+            }
+            ExprKind::BlockExpr(_) => return false,
+            // A name passes on what it was bound to.
+            ExprKind::Ident(name) => {
+                return body.facts.bound.get(name).into_iter().flatten().all(again);
+            }
+            _ => return true,
+        };
+        match &unparen(callee).kind {
+            // A local or top-level name holds a function value, which may be
+            // any function.
+            ExprKind::Ident(name)
+                if body.facts.is_local(*name) || globals.contains(name) =>
+            {
+                false
+            }
+            ExprKind::Ident(name) => {
+                let name = resolve(*name);
+                if self.callees.contains_key(&name) {
+                    self.own_returns.contains(&name)
+                } else {
+                    builtin_returns_owned_ref(&name)
+                }
+            }
+            // The types of an imported body are not known here, and a field
+            // of anything else may hold a function value.
+            ExprKind::MemberAccess { object, member } if body.local => {
+                let method = resolve(*member);
+                if (types.is_tensor)(object) {
+                    tensor_method_returns_owned_ref(&method) == Some(true)
+                } else {
+                    (types.model_of)(object)
+                        .is_some_and(|model| self.own_returns.contains(&method_key(&model, &method)))
+                }
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn forget_bindings(&mut self) {
         self.releases.clear();
         self.borrowed_at_return.clear();
@@ -192,6 +272,9 @@ impl StoredRefs {
         for body in &bodies {
             refs.reassigned_fields.extend(body.facts.assigned_fields.iter().map(|&f| resolve(f)));
         }
+        // Keys with a body that returns something it was lent. An imported
+        // and a local function may share one.
+        let mut lending = HashSet::new();
         for body in &bodies {
             let Some(key) = &body.key else { continue };
             let Some(def) = local.get(key).or_else(|| imported.get(key)) else {
@@ -214,6 +297,28 @@ impl StoredRefs {
             }
             if every {
                 refs.hands_references.insert(key.clone());
+            } else {
+                lending.insert(key.clone());
+            }
+        }
+        // Drop what forwards a call that is not sure to hand its own, until
+        // what is left forwards only each other.
+        refs.own_returns = refs.hands_references.difference(&lending).cloned().collect();
+        let globals = &bodies[0].facts.declared;
+        loop {
+            let forwarding: Vec<String> = bodies
+                .iter()
+                .filter_map(|body| {
+                    let key = body.key.as_ref().filter(|key| refs.own_returns.contains(*key))?;
+                    let own = |value| refs.is_own(value, body, globals, &types, resolve, 0);
+                    (!body.facts.returned.iter().all(own)).then(|| key.clone())
+                })
+                .collect();
+            if forwarding.is_empty() {
+                break;
+            }
+            for key in &forwarding {
+                refs.own_returns.remove(key);
             }
         }
         // A model's constructor stores the values of its field initializers.

@@ -2271,6 +2271,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Local lists of tensors are released (2026-12-25). -->
+- **A local list of tensors is freed together with its tensors.**
+  - Such a list used to keep every tensor it held for the life of the program, so building one in a loop or in a function called in a loop grew without bound. A 200-step loop over 1 MB tensors went from 203–406 MB to 13 MB, and a 300-step `grad` loop through a function that builds a list from 42 to 13 MB.
+  - This applies to a list bound to a literal or comprehension that only holds values typed as tensors, whose name is only appended to, indexed, assigned by index, iterated, measured, printed or passed to `stack` / `tensor_cat`, and whose elements are only read.
+  - Any other use keeps the list's tensors, as before: returning it or an element, binding an element to a name, passing either to a function, storing either in a struct, dict or tuple, slicing, `sorted`, `enumerate`, `zip`, `map`, a closure that captures it, writing the list inside a loop over it, or a loop variable name used a second time in the function.
+  - A tensor put in such a list from a call through a function value or a pipe, or from a function that cannot be shown to hand its caller a tensor of its own (among them most imported ones), is still kept.
+
 <!-- Codebase audit (2026-12-25): names bound by grad and destructuring. -->
 - **Loops that use `grad` or take tuples apart no longer grow without bound.**
   - The loss, the gradient and destructured tensors are released when their names are bound again, with tape AD and `--source-ad`. A 100-step `grad` loop went from 44 to 9 MB; a destructuring loop from 159 to 9 MB.

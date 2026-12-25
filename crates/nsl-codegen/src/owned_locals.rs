@@ -14,6 +14,9 @@
 //!
 //! A closure is reference counted, so the name only drops its own reference:
 //! one that another closure captured lives on in that closure.
+//!
+//! A list of tensors may hold a reference to each and be freed with them,
+//! which has rules of its own: see [`tensor_lists`].
 
 use std::collections::{HashMap, HashSet};
 
@@ -32,6 +35,9 @@ use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::dict_lifetime::collect_pattern_syms;
 use crate::error::CodegenError;
+use crate::tuple_ownership::unparen;
+
+mod tensor_lists;
 
 /// What a slot holds, which decides how it is freed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +46,9 @@ pub(crate) enum Heap {
     /// Freeing it leaves its elements alone. (A tuple is reference counted,
     /// see [`crate::tuple_ownership`].)
     List,
+    /// A list of tensors that holds a reference to each element, and releases
+    /// them when it is freed.
+    TensorList,
     /// A dict and its keys, not its values.
     Dict,
     Struct,
@@ -51,6 +60,7 @@ impl Heap {
         match self {
             Heap::Str => "nsl_string_free",
             Heap::List => "nsl_list_free",
+            Heap::TensorList => "nsl_list_release_tensors",
             Heap::Dict => "nsl_dict_free",
             Heap::Struct => "nsl_free",
             Heap::Closure => "nsl_closure_release",
@@ -74,6 +84,10 @@ struct Plan {
     slots: Vec<Heap>,
     /// By statement.
     stores: HashMap<NodeId, Store>,
+    /// Names whose lists are freed with their tensors.
+    tensor_lists: HashSet<Symbol>,
+    /// The list literals and comprehensions those names are bound to.
+    tensor_list_values: HashSet<NodeId>,
 }
 
 /// A function body's slots.
@@ -81,6 +95,19 @@ struct Plan {
 pub(crate) struct OwnedSlots {
     plan: Plan,
     vars: Vec<Variable>,
+}
+
+impl OwnedSlots {
+    /// Whether `list` names a list that is freed with its tensors: what is
+    /// put in it takes a reference of the list's own.
+    pub(crate) fn holds_tensors(&self, list: &Expr) -> bool {
+        matches!(unparen(list).kind, ExprKind::Ident(name) if self.plan.tensor_lists.contains(&name))
+    }
+
+    /// Whether the list literal or comprehension `value` makes such a list.
+    pub(crate) fn takes_tensors(&self, value: NodeId) -> bool {
+        self.plan.tensor_list_values.contains(&value)
+    }
 }
 
 /// What the walk asks the compiler.
@@ -493,7 +520,8 @@ impl Visitor for Scan<'_, '_> {
     }
 }
 
-fn plan(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> Plan {
+/// `release_tensors`: whether a list may be freed with its tensors here.
+fn plan(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts, release_tensors: bool) -> Plan {
     let mut scan = Scan {
         facts,
         bindings: Vec::new(),
@@ -538,7 +566,16 @@ fn plan(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> Plan {
             assigned.insert(binding.name);
         }
     }
+    let lists = if release_tensors && !scan.lowered {
+        tensor_lists::find(body, params, facts)
+    } else {
+        Default::default()
+    };
     let owns = |name: &Symbol| -> Option<Heap> {
+        // Held to rules of its own, which allow more uses than these.
+        if lists.names.contains(name) {
+            return Some(Heap::TensorList);
+        }
         let heap = (*heaps.get(name)?)?;
         if scan.escaped.contains(name) || params.contains(name) {
             return None;
@@ -576,6 +613,8 @@ fn plan(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> Plan {
         };
         plan.stores.insert(binding.stmt, Store { name: binding.name, slot, fresh });
     }
+    plan.tensor_lists = lists.names;
+    plan.tensor_list_values = lists.values;
     plan
 }
 
@@ -596,7 +635,11 @@ impl Compiler<'_> {
                 returns_new_closure: &|name| self.registry.new_closure_fns.contains(name),
                 reads_argument: &|name, i| self.escape.param_is_captive(name, i),
             };
-            plan(body, &state.param_symbols, &facts)
+            // Under linear types a use gives a reference up, and a dtype
+            // method's values are bits.
+            let release_tensors =
+                !self.features.linear_types_enabled && !state.flags.in_dtype_method;
+            plan(body, &state.param_symbols, &facts, release_tensors)
         };
         state.owned.vars = plan
             .slots
