@@ -2242,6 +2242,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **`sum`, `mean`, `reduce_max` and `gather` no longer have the checked shape of their input.**
   - `b * sum(w)` was refused as a shape mismatch between `b` and `w`, and a reduced axis was still checked at its old size: `sum(w, 1, false) + v` was refused for the right `v` and accepted for a wrong one, which then stopped at run time.
   - A reduction of everything now fits any shape. One along a literal `dim`, with a literal `keepdim`, has its exact shape, so mismatches are still compile errors. In any other case, and for `gather`, the shape is checked at run time only.
+<!-- Codebase audit (2026-12-25): tensor casts. -->
+- **Casting a tensor to the dtype it already has no longer frees it while it is still in use.**
+  - `x.to(f32)` on an f32 tensor could show another tensor's values or stop with `invalid tensor handle`.
+  - Packing into a custom dtype from fp16 or from a transposed view now stores the correct values, and packing from an integer or fp8 tensor is refused.
+  - `stack([...])` and `tensor_cat([...])` no longer keep the tensors computed inside the brackets.
+
 <!-- Codebase audit (2026-12-25): function values. -->
 - **A closure that captures a variable no longer crashes when it leaves the name it was bound to.**
   - Copying it, passing it to a function, storing it in a list, dict, tuple or struct field, returning it, or capturing it in another closure segfaulted or died with no output. Every function value is now called the same way.
