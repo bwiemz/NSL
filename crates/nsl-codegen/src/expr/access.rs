@@ -33,9 +33,8 @@ impl Compiler<'_> {
         {
             let obj_type = self.node_type(object.id).clone();
             if matches!(obj_type, Type::Module { .. }) {
-                if let Some((func_id, _sig)) = self.registry.functions.get(&member_name) {
-                    let fref = self.module.declare_func_in_func(*func_id, builder.func);
-                    return Ok(builder.ins().func_addr(crate::types::pointer_type(), fref));
+                if let Some(&(func_id, _)) = self.registry.functions.get(&member_name) {
+                    return self.function_reference(builder, expr, func_id);
                 }
                 return Err(CodegenError::new(format!(
                     "module has no export '{member_name}'"
@@ -48,6 +47,7 @@ impl Compiler<'_> {
             let obj_name = self.resolve_sym(*obj_sym).to_string();
             if self.types.enum_defs.contains_key(&obj_name) {
                 if let Some(tag) = self.lookup_qualified_variant(&obj_name, &member_name) {
+                    self.refuse_variant_constructor_value(expr, &member_name)?;
                     return Ok(builder.ins().iconst(cl_types::I64, tag));
                 }
                 return Err(CodegenError::new(format!(
@@ -278,6 +278,17 @@ impl Compiler<'_> {
                     "unknown tensor property '.{member_name}'"
                 ))),
             };
+        }
+
+        // `s.upper` or `xs.append` without a call: there is no value to make,
+        // and the dict access below would read the object as a dict.
+        if matches!(obj_type, Type::Str | Type::List(_))
+            && matches!(self.node_type(expr.id), Type::Function { .. })
+        {
+            return Err(CodegenError::new(format!(
+                "'.{member_name}' is a method and can only be called; to pass it on, \
+                 wrap it in a lambda such as `|x| value.{member_name}(x)`"
+            )));
         }
 
         // Dict-like member access: obj.field → nsl_dict_get_str(obj, "field")

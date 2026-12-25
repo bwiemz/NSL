@@ -2251,6 +2251,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Codebase audit (2026-12-25): function values. -->
+- **A closure that captures a variable no longer crashes when it leaves the name it was bound to.**
+  - Copying it, passing it to a function, storing it in a list, dict, tuple or struct field, returning it, or capturing it in another closure segfaulted or died with no output. Every function value is now called the same way.
+  - A closure holds a reference to each tensor it captured, so rebinding the original name no longer leaves it reading freed memory. A closure that never leaves the name or call it was made for is freed with what it captured. A tensor returned by a lambda belongs to the caller, which fixes a use-after-free with `|x| x`.
+  - Using a string or list method, or an enum variant that carries values, as a function value is now a compile error instead of a crash.
 <!-- Silent wrong results (2026-12-24): tensors as numbers, missing gradients, unclipped weights. -->
 - **`grad_clip` now clips `Linear` weights, and a tensor used as a number gives its value. Training runs that use `grad_clip` under tape AD will have different loss curves.**
   - `int(t)`, `float(t)` and `bool(t)` returned the tensor's memory address, and `if t:`, `while`, `and`, `or`, `not` and `assert` on a tensor were always true. They now read the one element of a one-element tensor; any other size stops with a message. `if self.cache:` on a field still `none` is false, and `== none` / `!= none` work on tensors.
@@ -3956,6 +3961,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   restored to their pre-700bfaa8 structural assertions now that R7 is retired.
 
 ### Changed
+
+<!-- CPU performance (2026-12-25): native optimizer steps. -->
+- **Training with the stdlib `Adam`, `AdamW` and `SGD` is faster on the CPU. Results have the same bits.**
+  - Why: the stdlib writes each step as tensor expressions. An AdamW step allocates 15 tensors the size of the parameter and makes 18 passes over memory.
+  - `adam_step`, `adamw_step` and `sgd_step` now update their tensors in place in one pass, vectorised (AVX2 or AVX-512, picked at run time) and threaded, with the tensor ops' own arithmetic. Every element has the bits it had before, NaNs included, for every `NSL_CPU_THREADS` value.
+  - Only a step that is exactly the program a kernel implements gets one. An edited or copied step is compiled as written.
+  - The tensor ops still run for GPU, f16, bf16 or strided operands, while a tape or an ONNX trace is recording, and under `--trace-ops`, `--debug-training` or `--training-reference`. `nn.Linear` weights take the kernels under tape AD (the default) and `--source-ad`.
+  - Measured on a 4-core AVX-512 machine, AdamW, batch 256, whole-program time at 4 threads (median of 9 runs). The printed losses are identical.
+
+    | | time before | time after | peak RSS before | peak RSS after |
+    |---|---:|---:|---:|---:|
+    | 100 steps, 784-512-512-10 MLP (0.67M parameters) | 1.23 s | 0.91 s | 32 MB | 29 MB |
+    | 50 steps, 784-1536-1536-10 MLP (3.6M parameters) | 3.77 s | 2.91 s | 144 MB | 118 MB |
+
+  - The step alone, on 4k to 4M elements: AdamW is 5 to 10 times as fast, SGD 5 to 15 times. A compiled MLP training program grows by 26 KB.
+<!-- CPU memory (2026-12-25): tape backward computes what is asked for. -->
+- **Tape-AD backward computes only the gradients you ask for, and frees intermediate gradients once they have been read. Gradients have the same bits.**
+  - Why: backward computed a gradient for every value on the tape, including the first layer's input batch (a matmul as large as the forward's), masks and targets, and held each intermediate gradient until the end.
+  - Applies to `grad` blocks and `train` under the default tape AD. `--source-ad` is unaffected.
+  - Peak memory on the CPU: a 24-layer MLP (width 256, batch 1024) went from 141 to 77 MB, a 2-block transformer from 53 to 34 MB, one `Linear(2048, 256)` from 41 to 30 MB, and that last one also runs about a quarter faster. A small 784-512-512-10 MLP uses the same memory.
+  - An error raised only while computing a gradient nobody asked for is no longer reached. An f64 program that looks up an embedding table and also uses it as a weight (a tied output layer) no longer stops with `operands have different dtypes` when the table's gradient is not requested.
 
 <!-- CPU performance (2026-12-24): allocator settings and kernel threads. -->
 - **Compiled programs on Linux keep freed tensor memory and reuse their kernel threads.**
