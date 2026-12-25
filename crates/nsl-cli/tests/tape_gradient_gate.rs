@@ -11,6 +11,8 @@
 //! `return`, `break` and `continue` could jump out of a `grad` block or a train
 //! step, leaving the tape recording for the rest of the program.
 //!
+//! `copy_data` overwrote a tensor without telling the tape.
+//!
 //! A name bound to a borrowed tensor (a parameter, a weight, a list element)
 //! and rebound under an `if` was given an unrecorded copy there, taken or not.
 //! `match` arms and `let`s in branches freed the tensor the name had borrowed.
@@ -717,4 +719,101 @@ print(y)
 "#,
         "tensor([18.0, 18.0, 18.0])\ntensor([100.0, 3.0, 3.0])",
     );
+}
+
+// ── copy_data ───────────────────────────────────────────────────────────
+
+/// As PyTorch's `copy_`: the destination stands for the source from there on.
+#[test]
+fn copy_data_in_a_grad_block_carries_the_gradient() {
+    prints(
+        &BOTH_AD,
+        r#"
+let w = tensor([1.0, 2.0, 3.0])
+let c = tensor([10.0, 20.0, 30.0])
+
+# From a source of another shape.
+let (l1, g1) = grad(w):
+    let buf = zeros([1, 3])
+    copy_data(buf, (w * 3.0).reshape([3, 1]))
+    sum(buf * buf)
+print(l1.item())
+print(g1)
+
+# A computed tensor overwritten by a constant.
+let (l2, g2) = grad(w):
+    let y = w * 2.0
+    let s = sum(y)
+    copy_data(y, c)
+    s + sum(y * w)
+print(l2.item())
+print(g2)
+
+# Twice, the second time from itself.
+let (l3, g3) = grad(w):
+    let buf = zeros([3])
+    copy_data(buf, w)
+    copy_data(buf, buf * 2.0)
+    sum(buf * w)
+print(l3.item())
+print(g3)
+
+# Into the target.
+let t = tensor([1.0, 2.0, 3.0])
+let (l4, g4) = grad(t):
+    let s = sum(t + t)
+    copy_data(t, c)
+    s + sum(t * 2.0)
+print(l4.item())
+print(g4)
+print(t)
+"#,
+        "126\ntensor([18.0, 36.0, 54.0])\n152\ntensor([12.0, 22.0, 32.0])\n\
+         28\ntensor([4.0, 8.0, 12.0])\n132\ntensor([2.0, 2.0, 2.0])\ntensor([10.0, 20.0, 30.0])",
+    );
+    prints(
+        &BOTH_AD,
+        r#"
+model Net:
+    w: Tensor = full([3], 2.0)
+
+let m = Net()
+
+train(model = m, epochs = 1):
+    optimizer: SGD(lr = 0.1)
+    step(batch):
+        let buf = zeros([3])
+        copy_data(buf, m.w * 5.0)
+        let loss = sum(buf * m.w)
+
+print(m.w)
+"#,
+        "tensor([0.0, 0.0, 0.0])",
+    );
+}
+
+/// The backward would read the new values where it saved the old ones.
+#[test]
+fn copy_data_over_a_saved_tensor_is_refused() {
+    let source = r#"
+let w = tensor([1.0, 2.0, 3.0])
+let (l, g) = grad(w):
+    let y = w * w
+    let z = y * y
+    copy_data(y, tensor([10.0, 20.0, 30.0]))
+    sum(z)
+print(g)
+"#;
+    for flags in BOTH_AD {
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = vec!["run"];
+        args.extend(flags);
+        let out = nsl(dir.path(), source, &args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("an earlier `Mul` saved"),
+            "{flags:?}: {:?}\n{stderr}",
+            out.status
+        );
+    }
 }

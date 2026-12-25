@@ -905,8 +905,8 @@ pub(crate) fn record_index_write(target_ptr: i64, region: &[(usize, usize)], kee
             for_each_saved_ref(op, |p| hit |= p != 0 && storage_owner(p) == owner);
             if hit {
                 crate::nsl_log!(ERROR, "tape-ad",
-                    "nsl: an in-place write (`y[i, j] = v`) inside a grad/train block overwrites a \
-                     tensor that an earlier `{}` saved for the backward pass; the gradient would be \
+                    "nsl: an in-place write (`y[i, j] = v`, `copy_data`) inside a grad/train block \
+                     overwrites a tensor that an earlier `{}` saved for the backward pass; the gradient would be \
                      computed from the overwritten values. Write into a copy instead \
                      (`let y = x.clone()`).",
                     op.variant_name()
@@ -937,6 +937,29 @@ pub(crate) fn record_index_write(target_ptr: i64, region: &[(usize, usize)], kee
         }
         tape.ops.push(op);
     });
+}
+
+/// `copy_data(dst, src)`, about to overwrite every element of `dst`: a write
+/// as [`record_index_write`] records one (and refuses), after which `dst`
+/// stands for `src` in its own shape. A no-op while the tape is not recording.
+pub(crate) fn record_copy(dst_ptr: i64, src_ptr: i64) {
+    if !is_recording() {
+        return;
+    }
+    let shape = |ptr: i64| {
+        let t = NslTensor::from_ptr_ref(ptr);
+        (0..t.ndim as usize).map(|d| unsafe { *t.shape.add(d) })
+    };
+    let region: Vec<(usize, usize)> = shape(dst_ptr).map(|len| (0, len as usize)).collect();
+    record_index_write(dst_ptr, &region, 0.0);
+    // A source the tape has not seen has no gradient to receive.
+    if NslTensor::from_ptr_ref(src_ptr).tape_id != 0 {
+        maybe_record(TapeOp::Reshape {
+            a: src_ptr,
+            out: dst_ptr,
+            input_shape: shape(src_ptr).collect(),
+        });
+    }
 }
 
 /// Stop recording and clean up saved tensor refcounts.

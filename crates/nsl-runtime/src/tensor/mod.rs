@@ -1825,6 +1825,10 @@ pub extern "C" fn nsl_tensor_copy_data(dst_ptr: i64, src_ptr: i64) {
         return;
     }
     let byte_count = (dst.len as usize) * dst.element_size();
+    // Before the bytes change, as for an element write.
+    crate::autodiff::record_copy(dst_ptr, src_ptr);
+    let dst = NslTensor::from_ptr_ref(dst_ptr);
+    let src = NslTensor::from_ptr_ref(src_ptr);
     evict_bf16_cast_image(dst);
     // Handle device memory: use appropriate copy method
     #[cfg(feature = "cuda")]
