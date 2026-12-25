@@ -314,14 +314,9 @@ impl Compiler<'_> {
         dim: Option<Value>,
         keepdim: Option<Value>,
     ) -> Result<Value, CodegenError> {
+        // A constant is emitted only where a call takes it: `sum(t)` and
+        // `argmax(t)` lower to exactly the calls they always did.
         let dim = dim.map(|v| self.coerce(builder, v, cl_types::I64));
-        // A bool is one byte holding 0 or 1.
-        let keep = match keepdim {
-            Some(v) => self.coerce(builder, v, cl_types::I64),
-            None => self.int_const(builder, 0),
-        };
-        let has_dim = self.int_const(builder, i64::from(dim.is_some()));
-        let is_min = self.int_const(builder, i64::from(matches!(name, "min" | "argmin")));
         match name {
             "sum" | "mean" => {
                 let Some(dim) = dim else {
@@ -336,6 +331,7 @@ impl Compiler<'_> {
                         &[tensor],
                     );
                 };
+                let keep = self.keepdim_flag(builder, keepdim);
                 // To the user `-1` is the last dim; to the dim kernels it is
                 // the whole tensor. This also refuses a dim out of range.
                 let dim =
@@ -348,7 +344,10 @@ impl Compiler<'_> {
                 self.compile_traced_call(builder, &kernel, &[tensor, dim, keep])
             }
             "max" | "min" | "reduce_max" => {
+                let has_dim = self.int_const(builder, i64::from(dim.is_some()));
                 let dim = dim.unwrap_or_else(|| self.int_const(builder, 0));
+                let keep = self.keepdim_flag(builder, keepdim);
+                let is_min = self.int_const(builder, i64::from(name == "min"));
                 self.compile_traced_call(
                     builder,
                     "nsl_tensor_extreme",
@@ -364,10 +363,13 @@ impl Compiler<'_> {
                     return self.compile_call_by_name(builder, "nsl_tensor_argmax", &[tensor, dim]);
                 }
                 let (dim, has_dim) = match dim {
-                    Some(dim) => (dim, has_dim),
-                    None if method => (self.int_const(builder, 0), has_dim),
-                    None => (self.int_const(builder, -1), self.int_const(builder, 1)),
+                    Some(dim) => (dim, 1),
+                    None if method => (self.int_const(builder, 0), 0),
+                    None => (self.int_const(builder, -1), 1),
                 };
+                let has_dim = self.int_const(builder, has_dim);
+                let keep = self.keepdim_flag(builder, keepdim);
+                let is_min = self.int_const(builder, i64::from(name == "argmin"));
                 self.compile_call_by_name(
                     builder,
                     "nsl_tensor_arg_extreme",
@@ -375,6 +377,15 @@ impl Compiler<'_> {
                 )
             }
             _ => Err(CodegenError::new(format!("`{name}` is not a reduction"))),
+        }
+    }
+
+    /// A reduction's `keepdim` argument as the kernels take it, false when not
+    /// given. A bool is one byte holding 0 or 1.
+    fn keepdim_flag(&mut self, builder: &mut FunctionBuilder, keepdim: Option<Value>) -> Value {
+        match keepdim {
+            Some(v) => self.coerce(builder, v, cl_types::I64),
+            None => self.int_const(builder, 0),
         }
     }
 

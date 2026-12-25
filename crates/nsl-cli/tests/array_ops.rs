@@ -325,11 +325,27 @@ fn gradients_match_pytorch() {
     }
 }
 
+/// The reduction that saves positions, on the dtypes whose own `max` kernels
+/// do not take them: its backward used to assert on an f64 buffer.
+#[test]
+fn half_precision_max_along_a_dim_passes_its_gradient() {
+    let setup = "let x = tensor([[1.0, 5.0, 5.0], [4.0, 2.0, 3.0]])";
+    for dtype in ["bf16", "fp16"] {
+        let grad = format!(
+            "let (_, d) = grad(x):\n    let h = x.to({dtype})\n    \
+             sum((h.max(1) - h.min(1)).to(f32))\nprint(d)"
+        );
+        let expected = "tensor([[-1.0, 1.0, 0.0], [1.0, -1.0, 0.0]])";
+        prints(&["run"], setup, &[(&grad, expected)]);
+    }
+}
+
 /// A number from outside the block, however it is written, used to stop
 /// `--source-ad` with a verifier error or an invalid tensor handle.
 #[test]
 fn gradients_use_numbers_from_outside_the_block() {
-    let setup = "let x = tensor([[1.0, 5.0, 5.0], [4.0, 2.0, 3.0]])\nlet s = 2.0\nlet k = 3";
+    let setup = "let x = tensor([[1.0, 5.0, 5.0], [4.0, 2.0, 3.0]])\n\
+                 let s = 2.0\nlet k = 3\nlet z = 0.0\nlet n = 6\nlet off = false";
     let grad = |expr: &str| format!("let (_, d) = grad(x):\n    {expr}\nprint(d)");
     let twos = "tensor([[2.0, 2.0, 2.0], [2.0, 2.0, 2.0]])";
     let threes = "tensor([[3.0, 3.0, 3.0], [3.0, 3.0, 3.0]])";
@@ -338,6 +354,14 @@ fn gradients_use_numbers_from_outside_the_block() {
         ("sum((s) * x)", twos),
         ("let a = s\n    sum(x * a)", twos),
         ("sum(x * float(k))", threes),
+        // Numbers that reach something other than arithmetic.
+        ("let y = x\n    if k > 0:\n        y = x * s\n    sum(y)", twos),
+        ("sum(x * cos(z) * 2.0)", twos),
+        (
+            "sum(x.reshape([6]) * arange(n))",
+            "tensor([[0.0, 1.0, 2.0], [3.0, 4.0, 5.0]])",
+        ),
+        ("sum(dropout(x, 0.5, off) * 2.0)", twos),
     ];
     for args in [&["run"][..], &["run", "--source-ad"][..]] {
         for (expr, expected) in &cases {

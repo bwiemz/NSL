@@ -4605,40 +4605,21 @@ impl<'a> WengertExtractor<'a> {
         }
     }
 
-    /// Whether the extracted block does tensor arithmetic on a number captured
-    /// from outside it. Every input is lowered as a tensor, so the number's
+    /// Whether the extracted block computes with a number captured from
+    /// outside it. Every input is lowered as a tensor, so the number's
     /// register would be read as one; such a block belongs on the tape. This
     /// looks at the operations, not the source, so a number that reaches one
     /// through parentheses, a `let` or an inlined function's parameter counts.
+    /// Only the shape and fill arguments below are read as numbers; anything
+    /// else counts, an `if` condition included.
     pub fn computes_on_captured_number(&self) -> bool {
         use PrimalOp as P;
-        let computes = |op: &PrimalOp| match op {
-            P::Passthrough(name) => matches!(name.as_str(), "int" | "float"),
-            P::Add
-            | P::Sub
-            | P::Mul
-            | P::Div
-            | P::Neg
-            | P::Matmul
-            | P::Exp
-            | P::Log
-            | P::Sqrt
-            | P::Abs
-            | P::Relu
-            | P::Sigmoid
-            | P::Tanh
-            | P::Gelu
-            | P::Silu
-            | P::Clamp { .. }
-            | P::Sum { .. }
-            | P::Mean { .. }
-            | P::Softmax { .. }
-            | P::LogSoftmax { .. }
-            | P::Transpose { .. }
-            | P::CrossEntropyLoss
-            | P::MSELoss
-            | P::L1Loss => true,
-            _ => false,
+        let takes_numbers = |op: &PrimalOp| {
+            matches!(op, P::Passthrough(name) if matches!(
+                name.as_str(),
+                "list" | "reshape" | "expand" | "squeeze" | "unsqueeze"
+                    | "zeros" | "ones" | "full" | "randn"
+            ))
         };
         let captured = |input| self.captured_numbers.contains(input);
         !self.captured_numbers.is_empty()
@@ -4646,7 +4627,7 @@ impl<'a> WengertExtractor<'a> {
                 .list
                 .ops
                 .iter()
-                .any(|op| computes(&op.op) && op.inputs.iter().any(captured))
+                .any(|op| !takes_numbers(&op.op) && op.inputs.iter().any(captured))
     }
 
     /// CFTP v10 (item 5): register an input symbol AND record its
@@ -6485,6 +6466,11 @@ impl<'a> WengertExtractor<'a> {
                         // every step.
                         if self.frozen_inline_depth > 0 {
                             return input_vars.first().copied();
+                        }
+                        // A flag from outside a grad block is known only at
+                        // run time, and the op emitted below always trains.
+                        if input_vars.get(2).is_some_and(|v| self.captured_numbers.contains(v)) {
+                            return None;
                         }
                         // Check the training arg (input_vars[2]) — if it
                         // resolves to PrimalOp::Constant(0.0), this is an

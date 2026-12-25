@@ -2348,16 +2348,19 @@ pub(crate) fn run_backward_core_strict(
                         if *partial == 0 {
                             continue;
                         }
-                        let g_in = read_operand(g);
-                        let full = tensor_mul(g_in, *partial, 0);
-                        tensor_free(g_in);
+                        let grad = plan.wants(operand).then(|| {
+                            let g_in = read_operand(g);
+                            let full = tensor_mul(g_in, *partial, 0);
+                            tensor_free(g_in);
+                            let grad = reduce_grad_for_broadcast(full, shape);
+                            if grad != full {
+                                tensor_free(full);
+                            }
+                            grad
+                        });
                         tensor_free(*partial);
                         *partial = 0;
-                        let grad = reduce_grad_for_broadcast(full, shape);
-                        if grad != full {
-                            tensor_free(full);
-                        }
-                        accumulate_grad(&mut grad_map, operand, grad);
+                        accumulate_side(&mut grad_map, operand, grad);
                     }
                 }
             }
