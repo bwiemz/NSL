@@ -706,6 +706,8 @@ pub const CHANNELS: &[ChannelDescriptor] = &[
             // model_save / model_load write and read each adapter's tensors
             // after the model's parameters, in site order.
             "crates/nsl-codegen/src/expr/advanced.rs",
+            // An adapted model's methods are not taken to return new tensors.
+            "crates/nsl-codegen/src/compiler/functions.rs",
         ],
         empty_means: "no adapter decorators resolved, so field access finds no \
                       synthesized adapter members and nothing is injected",

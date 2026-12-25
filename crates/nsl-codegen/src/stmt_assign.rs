@@ -833,12 +833,24 @@ impl Compiler<'_> {
                                 self.compile_update(builder, state, old, op, new_val, &elem_ty, value)?
                             }
                         };
-                        if op.binary().is_none() {
+                        // A list freed with its tensors holds a reference
+                        // to each, and gives up the one it replaces.
+                        let holds = state.owned.holds_tensors(object);
+                        if holds {
+                            self.hand_to_tensor_list(builder, state, value, final_val)?;
+                        } else if op.binary().is_none() {
                             self.hand_to_container(builder, state, value, final_val);
                         }
                         let slot = self.element_slot(builder, final_val, &elem_ty);
+                        let set = if holds { "nsl_list_replace_tensor" } else { set };
                         self.compile_call_by_name(builder, set, &[obj_val, idx_val, slot])?;
-                        self.assign_container_store_tail(builder, state, final_val);
+                        if holds {
+                            // The list has its own, so the value's temporary
+                            // is released like any other.
+                            self.free_tensor_temporaries(builder, state, None);
+                        } else {
+                            self.assign_container_store_tail(builder, state, final_val);
+                        }
                     }
                     SubscriptKind::MultiDim(dims) => {
                         if !obj_type.is_tensor() && !obj_type.is_indeterminate() {
