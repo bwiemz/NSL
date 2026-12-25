@@ -393,6 +393,14 @@ impl Compiler<'_> {
         let lambda_name = format!("__nsl_lambda_{}", self.next_func_index());
 
         let captures = self.lambda_captures(state, params, body);
+        // The body would not know the value is a loader, and would read it as
+        // the list its type says (`len(loader)` returned garbage).
+        if let Some(sym) = captures.iter().map(|c| c.1).find(|sym| state.dataloader_symbols.contains(sym)) {
+            return Err(CodegenError::new(format!(
+                "a lambda cannot capture the data loader `{}`; use the loader in the function that creates it",
+                self.resolve_sym(sym)
+            )));
+        }
 
         // Build the Cranelift signature from the checker's Function type —
         // the SAME source every indirect call site lowers from. Hardcoding

@@ -73,6 +73,9 @@ pub struct TensorCleanupState {
     pub tensor_temporaries: Vec<ir::Value>,
     /// Cranelift Values of DataLoader pointers that need stop+free at scope exit.
     pub dataloader_vars: Vec<ir::Value>,
+    /// The handles in `dataloader_vars` made by `TensorLoader`, whose batches
+    /// are `{x, y}` rather than `{input_ids, labels}`.
+    pub row_loader_vars: std::collections::HashSet<ir::Value>,
     /// Stack of scope markers into tensor_temporaries, pushed on loop entry, popped on exit.
     /// Used to emit cleanup at break/continue without corrupting compiler state.
     pub temp_scope_stack: Vec<usize>,
@@ -124,6 +127,7 @@ impl TensorCleanupState {
         TensorCleanupState {
             tensor_temporaries: Vec::new(),
             dataloader_vars: Vec::new(),
+            row_loader_vars: std::collections::HashSet::new(),
             temp_scope_stack: Vec::new(),
             temp_floor: 0,
             active_batch_vars: Vec::new(),
@@ -193,6 +197,9 @@ pub struct CodegenFlags {
     /// M35: True when compiling a function with @fp8_compute decorator.
     /// MatMul ops use nsl_fp8_matmul_training for E5M2 backward tape recording.
     pub is_fp8_compute: bool,
+    /// True while compiling an expression that may evaluate to a data loader
+    /// handle: a `for` iterable, the argument of `len`, or a binding.
+    pub loader_handle_ok: bool,
 }
 
 impl CodegenFlags {
@@ -206,6 +213,7 @@ impl CodegenFlags {
             conditional_depth: 0,
             in_dataloader_batch_scope: false,
             is_fp8_compute: false,
+            loader_handle_ok: false,
         }
     }
 }

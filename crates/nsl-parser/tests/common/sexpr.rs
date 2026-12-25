@@ -138,6 +138,7 @@ impl Printer<'_> {
                     .map(|p| match p {
                         FStringPart::Text(t) => format!("{t:?}"),
                         FStringPart::Expr(e) => format!("{{{}}}", self.expr(e)),
+                        FStringPart::Spec(s) => format!(":{s}"),
                     })
                     .collect::<Vec<_>>(),
             ),

@@ -392,6 +392,7 @@ impl Compiler<'_> {
         index: &SubscriptKind,
         full_expr: &Expr,
     ) -> Result<Value, CodegenError> {
+        self.refuse_loader_value(state, object, "indexed")?;
         if self.is_tensor_copy_subscript(full_expr) {
             let tensor = self.compile_nested_expr(builder, state, object)?;
             return self.compile_tensor_copy(builder, state, tensor, index);

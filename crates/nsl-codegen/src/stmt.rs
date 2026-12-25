@@ -296,7 +296,8 @@ impl Compiler<'_> {
                                 self.try_compile_slab_tensor(builder, state, &sym, expr);
                             match slab_result {
                                 Ok(Some(val)) => val,                          // Slab allocation succeeded
-                                _ => self.compile_expr(builder, state, expr)?, // Normal path
+                                // Normal path; `let again = loader` is allowed.
+                                _ => self.compile_loader_handle(builder, state, expr)?,
                             }
                         } else {
                             builder.ins().iconst(cl_types::I64, 0)
@@ -959,7 +960,12 @@ impl Compiler<'_> {
         // compile_nested_expr so a discarded owning result (bare
         // `user_fn(x)`, `y.sum()`) registers as a temporary and the
         // sweep below frees it.
+        // A loader may stand alone: the `data:` section of a train block can
+        // create one without naming it.
+        let saved = state.flags.loader_handle_ok;
+        state.flags.loader_handle_ok = self.expr_is_dataloader_handle(state, expr);
         let value = self.compile_nested_expr(builder, state, expr)?;
+        state.flags.loader_handle_ok = saved;
         // A tuple that nothing binds is given up here.
         if self.is_tuple(expr) {
             self.compile_call_by_name(builder, "nsl_tuple_release", &[value])?;
@@ -1553,7 +1559,9 @@ impl Compiler<'_> {
         match &expr.kind {
             ExprKind::Call { callee, .. } => {
                 if let ExprKind::Ident(fn_sym) = &callee.kind {
-                    self.resolve_sym(*fn_sym) == "DataLoader"
+                    let name = self.resolve_sym(*fn_sym);
+                    matches!(name, "DataLoader" | "TensorLoader")
+                        && !self.registry.functions.contains_key(name)
                 } else {
                     false
                 }
