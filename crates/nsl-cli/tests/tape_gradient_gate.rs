@@ -1033,3 +1033,143 @@ print(g)
         out.status
     );
 }
+
+// ── nested grad blocks ──────────────────────────────────────────────────
+
+#[track_caller]
+fn refused(source: &str, message: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let out = nsl(dir.path(), source, &["run"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains(message),
+        "{:?}\n{stderr}\nprogram:\n{source}",
+        out.status
+    );
+}
+
+/// Starting the tape discards what is on it, so the outer gradient of each of
+/// these was zero.
+#[test]
+fn a_grad_block_written_inside_another_is_a_compile_error() {
+    for source in [
+        r#"
+let w = ones([3]) * 3.0
+let (l1, g1) = grad(w):
+    let (l2, g2) = grad(w):
+        sum(w * w)
+    sum(w * w)
+print(g1)
+"#,
+        r#"
+model Net:
+    w: Tensor = ones([3]) * 3.0
+
+let m = Net()
+let x = ones([3])
+train(model = m, epochs = 1):
+    optimizer: SGD(lr = 1.0)
+    step(batch):
+        let (l2, g2) = grad(x):
+            sum(x * x)
+        let loss = sum(m.w * m.w)
+print(m.w)
+"#,
+    ] {
+        refused(source, "cannot run inside another one");
+    }
+}
+
+#[test]
+fn a_grad_block_reached_through_a_call_inside_another_is_refused() {
+    let inner = r#"
+fn inner(x: Tensor) -> Tensor:
+    let (l, g) = grad(x):
+        sum(x * x)
+    return g
+"#;
+    for rest in [
+        r#"
+let w = ones([3]) * 3.0
+let (l1, g1) = grad(w):
+    sum(w * w * inner(ones([3])))
+print(g1)
+"#,
+        r#"
+model Net:
+    w: Tensor = ones([3]) * 3.0
+
+let m = Net()
+train(model = m, epochs = 1):
+    optimizer: SGD(lr = 1.0)
+    step(batch):
+        let loss = sum(m.w * inner(ones([3])))
+print(m.w)
+"#,
+        r#"
+@no_grad
+fn quietly(x: Tensor) -> Tensor:
+    return inner(x)
+
+let w = ones([3]) * 3.0
+let (l1, g1) = grad(w):
+    sum(w * quietly(w))
+print(g1)
+"#,
+    ] {
+        refused(&format!("{inner}{rest}"), "started inside another one");
+    }
+}
+
+/// One after another, and inside a function that pauses a tape that is not
+/// recording, grad blocks are fine.
+#[test]
+fn grad_blocks_that_do_not_overlap_are_unchanged() {
+    prints(
+        &BOTH_AD,
+        r#"
+fn inner(x: Tensor) -> Tensor:
+    let (l, g) = grad(x):
+        sum(x * x)
+    return g
+
+@no_grad
+fn quietly(x: Tensor) -> Tensor:
+    return inner(x)
+
+let w = ones([3]) * 3.0
+print(quietly(w))
+let (l1, g1) = grad(w):
+    sum(w * w)
+print(g1)
+print(inner(w))
+"#,
+        "tensor([6.0, 6.0, 6.0])\ntensor([6.0, 6.0, 6.0])\ntensor([6.0, 6.0, 6.0])",
+    );
+}
+
+/// A source-AD inner block records its operations on the outer tape instead
+/// of starting its own, so these keep working there.
+#[test]
+fn source_ad_inner_blocks_still_nest() {
+    prints(
+        &[&["--source-ad"]],
+        r#"
+fn inner(x: Tensor) -> Tensor:
+    let (l, g) = grad(x):
+        sum(x * x)
+    return g
+
+let w = ones([3]) * 3.0
+let (l1, g1) = grad(w):
+    sum(w * w * inner(ones([3])))
+print(g1)
+let (l2, g2) = grad(w):
+    let (l3, g3) = grad(w):
+        sum(w * w * w)
+    sum(g3 * w)
+print(g2)
+"#,
+        "tensor([12.0, 12.0, 12.0])\ntensor([81.0, 81.0, 81.0])",
+    );
+}

@@ -248,7 +248,7 @@ function <main>(i32, i64) -> i32 <callconv> {
     fn39 = nsl_debug_gpu_mem sig39
     fn40 = nsl_optim_schedulers__warmup_cosine sig40
     fn41 = nsl_set_training_mode sig41
-    fn42 = nsl_tape_start sig42
+    fn42 = nsl_tape_begin sig42
     fn43 = colocated __nsl_model_Mlp_forward sig43
     fn44 = nsl_tensor_sub sig44
     fn45 = nsl_tensor_mul sig45

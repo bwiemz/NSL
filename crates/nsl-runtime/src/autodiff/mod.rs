@@ -709,6 +709,23 @@ pub fn maybe_record(mut op: TapeOp) {
     });
 }
 
+/// [`nsl_tape_start`] for a compiled `grad` block or train step. There is one
+/// tape, and starting it discards what is on it: a block that starts while
+/// another records (also under `@no_grad`) would leave the outer one with
+/// zero gradients, so it is refused.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_tape_begin(param_list: i64) {
+    if TAPE.with(|t| t.borrow().recording) {
+        crate::nsl_log!(ERROR, "tape-ad",
+            "nsl: a `grad` block or train step started inside another one (through a function \
+             call). The inner one would discard what the outer one recorded, leaving the outer \
+             gradient zero. Compute the inner gradient before the outer block and pass it in."
+        );
+        std::process::abort();
+    }
+    nsl_tape_start(param_list);
+}
+
 /// Start recording operations on the tape.
 /// `param_list` is an i64 pointer to an NslList of tensor pointers that are parameters.
 #[unsafe(no_mangle)]

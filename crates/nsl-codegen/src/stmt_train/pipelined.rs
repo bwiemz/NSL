@@ -387,7 +387,8 @@ impl Compiler<'_> {
         // ── 6. Forward pass under tape recording ────────────────────────
         let true_val = builder.ins().iconst(cl_types::I8, 1);
         self.compile_call_by_name(builder, "nsl_set_training_mode", &[true_val])?;
-        self.compile_call_by_name(builder, "nsl_tape_start", &[param_list])?;
+        crate::stmt_grad::refuse_nested_tape(state)?;
+        self.compile_call_by_name(builder, "nsl_tape_begin", &[param_list])?;
 
         state.flags.in_tape_region = true;
         for stmt in &step_body.stmts {

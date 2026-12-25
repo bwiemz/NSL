@@ -131,7 +131,7 @@ function <main>(i32, i64) -> i32 <callconv> {
     fn22 = nsl_gpu_set_alloc_surface sig22
     fn23 = nsl_debug_gpu_mem sig23
     fn24 = nsl_set_training_mode sig24
-    fn25 = nsl_tape_start sig25
+    fn25 = nsl_tape_begin sig25
     fn26 = colocated __nsl_model_Net_forward sig26
     fn27 = nsl_tensor_sum sig27
     fn28 = nsl_tape_backward_train sig28

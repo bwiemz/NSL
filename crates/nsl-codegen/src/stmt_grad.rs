@@ -26,6 +26,19 @@ use crate::error::CodegenError;
 use crate::ownership_expr::Ownership;
 
 use cranelift_codegen::ir::Value;
+/// A `grad` block or train step written inside another that records on the
+/// tape. Reached through a call instead, `nsl_tape_begin` refuses it.
+pub(crate) fn refuse_nested_tape(state: &FuncState) -> Result<(), CodegenError> {
+    if state.flags.in_tape_region {
+        return Err(CodegenError::new(
+            "a `grad` block or train step cannot run inside another one: the inner one would \
+             discard what the outer one recorded, leaving the outer gradient zero. Compute the \
+             inner gradient before the outer block and use it there",
+        ));
+    }
+    Ok(())
+}
+
 impl Compiler<'_> {
     /// Emit the tape-based AD backward pass: tape_start, compile forward,
     /// find loss, tape_backward, tape_stop. Returns `(grads_list, loss_val)`.
@@ -36,10 +49,11 @@ impl Compiler<'_> {
         step_body: &nsl_ast::stmt::Block,
         param_list: Value,
     ) -> Result<(Value, Value), CodegenError> {
+        refuse_nested_tape(state)?;
         // Set training mode = true, then start tape recording
         let true_val = builder.ins().iconst(cl_types::I8, 1);
         self.compile_call_by_name(builder, "nsl_set_training_mode", &[true_val])?;
-        self.compile_call_by_name(builder, "nsl_tape_start", &[param_list])?;
+        self.compile_call_by_name(builder, "nsl_tape_begin", &[param_list])?;
 
         // Compile step body stmts
         state.flags.in_tape_region = true;
@@ -504,7 +518,8 @@ impl Compiler<'_> {
         self.compile_call_by_name(builder, "nsl_list_push", &[param_list, targets_val])?;
 
         // 3. Start tape recording
-        self.compile_call_by_name(builder, "nsl_tape_start", &[param_list])?;
+        refuse_nested_tape(state)?;
+        self.compile_call_by_name(builder, "nsl_tape_begin", &[param_list])?;
 
         // 4. Compile body — all tensor ops auto-record on the global tape.
         //    The last expression is the loss (a scalar tensor).
