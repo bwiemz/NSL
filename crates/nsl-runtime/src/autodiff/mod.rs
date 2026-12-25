@@ -7,6 +7,7 @@ use crate::tensor::{
     NslTensor,
 };
 
+mod activity;
 pub mod backward;
 pub mod cert_status;
 pub mod grad_utils;
@@ -324,6 +325,82 @@ impl TapeOp {
             // `maybe_record`: its `a` is the id the tensor had BEFORE the
             // write, which a pointer could not name.
             TapeOp::IndexWrite { .. } => {}
+        }
+    }
+
+    /// The id of the value the op produced. (`FlashAttention` keeps the raw
+    /// pointer: see `assign_ids`.)
+    fn out_id(&self) -> i64 {
+        match self {
+            TapeOp::Add { out, .. } | TapeOp::Sub { out, .. } | TapeOp::Mul { out, .. }
+            | TapeOp::Div { out, .. } | TapeOp::MatMul { out, .. } | TapeOp::Fp8MatMul { out, .. }
+            | TapeOp::Neg { out, .. } | TapeOp::Cast { out, .. } | TapeOp::MulScalar { out, .. }
+            | TapeOp::AddScalar { out, .. } | TapeOp::Transpose { out, .. }
+            | TapeOp::SumReduce { out, .. } | TapeOp::MeanReduce { out, .. }
+            | TapeOp::ReduceMax { out, .. } | TapeOp::Gather { out, .. } | TapeOp::Exp { out, .. }
+            | TapeOp::Log { out, .. } | TapeOp::Sqrt { out, .. } | TapeOp::Abs { out, .. }
+            | TapeOp::Clamp { out, .. } | TapeOp::ReLU { out, .. } | TapeOp::GELU { out, .. }
+            | TapeOp::SiLU { out, .. } | TapeOp::Sin { out, .. } | TapeOp::Cos { out, .. }
+            | TapeOp::Sigmoid { out, .. } | TapeOp::Tanh { out, .. } | TapeOp::Softmax { out, .. }
+            | TapeOp::LogSoftmax { out, .. } | TapeOp::Slice { out, .. }
+            | TapeOp::Reshape { out, .. } | TapeOp::Cat { out, .. }
+            | TapeOp::EmbeddingLookup { out, .. } | TapeOp::LayerNorm { out, .. }
+            | TapeOp::RMSNorm { out, .. } | TapeOp::Dropout { out, .. }
+            | TapeOp::Conv2d { out, .. } | TapeOp::MaxPool2d { out, .. }
+            | TapeOp::RotateHalf { out, .. } | TapeOp::BiasAdd { out, .. }
+            | TapeOp::Unsqueeze { out, .. } | TapeOp::Expand { out, .. }
+            | TapeOp::Stack { out, .. } | TapeOp::FlashAttention { out, .. }
+            | TapeOp::IndexWrite { out, .. } => *out,
+        }
+    }
+
+    /// Calls `f` with the id of each value the op's backward gives a gradient.
+    /// Indices have none. The backward skips an op none of these lead to a
+    /// requested value through, so a variant that leaves one out silently
+    /// loses its gradient.
+    fn for_each_input_id(&self, mut f: impl FnMut(i64)) {
+        match self {
+            TapeOp::Add { a, b, .. } | TapeOp::Sub { a, b, .. } | TapeOp::Mul { a, b, .. }
+            | TapeOp::Div { a, b, .. } | TapeOp::MatMul { a, b, .. }
+            | TapeOp::Fp8MatMul { a, b, .. } => {
+                f(*a);
+                f(*b);
+            }
+            TapeOp::Neg { a, .. } | TapeOp::Cast { a, .. } | TapeOp::MulScalar { a, .. }
+            | TapeOp::AddScalar { a, .. } | TapeOp::Transpose { a, .. }
+            | TapeOp::SumReduce { a, .. } | TapeOp::MeanReduce { a, .. }
+            | TapeOp::ReduceMax { a, .. } | TapeOp::Gather { a, .. } | TapeOp::Exp { a, .. }
+            | TapeOp::Log { a, .. } | TapeOp::Sqrt { a, .. } | TapeOp::Abs { a, .. }
+            | TapeOp::Clamp { a, .. } | TapeOp::ReLU { a, .. } | TapeOp::GELU { a, .. }
+            | TapeOp::SiLU { a, .. } | TapeOp::Sin { a, .. } | TapeOp::Cos { a, .. }
+            | TapeOp::Sigmoid { a, .. } | TapeOp::Tanh { a, .. } | TapeOp::Softmax { a, .. }
+            | TapeOp::LogSoftmax { a, .. } | TapeOp::Slice { a, .. } | TapeOp::Reshape { a, .. }
+            | TapeOp::Dropout { a, .. } | TapeOp::MaxPool2d { a, .. }
+            | TapeOp::RotateHalf { a, .. } | TapeOp::IndexWrite { a, .. } => f(*a),
+            TapeOp::EmbeddingLookup { weight, .. } => f(*weight),
+            TapeOp::LayerNorm { input, weight, bias, .. }
+            | TapeOp::Conv2d { input, weight, bias, .. } => {
+                f(*input);
+                f(*weight);
+                f(*bias);
+            }
+            TapeOp::RMSNorm { input, weight, .. } => {
+                f(*input);
+                f(*weight);
+            }
+            TapeOp::BiasAdd { tensor, bias, .. } => {
+                f(*tensor);
+                f(*bias);
+            }
+            TapeOp::Unsqueeze { input, .. } | TapeOp::Expand { input, .. } => f(*input),
+            TapeOp::Cat { inputs, .. } | TapeOp::Stack { inputs, .. } => {
+                inputs.iter().copied().for_each(f)
+            }
+            TapeOp::FlashAttention { q, k, v, .. } => {
+                f(*q);
+                f(*k);
+                f(*v);
+            }
         }
     }
 }
