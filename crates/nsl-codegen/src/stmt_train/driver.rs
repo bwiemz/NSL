@@ -452,6 +452,10 @@ impl Compiler<'_> {
         let saved_variable_types = state.variable_types.clone();
         let saved_dataloader_symbols = state.dataloader_symbols.clone();
         let saved_borrowed_batch_symbols = state.borrowed_batch_symbols.clone();
+        // Callbacks bind their parameters as borrowed names.
+        let saved_param_symbols = state.param_symbols.clone();
+        let outer_loss = self.interner.get("loss").map(nsl_ast::Symbol);
+        let lent_loss = self.own_lent_loss(builder, state, outer_loss)?;
 
         // ── 1. Extract config from train(...) args ──────────────────────
         // Moved to `stmt_train/config.rs` byte-for-byte (roadmap A1). The
@@ -941,6 +945,7 @@ impl Compiler<'_> {
         // Snapshot variables before step body for cleanup
         let vars_before_step: std::collections::HashSet<nsl_ast::Symbol> =
             state.variables.keys().copied().collect();
+        let outer_loss_var = outer_loss.and_then(|sym| state.variables.get(&sym).copied());
         let _on_step_binds_loss = callbacks.iter().any(|cb| {
             self.resolve_sym(cb.name) == "on_step"
                 && cb
@@ -2508,6 +2513,13 @@ impl Compiler<'_> {
             (grads, loss, true, std::collections::HashSet::new())
         };
 
+        // Whether a `loss` from outside the block now holds the step's loss,
+        // because the step rebound it. Read before the callbacks rebind the
+        // name.
+        let outer_holds_loss = outer_loss_var.is_some_and(|(var, ty)| {
+            ty == cl_types::I64 && builder.use_var(var) == loss_val
+        });
+
         emit.source_ad_hook = fase_hook_active;
 
         // 7e1b–7e1c. Per-step diagnostics: the debug gradient checksum, the
@@ -2859,6 +2871,11 @@ impl Compiler<'_> {
         // already cloned it into epoch_loss_var, and on_step has finished reading.
         // Previously guarded by !on_step_binds_loss which leaked one loss per step.
         if source_ad_loss_owned {
+            // The outer name keeps the loss after the step, and releases it
+            // when it is next rebound.
+            if outer_holds_loss {
+                self.compile_call_by_name(builder, "nsl_tensor_retain", &[loss_val])?;
+            }
             if csla_loss_buffered {
                 // CSLA with an adjoint-read loss: on non-step iterations the
                 // loss must survive in the window buffer (its replay reads
@@ -3042,6 +3059,10 @@ impl Compiler<'_> {
         state.variable_types = saved_variable_types;
         state.dataloader_symbols = saved_dataloader_symbols;
         state.borrowed_batch_symbols = saved_borrowed_batch_symbols;
+        state.param_symbols = saved_param_symbols;
+        if let Some(sym) = lent_loss {
+            state.non_owning_symbols.insert(sym);
+        }
 
         // Phase 5 Task 7: clear train-scope @inspect context on exit.
         self.inspect_train_step_var = None;
@@ -3053,6 +3074,35 @@ impl Compiler<'_> {
         self.clear_csha_per_function_caches();
 
         Ok(())
+    }
+}
+
+impl Compiler<'_> {
+    /// Give a tensor `loss` that only borrows a reference of its own for the
+    /// length of a train block, so that the step can rebind it like any other.
+    /// The name is returned so that it can be marked borrowed again: the block
+    /// may not have run, and then the reference is never given back.
+    fn own_lent_loss(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        loss: Option<nsl_ast::Symbol>,
+    ) -> Result<Option<nsl_ast::Symbol>, CodegenError> {
+        let Some(sym) = loss else {
+            return Ok(None);
+        };
+        let lent = state.non_owning_symbols.contains(&sym) || state.param_symbols.contains(&sym);
+        let tensor = state.variable_types.get(&sym).is_some_and(|ty| ty.is_tensor());
+        match state.variables.get(&sym).copied() {
+            Some((var, cl_types::I64)) if lent && tensor => {
+                let value = builder.use_var(var);
+                self.compile_call_by_name(builder, "nsl_tensor_retain", &[value])?;
+                state.non_owning_symbols.remove(&sym);
+                state.param_symbols.remove(&sym);
+                Ok(Some(sym))
+            }
+            _ => Ok(None),
+        }
     }
 }
 
