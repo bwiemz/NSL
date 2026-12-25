@@ -40,9 +40,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - Gradients are tape AD's. Under `--source-ad`, a grad block using an operation source AD does not lower runs on the tape, with a warning. The operations compute on the host, so GPU operands are copied there and back.
 - **Fixed: `x.sum(0)` and `x.mean(1)` on a parameter with no type annotation ignored the argument and reduced the whole tensor.** On a typed tensor they were refused.
 - **Fixed: under `--source-ad`, arithmetic in a `grad` block on a number from outside it failed to compile or stopped with `invalid tensor handle`** (`sum(n * x)`, `sum(x * (s))`, `sum(x * float(k))`). Source AD now types such a number by what holds it and computes with it; where it is used as something fixed when the graph is built (a dim, a `causal` or `training` flag), the block runs on the tape, with a warning.
-- **Fixed: under `--source-ad`, `clamp` passed the gradient of a value exactly at a bound** (`clamp(x, 0.0, 1.0)` at `x = 0.0`), where tape AD and PyTorch give 0.
-- **Fixed: under `--source-ad`, a `grad` block kept a tensor for each literal in it, and one for its backward pass, every time it ran.** A `train` step still does.
-- **Fixed: under `--source-ad`, `scaled_dot_product_attention` with a whole-number scale (`(q, k, v, 2)`) stopped in the backward pass with `invalid tensor handle`.**
 - **Fixed: the result of a call written in parentheses and used once was never freed** (`(y.min()) + z`).
 <!-- Codebase audit (2026-12-22): the native link step. -->
 - **`nsl build` is 2-7x faster and its programs are 20-30x smaller on Linux.**
@@ -2273,6 +2270,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   every diagnostic line the toolchain prints is a `tracing` event.
 
 ### Fixed
+
+<!-- --source-ad gradient correctness (2026-12-25): blocks the extractor misread. -->
+- **`--source-ad` no longer returns wrong gradients, with no error, for `grad` and `train` blocks it misread.**
+  - Why: source AD builds its graph from the block's text. Where the text meant something else at run time (a weight under another name, a list or tuple index, a local sharing a name with an outer variable, a rebinding the graph did not hold), the gradient was wrong or zero.
+  - Now compiled to match tape AD: aliases and tied weights of the target, a weight read under a name bound outside the train step or under a `@freeze`-d field tied to it, numbers captured from outside, locals and `const`s that share a name with outer variables, compile-time `if`s, and method scopes. A tied weight is stepped once, including under `grad_accumulation`.
+  - Now falls back to tape AD with a warning: list, tuple and dict subscripts (int lists still compile), tuple unpacking, `match`, assignments to outer names, calls of closures held in variables, run-time `if`s that do more than choose numbers, and computed numbers used as shapes or other values fixed when the graph is built. Some blocks that used to compile now fall back. With `--layerwise-accum`, `--fuse-lm-head require` or WGGO layer pruning, a train step that cannot be extracted is a build error.
+  - Stops at run time, with a message: a train step that reads a weight under such an outer or frozen name while using `--checkpoint-blocks`, `--layerwise-accum`, `--weight-stream`, `--transient-arena`, `--csha`, a fused LM loss, or a bf16/MXFP8 storage plan.
+  - A tensor read out of a dict gets its gradient: `d = {"k": w}; grad(w): sum(d.k * w)` gives `2w`, as PyTorch does, where tape AD gives `w`.
+- **Fixed: a train step that `--source-ad` handed to tape AD never updated its weights under `grad_accumulation`.**
+- **Fixed: a `for` loop over a model's layers left its variable bound to a layer.** A loop variable with the same name as a model took that model's place after the loop, in both AD modes, and gave a wrong gradient under `--source-ad`.
+- **Fixed: under `--source-ad`, `clamp` passed the gradient of a value exactly at a bound** (`clamp(x, 0.0, 1.0)` at `x = 0.0`), where tape AD and PyTorch give 0.
+- **Fixed: under `--source-ad`, a `grad` block kept a tensor for each literal in it, and one for its backward pass, every time it ran.** A `train` step still does.
+- **Fixed: under `--source-ad`, `scaled_dot_product_attention` with a whole-number scale (`(q, k, v, 2)`) stopped in the backward pass with `invalid tensor handle`.**
 
 <!-- Codebase audit (2026-12-25): names bound by grad and destructuring. -->
 - **Loops that use `grad` or take tuples apart no longer grow without bound.**
