@@ -719,6 +719,9 @@ pub struct Compiler<'a> {
     /// Decorated functions are left out on purpose: inlining one would drop
     /// whatever its decorator does. Filled by `compile_user_functions`.
     pub free_fn_bodies: HashMap<String, nsl_ast::decl::FnDef>,
+    /// The runtime kernel that computes the optimizer step the module being
+    /// compiled defines, if it is one; see [`crate::native_optim`].
+    pub(crate) native_step: Option<&'static str>,
 
     // ── Type system ──────────────────────────────────────────────────
     pub types: TypeRegistry,
@@ -1297,6 +1300,7 @@ impl<'a> Compiler<'a> {
             escape: crate::escape::EscapeAnalysis::disabled(),
             stored_refs: Default::default(),
             free_fn_bodies: HashMap::new(),
+            native_step: None,
             types: TypeRegistry::new(),
             models: ModelMetadata::new(),
             module_prefix: String::new(),

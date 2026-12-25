@@ -105,6 +105,7 @@ pub mod ptxas_validation;
 // --- Autodiff & training -------------------------------------------------
 pub mod ad_rules;
 pub mod ccr;
+mod native_optim;
 pub mod source_ad;
 pub mod training_report;
 pub mod vmap;
