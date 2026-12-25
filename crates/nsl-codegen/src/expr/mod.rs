@@ -886,7 +886,7 @@ impl Compiler<'_> {
     /// `nsl_tensor_free` on it — memory corruption, not a leak (review
     /// finding on 734c548e). Everything else genuinely falls through to
     /// tensor dispatch.
-    pub(crate) fn indeterminate_receiver_takes_tensor_dispatch(&self, object: &Expr) -> bool {
+    fn indeterminate_receiver_takes_tensor_dispatch(&self, object: &Expr) -> bool {
         if let ExprKind::Ident(sym) = &object.kind
             && self.models.model_var_types.contains_key(sym)
         {

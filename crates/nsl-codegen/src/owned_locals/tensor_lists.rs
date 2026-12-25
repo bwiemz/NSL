@@ -2,10 +2,11 @@
 //!
 //! Such a list holds a reference of its own to every element (compiled code
 //! takes one for each value stored in it), so freeing it releases them all.
-//! That is sound only while no element pointer is left anywhere that the
-//! list's reference was keeping alive, so both the list and the values read
-//! from it are held to closed allowlists. A form this walk does not know
-//! leaves the list alone, which leaks as before.
+//! That is sound only while nothing else holds one of them without a reference
+//! it has counted, which the list's own would have kept alive. So the list,
+//! the values read from it and the values stored in it are held to closed
+//! allowlists. A form this walk does not know leaves the list alone, which
+//! leaks as before.
 //!
 //! The list (`xs`) may only be:
 //! - bound, and assigned, a list literal or comprehension;
@@ -18,28 +19,39 @@
 //! An element (`xs[i]`, or the variable of such a loop, inside the loop) may
 //! only be:
 //! - an operand of arithmetic, a comparison, `@` or unary minus;
-//! - the receiver of `.item()`, or of a method that returns a tensor of its
-//!   own, or the object of `.shape` or `.ndim`;
+//! - the receiver of `.item()`, or of a method that returns a tensor or a view
+//!   of its own (not `to` or `contiguous`, which may hand the element back), or
+//!   the object of `.shape` or `.ndim`;
 //! - an argument of `print`, of a builtin that keeps nothing of it, or part of
 //!   an f-string;
-//! - a tensor put into a list, which takes its own reference;
+//! - put into another such list, which is freed with its tensors only if this
+//!   one is, and the other way round;
 //! - an item of a literal written as the argument of `stack` or `tensor_cat`.
 //!
-//! Every value put into the list must have a tensor type.
+//! Every value put into the list must have a tensor type, and be:
+//! - a new tensor (see [`crate::new_tensors`]);
+//! - an element of a list that is itself freed with its tensors; or
+//! - a name bound only to new tensors, which is used only as an element may be,
+//!   put only into lists that are freed with their tensors, and, if a list took
+//!   it, not returned.
+//!
+//! A tensor that some other code may hold without a reference is never one of
+//! these: a parameter, a field, what a function lends back, an alias.
 
 use std::collections::{HashMap, HashSet};
 
+use nsl_ast::decl::FnDef;
 use nsl_ast::expr::{Arg, CompGenerator, Expr, ExprKind, FStringPart, SubscriptKind};
 use nsl_ast::operator::{AssignOp, BinOp, UnaryOp};
 use nsl_ast::pattern::{Pattern, PatternKind};
 use nsl_ast::stmt::{Stmt, StmtKind};
 use nsl_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use nsl_ast::{NodeId, Symbol};
-use nsl_semantic::types::Type;
 
 use super::Facts;
 use crate::dict_lifetime::collect_pattern_syms;
 use crate::expr::{builtin_returns_owned_ref, tensor_method_returns_owned_ref};
+use crate::new_tensors::{Rests, always_returns};
 use crate::tuple_ownership::unparen;
 
 #[derive(Debug, Default)]
@@ -47,6 +59,15 @@ pub(super) struct TensorLists {
     pub names: HashSet<Symbol>,
     /// The list literals and comprehensions those names are bound to.
     pub values: HashSet<NodeId>,
+}
+
+/// Whether the builtin or tensor method `name` keeps nothing of its operand: its
+/// result is a reference of its own, to a tensor of its own or to a view. Not
+/// one that may hand the operand itself back, counted: whoever releases that
+/// holds the operand, and one that releases it once too often would take the
+/// list's reference.
+fn may_hand_back(name: &str) -> bool {
+    matches!(name, "contiguous" | "to")
 }
 
 /// The names a `let` binds to a list literal or comprehension.
@@ -72,6 +93,21 @@ impl Visitor for Candidates {
     }
 }
 
+/// Where a value put into a list comes from, when not new itself.
+enum Source {
+    Name(Symbol),
+    /// An element of that list.
+    Element(Symbol),
+}
+
+/// What one `return` of a body hands back.
+enum Returned {
+    Name(Symbol),
+    /// A new tensor, resting on those functions.
+    New(Vec<String>),
+    Other,
+}
+
 struct Walk<'a, 'f> {
     facts: &'a Facts<'f>,
     candidates: HashSet<Symbol>,
@@ -88,8 +124,18 @@ struct Walk<'a, 'f> {
     loops: Vec<(Symbol, Option<Symbol>)>,
     /// Names read other than as the element their enclosing loop binds.
     stray: HashSet<Symbol>,
-    /// Callees taken for the builtin of their name.
-    builtins: HashSet<Symbol>,
+    /// Callees taken for the function or builtin of their name.
+    named: HashSet<Symbol>,
+    /// Names used in a way that may keep the value's address.
+    shared: HashSet<Symbol>,
+    /// What each name other than a candidate's is bound and assigned: the
+    /// functions its new tensors rest on, or `None` for any other value.
+    held: HashMap<Symbol, Option<HashSet<String>>>,
+    /// The values put into each candidate that are not new themselves.
+    stored: Vec<(Symbol, Source)>,
+    /// The functions the new values put into each candidate rest on.
+    needs: Vec<(Symbol, Vec<String>)>,
+    returned: Vec<Returned>,
     /// Inside a lambda, a nested function or a block expression.
     capturing: u32,
 }
@@ -142,34 +188,84 @@ impl Walk<'_, '_> {
         }
     }
 
-    /// `expr` in a place where an element's value is read and its address is
-    /// not kept.
+    /// The name `expr` is, when it is neither a candidate nor an element.
+    fn plain_name(&self, expr: &Expr) -> Option<Symbol> {
+        match expr.kind {
+            ExprKind::Ident(name)
+                if !self.candidates.contains(&name) && self.loop_binding(name).is_none() =>
+            {
+                Some(name)
+            }
+            _ => None,
+        }
+    }
+
+    /// `expr` in a place where its value is read and its address is not kept.
     fn operand(&mut self, expr: &Expr) {
-        if self.capturing > 0 || !self.is_element(expr) {
+        if self.capturing > 0 {
             return self.visit_expr(expr);
         }
-        if let ExprKind::Subscript { index, .. } = &unparen(expr).kind {
+        if let Some(name) = self.plain_name(expr) {
+            self.stray.insert(name);
+        } else if !self.is_element(expr) {
+            self.visit_expr(expr);
+        } else if let ExprKind::Subscript { index, .. } = &unparen(expr).kind {
             for part in index.exprs() {
                 self.visit_expr(part);
             }
         }
     }
 
-    /// `value` put into a list, which takes a reference of its own to it.
-    fn put(&mut self, value: &Expr) {
-        if self.is_tensor(value) {
-            self.operand(value);
-        } else {
-            self.visit_expr(value);
+    /// `value` put into the candidate `list`, which takes a reference of its
+    /// own to it: by a literal, a comprehension, `append` or `xs[i] = value`.
+    fn put_into(&mut self, list: Symbol, value: &Expr) {
+        if !self.is_tensor(value) || self.capturing > 0 {
+            self.refuse(list);
+            return self.visit_expr(value);
         }
+        if self.is_element(value) {
+            let source = match &unparen(value).kind {
+                ExprKind::Subscript { object, .. } => match unparen(object).kind {
+                    ExprKind::Ident(source) => Some(source),
+                    _ => None,
+                },
+                ExprKind::Ident(variable) => self.loop_binding(*variable),
+                _ => None,
+            };
+            match source {
+                Some(source) => self.stored.push((list, Source::Element(source))),
+                None => self.refuse(list),
+            }
+            return self.operand(value);
+        }
+        if let Some(name) = self.plain_name(value) {
+            self.stray.insert(name);
+            self.stored.push((list, Source::Name(name)));
+            return;
+        }
+        match self.new_value(value) {
+            Some(functions) => self.needs.push((list, functions)),
+            None => self.refuse(list),
+        }
+        self.visit_expr(value);
     }
 
-    /// `value` put into the candidate `list` by `append` or `xs[i] = value`.
-    fn put_into(&mut self, list: Symbol, value: &Expr) {
-        if !self.is_tensor(value) {
-            self.refuse(list);
+    /// The functions `value` rests on, when it is a new tensor.
+    fn new_value(&mut self, value: &Expr) -> Option<Vec<String>> {
+        let mut rests = Rests::default();
+        let new = self.is_tensor(value) && (self.facts.new_value)(value, &mut rests);
+        self.named.extend(rests.names);
+        new.then_some(rests.functions)
+    }
+
+    /// `name` bound or assigned `value`, or something this walk does not see.
+    fn holds(&mut self, name: Symbol, value: Option<&Expr>) {
+        let new = value.and_then(|value| self.new_value(value));
+        let held = self.held.entry(name).or_insert_with(|| Some(HashSet::new()));
+        match (held.as_mut(), new) {
+            (Some(held), Some(new)) => held.extend(new),
+            _ => *held = None,
         }
-        self.put(value);
     }
 
     /// The value the candidate `list` is bound or assigned.
@@ -179,10 +275,7 @@ impl Walk<'_, '_> {
             ExprKind::ListLiteral(items) => {
                 self.values.push((list, value.id));
                 for item in items {
-                    if !self.is_tensor(item) {
-                        self.refuse(list);
-                    }
-                    self.visit_expr(item);
+                    self.put_into(list, item);
                 }
             }
             ExprKind::ListComp {
@@ -190,10 +283,7 @@ impl Walk<'_, '_> {
                 generators,
             } => {
                 self.values.push((list, value.id));
-                if !self.is_tensor(element) {
-                    self.refuse(list);
-                }
-                self.comprehension(element, generators);
+                self.comprehension(element, generators, Some(list));
             }
             _ => {
                 self.refuse(list);
@@ -224,7 +314,12 @@ impl Walk<'_, '_> {
         }
     }
 
-    fn comprehension(&mut self, element: &Expr, generators: &[CompGenerator]) {
+    fn comprehension(
+        &mut self,
+        element: &Expr,
+        generators: &[CompGenerator],
+        into: Option<Symbol>,
+    ) {
         let outside = self.loops.len();
         for generator in generators {
             self.loop_over(&generator.iterable, &generator.pattern);
@@ -232,7 +327,10 @@ impl Walk<'_, '_> {
                 self.visit_expr(condition);
             }
         }
-        self.visit_expr(element);
+        match into {
+            Some(list) => self.put_into(list, element),
+            None => self.visit_expr(element),
+        }
         self.loops.truncate(outside);
     }
 
@@ -245,7 +343,7 @@ impl Walk<'_, '_> {
     fn builtin(&mut self, callee: Symbol, builtins: &[&str]) -> bool {
         let found = self.facts.calls_builtin(callee, builtins);
         if found {
-            self.builtins.insert(callee);
+            self.named.insert(callee);
         }
         found
     }
@@ -265,20 +363,17 @@ impl Walk<'_, '_> {
                     if method != "len" {
                         self.refuse(list);
                     }
-                } else if self.is_element(object) {
-                    if method == "item" || tensor_method_returns_owned_ref(&method) == Some(true) {
+                } else if self.is_element(object) || self.plain_name(object).is_some() {
+                    let reads = method == "item"
+                        || (tensor_method_returns_owned_ref(&method) == Some(true)
+                            && !may_hand_back(&method));
+                    if reads {
                         self.operand(object);
                     } else {
                         self.visit_expr(object);
                     }
                 } else {
                     self.visit_expr(object);
-                    if appends && matches!(self.facts.ty(object), Type::List(_)) {
-                        for arg in args {
-                            self.put(&arg.value);
-                        }
-                        return;
-                    }
                 }
                 for arg in args {
                     self.visit_expr(&arg.value);
@@ -306,10 +401,11 @@ impl Walk<'_, '_> {
             }
             ExprKind::Ident(name) => {
                 let text = (self.facts.name)(*name);
-                let reads =
-                    builtin_returns_owned_ref(&text) && !(self.facts.is_user_function)(&text);
+                let reads = builtin_returns_owned_ref(&text)
+                    && !may_hand_back(&text)
+                    && !(self.facts.is_user_function)(&text);
                 if reads {
-                    self.builtins.insert(*name);
+                    self.named.insert(*name);
                 } else {
                     self.visit_expr(callee);
                 }
@@ -342,8 +438,10 @@ impl Walk<'_, '_> {
                     self.list_value(*name, value);
                 } else if op != AssignOp::Assign && self.is_tensor(target) {
                     // `total += v` is `total = total + v`.
+                    self.holds(*name, None);
                     self.operand(value);
                 } else {
+                    self.holds(*name, (op == AssignOp::Assign).then_some(value));
                     self.visit_expr(value);
                 }
             }
@@ -359,12 +457,6 @@ impl Walk<'_, '_> {
                         self.visit_expr(part);
                     }
                     self.put_into(list, value);
-                } else if op == AssignOp::Assign && matches!(self.facts.ty(object), Type::List(_)) {
-                    self.visit_expr(object);
-                    for part in index.exprs() {
-                        self.visit_expr(part);
-                    }
-                    self.put(value);
                 } else {
                     self.visit_expr(target);
                     self.visit_expr(value);
@@ -386,6 +478,7 @@ impl Visitor for Walk<'_, '_> {
                     self.bind(name);
                     *self.lets.entry(name).or_default() += 1;
                     if !self.candidates.contains(&name) {
+                        self.holds(name, value.as_ref());
                         if let Some(value) = value {
                             self.visit_expr(value);
                         }
@@ -411,6 +504,22 @@ impl Visitor for Walk<'_, '_> {
                 self.loop_over(iterable, pattern);
                 self.visit_block(body);
                 self.loops.truncate(outside);
+            }
+            StmtKind::Return(value) => {
+                // Returning takes a reference for the caller.
+                let value = value.as_ref().filter(|_| self.capturing == 0);
+                let returned = match value.and_then(|value| self.plain_name(value)) {
+                    Some(name) => {
+                        self.stray.insert(name);
+                        Returned::Name(name)
+                    }
+                    None => {
+                        let new = value.and_then(|value| self.new_value(value));
+                        walk_stmt(self, stmt);
+                        new.map_or(Returned::Other, Returned::New)
+                    }
+                };
+                self.returned.push(returned);
             }
             StmtKind::FnDef(def) => {
                 self.bind(def.name);
@@ -443,6 +552,7 @@ impl Visitor for Walk<'_, '_> {
                     self.refuse(list);
                 } else {
                     self.stray.insert(*name);
+                    self.shared.insert(*name);
                 }
             }
             // Likewise an element or a slice.
@@ -502,7 +612,7 @@ impl Visitor for Walk<'_, '_> {
             ExprKind::ListComp {
                 element,
                 generators,
-            } => self.comprehension(element, generators),
+            } => self.comprehension(element, generators, None),
             ExprKind::Lambda { params, .. } => {
                 for param in params {
                     self.bind(param.name);
@@ -521,18 +631,11 @@ impl Visitor for Walk<'_, '_> {
     }
 }
 
-/// The lists of `body` that are freed with their tensors.
-pub(super) fn find(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> TensorLists {
-    let mut candidates = Candidates::default();
-    for stmt in body {
-        candidates.visit_stmt(stmt);
-    }
-    if candidates.0.is_empty() {
-        return TensorLists::default();
-    }
+/// Everything the walk of `body` finds.
+fn walk<'a, 'f>(body: &[Stmt], facts: &'a Facts<'f>, candidates: HashSet<Symbol>) -> Walk<'a, 'f> {
     let mut walk = Walk {
         facts,
-        candidates: candidates.0,
+        candidates,
         refused: HashSet::new(),
         bound: HashMap::new(),
         lets: HashMap::new(),
@@ -541,43 +644,155 @@ pub(super) fn find(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> Te
         variables: Vec::new(),
         loops: Vec::new(),
         stray: HashSet::new(),
-        builtins: HashSet::new(),
+        named: HashSet::new(),
+        shared: HashSet::new(),
+        held: HashMap::new(),
+        stored: Vec::new(),
+        needs: Vec::new(),
+        returned: Vec::new(),
         capturing: 0,
     };
     for stmt in body {
         walk.visit_stmt(stmt);
     }
-    let count = |counts: &HashMap<Symbol, u32>, name: &Symbol| *counts.get(name).unwrap_or(&0);
-    // A local or parameter called `print` is not the builtin.
-    let shadowed = |name: &Symbol| walk.bound.contains_key(name) || params.contains(name);
-    if walk.builtins.iter().any(shadowed) {
+    walk
+}
+
+fn candidates(body: &[Stmt]) -> HashSet<Symbol> {
+    let mut candidates = Candidates::default();
+    for stmt in body {
+        candidates.visit_stmt(stmt);
+    }
+    candidates.0
+}
+
+impl Walk<'_, '_> {
+    fn count(counts: &HashMap<Symbol, u32>, name: Symbol) -> u32 {
+        counts.get(&name).copied().unwrap_or(0)
+    }
+
+    /// Whether a callee taken for its name is a local or a parameter instead.
+    fn shadowed(&self, params: &HashSet<Symbol>) -> bool {
+        self.named
+            .iter()
+            .any(|name| self.bound.contains_key(name) || params.contains(name))
+    }
+
+    /// The functions the tensors of `name` rest on, when the name is all that
+    /// holds them: bound by nothing but `let`s and assignments, of new tensors
+    /// only, and used only to read them.
+    fn alone(&self, name: Symbol, params: &HashSet<Symbol>) -> Option<&HashSet<String>> {
+        let lets = Self::count(&self.lets, name);
+        let only = lets > 0
+            && Self::count(&self.bound, name) == lets + Self::count(&self.assigns, name)
+            && !self.candidates.contains(&name)
+            && !params.contains(&name)
+            && !self.shared.contains(&name);
+        only.then(|| self.held.get(&name)?.as_ref()).flatten()
+    }
+
+    /// The candidates that are freed with their tensors.
+    fn released(&mut self, params: &HashSet<Symbol>) -> HashSet<Symbol> {
+        // A loop's variable names an element only inside that loop, so it must
+        // be bound nowhere else and read nowhere else.
+        for &(list, variable) in &self.variables {
+            if Self::count(&self.bound, variable) != 1
+                || self.stray.contains(&variable)
+                || params.contains(&variable)
+            {
+                self.refused.insert(list);
+            }
+        }
+        let mut released: HashSet<Symbol> = self
+            .candidates
+            .iter()
+            .copied()
+            .filter(|&name| {
+                let lets = Self::count(&self.lets, name);
+                let assigns = Self::count(&self.assigns, name);
+                !self.refused.contains(&name)
+                    && !params.contains(&name)
+                    // Bound by nothing but its `let`s and assignments.
+                    && Self::count(&self.bound, name) == lets + assigns
+                    // An assignment must write the one slot its name has.
+                    && (assigns == 0 || lets == 1)
+            })
+            .collect();
+        for (list, functions) in &self.needs {
+            if !functions.iter().all(|f| self.facts.new_returns.contains(f)) {
+                released.remove(list);
+            }
+        }
+        // A name that leaves the function takes its tensor to a caller that
+        // may give it up once too often.
+        let returned: HashSet<Symbol> = self
+            .returned
+            .iter()
+            .filter_map(|returned| match returned {
+                Returned::Name(name) => Some(*name),
+                Returned::New(_) | Returned::Other => None,
+            })
+            .collect();
+        // The lists that take each name, and those that share elements.
+        let mut takers: HashMap<Symbol, Vec<Symbol>> = HashMap::new();
+        let mut takes: HashMap<Symbol, Vec<Symbol>> = HashMap::new();
+        let mut shares: HashMap<Symbol, Vec<Symbol>> = HashMap::new();
+        // Asked once a name, however often it is put into a list.
+        let mut new_names: HashMap<Symbol, bool> = HashMap::new();
+        for (list, source) in &self.stored {
+            match *source {
+                Source::Name(name) => {
+                    takers.entry(name).or_default().push(*list);
+                    takes.entry(*list).or_default().push(name);
+                    let new = *new_names.entry(name).or_insert_with(|| {
+                        self.alone(name, params).is_some_and(|functions| {
+                            functions.iter().all(|f| self.facts.new_returns.contains(f))
+                        })
+                    });
+                    if !new || returned.contains(&name) {
+                        released.remove(list);
+                    }
+                }
+                Source::Element(source) => {
+                    shares.entry(source).or_default().push(*list);
+                    shares.entry(*list).or_default().push(source);
+                }
+            }
+        }
+        // A list that is not released may be read by anything, so what it holds
+        // may be given up once too often: neither a list that shares a tensor
+        // with it nor one that took a name it took can count on being alone.
+        let mut refused: Vec<Symbol> =
+            self.candidates.iter().copied().filter(|name| !released.contains(name)).collect();
+        while let Some(list) = refused.pop() {
+            for other in shares.get(&list).into_iter().flatten() {
+                if released.remove(other) {
+                    refused.push(*other);
+                }
+            }
+            for name in takes.remove(&list).unwrap_or_default() {
+                for taker in takers.remove(&name).unwrap_or_default() {
+                    if released.remove(&taker) {
+                        refused.push(taker);
+                    }
+                }
+            }
+        }
+        released
+    }
+}
+
+/// The lists of `body` that are freed with their tensors.
+pub(super) fn find(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> TensorLists {
+    let candidates = candidates(body);
+    if candidates.is_empty() {
         return TensorLists::default();
     }
-    // A loop's variable names an element only inside that loop, so it must
-    // be bound nowhere else and read nowhere else.
-    for &(list, variable) in &walk.variables {
-        if count(&walk.bound, &variable) != 1
-            || walk.stray.contains(&variable)
-            || params.contains(&variable)
-        {
-            walk.refused.insert(list);
-        }
+    let mut walk = walk(body, facts, candidates);
+    if walk.shadowed(params) {
+        return TensorLists::default();
     }
-    let names: HashSet<Symbol> = walk
-        .candidates
-        .iter()
-        .filter(|name| {
-            let lets = count(&walk.lets, name);
-            let assigns = count(&walk.assigns, name);
-            !walk.refused.contains(name)
-                && !params.contains(name)
-                // Bound by nothing but its `let`s and assignments.
-                && count(&walk.bound, name) == lets + assigns
-                // An assignment must write the one slot its name has.
-                && (assigns == 0 || lets == 1)
-        })
-        .copied()
-        .collect();
+    let names = walk.released(params);
     let values = walk
         .values
         .iter()
@@ -585,4 +800,41 @@ pub(super) fn find(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> Te
         .map(|&(_, value)| value)
         .collect();
     TensorLists { names, values }
+}
+
+/// The functions that must return new tensors for every `return` of this
+/// function's body to, or `None` when one does not whatever they do.
+pub(super) fn returns(def: &FnDef, facts: &Facts) -> Option<Vec<String>> {
+    if !always_returns(&def.body) {
+        return None;
+    }
+    let body = &def.body.stmts;
+    let params: HashSet<Symbol> = def.params.iter().map(|param| param.name).collect();
+    let walk = walk(body, facts, candidates(body));
+    if walk.shadowed(&params) {
+        return None;
+    }
+    let listed: HashSet<Symbol> = walk
+        .stored
+        .iter()
+        .filter_map(|(_, source)| match source {
+            Source::Name(name) => Some(*name),
+            Source::Element(_) => None,
+        })
+        .collect();
+    let mut needs = Vec::new();
+    let mut named = HashSet::new();
+    for returned in &walk.returned {
+        match returned {
+            Returned::New(functions) => needs.extend_from_slice(functions),
+            // A name a list also took is not the caller's alone.
+            Returned::Name(name) if !listed.contains(name) => {
+                if named.insert(*name) {
+                    needs.extend(walk.alone(*name, &params)?.iter().cloned());
+                }
+            }
+            Returned::Name(_) | Returned::Other => return None,
+        }
+    }
+    (!walk.returned.is_empty()).then_some(needs)
 }

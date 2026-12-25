@@ -60,8 +60,8 @@ pub(crate) mod dict_lifetime;
 pub mod dynamic_shapes;
 pub mod error;
 pub mod escape;
+mod new_tensors;
 mod stored_refs;
-pub use stored_refs::writes_lambda;
 mod tuple_ownership;
 pub mod ew_chain_fusion;
 pub mod ew_chain_ptx;
@@ -1812,10 +1812,6 @@ pub struct CompileOptions {
     pub weights: WeightsOptions,
     /// M38a: Enable linear types ownership checking.
     pub linear_types_enabled: bool,
-    /// Whether some module of the program writes a lambda, so that no module
-    /// of it frees a list with its tensors ([`writes_lambda`]). The multi-file
-    /// build sets it from every module; a module is also asked of itself.
-    pub program_writes_lambda: bool,
     /// Facts forwarded from semantic analysis (ownership metadata, the
     /// `@csha` / `@fused_lm_ce` / `@fused_kl_ce` / `@pca` decorator configs);
     /// see [`AnalysisOptions`].
@@ -2104,7 +2100,6 @@ impl Default for CompileOptions {
             determinism: DeterminismOptions::default(),
             weights: WeightsOptions::default(),
             linear_types_enabled: false,
-            program_writes_lambda: false,
             analysis: AnalysisOptions::default(),
             zero: ZeroOptions::default(),
             muon: MuonOptions::default(),

@@ -716,6 +716,9 @@ pub struct Compiler<'a> {
     /// Where a stored tensor needs a reference of its own, built with
     /// `escape`; see [`crate::stored_refs`].
     pub(crate) stored_refs: crate::stored_refs::StoredRefs,
+    /// Functions and methods every return of which is a new tensor; see
+    /// [`crate::new_tensors`].
+    pub(crate) new_returns: std::collections::HashSet<String>,
     /// The undecorated free functions of the module being compiled, by
     /// name: the bodies source AD inlines when a `train`, `distill` or
     /// `grad` block calls one (see `WengertExtractor::set_user_fn_bodies`).
@@ -1302,6 +1305,7 @@ impl<'a> Compiler<'a> {
             registry: FunctionRegistry::new(),
             escape: crate::escape::EscapeAnalysis::disabled(),
             stored_refs: Default::default(),
+            new_returns: Default::default(),
             free_fn_bodies: HashMap::new(),
             native_step: None,
             types: TypeRegistry::new(),

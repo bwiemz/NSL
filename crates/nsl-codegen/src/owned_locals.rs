@@ -35,6 +35,7 @@ use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::dict_lifetime::collect_pattern_syms;
 use crate::error::CodegenError;
+use crate::new_tensors::{Rests, Values};
 use crate::tuple_ownership::unparen;
 
 mod tensor_lists;
@@ -119,6 +120,10 @@ struct Facts<'a> {
     returns_new_closure: &'a dyn Fn(&str) -> bool,
     /// The function is known not to keep its argument of that number.
     reads_argument: &'a dyn Fn(&str, usize) -> bool,
+    /// Whether a tensor is new, given that what it adds to the rests holds.
+    new_value: &'a dyn Fn(&Expr, &mut Rests) -> bool,
+    /// The functions every return of which is a new tensor.
+    new_returns: &'a HashSet<String>,
 }
 
 impl Facts<'_> {
@@ -237,6 +242,27 @@ struct Scan<'a, 'f> {
     lowered: bool,
     /// A `quant` or `serve` block, which this walk does not follow at all.
     opaque: bool,
+}
+
+impl<'a, 'f> Scan<'a, 'f> {
+    fn of(body: &[Stmt], facts: &'a Facts<'f>) -> Self {
+        let mut scan = Scan {
+            facts,
+            bindings: Vec::new(),
+            escaped: HashSet::new(),
+            captured: HashSet::new(),
+            iterated: HashSet::new(),
+            bound: HashSet::new(),
+            named_callees: HashSet::new(),
+            capturing: 0,
+            lowered: false,
+            opaque: false,
+        };
+        for stmt in body {
+            scan.visit_stmt(stmt);
+        }
+        scan
+    }
 }
 
 impl Scan<'_, '_> {
@@ -522,21 +548,7 @@ impl Visitor for Scan<'_, '_> {
 
 /// `release_tensors`: whether a list may be freed with its tensors here.
 fn plan(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts, release_tensors: bool) -> Plan {
-    let mut scan = Scan {
-        facts,
-        bindings: Vec::new(),
-        escaped: HashSet::new(),
-        captured: HashSet::new(),
-        iterated: HashSet::new(),
-        bound: HashSet::new(),
-        named_callees: HashSet::new(),
-        capturing: 0,
-        lowered: false,
-        opaque: false,
-    };
-    for stmt in body {
-        scan.visit_stmt(stmt);
-    }
+    let scan = Scan::of(body, facts);
     // A local or parameter called `print`, or after a struct, is not the thing
     // of that name.
     let shadowed = |sym: &Symbol| scan.bound.contains(sym) || params.contains(sym);
@@ -627,22 +639,12 @@ impl Compiler<'_> {
         state: &mut FuncState,
         body: &[Stmt],
     ) {
-        let plan = {
-            let facts = Facts {
-                node_type: &|id| self.node_type(id).clone(),
-                name: &|sym| self.resolve_sym(sym).to_string(),
-                is_user_function: &|name| self.registry.functions.contains_key(name),
-                returns_new_closure: &|name| self.registry.new_closure_fns.contains(name),
-                reads_argument: &|name, i| self.escape.param_is_captive(name, i),
-            };
-            // Under linear types a use gives a reference up, a dtype method's
-            // values are bits, and a lambda can leave a reference count short
-            // of what holds the tensor.
-            let release_tensors = !self.features.linear_types_enabled
-                && !state.flags.in_dtype_method
-                && !self.stored_refs.lambdas;
-            plan(body, &state.param_symbols, &facts, release_tensors)
-        };
+        // Under linear types a use gives a reference up, and a dtype method's
+        // values are bits.
+        let release_tensors =
+            !self.features.linear_types_enabled && !state.flags.in_dtype_method;
+        let plan =
+            self.with_facts(|facts| plan(body, &state.param_symbols, facts, release_tensors));
         state.owned.vars = plan
             .slots
             .iter()
@@ -655,6 +657,48 @@ impl Compiler<'_> {
             .collect();
         state.owned.plan = plan;
         self.open_tuple_slots(builder, state, body);
+    }
+
+    fn with_values<R>(&self, ask: impl FnOnce(&Values) -> R) -> R {
+        ask(&Values {
+            node_type: Some(&|id| self.node_type(id).clone()),
+            name: &|sym| self.resolve_sym(sym).to_string(),
+            is_function: &|name| self.registry.functions.contains_key(name),
+        })
+    }
+
+    fn with_facts<R>(&self, ask: impl FnOnce(&Facts) -> R) -> R {
+        ask(&Facts {
+            node_type: &|id| self.node_type(id).clone(),
+            name: &|sym| self.resolve_sym(sym).to_string(),
+            is_user_function: &|name| self.registry.functions.contains_key(name),
+            returns_new_closure: &|name| self.registry.new_closure_fns.contains(name),
+            reads_argument: &|name, i| self.escape.param_is_captive(name, i),
+            new_value: &|expr, rests| self.with_values(|values| values.is_new(expr, rests)),
+            new_returns: &self.new_returns,
+        })
+    }
+
+    /// The functions that must return new tensors for every `return` of `def`
+    /// to, or `None` when one does not whatever they do.
+    pub(crate) fn new_return_needs(&self, def: &nsl_ast::decl::FnDef) -> Option<Vec<String>> {
+        self.with_facts(|facts| {
+            // A `train`, `grad` or `quant` block frees and rewrites in ways the
+            // walk does not follow.
+            let scan = Scan::of(&def.body.stmts, facts);
+            if scan.lowered || scan.opaque {
+                return None;
+            }
+            tensor_lists::returns(def, facts)
+        })
+    }
+
+    /// Whether the value of `expr` is a tensor the statement made and alone
+    /// holds.
+    pub(crate) fn is_new_tensor(&self, expr: &Expr) -> bool {
+        let mut rests = Rests::default();
+        self.with_values(|values| values.is_new(expr, &mut rests))
+            && rests.functions.iter().all(|f| self.new_returns.contains(f))
     }
 
     /// After a statement: if it writes a slot, free what the slot held and

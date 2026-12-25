@@ -273,14 +273,6 @@ fn run_build_shared_multi(
 
     let mut obj_files: Vec<PathBuf> = Vec::new();
 
-    // A lambda of one module can lend to any other.
-    let mut options = options.clone();
-    options.program_writes_lambda = graph
-        .dep_order
-        .iter()
-        .any(|path| nsl_codegen::writes_lambda(&graph.modules[path].ast.stmts));
-    let options = &options;
-
     // The entry's `@adapter` decorators go with the modules it imports (see
     // `options_for_imported_module`).
     let entry_data = &graph.modules[&graph.entry];

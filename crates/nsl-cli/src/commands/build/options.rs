@@ -389,7 +389,6 @@ pub(crate) fn dispatch(args: crate::args::BuildArgs) {
                     threshold_given: dead_weight_threshold.is_some(),
                 },
                 linear_types_enabled: linear_types,
-                program_writes_lambda: false,
                 // Semantic-analysis facts: all empty here. The loader fills
                 // `ownership_info`; the five build-path entry points
                 // (run_build_shared_single, run_build_shared_multi,

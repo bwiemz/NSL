@@ -1119,6 +1119,233 @@ tensor([[17.515352, 17.515352, 17.515352], [17.515352, 17.515352, 17.515352], [1
     }
 }
 
+/// A function may hand back a tensor it was lent, and what binds the result
+/// then gives up a reference it never took. A list holding that tensor must
+/// not give up its own: it may be the one that keeps the tensor alive.
+#[test]
+fn a_tensor_a_function_may_hand_back_keeps_the_list() {
+    let expected = r#"tensor([3.0, 3.0])
+tensor([3.0, 3.0])
+1
+tensor([3.0, 3.0])
+tensor([3.0, 3.0])
+1
+720
+tensor([3.0, 3.0])"#;
+    let outer = r#"
+fn outer() -> float:
+    let t = ones([2]) * 3.0
+    let ps = [t]
+    print(run(ps[0]))
+    print(run(ps[0]))
+    print(churn())
+    print(ps[0])
+    return 1.0
+
+let q = outer()
+"#;
+    // the parameter on one arm of an `if`, lent a name the list holds
+    prints_after_churn(
+        &format!(
+            r#"fn lend(p, c: bool) -> Tensor:
+    return p if c else p * 2.0
+
+fn run(t: Tensor) -> float:
+    let ys: List<Tensor> = []
+    ys.append(t)
+    let y = lend(t, true)
+    print(y)
+    print(ys[0])
+    return 1.0
+{outer}"#
+        ),
+        expected,
+    );
+    // a parameter bound to a name in brackets, which releases it
+    prints_after_churn(
+        &format!(
+            r#"fn lend(p: Tensor) -> float:
+    let y = (p)
+    print(y)
+    return 1.0
+
+fn run(t: Tensor) -> float:
+    let ys: List<Tensor> = []
+    ys.append(t)
+    let q = lend(t)
+    print(ys[0])
+    return q
+{outer}"#
+        ),
+        expected,
+    );
+}
+
+/// `contiguous` and `to` may return the tensor itself, so whatever releases
+/// the result once too often releases the tensor the list holds.
+#[test]
+fn a_method_that_may_return_its_receiver_keeps_the_list() {
+    for same in ["contiguous(a)", "a.contiguous()", "a.to(f32)"] {
+        prints_after_churn(
+            &format!(
+                r#"fn eat(p: Tensor) -> float:
+    let y = (p)
+    print(y)
+    return 1.0
+
+fn run() -> float:
+    let a = ones([2]) * 3.0
+    let xs: List<Tensor> = []
+    xs.append(a)
+    let y = {same}
+    let q = eat(y)
+    print(churn())
+    print(xs[0])
+    return 1.0
+
+print(run())
+"#
+            ),
+            r#"tensor([3.0, 3.0])
+720
+tensor([3.0, 3.0])
+1"#,
+        );
+    }
+}
+
+/// An element that another list takes is read through that list, which may
+/// outlive this one, and by whatever that list is handed to.
+#[test]
+fn an_element_another_list_takes_outlives_the_list() {
+    prints_after_churn(
+        r#"fn collect(out: List<Tensor>) -> float:
+    let xs = [ones([2]) * 3.0]
+    out.append(xs[0])
+    for v in xs:
+        out.append(v)
+    return 1.0
+
+fn keep() -> float:
+    let xs = [ones([2]) * 4.0]
+    let ys = [ones([2])]
+    ys[0] = xs[0]
+    xs = [ones([2]) * 7.0]
+    print(churn())
+    print(ys[0])
+    return 1.0
+
+fn run() -> float:
+    let out: List<Tensor> = []
+    let q = collect(out)
+    print(churn())
+    print(out[0])
+    print(out[1])
+    return keep()
+
+print(run())
+"#,
+        r#"720
+tensor([3.0, 3.0])
+tensor([3.0, 3.0])
+720
+tensor([4.0, 4.0])
+1"#,
+    );
+}
+
+/// An imported function is not the builtin of its name.
+#[test]
+fn an_imported_function_named_like_a_builtin_keeps_the_list() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("lib.nsl"),
+        r#"fn relu(p, c: bool) -> Tensor:
+    return p if c else p * 2.0
+"#,
+    )
+    .unwrap();
+    let source = format!(
+        r#"from lib import relu
+
+{CHURN}fn run(t: Tensor) -> float:
+    let zs: List<Tensor> = []
+    zs.append(t)
+    zs.append(relu(t, true))
+    let y = relu(t, true)
+    print(y)
+    print(zs[0])
+    return 1.0
+
+fn outer() -> float:
+    let t = ones([2]) * 3.0
+    let ps = [t]
+    print(run(ps[0]))
+    print(run(ps[0]))
+    print(churn())
+    print(ps[0])
+    return 1.0
+
+let q = outer()
+"#
+    );
+    let out = nsl(dir.path(), &source, &["run"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{:?}\n{stdout}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        stdout.trim_end(),
+        r#"tensor([3.0, 3.0])
+tensor([3.0, 3.0])
+1
+tensor([3.0, 3.0])
+tensor([3.0, 3.0])
+1
+720
+tensor([3.0, 3.0])"#
+    );
+}
+
+/// `break`, `continue` and `return` release what they leave behind.
+#[test]
+#[cfg(target_os = "linux")]
+fn memory_is_flat_when_a_block_with_a_list_is_left_early() {
+    runs_in_150_mb_with(
+        &[],
+        r#"fn left(i: int) -> float:
+    let total = 0.0
+    for j in range(3):
+        let a = ones([262144]) * 2.0
+        let xs = [a]
+        if j == 0:
+            continue
+        if j == 1:
+            break
+        total = total + xs[0].sum().item()
+    return total
+
+fn returned(i: int) -> float:
+    for j in range(3):
+        let a = ones([262144]) * 2.0
+        let xs = [a, a]
+        for v in xs:
+            if j == 1:
+                return v.sum().item()
+    return 0.0
+
+let total = 0.0
+for i in range(200):
+    total = total + left(i) + returned(i)
+print(total)
+print("done")
+"#,
+    );
+}
+
 /// Build `source` and run it with 150 MB of address space. One thread and one
 /// allocator arena keep the baseline far below that on any machine.
 #[cfg(target_os = "linux")]
@@ -1350,7 +1577,7 @@ print("done")
 
 /// What an untyped lambda returns carries no reference. A local bound to it
 /// releases one all the same, which a list that never released its own made up
-/// for: with such a call anywhere, no list is freed with its tensors.
+/// for: a list holding a tensor that may have been lent is not released.
 #[test]
 fn a_local_holding_what_a_lambda_lent_keeps_the_list() {
     // return another name after the local
@@ -1504,8 +1731,8 @@ tensor([3.0, 3.0])
     );
 }
 
-/// A module cannot see the lambdas of the others, so the whole program is
-/// asked: one that imports the lender, and one a lambda is passed to.
+/// A module cannot see the lambdas of the others: one that imports the
+/// lender, and one a lambda is passed to.
 #[test]
 fn a_lambda_in_another_module_keeps_the_list() {
     let lender = r#"fn lend(v: Tensor) -> Tensor:
