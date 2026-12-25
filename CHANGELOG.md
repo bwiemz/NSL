@@ -2238,6 +2238,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Codebase audit (2026-12-25): function values. -->
+- **A closure that captures a variable no longer crashes when it leaves the name it was bound to.**
+  - Copying it, passing it to a function, storing it in a list, dict, tuple or struct field, returning it, or capturing it in another closure segfaulted or died with no output. Every function value is now called the same way.
+  - A closure holds a reference to each tensor it captured, so rebinding the original name no longer leaves it reading freed memory. A closure that never leaves the name or call it was made for is freed with what it captured. A tensor returned by a lambda belongs to the caller, which fixes a use-after-free with `|x| x`.
+  - Using a string or list method, or an enum variant that carries values, as a function value is now a compile error instead of a crash.
 <!-- Silent wrong results (2026-12-24): tensors as numbers, missing gradients, unclipped weights. -->
 - **`grad_clip` now clips `Linear` weights, and a tensor used as a number gives its value. Training runs that use `grad_clip` under tape AD will have different loss curves.**
   - `int(t)`, `float(t)` and `bool(t)` returned the tensor's memory address, and `if t:`, `while`, `and`, `or`, `not` and `assert` on a tensor were always true. They now read the one element of a one-element tensor; any other size stops with a message. `if self.cache:` on a field still `none` is false, and `== none` / `!= none` work on tensors.

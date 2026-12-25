@@ -210,6 +210,16 @@ impl Compiler<'_> {
             })
             .collect();
 
+        self.registry.new_closure_fns = stmts
+            .iter()
+            .filter_map(|s| match &s.kind {
+                StmtKind::FnDef(def) if crate::closure::returns_new_closures(&def.body) => {
+                    Some(self.resolve_sym(def.name).to_string())
+                }
+                _ => None,
+            })
+            .collect();
+
         let fn_defs: Vec<_> = stmts
             .iter()
             .filter_map(|s| match &s.kind {
@@ -277,84 +287,6 @@ impl Compiler<'_> {
                 self.compile_lambda_body(&lambda)?;
             }
         }
-        Ok(())
-    }
-
-    fn compile_lambda_body(&mut self, lambda: &PendingLambda) -> Result<(), CodegenError> {
-        let mut ctx = Context::for_function(Function::with_name_signature(
-            UserFuncName::user(0, self.next_func_index()),
-            lambda.sig.clone(),
-        ));
-        let mut fn_builder_ctx = FunctionBuilderContext::new();
-
-        {
-            let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fn_builder_ctx);
-            let mut state = FuncState::new();
-
-            let entry = builder.create_block();
-            builder.append_block_params_for_function_params(entry);
-            builder.switch_to_block(entry);
-            builder.seal_block(entry);
-            state.current_block = Some(entry);
-
-            // Bind normal parameters
-            for (i, (sym, cl_type)) in lambda.params.iter().enumerate() {
-                let param_val = builder.block_params(entry)[i];
-                let var = builder.declare_var(*cl_type);
-                builder.def_var(var, param_val);
-                state.variables.insert(*sym, (var, *cl_type));
-            }
-
-            // Bind captured variables (come after normal params in the
-            // signature). They arrive as raw I64 slots — the closure call
-            // site loads every 8-byte capture slot as I64 without knowing
-            // its type — so the real type is restored here, mirroring the
-            // normalization at closure construction (compile_lambda).
-            let capture_offset = lambda.params.len();
-            for (i, (sym, cl_type)) in lambda.captures.iter().enumerate() {
-                let param_val = builder.block_params(entry)[capture_offset + i];
-                let bound = if *cl_type == cl_types::F64 {
-                    builder
-                        .ins()
-                        .bitcast(cl_types::F64, MemFlagsData::new(), param_val)
-                } else if *cl_type == cl_types::F32 {
-                    let bits32 = builder.ins().ireduce(cl_types::I32, param_val);
-                    builder.ins().bitcast(cl_types::F32, MemFlagsData::new(), bits32)
-                } else if cl_type.is_int() && *cl_type != cl_types::I64 {
-                    builder.ins().ireduce(*cl_type, param_val)
-                } else {
-                    param_val
-                };
-                let var = builder.declare_var(*cl_type);
-                builder.def_var(var, bound);
-                state.variables.insert(*sym, (var, *cl_type));
-            }
-
-            // Seed closure metadata for captured closures (see
-            // PendingLambda::capture_closure_info) — the fresh FuncState
-            // otherwise compiles calls to them as bare-pointer calls.
-            for &(sym, count) in &lambda.capture_closure_info {
-                state.set_closure_info(sym, Some(count));
-            }
-
-            // Compile body expression
-            let result = self.compile_expr(&mut builder, &mut state, &lambda.body)?;
-            let current = state.current_block.unwrap_or(entry);
-            if !crate::types::is_block_filled(&builder, current) {
-                let want = lambda.sig.returns[0].value_type;
-                let result = self.coerce(&mut builder, result, want);
-                builder.ins().return_(&[result]);
-            }
-            builder.finalize(self.module.target_config());
-        }
-
-        self.record_ir(format_args!("lambda '{}'", lambda.name), &ctx.func);
-
-        self.module
-            .define_function(lambda.func_id, &mut ctx)
-            .map_err(|e| {
-                CodegenError::new(format!("failed to define lambda '{}': {e}", lambda.name))
-            })?;
         Ok(())
     }
 
