@@ -555,6 +555,10 @@ impl Compiler<'_> {
         op: UnaryOp,
         operand: &Expr,
     ) -> Result<Value, CodegenError> {
+        if let UnaryOp::Not = op {
+            let holds = self.compile_condition(builder, state, operand)?;
+            return Ok(builder.ins().icmp_imm_s(IntCC::Equal, holds, 0));
+        }
         let val = self.compile_expr(builder, state, operand)?;
         let ty = self.node_type(operand.id).clone();
         match op {
@@ -567,10 +571,7 @@ impl Compiler<'_> {
                 Ok(builder.ins().fneg(val))
             }
             UnaryOp::Neg => Ok(builder.ins().ineg(val)),
-            UnaryOp::Not => {
-                let holds = self.truth(builder, val, &ty)?;
-                Ok(builder.ins().icmp_imm_s(IntCC::Equal, holds, 0))
-            }
+            UnaryOp::Not => unreachable!("handled above"),
         }
     }
 
@@ -738,7 +739,10 @@ impl Compiler<'_> {
             && let ExprKind::Ident(sym) = &callee.kind
         {
             let name = self.resolve_sym(*sym);
-            return self.registry.functions.contains_key(name);
+            // `m(x)` on a model instance is a call of its compiled `forward`.
+            return self.registry.functions.contains_key(name)
+                || (matches!(self.node_type(callee.id), Type::Model { .. })
+                    && self.node_type(expr.id).is_tensor());
         }
         false
     }

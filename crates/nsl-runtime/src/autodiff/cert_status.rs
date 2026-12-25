@@ -251,6 +251,19 @@ pub fn tape_cert_status(op: &TapeOp) -> TapeCertStatus {
         TapeOp::RotateHalf { .. } => {
             Certified(&["rotate_half", "rotate_half_vgrad", "rotate_half_vin"])
         }
+        TapeOp::Cumsum { .. } => Certified(&[
+            "cumsum_dim0",
+            "cumsum_dim1",
+            "cumsum_mid",
+            "cumsum_dim1_vgrad",
+            "cumsum_dim1_vin",
+        ]),
+        TapeOp::Where { .. } => Certified(&[
+            "where_select",
+            "where_scalar_branch",
+            "where_select_vgrad",
+            "where_select_vin",
+        ]),
         TapeOp::BiasAdd { .. } => {
             Certified(&["bias_add", "bias_add_3d", "bias_add_vgrad", "bias_add_vin"])
         }
@@ -539,6 +552,19 @@ fn tape_cert_samples() -> Vec<TapeOp> {
             input_shape: s(),
         },
         TapeOp::RotateHalf { a: 0, out: 0 },
+        TapeOp::Cumsum {
+            a: 0,
+            out: 0,
+            dim: 0,
+        },
+        TapeOp::Where {
+            a: 0,
+            b: 0,
+            out: 0,
+            saved_cond: 0,
+            a_shape: s(),
+            b_shape: s(),
+        },
         TapeOp::BiasAdd {
             tensor: 0,
             bias: 0,
