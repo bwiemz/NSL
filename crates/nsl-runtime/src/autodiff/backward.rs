@@ -1509,9 +1509,15 @@ fn index_write_backward(g: i64, region: &[(i64, i64)], keep: f64) -> i64 {
     }
     let t = NslTensor::from_ptr_ref(grad_a);
     let shape: Vec<i64> = (0..t.ndim as usize).map(|i| unsafe { *t.shape.add(i) }).collect();
-    for off in region_offsets(&shape, region) {
-        let v = t.read_scalar_as_f64(off);
-        t.write_scalar_from_f64(off, if keep == 0.0 { 0.0 } else { v * keep });
+    let whole = region.iter().zip(&shape).all(|(&(start, end), &len)| start == 0 && end == len);
+    if keep == 0.0 && whole {
+        // Every element overwritten, as by `copy_data`: cleared in one go.
+        unsafe { std::ptr::write_bytes(t.data as *mut u8, 0, t.len as usize * t.element_size()) };
+    } else {
+        for off in region_offsets(&shape, region) {
+            let v = t.read_scalar_as_f64(off);
+            t.write_scalar_from_f64(off, if keep == 0.0 { 0.0 } else { v * keep });
+        }
     }
     if device > 0 {
         let up = nsl_tensor_to_device(grad_a, device as i64);
