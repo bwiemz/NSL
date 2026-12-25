@@ -2238,6 +2238,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Codebase audit (2026-12-25): tensor casts. -->
+- **Casting a tensor to the dtype it already has no longer frees it while it is still in use.**
+  - `x.to(f32)` on an f32 tensor could show another tensor's values or stop with `invalid tensor handle`.
+  - Packing into a custom dtype from fp16 or from a transposed view now stores the correct values, and packing from an integer or fp8 tensor is refused.
+  - `stack([...])` and `tensor_cat([...])` no longer keep the tensors computed inside the brackets.
+
 <!-- Codebase audit (2026-12-25): function values. -->
 - **A closure that captures a variable no longer crashes when it leaves the name it was bound to.**
   - Copying it, passing it to a function, storing it in a list, dict, tuple or struct field, returning it, or capturing it in another closure segfaulted or died with no output. Every function value is now called the same way.
