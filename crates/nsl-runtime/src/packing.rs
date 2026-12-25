@@ -458,6 +458,9 @@ pub fn packed_batch_to_dict(batch: &PackedBatch) -> i64 {
 ///     explicit free would leak one mask + one segment tensor per step.
 ///   * `input_ids` / `labels` / `doc_starts` are left untouched —
 ///     embedding / CE lowering handle host tensors today.
+///   * A `TensorLoader` batch's `x` and `y` move when they hold floats
+///     (features, regression targets). Integer ones (token ids, class
+///     labels) stay on the host like `input_ids` / `labels`.
 ///
 /// Returns 1 when at least one tensor moved, else 0.
 #[unsafe(no_mangle)]
@@ -480,7 +483,7 @@ pub extern "C" fn nsl_packed_batch_align_device(dict_ptr: i64, param_list_ptr: i
         if std::env::var("NSL_ALIGN_DEBUG").is_ok() {
             crate::nsl_log!(INFO, "align-debug", "[align-debug] fired: first_param_device={}", NslTensor::from_ptr(first_param).device);
         }
-        for key in ["attention_mask", "segment_ids", "position_ids"] {
+        for key in ["attention_mask", "segment_ids", "position_ids", "x", "y"] {
             let k = nsl_str_from_rust(key);
             // Probe with `contains` first: `nsl_dict_get_str` prints a
             // loud "key not found" diagnostic for missing keys, and a
@@ -491,7 +494,18 @@ pub extern "C" fn nsl_packed_batch_align_device(dict_ptr: i64, param_list_ptr: i
                     let t = NslTensor::from_ptr(old_ptr);
                     crate::nsl_log!(INFO, "align-debug", "[align-debug] {key}: device={} dtype={}", t.device, t.dtype);
                 }
-                if old_ptr != 0 && NslTensor::from_ptr(old_ptr).device == 0 {
+                // An f64 `x` is refused by the upload with a message that
+                // says to convert it.
+                let stays_on_host = old_ptr != 0
+                    && matches!(key, "x" | "y")
+                    && !matches!(
+                        NslTensor::from_ptr(old_ptr).dtype,
+                        crate::tensor::DTYPE_F64
+                            | crate::tensor::DTYPE_F32
+                            | crate::tensor::DTYPE_BF16
+                            | crate::tensor::DTYPE_FP16
+                    );
+                if old_ptr != 0 && !stays_on_host && NslTensor::from_ptr(old_ptr).device == 0 {
                     let gpu_ptr = crate::tensor::nsl_tensor_to_device(old_ptr, 1);
                     if gpu_ptr != 0 && gpu_ptr != old_ptr {
                         nsl_dict_set_str(dict_ptr, k, gpu_ptr);

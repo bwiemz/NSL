@@ -255,6 +255,8 @@ pub mod rng_state;
 pub mod data_source;
 pub mod packing;
 pub mod dataloader;
+mod row_loader;
+pub mod format_value;
 pub mod weight_provider;
 pub mod weights_file;
 pub mod paged_kv;

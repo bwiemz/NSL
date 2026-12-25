@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rand::RngExt;
 use rand::SeedableRng;
@@ -68,11 +69,24 @@ thread_local! {
     static RNG: RefCell<ChaCha12Rng> = RefCell::new(ChaCha12Rng::seed_from_u64(0));
 }
 
+/// The seed of the last `manual_seed` (or `--seed`) call, for a consumer
+/// that keys its own generator on it rather than drawing from `RNG` (the
+/// TensorLoader's shuffle).
+static LAST_SEED: AtomicU64 = AtomicU64::new(0);
+static SEEDED: AtomicBool = AtomicBool::new(false);
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_manual_seed(seed: i64) {
+    LAST_SEED.store(seed as u64, Ordering::SeqCst);
+    SEEDED.store(true, Ordering::SeqCst);
     RNG.with(|r| {
         *r.borrow_mut() = ChaCha12Rng::seed_from_u64(seed as u64);
     });
+}
+
+/// The seed the program last set, if it set one.
+pub(crate) fn last_seed() -> Option<u64> {
+    SEEDED.load(Ordering::SeqCst).then(|| LAST_SEED.load(Ordering::SeqCst))
 }
 
 /// Generate a uniform random f64 in [0, 1) using the thread-local seeded RNG.

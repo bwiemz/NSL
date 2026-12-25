@@ -25,6 +25,11 @@ impl IndentTracker {
         self.bracket_depth = self.bracket_depth.saturating_sub(1);
     }
 
+    /// Bracket nesting depth.
+    pub fn depth(&self) -> u32 {
+        self.bracket_depth
+    }
+
     pub fn in_brackets(&self) -> bool {
         self.bracket_depth > 0
     }

@@ -1463,6 +1463,7 @@ name = "nsl-semantic"
 version = "0.10.0"
 dependencies = [
  "criterion",
+ "nsl-abi",
  "nsl-ast",
  "nsl-errors",
  "nsl-lexer",

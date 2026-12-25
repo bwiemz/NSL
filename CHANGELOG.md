@@ -8,6 +8,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+<!-- Tensor mini-batches, CSV matrices, format specs, checked imports (2026-12-25). -->
+- **An ordinary tabular training script can be written: CSV in, `TensorLoader` mini-batches, `{loss:.4f}` out.**
+  - `load_csv_tensor(path, has_header=)` reads a numeric CSV as an f32 `[rows, columns]` tensor. A field that is not a number, a ragged row, or a first line that may be either a header or data is an error.
+  - `TensorLoader(x, y, batch_size=, shuffle=, drop_last=, seed=)` batches `x` and `y` along dim 0 as `batch.x` and `batch.y`, with any label shape and dtype. The loader makes no copy of an unshuffled batch (it is a view of the data) and one of a shuffled batch; as for any dict entry, each `batch.x` read in the program then copies it. `len(loader)` is the batches per epoch. The token `DataLoader` is unchanged.
+  - A train block with more than one loader in scope is refused when one of them is a `TensorLoader`, unless its `data:` section says which one it trains on.
+  - f-strings take Python's format specs (`[[fill]align][sign][0][width][,][.precision][f F e E g G d % s]`), on numbers, strings, bools and one-element tensors.
+  - `print` of a tensor with more than 1000 elements shows the head and tail of each long dimension, as NumPy does. f32, bf16 and f16 elements print with f32 digits (`0.1`, not `0.10000000149011612`). `NSL_PRINT_THRESHOLD=` moves the limit.
+  - Importing a name a module does not define is a compile error that names it, in `nsl build`/`run` and `nsl check`.
+  - `Linear`, `Conv1d`, `Conv2d`, `LayerNorm`, `BatchNorm`, `Dropout`, `Embedding` and `MultiheadAttention` are no longer declared as builtins nothing implemented. Using one without defining or importing it is `undefined variable`, with a note saying which stdlib module has it, or that NSL has none.
+  - Each `for` over a `TensorLoader` starts at its first batch and keeps its own place and order, so loops nest, and a validation or logging loop in a callback or after the train block does not move the train block's epoch.
+  - A data loader handle stored in a list, tuple or dict, printed, indexed, passed to a function, or made inside a train callback is refused at compile time (it crashed, or printed garbage).
+
 <!-- Codebase audit (2026-12-22): the native link step. -->
 - **`nsl build` is 2-7x faster and its programs are 20-30x smaller on Linux.**
   - Why: nearly all of `nsl build`'s time is the link. It copied the whole runtime archive, debug info included, into every program.
@@ -2238,6 +2250,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Loops over data loaders, and loops in train callbacks (2026-12-25). -->
+- **Loops over a `DataLoader` no longer run for ever, or zero times.**
+  - A `for` over a `DataLoader` inside another over the same one, or inside `on_step` over the loader being trained on, ran for ever or crashed. It is now an error that says so: a token loader has one stream.
+  - A `for` over a `DataLoader` after its train block ran zero times; it now starts from the first batch.
+- A loop inside `on_step` (with `break`, or over a loader) freed the step's loss twice: `invalid tensor handle`.
+- `let v = d.x` on a dict, inside a loop, kept one copy of the entry per iteration.
 <!-- Daily audit (2026-12-25): the checked shape of a reduction. -->
 - **`sum`, `mean`, `reduce_max` and `gather` no longer have the checked shape of their input.**
   - `b * sum(w)` was refused as a shape mismatch between `b` and `w`, and a reduced axis was still checked at its old size: `sum(w, 1, false) + v` was refused for the right `v` and accepted for a wrong one, which then stopped at run time.
