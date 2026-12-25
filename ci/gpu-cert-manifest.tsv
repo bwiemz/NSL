@@ -451,6 +451,7 @@ crates/nsl-runtime/src/tensor_parallel/collective.rs	a_real_one_rank_communicato
 crates/nsl-runtime/src/tensor_parallel/collective.rs	nccl_device_collectives_actually_execute_on_this_gpu	gpu	requires CUDA GPU + a real libnccl (--features nccl)
 crates/nsl-runtime/src/tensor_parallel/collective.rs	unmapped_dtypes_are_refused_before_reaching_nccl	gpu	requires CUDA GPU + a real libnccl (--features nccl)
 crates/nsl-runtime/src/tensor_parallel/collective.rs	the_trait_methods_short_circuit_at_ws1_without_entering_nccl	gpu	requires CUDA GPU + a real libnccl (--features nccl)
+crates/nsl-runtime/src/vmath.rs	exp_and_tanh_over_all_of_f32	diagnostic	diagnostic: exhaustive sweep of all 2^32 f32 inputs, minutes of CPU; run by hand after changing exp_f32 or tanh_f32
 crates/nsl-runtime/tests/accum_fresh_gpu.rs	a_fresh_buffer_s_first_weight_gradient_overwrites_and_the_next_adds	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/accum_fresh_gpu.rs	an_adding_writer_and_the_read_see_zeros	gpu	requires CUDA GPU
 crates/nsl-runtime/tests/accum_fresh_gpu.rs	the_keep_step_is_the_zeroing_step_but_for_the_accumulators	gpu	requires CUDA GPU

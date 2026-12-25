@@ -6,8 +6,10 @@ use std::ops::Range;
 
 use smallvec::{smallvec, SmallVec};
 
+use crate::elementwise::{self, Kernel, CHEAP, HALF};
 use crate::memory::{checked_alloc, checked_alloc_zeroed};
 use crate::par::Shared;
+use crate::vmath;
 use crate::tensor::{
     bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits, NslTensor, DTYPE_BF16,
     DTYPE_FP16,
@@ -21,7 +23,7 @@ use crate::tensor::{
 /// element, recomputed the trailing-dim products twice per dim (once for the
 /// `/`, once for the `%`) — O(len · ndim²) with a division in it, on a path
 /// whose whole point at small shapes is the fixed cost.
-struct BroadcastPlan {
+pub(crate) struct BroadcastPlan {
     out_shape: SmallVec<[i64; 4]>,
     a_strides: SmallVec<[usize; 4]>,
     b_strides: SmallVec<[usize; 4]>,
@@ -35,7 +37,16 @@ impl BroadcastPlan {
     /// Right-align both shapes (NumPy rules) and derive the output. Aborts
     /// with the established message on a dim that neither matches nor is 1;
     /// `what` is the path's suffix in it (`""`, `" f16"`).
-    fn new(a: &NslTensor, b: &NslTensor, what: &str) -> Self {
+    pub(crate) fn new(a: &NslTensor, b: &NslTensor, what: &str) -> Self {
+        // The common case needs no padding or merging.
+        if a.shape_eq(b) {
+            let out_shape: SmallVec<[i64; 4]> = (0..a.ndim as usize).map(|i| unsafe { *a.shape.add(i) }).collect();
+            let out_len = out_shape.iter().product::<i64>() as usize;
+            let strides = Self::operand_strides(&out_shape);
+            let (a_strides, b_strides) = (strides.clone(), strides);
+            return BroadcastPlan { out_shape, a_strides, b_strides, out_len, same_shape: true };
+        }
+
         let a_ndim = a.ndim as usize;
         let b_ndim = b.ndim as usize;
         let out_ndim = a_ndim.max(b_ndim);
@@ -67,23 +78,24 @@ impl BroadcastPlan {
         }
         let out_len = out_shape.iter().product::<i64>() as usize;
 
-        // Contiguous operand strides, zeroed where the operand broadcasts.
-        let operand_strides = |shape: &[i64]| -> SmallVec<[usize; 4]> {
-            let mut strides: SmallVec<[usize; 4]> = smallvec![0; out_ndim];
-            let mut s = 1usize;
-            for i in (0..out_ndim).rev() {
-                if shape[i] > 1 {
-                    strides[i] = s;
-                }
-                s *= shape[i] as usize;
-            }
-            strides
-        };
-        let a_strides = operand_strides(&a_shape);
-        let b_strides = operand_strides(&b_shape);
-        let same_shape = a_ndim == out_ndim && b_ndim == out_ndim && a_shape == out_shape && b_shape == out_shape;
+        let a_strides = Self::operand_strides(&a_shape);
+        let b_strides = Self::operand_strides(&b_shape);
 
-        BroadcastPlan { out_shape, a_strides, b_strides, out_len, same_shape }
+        BroadcastPlan { out_shape, a_strides, b_strides, out_len, same_shape: false }
+    }
+
+    /// Contiguous strides of an operand whose shape, padded to the output's
+    /// rank, is `shape`: zero where it broadcasts.
+    fn operand_strides(shape: &[i64]) -> SmallVec<[usize; 4]> {
+        let mut strides: SmallVec<[usize; 4]> = smallvec![0; shape.len()];
+        let mut s = 1usize;
+        for i in (0..shape.len()).rev() {
+            if shape[i] > 1 {
+                strides[i] = s;
+            }
+            s *= shape[i] as usize;
+        }
+        strides
     }
 
     fn out_ndim(&self) -> usize {
@@ -108,11 +120,9 @@ impl BroadcastPlan {
     /// wraps, producing exactly the `(a_idx, b_idx)` that decomposing
     /// `out_idx` by division would.
     ///
-    /// Operands of the same shape need no odometer; a large pair is shared
-    /// among threads, each taking a range of elements in order. `visit` should
-    /// own what it uses (`move`): each thread then works on a local copy, and
-    /// the compiler can keep the pointers in registers and vectorise the loop.
-    #[inline]
+    /// The kernels walk whole runs instead ([`Runs`]); the tests hold the two
+    /// to the same indices.
+    #[cfg(test)]
     fn for_each(&self, visit: impl Fn(usize, usize, usize) + Sync + Copy) {
         if self.same_shape {
             crate::par::split(self.out_len, 1, |r| {
@@ -144,15 +154,205 @@ impl BroadcastPlan {
             }
         }
     }
+
+    /// The walk as straight runs. Dims of one element are dropped, and
+    /// neighbours that the same operands broadcast along are merged, so that
+    /// e.g. `[b, t, d] + [d]` is `b * t` runs of `d` elements.
+    fn runs(&self) -> Runs {
+        let mut dims: SmallVec<[(usize, usize, usize); 4]> = SmallVec::new();
+        for d in 0..self.out_ndim() {
+            let size = self.out_shape[d] as usize;
+            if size == 1 {
+                continue;
+            }
+            let (a, b) = (self.a_strides[d], self.b_strides[d]);
+            match dims.last_mut() {
+                // Merged, the dim steps by the inner one's strides.
+                Some(last) if (last.1 != 0) == (a != 0) && (last.2 != 0) == (b != 0) => {
+                    *last = (last.0 * size, a, b);
+                }
+                _ => dims.push((size, a, b)),
+            }
+        }
+        // Only the operands' own last dims are left innermost, with stride 1.
+        let (len, a_step, b_step) = dims.pop().unwrap_or((1, 1, 1));
+        Runs { len, a_step, b_step, outer: dims }
+    }
+
+    /// `out = op(a, b)` over contiguous operands of the planned shapes, `cost`
+    /// as in [`elementwise::split`], on several threads when it is large.
+    ///
+    /// # Safety
+    /// `a` and `b` hold the operands' elements and `out` room for `out_len`,
+    /// overlapping neither.
+    pub(crate) unsafe fn apply<T: Copy + Send>(
+        &self,
+        a: *const T,
+        b: *const T,
+        out: *mut T,
+        cost: usize,
+        op: impl Fn(T, T) -> T + Sync + Copy,
+    ) {
+        if self.same_shape {
+            // SAFETY: the caller's contract; every index is the output's.
+            return unsafe { elementwise::zip(a, b, out, self.out_len, cost, op) };
+        }
+        let runs = self.runs();
+        let (a, b, out) = (Shared(a as *mut T), Shared(b as *mut T), Shared(out));
+        elementwise::split(self.out_len, cost, &|range| {
+            let (a, b, out) = (a, b, out);
+            elementwise::widest(Broadcast { runs: &runs, range, a: a.0, b: b.0, out: out.0, op });
+        });
+    }
 }
 
-/// Elementwise binary op with NumPy-style broadcasting (f64 path).
+/// A broadcast walk as runs of consecutive output elements.
+struct Runs {
+    /// Elements in a run.
+    len: usize,
+    /// How far each operand moves from one element of a run to the next: 0 if
+    /// it broadcasts along the run, else 1.
+    a_step: usize,
+    b_step: usize,
+    /// The dims around the run, outermost first: size and the two strides.
+    outer: SmallVec<[(usize, usize, usize); 4]>,
+}
+
+impl Runs {
+    /// The pieces that make up the output elements in `range`, which may start
+    /// and end inside a run.
+    fn pieces(&self, range: Range<usize>) -> Pieces<'_> {
+        let mut coord: SmallVec<[usize; 4]> = smallvec![0; self.outer.len()];
+        let (mut a_at, mut b_at, mut offset) = (0, 0, 0);
+        if !range.is_empty() {
+            offset = range.start % self.len;
+            let mut run = range.start / self.len;
+            for d in (0..self.outer.len()).rev() {
+                let (size, a, b) = self.outer[d];
+                coord[d] = run % size;
+                run /= size;
+                a_at += coord[d] * a;
+                b_at += coord[d] * b;
+            }
+        }
+        Pieces { runs: self, coord, a_at, b_at, offset, at: range.start, end: range.end }
+    }
+}
+
+/// One stretch of a run: output `out + i` reads `a + i * a_step` and
+/// `b + i * b_step`, for `i < len`.
+#[derive(Debug, Clone, Copy)]
+struct Piece {
+    out: usize,
+    a: usize,
+    b: usize,
+    len: usize,
+}
+
+struct Pieces<'a> {
+    runs: &'a Runs,
+    /// Where the current run is along each outer dim, and where it starts in
+    /// each operand.
+    coord: SmallVec<[usize; 4]>,
+    a_at: usize,
+    b_at: usize,
+    /// Elements of the current run before the next piece.
+    offset: usize,
+    at: usize,
+    end: usize,
+}
+
+impl Iterator for Pieces<'_> {
+    type Item = Piece;
+
+    #[inline]
+    fn next(&mut self) -> Option<Piece> {
+        if self.at >= self.end {
+            return None;
+        }
+        let runs = self.runs;
+        let len = (runs.len - self.offset).min(self.end - self.at);
+        let piece = Piece {
+            out: self.at,
+            a: self.a_at + self.offset * runs.a_step,
+            b: self.b_at + self.offset * runs.b_step,
+            len,
+        };
+        self.at += len;
+        self.offset = 0;
+        for d in (0..runs.outer.len()).rev() {
+            let (size, a, b) = runs.outer[d];
+            self.coord[d] += 1;
+            self.a_at += a;
+            self.b_at += b;
+            if self.coord[d] < size {
+                break;
+            }
+            self.a_at -= a * size;
+            self.b_at -= b * size;
+            self.coord[d] = 0;
+        }
+        Some(piece)
+    }
+}
+
+/// One thread's share of a broadcast op.
+struct Broadcast<'a, T, F> {
+    runs: &'a Runs,
+    range: Range<usize>,
+    a: *const T,
+    b: *const T,
+    out: *mut T,
+    op: F,
+}
+
+impl<T: Copy, F: Fn(T, T) -> T + Copy> Kernel for Broadcast<'_, T, F> {
+    #[inline(always)]
+    fn run(self) {
+        let Broadcast { runs, range, a, b, out, op } = self;
+        let pieces = runs.pieces(range);
+        // SAFETY (all three loops): `BroadcastPlan::apply`'s contract. The
+        // plan's indices are in bounds, and each thread has its own range of
+        // the output.
+        match (runs.a_step, runs.b_step) {
+            (0, _) => {
+                for p in pieces {
+                    unsafe {
+                        let x = *a.add(p.a);
+                        elementwise::map_run(b.add(p.b), out.add(p.out), p.len, |y| op(x, y));
+                    }
+                }
+            }
+            (_, 0) => {
+                for p in pieces {
+                    unsafe {
+                        let y = *b.add(p.b);
+                        elementwise::map_run(a.add(p.a), out.add(p.out), p.len, |x| op(x, y));
+                    }
+                }
+            }
+            _ => {
+                for p in pieces {
+                    unsafe { elementwise::zip_run(a.add(p.a), b.add(p.b), out.add(p.out), p.len, op) };
+                }
+            }
+        }
+    }
+}
+
+/// Elementwise binary op with NumPy-style broadcasting: `f64_op` for f64,
+/// `f32_op` for f32, f16 and bf16.
 ///
-/// Generic over `op`, so that each operation gets its own loop. Through a
-/// function pointer the loop makes a call per element unless the optimiser
+/// Generic over the ops, so that each operation gets its own loops. Through a
+/// function pointer a loop makes a call per element unless the optimiser
 /// happens to copy it for each caller, which cost a factor of 2.7 when it
 /// stopped doing so.
-pub(crate) fn tensor_elementwise_op(a_ptr: i64, b_ptr: i64, op: impl Fn(f64, f64) -> f64 + Sync + Copy) -> i64 {
+pub(crate) fn tensor_elementwise_op(
+    a_ptr: i64,
+    b_ptr: i64,
+    f32_op: impl Fn(f32, f32) -> f32 + Sync + Copy,
+    f64_op: impl Fn(f64, f64) -> f64 + Sync + Copy,
+) -> i64 {
     let a = NslTensor::from_ptr_ref(a_ptr);
     let b = NslTensor::from_ptr_ref(b_ptr);
 
@@ -164,12 +364,10 @@ pub(crate) fn tensor_elementwise_op(a_ptr: i64, b_ptr: i64, op: impl Fn(f64, f64
         crate::fatal::mixed_dtypes("tensor_elementwise_op", a.dtype, b.dtype);
     }
     if a.dtype == DTYPE_FP16 || a.dtype == DTYPE_BF16 {
-        let op_f32 = move |x: f32, y: f32| op(x as f64, y as f64) as f32;
-        return tensor_elementwise_op_f16_impl(a_ptr, b_ptr, a.dtype, op_f32);
+        return tensor_elementwise_op_f16_impl(a_ptr, b_ptr, a.dtype, f32_op);
     }
     if a.dtype == 1 {
-        let op_f32 = move |x: f32, y: f32| op(x as f64, y as f64) as f32;
-        return tensor_elementwise_op_f32_impl(a_ptr, b_ptr, op_f32);
+        return tensor_elementwise_op_f32_impl(a_ptr, b_ptr, f32_op);
     }
     if a.dtype != 0 {
         crate::fatal::unsupported_dtype("tensor_elementwise_op", a.dtype);
@@ -178,11 +376,8 @@ pub(crate) fn tensor_elementwise_op(a_ptr: i64, b_ptr: i64, op: impl Fn(f64, f64
     let plan = BroadcastPlan::new(a, b, "");
     let (shape, strides) = plan.alloc_out_shape_strides();
     let data = checked_alloc(plan.out_len * std::mem::size_of::<f64>()) as *mut f64;
-    let (pa, pb, out) = (Shared(a.data_f64()), Shared(b.data_f64()), Shared(data));
-    // SAFETY: the plan's indices are in bounds and visit each output once.
-    plan.for_each(move |flat, a_idx, b_idx| unsafe {
-        *out.at(flat) = op(*pa.at(a_idx), *pb.at(b_idx));
-    });
+    // SAFETY: the operands are contiguous and `data` has `out_len` elements.
+    unsafe { plan.apply(a.data_f64(), b.data_f64(), data, CHEAP, f64_op) };
 
     let result = Box::new(NslTensor::new(
         data as *mut c_void,
@@ -209,11 +404,8 @@ pub(crate) fn tensor_elementwise_op_f32_impl(a_ptr: i64, b_ptr: i64, op: impl Fn
     let data = checked_alloc(plan.out_len * std::mem::size_of::<f32>()) as *mut f32;
 
     // Both operands are f32 (`tensor_elementwise_op` refuses mixed dtypes).
-    let (pa, pb, out) = (Shared(a.data_f32()), Shared(b.data_f32()), Shared(data));
-    // SAFETY: the plan's indices are in bounds and visit each output once.
-    plan.for_each(move |flat, a_idx, b_idx| unsafe {
-        *out.at(flat) = op(*pa.at(a_idx), *pb.at(b_idx));
-    });
+    // SAFETY: the operands are contiguous and `data` has `out_len` elements.
+    unsafe { plan.apply(a.data_f32(), b.data_f32(), data, CHEAP, op) };
 
     let result = Box::new(NslTensor::new(
         data as *mut c_void,
@@ -253,8 +445,6 @@ pub(crate) fn tensor_elementwise_op_f16_impl(
     let widen = move |bits: u16| -> f32 {
         if out_dtype == DTYPE_FP16 { f16_bits_to_f32(bits) } else { bf16_bits_to_f32(bits) }
     };
-    let (pa, pb, out) = (Shared(a.data as *mut u16), Shared(b.data as *mut u16), Shared(data));
-
     let narrow = move |v: f32| -> u16 {
         if out_dtype == DTYPE_FP16 {
             f32_to_f16_bits(v)
@@ -263,10 +453,12 @@ pub(crate) fn tensor_elementwise_op_f16_impl(
         }
     };
 
-    // SAFETY: the plan's indices are in bounds and visit each output once.
-    plan.for_each(move |flat, a_idx, b_idx| unsafe {
-        *out.at(flat) = narrow(op(widen(*pa.at(a_idx)), widen(*pb.at(b_idx))));
-    });
+    // SAFETY: the operands are contiguous and `data` has `out_len` elements.
+    unsafe {
+        plan.apply(a.data as *const u16, b.data as *const u16, data, HALF, move |x, y| {
+            narrow(op(widen(x), widen(y)))
+        })
+    };
 
     let result = Box::new(NslTensor::new(
         data as *mut c_void,
@@ -320,12 +512,18 @@ trait FusedScalar: Copy + Send + Sync + 'static {
 
 /// The op is chosen once per block, not once per element, so that each arm
 /// is a plain loop the compiler can vectorise.
+///
+/// Every arm computes what the unfused op computes, with the same function,
+/// so that a chain has the same bits fused or not. `$exp`, `$tanh` and
+/// `$sigmoid` are the `vmath` functions for f32 and libm for f64.
 macro_rules! fused_scalar {
-    ($t:ident, $gelu:path) => {
+    ($t:ident, $exp:path, $tanh:path, $sigmoid:path, $gelu:path) => {
         impl FusedScalar for $t {
             const ZEROS: &'static [$t] = &[0.0; FUSED_BLOCK];
 
+            #[inline(always)]
             fn apply(op: i64, acc: &mut [$t], rhs: &[$t]) {
+                #[inline(always)]
                 fn each(acc: &mut [$t], rhs: &[$t], f: impl Fn($t, $t) -> $t) {
                     for (x, &r) in acc.iter_mut().zip(rhs) {
                         *x = f(*x, r);
@@ -336,16 +534,16 @@ macro_rules! fused_scalar {
                     FUSED_OP_MUL => each(acc, rhs, |x, r| x * r),
                     FUSED_OP_SUB => each(acc, rhs, |x, r| x - r),
                     FUSED_OP_DIV => each(acc, rhs, |x, r| x / r),
-                    FUSED_OP_RELU => each(acc, rhs, |x, _| x.max(0.0)),
-                    FUSED_OP_SIGMOID => each(acc, rhs, |x, _| 1.0 / (1.0 + (-x).exp())),
-                    FUSED_OP_TANH => each(acc, rhs, |x, _| x.tanh()),
+                    FUSED_OP_RELU => each(acc, rhs, |x, _| if x > 0.0 { x } else { 0.0 }),
+                    FUSED_OP_SIGMOID => each(acc, rhs, |x, _| $sigmoid(x)),
+                    FUSED_OP_TANH => each(acc, rhs, |x, _| $tanh(x)),
                     FUSED_OP_NEG => each(acc, rhs, |x, _| -x),
-                    FUSED_OP_EXP => each(acc, rhs, |x, _| x.exp()),
+                    FUSED_OP_EXP => each(acc, rhs, |x, _| $exp(x)),
                     FUSED_OP_LOG => each(acc, rhs, |x, _| x.ln()),
                     FUSED_OP_SQRT => each(acc, rhs, |x, _| x.sqrt()),
                     FUSED_OP_ABS => each(acc, rhs, |x, _| x.abs()),
                     FUSED_OP_GELU => each(acc, rhs, |x, _| $gelu(x)),
-                    FUSED_OP_SILU => each(acc, rhs, |x, _| x * (1.0 / (1.0 + (-x).exp()))),
+                    FUSED_OP_SILU => each(acc, rhs, |x, _| x * $sigmoid(x)),
                     _ => {}
                 }
             }
@@ -353,20 +551,64 @@ macro_rules! fused_scalar {
     };
 }
 
-fused_scalar!(f32, crate::tensor::activation::gelu_f32);
-fused_scalar!(f64, crate::tensor::activation::gelu_f64);
+fused_scalar!(f32, vmath::exp_f32, vmath::tanh_f32, vmath::sigmoid_f32, crate::tensor::activation::gelu_f32);
+fused_scalar!(f64, f64::exp, f64::tanh, sigmoid_f64, crate::tensor::activation::gelu_f64);
 
-/// Rough cost of a chain, in ns per element.
-fn fused_chain_ns(ops: &[i64]) -> usize {
-    let libm = [FUSED_OP_SIGMOID, FUSED_OP_TANH, FUSED_OP_EXP, FUSED_OP_LOG, FUSED_OP_GELU, FUSED_OP_SILU];
-    ops.iter().map(|op| if libm.contains(op) { 10 } else { 1 }).sum::<usize>().max(1)
+#[inline(always)]
+fn sigmoid_f64(x: f64) -> f64 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// Rough cost of a chain over f32 or f64 elements, in ns per element.
+fn fused_chain_ns<T: FusedScalar>(ops: &[i64]) -> usize {
+    let transcendental =
+        [FUSED_OP_SIGMOID, FUSED_OP_TANH, FUSED_OP_EXP, FUSED_OP_GELU, FUSED_OP_SILU];
+    // f32 runs them as vector loops, f64 as libm calls.
+    let cost = if std::mem::size_of::<T>() == 4 { 1 } else { 10 };
+    ops.iter()
+        .map(|op| match *op {
+            FUSED_OP_LOG => 10,
+            op if transcendental.contains(&op) => cost,
+            _ => 1,
+        })
+        .sum::<usize>()
+        .max(1)
 }
 
 /// Runs `ops` over a block that holds the left operand of the first op.
 /// `rhs` is that op's right operand; later ops see zeros.
+#[inline(always)]
 fn run_fused_chain<T: FusedScalar>(acc: &mut [T], mut rhs: Option<&[T]>, ops: &[i64]) {
     for &op in ops {
         T::apply(op, acc, rhs.take().unwrap_or(T::ZEROS));
+    }
+}
+
+/// One thread's blocks of a fused chain.
+struct FusedBlocks<'a, T> {
+    a: Shared<T>,
+    b: Option<Shared<T>>,
+    out: Shared<T>,
+    range: std::ops::Range<usize>,
+    ops: &'a [i64],
+}
+
+impl<T: FusedScalar> vmath::Vectorised for FusedBlocks<'_, T> {
+    /// `fused_buffer`'s caller vouches for the operands, and `out`'s blocks
+    /// in `range` belong to this thread.
+    #[inline(always)]
+    fn run(self) {
+        let FusedBlocks { a, b, out, range, ops } = self;
+        for start in range.clone().step_by(FUSED_BLOCK) {
+            let n = FUSED_BLOCK.min(range.end - start);
+            // SAFETY: see above; the copy initialises the block of `out`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(a.at(start), out.at(start), n);
+                let acc = std::slice::from_raw_parts_mut(out.at(start), n);
+                let rhs = b.as_ref().map(|b| std::slice::from_raw_parts(b.at(start) as *const T, n));
+                run_fused_chain(acc, rhs, ops);
+            }
+        }
     }
 }
 
@@ -377,18 +619,8 @@ fn run_fused_chain<T: FusedScalar>(acc: &mut [T], mut rhs: Option<&[T]>, ops: &[
 unsafe fn fused_buffer<T: FusedScalar>(a: *const T, b: Option<*const T>, len: usize, ops: &[i64]) -> *mut c_void {
     let out = Shared(checked_alloc(len * std::mem::size_of::<T>()) as *mut T);
     let (a, b) = (Shared(a as *mut T), b.map(|b| Shared(b as *mut T)));
-    crate::par::split(len, fused_chain_ns(ops), |r| {
-        for start in r.clone().step_by(FUSED_BLOCK) {
-            let n = FUSED_BLOCK.min(r.end - start);
-            // SAFETY: the caller vouches for the operands; the blocks of
-            // `out` are disjoint, and the copy initialises each one.
-            unsafe {
-                std::ptr::copy_nonoverlapping(a.at(start), out.at(start), n);
-                let acc = std::slice::from_raw_parts_mut(out.at(start), n);
-                let rhs = b.as_ref().map(|b| std::slice::from_raw_parts(b.at(start) as *const T, n));
-                run_fused_chain(acc, rhs, ops);
-            }
-        }
+    crate::par::split(len, fused_chain_ns::<T>(ops), |range| {
+        vmath::vectorised(FusedBlocks { a, b, out, range, ops });
     });
     out.0 as *mut c_void
 }
@@ -553,137 +785,6 @@ fn fused_elementwise(a_ptr: i64, b_ptr: Option<i64>, ops: &[i64]) -> i64 {
     NslTensor::publish(Box::new(NslTensor::new(data, shape, strides, a.ndim, a.len, 0, a.dtype, 1, 0)))
 }
 
-// ---------------------------------------------------------------------------
-// Matrix multiply
-// ---------------------------------------------------------------------------
-
-/// Rows of B worked on together, and columns of them: a block of f32 fills
-/// half of a small L2 cache.
-const BLOCK_K: usize = 64;
-const BLOCK_N: usize = 512;
-
-/// `C[rows, n] += A[rows, k] @ B[k, n]`, all row-major.
-///
-/// Every element of C adds its products in the order of `k`, one rounding
-/// each, whatever the blocking and the vector width. So the result does not
-/// depend on the CPU or on the number of threads.
-///
-/// # Safety
-/// A has `rows.end * k` elements, B `k * n` and C `rows.end * n`. Nothing else
-/// touches those rows of C meanwhile.
-#[inline(always)]
-unsafe fn matmul_rows<T>(a: *const T, b: *const T, c: *mut T, rows: Range<usize>, k: usize, n: usize)
-where
-    T: Copy + std::ops::Add<Output = T> + std::ops::Mul<Output = T>,
-{
-    unsafe {
-        for j0 in (0..n).step_by(BLOCK_N) {
-            let width = BLOCK_N.min(n - j0);
-            for k0 in (0..k).step_by(BLOCK_K) {
-                let k1 = (k0 + BLOCK_K).min(k);
-                for i in rows.clone() {
-                    let out = std::slice::from_raw_parts_mut(c.add(i * n + j0), width);
-                    let row = |p: usize| {
-                        (*a.add(i * k + p), std::slice::from_raw_parts(b.add(p * n + j0), width))
-                    };
-                    let mut p = k0;
-                    // Four rows of B per pass over C: a quarter of the loads
-                    // and stores of C.
-                    while p + 4 <= k1 {
-                        let ((a0, b0), (a1, b1), (a2, b2), (a3, b3)) =
-                            (row(p), row(p + 1), row(p + 2), row(p + 3));
-                        for j in 0..width {
-                            out[j] = out[j] + a0 * b0[j] + a1 * b1[j] + a2 * b2[j] + a3 * b3[j];
-                        }
-                        p += 4;
-                    }
-                    while p < k1 {
-                        let (a0, b0) = row(p);
-                        for j in 0..width {
-                            out[j] = out[j] + a0 * b0[j];
-                        }
-                        p += 1;
-                    }
-                }
-            }
-        }
-    }
-}
-
-macro_rules! matmul_for {
-    ($matmul:ident, $batched:ident, $rows:ident, $avx2:ident, $t:ty) => {
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = "avx2")]
-        unsafe fn $avx2(a: *const $t, b: *const $t, c: *mut $t, rows: Range<usize>, k: usize, n: usize) {
-            unsafe { matmul_rows(a, b, c, rows, k, n) }
-        }
-
-        /// `matmul_rows`, compiled for AVX2 where the CPU has it.
-        ///
-        /// # Safety
-        /// As for `matmul_rows`.
-        unsafe fn $rows(a: *const $t, b: *const $t, c: *mut $t, rows: Range<usize>, k: usize, n: usize) {
-            #[cfg(target_arch = "x86_64")]
-            if std::arch::is_x86_feature_detected!("avx2") {
-                return unsafe { $avx2(a, b, c, rows, k, n) };
-            }
-            unsafe { matmul_rows(a, b, c, rows, k, n) }
-        }
-
-        /// `C[m, n] += A[m, k] @ B[k, n]`, row-major and contiguous, on
-        /// several threads when it is large.
-        pub fn $matmul(a: *const $t, b: *const $t, c: *mut $t, m: usize, k: usize, n: usize) {
-            let (a, b, c) = (Shared(a as *mut $t), Shared(b as *mut $t), Shared(c));
-            crate::par::split(m, matmul_row_ns(k, n), |rows| {
-                // SAFETY: the ranges are disjoint, so are the rows of C.
-                unsafe { $rows(a.at(0), b.at(0), c.at(0), rows, k, n) }
-            });
-        }
-
-        /// `batch` products into consecutive matrices of C. `operands` gives
-        /// the index of the A and the B matrix each one reads.
-        #[allow(clippy::too_many_arguments)]
-        pub(crate) fn $batched(
-            a: *const $t,
-            b: *const $t,
-            c: *mut $t,
-            batch: usize,
-            operands: impl Fn(usize) -> (usize, usize) + Sync,
-            m: usize,
-            k: usize,
-            n: usize,
-        ) {
-            let (a, b, c) = (Shared(a as *mut $t), Shared(b as *mut $t), Shared(c));
-            let place = |i: usize| {
-                let (in_a, in_b) = operands(i);
-                // SAFETY: the operands and C hold that many matrices.
-                unsafe { (a.at(in_a * m * k), b.at(in_b * k * n), c.at(i * m * n)) }
-            };
-            // Share out whole matrices when there are many, else each one's rows.
-            if batch < 4 {
-                for (a, b, c) in (0..batch).map(place) {
-                    $matmul(a, b, c, m, k, n);
-                }
-            } else {
-                crate::par::split(batch, m * matmul_row_ns(k, n), |matrices| {
-                    for (a, b, c) in matrices.map(place) {
-                        // SAFETY: each matrix of C belongs to one `i`.
-                        unsafe { $rows(a, b, c, 0..m, k, n) }
-                    }
-                });
-            }
-        }
-    };
-}
-
-matmul_for!(tiled_matmul_f32, batched_matmul_f32, matmul_rows_f32, matmul_rows_f32_avx2, f32);
-matmul_for!(tiled_matmul_f64, batched_matmul_f64, matmul_rows_f64, matmul_rows_f64_avx2, f64);
-
-/// Rough cost of one row of the output, at 8 multiply-adds per ns.
-pub(crate) fn matmul_row_ns(k: usize, n: usize) -> usize {
-    k * n / 8
-}
-
 /// Helper: get the shape of a tensor as a Vec<i64>.
 pub(crate) fn get_shape_vec(tensor: &NslTensor) -> Vec<i64> {
     (0..tensor.ndim as usize)
@@ -809,7 +910,7 @@ mod broadcast_plan_tests {
         for j in 0..3 {
             unsafe { *tb.data_f64().add(j) = 10.0 * (j + 1) as f64 };
         }
-        let out = tensor_elementwise_op(a, b, |x, y| x + y);
+        let out = tensor_elementwise_op(a, b, |x, y| x + y, |x, y| x + y);
         let t = NslTensor::from_ptr(out);
         assert_eq!(t.ndim, 2);
         assert_eq!(unsafe { std::slice::from_raw_parts(t.shape, 2) }, &[2, 3]);
@@ -820,61 +921,55 @@ mod broadcast_plan_tests {
         nsl_tensor_free(b);
         nsl_tensor_free(a);
     }
-}
 
-#[cfg(test)]
-mod matmul_tests {
-    use super::*;
-
-    /// Fixed pseudo-random values in [-1, 1).
-    fn values(n: usize, seed: u64) -> Vec<f64> {
-        let mut x = seed;
-        (0..n)
-            .map(|_| {
-                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                (x >> 11) as f64 / (1u64 << 52) as f64 - 1.0
-            })
-            .collect()
-    }
-
-    /// Any split into rows, any block boundary and either instruction set
-    /// gives the bits of the textbook loop.
+    /// The run iterator against the per-element walk above, however the output
+    /// is cut into ranges.
     #[test]
-    fn matmul_has_the_bits_of_the_textbook_loop() {
-        macro_rules! check {
-            ($t:ty, $matmul:ident, $rows:ident) => {
-                for (m, k, n) in [(1, 1, 1), (2, 3, 2), (17, 33, 5), (5, 66, 9), (3, 130, 1100), (300, 70, 90)] {
-                    let a: Vec<$t> = values(m * k, 1).iter().map(|&v| v as $t).collect();
-                    let b: Vec<$t> = values(k * n, 2).iter().map(|&v| v as $t).collect();
-                    let mut want = vec![0 as $t; m * n];
-                    for i in 0..m {
-                        for p in 0..k {
-                            for j in 0..n {
-                                want[i * n + j] += a[i * k + p] * b[p * n + j];
-                            }
-                        }
+    fn runs_visit_what_the_odometer_visits_for_any_range() {
+        let cases: &[(&[i64], &[i64])] = &[
+            (&[2, 3], &[3]),
+            (&[2, 1], &[1, 3]),
+            (&[4, 1, 3], &[2, 1]),
+            (&[], &[2, 2]),
+            (&[2, 2], &[]),
+            (&[3, 4, 5], &[4, 5]),
+            (&[3, 4, 5], &[3, 1, 1]),
+            (&[3, 4, 5], &[1, 4, 1]),
+            (&[2, 1, 3, 1, 2], &[1, 4, 1, 5, 1]),
+            (&[2, 3, 1], &[2, 1, 4]),
+            (&[1, 1], &[1, 5]),
+            (&[1, 1], &[1]),
+            (&[0, 3], &[3]),
+            (&[3, 0], &[1, 1]),
+        ];
+        for &(sa, sb) in cases {
+            let a = create_tensor_with_shape_rs_dtype(sa, 0);
+            let b = create_tensor_with_shape_rs_dtype(sb, 0);
+            let plan = BroadcastPlan::new(NslTensor::from_ptr(a), NslTensor::from_ptr(b), "");
+            let want = std::sync::Mutex::new(Vec::new());
+            plan.for_each(|flat, ai, bi| want.lock().unwrap().push((flat, ai, bi)));
+            let want = want.into_inner().unwrap();
+
+            let runs = plan.runs();
+            let n = plan.out_len;
+            for step in [1, 2, 3, 5, 7, n.max(1)] {
+                let mut got = Vec::new();
+                let mut start = 0;
+                loop {
+                    let end = n.min(start + step);
+                    for p in runs.pieces(start..end) {
+                        got.extend((0..p.len).map(|i| (p.out + i, p.a + i * runs.a_step, p.b + i * runs.b_step)));
                     }
-                    let check = |how: &str, run: &dyn Fn(*mut $t)| {
-                        let mut got = vec![0 as $t; m * n];
-                        run(got.as_mut_ptr());
-                        for (at, (g, w)) in got.iter().zip(&want).enumerate() {
-                            assert_eq!(g.to_bits(), w.to_bits(), "{how} {m}x{k}x{n} at {at}: {g} vs {w}");
-                        }
-                    };
-                    let (pa, pb) = (Shared(a.as_ptr() as *mut $t), Shared(b.as_ptr() as *mut $t));
-                    check("whole", &|c| $matmul(pa.0, pb.0, c, m, k, n));
-                    check("baseline", &|c| unsafe { matmul_rows(pa.0 as *const $t, pb.0, c, 0..m, k, n) });
-                    for threads in [2, 3, 7] {
-                        check("threads", &|c| {
-                            let c = Shared(c);
-                            crate::par::split_into(threads, m, |r| unsafe { $rows(pa.at(0), pb.at(0), c.at(0), r, k, n) });
-                        });
+                    start = end;
+                    if start >= n {
+                        break;
                     }
                 }
-            };
+                assert_eq!(got, want, "{sa:?} x {sb:?} in ranges of {step}");
+            }
+            nsl_tensor_free(a);
+            nsl_tensor_free(b);
         }
-        check!(f32, tiled_matmul_f32, matmul_rows_f32);
-        check!(f64, tiled_matmul_f64, matmul_rows_f64);
     }
 }
 
@@ -1034,6 +1129,33 @@ mod fused_guard_tests {
         }
     }
 
+    /// Fused and unfused go through the same functions, also where those take
+    /// their unusual paths, and also while the tape records (which unfuses).
+    #[test]
+    fn a_fused_chain_has_the_bits_of_its_separate_ops_on_awkward_values() {
+        let specials = [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0, -0.0, 1e-40, -1e-40, 88.8, -104.0, 1e30];
+        let awkward = |i: usize| if i.is_multiple_of(3) { specials[i / 3 % specials.len()] } else { vals(i) };
+        for dtype in [DTYPE_F32, DTYPE_F64] {
+            let a = filled(&[1_037], dtype, awkward);
+            for op in FUSED_OP_RELU..=FUSED_OP_SILU {
+                let got = fused1(a, &[op]);
+                let want = fused_chain_unfused(a, None, &[op]);
+                assert!(contents(got) == contents(want), "op {op}, dtype {dtype}");
+                let params = ops(&[a]);
+                crate::autodiff::nsl_tape_start(params);
+                let taped = fused1(a, &[op]);
+                let taped_contents = contents(taped);
+                crate::autodiff::nsl_tape_stop();
+                assert!(contents(got) == taped_contents, "op {op}, dtype {dtype}, recording");
+                nsl_list_free(params);
+                for t in [got, want, taped] {
+                    nsl_tensor_free(t);
+                }
+            }
+            nsl_tensor_free(a);
+        }
+    }
+
     /// The f32 fast paths are unchanged: same-shape contiguous f32 operands
     /// still run the fused loops.
     #[test]
@@ -1044,7 +1166,7 @@ mod fused_guard_tests {
         let (dtype, shape, bits) = contents(got);
         assert_eq!((dtype, shape), (DTYPE_F32, vec![6]));
         for (i, &g) in bits.iter().enumerate() {
-            let want = (vals(i) as f32 - vals(i + 3) as f32).tanh();
+            let want = vmath::tanh_f32(vals(i) as f32 - vals(i + 3) as f32);
             assert_eq!(f32::from_bits(g as u32), want, "element {i}");
         }
         for t in [got, a, b] {

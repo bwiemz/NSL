@@ -102,10 +102,17 @@ mod tests {
         ids
     }
 
-    /// An op with more than one differentiable input must name all of them:
-    /// one left out is a parameter that silently gets no gradient.
+    /// Every op must name each of its differentiable inputs: one left out is
+    /// a parameter that silently gets no gradient.
     #[test]
     fn every_differentiable_input_is_named() {
+        // The ops with one input, 1, and nothing else the plan could take for
+        // one (`Gather`'s indices are tensor 2).
+        macro_rules! unary {
+            ($op:ident $(, $field:ident: $value:expr)*) => {
+                (TapeOp::$op { a: 1, out: 9 $(, $field: $value)* }, &[1][..])
+            };
+        }
         let cases: Vec<(TapeOp, &[i64])> = vec![
             (TapeOp::Add { a: 1, b: 2, out: 9, a_shape: shape(), b_shape: shape() }, &[1, 2]),
             (TapeOp::Sub { a: 1, b: 2, out: 9, a_shape: shape(), b_shape: shape() }, &[1, 2]),
@@ -160,10 +167,53 @@ mod tests {
                 &[1],
             ),
             (TapeOp::IndexWrite { a: 1, out: 9, region: vec![(0, 1)], keep: 0.0 }, &[1]),
+            // Nor is the condition of a `where`.
+            (
+                TapeOp::Where { a: 1, b: 2, out: 9, saved_cond: 7, a_shape: shape(), b_shape: shape() },
+                &[1, 2],
+            ),
+            (
+                TapeOp::Unsqueeze { input: 1, out: 9, input_shape: shape() },
+                &[1],
+            ),
+            (TapeOp::Expand { input: 1, out: 9, original_shape: shape() }, &[1]),
+            unary!(Neg),
+            unary!(Cast, src_dtype: 0),
+            unary!(MulScalar, scalar: 2.0),
+            unary!(AddScalar),
+            unary!(Transpose, dim0: 0, dim1: 1),
+            unary!(SumReduce, dim: 0, keepdim: false, input_shape: shape()),
+            unary!(MeanReduce, dim: 0, keepdim: false, num_elements: 1, input_shape: shape()),
+            unary!(ReduceMax, dim: 0, keepdim: false, saved_argmax: vec![], input_shape: shape()),
+            unary!(Gather, dim: 0, indices_ptr: 2, input_shape: shape()),
+            unary!(Exp, saved_out: 0),
+            unary!(Log, saved_a: 0),
+            unary!(Sqrt, saved_out: 0),
+            unary!(Abs, saved_a: 0),
+            unary!(Clamp, saved_a: 0, min_val: 0.0, max_val: 1.0),
+            unary!(ReLU, saved_a: 0),
+            unary!(GELU, saved_a: 0),
+            unary!(SiLU, saved_a: 0),
+            unary!(Sin, saved_a: 0),
+            unary!(Cos, saved_a: 0),
+            unary!(Sigmoid, saved_out: 0),
+            unary!(Tanh, saved_out: 0),
+            unary!(Softmax, saved_out: 0, dim: 0),
+            unary!(LogSoftmax, saved_out: 0, dim: 0),
+            unary!(Slice, dim: 0, start: 0, input_shape: shape(), dropped: false),
+            unary!(Reshape, input_shape: shape()),
+            unary!(Dropout, saved_mask: 0, scale: 1.0),
+            unary!(MaxPool2d, saved_argmax: vec![], input_shape: shape()),
+            unary!(RotateHalf),
+            unary!(Cumsum, dim: 0),
         ];
         for (op, want) in &cases {
             assert_eq!(inputs_of(op), *want, "{}", op.variant_name());
             assert_eq!(op.out_id(), 9, "{}", op.variant_name());
+        }
+        let checked: HashSet<&str> = cases.iter().map(|(op, _)| op.variant_name()).collect();
+        for (name, _) in crate::autodiff::tape_cert_inventory() {
+            assert!(checked.contains(name), "`TapeOp::{name}` has no case here");
         }
     }
 

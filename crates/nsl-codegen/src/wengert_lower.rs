@@ -1472,7 +1472,8 @@ fn whole_number_input(
         return Ok(inputs[i]);
     }
     let number = number_input(compiler, builder, op, inputs, var_types, i)?;
-    Ok(builder.ins().fcvt_to_sint(cl_types::I64, number))
+    // Saturating, as `int()` is everywhere else: NaN is 0, not a trap.
+    Ok(builder.ins().fcvt_to_sint_sat(cl_types::I64, number))
 }
 
 /// Option 3a — emit the fused CSHA forward FFI under a backward-dispatcher

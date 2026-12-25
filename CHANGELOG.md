@@ -2238,6 +2238,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Silent wrong results (2026-12-24): tensors as numbers, missing gradients, unclipped weights. -->
+- **`grad_clip` now clips `Linear` weights, and a tensor used as a number gives its value. Training runs that use `grad_clip` under tape AD will have different loss curves.**
+  - `int(t)`, `float(t)` and `bool(t)` returned the tensor's memory address, and `if t:`, `while`, `and`, `or`, `not` and `assert` on a tensor were always true. They now read the one element of a one-element tensor; any other size stops with a message. `if self.cache:` on a field still `none` is false, and `== none` / `!= none` work on tensors.
+  - The compiler now refuses a tensor where only a plain number works: a shape, an index or slice bound, a range bound, a dimension argument, a seed, and `assert_eq` (which compared addresses).
+  - Under tape AD, a transposed weight (`x @ w.transpose(0, 1)`, every stdlib `Linear`) got a gradient that `grad_clip` skipped with a warning. Backward now returns row-major gradients and clipping reads views through their strides; results match PyTorch's `clip_grad_norm_`.
+  - `cumsum` and `nsl_tensor_where` had no backward rule, so every parameter behind them silently got zeros. They have one now. `pad_zero`, `repeat` and `scatter_add` stop with an error when a parameter's value reaches them inside a `grad` or `train` block.
+  - `m(x)` on a model instance has `forward`'s declared return type (it was typed as the model).
+  - Still not covered: where the compiler has no type for a value (an unannotated function or lambda parameter), these conversions and conditions still read the address.
+
 <!-- Codebase audit (2026-12-24): names bound to a field's tensor. -->
 - **`let t = b.t` keeps its tensor, and leaves the field its own.**
   - In a function, a `let` that read a struct's tensor field freed the field's tensor on return. The next read of the field stopped the program with `invalid tensor handle`.
@@ -3935,13 +3944,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+<!-- CPU memory (2026-12-25): tape backward computes what is asked for. -->
+- **Tape-AD backward computes only the gradients you ask for, and frees intermediate gradients once they have been read. Gradients have the same bits.**
+  - Why: backward computed a gradient for every value on the tape, including the first layer's input batch (a matmul as large as the forward's), masks and targets, and held each intermediate gradient until the end.
+  - Applies to `grad` blocks and `train` under the default tape AD. `--source-ad` is unaffected.
+  - Peak memory on the CPU: a 24-layer MLP (width 256, batch 1024) went from 140 to 79 MB, a 2-block transformer from 53 to 34 MB, one `Linear(2048, 256)` from 41 to 30 MB. A small 784-512-512-10 MLP is unchanged.
+  - An error raised only while computing a gradient nobody asked for is no longer reached. An f64 program that looks up an embedding table and also uses it as a weight (a tied output layer) no longer stops with `operands have different dtypes` when the table's gradient is not requested.
+
+<!-- CPU performance (2026-12-24): matrix multiply, math functions, elementwise ops, copies and reductions. -->
+- **Tensor code on the CPU is much faster. The last bits of some results change.**
+  - Why: matmul was a loop without packing or fused multiply-add, `exp` and `tanh` went to libm one element at a time, and broadcasting, transposes and axis sums did per-element bookkeeping, some with a heap allocation per element.
+  - Matmul uses packed, fused multiply-add kernels (the `matrixmultiply` crate, plus NSL's own loops for products of a few rows) and reads transposed or expanded operands where they lie.
+  - f32 `exp`, `tanh`, sigmoid, SiLU, GELU, softmax and log-softmax are vectorised (AVX2 or AVX-512, picked at run time). Fused, unfused, forward and backward paths share one function each.
+  - Broadcasting `+ - * /`, the scalar and in-place ops, `bias_add` and `layernorm` are vectorised and threaded. Transpose, slicing, `cat`, `stack` and per-axis `sum`, `mean` and `reduce_max` share one strided-copy engine or no longer allocate per element.
+  - Under tape AD, the weight gradient of `[B, T, d] @ [d, o]` is summed batch by batch instead of first building `[B, d, o]`.
+  - **What changes in results.** Matmul (f32 and f64) and the f32 functions above can differ from earlier releases in the last bits, so training curves will not match old runs exactly. Matmul results can also differ between CPUs with and without fused multiply-add. Every result is still the same for every `NSL_CPU_THREADS` value. f64 `exp` and `tanh` are unchanged.
+  - Fixed along the way: a gradient through an empty batch is zeros in the parameter's shape (matmul crashed); `layernorm` reads a transposed weight or bias in index order, and refuses one shorter than the input's last dimension; the mean of an empty transposed tensor no longer reads freed memory; `softmax` with an out-of-range dim reports an error instead of panicking.
+  - Measured on a 4-core AVX-512 machine: 100 MLP training steps 6.7 → 1.6 s, 30 steps of a small transformer 4.5 → 1.1 s, thirty 1024×1024 matmuls 0.99 → 0.34 s. Compiled programs grow by 160 to 620 KB.
+
 <!-- Codebase audit (2026-12-22): test-suite time and repository size. -->
 - **Dev and test builds optimise the runtime and Cranelift, so the test suite runs much faster.** Hundreds of tests start the debug `nsl` to compile a program and then run it, and all of that ran unoptimised. `attn_layout_gate` takes 63 s instead of 353 s, `pass_trace_gate` 11 s instead of 21 s. A clean build takes 84 s instead of 59 s (4 cores), and a rebuild after an edit in the runtime takes 0.3 s longer. Debug assertions and overflow checks stay on.
 - **The 69 MB calibration fixture `calib_small.safetensors` is no longer in the repository.** The tests that read it generate it on first use, into Cargo's temporary test directory, in about 10 s. The bytes are identical, and a test checks that the generator still reproduces the small fixture that stays committed. The checkout shrinks from 148 MB to 79 MB; the git history keeps the old file.
 <!-- Codebase audit (2026-12-22): CPU kernels use the machine, with the same bits. -->
 - **CPU kernels are 1.5 to 5 times as fast: they use several threads, matmul uses AVX2, and fused chains no longer run an interpreter per element. Results are bit-identical, with one exception.**
   - Why: every CPU kernel ran on one thread and was compiled for the oldest x86-64 CPU. A fused chain such as `sqrt(relu(a))` looked up its op codes again for every element, which made fusing slower than not fusing.
-  - Only loops whose items are independent are split: rows of a matmul (or whole matrices of a batch), elements of an elementwise op or activation, slices of a softmax. A matmul element still adds its products in the same order, one rounding each, and no fused multiply-add is used. So the result does not depend on the thread count or the CPU; tests compare the bits with the textbook loops.
+  - Only loops whose items are independent are split: rows of a matmul (or whole matrices of a batch), elements of an elementwise op or activation, slices of a softmax. A matmul element still adds its products in the same order, one rounding each, and no fused multiply-add is used. So the result does not depend on the thread count or the CPU; tests compare the bits with the textbook loops. (Host matmul has since moved to fused kernels: it still does not depend on the thread count, but its last bits can differ between CPUs.)
   - A kernel starts a thread per 100 us of work, up to the core count (16 at most). `NSL_CPU_THREADS` sets the limit; `1` turns threads off.
   - Whole programs, one thread and four, against before: 512x512 `a @ b` 138 -> 81 -> 51 ms; `relu(a @ b)` 136 -> 79 -> 44 ms; `softmax(gelu(a), -1)` 695 -> 669 -> 213 ms; `a * b + a` 154 -> 154 -> 99 ms; `sqrt(relu(a))`, `sign`, `clamp` 327 -> 107 -> 64 ms.
   - The exception: `gelu` in a fused f32 chain used a rounded constant and could differ from `gelu` on its own in the last bit. It gives the same result now.

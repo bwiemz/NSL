@@ -4,7 +4,7 @@ use cranelift_codegen::ir::{BlockArg, InstBuilder, Value};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 
-use nsl_ast::expr::Expr;
+use nsl_ast::expr::{Expr, ExprKind};
 use nsl_ast::operator::BinOp;
 use nsl_semantic::types::Type;
 
@@ -106,6 +106,17 @@ impl Compiler<'_> {
             let fref = self.module.declare_func_in_func(fid, builder.func);
             let call = builder.ins().call(fref, &[str_val, int_val]);
             return Ok(builder.inst_results(call)[0]);
+        }
+
+        // `t == none` / `t != none` asks whether there is a tensor at all, as
+        // for a field declared `= none`. A condition on the tensor itself
+        // reads its one element, so it cannot ask that of a larger one.
+        if matches!(op, BinOp::Eq | BinOp::NotEq)
+            && ((matches!(right.kind, ExprKind::NoneLiteral) && left_type.is_tensor())
+                || (matches!(left.kind, ExprKind::NoneLiteral) && right_type.is_tensor()))
+        {
+            let cc = if matches!(op, BinOp::Eq) { IntCC::Equal } else { IntCC::NotEqual };
+            return Ok(builder.ins().icmp(cc, lhs, rhs));
         }
 
         // Tensor operations

@@ -8,6 +8,7 @@
 
 use nsl_runtime::autodiff::{nsl_tape_backward, nsl_tape_start, nsl_tape_stop};
 use nsl_runtime::list::{nsl_list_free, nsl_list_get, nsl_list_new, nsl_list_push};
+use nsl_runtime::sampling::nsl_tensor_cumsum;
 use nsl_runtime::tensor::precision_cast::nsl_tensor_to_dtype;
 use nsl_runtime::tensor::*;
 
@@ -196,6 +197,32 @@ fn batched_matmul_against_one_weight() {
         let [x, w] = l[..] else { unreachable!() };
         let y = nsl_tensor_matmul(x, w, 0);
         nsl_tensor_sum(nsl_tensor_mul(y, y, 0))
+    });
+    assert_reached(&full);
+}
+
+#[test]
+fn cumsum_and_where_with_constant_branches() {
+    // x [3, 4], y [3, 4], fill [1] (read at every position by its `where`)
+    let leaves = [leaf(&[3, 4], 37), leaf(&[3, 4], 38), leaf(&[1], 39)];
+    let ones_and_zeros = |step: usize| {
+        let data: Vec<f32> = (0..12).map(|i| f32::from(u8::from(i % step == 0))).collect();
+        test_build_tensor_2d_f32(3, 4, &data)
+    };
+    let (mask, other) = (ones_and_zeros(2), ones_and_zeros(3));
+    let full = check_every_subset(&leaves, &|l| {
+        let [x, y, fill] = l[..] else { unreachable!() };
+        let along = nsl_tensor_cumsum(x, 1);
+        let down = nsl_tensor_cumsum(y, -2);
+        let picked = nsl_tensor_where(mask, along, down);
+        let filled = nsl_tensor_where(other, fill, picked);
+        // Neither branch of this one depends on anything in most subsets.
+        let side = nsl_tensor_cumsum(nsl_tensor_where(mask, y, fill), 0);
+        nsl_tensor_add(
+            nsl_tensor_sum(nsl_tensor_mul(filled, filled, 0)),
+            nsl_tensor_sum(nsl_tensor_mul(side, along, 0)),
+            0,
+        )
     });
     assert_reached(&full);
 }
