@@ -233,23 +233,40 @@ fn the_shape_and_view_family_is_classified_owning() {
 }
 
 #[test]
-fn aliasing_methods_stay_non_owning() {
-    // The other direction, and the dangerous one. `.clone()` can elide to the
-    // receiver under FBIP and `.to()` hands back the receiver when the tensor is
-    // already on the target device; NEITHER bumps a refcount. Marking either
-    // owning would free a buffer a live variable still owns.
+fn methods_that_can_hand_back_the_receiver_are_counted_and_owning() {
+    // `.to()` with the receiver's own dtype or device, and a `.clone()` elided
+    // under ownership lowering, return the receiver's handle. Each counts that
+    // reference first (`nsl_tensor_to_{dtype,custom_dtype,device}` in the
+    // runtime, `nsl_tensor_retain` at the elision), so the result is the
+    // caller's to release. Uncounted, it shared one reference with its source:
+    // a same-dtype `.to(f32)` freed the tensor its source still named.
     let classified = classified_methods();
-    for m in ["clone", "to", "item", "shape"] {
+    for m in ["clone", "to"] {
         let entry = classified
             .iter()
             .find(|(n, _)| n == m)
             .unwrap_or_else(|| panic!("{m} is not classified at all"));
-        assert!(
-            !entry.1,
-            "{m} must stay NON-owning — it can alias the receiver without \
-             taking a reference, so freeing its result is a use-after-free, \
-             not a leak fix"
-        );
+        assert!(entry.1, "{m} hands back a counted reference, so it must be released");
+    }
+
+    let src = advanced_rs();
+    let arm = &src[src.find("\"clone\" => {").expect("the clone arm still exists")..];
+    let elided = &arm[..arm.find("return Ok(obj_val);").expect("the elision still exists")];
+    assert!(
+        elided.contains("\"nsl_tensor_retain\""),
+        "an elided clone returns its receiver: it must take a reference for the result"
+    );
+}
+
+#[test]
+fn non_tensor_results_stay_non_owning() {
+    let classified = classified_methods();
+    for m in ["item", "shape"] {
+        let entry = classified
+            .iter()
+            .find(|(n, _)| n == m)
+            .unwrap_or_else(|| panic!("{m} is not classified at all"));
+        assert!(!entry.1, "{m} is not a tensor: there is nothing to free");
     }
 }
 

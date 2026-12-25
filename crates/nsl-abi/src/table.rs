@@ -297,6 +297,7 @@ macro_rules! for_each_runtime_fn {
             [tensor] nsl_tensor_free_if_valid(i64) -> () = tensor::nsl_tensor_free_if_valid;
             [tensor] nsl_tensor_free_transient(i64) -> () = tensor::nsl_tensor_free_transient;
             [tensor] nsl_tensor_retain(i64) -> () = tensor::nsl_tensor_retain;
+            [tensor] nsl_tensor_retain_if_sole(i64) -> () = tensor::nsl_tensor_retain_if_sole;
             [tensor] nsl_tensor_slot_hold(i64, i64, i8) -> () = tensor::nsl_tensor_slot_hold;
             // Element-wise tensor ops (M14)
             [tensor] nsl_tensor_exp(i64) -> i64 = tensor::activation::nsl_tensor_exp;
@@ -1371,6 +1372,6 @@ mod tests {
     fn table_is_the_recorded_size() {
         // The count is pinned so a row dropped by a bad merge is noticed; move
         // it with a row that is deliberately added or removed.
-        assert_eq!(RUNTIME_ABI.len(), 621); // 612 on main and this change's rows
+        assert_eq!(RUNTIME_ABI.len(), 622); // 613 on main and this change's rows
     }
 }

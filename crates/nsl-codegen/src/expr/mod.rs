@@ -239,10 +239,9 @@ pub(crate) fn tensor_method_returns_owned_ref(method: &str) -> Option<bool> {
         "expand" => true,
         // `contiguous` is the subtle one and the reason this needs prose. When
         // the tensor is ALREADY contiguous it returns `tensor_ptr` — the
-        // receiver itself — which looks exactly like the aliasing hazard that
-        // keeps `clone`/`to` off this list. It is not: it does
-        // `t.refcount.fetch_add(1)` *before* returning, so the caller owns a
-        // counted reference either way. Not freeing it is the leak.
+        // receiver itself — which looks like an aliasing hazard. It is not:
+        // it does `t.refcount.fetch_add(1)` *before* returning, so the caller
+        // owns a counted reference either way. Not freeing it is the leak.
         "contiguous" => true,
         // Both return a freshly built tensor, never the receiver.
         "select" | "slice" => true,
@@ -250,23 +249,17 @@ pub(crate) fn tensor_method_returns_owned_ref(method: &str) -> Option<bool> {
         // `create_tensor_with_shape_rs_dtype`.
         "cumsum" => true,
 
-        // ── NOT owning. ──
+        // ── Results that can be the receiver's own handle. ──
         //
-        // `.clone()` can elide to the receiver AT COMPILE TIME under FBIP
-        // (the advanced.rs arm may return obj_val without emitting any
-        // FFI), so its result value can be a live binding — never
-        // classify it owning here. `.to()` is subtler: the runtime's
-        // nsl_tensor_to_device RETAINS before returning the receiver on
-        // the same-device path (a counted reference — the previous
-        // "neither bumps a refcount" claim here was stale, re-read
-        // 2026-07-29), but the dtype-argument forms route to
-        // nsl_tensor_{to,from}_custom_dtype whose freshness is
-        // unverified, and model `.to()` returns the model itself. This
-        // static entry stays false; the v2a dispatch-boundary
-        // registration classifies the device-transfer form dynamically
-        // from the FFI actually emitted — the only layer that can tell
-        // the forms apart.
-        "clone" | "to" => false,
+        // `.to()` with the dtype or device the receiver already has copies
+        // nothing, and a `.clone()` elided under ownership lowering returns
+        // the receiver. Both count the reference first (the runtime in
+        // `nsl_tensor_to_{dtype,custom_dtype,device}`, the advanced.rs arm
+        // with `nsl_tensor_retain`), so each result is the caller's to
+        // release, as with `contiguous`. An uncounted one is a
+        // use-after-free here. (A model's `.to()` returns the model itself;
+        // it is not a tensor and never reaches this table.)
+        "clone" | "to" => true,
         // Not tensors: `.item()` yields a scalar, `.shape` an NslList. The
         // caller's tensor-type filter would reject them anyway; they are named
         // here so the completeness gate has something to match.
@@ -500,6 +493,7 @@ impl Compiler<'_> {
                     // `x |> f` where `f` holds a function.
                     ExprKind::Ident(_) if self.is_local_function_value(state, right) => {
                         let function = self.compile_callee(builder, state, right)?;
+                        self.hold_cast_for_function_value(builder, left, left_val)?;
                         self.finish_indirect_call(builder, state, right, &function, &[left_val])
                     }
                     ExprKind::Ident(_) => {
@@ -510,7 +504,7 @@ impl Compiler<'_> {
                             {
                                 return Ok(result);
                             }
-                            self.hold_if_kept(builder, state, &name, 0, left, left_val);
+                            self.hold_if_kept(builder, state, &name, 0, left, left_val)?;
                             self.compile_call_by_name(builder, &name, &[left_val])
                         } else {
                             Err(CodegenError::new("pipe target is not a function"))
@@ -519,11 +513,11 @@ impl Compiler<'_> {
                     ExprKind::Call { callee, args } => {
                         let func_name = self.expr_as_func_name(callee);
                         if let Some(name) = func_name {
-                            self.hold_if_kept(builder, state, &name, 0, left, left_val);
+                            self.hold_if_kept(builder, state, &name, 0, left, left_val)?;
                             let mut arg_vals = vec![left_val];
                             for (i, arg) in args.iter().enumerate() {
                                 let v = self.compile_expr(builder, state, &arg.value)?;
-                                self.hold_if_kept(builder, state, &name, i + 1, &arg.value, v);
+                                self.hold_if_kept(builder, state, &name, i + 1, &arg.value, v)?;
                                 arg_vals.push(v);
                             }
                             self.compile_call_by_name(builder, &name, &arg_vals)
@@ -680,12 +674,11 @@ impl Compiler<'_> {
 
     fn expr_result_is_owned_temporary(&self, expr: &Expr) -> bool {
         match &expr.kind {
-            // Only calls with guaranteed fresh-result semantics are eligible.
-            // Broad call tracking interferes with training lowering because
-            // some calls alias existing buffers (tensor .clone() can elide to
-            // the receiver, .to() can hand back the receiver, model .to()
-            // returns the model itself) or are already handled by normal
-            // statement ownership paths.
+            // Only calls whose result is a reference of the caller's own are
+            // eligible. Broad call tracking interferes with training lowering
+            // because some calls alias existing buffers (model .to() returns
+            // the model itself) or are already handled by normal statement
+            // ownership paths.
             ExprKind::Call { callee, .. } => {
                 if let ExprKind::Ident(sym) = &callee.kind {
                     return builtin_returns_owned_ref(self.resolve_sym(*sym));

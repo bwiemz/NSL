@@ -5,6 +5,7 @@ use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 
 use nsl_ast::operator::BinOp;
+use nsl_ast::stmt::StmtKind;
 use nsl_ast::expr::{Expr, ExprKind};
 use nsl_semantic::types::Type;
 
@@ -91,7 +92,7 @@ impl Compiler<'_> {
                 let mut arg_vals = Vec::new();
                 for (i, arg) in args.iter().enumerate() {
                     let v = self.compile_expr(builder, state, &arg.value)?;
-                    self.hold_if_kept(builder, state, &member_name, i, &arg.value, v);
+                    self.hold_if_kept(builder, state, &member_name, i, &arg.value, v)?;
                     arg_vals.push(v);
                 }
                 let result = self.compile_call_by_name(builder, &member_name, &arg_vals)?;
@@ -1026,9 +1027,11 @@ impl Compiler<'_> {
                     "tensor_cat() takes exactly 2 arguments (tensor_list, dim)",
                 ));
             }
-            let list = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let list = self.compile_read_only_list(builder, state, &args[0].value)?;
             let dim = self.compile_nested_expr(builder, state, &args[1].value)?;
-            return self.compile_call_by_name(builder, "nsl_tensor_cat", &[list, dim]);
+            let result = self.compile_call_by_name(builder, "nsl_tensor_cat", &[list, dim])?;
+            self.free_shape_literal(builder, &args[0].value, list)?;
+            return Ok(result);
         }
         // M18a: unsqueeze(tensor, dim) -- free function form
         if func_name == "unsqueeze" && !self.registry.functions.contains_key(&func_name) {
@@ -1052,9 +1055,12 @@ impl Compiler<'_> {
                     "stack() takes exactly 2 arguments (tensor_list, dim)",
                 ));
             }
-            let list_val = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let list_val = self.compile_read_only_list(builder, state, &args[0].value)?;
             let dim_val = self.compile_nested_expr(builder, state, &args[1].value)?;
-            return self.compile_call_by_name(builder, "nsl_tensor_stack", &[list_val, dim_val]);
+            let result =
+                self.compile_call_by_name(builder, "nsl_tensor_stack", &[list_val, dim_val])?;
+            self.free_shape_literal(builder, &args[0].value, list_val)?;
+            return Ok(result);
         }
         // contiguous(tensor) -> tensor — materialize non-contiguous views
         if func_name == "contiguous" && !self.registry.functions.contains_key(&func_name) {
@@ -3478,9 +3484,10 @@ impl Compiler<'_> {
         Ok(printed)
     }
 
-    /// Free a shape written in place, as in `zeros([4, 4])` or
-    /// `x.reshape([2, 8])`, once the call that read it has returned. The
-    /// runtime copies the dimensions out and keeps nothing, so nothing else
+    /// Free a list written in place for a call that only reads it, once that
+    /// call has returned: a shape, as in `zeros([4, 4])` or
+    /// `x.reshape([2, 8])`, or the tensors given to `stack` and `tensor_cat`.
+    /// The runtime copies what it needs and keeps nothing, so nothing else
     /// can reach the list; it used to leak on every call.
     pub(crate) fn free_shape_literal(
         &mut self,
@@ -3496,7 +3503,9 @@ impl Compiler<'_> {
 
     /// A constructor, or a function that returns a container holding its
     /// argument, gets a tensor the container can keep; see
-    /// [`crate::stored_refs`].
+    /// [`crate::stored_refs`]. A function that hands its argument on to a
+    /// function value gets a cast's result it can keep; see
+    /// [`Self::hold_cast_for_function_value`].
     pub(crate) fn hold_if_kept(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -3505,10 +3514,80 @@ impl Compiler<'_> {
         index: usize,
         arg: &Expr,
         val: Value,
-    ) {
+    ) -> Result<(), CodegenError> {
         if self.stored_refs.keeps(callee, index) {
             let outlives = self.stored_refs.outlives(arg.id);
             self.store_in_new_container(builder, state, arg, val, outlives);
+        } else if self.escape.param_reaches_value(callee, index) {
+            self.hold_cast_for_function_value(builder, arg, val)?;
+        }
+        Ok(())
+    }
+
+    /// The statement releases a cast's result, and a function value may keep
+    /// what it is given without taking a reference of its own, so the result
+    /// gets one first. A converted tensor has no other holder. A receiver
+    /// that already had the dtype stays its variable's or field's, and
+    /// counting it again would strand it; a receiver that is itself a
+    /// temporary is released with the statement, so it is always counted.
+    pub(crate) fn hold_cast_for_function_value(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        arg: &Expr,
+        val: Value,
+    ) -> Result<(), CodegenError> {
+        if let Some(receiver_is_held) = self.cast_receiver_is_held(arg) {
+            let retain = if receiver_is_held {
+                "nsl_tensor_retain_if_sole"
+            } else {
+                "nsl_tensor_retain"
+            };
+            self.compile_call_by_name(builder, retain, &[val])?;
+        }
+        Ok(())
+    }
+
+    /// For an expression whose value may be a tensor `.to()` result: whether
+    /// every receiver it casts is held by a variable or a field. `None` when
+    /// it casts nothing.
+    fn cast_receiver_is_held(&self, expr: &Expr) -> Option<bool> {
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.cast_receiver_is_held(inner),
+            ExprKind::IfExpr { then_expr, else_expr, .. } => {
+                match (
+                    self.cast_receiver_is_held(then_expr),
+                    self.cast_receiver_is_held(else_expr),
+                ) {
+                    (Some(a), Some(b)) => Some(a && b),
+                    (a, b) => a.or(b),
+                }
+            }
+            ExprKind::BlockExpr(block) => match &block.stmts.last()?.kind {
+                StmtKind::Expr(last) => self.cast_receiver_is_held(last),
+                _ => None,
+            },
+            ExprKind::Call { callee, .. } => {
+                let ExprKind::MemberAccess { object, member } = &callee.kind else {
+                    return None;
+                };
+                // A model's `.to()` returns the model, not a tensor.
+                (self.resolve_sym(*member) == "to" && self.node_type(expr.id).is_tensor())
+                    .then(|| self.is_held_value(object))
+            }
+            _ => None,
+        }
+    }
+
+    /// A variable, or a field or element of something that is not a tensor
+    /// (indexing a tensor makes a new one).
+    fn is_held_value(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.is_held_value(inner),
+            ExprKind::Ident(_) => true,
+            ExprKind::MemberAccess { object, .. } | ExprKind::Subscript { object, .. } => {
+                !self.node_type(object.id).is_tensor()
+            }
+            _ => false,
         }
     }
 
@@ -3734,7 +3813,7 @@ impl Compiler<'_> {
             if captive && self.expr_is_new_closure(state, &arg.value) {
                 closures.push(v);
             }
-            self.hold_if_kept(builder, state, func_name, i, &arg.value, v);
+            self.hold_if_kept(builder, state, func_name, i, &arg.value, v)?;
             arg_vals.push(v);
         }
         let result = self.compile_call_by_name(builder, func_name, &arg_vals)?;
@@ -3819,7 +3898,9 @@ impl Compiler<'_> {
         let function = self.compile_callee(builder, state, callee)?;
         let mut values = Vec::with_capacity(args.len());
         for arg in args {
-            values.push(self.compile_expr(builder, state, &arg.value)?);
+            let value = self.compile_expr(builder, state, &arg.value)?;
+            self.hold_cast_for_function_value(builder, &arg.value, value)?;
+            values.push(value);
         }
         self.finish_indirect_call(builder, state, callee, &function, &values)
     }

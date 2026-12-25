@@ -61,6 +61,28 @@ impl Compiler<'_> {
         Ok(list_ptr)
     }
 
+    /// The list argument of `stack` and `tensor_cat`, which only read it. A
+    /// tensor computed for a literal written there (`x.to(f32)`, `a * 2.0`)
+    /// is the statement's to free: moved into the list it was never released,
+    /// since nothing releases what a list holds. The caller frees the list
+    /// after the call. Any other expression is compiled as it is.
+    pub(crate) fn compile_read_only_list(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        list: &Expr,
+    ) -> Result<Value, CodegenError> {
+        let ExprKind::ListLiteral(elements) = &list.kind else {
+            return self.compile_nested_expr(builder, state, list);
+        };
+        let list_ptr = self.compile_call_by_name(builder, "nsl_list_new", &[])?;
+        for elem in elements {
+            let val = self.compile_nested_expr(builder, state, elem)?;
+            self.compile_call_by_name(builder, "nsl_list_push", &[list_ptr, val])?;
+        }
+        Ok(list_ptr)
+    }
+
     /// An argument or element of a struct, model, list or dict being built,
     /// `val` being the value of `expr`. A computed tensor is moved in, so the
     /// statement's cleanup leaves it alone. A named one is retained when the

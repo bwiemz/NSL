@@ -1776,14 +1776,17 @@ pub(crate) fn convert_untaped(src_ptr: i64, target: u16) -> i64 {
 }
 
 /// `tensor.to(dtype)` for a standard dtype tag (`f64`, `f32`, `fp16`,
-/// `bf16`): a converted copy on the same device. The source is not
-/// consumed.
+/// `bf16`): the tensor in that dtype, on the same device. The source is not
+/// consumed, and every return is one reference the caller owns.
 ///
 /// Until this existed, `.to(f32)`/`.to(f64)` on a standard-dtype tensor
 /// compiled to `nsl_tensor_from_custom_dtype`, which returns its input
 /// unchanged, so the conversion the GPU refusals tell users to write did
 /// nothing. Now:
-/// - the same dtype returns the source handle, as before (no copy);
+/// - the same dtype returns the source handle (no copy) with its refcount
+///   raised, as `.contiguous()` and `.to(device)` do. Without that count the
+///   result and the source shared one reference, so releasing either freed
+///   the tensor under the other;
 /// - a custom (BYOD) dtype unpacks, then converts, so `.to(f32)` of a
 ///   packed tensor is f32 (the unpack alone produced f64);
 /// - f32/f64/fp16/bf16 convert on the host with one round-to-nearest-even
@@ -1808,6 +1811,7 @@ pub extern "C" fn nsl_tensor_to_dtype(src_ptr: i64, target_dtype: i64) -> i64 {
         return out;
     }
     if t.dtype == target {
+        super::nsl_tensor_retain(src_ptr);
         return src_ptr;
     }
     if !is_convertible_float(t.dtype) {
@@ -1951,9 +1955,7 @@ mod to_dtype_tests {
                     let nan = decode(to, g).is_nan() && decode(to, want).is_nan();
                     assert!(g == want || nan, "{from} -> {to} [{i}]: {g:#x} vs {want:#x}");
                 }
-                if out != a {
-                    nsl_tensor_free(out);
-                }
+                nsl_tensor_free(out);
                 nsl_tensor_free(a);
             }
         }
@@ -2008,10 +2010,51 @@ mod to_dtype_tests {
         crate::list::nsl_list_free(params);
     }
 
+    fn refcount(t: i64) -> u64 {
+        NslTensor::from_ptr_ref(t).refcount.load(std::sync::atomic::Ordering::SeqCst) as u64
+    }
+
+    /// No copy, but a reference of the caller's own: freeing the result
+    /// leaves the source alive, and the other way round.
     #[test]
-    fn the_same_dtype_is_the_same_handle() {
-        let a = host(DTYPE_F32, &[1.0f32.to_bits() as u64]);
-        assert_eq!(nsl_tensor_to_dtype(a, DTYPE_F32 as i64), a);
+    fn the_same_dtype_is_the_same_handle_with_its_own_reference() {
+        for dtype in [DTYPE_F64, DTYPE_F32, DTYPE_FP16, DTYPE_BF16] {
+            let a = host(dtype, &[7]);
+            let out = nsl_tensor_to_dtype(a, dtype as i64);
+            assert_eq!(out, a, "{dtype}: the same dtype does not copy");
+            assert_eq!(refcount(a), 2, "{dtype}: the result is a counted reference");
+            nsl_tensor_free(a);
+            assert_eq!(bits(out), (dtype, vec![7]), "{dtype}: alive after the source is released");
+            nsl_tensor_free(out);
+        }
+    }
+
+    /// The custom-dtype entry points hand their input back where they convert
+    /// nothing; that is a counted reference too.
+    #[test]
+    fn a_custom_dtype_pass_through_is_counted() {
+        let a = host(DTYPE_F32, &[0]);
+        // Not a custom dtype: nothing to unpack. No such dtype: nothing to pack.
+        let unpack: fn(i64) -> i64 = |t| crate::tensor::nsl_tensor_from_custom_dtype(t);
+        let pack: fn(i64) -> i64 = |t| crate::tensor::nsl_tensor_to_custom_dtype(t, 60_000);
+        for pass in [unpack, pack] {
+            let out = pass(a);
+            assert_eq!(out, a);
+            assert_eq!(refcount(a), 2);
+            nsl_tensor_free(out);
+        }
+        nsl_tensor_free(a);
+    }
+
+    /// The converting path hands back a new tensor with one reference and
+    /// takes none on the source.
+    #[test]
+    fn a_conversion_is_one_new_reference() {
+        let a = host(DTYPE_F32, &[1.5f32.to_bits() as u64]);
+        let out = nsl_tensor_to_dtype(a, DTYPE_F64 as i64);
+        assert_ne!(out, a);
+        assert_eq!((refcount(a), refcount(out)), (1, 1));
+        nsl_tensor_free(out);
         nsl_tensor_free(a);
     }
 
