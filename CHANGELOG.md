@@ -2271,6 +2271,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- On the CPU, `fp16` and `bf16` tensors now work in every tensor op that `f32`
+  works in: reductions, unary ops, softmax and log-softmax, matmul, the norm
+  layers, convolution and pooling, sampling, and the tape gradients, broadcast
+  gradients included. These stopped the program with `data_f64() called on
+  non-f64 tensor` or `unsupported dtype` before. Results and gradients keep the
+  tensor's dtype, sums are added up at higher precision (a long `fp16` sum does
+  not stall at 2048), and a model with `fp16` or `bf16` weights trains.
+
 <!-- --source-ad gradient correctness (2026-12-25): blocks the extractor misread. -->
 - **`--source-ad` no longer returns wrong gradients, with no error, for `grad` and `train` blocks it misread.**
   - Why: source AD builds its graph from the block's text. Where the text meant something else at run time (a weight under another name, a list or tuple index, a local sharing a name with an outer variable, a rebinding the graph did not hold), the gradient was wrong or zero.
