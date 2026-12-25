@@ -353,6 +353,17 @@ impl Compiler<'_> {
                             took_reference = true;
                         }
 
+                        // A name whose paths could disagree on whether it
+                        // owns its tensor takes a reference to a borrow too.
+                        if let Some(expr) = value
+                            && !took_reference
+                            && builder.func.dfg.value_type(init_val) == cl_types::I64
+                            && self.owning_name_takes_reference(state, sym, expr)
+                        {
+                            self.compile_call_by_name(builder, "nsl_tensor_retain", &[init_val])?;
+                            took_reference = true;
+                        }
+
                         // The checker recorded the declared type; `let x: float = 3`
                         // holds a float, whatever the type of its initializer.
                         let declared = match (self.node_type(pattern.id), value) {
@@ -1080,7 +1091,11 @@ impl Compiler<'_> {
                 syms.push(sym);
             }
         }
-        syms.retain(|s| self.sym_bindings_all_owning_in_block(body, *s));
+        self.owning_lets_in(state, body, &mut syms);
+        syms.retain(|s| {
+            state.owning_names.get(s) == Some(&true)
+                || self.sym_bindings_all_owning_in_block(body, *s)
+        });
         let inserted = self.eltls_predeclare_loop_lets(builder, state, &syms);
 
         // Dict twin (dict_lifetime.rs): zero-predeclare scan-admitted

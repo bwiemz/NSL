@@ -1,0 +1,262 @@
+//! Which names own their tensor on every path.
+//!
+//! Codegen gives a name one variable for the whole function and keeps one
+//! fact about it: whether it holds a reference of its own or a borrow (a
+//! parameter, a model field, a list element). The fact is updated in the
+//! order the statements are compiled, so where a name is bound in more than
+//! one place and one of them is under an `if`, `match` or loop, the paths that
+//! meet afterwards can disagree and the one compiled last wins. A borrow taken
+//! for owned frees the lender's tensor; an owned value taken for a borrow is
+//! never freed.
+//!
+//! Such a name takes a reference at every binding, so there is one answer. A
+//! reference is not a copy: the name still is the parameter or the weight it
+//! was bound to, on the tape too.
+
+use std::collections::{HashMap, HashSet};
+
+use nsl_ast::expr::{Expr, ExprKind};
+use nsl_ast::pattern::{Pattern, PatternKind};
+use nsl_ast::stmt::{Block, Stmt, StmtKind};
+use nsl_ast::visitor::{walk_block, walk_expr, walk_stmt, Visitor};
+use nsl_ast::Symbol;
+use nsl_semantic::types::Type;
+
+use crate::compiler::Compiler;
+use crate::context::FuncState;
+use crate::tuple_ownership::unparen;
+
+struct Scan<'a, 'c> {
+    compiler: &'a Compiler<'c>,
+    /// Statements that bind each name.
+    sites: HashMap<Symbol, u32>,
+    /// Names bound where only some paths, or each iteration, go.
+    conditional: HashSet<Symbol>,
+    /// Names a pattern, a parameter or a nested function binds, and names
+    /// that hold something other than a tensor somewhere.
+    excluded: HashSet<Symbol>,
+    /// Names some statement binds to a tensor without a reference for them.
+    unreferenced: HashSet<Symbol>,
+    depth: usize,
+}
+
+impl Scan<'_, '_> {
+    /// `name = value`, by a `let` or an assignment.
+    fn bind_value(&mut self, name: Symbol, value: &Expr, tensor: bool) {
+        // A name, an element and a model's field get a reference at the
+        // binding; other forms have one or not as they are.
+        let referenced = match &unparen(value).kind {
+            ExprKind::Ident(_) | ExprKind::Subscript { .. } => true,
+            ExprKind::MemberAccess { object, .. }
+                if matches!(self.compiler.node_type(object.id), Type::Model { .. }) =>
+            {
+                true
+            }
+            _ => self.compiler.loop_binding_rhs_is_owning(value),
+        };
+        if !referenced {
+            self.unreferenced.insert(name);
+        }
+        self.bind(name, tensor);
+    }
+
+    fn bind(&mut self, name: Symbol, tensor: bool) {
+        *self.sites.entry(name).or_default() += 1;
+        if self.depth > 0 {
+            self.conditional.insert(name);
+        }
+        if !tensor {
+            self.excluded.insert(name);
+        }
+    }
+
+    fn exclude(&mut self, pattern: &Pattern) {
+        let mut names = HashSet::new();
+        self.compiler.collect_pattern_bound_symbols(pattern, &mut names);
+        self.excluded.extend(names);
+    }
+
+    fn under_control(&mut self, walk: impl FnOnce(&mut Self)) {
+        self.depth += 1;
+        walk(self);
+        self.depth -= 1;
+    }
+}
+
+impl Visitor for Scan<'_, '_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::VarDecl { pattern, value, .. } => {
+                match &pattern.kind {
+                    PatternKind::Ident(name) => {
+                        if let Some(value) = value {
+                            let tensor = self.compiler.node_type(value.id).is_tensor();
+                            self.bind_value(*name, value, tensor);
+                        }
+                    }
+                    PatternKind::Tuple(parts) | PatternKind::List(parts) => {
+                        let ty = value.as_ref().map(|v| self.compiler.node_type(v.id));
+                        let mut leaves = Vec::new();
+                        crate::tuple_ownership::pattern_leaves(
+                            self.compiler,
+                            parts,
+                            ty,
+                            &mut leaves,
+                        );
+                        for (name, id, ty) in leaves {
+                            if !self.compiler.stored_refs.releases_on_rebind(id) {
+                                self.unreferenced.insert(name);
+                            }
+                            self.bind(name, ty.is_some_and(|t| t.is_tensor()));
+                        }
+                    }
+                    _ => self.exclude(pattern),
+                }
+                if let Some(value) = value {
+                    self.visit_expr(value);
+                }
+            }
+            StmtKind::Assign { target, op, value } => {
+                if let ExprKind::Ident(name) = &target.kind {
+                    // `a += 1` is typed by its target, and makes a new tensor.
+                    if op.binary().is_some() {
+                        self.bind(*name, self.compiler.node_type(target.id).is_tensor());
+                    } else {
+                        let tensor = self.compiler.node_type(value.id).is_tensor();
+                        self.bind_value(*name, value, tensor);
+                    }
+                }
+                self.visit_expr(target);
+                self.visit_expr(value);
+            }
+            StmtKind::If { .. } | StmtKind::While { .. } | StmtKind::Match { .. } => {
+                self.under_control(|scan| walk_stmt(scan, stmt));
+            }
+            StmtKind::For { pattern, .. } | StmtKind::WhileLet { pattern, .. } => {
+                self.exclude(pattern);
+                self.under_control(|scan| walk_stmt(scan, stmt));
+            }
+            // A train or distill block's body runs once a step.
+            StmtKind::TrainBlock(_) | StmtKind::DistillBlock(_) => {
+                self.under_control(|scan| walk_stmt(scan, stmt));
+            }
+            StmtKind::GradBlock(grad) => {
+                if let Some(Pattern { kind: PatternKind::Tuple(parts), .. }) = &grad.outputs {
+                    for part in parts {
+                        if let PatternKind::Ident(name) = part.kind {
+                            if !self.compiler.stored_refs.releases_on_rebind(part.id) {
+                                self.unreferenced.insert(name);
+                            }
+                            self.bind(name, true);
+                        }
+                    }
+                }
+                self.visit_expr(&grad.targets);
+                walk_block(self, &grad.body);
+            }
+            // Their bodies are other functions'.
+            StmtKind::FnDef(def) => {
+                self.excluded.insert(def.name);
+            }
+            StmtKind::ModelDef(_) => {}
+            _ => walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        if !matches!(expr.kind, ExprKind::Lambda { .. }) {
+            walk_expr(self, expr);
+        }
+    }
+
+    /// Patterns of comprehensions, `match` arms and the like.
+    fn visit_pattern(&mut self, pattern: &Pattern) {
+        self.exclude(pattern);
+    }
+}
+
+impl Compiler<'_> {
+    /// The names of a function body that take a reference to what they borrow,
+    /// and for each whether it then has one at every binding, so that a loop
+    /// may release it.
+    pub(crate) fn names_owning_their_tensor(&self, body: &[Stmt]) -> HashMap<Symbol, bool> {
+        let mut scan = Scan {
+            compiler: self,
+            sites: HashMap::new(),
+            conditional: HashSet::new(),
+            excluded: HashSet::new(),
+            unreferenced: HashSet::new(),
+            depth: 0,
+        };
+        for stmt in body {
+            scan.visit_stmt(stmt);
+        }
+        let Scan { sites, conditional, excluded, unreferenced, .. } = scan;
+        conditional
+            .into_iter()
+            .filter(|name| sites[name] > 1 && !excluded.contains(name))
+            .map(|name| (name, !unreferenced.contains(&name)))
+            .collect()
+    }
+
+    /// Whether binding `name` to `value` takes a reference here: an owning
+    /// name handed a borrow.
+    pub(crate) fn owning_name_takes_reference(
+        &self,
+        state: &FuncState,
+        name: Symbol,
+        value: &Expr,
+    ) -> bool {
+        state.owning_names.contains_key(&name)
+            && !state.param_symbols.contains(&name)
+            && !state.flags.in_dtype_method
+            && self.node_type(value.id).is_tensor()
+            && self.binding_borrows(state, unparen(value))
+    }
+
+    /// The `let`s anywhere in a loop body that borrow for an owning name, for
+    /// the loop to predeclare: each iteration then releases the reference the
+    /// last one took. ([`Compiler::loop_owned_bindings`] has the others.)
+    pub(crate) fn owning_lets_in(&self, state: &FuncState, block: &Block, out: &mut Vec<Symbol>) {
+        for stmt in &block.stmts {
+            let kind = match &stmt.kind {
+                StmtKind::Decorated { stmt, .. } => &stmt.kind,
+                kind => kind,
+            };
+            match kind {
+                StmtKind::VarDecl { pattern, value: Some(value), .. } => {
+                    if let PatternKind::Ident(name) = pattern.kind
+                        && state.owning_names.get(&name) == Some(&true)
+                        && self.binding_borrows(state, unparen(value))
+                        // A predeclared slot reads as zero until its `let`:
+                        // not for a name that means something else there.
+                        && !self.types.module_consts.contains_key(&name)
+                        && !self.registry.functions.contains_key(self.resolve_sym(name))
+                        && !out.contains(&name)
+                    {
+                        out.push(name);
+                    }
+                }
+                StmtKind::If { then_block, elif_clauses, else_block, .. } => {
+                    self.owning_lets_in(state, then_block, out);
+                    for (_, block) in elif_clauses {
+                        self.owning_lets_in(state, block, out);
+                    }
+                    if let Some(block) = else_block {
+                        self.owning_lets_in(state, block, out);
+                    }
+                }
+                StmtKind::Match { arms, .. } => {
+                    for arm in arms {
+                        self.owning_lets_in(state, &arm.body, out);
+                    }
+                }
+                // Source AD makes no variables of a grad block's `let`s.
+                StmtKind::GradBlock(grad) if !self.features.source_ad_enabled => {
+                    self.owning_lets_in(state, &grad.body, out);
+                }
+                _ => {}
+            }
+        }
+    }
+}

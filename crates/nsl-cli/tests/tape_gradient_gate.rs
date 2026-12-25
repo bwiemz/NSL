@@ -5,6 +5,10 @@
 //! copy was not recorded: the path through the dict got no gradient, and
 //! `grad(d["k"])` differentiated a copy nothing read.
 //!
+//! A name bound to a borrowed tensor (a parameter, a weight, a list element)
+//! and rebound under an `if` was given an unrecorded copy there, taken or not.
+//! `match` arms and `let`s in branches freed the tensor the name had borrowed.
+//!
 //! Every expected value agrees with PyTorch. `--source-ad` falls back to the
 //! tape for a block it cannot extract, so most programs run in both modes.
 
@@ -235,6 +239,285 @@ let d = {"k": w}
 for i in range(400):
     let (l, g) = grad(d["k"]):
         sum(d["k"] * d["k"])
+print("done")
+"#,
+    );
+}
+
+// ── names rebound under `if` and `match` ────────────────────────────────
+
+#[test]
+fn an_if_that_rebinds_a_borrowed_name_keeps_the_gradient() {
+    // The borrow is a parameter, then a weight; the branch is skipped, then
+    // taken.
+    prints(
+        &BOTH_AD,
+        r#"
+fn of_param(x: Tensor, w: Tensor, flag: bool) -> Tensor:
+    let h = x
+    if flag:
+        h = h * 2.0
+    return sum(h * w)
+
+model Net:
+    w: Tensor = ones([3]) * 3.0
+
+    fn forward(self, x: Tensor, flag: bool) -> Tensor:
+        let a = self.w
+        if flag:
+            a = a * 2.0
+        return sum(a * x)
+
+let w = ones([3]) * 3.0
+let (l1, g1) = grad(w):
+    of_param(w, w, false)
+print(g1)
+let (l2, g2) = grad(w):
+    of_param(w, w, true)
+print(g2)
+
+let m = Net()
+let x = ones([3]) * 4.0
+let (l3, g3) = grad(m.w):
+    m.forward(x, false)
+print(g3)
+let (l4, g4) = grad(m.w):
+    m.forward(x, true)
+print(g4)
+
+// In the block itself, and under a loop.
+let (l5, g5) = grad(w):
+    let h = w
+    if false:
+        h = h * 2.0
+    sum(h * w)
+print(g5)
+fn looped(x: Tensor, w: Tensor) -> Tensor:
+    let h = x
+    for i in 0..2:
+        if i == 1:
+            h = h * 2.0
+    return sum(h * w)
+
+let (l6, g6) = grad(w):
+    looped(w, w)
+print(g6)
+"#
+        .replace("//", "#")
+        .as_str(),
+        "tensor([6.0, 6.0, 6.0])\ntensor([12.0, 12.0, 12.0])\n\
+         tensor([4.0, 4.0, 4.0])\ntensor([8.0, 8.0, 8.0])\n\
+         tensor([6.0, 6.0, 6.0])\ntensor([12.0, 12.0, 12.0])",
+    );
+}
+
+#[test]
+fn a_match_arm_that_rebinds_a_borrowed_name_keeps_the_tensor() {
+    prints(
+        &BOTH_AD,
+        r#"
+fn loss(w: Tensor, k: int) -> Tensor:
+    let h = w
+    match k:
+        case 0:
+            h = h * 2.0
+        case _:
+            print("other")
+    return sum(h * w)
+
+let w = ones([3]) * 3.0
+let (l1, g1) = grad(w):
+    loss(w, 0)
+print(g1)
+let (l2, g2) = grad(w):
+    loss(w, 1)
+print(g2)
+print(loss(w, 1).item())
+let junk = ones([3]) * 100.0
+print(w)
+"#,
+        "tensor([12.0, 12.0, 12.0])\nother\ntensor([6.0, 6.0, 6.0])\nother\n27\n\
+         tensor([3.0, 3.0, 3.0])",
+    );
+}
+
+#[test]
+fn a_train_step_keeps_the_gradient_of_a_weight_behind_an_alias() {
+    // w = 3, d/dw of sum(w * w) is 6, and 12 with the branch taken.
+    for (condition, expected) in [
+        ("s.item() > 1000.0", "tensor([-3.0, -3.0, -3.0])"),
+        ("s.item() < 1000.0", "tensor([-9.0, -9.0, -9.0])"),
+    ] {
+        prints(
+            &TAPE_AD,
+            &format!(
+                r#"
+model Net:
+    w: Tensor = ones([3]) * 3.0
+
+let m = Net()
+
+train(model = m, epochs = 1):
+    optimizer: SGD(lr = 1.0)
+    step(batch):
+        let a = m.w
+        let s = sum(a * m.w)
+        if {condition}:
+            a = a * 2.0
+        let loss = sum(a * m.w)
+
+print(m.w)
+"#
+            ),
+            expected,
+        );
+    }
+}
+
+#[test]
+fn a_name_stays_the_tensor_it_was_bound_to() {
+    // A write through the name reaches what it was bound to, and a weight's
+    // other name sees the optimizer's updates: an `if` that is not taken used
+    // to leave the name holding a copy.
+    prints(
+        &BOTH_AD,
+        r#"
+fn write(x: Tensor, c: bool):
+    let a = x
+    if c:
+        a = a * 2.0
+    a[0] = 100.0
+
+let p = ones([3])
+write(p, false)
+print(p)
+
+model Net:
+    w: Tensor = ones([3]) * 3.0
+
+let m = Net()
+let a = m.w
+if false:
+    a = m.w * 2.0
+let x = ones([3]) * 2.0
+
+train(model = m, epochs = 3):
+    optimizer: SGD(lr = 0.1, momentum = 0.9)
+    step(batch):
+        let loss = sum(m.w * x)
+
+print(m.w)
+print(a)
+"#,
+        "tensor([100.0, 1.0, 1.0])\ntensor([1.878, 1.878, 1.878])\ntensor([1.878, 1.878, 1.878])",
+    );
+}
+
+/// Each of these freed a tensor that a list, a caller or a model still held.
+#[test]
+fn a_name_that_borrows_on_one_path_does_not_free_what_it_borrowed() {
+    prints(
+        &BOTH_AD,
+        r#"
+fn block(x: Tensor, training: bool):
+    if not training:
+        let h = x
+        print(h)
+    else:
+        let h = x * 2.0
+        print(h)
+
+fn pick(batches: list<Tensor>):
+    for i in 0..2:
+        if i == 1:
+            let b = batches[i]
+            print(b)
+        else:
+            let b = batches[i] * 10.0
+            print(b)
+
+fn outer():
+    let items = [ones([2]) * 1.0, ones([2]) * 2.0]
+    let x = ones([2]) * 100.0
+    for i in 0..2:
+        x = ones([2]) * 50.0
+        let x = items[i]
+    let junk = ones([2]) * 7.0
+    print(items[0])
+    print(items[1])
+
+fn either(v: Tensor, c: bool) -> f64:
+    let a = zeros([2])
+    if c:
+        let a = v
+    else:
+        a = a + 1.0
+    return sum(a).item()
+
+let p = ones([2]) * 3.0
+block(p, false)
+block(p, false)
+print(p)
+let batches = [ones([2]) * 1.0, ones([2]) * 2.0]
+pick(batches)
+print(batches[1])
+outer()
+let v = ones([2]) * 5.0
+print(either(v, true))
+let junk = ones([2]) * 100.0
+print(v)
+"#,
+        "tensor([3.0, 3.0])\ntensor([3.0, 3.0])\ntensor([3.0, 3.0])\n\
+         tensor([10.0, 10.0])\ntensor([2.0, 2.0])\ntensor([2.0, 2.0])\n\
+         tensor([1.0, 1.0])\ntensor([2.0, 2.0])\n10\ntensor([5.0, 5.0])",
+    );
+}
+
+/// What such a name takes a reference to, and what it is rebound to, is
+/// released as the loop goes round.
+#[test]
+#[cfg(target_os = "linux")]
+fn loops_that_rebind_a_borrowed_name_release_each_value() {
+    // A list element, a weight in a loop body, a weight in a `while`.
+    runs_in_150_mb(
+        &BOTH_AD,
+        r#"
+model Net:
+    w: Tensor = ones([100000])
+
+let m = Net()
+
+fn count(m: Net):
+    let i = 0
+    while i < 400:
+        let x = m.w
+        let y = x * 2.0
+        x = y
+        if i > 1000:
+            x = m.w
+        i = i + 1
+
+for i in range(400):
+    let t = zeros([100000]) + 1.0
+    let xs = [t]
+    let h = xs[0]
+    if i < 0:
+        h = h * 2.0
+
+for i in range(400):
+    let h = m.w
+    if i % 2 == 0:
+        h = h * 2.0
+    let a = m.w
+    a = a * 2.0
+    for j in 0..2:
+        if j == 0:
+            let k = m.w
+            k = k * 2.0
+        else:
+            let k = m.w
+
+count(m)
 print("done")
 "#,
     );

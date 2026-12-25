@@ -2274,6 +2274,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 <!-- Gradients the autodiff tape lost (2026-12-25). -->
 - **Several programs whose gradients were silently wrong, or that read freed memory, under `grad` and `train`.**
   - A tensor read out of a dict (`d["k"]`, `d.k`) got no gradient: the read makes a copy, which the tape did not record. `grad(d["k"])` and `grad(d.k)` returned zeros. Under `--source-ad`, `d.k` of a dict made outside the block is still misread.
+  - A name bound to a borrowed tensor (a parameter, a weight, a list element) and reassigned under an `if` was copied before the `if`, whether or not the branch ran: the tape did not record the copy, so the gradient was silently zero, and the name no longer changed with what it was bound to. The same name rebound in a `match` arm, or by a `let` in a branch, freed the tensor it had borrowed. Such a name now takes a reference and is never copied. Loops that rebind one also no longer grow without bound.
 
 <!-- Codebase audit (2026-12-25): names bound by grad and destructuring. -->
 - **Loops that use `grad` or take tuples apart no longer grow without bound.**

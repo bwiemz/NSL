@@ -49,6 +49,7 @@
 // ===========================================================================
 
 // --- Core compilation pipeline -------------------------------------------
+mod branch_bindings;
 pub mod builtins;
 pub(crate) mod c_export_table;
 pub mod c_header;
