@@ -7,11 +7,19 @@
 ## The table is initialised `N(0, 0.02^2)`, the same scale as
 ## `nsl.nn.layers.Embedding`, so positions do not swamp the tokens they
 ## are added to.
+##
+## `x` is `[seq_len, dim]` or a batch `[batch, seq_len, dim]`; every sequence
+## of the batch gets the same positions. `seq_len` may not exceed `max_seq`.
 model PositionalEmbedding(max_seq: int, dim: int):
     pe: Tensor = randn([max_seq, dim]) * full([1], 0.02)
 
     fn forward(self, x: Tensor) -> Tensor:
+        assert(x.ndim >= 2, "PositionalEmbedding: x must be [seq_len, dim] or [batch, seq_len, dim]")
         let s = x.shape
-        let seq_len = s[0]
+        let seq_len = s[-2]
+        # `slice` stops at the end of the table, and a one-row result would
+        # then be broadcast to every position.
+        let table = self.pe.shape
+        assert(seq_len <= table[0], "PositionalEmbedding: the sequence is longer than max_seq")
         let pos = self.pe.slice(0, 0, seq_len)
         return x + pos

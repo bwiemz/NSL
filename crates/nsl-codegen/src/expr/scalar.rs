@@ -232,12 +232,17 @@ impl Compiler<'_> {
                 let value = self.coerce(builder, value, to);
                 if to.is_float() { builder.ins().fabs(value) } else { builder.ins().iabs(value) }
             }
-            ("sqrt" | "floor" | "log" | "exp" | "sin" | "cos", [arg]) if number(&types[0]) => {
+            ("sqrt" | "floor" | "ceil" | "round" | "log" | "exp" | "sin" | "cos", [arg])
+                if number(&types[0]) =>
+            {
                 let value = self.compile_nested_expr(builder, state, &arg.value)?;
                 let value = self.coerce(builder, value, cl_types::F64);
                 match name {
                     "sqrt" => builder.ins().sqrt(value),
                     "floor" => builder.ins().floor(value),
+                    "ceil" => builder.ins().ceil(value),
+                    // Halves to even, as Python's `round`.
+                    "round" => builder.ins().nearest(value),
                     _ => self.compile_call_by_name(builder, &format!("nsl_{name}"), &[value])?,
                 }
             }

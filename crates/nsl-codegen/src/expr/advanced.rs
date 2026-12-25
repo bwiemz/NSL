@@ -144,6 +144,13 @@ impl Compiler<'_> {
             &self.node_type(then_expr.id).clone(),
             &result_sem_ty,
         );
+        // Each arm of an `if` that yields a tuple hands on a reference.
+        if matches!(result_sem_ty.strip_borrow(), Type::Tuple(_))
+            && !self.hands_tuple_reference(then_expr)
+            && !state.current_block.is_some_and(|b| is_block_filled(builder, b))
+        {
+            self.compile_call_by_name(builder, "nsl_tuple_retain", &[then_val])?;
+        }
         let current_then = state.current_block.unwrap_or(then_block);
         let mut then_result_is_temp = false;
         let mut then_result_is_linear = false;
@@ -218,6 +225,13 @@ impl Compiler<'_> {
             &self.node_type(else_expr.id).clone(),
             &result_sem_ty,
         );
+        // Each arm of an `if` that yields a tuple hands on a reference.
+        if matches!(result_sem_ty.strip_borrow(), Type::Tuple(_))
+            && !self.hands_tuple_reference(else_expr)
+            && !state.current_block.is_some_and(|b| is_block_filled(builder, b))
+        {
+            self.compile_call_by_name(builder, "nsl_tuple_retain", &[else_val])?;
+        }
         let current_else = state.current_block.unwrap_or(else_block);
         let mut else_result_is_temp = false;
         let mut else_result_is_linear = false;
@@ -392,6 +406,12 @@ impl Compiler<'_> {
         left_is_tensor: bool,
         right_is_tensor: bool,
     ) -> Result<Value, CodegenError> {
+        // Comparisons, `**`, `//`, `%` and `s / t`.
+        if let Some(result) = self.compile_tensor_operator(
+            builder, state, lhs, rhs, op, left_is_tensor, right_is_tensor,
+        )? {
+            return Ok(result);
+        }
         if left_is_tensor && right_is_tensor {
             // M52b: Try constant folding if both operands are known weights
             if let Some(folded) = self.try_weight_fold(builder, state, lhs, rhs, op)? {
@@ -724,10 +744,10 @@ impl Compiler<'_> {
         // (`m.forward(x).sum()`) must register as a temporary or it strands.
         let obj_val = self.compile_nested_expr(builder, state, object)?;
         match method {
-            // M46: Full reductions (no dim arg) don't have 1-arg deterministic variants;
-            // deterministic swap only applies to the 3-arg sum_dim/mean_dim in calls.rs.
-            "sum" => self.compile_traced_call(builder, "nsl_tensor_sum", &[obj_val]),
-            "mean" => self.compile_traced_call(builder, "nsl_tensor_mean", &[obj_val]),
+            // Reductions (with `dim` and `keepdim`) and rounding.
+            "sum" | "mean" | "max" | "min" | "argmax" | "argmin" | "floor" | "ceil" | "round" => {
+                self.compile_array_method(builder, state, obj_val, method, args)
+            }
             "reshape" => {
                 if args.len() != 1 {
                     return Err(CodegenError::new(

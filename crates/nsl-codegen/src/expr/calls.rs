@@ -377,6 +377,11 @@ impl Compiler<'_> {
         if func_name == "print" {
             return self.compile_print_call(builder, state, args);
         }
+        // Before the scalar builtins: `max(t, 0)` is a reduction, not the
+        // larger of two values.
+        if let Some(value) = self.compile_array_builtin(builder, state, &func_name, call_expr, args)? {
+            return Ok(value);
+        }
         if let Some(value) = self.compile_scalar_builtin(builder, state, &func_name, call_expr, args)? {
             return Ok(value);
         }
@@ -1484,10 +1489,7 @@ impl Compiler<'_> {
                 // and mean_dim it is the GLOBAL-reduction sentinel, so
                 // `sum(x, -1, 0)` summed everything. Resolve a negative dim
                 // against the rank before the call.
-                let ndim = self.compile_call_by_name(builder, "nsl_tensor_ndim", &[t])?;
-                let from_end = builder.ins().iadd(ndim, dim);
-                let is_negative = builder.ins().icmp_imm_s(IntCC::SignedLessThan, dim, 0);
-                let dim = builder.ins().select(is_negative, from_end, dim);
+                let dim = self.compile_call_by_name(builder, "nsl_tensor_resolve_dim", &[t, dim])?;
                 // M46: Swap to deterministic kernel variants when deterministic mode is active
                 let rt_name = if self.compile_options.determinism.enabled {
                     match func_name.as_str() {
@@ -4218,7 +4220,7 @@ impl Compiler<'_> {
     /// Whether the checker typed a creation builtin call f64 -- which it does
     /// only when an annotation on the declaration chose f64 (C5 step 3);
     /// the default, f32, keeps the plain creation FFIs.
-    fn creation_is_f64(&self, call_expr: &Expr) -> bool {
+    pub(crate) fn creation_is_f64(&self, call_expr: &Expr) -> bool {
         matches!(
             self.node_type(call_expr.id).as_tensor_parts(),
             Some((_, nsl_semantic::types::DType::F64, _))

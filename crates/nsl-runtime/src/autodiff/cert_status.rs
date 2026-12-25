@@ -258,6 +258,15 @@ pub fn tape_cert_status(op: &TapeOp) -> TapeCertStatus {
             "cumsum_dim1_vgrad",
             "cumsum_dim1_vin",
         ]),
+        TapeOp::Partials { .. } => Certified(&[
+            "pow_scalar",
+            "pow_tensor",
+            "mod_tensor",
+            "rdiv",
+            "max_all",
+            "pow_tensor_vgrad",
+            "pow_tensor_vin",
+        ]),
         TapeOp::Where { .. } => Certified(&[
             "where_select",
             "where_scalar_branch",
@@ -556,6 +565,15 @@ fn tape_cert_samples() -> Vec<TapeOp> {
             a: 0,
             out: 0,
             dim: 0,
+        },
+        TapeOp::Partials {
+            a: 0,
+            b: 0,
+            out: 0,
+            da: 0,
+            db: 0,
+            a_shape: s(),
+            b_shape: s(),
         },
         TapeOp::Where {
             a: 0,

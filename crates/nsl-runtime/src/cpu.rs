@@ -102,6 +102,21 @@ impl BroadcastPlan {
         self.out_shape.len()
     }
 
+    pub(crate) fn out_shape(&self) -> &[i64] {
+        &self.out_shape
+    }
+
+    /// Visit every output element as `visit(out_idx, a_idx, b_idx)`, for the
+    /// ops whose kernel is not [`BroadcastPlan::apply`]'s one dtype.
+    pub(crate) fn walk(&self, mut visit: impl FnMut(usize, usize, usize)) {
+        let runs = self.runs();
+        for p in runs.pieces(0..self.out_len) {
+            for i in 0..p.len {
+                visit(p.out + i, p.a + i * runs.a_step, p.b + i * runs.b_step);
+            }
+        }
+    }
+
     /// The output's shape and row-major strides, allocated as the result
     /// tensor will own them.
     fn alloc_out_shape_strides(&self) -> (*mut i64, *mut i64) {

@@ -268,6 +268,12 @@ impl Compiler<'_> {
             return match member_name.as_str() {
                 "shape" => self.compile_call_by_name(builder, "nsl_tensor_shape", &[obj_val]),
                 "ndim" => self.compile_call_by_name(builder, "nsl_tensor_ndim", &[obj_val]),
+                "T" => {
+                    // A temporary being transposed (`(a @ b).T`) is this
+                    // statement's to free; the result holds its own reference.
+                    self.track_owned_tensor_expr_result(builder, state, object, obj_val);
+                    self.compile_call_by_name(builder, "nsl_tensor_matrix_t", &[obj_val])
+                }
                 _ => Err(CodegenError::new(format!(
                     "unknown tensor property '.{member_name}'"
                 ))),
@@ -397,6 +403,9 @@ impl Compiler<'_> {
             let tensor = self.compile_nested_expr(builder, state, object)?;
             return self.compile_tensor_copy(builder, state, tensor, index);
         }
+        if self.is_tuple(object) {
+            Self::read_tuple(state, object);
+        }
         let obj_val = self.compile_expr(builder, state, object)?;
         match index {
             SubscriptKind::Index(idx_expr) => {
@@ -484,7 +493,15 @@ impl Compiler<'_> {
                         // Untyped, the object may be a tensor as well.
                         let get = if obj_type.is_indeterminate() { "nsl_value_get" } else { "nsl_list_get" };
                         let slot = self.compile_call_by_name(builder, get, &[obj_val, idx_val])?;
-                        Ok(self.read_slot(builder, slot, &elem_ty))
+                        let element = self.read_slot(builder, slot, &elem_ty);
+                        // A tensor read out of a tuple gets a reference of
+                        // its own: the tuple may give its up first.
+                        if self.reads_tuple_tensor(full_expr) {
+                            self.compile_call_by_name(builder, "nsl_tensor_retain", &[element])?;
+                            state.cleanup.tensor_temporaries.push(element);
+                            self.set_ownership(builder, state, element, Ownership::Owned);
+                        }
+                        Ok(element)
                     }
                 }
             }

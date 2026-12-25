@@ -1001,3 +1001,56 @@ print("done")
 "##,
     );
 }
+
+/// A shape list a name owns is still freed after it was passed to `reshape` or
+/// `expand`, which copy the dimensions out of it. The stdlib `Attention` does
+/// this on every call.
+#[cfg(target_os = "linux")]
+#[test]
+fn shape_lists_passed_to_reshape_and_expand_are_freed() {
+    let dims = vec!["1"; 1000].join(", ");
+    runs_in_150_mb(&format!(
+        r##"model M:
+    w: Tensor = ones([1])
+
+    fn rank(self, x: Tensor) -> int:
+        let reshaped = x.shape
+        let expanded = x.shape
+        let y = x.reshape(reshaped)
+        let z = y.expand(expanded)
+        return z.ndim
+
+let m = M()
+let x = ones([{dims}])
+let total = 0
+for i in range(20000):
+    total = total + m.rank(x)
+assert(total == 20000000)
+print("done")
+"##
+    ));
+}
+
+#[test]
+fn a_shape_list_passed_to_reshape_and_expand_is_still_readable() {
+    prints(
+        r##"model M:
+    w: Tensor = ones([1])
+
+    fn keep(self, x: Tensor) -> List<int>:
+        let sh = [2, 3]
+        let y = x.reshape(sh)
+        let z = y.expand(sh)
+        print(z.shape)
+        print(sh)
+        return sh
+
+let m = M()
+let s = m.keep(ones([6]))
+print(s)
+"##,
+        r##"[2, 3]
+[2, 3]
+[2, 3]"##,
+    );
+}

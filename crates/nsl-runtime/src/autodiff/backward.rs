@@ -2359,6 +2359,28 @@ pub(crate) fn run_backward_core_strict(
                     accumulate_grad(&mut grad_map, *a, grad_a);
                 }
             }
+            TapeOp::Partials { a, b, out, da, db, a_shape, b_shape } => {
+                if let Some(&g) = grad_map.get(out) {
+                    for (operand, partial, shape) in [(*a, da, a_shape), (*b, db, b_shape)] {
+                        if *partial == 0 {
+                            continue;
+                        }
+                        let grad = plan.wants(operand).then(|| {
+                            let g_in = read_operand(g);
+                            let full = tensor_mul(g_in, *partial, 0);
+                            tensor_free(g_in);
+                            let grad = reduce_grad_for_broadcast(full, shape);
+                            if grad != full {
+                                tensor_free(full);
+                            }
+                            grad
+                        });
+                        tensor_free(*partial);
+                        *partial = 0;
+                        accumulate_side(&mut grad_map, operand, grad);
+                    }
+                }
+            }
             TapeOp::Where { a, b, out, saved_cond, a_shape, b_shape } => {
                 if let Some(&g) = grad_map.get(out) {
                     let grad_a =

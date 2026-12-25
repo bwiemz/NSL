@@ -22,6 +22,7 @@ use nsl_ast::stmt::StmtKind;
 use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::error::CodegenError;
+use crate::ownership_expr::Ownership;
 
 use cranelift_codegen::ir::Value;
 impl Compiler<'_> {
@@ -92,30 +93,23 @@ impl Compiler<'_> {
             self.compile_tape_grad_block(builder, state, grad, targets_val)?
         };
 
-        // 8. Bind output variables if pattern exists
+        // 8. Bind the outputs. Both arms hand back the loss and the gradient
+        //    with a reference of their own: the name releases it when it is
+        //    bound again, and an output with no name is released here.
         //    loss is bound as scalar tensor ptr (I64) — use .item() for f64
-        //    grads is bound as gradient tensor ptr (I64)
-        if let Some(ref pattern) = grad.outputs {
-            match &pattern.kind {
-                PatternKind::Tuple(pats) if pats.len() == 2 => {
-                    // Bind loss (scalar tensor ptr)
-                    if let PatternKind::Ident(loss_sym) = &pats[0].kind {
-                        let var = builder.declare_var(cl_types::I64);
-                        builder.def_var(var, loss_tensor);
-                        state.variables.insert(*loss_sym, (var, cl_types::I64));
-                    }
-                    // Bind grads (tensor ptr)
-                    if let PatternKind::Ident(grads_sym) = &pats[1].kind {
-                        let var = builder.declare_var(cl_types::I64);
-                        builder.def_var(var, grad_tensor);
-                        state.variables.insert(*grads_sym, (var, cl_types::I64));
-                    }
-                }
-                _ => {
-                    return Err(CodegenError::new(
-                        "grad block output must be `let (loss, grads) = grad(...):`",
-                    ));
-                }
+        match grad.outputs.as_ref().map(|pattern| &pattern.kind) {
+            Some(PatternKind::Tuple(parts)) if parts.len() == 2 => {
+                self.bind_grad_output(builder, state, &parts[0], loss_tensor)?;
+                self.bind_grad_output(builder, state, &parts[1], grad_tensor)?;
+            }
+            Some(_) => {
+                return Err(CodegenError::new(
+                    "grad block output must be `let (loss, grads) = grad(...):`",
+                ));
+            }
+            None => {
+                self.compile_call_by_name(builder, "nsl_tensor_free", &[loss_tensor])?;
+                self.compile_call_by_name(builder, "nsl_tensor_free", &[grad_tensor])?;
             }
         }
 
@@ -163,10 +157,10 @@ impl Compiler<'_> {
         self.register_source_ad_model_instances(&mut extractor, state);
 
         for sym in self.variables_in_name_order(state) {
-            extractor.register_input(sym);
+            extractor.register_captured(sym);
         }
 
-        if !extractor.extract_stmts(&grad.body.stmts) {
+        if !extractor.extract_stmts(&grad.body.stmts) || extractor.computes_on_captured_number() {
             // Same contract as the train-block site: a recorded refusal
             // (e.g. unresolvable dropout probability) aborts the compile —
             // the tape fallback would silently reintroduce the default the
@@ -252,6 +246,16 @@ impl Compiler<'_> {
             .map(|(sym, vid)| (*sym, *vid))
             .collect();
         symbol_vars.sort_by_key(|&(sym, vid)| (vid, self.resolve_sym(sym)));
+        // An input first, under the name it was read by: `let a = w` in the
+        // block makes `a` another name for `w`'s value, and whatever a
+        // variable called `a` holds here is not it.
+        for op in &extractor.wengert_list().ops {
+            if let crate::wengert::PrimalOp::Input(name) = &op.op
+                && let Some(&val) = state_vars_by_name.get(name)
+            {
+                primal_vars.insert(op.result, val);
+            }
+        }
         for (sym, vid) in symbol_vars {
             if primal_vars.contains_key(&vid) {
                 continue;
@@ -306,6 +310,12 @@ impl Compiler<'_> {
 
         let mut retained_full_vars = std::collections::HashSet::new();
         retained_full_vars.insert(loss_var_id);
+        // A loss that is a value from outside the block is borrowed: take a
+        // reference for whatever it is bound to. Before the frees below,
+        // which may drop the only other one.
+        if !Self::wengert_owns(&full_lowered.owned_values, loss_var_id, loss_tensor) {
+            self.compile_call_by_name(builder, "nsl_tensor_retain", &[loss_tensor])?;
+        }
 
         let mut grad_tensor =
             self.compile_call_by_name(builder, "nsl_tensor_zeros_like", &[targets_val])?;
@@ -353,6 +363,11 @@ impl Compiler<'_> {
                     self.compile_call_by_name(builder, "nsl_tensor_free", &[grad_tensor])?;
                     grad_tensor = grad_val;
                     retained_adjoint_vars.insert(target_adj_var);
+                    // As for the loss: an adjoint can be a value the
+                    // backward pass did not make.
+                    if !Self::wengert_owns(&grad_lowered.owned_values, target_adj_var, grad_val) {
+                        self.compile_call_by_name(builder, "nsl_tensor_retain", &[grad_val])?;
+                    }
                 }
                 self.free_wengert_owned_values(
                     builder,
@@ -364,6 +379,18 @@ impl Compiler<'_> {
 
         self.free_wengert_owned_values(builder, &full_lowered.owned_values, &retained_full_vars)?;
         Ok(Some((loss_tensor, grad_tensor)))
+    }
+
+    /// Whether a lowering made `value` for `var`, so that whoever keeps it out
+    /// of the cleanup already holds its reference.
+    fn wengert_owns(
+        owned: &[(crate::wengert::VarId, Value, crate::wengert::WengertType)],
+        var: crate::wengert::VarId,
+        value: Value,
+    ) -> bool {
+        owned.iter().any(|(id, val, ty)| {
+            *id == var && *val == value && matches!(ty, crate::wengert::WengertType::Tensor)
+        })
     }
 
     pub(crate) fn compile_tape_grad_block(
@@ -394,10 +421,22 @@ impl Compiler<'_> {
         for (i, stmt) in grad.body.stmts.iter().enumerate() {
             if i == grad.body.stmts.len() - 1 {
                 if let StmtKind::Expr(ref expr) = stmt.kind {
+                    let base = state.cleanup.tensor_temporaries.len();
                     let loss = self.compile_expr(builder, state, expr)?;
                     // The loss outlives this statement: `a.sum() * 2.0` is
-                    // not a temporary of it.
+                    // not a temporary of it. One that is a name or an element
+                    // is borrowed, and takes a reference for the output.
+                    if !matches!(self.get_ownership(state, loss), Ownership::Owned)
+                        && !state.cleanup.tensor_temporaries.contains(&loss)
+                        && !self.expr_call_returns_owning_ref(expr)
+                    {
+                        self.compile_call_by_name(builder, "nsl_tensor_retain", &[loss])?;
+                    }
                     self.consume_ownership(state, loss);
+                    // What computing the loss left behind is freed here: a
+                    // later statement may be outside the block this one is in,
+                    // as after a `grad` inside an `if`.
+                    self.free_condition_temporaries(builder, state, base, loss);
                     loss_val = Some(loss);
                 } else {
                     self.compile_stmt(builder, state, stmt)?;
