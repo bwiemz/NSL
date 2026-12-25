@@ -31,6 +31,7 @@ use crate::tensor::{
     NslTensor,
 };
 
+use super::activity::{out_key, tensor_key, Plan};
 use super::grad_utils::{
     accumulate_grad, broadcast_grad_along_dim, create_tensor_with_shape_dtype,
     create_tensor_with_shape_dtype_device, ones_like, reduce_grad_for_broadcast, reshape_to_shape,
@@ -1460,6 +1461,24 @@ fn index_write_backward(g: i64, region: &[(i64, i64)], keep: f64) -> i64 {
     }
 }
 
+/// `accumulate_grad` for a rule that leaves out the sides no gradient is
+/// wanted for.
+fn accumulate_side(grads: &mut HashMap<i64, i64>, key: i64, grad: Option<i64>) {
+    if let Some(grad) = grad {
+        accumulate_grad(grads, key, grad);
+    }
+}
+
+/// `accumulate_grad` for a kernel that computes all of an op's gradients at
+/// once: one nothing asks for is freed.
+fn accumulate_wanted(grads: &mut HashMap<i64, i64>, plan: &Plan, key: i64, grad: i64) {
+    if plan.wants(key) {
+        accumulate_grad(grads, key, grad);
+    } else {
+        tensor_free(grad);
+    }
+}
+
 /// Run backward pass. `loss_ptr` is the scalar loss tensor. `param_list` is an NslList of
 /// parameter tensor pointers. Returns an NslList of gradient tensors (one per param, same order).
 #[unsafe(no_mangle)]
@@ -1529,6 +1548,11 @@ pub(crate) fn run_backward_core(
 /// decay alone. Historically this was the reality of every GPU tape-AD train
 /// step — no GPU op arm recorded on the tape. Grad blocks pass `strict=false`
 /// (asking for the gradient of an unused input is a legitimate zeros answer).
+///
+/// Only the gradients on a path to one of `param_ptrs` are computed ([`Plan`]),
+/// and an intermediate gradient is freed as soon as the ops that read it have
+/// run. The parameter gradients are the same, bit for bit, as when every one
+/// is computed and kept.
 pub(crate) fn run_backward_core_strict(
     mut ops: Vec<TapeOp>,
     loss_ptr: i64,
@@ -1540,8 +1564,7 @@ pub(crate) fn run_backward_core_strict(
 
     // Seed: gradient of loss w.r.t. itself = ones_like(loss)
     let seed = ones_like(loss_ptr);
-    let loss_key = { let t = crate::tensor::NslTensor::from_ptr(loss_ptr); if t.tape_id != 0 { t.tape_id } else { loss_ptr } };
-    grad_map.insert(loss_key, seed);
+    grad_map.insert(tensor_key(loss_ptr), seed);
 
     // In-place writes: each version id to the one it replaced.
     let written_from: HashMap<i64, i64> = ops
@@ -1552,87 +1575,112 @@ pub(crate) fn run_backward_core_strict(
         })
         .collect();
 
+    // The key each parameter's gradient is read from. A parameter written in
+    // place during the forward carries the id of its last version; its
+    // gradient is the one of the value it entered the block with, the first
+    // version.
+    let param_keys: Vec<i64> = param_ptrs
+        .iter()
+        .map(|&p| entry_version(&written_from, tensor_key(p)))
+        .collect();
+    let mut plan = Plan::new(&ops, param_keys.iter().copied().collect());
+
     // Walk tape in reverse, applying chain rule.
     // We iterate in reverse by index so we can mutate ops to zero out saved
     // tensor pointers after consuming them (eager free for peak memory reduction).
     ops.reverse();
     for op in ops.iter_mut() {
+        // Nothing this op's rule could produce leads to a parameter. What it
+        // saved is released with the rest below.
+        if !plan.runs(op) {
+            continue;
+        }
+        let key = out_key(op);
         match op {
             TapeOp::Add { a, b, out, a_shape, b_shape } => {
                 if let Some(&g) = grad_map.get(out) {
-                    let ga = reduce_grad_for_broadcast(g, a_shape);
-                    let gb = reduce_grad_for_broadcast(g, b_shape);
-                    accumulate_grad(&mut grad_map, *a, ga);
-                    accumulate_grad(&mut grad_map, *b, gb);
+                    let ga = plan.wants(*a).then(|| reduce_grad_for_broadcast(g, a_shape));
+                    let gb = plan.wants(*b).then(|| reduce_grad_for_broadcast(g, b_shape));
+                    accumulate_side(&mut grad_map, *a, ga);
+                    accumulate_side(&mut grad_map, *b, gb);
                 }
             }
             TapeOp::Sub { a, b, out, a_shape, b_shape } => {
                 if let Some(&g) = grad_map.get(out) {
-                    let ga = reduce_grad_for_broadcast(g, a_shape);
-                    let g_in = read_operand(g);
-                    let gb_full = tensor_neg(g_in);
-                    tensor_free(g_in);
-                    let gb = reduce_grad_for_broadcast(gb_full, b_shape);
-                    if gb != gb_full { tensor_free(gb_full); }
-                    accumulate_grad(&mut grad_map, *a, ga);
-                    accumulate_grad(&mut grad_map, *b, gb);
+                    let ga = plan.wants(*a).then(|| reduce_grad_for_broadcast(g, a_shape));
+                    let gb = plan.wants(*b).then(|| {
+                        let g_in = read_operand(g);
+                        let gb_full = tensor_neg(g_in);
+                        tensor_free(g_in);
+                        let gb = reduce_grad_for_broadcast(gb_full, b_shape);
+                        if gb != gb_full { tensor_free(gb_full); }
+                        gb
+                    });
+                    accumulate_side(&mut grad_map, *a, ga);
+                    accumulate_side(&mut grad_map, *b, gb);
                 }
             }
             TapeOp::Mul { a, b, out, saved_a, saved_b, a_shape, b_shape } => {
                 if let Some(&g) = grad_map.get(out) {
                     // d/da(a*b) = g * b, d/db(a*b) = g * a
-                    let g1 = read_operand(g);
-                    let g2 = read_operand(g);
-                    let grad_a_full = tensor_mul(g1, *saved_b, 0);
-                    let grad_b_full = tensor_mul(g2, *saved_a, 0);
+                    let times = |other: i64, shape: &[i64]| {
+                        let g_in = read_operand(g);
+                        let full = tensor_mul(g_in, other, 0);
+                        tensor_free(g_in);
+                        let grad = reduce_grad_for_broadcast(full, shape);
+                        if grad != full { tensor_free(full); }
+                        grad
+                    };
+                    let grad_a = plan.wants(*a).then(|| times(*saved_b, a_shape));
+                    let grad_b = plan.wants(*b).then(|| times(*saved_a, b_shape));
                     // Eagerly free saved tensors
                     tensor_free(*saved_a);
                     tensor_free(*saved_b);
                     *saved_a = 0;
                     *saved_b = 0;
-                    tensor_free(g1);
-                    tensor_free(g2);
-                    let grad_a = reduce_grad_for_broadcast(grad_a_full, a_shape);
-                    let grad_b = reduce_grad_for_broadcast(grad_b_full, b_shape);
-                    if grad_a != grad_a_full { tensor_free(grad_a_full); }
-                    if grad_b != grad_b_full { tensor_free(grad_b_full); }
-                    accumulate_grad(&mut grad_map, *a, grad_a);
-                    accumulate_grad(&mut grad_map, *b, grad_b);
+                    accumulate_side(&mut grad_map, *a, grad_a);
+                    accumulate_side(&mut grad_map, *b, grad_b);
                 }
             }
             TapeOp::Div { a, b, out, saved_a, saved_b, a_shape, b_shape } => {
                 if let Some(&g) = grad_map.get(out) {
                     // d/da(a/b) = g / b
-                    let g1 = read_operand(g);
-                    let grad_a_full = tensor_div(g1, *saved_b, 0);
-                    tensor_free(g1);
-                    let grad_a = reduce_grad_for_broadcast(grad_a_full, a_shape);
-                    if grad_a != grad_a_full { tensor_free(grad_a_full); }
-                    accumulate_grad(&mut grad_map, *a, grad_a);
+                    let grad_a = plan.wants(*a).then(|| {
+                        let g_in = read_operand(g);
+                        let full = tensor_div(g_in, *saved_b, 0);
+                        tensor_free(g_in);
+                        let grad = reduce_grad_for_broadcast(full, a_shape);
+                        if grad != full { tensor_free(full); }
+                        grad
+                    });
 
                     // d/db(a/b) = -g * a / b^2
-                    let g2 = read_operand(g);
-                    let neg_g = tensor_neg(g2);
-                    tensor_free(g2);
-                    let neg_ga = tensor_mul(neg_g, *saved_a, 0);
-                    // On a device one operand of b * b is a copy: aliased
-                    // operands there have raced before. The host kernel only
-                    // reads them.
-                    let b_in = read_operand(*saved_b);
-                    let b_sq = tensor_mul(b_in, *saved_b, 0);
+                    let grad_b = plan.wants(*b).then(|| {
+                        let g_in = read_operand(g);
+                        let neg_g = tensor_neg(g_in);
+                        tensor_free(g_in);
+                        let neg_ga = tensor_mul(neg_g, *saved_a, 0);
+                        // On a device one operand of b * b is a copy: aliased
+                        // operands there have raced before. The host kernel
+                        // only reads them.
+                        let b_in = read_operand(*saved_b);
+                        let b_sq = tensor_mul(b_in, *saved_b, 0);
+                        let full = tensor_div(neg_ga, b_sq, 0);
+                        tensor_free(b_in);
+                        tensor_free(neg_g);
+                        tensor_free(neg_ga);
+                        tensor_free(b_sq);
+                        let grad = reduce_grad_for_broadcast(full, b_shape);
+                        if grad != full { tensor_free(full); }
+                        grad
+                    });
                     // Eagerly free saved tensors after last use
                     tensor_free(*saved_a);
                     tensor_free(*saved_b);
                     *saved_a = 0;
                     *saved_b = 0;
-                    let grad_b_full = tensor_div(neg_ga, b_sq, 0);
-                    tensor_free(b_in);
-                    tensor_free(neg_g);
-                    tensor_free(neg_ga);
-                    tensor_free(b_sq);
-                    let grad_b = reduce_grad_for_broadcast(grad_b_full, b_shape);
-                    if grad_b != grad_b_full { tensor_free(grad_b_full); }
-                    accumulate_grad(&mut grad_map, *b, grad_b);
+                    accumulate_side(&mut grad_map, *a, grad_a);
+                    accumulate_side(&mut grad_map, *b, grad_b);
                 }
             }
             TapeOp::MatMul { a, b, out, saved_a, saved_b } => {
@@ -1641,26 +1689,36 @@ pub(crate) fn run_backward_core_strict(
                     // Use -2,-1 to transpose the last two dims (correct for batched matmul)
                     let a_orig_shape = shape_vec_of(*saved_a);
                     let b_orig_shape = shape_vec_of(*saved_b);
-                    let b_t = tensor_transpose(*saved_b, -2, -1);
-                    let a_t = tensor_transpose(*saved_a, -2, -1);
-                    // Eagerly free saved tensors — they're no longer needed after transpose
+                    // A side nothing asks for (the input batch of a first
+                    // layer) is not multiplied at all.
+                    let grad_a = plan.wants(*a).then(|| {
+                        let b_t = tensor_transpose(*saved_b, -2, -1);
+                        let g_in = read_operand(g);
+                        let grad = reduce_matmul_grad(tensor_matmul(g_in, b_t, 0), &a_orig_shape);
+                        tensor_free(g_in);
+                        tensor_free(b_t);
+                        grad
+                    });
+                    let grad_b = plan.wants(*b).then(|| {
+                        let a_t = tensor_transpose(*saved_a, -2, -1);
+                        let g_in = read_operand(g);
+                        // A batch of inputs against one weight is summed as it
+                        // is multiplied, without the `[B, d, o]` of every
+                        // product.
+                        let grad = summed_weight_grad(a_t, g_in, &b_orig_shape).unwrap_or_else(|| {
+                            reduce_matmul_grad(tensor_matmul(a_t, g_in, 0), &b_orig_shape)
+                        });
+                        tensor_free(g_in);
+                        tensor_free(a_t);
+                        grad
+                    });
+                    // Eagerly free saved tensors
                     tensor_free(*saved_a);
                     tensor_free(*saved_b);
                     *saved_a = 0;
                     *saved_b = 0;
-                    let g1 = read_operand(g);
-                    let g2 = read_operand(g);
-                    let grad_a = reduce_matmul_grad(tensor_matmul(g1, b_t, 0), &a_orig_shape);
-                    // A batch of inputs against one weight is summed as it is
-                    // multiplied, without the `[B, d, o]` of every product.
-                    let grad_b = summed_weight_grad(a_t, g2, &b_orig_shape)
-                        .unwrap_or_else(|| reduce_matmul_grad(tensor_matmul(a_t, g2, 0), &b_orig_shape));
-                    tensor_free(g1);
-                    tensor_free(g2);
-                    tensor_free(b_t);
-                    tensor_free(a_t);
-                    accumulate_grad(&mut grad_map, *a, grad_a);
-                    accumulate_grad(&mut grad_map, *b, grad_b);
+                    accumulate_side(&mut grad_map, *a, grad_a);
+                    accumulate_side(&mut grad_map, *b, grad_b);
                 }
             }
             TapeOp::Cast { a, out, src_dtype } => {
@@ -2001,7 +2059,7 @@ pub(crate) fn run_backward_core_strict(
                 if let Some(&g) = grad_map.get(out) {
                     let grads = cat_backward(g, reduced_dim(*dim, &shape_vec_of(g)), split_sizes);
                     for (i, grad_piece) in grads.into_iter().enumerate() {
-                        accumulate_grad(&mut grad_map, inputs[i], grad_piece);
+                        accumulate_wanted(&mut grad_map, &plan, inputs[i], grad_piece);
                     }
                 }
             }
@@ -2017,9 +2075,9 @@ pub(crate) fn run_backward_core_strict(
                     *saved_mean = 0;
                     *saved_inv_std = 0;
                     *saved_weight = 0;
-                    accumulate_grad(&mut grad_map, *input, grad_input.0);
-                    accumulate_grad(&mut grad_map, *weight, grad_input.1);
-                    accumulate_grad(&mut grad_map, *bias, grad_input.2);
+                    accumulate_wanted(&mut grad_map, &plan, *input, grad_input.0);
+                    accumulate_wanted(&mut grad_map, &plan, *weight, grad_input.1);
+                    accumulate_wanted(&mut grad_map, &plan, *bias, grad_input.2);
                 }
             }
             TapeOp::RMSNorm { input, weight, out, saved_input, saved_rms, saved_weight } => {
@@ -2032,8 +2090,8 @@ pub(crate) fn run_backward_core_strict(
                     *saved_input = 0;
                     *saved_rms = 0;
                     *saved_weight = 0;
-                    accumulate_grad(&mut grad_map, *input, grad_result.0);
-                    accumulate_grad(&mut grad_map, *weight, grad_result.1);
+                    accumulate_wanted(&mut grad_map, &plan, *input, grad_result.0);
+                    accumulate_wanted(&mut grad_map, &plan, *weight, grad_result.1);
                 }
             }
             TapeOp::Dropout { a, out, saved_mask, scale } => {
@@ -2053,13 +2111,10 @@ pub(crate) fn run_backward_core_strict(
                     tensor_free(*saved_weight);
                     *saved_input = 0;
                     *saved_weight = 0;
-                    accumulate_grad(&mut grad_map, *input, grad_input);
-                    accumulate_grad(&mut grad_map, *weight, grad_weight);
-                    if *bias != 0 {
-                        accumulate_grad(&mut grad_map, *bias, grad_bias);
-                    } else {
-                        tensor_free(grad_bias);
-                    }
+                    accumulate_wanted(&mut grad_map, &plan, *input, grad_input);
+                    accumulate_wanted(&mut grad_map, &plan, *weight, grad_weight);
+                    // Freed when there is no bias: nothing wants id 0.
+                    accumulate_wanted(&mut grad_map, &plan, *bias, grad_bias);
                 }
             }
             TapeOp::MaxPool2d { a, out, saved_argmax, input_shape } => {
@@ -2111,8 +2166,10 @@ pub(crate) fn run_backward_core_strict(
                 // Stack backward: select gradient slice for each input
                 if let Some(&g) = grad_map.get(out) {
                     for (i, input_id) in inputs.iter().enumerate() {
-                        let grad_piece = nsl_tensor_select(g, *dim, i as i64);
-                        accumulate_grad(&mut grad_map, *input_id, grad_piece);
+                        if plan.wants(*input_id) {
+                            let grad_piece = nsl_tensor_select(g, *dim, i as i64);
+                            accumulate_grad(&mut grad_map, *input_id, grad_piece);
+                        }
                     }
                 }
             }
@@ -2121,8 +2178,7 @@ pub(crate) fn run_backward_core_strict(
                 batch, heads, seq_len, head_dim, causal,
                 saved_q, saved_k, saved_v, ..
             } => {
-                let out_key = { let t = crate::tensor::NslTensor::from_ptr(*out); if t.tape_id != 0 { t.tape_id } else { *out } };
-                if let Some(&g) = grad_map.get(&out_key) {
+                if let Some(&g) = grad_map.get(&key) {
                     let scale_bits = scale.to_bits() as i64;
                     let causal_i = if *causal { 1i64 } else { 0i64 };
 
@@ -2158,9 +2214,9 @@ pub(crate) fn run_backward_core_strict(
                     let dk_ptr = unsafe { *list.data.add(1) };
                     let dv_ptr = unsafe { *list.data.add(2) };
 
-                    accumulate_grad(&mut grad_map, *q, dq_ptr);
-                    accumulate_grad(&mut grad_map, *k, dk_ptr);
-                    accumulate_grad(&mut grad_map, *v, dv_ptr);
+                    accumulate_wanted(&mut grad_map, &plan, *q, dq_ptr);
+                    accumulate_wanted(&mut grad_map, &plan, *k, dk_ptr);
+                    accumulate_wanted(&mut grad_map, &plan, *v, dv_ptr);
 
                     crate::list::nsl_list_free(result_list);
                 }
@@ -2170,8 +2226,8 @@ pub(crate) fn run_backward_core_strict(
                 // grad_bias = sum(upstream grad, dim=0) -> [N]
                 if let Some(&g) = grad_map.get(out) {
                     // grad for tensor is just the upstream gradient
-                    let grad_tensor = tensor_clone(g);
-                    accumulate_grad(&mut grad_map, *tensor, grad_tensor);
+                    let grad_tensor = plan.wants(*tensor).then(|| tensor_clone(g));
+                    accumulate_side(&mut grad_map, *tensor, grad_tensor);
 
                     // grad for bias = sum over batch dim (rows)
                     let g_t_raw = crate::tensor::NslTensor::from_ptr(g);
@@ -2219,7 +2275,7 @@ pub(crate) fn run_backward_core_strict(
                         tensor_free(grad_bias);
                         gpu_gb
                     } else { grad_bias };
-                    accumulate_grad(&mut grad_map, *bias, final_grad_bias);
+                    accumulate_wanted(&mut grad_map, &plan, *bias, final_grad_bias);
                 }
             }
             TapeOp::Fp8MatMul { a, b, out, saved_a, saved_b, scale_a, scale_b, k_dim, device } => {
@@ -2241,28 +2297,33 @@ pub(crate) fn run_backward_core_strict(
 
                     let a_orig_shape = shape_vec_of(*saved_a);
                     let b_orig_shape = shape_vec_of(*saved_b);
-                    let b_t = tensor_transpose(*saved_b, -2, -1);
-                    let b_q = crate::fp8::nsl_fp8_quantize_e5m2(b_t, *scale_b as f64);
-                    tensor_free(b_t);
-                    let grad_a =
-                        reduce_matmul_grad(crate::tensor::nsl_tensor_matmul(g_q, b_q, 0), &a_orig_shape);
-                    tensor_free(b_q);
-
-                    let a_t = tensor_transpose(*saved_a, -2, -1);
-                    // Eagerly free saved tensors after transpose
+                    let grad_a = plan.wants(*a).then(|| {
+                        let b_t = tensor_transpose(*saved_b, -2, -1);
+                        let b_q = crate::fp8::nsl_fp8_quantize_e5m2(b_t, *scale_b as f64);
+                        tensor_free(b_t);
+                        let grad =
+                            reduce_matmul_grad(crate::tensor::nsl_tensor_matmul(g_q, b_q, 0), &a_orig_shape);
+                        tensor_free(b_q);
+                        grad
+                    });
+                    let grad_b = plan.wants(*b).then(|| {
+                        let a_t = tensor_transpose(*saved_a, -2, -1);
+                        let a_q = crate::fp8::nsl_fp8_quantize_e5m2(a_t, *scale_a as f64);
+                        tensor_free(a_t);
+                        let grad =
+                            reduce_matmul_grad(crate::tensor::nsl_tensor_matmul(a_q, g_q, 0), &b_orig_shape);
+                        tensor_free(a_q);
+                        grad
+                    });
+                    // Eagerly free saved tensors
                     tensor_free(*saved_a);
                     tensor_free(*saved_b);
                     *saved_a = 0;
                     *saved_b = 0;
-                    let a_q = crate::fp8::nsl_fp8_quantize_e5m2(a_t, *scale_a as f64);
-                    tensor_free(a_t);
-                    let grad_b =
-                        reduce_matmul_grad(crate::tensor::nsl_tensor_matmul(a_q, g_q, 0), &b_orig_shape);
-                    tensor_free(a_q);
                     tensor_free(g_q);
 
-                    accumulate_grad(&mut grad_map, *a, grad_a);
-                    accumulate_grad(&mut grad_map, *b, grad_b);
+                    accumulate_side(&mut grad_map, *a, grad_a);
+                    accumulate_side(&mut grad_map, *b, grad_b);
                 }
             }
             TapeOp::RotateHalf { a, out } => {
@@ -2283,12 +2344,14 @@ pub(crate) fn run_backward_core_strict(
             }
             TapeOp::Where { a, b, out, saved_cond, a_shape, b_shape } => {
                 if let Some(&g) = grad_map.get(out) {
-                    let grad_a = where_backward(g, *saved_cond, true, a_shape);
-                    let grad_b = where_backward(g, *saved_cond, false, b_shape);
+                    let grad_a =
+                        plan.wants(*a).then(|| where_backward(g, *saved_cond, true, a_shape));
+                    let grad_b =
+                        plan.wants(*b).then(|| where_backward(g, *saved_cond, false, b_shape));
                     tensor_free(*saved_cond);
                     *saved_cond = 0;
-                    accumulate_grad(&mut grad_map, *a, grad_a);
-                    accumulate_grad(&mut grad_map, *b, grad_b);
+                    accumulate_side(&mut grad_map, *a, grad_a);
+                    accumulate_side(&mut grad_map, *b, grad_b);
                 }
             }
             TapeOp::Reshape { a, out, input_shape } => {
@@ -2317,6 +2380,12 @@ pub(crate) fn run_backward_core_strict(
                 }
             }
         }
+        // Every op that read this value ran after the one that made it, so
+        // earlier in this walk: its gradient has been passed on. (A view of it
+        // that was passed on holds its own reference to the data.)
+        if plan.spent(key) && let Some(grad) = grad_map.remove(&key) {
+            tensor_free(grad);
+        }
     }
 
     // Build result list: look up by tape_id when active, raw ptr fallback
@@ -2329,12 +2398,7 @@ pub(crate) fn run_backward_core_strict(
     // output contract, and a mismatch aborts far away, inside the
     // optimizer's in-place update.
     let debug_dump = std::env::var("NSL_TAPE_DEBUG_DUMP").ok().as_deref() == Some("1");
-    for ptr in param_ptrs {
-        let key = { let t = crate::tensor::NslTensor::from_ptr(*ptr); if t.tape_id != 0 { t.tape_id } else { *ptr } };
-        // A parameter written in place during the forward carries the id of
-        // its last version; its gradient is the one of the value it entered
-        // the block with, the first version.
-        let key = entry_version(&written_from, key);
+    for (ptr, &key) in param_ptrs.iter().zip(&param_keys) {
         if debug_dump {
             let t = crate::tensor::NslTensor::from_ptr(*ptr);
             let glen = grad_map.get(&key).map(|g| crate::tensor::NslTensor::from_ptr(*g).len);
@@ -2370,7 +2434,8 @@ pub(crate) fn run_backward_core_strict(
         std::process::abort();
     }
 
-    // Free all remaining intermediate gradient tensors (seed, activation grads, etc.)
+    // What can still be held: the seed of a loss that no requested tensor
+    // leads to.
     for (_, grad_tensor) in grad_map {
         tensor_free(grad_tensor);
     }

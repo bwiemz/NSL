@@ -111,17 +111,11 @@ pub struct PendingLambda {
     pub sig: cranelift_codegen::ir::Signature,
     pub params: Vec<(Symbol, cl_types::Type)>,
     pub body: Expr,
-    /// Captured variables from outer scope (name, cranelift type). These become extra params
-    /// after the normal params in the lambda's Cranelift function signature.
+    /// False for a lambda of type `-> void`, whose body is only run.
+    pub returns_value: bool,
+    /// The outer variables the body reads, in the order the function value
+    /// holds them (see `crate::closure`).
     pub captures: Vec<(Symbol, cl_types::Type)>,
-    /// Captures that are themselves CLOSURES (symbol, capture count),
-    /// recorded from the definer's FuncState at capture time. Lambda
-    /// bodies compile deferred with a FRESH FuncState — without seeding
-    /// its closure_info from this list, a captured capturing closure
-    /// called inside the body compiled as a bare-pointer call and
-    /// executed the closure struct as code (review HIGH on the
-    /// FuncState move, closure-composition repro p26).
-    pub capture_closure_info: Vec<(Symbol, usize)>,
 }
 
 /// Sub-struct grouping all type-system registration state out of the `Compiler` god-object.
@@ -176,7 +170,14 @@ pub struct FunctionRegistry {
     pub functions: HashMap<String, (FuncId, cranelift_codegen::ir::Signature)>,
     pub runtime_fns: HashMap<String, (FuncId, cranelift_codegen::ir::Signature)>,
     pub pending_lambdas: Vec<PendingLambda>,
-    pub last_lambda_capture_count: Option<usize>,
+    /// The static function value of each named function used as one.
+    pub function_values: HashMap<FuncId, DataId>,
+    /// Functions whose every `return` is a lambda literal, so that the caller
+    /// holds the only reference to what it gets.
+    pub new_closure_fns: HashSet<String>,
+    /// The callee of every call made through a function value. Like a call
+    /// to a compiled function, it returns an owning tensor reference.
+    pub indirect_callees: HashSet<nsl_ast::NodeId>,
     pub no_grad_fns: HashSet<String>,
     pub test_fns: Vec<String>,
 }
@@ -187,7 +188,9 @@ impl FunctionRegistry {
             functions: HashMap::new(),
             runtime_fns: HashMap::new(),
             pending_lambdas: Vec::new(),
-            last_lambda_capture_count: None,
+            function_values: HashMap::new(),
+            new_closure_fns: HashSet::new(),
+            indirect_callees: HashSet::new(),
             no_grad_fns: HashSet::new(),
             test_fns: Vec::new(),
         }
@@ -719,6 +722,9 @@ pub struct Compiler<'a> {
     /// Decorated functions are left out on purpose: inlining one would drop
     /// whatever its decorator does. Filled by `compile_user_functions`.
     pub free_fn_bodies: HashMap<String, nsl_ast::decl::FnDef>,
+    /// The runtime kernel that computes the optimizer step the module being
+    /// compiled defines, if it is one; see [`crate::native_optim`].
+    pub(crate) native_step: Option<&'static str>,
 
     // ── Type system ──────────────────────────────────────────────────
     pub types: TypeRegistry,
@@ -1297,6 +1303,7 @@ impl<'a> Compiler<'a> {
             escape: crate::escape::EscapeAnalysis::disabled(),
             stored_refs: Default::default(),
             free_fn_bodies: HashMap::new(),
+            native_step: None,
             types: TypeRegistry::new(),
             models: ModelMetadata::new(),
             module_prefix: String::new(),

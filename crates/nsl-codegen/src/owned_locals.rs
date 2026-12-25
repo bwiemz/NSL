@@ -1,5 +1,5 @@
 //! Which names own a heap value that nothing else can reach, so that it can be
-//! freed: a string, list, tuple, dict literal, struct or capturing closure.
+//! freed: a string, list, tuple, dict literal, struct or closure.
 //!
 //! An owning `let` gets a slot beside the variable. The slot holds the value
 //! only when its expression allocated it, and is freed when the same `let`
@@ -10,6 +10,9 @@
 //! return, an argument to a function, an element of a container, a capture)
 //! leaves the name alone, which leaks as before. A use this walk allows by
 //! mistake is a use after free, so a form it does not know is not allowed.
+//!
+//! A closure is reference counted, so the name only drops its own reference:
+//! one that another closure captured lives on in that closure.
 
 use std::collections::{HashMap, HashSet};
 
@@ -47,7 +50,8 @@ impl Heap {
             Heap::Str => "nsl_string_free",
             Heap::List => "nsl_list_free",
             Heap::Dict => "nsl_dict_free",
-            Heap::Struct | Heap::Closure => "nsl_free",
+            Heap::Struct => "nsl_free",
+            Heap::Closure => "nsl_closure_release",
         }
     }
 }
@@ -82,6 +86,10 @@ struct Facts<'a> {
     node_type: &'a dyn Fn(NodeId) -> Type,
     name: &'a dyn Fn(Symbol) -> String,
     is_user_function: &'a dyn Fn(&str) -> bool,
+    /// The function only returns closures it makes there and then.
+    returns_new_closure: &'a dyn Fn(&str) -> bool,
+    /// The function is known not to keep its argument of that number.
+    reads_argument: &'a dyn Fn(&str, usize) -> bool,
 }
 
 impl Facts<'_> {
@@ -117,8 +125,8 @@ impl Facts<'_> {
             | ExprKind::TupleLiteral(_)
             | ExprKind::Range { .. } => Some(Heap::List),
             ExprKind::DictLiteral(_) => Some(Heap::Dict),
-            // The slot stays empty when the lambda captures nothing and is a
-            // bare function pointer.
+            // Releasing the static value of a lambda that captures nothing
+            // does nothing.
             ExprKind::Lambda { .. } => Some(Heap::Closure),
             ExprKind::FString(parts) => match parts.as_slice() {
                 [FStringPart::Expr(value)] => text_of(value),
@@ -134,6 +142,8 @@ impl Facts<'_> {
                             [arg] => text_of(&arg.value),
                             _ => None,
                         }
+                    } else if (self.returns_new_closure)(&(self.name)(*sym)) {
+                        Some(Heap::Closure)
                     } else {
                         // A struct's constructor, which carries its name.
                         match self.ty(expr) {
@@ -181,17 +191,23 @@ struct Scan<'a, 'f> {
     bindings: Vec<Binding>,
     /// Names used in a way that may keep the value's address.
     escaped: HashSet<Symbol>,
+    /// Names only read, but from a lambda, a nested function or a block
+    /// expression. A closure holds a reference of its own on a function value
+    /// it captures; on nothing else here.
+    captured: HashSet<Symbol>,
     /// Lists a `for` walks.
     iterated: HashSet<Symbol>,
     /// Every name bound in the body.
     bound: HashSet<Symbol>,
     /// Callees taken for what their name says: a builtin, or a struct.
     named_callees: HashSet<Symbol>,
-    /// Inside a lambda, a nested function or a block expression, where no use
-    /// counts as a read.
+    /// Inside a lambda, a nested function or a block expression.
     capturing: u32,
-    /// A `train`, `grad`, `distill`, `quant` or `serve` block, whose lowering
-    /// this walk does not follow.
+    /// A `train`, `grad` or `distill` block. Their lowerings free tensors and
+    /// rewrite statements in ways this walk does not follow, but closures are
+    /// only ever made and released by the statements themselves.
+    lowered: bool,
+    /// A `quant` or `serve` block, which this walk does not follow at all.
     opaque: bool,
 }
 
@@ -202,7 +218,7 @@ impl Scan<'_, '_> {
             ExprKind::Paren(inner) => self.read(inner),
             ExprKind::Ident(sym) => {
                 if self.capturing > 0 {
-                    self.escaped.insert(*sym);
+                    self.captured.insert(*sym);
                 }
             }
             _ => self.visit_expr(expr),
@@ -274,11 +290,31 @@ impl Scan<'_, '_> {
                     }
                 }
             }
-            // Calling a closure reads it.
+            // `map` and `filter` call the function they are given and drop it.
+            ExprKind::Ident(sym) if self.facts.calls_builtin(*sym, &["map", "filter"]) => {
+                self.named_callees.insert(*sym);
+                for (i, arg) in args.iter().enumerate() {
+                    if i == 0 {
+                        self.read(&arg.value);
+                    } else {
+                        self.visit_expr(&arg.value);
+                    }
+                }
+            }
+            // Calling a closure reads it, and so does handing one to a
+            // function that does not keep it.
             _ => {
                 self.read(callee);
-                for arg in args {
-                    self.visit_expr(&arg.value);
+                for (i, arg) in args.iter().enumerate() {
+                    if let ExprKind::Ident(sym) = &callee.kind
+                        && matches!(self.facts.ty(&arg.value), Type::Function { .. })
+                        && (self.facts.reads_argument)(&(self.facts.name)(*sym), i)
+                    {
+                        self.named_callees.insert(*sym);
+                        self.read(&arg.value);
+                    } else {
+                        self.visit_expr(&arg.value);
+                    }
                 }
             }
         }
@@ -288,11 +324,26 @@ impl Scan<'_, '_> {
 impl Visitor for Scan<'_, '_> {
     fn visit_stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
-            StmtKind::TrainBlock(_)
-            | StmtKind::GradBlock(_)
-            | StmtKind::DistillBlock(_)
-            | StmtKind::QuantBlock(_)
-            | StmtKind::ServeBlock(_) => self.opaque = true,
+            StmtKind::QuantBlock(_) | StmtKind::ServeBlock(_) => self.opaque = true,
+            StmtKind::GradBlock(_) => {
+                self.lowered = true;
+                walk_stmt(self, stmt);
+            }
+            // The walk below does not reach a block's settings.
+            StmtKind::TrainBlock(block) => {
+                self.lowered = true;
+                for arg in &block.config {
+                    self.visit_expr(&arg.value);
+                }
+                walk_stmt(self, stmt);
+            }
+            StmtKind::DistillBlock(block) => {
+                self.lowered = true;
+                for arg in block.config.iter().chain(&block.loss) {
+                    self.visit_expr(&arg.value);
+                }
+                walk_stmt(self, stmt);
+            }
             StmtKind::VarDecl { pattern, value, .. } => {
                 if let PatternKind::Ident(sym) = &pattern.kind {
                     self.bound.insert(*sym);
@@ -384,6 +435,11 @@ impl Visitor for Scan<'_, '_> {
                 }
             }
             ExprKind::MemberAccess { object, .. } => self.read(object),
+            // `x |> f` calls `f`.
+            ExprKind::Pipe { left, right } if matches!(right.kind, ExprKind::Ident(_)) => {
+                self.visit_expr(left);
+                self.read(right);
+            }
             // Not `and` / `or`, which can hand an operand back.
             ExprKind::BinaryOp {
                 left,
@@ -425,7 +481,7 @@ impl Visitor for Scan<'_, '_> {
             }
             ExprKind::Call { callee, args } => {
                 if let ExprKind::Ident(sym) = &callee.kind
-                    && self.facts.allocates(expr) == Some(Heap::Struct)
+                    && matches!(self.facts.allocates(expr), Some(Heap::Struct | Heap::Closure))
                 {
                     self.named_callees.insert(*sym);
                 }
@@ -441,10 +497,12 @@ fn plan(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> Plan {
         facts,
         bindings: Vec::new(),
         escaped: HashSet::new(),
+        captured: HashSet::new(),
         iterated: HashSet::new(),
         bound: HashSet::new(),
         named_callees: HashSet::new(),
         capturing: 0,
+        lowered: false,
         opaque: false,
     };
     for stmt in body {
@@ -484,11 +542,13 @@ fn plan(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> Plan {
         if scan.escaped.contains(name) || params.contains(name) {
             return None;
         }
-        // An assignment must write the one slot its name has. It must not free
-        // a list that a `for` may still be walking, and closure dispatch is
-        // only followed through a `let`.
+        if heap != Heap::Closure && (scan.lowered || scan.captured.contains(name)) {
+            return None;
+        }
+        // An assignment must write the one slot its name has, and must not
+        // free a list that a `for` may still be walking.
         if assigned.contains(name)
-            && (lets.get(name) != Some(&1) || scan.iterated.contains(name) || heap == Heap::Closure)
+            && (lets.get(name) != Some(&1) || scan.iterated.contains(name))
         {
             return None;
         }
@@ -532,6 +592,8 @@ impl Compiler<'_> {
                 node_type: &|id| self.node_type(id).clone(),
                 name: &|sym| self.resolve_sym(sym).to_string(),
                 is_user_function: &|name| self.registry.functions.contains_key(name),
+                returns_new_closure: &|name| self.registry.new_closure_fns.contains(name),
+                reads_argument: &|name, i| self.escape.param_is_captive(name, i),
             };
             plan(body, &state.param_symbols, &facts)
         };
@@ -569,9 +631,7 @@ impl Compiler<'_> {
         let slot = state.owned.vars[store.slot];
         let old = builder.use_var(slot);
         self.compile_call_by_name(builder, heap.free_fn(), &[old])?;
-        let keep = store.fresh
-            && cl_type == cl_types::I64
-            && (heap != Heap::Closure || state.closure_info.contains_key(&store.name));
+        let keep = store.fresh && cl_type == cl_types::I64;
         let new = if keep {
             builder.use_var(var)
         } else {

@@ -53,6 +53,7 @@ pub mod builtins;
 pub(crate) mod c_export_table;
 pub mod c_header;
 pub mod c_wrapper;
+mod closure;
 pub mod compiler;
 pub mod context;
 pub(crate) mod dict_lifetime;
@@ -105,6 +106,7 @@ pub mod ptxas_validation;
 // --- Autodiff & training -------------------------------------------------
 pub mod ad_rules;
 pub mod ccr;
+mod native_optim;
 pub mod source_ad;
 pub mod training_report;
 pub mod vmap;

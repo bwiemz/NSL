@@ -34,8 +34,8 @@ Every module is declared at the crate root (`nsl_runtime::foo`). By subsystem:
 
 | Subsystem | Modules |
 |-----------|---------|
-| Language builtins / base runtime | `tensor`, `string`, `list`, `dict`, `math`, `memory`, `io`, `slab` |
-| Autodiff and training | `autodiff`, `grad_context`, `checkpoint`, `zero`, `fase_step`, `fase_bc`, `muon` |
+| Language builtins / base runtime | `tensor`, `string`, `list`, `dict`, `closure`, `math`, `memory`, `io`, `slab` |
+| Autodiff and training | `autodiff`, `grad_context`, `checkpoint`, `zero`, `fase_step`, `fase_bc`, `muon`, `optim_step` |
 | Reduced precision | `fp8`, `mxfp8`, `quantize`, `packing`, `sr_bf16` |
 | Attention | `flash_attention`, `sdpa_gqa`, `pca_rope_runtime`, `pca_tier_b_runtime` |
 | Data and tokenization | `dataloader`, `data_source`, `tokenizer`, `sampling` |
