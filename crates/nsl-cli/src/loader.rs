@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use nsl_ast::decl::{FromImportStmt, ImportItems, ImportStmt};
 use nsl_ast::stmt::{Stmt, StmtKind};
 use nsl_ast::{Module, Symbol};
-use nsl_errors::{Level, SourceMap};
+use nsl_errors::{Diagnostic, Level, SourceMap};
 use nsl_lexer::Interner;
 use nsl_semantic::checker::TypeMap;
 use nsl_semantic::scope::{ScopeId, ScopeMap};
@@ -147,6 +147,188 @@ pub(crate) enum ImportInfo {
         stmt: ImportStmt,
         alias: Symbol,
     },
+}
+
+/// What importing from a module can name: what its statements bind, and the
+/// modules it re-exports with `*`.
+#[derive(Default)]
+struct ModuleNames {
+    defined: HashSet<Symbol>,
+    globs: Vec<PathBuf>,
+}
+
+impl ModuleNames {
+    fn of(stmts: &[Stmt], file: &Path, interner: &mut Interner) -> ModuleNames {
+        let mut names = ModuleNames::default();
+        for stmt in stmts {
+            names.add(stmt, file, interner);
+        }
+        names
+    }
+
+    fn add(&mut self, stmt: &Stmt, file: &Path, interner: &mut Interner) {
+        match &stmt.kind {
+            StmtKind::FnDef(def) => {
+                self.defined.insert(def.name);
+            }
+            StmtKind::ModelDef(def) => {
+                self.defined.insert(def.name);
+            }
+            StmtKind::StructDef(def) => {
+                self.defined.insert(def.name);
+            }
+            StmtKind::EnumDef(def) => {
+                self.defined.insert(def.name);
+            }
+            StmtKind::KernelDef(def) => {
+                self.defined.insert(def.name);
+            }
+            StmtKind::DatasetDef(def) => {
+                self.defined.insert(def.name);
+            }
+            StmtKind::DatatypeDef(def) => {
+                self.defined.insert(def.name);
+            }
+            StmtKind::QuantBlock(block) => {
+                self.defined.insert(block.name);
+            }
+            StmtKind::ServeBlock(block) => {
+                self.defined.insert(block.name);
+            }
+            StmtKind::GradBlock(block) => block.outputs.iter().for_each(|p| self.bind(p)),
+            StmtKind::VarDecl { pattern, .. } => self.bind(pattern),
+            StmtKind::Assign { target, .. } => {
+                if let ExprKind::Ident(sym) = &target.kind {
+                    self.defined.insert(*sym);
+                }
+            }
+            StmtKind::Decorated { stmt, .. } => self.add(stmt, file, interner),
+            StmtKind::Import(import) => {
+                if let Some(alias) = import.alias {
+                    self.defined.insert(alias);
+                } else {
+                    match &import.items {
+                        ImportItems::Module => self.defined.extend(import.path.last()),
+                        items => self.reexport(&import.path, items, file, interner),
+                    }
+                }
+            }
+            StmtKind::FromImport(import) => {
+                self.reexport(&import.module_path, &import.items, file, interner)
+            }
+            // A name bound in a block at the top level.
+            StmtKind::If { then_block, elif_clauses, else_block, .. } => {
+                let blocks = std::iter::once(then_block)
+                    .chain(elif_clauses.iter().map(|(_, block)| block))
+                    .chain(else_block);
+                for inner in blocks.flat_map(|block| &block.stmts) {
+                    self.add(inner, file, interner);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn bind(&mut self, pattern: &nsl_ast::pattern::Pattern) {
+        use nsl_ast::pattern::PatternKind;
+        match &pattern.kind {
+            PatternKind::Ident(sym) => {
+                self.defined.insert(*sym);
+            }
+            PatternKind::Tuple(items) | PatternKind::List(items) => {
+                items.iter().for_each(|p| self.bind(p))
+            }
+            _ => {}
+        }
+    }
+
+    fn reexport(&mut self, path: &[Symbol], items: &ImportItems, file: &Path, interner: &mut Interner) {
+        match items {
+            ImportItems::Named(items) => {
+                self.defined.extend(items.iter().map(|i| i.alias.unwrap_or(i.name)))
+            }
+            ImportItems::Glob => {
+                if let Ok(resolved) = resolver::resolve_import(path, file, interner) {
+                    self.globs.push(resolved);
+                }
+            }
+            ImportItems::Module => {}
+        }
+    }
+}
+
+/// Every name a `from m import {..}` (or `import m.{..}`) lists must be one
+/// `m` binds: a misspelt or missing one used to be accepted, and failed later
+/// as an undefined variable, or not at all if nothing used it.
+///
+/// A stdlib module may also be asked for a builtin: several document the
+/// builtins of their subject (`nsl.data.loader`, `nsl.compat`), which need no
+/// import and are accepted in one.
+///
+/// `module` gives the statements of a resolved module, or `None` when it
+/// cannot be read (which the loader reports on its own).
+pub(crate) fn missing_imports(
+    stmts: &[Stmt],
+    file: &Path,
+    interner: &mut Interner,
+    module: &mut dyn FnMut(&Path, &mut Interner) -> Option<Vec<Stmt>>,
+) -> Vec<Diagnostic> {
+    let mut known: HashMap<PathBuf, Option<ModuleNames>> = HashMap::new();
+    let mut missing = Vec::new();
+    let mut builtins = ScopeMap::new();
+    nsl_semantic::builtins::register_builtins(&mut builtins, interner);
+    for stmt in stmts {
+        let (path, items) = match &stmt.kind {
+            StmtKind::FromImport(import) => (&import.module_path, &import.items),
+            StmtKind::Import(import) if import.alias.is_none() => (&import.path, &import.items),
+            _ => continue,
+        };
+        let ImportItems::Named(items) = items else { continue };
+        let Ok(resolved) = resolver::resolve_import(path, file, interner) else { continue };
+
+        for item in items {
+            if builtins.lookup(ScopeId::ROOT, item.name).is_some() && resolver::is_stdlib(&resolved)
+            {
+                continue;
+            }
+            // Search the module and what it re-exports.
+            let mut queue = vec![resolved.clone()];
+            let mut seen = HashSet::new();
+            let mut found = false;
+            while let Some(next) = queue.pop() {
+                if !seen.insert(next.clone()) {
+                    continue;
+                }
+                if !known.contains_key(&next) {
+                    let names = module(&next, interner).map(|s| ModuleNames::of(&s, &next, interner));
+                    known.insert(next.clone(), names);
+                }
+                // A module that cannot be read says nothing about its names.
+                let Some(names) = &known[&next] else {
+                    found = true;
+                    break;
+                };
+                if names.defined.contains(&item.name) {
+                    found = true;
+                    break;
+                }
+                queue.extend(names.globs.iter().cloned());
+            }
+            if !found {
+                let module_name = path
+                    .iter()
+                    .map(|s| interner.resolve(s.0).unwrap_or("<unknown>"))
+                    .collect::<Vec<_>>()
+                    .join(".");
+                let name = interner.resolve(item.name.0).unwrap_or("<unknown>");
+                missing.push(
+                    Diagnostic::error(format!("module `{module_name}` has no export `{name}`"))
+                        .with_label(item.span, "not defined in that module"),
+                );
+            }
+        }
+    }
+    missing
 }
 
 /// Scan a module's AST for import statements and resolve them to file paths.
@@ -433,6 +615,20 @@ pub fn load_all_modules(
 
     // Phase 2: Topological sort
     let dep_order = topological_sort(&entry_path, &parsed)?;
+
+    // Imported names are checked against the modules as written, before the
+    // renaming below.
+    for path in &dep_order {
+        let missing = missing_imports(&parsed[path].0.stmts, path, interner, &mut |dep, _| {
+            parsed.get(dep).map(|(module, _)| module.stmts.clone())
+        });
+        for diag in &missing {
+            source_map.emit_diagnostic(diag);
+        }
+        if !missing.is_empty() {
+            return Err(format!("errors in '{}'", path.display()));
+        }
+    }
 
     // Compute module prefix for name mangling.
     let base_dir = entry_path.parent().unwrap_or(Path::new("."));

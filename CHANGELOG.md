@@ -17,6 +17,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - Outputs, gradients and one SGD step of a batched block match PyTorch with the same weights (`batched_transformer_gate`).
   - Under `--source-ad`, the stdlib `Attention` and `PositionalEmbedding` still run on the tape, with a message: source AD has no rule for `causal_mask` or `.slice()`.
 
+<!-- Tensor mini-batches, CSV matrices, format specs, checked imports (2026-12-25). -->
+- **An ordinary tabular training script can be written: CSV in, `TensorLoader` mini-batches, `{loss:.4f}` out.**
+  - `load_csv_tensor(path, has_header=)` reads a numeric CSV as an f32 `[rows, columns]` tensor. A field that is not a number, a ragged row, or a first line that may be either a header or data is an error.
+  - `TensorLoader(x, y, batch_size=, shuffle=, drop_last=, seed=)` batches `x` and `y` along dim 0 as `batch.x` and `batch.y`, with any label shape and dtype. The loader makes no copy of an unshuffled batch (it is a view of the data) and one of a shuffled batch; as for any dict entry, each `batch.x` read in the program then copies it. `len(loader)` is the batches per epoch. The token `DataLoader` is unchanged.
+  - A train block with more than one loader in scope is refused when one of them is a `TensorLoader`, unless its `data:` section says which one it trains on.
+  - f-strings take Python's format specs (`[[fill]align][sign][0][width][,][.precision][f F e E g G d % s]`), on numbers, strings, bools and one-element tensors.
+  - `print` of a tensor with more than 1000 elements shows the head and tail of each long dimension, as NumPy does. f32, bf16 and f16 elements print with f32 digits (`0.1`, not `0.10000000149011612`). `NSL_PRINT_THRESHOLD=` moves the limit.
+  - Importing a name a module does not define is a compile error that names it, in `nsl build`/`run` and `nsl check`.
+  - `Linear`, `Conv1d`, `Conv2d`, `LayerNorm`, `BatchNorm`, `Dropout`, `Embedding` and `MultiheadAttention` are no longer declared as builtins nothing implemented. Using one without defining or importing it is `undefined variable`, with a note saying which stdlib module has it, or that NSL has none.
+  - Each `for` over a `TensorLoader` starts at its first batch and keeps its own place and order, so loops nest, and a validation or logging loop in a callback or after the train block does not move the train block's epoch.
+  - A data loader handle stored in a list, tuple or dict, printed, indexed, passed to a function, or made inside a train callback is refused at compile time (it crashed, or printed garbage).
+
 <!-- Codebase audit (2026-12-22): the native link step. -->
 - **`nsl build` is 2-7x faster and its programs are 20-30x smaller on Linux.**
   - Why: nearly all of `nsl build`'s time is the link. It copied the whole runtime archive, debug info included, into every program.
@@ -2247,6 +2259,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Loops over data loaders, and loops in train callbacks (2026-12-25). -->
+- **Loops over a `DataLoader` no longer run for ever, or zero times.**
+  - A `for` over a `DataLoader` inside another over the same one, or inside `on_step` over the loader being trained on, ran for ever or crashed. It is now an error that says so: a token loader has one stream.
+  - A `for` over a `DataLoader` after its train block ran zero times; it now starts from the first batch.
+- A loop inside `on_step` (with `break`, or over a loader) freed the step's loss twice: `invalid tensor handle`.
+- `let v = d.x` on a dict, inside a loop, kept one copy of the entry per iteration.
+<!-- Daily audit (2026-12-25): the checked shape of a reduction. -->
+- **`sum`, `mean`, `reduce_max` and `gather` no longer have the checked shape of their input.**
+  - `b * sum(w)` was refused as a shape mismatch between `b` and `w`, and a reduced axis was still checked at its old size: `sum(w, 1, false) + v` was refused for the right `v` and accepted for a wrong one, which then stopped at run time.
+  - A reduction of everything now fits any shape. One along a literal `dim`, with a literal `keepdim`, has its exact shape, so mismatches are still compile errors. In any other case, and for `gather`, the shape is checked at run time only.
 <!-- Mini-batched transformers (2026-12-25): wrong values found on the way. -->
 - **`PositionalEmbedding` gave every position the embedding of position 0 for a `[1, seq, dim]` input**, silently, and other wrong positions or an error for other batch sizes. It read the batch size as the sequence length.
   - A table of one row (`max_seq = 1`) was also broadcast to every position of a longer sequence. A sequence longer than `max_seq` is now refused.
@@ -2254,10 +2276,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **A negative integer literal under `--source-ad` became a tensor**, so a `-1` in a shape list put a tensor handle there.
 - **`reshape` accepted two negative dimensions whose product matched the size**, e.g. `[-2, -6]` on 12 elements. It now refuses any negative dimension except one `-1`.
 - **A shape list held in a variable and passed to `reshape` or `expand` is now freed.** `let s = x.shape` followed by `y.reshape(s)` kept one list per execution.
-<!-- Daily audit (2026-12-25): the checked shape of a reduction. -->
-- **`sum`, `mean`, `reduce_max` and `gather` no longer have the checked shape of their input.**
-  - `b * sum(w)` was refused as a shape mismatch between `b` and `w`, and a reduced axis was still checked at its old size: `sum(w, 1, false) + v` was refused for the right `v` and accepted for a wrong one, which then stopped at run time.
-  - A reduction of everything now fits any shape. One along a literal `dim`, with a literal `keepdim`, has its exact shape, so mismatches are still compile errors. In any other case, and for `gather`, the shape is checked at run time only.
 <!-- Codebase audit (2026-12-25): tensor casts. -->
 - **Casting a tensor to the dtype it already has no longer frees it while it is still in use.**
   - `x.to(f32)` on an f32 tensor could show another tensor's values or stop with `invalid tensor handle`.

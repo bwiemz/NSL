@@ -172,6 +172,7 @@ impl Compiler<'_> {
             optim_cfg.scheduler;
         let mut step_body: Option<(&nsl_ast::stmt::Block, nsl_ast::Symbol)> = None;
         let mut callbacks: Vec<&nsl_ast::block::CallbackDef> = Vec::new();
+        let loaders_before = state.cleanup.dataloader_vars.len();
 
         for section in &train.sections {
             match section {
@@ -235,6 +236,23 @@ impl Compiler<'_> {
                     ));
                 }
             }
+        }
+
+        // The loop trains on the most recently created loader. With several in
+        // scope and a TensorLoader among them, that is easily the evaluation
+        // loader, so the train block has to create its own.
+        let loaders = &state.cleanup.dataloader_vars;
+        if loaders.len() - loaders_before != 1
+            && loaders.len() > 1
+            && loaders.iter().any(|dl| state.cleanup.row_loader_vars.contains(dl))
+        {
+            return Err(CodegenError::new(format!(
+                "this train block would train on the last of the {} data loaders in scope; \
+                 say which one to train on by creating it in the block's `data:` section \
+                 (`data:` then `let loader = TensorLoader(x, y, batch_size=32)`), or create the \
+                 other loaders after the train block",
+                loaders.len()
+            )));
         }
 
         // (Missing-optimizer refusal, the Muon spec-default backfill, and

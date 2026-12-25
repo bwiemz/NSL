@@ -172,11 +172,17 @@ pub(crate) struct Tape {
     pub(crate) written_storage: HashMap<i64, i64>,
 }
 
-/// The tensor that owns `ptr`'s data buffer: its `data_owner` when it is a
-/// view (`new_view_i64` points every view at the root owner), else itself.
+/// The tensor that owns `ptr`'s data buffer: the end of its `data_owner`
+/// chain. `new_view_i64` points a view straight at it; only a view of a
+/// read-only alias (a TensorLoader batch) has one step in between.
 fn storage_owner(ptr: i64) -> i64 {
-    let t = crate::tensor::NslTensor::from_ptr_ref(ptr);
-    if t.data_owner != 0 { t.data_owner } else { ptr }
+    let mut owner = ptr;
+    loop {
+        match crate::tensor::NslTensor::from_ptr_ref(owner).data_owner {
+            0 => return owner,
+            next => owner = next,
+        }
+    }
 }
 
 impl Tape {

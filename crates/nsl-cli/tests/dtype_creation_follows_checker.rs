@@ -77,14 +77,25 @@ print("END_e")
 print("BEGIN_f")
 print(f - 0.9)
 print("END_f")
+print("BEGIN_a0")
+print(float(a[0]))
+print("END_a0")
+print("BEGIN_b0")
+print(float(b[0]))
+print("END_b0")
+print("BEGIN_c0")
+print(float(c[0]))
+print("END_c0")
 "#;
     let out = run(src);
-    let a = between(&out, "a");
-    assert_eq!(a, "tensor([0.1, 0.1, 0.1])", "f64-annotated full() must hold f64 0.1");
-    let b = between(&out, "b");
-    assert!(b.contains(F32_TENTH), "unannotated full() is f32: {b}");
-    let c = between(&out, "c");
-    assert!(c.contains(F32_TENTH), "f32-annotated full() is f32: {c}");
+    // A tensor prints the digits of its own dtype, so both print `0.1`; read
+    // into a `float` (f64), an f32 element keeps its f32 value.
+    for tag in ["a", "b", "c"] {
+        assert_eq!(between(&out, tag), "tensor([0.1, 0.1, 0.1])", "{tag}");
+    }
+    assert_eq!(between(&out, "a0"), "0.1", "f64-annotated full() must hold f64 0.1");
+    assert_eq!(between(&out, "b0"), F32_TENTH, "unannotated full() is f32");
+    assert_eq!(between(&out, "c0"), F32_TENTH, "f32-annotated full() is f32");
     let d = between(&out, "d");
     assert!(d.contains("0.30000000000000004"), "f64 arange computes in f64: {d}");
     let e = between(&out, "e");
@@ -132,10 +143,14 @@ print("BEGIN_w")
 print(m.w)
 print("END_w")
 print("BEGIN_b")
-print(m.b)
+print(float(m.b[0]))
 print("END_b")
+print("BEGIN_w0")
+print(float(m.w[0]))
+print("END_w0")
 "#;
     let out = run(src);
-    assert_eq!(between(&out, "w"), "tensor([0.1, 0.1, 0.1])", "the f64 field must hold f64 0.1");
-    assert!(between(&out, "b").contains(F32_TENTH), "the f32 field is f32");
+    assert_eq!(between(&out, "w"), "tensor([0.1, 0.1, 0.1])");
+    assert_eq!(between(&out, "w0"), "0.1", "the f64 field must hold f64 0.1");
+    assert_eq!(between(&out, "b"), F32_TENTH, "the f32 field is f32");
 }

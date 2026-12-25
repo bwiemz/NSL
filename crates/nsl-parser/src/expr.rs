@@ -407,6 +407,14 @@ fn parse_fstring(p: &mut Parser) -> Expr {
             TokenKind::FStringExprStart => {
                 p.advance();
                 parts.push(FStringPart::Expr(parse_expr(p)));
+                if let TokenKind::FStringFormatSpec(spec) = p.peek() {
+                    let spec = spec.clone();
+                    p.advance();
+                    // `{x:}` is `{x}`.
+                    if !spec.is_empty() {
+                        parts.push(FStringPart::Spec(spec));
+                    }
+                }
                 p.expect(&TokenKind::FStringExprEnd);
             }
             TokenKind::FStringEnd => {

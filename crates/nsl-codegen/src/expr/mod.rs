@@ -365,6 +365,13 @@ impl Compiler<'_> {
             ExprKind::NoneLiteral => Ok(builder.ins().iconst(cl_types::I64, 0)),
 
             ExprKind::Ident(sym) => {
+                if state.dataloader_symbols.contains(sym) && !state.flags.loader_handle_ok {
+                    return Err(CodegenError::new(format!(
+                        "`{}` is a data loader, which cannot be stored in a value; iterate it with \
+                         `for batch in {0}:` in the function that creates it",
+                        self.resolve_sym(*sym)
+                    )));
+                }
                 if let Some((var, _)) = state.variables.get(sym) {
                     let var = *var;
                     let val = builder.use_var(var);

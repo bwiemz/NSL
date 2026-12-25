@@ -1284,6 +1284,15 @@ pub static REGISTRY: &[EnvVar] = &[
         "Bakes device-sync + clock probes into the training loop so the program prints per-micro-batch fwd/bwd/optimizer wall times (source-AD only)."
     ),
     var!(
+        "NSL_PRINT_THRESHOLD",
+        Int,
+        "integer element count (unparsable → 1000)",
+        "1000",
+        Diagnostic,
+        Runtime,
+        "A printed tensor with more elements than this shows the head and tail of each long dimension; raise it to print every element."
+    ),
+    var!(
         "NSL_PROFILE_ADJOINT",
         Bool,
         "any value (set, even empty)",

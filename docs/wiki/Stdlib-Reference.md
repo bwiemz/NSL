@@ -57,9 +57,10 @@ shape, so a program can branch on it.
 
 Data loading and input pipelines.
 
-The loading operations themselves (`DataLoader`, `load_jsonl`, `load_csv`,
-…) are compiler intrinsics callable without importing this module; what
-lives here is the version marker a program can branch on.
+The loading operations themselves (`DataLoader`, `TensorLoader`,
+`load_csv_tensor`, `load_jsonl`, `load_csv`, …) are compiler intrinsics
+callable without importing this module; what lives here is the version
+marker a program can branch on.
 
 ### `fn data_version() -> int`
 
