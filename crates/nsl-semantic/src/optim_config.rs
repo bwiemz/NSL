@@ -85,6 +85,37 @@ impl OptimizerKind {
         }
     }
 
+    /// The values of the arguments a program leaves out: spec/05's optimizer
+    /// table, which for Adam, AdamW and SGD is also PyTorch's. The checkpoint
+    /// record renders resolved values, so changing an entry makes resume treat
+    /// a saved run of a program that omits it as a different configuration.
+    fn defaults(self) -> Defaults {
+        // `eps` (1e-8), `dampening` (0) and `ns_steps` (5) are the same for
+        // every optimizer that takes them. An entry for an argument the
+        // optimizer does not accept is never read by its step function.
+        let base = Defaults {
+            lr: 1e-3,
+            momentum: 0.0,
+            nesterov: false,
+            beta1: 0.9,
+            beta2: 0.999,
+            weight_decay: 0.0,
+        };
+        match self {
+            OptimizerKind::Sgd => Defaults { lr: 0.01, ..base },
+            OptimizerKind::Adam => base,
+            OptimizerKind::AdamW => Defaults { weight_decay: 0.01, ..base },
+            OptimizerKind::Lion => Defaults { lr: 1e-4, beta2: 0.99, ..base },
+            OptimizerKind::Soap => Defaults { beta1: 0.95, beta2: 0.95, ..base },
+            OptimizerKind::Muon => Defaults {
+                lr: 0.02,
+                momentum: 0.95,
+                nesterov: true,
+                ..base
+            },
+        }
+    }
+
     /// Case-insensitive, matching the pre-contract codegen behavior.
     fn parse(name: &str) -> Option<Self> {
         match name.to_lowercase().as_str() {
@@ -158,6 +189,16 @@ impl OptimizerKind {
     }
 }
 
+/// The per-optimizer defaults [`OptimizerKind::defaults`] returns.
+struct Defaults {
+    lr: f64,
+    momentum: f64,
+    nesterov: bool,
+    beta1: f64,
+    beta2: f64,
+    weight_decay: f64,
+}
+
 const OPTIMIZER_NAMES_LABEL: &str = "expected SGD, Adam, AdamW, Lion, Muon, or SOAP";
 
 /// Why `Adam(weight_decay=..)` / `Adam(no_decay=..)` is refused.
@@ -177,11 +218,9 @@ pub const ADAM_COUPLED_DECAY_REFUSAL: &str = "NSL's Adam has no weight decay: \
     decoupled form. Use AdamW(weight_decay=..) for decay, or drop the kwarg \
     for plain Adam";
 
-/// A fully validated optimizer section. Defaults match the pre-contract
-/// codegen locals bit-for-bit, including the Muon spec-default backfill
-/// (`Muon()` means lr=0.02, momentum=0.95, nesterov=true — spec/10), which
-/// previously lived only on the standard lowering path so bare Muon under
-/// `@pipeline` silently degraded to momentum-free lr=0.01.
+/// A fully validated optimizer section: every argument the program wrote,
+/// and [`OptimizerKind::defaults`] for the rest. The one resolver serves every
+/// lowering path, so a bare `Muon()` means the same under `@pipeline`.
 #[derive(Debug, Clone)]
 pub struct ResolvedOptimizer {
     pub kind: OptimizerKind,
@@ -427,7 +466,9 @@ pub fn resolve_optim_config(
     // Scheduler resolution needs the optimizer's lr (one_cycle's max_lr
     // defaults to 10x it), so it runs second.
     let scheduler = scheduler_expr.and_then(|expr| {
-        let base_lr = optimizer.as_ref().map(|o| o.lr).unwrap_or(0.01);
+        // Without an optimizer a diagnostic is already pending, so the
+        // fallback only keeps one_cycle from reporting a second one.
+        let base_lr = optimizer.as_ref().map(|o| o.lr).unwrap_or(1e-3);
         resolve_scheduler_expr(expr, base_lr, resolve_sym, &mut diags)
     });
 
@@ -516,23 +557,23 @@ fn resolve_optimizer_expr(
         return None;
     };
 
-    // Generic defaults — identical to the pre-contract codegen locals.
-    let mut lr: f64 = 0.01;
-    let mut momentum: f64 = 0.0;
+    // Each argument starts at this optimizer's default; a written value
+    // that passes its rule replaces it.
+    let Defaults {
+        mut lr,
+        mut momentum,
+        mut nesterov,
+        mut beta1,
+        mut beta2,
+        mut weight_decay,
+    } = kind.defaults();
     let mut dampening: f64 = 0.0;
-    let mut weight_decay: f64 = 0.0;
-    let mut nesterov = false;
-    let mut beta1: f64 = 0.9;
-    let mut beta2: f64 = 0.999;
     let mut eps: f64 = 1e-8;
     let mut ns_steps: f64 = 5.0;
     let mut adamw_lr: Option<f64> = None;
     let mut no_decay_static_roles: Vec<String> = Vec::new();
     let mut no_decay_exempt_non_rank2 = false;
     let mut first_moment_dtype = MomentDtype::F32;
-    let mut lr_set = false;
-    let mut momentum_set = false;
-    let mut nesterov_set = false;
 
     let display = kind.display();
     let accepted = kind.accepted_kwargs();
@@ -599,51 +640,36 @@ fn resolve_optimizer_expr(
         }
 
         // A named numeric kwarg with a rule; nesterov / ns_steps / no_decay
-        // / adamw_lr have bespoke shapes below. Returns whether `target` was
-        // actually written — callers use this to gate their `_set` flag the
-        // same way the `nesterov` arm below does, so a rule-failing value
-        // (which leaves `target` at its prior default and pushes a
-        // diagnostic) doesn't mark the knob as user-set and skip the Muon
-        // spec-default backfill.
-        let numeric = |target: &mut f64, rule: NumRule, diags: &mut Vec<Diagnostic>| -> bool {
+        // / adamw_lr have bespoke shapes below. A rule-failing value leaves
+        // `target` at its default and pushes a diagnostic.
+        let numeric = |target: &mut f64, rule: NumRule, diags: &mut Vec<Diagnostic>| {
             match fold_numeric_literal(&arg.value.kind) {
-                Some(v) if rule.admits(v) => {
-                    *target = v;
-                    true
-                }
-                Some(v) => {
-                    diags.push(
-                        Diagnostic::error(format!(
-                            "optimizer '{key}' must be {} (got {v})",
-                            rule.expectation()
-                        ))
+                Some(v) if rule.admits(v) => *target = v,
+                Some(v) => diags.push(
+                    Diagnostic::error(format!(
+                        "optimizer '{key}' must be {} (got {v})",
+                        rule.expectation()
+                    ))
+                    .with_label(arg.span, format!("expected {}", rule.expectation())),
+                ),
+                // Previously the silent half of the defect: a known key with
+                // a non-matching literal shape (int where float, any computed
+                // expr, a negative literal — which parses as
+                // UnaryOp(Neg, ..)) fell through its own match arm and kept
+                // the default.
+                None => diags.push(
+                    Diagnostic::error(format!("optimizer '{key}' must be a numeric literal"))
                         .with_label(arg.span, format!("expected {}", rule.expectation())),
-                    );
-                    false
-                }
-                None => {
-                    diags.push(
-                        // Previously the silent half of the defect: a known key
-                        // with a non-matching literal shape (int where float,
-                        // any computed expr, a negative literal — which parses
-                        // as UnaryOp(Neg, ..)) fell through its own match arm
-                        // and kept the default.
-                        Diagnostic::error(format!(
-                            "optimizer '{key}' must be a numeric literal"
-                        ))
-                        .with_label(arg.span, format!("expected {}", rule.expectation())),
-                    );
-                    false
-                }
+                ),
             }
         };
 
         match key.as_str() {
             "lr" => {
-                lr_set |= numeric(&mut lr, NumRule::NonNegative, diags);
+                numeric(&mut lr, NumRule::NonNegative, diags);
             }
             "momentum" => {
-                momentum_set |= numeric(&mut momentum, NumRule::NonNegative, diags);
+                numeric(&mut momentum, NumRule::NonNegative, diags);
             }
             "dampening" => {
                 numeric(&mut dampening, NumRule::NonNegative, diags);
@@ -678,10 +704,7 @@ fn resolve_optimizer_expr(
                 }
             }
             "nesterov" => match fold_bool_literal(&arg.value.kind) {
-                Some(b) => {
-                    nesterov = b;
-                    nesterov_set = true;
-                }
+                Some(b) => nesterov = b,
                 None => diags.push(
                     Diagnostic::error("optimizer 'nesterov' must be a bool literal")
                         .with_label(arg.span, "expected true or false"),
@@ -811,35 +834,18 @@ fn resolve_optimizer_expr(
         }
     }
 
-    // Muon spec defaults for knobs the user left unset — Muon(lr=0.02,
-    // momentum=0.95, nesterov=true) per spec/10. The generic defaults
-    // (lr=0.01, momentum=0.0, nesterov=false) would silently degrade a
-    // bare Muon() to orthogonalized momentum-free GD. Lives HERE so the
-    // pipelined path (which previously had no backfill) agrees.
-    if kind == OptimizerKind::Muon {
-        if !lr_set {
-            lr = 0.02;
-        }
-        if !momentum_set {
-            momentum = 0.95;
-        }
-        if !nesterov_set {
-            nesterov = true;
-        }
-        // adamw_lr is threaded as the ratio adamw_lr/lr of the scheduled
-        // lr — lr <= 0 would make that inf/NaN at every AdamW-routed
-        // update. (Judged AFTER the backfill, so adamw_lr with omitted lr
-        // stays legal: lr defaults to 0.02 first.)
-        if adamw_lr.is_some() && lr <= 0.0 {
-            diags.push(
-                Diagnostic::error(format!(
-                    "Muon adamw_lr requires a positive lr (got lr={lr}): \
-                     the AdamW arm's rate is applied as the fixed ratio \
-                     adamw_lr/lr of the scheduled lr"
-                ))
-                .with_label(expr.span, "set lr > 0 or drop adamw_lr"),
-            );
-        }
+    // adamw_lr is threaded as the ratio adamw_lr/lr of the scheduled lr —
+    // lr <= 0 would make that inf/NaN at every AdamW-routed update. (An
+    // omitted lr is Muon's default 0.02, so adamw_lr alone stays legal.)
+    if adamw_lr.is_some() && lr <= 0.0 {
+        diags.push(
+            Diagnostic::error(format!(
+                "Muon adamw_lr requires a positive lr (got lr={lr}): \
+                 the AdamW arm's rate is applied as the fixed ratio \
+                 adamw_lr/lr of the scheduled lr"
+            ))
+            .with_label(expr.span, "set lr > 0 or drop adamw_lr"),
+        );
     }
 
     Some(ResolvedOptimizer {
@@ -1325,9 +1331,8 @@ mod tests {
     }
 
     /// Bare `Muon()` gets the spec defaults (lr=0.02, momentum=0.95,
-    /// nesterov=true) — the backfill that previously lived only on the
-    /// standard lowering path, so bare Muon under @pipeline silently
-    /// degraded to momentum-free lr=0.01.
+    /// nesterov=true) and keeps the ones it does not write when it writes
+    /// some.
     #[test]
     fn bare_muon_gets_spec_defaults() {
         let mut interner = nsl_lexer::Interner::new();
@@ -1337,26 +1342,22 @@ mod tests {
         assert!((cfg.optimizer.lr - 0.02).abs() < 1e-12, "lr = {}", cfg.optimizer.lr);
         assert!((cfg.optimizer.momentum - 0.95).abs() < 1e-12);
         assert!(cfg.optimizer.nesterov);
-        // Written knobs are NOT backfilled.
+        // A written knob is kept.
         let mut interner = nsl_lexer::Interner::new();
         let lr = mk_kwarg(&mut interner, "lr", mk_expr(ExprKind::FloatLiteral(0.005)));
         let call = mk_call(&mut interner, "Muon", vec![lr]);
         let cfg = resolve(&interner, &[TrainSection::Optimizer(call)]).expect("valid");
         assert!((cfg.optimizer.lr - 0.005).abs() < 1e-12);
-        assert!((cfg.optimizer.momentum - 0.95).abs() < 1e-12, "unset knob still backfills");
+        assert!((cfg.optimizer.momentum - 0.95).abs() < 1e-12, "unset knob keeps its default");
     }
 
-    /// A rule-failing `lr`/`momentum` value must NOT count as "user set" —
-    /// otherwise the Muon spec-default backfill is skipped and the knob is
-    /// left at the wrong (generic) default instead of the Muon one. Calls
-    /// `resolve_optimizer_expr` directly (not the `resolve_optim_config`
-    /// wrapper, which discards the optimizer entirely once any diagnostic
-    /// is pushed) so the backfilled-but-otherwise-discarded value is
-    /// observable. Review finding: `lr_set`/`momentum_set` were set
-    /// unconditionally after the `numeric()` call, unlike `nesterov_set`
-    /// which is only set on the success arm.
+    /// A rule-failing value leaves the argument at its optimizer's default,
+    /// so no later check sees a value the program did not write or the spec
+    /// does not give. Calls `resolve_optimizer_expr` directly (not the
+    /// `resolve_optim_config` wrapper, which discards the optimizer once any
+    /// diagnostic is pushed) so the value is observable.
     #[test]
-    fn muon_invalid_momentum_still_backfills_spec_default() {
+    fn an_invalid_value_leaves_the_default() {
         let mut interner = nsl_lexer::Interner::new();
         let momentum = mk_kwarg(
             &mut interner,
@@ -1375,30 +1376,80 @@ mod tests {
             !diags.is_empty(),
             "momentum = -1 must be rejected by the NonNegative rule"
         );
-        assert!(
-            (resolved.momentum - 0.95).abs() < 1e-12,
-            "an invalid momentum must not suppress the Muon spec-default \
-             backfill (got {}, want 0.95)",
-            resolved.momentum
-        );
+        assert_eq!(resolved.momentum, 0.95);
     }
 
-    /// Non-Muon optimizers keep the generic defaults.
+    /// Every optimizer's bare constructor resolves to the values spec/05's
+    /// table gives. These are what a program trains with when it writes
+    /// nothing, and what the checkpoint record carries.
     #[test]
-    fn non_muon_keeps_generic_defaults() {
-        let mut interner = nsl_lexer::Interner::new();
-        let call = mk_call(&mut interner, "SGD", vec![]);
-        let cfg = resolve(&interner, &[TrainSection::Optimizer(call)]).expect("valid");
-        assert!((cfg.optimizer.lr - 0.01).abs() < 1e-12);
-        assert!((cfg.optimizer.momentum - 0.0).abs() < 1e-12);
-        assert!(!cfg.optimizer.nesterov);
+    fn a_bare_optimizer_takes_the_spec_defaults() {
+        // (name, lr, momentum, nesterov, beta1, beta2, eps, weight_decay)
+        #[rustfmt::skip]
+        let table = [
+            ("SGD",   0.01, 0.0,  false, 0.9,  0.999, 1e-8, 0.0),
+            ("Adam",  1e-3, 0.0,  false, 0.9,  0.999, 1e-8, 0.0),
+            ("AdamW", 1e-3, 0.0,  false, 0.9,  0.999, 1e-8, 0.01),
+            ("Lion",  1e-4, 0.0,  false, 0.9,  0.99,  1e-8, 0.0),
+            ("Muon",  0.02, 0.95, true,  0.9,  0.999, 1e-8, 0.0),
+            ("SOAP",  1e-3, 0.0,  false, 0.95, 0.95,  1e-8, 0.0),
+        ];
+        for (name, lr, momentum, nesterov, beta1, beta2, eps, weight_decay) in table {
+            let mut interner = nsl_lexer::Interner::new();
+            let call = mk_call(&mut interner, name, vec![]);
+            let o = resolve(&interner, &[TrainSection::Optimizer(call)])
+                .expect("a bare constructor is valid")
+                .optimizer;
+            assert_eq!(
+                (o.lr, o.momentum, o.nesterov, o.beta1, o.beta2, o.eps, o.weight_decay),
+                (lr, momentum, nesterov, beta1, beta2, eps, weight_decay),
+                "{name}"
+            );
+            assert_eq!(
+                (o.dampening, o.ns_steps, o.adamw_lr),
+                (0.0, 5.0, None),
+                "{name}"
+            );
+        }
+    }
+
+    /// A written value is never replaced by a default, including a written
+    /// zero where the default is not zero and the pre-2026-12 generic values.
+    #[test]
+    fn written_values_are_not_replaced_by_defaults() {
+        for (name, key, value) in [
+            ("AdamW", "weight_decay", 0.0),
+            ("AdamW", "lr", 0.01),
+            ("Adam", "lr", 0.01),
+            ("Lion", "lr", 0.01),
+            ("Lion", "beta2", 0.999),
+            ("SOAP", "beta1", 0.9),
+            ("SOAP", "beta2", 0.999),
+            ("Muon", "momentum", 0.0),
+        ] {
+            let mut interner = nsl_lexer::Interner::new();
+            let kwarg = mk_kwarg(&mut interner, key, mk_expr(ExprKind::FloatLiteral(value)));
+            let call = mk_call(&mut interner, name, vec![kwarg]);
+            let o = resolve(&interner, &[TrainSection::Optimizer(call)])
+                .expect("valid")
+                .optimizer;
+            let got = match key {
+                "lr" => o.lr,
+                "momentum" => o.momentum,
+                "beta1" => o.beta1,
+                "beta2" => o.beta2,
+                "weight_decay" => o.weight_decay,
+                other => unreachable!("{other}"),
+            };
+            assert_eq!(got, value, "{name}({key}={value})");
+        }
     }
 
     /// Muon(lr=0, adamw_lr=..) refuses: adamw_lr is threaded as the ratio
-    /// adamw_lr/lr. Muon(adamw_lr=..) with lr omitted stays legal — the
-    /// spec-default lr=0.02 is applied first (pre-contract behavior).
+    /// adamw_lr/lr. Muon(adamw_lr=..) with lr omitted stays legal, at the
+    /// default lr=0.02.
     #[test]
-    fn muon_adamw_lr_requires_positive_lr_after_backfill() {
+    fn muon_adamw_lr_requires_positive_lr() {
         let mut interner = nsl_lexer::Interner::new();
         let lr = mk_kwarg(&mut interner, "lr", mk_expr(ExprKind::FloatLiteral(0.0)));
         let awl = mk_kwarg(&mut interner, "adamw_lr", mk_expr(ExprKind::FloatLiteral(0.001)));
@@ -1414,7 +1465,7 @@ mod tests {
         let awl = mk_kwarg(&mut interner, "adamw_lr", mk_expr(ExprKind::FloatLiteral(0.001)));
         let call = mk_call(&mut interner, "Muon", vec![awl]);
         let cfg = resolve(&interner, &[TrainSection::Optimizer(call)])
-            .expect("adamw_lr with omitted lr is legal (backfilled lr=0.02)");
+            .expect("adamw_lr with omitted lr is legal (lr defaults to 0.02)");
         assert_eq!(cfg.optimizer.adamw_lr, Some(0.001));
     }
 
@@ -1468,6 +1519,22 @@ mod tests {
         assert!((max_lr - 0.02).abs() < 1e-12, "max_lr defaults to 10x lr, got {max_lr}");
         assert!((total_steps - 1000.0).abs() < 1e-12);
         assert!((pct_start - 0.3).abs() < 1e-12);
+
+        // ... including when that lr is the optimizer's default.
+        for (name, expected) in [("AdamW", 1e-2), ("Lion", 1e-3), ("SGD", 0.1)] {
+            let mut interner = nsl_lexer::Interner::new();
+            let opt = mk_call(&mut interner, name, vec![]);
+            let sched = mk_call(&mut interner, "one_cycle", vec![]);
+            let cfg = resolve(
+                &interner,
+                &[TrainSection::Optimizer(opt), TrainSection::Scheduler(sched)],
+            )
+            .expect("valid");
+            let Some(ResolvedScheduler::OneCycle { max_lr, .. }) = cfg.scheduler else {
+                panic!("expected OneCycle");
+            };
+            assert!((max_lr - expected).abs() < 1e-12, "{name}: {max_lr}");
+        }
     }
 
     /// one_cycle + lr=0: the derived max_lr default (10x lr = 0) is

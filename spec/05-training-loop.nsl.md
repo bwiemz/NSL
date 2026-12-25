@@ -88,13 +88,16 @@ section below.)
 
 ## Built-in Optimizers
 
+An argument the program leaves out takes the value shown here. For `Adam`,
+`AdamW` and `SGD` these are also PyTorch's defaults.
+
 | Optimizer | Constructor                                                          | Description                              |
 |-----------|----------------------------------------------------------------------|------------------------------------------|
 | `Adam`    | `Adam(lr=1e-3, beta1=0.9, beta2=0.999, eps=1e-8)`                   | Adam without weight decay (`weight_decay`/`no_decay` refused — use AdamW) |
-| `AdamW`   | `AdamW(lr=1e-3, beta1=0.9, beta2=0.999, eps=1e-8, weight_decay=0.01, no_decay=["vector"])` | Adam with decoupled weight decay; `no_decay=[role...]` exempts parameter roles from decay |
-| `SGD`     | `SGD(lr=0.01, momentum=0.9, dampening=0.0, weight_decay=0.0, nesterov=false)` | Stochastic gradient descent              |
+| `AdamW`   | `AdamW(lr=1e-3, beta1=0.9, beta2=0.999, eps=1e-8, weight_decay=0.01, no_decay=[])` | Adam with decoupled weight decay; `no_decay=[role...]` exempts parameter roles from decay |
+| `SGD`     | `SGD(lr=0.01, momentum=0.0, dampening=0.0, weight_decay=0.0, nesterov=false)` | Stochastic gradient descent              |
 | `Lion`    | `Lion(lr=1e-4, beta1=0.9, beta2=0.99, weight_decay=0.0)`            | Google Brain's Lion optimizer            |
-| `Muon`    | `Muon(lr=0.02, momentum=0.95, nesterov=true, ns_steps=5, adamw_lr=3e-4)` | Mixed Muon/AdamW: Newton-Schulz orthogonalized momentum on rank-2 hidden weights; AdamW (beta1/beta2/eps args) on embeddings, the LM head and non-rank-2 params |
+| `Muon`    | `Muon(lr=0.02, momentum=0.95, nesterov=true, ns_steps=5, adamw_lr=lr, weight_decay=0.0)` | Mixed Muon/AdamW: Newton-Schulz orthogonalized momentum on rank-2 hidden weights; AdamW (beta1/beta2/eps args) on embeddings, the LM head and non-rank-2 params |
 | `SOAP`    | `SOAP(lr=1e-3, beta1=0.95, beta2=0.95, eps=1e-8)`                   | SOAP preconditioned optimizer            |
 
 ## Built-in Schedulers

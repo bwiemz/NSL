@@ -84,6 +84,28 @@ pub fn trajectory_diff(saved: &str, live: &str) -> Vec<FieldDiff> {
 
 pub use crate::exec_fingerprint::render as render_diffs;
 
+/// A program that leaves `lr` or `weight_decay` out resolves it differently
+/// since 2026-12, so a refusal can name a change the user did not make. When a
+/// difference is exactly that (old default saved, new default now), say how to
+/// continue the saved run; otherwise add nothing.
+fn changed_default_hint(diffs: &[FieldDiff]) -> &'static str {
+    let is_old_to_new = |d: &FieldDiff| {
+        matches!(
+            (d.key.as_str(), d.saved.as_str(), d.live.as_str()),
+            ("wd", "0", "0.01") | ("lr", "0.01", "0.001")
+        )
+    };
+    if diffs.iter().any(is_old_to_new) {
+        "\nIf the optimizer call did not change: the defaults of arguments it \
+         leaves out did. AdamW's weight_decay is now 0.01 (was 0), and the lr \
+         of Adam and AdamW is now 0.001 (was 0.01). Write the checkpoint's \
+         values in the call (e.g. lr=0.01, weight_decay=0.0 for AdamW) to \
+         continue the saved run."
+    } else {
+        ""
+    }
+}
+
 /// The resume-side policy. Called from `nsl_train_checkpoint_load` inside
 /// the validated-but-nothing-mutated window. Aborts on refusal.
 pub fn check_on_resume(saved: &str) {
@@ -106,8 +128,9 @@ pub fn check_on_resume(saved: &str) {
              counter MEAN — the resume would not be a continuation of the \
              saved run, and nothing downstream could tell. There is no \
              override for this class; use `model_load(...)` for a \
-             weights-only warm start under a new configuration.",
-            render(&moment)
+             weights-only warm start under a new configuration.{}",
+            render(&moment),
+            changed_default_hint(&moment)
         );
         std::process::abort();
     }
@@ -136,8 +159,9 @@ pub fn check_on_resume(saved: &str) {
          re-run with NSL_RESUME_ALLOW_TRAJECTORY_DRIFT=1 to resume under \
          the new values with an acknowledgment. Otherwise restore the saved \
          configuration — the resume contract is 're-run the file UNCHANGED \
-         with checkpoint_load= added'.",
-        render(&traj)
+         with checkpoint_load= added'.{}",
+        render(&traj),
+        changed_default_hint(&traj)
     );
     std::process::abort();
 }
@@ -195,6 +219,25 @@ mod tests {
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].key, "accum");
         assert!(trajectory_diff(saved, &live_accum).is_empty());
+    }
+
+    /// The record a build before the per-optimizer defaults wrote for a bare
+    /// `AdamW()`, against what a bare `AdamW()` renders now: refused in the
+    /// class with no override, and the refusal says how to continue.
+    #[test]
+    fn a_record_under_the_old_defaults_is_a_difference_with_a_hint() {
+        let saved = "opt=adamw,lr=0.01,accum=1,clip=none,wd=0,beta1=0.9,beta2=0.999";
+        let live = "opt=adamw,lr=0.001,accum=1,clip=none,wd=0.01,beta1=0.9,beta2=0.999";
+        let (moment, traj) = (moment_diff(saved, live), trajectory_diff(saved, live));
+        assert_eq!(moment.iter().map(|d| d.key.as_str()).collect::<Vec<_>>(), ["wd"]);
+        assert_eq!(traj.iter().map(|d| d.key.as_str()).collect::<Vec<_>>(), ["lr"]);
+        for diffs in [&moment, &traj] {
+            assert!(changed_default_hint(diffs).contains("weight_decay=0.0"));
+        }
+        // Any other change gets no hint.
+        let other = saved.replace("lr=0.01", "lr=0.02").replace("wd=0", "wd=0.1");
+        assert_eq!(changed_default_hint(&moment_diff(saved, &other)), "");
+        assert_eq!(changed_default_hint(&trajectory_diff(saved, &other)), "");
     }
 
     #[test]

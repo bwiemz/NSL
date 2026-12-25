@@ -332,3 +332,36 @@ fn a_sidecar_without_the_record_skips_loudly_and_resumes() {
     );
     assert!(b.stdout.contains("FIXTURE_DONE"));
 }
+
+/// A checkpoint saved while a bare `AdamW()` meant lr 0.01 and no weight
+/// decay holds the record those values written out render today. Resuming it
+/// with the bare call must be refused, not continued under the new defaults,
+/// and the refusal must say which values to write.
+#[test]
+fn resume_across_the_changed_adamw_defaults_is_refused() {
+    let dir = fresh_dir("defaults");
+    let old = "AdamW(lr = 0.01, weight_decay = 0.0)";
+    let a = run_in(&dir, "a.nsl", &[], &fixture(SAVE_CFG, old, BASE_SCHED));
+    assert!(a.ok, "save phase failed:\n{}", a.stderr);
+
+    let resume = fixture(&load_cfg(", grad_clip = 1.0"), "AdamW()", BASE_SCHED);
+    let b = run_in(
+        &dir,
+        "b.nsl",
+        &[("NSL_RESUME_ALLOW_TRAJECTORY_DRIFT", "1")],
+        &resume,
+    );
+    assert!(!b.ok, "a resume under changed defaults must refuse:\n{}", b.stdout);
+    assert!(
+        b.stderr.contains("OPTIMIZER CONFIGURATION")
+            && b.stderr.contains("wd: checkpoint 0 -> this run 0.01")
+            && b.stderr.contains("lr=0.01, weight_decay=0.0 for AdamW"),
+        "{}",
+        b.stderr
+    );
+    assert!(!b.stdout.contains("FIXTURE_DONE"));
+
+    let c = run_in(&dir, "c.nsl", &[], &fixture(&load_cfg(", grad_clip = 1.0"), old, BASE_SCHED));
+    assert!(c.ok, "the values written out must resume:\n{}", c.stderr);
+    assert!(c.stdout.contains("FIXTURE_DONE"));
+}

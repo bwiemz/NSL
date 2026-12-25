@@ -15,7 +15,7 @@ let loader = DataLoader(corpus, batch_size = 2, seq_len = 4, shuffle = false, dr
 let target = zeros([8, 4])
 
 train(model = m, epochs = 2, checkpoint_save = "ck.nslm", checkpoint_every = 3):
-    optimizer: AdamW(lr = 0.01)
+    optimizer: AdamW(lr = 0.01, weight_decay = 0.0)
     step(batch):
         let pred = m.forward(batch.input_ids)
         let d = pred - target
