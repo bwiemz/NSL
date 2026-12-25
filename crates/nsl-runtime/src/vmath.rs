@@ -87,7 +87,7 @@ pub(crate) fn sigmoid_f32(x: f32) -> f32 {
 
 /// What the loops are compiled for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Isa {
+pub(crate) enum Isa {
     Baseline,
     #[cfg(target_arch = "x86_64")]
     Avx2,
@@ -113,7 +113,7 @@ impl Isa {
 
     /// Every one this CPU has, so that the tests can compare them.
     #[cfg(test)]
-    fn supported() -> Vec<Self> {
+    pub(crate) fn supported() -> Vec<Self> {
         let mut all = vec![Isa::Baseline];
         #[cfg(target_arch = "x86_64")]
         {
@@ -143,7 +143,7 @@ pub(crate) fn vectorised(kernel: impl Vectorised) {
 
 /// # Safety
 /// The CPU has `isa`.
-unsafe fn run_on(isa: Isa, kernel: impl Vectorised) {
+pub(crate) unsafe fn run_on(isa: Isa, kernel: impl Vectorised) {
     #[cfg(target_arch = "x86_64")]
     {
         #[target_feature(enable = "avx2")]

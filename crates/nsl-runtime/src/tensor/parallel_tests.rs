@@ -1,13 +1,18 @@
 //! Large host tensors run on several threads; these check that the result has
 //! the bits of the same op on small pieces, which stay on one thread.
 
+use rand::{RngExt, SeedableRng};
+use rand_chacha::ChaCha12Rng;
+
 use super::activation::*;
 use super::ad_ops::nsl_tensor_logsoftmax;
 use super::arithmetic::{nsl_tensor_add, nsl_tensor_div, nsl_tensor_matmul, nsl_tensor_mul, nsl_tensor_sub};
 use super::reduction::{nsl_tensor_softmax, nsl_tensor_sum};
 use super::shape_ops::{nsl_tensor_contiguous, nsl_tensor_expand, nsl_tensor_transpose};
-use super::{nsl_tensor_free, NslTensor};
+use super::{nsl_tensor_dropout, nsl_tensor_dropout_fwd_mask, nsl_tensor_free, NslTensor};
 use crate::cpu::create_tensor_with_shape_rs_dtype;
+use crate::list::{nsl_list_free, nsl_list_get};
+use crate::sampling::{nsl_manual_seed, rng_u64};
 
 fn tensor(shape: &[i64], dtype: u16, value: impl Fn(usize) -> f64) -> i64 {
     let p = create_tensor_with_shape_rs_dtype(shape, dtype);
@@ -257,5 +262,50 @@ fn a_matmul_over_an_empty_inner_dimension_is_zeros() {
         for p in [a, b, out] {
             nsl_tensor_free(p);
         }
+    }
+}
+
+/// Dropout on several threads keeps the elements one loop over the training
+/// stream would, and leaves the stream where that loop would.
+#[test]
+fn threaded_dropout_is_one_draw_after_another() {
+    // 400,001 elements at 5 ns each: several threads' worth.
+    let n = 400_001;
+    let p = 0.3;
+    let scale = 1.0 / (1.0 - p);
+    let mut reference = ChaCha12Rng::seed_from_u64(7);
+    nsl_manual_seed(7);
+    for dtype in [0, 1] {
+        let x = tensor(&[n as i64], dtype, wave);
+        let mut loop_over_the_stream = || {
+            let mut mask = Vec::with_capacity(n);
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let keep = if reference.random::<f64>() >= p { 1.0 } else { 0.0 };
+                mask.push(f64::to_bits(keep));
+                out.push(match dtype {
+                    1 => f64::from((f64::from(wave(i) as f32) * keep * scale) as f32).to_bits(),
+                    _ => (wave(i) * keep * scale).to_bits(),
+                });
+            }
+            (out, mask)
+        };
+
+        let (out, _) = loop_over_the_stream();
+        let got = nsl_tensor_dropout(x, p, 1);
+        assert!(bits(got) == out, "dropout, dtype {dtype}");
+        nsl_tensor_free(got);
+
+        let (out, mask) = loop_over_the_stream();
+        let pair = nsl_tensor_dropout_fwd_mask(x, p);
+        let (got, got_mask) = (nsl_list_get(pair, 0), nsl_list_get(pair, 1));
+        assert!(bits(got) == out, "dropout_fwd_mask, dtype {dtype}");
+        assert!(bits(got_mask) == mask, "the mask, dtype {dtype}");
+        nsl_list_free(pair);
+        nsl_tensor_free(got);
+        nsl_tensor_free(got_mask);
+
+        assert_eq!(rng_u64(), reference.random::<u64>(), "the draw after, dtype {dtype}");
+        nsl_tensor_free(x);
     }
 }
