@@ -2247,6 +2247,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - `x = x` on a tensor, and `x = v` where `v` stands for the tensor `x` holds (a `case v:` of `match x`), freed it before taking its reference, and the next read stopped with `invalid tensor handle`. `x = x` and `let x = x` on a value of unknown type read freed memory.
   - Still kept, where some were released and could still be in use: tensors taken out of a list (`let [a, b] = xs`), tensors of a tuple stored in a list, dict or struct, or passed to a function value or to a parameter without a tuple type, tensors of a tuple whose element types are not all known, and tensors a function with unannotated parameters computes and returns in a tuple. Code that does this on every call grows with each call.
   - A function declared `-> Tensor` that returns a parameter with no type annotation now hands the caller a reference of its own; `let y = same(x)` could free `x`.
+<!-- Daily audit (2026-12-25): the checked shape of a reduction. -->
+- **`sum`, `mean`, `reduce_max` and `gather` no longer have the checked shape of their input.**
+  - `b * sum(w)` was refused as a shape mismatch between `b` and `w`, and a reduced axis was still checked at its old size: `sum(w, 1, false) + v` was refused for the right `v` and accepted for a wrong one, which then stopped at run time.
+  - A reduction of everything now fits any shape. One along a literal `dim`, with a literal `keepdim`, has its exact shape, so mismatches are still compile errors. In any other case, and for `gather`, the shape is checked at run time only.
 <!-- Codebase audit (2026-12-25): tensor casts. -->
 - **Casting a tensor to the dtype it already has no longer frees it while it is still in use.**
   - `x.to(f32)` on an f32 tensor could show another tensor's values or stop with `invalid tensor handle`.
