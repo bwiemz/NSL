@@ -3950,12 +3950,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - `adam_step`, `adamw_step` and `sgd_step` now update their tensors in place in one pass, vectorised (AVX2 or AVX-512, picked at run time) and threaded, with the tensor ops' own arithmetic. Every element has the bits it had before, NaNs included, for every `NSL_CPU_THREADS` value.
   - Only a step that is exactly the program a kernel implements gets one. An edited or copied step is compiled as written.
   - The tensor ops still run for GPU, f16, bf16 or strided operands, while a tape or an ONNX trace is recording, and under `--trace-ops`, `--debug-training` or `--training-reference`. `nn.Linear` weights take the kernels under tape AD (the default) and `--source-ad`.
-  - Measured on a 4-core AVX-512 machine against main at #933, AdamW, batch 256, whole-program time at 4 threads (median of 9 runs). The printed losses are identical.
+  - Measured on a 4-core AVX-512 machine, AdamW, batch 256, whole-program time at 4 threads (median of 9 runs). The printed losses are identical.
 
     | | time before | time after | peak RSS before | peak RSS after |
     |---|---:|---:|---:|---:|
-    | 100 steps, 784-512-512-10 MLP (0.67M parameters) | 1.56 s | 0.97 s | 31.5 MB | 28.5 MB |
-    | 50 steps, 784-1536-1536-10 MLP (3.6M parameters) | 3.37 s | 2.33 s | 135 MB | 117 MB |
+    | 100 steps, 784-512-512-10 MLP (0.67M parameters) | 1.23 s | 0.91 s | 32 MB | 29 MB |
+    | 50 steps, 784-1536-1536-10 MLP (3.6M parameters) | 3.77 s | 2.91 s | 144 MB | 118 MB |
 
   - The step alone, on 4k to 4M elements: AdamW is 5 to 10 times as fast, SGD 5 to 15 times. A compiled MLP training program grows by 26 KB.
 
