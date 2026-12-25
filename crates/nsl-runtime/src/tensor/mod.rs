@@ -3041,8 +3041,9 @@ pub extern "C" fn nsl_tensor_embedding_lookup(weight_ptr: i64, indices_ptr: i64)
 
 // === LayerNorm & RMSNorm (fused runtime primitives) ===
 
-/// An f32 or f64 element: LayerNorm computes in f64 and narrows the result.
-trait Real: Copy + Send + Sync {
+/// An f32 or f64 element: LayerNorm, forward and backward, computes in f64 and
+/// narrows the result.
+pub(crate) trait Real: Copy + Send + Sync {
     fn wide(self) -> f64;
     fn narrow(v: f64) -> Self;
 }

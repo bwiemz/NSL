@@ -4,6 +4,7 @@ use crate::cpu_matmul::{self, BatchDim, Operand};
 use crate::par::Shared;
 use crate::tensor::strided_copy::layout;
 use crate::tensor::NslTensor;
+use crate::vmath::{self, Vectorised};
 
 /// Products of the batch formed together, when one alone is too little work to
 /// keep the threads busy.
@@ -103,18 +104,15 @@ fn sum_products<T: Copy + Default + Into<f64> + Send>(
         let (sums, parts) = (Shared(total.as_mut_ptr()), Shared(buffer.as_mut_ptr()));
         crate::par::split(d, o * count, |rows| {
             let (start, len) = (rows.start * o, rows.len() * o);
-            // SAFETY: the row ranges are disjoint, and `buffer` is only read.
-            let sums = unsafe { std::slice::from_raw_parts_mut(sums.at(start), len) };
-            for j in 0..count {
-                // SAFETY: matrix `j` of `count` in `buffer`.
-                let part = unsafe { std::slice::from_raw_parts(parts.at(j * cells + start), len) };
-                for (sum, &v) in sums.iter_mut().zip(part) {
-                    let v: f64 = v.into();
-                    // The last NaN is kept, as `sum_dim` keeps it: written
-                    // out, since a vectorised add keeps either one.
-                    *sum = if v.is_nan() { v } else { *sum + v };
-                }
-            }
+            // SAFETY: the row ranges are disjoint, and `buffer`, which holds
+            // `count` products, is only read.
+            let (sums, products) = unsafe {
+                (
+                    std::slice::from_raw_parts_mut(sums.at(start), len),
+                    std::slice::from_raw_parts(parts.at(0) as *const T, count * cells),
+                )
+            };
+            vmath::vectorised(AddProducts { sums, products, cells, start });
         });
     }
     for (i, &sum) in total.iter().enumerate() {
@@ -123,12 +121,38 @@ fn sum_products<T: Copy + Default + Into<f64> + Send>(
     }
 }
 
+/// Adds cells `start..start + sums.len()` of each of the products in
+/// `products`, `cells` elements each, to `sums`, one product after another.
+struct AddProducts<'a, T> {
+    sums: &'a mut [f64],
+    products: &'a [T],
+    cells: usize,
+    start: usize,
+}
+
+impl<T: Copy + Into<f64>> Vectorised for AddProducts<'_, T> {
+    #[inline(always)]
+    fn run(self) {
+        let AddProducts { sums, products, cells, start } = self;
+        for product in products.chunks_exact(cells) {
+            for (sum, &v) in sums.iter_mut().zip(&product[start..]) {
+                let v: f64 = v.into();
+                // The last NaN is kept, as `sum_dim` keeps it: written out,
+                // since a vectorised add keeps either one.
+                *sum = if v.is_nan() { v } else { *sum + v };
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::autodiff::grad_utils::reduce_grad_for_broadcast;
     use crate::cpu::create_tensor_with_shape_rs_dtype;
+    use crate::autodiff::kernels::tests::{bits, values, Element};
     use crate::tensor::{nsl_tensor_free, nsl_tensor_matmul, nsl_tensor_transpose};
+    use crate::vmath::{run_on, Isa};
 
     /// Values whose sum depends on the order of the additions, zeros of both
     /// signs among them.
@@ -146,7 +170,7 @@ mod tests {
         p
     }
 
-    fn bits(p: i64) -> (Vec<i64>, Vec<u64>) {
+    fn tensor_bits(p: i64) -> (Vec<i64>, Vec<u64>) {
         let t = NslTensor::from_ptr_ref(p);
         let values = (0..t.len as usize).map(|i| t.read_scalar_as_f64(i).to_bits()).collect();
         (crate::tensor::get_shape_vec(t), values)
@@ -175,7 +199,7 @@ mod tests {
                     let full = nsl_tensor_matmul(x_t, g, 0);
                     let want = reduce_grad_for_broadcast(full, &w_shape);
                     let got = summed_weight_grad(x_t, g, &w_shape).expect("the batched form");
-                    assert!(bits(got) == bits(want), "[{batch}, {t}, {d}] @ {w_shape:?} x {o}, dtype {dtype}");
+                    assert!(tensor_bits(got) == tensor_bits(want), "[{batch}, {t}, {d}] @ {w_shape:?} x {o}, dtype {dtype}");
                     for p in [full, want, got] {
                         nsl_tensor_free(p);
                     }
@@ -217,12 +241,58 @@ mod tests {
                 }
                 let got = summed_weight_grad(x_t, g, &[d, o]).expect("the batched form");
                 let want = vec![nan(batch - 1).to_bits(); (d * o) as usize];
-                assert!(bits(got).1 == want, "[{batch}, 1, {d}] x {o}, dtype {dtype}");
+                assert!(tensor_bits(got).1 == want, "[{batch}, 1, {d}] x {o}, dtype {dtype}");
                 for p in [x_t, g, got] {
                     nsl_tensor_free(p);
                 }
             }
         }
+    }
+
+    /// The sums of `AddProducts` against the plain loop, on each instruction
+    /// set, for every range of cells a thread may take.
+    fn check_add_products<T: Element + Copy + Into<f64>>() {
+        let mut seed = 5;
+        for cells in [1, 2, 7, 8, 9, 16, 17, 33, 100] {
+            for count in [1, 2, 8] {
+                for special in [0, 2 * cells as u64, 2] {
+                    seed += 1;
+                    let products = values::<T>(count * cells, seed, special);
+                    // Sums carried over from earlier products.
+                    let before = values::<f64>(cells, seed + 1000, special);
+                    for start in [0, 1, cells / 2, cells - 1] {
+                        let len = (cells - start).div_ceil(if start % 2 == 1 { 2 } else { 1 });
+                        let mut want = before[start..start + len].to_vec();
+                        for j in 0..count {
+                            for (i, sum) in want.iter_mut().enumerate() {
+                                let v: f64 = products[j * cells + start + i].into();
+                                if v.is_nan() {
+                                    *sum = v;
+                                } else if !sum.is_nan() {
+                                    *sum += v;
+                                }
+                            }
+                        }
+                        for isa in Isa::supported() {
+                            let mut sums = before[start..start + len].to_vec();
+                            let kernel = AddProducts { sums: &mut sums, products: &products, cells, start };
+                            // SAFETY: the CPU has every ISA of `supported`.
+                            unsafe { run_on(isa, kernel) };
+                            assert!(
+                                bits(&sums) == bits(&want),
+                                "{isa:?}: {count} x {cells} from {start}, specials every {special}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn products_are_added_as_the_plain_loop_adds_them_on_every_instruction_set() {
+        check_add_products::<f32>();
+        check_add_products::<f64>();
     }
 
     #[test]
