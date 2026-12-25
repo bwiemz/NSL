@@ -4014,6 +4014,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+<!-- CPU training step (2026-12-25): masked softmax and the hottest backward rules. -->
+- **A CPU transformer training step is faster, with bit-identical results.** On a small batched transformer (two blocks, width 128, 8 × 64 tokens), a step goes from 32 ms to 24 ms at one thread and from 27 ms to 20 ms at four.
+  - `exp`, `softmax` and `log_softmax` no longer take a floating-point assist where the result is zero, as it is for a causal mask's -1e9. The backward of f32 `log_softmax` is unchanged.
+  - f32 `softmax` computes the `exp` of short rows in vector registers; a row of 64 was computed one element at a time.
+  - The backward passes of `layernorm`, of `bias_add`'s bias and of batched matmul weights are built for AVX-512 and AVX2.
+  - The backward passes of `transpose` and `bias_add` pass the incoming gradient on without copying it when nothing else needs it.
+
 <!-- CPU performance (2026-12-25): native optimizer steps. -->
 - **Training with the stdlib `Adam`, `AdamW` and `SGD` is faster on the CPU. Results have the same bits.**
   - Why: the stdlib writes each step as tensor expressions. An AdamW step allocates 15 tensors the size of the parameter and makes 18 passes over memory.
