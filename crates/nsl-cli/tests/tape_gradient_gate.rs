@@ -1270,6 +1270,61 @@ print(m.a)
     }
 }
 
+/// The zero tensor that stands in for a second name needs storage of its own:
+/// one that overlapped the slot's moments was declined by the native optimizer
+/// kernel, so every step of it went through temporaries. A tied model releases
+/// about as many tensors a step as one with two separate weights.
+#[test]
+fn a_tied_weight_is_stepped_without_temporaries() {
+    let frees = |second: &str, optimizer: &str, epochs: usize, flags: &[&str]| {
+        let source = format!(
+            r#"
+model Net(p: Tensor, q: Tensor):
+    a: Tensor = p
+    b: Tensor = {second}
+
+let m = Net(randn([4, 4]) * 0.1, randn([4, 4]) * 0.1)
+let x = ones([2, 4])
+train(model = m, epochs = {epochs}):
+    optimizer: {optimizer}
+    step(batch):
+        let loss = mean((x @ m.a @ m.b) ** 2.0)
+"#
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("program.nsl");
+        std::fs::write(&program, &source).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_nsl"))
+            .arg("run")
+            .args(flags)
+            .arg(&program)
+            .current_dir(dir.path())
+            .env("NSL_STDLIB_PATH", stdlib())
+            .env("NSL_DEBUG_MEM_TRACE", "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}\nprogram:\n{source}");
+        stderr.matches("[tensor-trace] free").count()
+    };
+    for optimizer in [
+        "AdamW(lr = 0.001, weight_decay = 0.1)",
+        "SGD(lr = 0.001, momentum = 0.9)",
+    ] {
+        for flags in BOTH_AD {
+            let per_step = |second| {
+                let short = frees(second, optimizer, 2, flags);
+                (frees(second, optimizer, 12, flags) - short) / 10
+            };
+            let (tied, separate) = (per_step("p"), per_step("q"));
+            assert!(
+                tied < separate + 8,
+                "{optimizer} {flags:?}: {tied} frees a step tied, {separate} separate"
+            );
+        }
+    }
+}
+
 /// A resumed run steps the tied weight as the uninterrupted one does, and
 /// the checkpoint keeps both names.
 #[test]

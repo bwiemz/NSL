@@ -370,7 +370,7 @@ impl Compiler<'_> {
         let optim_params = self.compile_call_by_name(
             builder,
             "nsl_train_optim_params",
-            &[param_list, state_list_1],
+            &[param_list],
         )?;
 
         // ── 5. Declare step parameter and step counter ──────────────────

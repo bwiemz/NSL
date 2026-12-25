@@ -408,7 +408,7 @@ function <main>(i32, i64) -> i32 <callconv> {
     sig33 = (i64, i64) <callconv>
     sig34 = (i8) <callconv>
     sig35 = (i64, i64) -> i64 <callconv>
-    sig36 = (i64, i64) -> i64 <callconv>
+    sig36 = (i64) -> i64 <callconv>
     sig37 = () <callconv>
     sig38 = (i8) <callconv>
     sig39 = (i64) <callconv>
@@ -1652,7 +1652,7 @@ block3:
     v92 = call fn35(v90, v91)  ; v91 = 165
     v93 = iconst.i64 0
     v94 = iconst.i64 0
-    v95 = call fn36(v28, v71)
+    v95 = call fn36(v28)
     v96 = iconst.i64 1
     jump block4(v94, v89)  ; v94 = 0, v89 = 0
 

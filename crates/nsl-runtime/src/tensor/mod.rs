@@ -4989,12 +4989,13 @@ pub extern "C" fn nsl_train_fold_tied_grads(param_list_ptr: i64, accum_list_ptr:
 ///
 /// A tensor gets its whole gradient in its first slot, so stepping a later
 /// slot too would apply weight decay (and the momentum fed by it) once per
-/// name. In the returned list a later slot holds a zero tensor of its own
-/// instead, which a zero gradient and zero state leave at zero. It is a view
-/// of that slot's first-moment buffer where one fits, so it costs no memory.
-/// Free with [`nsl_train_optim_params_free`].
+/// name. In the returned list a later slot holds a zero tensor instead, which
+/// a zero gradient and zero state leave at zero. It has storage of its own:
+/// the native optimizer kernels decline operands that overlap, so a view of
+/// the slot's state would send every step through temporaries. Free with
+/// [`nsl_train_optim_params_free`].
 #[unsafe(no_mangle)]
-pub extern "C" fn nsl_train_optim_params(param_list_ptr: i64, state_list_ptr: i64) -> i64 {
+pub extern "C" fn nsl_train_optim_params(param_list_ptr: i64) -> i64 {
     let params = crate::list::NslList::from_ptr(param_list_ptr);
     let len = params.len.max(0) as usize;
     let at = |list: &crate::list::NslList, i: usize| unsafe { *list.data.add(i) };
@@ -5006,43 +5007,14 @@ pub extern "C" fn nsl_train_optim_params(param_list_ptr: i64, state_list_ptr: i6
     let out = crate::list::nsl_list_new();
     for (slot, &repeat) in repeats.iter().enumerate() {
         let param = at(crate::list::NslList::from_ptr(param_list_ptr), slot);
-        let mut entry = param;
-        if repeat {
-            let state = if state_list_ptr == 0 {
-                0
-            } else {
-                at(crate::list::NslList::from_ptr(state_list_ptr), slot)
-            };
-            entry = zero_stand_in(param, state);
-        }
+        let entry = if repeat {
+            nsl_tensor_zeros_like(param)
+        } else {
+            param
+        };
         crate::list::nsl_list_push(out, entry);
     }
     out
-}
-
-/// A tensor shaped as `param`, of zeros: a view of `state` (a zero buffer, or
-/// null) where that has `param`'s layout, else a new one.
-fn zero_stand_in(param: i64, state: i64) -> i64 {
-    let p = NslTensor::from_ptr_ref(param);
-    let shape: Vec<i64> = (0..p.ndim as usize).map(|d| unsafe { *p.shape.add(d) }).collect();
-    let fits = state != 0 && {
-        let s = NslTensor::from_ptr_ref(state);
-        s.dtype == p.dtype
-            && s.device == p.device
-            && s.ndim == p.ndim
-            && shape.iter().enumerate().all(|(d, &n)| unsafe { *s.shape.add(d) } == n)
-            && s.strides_are_row_major()
-    };
-    if !fits {
-        return nsl_tensor_zeros_like(param);
-    }
-    let shape_list = crate::list::nsl_list_new();
-    for &n in &shape {
-        crate::list::nsl_list_push(shape_list, n);
-    }
-    let view = nsl_tensor_reshape(state, shape_list);
-    crate::list::nsl_list_free(shape_list);
-    view
 }
 
 /// Release what [`nsl_train_optim_params`] made.

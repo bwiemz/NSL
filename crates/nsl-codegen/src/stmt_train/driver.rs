@@ -783,7 +783,7 @@ impl Compiler<'_> {
         let optim_params = self.compile_call_by_name(
             builder,
             "nsl_train_optim_params",
-            &[param_list, state_list_1],
+            &[param_list],
         )?;
         let mut emit = EmitState {
             source_ad_hook: fase_deferred && self.features.source_ad_enabled,

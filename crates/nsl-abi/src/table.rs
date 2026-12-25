@@ -725,7 +725,7 @@ macro_rules! for_each_runtime_fn {
             // A parameter the step reads under another name under --source-ad:
             // its slot (tensor_ptr, param_list), and the refusal where no
             // gradient can be added for it.
-            [training] nsl_train_optim_params(i64, i64) -> i64 = tensor::nsl_train_optim_params;
+            [training] nsl_train_optim_params(i64) -> i64 = tensor::nsl_train_optim_params;
             [training] nsl_train_optim_params_free(i64, i64) -> () = tensor::nsl_train_optim_params_free;
             [training] nsl_train_param_slot(i64, i64) -> i64 = tensor::nsl_train_param_slot;
             [training] nsl_train_param_alias_guard(i64, i64) -> () = tensor::nsl_train_param_alias_guard;
