@@ -98,16 +98,17 @@ use nsl_ast::decl::FnDef;
 use nsl_ast::expr::{Expr, ExprKind, SubscriptKind};
 use nsl_ast::pattern::Pattern;
 use nsl_ast::stmt::{Block, Stmt, StmtKind};
-use nsl_ast::visitor::{walk_block, Visitor};
+use nsl_ast::visitor::{walk_block, walk_stmt, Visitor};
 use nsl_ast::Symbol;
 
 /// Tensor methods whose result may alias the receiver's storage. A value
 /// derived through one of these keeps the receiver's escape taint.
 ///
-/// `clone`/`to`/`contiguous` are here on purpose: each is documented elsewhere
-/// in this crate as possibly handing back the receiver unchanged (a clone can
-/// elide to the receiver, `.to()` returns the receiver when already on the
-/// target device, `.contiguous()` when already contiguous).
+/// `clone`/`contiguous` are here conservatively: each can hand back the
+/// receiver's own handle. `to` is not: it can too, but every result of it is a
+/// counted reference (`nsl_tensor_to_{dtype,custom_dtype,device}`), so what
+/// is derived from it stays alive when the argument is released. Listing it
+/// stranded the temporary passed to `fn f(t): return t.to(f64)`.
 const ALIAS_PRESERVING_METHODS: &[&str] = &[
     "reshape",
     "view",
@@ -130,7 +131,6 @@ const ALIAS_PRESERVING_METHODS: &[&str] = &[
     "detach",
     "contiguous",
     "clone",
-    "to",
     "as_type",
     "astype",
 ];
@@ -180,6 +180,9 @@ pub struct EscapeInfo {
     /// True when any declared parameter is variadic. Such a callee has no
     /// 1:1 argument-to-parameter mapping, so no argument is ever captive.
     pub variadic: bool,
+    /// Parameters passed, directly or through another function, to a function
+    /// value, which may keep them without taking a reference.
+    pub param_reaches_value: Vec<bool>,
 }
 
 /// True when `def`'s first declared parameter is the RECEIVER.
@@ -322,6 +325,16 @@ impl EscapeAnalysis {
         }
     }
 
+    /// True when the argument `arg_idx` of `callee` may be handed on to a
+    /// function value; see [`EscapeInfo::param_reaches_value`]. Also true for
+    /// every argument when the analysis is disabled.
+    pub fn param_reaches_value(&self, callee: &str, arg_idx: usize) -> bool {
+        !self.enabled
+            || self.infos.get(callee).is_some_and(|info| {
+                info.param_reaches_value.get(arg_idx + info.arg_offset) == Some(&true)
+            })
+    }
+
     /// Number of analysed functions — used by tests and diagnostics.
     pub fn len(&self) -> usize {
         self.infos.len()
@@ -370,6 +383,7 @@ impl EscapeAnalysis {
                         param_escapes: vec![false; f.params.len()],
                         arg_offset: usize::from(has_self_param(k, f, resolve)),
                         variadic: f.params.iter().any(|p| p.is_variadic),
+                        param_reaches_value: vec![false; f.params.len()],
                     },
                 )
             })
@@ -377,7 +391,7 @@ impl EscapeAnalysis {
 
         // Monotone fixpoint. Bounded by (#params) flips plus one settling
         // pass, but keep a hard cap so a pathological input cannot spin.
-        let cap = defs.values().map(|f| f.params.len()).sum::<usize>() + 2;
+        let cap = 2 * defs.values().map(|f| f.params.len()).sum::<usize>() + 2;
         for _ in 0..cap.max(2) {
             let mut changed = false;
             for (key, def) in defs {
@@ -388,6 +402,7 @@ impl EscapeAnalysis {
                     modules,
                     key: key.as_str(),
                     bound: bound_names(&def.body),
+                    nested_fns: nested_fn_names(&def.body),
                     params: def
                         .params
                         .iter()
@@ -396,6 +411,7 @@ impl EscapeAnalysis {
                         .collect(),
                     aliases: HashMap::new(),
                     escaped: HashSet::new(),
+                    reaches_value: HashSet::new(),
                 };
                 // Intra-body fixpoint. A store can precede the assignment that
                 // taints the stored symbol — the loop-carried
@@ -416,23 +432,32 @@ impl EscapeAnalysis {
                     let before_aliases: usize =
                         walker.aliases.values().map(|t| t.len()).sum();
                     let before_escaped = walker.escaped.len();
+                    let before_reaching = walker.reaches_value.len();
                     walker.walk_block(&def.body);
                     let after_aliases: usize =
                         walker.aliases.values().map(|t| t.len()).sum();
                     guard += 1;
                     if (after_aliases == before_aliases
-                        && walker.escaped.len() == before_escaped)
+                        && walker.escaped.len() == before_escaped
+                        && walker.reaches_value.len() == before_reaching)
                         || guard > 8
                     {
                         break;
                     }
                 }
                 let found: Vec<usize> = walker.escaped.iter().copied().collect();
+                let reaching: Vec<usize> = walker.reaches_value.iter().copied().collect();
                 drop(walker);
                 let cur = infos.get_mut(key).expect("key seeded above");
                 for idx in found {
                     if idx < cur.param_escapes.len() && !cur.param_escapes[idx] {
                         cur.param_escapes[idx] = true;
+                        changed = true;
+                    }
+                }
+                for idx in reaching {
+                    if idx < cur.param_reaches_value.len() && !cur.param_reaches_value[idx] {
+                        cur.param_reaches_value[idx] = true;
                         changed = true;
                     }
                 }
@@ -497,6 +522,22 @@ fn bound_names(body: &Block) -> HashSet<Symbol> {
     bound.0
 }
 
+/// The names of the functions defined inside `body`.
+fn nested_fn_names(body: &Block) -> HashSet<Symbol> {
+    struct Nested(HashSet<Symbol>);
+    impl Visitor for Nested {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if let StmtKind::FnDef(def) = &stmt.kind {
+                self.0.insert(def.name);
+            }
+            walk_stmt(self, stmt);
+        }
+    }
+    let mut nested = Nested(HashSet::new());
+    walk_block(&mut nested, body);
+    nested.0
+}
+
 /// Which parameters a value may alias. Empty = aliases nothing (a fresh value).
 type Taint = HashSet<usize>;
 
@@ -511,12 +552,16 @@ struct Walker<'a, R: Fn(Symbol) -> String> {
     /// variables): a call to one of them is a call to that value, not to a
     /// builtin of the same name.
     bound: HashSet<Symbol>,
+    /// Functions defined inside the walked body, which are called as values.
+    nested_fns: HashSet<Symbol>,
     /// Parameter symbol -> declared index.
     params: HashMap<Symbol, usize>,
     /// Local symbol -> the parameters it may alias.
     aliases: HashMap<Symbol, Taint>,
     /// Parameter indices found to escape.
     escaped: HashSet<usize>,
+    /// Parameter indices passed on to a function value.
+    reaches_value: HashSet<usize>,
 }
 
 impl<R: Fn(Symbol) -> String> Walker<'_, R> {
@@ -909,6 +954,32 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
         }
     }
 
+    /// The parameters behind the receivers of the `.to()` calls whose results
+    /// `e` may evaluate to.
+    fn cast_receivers(&mut self, e: &Expr) -> Taint {
+        match &e.kind {
+            ExprKind::Paren(inner) => self.cast_receivers(inner),
+            ExprKind::IfExpr { then_expr, else_expr, .. } => {
+                let mut t = self.cast_receivers(then_expr);
+                t.extend(self.cast_receivers(else_expr));
+                t
+            }
+            ExprKind::BlockExpr(block) => match block.stmts.last().map(|s| &s.kind) {
+                Some(StmtKind::Expr(last)) => self.cast_receivers(last),
+                _ => Taint::new(),
+            },
+            ExprKind::Call { callee, .. } => match &callee.kind {
+                ExprKind::MemberAccess { object, member } if (self.resolve)(*member) == "to" => {
+                    let mut t = self.taint_of(object);
+                    t.extend(self.cast_receivers(object));
+                    t
+                }
+                _ => Taint::new(),
+            },
+            _ => Taint::new(),
+        }
+    }
+
     fn taint_of_call(&mut self, callee: &Expr, args: &[nsl_ast::expr::Arg]) -> Taint {
         // Resolve the callee to an analysis key and, for method calls, to the
         // receiver expression.
@@ -1010,8 +1081,33 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
                     && !d.params.iter().any(|p| p.is_variadic)
             });
 
+        // A function value: a parameter or local, a function defined in this
+        // body, or whatever an expression such as `fs[0]` evaluates to.
+        let through_value = match &callee.kind {
+            ExprKind::Ident(sym) => {
+                self.params.contains_key(sym)
+                    || self.bound.contains(sym)
+                    || self.nested_fns.contains(sym)
+            }
+            ExprKind::MemberAccess { .. } => false,
+            _ => true,
+        };
+
         for (i, a) in args.iter().enumerate() {
-            let t = self.taint_of(&a.value);
+            let mut t = self.taint_of(&a.value);
+            let reaches = through_value
+                || known.is_some_and(|info| {
+                    info.param_reaches_value.get(i + offset) == Some(&true)
+                });
+            if reaches {
+                // A function value keeps what it likes without a reference,
+                // and `.to()` may hand it the receiver itself, so the
+                // receiver must not be released either.
+                let receivers = self.cast_receivers(&a.value);
+                t.extend(receivers);
+                self.reaches_value.extend(t.iter().copied());
+                self.escape_all(&t);
+            }
             if t.is_empty() {
                 continue;
             }
@@ -1425,6 +1521,16 @@ mod tests {
             !a.param_is_captive("v", 0),
             "reshape is alias-preserving, so returning the view escapes t"
         );
+    }
+
+    #[test]
+    fn param_returned_through_a_cast_is_captive() {
+        // `.to()` counts a reference even when it hands the receiver back, so
+        // the argument may be released after the call.
+        for body in ["t.to(f64)", "t.to(cpu)"] {
+            let a = analyze_src(&format!("fn f(t: Tensor) -> Tensor:\n    return {body}\n"));
+            assert!(a.param_is_captive("f", 0), "{body}");
+        }
     }
 
     #[test]

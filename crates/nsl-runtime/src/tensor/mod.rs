@@ -1365,6 +1365,16 @@ pub extern "C" fn nsl_tensor_retain(tensor_ptr: i64) {
     }
 }
 
+/// Take a second reference on a tensor that has only one. For a converted
+/// tensor about to be passed to a function value, which may keep it without
+/// a reference of its own while the caller releases the only one.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_tensor_retain_if_sole(tensor_ptr: i64) {
+    if tensor_ptr != 0 && NslTensor::from_ptr(tensor_ptr).refcount.load(Ordering::SeqCst) == 1 {
+        nsl_tensor_retain(tensor_ptr);
+    }
+}
+
 /// By field address, the tensor a struct or model field took its own
 /// reference to when it was stored there by name.
 static FIELD_REFS: std::sync::Mutex<std::collections::BTreeMap<i64, i64>> =
@@ -5094,25 +5104,64 @@ fn clone_shape(src: *mut i64, ndim: usize) -> *mut i64 {
     dst
 }
 
+/// `tensor_ptr` itself as a result of its own: the caller of a conversion
+/// owns one reference to whatever it gets back, also when that is its input.
+fn same_tensor_retained(tensor_ptr: i64) -> i64 {
+    nsl_tensor_retain(tensor_ptr);
+    tensor_ptr
+}
+
+/// `tensor.to(CustomDtype)`: the values packed in the dtype `target_dtype_id`.
+/// The source is not consumed, and every return is one reference the caller
+/// owns (the source itself, retained, when nothing is converted).
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_to_custom_dtype(tensor_ptr: i64, target_dtype_id: i64) -> i64 {
     let target_dtype_id = target_dtype_id as u16;
-    let tensor = NslTensor::from_ptr_ref(tensor_ptr);
+    let source_dtype = NslTensor::from_ptr_ref(tensor_ptr).dtype;
+    if source_dtype == target_dtype_id {
+        return same_tensor_retained(tensor_ptr);
+    }
     let registry = get_registry();
 
     let info = match registry.get(&target_dtype_id) {
         Some(info) => info,
-        None => { crate::nsl_log!(WARN, "nsl", "nsl: unknown custom dtype id {target_dtype_id}"); return tensor_ptr; }
+        None => {
+            crate::nsl_log!(WARN, "nsl", "nsl: unknown custom dtype id {target_dtype_id}");
+            return same_tensor_retained(tensor_ptr);
+        }
     };
 
     let pack_fn = match info.pack_fn {
         Some(f) => f,
-        None => { crate::nsl_log!(WARN, "nsl", "nsl: custom dtype '{}' has no pack function", info.name); return tensor_ptr; }
+        None => {
+            crate::nsl_log!(WARN, "nsl", "nsl: custom dtype '{}' has no pack function", info.name);
+            return same_tensor_retained(tensor_ptr);
+        }
     };
+
+    // `pack` reads a dense buffer: of f32 or f64 one value at a time, of f64 a
+    // block at a time. Unpack another custom dtype, widen a narrower float,
+    // and lay a view out in index order. `dense` is a reference of this
+    // function's own.
+    let dense = match source_dtype {
+        DTYPE_F32 if info.block_size > 0 => precision_cast::convert_untaped(tensor_ptr, DTYPE_F64),
+        DTYPE_F32 | DTYPE_F64 => {
+            let _pause = autodiff::TapePause::new();
+            shape_ops::nsl_tensor_contiguous(tensor_ptr)
+        }
+        DTYPE_FP16 | DTYPE_BF16 => precision_cast::convert_untaped(tensor_ptr, DTYPE_F64),
+        d if d >= DTYPE_CUSTOM_START => nsl_tensor_from_custom_dtype(tensor_ptr),
+        other => crate::fatal::unsupported_dtype("nsl_tensor_to_custom_dtype (source)", other),
+    };
+    let tensor = NslTensor::from_ptr_ref(dense);
+    if tensor.dtype >= DTYPE_CUSTOM_START {
+        // The source's dtype has no unpack function.
+        crate::fatal::unsupported_dtype("nsl_tensor_to_custom_dtype (source)", tensor.dtype);
+    }
 
     let num_elements = tensor.len as usize;
 
-    if info.block_size == 0 {
+    let out = if info.block_size == 0 {
         let pack: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(pack_fn) };
         let packed_bytes = num_elements * info.element_size;
         let packed_data = checked_alloc_zeroed(packed_bytes);
@@ -5152,7 +5201,8 @@ pub extern "C" fn nsl_tensor_to_custom_dtype(tensor_ptr: i64, target_dtype_id: i
 
         if !innermost.is_multiple_of(block_sz) {
             crate::nsl_log!(WARN, "nsl", "nsl: tensor dim {} not divisible by block_size {}", innermost, block_sz);
-            return tensor_ptr;
+            nsl_tensor_free(dense);
+            return same_tensor_retained(tensor_ptr);
         }
 
         let num_blocks = num_elements / block_sz;
@@ -5183,26 +5233,33 @@ pub extern "C" fn nsl_tensor_to_custom_dtype(tensor_ptr: i64, target_dtype_id: i
             0,
         ));
         NslTensor::publish(result)
-    }
+    };
+    nsl_tensor_free(dense);
+    out
 }
 
+/// A custom-dtype tensor unpacked to f64; any other tensor as it is. Every
+/// return is one reference the caller owns.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_from_custom_dtype(tensor_ptr: i64) -> i64 {
     let tensor = NslTensor::from_ptr_ref(tensor_ptr);
 
     if tensor.dtype < DTYPE_CUSTOM_START {
-        return tensor_ptr;
+        return same_tensor_retained(tensor_ptr);
     }
 
     let registry = get_registry();
     let info = match registry.get(&tensor.dtype) {
         Some(info) => info,
-        None => return tensor_ptr,
+        None => return same_tensor_retained(tensor_ptr),
     };
 
     let unpack_fn = match info.unpack_fn {
         Some(f) => f,
-        None => { crate::nsl_log!(WARN, "nsl", "nsl: custom dtype '{}' has no unpack function", info.name); return tensor_ptr; }
+        None => {
+            crate::nsl_log!(WARN, "nsl", "nsl: custom dtype '{}' has no unpack function", info.name);
+            return same_tensor_retained(tensor_ptr);
+        }
     };
 
     let num_elements = tensor.len as usize;
