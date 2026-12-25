@@ -82,7 +82,10 @@ impl Compiler<'_> {
         grad: &nsl_ast::block::GradBlock,
     ) -> Result<(), CodegenError> {
         // 1. Compile targets expression to get param tensor ptr
-        let targets_val = self.compile_expr(builder, state, &grad.targets)?;
+        let targets_val = match self.compile_dict_entry(builder, state, &grad.targets)? {
+            Some(stored) => stored,
+            None => self.compile_expr(builder, state, &grad.targets)?,
+        };
 
         let (loss_tensor, grad_tensor) = if self.features.source_ad_enabled {
             match self.compile_source_ad_grad_block(builder, state, grad, targets_val)? {

@@ -1,0 +1,241 @@
+//! Tensor values the autodiff tape lost track of, each of which gave a wrong
+//! gradient without a word.
+//!
+//! A read of a tensor out of a dict (`d["k"]`, `d.k`) makes a copy, and the
+//! copy was not recorded: the path through the dict got no gradient, and
+//! `grad(d["k"])` differentiated a copy nothing read.
+//!
+//! Every expected value agrees with PyTorch. `--source-ad` falls back to the
+//! tape for a block it cannot extract, so most programs run in both modes.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn stdlib() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib")
+}
+
+/// Tape AD and source AD.
+const BOTH_AD: [&[&str]; 2] = [&[], &["--source-ad"]];
+/// Tape AD only.
+const TAPE_AD: [&[&str]; 1] = [&[]];
+
+fn nsl(dir: &Path, source: &str, args: &[&str]) -> Output {
+    let program = dir.join("program.nsl");
+    std::fs::write(&program, source).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_nsl"))
+        .args(args)
+        .arg(&program)
+        .current_dir(dir)
+        .env("NSL_STDLIB_PATH", stdlib())
+        .env("MALLOC_PERTURB_", "165")
+        .output()
+        .unwrap()
+}
+
+#[track_caller]
+fn prints(modes: &[&[&str]], source: &str, expected: &str) {
+    for flags in modes {
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = vec!["run"];
+        args.extend(*flags);
+        let out = nsl(dir.path(), source, &args);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{flags:?}: {:?}\n{stdout}\n{}\nprogram:\n{source}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            stdout.trim_end(),
+            expected.trim_end(),
+            "{flags:?} program:\n{source}"
+        );
+    }
+}
+
+/// Build `source` and run it with 150 MB of address space, which it only
+/// meets when what each iteration makes is released.
+#[cfg(target_os = "linux")]
+#[track_caller]
+fn runs_in_150_mb(modes: &[&[&str]], source: &str) {
+    for flags in modes {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("prog");
+        let mut args = vec!["build"];
+        args.extend(*flags);
+        args.extend(["-o", program.to_str().unwrap()]);
+        let out = nsl(dir.path(), source, &args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg("ulimit -v 150000; exec ./prog")
+            .current_dir(dir.path())
+            .env("MALLOC_ARENA_MAX", "1")
+            .env("NSL_CPU_THREADS", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && out.stdout.ends_with(b"done\n"),
+            "{flags:?}: {:?}\n{}\nprogram:\n{source}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+// ── tensors read out of a dict ──────────────────────────────────────────
+
+#[test]
+fn a_tensor_read_out_of_a_dict_carries_its_gradient() {
+    prints(
+        &BOTH_AD,
+        r#"
+let w = ones([3]) * 3.0
+let d = {"k": w}
+let (l1, g1) = grad(w):
+    sum(d["k"] * w)
+print(g1)
+let (l2, g2) = grad(w):
+    let inner = {"k": w}
+    sum(inner["k"] * inner.k)
+print(g2)
+let (l3, g3) = grad(w):
+    let x = w * 5.0
+    let inner = {"y": x}
+    sum(inner["y"])
+print(g3)
+let (l4, g4) = grad(w):
+    let xs = [{"k": w}]
+    sum(xs[0]["k"] * w)
+print(g4)
+let (l5, g5) = grad(w):
+    let inner = {"a": w, "b": w * 2.0}
+    let acc = zeros([3])
+    for k in inner:
+        acc = acc + inner[k] * w
+    sum(acc)
+print(g5)
+let (l6, g6) = grad(w):
+    let inner = {"k": w}
+    inner["k"] += w
+    sum(inner["k"])
+print(g6)
+"#,
+        "tensor([6.0, 6.0, 6.0])\ntensor([6.0, 6.0, 6.0])\ntensor([5.0, 5.0, 5.0])\n\
+         tensor([6.0, 6.0, 6.0])\ntensor([18.0, 18.0, 18.0])\ntensor([2.0, 2.0, 2.0])",
+    );
+}
+
+/// The member form of a dict made outside the block. `--source-ad` does not
+/// yet extract it correctly.
+#[test]
+fn a_dict_member_read_carries_its_gradient() {
+    prints(
+        &TAPE_AD,
+        r#"
+let w = ones([3]) * 3.0
+let d = {"k": w}
+let (l1, g1) = grad(w):
+    sum(d.k * w)
+print(g1)
+let (l2, g2) = grad(w):
+    sum(d.k * d.k)
+print(g2)
+"#,
+        "tensor([6.0, 6.0, 6.0])\ntensor([6.0, 6.0, 6.0])",
+    );
+}
+
+#[test]
+fn a_dict_entry_can_be_the_grad_target() {
+    prints(
+        &BOTH_AD,
+        r#"
+let w = ones([3]) * 3.0
+let d = {"k": w}
+let (l1, g1) = grad(d["k"]):
+    sum(d["k"] * d["k"])
+print(g1)
+let (l2, g2) = grad(d.k):
+    sum(d.k * d.k)
+print(g2)
+let ds = [{"k": w}]
+let (l3, g3) = grad((ds[0]["k"])):
+    sum(ds[0]["k"] * ds[0].k)
+print(g3)
+"#,
+        "tensor([6.0, 6.0, 6.0])\ntensor([6.0, 6.0, 6.0])\ntensor([6.0, 6.0, 6.0])",
+    );
+}
+
+#[test]
+fn a_train_step_trains_a_parameter_read_through_a_dict() {
+    // A dict made in the step, and one returned by `forward`.
+    prints(
+        &BOTH_AD,
+        r#"
+model Net:
+    w: Tensor = ones([3]) * 3.0
+    v: Tensor = ones([3]) * 5.0
+
+let m = Net()
+
+train(model = m, epochs = 1):
+    optimizer: SGD(lr = 1.0)
+    step(batch):
+        let d = {"w": m.w, "v": m.v}
+        let loss = sum(d["w"] * d["v"])
+
+print(m.w)
+print(m.v)
+"#,
+        "tensor([-2.0, -2.0, -2.0])\ntensor([2.0, 2.0, 2.0])",
+    );
+    prints(
+        &BOTH_AD,
+        r#"
+model M:
+    a: Tensor = full([2], 5.0)
+    b: Tensor = full([2], 1.0)
+
+    fn forward(self, x: Tensor) -> dict<str, Tensor>:
+        return {"out": x * self.a}
+
+let m = M()
+let x = full([2], 3.0)
+
+train(model = m, epochs = 1):
+    optimizer: SGD(lr = 0.1)
+    step(batch):
+        let r = m.forward(x)
+        let loss = sum(r["out"]) + sum(m.b * 2.0)
+
+print(m.a)
+print(m.b)
+"#,
+        "tensor([4.7, 4.7])\ntensor([0.8, 0.8])",
+    );
+}
+
+/// The tape holds each copy a read made until the backward is done.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_grad_loop_over_dict_reads_releases_them() {
+    runs_in_150_mb(
+        &BOTH_AD,
+        r#"
+let w = ones([100000]) * 3.0
+let d = {"k": w}
+for i in range(400):
+    let (l, g) = grad(d["k"]):
+        sum(d["k"] * d["k"])
+print("done")
+"#,
+    );
+}
