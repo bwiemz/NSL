@@ -66,6 +66,7 @@ impl Compiler<'_> {
             param_list,
             state_list_1,
             state_list_2,
+            source_ad_hook,
             ..
         } = *emit;
         // TrainPlan step 1 (roadmap A1): the facts this phase used to receive
@@ -419,9 +420,8 @@ impl Compiler<'_> {
                 // trailing-window flush re-enters here with that flag set (its
                 // gradients are already in the buffers) for any block, and must
                 // take the same decision as the block's steps.
-                let block_hook = fase_deferred && self.features.source_ad_enabled;
                 let keep_mp = multi_scalars.is_some()
-                    && self.accum_keep_mp_admitted(block_hook, csla_active, zero_enabled);
+                    && self.accum_keep_mp_admitted(source_ad_hook, csla_active, zero_enabled);
                 self.accum_keep_mp = keep_mp;
                 if keep_mp {
                     self.compile_call_by_name(builder, "nsl_accum_materialize", &[accum])?;

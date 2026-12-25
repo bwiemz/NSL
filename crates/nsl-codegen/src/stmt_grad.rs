@@ -10,8 +10,9 @@
 //! (`stmt.rs::compile_stmt_dispatch`) still calls `compile_grad_block`, and
 //! the train block's tape-AD arm still calls `compile_tape_backward`.
 
+use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types as cl_types;
-use cranelift_codegen::ir::InstBuilder;
+use cranelift_codegen::ir::{BlockArg, InstBuilder, Opcode, ValueDef};
 use cranelift_frontend::FunctionBuilder;
 
 use nsl_ast::expr::ExprKind;
@@ -155,12 +156,12 @@ impl Compiler<'_> {
         extractor.set_synth_call_names(self.synth_call_names.clone());
         extractor.set_synth_member_names(self.synth_member_names.clone());
         self.register_source_ad_model_instances(&mut extractor, state);
+        self.begin_source_ad_block(&mut extractor, state, None);
 
-        for sym in self.variables_in_name_order(state) {
-            extractor.register_captured(sym);
+        if !matches!(grad.body.stmts.last().map(|s| &s.kind), Some(StmtKind::Expr(_))) {
+            return Err(CodegenError::new("grad block must end with an expression (the loss)"));
         }
-
-        if !extractor.extract_stmts(&grad.body.stmts) || extractor.computes_on_captured_number() {
+        let Some(loss_var_id) = extractor.extract_block_value(&grad.body.stmts) else {
             // Same contract as the train-block site: a recorded refusal
             // (e.g. unresolvable dropout probability) aborts the compile —
             // the tape fallback would silently reintroduce the default the
@@ -174,32 +175,12 @@ impl Compiler<'_> {
                 "[nsl] source AD extraction failed in grad block, falling back to tape-based AD"
             );
             return Ok(None);
-        }
-
-        let loss_expr = grad
-            .body
-            .stmts
-            .last()
-            .and_then(|stmt| match &stmt.kind {
-                StmtKind::Expr(expr) => Some(expr),
-                _ => None,
-            })
-            .ok_or_else(|| {
-                CodegenError::new("grad block must end with an expression (the loss)")
-            })?;
-
-        let Some(loss_var_id) = self.resolve_source_ad_expr_var_id(&extractor, loss_expr, true)
-        else {
-            nsl_log::nsl_log!(WARN, "nsl", 
-                "[nsl] source AD could not resolve grad block loss, falling back to tape-based AD"
-            );
-            return Ok(None);
         };
         extractor.set_output(loss_var_id);
 
         let target_var_id = match &grad.targets.kind {
             ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => {
-                self.resolve_source_ad_expr_var_id(&extractor, &grad.targets, false)
+                self.resolve_source_ad_expr_var_id(&extractor, &grad.targets)
             }
             _ => {
                 nsl_log::nsl_log!(WARN, "nsl", 
@@ -240,36 +221,9 @@ impl Compiler<'_> {
             .collect();
         let mut primal_vars = crate::wengert_lower::VarMap::new();
 
-        let mut symbol_vars: Vec<(nsl_ast::Symbol, crate::wengert::VarId)> = extractor
-            .symbol_var_map()
-            .iter()
-            .map(|(sym, vid)| (*sym, *vid))
-            .collect();
-        symbol_vars.sort_by_key(|&(sym, vid)| (vid, self.resolve_sym(sym)));
-        // An input first, under the name it was read by: `let a = w` in the
-        // block makes `a` another name for `w`'s value, and whatever a
-        // variable called `a` holds here is not it.
-        for op in &extractor.wengert_list().ops {
-            if let crate::wengert::PrimalOp::Input(name) = &op.op
-                && let Some(&val) = state_vars_by_name.get(name)
-            {
-                primal_vars.insert(op.result, val);
-            }
-        }
-        for (sym, vid) in symbol_vars {
-            if primal_vars.contains_key(&vid) {
-                continue;
-            }
-            if let Some(&(cvar, _)) = state.variables.get(&sym) {
-                primal_vars.insert(vid, builder.use_var(cvar));
-            } else {
-                let name = self.resolve_sym(sym).to_string();
-                if let Some(&val) = state_vars_by_name.get(&name) {
-                    primal_vars.insert(vid, val);
-                }
-            }
-        }
-
+        // Only leaves take values from outside, under the name they were read
+        // by. A local or a constant that shares an outer variable's name, or
+        // names another's value (`let a = w`), is computed by the graph.
         for op in &extractor.wengert_list().ops {
             if let crate::wengert::PrimalOp::Input(name) = &op.op {
                 if primal_vars.contains_key(&op.result) {
@@ -281,6 +235,20 @@ impl Compiler<'_> {
             }
         }
 
+        // A field the block computes with but that cannot be loaded through
+        // the variable it is rooted at (decided before anything is emitted).
+        let unloadable = extractor.named_param_var_ids().iter().find(|(name, vid)| {
+            extractor.wengert_list().ops.iter().any(|op| op.inputs.contains(vid))
+                && !self
+                    .plan_source_ad_named_param(state, name)
+                    .is_some_and(|(_, plan)| plan.resolved)
+        });
+        if let Some((name, _)) = unloadable {
+            nsl_log::nsl_log!(WARN, "nsl",
+                "[nsl] source AD cannot load `{name}` in grad block, falling back to tape-based AD"
+            );
+            return Ok(None);
+        }
         for (compound_name, vid) in extractor.named_param_var_ids() {
             if primal_vars.contains_key(vid) {
                 continue;
@@ -324,8 +292,22 @@ impl Compiler<'_> {
         let mut generator = crate::source_ad::AdjointGenerator::new(start_var);
         let mut adjoint = generator.generate(extractor.wengert_list());
 
-        if let Some(target_adj_var) = generator.adjoint_of(target_var_id) {
-            let needed = std::collections::HashSet::from([target_adj_var]);
+        // The gradient is that of the tensor, whatever the block calls it: an
+        // alias bound outside (`let v = w`, a field, a dict entry) is another
+        // leaf here, and one object on the tape. So the adjoint of every
+        // tensor leaf is computed, and those found at run time to hold the
+        // target are added up.
+        let leaves: Vec<(crate::wengert::VarId, crate::wengert::VarId)> = extractor
+            .tensor_leaves()
+            .into_iter()
+            .chain([target_var_id])
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|leaf| generator.adjoint_of(leaf).map(|adj| (leaf, adj)))
+            .collect();
+        if !leaves.is_empty() {
+            let needed: std::collections::HashSet<crate::wengert::VarId> =
+                leaves.iter().map(|&(_, adj)| adj).collect();
             adjoint.ops = crate::source_ad::eliminate_dead_gradients(&adjoint.ops, &needed);
             // P5 item 20 slice B (bit-exact SwiGLU gate fusion; also applied
             // on the train path).
@@ -359,14 +341,37 @@ impl Compiler<'_> {
                 };
 
                 let mut retained_adjoint_vars = std::collections::HashSet::new();
-                if let Some(grad_val) = grad_lowered.var_map.get(&target_adj_var).copied() {
-                    self.compile_call_by_name(builder, "nsl_tensor_free", &[grad_tensor])?;
-                    grad_tensor = grad_val;
-                    retained_adjoint_vars.insert(target_adj_var);
-                    // As for the loss: an adjoint can be a value the
-                    // backward pass did not make.
-                    if !Self::wengert_owns(&grad_lowered.owned_values, target_adj_var, grad_val) {
-                        self.compile_call_by_name(builder, "nsl_tensor_retain", &[grad_val])?;
+                if let [(leaf, adj)] = leaves[..] && leaf == target_var_id {
+                    // The target and no other leaf: its adjoint is the answer.
+                    if let Some(grad_val) = grad_lowered.var_map.get(&adj).copied() {
+                        self.compile_call_by_name(builder, "nsl_tensor_free", &[grad_tensor])?;
+                        grad_tensor = grad_val;
+                        retained_adjoint_vars.insert(adj);
+                        // As for the loss: an adjoint can be a value the
+                        // backward pass did not make.
+                        if !Self::wengert_owns(&grad_lowered.owned_values, adj, grad_val) {
+                            self.compile_call_by_name(builder, "nsl_tensor_retain", &[grad_val])?;
+                        }
+                    }
+                } else {
+                    // Sums of our own, so that no adjoint, which the cleanup
+                    // below frees and two leaves may share, changes hands.
+                    for &(leaf, adj) in &leaves {
+                        let (Some(&value), Some(&leaf_grad)) =
+                            (full_vars.get(&leaf), grad_lowered.var_map.get(&adj))
+                        else {
+                            continue;
+                        };
+                        // The target's own leaf needs no run-time check.
+                        let target = if leaf == target_var_id { value } else { targets_val };
+                        grad_tensor = self.emit_add_if_same_tensor(
+                            builder,
+                            state,
+                            target,
+                            value,
+                            grad_tensor,
+                            leaf_grad,
+                        )?;
                     }
                 }
                 self.free_wengert_owned_values(
@@ -374,11 +379,72 @@ impl Compiler<'_> {
                     &grad_lowered.owned_values,
                     &retained_adjoint_vars,
                 )?;
+                self.free_constant_tensors(builder, &adjoint, full_vars, &grad_lowered)?;
             }
         }
 
         self.free_wengert_owned_values(builder, &full_lowered.owned_values, &retained_full_vars)?;
+        self.free_constant_tensors(builder, extractor.wengert_list(), &primal_vars, &full_lowered)?;
         Ok(Some((loss_tensor, grad_tensor)))
+    }
+
+    /// Free the scalar tensors a lowering of `list` made for its constants (a
+    /// literal, the adjoint's seed). They are in no owned set, so each was
+    /// kept, once every time the block ran. `seeded` holds what the lowering
+    /// was handed. Whoever keeps one of these (as the loss or the gradient)
+    /// has taken its own reference.
+    fn free_constant_tensors(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        list: &crate::wengert::WengertList,
+        seeded: &crate::wengert_lower::VarMap,
+        lowered: &crate::wengert_lower::LoweredWengert,
+    ) -> Result<(), CodegenError> {
+        for op in &list.ops {
+            if !matches!(op.op, crate::wengert::PrimalOp::Constant(_)) || seeded.contains_key(&op.result) {
+                continue;
+            }
+            let Some(&value) = lowered.var_map.get(&op.result) else {
+                continue;
+            };
+            // A tensor is the result of a call; a number, of a constant.
+            let tensor = matches!(
+                builder.func.dfg.value_def(value),
+                ValueDef::Result(inst, _) if builder.func.dfg.insts[inst].opcode() == Opcode::Call
+            );
+            if tensor && !lowered.owned_values.iter().any(|&(_, owned, _)| owned == value) {
+                self.compile_call_by_name(builder, "nsl_tensor_free", &[value])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `sum + grad` where `value` is the tensor `target`, else `sum`; frees
+    /// the `sum` it replaces.
+    fn emit_add_if_same_tensor(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        target: Value,
+        value: Value,
+        sum: Value,
+        grad: Value,
+    ) -> Result<Value, CodegenError> {
+        let add = builder.create_block();
+        let done = builder.create_block();
+        builder.append_block_param(done, cl_types::I64);
+        let same = builder.ins().icmp(IntCC::Equal, value, target);
+        builder.ins().brif(same, add, &[], done, &[BlockArg::Value(sum)]);
+        builder.switch_to_block(add);
+        builder.seal_block(add);
+        let flags = builder.ins().iconst(cl_types::I8, 0);
+        let added = self.compile_call_by_name(builder, "nsl_tensor_add", &[sum, grad, flags])?;
+        self.compile_call_by_name(builder, "nsl_tensor_free", &[sum])?;
+        builder.ins().jump(done, &[BlockArg::Value(added)]);
+        builder.switch_to_block(done);
+        builder.seal_block(done);
+        state.current_block = Some(done);
+        Ok(builder.block_params(done)[0])
     }
 
     /// Whether a lowering made `value` for `var`, so that whoever keeps it out
