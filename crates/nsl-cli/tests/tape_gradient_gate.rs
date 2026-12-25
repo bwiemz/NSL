@@ -5,6 +5,9 @@
 //! copy was not recorded: the path through the dict got no gradient, and
 //! `grad(d["k"])` differentiated a copy nothing read.
 //!
+//! Rebinding the target of a `grad` block inside it freed the tensor the
+//! backward pass was still to read, and the gradient came out zero.
+//!
 //! A name bound to a borrowed tensor (a parameter, a weight, a list element)
 //! and rebound under an `if` was given an unrecorded copy there, taken or not.
 //! `match` arms and `let`s in branches freed the tensor the name had borrowed.
@@ -518,6 +521,100 @@ for i in range(400):
             let k = m.w
 
 count(m)
+print("done")
+"#,
+    );
+}
+
+// ── the grad target rebound in its own block ────────────────────────────
+
+/// The gradient is that of the value the target had on entry.
+#[test]
+fn rebinding_the_grad_target_in_its_block_keeps_the_gradient() {
+    prints(
+        &BOTH_AD,
+        r#"
+let x = tensor([1.0, 2.0, 3.0])
+let (l1, g1) = grad(x):
+    x = x + 1.0
+    sum(x * x)
+print(l1.item())
+print(g1)
+
+let m = tensor([[1.0, -2.0], [3.0, 0.5]])
+let (l2, g2) = grad(m):
+    m = m * 2.0
+    m = m + m
+    sum(m * m)
+print(g2)
+
+let base = ones([3]) * 3.0
+let (l3, g3) = grad(base):
+    let base = base * 2.0
+    sum(base * base)
+print(g3)
+
+# Rebound after its last use, and under a branch.
+let w = ones([3]) * 3.0
+let (l4, g4) = grad(w):
+    let a = w * w
+    w = ones([3]) * 100.0
+    sum(a)
+print(g4)
+
+fn f(flag: bool):
+    let w = ones([3]) * 3.0
+    let (l, g) = grad(w):
+        if flag:
+            w = w * 2.0
+        sum(w * w)
+    print(g)
+
+f(true)
+f(false)
+"#,
+        "29\ntensor([4.0, 6.0, 8.0])\ntensor([[32.0, -64.0], [96.0, 16.0]])\n\
+         tensor([24.0, 24.0, 24.0])\ntensor([6.0, 6.0, 6.0])\n\
+         tensor([24.0, 24.0, 24.0])\ntensor([6.0, 6.0, 6.0])",
+    );
+}
+
+/// The body cannot reach an unnamed target, so its gradient is zero.
+#[test]
+fn a_temporary_grad_target_lives_until_the_backward() {
+    prints(
+        &BOTH_AD,
+        r#"
+let w = ones([3]) * 3.0
+let (l, g) = grad(w * 2.0):
+    let y = w * w
+    sum(y)
+print(l.item())
+print(g)
+"#,
+        "27\ntensor([0.0, 0.0, 0.0])",
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn grad_loops_release_the_reference_to_the_target() {
+    runs_in_150_mb(
+        &BOTH_AD,
+        r#"
+let w = ones([100000])
+for i in range(400):
+    let x = w * 1.0
+    let (l, g) = grad(x):
+        x = x * 2.0
+        let y = x * x
+        sum(y)
+    let (l2, g2) = grad(w * 2.0):
+        sum(w * w)
+    let base = ones([100000])
+    let (l3, g3) = grad(base):
+        let base = base * 2.0
+        sum(base * base)
 print("done")
 "#,
     );

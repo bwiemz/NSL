@@ -252,7 +252,7 @@ impl Compiler<'_> {
                     }
                 }
                 // Source AD makes no variables of a grad block's `let`s.
-                StmtKind::GradBlock(grad) if !self.features.source_ad_enabled => {
+                StmtKind::GradBlock(grad) if !self.grad_uses_source_ad(grad) => {
                     self.owning_lets_in(state, &grad.body, out);
                 }
                 _ => {}

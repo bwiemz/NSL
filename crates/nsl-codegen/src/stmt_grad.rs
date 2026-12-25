@@ -75,6 +75,23 @@ impl Compiler<'_> {
         Ok((grads_list, loss_val))
     }
 
+    /// Whether this block is differentiated at compile time. Not one whose
+    /// body rebinds the name of the target: source AD takes a name for its
+    /// latest value, and the gradient is that of the value on entry.
+    pub(crate) fn grad_uses_source_ad(&self, grad: &nsl_ast::block::GradBlock) -> bool {
+        let mut target = &grad.targets;
+        while let ExprKind::Paren(inner)
+        | ExprKind::MemberAccess { object: inner, .. }
+        | ExprKind::Subscript { object: inner, .. } = &target.kind
+        {
+            target = inner;
+        }
+        let mut rebound = std::collections::HashSet::new();
+        self.collect_assignment_targets_from_block(&grad.body, &mut rebound);
+        self.features.source_ad_enabled
+            && !matches!(target.kind, ExprKind::Ident(name) if rebound.contains(&name))
+    }
+
     pub(crate) fn compile_grad_block(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -86,8 +103,17 @@ impl Compiler<'_> {
             Some(stored) => stored,
             None => self.compile_expr(builder, state, &grad.targets)?,
         };
+        // The block's own reference: the body may rebind the name the target
+        // came from, or free the temporary it is, before the backward pass
+        // is done with it.
+        let ty = self.node_type(grad.targets.id);
+        let held = builder.func.dfg.value_type(targets_val) == cl_types::I64
+            && (ty.is_tensor() || ty.is_indeterminate());
+        if held {
+            self.compile_call_by_name(builder, "nsl_tensor_retain", &[targets_val])?;
+        }
 
-        let (loss_tensor, grad_tensor) = if self.features.source_ad_enabled {
+        let (loss_tensor, grad_tensor) = if self.grad_uses_source_ad(grad) {
             match self.compile_source_ad_grad_block(builder, state, grad, targets_val)? {
                 Some(source_ad) => source_ad,
                 None => self.compile_tape_grad_block(builder, state, grad, targets_val)?,
@@ -95,6 +121,9 @@ impl Compiler<'_> {
         } else {
             self.compile_tape_grad_block(builder, state, grad, targets_val)?
         };
+        if held {
+            self.compile_call_by_name(builder, "nsl_tensor_free", &[targets_val])?;
+        }
 
         // 8. Bind the outputs. Both arms hand back the loss and the gradient
         //    with a reference of their own: the name releases it when it is
