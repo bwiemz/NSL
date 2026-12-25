@@ -400,6 +400,11 @@ print("DONE")
     );
 }
 
+/// The tests about `closure_info` below pin rebinds that once broke that
+/// per-name record of which function values were closures. There is no such
+/// record now (see `closure_values.rs`); they still check that a call runs
+/// what the name holds.
+///
 /// closure_info is compiler-global and symbol-keyed (#435 review LOW):
 /// after `let f = |v| v + k` (capturing), a REBIND `let f = |v| v * 2`
 /// (non-capturing) left the stale capture count — the call site then

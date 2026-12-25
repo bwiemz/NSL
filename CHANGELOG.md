@@ -2238,6 +2238,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Codebase audit (2026-12-25): function values. -->
+- **A closure that captures a variable no longer crashes when it leaves the name it was bound to.**
+  - Copying it, passing it to a function, storing it in a list, dict, tuple or struct field, returning it, or capturing it in another closure segfaulted or died with no output. Every function value is now called the same way.
+  - A closure holds a reference to each tensor it captured, so rebinding the original name no longer leaves it reading freed memory. A closure that never leaves the name or call it was made for is freed with what it captured. A tensor returned by a lambda belongs to the caller, which fixes a use-after-free with `|x| x`.
+  - Using a string or list method, or an enum variant that carries values, as a function value is now a compile error instead of a crash.
+
 <!-- Codebase audit (2026-12-24): names bound to a field's tensor. -->
 - **`let t = b.t` keeps its tensor, and leaves the field its own.**
   - In a function, a `let` that read a struct's tensor field freed the field's tensor on return. The next read of the field stopped the program with `invalid tensor handle`.
