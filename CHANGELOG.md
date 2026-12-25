@@ -2254,6 +2254,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **A negative integer literal under `--source-ad` became a tensor**, so a `-1` in a shape list put a tensor handle there.
 - **`reshape` accepted two negative dimensions whose product matched the size**, e.g. `[-2, -6]` on 12 elements. It now refuses any negative dimension except one `-1`.
 - **A shape list held in a variable and passed to `reshape` or `expand` is now freed.** `let s = x.shape` followed by `y.reshape(s)` kept one list per execution.
+<!-- Codebase audit (2026-12-25): tensor casts. -->
+- **Casting a tensor to the dtype it already has no longer frees it while it is still in use.**
+  - `x.to(f32)` on an f32 tensor could show another tensor's values or stop with `invalid tensor handle`.
+  - Packing into a custom dtype from fp16 or from a transposed view now stores the correct values, and packing from an integer or fp8 tensor is refused.
+  - `stack([...])` and `tensor_cat([...])` no longer keep the tensors computed inside the brackets.
 
 <!-- Codebase audit (2026-12-25): function values. -->
 - **A closure that captures a variable no longer crashes when it leaves the name it was bound to.**
