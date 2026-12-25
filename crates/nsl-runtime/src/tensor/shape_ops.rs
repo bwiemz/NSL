@@ -8,28 +8,12 @@ use crate::autodiff;
 use crate::list::NslList;
 use crate::memory::checked_alloc;
 
+use super::strided_copy::{copy_strided, layout, row_major_strides};
 use super::{NslTensor, nsl_tensor_free};
 
 #[inline]
 fn alloc_preserved_dtype_buffer(dtype: u16, len: usize) -> *mut c_void {
     checked_alloc(len * super::dtype_element_size(dtype)) as *mut c_void
-}
-
-#[inline]
-unsafe fn copy_preserved_dtype_element(
-    tensor: &NslTensor,
-    src_offset: usize,
-    dst: *mut c_void,
-    dst_offset: usize,
-) {
-    let elem_size = tensor.element_size();
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            (tensor.data as *const u8).add(src_offset * elem_size),
-            (dst as *mut u8).add(dst_offset * elem_size),
-            elem_size,
-        );
-    }
 }
 
 // === Shape query operations ===
@@ -393,36 +377,21 @@ fn copy_axis_range_on_host(tensor: &NslTensor, axis: usize, start: i64, len: i64
     dims[axis] = len;
     let total: i64 = dims.iter().product();
 
-    // The trailing axes that lie packed in the source are copied as one run;
-    // the axes before them are stepped over.
-    let mut run = 1;
-    let mut stepped = ndim;
-    while stepped > 0 && (strides[stepped - 1] == run || dims[stepped - 1] == 1) {
-        stepped -= 1;
-        run *= dims[stepped];
-    }
     let size = tensor.element_size();
     let data = alloc_preserved_dtype_buffer(tensor.dtype, total as usize);
     if total > 0 {
-        let mut at = vec![0i64; stepped];
-        let mut from = start * strides[axis];
-        for block in 0..(total / run) as usize {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    (tensor.data as *const u8).add(from as usize * size),
-                    (data as *mut u8).add(block * run as usize * size),
-                    run as usize * size,
-                );
-            }
-            for i in (0..stepped).rev() {
-                at[i] += 1;
-                from += strides[i];
-                if at[i] < dims[i] {
-                    break;
-                }
-                from -= strides[i] * dims[i];
-                at[i] = 0;
-            }
+        // SAFETY: `start..start + len` lies inside the axis, so every index of
+        // `dims`, moved by `start` along it, is an element of the tensor, and
+        // `data` is a new buffer with a row-major slot for each.
+        unsafe {
+            copy_strided(
+                (tensor.data as *const u8).add((start * strides[axis]) as usize * size),
+                &strides,
+                data as *mut u8,
+                &row_major_strides(&dims),
+                &dims,
+                size,
+            );
         }
     }
 
@@ -527,12 +496,11 @@ pub extern "C" fn nsl_tensor_stack(list_ptr: i64, dim: i64) -> i64 {
         return gpu_result;
     }
 
-    // Ensure all input tensors are contiguous for correct flat indexing
-    let contiguous_ptrs: Vec<i64> = (0..num_tensors)
-        .map(|i| nsl_tensor_contiguous(unsafe { *list.data.add(i) }))
-        .collect();
-
-    let first = NslTensor::from_ptr_ref(contiguous_ptrs[0]);
+    // The inputs are read through their own strides, so a view needs no
+    // row-major copy first.
+    let inputs: Vec<&NslTensor> =
+        (0..num_tensors).map(|i| NslTensor::from_ptr_ref(unsafe { *list.data.add(i) })).collect();
+    let first = inputs[0];
     super::assert_elementwise_byte_copy(first.dtype, "nsl_tensor_stack");
     let in_ndim = first.ndim as usize;
     let out_ndim = (in_ndim + 1) as i64;
@@ -549,8 +517,7 @@ pub extern "C" fn nsl_tensor_stack(list_ptr: i64, dim: i64) -> i64 {
     );
 
     // Validate all tensors have the same shape
-    for &cp in &contiguous_ptrs {
-        let t = NslTensor::from_ptr_ref(cp);
+    for t in &inputs {
         assert_eq!(t.ndim as usize, in_ndim, "nsl_tensor_stack: ndim mismatch");
         assert_eq!(
             t.dtype,
@@ -578,28 +545,29 @@ pub extern "C" fn nsl_tensor_stack(list_ptr: i64, dim: i64) -> i64 {
 
     let out_strides = NslTensor::compute_strides(out_shape, out_ndim);
     let out_len = NslTensor::total_elements(out_shape, out_ndim);
-    let per_tensor = first.len as usize;
 
     let data = alloc_preserved_dtype_buffer(first.dtype, out_len as usize);
-    let out_stride_vec: Vec<i64> = (0..out_ndim as usize)
-        .map(|i| unsafe { *out_strides.add(i) })
-        .collect();
-    for (t_idx, &cp) in contiguous_ptrs.iter().enumerate() {
-        let t = NslTensor::from_ptr_ref(cp);
-        let t_strides: Vec<i64> = (0..in_ndim).map(|i| unsafe { *t.strides.add(i) }).collect();
-        for flat in 0..per_tensor {
-            let mut remaining = flat;
-            let mut in_multi: Vec<usize> = vec![0; in_ndim];
-            for axis in 0..in_ndim {
-                in_multi[axis] = remaining / t_strides[axis] as usize;
-                remaining %= t_strides[axis] as usize;
+    if out_len > 0 {
+        let (shape, _) = layout(first);
+        // Where an input's axes land in the output: all but the new one.
+        let mut dst_strides: Vec<i64> =
+            (0..out_ndim as usize).map(|i| unsafe { *out_strides.add(i) }).collect();
+        let step = dst_strides.remove(insert_pos) as usize;
+        let elem = first.element_size();
+        for (i, t) in inputs.iter().enumerate() {
+            // SAFETY: `t` has `shape` (checked above) and its strides address
+            // its buffer. Input `i` fills position `i` of the new axis of a
+            // new buffer, which no other input writes.
+            unsafe {
+                copy_strided(
+                    t.data as *const u8,
+                    layout(t).1,
+                    (data as *mut u8).add(i * step * elem),
+                    &dst_strides,
+                    shape,
+                    elem,
+                );
             }
-            let mut out_offset = t_idx * out_stride_vec[insert_pos] as usize;
-            for (ia, &iv) in in_multi.iter().enumerate() {
-                let oa = if ia < insert_pos { ia } else { ia + 1 };
-                out_offset += iv * out_stride_vec[oa] as usize;
-            }
-            unsafe { copy_preserved_dtype_element(t, flat, data, out_offset) };
         }
     }
 
@@ -615,11 +583,6 @@ pub extern "C" fn nsl_tensor_stack(list_ptr: i64, dim: i64) -> i64 {
         0,
     ));
     let out_ptr = NslTensor::publish(out);
-
-    // Free contiguous copies
-    for &cp in &contiguous_ptrs {
-        nsl_tensor_free(cp);
-    }
 
     if autodiff::is_recording() {
         // No refcount bumps — identity-only (tape_ids after assign_ids)
@@ -844,12 +807,11 @@ pub extern "C" fn nsl_tensor_cat(tensor_list: i64, dim: i64) -> i64 {
         return gpu_result;
     }
 
-    // Ensure all inputs are contiguous for flat-indexed copy
-    let contiguous_ptrs: Vec<i64> = (0..num_tensors)
-        .map(|i| nsl_tensor_contiguous(unsafe { *list.data.add(i) }))
-        .collect();
-
-    let first = NslTensor::from_ptr_ref(contiguous_ptrs[0]);
+    // The inputs are read through their own strides, so a view needs no
+    // row-major copy first.
+    let inputs: Vec<&NslTensor> =
+        (0..num_tensors).map(|i| NslTensor::from_ptr_ref(unsafe { *list.data.add(i) })).collect();
+    let first = inputs[0];
     super::assert_elementwise_byte_copy(first.dtype, "nsl_tensor_cat");
     let ndim = first.ndim as usize;
     let d = if dim < 0 { (first.ndim + dim) as usize } else { dim as usize };
@@ -858,8 +820,7 @@ pub extern "C" fn nsl_tensor_cat(tensor_list: i64, dim: i64) -> i64 {
     let mut split_sizes: Vec<i64> = Vec::with_capacity(num_tensors);
     let mut total_cat_dim: i64 = 0;
 
-    for &cp in &contiguous_ptrs {
-        let t = NslTensor::from_ptr_ref(cp);
+    for t in &inputs {
         assert_eq!(t.ndim as usize, ndim, "nsl_tensor_cat: ndim mismatch");
         let cat_size = unsafe { *t.shape.add(d) };
         split_sizes.push(cat_size);
@@ -891,25 +852,26 @@ pub extern "C" fn nsl_tensor_cat(tensor_list: i64, dim: i64) -> i64 {
         .collect();
 
     let data = alloc_preserved_dtype_buffer(out_dtype, out_len as usize);
-    let mut cat_offset: usize = 0;
-    for (t_idx, &sz) in split_sizes.iter().enumerate().take(num_tensors) {
-        let t = NslTensor::from_ptr_ref(contiguous_ptrs[t_idx]);
-        let t_strides: Vec<i64> = (0..ndim).map(|i| unsafe { *t.strides.add(i) }).collect();
-        for flat in 0..t.len as usize {
-            let mut remaining = flat;
-            let mut out_offset: usize = 0;
-            for axis in 0..ndim {
-                let idx = remaining / t_strides[axis] as usize;
-                remaining %= t_strides[axis] as usize;
-                if axis == d {
-                    out_offset += (idx + cat_offset) * o_strides[axis] as usize;
-                } else {
-                    out_offset += idx * o_strides[axis] as usize;
-                }
+    if out_len > 0 {
+        let elem = first.element_size();
+        let mut cat_offset: usize = 0;
+        for (t, &sz) in inputs.iter().zip(&split_sizes) {
+            let (shape, strides) = layout(t);
+            // SAFETY: `t`'s strides address its buffer. Its shape is the
+            // output's except along `d`, where it takes the `sz` positions from
+            // `cat_offset` on; the inputs take disjoint ones of a new buffer.
+            unsafe {
+                copy_strided(
+                    t.data as *const u8,
+                    strides,
+                    (data as *mut u8).add(cat_offset * o_strides[d] as usize * elem),
+                    &o_strides,
+                    shape,
+                    elem,
+                );
             }
-            unsafe { copy_preserved_dtype_element(t, flat, data, out_offset) };
+            cat_offset += sz as usize;
         }
-        cat_offset += sz as usize;
     }
 
     let out = Box::new(NslTensor::new(
@@ -924,11 +886,6 @@ pub extern "C" fn nsl_tensor_cat(tensor_list: i64, dim: i64) -> i64 {
         0,
     ));
     let out_ptr = NslTensor::publish(out);
-
-    // Free contiguous copies
-    for &cp in &contiguous_ptrs {
-        nsl_tensor_free(cp);
-    }
 
     let input_ptrs: Vec<i64> = (0..num_tensors)
         .map(|i| unsafe { *list.data.add(i) })
@@ -1155,7 +1112,6 @@ pub extern "C" fn nsl_tensor_rotate_half_neg(tensor_ptr: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_contiguous(tensor_ptr: i64) -> i64 {
     let t = NslTensor::from_ptr(tensor_ptr);
-    let ndim = t.ndim as usize;
 
     // Already row-major: nothing to materialize. (Checked in place — this
     // runs twice per CPU elementwise op, and allocating the expected strides
@@ -1197,12 +1153,11 @@ pub extern "C" fn nsl_tensor_contiguous(tensor_ptr: i64) -> i64 {
         {
             // Refuse rather than fall through to the CPU arm below. That arm
             // IS dtype-correct (`alloc_preserved_dtype_buffer` +
-            // `copy_preserved_dtype_element`), which reads as though a
-            // non-f32 GPU tensor could simply take it — it cannot. The buffer
-            // it allocates is HOST memory (`checked_alloc`) while device
-            // memory here is plain `cuMemAlloc_v2`, not managed: the
-            // per-element `copy_nonoverlapping` would read a device address
-            // from the host and segfault, and the tensor it publishes carries
+            // `copy_strided`), which reads as though a non-f32 GPU tensor
+            // could simply take it — it cannot. The buffer it allocates is
+            // HOST memory (`checked_alloc`) while device memory here is plain
+            // `cuMemAlloc_v2`, not managed: the copy would read a device
+            // address from the host and segfault, and the tensor it publishes carries
             // `t.device` over host storage. So the honest options are refuse
             // or add a real strided-copy kernel for 16-bit dtypes; this is
             // the former.
@@ -1229,35 +1184,30 @@ pub extern "C" fn nsl_tensor_contiguous(tensor_ptr: i64) -> i64 {
         }
     }
 
-    // Materialize: walk through all elements using multi-dim coords and source strides
     super::assert_elementwise_byte_copy(t.dtype, "nsl_tensor_contiguous");
-    let len = t.len;
     let shape = NslTensor::copy_shape(t.shape, t.ndim);
     let out_strides = NslTensor::compute_strides(shape, t.ndim);
-
-    // For each flat output index, compute the n-dim coordinates,
-    // then compute the source offset using source strides.
-    let data = alloc_preserved_dtype_buffer(t.dtype, len as usize);
-    for flat in 0..len as usize {
-        let mut remaining = flat;
-        let mut src_offset: usize = 0;
-        for d in 0..ndim {
-            let stride = unsafe { *out_strides.add(d) } as usize;
-            let coord = if stride > 0 { remaining / stride } else { 0 };
-            if stride > 0 {
-                remaining %= stride;
-            }
-            let src_stride = unsafe { *t.strides.add(d) } as usize;
-            src_offset += coord * src_stride;
-        }
-        unsafe { copy_preserved_dtype_element(t, src_offset, data, flat) };
+    let (src_shape, src_strides) = layout(t);
+    assert_eq!(NslTensor::total_elements(shape, t.ndim), t.len, "nsl_tensor_contiguous: len does not match shape");
+    let data = alloc_preserved_dtype_buffer(t.dtype, t.len as usize);
+    // SAFETY: the tensor's strides address its own buffer for every index of
+    // its shape, and `data` is a new buffer with a row-major slot for each.
+    unsafe {
+        copy_strided(
+            t.data as *const u8,
+            src_strides,
+            data as *mut u8,
+            &row_major_strides(src_shape),
+            src_shape,
+            t.element_size(),
+        );
     }
     let result = Box::new(NslTensor::new(
         data,
         shape,
         out_strides,
         t.ndim,
-        len,
+        t.len,
         t.device,
         t.dtype,
         1,

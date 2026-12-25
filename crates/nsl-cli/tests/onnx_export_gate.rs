@@ -78,6 +78,13 @@ fn a_model_with_no_onnx_form_stops_the_program() {
     refused("self.l2.forward(gelu(h))", "computed by an operation that cannot be exported");
     refused("self.l2.forward(h) * x.mean().item()", "reads a number out of a tensor that depends on its input");
     refused("self.l2.forward(h) * x[0, 1]", "reads a number out of a tensor that depends on its input");
+    // `float()`, `int()` and a conditional read one too.
+    refused("self.l2.forward(h) * float(x.sum())", "reads a number out of a tensor that depends on its input");
+    refused("self.l2.forward(h) * int(x.sum())", "reads a number out of a tensor that depends on its input");
+    refused(
+        "self.l2.forward(h) * (2.0 if x.sum() else 1.0)",
+        "reads a number out of a tensor that depends on its input",
+    );
 }
 
 /// A tensor the program fills in by itself is a constant like any other.

@@ -3614,14 +3614,16 @@ fn cpu_fallback_binary(a_ptr: i64, b_ptr: i64, kernel_name: &str) -> i64 {
     } else {
         b_ptr
     };
-    let op_fn: fn(f64, f64) -> f64 = match kernel_name.trim_end_matches('\0') {
-        "nsl_add_f32" => |x, y| x + y,
-        "nsl_sub_f32" => |x, y| x - y,
-        "nsl_mul_f32" => |x, y| x * y,
-        "nsl_div_f32" => |x, y| x / y,
-        _ => |x, y| x + y,
+    use crate::elementwise::Float;
+    type Ops = (fn(f32, f32) -> f32, fn(f64, f64) -> f64);
+    let (f32_op, f64_op): Ops = match kernel_name.trim_end_matches('\0') {
+        "nsl_add_f32" => (Float::plus, Float::plus),
+        "nsl_sub_f32" => (Float::minus, Float::minus),
+        "nsl_mul_f32" => (Float::times, Float::times),
+        "nsl_div_f32" => (Float::over, Float::over),
+        _ => (Float::plus, Float::plus),
     };
-    let result_cpu = crate::cpu::tensor_elementwise_op(a_cpu, b_cpu, op_fn);
+    let result_cpu = crate::cpu::tensor_elementwise_op(a_cpu, b_cpu, f32_op, f64_op);
     // Transfer back to GPU — alloc_managed will retry/drain internally
     let result_gpu = crate::tensor::nsl_tensor_to_device(result_cpu, a.device as i64);
     if a_cpu != a_ptr { crate::tensor::nsl_tensor_free(a_cpu); }

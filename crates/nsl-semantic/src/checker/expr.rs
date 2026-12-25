@@ -105,6 +105,7 @@ impl<'a> TypeChecker<'a> {
                 ) || obj_ty.is_tensor()
                 {
                     self.refuse_float_subscript(index);
+                    self.refuse_tensor_positions(index, obj_ty.is_tensor());
                 }
                 match &obj_ty {
                     // A slice of a sequence is one of the same kind.
@@ -307,6 +308,7 @@ impl<'a> TypeChecker<'a> {
                 for bound in [start, end].into_iter().flatten() {
                     let ty = self.check_expr(bound);
                     self.refuse_float_where_int("a range bound", bound, &ty);
+                    self.refuse_tensor_where_number("a range bound", bound, &ty);
                 }
                 Type::List(Box::new(Type::Int))
             }

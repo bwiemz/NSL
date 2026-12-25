@@ -1,7 +1,13 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
 
 use crate::list::NslList;
+use crate::tensor::strided_copy::{copy_strided, layout, row_major_strides};
+use crate::tensor::activation::{
+    gelu_tanh_deriv_f32, gelu_tanh_deriv_f64, silu_deriv_f32, silu_deriv_f64,
+};
+use crate::vmath::{self, SliceOp};
 use crate::tensor::{
     nsl_tensor_clone as tensor_clone,
     nsl_tensor_cos as tensor_cos,
@@ -30,7 +36,22 @@ use super::grad_utils::{
     create_tensor_with_shape_dtype_device, ones_like, reduce_grad_for_broadcast, reshape_to_shape,
     scatter_gather_grad, scatter_grad_to_argmax,
 };
+use super::matmul_grad::summed_weight_grad;
 use super::{ones_from_shape, TapeOp, TAPE};
+
+/// The upstream gradient as an operand of an op that only reads its inputs
+/// (arithmetic and matmul with no relinquish flag, and the reductions). On the
+/// host that is the gradient itself with one more reference, so nothing is
+/// copied; a device gradient is copied, as these arms have always done there.
+/// Free the result either way.
+fn read_operand(grad_ptr: i64) -> i64 {
+    if NslTensor::from_ptr_ref(grad_ptr).device > 0 {
+        tensor_clone(grad_ptr)
+    } else {
+        nsl_tensor_retain(grad_ptr);
+        grad_ptr
+    }
+}
 
 /// Read a tensor's shape into an owned Vec (for capture before an eager free).
 /// A recorded dim as an axis of a tensor with `input_shape`'s rank. Forwards
@@ -69,6 +90,43 @@ fn reduce_matmul_grad(grad_full: i64, orig_shape: &[i64]) -> i64 {
     reduced
 }
 
+/// A new row-major tensor shaped like `saved`, each element computed from the
+/// gradient's and `saved`'s at the same position. Both operands are row-major
+/// host tensors of `saved`'s dtype, f32 or f64. `ns` is a rough cost of one
+/// element, f32 then f64.
+fn backward_map(
+    grad_ptr: i64,
+    saved_ptr: i64,
+    [f32_ns, f64_ns]: [usize; 2],
+    f32_op: impl Fn(f32, f32) -> f32 + Sync + Copy,
+    f64_op: impl Fn(f64, f64) -> f64 + Sync + Copy,
+) -> i64 {
+    // Shared references: the two handles may be one tensor.
+    let grad = NslTensor::from_ptr_ref(grad_ptr);
+    let saved = NslTensor::from_ptr_ref(saved_ptr);
+    let len = saved.len as usize;
+    assert_eq!(grad.len, saved.len, "backward: the gradient and the saved tensor differ in size");
+    let ndim = saved.ndim;
+    let dtype = saved.dtype;
+    let shape = NslTensor::copy_shape(saved.shape, ndim);
+    let strides = NslTensor::compute_strides(shape, ndim);
+    let data = if dtype == 1 {
+        let src = [grad.data_f32() as *const f32, saved.data_f32() as *const f32];
+        let dst = crate::memory::checked_alloc(len * std::mem::size_of::<f32>()) as *mut f32;
+        // SAFETY: both operands have `len` elements and `dst` is new.
+        unsafe { vmath::map_into(src, dst, len, f32_ns, move |[g, x]| f32_op(g, x)) };
+        dst as *mut c_void
+    } else {
+        let src = [grad.data_f64() as *const f64, saved.data_f64() as *const f64];
+        let dst = crate::memory::checked_alloc(len * std::mem::size_of::<f64>()) as *mut f64;
+        // SAFETY: as above.
+        unsafe { vmath::map_into(src, dst, len, f64_ns, move |[g, x]| f64_op(g, x)) };
+        dst as *mut c_void
+    };
+    let t = Box::new(NslTensor::new(data, shape, strides, ndim, len as i64, 0, dtype, 1, 0));
+    Box::into_raw(t) as i64
+}
+
 /// ReLU backward: grad * (input > 0 ? 1 : 0)
 fn relu_backward(grad_ptr: i64, input_ptr: i64) -> i64 {
     let grad = NslTensor::from_ptr(grad_ptr);
@@ -94,42 +152,13 @@ fn relu_backward(grad_ptr: i64, input_ptr: i64) -> i64 {
 
 /// `relu_backward`'s host loop; both operands row-major (`with_row_major`).
 fn relu_backward_host(grad_ptr: i64, input_ptr: i64) -> i64 {
-    let grad = NslTensor::from_ptr(grad_ptr);
-    let input = NslTensor::from_ptr(input_ptr);
-    let len = input.len as usize;
-    let ndim = input.ndim;
-    let in_dtype = input.dtype;
-    let shape = NslTensor::copy_shape(input.shape, ndim);
-    let strides = NslTensor::compute_strides(shape, ndim);
-    let elem_size = if in_dtype == 1 { std::mem::size_of::<f32>() } else { std::mem::size_of::<f64>() };
-    let data_raw = crate::memory::checked_alloc(len * elem_size);
-    if in_dtype == 1 {
-        let data = data_raw as *mut f32;
-        for i in 0..len {
-            let x = unsafe { *input.data_f32().add(i) };
-            let g = unsafe { *grad.data_f32().add(i) };
-            unsafe { *data.add(i) = if x > 0.0 { g } else { 0.0 } };
-        }
-    } else {
-        let data = data_raw as *mut f64;
-        for i in 0..len {
-            let x = unsafe { *input.data_f64().add(i) };
-            let g = unsafe { *grad.data_f64().add(i) };
-            unsafe { *data.add(i) = if x > 0.0 { g } else { 0.0 } };
-        }
-    }
-    let t = Box::new(NslTensor::new(
-        data_raw as *mut c_void,
-        shape,
-        strides,
-        ndim,
-        len as i64,
-        0,
-        in_dtype,
-        1,
-        0,
-    ));
-    Box::into_raw(t) as i64
+    backward_map(
+        grad_ptr,
+        input_ptr,
+        [1, 1],
+        |g, x| if x > 0.0 { g } else { 0.0 },
+        |g, x| if x > 0.0 { g } else { 0.0 },
+    )
 }
 
 /// GELU backward: gelu'(x) = 0.5*(1+tanh(c*(x+0.044715*x^3))) + 0.5*x*sech^2(c*(x+0.044715*x^3))*c*(1+3*0.044715*x^2)
@@ -156,54 +185,15 @@ fn gelu_backward(grad_ptr: i64, input_ptr: i64) -> i64 {
 }
 
 /// `gelu_backward`'s host loop; both operands row-major (`with_row_major`).
+/// The same function as the source-AD kernel, so the two have the same bits.
 fn gelu_backward_host(grad_ptr: i64, input_ptr: i64) -> i64 {
-    let grad = NslTensor::from_ptr(grad_ptr);
-    let input = NslTensor::from_ptr(input_ptr);
-    let len = input.len as usize;
-    let ndim = input.ndim;
-    let in_dtype = input.dtype;
-    let shape = NslTensor::copy_shape(input.shape, ndim);
-    let strides = NslTensor::compute_strides(shape, ndim);
-    let elem_size = if in_dtype == 1 { std::mem::size_of::<f32>() } else { std::mem::size_of::<f64>() };
-    let data_raw = crate::memory::checked_alloc(len * elem_size);
-    let c = (2.0_f64 / std::f64::consts::PI).sqrt();
-    if in_dtype == 1 {
-        let data = data_raw as *mut f32;
-        let c_f32 = c as f32;
-        for i in 0..len {
-            let x = unsafe { *input.data_f32().add(i) } as f64;
-            let g = unsafe { *grad.data_f32().add(i) } as f64;
-            let inner = c * (x + 0.044715 * x * x * x);
-            let tanh_inner = inner.tanh();
-            let sech2 = 1.0 - tanh_inner * tanh_inner;
-            let deriv = 0.5 * (1.0 + tanh_inner) + 0.5 * x * sech2 * c * (1.0 + 3.0 * 0.044715 * x * x);
-            unsafe { *data.add(i) = (g * deriv) as f32 };
-            let _ = c_f32; // suppress unused warning
-        }
-    } else {
-        let data = data_raw as *mut f64;
-        for i in 0..len {
-            let x = unsafe { *input.data_f64().add(i) };
-            let g = unsafe { *grad.data_f64().add(i) };
-            let inner = c * (x + 0.044715 * x * x * x);
-            let tanh_inner = inner.tanh();
-            let sech2 = 1.0 - tanh_inner * tanh_inner;
-            let deriv = 0.5 * (1.0 + tanh_inner) + 0.5 * x * sech2 * c * (1.0 + 3.0 * 0.044715 * x * x);
-            unsafe { *data.add(i) = g * deriv };
-        }
-    }
-    let t = Box::new(NslTensor::new(
-        data_raw as *mut c_void,
-        shape,
-        strides,
-        ndim,
-        len as i64,
-        0,
-        in_dtype,
-        1,
-        0,
-    ));
-    Box::into_raw(t) as i64
+    backward_map(
+        grad_ptr,
+        input_ptr,
+        [2, 20],
+        |g, x| g * gelu_tanh_deriv_f32(x),
+        |g, x| g * gelu_tanh_deriv_f64(x),
+    )
 }
 
 /// SiLU backward: sigmoid(x) * (1 + x * (1 - sigmoid(x)))
@@ -230,47 +220,15 @@ fn silu_backward(grad_ptr: i64, input_ptr: i64) -> i64 {
 }
 
 /// `silu_backward`'s host loop; both operands row-major (`with_row_major`).
+/// The same function as the source-AD kernel, so the two have the same bits.
 fn silu_backward_host(grad_ptr: i64, input_ptr: i64) -> i64 {
-    let grad = NslTensor::from_ptr(grad_ptr);
-    let input = NslTensor::from_ptr(input_ptr);
-    let len = input.len as usize;
-    let ndim = input.ndim;
-    let in_dtype = input.dtype;
-    let shape = NslTensor::copy_shape(input.shape, ndim);
-    let strides = NslTensor::compute_strides(shape, ndim);
-    let elem_size = if in_dtype == 1 { std::mem::size_of::<f32>() } else { std::mem::size_of::<f64>() };
-    let data_raw = crate::memory::checked_alloc(len * elem_size);
-    if in_dtype == 1 {
-        let data = data_raw as *mut f32;
-        for i in 0..len {
-            let x = unsafe { *input.data_f32().add(i) } as f64;
-            let g = unsafe { *grad.data_f32().add(i) } as f64;
-            let sig = 1.0 / (1.0 + (-x).exp());
-            let deriv = sig * (1.0 + x * (1.0 - sig));
-            unsafe { *data.add(i) = (g * deriv) as f32 };
-        }
-    } else {
-        let data = data_raw as *mut f64;
-        for i in 0..len {
-            let x = unsafe { *input.data_f64().add(i) };
-            let g = unsafe { *grad.data_f64().add(i) };
-            let sig = 1.0 / (1.0 + (-x).exp());
-            let deriv = sig * (1.0 + x * (1.0 - sig));
-            unsafe { *data.add(i) = g * deriv };
-        }
-    }
-    let t = Box::new(NslTensor::new(
-        data_raw as *mut c_void,
-        shape,
-        strides,
-        ndim,
-        len as i64,
-        0,
-        in_dtype,
-        1,
-        0,
-    ));
-    Box::into_raw(t) as i64
+    backward_map(
+        grad_ptr,
+        input_ptr,
+        [1, 10],
+        |g, x| g * silu_deriv_f32(x),
+        |g, x| g * silu_deriv_f64(x),
+    )
 }
 
 /// Sigmoid backward: out * (1 - out)
@@ -298,42 +256,7 @@ fn sigmoid_backward(grad_ptr: i64, out_ptr: i64) -> i64 {
 
 /// `sigmoid_backward`'s host loop; both operands row-major (`with_row_major`).
 fn sigmoid_backward_host(grad_ptr: i64, out_ptr: i64) -> i64 {
-    let grad = NslTensor::from_ptr(grad_ptr);
-    let out = NslTensor::from_ptr(out_ptr);
-    let len = out.len as usize;
-    let ndim = out.ndim;
-    let out_dtype = out.dtype;
-    let shape = NslTensor::copy_shape(out.shape, ndim);
-    let strides = NslTensor::compute_strides(shape, ndim);
-    let elem_size = if out_dtype == 1 { std::mem::size_of::<f32>() } else { std::mem::size_of::<f64>() };
-    let data_raw = crate::memory::checked_alloc(len * elem_size);
-    if out_dtype == 1 {
-        let data = data_raw as *mut f32;
-        for i in 0..len {
-            let o = unsafe { *out.data_f32().add(i) };
-            let g = unsafe { *grad.data_f32().add(i) };
-            unsafe { *data.add(i) = g * o * (1.0 - o) };
-        }
-    } else {
-        let data = data_raw as *mut f64;
-        for i in 0..len {
-            let o = unsafe { *out.data_f64().add(i) };
-            let g = unsafe { *grad.data_f64().add(i) };
-            unsafe { *data.add(i) = g * o * (1.0 - o) };
-        }
-    }
-    let t = Box::new(NslTensor::new(
-        data_raw as *mut c_void,
-        shape,
-        strides,
-        ndim,
-        len as i64,
-        0,
-        out_dtype,
-        1,
-        0,
-    ));
-    Box::into_raw(t) as i64
+    backward_map(grad_ptr, out_ptr, [1, 1], |g, o| g * o * (1.0 - o), |g, o| g * o * (1.0 - o))
 }
 
 /// Tanh backward: 1 - out^2
@@ -361,42 +284,7 @@ fn tanh_backward(grad_ptr: i64, out_ptr: i64) -> i64 {
 
 /// `tanh_backward`'s host loop; both operands row-major (`with_row_major`).
 fn tanh_backward_host(grad_ptr: i64, out_ptr: i64) -> i64 {
-    let grad = NslTensor::from_ptr(grad_ptr);
-    let out = NslTensor::from_ptr(out_ptr);
-    let len = out.len as usize;
-    let ndim = out.ndim;
-    let out_dtype = out.dtype;
-    let shape = NslTensor::copy_shape(out.shape, ndim);
-    let strides = NslTensor::compute_strides(shape, ndim);
-    let elem_size = if out_dtype == 1 { std::mem::size_of::<f32>() } else { std::mem::size_of::<f64>() };
-    let data_raw = crate::memory::checked_alloc(len * elem_size);
-    if out_dtype == 1 {
-        let data = data_raw as *mut f32;
-        for i in 0..len {
-            let o = unsafe { *out.data_f32().add(i) };
-            let g = unsafe { *grad.data_f32().add(i) };
-            unsafe { *data.add(i) = g * (1.0 - o * o) };
-        }
-    } else {
-        let data = data_raw as *mut f64;
-        for i in 0..len {
-            let o = unsafe { *out.data_f64().add(i) };
-            let g = unsafe { *grad.data_f64().add(i) };
-            unsafe { *data.add(i) = g * (1.0 - o * o) };
-        }
-    }
-    let t = Box::new(NslTensor::new(
-        data_raw as *mut c_void,
-        shape,
-        strides,
-        ndim,
-        len as i64,
-        0,
-        out_dtype,
-        1,
-        0,
-    ));
-    Box::into_raw(t) as i64
+    backward_map(grad_ptr, out_ptr, [1, 1], |g, o| g * (1.0 - o * o), |g, o| g * (1.0 - o * o))
 }
 
 /// Softmax backward: grad_input_i = output_i * (grad_i - sum(grad * output)) along dim
@@ -423,56 +311,67 @@ fn softmax_backward(grad_ptr: i64, out_ptr: i64, dim: i64) -> i64 {
 
 /// `softmax_backward`'s host loop; both operands row-major (`with_row_major`).
 fn softmax_backward_host(grad_ptr: i64, out_ptr: i64, dim: i64) -> i64 {
-    let grad = NslTensor::from_ptr(grad_ptr);
-    let out = NslTensor::from_ptr(out_ptr);
+    backward_slices(grad_ptr, out_ptr, dim, SoftmaxBackward)
+}
+
+/// One slice of `softmax_backward`, in f64: `o * (g - sum(g * o))`.
+#[derive(Clone, Copy)]
+struct SoftmaxBackward;
+
+macro_rules! softmax_backward_slice {
+    ($t:ty) => {
+        impl SliceOp<$t, 2> for SoftmaxBackward {
+            #[inline(always)]
+            fn apply<'d>(
+                self,
+                _: usize,
+                [g, o]: [&[$t]; 2],
+                out: &'d mut [MaybeUninit<$t>],
+            ) -> &'d mut [$t] {
+                let (g, o) = (&g[..out.len()], &o[..out.len()]);
+                let dot = g.iter().zip(o).fold(0.0_f64, |dot, (&g, &o)| dot + g as f64 * o as f64);
+                vmath::fill(out, |k| (o[k] as f64 * (g[k] as f64 - dot)) as $t)
+            }
+        }
+    };
+}
+softmax_backward_slice!(f32);
+softmax_backward_slice!(f64);
+
+/// A new row-major tensor shaped like `out`, `op` of each slice along `dim` of
+/// the gradient and `out`. Both operands are row-major host tensors of `out`'s
+/// dtype, f32 or f64.
+fn backward_slices<Op>(grad_ptr: i64, out_ptr: i64, dim: i64, op: Op) -> i64
+where
+    Op: SliceOp<f32, 2> + SliceOp<f64, 2>,
+{
+    let grad = NslTensor::from_ptr_ref(grad_ptr);
+    let out = NslTensor::from_ptr_ref(out_ptr);
     let len = out.len as usize;
+    assert_eq!(grad.len, out.len, "backward: the gradient and the saved tensor differ in size");
     let ndim = out.ndim;
     let out_dtype = out.dtype;
     let shape = NslTensor::copy_shape(out.shape, ndim);
     let strides = NslTensor::compute_strides(shape, ndim);
-    let elem_size = if out_dtype == 1 { std::mem::size_of::<f32>() } else { std::mem::size_of::<f64>() };
-    let data_size = len * elem_size;
-    let data_raw: *mut c_void = crate::memory::checked_alloc_zeroed(data_size) as *mut c_void;
 
     let d = if dim < 0 { (ndim + dim) as usize } else { dim as usize };
-    let o_shape: Vec<i64> = (0..ndim as usize).map(|i| unsafe { *out.shape.add(i) }).collect();
-    let o_strides: Vec<i64> = (0..ndim as usize).map(|i| unsafe { *out.strides.add(i) }).collect();
-    let dim_size = o_shape[d] as usize;
-    let num_slices = len / dim_size;
-
-    for slice_idx in 0..num_slices {
-        let mut remaining = slice_idx;
-        let mut base_offset: usize = 0;
-        for axis in (0..ndim as usize).rev() {
-            if axis == d { continue; }
-            let idx = remaining % (o_shape[axis] as usize);
-            remaining /= o_shape[axis] as usize;
-            base_offset += idx * (o_strides[axis] as usize);
-        }
-
-        let mut dot = 0.0_f64;
-        for k in 0..dim_size {
-            let offset = base_offset + k * (o_strides[d] as usize);
-            let g = if out_dtype == 1 { unsafe { *grad.data_f32().add(offset) as f64 } } else { unsafe { *grad.data_f64().add(offset) } };
-            let o = if out_dtype == 1 { unsafe { *out.data_f32().add(offset) as f64 } } else { unsafe { *out.data_f64().add(offset) } };
-            dot += g * o;
-        }
-
-        for k in 0..dim_size {
-            let offset = base_offset + k * (o_strides[d] as usize);
-            let g = if out_dtype == 1 { unsafe { *grad.data_f32().add(offset) as f64 } } else { unsafe { *grad.data_f64().add(offset) } };
-            let o = if out_dtype == 1 { unsafe { *out.data_f32().add(offset) as f64 } } else { unsafe { *out.data_f64().add(offset) } };
-            let val = o * (g - dot);
-            if out_dtype == 1 {
-                unsafe { *(data_raw as *mut f32).add(offset) = val as f32 };
-            } else {
-                unsafe { *(data_raw as *mut f64).add(offset) = val };
-            }
-        }
-    }
-
+    let extents = vmath::axis_extents(&shape_vec_of(out_ptr), d);
+    let data = if out_dtype == 1 {
+        let src = [grad.data_f32() as *const f32, out.data_f32() as *const f32];
+        let dst = crate::memory::checked_alloc(len * std::mem::size_of::<f32>()) as *mut f32;
+        // SAFETY: the extents are `out`'s, both operands have its size, and
+        // `dst` is new.
+        unsafe { vmath::apply_to_slices(src, dst, extents, 4, op) };
+        dst as *mut c_void
+    } else {
+        let src = [grad.data_f64() as *const f64, out.data_f64() as *const f64];
+        let dst = crate::memory::checked_alloc(len * std::mem::size_of::<f64>()) as *mut f64;
+        // SAFETY: as above.
+        unsafe { vmath::apply_to_slices(src, dst, extents, 10, op) };
+        dst as *mut c_void
+    };
     let t = Box::new(NslTensor::new(
-        data_raw,
+        data,
         shape,
         strides,
         ndim,
@@ -512,68 +411,33 @@ fn log_softmax_backward(grad_ptr: i64, out_ptr: i64, dim: i64) -> i64 {
 /// `log_softmax_backward`'s host loop; both operands row-major
 /// (`with_row_major`).
 fn log_softmax_backward_host(grad_ptr: i64, out_ptr: i64, dim: i64) -> i64 {
-    let grad = NslTensor::from_ptr(grad_ptr);
-    let out = NslTensor::from_ptr(out_ptr);
-    let len = out.len as usize;
-    let ndim = out.ndim;
-    let out_dtype = out.dtype;
-    let shape = NslTensor::copy_shape(out.shape, ndim);
-    let strides = NslTensor::compute_strides(shape, ndim);
-    let elem_size = if out_dtype == 1 { std::mem::size_of::<f32>() } else { std::mem::size_of::<f64>() };
-    let data_size = len * elem_size;
-    let data_raw: *mut c_void = crate::memory::checked_alloc_zeroed(data_size) as *mut c_void;
+    backward_slices(grad_ptr, out_ptr, dim, LogSoftmaxBackward)
+}
 
-    let d = if dim < 0 { (ndim + dim) as usize } else { dim as usize };
-    let o_shape: Vec<i64> = (0..ndim as usize).map(|i| unsafe { *out.shape.add(i) }).collect();
-    let o_strides: Vec<i64> = (0..ndim as usize).map(|i| unsafe { *out.strides.add(i) }).collect();
-    let dim_size = o_shape[d] as usize;
-    let num_slices = len / dim_size;
+/// One slice of `log_softmax_backward`: `g - exp(o) * sum(g)`, with the sum
+/// and the subtraction in f64.
+#[derive(Clone, Copy)]
+struct LogSoftmaxBackward;
 
-    for slice_idx in 0..num_slices {
-        let mut remaining = slice_idx;
-        let mut base_offset: usize = 0;
-        for axis in (0..ndim as usize).rev() {
-            if axis == d { continue; }
-            let idx = remaining % (o_shape[axis] as usize);
-            remaining /= o_shape[axis] as usize;
-            base_offset += idx * (o_strides[axis] as usize);
-        }
-
-        // Compute sum(grad) along dim
-        let mut sum_grad = 0.0_f64;
-        for k in 0..dim_size {
-            let offset = base_offset + k * (o_strides[d] as usize);
-            let g = if out_dtype == 1 { unsafe { *grad.data_f32().add(offset) as f64 } } else { unsafe { *grad.data_f64().add(offset) } };
-            sum_grad += g;
-        }
-
-        // result[i] = grad[i] - exp(log_softmax_output[i]) * sum(grad)
-        for k in 0..dim_size {
-            let offset = base_offset + k * (o_strides[d] as usize);
-            let g = if out_dtype == 1 { unsafe { *grad.data_f32().add(offset) as f64 } } else { unsafe { *grad.data_f64().add(offset) } };
-            let o = if out_dtype == 1 { unsafe { *out.data_f32().add(offset) as f64 } } else { unsafe { *out.data_f64().add(offset) } };
-            let val = g - o.exp() * sum_grad;
-            if out_dtype == 1 {
-                unsafe { *(data_raw as *mut f32).add(offset) = val as f32 };
-            } else {
-                unsafe { *(data_raw as *mut f64).add(offset) = val };
+macro_rules! log_softmax_backward_slice {
+    ($t:ty, $exp:path) => {
+        impl SliceOp<$t, 2> for LogSoftmaxBackward {
+            #[inline(always)]
+            fn apply<'d>(
+                self,
+                _: usize,
+                [g, o]: [&[$t]; 2],
+                out: &'d mut [MaybeUninit<$t>],
+            ) -> &'d mut [$t] {
+                let (g, o) = (&g[..out.len()], &o[..out.len()]);
+                let sum = g.iter().fold(0.0_f64, |sum, &g| sum + g as f64);
+                vmath::fill(out, |k| (g[k] as f64 - $exp(o[k]) as f64 * sum) as $t)
             }
         }
-    }
-
-    let t = Box::new(NslTensor::new(
-        data_raw,
-        shape,
-        strides,
-        ndim,
-        len as i64,
-        grad.device,
-        out_dtype,
-        1,
-        0,
-    ));
-    Box::into_raw(t) as i64
+    };
 }
+log_softmax_backward_slice!(f32, vmath::exp_f32);
+log_softmax_backward_slice!(f64, f64::exp);
 
 /// Slice backward: create zeros with input_shape, copy grad into the [start, start+slice_len) region along dim.
 fn slice_backward(grad_ptr: i64, input_shape: &[i64], dim: usize, start: usize) -> i64 {
@@ -655,51 +519,38 @@ fn cat_backward(grad_ptr: i64, dim: usize, split_sizes: &[i64]) -> Vec<i64> {
         return gpu_results;
     }
 
-    let ndim = grad.ndim as usize;
     let grad_dtype = grad.dtype;
-
-    let grad_shape: Vec<i64> = (0..ndim)
-        .map(|i| unsafe { *grad.shape.add(i) })
-        .collect();
-    let grad_strides: Vec<usize> = (0..ndim)
-        .map(|i| unsafe { *grad.strides.add(i) } as usize)
-        .collect();
+    assert!(grad_dtype <= 1, "cat backward: gradient dtype {grad_dtype} is not f32 or f64");
+    let elem = grad.element_size();
+    let (grad_shape, grad_strides) = layout(grad);
 
     let mut results = Vec::with_capacity(split_sizes.len());
-    let mut offset: usize = 0;
+    let mut offset: i64 = 0;
 
     for &split_size in split_sizes {
-        let mut piece_shape = grad_shape.clone();
+        let mut piece_shape = grad_shape.to_vec();
         piece_shape[dim] = split_size;
 
         let piece_ptr = create_tensor_with_shape_dtype(&piece_shape, 0.0, grad_dtype);
         let piece = NslTensor::from_ptr(piece_ptr);
-        let piece_strides: Vec<usize> = (0..ndim)
-            .map(|i| unsafe { *piece.strides.add(i) } as usize)
-            .collect();
-
-        let piece_total = piece.len as usize;
-        for flat in 0..piece_total {
-            let mut remaining = flat;
-            let mut grad_offset: usize = 0;
-            for axis in 0..ndim {
-                let idx = remaining / piece_strides[axis];
-                remaining %= piece_strides[axis];
-                if axis == dim {
-                    grad_offset += (idx + offset) * grad_strides[axis];
-                } else {
-                    grad_offset += idx * grad_strides[axis];
-                }
-            }
-            if grad_dtype == 1 {
-                unsafe { *piece.data_f32().add(flat) = *grad.data_f32().add(grad_offset) };
-            } else {
-                unsafe { *piece.data_f64().add(flat) = *grad.data_f64().add(grad_offset) };
+        assert!(offset + split_size <= grad_shape[dim], "cat backward: pieces are longer than the gradient");
+        if piece.len > 0 {
+            // SAFETY: the piece is the gradient's box from `offset` on along
+            // `dim`, inside it by the assert, and a new row-major buffer.
+            unsafe {
+                copy_strided(
+                    (grad.data as *const u8).add((offset * grad_strides[dim]) as usize * elem),
+                    grad_strides,
+                    piece.data as *mut u8,
+                    &row_major_strides(&piece_shape),
+                    &piece_shape,
+                    elem,
+                );
             }
         }
 
         results.push(piece_ptr);
-        offset += split_size as usize;
+        offset += split_size;
     }
 
     results
@@ -1432,6 +1283,112 @@ fn maxpool2d_backward_host(grad_ptr: i64, input_shape: &[i64], argmax: &[usize])
     out_ptr
 }
 
+/// [`TapeOp::Cumsum`] backward: element `i` of the input is part of every
+/// prefix from `i` on, so its gradient is `sum(g[j] for j >= i)` along `dim`.
+fn cumsum_backward(g: i64, dim: usize) -> i64 {
+    let device = NslTensor::from_ptr_ref(g).device;
+    let g_host = if device > 0 { nsl_tensor_to_device(g, 0) } else { g };
+    // A fresh row-major copy to sum in (the gradient may be a view).
+    let grad = tensor_clone(g_host);
+    if g_host != g {
+        tensor_free(g_host);
+    }
+    let t = NslTensor::from_ptr_ref(grad);
+    let shape = shape_vec_of(grad);
+    let outer = shape[..dim].iter().product::<i64>() as usize;
+    let size = shape[dim] as usize;
+    let inner = shape[dim + 1..].iter().product::<i64>() as usize;
+    for o in 0..outer {
+        for k in 0..inner {
+            let mut running = 0.0;
+            for i in (0..size).rev() {
+                let at = (o * size + i) * inner + k;
+                running += t.read_scalar_as_f64(at);
+                t.write_scalar_from_f64(at, running);
+            }
+        }
+    }
+    if device > 0 {
+        let up = nsl_tensor_to_device(grad, device as i64);
+        tensor_free(grad);
+        up
+    } else {
+        grad
+    }
+}
+
+/// [`TapeOp::Where`] backward for the branch operand of shape `shape`: the
+/// output's gradient `g` where `cond` picked that branch (`picked`), 0
+/// elsewhere. A one-element operand was read at every position, so its
+/// gradient is the sum of those.
+fn where_backward(g: i64, cond: i64, picked: bool, shape: &[i64]) -> i64 {
+    let device = NslTensor::from_ptr_ref(g).device;
+    let to_host = |p: i64| {
+        if NslTensor::from_ptr_ref(p).device > 0 {
+            nsl_tensor_to_device(p, 0)
+        } else {
+            p
+        }
+    };
+    let (g_host, cond_host) = (to_host(g), to_host(cond));
+    let grad = crate::tensor::with_row_major([g_host, cond_host], |[g_rm, cond_rm]| {
+        let g = NslTensor::from_ptr_ref(g_rm);
+        let cond = NslTensor::from_ptr_ref(cond_rm);
+        let grad = create_tensor_with_shape_dtype(shape, 0.0, g.dtype);
+        let t = NslTensor::from_ptr_ref(grad);
+        let full = t.len == g.len;
+        let mut sum = 0.0;
+        for i in 0..g.len as usize {
+            let at = if cond.len == 1 { 0 } else { i };
+            if (cond.read_scalar_as_f64(at) != 0.0) != picked {
+                continue;
+            }
+            if full {
+                t.write_scalar_from_f64(i, g.read_scalar_as_f64(i));
+            } else {
+                sum += g.read_scalar_as_f64(i);
+            }
+        }
+        if !full {
+            t.write_scalar_from_f64(0, sum);
+        }
+        grad
+    });
+    if g_host != g {
+        tensor_free(g_host);
+    }
+    if cond_host != cond {
+        tensor_free(cond_host);
+    }
+    if device > 0 {
+        let up = nsl_tensor_to_device(grad, device as i64);
+        tensor_free(grad);
+        up
+    } else {
+        grad
+    }
+}
+
+/// A parameter's gradient, dense and row-major. The `Transpose` arm (every
+/// stdlib `Linear` weight: `x @ w.transpose(0, 1)`) and the `Reshape` arm
+/// after it hand on views, and what reads gradients past this point (the
+/// optimizer kernels) reads storage in order. Consumes `grad`.
+fn dense_grad(grad: i64) -> i64 {
+    let t = NslTensor::from_ptr_ref(grad);
+    // The device copy kernels exist for f32 and bf16; a device gradient of
+    // another dtype stays the view it was.
+    let copyable = t.device == 0
+        || t.dtype == crate::tensor::DTYPE_F32
+        || t.dtype == crate::tensor::DTYPE_BF16;
+    if t.strides_are_row_major() || !copyable {
+        return grad;
+    }
+    let _untaped = super::TapePause::new();
+    let dense = crate::tensor::nsl_tensor_contiguous(grad);
+    tensor_free(grad);
+    dense
+}
+
 /// The first version of tape id `id` along the chain of in-place writes
 /// `written_from` (each write's new id to the id it replaced).
 fn entry_version(written_from: &HashMap<i64, i64>, mut id: i64) -> i64 {
@@ -1612,9 +1569,9 @@ pub(crate) fn run_backward_core_strict(
             TapeOp::Sub { a, b, out, a_shape, b_shape } => {
                 if let Some(&g) = grad_map.get(out) {
                     let ga = reduce_grad_for_broadcast(g, a_shape);
-                    let g_clone = tensor_clone(g);
-                    let gb_full = tensor_neg(g_clone);
-                    tensor_free(g_clone); // free the clone; tensor_neg created a new tensor
+                    let g_in = read_operand(g);
+                    let gb_full = tensor_neg(g_in);
+                    tensor_free(g_in);
                     let gb = reduce_grad_for_broadcast(gb_full, b_shape);
                     if gb != gb_full { tensor_free(gb_full); }
                     accumulate_grad(&mut grad_map, *a, ga);
@@ -1624,17 +1581,17 @@ pub(crate) fn run_backward_core_strict(
             TapeOp::Mul { a, b, out, saved_a, saved_b, a_shape, b_shape } => {
                 if let Some(&g) = grad_map.get(out) {
                     // d/da(a*b) = g * b, d/db(a*b) = g * a
-                    let g_clone1 = tensor_clone(g);
-                    let g_clone2 = tensor_clone(g);
-                    let grad_a_full = tensor_mul(g_clone1, *saved_b, 0);
-                    let grad_b_full = tensor_mul(g_clone2, *saved_a, 0);
+                    let g1 = read_operand(g);
+                    let g2 = read_operand(g);
+                    let grad_a_full = tensor_mul(g1, *saved_b, 0);
+                    let grad_b_full = tensor_mul(g2, *saved_a, 0);
                     // Eagerly free saved tensors
                     tensor_free(*saved_a);
                     tensor_free(*saved_b);
                     *saved_a = 0;
                     *saved_b = 0;
-                    tensor_free(g_clone1);
-                    tensor_free(g_clone2);
+                    tensor_free(g1);
+                    tensor_free(g2);
                     let grad_a = reduce_grad_for_broadcast(grad_a_full, a_shape);
                     let grad_b = reduce_grad_for_broadcast(grad_b_full, b_shape);
                     if grad_a != grad_a_full { tensor_free(grad_a_full); }
@@ -1645,31 +1602,31 @@ pub(crate) fn run_backward_core_strict(
             }
             TapeOp::Div { a, b, out, saved_a, saved_b, a_shape, b_shape } => {
                 if let Some(&g) = grad_map.get(out) {
-                    let g_clone1 = tensor_clone(g);
-                    let g_clone2 = tensor_clone(g);
-
                     // d/da(a/b) = g / b
-                    let grad_a_full = tensor_div(g_clone1, *saved_b, 0);
-                    tensor_free(g_clone1);
+                    let g1 = read_operand(g);
+                    let grad_a_full = tensor_div(g1, *saved_b, 0);
+                    tensor_free(g1);
                     let grad_a = reduce_grad_for_broadcast(grad_a_full, a_shape);
                     if grad_a != grad_a_full { tensor_free(grad_a_full); }
                     accumulate_grad(&mut grad_map, *a, grad_a);
 
                     // d/db(a/b) = -g * a / b^2
-                    let neg_g = tensor_neg(g_clone2);
-                    tensor_free(g_clone2);
+                    let g2 = read_operand(g);
+                    let neg_g = tensor_neg(g2);
+                    tensor_free(g2);
                     let neg_ga = tensor_mul(neg_g, *saved_a, 0);
-                    // Clone one operand to avoid aliasing: tensor_mul(b, b)
-                    // with FBIP would mutate b in-place while reading it,
-                    // causing a data race on GPU.
-                    let b_clone = tensor_clone(*saved_b);
-                    let b_sq = tensor_mul(b_clone, *saved_b, 0);
+                    // On a device one operand of b * b is a copy: aliased
+                    // operands there have raced before. The host kernel only
+                    // reads them.
+                    let b_in = read_operand(*saved_b);
+                    let b_sq = tensor_mul(b_in, *saved_b, 0);
                     // Eagerly free saved tensors after last use
                     tensor_free(*saved_a);
                     tensor_free(*saved_b);
                     *saved_a = 0;
                     *saved_b = 0;
                     let grad_b_full = tensor_div(neg_ga, b_sq, 0);
+                    tensor_free(b_in);
                     tensor_free(neg_g);
                     tensor_free(neg_ga);
                     tensor_free(b_sq);
@@ -1691,12 +1648,15 @@ pub(crate) fn run_backward_core_strict(
                     tensor_free(*saved_b);
                     *saved_a = 0;
                     *saved_b = 0;
-                    let g_clone1 = tensor_clone(g);
-                    let g_clone2 = tensor_clone(g);
-                    let grad_a = reduce_matmul_grad(tensor_matmul(g_clone1, b_t, 0), &a_orig_shape);
-                    let grad_b = reduce_matmul_grad(tensor_matmul(a_t, g_clone2, 0), &b_orig_shape);
-                    tensor_free(g_clone1);
-                    tensor_free(g_clone2);
+                    let g1 = read_operand(g);
+                    let g2 = read_operand(g);
+                    let grad_a = reduce_matmul_grad(tensor_matmul(g1, b_t, 0), &a_orig_shape);
+                    // A batch of inputs against one weight is summed as it is
+                    // multiplied, without the `[B, d, o]` of every product.
+                    let grad_b = summed_weight_grad(a_t, g2, &b_orig_shape)
+                        .unwrap_or_else(|| reduce_matmul_grad(tensor_matmul(a_t, g2, 0), &b_orig_shape));
+                    tensor_free(g1);
+                    tensor_free(g2);
                     tensor_free(b_t);
                     tensor_free(a_t);
                     accumulate_grad(&mut grad_map, *a, grad_a);
@@ -1715,17 +1675,17 @@ pub(crate) fn run_backward_core_strict(
             }
             TapeOp::Neg { a, out } => {
                 if let Some(&g) = grad_map.get(out) {
-                    let g_clone = tensor_clone(g);
-                    let neg = tensor_neg(g_clone);
-                    tensor_free(g_clone);
+                    let g_in = read_operand(g);
+                    let neg = tensor_neg(g_in);
+                    tensor_free(g_in);
                     accumulate_grad(&mut grad_map, *a, neg);
                 }
             }
             TapeOp::MulScalar { a, scalar, out } => {
                 if let Some(&g) = grad_map.get(out) {
-                    let g_clone = tensor_clone(g);
-                    let scaled = tensor_mul_scalar(g_clone, *scalar, 0);
-                    tensor_free(g_clone);
+                    let g_in = read_operand(g);
+                    let scaled = tensor_mul_scalar(g_in, *scalar, 0);
+                    tensor_free(g_in);
                     accumulate_grad(&mut grad_map, *a, scaled);
                 }
             }
@@ -1823,28 +1783,28 @@ pub(crate) fn run_backward_core_strict(
             TapeOp::Exp { a, out, saved_out } => {
                 // d/da(exp(a)) = exp(a) = saved_out
                 if let Some(&g) = grad_map.get(out) {
-                    let g_clone = tensor_clone(g);
-                    let grad_a = tensor_mul(g_clone, *saved_out, 0);
-                    tensor_free(g_clone);
+                    let g_in = read_operand(g);
+                    let grad_a = tensor_mul(g_in, *saved_out, 0);
+                    tensor_free(g_in);
                     accumulate_grad(&mut grad_map, *a, grad_a);
                 }
             }
             TapeOp::Log { a, out, saved_a } => {
                 // d/da(log(a)) = 1/a
                 if let Some(&g) = grad_map.get(out) {
-                    let g_clone = tensor_clone(g);
-                    let grad_a = tensor_div(g_clone, *saved_a, 0);
-                    tensor_free(g_clone);
+                    let g_in = read_operand(g);
+                    let grad_a = tensor_div(g_in, *saved_a, 0);
+                    tensor_free(g_in);
                     accumulate_grad(&mut grad_map, *a, grad_a);
                 }
             }
             TapeOp::Sqrt { a, out, saved_out } => {
                 // d/da(sqrt(a)) = 1 / (2 * sqrt(a)) = 1 / (2 * saved_out)
                 if let Some(&g) = grad_map.get(out) {
-                    let g_clone = tensor_clone(g);
+                    let g_in = read_operand(g);
                     let two_sqrt = tensor_mul_scalar(*saved_out, 2.0, 0);
-                    let grad_a = tensor_div(g_clone, two_sqrt, 0);
-                    tensor_free(g_clone);
+                    let grad_a = tensor_div(g_in, two_sqrt, 0);
+                    tensor_free(g_in);
                     tensor_free(two_sqrt);
                     accumulate_grad(&mut grad_map, *a, grad_a);
                 }
@@ -1852,10 +1812,10 @@ pub(crate) fn run_backward_core_strict(
             TapeOp::Abs { a, out, saved_a } => {
                 // d/da(abs(a)) = sign(a)
                 if let Some(&g) = grad_map.get(out) {
-                    let g_clone = tensor_clone(g);
+                    let g_in = read_operand(g);
                     let sign = tensor_sign(*saved_a);
-                    let grad_a = tensor_mul(g_clone, sign, 0);
-                    tensor_free(g_clone);
+                    let grad_a = tensor_mul(g_in, sign, 0);
+                    tensor_free(g_in);
                     tensor_free(sign);
                     accumulate_grad(&mut grad_map, *a, grad_a);
                 }
@@ -2125,21 +2085,24 @@ pub(crate) fn run_backward_core_strict(
 
                     // Right-align original shape with grad shape
                     let offset = grad_shape.len() - original_shape.len();
-                    let mut result = tensor_clone(g);
-
-                    // Sum along broadcast dims (iterate in reverse to keep dim indices stable)
+                    // Sum along broadcast dims (iterate in reverse to keep dim
+                    // indices stable). A sum only reads its input, so the
+                    // gradient is not copied first; on the host a dim expanded
+                    // to size 0 is summed too, to the zeros of the original
+                    // shape.
+                    let host = grad_t.device == 0;
+                    let mut summed = read_operand(g);
                     for d in (0..grad_shape.len()).rev() {
                         let orig_d = if d >= offset { original_shape[d - offset] } else { 1 };
-                        if orig_d == 1 && grad_shape[d] > 1 {
-                            let old = result;
-                            result = nsl_tensor_sum_dim(result, d as i64, 1); // keepdim=1
+                        if orig_d == 1 && (grad_shape[d] > 1 || (grad_shape[d] == 0 && host)) {
+                            let old = summed;
+                            summed = nsl_tensor_sum_dim(summed, d as i64, 1); // keepdim=1
                             tensor_free(old);
                         }
                     }
-                    // Reshape to original shape
-                    let old = result;
-                    result = reshape_to_shape(result, original_shape);
-                    if old != result { tensor_free(old); }
+                    // Reshape to original shape (always a copy of its own)
+                    let result = reshape_to_shape(summed, original_shape);
+                    tensor_free(summed);
 
                     accumulate_grad(&mut grad_map, *input, result);
                 }
@@ -2312,6 +2275,22 @@ pub(crate) fn run_backward_core_strict(
                     accumulate_grad(&mut grad_map, *a, neg_rotated);
                 }
             }
+            TapeOp::Cumsum { a, out, dim } => {
+                if let Some(&g) = grad_map.get(out) {
+                    let grad_a = cumsum_backward(g, *dim as usize);
+                    accumulate_grad(&mut grad_map, *a, grad_a);
+                }
+            }
+            TapeOp::Where { a, b, out, saved_cond, a_shape, b_shape } => {
+                if let Some(&g) = grad_map.get(out) {
+                    let grad_a = where_backward(g, *saved_cond, true, a_shape);
+                    let grad_b = where_backward(g, *saved_cond, false, b_shape);
+                    tensor_free(*saved_cond);
+                    *saved_cond = 0;
+                    accumulate_grad(&mut grad_map, *a, grad_a);
+                    accumulate_grad(&mut grad_map, *b, grad_b);
+                }
+            }
             TapeOp::Reshape { a, out, input_shape } => {
                 if let Some(&g) = grad_map.get(out) {
                     // Reshape the gradient back to the input's shape. The
@@ -2362,7 +2341,7 @@ pub(crate) fn run_backward_core_strict(
             crate::nsl_log!(INFO, "tape-dump", "[tape-dump] param ptr={ptr:#x} tape_id={} len={} -> grad len={:?}", t.tape_id, t.len, glen);
         }
         if let Some(grad) = grad_map.remove(&key) {
-            crate::list::nsl_list_push(result_list, grad);
+            crate::list::nsl_list_push(result_list, dense_grad(grad));
         } else {
             // No gradient computed for this param — return zeros_like
             zeros_fallbacks += 1;

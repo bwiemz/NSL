@@ -37,6 +37,10 @@ const KNOWN_DYNAMIC_READS: &[(&str, &str)] = &[
     // literals at the call sites (`on_unless_zero("NSL_FA_FWD_MMA")`, …)
     // and each is registered.
     ("crates/nsl-codegen/src/lib.rs", "name"),
+    // `keep_freed_memory` asks whether the user set one of glibc's own
+    // `MALLOC_*` variables, listed beside it in `MALLOC_SETTINGS`: no NSL_
+    // names.
+    ("crates/nsl-runtime/src/memory.rs", "variable"),
 ];
 
 #[test]

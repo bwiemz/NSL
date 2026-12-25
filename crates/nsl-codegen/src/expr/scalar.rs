@@ -8,7 +8,7 @@
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types as cl_types;
-use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value};
+use cranelift_codegen::ir::{BlockArg, InstBuilder, MemFlagsData, Value};
 use cranelift_frontend::FunctionBuilder;
 
 use nsl_ast::expr::{Arg, Expr};
@@ -315,27 +315,97 @@ impl Compiler<'_> {
         Ok(builder.ins().select(second_wins, b, a))
     }
 
-    /// Compile a condition: anything an `if`, `while`, `and`, `not`, match
-    /// guard or comprehension filter tests.
+    /// Compile a condition: anything an `if`, `while`, `and`, `or`, `not`,
+    /// `assert`, ternary, match guard or comprehension filter tests.
     pub(crate) fn compile_condition(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
         condition: &nsl_ast::expr::Expr,
     ) -> Result<Value, CodegenError> {
-        let val = self.compile_expr(builder, state, condition)?;
-        let ty = self.node_type(condition.id).clone();
-        self.truth(builder, val, &ty)
+        let base = state.cleanup.tensor_temporaries.len();
+        let val = self.compile_nested_expr(builder, state, condition)?;
+        let holds = if self.is_tensor_value(builder, state, condition, val) {
+            self.tensor_truth(builder, state, val)?
+        } else {
+            let ty = self.node_type(condition.id).clone();
+            self.truth(builder, state, val, &ty)?
+        };
+        // The tensors the test made are done with once it is decided. They
+        // are freed here, in the block that made them: a loop header tests
+        // every iteration, and `and`/`or` evaluate their right side on one
+        // path only, where a free at the end of the statement cannot reach.
+        self.free_condition_temporaries(builder, state, base, holds);
+        Ok(holds)
+    }
+
+    /// Whether `val`, compiled from `expr`, is a tensor: by the checker's
+    /// type, or by what was emitted where the checker could not tell.
+    pub(crate) fn is_tensor_value(
+        &self,
+        builder: &FunctionBuilder,
+        state: &FuncState,
+        expr: &nsl_ast::expr::Expr,
+        val: Value,
+    ) -> bool {
+        let ty = self.node_type(expr.id);
+        ty.is_tensor()
+            || (ty.is_indeterminate()
+                && self.expr_result_is_owned_tensor(builder, state, expr, val))
+    }
+
+    /// The number a tensor of one element holds, as an f64. Any other size
+    /// aborts at run time, as `.item()` does.
+    pub(crate) fn tensor_number(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        tensor: Value,
+    ) -> Result<Value, CodegenError> {
+        self.compile_call_by_name(builder, "nsl_tensor_item", &[tensor])
+    }
+
+    /// A tensor of one element is as true as that element. `none`, which a
+    /// field declared `= none` holds as a null handle, is false: `if
+    /// self.cache:` is how a program asks whether there is a tensor yet.
+    pub(crate) fn tensor_truth(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        tensor: Value,
+    ) -> Result<Value, CodegenError> {
+        let some_block = builder.create_block();
+        let merge_block = builder.create_block();
+        builder.append_block_param(merge_block, cl_types::I8);
+        let no = builder.ins().iconst(cl_types::I8, 0);
+        builder.ins().brif(tensor, some_block, &[], merge_block, &[BlockArg::Value(no)]);
+
+        builder.switch_to_block(some_block);
+        builder.seal_block(some_block);
+        state.current_block = Some(some_block);
+        let number = self.tensor_number(builder, tensor)?;
+        let zero = builder.ins().f64const(0.0);
+        let holds = builder.ins().fcmp(FloatCC::NotEqual, number, zero);
+        builder.ins().jump(merge_block, &[BlockArg::Value(holds)]);
+
+        builder.switch_to_block(merge_block);
+        builder.seal_block(merge_block);
+        state.current_block = Some(merge_block);
+        Ok(builder.block_params(merge_block)[0])
     }
 
     /// Whether a value counts as true: a nonzero number, a string or
-    /// container that is not empty.
+    /// container that is not empty, a one-element tensor whose element is
+    /// nonzero (never a tensor's address).
     pub(crate) fn truth(
         &mut self,
         builder: &mut FunctionBuilder,
+        state: &mut FuncState,
         val: Value,
         ty: &Type,
     ) -> Result<Value, CodegenError> {
+        if ty.is_tensor() {
+            return self.tensor_truth(builder, state, val);
+        }
         let val = match ty.strip_borrow() {
             Type::Str => builder.ins().load(cl_types::I8, MemFlagsData::trusted(), val, 0),
             Type::List(_) | Type::Tuple(_) => self.compile_call_by_name(builder, "nsl_list_len", &[val])?,

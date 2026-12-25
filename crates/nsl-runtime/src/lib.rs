@@ -85,7 +85,10 @@ pub mod fatal;
 mod abi_check;
 pub mod tensor;
 pub(crate) mod cpu;
+mod cpu_matmul;
+mod elementwise;
 mod par;
+mod vmath;
 pub(crate) mod cuda;
 /// MXFP8 GEMM building blocks (E4M3 + per-32 UE8M0 scales through cublasLt).
 #[cfg(feature = "cuda")]

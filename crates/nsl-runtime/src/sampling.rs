@@ -436,10 +436,21 @@ pub extern "C" fn nsl_tensor_argmax(tensor_ptr: i64, dim: i64) -> i64 {
 /// Cumulative sum along dimension `dim`. Output same shape as input.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_cumsum(tensor_ptr: i64, dim: i64) -> i64 {
-    let tensor = NslTensor::from_ptr(tensor_ptr);
-    if tensor.device != 0 {
-        return redirect_gpu_input_to_host(tensor_ptr, |cpu| nsl_tensor_cumsum(cpu, dim));
+    let tensor = NslTensor::from_ptr_ref(tensor_ptr);
+    let out = if tensor.device != 0 {
+        redirect_gpu_input_to_host(tensor_ptr, |cpu| cumsum_on_host(cpu, dim))
+    } else {
+        cumsum_on_host(tensor_ptr, dim)
+    };
+    if autodiff::is_recording() {
+        let axis = if dim < 0 { dim + tensor.ndim } else { dim };
+        autodiff::maybe_record(autodiff::TapeOp::Cumsum { a: tensor_ptr, out, dim: axis });
     }
+    out
+}
+
+fn cumsum_on_host(tensor_ptr: i64, dim: i64) -> i64 {
+    let tensor = NslTensor::from_ptr(tensor_ptr);
     let shape = get_shape_vec(tensor);
     let strides = get_strides_vec(tensor);
     let ndim = shape.len();

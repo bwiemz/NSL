@@ -8,7 +8,7 @@ mod stmt;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nsl_ast::block::*;
 use nsl_ast::decl::*;
@@ -89,6 +89,10 @@ pub struct TypeChecker<'a> {
     /// count and whether any of them is written with a default (which code
     /// generation does not implement): a constructor call is held to it.
     pub(crate) model_ctor_params: HashMap<Symbol, (usize, bool)>,
+    /// The names imports bound to a model declaration. With the keys of
+    /// `model_ctor_params`, these are the names a call constructs a model by;
+    /// a call of any other model-typed name runs an instance's `forward`.
+    pub(crate) imported_models: HashSet<Symbol>,
     /// The same, for callables imported from other modules (supplied by the
     /// module loader, which has their declarations). Consulted after
     /// `call_param_names`, so a declaration in this module shadows an import
@@ -118,6 +122,7 @@ impl<'a> TypeChecker<'a> {
             pca_configs: Vec::new(),
             call_param_names: HashMap::new(),
             model_ctor_params: HashMap::new(),
+            imported_models: HashSet::new(),
             import_param_names: crate::ImportedParamNames::default(),
         }
     }
