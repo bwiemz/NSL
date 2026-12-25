@@ -2278,6 +2278,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - Rebinding the target of a `grad` block inside it (`x = x + 1.0`, `let w = w * 2.0`), or passing a temporary as the target, freed a tensor the backward pass was still to read: the gradient came out as `0.0` or that of an intermediate. The block now holds a reference to its target. Such a block is differentiated on the tape also under `--source-ad`, which gave the gradient of the new value.
   - `return`, `break` or `continue` out of a `grad` block or a train step left the tape recording: later in-place writes were refused and every later operation was kept. These are now compile errors. A `break` or `continue` of a loop inside the block is unchanged.
   - `copy_data` overwrote its destination without recording it, so gradients through the copy were wrong. It is now recorded as a write of the whole tensor, and refused, like an element write, over a tensor that an earlier operation saved for the backward pass.
+  - The values `topk` picks had no gradient; they now carry it back to the elements picked, as in PyTorch. `topk` of a 1D expanded view also read past the tensor and now reads its elements.
 
 <!-- Codebase audit (2026-12-25): names bound by grad and destructuring. -->
 - **Loops that use `grad` or take tuples apart no longer grow without bound.**

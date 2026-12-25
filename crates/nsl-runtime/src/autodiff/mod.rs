@@ -104,6 +104,8 @@ pub enum TapeOp {
     RMSNorm { input: i64, weight: i64, out: i64, saved_input: i64, saved_rms: i64, saved_weight: i64 },
     Dropout { a: i64, out: i64, saved_mask: i64, scale: f64 },
     Conv2d { input: i64, weight: i64, bias: i64, out: i64, saved_input: i64, saved_weight: i64, stride_h: usize, stride_w: usize, pad_h: usize, pad_w: usize },
+    /// Element `i` of `out`, row-major, is `a`'s element `saved_argmax[i]`: max
+    /// pooling, and the values of `topk`.
     MaxPool2d { a: i64, out: i64, saved_argmax: Vec<usize>, input_shape: TapeShape },
     RotateHalf { a: i64, out: i64 },
     /// `out = cumsum(a, dim)`, `dim` non-negative. Backward: the running sum

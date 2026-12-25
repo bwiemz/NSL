@@ -13,6 +13,8 @@
 //!
 //! `copy_data` overwrote a tensor without telling the tape.
 //!
+//! The values `topk` picks had no gradient.
+//!
 //! A name bound to a borrowed tensor (a parameter, a weight, a list element)
 //! and rebound under an `if` was given an unrecorded copy there, taken or not.
 //! `match` arms and `let`s in branches freed the tensor the name had borrowed.
@@ -816,4 +818,55 @@ print(g)
             out.status
         );
     }
+}
+
+// ── topk ────────────────────────────────────────────────────────────────
+
+#[test]
+fn the_values_topk_picks_carry_the_gradient() {
+    prints(
+        &BOTH_AD,
+        r#"
+let v = tensor([3.0, 1.0, 2.0])
+let (l1, g1) = grad(v):
+    sum(topk(v, 2)["values"])
+print(g1)
+
+let m = tensor([[1.0, 5.0, 3.0], [9.0, 2.0, 4.0]])
+let (l2, g2) = grad(m):
+    let picked = topk(m, 2, 1)["values"]
+    sum(picked * picked)
+print(g2)
+let (l3, g3) = grad(m):
+    sum(topk(m, 1, 0)["values"] * tensor([[1.0, 2.0, 3.0]]))
+print(g3)
+
+# A strided input.
+let (l4, g4) = grad(m):
+    sum(topk(m.transpose(0, 1), 1, -1)["values"] * tensor([[1.0], [2.0], [3.0]]))
+print(g4)
+
+# Every element of this view is the one element of `x`.
+let x = tensor([7.0])
+let (l5, g5) = grad(x):
+    sum(topk(x.expand([3]), 2)["values"])
+print(l5.item())
+print(g5)
+
+model Net:
+    w: Tensor = tensor([3.0, 1.0, 2.0])
+
+let net = Net()
+
+train(model = net, epochs = 1):
+    optimizer: SGD(lr = 1.0)
+    step(batch):
+        let loss = sum(topk(net.w, 1)["values"] * 2.0)
+
+print(net.w)
+"#,
+        "tensor([1.0, 0.0, 1.0])\ntensor([[0.0, 10.0, 6.0], [18.0, 0.0, 8.0]])\n\
+         tensor([[0.0, 2.0, 0.0], [1.0, 0.0, 3.0]])\ntensor([[0.0, 2.0, 0.0], [1.0, 0.0, 3.0]])\n\
+         14\ntensor([2.0])\ntensor([1.0, 1.0, 2.0])",
+    );
 }
