@@ -11,6 +11,23 @@ use crate::context::FuncState;
 use crate::error::CodegenError;
 
 impl Compiler<'_> {
+    /// `@no_grad`: stop recording at the entry of a function or method. Every
+    /// way out of it resumes: each `return` (`flags.is_no_grad`), and the
+    /// caller of this before the implicit one.
+    pub(crate) fn pause_if_no_grad(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        fn_def: &FnDef,
+    ) -> Result<bool, CodegenError> {
+        let is_no_grad = self.registry.no_grad_defs.contains(&fn_def.span);
+        if is_no_grad {
+            state.flags.is_no_grad = true;
+            self.compile_call_by_name(builder, "nsl_tape_pause", &[])?;
+        }
+        Ok(is_no_grad)
+    }
+
     pub fn compile_fn_def(&mut self, fn_def: &FnDef) -> Result<(), CodegenError> {
         self.compile_fn_def_named(fn_def, None)
     }
@@ -122,12 +139,7 @@ impl Compiler<'_> {
                 }
             }
 
-            // @no_grad: pause tape recording at function entry
-            let is_no_grad = self.registry.no_grad_fns.contains(&name);
-            if is_no_grad {
-                state.flags.is_no_grad = true;
-                self.compile_call_by_name(&mut builder, "nsl_tape_pause", &[])?;
-            }
+            let is_no_grad = self.pause_if_no_grad(&mut builder, &mut state, fn_def)?;
 
             // @fp8_compute: use FP8 training matmul for E5M2 backward
             if self.features.fp8_compute_fns.contains(&name) {

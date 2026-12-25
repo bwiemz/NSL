@@ -127,6 +127,15 @@ impl ModuleGraph {
                     StmtKind::ModelDef(model_def) => {
                         let name = interner.resolve(model_def.name.0).unwrap_or("<unknown>").to_string();
                         out.model_modules.insert(name, module.clone());
+                        for member in &model_def.members {
+                            if let nsl_ast::decl::ModelMember::Method(def, decorators) = member
+                                && decorators.iter().any(|d| {
+                                    d.name.len() == 1 && interner.resolve(d.name[0].0) == Some("no_grad")
+                                })
+                            {
+                                out.no_grad_methods.insert(def.span);
+                            }
+                        }
                     }
                     _ => {}
                 }

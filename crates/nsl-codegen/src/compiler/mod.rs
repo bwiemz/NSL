@@ -178,7 +178,9 @@ pub struct FunctionRegistry {
     /// The callee of every call made through a function value. Like a call
     /// to a compiled function, it returns an owning tensor reference.
     pub indirect_callees: HashSet<nsl_ast::NodeId>,
-    pub no_grad_fns: HashSet<String>,
+    /// Where each `@no_grad` function and method is declared. A definition,
+    /// not a name: a decorated `helper` says nothing about another `helper`.
+    pub no_grad_defs: HashSet<nsl_ast::Span>,
     pub test_fns: Vec<String>,
 }
 
@@ -191,7 +193,7 @@ impl FunctionRegistry {
             function_values: HashMap::new(),
             new_closure_fns: HashSet::new(),
             indirect_callees: HashSet::new(),
-            no_grad_fns: HashSet::new(),
+            no_grad_defs: HashSet::new(),
             test_fns: Vec::new(),
         }
     }

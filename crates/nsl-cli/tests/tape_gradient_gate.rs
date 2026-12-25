@@ -870,3 +870,166 @@ print(net.w)
          14\ntensor([2.0])\ntensor([1.0, 1.0, 2.0])",
     );
 }
+
+// ── @no_grad ────────────────────────────────────────────────────────────
+
+/// `target` is a constant: the gradient is its value, `2 * w`. The methods
+/// with an early return, and with no `return` at all, resume recording on the
+/// way out.
+#[test]
+fn a_no_grad_method_is_a_constant() {
+    prints(
+        &BOTH_AD,
+        r#"
+model M:
+    w: Tensor = tensor([1.0, 2.0, 3.0])
+    @no_grad
+    fn target(self, x: Tensor) -> Tensor:
+        return x * 2.0
+    @no_grad
+    fn early(self, x: Tensor, double: bool) -> Tensor:
+        if double:
+            return x * 2.0
+        return x * 4.0
+    @no_grad
+    fn note(self):
+        let unused = self.w * 2.0
+    fn forward(self) -> Tensor:
+        self.note()
+        let c = self.target(self.w)
+        return self.w * c
+
+let m = M()
+let (l, g) = grad(m.w):
+    sum(m.forward())
+print(g)
+let (l2, g2) = grad(m.w):
+    m.note()
+    sum(m.w * m.early(m.w, true))
+print(g2)
+let (l3, g3) = grad(m.w):
+    sum(m.early(m.w, false) * m.w)
+print(g3)
+train(model = m, epochs = 1):
+    optimizer: SGD(lr = 0.1)
+    step(batch):
+        let loss = sum(m.forward())
+print(m.w)
+"#,
+        "tensor([2.0, 4.0, 6.0])\ntensor([2.0, 4.0, 6.0])\ntensor([4.0, 8.0, 12.0])\n\
+         tensor([0.8, 1.6, 2.4])",
+    );
+}
+
+/// `@no_grad` belongs to the function it is written on, not to every function
+/// of that name.
+#[test]
+fn no_grad_marks_one_definition_not_a_name() {
+    prints(
+        &BOTH_AD,
+        r#"
+@no_grad
+fn helper(x: Tensor) -> Tensor:
+    return x * 2.0
+
+fn model_fn(w: Tensor) -> Tensor:
+    fn helper(y: Tensor) -> Tensor:
+        return y * y
+    return sum(helper(w))
+
+fn a(w: Tensor) -> Tensor:
+    @no_grad
+    fn inner(y: Tensor) -> Tensor:
+        return y * 2.0
+    return w * inner(w)
+
+fn b(w: Tensor) -> Tensor:
+    fn inner(y: Tensor) -> Tensor:
+        return y * y
+    return inner(w)
+
+let w = tensor([1.0, 2.0, 3.0])
+let (l1, g1) = grad(w):
+    model_fn(w)
+print(g1)
+let (l2, g2) = grad(w):
+    sum(b(w))
+print(g2)
+let (l3, g3) = grad(w):
+    sum(a(w))
+print(g3)
+let (l4, g4) = grad(w):
+    sum(helper(w) * w)
+print(g4)
+"#,
+        "tensor([2.0, 4.0, 6.0])\ntensor([2.0, 4.0, 6.0])\ntensor([2.0, 4.0, 6.0])\n\
+         tensor([2.0, 4.0, 6.0])",
+    );
+}
+
+/// The imported model's method is inlined by source AD from the module that
+/// declares it, so it must know of the decorator too.
+#[test]
+fn an_imported_no_grad_method_is_a_constant() {
+    let library = r#"
+model M:
+    w: Tensor = tensor([1.0, 2.0, 3.0])
+    @no_grad
+    fn target(self, x: Tensor) -> Tensor:
+        return x * 2.0
+    fn forward(self) -> Tensor:
+        return self.w * self.target(self.w)
+"#;
+    let source = r#"
+from no_grad_lib import M
+let m = M()
+train(model = m, epochs = 1):
+    optimizer: SGD(lr = 0.1)
+    step(batch):
+        let loss = sum(m.forward())
+print(m.w)
+"#;
+    for flags in BOTH_AD {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("no_grad_lib.nsl"), library).unwrap();
+        let mut args = vec!["run"];
+        args.extend(flags);
+        let out = nsl(dir.path(), source, &args);
+        assert!(
+            out.status.success(),
+            "{flags:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim_end(),
+            "tensor([0.8, 1.6, 2.4])",
+            "{flags:?}"
+        );
+    }
+}
+
+/// Pausing the tape does not let a write change what the backward will read.
+#[test]
+fn a_write_over_a_saved_tensor_under_no_grad_is_refused() {
+    let source = r#"
+@no_grad
+fn poke(t: Tensor):
+    t[0] = 5.0
+
+let w = tensor([1.0, 2.0, 3.0])
+let x = ones([3])
+let (l, g) = grad(w):
+    let y = x * w
+    poke(x)
+    sum(y)
+print(g)
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let out = nsl(dir.path(), source, &["run"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("an earlier `Mul` saved"),
+        "{:?}\n{stderr}",
+        out.status
+    );
+}

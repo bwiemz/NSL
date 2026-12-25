@@ -897,7 +897,11 @@ pub(crate) fn release_tape_op_refs(ops: &[TapeOp]) {
 /// storage keep the old id; using one later is refused by
 /// [`Tape::refuse_stale_alias`].
 pub(crate) fn record_index_write(target_ptr: i64, region: &[(usize, usize)], keep: f64) {
-    if !is_recording() {
+    // A write under `@no_grad` is not recorded, but the one over a saved
+    // tensor is refused there too: the backward would read the new values.
+    let (recording, paused) =
+        TAPE.with(|t| (t.borrow().recording, t.borrow().pause_depth > 0));
+    if !recording {
         return;
     }
     let owner = storage_owner(target_ptr);
@@ -921,7 +925,7 @@ pub(crate) fn record_index_write(target_ptr: i64, region: &[(usize, usize)], kee
         // a `+=`/`-=` of a scalar passes every gradient through unchanged:
         // neither needs a new version.
         let seen = NslTensor::from_ptr_ref(target_ptr).tape_id != 0;
-        if !seen || keep == 1.0 {
+        if paused || !seen || keep == 1.0 {
             return;
         }
         let a = tape.get_or_assign_id(target_ptr);
@@ -946,7 +950,7 @@ pub(crate) fn record_index_write(target_ptr: i64, region: &[(usize, usize)], kee
 /// as [`record_index_write`] records one (and refuses), after which `dst`
 /// stands for `src` in its own shape. A no-op while the tape is not recording.
 pub(crate) fn record_copy(dst_ptr: i64, src_ptr: i64) {
-    if !is_recording() {
+    if !TAPE.with(|t| t.borrow().recording) {
         return;
     }
     let shape = |ptr: i64| {

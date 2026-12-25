@@ -174,6 +174,7 @@ impl Compiler<'_> {
                     self.compile_options.checkpoint.policies.clone()
                 });
         extractor.set_model_method_bodies(self.models.model_method_bodies.clone());
+        extractor.set_no_grad_defs(self.registry.no_grad_defs.clone());
         // Free functions the block may call: inlined, so a loss written as a
         // function is differentiated here rather than sent to the tape.
         extractor.set_user_fn_bodies(

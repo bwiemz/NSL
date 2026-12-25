@@ -690,6 +690,8 @@ impl Compiler<'_> {
                         // rewrite pass synthesizes fresh (untyped) SelfRef
                         // nodes.
                         self.current_method_model_name = Some(model_name.clone());
+                        let is_no_grad =
+                            self.pause_if_no_grad(&mut builder, &mut state, fn_def)?;
                         // Compile method body
                         let mut body_err: Option<CodegenError> = None;
                         state.tuples.returns_tuple =
@@ -712,6 +714,9 @@ impl Compiler<'_> {
                         let current = state.current_block.unwrap_or(entry);
                         if !crate::types::is_block_filled(&builder, current) {
                             self.free_owned(&mut builder, &state)?;
+                            if is_no_grad {
+                                self.compile_call_by_name(&mut builder, "nsl_tape_resume", &[])?;
+                            }
                             if sig.returns.is_empty() {
                                 builder.ins().return_(&[]);
                             } else {
@@ -847,6 +852,9 @@ impl Compiler<'_> {
                         // synthesized adapter field accesses.
                         self.current_method_model_name = Some(model_name.clone());
 
+                        let is_no_grad =
+                            self.pause_if_no_grad(&mut builder, &mut state, fn_def)?;
+
                         // Compile method body statements.
                         let mut body_err: Option<CodegenError> = None;
                         state.tuples.returns_tuple =
@@ -869,6 +877,9 @@ impl Compiler<'_> {
                         let current = state.current_block.unwrap_or(entry);
                         if !crate::types::is_block_filled(&builder, current) {
                             self.free_owned(&mut builder, &state)?;
+                            if is_no_grad {
+                                self.compile_call_by_name(&mut builder, "nsl_tape_resume", &[])?;
+                            }
                             if sig.returns.is_empty() {
                                 builder.ins().return_(&[]);
                             } else {

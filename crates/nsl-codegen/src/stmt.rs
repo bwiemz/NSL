@@ -900,8 +900,7 @@ impl Compiler<'_> {
                         if d.name.len() == 1 {
                             let dname = self.resolve_sym(d.name[0]);
                             if dname == "no_grad" {
-                                let fname = self.resolve_sym(fn_def.name).to_string();
-                                self.registry.no_grad_fns.insert(fname);
+                                self.registry.no_grad_defs.insert(fn_def.span);
                             } else if dname == "fp8_compute" {
                                 let fname = self.resolve_sym(fn_def.name).to_string();
                                 self.features.fp8_compute_fns.insert(fname);

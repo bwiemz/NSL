@@ -1398,6 +1398,9 @@ pub struct ImportedFunctions {
     /// decorated or not, so escape analysis never takes a call to one of
     /// them for the builtin of the same name.
     pub declared_names: std::collections::HashSet<String>,
+    /// Where each `@no_grad` method of an imported model is declared. (A
+    /// decorated free function is not in `by_name`, so it is never inlined.)
+    pub no_grad_methods: std::collections::HashSet<nsl_ast::Span>,
 }
 
 /// An imported free function: its body and the module that declares it.

@@ -145,7 +145,7 @@ impl Compiler<'_> {
                     if d.name.len() == 1 {
                         let dname = self.resolve_sym(d.name[0]);
                         if dname == "no_grad" {
-                            self.registry.no_grad_fns.insert(raw_name.clone());
+                            self.registry.no_grad_defs.insert(fn_def.span);
                         } else if dname == "test" {
                             self.registry.test_fns.push(raw_name.clone());
                         } else if dname == "fp8_compute" {
@@ -428,6 +428,12 @@ impl Compiler<'_> {
             self.models.model_methods.insert(model_name, method_map);
         }
 
+        // Source AD inlines model methods, the imported ones included, and
+        // must know which of them are `@no_grad`.
+        self.registry.no_grad_defs.extend(
+            self.compile_options.imported_model.functions.no_grad_methods.iter().copied(),
+        );
+
         // Store model method FnDef bodies for source AD inlining
         for md in &model_defs {
             let model_name = self.resolve_sym(md.name).to_string();
@@ -446,6 +452,9 @@ impl Compiler<'_> {
                             self.features
                                 .fp8_compute_methods
                                 .insert(format!("{model_name}::{method_name}"));
+                        }
+                        if d.name.len() == 1 && self.resolve_sym(d.name[0]) == "no_grad" {
+                            self.registry.no_grad_defs.insert(fn_def.span);
                         }
                     }
                     body_map.insert(method_name, fn_def.clone());
