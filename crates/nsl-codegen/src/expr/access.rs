@@ -738,7 +738,7 @@ impl Compiler<'_> {
 }
 
 /// Whether a subscript of a tensor names one element: `t[i, j]`.
-fn indexes_one_element(index: &SubscriptKind) -> bool {
+pub(crate) fn indexes_one_element(index: &SubscriptKind) -> bool {
     matches!(index, SubscriptKind::MultiDim(axes)
         if axes.iter().all(|axis| matches!(axis, SubscriptKind::Index(_))))
 }

@@ -971,7 +971,11 @@ impl Compiler<'_> {
                     Type::List(elem) => elem.as_ref().clone(),
                     _ => Type::Unknown,
                 };
-                self.hand_to_container(builder, state, &arg.value, val);
+                if state.owned.holds_tensors(object) {
+                    self.hand_to_tensor_list(builder, state, &arg.value, val)?;
+                } else {
+                    self.hand_to_container(builder, state, &arg.value, val);
+                }
                 let slot = self.element_slot(builder, val, &elem);
                 self.compile_call_by_name(builder, "nsl_list_push", &[obj_val, slot])
             }
