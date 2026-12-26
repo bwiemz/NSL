@@ -35,6 +35,18 @@ fn float_companion(dtype: DType) -> DType {
     }
 }
 
+/// The dtype `zeros_like` and `ones_like` make from a tensor of `dtype`, as the
+/// runtime does: f64 stays f64, fp16 and bf16 are kept in host memory, and
+/// anything else is f32. A device's fp16 or bf16 template also gets f32; where
+/// the device is not known the dtype is left open.
+fn like_dtype(dtype: DType, device: &Device) -> DType {
+    match (dtype, device) {
+        (DType::Fp16 | DType::Bf16, Device::Cpu) => dtype,
+        (DType::Fp16 | DType::Bf16, Device::Unknown) | (DType::Unknown, _) => DType::Unknown,
+        _ => float_companion(dtype),
+    }
+}
+
 /// The shape a reduction leaves. `dim` is `None` when the call has none and
 /// `Some(None)` when it is not a literal; unknown wherever it cannot be told.
 fn reduced_shape(shape: &Shape, dim: Option<Option<i64>>, keepdim: Option<bool>) -> Shape {
@@ -116,7 +128,10 @@ impl<'a> TypeChecker<'a> {
         }
         let of_a_tensor = arg_types.first().is_some_and(Type::is_tensor);
         let always = is_array_constructor(name)
-            || matches!(name, "zeros_like" | "ones_like" | "full_like" | "one_hot");
+            || matches!(
+                name,
+                "zeros_like" | "ones_like" | "full_like" | "one_hot" | "cast_like" | "half_to_f32"
+            );
         if !(always || of_a_tensor) {
             return None;
         }
@@ -154,14 +169,42 @@ impl<'a> TypeChecker<'a> {
                 let Some((shape, dtype, device)) = input.as_tensor_parts() else {
                     return Some(self.needs_a_tensor(name, &input, span));
                 };
-                // `zeros_like` and `ones_like` make f32 except of f64.
                 let dtype = if name == "full_like" {
                     *dtype
                 } else {
-                    float_companion(*dtype)
+                    like_dtype(*dtype, &device)
                 };
                 Some(Type::Tensor {
                     shape: shape.clone(),
+                    dtype,
+                    device,
+                })
+            }
+            "cast_like" | "half_to_f32" => {
+                let input = ty_of(bound[0]?);
+                let like = match name {
+                    "cast_like" => Some(ty_of(bound[1]?)),
+                    _ => None,
+                };
+                // An operand of unknown type is taken to be a tensor.
+                let (shape, dtype, device) = match input.as_tensor_parts() {
+                    Some((shape, dtype, device)) => (shape.clone(), *dtype, device),
+                    None if input.is_indeterminate() => {
+                        (Shape::unknown(), DType::Unknown, Device::Unknown)
+                    }
+                    None => return Some(self.needs_a_tensor(name, &input, span)),
+                };
+                let dtype = match like {
+                    Some(like) => match like.as_tensor_parts() {
+                        Some((_, dtype, _)) => *dtype,
+                        None if like.is_indeterminate() => DType::Unknown,
+                        None => return Some(self.needs_a_tensor(name, &like, span)),
+                    },
+                    None if matches!(dtype, DType::Fp16 | DType::Bf16) => DType::F32,
+                    None => dtype,
+                };
+                Some(Type::Tensor {
+                    shape,
                     dtype,
                     device,
                 })

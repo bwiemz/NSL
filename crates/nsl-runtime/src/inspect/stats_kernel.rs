@@ -8,7 +8,7 @@
 //! set of NaN/Inf-skipping, sample-std semantics. Without the `cuda` feature
 //! the GPU path refuses (rc=3) with a zeroed buffer.
 
-use crate::tensor::{NslTensor, DTYPE_F32, DTYPE_F64};
+use crate::tensor::{NslTensor, DTYPE_BF16, DTYPE_F32, DTYPE_F64, DTYPE_FP16};
 
 /// # Safety
 /// `out_buf` must point to six writable `f64` slots. `t` must be a valid
@@ -171,6 +171,7 @@ fn read_cpu_f64(t: &NslTensor) -> Result<Vec<f64>, &'static str> {
             }
             Ok(out)
         }
+        DTYPE_FP16 | DTYPE_BF16 => Ok((0..n).map(|i| t.read_scalar_as_f64(i)).collect()),
         _ => Err("unsupported dtype for inspect stats"),
     }
 }

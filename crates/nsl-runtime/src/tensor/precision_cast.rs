@@ -1401,6 +1401,22 @@ mod tests {
         );
     }
 
+    /// Every f16 pattern widens to its exact value, the subnormals (below
+    /// 6.1e-5 in magnitude) included: they were read as half their value.
+    #[test]
+    fn f16_bits_to_f32_is_exact_for_every_pattern() {
+        use crate::tensor::f16_bits_to_f32;
+        for bits in 0..=u16::MAX {
+            let want = half::f16::from_bits(bits).to_f32();
+            let got = f16_bits_to_f32(bits);
+            if want.is_nan() {
+                assert!(got.is_nan(), "0x{bits:04X}: {got} is not NaN");
+            } else {
+                assert_eq!(got.to_bits(), want.to_bits(), "0x{bits:04X}: {got} != {want}");
+            }
+        }
+    }
+
     #[test]
     fn f32_to_bf16_bits_preserves_nan() {
         use crate::tensor::f32_to_bf16_bits;
@@ -1823,6 +1839,24 @@ pub extern "C" fn nsl_tensor_to_dtype(src_ptr: i64, target_dtype: i64) -> i64 {
         crate::autodiff::maybe_record(crate::autodiff::TapeOp::Cast { a: src_ptr, out, src_dtype });
     }
     out
+}
+
+/// `cast_like(x, like)`: [`nsl_tensor_to_dtype`] into `like`'s dtype. The
+/// device is `x`'s.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_tensor_cast_like(x_ptr: i64, like_ptr: i64) -> i64 {
+    nsl_tensor_to_dtype(x_ptr, i64::from(NslTensor::from_ptr_ref(like_ptr).dtype))
+}
+
+/// `half_to_f32(x)`: an f16 or bf16 tensor converted to f32, any other tensor
+/// itself (with a reference of the caller's own).
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_tensor_half_to_f32(x_ptr: i64) -> i64 {
+    if super::halfprec::is_half(NslTensor::from_ptr_ref(x_ptr).dtype) {
+        return nsl_tensor_to_dtype(x_ptr, i64::from(DTYPE_F32));
+    }
+    super::nsl_tensor_retain(x_ptr);
+    x_ptr
 }
 
 #[cfg(test)]

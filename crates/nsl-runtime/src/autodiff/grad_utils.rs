@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 
 use crate::tensor::precision_cast::convert_untaped;
+use crate::tensor::halfprec;
 use crate::tensor::reduction::around_axis;
 use crate::tensor::strided_copy::{copy_strided, layout, row_major_strides};
 use crate::tensor::{DTYPE_BF16, DTYPE_F32, DTYPE_FP16};
@@ -22,9 +23,22 @@ pub(crate) fn ones_like(tensor_ptr: i64) -> i64 {
     nsl_tensor_ones_like(tensor_ptr)
 }
 
+/// A gradient as the backward walk holds it: an f16 or bf16 one as f32, so
+/// that the sum of a tensor's gradients, and every rule that reads it, are
+/// rounded only once, at the end. Consumes `grad`.
+pub(crate) fn widen_grad(grad: i64) -> i64 {
+    if halfprec::host_half(grad).is_none() {
+        return grad;
+    }
+    let wide = halfprec::widen(grad);
+    tensor_free(grad);
+    wide
+}
+
 /// Accumulate gradient: grads[key] += grad_tensor.
 /// If key doesn't exist yet, set it directly. If it does, add and free the old/input tensors.
 pub(crate) fn accumulate_grad(grads: &mut HashMap<i64, i64>, key: i64, grad_tensor: i64) {
+    let grad_tensor = widen_grad(grad_tensor);
     if let Some(existing) = grads.get(&key) {
         let old = *existing;
         // Pause recording to avoid taping gradient computation ops
@@ -55,9 +69,22 @@ pub(crate) fn create_tensor_with_shape_dtype(shape: &[i64], fill: f64, dtype: u1
     }
     let strides = NslTensor::compute_strides(shape_ptr, ndim);
 
-    let elem_size = if dtype == 1 { std::mem::size_of::<f32>() } else { std::mem::size_of::<f64>() };
+    let elem_size = if halfprec::is_half(dtype) {
+        std::mem::size_of::<u16>()
+    } else if dtype == 1 {
+        std::mem::size_of::<f32>()
+    } else {
+        std::mem::size_of::<f64>()
+    };
     let data_size = (total as usize) * elem_size;
-    let data_raw: *mut c_void = if fill == 0.0 {
+    let data_raw: *mut c_void = if halfprec::is_half(dtype) {
+        let data = crate::memory::checked_alloc(data_size) as *mut u16;
+        let element = halfprec::bits(fill, dtype);
+        for i in 0..total as usize {
+            unsafe { *data.add(i) = element };
+        }
+        data as *mut c_void
+    } else if fill == 0.0 {
         checked_alloc_zeroed(data_size) as *mut c_void
     } else if dtype == 1 {
         let data = crate::memory::checked_alloc(data_size) as *mut f32;
@@ -503,6 +530,12 @@ pub(crate) fn scatter_gather_grad(
         if cpu_i != indices_ptr { tensor_free(cpu_i); }
         tensor_free(cpu_out);
         return gpu_out;
+    }
+    // f16 and bf16 rows that land on one index are added up in f32.
+    if let Some(dtype) = halfprec::host_half(grad_ptr) {
+        return halfprec::in_f32(dtype, [grad_ptr], |[g]| {
+            scatter_gather_grad(g, input_shape, dim, indices_ptr)
+        });
     }
     // The exact mirror of `nsl_tensor_gather`'s CPU loop: with
     // `outer = prod(shape[..dim])` and `inner = prod(shape[dim+1..])`, the

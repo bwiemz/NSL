@@ -16,6 +16,7 @@ use crate::list::NslList;
 use crate::memory::{checked_alloc, checked_alloc_zeroed};
 
 use super::creation::constant;
+use super::halfprec;
 use super::{
     DTYPE_BF16, DTYPE_F32, DTYPE_F64, DTYPE_FP16, DTYPE_I32, NslTensor, dtype_element_size,
     nsl_tensor_contiguous, nsl_tensor_free, nsl_tensor_retain, nsl_tensor_to_device,
@@ -427,6 +428,17 @@ macro_rules! with_float_kernel {
     };
 }
 
+/// The dtype an op on `dtype` operands keeps its partial derivatives in. A
+/// host f16 or bf16 op keeps them in f32: its gradient is computed in f32 and
+/// rounded once.
+fn partial_dtype(device: u8, dtype: u16) -> u16 {
+    if device == 0 && halfprec::is_half(dtype) {
+        DTYPE_F32
+    } else {
+        dtype
+    }
+}
+
 /// `a ** s` by the arithmetic PyTorch uses for these exponents in place of
 /// `pow`; `None` for any other exponent.
 fn map_small_power(a: &Host, dtype: u16, s: f64) -> Option<i64> {
@@ -503,6 +515,7 @@ pub extern "C" fn nsl_tensor_elementwise_pair(a_ptr: i64, b_ptr: i64, op: i64) -
     let record = autodiff::is_recording() && is_float(dtype) && op != OP_FLOORDIV;
     let (mut da, mut db) = (0, 0);
     if record {
+        let dtype = partial_dtype(device, dtype);
         da = map_pairs(&plan, &a, &b, dtype, move |x, y| partials(op, x, y).0);
         db = map_pairs(&plan, &a, &b, dtype, move |x, y| partials(op, x, y).1);
     }
@@ -551,7 +564,7 @@ pub extern "C" fn nsl_tensor_elementwise_number(a_ptr: i64, s: f64, op: i64, rev
     let record = autodiff::is_recording() && is_float(a_dtype) && op != OP_FLOORDIV;
     let mut da = 0;
     if record {
-        da = map_values(&a, dtype, move |v| {
+        da = map_values(&a, partial_dtype(device, dtype), move |v| {
             let (x, y) = pair(v);
             let (dx, dy) = partials(op, x, y);
             if reversed != 0 { dy } else { dx }
@@ -800,7 +813,7 @@ pub extern "C" fn nsl_tensor_extreme(
         let best = a.get(found[0]);
         let tied = |v: f64| if best.is_nan() { v.is_nan() } else { v == best };
         let count = (0..a.len()).filter(|&i| tied(a.get(i))).count() as f64;
-        let share = alloc(&shape, dtype);
+        let share = alloc(&shape, partial_dtype(device, dtype));
         for i in 0..a.len() {
             set(share, i, if tied(a.get(i)) { 1.0 / count } else { 0.0 });
         }

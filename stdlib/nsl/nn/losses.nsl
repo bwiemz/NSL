@@ -7,6 +7,10 @@
 ## forms — written as ordinary composites so they run anywhere, and
 ## recognised by codegen inside a decorated `train`/`distill` block so the
 ## logits are never materialised.
+##
+## The result and the gradients have the dtype of the predictions or logits
+## (f32, f64, fp16 or bf16). fp16 and bf16 means over rows are taken in f32 and
+## rounded once, so a large batch does not overflow fp16.
 
 ## Mean squared error between `pred` and `target`, averaged over every
 ## element of their common (broadcast) shape. Both tensors must broadcast
@@ -34,16 +38,25 @@ fn cross_entropy(logits: Tensor, targets: Tensor) -> Tensor:
     let log_probs = log_softmax(logits, 1)
     let nll = neg(gather(log_probs, 1, safe_targets))
     let valid_mask = clamp(targets + 1.0, 0.0, 1.0)
-    let masked_nll = nll * valid_mask
-    let num_valid = sum(valid_mask) + 0.00000001
-    return sum(masked_nll) / num_valid
+    let wide = half_to_f32(nll)
+    let mask = cast_like(valid_mask, wide)
+    let masked_nll = wide * mask
+    # The count has the dtype of the sum, not of the targets: fp16 targets
+    # would round it, or overflow it past 65504 rows. It is 1 when no target
+    # is valid, so the loss and its gradient are then 0.
+    let num_valid = clamp(sum(mask), 1.0, 1.0e38)
+    return cast_like(sum(masked_nll) / num_valid, nll)
 
 ## Binary cross-entropy between probabilities `pred` and targets in
 ## `[0, 1]`. `pred` is clamped away from 0 and 1 before the log, so a
 ## saturated prediction costs a large finite loss rather than infinity.
 fn bce_loss(pred: Tensor, target: Tensor) -> Tensor:
-    let clamped = clamp(pred, 0.0000001, 0.9999999)
-    return neg(mean(target * log(clamped) + (1.0 - target) * log(1.0 - clamped)))
+    # fp16 and bf16 compute in f32: there 0.9999999 is 1.0, and a saturated
+    # prediction would give log(0).
+    let p = half_to_f32(pred)
+    let t = half_to_f32(target)
+    let clamped = clamp(p, 0.0000001, 0.9999999)
+    return cast_like(neg(mean(t * log(clamped) + (1.0 - t) * log(1.0 - clamped))), pred)
 
 # Implementation note (CFTP 4.4 G3): the substitution site is in
 # crates/nsl-codegen/src/wengert_lower.rs near PrimalOp::CrossEntropyLoss,
@@ -111,6 +124,9 @@ fn fused_kl_ce(x_s: Tensor, W_s: Tensor, bias_s: Tensor, x_t: Tensor, W_t: Tenso
     # keepdim is an integer flag at the FFI boundary (0 = collapse the dim).
     let kl_rows = sum(kl_elem, 1, 0)
     let valid_mask = clamp(targets + 1.0, 0.0, 1.0)
-    let num_valid = sum(valid_mask) + 0.00000001
-    let kl = sum(kl_rows * valid_mask) / num_valid
+    # The mean over valid rows, as in `cross_entropy`.
+    let wide = half_to_f32(kl_rows)
+    let mask = cast_like(valid_mask, wide)
+    let num_valid = clamp(sum(mask), 1.0, 1.0e38)
+    let kl = cast_like(sum(wide * mask) / num_valid, kl_rows)
     return alpha * ce + (1.0 - alpha) * temperature * temperature * kl

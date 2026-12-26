@@ -65,6 +65,8 @@ unsafe extern "C" {
 
 const F64: i64 = 0;
 const F32: i64 = 1;
+const FP16: i64 = 2;
+const BF16: i64 = 3;
 
 /// Mirror of the runtime's `#[repr(C)]` `NslTensor` header, for reading a
 /// result's dtype and elements (the same mirror `gpu_dtype_refusal.rs` keeps).
@@ -110,6 +112,14 @@ fn list(items: &[i64]) -> i64 {
         unsafe { nsl_list_push(l, x) };
     }
     l
+}
+
+/// An fp16 or bf16 tensor with every element `bits` (the creation builtins
+/// make f32 and f64 only).
+fn half(dims: &[i64], bits: u16, dtype: i64) -> i64 {
+    let n = dims.iter().product::<i64>() as usize;
+    let data: &'static [u16] = Vec::leak(vec![bits; n]);
+    unsafe { nsl_tensor_from_static(data.as_ptr() as i64, list(dims), dtype) }
 }
 
 fn full(dims: &[i64], value: f64, dtype: i64) -> i64 {
@@ -166,6 +176,11 @@ fn zz_mixed_dtype_child() {
             nsl_tensor_layernorm(a32(), full(&[3], 1.0, F32), full(&[3], 0.0, F64), 1e-5)
         },
         "rmsnorm" => unsafe { nsl_tensor_rmsnorm(a64(), full(&[3], 1.0, F32), 1e-5) },
+        // Only a half input takes f32 weights: half weights want a half input.
+        "layernorm_half_params" => unsafe {
+            nsl_tensor_layernorm(a32(), half(&[3], 0x3C00, FP16), half(&[3], 0, FP16), 1e-5)
+        },
+        "rmsnorm_half_params" => unsafe { nsl_tensor_rmsnorm(a32(), half(&[3], 0x3F80, BF16), 1e-5) },
         // Replays the baseline: x OP an f32 scalar tensor, refused by the op.
         "scalar_rhs" => unsafe { nsl_tensor_scalar_rhs(a64(), 2.0, 0) },
         other => panic!("unknown {SCENARIO} '{other}'"),
@@ -239,6 +254,8 @@ fn accumulates_and_norms_refuse_mixed_dtypes() {
     assert_refused("layernorm", "nsl_tensor_layernorm", ("f32", "f64"));
     assert_refused("layernorm_bias", "nsl_tensor_layernorm", ("f32", "f64"));
     assert_refused("rmsnorm", "nsl_tensor_rmsnorm", ("f64", "f32"));
+    assert_refused("layernorm_half_params", "nsl_tensor_layernorm", ("f32", "fp16"));
+    assert_refused("rmsnorm_half_params", "nsl_tensor_rmsnorm", ("f32", "bf16"));
     assert_refused("scalar_rhs", "nsl_tensor_add", ("f64", "f32"));
 }
 

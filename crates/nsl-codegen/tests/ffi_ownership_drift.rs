@@ -133,6 +133,10 @@ fn expected() -> BTreeMap<&'static str, Expected> {
     );
     m.insert("ones_like", Ffi("nsl_tensor_ones_like"));
     m.insert("full_like", Ffi("nsl_tensor_full_like"));
+    // A conversion that converts nothing returns its argument with a new
+    // reference, so each result is one the caller owns.
+    m.insert("cast_like", Ffi("nsl_tensor_cast_like"));
+    m.insert("half_to_f32", Ffi("nsl_tensor_half_to_f32"));
     m.insert("one_hot", Ffi("nsl_tensor_one_hot"));
     m.insert("randint", Ffi("nsl_tensor_randint"));
     m.insert("randperm", Ffi("nsl_tensor_randperm"));

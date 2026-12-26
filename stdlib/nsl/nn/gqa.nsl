@@ -207,7 +207,7 @@ model GroupedQueryAttention(d_model: int, n_heads: int, n_kv_heads: int, head_di
         let v_exp = v5.expand([batch, nkv, n_rep, seq_len, hd]).contiguous().reshape([batch, nh, seq_len, hd])
 
         # Broadcast the [batch, seq, seq] packed mask over heads.
-        let mask4 = mask.reshape([batch, 1, seq_len, seq_len])
+        let mask4 = cast_like(mask.reshape([batch, 1, seq_len, seq_len]), q_rope)
 
         let scale = 1.0 / sqrt(float(hd))
         let attn_out = scaled_dot_product_attention_masked(q_rope, k_exp, v_exp, scale, mask4)

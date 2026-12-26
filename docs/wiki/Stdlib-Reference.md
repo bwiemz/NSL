@@ -364,6 +364,10 @@ forms — written as ordinary composites so they run anywhere, and
 recognised by codegen inside a decorated `train`/`distill` block so the
 logits are never materialised.
 
+The result and the gradients have the dtype of the predictions or logits
+(f32, f64, fp16 or bf16). fp16 and bf16 means over rows are taken in f32 and
+rounded once, so a large batch does not overflow fp16.
+
 ### `fn mse_loss(pred: Tensor, target: Tensor) -> Tensor`
 
 Mean squared error between `pred` and `target`, averaged over every

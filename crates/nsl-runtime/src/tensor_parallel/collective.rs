@@ -3,6 +3,8 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::tensor::f16_bits_to_f32;
+
 // ---------------------------------------------------------------------------
 // DtypeId constants — mirrors tensor.rs built-in IDs
 // ---------------------------------------------------------------------------
@@ -156,29 +158,6 @@ const DATA_OFFSET: usize = 64; // cache-line aligned, leaves room for header gro
 // ---------------------------------------------------------------------------
 // f16 / bf16 conversion helpers (software, no hardware dependency)
 // ---------------------------------------------------------------------------
-
-/// Convert IEEE 754 half-precision (f16) bits to f32.
-fn half_to_f32(bits: u16) -> f32 {
-    let sign = ((bits >> 15) as u32) << 31;
-    let exp = ((bits >> 10) & 0x1F) as u32;
-    let mant = (bits & 0x3FF) as u32;
-    if exp == 0 {
-        // Subnormal or zero
-        if mant == 0 { return f32::from_bits(sign); }
-        let mut e = 1u32;
-        let mut m = mant;
-        while (m & 0x400) == 0 { m <<= 1; e += 1; }
-        let f_exp = (127 - 15 + 1 - e) << 23;
-        let f_mant = (m & 0x3FF) << 13;
-        f32::from_bits(sign | f_exp | f_mant)
-    } else if exp == 31 {
-        // Inf or NaN
-        f32::from_bits(sign | 0x7F800000 | (mant << 13))
-    } else {
-        let f_exp = (exp + 127 - 15) << 23;
-        f32::from_bits(sign | f_exp | (mant << 13))
-    }
-}
 
 /// Convert f32 to IEEE 754 half-precision (f16) bits (round-to-nearest-even).
 fn f32_to_half(val: f32) -> u16 {
@@ -383,7 +362,7 @@ impl CollectiveBackend for SimulatedBackend {
                         let src = self.slot_ptr(r, nbytes) as *const u16;
                         let bits = unsafe { *src.add(i) };
                         let val = if dtype == DTYPE_F16 {
-                            half_to_f32(bits)
+                            f16_bits_to_f32(bits)
                         } else {
                             bf16_to_f32(bits)
                         };
@@ -1480,6 +1459,35 @@ mod tests {
         );
         assert_eq!(rc64, 0);
         assert_eq!(output64, [10.0, 20.0, 30.0]);
+    }
+
+    /// fp16 values below 6.1e-5 are subnormal. They were decoded as half their
+    /// value, so their sum across ranks came out halved.
+    #[test]
+    fn simulated_backend_two_rank_all_reduce_keeps_fp16_subnormals() {
+        // The shared region: the header, then one slot per rank.
+        let mut shm = vec![0u64; 32];
+        let len = shm.len() * std::mem::size_of::<u64>();
+        let base = shm.as_mut_ptr() as usize;
+        let ranks = [0, 1].map(|rank| {
+            std::thread::spawn(move || {
+                let backend = SimulatedBackend::new(rank, 2, base as *mut u8, len);
+                // 2^-15, 2^-24 and -3 * 2^-24.
+                let input: [u16; 3] = [0x0200, 0x0001, 0x8003];
+                let mut output = [0u16; 3];
+                let rc = backend.all_reduce_sum(
+                    input.as_ptr() as *const c_void,
+                    output.as_mut_ptr() as *mut c_void,
+                    3,
+                    DTYPE_F16,
+                    ptr::null_mut(),
+                );
+                (rc, output)
+            })
+        });
+        for rank in ranks {
+            assert_eq!(rank.join().unwrap(), (0, [0x0400, 0x0002, 0x8006]));
+        }
     }
 
     #[test]

@@ -2271,6 +2271,45 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- `fp16` values smaller than 6.1e-5 in magnitude (subnormals) were read as half
+  their value by casts, printing, elementwise ops and the tensor-parallel
+  all-reduce.
+- `zeros_like` and `ones_like` of a CPU `fp16` or `bf16` tensor now return that
+  dtype, as PyTorch does; they returned `f32`. Code that added the result to an
+  `f32` tensor now gets a mixed-dtype error: convert one side with `.to()`.
+- As in PyTorch, `Adam`, `AdamW` and `Muon` can turn `fp16` weights into `NaN`
+  with the default `eps`, which `fp16` cannot hold; pass a larger one, such as
+  `eps = 0.001`.
+
+- On the CPU, `fp16` and `bf16` tensors now work in every tensor op that `f32`
+  works in: reductions, unary ops, softmax and log-softmax, matmul, the norm
+  layers, convolution and pooling, sampling, and the tape gradients, broadcast
+  gradients included. These stopped the program with `data_f64() called on
+  non-f64 tensor` or `unsupported dtype` before. Results and gradients keep the
+  tensor's dtype, sums are added up at higher precision (a long `fp16` sum does
+  not stall at 2048), and a model with `fp16` or `bf16` weights trains.
+- The stdlib losses and layers no longer stop with a mixed-dtype error on
+  `fp16` or `bf16` tensors, or (for the losses) on `f64`: `cross_entropy`,
+  `bce_loss`, `fused_kl_ce`, `Attention`, `GroupedQueryAttention`,
+  `RotaryEmbedding` and `scaled_dot_product_attention`. `f32` results are
+  unchanged.
+  - `RotaryEmbedding.forward`, the `rope` builtin and `GroupedQueryAttention`
+    also take `f64` on the CPU: the `f32` rotary tables are cast to `f64`.
+  - As in PyTorch, each loss has the dtype of its predictions or logits, and
+    `LayerNorm` and `RMSNorm` take an `fp16` or `bf16` input with `f32` weights.
+  - An `fp16` or `bf16` loss is averaged in `f32` and rounded once. PyTorch adds
+    the rows up in the logits' dtype, so its `fp16` cross entropy is `inf` on a
+    large batch.
+  - `grad_accumulation` with `Adam` or `AdamW` now works with `fp16` and `bf16`
+    weights.
+  - Two builtins for code that mixes an `f32` mask or table with a tensor of any
+    float dtype: `cast_like(x, like)` is `x` in `like`'s dtype, and
+    `half_to_f32(x)` is `x` in `f32` if it is `fp16` or `bf16`, else `x`.
+- Still not working: `--source-ad` with `fp16` or `bf16`. Its constants are
+  `f32`, so most of what it lowers stops with a mixed-dtype error, down to
+  `w * 2.0` (the stdlib norms, rotary positions, grouped-query attention,
+  `bce_loss` and `fused_kl_ce` among it). Leave the flag off.
+
 <!-- Gradients the autodiff tape lost (2026-12-25). -->
 - **Several programs whose gradients were silently wrong, or that read freed memory, under `grad` and `train`.**
   - A tensor read out of a dict (`d["k"]`, `d.k`) got no gradient: the read makes a copy, which the tape did not record. `grad(d["k"])` and `grad(d.k)` returned zeros. Under `--source-ad`, `d.k` of a dict made outside the block is still misread.

@@ -142,6 +142,33 @@ fn main():
     );
 }
 
+/// `zeros_like` and `ones_like` of a host fp16 or bf16 tensor keep its dtype,
+/// as the runtime does (and PyTorch): a mix with f32 is a compile error, not a
+/// run-time abort.
+#[test]
+fn zeros_like_and_ones_like_keep_a_half_dtype() {
+    for dtype in ["fp16", "bf16"] {
+        for call in ["zeros_like", "ones_like"] {
+            let ok = format!(
+                "fn main():\n    let a = zeros([3]).to({dtype})\n    \
+                 let z: Tensor<[3], {dtype}> = {call}(a)\n    let c = z + a\n"
+            );
+            assert!(error_messages(&ok).is_empty(), "{call} {dtype}: {:?}", error_messages(&ok));
+            let mixed = format!(
+                "fn main():\n    let a = zeros([3]).to({dtype})\n    let c = {call}(a) + zeros([3])\n"
+            );
+            let errs = error_messages(&mixed);
+            assert!(
+                errs.len() == 1 && errs[0].contains("`+` on tensors of different dtypes"),
+                "{call} {dtype}: {errs:?}"
+            );
+        }
+    }
+    // A parameter with no dtype written: the result's is not known either.
+    let open = "fn f(x: Tensor) -> Tensor:\n    let z: Tensor<[3], fp16> = zeros_like(x)\n    return z\n";
+    assert!(error_messages(open).is_empty(), "{:?}", error_messages(open));
+}
+
 /// `.to(dtype)` is the fix the message names, so the checker must see its
 /// result's dtype -- it typed every `.to()` result Unknown. `f16` is an
 /// alias of `fp16` there too.
