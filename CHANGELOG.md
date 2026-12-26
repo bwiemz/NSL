@@ -2271,6 +2271,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- Training a model passed as a parameter with no type annotation (`def fit(model, data)`) is refused with a message that says to annotate it. It used to report `no struct layout found`.
+
 - Under the default tape AD, a `train` block that runs while a `grad` block or another train step is recording (written inside it, or in a function called from it) now stops with a message. It would replace their recording, so their gradients came back zero.
 
 - A `train` or `distill` block in a function of an imported module now compiles. Only the file passed to `nsl` had its optimizer imported, so it failed with `undefined function` naming the optimizer step.

@@ -245,3 +245,26 @@ print(g)
         );
     }
 }
+
+/// `def fit(model, ...)` as Python writes it: the block needs the class, so
+/// say which parameter to annotate.
+#[test]
+fn an_unannotated_model_parameter_is_refused_with_the_fix() {
+    let train_fit = format!("fn fit(net):\n{}fit(m)\n", train(4, "net", 1));
+    let distill_fit = "fn fit(net):
+    distill(teacher = m, student = net, epochs = 1):
+        optimizer: SGD(lr = 0.25)
+        step(batch):
+            let loss = sum(net.forward(ones([2])))
+fit(m)
+";
+    for source in [train_fit.as_str(), distill_fit] {
+        let out = run(source, &["check"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{source}");
+        assert!(
+            stderr.contains("cannot train `net`: parameter `net` has no type annotation"),
+            "{source}\n{stderr}"
+        );
+    }
+}

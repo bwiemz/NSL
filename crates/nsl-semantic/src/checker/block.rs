@@ -42,10 +42,34 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
+    /// A block builds its parameter list from the class of the model it is
+    /// given, which a parameter without a type does not say.
+    fn refuse_untyped_model(&mut self, arg: &nsl_ast::expr::Arg) {
+        let nsl_ast::expr::ExprKind::Ident(sym) = arg.value.kind else {
+            return;
+        };
+        let key = arg.name.map(|s| self.resolve_name(s)).unwrap_or_default();
+        let untyped = matches!(key.as_str(), "model" | "teacher" | "student")
+            && self
+                .scopes
+                .lookup(self.current_scope, sym)
+                .is_some_and(|(scope, _)| self.untyped_params.contains_key(&(scope, sym)));
+        if untyped {
+            let name = self.resolve_name(sym).to_string();
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "cannot train `{name}`: parameter `{name}` has no type annotation"
+                ))
+                .with_label(arg.span, format!("annotate the parameter with its model: `{name}: MyModel`")),
+            );
+        }
+    }
+
     pub(crate) fn check_train_block(&mut self, train: &TrainBlock) {
         // Check config expressions (model=, epochs=, etc.)
         for arg in &train.config {
             self.check_expr(&arg.value);
+            self.refuse_untyped_model(arg);
         }
 
         // The Training Configuration Contract: keys validated against the
@@ -299,6 +323,7 @@ impl<'a> TypeChecker<'a> {
                 );
                 continue;
             }
+            self.refuse_untyped_model(arg);
             match key.as_str() {
                 "teacher" | "student" => {
                     if let ExprKind::Ident(sym) = arg.value.kind {
