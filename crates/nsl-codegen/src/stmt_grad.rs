@@ -39,6 +39,7 @@ impl Compiler<'_> {
         // Set training mode = true, then start tape recording
         let true_val = builder.ins().iconst(cl_types::I8, 1);
         self.compile_call_by_name(builder, "nsl_set_training_mode", &[true_val])?;
+        self.compile_call_by_name(builder, "nsl_tape_assert_idle", &[])?;
         self.compile_call_by_name(builder, "nsl_tape_start", &[param_list])?;
 
         // Compile step body stmts

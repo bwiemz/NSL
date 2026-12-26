@@ -2271,6 +2271,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- Under the default tape AD, a `train` block that runs while a `grad` block or another train step is recording (written inside it, or in a function called from it) now stops with a message. It would replace their recording, so their gradients came back zero.
+
 - A `train` or `distill` block in a function of an imported module now compiles. Only the file passed to `nsl` had its optimizer imported, so it failed with `undefined function` naming the optimizer step.
 
 - `clamp` with `min=` / `max=` written out of order (`clamp(x, max=1.0, min=0.0)`) is now a compile error. Arguments bind by position, so the bounds were swapped.

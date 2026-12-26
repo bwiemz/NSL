@@ -220,3 +220,28 @@ fn jumping_out_of_a_train_block_is_refused() {
     let out = run(&format!("for i in range(1):\n{inner}"), &["run"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+/// Under tape AD a step's recording replaced the one around it, so a function
+/// that trains, called from a `grad` block, made that block's gradient zero.
+#[test]
+fn training_while_a_grad_block_records_stops_the_program() {
+    let fit = format!("fn fit(net: Tiny):\n{}", train(4, "net", 1));
+    for body in ["fit(m)".to_string(), train(4, "m", 1).trim_start().to_string()] {
+        let source = format!(
+            "{fit}let w = full([2], 3.0)
+let (l, g) = grad(w):
+    let a = w * 2.0
+    {body}
+    sum(a * w)
+print(g)
+"
+        );
+        let out = run(&source, &["run"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{source}\n{}", String::from_utf8_lossy(&out.stdout));
+        assert!(
+            stderr.contains("a train block cannot run while a `grad` block"),
+            "{source}\n{stderr}"
+        );
+    }
+}
