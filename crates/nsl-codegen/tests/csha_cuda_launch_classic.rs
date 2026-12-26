@@ -65,30 +65,9 @@ use nsl_runtime::flash_attention::nsl_flash_attention_csha;
 
 // C5: NSL_FA_EMITTER env-var removed — no env serialisation needed.
 
-/// IEEE 754 half -> single conversion. Stdlib lacks f16 so we decode the
-/// 16-bit pattern manually -- handles subnormals, infinities, and NaN.
+/// IEEE 754 half -> single conversion.
 fn f16_to_f32(bits: u16) -> f32 {
-    let sign = (bits >> 15) as u32;
-    let exp = ((bits >> 10) & 0x1f) as u32;
-    let mant = (bits & 0x3ff) as u32;
-    let f32_bits = if exp == 0 {
-        if mant == 0 {
-            sign << 31
-        } else {
-            // Subnormal -> normalize.
-            let mut m = mant;
-            let mut e: i32 = -1;
-            while m & 0x400 == 0 { m <<= 1; e -= 1; }
-            let e = (127 + e - 14) as u32;
-            (sign << 31) | (e << 23) | ((m & 0x3ff) << 13)
-        }
-    } else if exp == 0x1f {
-        (sign << 31) | (0xff << 23) | (mant << 13)
-    } else {
-        let e = exp + (127 - 15);
-        (sign << 31) | (e << 23) | (mant << 13)
-    };
-    f32::from_bits(f32_bits)
+    half::f16::from_bits(bits).to_f32()
 }
 
 /// Deterministic PRNG -- keeps the reference easy to regenerate.
