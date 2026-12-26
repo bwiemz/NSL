@@ -2271,13 +2271,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- `fp16` values smaller than 6.1e-5 in magnitude (subnormals) were read as half
+  their value by casts, printing and elementwise ops.
+- `zeros_like` and `ones_like` of a CPU `fp16` or `bf16` tensor now return that
+  dtype, as PyTorch does; they returned `f32`. Code that added the result to an
+  `f32` tensor now gets a mixed-dtype error: convert one side with `.to()`.
+- As in PyTorch, `Adam`, `AdamW` and `Muon` can turn `fp16` weights into `NaN`
+  with the default `eps`, which `fp16` cannot hold; pass a larger one, such as
+  `eps = 0.001`.
+
 - On the CPU, `fp16` and `bf16` tensors now work in every tensor op that `f32`
   works in: reductions, unary ops, softmax and log-softmax, matmul, the norm
   layers, convolution and pooling, sampling, and the tape gradients, broadcast
   gradients included. These stopped the program with `data_f64() called on
   non-f64 tensor` or `unsupported dtype` before. Results and gradients keep the
   tensor's dtype, sums are added up at higher precision (a long `fp16` sum does
-  not stall at 2048), and a model with `fp16` or `bf16` weights trains.
+  not stall at 2048), and a model with `fp16` or `bf16` weights trains. Two
+  cases still stop with a mixed-dtype error: the stdlib `cross_entropy` on
+  `fp16` or `bf16` logits (pass `logits.to(f32)`), and some programs under
+  `--source-ad` (leave the flag off).
 
 <!-- --source-ad gradient correctness (2026-12-25): blocks the extractor misread. -->
 - **`--source-ad` no longer returns wrong gradients, with no error, for `grad` and `train` blocks it misread.**
