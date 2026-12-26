@@ -35,6 +35,18 @@ fn float_companion(dtype: DType) -> DType {
     }
 }
 
+/// The dtype `zeros_like` and `ones_like` make from a tensor of `dtype`, as the
+/// runtime does: f64 stays f64, fp16 and bf16 are kept in host memory, and
+/// anything else is f32. A device's fp16 or bf16 template also gets f32; where
+/// the device is not known the dtype is left open.
+fn like_dtype(dtype: DType, device: &Device) -> DType {
+    match (dtype, device) {
+        (DType::Fp16 | DType::Bf16, Device::Cpu) => dtype,
+        (DType::Fp16 | DType::Bf16, Device::Unknown) | (DType::Unknown, _) => DType::Unknown,
+        _ => float_companion(dtype),
+    }
+}
+
 /// The shape a reduction leaves. `dim` is `None` when the call has none and
 /// `Some(None)` when it is not a literal; unknown wherever it cannot be told.
 fn reduced_shape(shape: &Shape, dim: Option<Option<i64>>, keepdim: Option<bool>) -> Shape {
@@ -154,11 +166,10 @@ impl<'a> TypeChecker<'a> {
                 let Some((shape, dtype, device)) = input.as_tensor_parts() else {
                     return Some(self.needs_a_tensor(name, &input, span));
                 };
-                // `zeros_like` and `ones_like` make f32 except of f64.
                 let dtype = if name == "full_like" {
                     *dtype
                 } else {
-                    float_companion(*dtype)
+                    like_dtype(*dtype, &device)
                 };
                 Some(Type::Tensor {
                     shape: shape.clone(),
