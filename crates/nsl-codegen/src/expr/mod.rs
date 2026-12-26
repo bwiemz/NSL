@@ -375,6 +375,7 @@ impl Compiler<'_> {
             .compile_expr_dispatch(builder, state, expr)
             .map_err(|e| e.with_span_if_unset(expr.span))?;
         self.take_tuple_reference(builder, state, expr, value)?;
+        self.take_statement_hold(builder, state, expr, value)?;
         Ok(value)
     }
 
