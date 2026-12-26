@@ -309,7 +309,7 @@ impl TypeChecker<'_> {
                 self.error(
                     format!(
                         "`{}` is {} outside this loop and cannot become {now} in it: \
-                         the enclosing loop uses it again",
+                         an enclosing loop could use it again",
                         self.resolve_name(name),
                         self.describe(&outer),
                     ),

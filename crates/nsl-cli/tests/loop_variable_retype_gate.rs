@@ -52,7 +52,7 @@ fn inside_a_loop_the_reuse_itself_is_refused() {
     let out = nsl(src, &["run"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("cannot become str in it: the enclosing loop uses it again"), "{stderr}");
+    assert!(stderr.contains("cannot become str in it: an enclosing loop could use it again"), "{stderr}");
 }
 
 #[test]
