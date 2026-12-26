@@ -260,6 +260,44 @@ print(cross_entropy(x, zeros([20000])))
     assert_eq!(out, ["20.0"]);
 }
 
+/// The count of valid rows was summed in the targets' dtype, where fp16 makes
+/// 4099 into 4100 and 70000 into inf (a loss of 0), and bf16 makes 1001 into
+/// 1000. PyTorch takes integer targets, so its count is exact.
+#[test]
+fn half_targets_count_every_valid_row() {
+    let program = "\
+from nsl.nn.losses import cross_entropy, fused_kl_ce
+let x = (ones([70000, 1]) @ tensor([[0.0, 2.0]])).to(DT)
+let w = eye(2).to(DT)
+let b = zeros([2]).to(DT)
+for n in [1001, 4099, 70000]:
+    let t = zeros([n]).to(TT)
+    print(cross_entropy(x[0:n], t))
+    print(fused_kl_ce(x[0:n], w, b, x[0:n], w, b, t, 1.0, 1.0))
+";
+    for (dtype, loss) in [("f32", "2.126928"), ("fp16", "2.1269531")] {
+        for targets in ["fp16", "bf16"] {
+            let src = program.replace("DT", dtype).replace("TT", targets);
+            let out = run_nsl(&format!("count_{dtype}_{targets}"), &src);
+            assert_eq!(out, [loss; 6], "{dtype} logits, {targets} targets");
+        }
+    }
+}
+
+/// The lowering `--source-ad` uses for the cross entropy counted the same way.
+#[test]
+fn source_ad_counts_every_valid_row_of_half_targets() {
+    let program = "\
+from nsl.nn.losses import cross_entropy
+let x = ones([70000, 1]) @ tensor([[0.0, 2.0]])
+let t = zeros([70000]).to(fp16)
+let (l, g) = grad(x):
+    cross_entropy(x, t)
+print(l)
+";
+    assert_eq!(run_nsl_with("count_sad", program, &["--source-ad"], &[]), ["2.126928"]);
+}
+
 /// `fused_kl_ce` multiplied its f32 row mask by the logits' dtype. With
 /// `alpha = 1` it is the cross entropy, and with `alpha = 0` and a teacher
 /// equal to the student it is 0.

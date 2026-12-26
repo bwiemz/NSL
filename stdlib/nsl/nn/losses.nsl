@@ -39,10 +39,12 @@ fn cross_entropy(logits: Tensor, targets: Tensor) -> Tensor:
     let nll = neg(gather(log_probs, 1, safe_targets))
     let valid_mask = clamp(targets + 1.0, 0.0, 1.0)
     let wide = half_to_f32(nll)
-    let masked_nll = wide * cast_like(valid_mask, wide)
-    # The count is 1 when no target is valid, so the loss and its gradient are
-    # then 0.
-    let num_valid = clamp(cast_like(sum(valid_mask), wide), 1.0, 1.0e38)
+    let mask = cast_like(valid_mask, wide)
+    let masked_nll = wide * mask
+    # The count has the dtype of the sum, not of the targets: fp16 targets
+    # would round it, or overflow it past 65504 rows. It is 1 when no target
+    # is valid, so the loss and its gradient are then 0.
+    let num_valid = clamp(sum(mask), 1.0, 1.0e38)
     return cast_like(sum(masked_nll) / num_valid, nll)
 
 ## Binary cross-entropy between probabilities `pred` and targets in
@@ -124,6 +126,7 @@ fn fused_kl_ce(x_s: Tensor, W_s: Tensor, bias_s: Tensor, x_t: Tensor, W_t: Tenso
     let valid_mask = clamp(targets + 1.0, 0.0, 1.0)
     # The mean over valid rows, as in `cross_entropy`.
     let wide = half_to_f32(kl_rows)
-    let num_valid = clamp(cast_like(sum(valid_mask), wide), 1.0, 1.0e38)
-    let kl = cast_like(sum(wide * cast_like(valid_mask, wide)) / num_valid, kl_rows)
+    let mask = cast_like(valid_mask, wide)
+    let num_valid = clamp(sum(mask), 1.0, 1.0e38)
+    let kl = cast_like(sum(wide * mask) / num_valid, kl_rows)
     return alpha * ce + (1.0 - alpha) * temperature * temperature * kl

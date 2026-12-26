@@ -3283,14 +3283,9 @@ fn lower_single_op(
             // ELTLS (FBIP-3): nsl_tensor_mul takes a flags byte.
             let flags0_nll = builder.ins().iconst(cl_types::I8, 0);
             let masked_nll = call(compiler, builder, "nsl_tensor_mul", &[wide, mask, flags0_nll])?;
-            let count = call(compiler, builder, "nsl_tensor_sum", &[valid_mask])?;
-            let count_like = call(compiler, builder, "nsl_tensor_cast_like", &[count, wide])?;
-            let num_valid = call(
-                compiler,
-                builder,
-                "nsl_tensor_clamp",
-                &[count_like, one_f, max_f],
-            )?;
+            // Counted in the sum's dtype: fp16 targets would overflow it.
+            let count = call(compiler, builder, "nsl_tensor_sum", &[mask])?;
+            let num_valid = call(compiler, builder, "nsl_tensor_clamp", &[count, one_f, max_f])?;
             let total = call(compiler, builder, "nsl_tensor_sum", &[masked_nll])?;
             // ELTLS (FBIP-3): nsl_tensor_div takes a flags byte.
             let flags0_div = builder.ins().iconst(cl_types::I8, 0);
@@ -3307,7 +3302,6 @@ fn lower_single_op(
                 mask,
                 masked_nll,
                 count,
-                count_like,
                 num_valid,
                 total,
                 mean,
