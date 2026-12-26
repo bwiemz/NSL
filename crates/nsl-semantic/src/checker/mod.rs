@@ -38,6 +38,9 @@ pub struct TypeChecker<'a> {
     pub effect_checker: crate::effects::EffectChecker,
     current_scope: ScopeId,
     current_return_type: Option<Type>,
+    /// The scopes of `grad` block and train step bodies, which record on the
+    /// autodiff tape, with what to call each.
+    tape_scopes: Vec<(ScopeId, &'static str)>,
     /// M51: Tracks callee function names during function body checking
     /// for effect call graph construction.
     current_callees: Vec<String>,
@@ -111,6 +114,7 @@ impl<'a> TypeChecker<'a> {
             effect_checker: crate::effects::EffectChecker::new(),
             current_scope: ScopeId::ROOT,
             current_return_type: None,
+            tape_scopes: Vec::new(),
             current_callees: Vec::new(),
             import_types: HashMap::new(),
             wrga_configs: Vec::new(),
@@ -352,6 +356,23 @@ impl<'a> TypeChecker<'a> {
     }
 
     // ===== Helpers =====
+
+    /// `return`, `break` and `continue` may not jump out of a body the tape
+    /// records: only its end stops the tape, computes the gradient and
+    /// releases what was saved for it.
+    fn refuse_leaving_tape(&mut self, keyword: &str, to_loop: bool, span: nsl_errors::Span) {
+        if let Some(what) = self
+            .scopes
+            .leaves(self.current_scope, &self.tape_scopes, to_loop)
+        {
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "`{keyword}` cannot leave a {what}: the gradient is computed when its body ends"
+                ))
+                .with_label(span, format!("jumps out of the {what}")),
+            );
+        }
+    }
 
     fn check_block(&mut self, block: &Block, kind: ScopeKind) {
         let scope = self.scopes.push_scope(self.current_scope, kind);

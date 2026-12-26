@@ -1,6 +1,6 @@
 //! The control-flow statement lowerings: `if`, `while`, `while let`,
 //! `for` (over ranges and lists, over model arrays, over a DataLoader) and
-//! `match`, with the two helpers that materialize non-owning aliases
+//! `match`, with the two helpers that give non-owning aliases a reference
 //! before a branch or a loop so the ownership sweep sees one owner per
 //! tensor on every path.
 //!
@@ -24,26 +24,33 @@ use crate::types::is_block_filled;
 use cranelift_codegen::ir::Value;
 
 impl Compiler<'_> {
-    pub(crate) fn materialize_non_owning_aliases_before_if(
+    /// Before an `if` or `match`: each borrowed tensor name that a branch
+    /// assigns takes its own reference, so that it owns on every path. A
+    /// reference, not a copy: the name stays the tensor it was bound to, to
+    /// later writes and to the tape.
+    ///
+    /// Only a name a pattern also binds can still be borrowed here; the others
+    /// own from their first binding (see [`crate::branch_bindings`]).
+    pub(crate) fn materialize_non_owning_aliases_before_branch(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        then_block: &nsl_ast::stmt::Block,
-        elif_clauses: &[(nsl_ast::expr::Expr, nsl_ast::stmt::Block)],
-        else_block: &Option<nsl_ast::stmt::Block>,
+        branches: &[&nsl_ast::stmt::Block],
     ) -> Result<(), CodegenError> {
-        let mut assigned_symbols = std::collections::HashSet::new();
-        self.collect_assignment_targets_from_block(then_block, &mut assigned_symbols);
-        for (_, block) in elif_clauses {
-            self.collect_assignment_targets_from_block(block, &mut assigned_symbols);
+        // Dtype method bodies run on scalar slots.
+        if state.flags.in_dtype_method {
+            return Ok(());
         }
-        if let Some(block) = else_block {
+        let mut assigned_symbols = std::collections::HashSet::new();
+        for block in branches {
             self.collect_assignment_targets_from_block(block, &mut assigned_symbols);
         }
 
-        let materialize: Vec<_> = assigned_symbols
+        let mut materialize: Vec<_> = assigned_symbols
             .into_iter()
             .filter(|sym| state.non_owning_symbols.contains(sym))
+            // The caller owns a parameter: a retain here is never released.
+            .filter(|sym| !state.param_symbols.contains(sym))
             .filter_map(|sym| {
                 let is_tensor = state
                     .variable_types
@@ -58,18 +65,18 @@ impl Compiler<'_> {
                 })
             })
             .collect();
+        materialize.sort_by_key(|&(sym, _)| self.resolve_sym(sym));
 
         for (sym, var) in materialize {
             let current_val = builder.use_var(var);
-            let cloned = self.compile_call_by_name(builder, "nsl_tensor_clone", &[current_val])?;
-            builder.def_var(var, cloned);
+            self.compile_call_by_name(builder, "nsl_tensor_retain", &[current_val])?;
             state.non_owning_symbols.remove(&sym);
         }
 
         Ok(())
     }
 
-    /// Loop twin of `materialize_non_owning_aliases_before_if`.
+    /// Loop twin of `materialize_non_owning_aliases_before_branch`.
     ///
     /// `state.non_owning_symbols` is flow-INSENSITIVE, but a loop body is
     /// generated exactly once. So the compile-time state seen at the body's
@@ -191,13 +198,11 @@ impl Compiler<'_> {
         elif_clauses: &[(nsl_ast::expr::Expr, nsl_ast::stmt::Block)],
         else_block: &Option<nsl_ast::stmt::Block>,
     ) -> Result<(), CodegenError> {
-        self.materialize_non_owning_aliases_before_if(
-            builder,
-            state,
-            then_block,
-            elif_clauses,
-            else_block,
-        )?;
+        let branches: Vec<_> = std::iter::once(then_block)
+            .chain(elif_clauses.iter().map(|(_, block)| block))
+            .chain(else_block.as_ref())
+            .collect();
+        self.materialize_non_owning_aliases_before_branch(builder, state, &branches)?;
         let merge_block = builder.create_block();
         state.flags.conditional_depth += 1;
         let cond_val = self.compile_condition(builder, state, condition);
@@ -868,6 +873,8 @@ impl Compiler<'_> {
         subject: &nsl_ast::expr::Expr,
         arms: &[nsl_ast::expr::MatchArm],
     ) -> Result<(), CodegenError> {
+        let branches: Vec<_> = arms.iter().map(|arm| &arm.body).collect();
+        self.materialize_non_owning_aliases_before_branch(builder, state, &branches)?;
         let subject_ty = self.node_type(subject.id).clone();
         let subject_val = self.compile_expr(builder, state, subject)?;
         // A subject made for this statement (`match x * 2.0:`) lives until

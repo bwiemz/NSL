@@ -105,6 +105,8 @@ pub enum TapeOp {
     RMSNorm { input: i64, weight: i64, out: i64, saved_input: i64, saved_rms: i64, saved_weight: i64 },
     Dropout { a: i64, out: i64, saved_mask: i64, scale: f64 },
     Conv2d { input: i64, weight: i64, bias: i64, out: i64, saved_input: i64, saved_weight: i64, stride_h: usize, stride_w: usize, pad_h: usize, pad_w: usize },
+    /// Element `i` of `out`, row-major, is `a`'s element `saved_argmax[i]`: max
+    /// pooling, and the values of `topk`.
     MaxPool2d { a: i64, out: i64, saved_argmax: Vec<usize>, input_shape: TapeShape },
     RotateHalf { a: i64, out: i64 },
     /// `out = cumsum(a, dim)`, `dim` non-negative. Backward: the running sum
@@ -707,6 +709,23 @@ pub fn maybe_record(mut op: TapeOp) {
     });
 }
 
+/// [`nsl_tape_start`] for a compiled `grad` block or train step. There is one
+/// tape, and starting it discards what is on it: a block that starts while
+/// another records (also under `@no_grad`) would leave the outer one with
+/// zero gradients, so it is refused.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_tape_begin(param_list: i64) {
+    if TAPE.with(|t| t.borrow().recording) {
+        crate::nsl_log!(ERROR, "tape-ad",
+            "nsl: a `grad` block or train step started inside another one (through a function \
+             call). The inner one would discard what the outer one recorded, leaving the outer \
+             gradient zero. Compute the inner gradient before the outer block and pass it in."
+        );
+        std::process::abort();
+    }
+    nsl_tape_start(param_list);
+}
+
 /// Start recording operations on the tape.
 /// `param_list` is an i64 pointer to an NslList of tensor pointers that are parameters.
 #[unsafe(no_mangle)]
@@ -766,100 +785,107 @@ pub extern "C" fn nsl_tape_start(param_list: i64) {
     });
 }
 
-/// Call `f` on every tensor reference `op` holds: the values its backward
-/// reads, each kept alive by a refcount the op owns. The one list both
-/// [`release_tape_op_refs`] (which drops them) and [`record_index_write`]
-/// (which refuses to overwrite one) read. A field the backward has already
-/// consumed is 0.
+/// Every tensor reference `op` holds: the values its backward reads, each
+/// kept alive by a refcount the op owns. The one list [`release_tape_op_refs`]
+/// (which drops them), [`record_index_write`] (which refuses to overwrite
+/// one) and [`keep_saved_values`] (which replaces them) read. A field the
+/// backward has already consumed is 0.
+macro_rules! saved_refs {
+    ($op:expr, $f:ident) => {
+        match $op {
+            TapeOp::Mul { saved_a, saved_b, .. }
+            | TapeOp::Div { saved_a, saved_b, .. }
+            | TapeOp::MatMul { saved_a, saved_b, .. }
+            | TapeOp::Fp8MatMul { saved_a, saved_b, .. } => {
+                $f(saved_a);
+                $f(saved_b);
+            }
+            TapeOp::Exp { saved_out, .. }
+            | TapeOp::Sqrt { saved_out, .. }
+            | TapeOp::Sigmoid { saved_out, .. }
+            | TapeOp::Tanh { saved_out, .. }
+            | TapeOp::Softmax { saved_out, .. }
+            | TapeOp::LogSoftmax { saved_out, .. } => {
+                $f(saved_out);
+            }
+            TapeOp::Log { saved_a, .. }
+            | TapeOp::Abs { saved_a, .. }
+            | TapeOp::Clamp { saved_a, .. }
+            | TapeOp::ReLU { saved_a, .. }
+            | TapeOp::GELU { saved_a, .. }
+            | TapeOp::SiLU { saved_a, .. }
+            | TapeOp::Sin { saved_a, .. }
+            | TapeOp::Cos { saved_a, .. } => {
+                $f(saved_a);
+            }
+            TapeOp::Gather { indices_ptr, .. } => {
+                $f(indices_ptr);
+            }
+            TapeOp::EmbeddingLookup { saved_weight, saved_indices, .. } => {
+                $f(saved_weight);
+                $f(saved_indices);
+            }
+            TapeOp::LayerNorm { saved_input, saved_mean, saved_inv_std, saved_weight, .. } => {
+                $f(saved_input);
+                $f(saved_mean);
+                $f(saved_inv_std);
+                $f(saved_weight);
+            }
+            TapeOp::RMSNorm { saved_input, saved_rms, saved_weight, .. } => {
+                $f(saved_input);
+                $f(saved_rms);
+                $f(saved_weight);
+            }
+            TapeOp::Dropout { saved_mask, .. } => {
+                $f(saved_mask);
+            }
+            TapeOp::Conv2d { saved_input, saved_weight, .. } => {
+                $f(saved_input);
+                $f(saved_weight);
+            }
+            TapeOp::Where { saved_cond, .. } => {
+                $f(saved_cond);
+            }
+            TapeOp::Partials { da, db, .. } => {
+                $f(da);
+                $f(db);
+            }
+            TapeOp::FlashAttention { saved_q, saved_k, saved_v, out, logsumexp, .. } => {
+                $f(saved_q);
+                $f(saved_k);
+                $f(saved_v);
+                $f(out);
+                $f(logsumexp);
+            }
+            // Identity-only fields (tape ids after assign_ids): nothing saved.
+            TapeOp::Add { .. }
+            | TapeOp::Sub { .. }
+            | TapeOp::Neg { .. }
+            | TapeOp::Cast { .. }
+            | TapeOp::MulScalar { .. }
+            | TapeOp::AddScalar { .. }
+            | TapeOp::Transpose { .. }
+            | TapeOp::SumReduce { .. }
+            | TapeOp::MeanReduce { .. }
+            | TapeOp::ReduceMax { .. }
+            | TapeOp::Slice { .. }
+            | TapeOp::Reshape { .. }
+            | TapeOp::Cat { .. }
+            | TapeOp::MaxPool2d { .. }
+            | TapeOp::RotateHalf { .. }
+            | TapeOp::Cumsum { .. }
+            | TapeOp::BiasAdd { .. }
+            | TapeOp::Unsqueeze { .. }
+            | TapeOp::Expand { .. }
+            | TapeOp::Stack { .. }
+            | TapeOp::IndexWrite { .. } => {}
+        }
+    };
+}
+
 fn for_each_saved_ref(op: &TapeOp, mut f: impl FnMut(i64)) {
-    match op {
-        TapeOp::Mul { saved_a, saved_b, .. }
-        | TapeOp::Div { saved_a, saved_b, .. }
-        | TapeOp::MatMul { saved_a, saved_b, .. }
-        | TapeOp::Fp8MatMul { saved_a, saved_b, .. } => {
-            f(*saved_a);
-            f(*saved_b);
-        }
-        TapeOp::Exp { saved_out, .. }
-        | TapeOp::Sqrt { saved_out, .. }
-        | TapeOp::Sigmoid { saved_out, .. }
-        | TapeOp::Tanh { saved_out, .. }
-        | TapeOp::Softmax { saved_out, .. }
-        | TapeOp::LogSoftmax { saved_out, .. } => {
-            f(*saved_out);
-        }
-        TapeOp::Log { saved_a, .. }
-        | TapeOp::Abs { saved_a, .. }
-        | TapeOp::Clamp { saved_a, .. }
-        | TapeOp::ReLU { saved_a, .. }
-        | TapeOp::GELU { saved_a, .. }
-        | TapeOp::SiLU { saved_a, .. }
-        | TapeOp::Sin { saved_a, .. }
-        | TapeOp::Cos { saved_a, .. } => {
-            f(*saved_a);
-        }
-        TapeOp::Gather { indices_ptr, .. } => {
-            f(*indices_ptr);
-        }
-        TapeOp::EmbeddingLookup { saved_weight, saved_indices, .. } => {
-            f(*saved_weight);
-            f(*saved_indices);
-        }
-        TapeOp::LayerNorm { saved_input, saved_mean, saved_inv_std, saved_weight, .. } => {
-            f(*saved_input);
-            f(*saved_mean);
-            f(*saved_inv_std);
-            f(*saved_weight);
-        }
-        TapeOp::RMSNorm { saved_input, saved_rms, saved_weight, .. } => {
-            f(*saved_input);
-            f(*saved_rms);
-            f(*saved_weight);
-        }
-        TapeOp::Dropout { saved_mask, .. } => {
-            f(*saved_mask);
-        }
-        TapeOp::Conv2d { saved_input, saved_weight, .. } => {
-            f(*saved_input);
-            f(*saved_weight);
-        }
-        TapeOp::Where { saved_cond, .. } => {
-            f(*saved_cond);
-        }
-        TapeOp::Partials { da, db, .. } => {
-            f(*da);
-            f(*db);
-        }
-        TapeOp::FlashAttention { saved_q, saved_k, saved_v, out, logsumexp, .. } => {
-            f(*saved_q);
-            f(*saved_k);
-            f(*saved_v);
-            f(*out);
-            f(*logsumexp);
-        }
-        // Identity-only fields (tape ids after assign_ids): nothing saved.
-        TapeOp::Add { .. }
-        | TapeOp::Sub { .. }
-        | TapeOp::Neg { .. }
-        | TapeOp::Cast { .. }
-        | TapeOp::MulScalar { .. }
-        | TapeOp::AddScalar { .. }
-        | TapeOp::Transpose { .. }
-        | TapeOp::SumReduce { .. }
-        | TapeOp::MeanReduce { .. }
-        | TapeOp::ReduceMax { .. }
-        | TapeOp::Slice { .. }
-        | TapeOp::Reshape { .. }
-        | TapeOp::Cat { .. }
-        | TapeOp::MaxPool2d { .. }
-        | TapeOp::RotateHalf { .. }
-        | TapeOp::Cumsum { .. }
-        | TapeOp::BiasAdd { .. }
-        | TapeOp::Unsqueeze { .. }
-        | TapeOp::Expand { .. }
-        | TapeOp::Stack { .. }
-        | TapeOp::IndexWrite { .. } => {}
-    }
+    let mut visit = |p: &i64| f(*p);
+    saved_refs!(op, visit)
 }
 
 /// Release saved tensor refcounts held by tape ops.
@@ -895,7 +921,11 @@ pub(crate) fn release_tape_op_refs(ops: &[TapeOp]) {
 /// storage keep the old id; using one later is refused by
 /// [`Tape::refuse_stale_alias`].
 pub(crate) fn record_index_write(target_ptr: i64, region: &[(usize, usize)], keep: f64) {
-    if !is_recording() {
+    // A write under `@no_grad` is not recorded, but the one over a saved
+    // tensor is refused there too: the backward would read the new values.
+    let (recording, paused) =
+        TAPE.with(|t| (t.borrow().recording, t.borrow().pause_depth > 0));
+    if !recording {
         return;
     }
     let owner = storage_owner(target_ptr);
@@ -906,8 +936,8 @@ pub(crate) fn record_index_write(target_ptr: i64, region: &[(usize, usize)], kee
             for_each_saved_ref(op, |p| hit |= p != 0 && storage_owner(p) == owner);
             if hit {
                 crate::nsl_log!(ERROR, "tape-ad",
-                    "nsl: an in-place write (`y[i, j] = v`) inside a grad/train block overwrites a \
-                     tensor that an earlier `{}` saved for the backward pass; the gradient would be \
+                    "nsl: an in-place write (`y[i, j] = v`, `copy_data`) inside a grad/train block \
+                     overwrites a tensor that an earlier `{}` saved for the backward pass; the gradient would be \
                      computed from the overwritten values. Write into a copy instead \
                      (`let y = x.clone()`).",
                     op.variant_name()
@@ -919,7 +949,7 @@ pub(crate) fn record_index_write(target_ptr: i64, region: &[(usize, usize)], kee
         // a `+=`/`-=` of a scalar passes every gradient through unchanged:
         // neither needs a new version.
         let seen = NslTensor::from_ptr_ref(target_ptr).tape_id != 0;
-        if !seen || keep == 1.0 {
+        if paused || !seen || keep == 1.0 {
             return;
         }
         let a = tape.get_or_assign_id(target_ptr);
@@ -938,6 +968,86 @@ pub(crate) fn record_index_write(target_ptr: i64, region: &[(usize, usize)], kee
         }
         tape.ops.push(op);
     });
+}
+
+/// Before a whole tensor is copied over the storage `owner`: give each op that
+/// saved a value in it a copy of that value, so that its backward still reads
+/// what the forward did. PyTorch refuses such a write only where the backward
+/// reads the value, and the tape saves more than that (both factors of a
+/// product, one of which may want no gradient), so refusing here would stop
+/// correct programs, such as an average of the weights updated in the step.
+/// (`FlashAttention`'s `out` is also how its gradient is found: that op is
+/// left alone, and the write refused.)
+fn keep_saved_values(owner: i64) {
+    let in_storage = |p: i64| p != 0 && storage_owner(p) == owner;
+    // One copy per saved handle; not made under the borrow of the tape.
+    let mut copies = HashMap::new();
+    TAPE.with(|t| {
+        for op in &t.borrow().ops {
+            if !matches!(op, TapeOp::FlashAttention { .. }) {
+                for_each_saved_ref(op, |p| {
+                    if in_storage(p) {
+                        *copies.entry(p).or_insert(0usize) += 1;
+                    }
+                });
+            }
+        }
+    });
+    if copies.is_empty() {
+        return;
+    }
+    // (the copy, whether its first reference is taken)
+    let mut copies: HashMap<i64, (i64, bool)> = copies
+        .into_keys()
+        .map(|p| (p, (crate::tensor::nsl_tensor_clone(p), false)))
+        .collect();
+    let mut released = Vec::new();
+    TAPE.with(|t| {
+        for op in &mut t.borrow_mut().ops {
+            if matches!(op, TapeOp::FlashAttention { .. }) {
+                continue;
+            }
+            let mut replace = |saved: &mut i64| {
+                if let Some((copy, held)) = copies.get_mut(saved) {
+                    if *held {
+                        crate::tensor::nsl_tensor_retain(*copy);
+                    }
+                    *held = true;
+                    released.push(*saved);
+                    *saved = *copy;
+                }
+            };
+            saved_refs!(op, replace);
+        }
+    });
+    for p in released {
+        tensor_free(p);
+    }
+}
+
+/// `copy_data(dst, src)`, about to overwrite every element of `dst`: a write
+/// as [`record_index_write`] records one, after which `dst` stands for `src`
+/// in its own shape. A value an earlier op saved is kept aside
+/// ([`keep_saved_values`]). A no-op while the tape is not recording.
+pub(crate) fn record_copy(dst_ptr: i64, src_ptr: i64) {
+    if !TAPE.with(|t| t.borrow().recording) {
+        return;
+    }
+    keep_saved_values(storage_owner(dst_ptr));
+    let shape = |ptr: i64| {
+        let t = NslTensor::from_ptr_ref(ptr);
+        (0..t.ndim as usize).map(|d| unsafe { *t.shape.add(d) })
+    };
+    let region: Vec<(usize, usize)> = shape(dst_ptr).map(|len| (0, len as usize)).collect();
+    record_index_write(dst_ptr, &region, 0.0);
+    // A source the tape has not seen has no gradient to receive.
+    if NslTensor::from_ptr_ref(src_ptr).tape_id != 0 {
+        maybe_record(TapeOp::Reshape {
+            a: src_ptr,
+            out: dst_ptr,
+            input_shape: shape(src_ptr).collect(),
+        });
+    }
 }
 
 /// Stop recording and clean up saved tensor refcounts.

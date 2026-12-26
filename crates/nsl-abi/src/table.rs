@@ -690,6 +690,9 @@ macro_rules! for_each_runtime_fn {
             [training] nsl_tensor_full(i64, f64) -> i64 = tensor::creation::nsl_tensor_full;
             [training] nsl_tensor_arange(f64, f64, f64) -> i64 = tensor::creation::nsl_tensor_arange;
             // Autodiff tape management
+            // What a grad block or train step of a compiled program starts
+            // with: `nsl_tape_start`, refused while a tape is recording.
+            [training] nsl_tape_begin(i64) -> () = autodiff::nsl_tape_begin;
             [training] nsl_tape_start(i64) -> () = autodiff::nsl_tape_start;
             [training] nsl_tape_stop() -> () = autodiff::nsl_tape_stop;
             [training] nsl_tape_backward(i64, i64) -> i64 = autodiff::backward::nsl_tape_backward;
@@ -725,6 +728,8 @@ macro_rules! for_each_runtime_fn {
             // A parameter the step reads under another name under --source-ad:
             // its slot (tensor_ptr, param_list), and the refusal where no
             // gradient can be added for it.
+            [training] nsl_train_optim_params(i64) -> i64 = tensor::nsl_train_optim_params;
+            [training] nsl_train_optim_params_free(i64, i64) -> () = tensor::nsl_train_optim_params_free;
             [training] nsl_train_param_slot(i64, i64) -> i64 = tensor::nsl_train_param_slot;
             [training] nsl_train_param_alias_guard(i64, i64) -> () = tensor::nsl_train_param_alias_guard;
             // Checkpoint I/O (M14)
@@ -1407,11 +1412,12 @@ mod tests {
     fn table_is_the_recorded_size() {
         // The count is pinned so a row dropped by a bad merge is noticed; move
         // it with a row that is deliberately added or removed.
-        // 647: 625 before the array operations (608, the retain-if-sole row, the
+        // 650: 625 before the array operations (608, the retain-if-sole row, the
         // two closure reference rows, the two optimizer step rows, nine format
         // and dataloader rows and three tuple rows), the seventeen array
-        // operation rows, the three aliased-parameter rows and the two rows
-        // for lists that hold their tensors.
-        assert_eq!(RUNTIME_ABI.len(), 647);
+        // operation rows, the three aliased-parameter rows, the two rows for
+        // lists that hold their tensors, nsl_tape_begin and the two optimizer
+        // parameter list rows.
+        assert_eq!(RUNTIME_ABI.len(), 650);
     }
 }

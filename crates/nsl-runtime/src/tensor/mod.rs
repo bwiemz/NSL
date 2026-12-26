@@ -1825,6 +1825,10 @@ pub extern "C" fn nsl_tensor_copy_data(dst_ptr: i64, src_ptr: i64) {
         return;
     }
     let byte_count = (dst.len as usize) * dst.element_size();
+    // Before the bytes change, as for an element write.
+    crate::autodiff::record_copy(dst_ptr, src_ptr);
+    let dst = NslTensor::from_ptr_ref(dst_ptr);
+    let src = NslTensor::from_ptr_ref(src_ptr);
     evict_bf16_cast_image(dst);
     // Handle device memory: use appropriate copy method
     #[cfg(feature = "cuda")]
@@ -4978,6 +4982,56 @@ pub extern "C" fn nsl_train_fold_tied_grads(param_list_ptr: i64, accum_list_ptr:
             nsl_tensor_mul_scalar_inplace(part, 0.0);
         }
     }
+}
+
+/// The parameter list the optimizer steps: `param_list` itself, unless one
+/// tensor is in it twice (`m.head = m.embed`).
+///
+/// A tensor gets its whole gradient in its first slot, so stepping a later
+/// slot too would apply weight decay (and the momentum fed by it) once per
+/// name. In the returned list a later slot holds a zero tensor instead, which
+/// a zero gradient and zero state leave at zero. It has storage of its own:
+/// the native optimizer kernels decline operands that overlap, so a view of
+/// the slot's state would send every step through temporaries. Free with
+/// [`nsl_train_optim_params_free`].
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_train_optim_params(param_list_ptr: i64) -> i64 {
+    let params = crate::list::NslList::from_ptr(param_list_ptr);
+    let len = params.len.max(0) as usize;
+    let at = |list: &crate::list::NslList, i: usize| unsafe { *list.data.add(i) };
+    let mut seen = std::collections::HashSet::with_capacity(len);
+    let repeats: Vec<bool> = (0..len).map(|i| !seen.insert(at(params, i))).collect();
+    if !repeats.contains(&true) {
+        return param_list_ptr;
+    }
+    let out = crate::list::nsl_list_new();
+    for (slot, &repeat) in repeats.iter().enumerate() {
+        let param = at(crate::list::NslList::from_ptr(param_list_ptr), slot);
+        let entry = if repeat {
+            nsl_tensor_zeros_like(param)
+        } else {
+            param
+        };
+        crate::list::nsl_list_push(out, entry);
+    }
+    out
+}
+
+/// Release what [`nsl_train_optim_params`] made.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_train_optim_params_free(optim_list_ptr: i64, param_list_ptr: i64) {
+    if optim_list_ptr == param_list_ptr {
+        return;
+    }
+    let optim = crate::list::NslList::from_ptr(optim_list_ptr);
+    let params = crate::list::NslList::from_ptr(param_list_ptr);
+    for slot in 0..optim.len.max(0) as usize {
+        let entry = unsafe { *optim.data.add(slot) };
+        if entry != unsafe { *params.data.add(slot) } {
+            nsl_tensor_free(entry);
+        }
+    }
+    crate::list::nsl_list_free(optim_list_ptr);
 }
 
 /// The first `param_list` slot holding `tensor_ptr`, or -1. A step input that

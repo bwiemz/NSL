@@ -126,17 +126,26 @@ impl Compiler<'_> {
         target_sym: nsl_ast::Symbol,
         value: Option<&nsl_ast::expr::Expr>,
     ) {
-        let Some(expr) = value else {
+        // An owning name was given a reference of its own for a borrow.
+        if value.is_some_and(|expr| {
+            self.binding_borrows(state, expr)
+                && !self.owning_name_takes_reference(state, target_sym, expr)
+        }) {
+            state.non_owning_symbols.insert(target_sym);
+        } else {
             state.non_owning_symbols.remove(&target_sym);
-            return;
-        };
+        }
+    }
 
+    /// Whether `expr` hands out a tensor somebody else owns, with no reference
+    /// for the name bound to it.
+    pub(crate) fn binding_borrows(&self, state: &FuncState, expr: &nsl_ast::expr::Expr) -> bool {
         if let ExprKind::Ident(source_sym) = &expr.kind
             && (state.param_symbols.contains(source_sym)
-                || state.non_owning_symbols.contains(source_sym))
+                || state.non_owning_symbols.contains(source_sym)
+                || state.borrowed_batch_symbols.contains(source_sym))
         {
-            state.non_owning_symbols.insert(target_sym);
-            return;
+            return true;
         }
 
         // A non-Dict subscript hands out a BORROWED element: `compile_subscript`
@@ -156,34 +165,22 @@ impl Compiler<'_> {
             // So does a tensor read out of a tuple, which takes a
             // reference.
             if !is_dict && !self.reads_tuple_tensor(expr) {
-                state.non_owning_symbols.insert(target_sym);
-                return;
+                return true;
             }
         }
 
         // A name that took its own reference to a field's tensor owns it.
         if self.field_read_takes_reference(expr) {
-            state.non_owning_symbols.remove(&target_sym);
-            return;
+            return false;
         }
 
         // A bare member access on a model instance hands out the model's own
         // field handle (no retain) — e.g. `let alias = m.w`. The binding is a
         // borrow: freeing it would free the weight itself. Marking it
         // non-owning makes the step-end cleanup skip it, makes ELTLS rebind
-        // skip the old-value free, and makes assignment-inside-if materialize
-        // a clone first (the established clone-on-mutate discipline).
-        if let ExprKind::MemberAccess { object, .. } = &expr.kind
-            && matches!(
-                self.node_type(object.id),
-                nsl_semantic::types::Type::Model { .. }
-            )
-        {
-            state.non_owning_symbols.insert(target_sym);
-            return;
-        }
-
-        state.non_owning_symbols.remove(&target_sym);
+        // skip the old-value free, and leaves the weight its one holder.
+        matches!(&expr.kind, ExprKind::MemberAccess { object, .. }
+            if matches!(self.node_type(object.id), nsl_semantic::types::Type::Model { .. }))
     }
 
     /// Whether a name bound to `expr`, a read of a tensor field, takes its own

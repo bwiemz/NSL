@@ -49,6 +49,7 @@
 // ===========================================================================
 
 // --- Core compilation pipeline -------------------------------------------
+mod branch_bindings;
 pub mod builtins;
 pub(crate) mod c_export_table;
 pub mod c_header;
@@ -1398,6 +1399,83 @@ pub struct ImportedFunctions {
     /// decorated or not, so escape analysis never takes a call to one of
     /// them for the builtin of the same name.
     pub declared_names: std::collections::HashSet<String>,
+    /// Where each `@no_grad` method of an imported model is declared. (A
+    /// decorated free function is not in `by_name`, so it is never inlined.)
+    pub no_grad_methods: std::collections::HashSet<nsl_ast::Span>,
+    /// Each imported model's [`container_fields`].
+    pub container_fields: std::collections::HashMap<String, ContainerFields>,
+}
+
+/// A model's `list`, `dict` and tuple fields, each with the type names its
+/// elements are declared with.
+pub type ContainerFields = Vec<(String, Vec<String>)>;
+
+/// The fields of `model` that could hold parameters inside a container, where
+/// training and saving do not look. A field that starts out empty (`= []`) or
+/// is named `_like_this` is taken for state and left out.
+pub fn container_fields(
+    model: &nsl_ast::decl::ModelDef,
+    resolve: &dyn Fn(nsl_ast::Symbol) -> String,
+) -> ContainerFields {
+    use nsl_ast::expr::ExprKind;
+    let mut out = Vec::new();
+    for member in &model.members {
+        let nsl_ast::decl::ModelMember::LayerDecl { name, type_ann, init, .. } = member else {
+            continue;
+        };
+        let empty = init.as_ref().is_some_and(|e| match &e.kind {
+            ExprKind::ListLiteral(items) => items.is_empty(),
+            ExprKind::DictLiteral(entries) => entries.is_empty(),
+            _ => false,
+        });
+        let field = resolve(*name);
+        let mut elements = Vec::new();
+        element_type_names(type_ann, false, resolve, &mut elements);
+        if !empty && !field.starts_with('_') && !elements.is_empty() {
+            out.push((field, elements));
+        }
+    }
+    out
+}
+
+fn element_type_names(
+    ty: &nsl_ast::types::TypeExpr,
+    inside: bool,
+    resolve: &dyn Fn(nsl_ast::Symbol) -> String,
+    out: &mut Vec<String>,
+) {
+    use nsl_ast::types::TypeExprKind as T;
+    match &ty.kind {
+        T::Tensor { .. } | T::Param { .. } if inside => out.push("Tensor".to_string()),
+        T::Named(name) if inside => out.push(resolve(*name)),
+        T::FixedArray { element_type, .. } if inside => {
+            element_type_names(element_type, true, resolve, out);
+        }
+        T::Tuple(items) => {
+            for item in items {
+                element_type_names(item, true, resolve, out);
+            }
+        }
+        T::Generic { name, args } => {
+            let name = resolve(*name);
+            let inside = match name.as_str() {
+                "list" | "List" | "dict" | "Dict" => true,
+                "Optional" => inside,
+                // A generic model or struct, itself an element.
+                _ => {
+                    if inside {
+                        out.push(name);
+                    }
+                    inside
+                }
+            };
+            for arg in args {
+                element_type_names(arg, inside, resolve, out);
+            }
+        }
+        T::Borrow(inner) => element_type_names(inner, inside, resolve, out),
+        _ => {}
+    }
 }
 
 /// An imported free function: its body and the module that declares it.

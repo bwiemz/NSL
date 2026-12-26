@@ -63,7 +63,8 @@ impl Compiler<'_> {
             mode_table_base,
             muon_route_list,
             num_params_val,
-            param_list,
+            // What this phase steps and syncs.
+            optim_params: param_list,
             state_list_1,
             state_list_2,
             source_ad_hook,

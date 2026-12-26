@@ -152,6 +152,7 @@ impl<'a> TypeChecker<'a> {
                     let prev = self.current_scope;
                     self.current_scope = scope;
                     self.declare_symbol(*param, batch_type, body.span, false, true);
+                    self.tape_scopes.push((scope, "train step"));
                     for s in &body.stmts {
                         self.check_stmt(s);
                     }
@@ -608,6 +609,9 @@ impl<'a> TypeChecker<'a> {
                     let prev = self.current_scope;
                     self.current_scope = scope;
                     self.declare_symbol(*param, batch_type, body.span, false, true);
+                    if matches!(section, TrainSection::Step { .. }) {
+                        self.tape_scopes.push((scope, "train step"));
+                    }
                     for s in &body.stmts {
                         self.check_stmt(s);
                     }

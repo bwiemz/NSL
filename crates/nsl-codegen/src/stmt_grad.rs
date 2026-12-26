@@ -26,6 +26,19 @@ use crate::error::CodegenError;
 use crate::ownership_expr::Ownership;
 
 use cranelift_codegen::ir::Value;
+/// A `grad` block or train step written inside another that records on the
+/// tape. Reached through a call instead, `nsl_tape_begin` refuses it.
+pub(crate) fn refuse_nested_tape(state: &FuncState) -> Result<(), CodegenError> {
+    if state.flags.in_tape_region {
+        return Err(CodegenError::new(
+            "a `grad` block or train step cannot run inside another one: the inner one would \
+             discard what the outer one recorded, leaving the outer gradient zero. Compute the \
+             inner gradient before the outer block and use it there",
+        ));
+    }
+    Ok(())
+}
+
 impl Compiler<'_> {
     /// Emit the tape-based AD backward pass: tape_start, compile forward,
     /// find loss, tape_backward, tape_stop. Returns `(grads_list, loss_val)`.
@@ -36,10 +49,11 @@ impl Compiler<'_> {
         step_body: &nsl_ast::stmt::Block,
         param_list: Value,
     ) -> Result<(Value, Value), CodegenError> {
+        refuse_nested_tape(state)?;
         // Set training mode = true, then start tape recording
         let true_val = builder.ins().iconst(cl_types::I8, 1);
         self.compile_call_by_name(builder, "nsl_set_training_mode", &[true_val])?;
-        self.compile_call_by_name(builder, "nsl_tape_start", &[param_list])?;
+        self.compile_call_by_name(builder, "nsl_tape_begin", &[param_list])?;
 
         // Compile step body stmts
         state.flags.in_tape_region = true;
@@ -76,6 +90,23 @@ impl Compiler<'_> {
         Ok((grads_list, loss_val))
     }
 
+    /// Whether this block is differentiated at compile time. Not one whose
+    /// body rebinds the name of the target: source AD takes a name for its
+    /// latest value, and the gradient is that of the value on entry.
+    pub(crate) fn grad_uses_source_ad(&self, grad: &nsl_ast::block::GradBlock) -> bool {
+        let mut target = &grad.targets;
+        while let ExprKind::Paren(inner)
+        | ExprKind::MemberAccess { object: inner, .. }
+        | ExprKind::Subscript { object: inner, .. } = &target.kind
+        {
+            target = inner;
+        }
+        let mut rebound = std::collections::HashSet::new();
+        self.collect_assignment_targets_from_block(&grad.body, &mut rebound);
+        self.features.source_ad_enabled
+            && !matches!(target.kind, ExprKind::Ident(name) if rebound.contains(&name))
+    }
+
     pub(crate) fn compile_grad_block(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -83,9 +114,21 @@ impl Compiler<'_> {
         grad: &nsl_ast::block::GradBlock,
     ) -> Result<(), CodegenError> {
         // 1. Compile targets expression to get param tensor ptr
-        let targets_val = self.compile_expr(builder, state, &grad.targets)?;
+        let targets_val = match self.compile_dict_entry(builder, state, &grad.targets)? {
+            Some(stored) => stored,
+            None => self.compile_expr(builder, state, &grad.targets)?,
+        };
+        // The block's own reference: the body may rebind the name the target
+        // came from, or free the temporary it is, before the backward pass
+        // is done with it.
+        let ty = self.node_type(grad.targets.id);
+        let held = builder.func.dfg.value_type(targets_val) == cl_types::I64
+            && (ty.is_tensor() || ty.is_indeterminate());
+        if held {
+            self.compile_call_by_name(builder, "nsl_tensor_retain", &[targets_val])?;
+        }
 
-        let (loss_tensor, grad_tensor) = if self.features.source_ad_enabled {
+        let (loss_tensor, grad_tensor) = if self.grad_uses_source_ad(grad) {
             match self.compile_source_ad_grad_block(builder, state, grad, targets_val)? {
                 Some(source_ad) => source_ad,
                 None => self.compile_tape_grad_block(builder, state, grad, targets_val)?,
@@ -93,6 +136,9 @@ impl Compiler<'_> {
         } else {
             self.compile_tape_grad_block(builder, state, grad, targets_val)?
         };
+        if held {
+            self.compile_call_by_name(builder, "nsl_tensor_free", &[targets_val])?;
+        }
 
         // 8. Bind the outputs. Both arms hand back the loss and the gradient
         //    with a reference of their own: the name releases it when it is
@@ -142,6 +188,7 @@ impl Compiler<'_> {
                     self.compile_options.checkpoint.policies.clone()
                 });
         extractor.set_model_method_bodies(self.models.model_method_bodies.clone());
+        extractor.set_no_grad_defs(self.registry.no_grad_defs.clone());
         // Free functions the block may call: inlined, so a loss written as a
         // function is differentiated here rather than sent to the tape.
         extractor.set_user_fn_bodies(
@@ -471,7 +518,8 @@ impl Compiler<'_> {
         self.compile_call_by_name(builder, "nsl_list_push", &[param_list, targets_val])?;
 
         // 3. Start tape recording
-        self.compile_call_by_name(builder, "nsl_tape_start", &[param_list])?;
+        refuse_nested_tape(state)?;
+        self.compile_call_by_name(builder, "nsl_tape_begin", &[param_list])?;
 
         // 4. Compile body — all tensor ops auto-record on the global tape.
         //    The last expression is the loss (a scalar tensor).
