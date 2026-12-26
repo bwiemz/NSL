@@ -512,7 +512,7 @@ fn builtin_effect(name: &str) -> Option<BuiltinEffect> {
 }
 
 /// Every name a pattern inside `body` binds.
-fn bound_names(body: &Block) -> HashSet<Symbol> {
+pub(crate) fn bound_names(body: &Block) -> HashSet<Symbol> {
     struct Bound(HashSet<Symbol>);
     impl Visitor for Bound {
         fn visit_pattern(&mut self, pattern: &Pattern) {

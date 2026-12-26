@@ -2814,6 +2814,8 @@ pub struct WengertExtractor<'a> {
     self_context: Option<String>,
     /// Model method bodies: model_type_name -> method_name -> FnDef
     model_method_bodies: HashMap<String, HashMap<String, nsl_ast::decl::FnDef>>,
+    /// The `@no_grad` methods (see [`Self::set_no_grad_defs`]).
+    no_grad_defs: HashSet<nsl_ast::Span>,
     /// Model field type info: model_type -> field_name -> type_string
     model_field_types: HashMap<String, HashMap<String, String>>,
     /// CFTP v10 (item 5): model field rank info: `model_type -> field_name -> rank`.
@@ -3551,6 +3553,7 @@ impl<'a> WengertExtractor<'a> {
             param_symbols: HashSet::new(),
             self_context: None,
             model_method_bodies: HashMap::new(),
+            no_grad_defs: HashSet::new(),
             model_field_types: HashMap::new(),
             model_field_ranks: HashMap::new(),
             model_field_dims: HashMap::new(),
@@ -4653,6 +4656,11 @@ impl<'a> WengertExtractor<'a> {
             .and_then(|tm| tm.get(&expr.id))
             .and_then(|ty| ty.as_tensor_parts())
             .is_some_and(|(_, dtype, _)| matches!(dtype, nsl_semantic::types::DType::F64))
+    }
+
+    /// The `@no_grad` methods (by definition), which are not inlined.
+    pub fn set_no_grad_defs(&mut self, defs: HashSet<nsl_ast::Span>) {
+        self.no_grad_defs = defs;
     }
 
     pub fn set_model_method_bodies(
@@ -7875,6 +7883,17 @@ impl<'a> WengertExtractor<'a> {
         extracted_args: Vec<(nsl_ast::Symbol, String, VarId)>,
         model_type: Option<&str>,
     ) -> Option<VarId> {
+        // The result of a `@no_grad` method is a constant, which the graph
+        // has no way to say: the block is left to the tape, which stops
+        // recording inside the method. (The frozen teacher of a distill
+        // block is a constant already.)
+        if self.frozen_inline_depth == 0 && self.no_grad_defs.contains(&fn_def.span) {
+            nsl_log::nsl_log!(WARN, "source-ad",
+                "[source-ad] warning: a `@no_grad` method cannot be inlined; this block falls \
+                 back to tape-based AD."
+            );
+            return None;
+        }
         // A call written in the method resolves in the module that declares
         // the model; names in it are resolved as the method's own.
         let module = model_type.and_then(|ty| self.imported_fns.model_modules.get(ty)).cloned();

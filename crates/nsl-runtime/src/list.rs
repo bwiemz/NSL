@@ -175,6 +175,38 @@ pub extern "C" fn nsl_list_free(list_ptr: i64) {
     // Box drops here, freeing the NslList struct
 }
 
+/// Free a list of tensors that holds its own reference to every element:
+/// release each element, then the list. Compiled code calls this only for a
+/// list its analysis owns outright (`owned_locals`, `Heap::TensorList`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_list_release_tensors(list_ptr: i64) {
+    if list_ptr == 0 {
+        return;
+    }
+    let list = NslList::from_ptr(list_ptr);
+    for i in 0..list.len as usize {
+        crate::tensor::nsl_tensor_free(unsafe { *list.data.add(i) });
+    }
+    nsl_list_free(list_ptr);
+}
+
+/// `xs[i] = v` for a list of [`nsl_list_release_tensors`]: the list takes
+/// over the caller's reference to `value` and gives up the one it held to what
+/// was there. The new value is stored first, so `xs[i] = xs[i]` is sound.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_list_replace_tensor(list_ptr: i64, index: i64, value: i64) {
+    let old = {
+        let list = NslList::from_ptr(list_ptr);
+        let actual = if index < 0 { index + list.len } else { index };
+        // Out of range: `nsl_list_set` below reports it and aborts.
+        (0..list.len).contains(&actual).then(|| unsafe { *list.data.add(actual as usize) })
+    };
+    nsl_list_set(list_ptr, index, value);
+    if let Some(old) = old {
+        crate::tensor::nsl_tensor_free(old);
+    }
+}
+
 /// Record the references a tuple literal took: one bit per slot, for the
 /// tensors and for the tuples in it.
 #[unsafe(no_mangle)]

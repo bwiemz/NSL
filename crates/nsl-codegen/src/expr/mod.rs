@@ -503,7 +503,8 @@ impl Compiler<'_> {
             }
             ExprKind::ListLiteral(elements) => {
                 let ty = self.node_type(expr.id).clone();
-                self.compile_list_literal(builder, state, elements, &ty)
+                let takes = state.owned.takes_tensors(expr.id);
+                self.compile_list_literal(builder, state, elements, &ty, takes)
             }
             ExprKind::Subscript { object, index } => {
                 self.compile_subscript(builder, state, object, index, expr)
@@ -511,7 +512,10 @@ impl Compiler<'_> {
             ExprKind::ListComp {
                 element,
                 generators,
-            } => self.compile_list_comp(builder, state, element, generators),
+            } => {
+                let takes = state.owned.takes_tensors(expr.id);
+                self.compile_list_comp(builder, state, element, generators, takes)
+            }
             ExprKind::Lambda { params, body } => {
                 self.compile_lambda(builder, state, expr.id, params, body)
             }

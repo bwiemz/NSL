@@ -23,6 +23,9 @@ annotation      ::= '@no_grad' | '@checkpoint' | '@backward' | '@custom_vjp'
 
 1. **`grad` blocks** must produce a **scalar** output (the loss). Gradients are computed
    w.r.t. all `Param` tensors reachable from the computation, unless restricted with `wrt=`.
+   *(Implemented: `grad(x)` takes one stored tensor, named by a variable, a field or an
+   element of a list, tuple or dict. Computed expressions, lists, tuples and models are
+   compile errors.)*
 
 2. **`@no_grad`** suppresses gradient tracking for a block — used for inference, evaluation,
    or non-differentiable operations (like argmax).
@@ -34,6 +37,9 @@ annotation      ::= '@no_grad' | '@checkpoint' | '@backward' | '@custom_vjp'
 
 5. **Higher-order gradients** are supported by nesting `grad` calls. The compiler builds
    a second-order computation graph automatically.
+   *(Not implemented: a `grad` block or train step that would record on the tape
+   inside another one is refused, at compile time where it is written there and at
+   run time where it is reached through a call.)*
 
 6. **Gradient flow** is tracked through the type system: `Param` types always participate
    in gradients; `Buffer` and regular `Tensor` types do not.

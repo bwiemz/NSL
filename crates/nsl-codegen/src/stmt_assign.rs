@@ -126,17 +126,26 @@ impl Compiler<'_> {
         target_sym: nsl_ast::Symbol,
         value: Option<&nsl_ast::expr::Expr>,
     ) {
-        let Some(expr) = value else {
+        // An owning name was given a reference of its own for a borrow.
+        if value.is_some_and(|expr| {
+            self.binding_borrows(state, expr)
+                && !self.owning_name_takes_reference(state, target_sym, expr)
+        }) {
+            state.non_owning_symbols.insert(target_sym);
+        } else {
             state.non_owning_symbols.remove(&target_sym);
-            return;
-        };
+        }
+    }
 
+    /// Whether `expr` hands out a tensor somebody else owns, with no reference
+    /// for the name bound to it.
+    pub(crate) fn binding_borrows(&self, state: &FuncState, expr: &nsl_ast::expr::Expr) -> bool {
         if let ExprKind::Ident(source_sym) = &expr.kind
             && (state.param_symbols.contains(source_sym)
-                || state.non_owning_symbols.contains(source_sym))
+                || state.non_owning_symbols.contains(source_sym)
+                || state.borrowed_batch_symbols.contains(source_sym))
         {
-            state.non_owning_symbols.insert(target_sym);
-            return;
+            return true;
         }
 
         // A non-Dict subscript hands out a BORROWED element: `compile_subscript`
@@ -156,34 +165,22 @@ impl Compiler<'_> {
             // So does a tensor read out of a tuple, which takes a
             // reference.
             if !is_dict && !self.reads_tuple_tensor(expr) {
-                state.non_owning_symbols.insert(target_sym);
-                return;
+                return true;
             }
         }
 
         // A name that took its own reference to a field's tensor owns it.
         if self.field_read_takes_reference(expr) {
-            state.non_owning_symbols.remove(&target_sym);
-            return;
+            return false;
         }
 
         // A bare member access on a model instance hands out the model's own
         // field handle (no retain) — e.g. `let alias = m.w`. The binding is a
         // borrow: freeing it would free the weight itself. Marking it
         // non-owning makes the step-end cleanup skip it, makes ELTLS rebind
-        // skip the old-value free, and makes assignment-inside-if materialize
-        // a clone first (the established clone-on-mutate discipline).
-        if let ExprKind::MemberAccess { object, .. } = &expr.kind
-            && matches!(
-                self.node_type(object.id),
-                nsl_semantic::types::Type::Model { .. }
-            )
-        {
-            state.non_owning_symbols.insert(target_sym);
-            return;
-        }
-
-        state.non_owning_symbols.remove(&target_sym);
+        // skip the old-value free, and leaves the weight its one holder.
+        matches!(&expr.kind, ExprKind::MemberAccess { object, .. }
+            if matches!(self.node_type(object.id), nsl_semantic::types::Type::Model { .. }))
     }
 
     /// Whether a name bound to `expr`, a read of a tensor field, takes its own
@@ -836,12 +833,24 @@ impl Compiler<'_> {
                                 self.compile_update(builder, state, old, op, new_val, &elem_ty, value)?
                             }
                         };
-                        if op.binary().is_none() {
+                        // A list freed with its tensors holds a reference
+                        // to each, and gives up the one it replaces.
+                        let holds = state.owned.holds_tensors(object);
+                        if holds {
+                            self.hand_to_tensor_list(builder, state, value, final_val)?;
+                        } else if op.binary().is_none() {
                             self.hand_to_container(builder, state, value, final_val);
                         }
                         let slot = self.element_slot(builder, final_val, &elem_ty);
+                        let set = if holds { "nsl_list_replace_tensor" } else { set };
                         self.compile_call_by_name(builder, set, &[obj_val, idx_val, slot])?;
-                        self.assign_container_store_tail(builder, state, final_val);
+                        if holds {
+                            // The list has its own, so the value's temporary
+                            // is released like any other.
+                            self.free_tensor_temporaries(builder, state, None);
+                        } else {
+                            self.assign_container_store_tail(builder, state, final_val);
+                        }
                     }
                     SubscriptKind::MultiDim(dims) => {
                         if !obj_type.is_tensor() && !obj_type.is_indeterminate() {

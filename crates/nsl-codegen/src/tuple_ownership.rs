@@ -837,7 +837,7 @@ impl Compiler<'_> {
                     // The body's `let`s are variables only when the block
                     // runs on the tape; source AD frees its intermediates
                     // itself.
-                    if !self.features.source_ad_enabled {
+                    if !self.grad_uses_source_ad(grad) {
                         self.collect_owned_bindings(state, &grad.body, true, out);
                     }
                 }

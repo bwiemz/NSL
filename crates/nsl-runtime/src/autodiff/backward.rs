@@ -1517,9 +1517,15 @@ fn index_write_backward(g: i64, region: &[(i64, i64)], keep: f64) -> i64 {
     }
     let t = NslTensor::from_ptr_ref(grad_a);
     let shape: Vec<i64> = (0..t.ndim as usize).map(|i| unsafe { *t.shape.add(i) }).collect();
-    for off in region_offsets(&shape, region) {
-        let v = t.read_scalar_as_f64(off);
-        t.write_scalar_from_f64(off, if keep == 0.0 { 0.0 } else { v * keep });
+    let whole = region.iter().zip(&shape).all(|(&(start, end), &len)| start == 0 && end == len);
+    if keep == 0.0 && whole {
+        // Every element overwritten, as by `copy_data`: cleared in one go.
+        unsafe { std::ptr::write_bytes(t.data as *mut u8, 0, t.len as usize * t.element_size()) };
+    } else {
+        for off in region_offsets(&shape, region) {
+            let v = t.read_scalar_as_f64(off);
+            t.write_scalar_from_f64(off, if keep == 0.0 { 0.0 } else { v * keep });
+        }
     }
     if device > 0 {
         let up = nsl_tensor_to_device(grad_a, device as i64);
@@ -1591,6 +1597,20 @@ fn tape_backward_impl(loss_ptr: i64, param_list: i64, strict: bool) -> i64 {
     TAPE.with(|t| t.borrow_mut().pause_depth -= 1);
 
     result
+}
+
+/// Zeros in host memory for the gradient of `tensor`: f64 for an f64 tensor,
+/// whose optimizer state and other gradient parts are f64, else f32.
+fn host_zeros_for(tensor: i64) -> i64 {
+    let t = crate::tensor::NslTensor::from_ptr_ref(tensor);
+    let shape_list = tensor_shape(tensor);
+    let zeros = if t.dtype == 0 {
+        crate::tensor::creation::nsl_tensor_zeros_dtype(shape_list, 0)
+    } else {
+        tensor_zeros(shape_list)
+    };
+    crate::list::nsl_list_free(shape_list);
+    zeros
 }
 
 /// Pure backward core: replay `ops` in reverse against `loss_ptr` to produce
@@ -2069,9 +2089,7 @@ pub(crate) fn run_backward_core_strict(
                     let vocab_size = unsafe { *w.shape.add(0) } as usize;
                     let embed_dim = unsafe { *w.shape.add(1) } as usize;
 
-                    let w_shape_list = tensor_shape(*saved_weight);
-                    let grad_w = tensor_zeros(w_shape_list);
-                    crate::list::nsl_list_free(w_shape_list);
+                    let grad_w = host_zeros_for(*saved_weight);
 
                     let grad_w_t = crate::tensor::NslTensor::from_ptr(grad_w);
                     let grad_w_dtype = grad_w_t.dtype;
@@ -2466,12 +2484,7 @@ pub(crate) fn run_backward_core_strict(
             zeros_fallbacks += 1;
             let zeros = match half {
                 Some(dtype) => halfprec::filled(NslTensor::from_ptr_ref(*ptr), dtype, 0.0),
-                None => {
-                    let shape_list = tensor_shape(*ptr);
-                    let zeros = tensor_zeros(shape_list);
-                    crate::list::nsl_list_free(shape_list);
-                    zeros
-                }
+                None => host_zeros_for(*ptr),
             };
             crate::list::nsl_list_push(result_list, zeros);
         }

@@ -178,7 +178,9 @@ pub struct FunctionRegistry {
     /// The callee of every call made through a function value. Like a call
     /// to a compiled function, it returns an owning tensor reference.
     pub indirect_callees: HashSet<nsl_ast::NodeId>,
-    pub no_grad_fns: HashSet<String>,
+    /// Where each `@no_grad` function and method is declared. A definition,
+    /// not a name: a decorated `helper` says nothing about another `helper`.
+    pub no_grad_defs: HashSet<nsl_ast::Span>,
     pub test_fns: Vec<String>,
 }
 
@@ -191,7 +193,7 @@ impl FunctionRegistry {
             function_values: HashMap::new(),
             new_closure_fns: HashSet::new(),
             indirect_callees: HashSet::new(),
-            no_grad_fns: HashSet::new(),
+            no_grad_defs: HashSet::new(),
             test_fns: Vec::new(),
         }
     }
@@ -201,6 +203,8 @@ impl FunctionRegistry {
 pub struct ModelMetadata {
     pub model_methods: HashMap<String, HashMap<String, String>>,
     pub model_field_types: HashMap<String, HashMap<String, String>>,
+    /// Each model's [`crate::container_fields`].
+    pub model_container_fields: HashMap<String, crate::ContainerFields>,
     pub model_var_types: HashMap<Symbol, String>,
     pub imported_model_names: HashSet<String>,
     /// Model method AST bodies for source AD inlining: model_type_name -> method_name -> FnDef
@@ -264,6 +268,7 @@ impl ModelMetadata {
         Self {
             model_methods: HashMap::new(),
             model_field_types: HashMap::new(),
+            model_container_fields: HashMap::new(),
             model_var_types: HashMap::new(),
             imported_model_names: HashSet::new(),
             model_method_bodies: HashMap::new(),
@@ -716,6 +721,9 @@ pub struct Compiler<'a> {
     /// Where a stored tensor needs a reference of its own, built with
     /// `escape`; see [`crate::stored_refs`].
     pub(crate) stored_refs: crate::stored_refs::StoredRefs,
+    /// Functions and methods every return of which is a new tensor; see
+    /// [`crate::new_tensors`].
+    pub(crate) new_returns: std::collections::HashSet<String>,
     /// The undecorated free functions of the module being compiled, by
     /// name: the bodies source AD inlines when a `train`, `distill` or
     /// `grad` block calls one (see `WengertExtractor::set_user_fn_bodies`).
@@ -1302,6 +1310,7 @@ impl<'a> Compiler<'a> {
             registry: FunctionRegistry::new(),
             escape: crate::escape::EscapeAnalysis::disabled(),
             stored_refs: Default::default(),
+            new_returns: Default::default(),
             free_fn_bodies: HashMap::new(),
             native_step: None,
             types: TypeRegistry::new(),

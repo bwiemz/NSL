@@ -310,10 +310,13 @@ impl Compiler<'_> {
                     self.compile_call_by_name(builder, "nsl_dict_get_str", &[obj_val, key_str]);
                 if let Ok(value) = result {
                     if self.node_type(expr.id).is_tensor() {
-                        let cloned =
-                            self.compile_call_by_name(builder, "nsl_tensor_clone", &[value])?;
+                        // Traced: inside a grad or train block the copy is an
+                        // identity of the stored tensor, so the gradient
+                        // reaches it.
+                        let cloned = self
+                            .compile_call_by_name(builder, "nsl_tensor_clone_traced", &[value])?;
                         state.cleanup.tensor_temporaries.push(cloned);
-                        // ELTLS: nsl_tensor_clone returns a fresh owned tensor.
+                        // ELTLS: the clone is a fresh owned tensor.
                         self.set_ownership(builder, state, cloned, Ownership::Owned);
                         return Ok(cloned);
                     }
@@ -325,6 +328,43 @@ impl Compiler<'_> {
         Err(CodegenError::new(format!(
             "member access not supported: .{member_name}"
         )))
+    }
+
+    /// `d["k"]` or `d.k` where it is a grad block's target: the tensor the
+    /// dict holds, not the copy a read of it makes. The block's reads record
+    /// their copies against that tensor, so their gradient is its gradient.
+    /// `None` where `expr` is not such a read.
+    pub(crate) fn compile_dict_entry(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        expr: &Expr,
+    ) -> Result<Option<Value>, CodegenError> {
+        let (object, key) = match &expr.kind {
+            ExprKind::Paren(inner) => return self.compile_dict_entry(builder, state, inner),
+            ExprKind::MemberAccess { object, member } => (object, Err(*member)),
+            ExprKind::Subscript { object, index } => match index.as_ref() {
+                SubscriptKind::Index(key) => (object, Ok(key)),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        if !self.node_type(expr.id).is_tensor()
+            || !matches!(self.node_type(object.id), Type::Dict(_, _))
+        {
+            return Ok(None);
+        }
+        let dict = self.compile_expr(builder, state, object)?;
+        let key = match key {
+            Ok(key) => self.compile_expr(builder, state, key)?,
+            Err(member) => {
+                let name = self.resolve_sym(member).to_string();
+                self.intern_string(&name)?;
+                self.compile_string_literal(builder, &name)?
+            }
+        };
+        self.compile_call_by_name(builder, "nsl_dict_get_str", &[dict, key])
+            .map(Some)
     }
 
     /// Whether `expr` is a subscript of a tensor that makes a new tensor: a
@@ -418,8 +458,11 @@ impl Compiler<'_> {
                         let call = builder.ins().call(fref, &[obj_val, idx_val]);
                         let value = builder.inst_results(call)[0];
                         if value_ty.is_tensor() {
-                            let cloned =
-                                self.compile_call_by_name(builder, "nsl_tensor_clone", &[value])?;
+                            let cloned = self.compile_call_by_name(
+                                builder,
+                                "nsl_tensor_clone_traced",
+                                &[value],
+                            )?;
                             state.cleanup.tensor_temporaries.push(cloned);
                             // ELTLS: subscript-via-dict clones the stored
                             // tensor, producing a fresh owned value.
@@ -729,7 +772,7 @@ impl Compiler<'_> {
 }
 
 /// Whether a subscript of a tensor names one element: `t[i, j]`.
-fn indexes_one_element(index: &SubscriptKind) -> bool {
+pub(crate) fn indexes_one_element(index: &SubscriptKind) -> bool {
     matches!(index, SubscriptKind::MultiDim(axes)
         if axes.iter().all(|axis| matches!(axis, SubscriptKind::Index(_))))
 }

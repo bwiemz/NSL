@@ -28,6 +28,9 @@ pub(crate) struct EmitState {
     /// The runtime list of parameter tensors; list order is the plan's
     /// `params.paths` order.
     pub(crate) param_list: Value,
+    /// The list the optimizer steps: `param_list`, but for a tensor's later
+    /// slots (`nsl_train_optim_params`).
+    pub(crate) optim_params: Value,
     /// `params.paths.len()`, as an `i64`.
     pub(crate) num_params_val: Value,
     /// FASE's per-parameter mode byte table, when the plan has one.

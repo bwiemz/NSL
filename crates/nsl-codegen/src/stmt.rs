@@ -353,6 +353,17 @@ impl Compiler<'_> {
                             took_reference = true;
                         }
 
+                        // A name whose paths could disagree on whether it
+                        // owns its tensor takes a reference to a borrow too.
+                        if let Some(expr) = value
+                            && !took_reference
+                            && builder.func.dfg.value_type(init_val) == cl_types::I64
+                            && self.owning_name_takes_reference(state, sym, expr)
+                        {
+                            self.compile_call_by_name(builder, "nsl_tensor_retain", &[init_val])?;
+                            took_reference = true;
+                        }
+
                         // The checker recorded the declared type; `let x: float = 3`
                         // holds a float, whatever the type of its initializer.
                         let declared = match (self.node_type(pattern.id), value) {
@@ -889,8 +900,7 @@ impl Compiler<'_> {
                         if d.name.len() == 1 {
                             let dname = self.resolve_sym(d.name[0]);
                             if dname == "no_grad" {
-                                let fname = self.resolve_sym(fn_def.name).to_string();
-                                self.registry.no_grad_fns.insert(fname);
+                                self.registry.no_grad_defs.insert(fn_def.span);
                             } else if dname == "fp8_compute" {
                                 let fname = self.resolve_sym(fn_def.name).to_string();
                                 self.features.fp8_compute_fns.insert(fname);
@@ -1012,8 +1022,10 @@ impl Compiler<'_> {
     }
 
     /// ELTLS Task 16.1: pre-declare the collected loop-body let-ident
-    /// symbols in the current (pre-loop) scope. Each slot is initialized
-    /// to an i64 zero, which nsl_tensor_free_if_valid treats as a no-op.
+    /// symbols in the current (pre-loop) scope. Each slot reads as an i64
+    /// zero, which nsl_tensor_free_if_valid treats as a no-op, until a
+    /// binding (see below for the names that are not emptied again when an
+    /// enclosing loop comes round).
     /// Also records the symbol in state.eltls_loop_predeclared so that
     /// eltls_clear_old_slot unlocks the slot-free path without requiring
     /// a variable_types entry (which is only recorded once the VarDecl
@@ -1045,7 +1057,13 @@ impl Compiler<'_> {
                 continue;
             }
             let var = builder.declare_var(cl_types::I64);
-            builder.def_var(var, zero);
+            // A name that takes a reference at every binding is not emptied
+            // here: a later binding of it, after this loop, leaves one in the
+            // slot when an enclosing loop comes round, for the next binding
+            // to release. Before any binding it reads as zero.
+            if state.owning_names.get(&sym) != Some(&true) {
+                builder.def_var(var, zero);
+            }
             state.variables.insert(sym, (var, cl_types::I64));
             state.eltls_loop_predeclared.insert(sym);
             inserted.push(sym);
@@ -1080,7 +1098,11 @@ impl Compiler<'_> {
                 syms.push(sym);
             }
         }
-        syms.retain(|s| self.sym_bindings_all_owning_in_block(body, *s));
+        self.owning_lets_in(state, body, &mut syms);
+        syms.retain(|s| {
+            state.owning_names.get(s) == Some(&true)
+                || self.sym_bindings_all_owning_in_block(body, *s)
+        });
         let inserted = self.eltls_predeclare_loop_lets(builder, state, &syms);
 
         // Dict twin (dict_lifetime.rs): zero-predeclare scan-admitted
@@ -2963,6 +2985,80 @@ impl Compiler<'_> {
             i += 1;
         }
         out
+    }
+
+    /// Refuse `what` (`train`, `model_save`, `model_load`) on a model with
+    /// parameters in a `list`, `dict` or tuple: their number is only known at
+    /// run time, so they would be left untrained and unsaved without a word.
+    pub(crate) fn check_no_container_params(
+        &self,
+        what: &str,
+        type_name: &str,
+    ) -> Result<(), CodegenError> {
+        match self.container_param_path(type_name, type_name, 0) {
+            None => Ok(()),
+            Some(path) => Err(CodegenError::new(format!(
+                "{what}(): `{path}` holds parameters in a list, dict or tuple, which are never \
+                 trained or saved: a model's parameters are its tensor fields, its sub-models \
+                 and its `[Block; N]` arrays. Declare it as `[Block; N]` (or as separate fields), \
+                 or give it a name starting with `_` if it holds no parameters"
+            ))),
+        }
+    }
+
+    /// The first such field at or below `type_name`.
+    fn container_param_path(&self, prefix: &str, type_name: &str, depth: usize) -> Option<String> {
+        if depth > 16 {
+            return None;
+        }
+        if let Some(fields) = self.models.model_container_fields.get(type_name) {
+            for (field, elements) in fields {
+                if elements.iter().any(|e| self.type_holds_tensors(e, 0)) {
+                    return Some(format!("{prefix}.{field}"));
+                }
+            }
+        }
+        let layout = self.types.struct_layouts.get(type_name)?;
+        let field_types = self.models.model_field_types.get(type_name)?;
+        for field in &layout.fields {
+            let Some(field_type) = field_types.get(&field.name) else {
+                continue;
+            };
+            let path = format!("{prefix}.{}", field.name);
+            let found = match field_type.strip_prefix('[') {
+                Some(array) => {
+                    let element = array.split(';').next().unwrap_or("").trim();
+                    self.container_param_path(&format!("{path}.0"), element, depth + 1)
+                }
+                None => self.container_param_path(&path, field_type, depth + 1),
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+
+    /// Whether a value of the type `name` is a tensor or has one inside.
+    fn type_holds_tensors(&self, name: &str, depth: usize) -> bool {
+        if matches!(name, "Tensor" | "Param") {
+            return true;
+        }
+        if depth > 16 {
+            return false;
+        }
+        let in_fields = self.types.struct_layouts.get(name).is_some_and(|layout| {
+            layout
+                .fields
+                .iter()
+                .any(|f| matches!(f.kind, FieldKind::Tensor | FieldKind::Nested))
+        });
+        in_fields
+            || self.models.model_container_fields.get(name).is_some_and(|fields| {
+                fields
+                    .iter()
+                    .any(|(_, elements)| elements.iter().any(|e| self.type_holds_tensors(e, depth + 1)))
+            })
     }
 
     pub(crate) fn enumerate_all_model_tensor_paths(&self, var_name: &str, type_name: &str) -> Vec<String> {

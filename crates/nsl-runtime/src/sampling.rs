@@ -185,8 +185,9 @@ pub extern "C" fn nsl_tensor_topk(tensor_ptr: i64, k: i64, dim: i64) -> i64 {
     // so this keeps the staging inline instead of re-entering through
     // redirect_gpu_input_to_host and unpacking the CPU dict.
     let in_device = NslTensor::from_ptr(tensor_ptr).device;
+    let recording = autodiff::is_recording();
     // Pause the tape across the CPU redirect (see nsl_tensor_stack).
-    let _pause = (in_device != 0).then(autodiff::TapePause::new);
+    let pause = (in_device != 0).then(autodiff::TapePause::new);
     let staged_ptr = if in_device != 0 {
         nsl_tensor_to_device(tensor_ptr, 0)
     } else {
@@ -241,52 +242,52 @@ pub extern "C" fn nsl_tensor_topk(tensor_ptr: i64, k: i64, dim: i64) -> i64 {
         .map(|(_, &s)| s as usize)
         .product();
 
-    if ndim == 1 {
-        // Simple 1D case
+    // For the tape: which element of the input each value is, both counted
+    // row-major whatever the input's strides.
+    let mut picked = vec![0usize; if recording { num_slices * k } else { 0 }];
+    let row_major_strides: Vec<usize> = (0..ndim)
+        .map(|i| shape[i + 1..].iter().map(|&s| s as usize).product())
+        .collect();
+
+    // Iterate over slices perpendicular to dim d
+    let outer_dims: Vec<usize> = (0..ndim).filter(|&i| i != d).collect();
+    let outer_sizes: Vec<usize> = outer_dims.iter().map(|&i| shape[i] as usize).collect();
+
+    for slice_idx in 0..num_slices {
+        let mut remaining = slice_idx;
+        let mut outer_coords: Vec<usize> = vec![0; outer_dims.len()];
+        for i in (0..outer_dims.len()).rev() {
+            outer_coords[i] = remaining % outer_sizes[i];
+            remaining /= outer_sizes[i];
+        }
+
+        let mut base_offset: usize = 0;
+        let mut row_major_base: usize = 0;
+        for (oi, &od) in outer_dims.iter().enumerate() {
+            base_offset += outer_coords[oi] * strides[od];
+            row_major_base += outer_coords[oi] * row_major_strides[od];
+        }
+        let dim_stride = strides[d];
+
         let mut pairs: Vec<(f64, usize)> = (0..dim_size)
-            .map(|i| (read_val(i), i))
+            .map(|i| {
+                let offset = base_offset + i * dim_stride;
+                (read_val(offset), i)
+            })
             .collect();
         pairs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        for (j, &(val, orig_idx)) in pairs.iter().enumerate().take(k) {
-            write_val(j, val);
-            unsafe { *idx_data.add(j) = orig_idx as f64; }
+
+        let mut out_base: usize = 0;
+        for (oi, &od) in outer_dims.iter().enumerate() {
+            out_base += outer_coords[oi] * out_strides[od];
         }
-    } else {
-        // nD case: iterate over slices perpendicular to dim d
-        let outer_dims: Vec<usize> = (0..ndim).filter(|&i| i != d).collect();
-        let outer_sizes: Vec<usize> = outer_dims.iter().map(|&i| shape[i] as usize).collect();
-
-        for slice_idx in 0..num_slices {
-            let mut remaining = slice_idx;
-            let mut outer_coords: Vec<usize> = vec![0; outer_dims.len()];
-            for i in (0..outer_dims.len()).rev() {
-                outer_coords[i] = remaining % outer_sizes[i];
-                remaining /= outer_sizes[i];
-            }
-
-            let mut base_offset: usize = 0;
-            for (oi, &od) in outer_dims.iter().enumerate() {
-                base_offset += outer_coords[oi] * strides[od];
-            }
-            let dim_stride = strides[d];
-
-            let mut pairs: Vec<(f64, usize)> = (0..dim_size)
-                .map(|i| {
-                    let offset = base_offset + i * dim_stride;
-                    (read_val(offset), i)
-                })
-                .collect();
-            pairs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-
-            let mut out_base: usize = 0;
-            for (oi, &od) in outer_dims.iter().enumerate() {
-                out_base += outer_coords[oi] * out_strides[od];
-            }
-            let out_dim_stride = out_strides[d];
-            for (j, &(val, orig_idx)) in pairs.iter().enumerate().take(k) {
-                let out_offset = out_base + j * out_dim_stride;
-                write_val(out_offset, val);
-                unsafe { *idx_data.add(out_offset) = orig_idx as f64; }
+        let out_dim_stride = out_strides[d];
+        for (j, &(val, orig_idx)) in pairs.iter().enumerate().take(k) {
+            let out_offset = out_base + j * out_dim_stride;
+            write_val(out_offset, val);
+            unsafe { *idx_data.add(out_offset) = orig_idx as f64; }
+            if recording {
+                picked[out_offset] = row_major_base + orig_idx * row_major_strides[d];
             }
         }
     }
@@ -305,6 +306,18 @@ pub extern "C" fn nsl_tensor_topk(tensor_ptr: i64, k: i64, dim: i64) -> i64 {
     } else {
         (values_ptr, indices_ptr)
     };
+
+    // The values are elements of the input, so their gradient goes back to
+    // those; max pooling's backward does that for any shape.
+    drop(pause);
+    if recording {
+        autodiff::maybe_record(autodiff::TapeOp::MaxPool2d {
+            a: tensor_ptr,
+            out: values_ptr,
+            saved_argmax: picked,
+            input_shape: autodiff::tape_shape(NslTensor::from_ptr(tensor_ptr)),
+        });
+    }
 
     // Return dict with "values" and "indices"
     let dict = nsl_dict_new();

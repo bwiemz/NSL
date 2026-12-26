@@ -22,6 +22,53 @@ fn model_def_from_stmt(stmt: &Stmt) -> Option<&nsl_ast::decl::ModelDef> {
     }
 }
 
+/// The names of the functions declared inside a function, a method or a block.
+fn nested_function_names(stmts: &[Stmt]) -> Vec<nsl_ast::Symbol> {
+    struct Names {
+        depth: u32,
+        found: Vec<nsl_ast::Symbol>,
+    }
+    impl nsl_ast::visitor::Visitor for Names {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            // A decorator or a model is not a level: its functions are not
+            // nested in one.
+            match &stmt.kind {
+                StmtKind::FnDef(def) => {
+                    if self.depth > 0 {
+                        self.found.push(def.name);
+                    }
+                    self.depth += 1;
+                    nsl_ast::visitor::walk_stmt(self, stmt);
+                    self.depth -= 1;
+                }
+                StmtKind::Decorated { .. } => nsl_ast::visitor::walk_stmt(self, stmt),
+                StmtKind::ModelDef(md) => {
+                    for member in &md.members {
+                        if let nsl_ast::decl::ModelMember::Method(def, _) = member {
+                            self.depth += 1;
+                            self.visit_block(&def.body);
+                            self.depth -= 1;
+                        }
+                    }
+                }
+                _ => {
+                    self.depth += 1;
+                    nsl_ast::visitor::walk_stmt(self, stmt);
+                    self.depth -= 1;
+                }
+            }
+        }
+    }
+    let mut names = Names {
+        depth: 0,
+        found: Vec::new(),
+    };
+    for stmt in stmts {
+        nsl_ast::visitor::Visitor::visit_stmt(&mut names, stmt);
+    }
+    names.found
+}
+
 impl Compiler<'_> {
     /// Build the interprocedural parameter-escape facts consumed by call-site
     /// argument lowering (`crate::escape`).
@@ -59,6 +106,7 @@ impl Compiler<'_> {
         }
         collect_fn_defs(self, stmts, &mut defs);
         self.build_stored_refs(stmts, &defs);
+        self.build_new_returns(stmts);
 
         // The free functions of the imported modules (the standard library
         // included). Without their bodies every argument passed to one
@@ -124,6 +172,121 @@ impl Compiler<'_> {
                 );
             }
         }
+    }
+
+    /// Which functions and methods hand back only new tensors; see
+    /// [`crate::new_tensors`].
+    fn build_new_returns(&mut self, stmts: &[Stmt]) {
+        type Bodies = std::collections::HashMap<String, Option<Vec<String>>>;
+        // Two bodies under one key: neither is known to be the one called.
+        fn add(bodies: &mut Bodies, key: String, needs: Option<Vec<String>>) {
+            bodies
+                .entry(key)
+                .and_modify(|seen| *seen = None)
+                .or_insert(needs);
+        }
+        let mut bodies = Bodies::new();
+        let mut local_models = std::collections::HashSet::new();
+        // An adapter rewrites the body of the model it targets.
+        let adapted = |model: &str| {
+            self.bus
+                .adapter_sites()
+                .iter()
+                .any(|site| site.target_model == model)
+        };
+        for stmt in stmts {
+            let (stmt, decorated) = match &stmt.kind {
+                StmtKind::Decorated { stmt, .. } => (stmt.as_ref(), true),
+                _ => (stmt, false),
+            };
+            match &stmt.kind {
+                StmtKind::FnDef(def) => {
+                    let needs = if decorated { None } else { self.new_return_needs(def) };
+                    add(&mut bodies, self.resolve_sym(def.name).to_string(), needs);
+                }
+                StmtKind::ModelDef(md) => {
+                    let model = self.resolve_sym(md.name).to_string();
+                    for member in &md.members {
+                        if let nsl_ast::decl::ModelMember::Method(def, decorators) = member {
+                            let plain = !decorated && !adapted(&model) && decorators.is_empty();
+                            let needs = if plain { self.new_return_needs(def) } else { None };
+                            let method = self.resolve_sym(def.name);
+                            add(&mut bodies, crate::escape::method_key(&model, method), needs);
+                        }
+                    }
+                    local_models.insert(model);
+                }
+                _ => {}
+            }
+        }
+        let declared = &self.compile_options.imported_model.functions.declared_names;
+        // A name any module declares is taken for that, not the builtin.
+        let is_function =
+            |name: &str| self.registry.functions.contains_key(name) || declared.contains(name);
+        for (model, methods) in &self.models.model_method_bodies {
+            if local_models.contains(model) || adapted(model) {
+                continue;
+            }
+            for (method, def) in methods {
+                let needs = self.imported_new_return_needs(def, &is_function);
+                add(&mut bodies, crate::escape::method_key(model, method), needs);
+            }
+        }
+        // A function declared inside another takes the name where it is called.
+        for name in nested_function_names(stmts) {
+            bodies.insert(self.resolve_sym(name).to_string(), None);
+        }
+        self.new_returns = crate::new_tensors::new_returns(bodies);
+    }
+
+    /// [`Compiler::new_return_needs`] for a method of an imported module,
+    /// whose types are not known here: each `return` must be an operator or a
+    /// builtin that makes a new tensor whatever it is given.
+    fn imported_new_return_needs(
+        &self,
+        def: &nsl_ast::decl::FnDef,
+        is_function: &dyn Fn(&str) -> bool,
+    ) -> Option<Vec<String>> {
+        struct Returns<'a> {
+            values: crate::new_tensors::Values<'a>,
+            rests: crate::new_tensors::Rests,
+            every: bool,
+        }
+        impl nsl_ast::visitor::Visitor for Returns<'_> {
+            fn visit_stmt(&mut self, stmt: &Stmt) {
+                match &stmt.kind {
+                    StmtKind::Return(value) => {
+                        self.every &= value
+                            .as_ref()
+                            .is_some_and(|value| self.values.is_new(value, &mut self.rests));
+                    }
+                    StmtKind::FnDef(_) => self.every = false,
+                    _ => nsl_ast::visitor::walk_stmt(self, stmt),
+                }
+            }
+        }
+        if !crate::new_tensors::always_returns(&def.body) {
+            return None;
+        }
+        let name = |sym: nsl_ast::Symbol| self.resolve_sym(sym).to_string();
+        let mut returns = Returns {
+            values: crate::new_tensors::Values {
+                node_type: None,
+                name: &name,
+                is_function,
+            },
+            rests: Default::default(),
+            every: true,
+        };
+        for stmt in &def.body.stmts {
+            nsl_ast::visitor::Visitor::visit_stmt(&mut returns, stmt);
+        }
+        // A callee the body binds is not the builtin of its name.
+        let bound = crate::escape::bound_names(&def.body);
+        let shadowed = returns.rests.names.iter().any(|name| {
+            bound.contains(name) || def.params.iter().any(|param| param.name == *name)
+        });
+        (returns.every && !shadowed && returns.rests.functions.is_empty()).then(Vec::new)
     }
 
     /// Which stores need a reference of their own; see
@@ -690,6 +853,8 @@ impl Compiler<'_> {
                         // rewrite pass synthesizes fresh (untyped) SelfRef
                         // nodes.
                         self.current_method_model_name = Some(model_name.clone());
+                        let is_no_grad =
+                            self.pause_if_no_grad(&mut builder, &mut state, fn_def)?;
                         // Compile method body
                         let mut body_err: Option<CodegenError> = None;
                         state.tuples.returns_tuple =
@@ -712,6 +877,9 @@ impl Compiler<'_> {
                         let current = state.current_block.unwrap_or(entry);
                         if !crate::types::is_block_filled(&builder, current) {
                             self.free_owned(&mut builder, &state)?;
+                            if is_no_grad {
+                                self.compile_call_by_name(&mut builder, "nsl_tape_resume", &[])?;
+                            }
                             if sig.returns.is_empty() {
                                 builder.ins().return_(&[]);
                             } else {
@@ -847,6 +1015,9 @@ impl Compiler<'_> {
                         // synthesized adapter field accesses.
                         self.current_method_model_name = Some(model_name.clone());
 
+                        let is_no_grad =
+                            self.pause_if_no_grad(&mut builder, &mut state, fn_def)?;
+
                         // Compile method body statements.
                         let mut body_err: Option<CodegenError> = None;
                         state.tuples.returns_tuple =
@@ -869,6 +1040,9 @@ impl Compiler<'_> {
                         let current = state.current_block.unwrap_or(entry);
                         if !crate::types::is_block_filled(&builder, current) {
                             self.free_owned(&mut builder, &state)?;
+                            if is_no_grad {
+                                self.compile_call_by_name(&mut builder, "nsl_tape_resume", &[])?;
+                            }
                             if sig.returns.is_empty() {
                                 builder.ins().return_(&[]);
                             } else {

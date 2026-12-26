@@ -190,6 +190,7 @@ impl Compiler<'_> {
 
             reaching_loader_sets.push(state.dataloader_symbols.clone());
             reaching_loader_var_sets.push(state.cleanup.dataloader_vars.clone());
+            self.release_branch_locals(builder, state, &incoming_variables, &result_sem_ty)?;
             builder.ins().jump(merge_block, &[BlockArg::Value(then_val)]);
         } else {
             state.cleanup.tensor_temporaries.truncate(temp_base_len);
@@ -270,6 +271,7 @@ impl Compiler<'_> {
 
             reaching_loader_sets.push(state.dataloader_symbols.clone());
             reaching_loader_var_sets.push(state.cleanup.dataloader_vars.clone());
+            self.release_branch_locals(builder, state, &incoming_variables, &result_sem_ty)?;
             builder.ins().jump(merge_block, &[BlockArg::Value(else_val)]);
         } else {
             state.cleanup.tensor_temporaries.truncate(temp_base_len);
@@ -971,7 +973,11 @@ impl Compiler<'_> {
                     Type::List(elem) => elem.as_ref().clone(),
                     _ => Type::Unknown,
                 };
-                self.hand_to_container(builder, state, &arg.value, val);
+                if state.owned.holds_tensors(object) {
+                    self.hand_to_tensor_list(builder, state, &arg.value, val)?;
+                } else {
+                    self.hand_to_container(builder, state, &arg.value, val);
+                }
                 let slot = self.element_slot(builder, val, &elem);
                 self.compile_call_by_name(builder, "nsl_list_push", &[obj_val, slot])
             }
@@ -2225,6 +2231,7 @@ impl Compiler<'_> {
                     model_name
                 ))
             })?;
+        self.check_no_container_params("model_save", &model_name)?;
 
         // Collect recursive leaf tensor names so checkpoint headers stay stable
         // for nested sub-models and fixed arrays; then the adapter tensors.
@@ -2330,6 +2337,7 @@ impl Compiler<'_> {
                     model_name
                 ))
             })?;
+        self.check_no_container_params("model_load", &model_name)?;
 
         let mut tensor_names: Vec<String> = self
             .generate_param_metadata(&model_name, "", 0)
