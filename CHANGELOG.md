@@ -2271,6 +2271,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- A statement inside a block expression (`x + if c: ... else: ...`) no longer frees what the surrounding statement is still using. It stopped compilation with a Cranelift verifier error.
+
 <!-- Gradients the autodiff tape lost (2026-12-25). -->
 - **Several programs whose gradients were silently wrong, or that read freed memory, under `grad` and `train`.**
   - A tensor read out of a dict (`d["k"]`, `d.k`) got no gradient: the read makes a copy, which the tape did not record. `grad(d["k"])` and `grad(d.k)` returned zeros. Under `--source-ad`, `d.k` of a dict made outside the block is still misread.

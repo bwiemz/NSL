@@ -32,6 +32,10 @@ impl Compiler<'_> {
         // the leading statements are visible to the trailing expression
         // and die at block end.
         state.push_fn_binding_scope();
+        // What the enclosing statement has made so far is not these
+        // statements' to free.
+        let outer_floor = state.cleanup.temp_floor;
+        state.cleanup.temp_floor = state.cleanup.tensor_temporaries.len();
         for stmt in &block.stmts[..block.stmts.len() - 1] {
             self.compile_stmt(builder, state, stmt)?;
             if state
@@ -55,6 +59,7 @@ impl Compiler<'_> {
         // the per-statement invariant should hold structurally, not by
         // accident of the current arm population.
         state.cleanup.dispatch_fresh.clear();
+        state.cleanup.temp_floor = outer_floor;
         let result = match &block.stmts[block.stmts.len() - 1].kind {
             StmtKind::Expr(expr) => self.compile_expr(builder, state, expr),
             _ => Err(CodegenError::new("block expression must end with a value")),
