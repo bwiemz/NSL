@@ -346,18 +346,9 @@ pub(crate) fn f16_bits_to_f32(bits: u16) -> f32 {
     let exp = ((bits >> 10) & 0x1F) as u32;
     let mant = (bits & 0x3FF) as u32;
     if exp == 0 {
-        if mant == 0 {
-            return f32::from_bits(sign);
-        }
-        let mut e = 1u32;
-        let mut m = mant;
-        while (m & 0x400) == 0 {
-            m <<= 1;
-            e += 1;
-        }
-        let f_exp = (127 - 15 + 1 - e) << 23;
-        let f_mant = (m & 0x3FF) << 13;
-        f32::from_bits(sign | f_exp | f_mant)
+        // Zero or subnormal: `mant` steps of 2^-24, which f32 holds exactly.
+        let magnitude = mant as f32 * (1.0 / 16_777_216.0);
+        f32::from_bits(sign | magnitude.to_bits())
     } else if exp == 31 {
         f32::from_bits(sign | 0x7F80_0000 | (mant << 13))
     } else {

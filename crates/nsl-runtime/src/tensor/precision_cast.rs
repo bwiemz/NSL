@@ -1401,6 +1401,22 @@ mod tests {
         );
     }
 
+    /// Every f16 pattern widens to its exact value, the subnormals (below
+    /// 6.1e-5 in magnitude) included: they were read as half their value.
+    #[test]
+    fn f16_bits_to_f32_is_exact_for_every_pattern() {
+        use crate::tensor::f16_bits_to_f32;
+        for bits in 0..=u16::MAX {
+            let want = half::f16::from_bits(bits).to_f32();
+            let got = f16_bits_to_f32(bits);
+            if want.is_nan() {
+                assert!(got.is_nan(), "0x{bits:04X}: {got} is not NaN");
+            } else {
+                assert_eq!(got.to_bits(), want.to_bits(), "0x{bits:04X}: {got} != {want}");
+            }
+        }
+    }
+
     #[test]
     fn f32_to_bf16_bits_preserves_nan() {
         use crate::tensor::f32_to_bf16_bits;

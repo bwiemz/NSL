@@ -157,3 +157,33 @@ print(m.w)
         ["1.0", "0.9609375", "0.921875", "tensor([[0.47070313], [0.47070313]])"]
     );
 }
+
+/// fp16 values below 6.1e-5 in magnitude are subnormal. They were read as
+/// half their value, so elementwise results and gradients of that size were
+/// too small by half.
+#[test]
+fn fp16_subnormals_keep_their_value() {
+    let out = run_nsl(
+        "subnormal_fp16",
+        "\
+let x = (arange(1, 6) * 0.00001).to(fp16)
+print(x * 1000.0)
+print((x + x) * 1000.0)
+print(x.to(f32) * 1000.0)
+let w = ones([3]).to(fp16)
+let c = tensor([0.00001, 0.00002, 0.00004]).to(fp16)
+let (l, g) = grad(w):
+    sum(w * c)
+print(g.to(f32) * 1000.0)
+",
+    );
+    assert_eq!(
+        out,
+        [
+            "tensor([0.010009766, 0.020019531, 0.02998352, 0.040008545, 0.05001831])",
+            "tensor([0.020019531, 0.040039063, 0.05996704, 0.08001709, 0.10003662])",
+            "tensor([0.01001358, 0.02002716, 0.029981136, 0.039994717, 0.050008297])",
+            "tensor([0.01001358, 0.02002716, 0.039994717])",
+        ]
+    );
+}
