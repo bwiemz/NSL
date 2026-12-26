@@ -2293,6 +2293,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   `bce_loss`, `fused_kl_ce`, `Attention`, `GroupedQueryAttention`,
   `RotaryEmbedding` and `scaled_dot_product_attention`. `f32` results are
   unchanged.
+  - `RotaryEmbedding.forward`, the `rope` builtin and `GroupedQueryAttention`
+    also take `f64` on the CPU: the `f32` rotary tables are cast to `f64`.
   - As in PyTorch, each loss has the dtype of its predictions or logits, and
     `LayerNorm` and `RMSNorm` take an `fp16` or `bf16` input with `f32` weights.
   - An `fp16` or `bf16` loss is averaged in `f32` and rounded once. PyTorch adds
@@ -2303,9 +2305,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - Two builtins for code that mixes an `f32` mask or table with a tensor of any
     float dtype: `cast_like(x, like)` is `x` in `like`'s dtype, and
     `half_to_f32(x)` is `x` in `f32` if it is `fp16` or `bf16`, else `x`.
-- Still not working: `GroupedQueryAttention` on `f64`, and under `--source-ad`
-  `bce_loss`, `fused_kl_ce` and `GroupedQueryAttention` on `fp16` or `bf16`
-  (leave the flag off).
+- Still not working: `--source-ad` with `fp16` or `bf16`. Its constants are
+  `f32`, so most of what it lowers stops with a mixed-dtype error, down to
+  `w * 2.0` (the stdlib norms, rotary positions, grouped-query attention,
+  `bce_loss` and `fused_kl_ce` among it). Leave the flag off.
 
 <!-- --source-ad gradient correctness (2026-12-25): blocks the extractor misread. -->
 - **`--source-ad` no longer returns wrong gradients, with no error, for `grad` and `train` blocks it misread.**
