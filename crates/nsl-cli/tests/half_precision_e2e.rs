@@ -544,3 +544,51 @@ print(h)
         assert_eq!(out, tape, "{dtype}");
     }
 }
+
+/// The rotary tables are f32. `rope` refused an f64 input, so
+/// `RotaryEmbedding.forward` and every grouped-query block stopped with a
+/// mixed-dtype error. The expected values are PyTorch's with f32 tables cast
+/// to f64, to the f32 rounding of one table entry.
+#[test]
+fn rotary_positions_and_grouped_query_attention_take_double_tensors() {
+    let program = "\
+from nsl.nn.gqa import GroupedQueryAttention
+from nsl.nn.rope import RotaryEmbedding
+let r = RotaryEmbedding(4, 8, 10000.0)
+let v = (ones([1, 1, 2, 4]) * 0.5).to(f64)
+let (m, h) = grad(v):
+    sum(r.forward(v, 2))
+let out = r.forward(v, 2)
+let want = tensor([0.5, 0.5, 0.5, 0.5, -0.1505843, 0.4949751, 0.6908866, 0.5049749]).reshape([1, 1, 2, 4])
+let want_grad = tensor([1.0, 1.0, 1.0, 1.0, 1.3817733, 1.0099498, -0.3011686, 0.9899502]).reshape([1, 1, 2, 4])
+print(sum(abs(out - want.to(f64))).to(f32) < 0.000001)
+print(sum(abs(h - want_grad.to(f64))).to(f32) < 0.000001)
+let a = GroupedQueryAttention(8, 2, 1, 4, 0.0, 16, 10000.0, 2)
+a.wq = eye(8) * 0.5
+a.wk = ones([8, 4]) * 0.25
+a.wv = ones([8, 4]) * 0.125
+a.wo = eye(8)
+let x = arange(0, 24).reshape([1, 3, 8]) * 0.05
+let (l, g) = grad(x):
+    sum(a.forward(x, false))
+let single = a.forward(x, false)
+a.wq = a.wq.to(f64)
+a.wk = a.wk.to(f64)
+a.wv = a.wv.to(f64)
+a.wo = a.wo.to(f64)
+let y = x.to(f64)
+let (l2, g2) = grad(y):
+    sum(a.forward(y, false))
+let double = a.forward(y, false)
+print(sum(abs(double - single.to(f64))).to(f32) < 0.00001)
+print(sum(abs(g2 - g.to(f64))).to(f32) < 0.00001)
+let dense = a.forward_masked(y, causal_mask(3).reshape([1, 3, 3]), false)
+print(sum(abs(double - dense)).to(f32) < 0.000001)
+let packed = a.forward_packed(y, tensor([[1.0, 1.0, 1.0]]), tensor([[0.0, 1.0, 2.0]]), false)
+print(sum(abs(double - packed)).to(f32) < 0.001)
+";
+    for flags in [&[] as &[&str], &["--source-ad"]] {
+        let out = run_nsl_with(&format!("rope_f64_{}", flags.len()), program, flags, &[]);
+        assert_eq!(out, ["1.0"; 6], "{flags:?}");
+    }
+}

@@ -17,7 +17,7 @@
 //!
 //! The tables are constants: no gradient flows into them on any path.
 
-use crate::tensor::{halfprec, NslTensor, DTYPE_BF16, DTYPE_F32};
+use crate::tensor::{halfprec, NslTensor, DTYPE_BF16, DTYPE_F32, DTYPE_F64};
 
 /// Whether the fused kernel serves `x` with these tables.
 #[cfg(feature = "cuda")]
@@ -109,11 +109,30 @@ fn host_half(backward: bool, x: i64, cos: i64, sin: i64, out: u16) -> i64 {
     narrowed
 }
 
+/// The decomposition for a host f64 `x`: the tables, which `rope`'s callers
+/// hold in f32, are widened to f64, as PyTorch models cast theirs to the
+/// input's dtype. They are constants, so the tape records no cast of them.
+fn host_f64(backward: bool, x: i64, cos: i64, sin: i64) -> i64 {
+    use crate::tensor::precision_cast::nsl_tensor_to_dtype;
+    let [c, s] = [cos, sin].map(|t| {
+        let _untaped = crate::autodiff::TapePause::new();
+        nsl_tensor_to_dtype(t, i64::from(DTYPE_F64))
+    });
+    let r = decomposed(backward, x, c, s);
+    for t in [c, s] {
+        crate::tensor::nsl_tensor_free(t);
+    }
+    r
+}
+
 fn run(backward: bool, x: i64, cos: i64, sin: i64, out_dtype: Option<u16>) -> i64 {
     let tx = NslTensor::from_ptr_ref(x);
     let out = out_dtype.unwrap_or(tx.dtype);
     if tx.device == 0 && (halfprec::is_half(tx.dtype) || halfprec::is_half(out)) {
         return host_half(backward, x, cos, sin, out);
+    }
+    if tx.device == 0 && tx.dtype == DTYPE_F64 && out == DTYPE_F64 {
+        return host_f64(backward, x, cos, sin);
     }
     #[cfg(feature = "cuda")]
     if !crate::autodiff::is_recording()
