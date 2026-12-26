@@ -570,16 +570,15 @@ pub fn load_all_modules(
             return Err(format!("errors in '{}'", file_path.display()));
         }
 
-        // For the entry file, auto-inject imports for train block optimizer/scheduler modules
+        // Auto-inject imports for train block optimizer/scheduler modules, in
+        // every module: a function of an imported one may train.
         let mut module = parse_result.module;
-        if file_path == entry_path {
-            let synthetic = inject_train_block_imports(&module.stmts, interner);
-            if !synthetic.is_empty() {
-                // Prepend synthetic imports so discover_imports picks them up
-                let mut new_stmts = synthetic;
-                new_stmts.extend(module.stmts);
-                module.stmts = new_stmts;
-            }
+        let synthetic = inject_train_block_imports(&module.stmts, interner);
+        if !synthetic.is_empty() {
+            // Prepend synthetic imports so discover_imports picks them up
+            let mut new_stmts = synthetic;
+            new_stmts.extend(module.stmts);
+            module.stmts = new_stmts;
         }
 
         // Discover imports from this module

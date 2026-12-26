@@ -127,6 +127,39 @@ print(teacher.w.sum().item())
     assert_prints(source, &["run", "--source-ad"], "1\n2\n");
 }
 
+/// Only the entry file had its optimizer imported, so a function of another
+/// module could not train.
+#[test]
+fn a_function_of_an_imported_module_can_train() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = tempfile::tempdir().unwrap();
+    let library = format!(
+        "{}\nfn fit(net: Tiny):\n{}",
+        MODEL.trim_end_matches("let m = Tiny()\n"),
+        train(4, "net", 2)
+    );
+    std::fs::write(dir.path().join("lib.nsl"), library).unwrap();
+    std::fs::write(
+        dir.path().join("main.nsl"),
+        "from lib import {Tiny, fit}\nlet m = Tiny()\nfit(m)\nprint(m.w.sum().item())\n",
+    )
+    .unwrap();
+    for flags in [&[][..], &["--source-ad"][..]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_nsl"))
+            .arg("run")
+            .args(flags)
+            .arg("main.nsl")
+            .env("NSL_STDLIB_PATH", root.join("stdlib"))
+            .current_dir(dir.path())
+            .output()
+            .expect("spawn nsl");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{flags:?}\n{stderr}");
+        let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        assert_eq!(stdout, "1\n", "{flags:?}\n{stderr}");
+    }
+}
+
 /// `pred` only borrows the model's weights until a step rebinds it, and the
 /// block may not run at all. Neither way may release the weights.
 #[test]
