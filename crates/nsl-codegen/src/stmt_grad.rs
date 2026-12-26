@@ -77,6 +77,19 @@ impl Compiler<'_> {
         Ok((grads_list, loss_val))
     }
 
+    /// `break` or `continue` of a loop around a `grad` block leaves the
+    /// block, and the tape would go on recording.
+    pub(crate) fn stop_grad_tape_on_leaving(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+    ) -> Result<(), CodegenError> {
+        if state.flags.grad_tape_loops == Some(state.loop_stack.len()) {
+            self.compile_call_by_name(builder, "nsl_tape_stop", &[])?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn compile_grad_block(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -477,6 +490,7 @@ impl Compiler<'_> {
         // 4. Compile body — all tensor ops auto-record on the global tape.
         //    The last expression is the loss (a scalar tensor).
         state.flags.in_tape_region = true;
+        let outer_tape_loops = state.flags.grad_tape_loops.replace(state.loop_stack.len());
         let mut loss_val = None;
         // The grad body is checker-scoped (check_block ScopeKind::Block)
         // but compiles in the SAME FuncState with no variables restore —
@@ -514,6 +528,7 @@ impl Compiler<'_> {
         }
         state.pop_fn_binding_scope();
         state.flags.in_tape_region = false;
+        state.flags.grad_tape_loops = outer_tape_loops;
 
         let loss_tensor = loss_val.ok_or_else(|| {
             CodegenError::new("grad block must end with an expression (the loss)")

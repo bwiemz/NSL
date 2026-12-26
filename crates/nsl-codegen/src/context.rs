@@ -190,6 +190,9 @@ pub struct CodegenFlags {
     /// True when compiling a train block step body (inside tape recording).
     /// Suppresses freeing tensor temporaries since backward needs them alive.
     pub in_tape_region: bool,
+    /// Set inside a `grad` block that records on the tape, to the number of
+    /// loops around the block: a jump out of it must stop the tape.
+    pub grad_tape_loops: Option<usize>,
     /// Nesting depth inside branch-only control flow bodies such as if/elif/else and match arms.
     pub conditional_depth: usize,
     /// True while compiling code that executes once per yielded DataLoader batch inside train blocks.
@@ -210,6 +213,7 @@ impl CodegenFlags {
             dtype_unpack_ret_bitcast: false,
             in_fuse_bypass: false,
             in_tape_region: false,
+            grad_tape_loops: None,
             conditional_depth: 0,
             in_dataloader_batch_scope: false,
             is_fp8_compute: false,

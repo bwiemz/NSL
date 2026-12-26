@@ -268,3 +268,33 @@ fit(m)
         );
     }
 }
+
+/// Jumping out of a `grad` block left the tape recording, which a later train
+/// block would now take for a recording it must not replace.
+#[test]
+fn a_train_block_runs_after_a_grad_block_was_left_early() {
+    let grad = |jump: &str| {
+        format!(
+            "    let (l, g) = grad(v):
+        if true:
+            {jump}
+        sum(v * v)
+"
+        )
+    };
+    let source = format!(
+        "fn early(v: Tensor) -> int:
+{}    return 0
+print(early(ones([2])))
+let v = ones([2])
+for i in range(1):
+{}for i in range(2):
+{}{}print(m.w.sum().item())
+",
+        grad("return 1"),
+        grad("break"),
+        grad("continue"),
+        train(0, "m", 1),
+    );
+    assert_prints(&source, &["run"], "1\n1.5\n");
+}

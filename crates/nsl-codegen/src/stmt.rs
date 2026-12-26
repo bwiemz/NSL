@@ -611,6 +611,9 @@ impl Compiler<'_> {
                     self.cleanup_active_loop_batches(builder, state);
                     // Stop and free any DataLoaders created in this scope
                     self.teardown_dataloaders(builder, state);
+                    if state.flags.grad_tape_loops.is_some() {
+                        self.compile_call_by_name(builder, "nsl_tape_stop", &[])?;
+                    }
                     // @no_grad: resume tape before explicit return
                     if state.flags.is_no_grad {
                         self.compile_call_by_name(builder, "nsl_tape_resume", &[])?;
@@ -641,6 +644,9 @@ impl Compiler<'_> {
                     self.cleanup_active_loop_batches(builder, state);
                     // Stop and free any DataLoaders created in this scope
                     self.teardown_dataloaders(builder, state);
+                    if state.flags.grad_tape_loops.is_some() {
+                        self.compile_call_by_name(builder, "nsl_tape_stop", &[])?;
+                    }
                     // @no_grad: resume tape before explicit return
                     if state.flags.is_no_grad {
                         self.compile_call_by_name(builder, "nsl_tape_resume", &[])?;
@@ -691,6 +697,7 @@ impl Compiler<'_> {
                     .ok_or_else(|| CodegenError::new("break outside loop"))?;
                 // Free tensor temporaries from current loop iteration before jumping out
                 self.emit_loop_scope_cleanup(builder, state);
+                self.stop_grad_tape_on_leaving(builder, state)?;
                 builder.ins().jump(exit, &[]);
             }
 
@@ -702,6 +709,7 @@ impl Compiler<'_> {
                     .ok_or_else(|| CodegenError::new("continue outside loop"))?;
                 // Free tensor temporaries from current loop iteration before restarting
                 self.emit_loop_scope_cleanup(builder, state);
+                self.stop_grad_tape_on_leaving(builder, state)?;
                 builder.ins().jump(cont, &[]);
             }
 
