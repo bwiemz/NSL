@@ -89,3 +89,20 @@ fn a_math_builtin_refuses_what_is_neither_a_number_nor_a_tensor() {
         assert!(stderr.contains(message), "{src}\nwanted {message:?} in:\n{stderr}");
     }
 }
+
+/// Arguments bind by position, so `max=` before `min=` swapped the bounds: on
+/// numbers that printed a wrong value, on tensors the runtime panicked.
+#[test]
+fn clamp_refuses_bounds_named_out_of_order() {
+    for src in [
+        "print(clamp(2.0, max=1.0, min=0.0))\n",
+        "print(clamp(tensor([2.0]), max=1.0, min=0.0))\n",
+        "print(clamp(2.0, 0.0, min=1.0))\n",
+    ] {
+        let out = nsl(src, &["check"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{src}\n{stderr}");
+        assert!(stderr.contains("clamp() takes its arguments in order"), "{src}\n{stderr}");
+    }
+    assert_eq!(stdout_of("print(clamp(x=2.0, min=0.0, max=0.5))\n", &["run"]), "0.5\n");
+}

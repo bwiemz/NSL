@@ -2271,6 +2271,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- `clamp` with `min=` / `max=` written out of order (`clamp(x, max=1.0, min=0.0)`) is now a compile error. Arguments bind by position, so the bounds were swapped.
+
 - A train block in a program with a `@pipeline` field is refused with a message. It used to panic the compiler; pipeline-parallel training is not implemented.
 
 - A `train` or `distill` block now compiles inside a function, a model method, `for`, `while`, `if` and `match`. It used to fail with a missing optimizer function or "no struct layout found" for a model passed as a parameter or bound by a loop. `nsl run --monitor` now finds such a block too.

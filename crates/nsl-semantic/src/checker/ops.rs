@@ -1018,6 +1018,22 @@ impl<'a> TypeChecker<'a> {
             _ => return None,
         };
         let subject = arg_types.first()?;
+        if name == "clamp" {
+            // Arguments are bound by position, so `max=` written before
+            // `min=` would swap the bounds without a word.
+            let misplaced = args.iter().enumerate().find(|(i, arg)| {
+                arg.name.is_some_and(|n| {
+                    matches!((self.resolve_name(n).as_ref(), *i), ("min", 0 | 2..) | ("max", 0 | 1 | 3..))
+                })
+            });
+            if let Some((_, arg)) = misplaced {
+                self.diagnostics.push(
+                    Diagnostic::error("clamp() takes its arguments in order: `clamp(x, min, max)`")
+                        .with_label(arg.span, "arguments are bound by position, not by name"),
+                );
+                return Some(Type::Error);
+            }
+        }
         let number = |t: &Type| {
             let t = t.strip_borrow();
             matches!(t, Type::Bool) || dtype_rank(t).0 > 0
