@@ -2517,8 +2517,12 @@ impl Compiler<'_> {
         // Whether a `loss` from outside the block now holds the step's loss,
         // because the step rebound it. Read before the callbacks rebind the
         // name.
+        // A loop or branch at the end of the step gives the value a second
+        // SSA name, which only resolving its alias sees through.
         let outer_holds_loss = outer_loss_var.is_some_and(|(var, ty)| {
-            ty == cl_types::I64 && builder.use_var(var) == loss_val
+            let now = builder.use_var(var);
+            let dfg = &builder.func.dfg;
+            ty == cl_types::I64 && dfg.resolve_aliases(now) == dfg.resolve_aliases(loss_val)
         });
 
         emit.source_ad_hook = fase_hook_active;

@@ -92,3 +92,16 @@ fn a_loss_that_borrows_a_weight_leaves_the_weight_alone() {
     );
     assert_prints(&source, &[], "1\n0.5\n");
 }
+
+/// After a loop or an `if` at the end of the step, the name holds the same
+/// loss under another SSA value, which was taken for a different tensor.
+#[test]
+fn a_step_that_ends_in_a_loop_or_an_if_keeps_the_outer_loss() {
+    for tail in ["for i in range(2):\n            pass", "if m.w.sum().item() > 0.0:\n            pass"] {
+        let source = format!(
+            "let loss = zeros([1]).sum()\n{}print(loss.item())\nprint(m.w.sum().item())\n",
+            train(&format!("let loss = sum(m.forward(x))\n        {tail}"), "")
+        );
+        assert_prints(&source, &[], "1\n0.5\n");
+    }
+}
