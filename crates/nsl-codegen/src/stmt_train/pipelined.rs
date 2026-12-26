@@ -18,6 +18,8 @@ use crate::context::FuncState;
 use crate::error::CodegenError;
 use crate::stmt::is_data_section_config_pair;
 
+const PIPELINED_LOWERING_WORKS: bool = false;
+
 impl Compiler<'_> {
     /// Model partitioning (which layers run on which stage) is deferred to
     /// M43c; the initial implementation runs the full model in a single
@@ -243,6 +245,19 @@ impl Compiler<'_> {
 
         let (step_body, step_param_sym) = step_body
             .ok_or_else(|| CodegenError::new("pipelined train block requires a step section"))?;
+
+        // The lowering below has no epoch loop, panics Cranelift (it seals
+        // loop headers before their back edges) and hands the runtime's
+        // pipeline send a tensor it cannot read, so no program has ever run
+        // through it. Refused after the section checks, which still name
+        // what is wrong with a particular section.
+        if !PIPELINED_LOWERING_WORKS {
+            return Err(CodegenError::new(
+                "train blocks do not support @pipeline yet: pipeline-parallel \
+                 training is not implemented. Remove the @pipeline decorator \
+                 to train on one device",
+            ));
+        }
 
         // ── 3. Resolve model and build param_list ───────────────────────
         let (model_var, _) = *state.variables.get(&model_sym).ok_or_else(|| {

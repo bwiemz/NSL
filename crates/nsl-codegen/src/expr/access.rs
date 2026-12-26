@@ -478,7 +478,9 @@ impl Compiler<'_> {
                     }
                     _ => {
                         // Default: list subscript. Warn if the type is Unknown.
-                        if matches!(obj_type, Type::Unknown) {
+                        if matches!(obj_type, Type::Unknown)
+                            && self.node_type(idx_expr.id) != &Type::Str
+                        {
                             nsl_log::nsl_log!(WARN, "nsl-codegen", 
                                 "[nsl-codegen] warning: subscript on Unknown-typed object — \
                                  defaulting to list access"
@@ -490,8 +492,15 @@ impl Compiler<'_> {
                             Type::Tuple(_) => self.node_type(full_expr.id).clone(),
                             _ => Type::Unknown,
                         };
-                        // Untyped, the object may be a tensor as well.
-                        let get = if obj_type.is_indeterminate() { "nsl_value_get" } else { "nsl_list_get" };
+                        // Untyped, the object may be a tensor as well, or,
+                        // with a string key, a dict.
+                        let get = if !obj_type.is_indeterminate() {
+                            "nsl_list_get"
+                        } else if self.node_type(idx_expr.id) == &Type::Str {
+                            "nsl_dict_get_str"
+                        } else {
+                            "nsl_value_get"
+                        };
                         let slot = self.compile_call_by_name(builder, get, &[obj_val, idx_val])?;
                         let element = self.read_slot(builder, slot, &elem_ty);
                         // A tensor read out of a tuple gets a reference of

@@ -137,6 +137,22 @@ pub(crate) fn execute_temp_build(
     // silently failed and the directory (and its contents) survived.
     super::cleanup_temp_dir(&build.temp_dir);
 
+    // A program killed by a signal has no exit code. Say which signal, and
+    // exit as a shell would.
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        let name = match signal {
+            4 => " (illegal instruction)",
+            6 => " (abort)",
+            8 => " (arithmetic error)",
+            9 => " (killed, possibly out of memory)",
+            11 => " (segmentation fault)",
+            _ => "",
+        };
+        nsl_log::nsl_log!(ERROR, "cli", "error: program terminated by signal {signal}{name}");
+        return 128 + signal;
+    }
+
     status.code().unwrap_or(1)
 }
 

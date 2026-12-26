@@ -690,6 +690,7 @@ macro_rules! for_each_runtime_fn {
             [training] nsl_tensor_full(i64, f64) -> i64 = tensor::creation::nsl_tensor_full;
             [training] nsl_tensor_arange(f64, f64, f64) -> i64 = tensor::creation::nsl_tensor_arange;
             // Autodiff tape management
+            [training] nsl_tape_assert_idle() -> () = autodiff::nsl_tape_assert_idle;
             [training] nsl_tape_start(i64) -> () = autodiff::nsl_tape_start;
             [training] nsl_tape_stop() -> () = autodiff::nsl_tape_stop;
             [training] nsl_tape_backward(i64, i64) -> i64 = autodiff::backward::nsl_tape_backward;
@@ -1410,8 +1411,8 @@ mod tests {
         // 647: 625 before the array operations (608, the retain-if-sole row, the
         // two closure reference rows, the two optimizer step rows, nine format
         // and dataloader rows and three tuple rows), the seventeen array
-        // operation rows, the three aliased-parameter rows and the two rows
-        // for lists that hold their tensors.
-        assert_eq!(RUNTIME_ABI.len(), 647);
+        // operation rows, the three aliased-parameter rows, the two rows for
+        // lists that hold their tensors and the train step's idle-tape check.
+        assert_eq!(RUNTIME_ABI.len(), 648);
     }
 }

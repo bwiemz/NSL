@@ -10,10 +10,66 @@ use super::*;
 const DATA_SECTION_KEYS: &[&str] = &["source"];
 
 impl<'a> TypeChecker<'a> {
+    /// True when a train or distill block lies between the current scope and
+    /// what `return` would leave, or `break` and `continue` when
+    /// `stops_at_loop`.
+    pub(crate) fn leaves_train_block(&self, stops_at_loop: bool) -> bool {
+        let Some(outside) = self.train_block else {
+            return false;
+        };
+        let mut scope = Some(self.current_scope);
+        while let Some(id) = scope {
+            if id == outside {
+                return true;
+            }
+            match self.scopes.kind(id) {
+                ScopeKind::Function | ScopeKind::Method | ScopeKind::Lambda => return false,
+                ScopeKind::Loop if stops_at_loop => return false,
+                _ => scope = self.scopes.parent(id),
+            }
+        }
+        false
+    }
+
+    /// A train block sets up its optimizer before the first epoch and takes
+    /// it down after the last, so control cannot jump out of it.
+    pub(crate) fn refuse_leaving_train_block(&mut self, keyword: &str, span: Span) {
+        self.diagnostics.push(
+            Diagnostic::error(format!("`{keyword}` cannot leave a train block")).with_label(
+                span,
+                "the block runs all of its epochs; set a variable here and test it after the block",
+            ),
+        );
+    }
+
+    /// A block builds its parameter list from the class of the model it is
+    /// given, which a parameter without a type does not say.
+    fn refuse_untyped_model(&mut self, arg: &nsl_ast::expr::Arg) {
+        let nsl_ast::expr::ExprKind::Ident(sym) = arg.value.kind else {
+            return;
+        };
+        let key = arg.name.map(|s| self.resolve_name(s)).unwrap_or_default();
+        let untyped = matches!(key.as_str(), "model" | "teacher" | "student")
+            && self
+                .scopes
+                .lookup(self.current_scope, sym)
+                .is_some_and(|(scope, _)| self.untyped_params.contains_key(&(scope, sym)));
+        if untyped {
+            let name = self.resolve_name(sym).to_string();
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "cannot train `{name}`: parameter `{name}` has no type annotation"
+                ))
+                .with_label(arg.span, format!("annotate the parameter with its model: `{name}: MyModel`")),
+            );
+        }
+    }
+
     pub(crate) fn check_train_block(&mut self, train: &TrainBlock) {
         // Check config expressions (model=, epochs=, etc.)
         for arg in &train.config {
             self.check_expr(&arg.value);
+            self.refuse_untyped_model(arg);
         }
 
         // The Training Configuration Contract: keys validated against the
@@ -267,6 +323,7 @@ impl<'a> TypeChecker<'a> {
                 );
                 continue;
             }
+            self.refuse_untyped_model(arg);
             match key.as_str() {
                 "teacher" | "student" => {
                     if let ExprKind::Ident(sym) = arg.value.kind {

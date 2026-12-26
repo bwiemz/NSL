@@ -2271,6 +2271,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- Leaving a `grad` block with `return`, `break` or `continue` now stops the tape, which used to go on recording.
+
+- Training a model passed as a parameter with no type annotation (`def fit(model, data)`) is refused with a message that says to annotate it. It used to report `no struct layout found`.
+
+- Under the default tape AD, a `train` block that runs while a `grad` block or another train step is recording (written inside it, or in a function called from it) now stops with a message. It would replace their recording, so their gradients came back zero.
+
+- A `train` or `distill` block in a function of an imported module now compiles. Only the file passed to `nsl` had its optimizer imported, so it failed with `undefined function` naming the optimizer step.
+
+- `clamp` with `min=` / `max=` written out of order (`clamp(x, max=1.0, min=0.0)`) is now a compile error. Arguments bind by position, so the bounds were swapped.
+
+- A train block in a program with a `@pipeline` field is refused with a message. It used to panic the compiler; pipeline-parallel training is not implemented.
+
+- A `train` or `distill` block now compiles inside a function, a model method, `for`, `while`, `if` and `match`. It used to fail with a missing optimizer function or "no struct layout found" for a model passed as a parameter or bound by a loop. `nsl run --monitor` now finds such a block too.
+- `return`, `break` and `continue` that would jump out of a train block are compile errors. Set a variable inside the block and test it afterwards. A loop inside the step can still use `break` and `continue`.
+- A train step or callback that rebinds a name holding a borrowed tensor (such as `let pred = model.w` outside the block) now releases only its own reference.
+
+- A train step that binds `loss` when a `loss` already exists outside the train block no longer leaves that name pointing at a freed tensor. After training it holds the last step's loss; reading it used to abort with `invalid tensor handle`, and rebinding it could free an unrelated tensor.
+- The `step` and `loss` parameters of `on_step` / `on_epoch` callbacks no longer change how outer variables of the same names are released after the train block.
+
+- Reading `.T`, `.shape`, `.ndim` or `.data` of a parameter with no type annotation (including `.T` inside `@`), or a field of a model or struct passed to one, is now a compile error that asks for the annotation. It used to segfault, and `nsl run` only exited with code 1. Where the compiler cannot tell what a value is (for example a copy of such a parameter), reading a name from a tensor, model, struct or list now stops with a message.
+- A function without a return type that returns a value now reports that the return type is missing instead of a Cranelift verifier error. Model methods are not affected.
+- `d["key"]` on a value of unknown type that holds a dict now reads the key instead of treating the dict as a list and crashing.
+- `nsl run` now reports a program killed by a signal (`terminated by signal 11 (segmentation fault)`) and exits with 128 plus the signal number.
+
+- Reusing a name of another type as a `for` or `while let` variable and reading it afterwards is now a compile error. It printed a pointer, gave a wrong value, stopped with `invalid tensor handle` or failed with a verifier error. Reuse that is not read afterwards, or of the same type, works as before. Inside an enclosing loop such a reuse is refused at the loop itself.
+- Unpacking `let (a, b) = ...` in a block into an outer name of another type is now a compile error, as a plain `let` already was.
+
+- `neg` and `clamp` work on numbers (`neg(2.0)`, `clamp(x, 0.0, 1.0)`); they failed to compile. `neg(3)` stopped the program with `invalid tensor handle`.
+- `neg`, `clamp`, `exp`, `log`, `sqrt`, `sin`, `cos`, `abs`, `reduce_max` and `gather` given a string, list, bool (for `neg`/`clamp`) or other non-number is now a compile error naming the argument. It used to stop the program, or fail to compile with a verifier error.
+
 <!-- Local lists of tensors are released (2026-12-25). -->
 - **A local list of tensors is freed together with its tensors.**
   - Such a list used to keep every tensor it held for the life of the program, so building one in a loop or in a function called in a loop grew without bound. A 200-step loop over 1 MB tensors went from 203–406 MB to 13 MB, and a 300-step `grad` loop through a function that builds a list from 42 to 13 MB.

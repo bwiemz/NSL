@@ -30,6 +30,13 @@ use crate::types::*;
 /// Maps each expression NodeId to its resolved Type.
 pub type TypeMap = HashMap<NodeId, Type>;
 
+/// See `TypeChecker::retyped_by_loop`.
+struct LoopRetype {
+    function: Option<ScopeId>,
+    ty: Type,
+    at: Span,
+}
+
 pub struct TypeChecker<'a> {
     pub interner: &'a mut Interner,
     pub scopes: &'a mut ScopeMap,
@@ -38,6 +45,20 @@ pub struct TypeChecker<'a> {
     pub effect_checker: crate::effects::EffectChecker,
     current_scope: ScopeId,
     current_return_type: Option<Type>,
+    /// The scope that the innermost train or distill block being checked
+    /// stands in.
+    train_block: Option<ScopeId>,
+    /// Variables that a later `for` or `while let` reused for a value of
+    /// another type, by the scope that declares them: the function the loop
+    /// was in, the type the loop gave the name, and where it did so. Code
+    /// generation leaves the loop's value behind, so the name cannot be used
+    /// again until it is declared again.
+    retyped_by_loop: HashMap<(ScopeId, Symbol), LoopRetype>,
+    /// Parameters declared without a type, by the scope that declares them.
+    /// The flag says that no dict can be handed to one: a call checks it.
+    untyped_params: HashMap<(ScopeId, Symbol), bool>,
+    /// The expression being called: its `.name` looks up a method.
+    callee: Option<NodeId>,
     /// M51: Tracks callee function names during function body checking
     /// for effect call graph construction.
     current_callees: Vec<String>,
@@ -111,6 +132,10 @@ impl<'a> TypeChecker<'a> {
             effect_checker: crate::effects::EffectChecker::new(),
             current_scope: ScopeId::ROOT,
             current_return_type: None,
+            train_block: None,
+            retyped_by_loop: HashMap::new(),
+            untyped_params: HashMap::new(),
+            callee: None,
             current_callees: Vec::new(),
             import_types: HashMap::new(),
             wrga_configs: Vec::new(),
@@ -407,6 +432,10 @@ impl<'a> TypeChecker<'a> {
             }
             let param_ty = resolved.next().unwrap_or(Type::Unknown);
             self.declare_symbol(param.name, param_ty, param.span, false, true);
+            if param.type_ann.is_none() {
+                let function = self.scopes.kind(self.current_scope) == ScopeKind::Function;
+                self.untyped_params.insert((self.current_scope, param.name), function);
+            }
             if let Some(default) = &param.default {
                 self.check_expr(default);
             }
@@ -438,6 +467,8 @@ impl<'a> TypeChecker<'a> {
             is_used: false,
             is_builtin: false,
         };
+        self.retyped_by_loop.remove(&(self.current_scope, name));
+        self.untyped_params.remove(&(self.current_scope, name));
         if self.scopes.declare(self.current_scope, name, info.clone()).is_err() {
             // NSL allows rebinding (Python-like semantics), so update the existing binding
             if let Some(existing) = self.scopes.lookup_mut(self.current_scope, name) {

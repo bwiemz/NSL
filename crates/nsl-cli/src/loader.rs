@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use nsl_ast::decl::{FromImportStmt, ImportItems, ImportStmt};
 use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_ast::visitor::{walk_stmt, Visitor};
 use nsl_ast::{Module, Symbol};
 use nsl_errors::{Diagnostic, Level, SourceMap};
 use nsl_lexer::Interner;
@@ -382,102 +383,85 @@ fn discover_imports(
     Ok(imports)
 }
 
-/// Scan statements for train blocks and inject synthetic `from nsl.optim.X import *`
-/// imports so the optimizer stdlib modules are compiled and linked automatically.
-/// Also injects `from nsl.nn.losses import *` since train blocks commonly use loss functions.
+/// Inject synthetic `from nsl.optim.X import *` imports for the optimizers
+/// and schedulers that the train and distill blocks of a module name, at any
+/// depth, so that those stdlib modules are compiled and linked.
 fn inject_train_block_imports(
     stmts: &[Stmt],
     interner: &mut Interner,
 ) -> Vec<Stmt> {
-    let mut synthetic_stmts = Vec::new();
-
+    let mut find = OptimizerModules { interner, modules: Vec::new() };
     for stmt in stmts {
+        find.visit_stmt(stmt);
+    }
+    let OptimizerModules { modules, .. } = find;
+
+    let dummy_span = nsl_ast::Span {
+        file_id: nsl_errors::FileId(0),
+        start: nsl_errors::BytePos(0),
+        end: nsl_errors::BytePos(0),
+    };
+    modules
+        .into_iter()
+        .map(|name| Stmt {
+            kind: StmtKind::FromImport(FromImportStmt {
+                module_path: ["nsl", "optim", name]
+                    .iter()
+                    .map(|s| Symbol(interner.get_or_intern(s)))
+                    .collect(),
+                items: ImportItems::Glob,
+                span: dummy_span,
+            }),
+            span: dummy_span,
+            id: nsl_ast::NodeId::next(),
+        })
+        .collect()
+}
+
+/// The `nsl.optim` modules the visited train and distill blocks ask for, in
+/// the order first seen.
+struct OptimizerModules<'a> {
+    interner: &'a Interner,
+    modules: Vec<&'static str>,
+}
+
+impl Visitor for OptimizerModules<'_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
         // CPKD: distill blocks share TrainSection, so the same optimizer /
-        // scheduler auto-imports apply. Decorated blocks (@fused_lm_ce on
-        // train, @fused_kl_ce on distill) hide the block one level down —
-        // unwrap decorator wrappers before matching.
-        let mut inner: &Stmt = stmt;
-        while let StmtKind::Decorated { stmt: wrapped, .. } = &inner.kind {
-            inner = wrapped;
-        }
-        let sections: &[nsl_ast::block::TrainSection] = match &inner.kind {
+        // scheduler auto-imports apply.
+        let sections: &[nsl_ast::block::TrainSection] = match &stmt.kind {
             StmtKind::TrainBlock(train) => &train.sections,
             StmtKind::DistillBlock(distill) => &distill.sections,
-            _ => continue,
+            _ => &[],
         };
-        {
-            for section in sections {
-                if let nsl_ast::block::TrainSection::Scheduler(expr) = section {
-                    // Auto-import nsl.optim.schedulers when a scheduler section is present
-                    if let ExprKind::Call { .. } = &expr.kind {
-                        let sched_segments = ["nsl", "optim", "schedulers"];
-                        let module_path: Vec<Symbol> = sched_segments
-                            .iter()
-                            .map(|s| Symbol(interner.get_or_intern(s)))
-                            .collect();
-
-                        let dummy_span = nsl_ast::Span {
-                            file_id: nsl_errors::FileId(0),
-                            start: nsl_errors::BytePos(0),
-                            end: nsl_errors::BytePos(0),
-                        };
-
-                        synthetic_stmts.push(Stmt {
-                            kind: StmtKind::FromImport(FromImportStmt {
-                                module_path,
-                                items: ImportItems::Glob,
-                                span: dummy_span,
-                            }),
-                            span: dummy_span,
-                            id: nsl_ast::NodeId::next(),
-                        });
-                    }
+        for section in sections {
+            let module = match section {
+                nsl_ast::block::TrainSection::Scheduler(expr) => {
+                    matches!(expr.kind, ExprKind::Call { .. }).then_some("schedulers")
                 }
-                if let nsl_ast::block::TrainSection::Optimizer(expr) = section {
-                    // Extract optimizer name from call expression: e.g. SGD(lr=0.01)
-                    if let ExprKind::Call { callee, .. } = &expr.kind
-                        && let ExprKind::Ident(sym) = &callee.kind
-                    {
-                        let name = interner.resolve(sym.0).unwrap_or("").to_lowercase();
-                        let module_segments = match name.as_str() {
-                            "sgd" => Some(["nsl", "optim", "sgd"]),
-                            "adam" => Some(["nsl", "optim", "adam"]),
-                            "adamw" => Some(["nsl", "optim", "adamw"]),
-                            "lion" => Some(["nsl", "optim", "lion"]),
-                            "muon" => Some(["nsl", "optim", "muon"]),
-                            "soap" => Some(["nsl", "optim", "soap"]),
-                            _ => None,
-                        };
-
-                        if let Some(segments) = module_segments {
-                            let module_path: Vec<Symbol> = segments
-                                .iter()
-                                .map(|s| Symbol(interner.get_or_intern(s)))
-                                .collect();
-
-                            let dummy_span = nsl_ast::Span {
-                                file_id: nsl_errors::FileId(0),
-                                start: nsl_errors::BytePos(0),
-                                end: nsl_errors::BytePos(0),
-                            };
-
-                            synthetic_stmts.push(Stmt {
-                                kind: StmtKind::FromImport(FromImportStmt {
-                                    module_path,
-                                    items: ImportItems::Glob,
-                                    span: dummy_span,
-                                }),
-                                span: dummy_span,
-                                id: nsl_ast::NodeId::next(),
-                            });
+                // Extract optimizer name from call expression: e.g. SGD(lr=0.01)
+                nsl_ast::block::TrainSection::Optimizer(expr) => match &expr.kind {
+                    ExprKind::Call { callee, .. } => match &callee.kind {
+                        ExprKind::Ident(sym) => {
+                            let name = self.interner.resolve(sym.0).unwrap_or("").to_lowercase();
+                            ["sgd", "adam", "adamw", "lion", "muon", "soap"]
+                                .into_iter()
+                                .find(|m| *m == name)
                         }
-                    }
-                }
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(module) = module
+                && !self.modules.contains(&module)
+            {
+                self.modules.push(module);
             }
         }
+        walk_stmt(self, stmt);
     }
-
-    synthetic_stmts
 }
 
 /// Extract exported symbols from an analyzed module.
@@ -586,16 +570,15 @@ pub fn load_all_modules(
             return Err(format!("errors in '{}'", file_path.display()));
         }
 
-        // For the entry file, auto-inject imports for train block optimizer/scheduler modules
+        // Auto-inject imports for train block optimizer/scheduler modules, in
+        // every module: a function of an imported one may train.
         let mut module = parse_result.module;
-        if file_path == entry_path {
-            let synthetic = inject_train_block_imports(&module.stmts, interner);
-            if !synthetic.is_empty() {
-                // Prepend synthetic imports so discover_imports picks them up
-                let mut new_stmts = synthetic;
-                new_stmts.extend(module.stmts);
-                module.stmts = new_stmts;
-            }
+        let synthetic = inject_train_block_imports(&module.stmts, interner);
+        if !synthetic.is_empty() {
+            // Prepend synthetic imports so discover_imports picks them up
+            let mut new_stmts = synthetic;
+            new_stmts.extend(module.stmts);
+            module.stmts = new_stmts;
         }
 
         // Discover imports from this module

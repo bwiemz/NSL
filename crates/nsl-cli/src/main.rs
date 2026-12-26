@@ -26,14 +26,23 @@ use crate::args::{AbiCmd, Cli, DocCmd};
 /// Dev Tools Phase 4 Task 6: `nsl run --monitor` uses this detection to
 /// decide whether to enable the health monitor (train program) or fall
 /// back to the Phase 1/2 kernel-timing profile path (non-train program).
-/// Train blocks in NSL are a top-level construct, so a flat scan suffices.
+/// A train block may also stand inside a function, a loop or an `if`.
 pub(crate) fn has_train_block(module: &nsl_ast::Module) -> bool {
-    module.stmts.iter().any(|s| {
-        matches!(
-            s.kind,
-            nsl_ast::stmt::StmtKind::TrainBlock(_) | nsl_ast::stmt::StmtKind::DistillBlock(_)
-        )
-    })
+    use nsl_ast::stmt::StmtKind;
+    use nsl_ast::visitor::Visitor;
+
+    struct Find(bool);
+    impl Visitor for Find {
+        fn visit_stmt(&mut self, stmt: &nsl_ast::stmt::Stmt) {
+            match stmt.kind {
+                StmtKind::TrainBlock(_) | StmtKind::DistillBlock(_) => self.0 = true,
+                _ => nsl_ast::visitor::walk_stmt(self, stmt),
+            }
+        }
+    }
+    let mut find = Find(false);
+    find.visit_module(module);
+    find.0
 }
 
 
