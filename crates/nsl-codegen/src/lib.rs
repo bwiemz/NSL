@@ -1397,6 +1397,8 @@ pub struct ImportedFunctions {
     /// decorated or not, so escape analysis never takes a call to one of
     /// them for the builtin of the same name.
     pub declared_names: std::collections::HashSet<String>,
+    /// The imported modules that are the standard library's.
+    pub stdlib_modules: std::collections::HashSet<String>,
 }
 
 /// An imported free function: its body and the module that declares it.

@@ -35,6 +35,8 @@ unsafe extern "C" {
     fn nsl_tensor_zeros(shape: i64) -> i64;
     fn nsl_tensor_scalar(val: f64, dtype: i64) -> i64;
     fn nsl_tensor_to_dtype(t: i64, dtype: i64) -> i64;
+    fn nsl_tensor_cast_like(x: i64, like: i64) -> i64;
+    fn nsl_tensor_half_to_f32(x: i64) -> i64;
     fn nsl_tensor_free(t: i64);
 
     fn nsl_tensor_add(a: i64, b: i64, flags: u8) -> i64;
@@ -746,6 +748,23 @@ fn cases() -> Vec<Case> {
                 let w = c.random(&[4], 18, 0.5, 1.5);
                 vec![T(nsl_tensor_rmsnorm(c.a(), w, 1e-5))]
             }),
+            // A half input takes f32 weights, as a model's freshly built
+            // norms are.
+            case!("layernorm_f32_params", [nsl_tensor_layernorm], |c| {
+                let w = c.index(&[4], &[0.5, 0.75, 1.1, 1.5]);
+                let b = c.index(&[4], &[-0.3, 0.1, 0.0, 0.4]);
+                vec![T(nsl_tensor_layernorm(c.a(), w, b, 1e-5))]
+            }),
+            case!("rmsnorm_f32_params", [nsl_tensor_rmsnorm], |c| {
+                let w = c.index(&[4], &[0.5, 0.75, 1.1, 1.5]);
+                vec![T(nsl_tensor_rmsnorm(c.a(), w, 1e-5))]
+            }),
+            case!("cast_like", [nsl_tensor_cast_like], |c| {
+                let other = c.index(&[3], &[0.1, 1.0001, -2.3]);
+                vec![T(nsl_tensor_cast_like(other, c.a())), T(nsl_tensor_cast_like(c.a(), c.b()))]
+            }),
+            // Index: f32 out of either dtype.
+            case!("half_to_f32", [nsl_tensor_half_to_f32], |c| vec![Index(nsl_tensor_half_to_f32(c.a()))]),
             case!("add_rmsnorm", [nsl_tensor_add_rmsnorm], |c| {
                 let w = c.random(&[4], 18, 0.5, 1.5);
                 let l = nsl_tensor_add_rmsnorm(c.a(), c.b(), w, 1e-5, 0, 0);
@@ -1070,6 +1089,21 @@ fn grad_cases() -> Vec<GradCase> {
                 |c, p| nsl_tensor_conv2d(p[0], p[1], p[2], 1, 1, 1, 1)
             ),
             grad_case!("maxpool2d", image, |c, p| nsl_tensor_maxpool2d(p[0], 2, 2, 2, 0)),
+            grad_case!(
+                "layernorm_f32_params",
+                |c| vec![c.a(), c.index(&[4], &[0.5, 0.75, 1.1, 1.5]), c.index(&[4], &[-0.3, 0.1, 0.0, 0.4])],
+                |c, p| nsl_tensor_layernorm(p[0], p[1], p[2], 1e-5)
+            ),
+            grad_case!(
+                "rmsnorm_f32_params",
+                |c| vec![c.a(), c.index(&[4], &[0.5, 0.75, 1.1, 1.5])],
+                |c, p| nsl_tensor_rmsnorm(p[0], p[1], 1e-5)
+            ),
+            grad_case!("widen_and_cast_back", a_b, |c, p| {
+                let wide = nsl_tensor_half_to_f32(p[0]);
+                let square = nsl_tensor_mul(wide, wide, 0);
+                nsl_tensor_add(nsl_tensor_cast_like(square, p[1]), p[1], 0)
+            }),
             grad_case!("cast_round_trip", a_b, |c, p| {
                 let wide = nsl_tensor_to_dtype(p[0], F32);
                 let square = nsl_tensor_mul(wide, wide, 0);

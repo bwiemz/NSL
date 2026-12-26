@@ -50,11 +50,14 @@ model Attention(dim: int, num_heads: int):
         let k = k.reshape([batch, seq_len, nh, hd]).transpose(1, 2)
         let v = v.reshape([batch, seq_len, nh, hd]).transpose(1, 2)
 
-        let scale = sqrt(full([1], float(hd)))
-        let scores = (q @ k.transpose(-2, -1)) / scale
+        # fp16 and bf16 scores are divided in f32 and rounded once, as
+        # `scores / math.sqrt(head_dim)` is in PyTorch.
+        let qk = half_to_f32(q @ k.transpose(-2, -1))
+        let scale = sqrt(cast_like(full([1], float(hd)), qk))
+        let scores = cast_like(qk / scale, q)
 
         # [seq_len, seq_len], shared by every batch row and head
-        let mask = causal_mask(seq_len)
+        let mask = cast_like(causal_mask(seq_len), scores)
         scores = scores + mask
 
         let attn = softmax(scores, -1)

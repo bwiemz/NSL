@@ -27,6 +27,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::tensor::halfprec::{bits, is_half, value};
 use crate::tensor::NslTensor;
 
 /// Tensor dtype tag of a bf16 first moment (`first_moment_dtype="bf16"`).
@@ -362,11 +363,54 @@ pub extern "C" fn nsl_fase_fused_adamw_step(
                 *td.add(i) += adj;
             }
         }
+    } else if is_half(th.dtype) && [m.dtype, v.dtype, mp.dtype] == [th.dtype; 3] {
+        // Uniform f16 or bf16: the half tensor ops compute in f32 and round
+        // each result, so this rounds after each op of the f32 loop above.
+        let dtype = th.dtype;
+        let r = |x: f32| bits(f64::from(x), dtype);
+        let w = |b: u16| value(b, dtype);
+        let (b1, omb1) = (beta1 as f32, one_minus_beta1 as f32);
+        let (b2, omb2) = (beta2 as f32, one_minus_beta2 as f32);
+        let (bc1, bc2) = (bc1_inv as f32, bc2_inv as f32);
+        let neg_lr = (-lr) as f32;
+        let neg_lr_wd = ((-lr) * wd) as f32;
+        let epsf = eps as f32;
+        let (td, md, vd, mpd) = (
+            th.data as *mut u16,
+            m.data as *mut u16,
+            v.data as *mut u16,
+            mp.data as *const u16,
+        );
+        // SAFETY: the four tensors hold `n` contiguous 2-byte elements.
+        for i in 0..n as usize {
+            unsafe {
+                let mp_i = w(*mpd.add(i));
+                let t1 = w(r(w(*md.add(i)) * b1));
+                let t2 = w(r(mp_i * omb1));
+                let m_new = w(r(t1 + t2));
+                *md.add(i) = r(m_new);
+                let sq = w(r(mp_i * mp_i));
+                let ssq = w(r(sq * omb2));
+                let vdec = w(r(w(*vd.add(i)) * b2));
+                let v_new = w(r(vdec + ssq));
+                *vd.add(i) = r(v_new);
+                let mh = w(r(m_new * bc1));
+                let vh = w(r(v_new * bc2));
+                let t = w(r(w(r(vh.sqrt())) + epsf));
+                let u = w(r(mh / t));
+                let mut adj = w(r(u * neg_lr));
+                if has_wd {
+                    let wdt = w(r(w(*td.add(i)) * neg_lr_wd));
+                    adj = w(r(adj + wdt));
+                }
+                *td.add(i) = r(w(*td.add(i)) + adj);
+            }
+        }
     } else {
         crate::fatal::die(
             crate::fatal::Fatal::ShapeMismatch,
             &format!(
-                "fase_fused_step: CPU path requires uniform f64 or f32 tensors, \
+                "fase_fused_step: CPU path requires tensors of one float dtype, \
                  or f32 with a bf16 m (theta={}, m={}, v={}, mp={})",
                 th.dtype, m.dtype, v.dtype, mp.dtype
             ),

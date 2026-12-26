@@ -2272,7 +2272,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 ### Fixed
 
 - `fp16` values smaller than 6.1e-5 in magnitude (subnormals) were read as half
-  their value by casts, printing and elementwise ops.
+  their value by casts, printing, elementwise ops and the tensor-parallel
+  all-reduce.
 - `zeros_like` and `ones_like` of a CPU `fp16` or `bf16` tensor now return that
   dtype, as PyTorch does; they returned `f32`. Code that added the result to an
   `f32` tensor now gets a mixed-dtype error: convert one side with `.to()`.
@@ -2286,10 +2287,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   gradients included. These stopped the program with `data_f64() called on
   non-f64 tensor` or `unsupported dtype` before. Results and gradients keep the
   tensor's dtype, sums are added up at higher precision (a long `fp16` sum does
-  not stall at 2048), and a model with `fp16` or `bf16` weights trains. Two
-  cases still stop with a mixed-dtype error: the stdlib `cross_entropy` on
-  `fp16` or `bf16` logits (pass `logits.to(f32)`), and some programs under
-  `--source-ad` (leave the flag off).
+  not stall at 2048), and a model with `fp16` or `bf16` weights trains.
+- The stdlib losses and layers no longer stop with a mixed-dtype error on
+  `fp16` or `bf16` tensors, or (for the losses) on `f64`: `cross_entropy`,
+  `bce_loss`, `fused_kl_ce`, `Attention`, `GroupedQueryAttention`,
+  `RotaryEmbedding` and `scaled_dot_product_attention`. `f32` results are
+  unchanged.
+  - As in PyTorch, each loss has the dtype of its predictions or logits, and
+    `LayerNorm` and `RMSNorm` take an `fp16` or `bf16` input with `f32` weights.
+  - An `fp16` or `bf16` loss is averaged in `f32` and rounded once. PyTorch adds
+    the rows up in the logits' dtype, so its `fp16` cross entropy is `inf` on a
+    large batch.
+  - `grad_accumulation` with `Adam` or `AdamW` now works with `fp16` and `bf16`
+    weights.
+  - Two builtins for code that mixes an `f32` mask or table with a tensor of any
+    float dtype: `cast_like(x, like)` is `x` in `like`'s dtype, and
+    `half_to_f32(x)` is `x` in `f32` if it is `fp16` or `bf16`, else `x`.
+- Still not working: `GroupedQueryAttention` on `f64`, and under `--source-ad`
+  `bce_loss`, `fused_kl_ce` and `GroupedQueryAttention` on `fp16` or `bf16`
+  (leave the flag off).
 
 <!-- --source-ad gradient correctness (2026-12-25): blocks the extractor misread. -->
 - **`--source-ad` no longer returns wrong gradients, with no error, for `grad` and `train` blocks it misread.**

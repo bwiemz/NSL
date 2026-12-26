@@ -6,8 +6,8 @@
 //! the same on the CPU. Nothing is ever added up in f16 or bf16.
 
 use super::{
-    f32_to_bf16_bits, f32_to_f16_bits, nsl_tensor_free, NslTensor, DTYPE_BF16, DTYPE_F32,
-    DTYPE_FP16,
+    bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits, nsl_tensor_free,
+    NslTensor, DTYPE_BF16, DTYPE_F32, DTYPE_FP16,
 };
 use crate::autodiff::TapePause;
 use crate::memory::checked_alloc;
@@ -74,6 +74,15 @@ pub(crate) fn bits(v: f64, dtype: u16) -> u16 {
         f32_to_f16_bits(v)
     } else {
         f32_to_bf16_bits(v)
+    }
+}
+
+/// The value of an element of `dtype` (f16 or bf16).
+pub(crate) fn value(element: u16, dtype: u16) -> f32 {
+    if dtype == DTYPE_FP16 {
+        f16_bits_to_f32(element)
+    } else {
+        bf16_bits_to_f32(element)
     }
 }
 

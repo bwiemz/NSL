@@ -296,6 +296,24 @@ pub(crate) fn require_same_dtype(op: &str, a: i64, b: i64) {
     }
 }
 
+/// [`require_same_dtype`] for the learned scale and shift of `layernorm` and
+/// `rmsnorm`, with PyTorch's one exception on the CPU: an f16 or bf16 input
+/// takes f32 parameters. The norm is computed in f32 and has the input's
+/// dtype; the parameters' gradients are f32.
+fn require_norm_dtypes<const N: usize>(op: &str, input: i64, params: [i64; N]) {
+    let x = NslTensor::from_ptr_ref(input);
+    let f32_on_host = |p: i64| {
+        let t = NslTensor::from_ptr_ref(p);
+        t.dtype == DTYPE_F32 && t.device == 0
+    };
+    if x.device == 0 && halfprec::is_half(x.dtype) && params.into_iter().all(f32_on_host) {
+        return;
+    }
+    for p in params {
+        require_same_dtype(op, input, p);
+    }
+}
+
 #[inline]
 pub(crate) fn assert_elementwise_byte_copy(dtype: u16, op: &str) {
     if dtype < DTYPE_CUSTOM_START {
@@ -3220,8 +3238,7 @@ unsafe fn layernorm_rows<T: Real>(
 pub extern "C" fn nsl_tensor_layernorm(
     input_ptr: i64, weight_ptr: i64, bias_ptr: i64, eps: f64,
 ) -> i64 {
-    require_same_dtype("nsl_tensor_layernorm", input_ptr, weight_ptr);
-    require_same_dtype("nsl_tensor_layernorm", input_ptr, bias_ptr);
+    require_norm_dtypes("nsl_tensor_layernorm", input_ptr, [weight_ptr, bias_ptr]);
     // GPU path: native fused LayerNorm kernel.
     {
         let input_ref = NslTensor::from_ptr(input_ptr);
@@ -3394,7 +3411,7 @@ pub extern "C" fn nsl_tensor_layernorm(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_rmsnorm(input_ptr: i64, weight_ptr: i64, eps: f64) -> i64 {
-    require_same_dtype("nsl_tensor_rmsnorm", input_ptr, weight_ptr);
+    require_norm_dtypes("nsl_tensor_rmsnorm", input_ptr, [weight_ptr]);
     // GPU path: native fused RMSNorm kernel.
     {
         let input_ref = NslTensor::from_ptr(input_ptr);
@@ -3558,10 +3575,15 @@ pub extern "C" fn nsl_rmsnorm_dgamma_backward(
     gamma_ptr: i64,
     eps: f64,
 ) -> i64 {
-    if let Some(dtype) = halfprec::all_half([dy_ptr, x_ptr, gamma_ptr]) {
-        return halfprec::in_f32(dtype, [dy_ptr, x_ptr, gamma_ptr], |[dy, x, g]| {
-            nsl_rmsnorm_dgamma_backward(dy, x, g, eps)
-        });
+    // The input decides: gamma may be f32 (`require_norm_dtypes`), and its
+    // gradient has its dtype.
+    if let Some(dtype) = halfprec::host_half(x_ptr) {
+        let operands = [dy_ptr, x_ptr, gamma_ptr];
+        let dg = halfprec::with_f32(operands, |[dy, x, g]| nsl_rmsnorm_dgamma_backward(dy, x, g, eps));
+        return match halfprec::host_half(gamma_ptr) {
+            Some(_) => halfprec::narrow(dg, dtype),
+            None => dg,
+        };
     }
     // Read only by the cuda device-dispatch below; the CPU arm re-binds `x`
     // from its contiguous copy.
@@ -3733,7 +3755,7 @@ pub extern "C" fn nsl_rmsnorm_dx_backward_add(
     res_ptr: i64,
     eps: f64,
 ) -> i64 {
-    if let Some(dtype) = halfprec::all_half([dy_ptr, x_ptr, gamma_ptr, res_ptr]) {
+    if let Some(dtype) = halfprec::host_half(x_ptr) {
         let operands = [dy_ptr, x_ptr, gamma_ptr, res_ptr];
         return halfprec::in_f32(dtype, operands, |[dy, x, g, res]| {
             nsl_rmsnorm_dx_backward_add(dy, x, g, res, eps)
@@ -3782,7 +3804,7 @@ pub extern "C" fn nsl_rmsnorm_dx_backward(
     gamma_ptr: i64,
     eps: f64,
 ) -> i64 {
-    if let Some(dtype) = halfprec::all_half([dy_ptr, x_ptr, gamma_ptr]) {
+    if let Some(dtype) = halfprec::host_half(x_ptr) {
         return halfprec::in_f32(dtype, [dy_ptr, x_ptr, gamma_ptr], |[dy, x, g]| {
             nsl_rmsnorm_dx_backward(dy, x, g, eps)
         });

@@ -6025,6 +6025,16 @@ impl<'a> WengertExtractor<'a> {
                     return self.inline_user_fn(&func_name, Some(body.module), &body.def, args, &input_vars);
                 }
 
+                // `cast_like` and `half_to_f32` as the standard library uses
+                // them change nothing in an f32 program, so there they are
+                // their first argument. A call the program writes itself may
+                // convert, and is left to the tape.
+                if matches!(func_name.as_str(), "cast_like" | "half_to_f32")
+                    && self.current_module().is_some_and(|m| self.imported_fns.stdlib_modules.contains(m))
+                {
+                    return input_vars.first().copied();
+                }
+
                 let result = self.alloc_var();
                 let primal_op = match func_name.as_str() {
                     // Elementwise unary

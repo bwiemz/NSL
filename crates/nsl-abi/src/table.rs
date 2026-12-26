@@ -472,6 +472,8 @@ macro_rules! for_each_runtime_fn {
             [abi_tensor] nsl_tensor_to_fp16(i64) -> i64 = tensor::precision_cast::nsl_tensor_to_fp16;
             [abi_tensor] nsl_tensor_to_f32(i64) -> i64 = tensor::precision_cast::nsl_tensor_to_f32;
             [abi_tensor] nsl_tensor_to_dtype(i64, i64) -> i64 = tensor::precision_cast::nsl_tensor_to_dtype;
+            [abi_tensor] nsl_tensor_cast_like(i64, i64) -> i64 = tensor::precision_cast::nsl_tensor_cast_like;
+            [abi_tensor] nsl_tensor_half_to_f32(i64) -> i64 = tensor::precision_cast::nsl_tensor_half_to_f32;
             // M52c: CSR sparse matmul (row_ptrs, col_indices, values, B, nrows, ncols, nnz) -> C
             // Fused RoPE backward: -rotate_half(dy) in one launch (bit-exact)
             [abi_tensor] nsl_tensor_rotate_half_neg(i64) -> i64 = tensor::shape_ops::nsl_tensor_rotate_half_neg;
@@ -1407,7 +1409,8 @@ mod tests {
         // 645: 625 before the array operations (608, the retain-if-sole row, the
         // two closure reference rows, the two optimizer step rows, nine format
         // and dataloader rows and three tuple rows), the seventeen array
-        // operation rows and the three aliased-parameter rows.
-        assert_eq!(RUNTIME_ABI.len(), 645);
+        // operation rows and the three aliased-parameter rows. 647: the
+        // `cast_like` and `half_to_f32` rows.
+        assert_eq!(RUNTIME_ABI.len(), 647);
     }
 }
