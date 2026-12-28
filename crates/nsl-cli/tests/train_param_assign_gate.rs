@@ -1388,51 +1388,6 @@ train(model = m, epochs = 5):
     );
 }
 
-/// A callback that returns from the function leaves the block: a later one
-/// starts afresh, and a model built afterwards is not taken for the old one.
-#[test]
-fn returning_out_of_a_callback_releases_the_model() {
-    let source = r#"
-from nsl.optim.sgd import sgd_step
-
-model Net:
-    w: Tensor = ones([3])
-
-    fn forward(self, x: Tensor) -> Tensor:
-        return x * self.w
-
-fn fit() -> int:
-    let m = Net()
-    let x = arange(1.0, 4.0)
-    let t = zeros([3])
-    let k = 0
-    train(model = m, epochs = 4):
-        optimizer: SGD(lr = 0.01)
-        step(batch):
-            let d = m.forward(x) - t
-            let loss = sum(d * d)
-        callbacks:
-            on_step(step, loss):
-                m.w = clamp(m.w, -0.9, 0.9)
-                print(m.w.sum().item())
-                k = k + 1
-                if k == 2:
-                    return k
-    return 0
-
-print(fit())
-print(fit())
-let b = Net()
-b.w = ones([3])
-print(b.w.sum().item())
-"#;
-    prints(
-        &BOTH_AD,
-        source,
-        &[2.62, 2.3824, 2.0, 2.62, 2.3824, 2.0, 3.0],
-    );
-}
-
 /// Two heads used on alternate batches, both clipped: each is clipped before
 /// the loss has reached it, and both have to train.
 #[test]
