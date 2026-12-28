@@ -182,6 +182,19 @@ impl Compiler<'_> {
                 && rests.names.iter().all(|name| !state.variables.contains_key(name)))
     }
 
+    /// Whether what keeps the value of `expr` alive is not a field a store
+    /// could release: it is read from one, which the statement holds, or a
+    /// name with a reference of its own.
+    fn holds_itself(&self, state: &FuncState, expr: &Expr) -> bool {
+        let ExprKind::Ident(name) = crate::tuple_ownership::unparen(expr).kind else {
+            return true;
+        };
+        state.variables.contains_key(&name)
+            && !state.param_symbols.contains(&name)
+            && !state.non_owning_symbols.contains(&name)
+            && !state.borrowed_batch_symbols.contains(&name)
+    }
+
     /// An argument or element of a struct, model, list or dict being built,
     /// `val` being the value of `expr`. A computed tensor is moved in, so the
     /// statement's cleanup leaves it alone. A named one is retained when the
@@ -211,7 +224,9 @@ impl Compiler<'_> {
                 || state.cleanup.tensor_temporaries.contains(&val))
         {
             self.hand_to_container(builder, state, expr, val);
-        } else if !state.flags.in_dtype_method && !self.stored_refs.only_read(expr.id) {
+        } else if !state.flags.in_dtype_method
+            && !(self.stored_refs.only_read(expr.id) && self.holds_itself(state, expr))
+        {
             // In a dtype method a value typed as a tensor may be one element.
             let _ = self.compile_call_by_name(builder, "nsl_tensor_lend_uncounted", &[val]);
         }

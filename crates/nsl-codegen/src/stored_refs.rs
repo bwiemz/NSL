@@ -754,6 +754,16 @@ fn only_read(
     for def in local.values() {
         literals.visit_block(&def.body);
     }
+    let bodies = local.values().map(|def| def.body.stmts.as_slice());
+    for body in std::iter::once(stmts).chain(bodies) {
+        let mut containers = NameContainers(Vec::new());
+        body.iter().for_each(|stmt| containers.visit_stmt(stmt));
+        for (name, value) in &containers.0 {
+            if literals.callees.only_reads_let(*name, value.id, body) {
+                literals.unread(value);
+            }
+        }
+    }
     literals.elements
 }
 
@@ -823,6 +833,7 @@ impl<'a> Callees<'a> {
             inside: false,
             only: true,
             passed: Vec::new(),
+            declared: None,
         };
         uses.visit_block(&def.body);
         uses.only
@@ -830,6 +841,49 @@ impl<'a> Callees<'a> {
                 .passed
                 .iter()
                 .all(|(name, def, param)| self.takes_elements_only(name, def, *param, seen))
+    }
+
+    /// Whether all `body` does with the container that `let name = value`
+    /// binds in it is to read what it holds.
+    fn only_reads_let(&self, name: Symbol, value: NodeId, body: &[Stmt]) -> bool {
+        let mut uses = ElementUses {
+            name,
+            callees: self,
+            inside: false,
+            only: true,
+            passed: Vec::new(),
+            declared: Some(value),
+        };
+        body.iter().for_each(|stmt| uses.visit_stmt(stmt));
+        let mut seen = HashSet::new();
+        uses.only
+            && uses
+                .passed
+                .iter()
+                .all(|(name, def, param)| self.takes_elements_only(name, def, *param, &mut seen))
+    }
+}
+
+/// Each `let name = value` whose value is a container that names a variable.
+struct NameContainers(Vec<(Symbol, Expr)>);
+
+impl Visitor for NameContainers {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        if let StmtKind::VarDecl { pattern, value: Some(value), .. } = &stmt.kind
+            && let PatternKind::Ident(name) = pattern.kind
+        {
+            let is_name = |item: &Expr| matches!(unparen(item).kind, ExprKind::Ident(_));
+            let names = match &unparen(value).kind {
+                ExprKind::ListLiteral(items) => items.iter().any(is_name),
+                ExprKind::DictLiteral(pairs) => pairs.iter().any(|(_, value)| is_name(value)),
+                ExprKind::Call { args, .. } => args.iter().any(|arg| is_name(&arg.value)),
+                _ => false,
+            };
+            if names {
+                self.0.push((name, value.clone()));
+            }
+        }
+        walk_stmt(self, stmt);
     }
 }
 
@@ -948,6 +1002,8 @@ struct ElementUses<'c, 'a> {
     only: bool,
     /// The functions the list is handed to, and as which parameter.
     passed: Vec<(String, &'a FnDef, Symbol)>,
+    /// The value of the `let` that binds `name`, when that is looked into.
+    declared: Option<NodeId>,
 }
 
 impl ElementUses<'_, '_> {
@@ -959,6 +1015,9 @@ impl ElementUses<'_, '_> {
 impl Visitor for ElementUses<'_, '_> {
     fn visit_stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
+            StmtKind::VarDecl { value: Some(value), .. } if self.declared == Some(value.id) => {
+                self.visit_expr(value);
+            }
             StmtKind::For { pattern, iterable, body } if self.is_param(iterable) => {
                 self.visit_pattern(pattern);
                 self.visit_block(body);
@@ -986,7 +1045,12 @@ impl Visitor for ElementUses<'_, '_> {
                 SubscriptKind::Index(index) => self.visit_expr(index),
                 _ => self.only = false,
             },
+            // A field of the struct or model.
+            ExprKind::MemberAccess { object, .. } if self.is_param(object) => {}
             ExprKind::Call { callee, args } => {
+                if let ExprKind::MemberAccess { object, .. } = &callee.kind {
+                    self.only &= !self.is_param(object);
+                }
                 let Some((name, def)) = self.callees.get(callee) else {
                     return walk_expr(self, expr);
                 };

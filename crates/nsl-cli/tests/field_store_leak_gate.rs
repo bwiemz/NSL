@@ -593,6 +593,9 @@ fn a_container_of_a_name_lets_the_field_free() {
 struct Box:
     t: Tensor
 
+fn first(xs: List<Tensor>) -> float:
+    return xs[0].sum().item()
+
 fn keeps_the_list(xs: List<Tensor>) -> float:
     let ys = xs
     return ys[0].sum().item()
@@ -607,6 +610,11 @@ fn main():
         let b = Box(t=g)
         s = s + keeps_the_list([g]) + xs[0].sum().item() + d["g"].sum().item() + b.t.sum().item()
         m.w = g
+        let w = m.w
+        let ys = [w]
+        let e = Box(t=w)
+        s = s + first([w]) + ys[0].sum().item() + e.t.sum().item()
+        m.w = w * 0.999
     print(s)
     print("done")
 
