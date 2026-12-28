@@ -275,6 +275,16 @@ fn run_build_shared_multi(
 
     // The entry's `@adapter` decorators go with the modules it imports (see
     // `options_for_imported_module`).
+    // A module reads fields that another one stores into.
+    let bound_options = {
+        let mut bound = options.clone();
+        let all_modules: Vec<&nsl_ast::Module> =
+            graph.dep_order.iter().map(|p| &graph.modules[p].ast).collect();
+        bound.imported_model.stored_fields =
+            nsl_codegen::stored_field_names(&all_modules, &interner);
+        bound
+    };
+    let options = &bound_options;
     let entry_data = &graph.modules[&graph.entry];
     let mut imported_options = crate::pipeline::options_for_imported_module(options, entry_data);
     imported_options.imported_model.functions.stored_fields = graph.stored_fields(&interner);

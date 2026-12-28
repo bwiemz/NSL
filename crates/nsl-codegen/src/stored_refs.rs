@@ -16,6 +16,9 @@
 //!
 //! * [`StoredRefs::field_reassigned`]: some statement stores into a field of
 //!   this name, which releases the tensor the field held.
+//! * [`StoredRefs::only_read`]: this element is in a list literal that is
+//!   only read where it is written, so it lends the tensor to nothing that
+//!   lasts.
 //!
 //! A callee that appends its parameter, or stores it in a field, takes the
 //! reference there, so it does not `keep` it. A container handed to such a
@@ -34,11 +37,11 @@
 use std::collections::{HashMap, HashSet};
 
 use nsl_ast::decl::{FnDef, ModelDef, ModelMember};
-use nsl_ast::expr::{Expr, ExprKind};
+use nsl_ast::expr::{Arg, Expr, ExprKind, SubscriptKind};
 use nsl_ast::pattern::{Pattern, PatternKind};
 use nsl_ast::stmt::{Block, Stmt, StmtKind};
 use nsl_ast::types::TypeExpr;
-use nsl_ast::visitor::{Visitor, walk_expr, walk_stmt};
+use nsl_ast::visitor::{Visitor, walk_block, walk_expr, walk_pattern, walk_stmt};
 use nsl_ast::{NodeId, Symbol};
 
 use crate::escape::method_key;
@@ -80,6 +83,7 @@ pub struct StoredRefs {
     lent_to_loops: HashSet<NodeId>,
     /// Field names a statement of the program assigns to.
     reassigned_fields: HashSet<String>,
+    only_read: HashSet<NodeId>,
     element_stored_fields: HashSet<String>,
     /// Whether the program has a `train` or `distill` block.
     trains: bool,
@@ -106,6 +110,9 @@ pub(crate) struct Types<'a> {
     pub is_tensor: &'a dyn Fn(&Expr) -> bool,
     /// Whether a function declared to return this returns a tensor.
     pub declares_tensor: &'a dyn Fn(Option<&TypeExpr>) -> bool,
+    /// Whether `object` in `object.method(..)` is a model, so that the call
+    /// runs a method. A struct or dict may hold a function under that name.
+    pub is_model: &'a dyn Fn(&Expr) -> bool,
     /// Whether a `for` over this value binds what the value holds: not the
     /// rows of a tensor, the keys of a dict or the numbers of a range.
     pub lends_elements: &'a dyn Fn(&Expr) -> bool,
@@ -127,6 +134,8 @@ pub struct Program<'a> {
     pub models: Vec<&'a ModelDef>,
     /// Every struct and model name in the program.
     pub constructors: HashSet<String>,
+    /// The fields another module of the build assigns to.
+    pub stored_elsewhere: &'a HashSet<String>,
     /// The functions and methods every return of which has a reference of
     /// the caller's own.
     pub handle_returns: &'a HashSet<String>,
@@ -158,6 +167,12 @@ impl StoredRefs {
 
     pub fn field_reassigned(&self, field: &str) -> bool {
         self.reassigned_fields.contains(field)
+    }
+
+    /// Whether this element is in a list literal that is only read where it
+    /// is written.
+    pub fn only_read(&self, element: NodeId) -> bool {
+        self.only_read.contains(&element)
     }
 
     /// Whether the program stores an element of a field named `field`. For a
@@ -202,7 +217,16 @@ impl StoredRefs {
     }
 
     pub fn analyze(program: Program<'_>, resolve: &dyn Fn(Symbol) -> String) -> Self {
-        let Program { local, imported, stmts, models, constructors, handle_returns, types } = program;
+        let Program {
+            local,
+            imported,
+            stmts,
+            models,
+            constructors,
+            stored_elsewhere,
+            handle_returns,
+            types,
+        } = program;
         let mut refs = StoredRefs {
             constructors,
             ..StoredRefs::default()
@@ -234,7 +258,16 @@ impl StoredRefs {
             stores.visit_block(&def.body);
         }
         refs.reassigned_fields.extend(stores.fields.iter().map(|&field| resolve(field)));
+        refs.reassigned_fields.extend(stored_elsewhere.iter().cloned());
         refs.element_stored_fields.extend(stores.elements.iter().map(|&field| resolve(field)));
+        let calls = Callees {
+            local: &local,
+            imported: &imported,
+            bound: HashSet::new(),
+            resolve,
+            is_model: types.is_model,
+        };
+        refs.only_read = only_read(stmts, calls, &refs.constructors);
         for body in &bodies {
             refs.trains |= body.facts.trains;
         }
@@ -737,6 +770,565 @@ fn piped_into(value: &Expr, functions: &mut Vec<Symbol>) {
     }
 }
 
+/// The elements of the containers that lend them to nothing that lasts: a
+/// list literal that a `for` or comprehension (also through `zip`,
+/// `enumerate` or `reversed`), a `print` or a `len` goes over where it is
+/// written; a container or constructor given to a function which only takes
+/// elements out of it; and one bound to a name that is never read or only
+/// read. Only elements read straight from a field, which the statement holds
+/// for as long as it runs, or from a name.
+fn only_read<'a>(
+    stmts: &[Stmt],
+    callees: Callees<'a>,
+    constructors: &'a HashSet<String>,
+) -> HashSet<NodeId> {
+    let local = callees.local;
+    let mut names = BoundAndRead::default();
+    stmts.iter().for_each(|stmt| names.visit_stmt(stmt));
+    local.values().for_each(|def| names.function(def));
+    let mut literals = ReadLiterals {
+        callees,
+        read: names.read,
+        constructors,
+        elements: HashSet::new(),
+        rebound: HashSet::new(),
+    };
+    // A top-level function sees none of the top level's names.
+    let top = stmts.iter().filter(|stmt| !declares(stmt)).collect::<Vec<_>>();
+    let bodies = local
+        .values()
+        .map(|def| (Some(*def), def.body.stmts.iter().collect::<Vec<_>>()));
+    for (def, body) in std::iter::once((None, top)).chain(bodies) {
+        // A name means a variable only in the body that binds it.
+        let mut own = BoundAndRead::default();
+        match def {
+            Some(def) => own.function(def),
+            None => body.iter().for_each(|stmt| own.visit_stmt(stmt)),
+        }
+        literals.callees.bound = own.bound;
+        let mut containers = NameContainers::default();
+        body.iter().for_each(|stmt| containers.visit_stmt(stmt));
+        let again = containers.bindings.iter().filter(|(_, n)| **n > 1);
+        literals.rebound = again.map(|(name, _)| *name).collect();
+        body.iter().for_each(|stmt| literals.visit_stmt(stmt));
+        for (name, value) in &containers.found {
+            if literals.callees.only_reads_let(*name, value.id, &body) {
+                literals.read_only(value);
+            }
+        }
+    }
+    literals.elements
+}
+
+/// Every name a pattern or a parameter binds, every function declared inside
+/// a block, and every name an expression mentions.
+#[derive(Default)]
+struct BoundAndRead {
+    bound: HashSet<Symbol>,
+    read: HashSet<Symbol>,
+    /// The blocks the walk is inside.
+    depth: u32,
+}
+
+impl BoundAndRead {
+    fn function(&mut self, def: &FnDef) {
+        self.bound.extend(def.params.iter().map(|param| param.name));
+        self.visit_block(&def.body);
+    }
+}
+
+impl Visitor for BoundAndRead {
+    fn visit_block(&mut self, block: &Block) {
+        self.depth += 1;
+        walk_block(self, block);
+        self.depth -= 1;
+    }
+
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        if let StmtKind::FnDef(def) = &stmt.kind {
+            self.bound.extend(def.params.iter().map(|param| param.name));
+            // A call of a nested function's name means that one.
+            if self.depth > 0 {
+                self.bound.insert(def.name);
+            }
+        }
+        walk_stmt(self, stmt);
+    }
+
+    fn visit_pattern(&mut self, pattern: &Pattern) {
+        if let PatternKind::Ident(name) = pattern.kind {
+            self.bound.insert(name);
+        }
+        walk_pattern(self, pattern);
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Ident(name) => {
+                self.read.insert(*name);
+            }
+            ExprKind::Lambda { params, .. } => {
+                self.bound.extend(params.iter().map(|param| param.name));
+            }
+            _ => {}
+        }
+        walk_expr(self, expr);
+    }
+}
+
+/// The functions a call by name runs.
+struct Callees<'a> {
+    local: &'a HashMap<String, &'a FnDef>,
+    imported: &'a HashMap<String, &'a FnDef>,
+    /// The names that are variables or nested functions in the body being
+    /// walked, which a call there may mean instead of the function of that
+    /// name.
+    bound: HashSet<Symbol>,
+    resolve: &'a dyn Fn(Symbol) -> String,
+    is_model: &'a dyn Fn(&Expr) -> bool,
+}
+
+impl<'a> Callees<'a> {
+    fn get(&self, callee: &Expr) -> Option<(String, Option<&'a FnDef>)> {
+        let ExprKind::Ident(callee) = callee.kind else {
+            return None;
+        };
+        if self.bound.contains(&callee) {
+            return None;
+        }
+        let name = (self.resolve)(callee);
+        let def = self.local.get(&name).or_else(|| self.imported.get(&name));
+        let def = def.copied();
+        Some((name, def))
+    }
+
+    /// What `object.method(..)` may run when `object` is a model: every
+    /// model's method of that name, each with how many of its parameters come
+    /// before the first argument. Not for `append` and its like, which are the
+    /// list's own and keep what they are given.
+    fn methods(&self, callee: &Expr) -> Option<Vec<(String, &'a FnDef, usize)>> {
+        let ExprKind::MemberAccess { object, member } = &callee.kind else {
+            return None;
+        };
+        let method = (self.resolve)(*member);
+        if is_store_method(&method) || !(self.is_model)(object) {
+            return None;
+        }
+        let suffix = method_key("", &method);
+        let found: Vec<_> = self
+            .local
+            .iter()
+            .chain(self.imported)
+            .filter(|(key, _)| key.ends_with(&suffix))
+            .map(|(key, def)| {
+                let receiver = def.params.first().map(|p| (self.resolve)(p.name));
+                (key.clone(), *def, usize::from(receiver.is_some_and(|p| p == "self")))
+            })
+            .collect();
+        (!found.is_empty()).then_some(found)
+    }
+
+    /// Whether all the function `name` does with the list it is given as
+    /// `param` is to index it, go over it, or hand it to a builtin that
+    /// copies or to a function that does no more. `seen` breaks recursion.
+    fn takes_elements_only(
+        &self,
+        name: &str,
+        def: &FnDef,
+        param: Symbol,
+        seen: &mut HashSet<(String, Symbol)>,
+    ) -> bool {
+        if !seen.insert((name.to_string(), param)) {
+            return true;
+        }
+        // Its own parameters and names are not the functions of those names.
+        let mut names = BoundAndRead::default();
+        names.function(def);
+        let inside = Callees { bound: names.bound, ..*self };
+        let mut uses = ElementUses {
+            name: param,
+            callees: &inside,
+            inside: false,
+            only: true,
+            passed: Vec::new(),
+            declared: None,
+        };
+        uses.visit_block(&def.body);
+        uses.only
+            && uses
+                .passed
+                .iter()
+                .all(|(name, def, param)| self.takes_elements_only(name, def, *param, seen))
+    }
+
+    /// Whether all `body` does with the container that `let name = value`
+    /// binds in it is to read what it holds.
+    fn only_reads_let(&self, name: Symbol, value: NodeId, body: &[&Stmt]) -> bool {
+        let mut uses = ElementUses {
+            name,
+            callees: self,
+            inside: false,
+            only: true,
+            passed: Vec::new(),
+            declared: Some(value),
+        };
+        body.iter().for_each(|stmt| uses.visit_stmt(stmt));
+        let mut seen = HashSet::new();
+        uses.only
+            && uses
+                .passed
+                .iter()
+                .all(|(name, def, param)| self.takes_elements_only(name, def, *param, &mut seen))
+    }
+}
+
+/// The names among the elements of a list or dict literal, or the arguments
+/// of a constructor.
+fn named_items(value: &Expr) -> Vec<Symbol> {
+    let name = |item: &Expr| match unparen(item).kind {
+        ExprKind::Ident(name) => Some(name),
+        _ => None,
+    };
+    match &unparen(value).kind {
+        ExprKind::ListLiteral(items) => items.iter().filter_map(name).collect(),
+        ExprKind::DictLiteral(pairs) => pairs.iter().filter_map(|(_, value)| name(value)).collect(),
+        ExprKind::Call { args, .. } => args.iter().filter_map(|arg| name(&arg.value)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Of one body: each `let name = value` whose value is a container that names
+/// a variable, and how often the body binds each name, a function declared in
+/// it included.
+#[derive(Default)]
+struct NameContainers {
+    found: Vec<(Symbol, Expr)>,
+    bindings: HashMap<Symbol, u32>,
+}
+
+impl Visitor for NameContainers {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::VarDecl { pattern, value, .. } => {
+                if let PatternKind::Ident(name) = pattern.kind {
+                    *self.bindings.entry(name).or_default() += 1;
+                    if let Some(value) = value
+                        && !named_items(value).is_empty()
+                    {
+                        self.found.push((name, value.clone()));
+                    }
+                }
+            }
+            StmtKind::Assign { target, .. } => {
+                if let ExprKind::Ident(name) = target.kind {
+                    *self.bindings.entry(name).or_default() += 1;
+                }
+            }
+            _ => {}
+        }
+        walk_stmt(self, stmt);
+    }
+}
+
+/// Whether `stmt` declares a function or a model.
+fn declares(stmt: &Stmt) -> bool {
+    match &stmt.kind {
+        StmtKind::FnDef(_) | StmtKind::ModelDef(_) => true,
+        StmtKind::Decorated { stmt, .. } => declares(stmt),
+        _ => false,
+    }
+}
+
+/// The arguments of a `for` over `zip`, `enumerate` or `reversed` that takes
+/// apart what the call makes, and so keeps none of it.
+fn walked_lists<'e>(
+    callees: &Callees<'_>,
+    pattern: &Pattern,
+    iterable: &'e Expr,
+) -> Option<&'e [Arg]> {
+    let ExprKind::Call { callee, args } = &unparen(iterable).kind else {
+        return None;
+    };
+    let apart = matches!(&pattern.kind, PatternKind::Tuple(parts)
+        if parts.iter().all(|p| matches!(p.kind, PatternKind::Ident(_) | PatternKind::Wildcard)));
+    let (name, None) = callees.get(callee)? else {
+        return None;
+    };
+    (name == "reversed" || (apart && matches!(name.as_str(), "zip" | "enumerate")))
+        .then_some(args)
+}
+
+/// The parameter of `def` that `arg`, the argument number `i`, is bound to.
+fn parameter(def: &FnDef, i: usize, arg: &Arg) -> Option<Symbol> {
+    match arg.name {
+        Some(named) => def.params.iter().find(|p| p.name == named),
+        None => def.params.get(i),
+    }
+    .map(|p| p.name)
+}
+
+struct ReadLiterals<'a> {
+    callees: Callees<'a>,
+    read: HashSet<Symbol>,
+    constructors: &'a HashSet<String>,
+    elements: HashSet<NodeId>,
+    /// The names the body being walked binds more than once. One of them
+    /// gives its reference up when bound again, maybe while what a loop or a
+    /// caller took from a container that borrowed it is still in use.
+    rebound: HashSet<Symbol>,
+}
+
+impl ReadLiterals<'_> {
+    /// Note the values among `items` that are read straight from a field or
+    /// a name.
+    fn borrowed<'e>(&mut self, items: impl Iterator<Item = &'e Expr>) {
+        let borrowed = items.filter(|item| match unparen(item).kind {
+            ExprKind::MemberAccess { .. } => true,
+            ExprKind::Ident(name) => !self.rebound.contains(&name),
+            _ => false,
+        });
+        self.elements.extend(borrowed.map(|item| item.id));
+    }
+
+    fn list(&mut self, list: &Expr) {
+        if let ExprKind::ListLiteral(items) = &unparen(list).kind {
+            self.borrowed(items.iter());
+        }
+    }
+
+    /// The head of a loop: `for pattern in iterable`.
+    fn walked(&mut self, pattern: &Pattern, iterable: &Expr) {
+        self.list(iterable);
+        let walked = walked_lists(&self.callees, pattern, iterable);
+        walked.into_iter().flatten().for_each(|arg| self.list(&arg.value));
+    }
+
+    /// A literal or constructor whose container is only read: one handed to
+    /// a callee that only reads what it holds, or bound to a name that is
+    /// never read or only read.
+    fn read_only(&mut self, value: &Expr) {
+        match &unparen(value).kind {
+            ExprKind::ListLiteral(items) => self.borrowed(items.iter()),
+            ExprKind::DictLiteral(pairs) => self.borrowed(pairs.iter().map(|(_, value)| value)),
+            ExprKind::Call { callee, args }
+                if self
+                    .callees
+                    .get(callee)
+                    .is_some_and(|(name, _)| self.constructors.contains(&name)) =>
+            {
+                self.borrowed(args.iter().map(|arg| &arg.value));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Visitor for ReadLiterals<'_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::For { pattern, iterable, .. } => self.walked(pattern, iterable),
+            StmtKind::VarDecl { pattern, value: Some(value), .. }
+                if matches!(pattern.kind, PatternKind::Ident(name) if !self.read.contains(&name)) =>
+            {
+                self.read_only(value);
+            }
+            _ => {}
+        }
+        walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        if let ExprKind::Call { callee, args } = &expr.kind {
+            let reads = |name: &str, def: &FnDef, i: usize, arg: &Arg| {
+                parameter(def, i, arg).is_some_and(|param| {
+                    self.callees.takes_elements_only(name, def, param, &mut HashSet::new())
+                })
+            };
+            let mut read = Vec::new();
+            match self.callees.get(callee) {
+                Some((name, Some(def))) => {
+                    for (i, arg) in args.iter().enumerate() {
+                        if reads(&name, def, i, arg) {
+                            read.push(&arg.value);
+                        }
+                    }
+                }
+                Some((name, None)) if COPYING_BUILTINS.contains(&name.as_str()) => {
+                    read.extend(args.iter().map(|arg| &arg.value));
+                }
+                Some(_) => {}
+                None => {
+                    if let Some(methods) = self.callees.methods(callee) {
+                        for (i, arg) in args.iter().enumerate() {
+                            if methods.iter().all(|(key, def, before)| reads(key, def, i + before, arg)) {
+                                read.push(&arg.value);
+                            }
+                        }
+                    }
+                }
+            }
+            read.into_iter().for_each(|value| self.read_only(value));
+        }
+        // A comprehension goes over its iterables as a `for` does.
+        if let ExprKind::ListComp { generators, .. } = &expr.kind {
+            for generator in generators {
+                self.walked(&generator.pattern, &generator.iterable);
+            }
+        }
+        walk_expr(self, expr);
+    }
+}
+
+struct ElementUses<'c, 'a> {
+    name: Symbol,
+    callees: &'c Callees<'a>,
+    /// In a lambda or a nested function, which may be called later.
+    inside: bool,
+    only: bool,
+    /// The functions the list is handed to, and as which parameter.
+    passed: Vec<(String, &'a FnDef, Symbol)>,
+    /// The value of the `let` that binds `name`, when that is looked into.
+    declared: Option<NodeId>,
+}
+
+impl ElementUses<'_, '_> {
+    fn is_param(&self, expr: &Expr) -> bool {
+        !self.inside && matches!(unparen(expr).kind, ExprKind::Ident(name) if name == self.name)
+    }
+}
+
+impl Visitor for ElementUses<'_, '_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::VarDecl { value: Some(value), .. } if self.declared == Some(value.id) => {
+                self.visit_expr(value);
+            }
+            StmtKind::For { pattern, iterable, body }
+                if let Some(args) = walked_lists(self.callees, pattern, iterable) =>
+            {
+                for arg in args {
+                    if !self.is_param(&arg.value) {
+                        self.visit_expr(&arg.value);
+                    }
+                }
+                self.visit_pattern(pattern);
+                self.visit_block(body);
+            }
+            StmtKind::For { pattern, iterable, body } if self.is_param(iterable) => {
+                self.visit_pattern(pattern);
+                self.visit_block(body);
+            }
+            StmtKind::FnDef(def) => {
+                let outside = std::mem::replace(&mut self.inside, true);
+                self.visit_block(&def.body);
+                self.inside = outside;
+            }
+            _ => walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_pattern(&mut self, pattern: &Pattern) {
+        if matches!(pattern.kind, PatternKind::Ident(name) if name == self.name) {
+            self.only = false;
+        }
+        walk_pattern(self, pattern);
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Ident(name) => self.only &= *name != self.name,
+            ExprKind::Subscript { object, index } if self.is_param(object) => match index.as_ref() {
+                SubscriptKind::Index(index) => self.visit_expr(index),
+                _ => self.only = false,
+            },
+            // A field of the struct or model.
+            ExprKind::MemberAccess { object, .. } if self.is_param(object) => {}
+            ExprKind::ListComp { element, generators } => {
+                for generator in generators {
+                    let walked =
+                        walked_lists(self.callees, &generator.pattern, &generator.iterable);
+                    if let Some(args) = walked {
+                        for arg in args {
+                            if !self.is_param(&arg.value) {
+                                self.visit_expr(&arg.value);
+                            }
+                        }
+                    } else if !self.is_param(&generator.iterable) {
+                        self.visit_expr(&generator.iterable);
+                    }
+                    self.visit_pattern(&generator.pattern);
+                    generator.conditions.iter().for_each(|c| self.visit_expr(c));
+                }
+                self.visit_expr(element);
+            }
+            ExprKind::Call { callee, args } => {
+                if let ExprKind::MemberAccess { object, member } = &callee.kind {
+                    // A list's own `len()` keeps nothing.
+                    self.only &= !self.is_param(object) || (self.callees.resolve)(*member) == "len";
+                }
+                let Some((name, def)) = self.callees.get(callee) else {
+                    let Some(methods) = self.callees.methods(callee) else {
+                        return walk_expr(self, expr);
+                    };
+                    self.visit_expr(callee);
+                    for (i, arg) in args.iter().enumerate() {
+                        if !self.is_param(&arg.value) {
+                            self.visit_expr(&arg.value);
+                            continue;
+                        }
+                        for (key, def, before) in &methods {
+                            match parameter(def, i + before, arg) {
+                                Some(param) => self.passed.push((key.clone(), *def, param)),
+                                None => self.only = false,
+                            }
+                        }
+                    }
+                    return;
+                };
+                let copies = COPYING_BUILTINS.contains(&name.as_str());
+                for (i, arg) in args.iter().enumerate() {
+                    if !self.is_param(&arg.value) {
+                        self.visit_expr(&arg.value);
+                        continue;
+                    }
+                    match def {
+                        Some(def) => match parameter(def, i, arg) {
+                            Some(param) => self.passed.push((name.clone(), def, param)),
+                            None => self.only = false,
+                        },
+                        None => self.only &= copies,
+                    }
+                }
+            }
+            ExprKind::Lambda { body, .. } => {
+                let outside = std::mem::replace(&mut self.inside, true);
+                self.visit_expr(body);
+                self.inside = outside;
+            }
+            _ => walk_expr(self, expr),
+        }
+    }
+}
+
+/// The names of the fields that `modules` assign to. A module reads fields
+/// that another one stores into, so a build of several modules takes these
+/// over all of them.
+pub fn stored_field_names(
+    modules: &[&nsl_ast::Module],
+    interner: &nsl_lexer::Interner,
+) -> HashSet<String> {
+    let mut stores = FieldStores::default();
+    for module in modules {
+        stores.visit_module(module);
+    }
+    stores
+        .fields
+        .iter()
+        .filter_map(|field| interner.resolve(field.0))
+        .map(str::to_string)
+        .collect()
+}
+
 /// The fields assigned to.
 #[derive(Default)]
 struct FieldStores {
@@ -756,6 +1348,12 @@ impl Visitor for FieldStores {
                     }
                 }
                 _ => {}
+            }
+        }
+        // The walk does not go into these.
+        if let StmtKind::ServeBlock(serve) = &stmt.kind {
+            for endpoint in &serve.endpoints {
+                self.visit_block(&endpoint.body);
             }
         }
         walk_stmt(self, stmt);
