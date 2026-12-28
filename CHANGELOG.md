@@ -2279,7 +2279,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - A field tensor lent to a container that takes no reference of its own is now kept (it leaks, as it did before).
   - `self.w = self.w.contiguous()`, `.to()` with the field's own dtype and a function returning its argument no longer keep one replaced tensor per store.
   - A local list of field tensors now releases them, so the field's replaced tensors are freed.
-  - Still kept until exit: a field tensor put into a dict or struct, or returned in a list (`return [self.w]`), and then replaced.
+  - Still kept until exit, once the field replaces it: a field tensor put into a dict or struct that is read, returned in a list (`return [self.w]`), or given in a list to a function that does more than read it.
 
 <!-- Unowned results, follow-up: pipes that released what they were not given. -->
 - Freeing the value of a pipe never releases a tensor that nothing handed over. Without this the pipe fix below stopped programs with "invalid tensor handle":
