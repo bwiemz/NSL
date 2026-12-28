@@ -18,7 +18,8 @@ use std::collections::{HashMap, HashSet};
 use cranelift_codegen::ir::types as cl_types;
 use cranelift_codegen::ir::InstBuilder;
 use cranelift_frontend::{FunctionBuilder, Variable};
-use nsl_ast::expr::{Expr, ExprKind};
+use nsl_ast::expr::{Expr, ExprKind, FStringPart, MatchArm, SubscriptKind};
+use nsl_ast::operator::BinOp;
 use nsl_ast::pattern::{Pattern, PatternKind};
 use nsl_ast::stmt::{Block, Stmt, StmtKind};
 use nsl_ast::visitor::{walk_block, walk_expr, walk_stmt, Visitor};
@@ -188,7 +189,329 @@ impl Visitor for Scan<'_, '_> {
     }
 }
 
+/// Looks for a use of `name` that may leave its value somewhere: bound,
+/// returned, stored, captured or passed to a function. An operand, a receiver,
+/// an iterable and a value that is only printed are read and left behind.
+struct Keeps<'a, 'c> {
+    compiler: &'a Compiler<'c>,
+    /// Whether a name is a local, which hides a function or builtin.
+    is_local: &'a dyn Fn(Symbol) -> bool,
+    name: Symbol,
+    found: bool,
+    /// Inside a lambda or a nested function, which keeps whatever it names.
+    captured: bool,
+    /// Leave out the uses that take a reference of their own, or keep
+    /// nothing: a tensor assigned or returned, and an argument the callee is
+    /// proven not to keep.
+    counted_is_read: bool,
+}
+
+impl<'a, 'c> Keeps<'a, 'c> {
+    fn new(compiler: &'a Compiler<'c>, is_local: &'a dyn Fn(Symbol) -> bool, name: Symbol) -> Self {
+        Keeps {
+            compiler,
+            is_local,
+            name,
+            found: false,
+            captured: false,
+            counted_is_read: false,
+        }
+    }
+
+    /// Whether `expr` is stored or returned with a reference of its own.
+    fn takes_reference(&self, expr: &Expr) -> bool {
+        self.counted_is_read && self.compiler.node_type(expr.id).is_tensor()
+    }
+
+    /// Whether the callee is proven to keep nothing of its argument `index`;
+    /// see [`crate::escape`].
+    fn keeps_nothing_of(&self, callee: &Expr, index: usize) -> bool {
+        if !self.counted_is_read {
+            return false;
+        }
+        match &callee.kind {
+            ExprKind::Ident(function) => {
+                let name = self.compiler.resolve_sym(*function);
+                !self.hidden(*function)
+                    && self.compiler.registry.functions.contains_key(name)
+                    && self.compiler.escape.param_is_captive(name, index)
+            }
+            ExprKind::MemberAccess { object, member } => {
+                let Type::Model { name, .. } = self.compiler.node_type(object.id).strip_borrow() else {
+                    return false;
+                };
+                let method = crate::escape::method_key(
+                    self.compiler.resolve_sym(*name),
+                    self.compiler.resolve_sym(*member),
+                );
+                self.compiler.escape.param_is_captive(&method, index)
+            }
+            _ => false,
+        }
+    }
+
+    /// `expr`, where its value is only read.
+    fn read(&mut self, expr: &Expr) {
+        if self.captured || !matches!(unparen(expr).kind, ExprKind::Ident(_)) {
+            self.visit_expr(expr);
+        }
+    }
+
+    /// Whether a call of `function` may reach something else than the builtin
+    /// or top-level function of that name.
+    fn hidden(&self, function: Symbol) -> bool {
+        let name = self.compiler.resolve_sym(function);
+        (self.is_local)(function) || self.compiler.registry.nested_fns.contains(name)
+    }
+
+    /// A builtin that returns a value of its own or none.
+    fn keeps_no_argument(&self, callee: &Expr) -> bool {
+        let ExprKind::Ident(function) = callee.kind else {
+            return false;
+        };
+        let name = self.compiler.resolve_sym(function);
+        (matches!(name, "print" | "str" | "len") || crate::expr::builtin_returns_owned_ref(name))
+            && !self.compiler.registry.functions.contains_key(name)
+            && !self.hidden(function)
+    }
+
+    /// The parameter types of a function or model method written in the
+    /// program. One whose parameter is declared a tensor takes its own
+    /// reference to whatever it keeps of the argument.
+    fn declared_params(&self, callee: &Expr) -> &[Type] {
+        let written = match &callee.kind {
+            ExprKind::Ident(function) => {
+                !(self.is_local)(*function)
+                    && self.compiler.registry.functions.contains_key(self.compiler.resolve_sym(*function))
+            }
+            ExprKind::MemberAccess { object, .. } => {
+                matches!(self.compiler.node_type(object.id), Type::Model { .. })
+            }
+            _ => false,
+        };
+        match self.compiler.node_type(callee.id) {
+            Type::Function { params, .. } if written => params,
+            _ => &[],
+        }
+    }
+
+    fn inside_capture(&mut self, walk: impl FnOnce(&mut Self)) {
+        let outer = std::mem::replace(&mut self.captured, true);
+        walk(self);
+        self.captured = outer;
+    }
+}
+
+impl Visitor for Keeps<'_, '_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::Assign { target, op, value } => {
+                if !matches!(target.kind, ExprKind::Ident(_)) {
+                    self.visit_expr(target);
+                }
+                // A field takes one only where it is declared a tensor.
+                let counted = self.takes_reference(value)
+                    && (!matches!(target.kind, ExprKind::MemberAccess { .. })
+                        || self.takes_reference(target));
+                if op.binary().is_some() || counted {
+                    self.read(value);
+                } else {
+                    self.visit_expr(value);
+                }
+            }
+            StmtKind::Return(Some(value)) if self.takes_reference(value) => self.read(value),
+            StmtKind::Expr(expr) => self.read(expr),
+            StmtKind::For { iterable, body, .. } => {
+                self.read(iterable);
+                self.visit_block(body);
+            }
+            StmtKind::FnDef(_) => self.inside_capture(|scan| walk_stmt(scan, stmt)),
+            // Not walked by the visitor.
+            StmtKind::QuantBlock(_) | StmtKind::ServeBlock(_) | StmtKind::KernelDef(_) => {
+                self.found = true;
+            }
+            _ => walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Ident(name) => self.found |= *name == self.name,
+            // `and` and `or` may hand an operand back.
+            ExprKind::BinaryOp { left, op, right } if !matches!(op, BinOp::And | BinOp::Or) => {
+                self.read(left);
+                self.read(right);
+            }
+            ExprKind::UnaryOp { operand, .. } => self.read(operand),
+            ExprKind::MemberAccess { object, .. } => self.read(object),
+            ExprKind::Subscript { object, index } => {
+                self.read(object);
+                if let SubscriptKind::Index(index) = index.as_ref() {
+                    self.read(index);
+                }
+            }
+            ExprKind::Call { callee, args } if self.keeps_no_argument(callee) => {
+                for arg in args {
+                    self.read(&arg.value);
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                self.visit_expr(callee);
+                let params = self.declared_params(callee);
+                let lent: Vec<bool> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, arg)| {
+                        arg.name.is_none()
+                            && (params.get(i).is_some_and(Type::is_tensor)
+                                || self.keeps_nothing_of(callee, i))
+                    })
+                    .collect();
+                for (arg, lent) in args.iter().zip(lent) {
+                    if lent {
+                        self.read(&arg.value);
+                    } else {
+                        self.visit_expr(&arg.value);
+                    }
+                }
+            }
+            ExprKind::FString(parts) => {
+                for part in parts {
+                    if let FStringPart::Expr(value) = part {
+                        self.read(value);
+                    }
+                }
+            }
+            ExprKind::Lambda { .. } => self.inside_capture(|scan| walk_expr(scan, expr)),
+            // The branch of an `if` yields its last line: that one is not
+            // only read.
+            ExprKind::BlockExpr(block) => match block.stmts.split_last() {
+                Some((Stmt { kind: StmtKind::Expr(value), .. }, before)) => {
+                    for stmt in before {
+                        self.visit_stmt(stmt);
+                    }
+                    self.visit_expr(value);
+                }
+                _ => walk_expr(self, expr),
+            },
+            _ => walk_expr(self, expr),
+        }
+    }
+}
+
+/// Looks for a statement that binds `name`, also inside expressions.
+struct Binds<'a, 'c> {
+    compiler: &'a Compiler<'c>,
+    name: Symbol,
+    found: bool,
+}
+
+impl<'a, 'c> Binds<'a, 'c> {
+    fn new(compiler: &'a Compiler<'c>, name: Symbol) -> Self {
+        Binds { compiler, name, found: false }
+    }
+}
+
+impl Visitor for Binds<'_, '_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        let mut bound = HashSet::new();
+        self.compiler.collect_assignment_targets_from_stmt(stmt, &mut bound);
+        self.found |= bound.contains(&self.name);
+        walk_stmt(self, stmt);
+    }
+}
+
+/// Whether `stmt` names `name` anywhere.
+fn mentions(stmt: &Stmt, name: Symbol) -> bool {
+    struct Mentions(Symbol, bool);
+    impl Visitor for Mentions {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if let ExprKind::Ident(other) = expr.kind {
+                self.1 |= other == self.0;
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut scan = Mentions(name, false);
+    scan.visit_stmt(stmt);
+    scan.1
+}
+
 impl Compiler<'_> {
+    /// Whether a `match` arm may leave the value of `name`, the arm's own,
+    /// somewhere it is still used after the match.
+    pub(crate) fn arm_may_keep(&self, state: &FuncState, name: Symbol, arm: &MatchArm) -> bool {
+        let is_local = |local| state.variables.contains_key(&local);
+        let mut scan = Keeps::new(self, &is_local, name);
+        if let Some(guard) = &arm.guard {
+            scan.read(guard);
+        }
+        scan.visit_block(&arm.body);
+        scan.found
+    }
+
+    /// Whether a `match` arm binds `subject` again, which releases the tensor
+    /// the arm's `name` was bound to, and also keeps `name` or names it once
+    /// that has happened.
+    pub(crate) fn arm_needs_subject(
+        &self,
+        state: &FuncState,
+        name: Symbol,
+        subject: Symbol,
+        arm: &MatchArm,
+    ) -> bool {
+        // Also in a block of an expression, such as a branch of an `if`.
+        let binds = |stmt: &Stmt, bound: Symbol| {
+            let mut scan = Binds::new(self, bound);
+            scan.visit_stmt(stmt);
+            scan.found
+        };
+        let Some(first) = arm.body.stmts.iter().position(|stmt| binds(stmt, subject)) else {
+            return false;
+        };
+        // A local of the arm's own hides a function of its name too.
+        let is_local = |local| {
+            state.variables.contains_key(&local)
+                || arm.body.stmts.iter().any(|stmt| binds(stmt, local))
+        };
+        let mut scan = Keeps::new(self, &is_local, name);
+        scan.counted_is_read = true;
+        if let Some(guard) = &arm.guard {
+            scan.read(guard);
+        }
+        scan.visit_block(&arm.body);
+        if scan.found {
+            return true;
+        }
+        // Where the statement only binds the subject, the value is evaluated
+        // before the old one is let go.
+        let value_first = match &arm.body.stmts[first].kind {
+            StmtKind::Assign { target, value, .. } => {
+                let mut inside = Binds::new(self, subject);
+                inside.visit_expr(value);
+                matches!(target.kind, ExprKind::Ident(bound) if bound == subject) && !inside.found
+            }
+            _ => false,
+        };
+        let after = &arm.body.stmts[first + usize::from(value_first)..];
+        after.iter().any(|stmt| mentions(stmt, name))
+    }
+
+    /// Whether the body of a loop may leave the value of one of the loop's
+    /// names somewhere without a reference of its own. A call that releases a
+    /// field while the body runs is covered by the statement's hold.
+    pub(crate) fn body_may_keep(
+        &self,
+        is_local: &dyn Fn(Symbol) -> bool,
+        name: Symbol,
+        body: &Block,
+    ) -> bool {
+        let mut scan = Keeps::new(self, is_local, name);
+        scan.counted_is_read = true;
+        scan.visit_block(body);
+        scan.found
+    }
+
     /// The names of a function body that take a reference to what they borrow,
     /// and for each whether it then has one at every binding, so that a loop
     /// may release it.

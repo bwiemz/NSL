@@ -159,14 +159,7 @@ impl Compiler<'_> {
         val: Value,
     ) -> Result<(), CodegenError> {
         use crate::ownership_expr::Ownership;
-        let mut rests = Rests::default();
-        let new = self.with_values(|values| values.is_new(element, &mut rests));
-        let hands_over = self.expr_is_owning_tensor_method_call(element)
-            || (new
-                && rests.functions.iter().all(|f| self.handle_returns.contains(f))
-                // A local of a builtin's name is called instead of it.
-                && rests.names.iter().all(|name| !state.variables.contains_key(name)));
-        if hands_over
+        if self.hands_over_reference(state, element)
             && (matches!(self.get_ownership(state, val), Ownership::Owned)
                 || self.expr_call_returns_owning_ref(element))
         {
@@ -174,6 +167,19 @@ impl Compiler<'_> {
             return Ok(());
         }
         self.hand_to_tensor_list(builder, state, element, val)
+    }
+
+    /// Whether the value of `expr` is sure to come with a reference that is
+    /// this statement's alone: a new tensor, a view, or the result of a
+    /// function every return of which has a reference of its own.
+    pub(crate) fn hands_over_reference(&self, state: &FuncState, expr: &Expr) -> bool {
+        let mut rests = Rests::default();
+        let new = self.with_values(|values| values.is_new(expr, &mut rests));
+        self.expr_is_owning_tensor_method_call(expr)
+            || (new
+                && rests.functions.iter().all(|f| self.handle_returns.contains(f))
+                // A local of a builtin's name is called instead of it.
+                && rests.names.iter().all(|name| !state.variables.contains_key(name)))
     }
 
     /// An argument or element of a struct, model, list or dict being built,
@@ -197,6 +203,7 @@ impl Compiler<'_> {
             || matches!(self.get_ownership(state, val), Ownership::Owned)
             || self.expr_call_returns_owning_ref(expr)
             || state.cleanup.tensor_temporaries.contains(&val)
+            || state.cleanup.match_aliases.contains(&val)
         {
             self.hand_to_container(builder, state, expr, val);
         }
@@ -526,7 +533,17 @@ impl Compiler<'_> {
             ));
         }
         let result_list = self.compile_call_by_name(builder, "nsl_list_new", &[])?;
+        // The names a comprehension binds are its own: what they meant before
+        // comes back afterwards.
+        let mut names = std::collections::HashSet::new();
+        for generator in generators {
+            self.collect_pattern_bound_symbols(&generator.pattern, &mut names);
+        }
+        let outer: Vec<_> = names.into_iter().map(|name| NameState::of(state, name)).collect();
         self.compile_generators(builder, state, element, generators, result_list, takes)?;
+        for name in outer {
+            name.restore(state);
+        }
         Ok(result_list)
     }
 
@@ -593,5 +610,54 @@ impl Compiler<'_> {
             Ok(())
         })?;
         self.end_iteration(builder, state, &it)
+    }
+}
+
+/// What a function knows about one name.
+struct NameState {
+    name: nsl_ast::Symbol,
+    variable: Option<(cranelift_frontend::Variable, cl_types::Type)>,
+    ty: Option<Type>,
+    non_owning: bool,
+    pattern_bound: bool,
+    dataloader: bool,
+    borrowed_batch: bool,
+}
+
+impl NameState {
+    fn of(state: &FuncState, name: nsl_ast::Symbol) -> Self {
+        NameState {
+            name,
+            variable: state.variables.get(&name).copied(),
+            ty: state.variable_types.get(&name).cloned(),
+            non_owning: state.non_owning_symbols.contains(&name),
+            pattern_bound: state.pattern_bound_symbols.contains(&name),
+            dataloader: state.dataloader_symbols.contains(&name),
+            borrowed_batch: state.borrowed_batch_symbols.contains(&name),
+        }
+    }
+
+    fn restore(self, state: &mut FuncState) {
+        let name = self.name;
+        match self.variable {
+            Some(variable) => state.variables.insert(name, variable),
+            None => state.variables.remove(&name),
+        };
+        match self.ty {
+            Some(ty) => state.variable_types.insert(name, ty),
+            None => state.variable_types.remove(&name),
+        };
+        for (names, held) in [
+            (&mut state.non_owning_symbols, self.non_owning),
+            (&mut state.pattern_bound_symbols, self.pattern_bound),
+            (&mut state.dataloader_symbols, self.dataloader),
+            (&mut state.borrowed_batch_symbols, self.borrowed_batch),
+        ] {
+            if held {
+                names.insert(name);
+            } else {
+                names.remove(&name);
+            }
+        }
     }
 }

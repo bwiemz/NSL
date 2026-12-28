@@ -90,7 +90,12 @@ fn field(slot: i64) -> *mut i64 {
     (slot & !SIDE_TABLE) as *mut i64
 }
 
+/// What the field at `slot` holds. Zero is the address of a field of a
+/// sub-model that is unset.
 fn read(slot: i64) -> i64 {
+    if slot == 0 {
+        return 0;
+    }
     // SAFETY: the address of a tensor field of a live model: codegen computes
     // it from the model the train block holds.
     unsafe { *field(slot) }
@@ -256,7 +261,7 @@ impl TrainParams {
             tensor::nsl_tensor_retain(tensor);
             tensor::nsl_tensor_free(previous);
         } else {
-            tensor::nsl_tensor_slot_hold(field(slot) as i64, tensor, 1);
+            tensor::nsl_tensor_slot_hold(field(slot) as i64, tensor, tensor::SLOT_RETAINS);
         }
         // SAFETY: as in `read`.
         unsafe { *field(slot) = tensor };
@@ -291,6 +296,7 @@ impl TrainParams {
             if slot == self.slots[i] || self.slots[i] == 0 {
                 continue;
             }
+            // Zero: the sub-model on the way is unset now.
             let held = read(slot);
             let known = fields
                 .get(&slot)
@@ -615,7 +621,18 @@ pub extern "C" fn nsl_train_params_new(
     let mut slots =
         unsafe { std::slice::from_raw_parts(slots as *const i64, count.max(0) as usize) }.to_vec();
     let constants = slots.split_off(names.len());
-    let params: Vec<i64> = slots.iter().map(|&s| read(s)).collect();
+    // A field that holds no tensor here is not trained: its parameter is the
+    // placeholder the list holds for it, and the field is not followed.
+    let listed = list_items(param_list);
+    let mut params = Vec::with_capacity(slots.len());
+    for (i, slot) in slots.iter_mut().enumerate() {
+        let mut p = read(*slot);
+        if p == 0 {
+            *slot = 0;
+            p = listed.get(i).copied().unwrap_or(0);
+        }
+        params.push(p);
+    }
     for &p in &params {
         tensor::nsl_tensor_retain(p);
     }

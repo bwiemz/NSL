@@ -246,7 +246,7 @@ impl Compiler<'_> {
                 continue;
             }
 
-            if let Some(val) = crate::stmt::emit_field_plan(builder, model_ptr, plan) {
+            if let Some(val) = self.emit_field_walk(builder, model_ptr, plan)? {
                 primal_vars.insert(*vid, val);
             } else {
                 // Param not resolvable through struct layouts — this is expected
@@ -271,7 +271,7 @@ impl Compiler<'_> {
             if let Some((root_sym, plan)) = frozen {
                 let (root_var, _) = state.variables[root_sym];
                 let root_ptr = builder.use_var(root_var);
-                if let Some(val) = crate::stmt::emit_field_plan(builder, root_ptr, plan) {
+                if let Some(val) = self.emit_field_walk(builder, root_ptr, plan)? {
                     primal_vars.insert(*vid, val);
                 }
             }

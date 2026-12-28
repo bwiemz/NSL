@@ -37,7 +37,7 @@ use nsl_ast::{NodeId, Symbol};
 use nsl_semantic::types::{DType, Device, Shape, Type};
 
 use crate::compiler::Compiler;
-use crate::context::FuncState;
+use crate::context::{FuncState, Lent};
 use crate::error::CodegenError;
 
 /// A function body's tuples.
@@ -733,6 +733,40 @@ impl Compiler<'_> {
         }
     }
 
+    /// Before a statement whose parts may not all run. There is one record of
+    /// what each name holds, updated in program order, so a `let` or a row
+    /// loop on one path would make a name own its tensor on all of them, and
+    /// a later release would free what a path that skipped it only borrowed.
+    /// Call [`Self::keep_lent`] where each further path starts and
+    /// [`Self::end_paths`] where they meet.
+    pub(crate) fn begin_paths(&self, state: &mut FuncState) {
+        let names = state.variables.keys();
+        let lent = names.filter_map(|&name| Some((name, lent(state, name)?))).collect();
+        state.lent_paths.push(lent);
+    }
+
+    /// The names that held no reference where the paths split hold none here,
+    /// unless they took one before: releases pass them by.
+    pub(crate) fn keep_lent(&self, state: &mut FuncState) {
+        let Some(lent) = state.lent_paths.pop() else {
+            return;
+        };
+        for (&name, was) in &lent {
+            if was.borrowed {
+                state.non_owning_symbols.insert(name);
+            }
+            if was.untyped && typed_tensor(state, name) {
+                mark_borrowed_name(state, name);
+            }
+        }
+        state.lent_paths.push(lent);
+    }
+
+    pub(crate) fn end_paths(&self, state: &mut FuncState) {
+        self.keep_lent(state);
+        state.lent_paths.pop();
+    }
+
     /// `sym` was just bound to (part of) a value of type `ty` that somebody
     /// else holds, by a `for`, `while let` or `match` pattern: keep the sweeps
     /// off it, also where an earlier local of this name was a tensor.
@@ -867,14 +901,19 @@ impl Compiler<'_> {
 /// element, or something that is not a tensor at all).
 fn may_be_borrowed_on_another_path(state: &FuncState, sym: Symbol) -> bool {
     let conditional = state.flags.conditional_depth > 0 || !state.loop_stack.is_empty();
-    let tensor = state.eltls_loop_predeclared.contains(&sym)
-        || state
-            .variable_types
-            .get(&sym)
-            .is_some_and(|t| t.is_tensor() || t.is_indeterminate());
-    conditional
-        && state.variables.contains_key(&sym)
-        && (state.non_owning_symbols.contains(&sym) || !tensor)
+    conditional && state.variables.contains_key(&sym) && lent(state, sym).is_some()
+}
+
+/// How `sym` holds what it has no reference to, if it does.
+fn lent(state: &FuncState, sym: Symbol) -> Option<Lent> {
+    let borrowed = state.non_owning_symbols.contains(&sym);
+    let untyped = !state.eltls_loop_predeclared.contains(&sym) && !typed_tensor(state, sym);
+    (borrowed || untyped).then_some(Lent { borrowed, untyped })
+}
+
+fn typed_tensor(state: &FuncState, sym: Symbol) -> bool {
+    let ty = state.variable_types.get(&sym);
+    ty.is_some_and(|t| t.is_tensor() || t.is_indeterminate())
 }
 
 /// `sym` now holds a tensor it has no reference of its own to. The sweeps and
