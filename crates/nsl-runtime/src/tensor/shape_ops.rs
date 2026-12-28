@@ -8,6 +8,7 @@ use crate::autodiff;
 use crate::list::NslList;
 use crate::memory::checked_alloc;
 
+use super::halfprec;
 use super::strided_copy::{copy_strided, layout, row_major_strides};
 use super::{NslTensor, nsl_tensor_free};
 
@@ -971,6 +972,8 @@ pub extern "C" fn nsl_tensor_rotate_half(tensor_ptr: i64) -> i64 {
         {
             crate::fatal::cuda_not_compiled();
         }
+    } else if let Some(dtype) = halfprec::host_half(tensor_ptr) {
+        halfprec::in_f32(dtype, [tensor_ptr], |[x]| nsl_tensor_rotate_half(x))
     } else {
         let t_c = nsl_tensor_contiguous(tensor_ptr);
         let tensor = NslTensor::from_ptr(t_c);
@@ -1081,6 +1084,9 @@ pub extern "C" fn nsl_tensor_rotate_half_neg(tensor_ptr: i64) -> i64 {
         {
             crate::fatal::cuda_not_compiled();
         }
+    }
+    if let Some(dtype) = halfprec::host_half(tensor_ptr) {
+        return halfprec::in_f32(dtype, [tensor_ptr], |[x]| nsl_tensor_rotate_half_neg(x));
     }
     let t_c = nsl_tensor_contiguous(tensor_ptr);
     let tensor = NslTensor::from_ptr(t_c);
