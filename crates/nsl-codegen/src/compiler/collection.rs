@@ -497,6 +497,9 @@ impl Compiler<'_> {
                 let mut fields = Vec::new();
                 let mut offset = 0usize;
                 let mut field_type_map: HashMap<String, String> = HashMap::new();
+                let containers =
+                    crate::container_fields(md, &|s| self.resolve_sym(s).to_string());
+                self.models.model_container_fields.insert(name.clone(), containers);
 
                 // Extract fields from AST LayerDecl members (type_map may not have stmt types)
                 for member in &md.members {

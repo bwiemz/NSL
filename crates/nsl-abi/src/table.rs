@@ -475,6 +475,8 @@ macro_rules! for_each_runtime_fn {
             [abi_tensor] nsl_tensor_to_fp16(i64) -> i64 = tensor::precision_cast::nsl_tensor_to_fp16;
             [abi_tensor] nsl_tensor_to_f32(i64) -> i64 = tensor::precision_cast::nsl_tensor_to_f32;
             [abi_tensor] nsl_tensor_to_dtype(i64, i64) -> i64 = tensor::precision_cast::nsl_tensor_to_dtype;
+            [abi_tensor] nsl_tensor_cast_like(i64, i64) -> i64 = tensor::precision_cast::nsl_tensor_cast_like;
+            [abi_tensor] nsl_tensor_half_to_f32(i64) -> i64 = tensor::precision_cast::nsl_tensor_half_to_f32;
             // M52c: CSR sparse matmul (row_ptrs, col_indices, values, B, nrows, ncols, nnz) -> C
             // Fused RoPE backward: -rotate_half(dy) in one launch (bit-exact)
             [abi_tensor] nsl_tensor_rotate_half_neg(i64) -> i64 = tensor::shape_ops::nsl_tensor_rotate_half_neg;
@@ -691,6 +693,9 @@ macro_rules! for_each_runtime_fn {
             [training] nsl_tensor_arange(f64, f64, f64) -> i64 = tensor::creation::nsl_tensor_arange;
             // Autodiff tape management
             [training] nsl_tape_assert_idle() -> () = autodiff::nsl_tape_assert_idle;
+            // What a grad block or train step of a compiled program starts
+            // with: `nsl_tape_start`, refused while a tape is recording.
+            [training] nsl_tape_begin(i64) -> () = autodiff::nsl_tape_begin;
             [training] nsl_tape_start(i64) -> () = autodiff::nsl_tape_start;
             [training] nsl_tape_stop() -> () = autodiff::nsl_tape_stop;
             [training] nsl_tape_backward(i64, i64) -> i64 = autodiff::backward::nsl_tape_backward;
@@ -726,6 +731,8 @@ macro_rules! for_each_runtime_fn {
             // A parameter the step reads under another name under --source-ad:
             // its slot (tensor_ptr, param_list), and the refusal where no
             // gradient can be added for it.
+            [training] nsl_train_optim_params(i64) -> i64 = tensor::nsl_train_optim_params;
+            [training] nsl_train_optim_params_free(i64, i64) -> () = tensor::nsl_train_optim_params_free;
             [training] nsl_train_param_slot(i64, i64) -> i64 = tensor::nsl_train_param_slot;
             [training] nsl_train_param_alias_guard(i64, i64) -> () = tensor::nsl_train_param_alias_guard;
             // Checkpoint I/O (M14)
@@ -1408,11 +1415,13 @@ mod tests {
     fn table_is_the_recorded_size() {
         // The count is pinned so a row dropped by a bad merge is noticed; move
         // it with a row that is deliberately added or removed.
-        // 647: 625 before the array operations (608, the retain-if-sole row, the
+        // 650: 625 before the array operations (608, the retain-if-sole row, the
         // two closure reference rows, the two optimizer step rows, nine format
         // and dataloader rows and three tuple rows), the seventeen array
         // operation rows, the three aliased-parameter rows, the two rows for
-        // lists that hold their tensors and the train step's idle-tape check.
-        assert_eq!(RUNTIME_ABI.len(), 648);
+        // lists that hold their tensors, nsl_tape_begin, the two optimizer
+        // parameter list rows, the `cast_like` and `half_to_f32` rows and the
+        // train step's idle-tape check.
+        assert_eq!(RUNTIME_ABI.len(), 653);
     }
 }

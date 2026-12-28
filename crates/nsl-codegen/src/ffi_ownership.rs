@@ -79,6 +79,8 @@ fn build_table() -> HashMap<&'static str, FfiOwnershipKind> {
     // The dtype forms of `.to()`. Like to_device and contiguous, each hands
     // back a counted reference also when it returns its own input.
     m.insert("nsl_tensor_to_dtype", OwnedNewResult);
+    m.insert("nsl_tensor_cast_like", OwnedNewResult);
+    m.insert("nsl_tensor_half_to_f32", OwnedNewResult);
     m.insert("nsl_tensor_to_custom_dtype", OwnedNewResult);
     m.insert("nsl_tensor_from_custom_dtype", OwnedNewResult);
     m.insert("nsl_tensor_cast", OwnedNewResult);

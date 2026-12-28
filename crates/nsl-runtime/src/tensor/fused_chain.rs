@@ -512,7 +512,9 @@ pub extern "C" fn nsl_tensor_scalar_rhs(x: i64, s: f64, opcode: i64) -> i64 {
     );
     assert!(x != 0, "nsl_tensor_scalar_rhs: null tensor handle");
     let t = crate::tensor::NslTensor::from_ptr_ref(x);
-    if t.dtype == crate::tensor::DTYPE_F32 {
+    // A host f16 or bf16 operand takes the scalar ops too, which compute in
+    // f32 and round once.
+    if t.dtype == crate::tensor::DTYPE_F32 || (t.device == 0 && super::halfprec::is_half(t.dtype)) {
         return match opcode as u8 {
             OP_ADD => super::arithmetic::nsl_tensor_add_scalar(x, s, 0),
             OP_SUB => super::arithmetic::nsl_tensor_sub_scalar(x, s, 0),
@@ -521,7 +523,7 @@ pub extern "C" fn nsl_tensor_scalar_rhs(x: i64, s: f64, opcode: i64) -> i64 {
             _ => desc_abort("nsl_tensor_scalar_rhs: unknown opcode"),
         };
     }
-    // Non-f32 (CPU f64, fp16/bf16, ...): the literal baseline ops.
+    // Any other dtype (CPU f64, device fp16/bf16, ...): the literal baseline ops.
     let c = nsl_tensor_scalar(s, 1);
     let out = match opcode as u8 {
         OP_ADD => nsl_tensor_add(x, c, 0),

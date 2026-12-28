@@ -129,6 +129,7 @@ impl Compiler<'_> {
             model: model_type_name.clone(),
             binding: state.binding_stmts.get(&model_sym).copied(),
         });
+        self.check_no_container_params("train", &model_type_name)?;
         let param_paths = self.enumerate_model_tensor_paths(&model_var_name, &model_type_name);
         self.check_freeze_patterns(&model_var_name, &model_type_name, &param_paths)?;
         self.check_wrga_decorators(&model_var_name, &model_type_name, &param_paths)?;

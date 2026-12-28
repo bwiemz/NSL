@@ -30,6 +30,7 @@
 //! flat-indexed GPU kernels. The input is borrowed, never freed.
 
 use crate::tensor::{
+    halfprec,
     nsl_tensor_contiguous, nsl_tensor_free, nsl_tensor_matmul, nsl_tensor_mul,
     nsl_tensor_mul_scalar, nsl_tensor_scalar_mul_add_inplace, nsl_tensor_sum,
     nsl_tensor_transpose, NslTensor,
@@ -78,6 +79,10 @@ fn cpu_frobenius_scale(x_ptr: i64) -> i64 {
 /// defensively.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_muon_orthogonalize(g_ptr: i64, ns_steps: f64) -> i64 {
+    // The whole iteration in f32, rounded once.
+    if let Some(dtype) = halfprec::host_half(g_ptr) {
+        return halfprec::in_f32(dtype, [g_ptr], |[g]| nsl_tensor_muon_orthogonalize(g, ns_steps));
+    }
     let g = NslTensor::from_ptr(g_ptr);
     if g.ndim != 2 {
         crate::nsl_log!(ERROR, "nsl", "nsl: muon_orthogonalize requires a rank-2 tensor (got rank {})",

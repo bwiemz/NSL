@@ -6235,6 +6235,10 @@ pub extern "C" fn nsl_flash_attention_backward(
                 }
             }
             buf
+        } else if !is_gpu && crate::tensor::halfprec::is_half(t.dtype) {
+            (0..span)
+                .map(|i| crate::tensor::halfprec::value(unsafe { *(t.data as *const u16).add(i) }, t.dtype))
+                .collect()
         } else {
             // f64 -> f32
             if is_gpu {
@@ -6468,6 +6472,13 @@ pub extern "C" fn nsl_flash_attention_backward(
             let reduced = crate::sdpa_gqa::group_sum_expanded_grad(*slot, like, g);
             crate::tensor::nsl_tensor_free(*slot);
             *slot = reduced;
+        }
+    }
+
+    // fp16 and bf16 gradients have the operands' dtype, rounded once.
+    if let Some(dtype) = crate::tensor::halfprec::host_half(q_ptr) {
+        for slot in [&mut dq_ptr, &mut dk_ptr, &mut dv_ptr] {
+            *slot = crate::tensor::halfprec::narrow(*slot, dtype);
         }
     }
 

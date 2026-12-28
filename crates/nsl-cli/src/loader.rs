@@ -101,6 +101,9 @@ impl ModuleGraph {
             }
             let module = path.display().to_string();
             let stdlib = resolver::is_stdlib(path);
+            if stdlib {
+                out.stdlib_modules.insert(module.clone());
+            }
             let own = out.by_module.entry(module.clone()).or_default();
             for stmt in &self.modules[path].ast.stmts {
                 let declared = match &stmt.kind {
@@ -127,7 +130,22 @@ impl ModuleGraph {
                     }
                     StmtKind::ModelDef(model_def) => {
                         let name = interner.resolve(model_def.name.0).unwrap_or("<unknown>").to_string();
-                        out.model_modules.insert(name, module.clone());
+                        out.model_modules.insert(name.clone(), module.clone());
+                        out.container_fields.insert(
+                            name,
+                            nsl_codegen::container_fields(model_def, &|s| {
+                                interner.resolve(s.0).unwrap_or("<unknown>").to_string()
+                            }),
+                        );
+                        for member in &model_def.members {
+                            if let nsl_ast::decl::ModelMember::Method(def, decorators) = member
+                                && decorators.iter().any(|d| {
+                                    d.name.len() == 1 && interner.resolve(d.name[0].0) == Some("no_grad")
+                                })
+                            {
+                                out.no_grad_methods.insert(def.span);
+                            }
+                        }
                     }
                     _ => {}
                 }

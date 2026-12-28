@@ -304,6 +304,7 @@ impl Compiler<'_> {
                 ))
             })?;
 
+        self.check_no_container_params("train", &model_type_name)?;
         // Build param_list by recursively collecting tensor fields (same as
         // non-pipelined path — handles nested sub-models and FixedArray fields).
         let num_slots = builder
@@ -380,6 +381,13 @@ impl Compiler<'_> {
             state.current_block = Some(exit);
         }
 
+        // A tensor under two names is stepped once.
+        let optim_params = self.compile_call_by_name(
+            builder,
+            "nsl_train_optim_params",
+            &[param_list],
+        )?;
+
         // ── 5. Declare step parameter and step counter ──────────────────
         let step_param_var = builder.declare_var(cl_types::I64);
         let init_null = builder.ins().iconst(cl_types::I64, 0);
@@ -402,7 +410,8 @@ impl Compiler<'_> {
         // ── 6. Forward pass under tape recording ────────────────────────
         let true_val = builder.ins().iconst(cl_types::I8, 1);
         self.compile_call_by_name(builder, "nsl_set_training_mode", &[true_val])?;
-        self.compile_call_by_name(builder, "nsl_tape_start", &[param_list])?;
+        crate::stmt_grad::refuse_nested_tape(state)?;
+        self.compile_call_by_name(builder, "nsl_tape_begin", &[param_list])?;
 
         state.flags.in_tape_region = true;
         for stmt in &step_body.stmts {
@@ -563,7 +572,7 @@ impl Compiler<'_> {
             state.current_block = Some(opt_body);
 
             let param_val =
-                self.compile_call_by_name(builder, "nsl_list_get", &[param_list, idx])?;
+                self.compile_call_by_name(builder, "nsl_list_get", &[optim_params, idx])?;
             let grad_val =
                 self.compile_call_by_name(builder, "nsl_list_get", &[grads_list, idx])?;
             let s1 = self.compile_call_by_name(builder, "nsl_list_get", &[state_list_1, idx])?;
@@ -726,6 +735,11 @@ impl Compiler<'_> {
             state.current_block = Some(cl_exit);
         }
         self.compile_call_by_name(builder, "nsl_list_free", &[grads_list])?;
+        self.compile_call_by_name(
+            builder,
+            "nsl_train_optim_params_free",
+            &[optim_params, param_list],
+        )?;
         self.compile_call_by_name(builder, "nsl_list_free", &[param_list])?;
         self.compile_call_by_name(builder, "nsl_list_free", &[state_list_1])?;
         if num_state_buffers >= 2 {

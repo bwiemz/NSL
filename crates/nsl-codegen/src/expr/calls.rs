@@ -1210,8 +1210,13 @@ impl Compiler<'_> {
                 "nsl_tensor_mul_scalar",
                 &[scores, scale_val, flags0],
             )?;
+            let like_mask = self.compile_call_by_name(
+                builder,
+                "nsl_tensor_cast_like",
+                &[mask_val, scaled],
+            )?;
             let masked =
-                self.compile_traced_call(builder, "nsl_tensor_add", &[scaled, mask_val, flags0])?;
+                self.compile_traced_call(builder, "nsl_tensor_add", &[scaled, like_mask, flags0])?;
             let dim_neg1 = builder.ins().iconst(cl_types::I64, -1_i64);
             let attn =
                 self.compile_traced_call(builder, "nsl_tensor_softmax", &[masked, dim_neg1])?;
@@ -1220,6 +1225,7 @@ impl Compiler<'_> {
                 "nsl_tensor_matmul",
                 &[attn, v_val, flags0],
             )?;
+            self.compile_call_by_name(builder, "nsl_tensor_free", &[like_mask])?;
             // The derived mask is a fresh runtime allocation owned by this
             // call site (unlike the old dict-owned tensor). Add backward
             // never dereferences its inputs (TapeOp::Add stores tape ids +
@@ -1415,14 +1421,20 @@ impl Compiler<'_> {
             // release below can see it: the freshly built [S,S] causal mask is
             // itself a chain intermediate, and leaving it out stranded exactly
             // one mask per call (caught by fn_lifetime_leak_gate).
-            let mut causal_mask_val: Option<Value> = None;
+            let mut causal_mask_val: Option<[Value; 2]> = None;
             let masked = if causal {
                 let dim_neg2 = builder.ins().iconst(cl_types::I64, -2_i64);
                 let seq_len =
                     self.compile_call_by_name(builder, "nsl_tensor_shape_dim", &[q_val, dim_neg2])?;
-                let mask =
+                let f32_mask =
                     self.compile_call_by_name(builder, "nsl_tensor_causal_mask", &[seq_len])?;
-                causal_mask_val = Some(mask);
+                // In the scores' dtype: f16 and bf16 scores take no f32 mask.
+                let mask = self.compile_call_by_name(
+                    builder,
+                    "nsl_tensor_cast_like",
+                    &[f32_mask, scaled],
+                )?;
+                causal_mask_val = Some([f32_mask, mask]);
                 {
                     // ELTLS (FBIP-3): nsl_tensor_add takes flags=0 here.
                     let flags_zero = builder.ins().iconst(cl_types::I8, 0);
@@ -1461,9 +1473,7 @@ impl Compiler<'_> {
             if masked != scaled {
                 transients.push(masked);
             }
-            if let Some(mask) = causal_mask_val {
-                transients.push(mask);
-            }
+            transients.extend(causal_mask_val.into_iter().flatten());
             transients.sort();
             transients.dedup();
             for t in transients {

@@ -13,6 +13,7 @@ use crate::cpu::{create_tensor_with_shape_rs, create_tensor_with_shape_rs_dtype,
 use crate::dict::{nsl_dict_new, nsl_dict_set_str};
 use crate::par::{self, Shared};
 use crate::string::nsl_str_from_rust;
+use crate::tensor::halfprec;
 use crate::tensor::{nsl_tensor_free, nsl_tensor_to_device, NslTensor};
 
 // ---------------------------------------------------------------------------
@@ -184,8 +185,9 @@ pub extern "C" fn nsl_tensor_topk(tensor_ptr: i64, k: i64, dim: i64) -> i64 {
     // so this keeps the staging inline instead of re-entering through
     // redirect_gpu_input_to_host and unpacking the CPU dict.
     let in_device = NslTensor::from_ptr(tensor_ptr).device;
+    let recording = autodiff::is_recording();
     // Pause the tape across the CPU redirect (see nsl_tensor_stack).
-    let _pause = (in_device != 0).then(autodiff::TapePause::new);
+    let pause = (in_device != 0).then(autodiff::TapePause::new);
     let staged_ptr = if in_device != 0 {
         nsl_tensor_to_device(tensor_ptr, 0)
     } else {
@@ -200,6 +202,7 @@ pub extern "C" fn nsl_tensor_topk(tensor_ptr: i64, k: i64, dim: i64) -> i64 {
     // Helper: read tensor element as f64 regardless of dtype
     let read_val = |idx: usize| -> f64 {
         if in_dtype == 1 { unsafe { *tensor.data_f32().add(idx) as f64 } }
+        else if halfprec::is_half(in_dtype) { tensor.read_scalar_as_f64(idx) }
         else { unsafe { *tensor.data_f64().add(idx) } }
     };
 
@@ -226,6 +229,8 @@ pub extern "C" fn nsl_tensor_topk(tensor_ptr: i64, k: i64, dim: i64) -> i64 {
     let write_val = |out_idx: usize, val: f64| {
         if in_dtype == 1 {
             unsafe { *NslTensor::from_ptr(values_ptr).data_f32().add(out_idx) = val as f32 };
+        } else if halfprec::is_half(in_dtype) {
+            NslTensor::from_ptr_ref(values_ptr).write_scalar_from_f64(out_idx, val);
         } else {
             unsafe { *NslTensor::from_ptr(values_ptr).data_f64().add(out_idx) = val };
         }
@@ -237,52 +242,52 @@ pub extern "C" fn nsl_tensor_topk(tensor_ptr: i64, k: i64, dim: i64) -> i64 {
         .map(|(_, &s)| s as usize)
         .product();
 
-    if ndim == 1 {
-        // Simple 1D case
+    // For the tape: which element of the input each value is, both counted
+    // row-major whatever the input's strides.
+    let mut picked = vec![0usize; if recording { num_slices * k } else { 0 }];
+    let row_major_strides: Vec<usize> = (0..ndim)
+        .map(|i| shape[i + 1..].iter().map(|&s| s as usize).product())
+        .collect();
+
+    // Iterate over slices perpendicular to dim d
+    let outer_dims: Vec<usize> = (0..ndim).filter(|&i| i != d).collect();
+    let outer_sizes: Vec<usize> = outer_dims.iter().map(|&i| shape[i] as usize).collect();
+
+    for slice_idx in 0..num_slices {
+        let mut remaining = slice_idx;
+        let mut outer_coords: Vec<usize> = vec![0; outer_dims.len()];
+        for i in (0..outer_dims.len()).rev() {
+            outer_coords[i] = remaining % outer_sizes[i];
+            remaining /= outer_sizes[i];
+        }
+
+        let mut base_offset: usize = 0;
+        let mut row_major_base: usize = 0;
+        for (oi, &od) in outer_dims.iter().enumerate() {
+            base_offset += outer_coords[oi] * strides[od];
+            row_major_base += outer_coords[oi] * row_major_strides[od];
+        }
+        let dim_stride = strides[d];
+
         let mut pairs: Vec<(f64, usize)> = (0..dim_size)
-            .map(|i| (read_val(i), i))
+            .map(|i| {
+                let offset = base_offset + i * dim_stride;
+                (read_val(offset), i)
+            })
             .collect();
         pairs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        for (j, &(val, orig_idx)) in pairs.iter().enumerate().take(k) {
-            write_val(j, val);
-            unsafe { *idx_data.add(j) = orig_idx as f64; }
+
+        let mut out_base: usize = 0;
+        for (oi, &od) in outer_dims.iter().enumerate() {
+            out_base += outer_coords[oi] * out_strides[od];
         }
-    } else {
-        // nD case: iterate over slices perpendicular to dim d
-        let outer_dims: Vec<usize> = (0..ndim).filter(|&i| i != d).collect();
-        let outer_sizes: Vec<usize> = outer_dims.iter().map(|&i| shape[i] as usize).collect();
-
-        for slice_idx in 0..num_slices {
-            let mut remaining = slice_idx;
-            let mut outer_coords: Vec<usize> = vec![0; outer_dims.len()];
-            for i in (0..outer_dims.len()).rev() {
-                outer_coords[i] = remaining % outer_sizes[i];
-                remaining /= outer_sizes[i];
-            }
-
-            let mut base_offset: usize = 0;
-            for (oi, &od) in outer_dims.iter().enumerate() {
-                base_offset += outer_coords[oi] * strides[od];
-            }
-            let dim_stride = strides[d];
-
-            let mut pairs: Vec<(f64, usize)> = (0..dim_size)
-                .map(|i| {
-                    let offset = base_offset + i * dim_stride;
-                    (read_val(offset), i)
-                })
-                .collect();
-            pairs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-
-            let mut out_base: usize = 0;
-            for (oi, &od) in outer_dims.iter().enumerate() {
-                out_base += outer_coords[oi] * out_strides[od];
-            }
-            let out_dim_stride = out_strides[d];
-            for (j, &(val, orig_idx)) in pairs.iter().enumerate().take(k) {
-                let out_offset = out_base + j * out_dim_stride;
-                write_val(out_offset, val);
-                unsafe { *idx_data.add(out_offset) = orig_idx as f64; }
+        let out_dim_stride = out_strides[d];
+        for (j, &(val, orig_idx)) in pairs.iter().enumerate().take(k) {
+            let out_offset = out_base + j * out_dim_stride;
+            write_val(out_offset, val);
+            unsafe { *idx_data.add(out_offset) = orig_idx as f64; }
+            if recording {
+                picked[out_offset] = row_major_base + orig_idx * row_major_strides[d];
             }
         }
     }
@@ -301,6 +306,18 @@ pub extern "C" fn nsl_tensor_topk(tensor_ptr: i64, k: i64, dim: i64) -> i64 {
     } else {
         (values_ptr, indices_ptr)
     };
+
+    // The values are elements of the input, so their gradient goes back to
+    // those; max pooling's backward does that for any shape.
+    drop(pause);
+    if recording {
+        autodiff::maybe_record(autodiff::TapeOp::MaxPool2d {
+            a: tensor_ptr,
+            out: values_ptr,
+            saved_argmax: picked,
+            input_shape: autodiff::tape_shape(NslTensor::from_ptr(tensor_ptr)),
+        });
+    }
 
     // Return dict with "values" and "indices"
     let dict = nsl_dict_new();
@@ -345,6 +362,7 @@ pub extern "C" fn nsl_tensor_multinomial(tensor_ptr: i64, num_samples: i64) -> i
 
     let read_val = |idx: usize| -> f64 {
         if in_dtype == 1 { unsafe { *tensor.data_f32().add(idx) as f64 } }
+        else if halfprec::is_half(in_dtype) { tensor.read_scalar_as_f64(idx) }
         else { unsafe { *tensor.data_f64().add(idx) } }
     };
 
@@ -432,6 +450,7 @@ pub extern "C" fn nsl_tensor_argmax(tensor_ptr: i64, dim: i64) -> i64 {
 
     let read_val = |idx: usize| -> f64 {
         if in_dtype == 1 { unsafe { *tensor.data_f32().add(idx) as f64 } }
+        else if halfprec::is_half(in_dtype) { tensor.read_scalar_as_f64(idx) }
         else { unsafe { *tensor.data_f64().add(idx) } }
     };
 
@@ -529,6 +548,7 @@ fn cumsum_on_host(tensor_ptr: i64, dim: i64) -> i64 {
 
     let read_val = |idx: usize| -> f64 {
         if in_dtype == 1 { unsafe { *tensor.data_f32().add(idx) as f64 } }
+        else if halfprec::is_half(in_dtype) { tensor.read_scalar_as_f64(idx) }
         else { unsafe { *tensor.data_f64().add(idx) } }
     };
 
@@ -543,6 +563,9 @@ fn cumsum_on_host(tensor_ptr: i64, dim: i64) -> i64 {
     let write_val = |idx: usize, val: f64| {
         if in_dtype == 1 {
             unsafe { *NslTensor::from_ptr(result_ptr).data_f32().add(idx) = val as f32 };
+        } else if halfprec::is_half(in_dtype) {
+            // The running sum is f64; each output is rounded once.
+            NslTensor::from_ptr_ref(result_ptr).write_scalar_from_f64(idx, val);
         } else {
             unsafe { *NslTensor::from_ptr(result_ptr).data_f64().add(idx) = val };
         }
@@ -627,7 +650,14 @@ pub extern "C" fn nsl_tensor_lt_scalar(tensor_ptr: i64, scalar: f64) -> i64 {
     let result_ptr = create_tensor_with_shape_rs_dtype(&shape, in_dtype);
     let result_tensor = NslTensor::from_ptr(result_ptr);
 
-    if in_dtype == 1 {
+    if halfprec::is_half(in_dtype) {
+        // PyTorch compares with the number as the dtype holds it.
+        let s = halfprec::round_scalar(scalar, in_dtype);
+        for i in 0..len {
+            let below = tensor.read_scalar_as_f64(i) < s;
+            result_tensor.write_scalar_from_f64(i, if below { 1.0 } else { 0.0 });
+        }
+    } else if in_dtype == 1 {
         let data = tensor.data_f32();
         let result_data = result_tensor.data_f32();
         let s_f32 = scalar as f32;
