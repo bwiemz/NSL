@@ -32,6 +32,10 @@ impl Compiler<'_> {
         // the leading statements are visible to the trailing expression
         // and die at block end.
         state.push_fn_binding_scope();
+        // What the enclosing statement has made so far is not these
+        // statements' to free.
+        let outer_floor = state.cleanup.temp_floor;
+        state.cleanup.temp_floor = state.cleanup.tensor_temporaries.len();
         for stmt in &block.stmts[..block.stmts.len() - 1] {
             self.compile_stmt(builder, state, stmt)?;
             if state
@@ -55,6 +59,7 @@ impl Compiler<'_> {
         // the per-statement invariant should hold structurally, not by
         // accident of the current arm population.
         state.cleanup.dispatch_fresh.clear();
+        state.cleanup.temp_floor = outer_floor;
         let result = match &block.stmts[block.stmts.len() - 1].kind {
             StmtKind::Expr(expr) => self.compile_expr(builder, state, expr),
             _ => Err(CodegenError::new("block expression must end with a value")),
@@ -135,6 +140,7 @@ impl Compiler<'_> {
             .truncate(linear_base_len);
         self.purge_branch_local_ownership(state, owned_base_len);
         state.flags.conditional_depth += 1;
+        let then_holds = state.holds.mark();
         let then_val = self.compile_expr(builder, state, then_expr);
         state.flags.conditional_depth -= 1;
         let then_val = then_val?;
@@ -191,8 +197,10 @@ impl Compiler<'_> {
             reaching_loader_sets.push(state.dataloader_symbols.clone());
             reaching_loader_var_sets.push(state.cleanup.dataloader_vars.clone());
             self.release_branch_locals(builder, state, &incoming_variables, &result_sem_ty)?;
+            self.release_holds(builder, state, then_holds)?;
             builder.ins().jump(merge_block, &[BlockArg::Value(then_val)]);
         } else {
+            self.release_holds(builder, state, then_holds)?;
             state.cleanup.tensor_temporaries.truncate(temp_base_len);
             state
                 .ownership
@@ -217,6 +225,7 @@ impl Compiler<'_> {
         // ELTLS: reset the new ownership queue to the pre-branch snapshot.
         self.purge_branch_local_ownership(state, owned_base_len);
         state.flags.conditional_depth += 1;
+        let else_holds = state.holds.mark();
         let else_val = self.compile_expr(builder, state, else_expr);
         state.flags.conditional_depth -= 1;
         let else_val = else_val?;
@@ -272,8 +281,10 @@ impl Compiler<'_> {
             reaching_loader_sets.push(state.dataloader_symbols.clone());
             reaching_loader_var_sets.push(state.cleanup.dataloader_vars.clone());
             self.release_branch_locals(builder, state, &incoming_variables, &result_sem_ty)?;
+            self.release_holds(builder, state, else_holds)?;
             builder.ins().jump(merge_block, &[BlockArg::Value(else_val)]);
         } else {
+            self.release_holds(builder, state, else_holds)?;
             state.cleanup.tensor_temporaries.truncate(temp_base_len);
             state
                 .ownership
@@ -2095,7 +2106,7 @@ impl Compiler<'_> {
             state.flags.in_fuse_bypass = true;
             let compiled_inputs: Vec<Value> = inputs
                 .iter()
-                .map(|inp| self.compile_expr(builder, state, inp))
+                .map(|inp| self.compile_released_operand(builder, state, inp))
                 .collect::<Result<Vec<_>, _>>()?;
             state.flags.in_fuse_bypass = false;
 
@@ -2125,6 +2136,11 @@ impl Compiler<'_> {
 
             // Free the ops list (small allocation, not a tensor)
             self.compile_call_by_name(builder, "nsl_list_free", &[ops_list])?;
+
+            // As after the operators the kernel stands for.
+            if self.node_type(expr.id).is_tensor() {
+                self.own_new_tensor(builder, state, result);
+            }
 
             return Ok(Some(result));
         }

@@ -251,9 +251,11 @@ impl Compiler<'_> {
         state: &mut FuncState,
         stmt: &Stmt,
     ) -> Result<(), CodegenError> {
+        let holds = self.begin_statement_holds(state, stmt);
         self.compile_stmt_dispatch(builder, state, stmt)
             .and_then(|()| self.store_owned(builder, state, stmt))
             .and_then(|()| self.store_tuple(builder, state, stmt))
+            .and_then(|()| self.end_statement_holds(builder, state, holds))
             .map_err(|e| e.with_span_if_unset(stmt.span))
     }
 
@@ -485,6 +487,11 @@ impl Compiler<'_> {
             }
 
             StmtKind::Return(expr) => {
+                // Out of a train block's callback: the runtime stops watching
+                // its model's fields.
+                for handle in state.param_syncs.clone() {
+                    self.compile_call_by_name(builder, "nsl_train_params_free", &[handle])?;
+                }
                 if let Some(e) = expr {
                     if self.expr_is_dataloader_handle(state, e) {
                         return Err(CodegenError::new(
@@ -641,6 +648,7 @@ impl Compiler<'_> {
                         let to = ret.value_type;
                         val = self.coerce(builder, val, to);
                     }
+                    self.emit_hold_releases(builder, state, 0)?;
                     builder.ins().return_(&[val]);
                 } else {
                     self.free_enclosing_loop_temporaries(builder, state);
@@ -656,6 +664,7 @@ impl Compiler<'_> {
                     if state.flags.is_no_grad {
                         self.compile_call_by_name(builder, "nsl_tape_resume", &[])?;
                     }
+                    self.emit_hold_releases(builder, state, 0)?;
                     builder.ins().return_(&[]);
                 }
             }
@@ -702,6 +711,8 @@ impl Compiler<'_> {
                     .ok_or_else(|| CodegenError::new("break outside loop"))?;
                 // Free tensor temporaries from current loop iteration before jumping out
                 self.emit_loop_scope_cleanup(builder, state);
+                let body_holds = state.holds.loop_mark();
+                self.emit_hold_releases(builder, state, body_holds)?;
                 builder.ins().jump(exit, &[]);
             }
 
@@ -713,6 +724,8 @@ impl Compiler<'_> {
                     .ok_or_else(|| CodegenError::new("continue outside loop"))?;
                 // Free tensor temporaries from current loop iteration before restarting
                 self.emit_loop_scope_cleanup(builder, state);
+                let body_holds = state.holds.loop_mark();
+                self.emit_hold_releases(builder, state, body_holds)?;
                 builder.ins().jump(cont, &[]);
             }
 
@@ -3675,6 +3688,29 @@ pub(crate) fn emit_field_plan(builder: &mut FunctionBuilder, base_ptr: Value, pl
         };
     }
     plan.resolved.then_some(current)
+}
+
+/// The address of the field a resolved [`FieldPlan`] ends at, with bit 0 set
+/// when it is in an adapter side table. `None` for an unresolved plan.
+pub(crate) fn emit_field_slot(
+    builder: &mut FunctionBuilder,
+    base_ptr: Value,
+    plan: &FieldPlan,
+) -> Option<Value> {
+    let flags = cranelift_codegen::ir::MemFlagsData::trusted();
+    let (last, before) = plan.steps.split_last().filter(|_| plan.resolved)?;
+    let before = FieldPlan { steps: before.to_vec(), resolved: true, may_be_unset: false };
+    let current = emit_field_plan(builder, base_ptr, &before)?;
+    Some(match *last {
+        FieldStep::ArrayElement { offset } | FieldStep::Load { offset, .. } => {
+            builder.ins().iadd_imm_s(current, i64::from(offset))
+        }
+        FieldStep::InlineArrayBase { .. } => return None,
+        FieldStep::AdapterSlot { slot_offset, byte_offset } => {
+            let table = builder.ins().load(cl_types::I64, flags, current, slot_offset);
+            builder.ins().iadd_imm_s(table, i64::from(byte_offset) | 1)
+        }
+    })
 }
 
 /// Simple glob matching supporting `*` (any sequence) and `?` (single char) wildcards.

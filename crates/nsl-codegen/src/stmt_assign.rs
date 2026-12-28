@@ -637,7 +637,34 @@ impl Compiler<'_> {
         }
         builder.ins().store(trusted, val, object, offset);
         self.assign_container_store_tail(builder, state, val);
+        if self.node_type(target.id).is_tensor()
+            && cl_type == cl_types::I64
+            && self.stored_into_model(target)
+        {
+            let slot = builder.ins().iadd_imm_s(object, i64::from(offset));
+            let compound = op.binary().is_some();
+            self.emit_param_written(builder, state, slot, target, value, compound)?;
+        }
         Ok(())
+    }
+
+    /// Whether `target` is a field of a model.
+    fn stored_into_model(&self, target: &nsl_ast::expr::Expr) -> bool {
+        matches!(&target.kind, ExprKind::MemberAccess { object, .. }
+            if matches!(self.node_type(object.id).strip_borrow(), Type::Model { .. }))
+    }
+
+    /// Whether `val`, compiled from `value`, is a tensor no name holds, so
+    /// that what it is stored in gets the one reference there is.
+    fn stores_computed_tensor(
+        &mut self,
+        state: &mut FuncState,
+        value: &nsl_ast::expr::Expr,
+        val: Value,
+    ) -> bool {
+        matches!(self.get_ownership(state, val), crate::ownership_expr::Ownership::Owned)
+            || self.expr_call_returns_owning_ref(value)
+            || state.cleanup.tensor_temporaries.contains(&val)
     }
 
     /// A field keeps the tensor stored in it. A computed tensor is moved in.
@@ -653,11 +680,8 @@ impl Compiler<'_> {
         val: Value,
         op: AssignOp,
     ) -> Result<(), CodegenError> {
-        use crate::ownership_expr::Ownership;
-        let computed = op.binary().is_some()
-            || matches!(self.get_ownership(state, val), Ownership::Owned)
-            || self.expr_call_returns_owning_ref(value)
-            || state.cleanup.tensor_temporaries.contains(&val);
+        let computed =
+            op.binary().is_some() || self.stores_computed_tensor(state, value, val);
         let slot = builder.ins().iadd_imm_s(object, i64::from(offset));
         let retain = builder.ins().iconst(cl_types::I8, i64::from(!computed));
         self.compile_call_by_name(builder, "nsl_tensor_slot_hold", &[slot, val, retain])?;
@@ -878,7 +902,11 @@ impl Compiler<'_> {
                         // A list freed with its tensors holds a reference
                         // to each, and gives up the one it replaces.
                         let holds = state.owned.holds_tensors(object);
-                        if holds {
+                        if holds && op.binary().is_some() {
+                            // The operator's result is new and only this
+                            // statement's: the list takes that reference.
+                            self.consume_ownership(state, final_val);
+                        } else if holds {
                             self.hand_to_tensor_list(builder, state, value, final_val)?;
                         } else if op.binary().is_none() {
                             self.hand_to_container(builder, state, value, final_val);
@@ -979,7 +1007,17 @@ impl Compiler<'_> {
                             let byte_off = (index * 8) as i32;
                             // Free the existing tensor in the slot
                             // before overwriting (side-table owns
-                            // the tensors it holds).
+                            // the tensors it holds). A named value
+                            // stays its name's too, so the table takes
+                            // a reference of its own, first: the value
+                            // may be what the slot already holds.
+                            if !self.stores_computed_tensor(state, value, new_val) {
+                                self.compile_call_by_name(
+                                    builder,
+                                    "nsl_tensor_retain",
+                                    &[new_val],
+                                )?;
+                            }
                             let old_ptr = builder.ins().load(
                                 cl_types::I64,
                                 cranelift_codegen::ir::MemFlagsData::trusted(),
@@ -1002,6 +1040,8 @@ impl Compiler<'_> {
                             // swept owned temp here became a later
                             // double free.
                             self.assign_container_store_tail(builder, state, new_val);
+                            let slot = builder.ins().iadd_imm_s(table_ptr, i64::from(byte_off));
+                            self.emit_param_written(builder, state, slot, target, value, false)?;
                             return Ok(());
                         }
                         return Err(CodegenError::new(format!(

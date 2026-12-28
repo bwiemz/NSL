@@ -47,6 +47,7 @@ use crate::stmt_train::plan_wrga_cpdt::WrgaCpdtInputs;
 use crate::stmt_train::optimizer_state::OptimizerState;
 use crate::stmt_train::plan::{ParamPlan, TrainPlan, TrainSchedule, TrainSpec};
 use crate::stmt_train::optimizer_step::OptimizerStepInputs;
+use crate::stmt_train::param_sync::SyncAfter;
 use crate::stmt_train::config::TrainConfigSection;
 use crate::stmt_train::contract::TrainContract;
 use crate::stmt_train::epoch_close::{emit_epoch_close, EpochClose};
@@ -785,6 +786,26 @@ impl Compiler<'_> {
             "nsl_train_optim_params",
             &[param_list],
         )?;
+
+        // A program that assigns the model's fields has them followed, so that
+        // the optimizer keeps stepping what the model reads
+        // (stmt_train/param_sync.rs).
+        let param_sync = if self.trained_model_is_assigned(model_sym, &param_paths, step_body, &callbacks)
+        {
+            let (model_var, _) = state.variables[&model_sym];
+            Some(self.emit_param_sync_new(
+                builder,
+                model_var,
+                &layout,
+                &model_type_name,
+                &param_paths,
+                param_list,
+                csla_active,
+            )?)
+        } else {
+            None
+        };
+        state.param_syncs.extend(param_sync.as_ref().map(|sync| sync.handle));
         let mut emit = EmitState {
             source_ad_hook: fase_deferred && self.features.source_ad_enabled,
             param_list,
@@ -1001,7 +1022,9 @@ impl Compiler<'_> {
         // free fn) for every owned buffered slot. Outlives csla_pending
         // (which the window-backward emission consumes).
         let mut csla_teardown_slots: Option<Vec<(i64, &'static str)>> = None;
-
+        // For `param_sync`, under source AD: the parameters (by `param_list`
+        // index) the loss reaches, whatever their gradients turn out to be.
+        let mut source_reached: Vec<i64> = Vec::new();
         let (grads_list, loss_val, source_ad_loss_owned, mut wengert_freed_vals) = if self.features.source_ad_enabled {
             // === Source AD path (compile-time backward) ===
             nsl_log::nsl_log!(INFO, "nsl", "[nsl] Using source-to-source AD for backward pass");
@@ -2262,6 +2285,16 @@ impl Compiler<'_> {
                         );
                     }
                 }
+                if param_sync.is_some() {
+                    source_reached = extractor
+                        .named_param_var_ids()
+                        .iter()
+                        .filter(|(_, vid)| generator.adjoint_of(*vid).is_some())
+                        .filter_map(|(name, _)| param_paths.iter().position(|p| p == name))
+                        .map(|i| i as i64)
+                        .collect();
+                    source_reached.sort_unstable();
+                }
                 // A second backward, for a weight the step reads under another
                 // name, needs what the plain adjoint reads: nothing freed or
                 // moved during the forward, and no backward planned with it.
@@ -2517,6 +2550,23 @@ impl Compiler<'_> {
         };
 
         emit.source_ad_hook = fase_hook_active;
+        if let Some(sync) = &param_sync {
+            for &index in &source_reached {
+                self.emit_param_sync_connect(builder, sync, index)?;
+            }
+            // The FASE hook leaves no gradient list: its accumulators hold what
+            // reached each parameter, filed by the path read.
+            let after = if csla_active {
+                // They fill at the end of the window: nothing to read yet, and
+                // the step's code is all there is.
+                SyncAfter::Code
+            } else if let (true, Some(accum)) = (fase_hook_active, accum_list) {
+                SyncAfter::BackwardByPath(accum)
+            } else {
+                SyncAfter::Backward(grads_list)
+            };
+            self.emit_param_sync(builder, sync, after)?;
+        }
 
         // 7e1b–7e1c. Per-step diagnostics: the debug gradient checksum, the
         // P0.3 grad-integrity scan and the health-monitor hooks.
@@ -2943,6 +2993,12 @@ impl Compiler<'_> {
 
         state.flags.in_dataloader_batch_scope = prev_batch_scope;
 
+        if let Some(sync) = &param_sync
+            && callbacks.iter().any(|cb| self.resolve_sym(cb.name) == "on_step")
+        {
+            self.emit_param_sync(builder, sync, SyncAfter::Code)?;
+        }
+
         if on_epoch_binds_loss {
             let saved_loss = builder.use_var(epoch_loss_var);
             self.compile_call_by_name(builder, "nsl_tensor_free_if_valid", &[saved_loss])?;
@@ -3102,6 +3158,7 @@ impl Compiler<'_> {
                 epoch_loss_var,
                 on_epoch_binds_loss,
                 model_sym,
+                param_sync: param_sync.as_ref(),
             },
         )?;
 
@@ -3122,6 +3179,10 @@ impl Compiler<'_> {
             "nsl_train_optim_params_free",
             &[optim_params, param_list],
         )?;
+        if param_sync.is_some() {
+            state.param_syncs.pop();
+        }
+        self.emit_param_sync_free(builder, param_sync.as_ref())?;
 
         // Free the block's lists, sweep the trailing CSLA window, restore
         // streamed weights, print the graphs banner (stmt_train/teardown.rs).

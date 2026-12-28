@@ -165,6 +165,7 @@ pub(crate) mod identity;
 pub(crate) mod optimizer_step;
 pub mod pass_order;
 pub(crate) mod param_lists;
+pub(crate) mod param_sync;
 pub(crate) mod pipelined;
 pub(crate) mod primal_vars;
 pub(crate) mod scheduler_step;
