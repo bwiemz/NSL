@@ -830,3 +830,73 @@ print(g)
         &["[tensor([2.0, 2.0, 2.0, 2.0])]"; 6].join("\n"),
     );
 }
+
+/// A comprehension goes over a list literal as a `for` does, and a struct
+/// built to be read by a function keeps nothing: neither lends the field's
+/// tensor for good.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_comprehension_and_a_struct_argument_let_the_field_free() {
+    runs_in_150_mb(
+        r#"model M:
+    w: Tensor = ones([512, 512])
+    b: Tensor = ones([512, 512])
+
+struct Pair:
+    a: Tensor
+    b: Tensor
+
+fn total(p: Pair) -> float:
+    return p.a.sum().item() + p.b.sum().item()
+
+fn main():
+    let m = M()
+    let s = 0.0
+    for i in range(150):
+        let each = [p.sum().item() for p in [m.w, m.b]]
+        let both = [(p * g).sum().item() for (p, g) in zip([m.w, m.b], [1.0, 2.0])]
+        s = s + each[0] + both[1] + total(Pair(a = m.w, b = m.b))
+        m.w = m.w * 0.999
+        m.b = m.b * 0.999
+    print("done")
+
+main()
+"#,
+    );
+}
+
+#[test]
+fn what_a_comprehension_or_a_reader_of_a_struct_keeps_outlives_the_store() {
+    prints(
+        r#"model M:
+    w: Tensor = ones([4])
+
+struct Pair:
+    a: Tensor
+    n: int
+
+fn field(p: Pair) -> Tensor:
+    return p.a
+
+fn wrapped(p: Pair) -> List<Tensor>:
+    return [p.a]
+
+let m = M()
+m.w = m.w * 2.0
+let each = [p for p in [m.w]]
+let pairs = [(p, q) for (p, q) in zip([m.w], [m.w])]
+let got = field(Pair(a = m.w, n = 0))
+let held = wrapped(Pair(a = m.w, n = 0))
+m.w = m.w * 3.0
+let z = ones([4]) * 7.0
+print(each)
+print(pairs[0])
+print(got)
+print(held)
+"#,
+        "[tensor([2.0, 2.0, 2.0, 2.0])]\n\
+         (tensor([2.0, 2.0, 2.0, 2.0]), tensor([2.0, 2.0, 2.0, 2.0]))\n\
+         tensor([2.0, 2.0, 2.0, 2.0])\n\
+         [tensor([2.0, 2.0, 2.0, 2.0])]",
+    );
+}

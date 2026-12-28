@@ -736,11 +736,12 @@ fn piped_into(value: &Expr, functions: &mut Vec<Symbol>) {
 }
 
 /// The elements of the containers that lend them to nothing that lasts: a
-/// list literal that a `for` (also through `zip`, `enumerate` or `reversed`),
-/// a `print` or a `len` goes over where it is written, or that a function which only takes elements out of its list is
-/// given; and a container bound to a name that is never read. Only elements
-/// read straight from a field, which the statement holds for as long as it
-/// runs.
+/// list literal that a `for` or comprehension (also through `zip`,
+/// `enumerate` or `reversed`), a `print` or a `len` goes over where it is
+/// written; a container or constructor given to a function which only takes
+/// elements out of it; and one bound to a name that is never read or only
+/// read. Only elements read straight from a field, which the statement holds
+/// for as long as it runs, or from a name.
 fn only_read<'a>(
     stmts: &[Stmt],
     callees: Callees<'a>,
@@ -768,7 +769,7 @@ fn only_read<'a>(
         body.iter().for_each(|stmt| literals.visit_stmt(stmt));
         for (name, value) in &containers.found {
             if literals.callees.only_reads_let(*name, value.id, &body) {
-                literals.unread(value);
+                literals.read_only(value);
             }
         }
     }
@@ -1051,17 +1052,17 @@ impl ReadLiterals<'_> {
         }
     }
 
-    /// A literal handed to a callee that only reads what it holds.
-    fn argument(&mut self, value: &Expr) {
-        match &unparen(value).kind {
-            ExprKind::ListLiteral(items) => self.borrowed(items.iter()),
-            ExprKind::DictLiteral(pairs) => self.borrowed(pairs.iter().map(|(_, value)| value)),
-            _ => {}
-        }
+    /// The head of a loop: `for pattern in iterable`.
+    fn walked(&mut self, pattern: &Pattern, iterable: &Expr) {
+        self.list(iterable);
+        let walked = walked_lists(&self.callees, pattern, iterable);
+        walked.into_iter().flatten().for_each(|arg| self.list(&arg.value));
     }
 
-    /// A container bound to a name nothing reads.
-    fn unread(&mut self, value: &Expr) {
+    /// A literal or constructor whose container is only read: one handed to
+    /// a callee that only reads what it holds, or bound to a name that is
+    /// never read or only read.
+    fn read_only(&mut self, value: &Expr) {
         match &unparen(value).kind {
             ExprKind::ListLiteral(items) => self.borrowed(items.iter()),
             ExprKind::DictLiteral(pairs) => self.borrowed(pairs.iter().map(|(_, value)| value)),
@@ -1081,15 +1082,11 @@ impl ReadLiterals<'_> {
 impl Visitor for ReadLiterals<'_> {
     fn visit_stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
-            StmtKind::For { pattern, iterable, .. } => {
-                self.list(iterable);
-                let walked = walked_lists(&self.callees, pattern, iterable);
-                walked.into_iter().flatten().for_each(|arg| self.list(&arg.value));
-            }
+            StmtKind::For { pattern, iterable, .. } => self.walked(pattern, iterable),
             StmtKind::VarDecl { pattern, value: Some(value), .. }
                 if matches!(pattern.kind, PatternKind::Ident(name) if !self.read.contains(&name)) =>
             {
-                self.unread(value);
+                self.read_only(value);
             }
             _ => {}
         }
@@ -1126,7 +1123,13 @@ impl Visitor for ReadLiterals<'_> {
                     }
                 }
             }
-            read.into_iter().for_each(|value| self.argument(value));
+            read.into_iter().for_each(|value| self.read_only(value));
+        }
+        // A comprehension goes over its iterables as a `for` does.
+        if let ExprKind::ListComp { generators, .. } = &expr.kind {
+            for generator in generators {
+                self.walked(&generator.pattern, &generator.iterable);
+            }
         }
         walk_expr(self, expr);
     }
