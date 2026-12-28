@@ -155,8 +155,7 @@ fn find_test_hooks_lib_in(fingerprints_dir: &Path, deps_dir: &Path) -> Option<Pa
 /// `<profile>/deps/`, it is passed via `NSL_RUNTIME_LIB_PATH_OVERRIDE` to
 /// ensure the linker inside the spawned nsl-cli process picks the right
 /// library.
-fn build_fixture(source_ad: bool, out_dir: &Path) -> PathBuf {
-    let fixture = fixture_path();
+fn build_fixture(fixture: &Path, source_ad: bool, out_dir: &Path) -> PathBuf {
     let root = workspace_root();
     let cargo_toml = root.join("Cargo.toml");
     let stdlib_path = root.join("stdlib");
@@ -169,10 +168,11 @@ fn build_fixture(source_ad: bool, out_dir: &Path) -> PathBuf {
         "so"
     };
     let suffix = if source_ad { "source_ad" } else { "tape_ad" };
+    let stem = fixture.file_stem().expect("fixture name").to_string_lossy();
     let lib_name = if cfg!(windows) {
-        format!("fase_peak_memory_{}.{}", suffix, ext)
+        format!("{}_{}.{}", stem, suffix, ext)
     } else {
-        format!("libfase_peak_memory_{}.{}", suffix, ext)
+        format!("lib{}_{}.{}", stem, suffix, ext)
     };
     let out_path = out_dir.join(&lib_name);
 
@@ -191,7 +191,7 @@ fn build_fixture(source_ad: bool, out_dir: &Path) -> PathBuf {
         .arg("--")
         .arg("build")
         .arg("--shared-lib")
-        .arg(&fixture)
+        .arg(fixture)
         .arg("-o")
         .arg(&out_path)
         .env("NSL_STDLIB_PATH", &stdlib_path);
@@ -268,8 +268,8 @@ fn run_and_measure_peak(dll_path: &Path) -> usize {
 fn source_ad_peak_is_lower_than_tape_ad() {
     let out_dir = tempfile::TempDir::new().expect("tempdir");
 
-    let tape_dll = build_fixture(/*source_ad=*/ false, out_dir.path());
-    let source_dll = build_fixture(/*source_ad=*/ true, out_dir.path());
+    let tape_dll = build_fixture(&fixture_path(), /*source_ad=*/ false, out_dir.path());
+    let source_dll = build_fixture(&fixture_path(), /*source_ad=*/ true, out_dir.path());
 
     let peak_tape = run_and_measure_peak(&tape_dll);
     let peak_source = run_and_measure_peak(&source_dll);
@@ -296,4 +296,46 @@ fn source_ad_peak_is_lower_than_tape_ad() {
         peak_source,
         peak_tape.saturating_sub(peak_source),
     );
+}
+
+/// A step or callback that assigns a field frees the tensor it replaces, so
+/// the peak does not depend on how many steps run. Each used to leave one
+/// 256 KB tensor behind.
+#[test]
+fn assigned_fields_do_not_raise_the_peak_with_each_step() {
+    let out_dir = tempfile::TempDir::new().expect("tempdir");
+    let peak = |epochs: usize, source_ad: bool| {
+        let program = out_dir.path().join(format!("assigned_{epochs}.nsl"));
+        let source = format!(
+            r#"model Net:
+    w: Tensor = ones([256, 256]) * 0.001
+    _average: Tensor = zeros([256, 256])
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return x @ self.w
+
+let m = Net()
+let x = ones([1, 256])
+
+train(model = m, epochs = {epochs}, grad_accumulation = 2):
+    optimizer: SGD(lr = 0.001)
+    step(batch):
+        let loss = mean(m.forward(x))
+    callbacks:
+        on_step(step, loss):
+            m._average = m._average * 0.9 + m.w * 0.1
+            m.w = clamp(m.w, -1.0, 1.0)
+"#
+        );
+        std::fs::write(&program, source).expect("write the program");
+        run_and_measure_peak(&build_fixture(&program, source_ad, out_dir.path()))
+    };
+    for source_ad in [false, true] {
+        let (short, long) = (peak(4, source_ad), peak(24, source_ad));
+        println!("source_ad = {source_ad}: {short} bytes after 4 steps, {long} after 24");
+        assert!(
+            long < short + 256 * 256 * 4,
+            "source_ad = {source_ad}: the peak grew from {short} to {long} bytes over 20 more steps",
+        );
+    }
 }

@@ -77,6 +77,7 @@ const BUILTINS_OF_A_TENSOR: &[&str] = &[
     "argmax",
     "argmin",
     "ceil",
+    "clamp",
     "floor",
     "max",
     "mean",

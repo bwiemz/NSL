@@ -669,7 +669,8 @@ impl Compiler<'_> {
     /// A field keeps the tensor stored in it. A computed tensor is moved in.
     /// A named one gets a reference for the field, which the next store to
     /// the field releases, so a loop that updates a field neither reads a
-    /// freed tensor nor strands the one it replaced.
+    /// freed tensor nor strands the one it replaced. A computed one is released
+    /// by the next store too where it is sure to be the field's alone.
     fn hold_in_field(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -679,11 +680,20 @@ impl Compiler<'_> {
         val: Value,
         op: AssignOp,
     ) -> Result<(), CodegenError> {
-        let computed =
-            op.binary().is_some() || self.stores_computed_tensor(state, value, val);
+        // `nsl_tensor_slot_hold`: 1 retains, 2 moves in, 0 is not known to be
+        // the field's alone.
+        let how = if op.binary().is_some() {
+            2
+        } else if !self.stores_computed_tensor(state, value, val) {
+            1
+        } else if self.hands_over_reference(state, value) {
+            2
+        } else {
+            0
+        };
         let slot = builder.ins().iadd_imm_s(object, i64::from(offset));
-        let retain = builder.ins().iconst(cl_types::I8, i64::from(!computed));
-        self.compile_call_by_name(builder, "nsl_tensor_slot_hold", &[slot, val, retain])?;
+        let how = builder.ins().iconst(cl_types::I8, how);
+        self.compile_call_by_name(builder, "nsl_tensor_slot_hold", &[slot, val, how])?;
         Ok(())
     }
 

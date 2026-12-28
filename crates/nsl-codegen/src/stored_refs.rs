@@ -11,7 +11,8 @@
 //!   its own.
 //! * [`StoredRefs::outlives`]: this element is in a container that is
 //!   appended, stored or assigned somewhere, or one that is read after the
-//!   element's name is rebound.
+//!   element's name is rebound, or one with a name (or returned) whose
+//!   element is read from a field the program stores into.
 //!
 //! * [`StoredRefs::field_reassigned`]: some statement stores into a field of
 //!   this name, which releases the tensor the field held.
@@ -321,6 +322,8 @@ impl StoredRefs {
                 walk.rebound(&mut kept);
                 if body.local {
                     outlives.extend(kept.elements);
+                    outlives.extend(walk.fields_in_named_containers());
+                    outlives.extend(returned.fields.iter().copied());
                 }
                 if let Some(key) = &body.key {
                     let kept_params: Vec<bool> =
@@ -929,6 +932,9 @@ struct Marks {
     elements: HashSet<NodeId>,
     /// Names that are elements of them.
     held: HashSet<Symbol>,
+    /// Elements that read a field the program stores into. No name holds the
+    /// tensor for the container, and the store may be inside any call.
+    fields: HashSet<NodeId>,
     seen: HashSet<Symbol>,
 }
 
@@ -943,7 +949,17 @@ impl Walk<'_> {
     fn hold(&self, expr: &Expr, marks: &mut Marks) {
         marks.elements.insert(expr.id);
         match &expr.kind {
-            ExprKind::Paren(inner) => self.hold(inner, marks),
+            ExprKind::Paren(inner) => {
+                self.hold(inner, marks);
+                if marks.fields.contains(&inner.id) {
+                    marks.fields.insert(expr.id);
+                }
+            }
+            ExprKind::MemberAccess { member, .. }
+                if self.refs.field_reassigned(&(self.resolve)(*member)) =>
+            {
+                marks.fields.insert(expr.id);
+            }
             ExprKind::Ident(name) => {
                 if marks.held.insert(*name) {
                     for value in self.facts.bound.get(name).into_iter().flatten() {
@@ -1055,6 +1071,20 @@ impl Walk<'_> {
                 self.hold(arg, marks);
             }
         }
+    }
+
+    /// `let xs = [m.w]` followed by a read of `xs`: a store into the field in
+    /// between releases the tensor `xs` holds. A container no name is bound to
+    /// is done with when its statement ends, and the statement holds what it
+    /// read from a field until then (see [`crate::holds`]).
+    fn fields_in_named_containers(&self) -> HashSet<NodeId> {
+        let mut inside = Marks::default();
+        for (name, value, _) in &self.facts.lets {
+            if self.facts.last_read.contains_key(name) {
+                self.value(value, &mut inside);
+            }
+        }
+        inside.fields
     }
 
     /// `let s = Box(t=w)` followed by `w = ...` and then a read of `s`: the
