@@ -305,3 +305,94 @@ print("done")
 "#,
     );
 }
+
+/// What a loop's iterable computes on the way (`x * 2.0` of `x * 2.0 + 1.0`)
+/// stayed listed after the loop, so a statement outside the `if`, arm or outer
+/// loop around it freed a value that did not reach it: a verifier error.
+#[test]
+fn a_loop_inside_a_branch_or_a_loop_compiles() {
+    let out = lines_of(
+        r#"model B:
+    w: Tensor = ones([2])
+
+model M:
+    blocks: [B; 2] = B()
+
+fn make(t: Tensor) -> M:
+    print(t)
+    return M()
+
+fn branches(x: Tensor, flag: int) -> int:
+    if flag > 0:
+        for t in [x * 2.0 + 1.0]:
+            print(t)
+    if flag > 0:
+        for row in x.reshape([1, 2]) * 2.0 + 1.0:
+            print(row)
+    if flag > 0:
+        for i in range(int(sum(x * 2.0).item()) - 3):
+            print(i)
+    if flag > 0:
+        for b in make(x * 3.0 + 1.0).blocks:
+            print(b.w)
+    match flag:
+        case 1:
+            for t in [x * 2.0 + 1.0]:
+                return 7
+        case _:
+            print(0)
+    return 3
+
+fn jumps(x: Tensor):
+    for i in range(3):
+        for t in [x * 2.0 + 1.0]:
+            print(t)
+        if i == 0:
+            continue
+        print(i)
+        break
+    for i in range(2):
+        for t in [x * 2.0 + 1.0]:
+            print(t)
+        break
+    print(x)
+
+let x = ones([2])
+print(branches(x, 0))
+print(branches(x, 1))
+jumps(x)
+"#,
+    );
+    let three = "tensor([3.0, 3.0])";
+    let one = "tensor([1.0, 1.0])";
+    let four = "tensor([4.0, 4.0])";
+    assert_eq!(
+        out,
+        [
+            "0", "3", // flag 0
+            three, three, "0", four, one, one, "7", // flag 1
+            three, three, "1", three, one, // jumps
+        ]
+    );
+}
+
+/// The same loops give back what they computed: 4 MB tensors over 200 turns.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_loop_iterable_is_freed_when_the_loop_ends() {
+    runs_in_150_mb(
+        r#"fn rows(x: Tensor) -> float:
+    let total = 0.0
+    if total < 1.0:
+        for row in x * 2.0 + 1.0:
+            total += sum(row).item()
+    return total
+
+let x = ones([2, 500000])
+let t = 0.0
+for i in range(200):
+    t += rows(x)
+print("done")
+"#,
+    );
+}

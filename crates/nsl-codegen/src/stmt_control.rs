@@ -487,6 +487,25 @@ impl Compiler<'_> {
         iterable: &nsl_ast::expr::Expr,
         body: &nsl_ast::stmt::Block,
     ) -> Result<(), CodegenError> {
+        let base = state.cleanup.tensor_temporaries.len();
+        self.compile_for_form(builder, state, pattern, iterable, body)?;
+        // What evaluating the iterable left listed is freed here: a later
+        // statement may be outside the block this one is in.
+        let base = base.min(state.cleanup.tensor_temporaries.len());
+        for temp in state.cleanup.tensor_temporaries.split_off(base) {
+            self.compile_call_by_name(builder, "nsl_tensor_free", &[temp])?;
+        }
+        Ok(())
+    }
+
+    fn compile_for_form(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        pattern: &nsl_ast::pattern::Pattern,
+        iterable: &nsl_ast::expr::Expr,
+        body: &nsl_ast::stmt::Block,
+    ) -> Result<(), CodegenError> {
         // Check if iterating over a fixed model array
         let iter_type = self.node_type(iterable.id).clone();
         if let Type::FixedModelArray {
@@ -1101,8 +1120,10 @@ impl Compiler<'_> {
         {
             self.cleanup_loop_scope(builder, state);
             builder.ins().jump(continue_block, &[]);
-        } else {
-            state.cleanup.temp_scope_stack.pop();
+        } else if let Some(mark) = state.cleanup.temp_scope_stack.pop() {
+            // The body jumped away, having freed what it listed; nothing
+            // after the loop can reach those values.
+            state.cleanup.tensor_temporaries.truncate(mark);
         }
         Ok(())
     }

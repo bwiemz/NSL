@@ -2271,6 +2271,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Loops inside branches (2026-12-28). -->
+- **A `for` over a computed iterable compiles inside an `if`, a `match` arm or another loop.** `for t in [x * 2.0 + 1.0]:`, the rows of `x * 2.0 + 1.0`, `range(int(sum(x).item()))` and a model array of `make(x * 2.0).blocks` failed there with `Verifier errors` ("uses value from non-dominating inst"). What the iterable computes on the way is now freed when the loop ends.
+
 <!-- Match arm names (2026-12-28). -->
 - **A name bound by a `match` arm can be stored, looped over and kept when the subject was computed.** With `match x * 2.0:` / `case v:`, a model or struct field store, a `for` or a comprehension over `v` took the match's own reference for theirs, so the tensor was freed under them (`invalid tensor handle`). Where `x` has no declared type, `a = v`, `let b = v` and `l.append(v)` kept a freed tensor too; there the computed tensor is now never freed, which costs its memory once per execution of such an arm.
 
