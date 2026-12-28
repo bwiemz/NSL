@@ -373,7 +373,9 @@ impl<'m, 'c, 'a> Walk<'m, 'c, 'a> {
                     self.unswept = true;
                     self.unswept_in_loop |= self.loops > 0;
                 }
-                let own = self.returns_tensor && matches!(unparen(value).kind, ExprKind::Ident(_));
+                let own = self.returns_tensor
+                    && !hides_tensor(ty)
+                    && matches!(unparen(value).kind, ExprKind::Ident(_));
                 self.expr(value, if own { Ctx::Read } else { Ctx::Escape });
             }
             StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
@@ -421,8 +423,7 @@ impl<'m, 'c, 'a> Walk<'m, 'c, 'a> {
                 ty => ty.is_tensor(),
             },
             ExprKind::IfExpr { then_expr, else_expr, .. } => {
-                self.ty(value).is_tensor()
-                    || (self.convertible(then_expr) && self.convertible(else_expr))
+                self.owning_if(value, then_expr, else_expr)
             }
             ExprKind::Call { callee, args } => match &unparen(callee).kind {
                 ExprKind::MemberAccess { object, member } if self.is_value_object(object) => {
@@ -431,7 +432,9 @@ impl<'m, 'c, 'a> Walk<'m, 'c, 'a> {
                 }
                 // A call with named arguments is not claimed, see `call`.
                 _ if self.module.variables.through_value(self.compiler(), callee) => {
-                    args.iter().all(|arg| arg.name.is_none()) && self.claimable(callee).is_some()
+                    !hides_tensor(self.ty(value))
+                        && args.iter().all(|arg| arg.name.is_none())
+                        && self.claimable(callee).is_some()
                 }
                 ExprKind::Ident(name) if !self.module.functions.contains_key(name) => {
                     self.reads_only_builtin(*name)
@@ -471,8 +474,7 @@ impl<'m, 'c, 'a> Walk<'m, 'c, 'a> {
                 ty.is_tensor() || matches!(ty, Type::Dict(_, _) | Type::List(_))
             }
             ExprKind::IfExpr { then_expr, else_expr, .. } => {
-                self.ty(arm).is_tensor()
-                    || (self.convertible(then_expr) && self.convertible(else_expr))
+                self.owning_if(arm, then_expr, else_expr)
             }
             // Claimed only where the checker does not know the result, see
             // `call`: a typed one may be an argument with no reference here.
@@ -484,6 +486,15 @@ impl<'m, 'c, 'a> Walk<'m, 'c, 'a> {
             }
             _ => self.owning(arm),
         }
+    }
+
+    /// Whether every arm of `expr`, an `if`, hands on a reference: codegen
+    /// gives one to each arm of a tensor-typed `if`, and `if_expr` sees to it
+    /// for one of unknown type.
+    fn owning_if(&mut self, expr: &Expr, then_expr: &Expr, else_expr: &Expr) -> bool {
+        let ty = self.ty(expr);
+        ty.is_tensor()
+            || (!hides_tensor(ty) && self.convertible(then_expr) && self.convertible(else_expr))
     }
 
     /// Whether an arm needs this analysis: it hands out what something holds.
@@ -617,13 +628,18 @@ impl<'m, 'c, 'a> Walk<'m, 'c, 'a> {
             }
             return;
         }
+        // A name that releases, and a converted `if` around this one, take
+        // every binding and every arm to hand on a reference: convert even
+        // where no arm needs it, or what an arm borrows is released.
         let convert = self.ty(expr).is_indeterminate()
             && self.releases(ctx)
             && self.convertible(then_expr)
             && self.convertible(else_expr)
-            && (self.needs(then_expr)
+            && (matches!(ctx, Ctx::Bind(_) | Ctx::Arm)
+                || self.needs(then_expr)
                 || self.needs(else_expr)
-                || (ctx == Ctx::Read && (self.calls(then_expr) || self.calls(else_expr))));
+                || self.calls(then_expr)
+                || self.calls(else_expr));
         if convert {
             self.found.ifs.insert(expr.id, ctx == Ctx::Read);
             for arm in [then_expr, else_expr] {
@@ -746,6 +762,18 @@ impl<'m, 'c, 'a> Walk<'m, 'c, 'a> {
         // Where an element is handed out, a reference is taken unless the
         // container is a tensor: that would be one too many for a made value.
         (leaves.containers.is_empty() || !leaves.made).then_some(leaves)
+    }
+}
+
+/// Whether a value of type `ty` may be a tensor the checker does not call one,
+/// as under `Optional`: codegen gives such an `if` or call no reference, and
+/// nothing here converts it.
+fn hides_tensor(ty: &Type) -> bool {
+    match ty.strip_borrow() {
+        Type::Optional(inner) => {
+            inner.is_tensor() || inner.is_indeterminate() || hides_tensor(inner)
+        }
+        _ => false,
     }
 }
 

@@ -918,3 +918,61 @@ print(total(x))
 "#;
     assert_main_prints(source, "named_dict", &["32", "4", "68", "12", "4"]);
 }
+
+/// A name that releases, and a converted `if`, take every binding and arm to
+/// hand on a reference. An inner `if`, or another `if` bound to the name,
+/// with no arm that itself needed one borrowed instead, and what it borrowed
+/// was released. So was a value held under `Optional`, which is not converted.
+#[test]
+fn an_if_inside_or_beside_a_converted_one_releases_nothing_it_borrowed() {
+    let source = r#"
+fn total(t) -> float:
+    return t.sum().item()
+
+fn nested(a, b, c: int, n: int):
+    let f = |v| v
+    let g = |v| v
+    for i in range(n):
+        let y = (f(g(a)) if c > 0 else a * 2.0) if c > 0 else b
+        print(total(y))
+    print(total(a))
+
+fn rebound(a, b, n: int):
+    let f = |v| v
+    let g = |v| v
+    let y = a if n > 0 else b * 2.0
+    for i in range(n):
+        y = b if n > 0 else a * 2.0
+        print(total(y))
+        y = f(g(a)) if i >= 0 else a * 3.0
+        print(total(y))
+    print(total(a))
+    print(total(b))
+
+fn maybe(pp, a, b, n: int):
+    let p: Optional<Tensor> = pp
+    let y = a if n > 0 else b * 2.0
+    for i in range(n):
+        y = b if n > 0 else a * 2.0
+        print(total(y))
+        y = p if i < n - 1 else none
+        print(total(p))
+    print(total(a))
+
+let a = ones([4])
+let b = ones([4]) * 2.0
+nested(a, b, 1, 2)
+rebound(a, b, 2)
+let p = ones([4]) * 3.0
+maybe(p, a, b, 3)
+let junk = full([4], 9.0)
+print(total(a))
+print(total(b))
+print(total(p))
+"#;
+    assert_main_prints(
+        source,
+        "nested_if",
+        &["4", "4", "4", "8", "4", "8", "4", "4", "8", "8", "12", "8", "12", "8", "12", "4", "4", "8", "12"],
+    );
+}
