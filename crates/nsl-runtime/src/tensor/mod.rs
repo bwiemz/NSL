@@ -1488,31 +1488,49 @@ pub extern "C" fn nsl_tensor_retain_if_sole(tensor_ptr: i64) {
     }
 }
 
-/// By field address, the tensor a struct or model field took its own
-/// reference to when it was stored there by name.
+/// By field address, the tensor a struct or model field has a reference of
+/// its own to: one stored there by name, or a new one moved in.
 static FIELD_REFS: std::sync::Mutex<std::collections::BTreeMap<i64, i64>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// Called before `tensor` is stored in the field at `slot`. With `retain`
-/// the tensor stays its owner's too, and the field takes a reference;
-/// without, the caller gives the field one. The reference the field took for
-/// what it held before is released.
+/// [`nsl_tensor_slot_hold`]: the tensor stays its owner's too, and the field
+/// takes a reference.
+pub(crate) const SLOT_RETAINS: i8 = 1;
+/// [`nsl_tensor_slot_hold`]: the tensor is new and its only reference is now
+/// the field's.
+pub(crate) const SLOT_MOVED_IN: i8 = 2;
+
+/// Called before `tensor` is stored in the field at `slot`. `how` is
+/// [`SLOT_RETAINS`], [`SLOT_MOVED_IN`], or 0 for a tensor that comes with a
+/// reference but may have other holders that count none: that one is never
+/// released. The reference the field has to what it held before is released.
 #[unsafe(no_mangle)]
-pub extern "C" fn nsl_tensor_slot_hold(slot: i64, tensor: i64, retain: i8) {
+pub extern "C" fn nsl_tensor_slot_hold(slot: i64, tensor: i64, how: i8) {
     let previous = {
         let mut held = FIELD_REFS.lock().unwrap_or_else(|e| e.into_inner());
-        if retain != 0 && tensor != 0 {
+        if how == SLOT_RETAINS && tensor != 0 {
             nsl_tensor_retain(tensor);
             held.insert(slot, tensor)
         } else if held.get(&slot) == Some(&tensor) {
             // The same tensor again (updated in place): keep the reference.
             None
+        } else if how == SLOT_MOVED_IN && tensor != 0 {
+            held.insert(slot, tensor)
         } else {
             held.remove(&slot)
         }
     };
     if let Some(previous) = previous {
         nsl_tensor_free(previous);
+    }
+}
+
+/// The field at `slot` now holds `new` in place of `old`, which gave up its
+/// reference: the next store releases `new`, not the freed `old`.
+fn slot_replaced(slot: i64, old: i64, new: i64) {
+    let mut held = FIELD_REFS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tensor) = held.get_mut(&slot).filter(|t| **t == old) {
+        *tensor = new;
     }
 }
 
@@ -5344,6 +5362,7 @@ pub extern "C" fn nsl_model_to_device(model_ptr: i64, num_fields: i64, device: i
                 continue;
             }
             unsafe { *field_addr = new_ptr; }
+            slot_replaced(field_addr as i64, field_val, new_ptr);
             nsl_tensor_free(field_val);
         }
         // Non-tensor fields (sub-models, arrays) are skipped.

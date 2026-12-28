@@ -1,0 +1,224 @@
+//! A field of a model that is stored into over and over: the tensor each store
+//! replaces is freed, in a loop and in a train step, and what was read from the
+//! field before the store stays valid.
+//!
+//! As in `result_temporaries_leak_gate`, the memory tests run under an
+//! address-space limit that they can only meet when the tensors are freed.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn nsl(dir: &Path, source: &str, args: &[&str]) -> Output {
+    let program = dir.join("program.nsl");
+    std::fs::write(&program, source).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_nsl"))
+        .args(args)
+        .arg(&program)
+        .current_dir(dir)
+        .env("NSL_STDLIB_PATH", Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib"))
+        // Freed memory is overwritten, so a tensor freed too early shows.
+        .env("MALLOC_PERTURB_", "165")
+        .output()
+        .unwrap()
+}
+
+const BOTH_AD: [&[&str]; 2] = [&[], &["--source-ad"]];
+
+#[track_caller]
+fn prints(source: &str, expected: &str) {
+    for flags in BOTH_AD {
+        let dir = tempfile::tempdir().unwrap();
+        let out = nsl(dir.path(), source, &[&["run"], flags].concat());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{flags:?}: {:?}\n{stdout}\n{}\nprogram:\n{source}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(stdout.trim_end(), expected.trim_end(), "{flags:?} program:\n{source}");
+    }
+}
+
+/// Build `source` and run it with 150 MB of address space, on one thread and
+/// one allocator arena.
+#[cfg(target_os = "linux")]
+#[track_caller]
+fn runs_in_150_mb(source: &str) {
+    for flags in BOTH_AD {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("prog");
+        let args = [&["build", "-o", program.to_str().unwrap()], flags].concat();
+        let out = nsl(dir.path(), source, &args);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg("ulimit -v 150000; exec ./prog")
+            .current_dir(dir.path())
+            .env("MALLOC_ARENA_MAX", "1")
+            .env("NSL_CPU_THREADS", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && out.stdout.ends_with(b"done\n"),
+            "{flags:?}: {:?}\n{}\nprogram:\n{source}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// 1 MB tensors, 300 times over: 300 MB for each store that frees nothing.
+#[test]
+#[cfg(target_os = "linux")]
+fn computed_tensors_stored_in_a_field_are_freed() {
+    runs_in_150_mb(
+        r#"model M:
+    a: Tensor = ones([512, 512])
+    b: Tensor = ones([512, 512])
+    c: Tensor = ones([512, 512])
+    d: Tensor = ones([512, 512])
+    e: Tensor = ones([512, 512])
+
+    fn next(self) -> Tensor:
+        return self.d * 0.5
+
+    fn keep(self, x: Tensor):
+        self.e = tanh(self.e + x)
+
+let m = M()
+let x = ones([512, 512])
+for i in range(300):
+    m.a = clamp(m.a, -1.0, 0.9)
+    m.b = m.b * 0.5 + x
+    m.c *= 0.5
+    m.d = m.next()
+    m.keep(x)
+print("done")
+"#,
+    );
+}
+
+/// The weight, and a field no gradient reaches, assigned once a step.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_train_step_that_assigns_fields_does_not_grow() {
+    for (step, callback) in [
+        ("", "m.w = clamp(m.w, -1.0, 1.0)"),
+        ("", "m.w *= 0.999"),
+        ("", "m._average = m._average * 0.9 + m.w * 0.1"),
+        ("m.w = m.w * 0.999", "let seen = 0"),
+    ] {
+        runs_in_150_mb(&format!(
+            r#"model Net:
+    w: Tensor = ones([512, 512]) * 0.001
+    _average: Tensor = zeros([512, 512])
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return x @ self.w
+
+let m = Net()
+let x = ones([2, 512])
+
+train(model = m, epochs = 300):
+    optimizer: SGD(lr = 0.001)
+    step(batch):
+        {step}
+        let loss = mean(m.forward(x))
+    callbacks:
+        on_step(step, loss):
+            {callback}
+print("done")
+"#
+        ));
+    }
+}
+
+/// What was read from the field before a store that now frees the tensor.
+#[test]
+fn what_was_read_from_a_field_outlives_the_store() {
+    prints(
+        r#"model M:
+    w: Tensor = ones([4])
+
+    fn read(self) -> Tensor:
+        return self.w
+
+    fn swap(self) -> Tensor:
+        self.w = self.w * 2.0
+        return ones([4])
+
+fn same(t: Tensor) -> Tensor:
+    return t
+
+fn main():
+    let m = M()
+    let kept = []
+    for i in range(3):
+        let named = m.w
+        let returned = m.read()
+        let view = m.w.reshape([2, 2])
+        kept.append(m.w)
+        m.w = m.w + 1.0
+        let other = ones([4]) * 100.0
+        m.w = same(m.w)
+        m.w = same(m.w * 1.0)
+        m.w = m.w.reshape([4])
+        let again = ones([4]) * 100.0
+        print(named.sum().item() + returned.sum().item() + view.sum().item())
+        print((m.w + m.swap()).sum().item())
+    for t in kept:
+        print(t.sum().item())
+
+main()
+"#,
+        "12\n12\n48\n24\n120\n48\n4\n16\n40",
+    );
+}
+
+/// A list, dict or struct with a name that was built from the field. It holds
+/// the tensor after the store, also one made in a call, in the same statement
+/// or a later one.
+#[test]
+fn a_container_built_from_a_field_outlives_the_store() {
+    prints(
+        r#"model M:
+    w: Tensor = ones([4])
+
+    fn moved(self) -> Tensor:
+        self.w = self.w * 2.0
+        return ones([4])
+
+    fn named(self) -> Tensor:
+        let n = self.w * 2.0
+        self.w = n
+        n = zeros([4])
+        return ones([4])
+
+struct Box:
+    t: Tensor
+
+fn pair(m: M) -> List<Tensor>:
+    return [m.w, (m.w)]
+
+fn main():
+    let m = M()
+    let xs = [m.w, m.moved(), m.w]
+    let ys = [(m.w), m.named()]
+    let d = {"a": m.w}
+    let b = Box(t=m.w)
+    let p = pair(m)
+    let i = m.named()
+    let j = m.moved()
+    let other = ones([4]) * 100.0
+    print(xs[0].sum().item() + xs[2].sum().item())
+    print(ys[0].sum().item())
+    print(d["a"].sum().item())
+    print(b.t.sum().item())
+    print(p[0].sum().item() + p[1].sum().item())
+
+main()
+"#,
+        "12\n8\n16\n16\n32",
+    );
+}

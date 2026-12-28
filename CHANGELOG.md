@@ -2276,6 +2276,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - `x |> w` with a model's tensor field, returned in a tuple or written in a comprehension given to `tensor_cat`.
   - A pipe to a function that passes on what a function value returned, when its result was rebound or collected by such a comprehension.
 
+<!-- Fields stored into repeatedly (2026-12-28). -->
+- **A model or struct field stored into over and over no longer grows memory.** A computed tensor stored in a field (`m.w = clamp(m.w, -1.0, 1.0)`, `m.w *= 0.999`, `self.h = tanh(self.h + x)`) was never freed when the next store replaced it, so a train step or callback that assigns a weight or a running average kept one tensor of that size per step. Only a tensor stored by name was released. The result of a function that may hand back a tensor something else holds, or of a function value, is still kept.
+- **A named list, dict or struct built from a field (`let xs = [m.w, ...]`) could be left holding a freed tensor** when the field was stored into afterwards; reading it stopped the program with `invalid tensor handle`. It now takes a reference of its own.
+- Moving a model to another device after storing a tensor in one of its fields no longer leaves the next store releasing the tensor the move had already freed.
+
 <!-- Unowned results: negation, pipes, inline comprehensions, compound element stores. -->
 - **Four per-iteration tensor leaks: results that nothing owned.** Each kept one tensor (or one list of tensors) every time the statement ran; memory now stays flat, outside and inside `grad` blocks.
   - Unary minus on a tensor anywhere but directly in a `let`, e.g. `exp(-x)`, `(-x).sum()`, `w - (-g)`, `return -x`.
