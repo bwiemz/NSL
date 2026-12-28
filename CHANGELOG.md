@@ -2271,6 +2271,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- The endpoint bodies of a disaggregated `serve` block (`prefill_workers` or
+  `decode_workers` above 1) run on the router. Every statement in them was
+  silently left out of the program. An error in such a body now fails the build,
+  and `generate()` there is refused: this path has no decode loop.
+
 - A `@flash_attention` method compiles when the attention call is not its
   `return` expression: binding the result to a name, or any statement after the
   call, made the build panic with `block is not filled`. A launch also no longer
