@@ -130,11 +130,15 @@ impl Compiler<'_> {
         callbacks: &[&CallbackDef],
     ) -> bool {
         let field_assigned = param_paths.iter().any(|path| {
-            path.split('.')
-                .skip(1)
-                .any(|part| {
-                    self.stored_refs.field_reassigned(part) || self.stored_refs.element_stored(part)
-                })
+            let parts: Vec<&str> = path.split('.').skip(1).collect();
+            parts.iter().enumerate().any(|(i, part)| {
+                // An element store replaces a sub-model where the field is a
+                // model array, which the path goes on from by index. (A
+                // tensor's element store writes the tensor in place.)
+                let array = parts.get(i + 1).is_some_and(|next| next.parse::<usize>().is_ok());
+                self.stored_refs.field_reassigned(part)
+                    || (array && self.stored_refs.element_stored(part))
+            })
         });
         let mut rebinds = Rebinds { sym: model_sym, found: false };
         for block in std::iter::once(step_body).chain(callbacks.iter().map(|cb| &cb.body)) {
