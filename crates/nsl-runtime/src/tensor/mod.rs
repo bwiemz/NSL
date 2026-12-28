@@ -1518,23 +1518,28 @@ const FIELD_RECORDED: u8 = 1;
 /// [`NslTensor::field_flags`]: something that counts no reference has held the
 /// tensor.
 const LENT_UNCOUNTED: u8 = 2;
+/// [`NslTensor::field_flags`]: a reference that is never given up was taken
+/// for such a holder.
+const PINNED: u8 = 4;
 
-/// Whether a field may release its reference to `tensor` at a later store,
-/// noting that it will. Not where something that counts no reference holds
-/// the tensor: the field then keeps the reference for good.
-fn field_may_release(tensor: i64) -> bool {
-    let flags = &NslTensor::from_ptr_ref(tensor).field_flags;
-    if flags.load(Ordering::SeqCst) & LENT_UNCOUNTED != 0 {
-        return false;
-    }
-    flags.fetch_or(FIELD_RECORDED, Ordering::SeqCst);
-    true
+/// Notes that a field has a reference to `tensor` that a later store releases.
+fn note_field_record(tensor: i64) {
+    NslTensor::from_ptr_ref(tensor).field_flags.fetch_or(FIELD_RECORDED, Ordering::SeqCst);
+}
+
+/// Whether a field may take the only reference to `tensor` for its own, to be
+/// released at a later store. Not where something that counts no reference
+/// has held the tensor: the field then keeps it for good.
+fn field_may_take(tensor: i64) -> bool {
+    NslTensor::from_ptr_ref(tensor).field_flags.load(Ordering::SeqCst) & LENT_UNCOUNTED == 0
 }
 
 /// Called when a list, dict or struct that takes no reference of its own is
 /// about to hold `tensor`. One that a field releases is given a reference
 /// that is never given up: the next store to the field would otherwise free
-/// it under that holder.
+/// it under that holder. One that no field has held yet is only marked: a
+/// field that takes its own reference to it, as to a name's, releases only
+/// that one.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_lend_uncounted(tensor: i64) {
     // A value typed as a tensor that is not a handle of one is left alone.
@@ -1545,7 +1550,9 @@ pub extern "C" fn nsl_tensor_lend_uncounted(tensor: i64) {
         return;
     }
     let flags = &NslTensor::from_ptr_ref(tensor).field_flags;
-    if flags.fetch_or(LENT_UNCOUNTED, Ordering::SeqCst) == FIELD_RECORDED {
+    if flags.fetch_or(LENT_UNCOUNTED, Ordering::SeqCst) & FIELD_RECORDED != 0
+        && flags.fetch_or(PINNED, Ordering::SeqCst) & PINNED == 0
+    {
         nsl_tensor_retain(tensor);
     }
 }
@@ -1561,19 +1568,17 @@ pub extern "C" fn nsl_tensor_slot_hold(slot: i64, tensor: i64, how: i8) {
         let mut held = FIELD_REFS.lock().unwrap_or_else(|e| e.into_inner());
         if how == SLOT_RETAINS && tensor != 0 {
             nsl_tensor_retain(tensor);
-            if field_may_release(tensor) {
-                held.insert(slot, tensor)
-            } else {
-                held.remove(&slot)
-            }
+            note_field_record(tensor);
+            held.insert(slot, tensor)
         } else if held.get(&slot) == Some(&tensor) {
             // The same tensor again (updated in place): keep the record's
             // reference, and give up one that came with this value.
             matches!(how, SLOT_HANDED_OVER | SLOT_SPARE).then_some(tensor)
         } else if matches!(how, SLOT_MOVED_IN | SLOT_HANDED_OVER)
             && tensor != 0
-            && field_may_release(tensor)
+            && field_may_take(tensor)
         {
+            note_field_record(tensor);
             held.insert(slot, tensor)
         } else {
             held.remove(&slot)
@@ -1590,7 +1595,7 @@ fn slot_replaced(slot: i64, old: i64, new: i64) {
     let mut held = FIELD_REFS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(tensor) = held.get_mut(&slot).filter(|t| **t == old) {
         *tensor = new;
-        field_may_release(new);
+        note_field_record(new);
     }
 }
 

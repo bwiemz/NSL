@@ -850,15 +850,18 @@ struct ReadLiterals<'a> {
 }
 
 impl ReadLiterals<'_> {
-    /// Note the values among `items` that are read straight from a field.
-    fn fields<'e>(&mut self, items: impl Iterator<Item = &'e Expr>) {
-        let fields = items.filter(|item| matches!(unparen(item).kind, ExprKind::MemberAccess { .. }));
-        self.elements.extend(fields.map(|item| item.id));
+    /// Note the values among `items` that are read straight from a field or
+    /// a name.
+    fn borrowed<'e>(&mut self, items: impl Iterator<Item = &'e Expr>) {
+        let borrowed = items.filter(|item| {
+            matches!(unparen(item).kind, ExprKind::MemberAccess { .. } | ExprKind::Ident(_))
+        });
+        self.elements.extend(borrowed.map(|item| item.id));
     }
 
     fn list(&mut self, list: &Expr) {
         if let ExprKind::ListLiteral(items) = &unparen(list).kind {
-            self.fields(items.iter());
+            self.borrowed(items.iter());
         }
     }
 
@@ -881,15 +884,15 @@ impl ReadLiterals<'_> {
     /// A container bound to a name nothing reads.
     fn unread(&mut self, value: &Expr) {
         match &unparen(value).kind {
-            ExprKind::ListLiteral(items) => self.fields(items.iter()),
-            ExprKind::DictLiteral(pairs) => self.fields(pairs.iter().map(|(_, value)| value)),
+            ExprKind::ListLiteral(items) => self.borrowed(items.iter()),
+            ExprKind::DictLiteral(pairs) => self.borrowed(pairs.iter().map(|(_, value)| value)),
             ExprKind::Call { callee, args }
                 if self
                     .callees
                     .get(callee)
                     .is_some_and(|(name, _)| self.constructors.contains(&name)) =>
             {
-                self.fields(args.iter().map(|arg| &arg.value));
+                self.borrowed(args.iter().map(|arg| &arg.value));
             }
             _ => {}
         }

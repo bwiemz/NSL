@@ -580,3 +580,65 @@ main()
         "4\n8\n16",
     );
 }
+
+/// A container that borrows from a name relies on the name's reference, so
+/// storing that name's tensor in a field still releases what it replaces.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_container_of_a_name_lets_the_field_free() {
+    runs_in_150_mb(
+        r#"model M:
+    w: Tensor = ones([512, 512])
+
+struct Box:
+    t: Tensor
+
+fn keeps_the_list(xs: List<Tensor>) -> float:
+    let ys = xs
+    return ys[0].sum().item()
+
+fn main():
+    let m = M()
+    let s = 0.0
+    for i in range(300):
+        let g = m.w * 0.999
+        let xs = [g]
+        let d = {"g": g}
+        let b = Box(t=g)
+        s = s + keeps_the_list([g]) + xs[0].sum().item() + d["g"].sum().item() + b.t.sum().item()
+        m.w = g
+    print(s)
+    print("done")
+
+main()
+"#,
+    );
+}
+
+/// What a container borrowed from a name stays readable after the name's
+/// tensor has been in a field and left it.
+#[test]
+fn a_tensor_lent_before_and_after_it_is_stored_is_kept() {
+    prints(
+        r#"model M:
+    w: Tensor = ones([4])
+
+let m = M()
+let keep: List<List<(Tensor, int)>> = []
+let early: List<List<(Tensor, int)>> = []
+for i in range(1):
+    let y = m.w * 2.0
+    early.append(zip([y], [1]))
+    m.w = y
+    keep.append(zip([m.w], [2]))
+    let late = m.w
+    keep.append(zip([late], [3]))
+m.w = m.w * 3.0
+let z = ones([4]) * 7.0
+print(keep[0][0])
+print(keep[1][0])
+print(m.w.sum().item() + z.sum().item() * 0.0)
+"#,
+        "(tensor([2.0, 2.0, 2.0, 2.0]), 2)\n(tensor([2.0, 2.0, 2.0, 2.0]), 3)\n24",
+    );
+}
