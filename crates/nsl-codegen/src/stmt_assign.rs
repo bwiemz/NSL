@@ -709,14 +709,18 @@ impl Compiler<'_> {
         val: Value,
         op: AssignOp,
     ) -> Result<(), CodegenError> {
-        // `nsl_tensor_slot_hold`: 1 retains, 2 moves in, 0 is not known to be
+        // `nsl_tensor_slot_hold`: 1 retains, 2 moves in, 3 hands over a
+        // reference that may be a second one to what the field holds, 4 is a
+        // function's result that is not known to be new, 0 is not known to be
         // the field's alone.
         let how = if op.binary().is_some() {
             2
         } else if !self.stores_computed_tensor(state, value, val) {
             1
         } else if self.hands_over_reference(state, value) {
-            2
+            3
+        } else if self.expr_call_returns_owning_ref(value) {
+            4
         } else {
             0
         };

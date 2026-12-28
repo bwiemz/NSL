@@ -2352,6 +2352,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - `x |> w` with a model's tensor field, returned in a tuple or written in a comprehension given to `tensor_cat`.
   - A pipe to a function that passes on what a function value returned, when its result was rebound or collected by such a comprehension.
 
+<!-- Audit of the field-store release (#955), 2026-12-28. -->
+- **A field store no longer frees a tensor something else still reads.** Since the field-store release, these printed wrong numbers or stopped with `invalid tensor handle`:
+  - a field read by a module that does not itself store it (a library model the program assigns, a `serve` endpoint's store);
+  - a tensor taken out of a list or dict literal, or passed on by a constructor, to a function value, a lambda, `zip` or `enumerate`;
+  - a model field initialized from another object's field.
+  - A field tensor lent to a container that takes no reference of its own is now kept (it leaks, as it did before).
+  - `self.w = self.w.contiguous()`, `.to()` with the field's own dtype and a function returning its argument no longer keep one replaced tensor per store.
+  - A local list of field tensors now releases them, so the field's replaced tensors are freed.
+  - Still kept until exit, once the field replaces it: a field tensor put into a dict or struct that is read, returned in a list (`return [self.w]`), or given in a list to a function that does more than read it.
+
 <!-- Fields stored into repeatedly (2026-12-28). -->
 - **A model or struct field stored into over and over no longer grows memory.** A computed tensor stored in a field (`m.w = clamp(m.w, -1.0, 1.0)`, `m.w *= 0.999`, `self.h = tanh(self.h + x)`) was never freed when the next store replaced it, so a train step or callback that assigns a weight or a running average kept one tensor of that size per step. Only a tensor stored by name was released. The result of a function that may hand back a tensor something else holds, or of a function value, is still kept.
 - **A named list, dict or struct built from a field (`let xs = [m.w, ...]`) could be left holding a freed tensor** when the field was stored into afterwards; reading it stopped the program with `invalid tensor handle`. It now takes a reference of its own.
