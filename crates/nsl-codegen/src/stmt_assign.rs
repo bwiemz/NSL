@@ -25,6 +25,7 @@ use nsl_semantic::types::Type;
 use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::error::CodegenError;
+use crate::tuple_ownership::unparen;
 use cranelift_codegen::ir::Value;
 impl Compiler<'_> {
     pub(crate) fn collect_pattern_bound_symbols(
@@ -780,7 +781,10 @@ impl Compiler<'_> {
                     } else {
                         state.dataloader_symbols.remove(sym);
                     }
-                    self.update_non_owning_binding(state, *sym, Some(value));
+                    // `q = (p)` borrows as `q = p` does, unless a reference
+                    // was taken above: that one is the name's to release.
+                    let source = if took_reference { value } else { unparen(value) };
+                    self.update_non_owning_binding(state, *sym, Some(source));
                 }
                 // Free intermediate tensor temporaries (keep final_val which is now owned by the variable)
                 self.free_tensor_temporaries(builder, state, Some(final_val));

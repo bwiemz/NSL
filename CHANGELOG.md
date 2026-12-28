@@ -2271,6 +2271,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Parenthesised reads (2026-12-28). -->
+- **`let q = (p)` no longer frees what `p` lent.** A parameter, a model field or a list element read in parentheses was taken for the new name's own tensor and freed with it, so the next read of the original aborted with `invalid tensor handle`. The same happened to `q = (p)` where `p` has no declared type.
+
 - `fp16` values smaller than 6.1e-5 in magnitude (subnormals) were read as half
   their value by casts, printing, elementwise ops and the tensor-parallel
   all-reduce.
