@@ -2271,6 +2271,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- A `float` can be passed to an `f32` or `bf16` parameter. The build failed in
+  the Cranelift verifier (`arg 0 has type f64, expected f32`).
+
 - `m.blocks[i] = Block()` stores element `i` of a fixed model array; it
   corrupted memory and aborted with `invalid tensor handle`. A literal index
   out of range is a compile error and a computed one stops the program.
