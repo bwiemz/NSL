@@ -23,6 +23,8 @@ pub struct StructField {
     pub offset: usize,
     /// What the field holds, from its declared type.
     pub kind: FieldKind,
+    /// Whether the slot can be null: no initializer, `none`, or `Optional`.
+    pub may_be_unset: bool,
 }
 
 /// What a model (or struct) field holds, decided from its DECLARED type when
@@ -283,6 +285,9 @@ pub struct FuncState {
     pub dataloader_symbols: HashSet<Symbol>,
     pub borrowed_batch_symbols: HashSet<Symbol>,
     pub loop_stack: Vec<LoopContext>,
+    /// The handles of the train blocks being lowered that follow their model's
+    /// fields (`stmt_train::param_sync`), which a `return` has to release.
+    pub(crate) param_syncs: Vec<ir::Value>,
     pub current_block: Option<ir::Block>,
     /// Tensor temporary and cleanup tracking.
     pub cleanup: TensorCleanupState,
@@ -381,6 +386,7 @@ impl FuncState {
             dataloader_symbols: HashSet::new(),
             borrowed_batch_symbols: HashSet::new(),
             loop_stack: Vec::new(),
+            param_syncs: Vec::new(),
             current_block: None,
             cleanup: TensorCleanupState::new(),
             ownership: OwnershipState::new(),

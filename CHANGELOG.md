@@ -2271,6 +2271,64 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- `on_step(step, loss)` no longer frees the loss twice. This could abort with
+  `invalid tensor handle`, or read freed memory without a message, when the
+  callback reassigned or redeclared `loss`, or used it in or after an `if` or a
+  loop.
+
+- A train block no longer crashes on a model that has an unset tensor or
+  sub-model (`cache: Tensor = none`, `child: Child = none`, a field with no
+  initializer): it aborted on `invalid tensor handle 0x0` or segfaulted. The
+  other parameters train, and a warning names each field that holds no tensor
+  when training starts. Such a field is not trained. The elements of a model
+  array field with no initializer (`blocks: [Block; 2]`) now start as unset like
+  other fields; they held whatever the allocation did.
+
+- A `float` can be passed to an `f32` or `bf16` parameter. The build failed in
+  the Cranelift verifier (`arg 0 has type f64, expected f32`). `float()`,
+  `int()` and `bool()` of a `bf16` or `fp16` value, which failed the same way,
+  work too.
+
+- `m.blocks[i] = Block()` stores element `i` of a fixed model array; it
+  corrupted memory and aborted with `invalid tensor handle`. A literal index
+  out of range is a compile error and a computed one stops the program.
+  Assigning a whole model array (`m.blocks = other.blocks`), which corrupted
+  memory in the same way, and compound assignment to an element (`+=`) are
+  compile errors. An `int32`
+  index, for a read or a store, failed in the verifier and works.
+  Storing a new block in an element while the model is being trained stops the
+  program, as assigning a sub-model does.
+
+- The endpoint bodies of a disaggregated `serve` block (`prefill_workers` or
+  `decode_workers` above 1) run on the router. Every statement in them was
+  silently left out of the program. An error in such a body now fails the build,
+  and `generate()` there is refused: this path has no decode loop. There is no
+  request to read a prompt from yet, so a `str` parameter of an endpoint is the
+  empty string, with or without workers; it was null, and `len(prompt)` or
+  `prompt + "x"` crashed.
+
+- A `@flash_attention` method compiles when the attention call is not its
+  `return` expression: binding the result to a name, or any statement after the
+  call, made the build panic with `block is not filled`. A launch also no longer
+  leaks the list and tensors it builds for the softmax normalisers.
+
+<!-- Unowned results, follow-up: pipes that released what they were not given. -->
+- Freeing the value of a pipe never releases a tensor that nothing handed over. Without this the pipe fix below stopped programs with "invalid tensor handle":
+  - `x |> w` with a model's tensor field, returned in a tuple or written in a comprehension given to `tensor_cat`.
+  - A pipe to a function that passes on what a function value returned, when its result was rebound or collected by such a comprehension.
+
+<!-- Fields stored into repeatedly (2026-12-28). -->
+- **A model or struct field stored into over and over no longer grows memory.** A computed tensor stored in a field (`m.w = clamp(m.w, -1.0, 1.0)`, `m.w *= 0.999`, `self.h = tanh(self.h + x)`) was never freed when the next store replaced it, so a train step or callback that assigns a weight or a running average kept one tensor of that size per step. Only a tensor stored by name was released. The result of a function that may hand back a tensor something else holds, or of a function value, is still kept.
+- **A named list, dict or struct built from a field (`let xs = [m.w, ...]`) could be left holding a freed tensor** when the field was stored into afterwards; reading it stopped the program with `invalid tensor handle`. It now takes a reference of its own.
+- Moving a model to another device after storing a tensor in one of its fields no longer leaves the next store releasing the tensor the move had already freed.
+
+<!-- Unowned results: negation, pipes, inline comprehensions, compound element stores. -->
+- **Four per-iteration tensor leaks: results that nothing owned.** Each kept one tensor (or one list of tensors) every time the statement ran; memory now stays flat, outside and inside `grad` blocks.
+  - Unary minus on a tensor anywhere but directly in a `let`, e.g. `exp(-x)`, `(-x).sum()`, `w - (-g)`, `return -x`.
+  - The value of a pipe to a builtin or a named function, e.g. `x |> double` or `x |> relu`. A pipe to a function value (`x |> g` with `g` a lambda) still leaks.
+  - A comprehension written as the argument of `tensor_cat` or `stack`, as in `tensor_cat([self.head(x, h) for h in range(4)], dim=1)`: neither the list nor its elements were freed.
+  - A list of tensors with a compound element store (`ws[0] -= g`) was never freed, nor was any tensor it held.
+
 - In a `@flash_attention` method, a tensor read before the attention call in the same statement (`return self.bias + scaled_dot_product_attention(...)`) got a reference that was never released, so the tensor leaked once the field was stored again. It is now released after the call.
 
 - **A tensor read from a name or a model field could be freed while the statement was still using it.** The program aborted on a freed tensor or printed wrong numbers. This happened when a call stored into the field (`sgd(m, m.w)`, `m.w * m.bump()`, `for w in [m.a, m.b]:` with `m.a = ...` in the body, `match` and `while let` on a field), and when the same statement bound the name again (`a + if c:` with `a = ...` in the branch, `match a:` or `for v in [a, b]:` with `a = ...` in the body). Such a read now takes a reference until the value is no longer in use. A store in a `fn` declared inside another function now counts as a store into that field.
@@ -2278,6 +2336,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - Programs that neither store into a field that is read nor bind a name again in these places compile to the same code as before.
 
 - A statement inside a block expression (`x + if c: ... else: ...`) no longer frees what the surrounding statement is still using. It stopped compilation with a Cranelift verifier error or a compiler panic.
+- **Memory safety of the change above.** A tensor the train block puts in a weight's field, or takes out of one, is held until that step or callback is over, so an argument, list, struct or tied field that borrowed it is not left pointing at a freed tensor.
+- **An adapter weight stored by name** (`let v = ...; m.lora_A_... = v`) was freed by the next store while the name still held it. The slot now takes its own reference.
+
+<!-- Assigned parameters keep training (2026-12-28). -->
+- **A weight assigned in a train step or callback keeps training.** `m.w = clamp(m.w, -1.0, 1.0)` in `on_step`, or `m.w = m.w * 1.0`, put a new tensor in the field while the optimizer went on updating the old one: the weight stopped training, or the run died with `gradient for NONE`.
+  - The stored values now go into the parameter the optimizer steps, as PyTorch's `w.copy_(v)` under `no_grad`. Optimizer state, weight tying, sub-models, `[Block; N]` arrays, accumulation, clipping, distill and `--source-ad` follow.
+  - The assignment is in place from the end of that step or callback: a name bound to the weight earlier (`let old = m.w`) then shows the new values. Use `m.w.clone()` for a copy.
+  - A plain `Tensor` field the loss reads is a parameter, so a target network or average kept in one and updated in a callback is now stepped by the optimizer too, as is one a `@no_grad` method updates from itself and nothing else (`self.h = self.h * 0.5 + 1.0`). Declare it `Buffer<...>` or start its name with `_`.
+  - State the forward or step keeps in a `Tensor` field (a running mean, a recurrent `h`, a cache) is not stepped, and a field the loss never reads keeps exactly what the program stored.
+  - Refused with a message: assigning a weight a different shape or an integer dtype, replacing the model or a sub-model with a new object, and assigning a weight under `--layerwise-accum` or `param_dtype=`.
+  - Still not trained, as before: a weight updated in the step or a method from a tensor that reaches it through a variable or argument and is no weight or buffer (`let e = randn([3])`, then `m.w = m.w + e`). It is taken for state. Write it as one expression (`m.w = m.w + randn([3]) * s`) or assign it in a callback.
 - `fp16` values smaller than 6.1e-5 in magnitude (subnormals) were read as half
   their value by casts, printing, elementwise ops and the tensor-parallel
   all-reduce.

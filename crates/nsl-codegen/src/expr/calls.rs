@@ -1035,7 +1035,7 @@ impl Compiler<'_> {
             let list = self.compile_read_only_list(builder, state, &args[0].value)?;
             let dim = self.compile_nested_expr(builder, state, &args[1].value)?;
             let result = self.compile_call_by_name(builder, "nsl_tensor_cat", &[list, dim])?;
-            self.free_shape_literal(builder, &args[0].value, list)?;
+            self.free_read_only_list(builder, state, &args[0].value, list)?;
             return Ok(result);
         }
         // M18a: unsqueeze(tensor, dim) -- free function form
@@ -1064,7 +1064,7 @@ impl Compiler<'_> {
             let dim_val = self.compile_nested_expr(builder, state, &args[1].value)?;
             let result =
                 self.compile_call_by_name(builder, "nsl_tensor_stack", &[list_val, dim_val])?;
-            self.free_shape_literal(builder, &args[0].value, list_val)?;
+            self.free_read_only_list(builder, state, &args[0].value, list_val)?;
             return Ok(result);
         }
         // contiguous(tensor) -> tensor — materialize non-contiguous views
@@ -3261,7 +3261,7 @@ impl Compiler<'_> {
             .iter()
             .enumerate()
             .map(|(i, v)| match sig.params.get(i) {
-                Some(param) => self.widen_arg(builder, *v, param.value_type),
+                Some(param) => self.coerce_arg(builder, *v, param.value_type),
                 None => *v,
             })
             .collect();
@@ -3498,16 +3498,20 @@ impl Compiler<'_> {
 
     /// Free a list written in place for a call that only reads it, once that
     /// call has returned: a shape, as in `zeros([4, 4])` or
-    /// `x.reshape([2, 8])`, or the tensors given to `stack` and `tensor_cat`.
-    /// The runtime copies what it needs and keeps nothing, so nothing else
-    /// can reach the list; it used to leak on every call.
+    /// `x.reshape([2, 8])`, the numbers given to `tensor`, or the tensors
+    /// given to `stack` and `tensor_cat`. The runtime copies what it needs and
+    /// keeps nothing, so nothing else can reach the list; it used to leak on
+    /// every call. What a list holds is not released here.
     pub(crate) fn free_shape_literal(
         &mut self,
         builder: &mut FunctionBuilder,
         shape: &Expr,
         shape_val: Value,
     ) -> Result<(), CodegenError> {
-        if matches!(shape.kind, ExprKind::ListLiteral(_)) {
+        if matches!(
+            shape.kind,
+            ExprKind::ListLiteral(_) | ExprKind::ListComp { .. }
+        ) {
             self.compile_call_by_name(builder, "nsl_list_free", &[shape_val])?;
         }
         Ok(())
@@ -3837,13 +3841,14 @@ impl Compiler<'_> {
     }
 
     /// An argument as the parameter type of the call it is passed to: an
-    /// integer widens, to a float if that is what the parameter is. Nothing
-    /// narrows here -- a value of the wrong class still fails loudly in
-    /// Cranelift's verifier.
-    fn widen_arg(&self, builder: &mut FunctionBuilder, val: Value, to: cranelift_codegen::ir::Type) -> Value {
+    /// integer widens, to a float if that is what the parameter is, and a
+    /// float takes the parameter's width (an `f32` or `bf16` parameter is
+    /// narrower than `float`). No integer narrows and no float becomes an
+    /// integer -- those still fail loudly in Cranelift's verifier.
+    pub(crate) fn coerce_arg(&self, builder: &mut FunctionBuilder, val: Value, to: cranelift_codegen::ir::Type) -> Value {
         let from = builder.func.dfg.value_type(val);
         if (from.is_int() && (to.is_float() || to.bits() > from.bits()))
-            || (from.is_float() && to.is_float() && to.bits() > from.bits())
+            || (from.is_float() && to.is_float() && to != from)
         {
             self.coerce(builder, val, to)
         } else {
@@ -3883,7 +3888,7 @@ impl Compiler<'_> {
         for (param, &arg) in callee.params.iter().zip(args) {
             let ty = nsl_type_to_cl(param);
             sig.params.push(AbiParam::new(ty));
-            values.push(self.widen_arg(builder, arg, ty));
+            values.push(self.coerce_arg(builder, arg, ty));
         }
         sig.params.push(AbiParam::new(pointer_type()));
         values.push(callee.value);

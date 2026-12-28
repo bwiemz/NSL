@@ -21,11 +21,12 @@ use nsl_semantic::types::Type;
 use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::error::CodegenError;
+use crate::stmt_train::param_sync::{ParamSync, SyncAfter};
 use crate::types::is_block_filled;
 
 /// The loop blocks and variables the epoch close reads. Every field is a
 /// binding of `compile_train_block_inner`.
-pub(crate) struct EpochClose {
+pub(crate) struct EpochClose<'a> {
     /// The batch loop's header / body / exit blocks (`has_dataloader`
     /// decides whether the header is sealed here with its back-edge).
     pub(crate) batch_header_block: Block,
@@ -45,6 +46,8 @@ pub(crate) struct EpochClose {
     pub(crate) on_epoch_binds_loss: bool,
     /// The model symbol, for the callbacks' streamed-residency guard.
     pub(crate) model_sym: nsl_ast::Symbol,
+    /// The followed parameter fields, when the program assigns them.
+    pub(crate) param_sync: Option<&'a ParamSync>,
 }
 
 pub(crate) fn emit_epoch_close(
@@ -52,7 +55,7 @@ pub(crate) fn emit_epoch_close(
     builder: &mut FunctionBuilder,
     state: &mut FuncState,
     callbacks: &[&nsl_ast::block::CallbackDef],
-    close: EpochClose,
+    close: EpochClose<'_>,
 ) -> Result<(), CodegenError> {
     let EpochClose {
         batch_header_block,
@@ -66,6 +69,7 @@ pub(crate) fn emit_epoch_close(
         epoch_loss_var,
         on_epoch_binds_loss,
         model_sym,
+        param_sync,
     } = close;
     let current = state.current_block.unwrap_or(batch_body_block);
     if has_dataloader.is_some() {
@@ -164,6 +168,14 @@ pub(crate) fn emit_epoch_close(
                 state.non_owning_symbols.remove(&sym);
             }
         }
+    }
+
+    if let Some(sync) = param_sync
+        && callbacks
+            .iter()
+            .any(|cb| matches!(c.resolve_sym(cb.name), "on_epoch" | "on_epoch_end"))
+    {
+        c.emit_param_sync(builder, sync, SyncAfter::Code)?;
     }
 
     if on_epoch_binds_loss {

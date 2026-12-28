@@ -376,3 +376,132 @@ let m = Net()
     assert!(!out.status.success());
     assert_eq!(stderr.matches("undefined type `Nope`").count(), 1, "{stderr}");
 }
+
+// ---------------------------------------------------------------------------
+// Storing an element: `m.blocks[i] = Block()`
+// ---------------------------------------------------------------------------
+
+/// The store went to `nsl_list_set`, which took the element pointers for a
+/// list header: the program then aborted on "invalid tensor handle ... not a
+/// tensor". Written through a literal index, a variable one, an alias of the
+/// array and `self` in a method.
+#[test]
+fn a_stored_element_replaces_the_one_at_its_index() {
+    let out = run(r#"model Block:
+    w: Tensor = ones([2, 2])
+
+model Net:
+    blocks: [Block; 3] = Block()
+
+    fn swap(self, i: int, b: Block):
+        self.blocks[i] = b
+
+fn scaled(k: float) -> Block:
+    let b = Block()
+    b.w = b.w * k
+    return b
+
+let m = Net()
+m.blocks[0] = scaled(2.0)
+let bs = m.blocks
+if true:
+    bs[1] = scaled(2.0 + 1.0)
+m.swap(2, scaled(5.0))
+for block in m.blocks:
+    let s: Tensor = block.w.sum()
+    print(s.item())
+let i = 1
+m.blocks[i] = Block()
+print(m.blocks[i].w.sum().item())
+"#);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "run failed:\n{stderr}");
+    assert_eq!(numbers_printed(&out), vec![8.0, 12.0, 20.0, 4.0], "stderr:\n{stderr}");
+}
+
+#[test]
+fn a_store_out_of_range_is_refused_or_stops_the_program() {
+    let source = format!("{MODEL}\nm.blocks[3] = Block()\n");
+    let out = run(&source);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        stderr.contains("index 3 is out of range for a model array of 3 element(s)"),
+        "{stderr}"
+    );
+
+    let source = format!("{MODEL}\nlet i = 0 - 1\nm.blocks[i] = Block()\nprint(\"unreachable\")\n");
+    let out = run(&source);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "an out-of-range store ran to completion");
+    assert!(stderr.contains("model array index out of range"), "{stderr}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("unreachable"));
+}
+
+/// The field is the array's first element pointer, so a store of a whole array
+/// put the other array's address there.
+#[test]
+fn storing_a_whole_array_is_a_compile_error() {
+    let source = format!("{MODEL}\nlet other = Net()\nm.blocks = other.blocks\nprint(1)\n");
+    let out = run(&source);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("a whole model array cannot be assigned"), "{stderr}");
+}
+
+/// An `int32` index, on both sides of the `=`: the build failed in the
+/// verifier, the index being narrower than the address it is added to.
+#[test]
+fn an_int32_index_reads_and_stores() {
+    let source = format!(
+        "{MODEL}let i: int32 = 2\nm.blocks[i] = Block()\nm.blocks[i].w = m.blocks[i].w * 3.0\n\
+         let third: Tensor = m.blocks[i].w.sum()\nprint(third.item())\n\
+         let first: Tensor = m.blocks[0].w.sum()\nprint(first.item())\n"
+    );
+    let out = run(&source);
+    assert!(
+        out.status.success(),
+        "run failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        ["12", "4"]
+    );
+}
+
+/// Storing a new block in a model that is being trained stops the program, as
+/// assigning a sub-model does: the optimizer holds the old block's weights and
+/// would go on updating those, with the forward reading the new ones.
+#[test]
+fn an_element_replaced_during_training_stops_the_program() {
+    let source = r#"model B:
+    w: Tensor = ones([2])
+
+model M:
+    blocks: [B; 2] = B()
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return x * self.blocks[0].w * self.blocks[1].w
+
+let m = M()
+train(model = m, epochs = 3):
+    optimizer: SGD(lr = 0.1)
+    step(batch):
+        let loss = sum(m.forward(ones([2])))
+    callbacks:
+        on_step(step, loss):
+            print(loss)
+            if step == 2:
+                m.blocks[0] = B()
+"#;
+    let out = run(source);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("was replaced during training"),
+        "{:?}\n{stderr}",
+        out.status
+    );
+}

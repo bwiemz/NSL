@@ -77,6 +77,7 @@ const BUILTINS_OF_A_TENSOR: &[&str] = &[
     "argmax",
     "argmin",
     "ceil",
+    "clamp",
     "floor",
     "max",
     "mean",
@@ -178,16 +179,7 @@ impl Values<'_> {
                 }
                 match &unparen(callee).kind {
                     ExprKind::Ident(symbol) => {
-                        let name = (self.name)(*symbol);
-                        rests.names.push(*symbol);
-                        if (self.is_function)(&name) {
-                            let known = self.node_type.is_some();
-                            rests.functions.push(name);
-                            return known;
-                        }
-                        BUILTINS.contains(&name.as_str())
-                            || (BUILTINS_OF_A_TENSOR.contains(&name.as_str())
-                                && args.first().is_some_and(|a| self.is_tensor(&a.value)))
+                        self.calls_new(*symbol, args.first().map(|a| &a.value), rests)
                     }
                     ExprKind::MemberAccess { object, member } => {
                         let method = (self.name)(*member);
@@ -205,8 +197,34 @@ impl Values<'_> {
                     _ => false,
                 }
             }
+            // `x |> f` is `f(x)`, and `x |> f(y)` is `f(x, y)`.
+            ExprKind::Pipe { left, right } => {
+                let callee = match &right.kind {
+                    ExprKind::Call { callee, .. } => callee,
+                    _ => right,
+                };
+                match &unparen(callee).kind {
+                    ExprKind::Ident(symbol) => self.calls_new(*symbol, Some(left), rests),
+                    _ => false,
+                }
+            }
             _ => false,
         }
+    }
+
+    /// Whether a call of the name `symbol`, `first` being its first argument,
+    /// makes a new tensor.
+    fn calls_new(&self, symbol: Symbol, first: Option<&Expr>, rests: &mut Rests) -> bool {
+        let name = (self.name)(symbol);
+        rests.names.push(symbol);
+        if (self.is_function)(&name) {
+            let known = self.node_type.is_some();
+            rests.functions.push(name);
+            return known;
+        }
+        BUILTINS.contains(&name.as_str())
+            || (BUILTINS_OF_A_TENSOR.contains(&name.as_str())
+                && first.is_some_and(|first| self.is_tensor(first)))
     }
 }
 

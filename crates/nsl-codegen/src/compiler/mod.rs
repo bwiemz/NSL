@@ -724,6 +724,10 @@ pub struct Compiler<'a> {
     /// Functions and methods every return of which is a new tensor; see
     /// [`crate::new_tensors`].
     pub(crate) new_returns: std::collections::HashSet<String>,
+    /// [`Self::new_returns`], with the functions and methods of this module
+    /// whose every return is a new tensor or a tensor method's result, such as
+    /// a view: what these return always has a reference of the caller's own.
+    pub(crate) handle_returns: std::collections::HashSet<String>,
     /// The undecorated free functions of the module being compiled, by
     /// name: the bodies source AD inlines when a `train`, `distill` or
     /// `grad` block calls one (see `WengertExtractor::set_user_fn_bodies`).
@@ -1311,6 +1315,7 @@ impl<'a> Compiler<'a> {
             escape: crate::escape::EscapeAnalysis::disabled(),
             stored_refs: Default::default(),
             new_returns: Default::default(),
+            handle_returns: Default::default(),
             free_fn_bodies: HashMap::new(),
             native_step: None,
             types: TypeRegistry::new(),

@@ -11,7 +11,8 @@
 //!   its own.
 //! * [`StoredRefs::outlives`]: this element is in a container that is
 //!   appended, stored or assigned somewhere, or one that is read after the
-//!   element's name is rebound.
+//!   element's name is rebound, or one with a name (or returned) whose
+//!   element is read from a field the program stores into.
 //!
 //! * [`StoredRefs::field_reassigned`]: some statement stores into a field of
 //!   this name, which releases the tensor the field held.
@@ -41,6 +42,7 @@ use nsl_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use nsl_ast::{NodeId, Symbol};
 
 use crate::escape::method_key;
+use crate::expr::builtin_returns_owned_ref;
 use crate::tuple_ownership::unparen;
 
 #[derive(Debug, Clone, Default)]
@@ -71,6 +73,9 @@ pub struct StoredRefs {
     outlives: HashSet<NodeId>,
     /// Field names a statement of the program assigns to.
     reassigned_fields: HashSet<String>,
+    element_stored_fields: HashSet<String>,
+    /// Whether the program has a `train` or `distill` block.
+    trains: bool,
     /// Binding patterns whose name may release its tensor when bound again.
     releases: HashSet<NodeId>,
     /// By the node of a returned value.
@@ -109,6 +114,9 @@ pub struct Program<'a> {
     pub models: Vec<&'a ModelDef>,
     /// Every struct and model name in the program.
     pub constructors: HashSet<String>,
+    /// The functions and methods every return of which has a reference of
+    /// the caller's own.
+    pub handle_returns: &'a HashSet<String>,
     pub(crate) types: Types<'a>,
 }
 
@@ -131,6 +139,17 @@ impl StoredRefs {
     /// Whether the program stores into a field named `field`, on any object.
     pub fn field_reassigned(&self, field: &str) -> bool {
         self.reassigned_fields.contains(field)
+    }
+
+    /// Whether the program stores an element of a field named `field`. For a
+    /// model array that replaces a sub-model.
+    pub fn element_stored(&self, field: &str) -> bool {
+        self.element_stored_fields.contains(field)
+    }
+
+    /// Whether the program has a `train` or `distill` block anywhere.
+    pub fn trains(&self) -> bool {
+        self.trains
     }
 
     /// Whether the name `pattern` binds holds a reference to every tensor it
@@ -164,7 +183,7 @@ impl StoredRefs {
     }
 
     pub fn analyze(program: Program<'_>, resolve: &dyn Fn(Symbol) -> String) -> Self {
-        let Program { local, imported, stmts, models, constructors, types } = program;
+        let Program { local, imported, stmts, models, constructors, handle_returns, types } = program;
         let mut refs = StoredRefs {
             constructors,
             ..StoredRefs::default()
@@ -190,12 +209,16 @@ impl StoredRefs {
             }
         }
         // Every store, also one in a `fn` declared inside another body.
-        let mut stores = FieldStores(Vec::new());
+        let mut stores = FieldStores::default();
         stmts.iter().for_each(|stmt| stores.visit_stmt(stmt));
         for def in local.values().chain(imported.values()) {
             stores.visit_block(&def.body);
         }
-        refs.reassigned_fields.extend(stores.0.iter().map(|&field| resolve(field)));
+        refs.reassigned_fields.extend(stores.fields.iter().map(|&field| resolve(field)));
+        refs.element_stored_fields.extend(stores.elements.iter().map(|&field| resolve(field)));
+        for body in &bodies {
+            refs.trains |= body.facts.trains;
+        }
         for body in &bodies {
             let Some(key) = &body.key else { continue };
             let Some(def) = local.get(key).or_else(|| imported.get(key)) else {
@@ -293,6 +316,8 @@ impl StoredRefs {
                 walk.rebound(&mut kept);
                 if body.local {
                     outlives.extend(kept.elements);
+                    outlives.extend(walk.fields_in_named_containers());
+                    outlives.extend(returned.fields.iter().copied());
                 }
                 if let Some(key) = &body.key {
                     let kept_params: Vec<bool> =
@@ -317,7 +342,7 @@ impl StoredRefs {
                 refs.outlives = outlives;
                 for body in bodies.iter().filter(|body| body.local) {
                     let exposed = refs.exposed(&body.facts, resolve);
-                    refs.bindings(&body.facts, &exposed, &types);
+                    refs.bindings(&body.facts, &exposed, resolve, handle_returns, &types);
                 }
                 return refs;
             }
@@ -384,10 +409,32 @@ impl StoredRefs {
     }
 
     /// Which names of a body may release what they hold.
-    fn bindings(&mut self, facts: &Facts, exposed: &HashSet<Symbol>, types: &Types<'_>) {
+    fn bindings(
+        &mut self,
+        facts: &Facts,
+        exposed: &HashSet<Symbol>,
+        resolve: &dyn Fn(Symbol) -> String,
+        handle_returns: &HashSet<String>,
+        types: &Types<'_>,
+    ) {
         let mut borrows = facts.borrows.clone();
         borrows.extend(&facts.captured);
         borrows.extend(exposed);
+        // A pipe's result has a reference only where its callee is sure to
+        // hand one over, as codegen decides it: a builtin that allocates, or a
+        // function in `handle_returns`. Not a nested function or a model's
+        // tensor field.
+        for &(name, function) in &facts.piped {
+            let function = resolve(function);
+            let hands_over = if self.callees.contains_key(&function) {
+                handle_returns.contains(&function)
+            } else {
+                builtin_returns_owned_ref(&function)
+            };
+            if !hands_over {
+                borrows.insert(name);
+            }
+        }
         for (patterns, value) in &facts.destructures {
             borrows.extend((types.untaken)(patterns, value));
         }
@@ -438,6 +485,8 @@ struct Facts {
     returned: Vec<Expr>,
     /// Assigned to a name, field or element that already exists.
     stored: Vec<Expr>,
+    /// A `train` or `distill` block is among the statements.
+    trains: bool,
     /// Passed to `append`, `push` or `insert`.
     appended: Vec<Expr>,
     /// A model's field initializers.
@@ -461,6 +510,8 @@ struct Facts {
     shadows: HashSet<Symbol>,
     /// Names bound somewhere to a tensor they have no reference to.
     borrows: HashSet<Symbol>,
+    /// Each name bound to a pipe's result, with the function piped into.
+    piped: Vec<(Symbol, Symbol)>,
     /// Names a closure captures.
     captured: HashSet<Symbol>,
     /// Each name a `let` or a `grad` block binds, and the pattern's node.
@@ -592,6 +643,12 @@ impl Collect<'_> {
         }
     }
 
+    fn piped(&mut self, name: Symbol, value: &Expr) {
+        let mut functions = Vec::new();
+        piped_into(value, &mut functions);
+        self.facts.piped.extend(functions.into_iter().map(|function| (name, function)));
+    }
+
     /// Whether a name bound to `value` has a reference of its own to the
     /// tensor it gets.
     fn owns(&self, value: &Expr) -> bool {
@@ -617,20 +674,62 @@ impl Collect<'_> {
             ExprKind::IfExpr { then_expr, else_expr, .. } => {
                 self.owns(then_expr) && self.owns(else_expr)
             }
+            // `x |> f` calls `f`, and as for `f(x)` a closure can hand back
+            // a tensor it did not make. Which other callees do is asked once
+            // every function is known; see `Facts::piped`.
+            ExprKind::Pipe { right, .. } => {
+                pipe_callee(right).is_some_and(|function| !self.facts.is_local(function))
+            }
             _ => false,
         }
     }
 }
 
+/// The name `x |> right` calls.
+fn pipe_callee(right: &Expr) -> Option<Symbol> {
+    let callee = match &right.kind {
+        ExprKind::Call { callee, .. } => callee,
+        _ => right,
+    };
+    match callee.kind {
+        ExprKind::Ident(function) => Some(function),
+        _ => None,
+    }
+}
+
+/// The names of the functions `value` may be a pipe into.
+fn piped_into(value: &Expr, functions: &mut Vec<Symbol>) {
+    match &value.kind {
+        ExprKind::Paren(inner) => piped_into(inner, functions),
+        ExprKind::IfExpr { then_expr, else_expr, .. } => {
+            piped_into(then_expr, functions);
+            piped_into(else_expr, functions);
+        }
+        ExprKind::Pipe { right, .. } => functions.extend(pipe_callee(right)),
+        _ => {}
+    }
+}
+
 /// The fields assigned to.
-struct FieldStores(Vec<Symbol>);
+#[derive(Default)]
+struct FieldStores {
+    fields: Vec<Symbol>,
+    /// The fields an element of which is stored: `m.blocks[i] = block`.
+    elements: Vec<Symbol>,
+}
 
 impl Visitor for FieldStores {
     fn visit_stmt(&mut self, stmt: &Stmt) {
-        if let StmtKind::Assign { target, .. } = &stmt.kind
-            && let ExprKind::MemberAccess { member, .. } = target.kind
-        {
-            self.0.push(member);
+        if let StmtKind::Assign { target, .. } = &stmt.kind {
+            match &target.kind {
+                ExprKind::MemberAccess { member, .. } => self.fields.push(*member),
+                ExprKind::Subscript { object, .. } => {
+                    if let ExprKind::MemberAccess { member, .. } = object.kind {
+                        self.elements.push(member);
+                    }
+                }
+                _ => {}
+            }
         }
         walk_stmt(self, stmt);
     }
@@ -677,6 +776,7 @@ impl Visitor for Collect<'_> {
                         }
                     }
                     self.declare(*name, stmt);
+                    self.piped(*name, value);
                     self.facts.patterns.push((*name, pattern.id));
                     self.facts.bound.entry(*name).or_default().push(value.clone());
                     self.facts.lets.push((*name, value.clone(), stmt.span.start.0));
@@ -711,6 +811,7 @@ impl Visitor for Collect<'_> {
                     if borrowed {
                         self.facts.borrows.insert(name);
                     }
+                    self.piped(name, value);
                     self.facts.declared.insert(name);
                     self.facts.bound.entry(name).or_default().push(value.clone());
                     self.facts
@@ -728,7 +829,11 @@ impl Visitor for Collect<'_> {
             }
             // A training step and its callbacks run once a batch: a loop
             // like any other.
-            StmtKind::While { .. } | StmtKind::TrainBlock(_) | StmtKind::DistillBlock(_) => {
+            StmtKind::While { .. } => {
+                self.facts.loops.push((stmt.span.start.0, stmt.span.end.0));
+            }
+            StmtKind::TrainBlock(_) | StmtKind::DistillBlock(_) => {
+                self.facts.trains = true;
                 self.facts.loops.push((stmt.span.start.0, stmt.span.end.0));
             }
             StmtKind::Match { arms, .. } => {
@@ -809,6 +914,9 @@ struct Marks {
     elements: HashSet<NodeId>,
     /// Names that are elements of them.
     held: HashSet<Symbol>,
+    /// Elements that read a field the program stores into. No name holds the
+    /// tensor for the container, and the store may be inside any call.
+    fields: HashSet<NodeId>,
     seen: HashSet<Symbol>,
 }
 
@@ -823,7 +931,17 @@ impl Walk<'_> {
     fn hold(&self, expr: &Expr, marks: &mut Marks) {
         marks.elements.insert(expr.id);
         match &expr.kind {
-            ExprKind::Paren(inner) => self.hold(inner, marks),
+            ExprKind::Paren(inner) => {
+                self.hold(inner, marks);
+                if marks.fields.contains(&inner.id) {
+                    marks.fields.insert(expr.id);
+                }
+            }
+            ExprKind::MemberAccess { member, .. }
+                if self.refs.field_reassigned(&(self.resolve)(*member)) =>
+            {
+                marks.fields.insert(expr.id);
+            }
             ExprKind::Ident(name) => {
                 if marks.held.insert(*name) {
                     for value in self.facts.bound.get(name).into_iter().flatten() {
@@ -935,6 +1053,20 @@ impl Walk<'_> {
                 self.hold(arg, marks);
             }
         }
+    }
+
+    /// `let xs = [m.w]` followed by a read of `xs`: a store into the field in
+    /// between releases the tensor `xs` holds. A container no name is bound to
+    /// is done with when its statement ends, and the statement holds what it
+    /// read from a field until then (see [`crate::holds`]).
+    fn fields_in_named_containers(&self) -> HashSet<NodeId> {
+        let mut inside = Marks::default();
+        for (name, value, _) in &self.facts.lets {
+            if self.facts.last_read.contains_key(name) {
+                self.value(value, &mut inside);
+            }
+        }
+        inside.fields
     }
 
     /// `let s = Box(t=w)` followed by `w = ...` and then a read of `s`: the
