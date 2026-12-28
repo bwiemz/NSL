@@ -107,6 +107,8 @@ impl Compiler<'_> {
         collect_fn_defs(self, stmts, &mut defs);
         self.build_stored_refs(stmts, &defs);
         self.build_new_returns(stmts);
+        // After the stored refs: an argument a function keeps is kept.
+        self.find_lent_calls(stmts);
 
         // The free functions of the imported modules (the standard library
         // included). Without their bodies every argument passed to one

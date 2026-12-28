@@ -277,3 +277,133 @@ print("done")
         "made",
     );
 }
+
+/// `|v| v` hands its argument straight back, and whoever keeps the result
+/// releases it as its own.
+#[test]
+fn a_lambda_that_hands_back_an_argument_does_not_free_it() {
+    let source = r#"
+struct Box:
+    t: Tensor
+
+model M:
+    w: Tensor = zeros([4])
+
+fn inside(a):
+    let g = |v| v
+    for i in range(3):
+        let z = g(a)
+
+fn back(x: Tensor) -> Tensor:
+    let g = |v| v
+    return g(x)
+
+fn piped(x: Tensor) -> Tensor:
+    let g = |v| v
+    return x |> g
+
+fn temporary() -> Tensor:
+    let g = |v| v
+    return g(full([4], 2.0) * 1.0)
+
+fn put(m: M, v: Tensor):
+    let g = |v| v
+    m.w = g(v)
+
+let g = |v| v
+let h = |v| v
+let second = |u, v| v
+let b = full([4], 1.0) * 1.0
+for i in range(3):
+    let z = g(b)
+print(sum(b).item())
+
+let t = g(full([4], 2.0) * 1.0)
+let again = full([4], 3.0) * 1.0
+for i in range(3):
+    again = g(again)
+    again = second(b, again)
+let chained = h(g(full([4], 4.0) * 1.0))
+let nested = g(h(b))
+let arm = g(b) if true else b * 1.0
+let piece = b |> g
+let listed = [g(full([4], 5.0) * 1.0), g(b)]
+let boxed = Box(t=g(full([4], 6.0) * 1.0))
+let grown = [b]
+grown.append(g(full([4], 7.0) * 1.0))
+let m = M()
+put(m, b)
+inside(b)
+for i in range(3):
+    let r = back(b)
+    let p = piped(b)
+    let q = temporary()
+    print(sum(q).item())
+b = full([4], 8.0) * 1.0
+let junk = full([4], 9.0)
+let junk2 = full([4], 9.0)
+print(sum(t).item())
+print(again)
+print(sum(chained).item())
+print(sum(nested).item())
+print(sum(arm).item())
+print(sum(piece).item())
+let first: Tensor = listed[0]
+print(first)
+let other: Tensor = listed[1]
+print(other)
+print(boxed.t)
+print(grown[1])
+print(m.w)
+print(b)
+"#;
+    assert_main_prints(
+        source,
+        "lambda",
+        &[
+            "4",
+            "8",
+            "8",
+            "8",
+            "8",
+            "tensor([3.0, 3.0, 3.0, 3.0])",
+            "16",
+            "4",
+            "4",
+            "4",
+            "tensor([5.0, 5.0, 5.0, 5.0])",
+            "tensor([1.0, 1.0, 1.0, 1.0])",
+            "tensor([6.0, 6.0, 6.0, 6.0])",
+            "tensor([7.0, 7.0, 7.0, 7.0])",
+            "tensor([1.0, 1.0, 1.0, 1.0])",
+            "tensor([8.0, 8.0, 8.0, 8.0])",
+        ],
+    );
+}
+
+/// Only what is kept takes a reference, and only to an argument: statement
+/// position and what the lambda makes stay as flat as they were.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lambda_call_keeps_nothing_it_did_not_lend() {
+    runs_in_150_mb(
+        r#"
+fn run():
+    let same = |v| v
+    let doubled = |v| v * 2.0
+    let x = ones([262144])
+    let total = 0.0
+    for i in range(200):
+        total += sum(same(x * 2.0)).item()
+        let a = same(x * 2.0)
+        let b = doubled(x)
+        let c = same(x)
+        let d = x |> same
+        let e = same(same(x * 1.0))
+
+run()
+print("done")
+"#,
+        "lambda_flat",
+    );
+}

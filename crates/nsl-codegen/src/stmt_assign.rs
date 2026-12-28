@@ -137,6 +137,19 @@ impl Compiler<'_> {
         }
     }
 
+    /// Whether `expr` is a call that may hand back an argument of unknown
+    /// type, see [`crate::lent_results`].
+    fn may_hand_back_unknown(&self, expr: &nsl_ast::expr::Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Call { callee, .. } => self.lent_calls.lends(callee.id),
+            ExprKind::Pipe { right, .. } => self.lent_calls.lends(match &right.kind {
+                ExprKind::Call { callee, .. } => callee.id,
+                _ => right.id,
+            }),
+            _ => false,
+        }
+    }
+
     /// Whether `expr` hands out a tensor somebody else owns, with no reference
     /// for the name bound to it.
     pub(crate) fn binding_borrows(&self, state: &FuncState, expr: &nsl_ast::expr::Expr) -> bool {
@@ -145,7 +158,7 @@ impl Compiler<'_> {
         while let ExprKind::Paren(inner) = &bare.kind {
             bare = inner;
         }
-        if state.borrowed_ifs.contains(&bare.id) {
+        if state.borrowed_ifs.contains(&bare.id) || self.may_hand_back_unknown(bare) {
             return true;
         }
 
@@ -1140,6 +1153,7 @@ impl Compiler<'_> {
                         && self.node_type(expr.id).is_tensor())
             }
             ExprKind::BlockExpr(_) => false,
+            ExprKind::Call { .. } | ExprKind::Pipe { .. } => !self.may_hand_back_unknown(expr),
             ExprKind::Paren(inner) => self.loop_binding_rhs_is_owning(inner),
             ExprKind::IfExpr {
                 then_expr,

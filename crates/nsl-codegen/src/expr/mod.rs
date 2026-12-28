@@ -594,7 +594,7 @@ impl Compiler<'_> {
             ExprKind::Ident(_) if self.is_local_function_value(state, right) => {
                 let function = self.compile_callee(builder, state, right)?;
                 self.hold_cast_for_function_value(builder, left, left_val)?;
-                self.finish_indirect_call(builder, state, right, &function, &[left_val])
+                self.finish_indirect_call(builder, state, right, &function, &[(left, left_val)])
             }
             ExprKind::Ident(_) => {
                 let func_name = self.expr_as_func_name(right);
@@ -831,9 +831,10 @@ impl Compiler<'_> {
             return true;
         }
         if let ExprKind::Call { callee, .. } = &expr.kind {
-            // Every function value's code returns as a compiled function does.
+            // Every function value's code returns as a compiled function does,
+            // except where it may hand back an argument of unknown type.
             if self.registry.indirect_callees.contains(&callee.id) {
-                return true;
+                return !self.lent_calls.lends(callee.id);
             }
             if let ExprKind::Ident(sym) = &callee.kind {
                 let name = self.resolve_sym(*sym);

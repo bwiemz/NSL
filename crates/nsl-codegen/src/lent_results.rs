@@ -5,6 +5,13 @@
 //! holds, an element or a field of something, a global. It takes a reference
 //! to such a value and to no other, because nothing gives back the reference
 //! to a value it made.
+//!
+//! A function value may hand an argument straight back (`|v| v`), and its
+//! caller takes the result for its own too. Where the result is kept, the
+//! caller takes a reference when the result is an argument somebody else
+//! holds. It compares addresses: nothing is read at a value that may be no
+//! tensor. An argument of unknown type cannot be given a reference this way,
+//! so a name bound to such a call's result releases nothing.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -14,11 +21,12 @@ use cranelift_codegen::ir::{types as cl_types, InstBuilder, Value};
 use cranelift_frontend::FunctionBuilder;
 
 use nsl_ast::decl::Param;
-use nsl_ast::expr::{Expr, ExprKind};
+use nsl_ast::expr::{Arg, Expr, ExprKind};
 use nsl_ast::operator::AssignOp;
+use nsl_ast::pattern::PatternKind;
 use nsl_ast::stmt::{Stmt, StmtKind};
 use nsl_ast::visitor::{walk_expr, walk_stmt, Visitor};
-use nsl_ast::Symbol;
+use nsl_ast::{NodeId, Symbol};
 use nsl_semantic::types::Type;
 
 use crate::compiler::Compiler;
@@ -51,7 +59,7 @@ impl Visitor for Bindings {
             // Bodies of their own.
             StmtKind::FnDef(_) | StmtKind::ModelDef(_) => return,
             StmtKind::VarDecl { pattern, value, .. } => match (&pattern.kind, value) {
-                (nsl_ast::pattern::PatternKind::Ident(name), Some(value)) => {
+                (PatternKind::Ident(name), Some(value)) => {
                     self.values.entry(*name).or_default().push(value.clone());
                 }
                 _ => pattern_names(pattern, &mut self.patterns),
@@ -89,7 +97,324 @@ impl Visitor for Bindings {
     }
 }
 
+/// What the module's calls through function values hand back, by callee.
+#[derive(Default)]
+pub(crate) struct LentCalls {
+    /// Calls of unknown result type whose value is bound, stored or returned
+    /// (`true`).
+    kept: HashMap<NodeId, bool>,
+    /// Calls through a function value that take a value of unknown type
+    /// somebody holds, which is what they may hand back.
+    lending: HashSet<NodeId>,
+}
+
+impl LentCalls {
+    pub(crate) fn lends(&self, callee: NodeId) -> bool {
+        self.lending.contains(&callee)
+    }
+}
+
+/// Every name a module binds as a variable.
+#[derive(Default)]
+struct Variables(HashSet<Symbol>);
+
+impl Visitor for Variables {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::VarDecl { pattern, .. }
+            | StmtKind::For { pattern, .. }
+            | StmtKind::WhileLet { pattern, .. } => pattern_names(pattern, &mut self.0),
+            StmtKind::Match { arms, .. } => {
+                for arm in arms {
+                    pattern_names(&arm.pattern, &mut self.0);
+                }
+            }
+            StmtKind::FnDef(def) => self.0.extend(def.params.iter().map(|p| p.name)),
+            StmtKind::ModelDef(model) => {
+                for member in &model.members {
+                    if let nsl_ast::decl::ModelMember::Method(def, _) = member {
+                        self.0.extend(def.params.iter().map(|p| p.name));
+                    }
+                }
+            }
+            _ => {}
+        }
+        walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Lambda { params, .. } => self.0.extend(params.iter().map(|p| p.name)),
+            ExprKind::ListComp { generators, .. } => {
+                for generator in generators {
+                    pattern_names(&generator.pattern, &mut self.0);
+                }
+            }
+            _ => {}
+        }
+        walk_expr(self, expr);
+    }
+}
+
+struct Calls<'c, 'a> {
+    compiler: &'c Compiler<'a>,
+    variables: HashSet<Symbol>,
+    found: LentCalls,
+}
+
+impl Calls<'_, '_> {
+    /// `value` is bound or stored, or returned from a function.
+    fn keep(&mut self, value: &Expr, returned: bool) {
+        match &value.kind {
+            ExprKind::Paren(inner) => self.keep(inner, returned),
+            ExprKind::IfExpr { then_expr, else_expr, .. } => {
+                self.keep(then_expr, returned);
+                self.keep(else_expr, returned);
+            }
+            ExprKind::BlockExpr(block) => {
+                if let Some(StmtKind::Expr(last)) = block.stmts.last().map(|s| &s.kind) {
+                    self.keep(last, returned);
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                if self.compiler.node_type(value.id).is_indeterminate() {
+                    self.found.kept.insert(callee.id, returned);
+                }
+                // What it is given may be what it hands back.
+                if self.through_value(callee) {
+                    for arg in args {
+                        self.keep(&arg.value, returned);
+                    }
+                }
+            }
+            ExprKind::Pipe { left, right } => {
+                let callee = match &right.kind {
+                    ExprKind::Call { callee, .. } => callee,
+                    _ => right,
+                };
+                if self.compiler.node_type(value.id).is_indeterminate() {
+                    self.found.kept.insert(callee.id, returned);
+                }
+                if self.through_value(callee) {
+                    self.keep(left, returned);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether `callee` is a function value rather than a function, a method
+    /// or a builtin called by name.
+    fn through_value(&self, callee: &Expr) -> bool {
+        let callee = unparen(callee);
+        match &callee.kind {
+            ExprKind::Ident(name) => {
+                self.variables.contains(name)
+                    && !matches!(self.compiler.node_type(callee.id), Type::Model { .. })
+            }
+            ExprKind::MemberAccess { object, .. } => matches!(
+                self.compiler.node_type(object.id).strip_borrow(),
+                Type::Struct { .. }
+            ),
+            ExprKind::Subscript { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::Lambda { .. }
+            | ExprKind::IfExpr { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Whether `value` reads what somebody else holds, of unknown type.
+    fn held_of_unknown_type(&self, value: &Expr) -> bool {
+        let value = unparen(value);
+        self.compiler.node_type(value.id).is_indeterminate()
+            && match &value.kind {
+                ExprKind::Ident(name) => self.variables.contains(name),
+                ExprKind::IfExpr { then_expr, else_expr, .. } => {
+                    self.held_of_unknown_type(then_expr) || self.held_of_unknown_type(else_expr)
+                }
+                _ => self.compiler.is_place(value),
+            }
+    }
+
+    fn call(&mut self, expr: &Expr, callee: &Expr, args: &[&Expr]) {
+        if self.compiler.node_type(expr.id).is_indeterminate()
+            && self.through_value(callee)
+            && args.iter().any(|arg| self.held_of_unknown_type(arg))
+        {
+            self.found.lending.insert(callee.id);
+        }
+    }
+
+    /// The arguments a function or a constructor keeps.
+    fn stored_arguments(&mut self, callee: &Expr, args: &[Arg]) {
+        let kept: Vec<bool> = match &callee.kind {
+            ExprKind::Ident(name) => {
+                let name = self.compiler.resolve_sym(*name);
+                let constructor = self.compiler.types.struct_layouts.contains_key(name);
+                (0..args.len())
+                    .map(|i| constructor || self.compiler.stored_refs.keeps(name, i))
+                    .collect()
+            }
+            ExprKind::MemberAccess { member, .. } => {
+                let store = matches!(self.compiler.resolve_sym(*member), "append" | "push" | "insert");
+                vec![store; args.len()]
+            }
+            _ => return,
+        };
+        for (arg, kept) in args.iter().zip(kept) {
+            if kept {
+                self.keep(&arg.value, false);
+            }
+        }
+    }
+}
+
+impl Visitor for Calls<'_, '_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::VarDecl { pattern, value: Some(value), .. } => {
+                if matches!(pattern.kind, PatternKind::Ident(_)) {
+                    self.keep(value, false);
+                }
+            }
+            StmtKind::Assign { op: AssignOp::Assign, value, .. } => self.keep(value, false),
+            StmtKind::Return(Some(value)) => self.keep(value, true),
+            _ => {}
+        }
+        walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::ListLiteral(items) | ExprKind::TupleLiteral(items) => {
+                items.iter().for_each(|item| self.keep(item, false));
+            }
+            ExprKind::DictLiteral(pairs) => {
+                pairs.iter().for_each(|(_, value)| self.keep(value, false));
+            }
+            ExprKind::ListComp { element, .. } => self.keep(element, false),
+            ExprKind::Call { callee, args } => {
+                let values: Vec<&Expr> = args.iter().map(|a| &a.value).collect();
+                self.call(expr, callee, &values);
+                self.stored_arguments(callee, args);
+            }
+            ExprKind::Pipe { left, right } => {
+                let (callee, rest) = match &right.kind {
+                    ExprKind::Call { callee, args } => (callee, args.as_slice()),
+                    _ => (right, &[][..]),
+                };
+                let values: Vec<&Expr> =
+                    std::iter::once(&**left).chain(rest.iter().map(|a| &a.value)).collect();
+                self.call(expr, callee, &values);
+            }
+            _ => {}
+        }
+        walk_expr(self, expr);
+    }
+}
+
 impl Compiler<'_> {
+    pub(crate) fn find_lent_calls(&mut self, stmts: &[Stmt]) {
+        let mut variables = Variables::default();
+        for stmt in stmts {
+            variables.visit_stmt(stmt);
+        }
+        let mut calls = Calls {
+            compiler: self,
+            variables: variables.0,
+            found: LentCalls::default(),
+        };
+        for stmt in stmts {
+            calls.visit_stmt(stmt);
+        }
+        let found = calls.found;
+        self.lent_calls = found;
+    }
+
+    /// Whether `expr` reads what something holds: a name, a field or an
+    /// element, rather than making a value.
+    fn is_place(&self, expr: &Expr) -> bool {
+        let expr = unparen(expr);
+        match &expr.kind {
+            ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => true,
+            ExprKind::Subscript { object, .. } => {
+                !self.is_tensor_copy_subscript(expr)
+                    && !matches!(self.node_type(object.id), Type::Dict(_, _))
+            }
+            ExprKind::Call { callee, .. } => matches!(&callee.kind,
+                ExprKind::MemberAccess { member, .. }
+                    if matches!(self.resolve_sym(*member), "get" | "first" | "last")),
+            _ => false,
+        }
+    }
+
+    /// After a call through a function value: where its result is kept and is
+    /// an argument somebody else holds, take a reference to it.
+    pub(crate) fn hold_lent_argument(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        callee: &Expr,
+        args: &[(&Expr, Value)],
+        result: Value,
+    ) -> Result<(), CodegenError> {
+        let Some(&returned) = self.lent_calls.kept.get(&callee.id) else {
+            return Ok(());
+        };
+        if builder.func.dfg.value_type(result) != cl_types::I64 {
+            return Ok(());
+        }
+        let held: Vec<Value> = args
+            .iter()
+            .filter(|(expr, value)| {
+                builder.func.dfg.value_type(*value) == cl_types::I64
+                    && !(returned && self.stays_behind(state, expr))
+                    // A temporary is released when the statement ends.
+                    && (state.cleanup.tensor_temporaries.contains(value)
+                        || (self.node_type(expr.id).is_tensor() && self.is_place(expr)))
+            })
+            .map(|&(_, value)| value)
+            .collect();
+        self.retain_if_one_of(builder, result, &held)
+    }
+
+    /// Whether what `expr` holds is nobody's once the function has returned
+    /// it, or is told apart by `retain_lent_return`: a parameter's, or a
+    /// local's own.
+    fn stays_behind(&self, state: &FuncState, expr: &Expr) -> bool {
+        let ExprKind::Ident(name) = &unparen(expr).kind else {
+            return false;
+        };
+        state.return_sources.as_ref().is_some_and(|sources| {
+            sources.body.params.contains(name)
+                || (state.variables.contains_key(name)
+                    && !state.param_symbols.contains(name)
+                    && !state.non_owning_symbols.contains(name)
+                    && !state.pattern_bound_symbols.contains(name)
+                    && !state.borrowed_batch_symbols.contains(name))
+        })
+    }
+
+    /// Take a reference to `value` if it is one of `tensors`.
+    fn retain_if_one_of(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        value: Value,
+        tensors: &[Value],
+    ) -> Result<(), CodegenError> {
+        if tensors.is_empty() {
+            return Ok(());
+        }
+        let mut same_as = builder.ins().iconst(cl_types::I64, 0);
+        for &tensor in tensors {
+            let same = builder.ins().icmp(IntCC::Equal, value, tensor);
+            same_as = builder.ins().select(same, value, same_as);
+        }
+        self.compile_call_by_name(builder, "nsl_tensor_retain", &[same_as])?;
+        Ok(())
+    }
+
     /// Call where a function's body starts: its parameters still hold what
     /// the caller passed.
     pub(crate) fn note_return_sources(
@@ -134,23 +459,14 @@ impl Compiler<'_> {
         if state.cleanup.tensor_temporaries.contains(&value) {
             return Ok(());
         }
-        let lent = if self.stored_refs.returns_param(expr.id)
+        if self.stored_refs.returns_param(expr.id)
             || self.return_may_borrow(state, &sources, expr, &mut HashSet::new())
         {
-            value
-        } else if sources.params.is_empty() {
+            self.compile_call_by_name(builder, "nsl_tensor_retain", &[value])?;
             return Ok(());
-        } else {
-            // A parameter's tensor, under whatever name or expression.
-            let mut lent = builder.ins().iconst(cl_types::I64, 0);
-            for &param in &sources.params {
-                let same = builder.ins().icmp(IntCC::Equal, value, param);
-                lent = builder.ins().select(same, value, lent);
-            }
-            lent
-        };
-        self.compile_call_by_name(builder, "nsl_tensor_retain", &[lent])?;
-        Ok(())
+        }
+        // A parameter's tensor, under whatever name or expression.
+        self.retain_if_one_of(builder, value, &sources.params)
     }
 
     /// Whether `expr` may hand out a tensor somebody else holds, other than a
@@ -187,9 +503,16 @@ impl Compiler<'_> {
                 !self.is_tensor_transpose_property(expr)
                     && !matches!(self.node_type(object.id), Type::Dict(_, _))
             }
-            ExprKind::Call { callee, .. } => matches!(&callee.kind,
-                ExprKind::MemberAccess { member, .. }
-                    if matches!(self.resolve_sym(*member), "get" | "pop" | "first" | "last" | "remove")),
+            ExprKind::Call { callee, args } => {
+                matches!(&callee.kind,
+                    ExprKind::MemberAccess { member, .. }
+                        if matches!(self.resolve_sym(*member), "get" | "pop" | "first" | "last" | "remove"))
+                    // It may hand back what it was given.
+                    || (self.lent_calls.lends(callee.id)
+                        && args.iter().any(|arg| {
+                            self.return_may_borrow(state, sources, &arg.value, &mut seen.clone())
+                        }))
+            }
             ExprKind::IfExpr { then_expr, else_expr, .. } => {
                 self.return_may_borrow(state, sources, then_expr, &mut seen.clone())
                     || self.return_may_borrow(state, sources, else_expr, seen)
