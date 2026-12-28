@@ -317,6 +317,9 @@ fn run_build_multi(
         let all_modules: Vec<&nsl_ast::Module> =
             graph.dep_order.iter().map(|p| &graph.modules[p].ast).collect();
         crate::pipeline::bind_weights_file(&mut bound, &all_modules, &interner, entry);
+        // A module reads fields that another one stores into.
+        bound.imported_model.stored_fields =
+            nsl_codegen::stored_field_names(&all_modules, &interner);
         bound
     };
     let options = &bound_options;

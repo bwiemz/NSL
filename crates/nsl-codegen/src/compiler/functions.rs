@@ -401,6 +401,7 @@ impl Compiler<'_> {
             stmts,
             models,
             constructors: self.types.struct_layouts.keys().cloned().collect(),
+            stored_elsewhere: &self.compile_options.imported_model.stored_fields,
             handle_returns: &self.handle_returns,
             types: crate::stored_refs::Types {
                 untaken: &untaken,

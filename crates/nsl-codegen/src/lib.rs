@@ -64,6 +64,7 @@ pub mod escape;
 mod holds;
 mod new_tensors;
 mod stored_refs;
+pub use stored_refs::stored_field_names;
 mod tuple_ownership;
 pub mod ew_chain_fusion;
 pub mod ew_chain_ptx;
@@ -1349,6 +1350,9 @@ pub struct MuonOptions {
 /// `csha_configs` and `checkpoint_policies` already reach it.
 #[derive(Clone, Default)]
 pub struct ImportedModelOptions {
+    /// The fields that any module of the build assigns to; see
+    /// [`stored_field_names`].
+    pub stored_fields: std::collections::HashSet<String>,
     /// Item 4: literal dims of model fields declared in imported modules.
     ///
     /// `collect_models` only sees the entry module's AST, and the multi-file

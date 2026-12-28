@@ -113,6 +113,8 @@ pub struct Program<'a> {
     pub models: Vec<&'a ModelDef>,
     /// Every struct and model name in the program.
     pub constructors: HashSet<String>,
+    /// The fields another module of the build assigns to.
+    pub stored_elsewhere: &'a HashSet<String>,
     /// The functions and methods every return of which has a reference of
     /// the caller's own.
     pub handle_returns: &'a HashSet<String>,
@@ -176,7 +178,16 @@ impl StoredRefs {
     }
 
     pub fn analyze(program: Program<'_>, resolve: &dyn Fn(Symbol) -> String) -> Self {
-        let Program { local, imported, stmts, models, constructors, handle_returns, types } = program;
+        let Program {
+            local,
+            imported,
+            stmts,
+            models,
+            constructors,
+            stored_elsewhere,
+            handle_returns,
+            types,
+        } = program;
         let mut refs = StoredRefs {
             constructors,
             ..StoredRefs::default()
@@ -208,6 +219,7 @@ impl StoredRefs {
             stores.visit_block(&def.body);
         }
         refs.reassigned_fields.extend(stores.0.iter().map(|&field| resolve(field)));
+        refs.reassigned_fields.extend(stored_elsewhere.iter().cloned());
         for body in &bodies {
             refs.trains |= body.facts.trains;
         }
@@ -702,6 +714,25 @@ fn piped_into(value: &Expr, functions: &mut Vec<Symbol>) {
     }
 }
 
+/// The names of the fields that `modules` assign to. A module reads fields
+/// that another one stores into, so a build of several modules takes these
+/// over all of them.
+pub fn stored_field_names(
+    modules: &[&nsl_ast::Module],
+    interner: &nsl_lexer::Interner,
+) -> HashSet<String> {
+    let mut stores = FieldStores(Vec::new());
+    for module in modules {
+        stores.visit_module(module);
+    }
+    stores
+        .0
+        .iter()
+        .filter_map(|field| interner.resolve(field.0))
+        .map(str::to_string)
+        .collect()
+}
+
 /// The fields assigned to.
 struct FieldStores(Vec<Symbol>);
 
@@ -711,6 +742,12 @@ impl Visitor for FieldStores {
             && let ExprKind::MemberAccess { member, .. } = target.kind
         {
             self.0.push(member);
+        }
+        // The walk does not go into these.
+        if let StmtKind::ServeBlock(serve) = &stmt.kind {
+            for endpoint in &serve.endpoints {
+                self.visit_block(&endpoint.body);
+            }
         }
         walk_stmt(self, stmt);
     }

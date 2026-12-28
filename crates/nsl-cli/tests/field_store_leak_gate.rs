@@ -222,3 +222,97 @@ main()
         "12\n8\n16\n16\n32",
     );
 }
+
+/// [`prints`] for a program that imports `lib.nsl`.
+#[track_caller]
+fn prints_with_library(library: &str, source: &str, expected: &str) {
+    for flags in BOTH_AD {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lib.nsl"), library).unwrap();
+        let out = nsl(dir.path(), source, &[&["run"], flags].concat());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{flags:?}: {:?}\n{stdout}\n{}\nprogram:\n{source}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(stdout.trim_end(), expected.trim_end(), "{flags:?} program:\n{source}");
+    }
+}
+
+/// The library stores into no field; the program that imports it does. What
+/// the library reads from the field outlives those stores all the same: in a
+/// container, under a name, and as the left side of an operator whose right
+/// side stores.
+#[test]
+fn a_library_holds_a_field_the_program_stores_into() {
+    prints_with_library(
+        r#"model Cell:
+    w: Tensor = ones([4])
+
+struct Snap:
+    t: Tensor
+
+fn snap(m: Cell) -> Snap:
+    return Snap(t=m.w)
+
+fn kept(m: Cell, other: (int) -> int) -> Tensor:
+    let old = m.w
+    let k = other(1)
+    let z = ones([4]) * 7.0
+    return old * 1.0
+
+fn times(m: Cell, other: (int) -> Tensor) -> Tensor:
+    return m.w * other(1)
+"#,
+        r#"from lib import Cell, Snap, snap, kept, times
+
+fn put(m: Cell, k: int) -> int:
+    m.w = m.w * 3.0
+    return k
+
+fn replaced(m: Cell) -> Tensor:
+    m.w = m.w * 3.0
+    m.w = m.w * 1.0
+    let z = ones([4]) * 7.0
+    return ones([4])
+
+let m = Cell()
+m.w = m.w * 2.0
+let s = snap(m)
+m.w = m.w * 3.0
+let z = ones([4]) * 7.0
+print(s.t.sum().item())
+print(kept(m, |k: int| put(m, k)).sum().item())
+print(times(m, |k: int| replaced(m)).sum().item())
+"#,
+        "8\n24\n72",
+    );
+}
+
+/// The stores of a serve endpoint count like any others.
+#[test]
+fn a_store_in_a_serve_endpoint_is_seen() {
+    prints(
+        r#"model M:
+    w: Tensor = ones([4])
+
+let m = M()
+
+serve S:
+    max_batch: 4
+
+    @endpoint
+    fn process(prompt: str) -> str:
+        m.w = m.w * 2.0
+        let old = m.w
+        m.w = m.w * 3.0
+        let z = ones([4]) * 7.0
+        print(old.sum().item())
+
+print("done")
+"#,
+        "8\ndone",
+    );
+}
