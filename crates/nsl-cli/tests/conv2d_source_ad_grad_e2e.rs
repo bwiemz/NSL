@@ -4,7 +4,7 @@
 //! `PrimalOp::Conv2d`, so conv fell back to tape AD, and the lowering panicked if
 //! ever reached). They are now implemented: the extractor emits `Conv2d`, and the
 //! input/weight/bias gradients lower to `nsl_conv2d_{input,weight,bias}_backward`,
-//! which wrap the same verified nested-loop `conv2d_backward` the tape path uses.
+//! which wrap the same `conv2d_backward` the tape path uses.
 //!
 //! This runs the fixture with `--source-ad` so the new path (not the tape
 //! fallback) is exercised. The fixture's `assert_close` guards encode the

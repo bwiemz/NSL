@@ -3140,7 +3140,7 @@ fn lower_single_op(
             padding,
         } => {
             // inputs = [grad_output, input, weight]. Delegate to the runtime FFI
-            // returning the selected gradient (wraps the verified conv2d_backward).
+            // returning the selected gradient (wraps the tape's conv2d_backward).
             let fname = match kind {
                 ConvGradKind::Input => "nsl_conv2d_input_backward",
                 ConvGradKind::Weight => "nsl_conv2d_weight_backward",

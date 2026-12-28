@@ -2271,6 +2271,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- CPU maxpool2d and conv2d operand checks (2026-12-28). -->
+- **Fixed: wrong results from CPU `maxpool2d`.**
+  - A window of only `-inf` gave its gradient to the first element of the whole tensor. It now gives it to the window's own first element, as PyTorch does.
+  - A window wholly in the padding (a padding of more than half the kernel) did the same. It now gives no input a gradient.
+  - NaN was ignored. A window holding a NaN is now NaN, and its gradient goes to the last NaN, as in PyTorch.
+- **Fixed: operands that do not fit are refused.** `conv2d` with a weight for another number of channels, or a bias of the wrong length, ran and returned a result. These, a stride below 1, a negative padding, a pooling kernel below 1, a `maxpool2d`/`avgpool2d` of an integer tensor, and a `conv2d`/`maxpool2d` input that is not 4-D now stop the program with a message.
+
 - `on_step(step, loss)` no longer frees the loss twice. This could abort with
   `invalid tensor handle`, or read freed memory without a message, when the
   callback reassigned or redeclared `loss`, or used it in or after an `if` or a
@@ -4210,6 +4217,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   restored to their pre-700bfaa8 structural assertions now that R7 is retired.
 
 ### Changed
+
+<!-- CPU conv2d, pooling and slice-gradient kernels (2026-12-28). -->
+- **CPU `conv2d` and its gradients are over 10x faster, and slice gradients and pooling faster.**
+  - `conv2d` is a matrix product per sample on the threaded matmul (`im2col`), and its backward the two transposed products. It was one scalar loop, on one thread.
+  - Only the gradients that are wanted are computed, so a first layer no longer pays for its input gradient.
+  - `maxpool2d` compares eight windows at a time, on several threads. A slice's gradient is copied in contiguous runs, where each element cost a division per dimension.
+
+    | ms per call, forward / forward and weight gradient (4-core x86-64 under some load; NSL before used one thread) | before | after, 1 thread | after, 4 threads | PyTorch, 1 thread |
+    |---|---:|---:|---:|---:|
+    | 7x7 stride 2, 8x3x224x224 to 64 channels | 1602 / 5091 | 59 / 110 | 36 / 75 | 38 / 71 |
+    | 3x3, 8x64x56x56 to 64 | 1906 / 5832 | 35 / 64 | 24 / 46 | 17 / 37 |
+    | 1x1, 8x256x28x28 to 256 | 1382 / 4315 | 9.4 / 22 | 5.2 / 12 | 7.4 / 15 |
+    | 3x3, 1x256x14x14 to 256 | 220 / 638 | 2.7 / 6.5 | 1.8 / 4.6 | 2.5 / 5.9 |
+    | 3x3, 256x3x8x8 to 8 | 6.9 / 19 | 0.57 / 1.4 | 0.44 / 1.2 | 0.34 / 0.81 |
+
+  - A CNN training run (two conv layers, batch 64, 20 steps) takes 0.28 s, where it took 8.1 s (0.35 s on one thread; PyTorch on one thread 0.36 s). Its losses are unchanged to 6 decimals.
+  - 100 gradients of a slice of a `[64, 16, 30, 30]` tensor: 1.65 s to 0.28 s. 100 3x3 `maxpool2d` calls: 1.41 s to 0.31 s; 200 2x2 ones: 0.41 s to 0.24 s.
+  - The five-shape benchmark's peak memory rose from 146 MB to 172 MB (PyTorch: 717 MB).
+  - **Rounding changes.** An f32 `conv2d` adds its terms in f32, as PyTorch does; each output value used to be summed in f64 and rounded once. Outputs and gradients can differ in their last digits. f64 results can differ in their last bits too (another order of addition, fused multiply-adds). Results do not depend on the thread count.
+  - **Padding takes part as zeros**, as in PyTorch's reference kernel: an infinite or NaN weight, or output gradient, now gives NaN where a window reaches into the padding. Those terms used to be skipped.
 
 <!-- Optimizer defaults follow the spec (2026-12-25). -->
 - **An optimizer argument a program leaves out now takes the value in the spec** (`spec/05`'s table). For `Adam` and `AdamW` these are also PyTorch's defaults; `SGD`'s are too except `lr`, which is 0.01 here and 0.001 in PyTorch. Results of programs that rely on a default change. Values a program writes are never changed.

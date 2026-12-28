@@ -14,7 +14,7 @@ use crate::memory::{checked_alloc, checked_alloc_zeroed};
 use crate::vmath::{self, SliceOp};
 
 use super::halfprec;
-use super::{nsl_tensor_contiguous, nsl_tensor_free, nsl_tensor_to_device, NslTensor};
+use super::{nsl_tensor_contiguous, nsl_tensor_free, nsl_tensor_to_device, NslTensor, DTYPE_F32, DTYPE_F64};
 
 #[inline]
 fn publish_cpu_result_to_device(result: Box<NslTensor>, target_device: u8, context: &str) -> i64 {
@@ -1692,75 +1692,48 @@ pub extern "C" fn nsl_tensor_avgpool2d(
     let inp = NslTensor::from_ptr(t_c);
     let ndim = inp.ndim as usize;
     let dtype = inp.dtype;
+    let elem_size = match dtype {
+        DTYPE_F32 => 4,
+        DTYPE_F64 => 8,
+        other => crate::fatal::unsupported_dtype("nsl_tensor_avgpool2d", other),
+    };
     let shape_slice = unsafe { std::slice::from_raw_parts(inp.shape, ndim) };
 
     let kh = kernel_h as usize;
     let kw = kernel_w as usize;
     let s = stride as usize;
     let p = padding as usize;
+    if kernel_h <= 0 || kernel_w <= 0 || stride <= 0 || padding < 0 || ndim < 2 {
+        crate::nsl_log!(ERROR, "nsl", "nsl: avgpool2d needs a tensor of at least 2 dimensions, a kernel of at least \
+             1 by 1, a stride of at least 1 and a padding of at least 0 (got {ndim}-D, kernel {kernel_h} by {kernel_w}, \
+             stride {stride}, padding {padding})");
+        std::process::abort();
+    }
 
     // Assume NCHW layout: [..., H, W]
     let h_in = shape_slice[ndim - 2] as usize;
     let w_in = shape_slice[ndim - 1] as usize;
-    let h_out = (h_in + 2 * p - kh) / s + 1;
-    let w_out = (w_in + 2 * p - kw) / s + 1;
+    let (Some(h_out), Some(w_out)) =
+        (crate::conv::output_size(h_in, kh, s, p), crate::conv::output_size(w_in, kw, s, p))
+    else {
+        crate::nsl_log!(ERROR, "nsl", "nsl: avgpool2d kernel larger than padded input");
+        std::process::abort();
+    };
 
     // Outer dims = product of all dims except last 2
-    let outer: usize = shape_slice[..ndim - 2].iter().map(|&d| d as usize).product::<usize>().max(1);
+    let outer: usize = shape_slice[..ndim - 2].iter().map(|&d| d as usize).product();
     let total_out = outer * h_out * w_out;
 
-    let elem_size = if dtype == 1 { 4 } else { 8 };
-    let out_data = checked_alloc(total_out * elem_size);
-
-    if dtype == 1 {
-        let src = inp.data as *const f32;
-        let dst = out_data as *mut f32;
-        let pool_area = (kh * kw) as f32;
-
-        for o in 0..outer {
-            for oh in 0..h_out {
-                for ow in 0..w_out {
-                    let mut sum = 0.0_f32;
-                    for khr in 0..kh {
-                        for kwr in 0..kw {
-                            let ih = oh * s + khr;
-                            let iw = ow * s + kwr;
-                            if ih < h_in + 2 * p && iw < w_in + 2 * p {
-                                let ih_actual = ih.wrapping_sub(p);
-                                let iw_actual = iw.wrapping_sub(p);
-                                if ih_actual < h_in && iw_actual < w_in {
-                                    sum += unsafe { *src.add(o * h_in * w_in + ih_actual * w_in + iw_actual) };
-                                }
-                            }
-                        }
-                    }
-                    unsafe { *dst.add(o * h_out * w_out + oh * w_out + ow) = sum / pool_area };
-                }
-            }
-        }
-    } else {
-        let src = inp.data as *const f64;
-        let dst = out_data as *mut f64;
-        let pool_area = (kh * kw) as f64;
-
-        for o in 0..outer {
-            for oh in 0..h_out {
-                for ow in 0..w_out {
-                    let mut sum = 0.0_f64;
-                    for khr in 0..kh {
-                        for kwr in 0..kw {
-                            let ih = oh * s + khr;
-                            let iw = ow * s + kwr;
-                            let ih_actual = ih.wrapping_sub(p);
-                            let iw_actual = iw.wrapping_sub(p);
-                            if ih_actual < h_in && iw_actual < w_in {
-                                sum += unsafe { *src.add(o * h_in * w_in + ih_actual * w_in + iw_actual) };
-                            }
-                        }
-                    }
-                    unsafe { *dst.add(o * h_out * w_out + oh * w_out + ow) = sum / pool_area };
-                }
-            }
+    let out_data = checked_alloc_zeroed(total_out * elem_size);
+    let window = crate::conv::Window {
+        planes: outer, h: h_in, w: w_in, kh, kw, sh: s, sw: s, ph: p, pw: p, ho: h_out, wo: w_out,
+    };
+    // SAFETY: a row-major host `[outer, h_in, w_in]`, and room for the result.
+    unsafe {
+        if dtype == DTYPE_F32 {
+            crate::conv::avgpool2d::<f32>(&window, inp.data.cast(), out_data.cast());
+        } else {
+            crate::conv::avgpool2d::<f64>(&window, inp.data.cast(), out_data.cast());
         }
     }
 
