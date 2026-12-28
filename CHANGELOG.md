@@ -2278,6 +2278,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - NaN was ignored. A window holding a NaN is now NaN, and its gradient goes to the last NaN, as in PyTorch.
 - **Fixed: operands that do not fit are refused.** `conv2d` with a weight for another number of channels, or a bias of the wrong length, ran and returned a result. These, a stride below 1, a negative padding, a pooling kernel below 1, a `maxpool2d`/`avgpool2d` of an integer tensor, and a `conv2d`/`maxpool2d` input that is not 4-D now stop the program with a message.
 
+- **A temporary a lambda hands back outlives the `if` arm or lambda body that made it.** `a if c else g(a * 2.0)` with `let g = |v| v` released the arm's temporary as the arm ended, and `let h = |v| g(v * 1.0)` released it before returning it (`invalid tensor handle`). A reference is now taken there too.
+
+- **A name handed back its own tensor by a lambda keeps it.** With `let g = |v| v` and `z` of unknown type, `z = g(z)` (and `let z = g(z)`) released the old value before storing the result, which was the same tensor (`invalid tensor handle`). The old value is now released only where the result is a different one.
+
+- **A field read in an imported module is held when another module stores into the field.** `let old = m.w` took a reference only where the module reading it, or a function it imports, stored into a field named `w`. When only the program's main file or a sibling module stored into it, the store freed the tensor under `old` (`invalid tensor handle`). Every module is now compiled knowing the field names the whole program assigns to.
+
+- **A lambda with untyped parameters that hands back an argument no longer gets it freed.** With `let g = |v| v`, `let z = g(b)` released `b` when `z` was released (`invalid tensor handle`), and `let z = g(a * 2.0)` held a tensor already freed. Where the result of such a call is bound, stored or returned and is one of the arguments, a reference is now taken to it. This includes an argument of unknown type, where the compiler can see that the function keeps none of its arguments and the result is only read, so what such a call makes is released too. Where it cannot see that, or the name the result is bound to is stored, aliased, captured or passed to code it does not read, no reference can be given to an argument of unknown type: the name releases nothing, and a new tensor such a call makes is never freed. Such a name bound by a `let` directly inside an `if` or `match` in a loop also keeps the reference it is given to an argument of known type, so one tensor a turn is never freed. A function that is a lambda whose body is an operation (`|v| v * 2.0`, `|v| -v`, `|v| v.clone()`, or a call of another such lambda) cannot hand an argument back, and is released as before.
+
+- **A function declared `-> Tensor` no longer hands out a tensor it was only lent.** Returning a parameter with no type through an `if` expression or a second name (`let r = a if c else b`), or an element of a local list, gave the caller nobody's reference, which it released: the lender's tensor was freed under it (wrong values, or `invalid tensor handle`). Such a value is now held for the caller. A parameter's tensor is recognised by its address, so a value the function made is handed over as before. Where a name may hold either an element or a new tensor, returning it keeps one reference too many, so that tensor is never freed.
+
+- **An `if` expression of unknown type no longer releases a tensor it only borrowed.** In `a if c else b * 1.0` with untyped `a` and `b`, the value was released whichever arm was taken: `print`, `let`, assignment and a model field store freed the caller's `a` (wrong values, or `invalid tensor handle`). Where the value is used only by its statement, or bound to a name that is only read, an arm that is a name, an element or a field now takes a reference of its own, and the value is released whichever arm was taken. Elsewhere nothing releases it, so what the other arm makes leaks, one tensor each time that arm runs: where the name is stored, aliased, captured or passed to code the compiler does not read; a name bound outside a loop at the top level, or in a function that returns a value of unknown type; in a function with a `train`, `grad` or `distill` block; in a model field store; and where the compiler cannot tell who holds what an arm yields, such as an element of a value of unknown type. An `if` nested in such an arm, and another `if` bound to such a name, take a reference in every arm too, so neither releases what it only borrowed. A name bound to an `if` or a function value's result typed `Optional` releases nothing. An `if` the checker types as a tensor takes one reference, not two, for an arm that calls such a function value.
+
+- **`max` and `min` of two values of unknown type no longer release one of them.** They hand back one of the values they are given, which the compiler took for a new tensor: `let y = max(a, b)` in a loop, or as an arm of an `if`, freed `a` or `b` (`invalid tensor handle`). The same holds for `max` and `min` of a list.
+
+- **A large integer of unknown type held by a local no longer segfaults.** A local whose type the checker does not know (an untyped lambda's result, an element of a mixed list or dict) is released by looking for a tensor's mark at the address it holds. An integer of 65536 or more that is a multiple of 8 was read as that address. On Linux and macOS the runtime now asks whether the address can be read before reading it (Windows is unchanged).
 - `on_step(step, loss)` no longer frees the loss twice. This could abort with
   `invalid tensor handle`, or read freed memory without a message, when the
   callback reassigned or redeclared `loss`, or used it in or after an `if` or a
@@ -2343,6 +2358,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Freeing the value of a pipe never releases a tensor that nothing handed over. Without this the pipe fix below stopped programs with "invalid tensor handle":
   - `x |> w` with a model's tensor field, returned in a tuple or written in a comprehension given to `tensor_cat`.
   - A pipe to a function that passes on what a function value returned, when its result was rebound or collected by such a comprehension.
+
+<!-- Audit of the field-store release (#955), 2026-12-28. -->
+- **A field store no longer frees a tensor something else still reads.** Since the field-store release, these printed wrong numbers or stopped with `invalid tensor handle`:
+  - a field read by a module that does not itself store it (a library model the program assigns, a `serve` endpoint's store);
+  - a tensor taken out of a list or dict literal, or passed on by a constructor, to a function value, a lambda, `zip` or `enumerate`;
+  - a model field initialized from another object's field.
+  - A field tensor lent to a container that takes no reference of its own is now kept (it leaks, as it did before).
+  - `self.w = self.w.contiguous()`, `.to()` with the field's own dtype and a function returning its argument no longer keep one replaced tensor per store.
+  - A local list of field tensors now releases them, so the field's replaced tensors are freed.
+  - Still kept until exit, once the field replaces it: a field tensor put into a dict or struct that is read, returned in a list (`return [self.w]`), or given in a list to a function that does more than read it.
 
 <!-- Fields stored into repeatedly (2026-12-28). -->
 - **A model or struct field stored into over and over no longer grows memory.** A computed tensor stored in a field (`m.w = clamp(m.w, -1.0, 1.0)`, `m.w *= 0.999`, `self.h = tanh(self.h + x)`) was never freed when the next store replaced it, so a train step or callback that assigns a weight or a running average kept one tensor of that size per step. Only a tensor stored by name was released. The result of a function that may hand back a tensor something else holds, or of a function value, is still kept.
@@ -4237,6 +4262,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - The five-shape benchmark's peak memory is 150 MB (146 MB before; PyTorch 706 MB). One 3x3 convolution of a `[1, 64, 512, 512]` input peaks at 330 MB (323 MB before).
   - **Rounding changes.** An f32 `conv2d` (and an fp16 or bf16 one, which computes in f32) adds its terms in f32, as PyTorch does; each output value used to be summed in f64 and rounded once. Outputs and gradients can differ in their last digits. f64 results can differ in their last bits too (another order of addition, fused multiply-adds). Results do not depend on the thread count.
   - **Padding takes part as zeros**, as in PyTorch's reference kernel: an infinite or NaN weight, or output gradient, now gives NaN where a window reaches into the padding. Those terms used to be skipped.
+<!-- Toolchain bump for smallvec 2.0 (2026-12-28). -->
+- **Building NSL from source now needs Rust 1.101.0** (was 1.95.0); `rustup` installs it from `rust-toolchain.toml`. `nsl-runtime` moves to `smallvec` 2.0, which needs 1.100 or later.
 
 <!-- Optimizer defaults follow the spec (2026-12-25). -->
 - **An optimizer argument a program leaves out now takes the value in the spec** (`spec/05`'s table). For `Adam` and `AdamW` these are also PyTorch's defaults; `SGD`'s are too except `lr`, which is 0.01 here and 0.001 in PyTorch. Results of programs that rely on a default change. Values a program writes are never changed.

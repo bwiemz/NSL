@@ -814,7 +814,7 @@ static SEQ: AtomicUsize = AtomicUsize::new(1);
 /// blind store would let the SECOND event overwrite the first's stamp, which
 /// is the direction that hides a ReadBeforePublish.
 fn stamp_first(slot: &AtomicUsize) {
-    let _ = slot.fetch_update(Relaxed, Relaxed, |cur| {
+    let _ = slot.try_update(Relaxed, Relaxed, |cur| {
         (cur == 0).then(|| SEQ.fetch_add(1, Relaxed))
     });
 }

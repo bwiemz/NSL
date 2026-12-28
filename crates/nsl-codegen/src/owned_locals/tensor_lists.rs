@@ -30,13 +30,16 @@
 //!
 //! Every value put into the list must have a tensor type, and be:
 //! - a new tensor (see [`crate::new_tensors`]);
+//! - read from a field of a model or struct: the field's own reference stays,
+//!   and what else borrowed the tensor from it is the field's to answer for
+//!   (see `nsl_tensor_lend_uncounted`);
 //! - an element of a list that is itself freed with its tensors; or
 //! - a name bound only to new tensors, which is used only as an element may be,
 //!   put only into lists that are freed with their tensors, and, if a list took
 //!   it, not returned.
 //!
 //! A tensor that some other code may hold without a reference is never one of
-//! these: a parameter, a field, what a function lends back, an alias.
+//! these: a parameter, what a function lends back, an alias.
 
 use std::collections::{HashMap, HashSet};
 
@@ -47,6 +50,7 @@ use nsl_ast::pattern::{Pattern, PatternKind};
 use nsl_ast::stmt::{Stmt, StmtKind};
 use nsl_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use nsl_ast::{NodeId, Symbol};
+use nsl_semantic::types::Type;
 
 use super::Facts;
 use crate::dict_lifetime::collect_pattern_syms;
@@ -243,11 +247,22 @@ impl Walk<'_, '_> {
             self.stored.push((list, Source::Name(name)));
             return;
         }
+        if self.is_field_read(value) {
+            return self.visit_expr(value);
+        }
         match self.new_value(value) {
             Some(functions) => self.needs.push((list, functions)),
             None => self.refuse(list),
         }
         self.visit_expr(value);
+    }
+
+    fn is_field_read(&self, expr: &Expr) -> bool {
+        matches!(&unparen(expr).kind, ExprKind::MemberAccess { object, .. }
+            if matches!(
+                self.facts.ty(object).strip_borrow(),
+                Type::Model { .. } | Type::Struct { .. }
+            ))
     }
 
     /// The functions `value` rests on, when it is a new tensor.
