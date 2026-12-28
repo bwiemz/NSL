@@ -276,6 +276,25 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    /// Start taking holds for a value compiled outside any statement, a
+    /// field's initializer. [`Compiler::release_holds`] with the mark this
+    /// returns, then [`Compiler::end_value_holds`].
+    pub(crate) fn begin_value_holds(&self, state: &mut FuncState) -> usize {
+        state.holds.statements += 1;
+        state.holds.mark()
+    }
+
+    pub(crate) fn end_value_holds(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        mark: usize,
+    ) -> Result<(), CodegenError> {
+        self.release_holds(builder, state, mark)?;
+        state.holds.statements -= 1;
+        Ok(())
+    }
+
     /// Release the holds taken since `mark` where compilation stands, and
     /// forget them.
     pub(crate) fn release_holds(

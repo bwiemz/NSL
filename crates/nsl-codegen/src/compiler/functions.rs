@@ -1,10 +1,12 @@
-use cranelift_codegen::ir::{types as cl_types, Function, InstBuilder, MemFlagsData, UserFuncName};
+use cranelift_codegen::ir::{types as cl_types, Function, InstBuilder, MemFlagsData, UserFuncName, Value};
 use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::Module;
 
 use nsl_ast::decl::ModelMember;
+use nsl_ast::expr::ExprKind;
 use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_semantic::types::Type;
 
 use super::{Compiler, PendingLambda};
 use crate::context::FuncState;
@@ -578,6 +580,43 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    /// The field at `slot` was initialized with `val`, the value of `init`.
+    /// A tensor read from another field gets a reference of this field's own,
+    /// as `self.f = other.f` would give it. One taken from a list, or picked
+    /// by an `if`, is lent: nothing counts it, so whoever releases it must
+    /// not. A parameter's is the caller's to keep.
+    fn keep_initializer(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        md: &nsl_ast::decl::ModelDef,
+        init: &nsl_ast::expr::Expr,
+        slot: Value,
+        val: Value,
+    ) -> Result<(), CodegenError> {
+        let ty = self.node_type(init.id);
+        let tensor = ty.is_tensor()
+            || matches!(ty, Type::Optional(inner) if inner.is_tensor());
+        if !tensor
+            || builder.func.dfg.value_type(val) != cl_types::I64
+            || self.hands_over_reference(state, init)
+        {
+            return Ok(());
+        }
+        match &crate::tuple_ownership::unparen(init).kind {
+            ExprKind::MemberAccess { .. } => {
+                // 1 retains; see `nsl_tensor_slot_hold`.
+                let how = builder.ins().iconst(cl_types::I8, 1);
+                self.compile_call_by_name(builder, "nsl_tensor_slot_hold", &[slot, val, how])?;
+            }
+            ExprKind::Ident(name) if md.params.iter().any(|p| p.name == *name) => {}
+            _ => {
+                self.compile_call_by_name(builder, "nsl_tensor_lend_uncounted", &[val])?;
+            }
+        }
+        Ok(())
+    }
+
     fn compile_model_constructor(
         &mut self,
         md: &nsl_ast::decl::ModelDef,
@@ -739,11 +778,17 @@ impl Compiler<'_> {
                             field_info.iter().find(|(n, _, _)| *n == field_name)
                         {
                             if let Some(init_expr) = init {
+                                // What the initializer reads is held until
+                                // the field has its own reference.
+                                let mark = self.begin_value_holds(&mut state);
                                 let val = self.compile_expr(&mut builder, &mut state, init_expr)?;
                                 let val = self.coerce(&mut builder, val, *cl_type);
                                 builder
                                     .ins()
                                     .store(MemFlagsData::trusted(), val, ptr, *offset as i32);
+                                let slot = builder.ins().iadd_imm_s(ptr, *offset as i64);
+                                self.keep_initializer(&mut builder, &mut state, md, init_expr, slot, val)?;
+                                self.end_value_holds(&mut builder, &mut state, mark)?;
                             } else {
                                 // Store zero for uninitialized fields
                                 let zero = if cl_type.is_float() {

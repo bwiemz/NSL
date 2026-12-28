@@ -417,3 +417,57 @@ main()
 "#,
     );
 }
+
+/// A model field initialized from another field, or from an element of a
+/// list, holds what it took after the source is stored into, also when the
+/// store happens in the initializer itself.
+#[test]
+fn a_field_initialized_from_a_field_outlives_the_store() {
+    prints(
+        r#"model M:
+    w: Tensor = ones([4])
+
+struct Box:
+    t: Tensor
+
+fn bump(m: M) -> Tensor:
+    m.w = m.w * 3.0
+    let z = ones([4]) * 7.0
+    return ones([4])
+
+model FromModel(src: M):
+    c: Tensor = src.w
+
+model FromStruct(src: Box):
+    c: Tensor = src.t
+
+model FromList(ws: List<Tensor>):
+    c: Tensor = ws[0]
+
+model Product(src: M):
+    c: Tensor = src.w * bump(src)
+
+fn main():
+    let m = M()
+    m.w = m.w * 2.0
+    let a = FromModel(m)
+    let b = Box(t=ones([4]))
+    b.t = b.t * 2.0
+    let c = FromStruct(b)
+    let d = FromList([m.w])
+    m.w = m.w * 3.0
+    b.t = b.t * 3.0
+    let z = ones([4]) * 7.0
+    print(a.c.sum().item())
+    print(c.c.sum().item())
+    print(d.c.sum().item())
+    let n = M()
+    n.w = n.w * 2.0
+    let e = Product(n)
+    print(e.c.sum().item())
+
+main()
+"#,
+        "8\n8\n8\n8",
+    );
+}
