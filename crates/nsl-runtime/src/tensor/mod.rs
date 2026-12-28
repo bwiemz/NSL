@@ -4726,7 +4726,7 @@ pub extern "C" fn nsl_tensor_maxpool2d(
                 let saved_argmax: Vec<usize> = argmax_vec.iter().map(|&x| x as usize).collect();
                 autodiff::maybe_record(autodiff::TapeOp::MaxPool2d {
                     a: input_ptr, out: result, saved_argmax,
-                    input_shape: autodiff::TapeShape::from_slice(&[n, c, h, w]),
+                    input_shape: autodiff::TapeShape::from([n, c, h, w]),
                 });
             }
             return result;
@@ -4831,7 +4831,7 @@ pub extern "C" fn nsl_tensor_maxpool2d(
         // it used to strand one input ref per recorded call.
         autodiff::maybe_record(autodiff::TapeOp::MaxPool2d {
             a: input_ptr, out: result_ptr, saved_argmax: argmax_indices,
-            input_shape: autodiff::TapeShape::from_slice(&[n as i64, c as i64, h as i64, w as i64]),
+            input_shape: autodiff::TapeShape::from([n as i64, c as i64, h as i64, w as i64]),
         });
     }
 

@@ -4,7 +4,7 @@
 use std::ffi::c_void;
 use std::ops::Range;
 
-use smallvec::{smallvec, SmallVec};
+use smallvec::SmallVec;
 
 use crate::elementwise::{self, Kernel, CHEAP, HALF};
 use crate::memory::{checked_alloc, checked_alloc_zeroed};
@@ -24,9 +24,9 @@ use crate::tensor::{
 /// `/`, once for the `%`) — O(len · ndim²) with a division in it, on a path
 /// whose whole point at small shapes is the fixed cost.
 pub(crate) struct BroadcastPlan {
-    out_shape: SmallVec<[i64; 4]>,
-    a_strides: SmallVec<[usize; 4]>,
-    b_strides: SmallVec<[usize; 4]>,
+    out_shape: SmallVec<i64, 4>,
+    a_strides: SmallVec<usize, 4>,
+    b_strides: SmallVec<usize, 4>,
     out_len: usize,
     /// Both operands have exactly the output shape, so every operand index is
     /// the output index and the walk is a flat loop.
@@ -40,7 +40,7 @@ impl BroadcastPlan {
     pub(crate) fn new(a: &NslTensor, b: &NslTensor, what: &str) -> Self {
         // The common case needs no padding or merging.
         if a.shape_eq(b) {
-            let out_shape: SmallVec<[i64; 4]> = (0..a.ndim as usize).map(|i| unsafe { *a.shape.add(i) }).collect();
+            let out_shape: SmallVec<i64, 4> = (0..a.ndim as usize).map(|i| unsafe { *a.shape.add(i) }).collect();
             let out_len = out_shape.iter().product::<i64>() as usize;
             let strides = Self::operand_strides(&out_shape);
             let (a_strides, b_strides) = (strides.clone(), strides);
@@ -51,8 +51,8 @@ impl BroadcastPlan {
         let b_ndim = b.ndim as usize;
         let out_ndim = a_ndim.max(b_ndim);
 
-        let mut a_shape: SmallVec<[i64; 4]> = smallvec![1; out_ndim];
-        let mut b_shape: SmallVec<[i64; 4]> = smallvec![1; out_ndim];
+        let mut a_shape: SmallVec<i64, 4> = std::iter::repeat_n(1, out_ndim).collect();
+        let mut b_shape: SmallVec<i64, 4> = std::iter::repeat_n(1, out_ndim).collect();
         for i in 0..a_ndim {
             a_shape[out_ndim - a_ndim + i] = unsafe { *a.shape.add(i) };
         }
@@ -60,7 +60,7 @@ impl BroadcastPlan {
             b_shape[out_ndim - b_ndim + i] = unsafe { *b.shape.add(i) };
         }
 
-        let mut out_shape: SmallVec<[i64; 4]> = smallvec![0; out_ndim];
+        let mut out_shape: SmallVec<i64, 4> = std::iter::repeat_n(0, out_ndim).collect();
         for i in 0..out_ndim {
             let da = a_shape[i];
             let db = b_shape[i];
@@ -86,8 +86,8 @@ impl BroadcastPlan {
 
     /// Contiguous strides of an operand whose shape, padded to the output's
     /// rank, is `shape`: zero where it broadcasts.
-    fn operand_strides(shape: &[i64]) -> SmallVec<[usize; 4]> {
-        let mut strides: SmallVec<[usize; 4]> = smallvec![0; shape.len()];
+    fn operand_strides(shape: &[i64]) -> SmallVec<usize, 4> {
+        let mut strides: SmallVec<usize, 4> = std::iter::repeat_n(0, shape.len()).collect();
         let mut s = 1usize;
         for i in (0..shape.len()).rev() {
             if shape[i] > 1 {
@@ -149,7 +149,7 @@ impl BroadcastPlan {
             return;
         }
         let nd = self.out_ndim();
-        let mut coord: SmallVec<[usize; 4]> = smallvec![0; nd];
+        let mut coord: SmallVec<usize, 4> = std::iter::repeat_n(0, nd).collect();
         let mut a_idx = 0usize;
         let mut b_idx = 0usize;
         for flat in 0..self.out_len {
@@ -174,7 +174,7 @@ impl BroadcastPlan {
     /// neighbours that the same operands broadcast along are merged, so that
     /// e.g. `[b, t, d] + [d]` is `b * t` runs of `d` elements.
     fn runs(&self) -> Runs {
-        let mut dims: SmallVec<[(usize, usize, usize); 4]> = SmallVec::new();
+        let mut dims: SmallVec<(usize, usize, usize), 4> = SmallVec::new();
         for d in 0..self.out_ndim() {
             let size = self.out_shape[d] as usize;
             if size == 1 {
@@ -230,14 +230,14 @@ struct Runs {
     a_step: usize,
     b_step: usize,
     /// The dims around the run, outermost first: size and the two strides.
-    outer: SmallVec<[(usize, usize, usize); 4]>,
+    outer: SmallVec<(usize, usize, usize), 4>,
 }
 
 impl Runs {
     /// The pieces that make up the output elements in `range`, which may start
     /// and end inside a run.
     fn pieces(&self, range: Range<usize>) -> Pieces<'_> {
-        let mut coord: SmallVec<[usize; 4]> = smallvec![0; self.outer.len()];
+        let mut coord: SmallVec<usize, 4> = std::iter::repeat_n(0, self.outer.len()).collect();
         let (mut a_at, mut b_at, mut offset) = (0, 0, 0);
         if !range.is_empty() {
             offset = range.start % self.len;
@@ -268,7 +268,7 @@ struct Pieces<'a> {
     runs: &'a Runs,
     /// Where the current run is along each outer dim, and where it starts in
     /// each operand.
-    coord: SmallVec<[usize; 4]>,
+    coord: SmallVec<usize, 4>,
     a_at: usize,
     b_at: usize,
     /// Elements of the current run before the next piece.

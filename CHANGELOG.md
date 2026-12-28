@@ -4245,6 +4245,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - `topk(50)` of 50257 f32 values: 1.8 ms to 22 µs on `randn` data, 110 µs to 11 µs on sorted data.
   - 1024 x 1024 f32, ms per call on one thread: `max` 0.85-0.95 to 0.2, `argmax` 0.8-0.96 to 0.2-0.3, `sum(1)` and `mean(1)` 0.65 to 0.27, `cumsum(1)` 3.6 to 1.0, `cumsum(0)` 25 to 0.8.
   - `max`, `min`, `argmax`, `cumsum` and a `topk` of several rows now use the CPU threads.
+<!-- Toolchain bump for smallvec 2.0 (2026-12-28). -->
+- **Building NSL from source now needs Rust 1.101.0** (was 1.95.0); `rustup` installs it from `rust-toolchain.toml`. `nsl-runtime` moves to `smallvec` 2.0, which needs 1.100 or later.
 
 <!-- Optimizer defaults follow the spec (2026-12-25). -->
 - **An optimizer argument a program leaves out now takes the value in the spec** (`spec/05`'s table). For `Adam` and `AdamW` these are also PyTorch's defaults; `SGD`'s are too except `lr`, which is 0.01 here and 0.001 in PyTorch. Results of programs that rely on a default change. Values a program writes are never changed.

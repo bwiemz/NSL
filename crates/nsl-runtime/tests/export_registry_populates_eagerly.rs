@@ -80,12 +80,13 @@ fn registry_missing_runtime_ffis_returns_typed_error() {
 /// `nsl` lives in the sibling `nsl-cli` crate, so Cargo does not set
 /// `CARGO_BIN_EXE_nsl` for this crate's integration tests, and assert_cmd 2.2+
 /// no longer falls back to the target directory. Resolve it next to the running
-/// test executable instead: `target/<profile>/deps/<test>` -> `target/<profile>/nsl`.
+/// test executable instead: `target/<profile>/build/.../<test>` -> `target/<profile>/nsl`.
 fn nsl_bin() -> std::path::PathBuf {
     let mut dir = std::env::current_exe().expect("locate test executable");
-    dir.pop(); // drop the test-binary file name
-    if dir.ends_with("deps") {
-        dir.pop();
+    // `<profile>/build/<package>/<hash>/out/<test>`: up to `<profile>`.
+    while !dir.ends_with("build") {
+        assert!(dir.pop(), "test executable is not under a `build` directory");
     }
+    dir.pop();
     dir.join(format!("nsl{}", std::env::consts::EXE_SUFFIX))
 }

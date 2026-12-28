@@ -303,8 +303,7 @@ const SUM_BLOCK_NS: usize = 250;
 #[inline(always)]
 fn sum_block<T: Copy + Into<f64>>(x: &[T], term: impl Fn(f64) -> f64) -> f64 {
     let mut lanes = [0.0f64; SUM_LANES];
-    let chunks = x.chunks_exact(SUM_LANES);
-    let tail = chunks.remainder();
+    let (chunks, tail) = x.as_chunks::<SUM_LANES>();
     for chunk in chunks {
         for (sum, &v) in lanes.iter_mut().zip(chunk) {
             *sum += term(v.into());

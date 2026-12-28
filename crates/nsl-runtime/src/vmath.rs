@@ -465,8 +465,7 @@ const LANES: usize = 16;
 fn max_f32(x: &[f32]) -> f32 {
     let larger = |m: f32, v: f32| if v > m { v } else { m };
     let mut lanes = [f32::NEG_INFINITY; LANES];
-    let chunks = x.chunks_exact(LANES);
-    let tail = chunks.remainder();
+    let (chunks, tail) = x.as_chunks::<LANES>();
     for chunk in chunks {
         for (m, &v) in lanes.iter_mut().zip(chunk) {
             *m = larger(*m, v);
@@ -482,8 +481,7 @@ fn max_f32(x: &[f32]) -> f32 {
 #[inline(always)]
 fn sum_f32(x: &[f32], term: impl Fn(f32) -> f32) -> f32 {
     let mut lanes = [0.0_f32; LANES];
-    let chunks = x.chunks_exact(LANES);
-    let tail = chunks.remainder();
+    let (chunks, tail) = x.as_chunks::<LANES>();
     for chunk in chunks {
         for (sum, &v) in lanes.iter_mut().zip(chunk) {
             *sum += term(v);

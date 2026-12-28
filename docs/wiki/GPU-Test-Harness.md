@@ -20,7 +20,7 @@ prerequisite for trusting any CSHA / PCA / FASE GPU correctness claim.
 | NVIDIA GPU + driver | `nvidia-smi` | Must report a usable device. |
 | CUDA Toolkit | `CUDA_PATH` set | Needed to link `cudarc` (dynamic-linking). |
 | `cuda.lib` (Windows) | `%CUDA_PATH%\lib\x64\cuda.lib` | The MSVC import library the linker needs. |
-| Rust toolchain | `rustc --version` | Workspace pins toolchain `1.95.0`. |
+| Rust toolchain | `rustc --version` | Workspace pins toolchain `1.101.0`. |
 | `NSL_SKIP_CUDA_TESTS` **unset** | — | If set, every CUDA test early-returns as a "pass". The harness **refuses to run** while it is set, so a skip can never masquerade as green. |
 
 The preflight verifies all of the above and fails loud with remediation before

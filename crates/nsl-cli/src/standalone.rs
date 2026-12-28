@@ -104,8 +104,8 @@ pub fn read_safetensors(path: &Path) -> Result<Vec<WeightTensor>, String> {
                     ));
                 }
                 let mut out = Vec::with_capacity(n_elems * 8);
-                for chunk in raw.chunks_exact(4) {
-                    let v = f32::from_le_bytes(chunk.try_into().unwrap()) as f64;
+                for &chunk in raw.as_chunks::<4>().0 {
+                    let v = f32::from_le_bytes(chunk) as f64;
                     out.extend_from_slice(&v.to_le_bytes());
                 }
                 (WeightDtype::F64, out)
@@ -120,8 +120,8 @@ pub fn read_safetensors(path: &Path) -> Result<Vec<WeightTensor>, String> {
                     ));
                 }
                 let mut out = Vec::with_capacity(n_elems * 8);
-                for chunk in raw.chunks_exact(2) {
-                    let bits = u16::from_le_bytes(chunk.try_into().unwrap());
+                for &chunk in raw.as_chunks::<2>().0 {
+                    let bits = u16::from_le_bytes(chunk);
                     let v = f16_bits_to_f64(bits);
                     out.extend_from_slice(&v.to_le_bytes());
                 }
@@ -137,8 +137,8 @@ pub fn read_safetensors(path: &Path) -> Result<Vec<WeightTensor>, String> {
                     ));
                 }
                 let mut out = Vec::with_capacity(n_elems * 8);
-                for chunk in raw.chunks_exact(2) {
-                    let bits = u16::from_le_bytes(chunk.try_into().unwrap());
+                for &chunk in raw.as_chunks::<2>().0 {
+                    let bits = u16::from_le_bytes(chunk);
                     let v = bf16_bits_to_f64(bits);
                     out.extend_from_slice(&v.to_le_bytes());
                 }
