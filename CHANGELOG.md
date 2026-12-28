@@ -2271,6 +2271,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Decorated functions can be imported (2026-12-28). -->
+- **A function decorated with `@no_grad`, `@pure` or `@deterministic` can be imported.** It was refused with "cannot call expression of type Unknown", `nsl.inference.generate` among them.
+
 - `on_step(step, loss)` no longer frees the loss twice. This could abort with
   `invalid tensor handle`, or read freed memory without a message, when the
   callback reassigned or redeclared `loss`, or used it in or after an `if` or a

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use nsl_ast::decl::{FromImportStmt, ImportItems, ImportStmt};
+use nsl_ast::decl::{Decorator, FnDef, FromImportStmt, ImportItems, ImportStmt};
 use nsl_ast::stmt::{Stmt, StmtKind};
 use nsl_ast::visitor::{walk_stmt, Visitor};
 use nsl_ast::{Module, Symbol};
@@ -482,18 +482,39 @@ impl Visitor for OptimizerModules<'_> {
     }
 }
 
+/// Whether every one of `decorators` acts inside the function it is written
+/// on, so a call from another module means what a call beside it means.
+/// (`@vmap` and `@export` change the calls or the symbol, and do not.)
+pub(crate) fn decorators_stay_with_the_body(decorators: &[Decorator], interner: &Interner) -> bool {
+    decorators.iter().all(|d| {
+        d.name.len() == 1
+            && matches!(interner.resolve(d.name[0].0), Some("no_grad" | "pure" | "deterministic"))
+    })
+}
+
+/// The function a top-level statement declares for other modules to call.
+pub(crate) fn exported_fn<'a>(stmt: &'a Stmt, interner: &Interner) -> Option<&'a FnDef> {
+    match &stmt.kind {
+        StmtKind::FnDef(def) => Some(def),
+        StmtKind::Decorated { decorators, stmt } if decorators_stay_with_the_body(decorators, interner) => {
+            exported_fn(stmt, interner)
+        }
+        _ => None,
+    }
+}
+
 /// Extract exported symbols from an analyzed module.
 /// Walks top-level statements and looks up their types in the root scope.
 fn extract_exports(
     stmts: &[Stmt],
     scopes: &ScopeMap,
-    _interner: &Interner,
+    interner: &Interner,
 ) -> HashMap<Symbol, Type> {
     let mut exports = HashMap::new();
 
     for stmt in stmts {
         let sym = match &stmt.kind {
-            StmtKind::FnDef(fn_def) => Some(fn_def.name),
+            _ if exported_fn(stmt, interner).is_some() => exported_fn(stmt, interner).map(|f| f.name),
             StmtKind::StructDef(sd) => Some(sd.name),
             StmtKind::EnumDef(ed) => Some(ed.name),
             StmtKind::ModelDef(md) => Some(md.name),
