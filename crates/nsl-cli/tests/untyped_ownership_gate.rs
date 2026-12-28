@@ -976,3 +976,40 @@ print(total(p))
         &["4", "4", "4", "8", "4", "8", "4", "4", "8", "8", "12", "8", "12", "8", "12", "4", "4", "8", "12"],
     );
 }
+
+/// `min` and `max` of two values of unknown type hand back one of the two,
+/// not a new tensor.
+#[test]
+fn min_and_max_of_values_of_unknown_type_release_neither() {
+    let source = r#"
+fn total(t) -> float:
+    return t.sum().item()
+
+fn pick(a, b) -> Tensor:
+    return max(a, b)
+
+fn show(a, b, n: int):
+    let g = |v| v
+    for i in range(n):
+        print(total(max(a, b) if n > 0 else b * 2.0))
+        print(total(min(a, b) if n > 0 else b * 2.0))
+        let y = min(a, b) if n > 0 else b * 2.0
+        print(total(y))
+        let m = max(a, b)
+        print(total(m))
+        print(total(pick(a, b)))
+        let f = |p, q| max(p, q)
+        print(total(g(f(a, b)) if n > 0 else b * 2.0))
+    print(total(a))
+    print(total(b))
+
+let a = ones([4])
+let b = ones([4])
+show(a, b, 2)
+let junk = full([4], 9.0)
+let more = full([4], 7.0)
+print(total(a))
+print(total(b))
+"#;
+    assert_main_prints(source, "extremum", &["4"; 16]);
+}

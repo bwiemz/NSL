@@ -138,10 +138,15 @@ impl Compiler<'_> {
     }
 
     /// Whether `expr` is a call that may hand back an argument of unknown
-    /// type, see [`crate::lent_results`].
+    /// type: see [`crate::lent_results`], and `min` and `max` of values.
     pub(crate) fn may_hand_back_unknown(&self, expr: &nsl_ast::expr::Expr) -> bool {
         match &crate::tuple_ownership::unparen(expr).kind {
-            ExprKind::Call { callee, .. } => self.lent_calls.lends(callee.id),
+            ExprKind::Call { callee, args } => {
+                self.lent_calls.lends(callee.id)
+                    || matches!(&callee.kind, ExprKind::Ident(name)
+                        if !self.registry.functions.contains_key(self.resolve_sym(*name))
+                            && self.extremum_hands_back(self.resolve_sym(*name), args))
+            }
             ExprKind::Pipe { right, .. } => self.lent_calls.lends(match &right.kind {
                 ExprKind::Call { callee, .. } => callee.id,
                 _ => right.id,

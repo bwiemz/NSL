@@ -437,7 +437,7 @@ impl<'m, 'c, 'a> Walk<'m, 'c, 'a> {
                         && self.claimable(callee).is_some()
                 }
                 ExprKind::Ident(name) if !self.module.functions.contains_key(name) => {
-                    self.reads_only_builtin(*name)
+                    self.reads_only_builtin(*name, args)
                 }
                 ExprKind::Ident(_) => {
                     let ty = self.ty(value);
@@ -458,10 +458,13 @@ impl<'m, 'c, 'a> Walk<'m, 'c, 'a> {
         )
     }
 
-    fn reads_only_builtin(&self, name: Symbol) -> bool {
+    /// Whether a call of the builtin `name` neither keeps nor hands back what
+    /// it is given.
+    fn reads_only_builtin(&self, name: Symbol, args: &[Arg]) -> bool {
         let name = self.compiler().resolve_sym(name);
         !self.compiler().registry.functions.contains_key(name)
             && (builtin_returns_owned_ref(name) || READS.contains(&name))
+            && !self.compiler().extremum_hands_back(name, args)
     }
 
     /// Whether an arm of an `if` can hand on a reference.
@@ -734,7 +737,7 @@ impl<'m, 'c, 'a> Walk<'m, 'c, 'a> {
                 self.expr(&arg.value, if safe { Ctx::Read } else { Ctx::Escape });
             }
         } else {
-            let read = self.reads_only_builtin(name);
+            let read = self.reads_only_builtin(name, args);
             self.args(args, if read { Ctx::Read } else { Ctx::Escape });
         }
     }
@@ -914,7 +917,7 @@ impl Module<'_, '_> {
                     None
                 }
             }
-            ExprKind::Call { callee, .. } => {
+            ExprKind::Call { callee, args } => {
                 let made = match &unparen(callee).kind {
                     ExprKind::MemberAccess { object, member } => {
                         !matches!(
@@ -929,6 +932,7 @@ impl Module<'_, '_> {
                             && !self.variables.through_value(self.compiler, callee)
                             && !self.compiler.registry.functions.contains_key(text)
                             && builtin_returns_owned_ref(text)
+                            && !self.compiler.extremum_hands_back(text, args)
                     }
                     _ => false,
                 };
@@ -1171,7 +1175,7 @@ impl Compiler<'_> {
                     && self.node_type(object.id).is_indeterminate();
                 !(slice || self.is_tensor_copy_subscript(expr))
             }
-            ExprKind::Call { callee, .. } => match &callee.kind {
+            ExprKind::Call { callee, args } => match &callee.kind {
                 // A model's method is a compiled function, which hands over
                 // a reference; `.to()` returns the model itself.
                 ExprKind::MemberAccess { object, member }
@@ -1189,7 +1193,7 @@ impl Compiler<'_> {
                     if self.registry.functions.contains_key(text) {
                         !self.node_type(expr.id).is_tensor()
                     } else {
-                        !builtin_returns_owned_ref(text)
+                        !builtin_returns_owned_ref(text) || self.extremum_hands_back(text, args)
                     }
                 }
                 _ => true,
