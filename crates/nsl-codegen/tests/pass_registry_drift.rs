@@ -686,6 +686,7 @@ const NOT_A_PASS: &[(&str, &str)] = &[
     ("iteration", "what a `for` loop steps over — statement lowering"),
     ("kernel", "kernel skeleton/IR/lowering machinery"),
     ("layerwise", "CSLA layerwise accumulation scheduling"),
+    ("lent_results", "which values of unknown type a function or call only lends; codegen bookkeeping"),
     (
         "lce_grad_in_forward",
         "perf round 2: the fused LM heads whose gradient the forward computes — a plan over \
@@ -736,6 +737,7 @@ const NOT_A_PASS: &[(&str, &str)] = &[
     ("profiling", "dev-tools capture"),
     ("ptx_metadata", "PTX metadata"),
     ("ptxas_validation", "ptxas syntax validation"),
+    ("releasing", "which values of unknown type a name or statement may release; an AST analysis like lent_results"),
     ("serve", "serving entry point"),
     ("source_ad", "the source-AD extractor - produces the WengertList passes consume"),
     ("speculative", "speculative decoding support"),
