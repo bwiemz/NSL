@@ -36,6 +36,9 @@ impl<'a> TypeChecker<'a> {
                     None => expected.get(i).cloned().unwrap_or(Type::Unknown),
                 };
                 self.declare_symbol(p.name, ty.clone(), p.span, false, true);
+                if p.type_ann.is_none() && expected.get(i).is_none() {
+                    self.untyped_params.insert((self.current_scope, p.name), true);
+                }
                 ty
             })
             .collect();
@@ -110,8 +113,10 @@ impl<'a> TypeChecker<'a> {
                 Type::Str
             }
             ExprKind::Ident(sym) => {
-                if let Some((_sid, info)) = self.scopes.lookup(self.current_scope, *sym) {
-                    info.ty.clone()
+                if let Some((sid, info)) = self.scopes.lookup(self.current_scope, *sym) {
+                    let ty = info.ty.clone();
+                    self.refuse_retyped_use(sid, *sym, &ty, expr.span);
+                    ty
                 } else {
                     let name = self.resolve_name(*sym);
                     let mut error = Diagnostic::error(format!("undefined variable `{name}`"))
@@ -141,7 +146,14 @@ impl<'a> TypeChecker<'a> {
             ExprKind::UnaryOp { op, operand } => self.check_unary_op(*op, operand, expr.span),
             ExprKind::Call { callee, args } => self.check_call(callee, args, expr.span),
             ExprKind::MemberAccess { object, member } => {
-                self.check_member_access(object, *member, expr.span)
+                let ty = self.check_member_access(object, *member, expr.span);
+                if self.callee != Some(expr.id)
+                    && self.refuse_read_of_untyped(object, *member, expr.span)
+                {
+                    Type::Error
+                } else {
+                    ty
+                }
             }
             ExprKind::Subscript { object, index } => {
                 let obj_ty = self.check_expr(object);

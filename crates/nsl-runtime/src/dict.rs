@@ -14,8 +14,13 @@ struct Entry {
     value: i64,
 }
 
+/// What a dict starts with, so that a read by name of anything else stops.
+const DICT_MAGIC: u64 = u64::from_le_bytes(*b"NSLDICT\0");
+
 #[derive(Default)]
+#[repr(C)]
 struct NslDict {
+    magic: u64,
     entries: Vec<Entry>,
     /// Open-addressed table of positions in `entries` plus one; 0 is empty.
     /// The length is zero or a power of two, and at most 3/4 is in use.
@@ -92,7 +97,7 @@ pub(crate) fn get(dict_ptr: i64, key: &CStr) -> Option<i64> {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dict_new() -> i64 {
-    Box::into_raw(Box::<NslDict>::default()) as i64
+    Box::into_raw(Box::new(NslDict { magic: DICT_MAGIC, ..NslDict::default() })) as i64
 }
 
 #[unsafe(no_mangle)]
@@ -103,6 +108,18 @@ pub extern "C" fn nsl_dict_set_str(dict_ptr: i64, key: i64, value: i64) {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dict_get_str(dict_ptr: i64, key: i64) -> i64 {
     let key = unsafe { as_cstr(key) };
+    // The compiler reads by name what it cannot type, so this may be a
+    // tensor or a struct.
+    if dict_ptr == 0 || dict_ptr % 8 != 0 || unsafe { *(dict_ptr as *const u64) } != DICT_MAGIC {
+        crate::fatal::die(
+            crate::fatal::Fatal::Unsupported,
+            &format!(
+                "nsl: cannot read `{}` of this value: it is not a dict. The compiler did not \
+                 know its type; annotate the parameter it comes from",
+                key.to_string_lossy()
+            ),
+        );
+    }
     NslDict::from_ptr(dict_ptr).get(key).unwrap_or_else(|| {
         crate::nsl_log!(ERROR, "nsl", "nsl: key not found in dict: '{}'", key.to_str().unwrap_or("?"));
         std::process::abort();
