@@ -836,6 +836,8 @@ impl Compiler<'_> {
                             )));
                         }
                         let idx_val = self.compile_expr(builder, state, idx_expr)?;
+                        // An `int32` index, at the width of the address.
+                        let idx_val = self.coerce_arg(builder, idx_val, cl_types::I64);
                         let zero = builder.ins().iconst(cl_types::I64, 0);
                         let limit = builder.ins().iconst(cl_types::I64, size);
                         let non_negative =

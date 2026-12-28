@@ -3841,7 +3841,7 @@ impl Compiler<'_> {
     /// float takes the parameter's width (an `f32` or `bf16` parameter is
     /// narrower than `float`). No integer narrows and no float becomes an
     /// integer -- those still fail loudly in Cranelift's verifier.
-    fn coerce_arg(&self, builder: &mut FunctionBuilder, val: Value, to: cranelift_codegen::ir::Type) -> Value {
+    pub(crate) fn coerce_arg(&self, builder: &mut FunctionBuilder, val: Value, to: cranelift_codegen::ir::Type) -> Value {
         let from = builder.func.dfg.value_type(val);
         if (from.is_int() && (to.is_float() || to.bits() > from.bits()))
             || (from.is_float() && to.is_float() && to != from)

@@ -448,3 +448,26 @@ fn storing_a_whole_array_is_a_compile_error() {
     assert!(!out.status.success());
     assert!(stderr.contains("a whole model array cannot be assigned"), "{stderr}");
 }
+
+/// An `int32` index, on both sides of the `=`: the build failed in the
+/// verifier, the index being narrower than the address it is added to.
+#[test]
+fn an_int32_index_reads_and_stores() {
+    let source = format!(
+        "{MODEL}let i: int32 = 2\nm.blocks[i] = Block()\nm.blocks[i].w = m.blocks[i].w * 3.0\n\
+         let third: Tensor = m.blocks[i].w.sum()\nprint(third.item())\n\
+         let first: Tensor = m.blocks[0].w.sum()\nprint(first.item())\n"
+    );
+    let out = run(&source);
+    assert!(
+        out.status.success(),
+        "run failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        ["12", "4"]
+    );
+}

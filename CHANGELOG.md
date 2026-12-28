@@ -2294,7 +2294,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   out of range is a compile error and a computed one stops the program.
   Assigning a whole model array (`m.blocks = other.blocks`), which corrupted
   memory in the same way, and compound assignment to an element (`+=`) are
-  compile errors.
+  compile errors. An `int32`
+  index, for a read or a store, failed in the verifier and works.
 
 - The endpoint bodies of a disaggregated `serve` block (`prefill_workers` or
   `decode_workers` above 1) run on the router. Every statement in them was
