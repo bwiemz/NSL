@@ -224,8 +224,8 @@ impl Compiler<'_> {
                 || state.cleanup.tensor_temporaries.contains(&val))
         {
             self.hand_to_container(builder, state, expr, val);
-        } else if !state.flags.in_dtype_method
-            && !(self.stored_refs.only_read(expr.id) && self.holds_itself(state, expr))
+        } else if !(state.flags.in_dtype_method
+            || self.stored_refs.only_read(expr.id) && self.holds_itself(state, expr))
         {
             // In a dtype method a value typed as a tensor may be one element.
             let _ = self.compile_call_by_name(builder, "nsl_tensor_lend_uncounted", &[val]);
