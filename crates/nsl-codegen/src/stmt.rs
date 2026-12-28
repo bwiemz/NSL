@@ -1,6 +1,6 @@
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types as cl_types;
-use cranelift_codegen::ir::{BlockArg, InstBuilder};
+use cranelift_codegen::ir::{BlockArg, InstBuilder, StackSlotData, StackSlotKind};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 
@@ -3202,7 +3202,15 @@ impl Compiler<'_> {
         // An inline array's offset, added to the next load's: added to the
         // pointer it would turn a null object into a pointer.
         let mut inline = 0;
-        for step in &plan.steps {
+        // A scalar at the end of the walk (a config field the forward reads)
+        // is loaded as its own type: it is not the pointer-sized word the
+        // calls hand back, and may be narrower.
+        let scalar = match plan.steps.last() {
+            Some(&FieldStep::Load { ty, offset }) if ty != cl_types::I64 => Some((ty, offset)),
+            _ => None,
+        };
+        let walked = plan.steps.len() - usize::from(scalar.is_some());
+        for step in &plan.steps[..walked] {
             let loads = match *step {
                 FieldStep::InlineArrayBase { offset } => {
                     inline += offset;
@@ -3221,6 +3229,21 @@ impl Compiler<'_> {
                 current =
                     self.compile_call_by_name(builder, "nsl_field_or_null", &[current, offset])?;
             }
+        }
+        if let Some((ty, offset)) = scalar {
+            // Zero for a null object, read from a zeroed stack slot.
+            let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                8,
+                3,
+            ));
+            let zero = builder.ins().iconst(cl_types::I64, 0);
+            builder.ins().stack_store(cl_types::I64, zero, slot, 0);
+            let none = builder.ins().stack_addr(cl_types::I64, slot, 0);
+            let field = builder.ins().iadd_imm_s(current, inline + i64::from(offset));
+            let addr = builder.ins().select(current, field, none);
+            let flags = cranelift_codegen::ir::MemFlagsData::trusted();
+            current = builder.ins().load(ty, flags, addr, 0);
         }
         Ok(plan.resolved.then_some(current))
     }

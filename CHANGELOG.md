@@ -2280,7 +2280,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   sub-model (`cache: Tensor = none`, `child: Child = none`, a field with no
   initializer): it aborted on `invalid tensor handle 0x0` or segfaulted. The
   other parameters train, and a warning names each field that holds no tensor
-  when training starts. Such a field is not trained.
+  when training starts. Such a field is not trained. The elements of a model
+  array field with no initializer (`blocks: [Block; 2]`) now start as unset like
+  other fields; they held whatever the allocation did.
 
 - A `float` can be passed to an `f32` or `bf16` parameter. The build failed in
   the Cranelift verifier (`arg 0 has type f64, expected f32`).

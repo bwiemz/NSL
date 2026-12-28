@@ -92,3 +92,117 @@ fn the_other_parameters_train() {
         }
     }
 }
+
+/// The numbers a program prints, run in both AD modes. Freshly allocated
+/// memory is filled with a pattern, so that a slot nothing wrote is not null
+/// by luck.
+fn numbers_in_both_modes(source: &str) -> [Vec<f64>; 2] {
+    [false, true].map(|source_ad| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prog.nsl");
+        std::fs::write(&path, source).unwrap();
+        let mut cmd = Command::cargo_bin("nsl").unwrap();
+        cmd.env("NSL_STDLIB_PATH", workspace_root().join("stdlib"))
+            .env("MALLOC_PERTURB_", "165")
+            .current_dir(dir.path())
+            .arg("run")
+            .arg(&path);
+        if source_ad {
+            cmd.arg("--source-ad");
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "source_ad={source_ad}: exit {:?}\n{}\n{source}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect()
+    })
+}
+
+fn assert_close(source: &str, want: &[f64]) {
+    for (mode, got) in ["tape", "source"].iter().zip(numbers_in_both_modes(source)) {
+        assert!(
+            got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3),
+            "{mode}: {got:?}, not {want:?}\n{source}"
+        );
+    }
+}
+
+/// A number the forward reads from a field that can be unset (no initializer,
+/// or inside a sub-model that can be `none`) is still read as that number.
+/// Set before training, such a model trained already; under --source-ad its
+/// build must not now fail.
+#[test]
+fn a_number_in_a_field_that_can_be_unset_is_still_a_number() {
+    for (fields, set_up) in [
+        ("    k: float\n", "net.child.k = 2.0"),
+        ("    k: float = 2.0\n", ""),
+    ] {
+        let source = format!(
+            r#"model Child:
+    w: Tensor = ones([4])
+{fields}
+    fn forward(self, x: Tensor) -> Tensor:
+        return x * self.w * self.k
+
+model Net:
+    child: Child = none
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return self.child.forward(x)
+
+let net = Net()
+net.child = Child()
+{set_up}
+train(model = net, epochs = 3):
+    optimizer: SGD(lr = 0.01)
+    step(batch):
+        let loss = sum(net.forward(ones([4])))
+    callbacks:
+        on_step(step, loss):
+            print(loss)
+"#
+        );
+        assert_close(&source, &[8.0, 7.84, 7.6800003]);
+    }
+}
+
+/// The slots of a model array with no initializer are null, and the walk to a
+/// parameter goes through them.
+#[test]
+fn a_model_array_with_no_initializer_holds_nothing() {
+    let source = r#"model Leaf:
+    w: Tensor = ones([4])
+
+model Child:
+    leaves: [Leaf; 2] = Leaf()
+    k: float = 2.0
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return x * self.leaves[0].w * self.leaves[1].w * self.k
+
+model M:
+    child: Child = none
+    blocks: [Child; 2]
+    w: Tensor = ones([4])
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return self.child.forward(x) * self.w
+
+let m = M()
+m.child = Child()
+train(model = m, epochs = 3):
+    optimizer: SGD(lr = 0.01)
+    step(batch):
+        let loss = sum(m.forward(ones([4])))
+    callbacks:
+        on_step(step, loss):
+            print(loss)
+"#;
+    assert_close(source, &[8.0, 7.5295367, 7.0954204]);
+}
