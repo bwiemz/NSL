@@ -148,8 +148,9 @@ impl Compiler<'_> {
     /// [`Self::hand_to_tensor_list`] for a list that one call reads and that
     /// is then released. The statement's reference also moves in where the
     /// element is a view (`reshape`, `transpose`), or comes from a function
-    /// that never hands back what it was only lent: taking another would
-    /// strand one for each element.
+    /// every return of which has a reference of its own: taking another would
+    /// strand one for each element. Any other gets another, and so leaks
+    /// rather than be freed early.
     fn hand_to_call_list(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -162,9 +163,7 @@ impl Compiler<'_> {
         let new = self.with_values(|values| values.is_new(element, &mut rests));
         let hands_over = self.expr_is_owning_tensor_method_call(element)
             || (new
-                && rests.functions.iter().all(|f| {
-                    self.new_returns.contains(f) || !self.stored_refs.may_lend(f)
-                })
+                && rests.functions.iter().all(|f| self.handle_returns.contains(f))
                 // A local of a builtin's name is called instead of it.
                 && rests.names.iter().all(|name| !state.variables.contains_key(name)));
         if hands_over

@@ -422,3 +422,84 @@ for i in range(3):
                 tensor([-3.0, -3.0])\n24.0\ntensor([7.0, 7.0])\n";
     assert_eq!(String::from_utf8_lossy(&out.stdout), once.repeat(3));
 }
+
+/// A pipe into a view of its own, and a comprehension of such views.
+#[test]
+#[cfg(target_os = "linux")]
+fn piped_views_are_freed() {
+    runs_in_150_mb(
+        r#"fn flat(t: Tensor) -> Tensor:
+    return (t * 2.0).reshape([262144])
+let x = ones([2, 131072])
+let y = x |> flat
+for i in range(300):
+    y = x |> flat
+    let a = (x |> flat).sum()
+    let b = tensor_cat([x |> flat for h in range(2)], 0)
+print("done")
+"#,
+    );
+}
+
+/// `x |> w` with a model's tensor field is a matmul the checker does not type:
+/// what stores it takes no reference, so the statement must not release it.
+#[test]
+fn a_pipe_into_a_model_field_keeps_its_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = nsl(
+        dir.path(),
+        r#"model Field:
+    w: Tensor = ones([4, 4]) * 0.5
+
+    fn pair(self, x: Tensor) -> (Tensor, Tensor):
+        return (x |> w, x |> w)
+
+    fn joined(self, x: Tensor) -> Tensor:
+        return tensor_cat([x |> w for i in range(3)], 0)
+let m = Field()
+let row = ones([1, 4])
+for i in range(3):
+    let (a, b) = m.pair(row)
+    let c = m.joined(row)
+    print(a.sum().item(), b.sum().item(), c.sum().item(), m.w.sum().item())
+"#,
+        &["run"],
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "8 8 24 8\n".repeat(3));
+}
+
+/// `lent` is typed to return a tensor but hands on what a function value gave
+/// back with no reference of its own, so a pipe into it, or into a function
+/// passing that on, has nothing to release.
+#[test]
+fn a_pipe_releases_nothing_it_was_only_lent() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = nsl(
+        dir.path(),
+        r#"fn lent(v: Tensor) -> Tensor:
+    let g = |a| a
+    return g(v)
+
+fn on(v: Tensor) -> Tensor:
+    return lent(v)
+
+fn kept(v: Tensor) -> (Tensor, int):
+    let y = v |> on
+    return (y, 1)
+
+let x = arange(0, 4) * 1.0
+for i in range(3):
+    let a = (x |> on).sum().item()
+    let (b, n) = kept(x)
+    let c = tensor_cat([x |> on for j in range(3)], 0)
+    let d = tensor_cat([on(x) for j in range(3)], 0)
+    print(a, b.sum().item(), c.sum().item(), d.sum().item(), x.sum().item())
+print(x.sum().item())
+"#,
+        &["run"],
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let expected = "6 6 18 18 6\n".repeat(3) + "6\n";
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}

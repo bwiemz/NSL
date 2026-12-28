@@ -2271,6 +2271,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Unowned results, follow-up: pipes that released what they were not given. -->
+- Freeing the value of a pipe never releases a tensor that nothing handed over. Without this the pipe fix below stopped programs with "invalid tensor handle":
+  - `x |> w` with a model's tensor field, returned in a tuple or written in a comprehension given to `tensor_cat`.
+  - A pipe to a function that passes on what a function value returned, when its result was rebound or collected by such a comprehension.
+
 <!-- Unowned results: negation, pipes, inline comprehensions, compound element stores. -->
 - **Four per-iteration tensor leaks: results that nothing owned.** Each kept one tensor (or one list of tensors) every time the statement ran; memory now stays flat, outside and inside `grad` blocks.
   - Unary minus on a tensor anywhere but directly in a `let`, e.g. `exp(-x)`, `(-x).sum()`, `w - (-g)`, `return -x`.

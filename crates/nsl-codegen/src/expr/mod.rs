@@ -608,8 +608,14 @@ impl Compiler<'_> {
                     if let Some(result) =
                         self.try_compile_model_tensor_pipe(builder, state, &name, left_val)?
                     {
-                        // A matmul with the field: always a new tensor.
-                        self.own_new_tensor(builder, state, result);
+                        // A matmul with the field, so a new tensor. The
+                        // checker may not type the pipe, and then nothing
+                        // that stores it takes a reference: it is left to
+                        // them, and released only as an operand; see
+                        // `compile_nested_expr`.
+                        if self.node_type(pipe.id).is_tensor() {
+                            self.own_new_tensor(builder, state, result);
+                        }
                         return Ok(result);
                     }
                     self.hold_if_kept(builder, state, &name, 0, left, left_val)?;
@@ -665,8 +671,10 @@ impl Compiler<'_> {
 
     /// The result of the call a pipe makes to `name` is the statement's to
     /// release where the callee is sure to hand over a reference: a builtin
-    /// that allocates, or a function that never returns what it was only
-    /// lent. Anything else is left alone.
+    /// that allocates, or a function every return of which is a new tensor or
+    /// a view of its own (`handle_returns`).
+    /// Anything else is left alone: a function typed to return a tensor may
+    /// pass on what a function value handed back with no reference.
     fn own_pipe_result(
         &mut self,
         builder: &FunctionBuilder,
@@ -676,7 +684,7 @@ impl Compiler<'_> {
         result: Value,
     ) {
         let hands_over = if self.registry.functions.contains_key(name) {
-            !self.stored_refs.may_lend(name) || self.new_returns.contains(name)
+            self.handle_returns.contains(name)
         } else {
             builtin_returns_owned_ref(name)
         };
@@ -780,12 +788,7 @@ impl Compiler<'_> {
         let Some(model_name) = self.current_method_model_name.clone() else {
             return Ok(None);
         };
-        let is_tensor_field = self
-            .models
-            .model_tensor_field_shapes
-            .get(&model_name)
-            .is_some_and(|fields| fields.contains_key(field_name));
-        if !is_tensor_field {
+        if !self.is_tensor_field(field_name) {
             return Ok(None);
         }
 
@@ -1009,7 +1012,7 @@ impl Compiler<'_> {
     /// user fn can return a list; freeing either as a tensor is memory
     /// corruption, so those keep the strict tensor-type requirement
     /// (leak-not-crash).
-    fn expr_is_owning_tensor_method_call(&self, expr: &Expr) -> bool {
+    pub(crate) fn expr_is_owning_tensor_method_call(&self, expr: &Expr) -> bool {
         if let ExprKind::Call { callee, .. } = &expr.kind
             && let ExprKind::MemberAccess { object, member } = &callee.kind
         {
@@ -1094,8 +1097,35 @@ impl Compiler<'_> {
         expr: &Expr,
     ) -> Result<Value, CodegenError> {
         let value = self.compile_expr(builder, state, expr)?;
-        self.track_owned_tensor_expr_result(builder, state, expr, value);
+        if self.is_field_tensor_pipe(state, expr) {
+            self.own_new_tensor(builder, state, value);
+        } else {
+            self.track_owned_tensor_expr_result(builder, state, expr, value);
+        }
         Ok(value)
+    }
+
+    /// Whether `expr` is `x |> w`, `w` being a tensor field of the model
+    /// whose method this is: a matmul, typed or not.
+    fn is_field_tensor_pipe(&self, state: &FuncState, expr: &Expr) -> bool {
+        matches!(
+            &unparenthesized(expr).kind,
+            ExprKind::Pipe { right, .. }
+                if matches!(right.kind, ExprKind::Ident(_))
+                    && !self.is_local_function_value(state, right)
+                    && self.expr_as_func_name(right).is_some_and(|name| self.is_tensor_field(&name))
+        )
+    }
+
+    /// Whether the model whose method is being compiled has a tensor field
+    /// of that name.
+    fn is_tensor_field(&self, field_name: &str) -> bool {
+        self.current_method_model_name.as_ref().is_some_and(|model| {
+            self.models
+                .model_tensor_field_shapes
+                .get(model)
+                .is_some_and(|fields| fields.contains_key(field_name))
+        })
     }
 
     // ── Trace instrumentation (M45) ─────────────────────────────────
