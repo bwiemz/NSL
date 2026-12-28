@@ -556,6 +556,8 @@ impl Compiler<'_> {
         let it = self.begin_iteration(builder, state, &generator.iterable)?;
         self.predeclare_pattern(builder, state, &generator.pattern);
         self.for_each(builder, state, &it, |this, builder, state, value, next| {
+            // What one element reads is held for that element only.
+            let held = state.holds.mark();
             this.bind_iteration_element(builder, state, &generator.pattern, &it, value)?;
             // A row of a tensor is this loop's to free, once nothing the
             // comprehension built can still refer to it: a list or tuple of
@@ -580,6 +582,7 @@ impl Compiler<'_> {
             state.cleanup.temp_scope_stack.push(state.cleanup.tensor_temporaries.len());
             this.compile_generators(builder, state, element, inner, result, takes)?;
             this.cleanup_loop_scope(builder, state);
+            this.release_holds(builder, state, held)?;
             if it.makes_rows() && !this.node_type(element.id).holds_handles() {
                 builder.ins().jump(next, &[]);
                 builder.switch_to_block(next);

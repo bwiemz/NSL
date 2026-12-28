@@ -140,6 +140,7 @@ impl Compiler<'_> {
             .truncate(linear_base_len);
         self.purge_branch_local_ownership(state, owned_base_len);
         state.flags.conditional_depth += 1;
+        let then_holds = state.holds.mark();
         let then_val = self.compile_expr(builder, state, then_expr);
         state.flags.conditional_depth -= 1;
         let then_val = then_val?;
@@ -196,8 +197,10 @@ impl Compiler<'_> {
             reaching_loader_sets.push(state.dataloader_symbols.clone());
             reaching_loader_var_sets.push(state.cleanup.dataloader_vars.clone());
             self.release_branch_locals(builder, state, &incoming_variables, &result_sem_ty)?;
+            self.release_holds(builder, state, then_holds)?;
             builder.ins().jump(merge_block, &[BlockArg::Value(then_val)]);
         } else {
+            self.release_holds(builder, state, then_holds)?;
             state.cleanup.tensor_temporaries.truncate(temp_base_len);
             state
                 .ownership
@@ -222,6 +225,7 @@ impl Compiler<'_> {
         // ELTLS: reset the new ownership queue to the pre-branch snapshot.
         self.purge_branch_local_ownership(state, owned_base_len);
         state.flags.conditional_depth += 1;
+        let else_holds = state.holds.mark();
         let else_val = self.compile_expr(builder, state, else_expr);
         state.flags.conditional_depth -= 1;
         let else_val = else_val?;
@@ -277,8 +281,10 @@ impl Compiler<'_> {
             reaching_loader_sets.push(state.dataloader_symbols.clone());
             reaching_loader_var_sets.push(state.cleanup.dataloader_vars.clone());
             self.release_branch_locals(builder, state, &incoming_variables, &result_sem_ty)?;
+            self.release_holds(builder, state, else_holds)?;
             builder.ins().jump(merge_block, &[BlockArg::Value(else_val)]);
         } else {
+            self.release_holds(builder, state, else_holds)?;
             state.cleanup.tensor_temporaries.truncate(temp_base_len);
             state
                 .ownership
