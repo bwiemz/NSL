@@ -650,3 +650,84 @@ print(m.w.sum().item() + z.sum().item() * 0.0)
         "(tensor([2.0, 2.0, 2.0, 2.0]), 2)\n(tensor([2.0, 2.0, 2.0, 2.0]), 3)\n24",
     );
 }
+
+/// A helper that only reads the tensors of the list or dict it is given, a
+/// method included, lends nothing that lasts.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_helper_that_only_reads_lets_the_field_free() {
+    runs_in_150_mb(
+        r#"model M:
+    w: Tensor = ones([512, 512])
+
+    fn sq(self, ps: List<Tensor>) -> float:
+        let t = 0.0
+        for p in ps:
+            t = t + (p * p).sum().item()
+        return t
+
+    fn step(self) -> int:
+        let t = self.sq([self.w])
+        self.w = self.w * 0.999
+        return 0
+
+fn parts(ps: List<Tensor>) -> float:
+    let each = [p.sum().item() for p in ps]
+    let t = 0.0
+    for x in each:
+        t = t + x
+    return t
+
+fn numbered(ps: List<Tensor>) -> float:
+    let t = 0.0
+    for (k, p) in enumerate(ps):
+        t = t + p.sum().item()
+    return t
+
+fn main():
+    let m = M()
+    let s = 0.0
+    for i in range(300):
+        s = s + parts([m.w]) + numbered([m.w]) + m.sq([m.w])
+        let a = m.step()
+        save_safetensors({"w": m.w}, "w.safetensors")
+    print(s)
+    print("done")
+
+main()
+"#,
+    );
+}
+
+/// What a callee hands on from the list it is given is kept, also through a
+/// comprehension or `zip`.
+#[test]
+fn what_a_callee_takes_from_a_list_outlives_the_store() {
+    prints(
+        r#"model M:
+    w: Tensor = ones([4])
+
+struct Box:
+    t: Tensor
+
+fn boxed(ps: List<Tensor>) -> List<Box>:
+    return [Box(t=p) for p in ps]
+
+fn paired(ps: List<Tensor>) -> List<(Tensor, int)>:
+    return zip(ps, [1])
+
+fn main():
+    let m = M()
+    m.w = m.w * 2.0
+    let a = boxed([m.w])
+    let b = paired([m.w])
+    m.w = m.w * 3.0
+    let other = ones([4]) * 7.0
+    print(a[0].t)
+    print(b[0])
+
+main()
+"#,
+        "tensor([2.0, 2.0, 2.0, 2.0])\n(tensor([2.0, 2.0, 2.0, 2.0]), 1)",
+    );
+}

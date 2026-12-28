@@ -814,6 +814,33 @@ impl<'a> Callees<'a> {
         Some((name, def))
     }
 
+    /// What `object.method(..)` may run: every model's method of that name,
+    /// each with how many of its parameters come before the first argument.
+    /// Not for `append` and its like, which are the list's own and keep what
+    /// they are given, nor for the function of an imported module.
+    fn methods(&self, callee: &Expr) -> Option<Vec<(String, &'a FnDef, usize)>> {
+        let ExprKind::MemberAccess { object, member } = &callee.kind else {
+            return None;
+        };
+        let method = (self.resolve)(*member);
+        let module = matches!(object.kind, ExprKind::Ident(name) if !self.bound.contains(&name));
+        if module || is_store_method(&method) {
+            return None;
+        }
+        let suffix = method_key("", &method);
+        let found: Vec<_> = self
+            .local
+            .iter()
+            .chain(self.imported)
+            .filter(|(key, _)| key.ends_with(&suffix))
+            .map(|(key, def)| {
+                let receiver = def.params.first().map(|p| (self.resolve)(p.name));
+                (key.clone(), *def, usize::from(receiver.is_some_and(|p| p == "self")))
+            })
+            .collect();
+        (!found.is_empty()).then_some(found)
+    }
+
     /// Whether all the function `name` does with the list it is given as
     /// `param` is to index it, go over it, or hand it to a builtin that
     /// copies or to a function that does no more. `seen` breaks recursion.
@@ -887,6 +914,25 @@ impl Visitor for NameContainers {
     }
 }
 
+/// The arguments of a `for` over `zip`, `enumerate` or `reversed` that takes
+/// apart what the call makes, and so keeps none of it.
+fn walked_lists<'e>(
+    callees: &Callees<'_>,
+    pattern: &Pattern,
+    iterable: &'e Expr,
+) -> Option<&'e [Arg]> {
+    let ExprKind::Call { callee, args } = &unparen(iterable).kind else {
+        return None;
+    };
+    let apart = matches!(&pattern.kind, PatternKind::Tuple(parts)
+        if parts.iter().all(|p| matches!(p.kind, PatternKind::Ident(_) | PatternKind::Wildcard)));
+    let (name, None) = callees.get(callee)? else {
+        return None;
+    };
+    (name == "reversed" || (apart && matches!(name.as_str(), "zip" | "enumerate")))
+        .then_some(args)
+}
+
 /// The parameter of `def` that `arg`, the argument number `i`, is bound to.
 fn parameter(def: &FnDef, i: usize, arg: &Arg) -> Option<Symbol> {
     match arg.name {
@@ -919,19 +965,12 @@ impl ReadLiterals<'_> {
         }
     }
 
-    /// `for (p, g) in zip([..], [..])`, `enumerate` likewise, and
-    /// `reversed([..])`: the loop takes what the call makes apart, so none of
-    /// it lasts.
-    fn walked(&mut self, pattern: &Pattern, iterable: &Expr) {
-        let ExprKind::Call { callee, args } = &unparen(iterable).kind else {
-            return;
-        };
-        let apart = matches!(&pattern.kind, PatternKind::Tuple(parts)
-            if parts.iter().all(|p| matches!(p.kind, PatternKind::Ident(_) | PatternKind::Wildcard)));
-        if let Some((name, None)) = self.callees.get(callee)
-            && (name == "reversed" || (apart && matches!(name.as_str(), "zip" | "enumerate")))
-        {
-            args.iter().for_each(|arg| self.list(&arg.value));
+    /// A literal handed to a callee that only reads what it holds.
+    fn argument(&mut self, value: &Expr) {
+        match &unparen(value).kind {
+            ExprKind::ListLiteral(items) => self.borrowed(items.iter()),
+            ExprKind::DictLiteral(pairs) => self.borrowed(pairs.iter().map(|(_, value)| value)),
+            _ => {}
         }
     }
 
@@ -958,7 +997,8 @@ impl Visitor for ReadLiterals<'_> {
         match &stmt.kind {
             StmtKind::For { pattern, iterable, .. } => {
                 self.list(iterable);
-                self.walked(pattern, iterable);
+                let walked = walked_lists(&self.callees, pattern, iterable);
+                walked.into_iter().flatten().for_each(|arg| self.list(&arg.value));
             }
             StmtKind::VarDecl { pattern, value: Some(value), .. }
                 if matches!(pattern.kind, PatternKind::Ident(name) if !self.read.contains(&name)) =>
@@ -971,24 +1011,36 @@ impl Visitor for ReadLiterals<'_> {
     }
 
     fn visit_expr(&mut self, expr: &Expr) {
-        if let ExprKind::Call { callee, args } = &expr.kind
-            && let Some((name, def)) = self.callees.get(callee)
-        {
-            match def {
-                Some(def) => {
+        if let ExprKind::Call { callee, args } = &expr.kind {
+            let reads = |name: &str, def: &FnDef, i: usize, arg: &Arg| {
+                parameter(def, i, arg).is_some_and(|param| {
+                    self.callees.takes_elements_only(name, def, param, &mut HashSet::new())
+                })
+            };
+            let mut read = Vec::new();
+            match self.callees.get(callee) {
+                Some((name, Some(def))) => {
                     for (i, arg) in args.iter().enumerate() {
-                        if parameter(def, i, arg).is_some_and(|param| {
-                            self.callees.takes_elements_only(&name, def, param, &mut HashSet::new())
-                        }) {
-                            self.list(&arg.value);
+                        if reads(&name, def, i, arg) {
+                            read.push(&arg.value);
                         }
                     }
                 }
-                None if name == "print" || name == "len" => {
-                    args.iter().for_each(|arg| self.list(&arg.value));
+                Some((name, None)) if COPYING_BUILTINS.contains(&name.as_str()) => {
+                    read.extend(args.iter().map(|arg| &arg.value));
                 }
-                None => {}
+                Some(_) => {}
+                None => {
+                    if let Some(methods) = self.callees.methods(callee) {
+                        for (i, arg) in args.iter().enumerate() {
+                            if methods.iter().all(|(key, def, before)| reads(key, def, i + before, arg)) {
+                                read.push(&arg.value);
+                            }
+                        }
+                    }
+                }
             }
+            read.into_iter().for_each(|value| self.argument(value));
         }
         walk_expr(self, expr);
     }
@@ -1017,6 +1069,17 @@ impl Visitor for ElementUses<'_, '_> {
         match &stmt.kind {
             StmtKind::VarDecl { value: Some(value), .. } if self.declared == Some(value.id) => {
                 self.visit_expr(value);
+            }
+            StmtKind::For { pattern, iterable, body }
+                if let Some(args) = walked_lists(self.callees, pattern, iterable) =>
+            {
+                for arg in args {
+                    if !self.is_param(&arg.value) {
+                        self.visit_expr(&arg.value);
+                    }
+                }
+                self.visit_pattern(pattern);
+                self.visit_block(body);
             }
             StmtKind::For { pattern, iterable, body } if self.is_param(iterable) => {
                 self.visit_pattern(pattern);
@@ -1047,14 +1110,40 @@ impl Visitor for ElementUses<'_, '_> {
             },
             // A field of the struct or model.
             ExprKind::MemberAccess { object, .. } if self.is_param(object) => {}
+            ExprKind::ListComp { element, generators } => {
+                for generator in generators {
+                    if !self.is_param(&generator.iterable) {
+                        self.visit_expr(&generator.iterable);
+                    }
+                    self.visit_pattern(&generator.pattern);
+                    generator.conditions.iter().for_each(|c| self.visit_expr(c));
+                }
+                self.visit_expr(element);
+            }
             ExprKind::Call { callee, args } => {
                 if let ExprKind::MemberAccess { object, .. } = &callee.kind {
                     self.only &= !self.is_param(object);
                 }
                 let Some((name, def)) = self.callees.get(callee) else {
-                    return walk_expr(self, expr);
+                    let Some(methods) = self.callees.methods(callee) else {
+                        return walk_expr(self, expr);
+                    };
+                    self.visit_expr(callee);
+                    for (i, arg) in args.iter().enumerate() {
+                        if !self.is_param(&arg.value) {
+                            self.visit_expr(&arg.value);
+                            continue;
+                        }
+                        for (key, def, before) in &methods {
+                            match parameter(def, i + before, arg) {
+                                Some(param) => self.passed.push((key.clone(), *def, param)),
+                                None => self.only = false,
+                            }
+                        }
+                    }
+                    return;
                 };
-                let copies = matches!(name.as_str(), "len" | "print" | "stack" | "tensor_cat");
+                let copies = COPYING_BUILTINS.contains(&name.as_str());
                 for (i, arg) in args.iter().enumerate() {
                     if !self.is_param(&arg.value) {
                         self.visit_expr(&arg.value);
