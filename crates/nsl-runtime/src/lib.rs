@@ -237,6 +237,7 @@ pub mod huggingface;
 pub mod weight_map;
 #[cfg(feature = "interop")]
 pub mod trace;
+pub mod train_params;
 #[cfg(feature = "interop")]
 pub mod onnx;
 #[cfg(feature = "interop")]

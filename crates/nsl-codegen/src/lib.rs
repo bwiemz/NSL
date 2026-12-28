@@ -61,6 +61,7 @@ pub(crate) mod dict_lifetime;
 pub mod dynamic_shapes;
 pub mod error;
 pub mod escape;
+mod holds;
 mod new_tensors;
 mod stored_refs;
 mod lent_results;

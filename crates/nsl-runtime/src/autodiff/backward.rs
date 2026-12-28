@@ -2479,6 +2479,9 @@ pub(crate) fn run_backward_core_strict(
                 None => grad,
             };
             crate::list::nsl_list_push(result_list, grad);
+            if strict {
+                crate::train_params::reached(*ptr);
+            }
         } else {
             // No gradient computed for this param — return zeros_like
             zeros_fallbacks += 1;

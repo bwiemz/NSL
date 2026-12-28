@@ -336,6 +336,7 @@ impl Compiler<'_> {
         condition: &nsl_ast::expr::Expr,
     ) -> Result<Value, CodegenError> {
         let base = state.cleanup.tensor_temporaries.len();
+        let held = state.holds.mark();
         let val = self.compile_nested_expr(builder, state, condition)?;
         let holds = if self.is_tensor_value(builder, state, condition, val) {
             self.tensor_truth(builder, state, val)?
@@ -348,6 +349,7 @@ impl Compiler<'_> {
         // every iteration, and `and`/`or` evaluate their right side on one
         // path only, where a free at the end of the statement cannot reach.
         self.free_condition_temporaries(builder, state, base, holds);
+        self.release_holds(builder, state, held)?;
         Ok(holds)
     }
 
