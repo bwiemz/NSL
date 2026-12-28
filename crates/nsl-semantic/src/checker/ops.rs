@@ -502,6 +502,7 @@ impl<'a> TypeChecker<'a> {
     }
 
     pub(crate) fn check_call(&mut self, callee: &Expr, args: &[Arg], span: Span) -> Type {
+        self.callee = Some(callee.id);
         let callee_ty = self.check_expr(callee);
 
         let arg_types: Vec<Type> = if matches!(callee.kind, ExprKind::Ident(sym) if self.names_builtin(sym)
@@ -629,6 +630,9 @@ impl<'a> TypeChecker<'a> {
             }
 
             self.refuse_tensor_builtin_numbers(&name, args, &arg_types);
+            if let Some(ty) = self.check_math_builtin(&name, args, &arg_types, span) {
+                return ty;
+            }
 
             // `range` takes ints. Its parameters are typed `Unknown` (it is
             // variadic), so a float bound passed the checker and reached
@@ -1002,6 +1006,94 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The element-wise math builtins take a tensor, and most also take a
+    /// number. Their declared signature takes anything, and code generation
+    /// handed whatever was not a number to the tensor runtime as a tensor.
+    /// The result of `neg` and `clamp` of numbers, `Type::Error` for an
+    /// argument that is neither, and None where the other rules decide.
+    fn check_math_builtin(&mut self, name: &str, args: &[Arg], arg_types: &[Type], span: Span) -> Option<Type> {
+        let takes_numbers = match name {
+            "exp" | "log" | "sqrt" | "sin" | "cos" | "abs" | "neg" | "clamp" => true,
+            "reduce_max" | "gather" => false,
+            _ => return None,
+        };
+        let subject = arg_types.first()?;
+        if name == "clamp" {
+            // Arguments are bound by position, so `max=` written before
+            // `min=` would swap the bounds without a word.
+            let misplaced = args.iter().enumerate().find(|(i, arg)| {
+                arg.name.is_some_and(|n| {
+                    matches!((self.resolve_name(n).as_ref(), *i), ("min", 0 | 2..) | ("max", 0 | 1 | 3..))
+                })
+            });
+            if let Some((_, arg)) = misplaced {
+                self.diagnostics.push(
+                    Diagnostic::error("clamp() takes its arguments in order: `clamp(x, min, max)`")
+                        .with_label(arg.span, "arguments are bound by position, not by name"),
+                );
+                return Some(Type::Error);
+            }
+        }
+        let number = |t: &Type| {
+            let t = t.strip_borrow();
+            matches!(t, Type::Bool) || dtype_rank(t).0 > 0
+        };
+        // `x: Tensor?` may hold a tensor, which its users are trusted to know.
+        let tensor = |t: &Type| {
+            t.is_tensor() || matches!(t.strip_borrow(), Type::Optional(inner) if inner.is_tensor())
+        };
+        if subject.is_indeterminate() || tensor(subject) {
+            // `clamp`'s bounds are numbers whatever it clamps (a tensor
+            // there is already refused).
+            if name == "clamp" {
+                for (arg, ty) in args.iter().zip(arg_types).skip(1) {
+                    if !(number(ty) || ty.is_indeterminate() || ty.is_tensor()) {
+                        self.refuse_math_argument(name, "a number", arg.value.span, ty);
+                    }
+                }
+            }
+            return None;
+        }
+        // A bool is a number to `exp` and the like, as in `x * flag`, but
+        // has no negative and no range to be clamped to.
+        let negates = matches!(name, "neg" | "clamp");
+        if !takes_numbers || !number(subject) || (negates && matches!(subject.strip_borrow(), Type::Bool)) {
+            let wanted = if takes_numbers { "a tensor or a number" } else { "a tensor" };
+            self.refuse_math_argument(name, wanted, args[0].value.span, subject);
+            return Some(Type::Error);
+        }
+        let whole = |t: &Type| !matches!(t.strip_borrow(), Type::Float | Type::F32 | Type::F64);
+        match name {
+            "neg" => Some(subject.strip_borrow().clone()),
+            "clamp" => {
+                if args.len() != 3 {
+                    self.error("clamp() takes exactly 3 arguments (x, min, max)", span, "wrong number of arguments");
+                    return Some(Type::Error);
+                }
+                let mut all_whole = true;
+                for (arg, ty) in args.iter().zip(arg_types) {
+                    if !(number(ty) && !matches!(ty.strip_borrow(), Type::Bool) || ty.is_indeterminate() || ty.is_tensor())
+                    {
+                        self.refuse_math_argument(name, "a number", arg.value.span, ty);
+                        return Some(Type::Error);
+                    }
+                    all_whole &= whole(ty);
+                }
+                Some(if all_whole { Type::Int } else { Type::Float })
+            }
+            // `abs` keeps the number's type; the rest are declared `float`.
+            _ => None,
+        }
+    }
+
+    fn refuse_math_argument(&mut self, name: &str, wanted: &str, at: Span, got: &Type) {
+        if got.is_indeterminate() {
+            return;
+        }
+        let got = self.describe(got);
+        self.error(format!("`{name}` takes {wanted}, not a {got}"), at, format!("this is a {got}"));
+    }
+
     /// The positions of a subscript are numbers. On a tensor, `t[i]` is
     /// `tensor_subscript`'s to refuse, so only slice bounds are checked here.
     pub(crate) fn refuse_tensor_positions(
@@ -1118,6 +1210,48 @@ impl<'a> TypeChecker<'a> {
             },
             other => other.clone(),
         }
+    }
+
+    /// Refuse to read a property or a field of a parameter that has no
+    /// type: what it holds is not known, so the read cannot be compiled. A
+    /// parameter a dict may reach still has its keys read by name.
+    pub(crate) fn refuse_read_of_untyped(
+        &mut self,
+        object: &Expr,
+        member: Symbol,
+        span: Span,
+    ) -> bool {
+        let mut object = object;
+        while let ExprKind::Paren(inner) = &object.kind {
+            object = inner;
+        }
+        let ExprKind::Ident(sym) = object.kind else {
+            return false;
+        };
+        let Some((scope, _)) = self.scopes.lookup(self.current_scope, sym) else {
+            return false;
+        };
+        let Some(&no_dict) = self.untyped_params.get(&(scope, sym)) else {
+            return false;
+        };
+        let name = self.resolve_name(sym).to_string();
+        let member = self.resolve_name(member).to_string();
+        let tensor = matches!(member.as_str(), "T" | "shape" | "ndim" | "data" | "dtype" | "device");
+        if !tensor && !no_dict {
+            return false;
+        }
+        let annotate = if tensor {
+            format!("annotate the parameter: `{name}: Tensor`")
+        } else {
+            format!("annotate `{name}` with the model or struct it holds")
+        };
+        self.diagnostics.push(
+            Diagnostic::error(format!(
+                "cannot read `{name}.{member}`: parameter `{name}` has no type annotation"
+            ))
+            .with_label(span, annotate),
+        );
+        true
     }
 
     pub(crate) fn check_member_access(&mut self, object: &Expr, member: Symbol, span: Span) -> Type {

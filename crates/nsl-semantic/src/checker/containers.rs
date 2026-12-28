@@ -251,6 +251,107 @@ impl TypeChecker<'_> {
         );
     }
 
+    /// [`Self::refuse_retyping_outer`] for every name an unpacking `let` has
+    /// just bound.
+    pub(crate) fn refuse_retyping_by_pattern(&mut self, pattern: &Pattern) {
+        for (name, ty, span) in self.bound_by(pattern) {
+            self.refuse_retyping_outer(name, &ty, span);
+        }
+    }
+
+    /// The names `pattern` has just bound in the current scope.
+    fn bound_by(&self, pattern: &Pattern) -> Vec<(Symbol, Type, Span)> {
+        match &pattern.kind {
+            PatternKind::Ident(name) | PatternKind::Rest(Some(name)) => self
+                .scopes
+                .lookup(self.current_scope, *name)
+                .map(|(_, info)| (*name, info.ty.clone(), pattern.span))
+                .into_iter()
+                .collect(),
+            PatternKind::Tuple(parts) | PatternKind::List(parts) => {
+                parts.iter().flat_map(|part| self.bound_by(part)).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// A `for` or `while let` leaves what it bound in the function's variable
+    /// of that name (a `match` arm and a comprehension do not). Where that is
+    /// a value of another type, the variable cannot be used afterwards; inside
+    /// an enclosing loop, whose next turn would use it, the loop itself is
+    /// refused. Call with the loop's scope current, its pattern declared.
+    pub(crate) fn note_retyping_by_loop(&mut self, pattern: &Pattern) {
+        let function = self.scopes.enclosing_function(self.current_scope);
+        let mut scope = self.scopes.parent(self.current_scope);
+        let mut nested = false;
+        while let Some(s) = scope {
+            match self.scopes.kind(s) {
+                ScopeKind::Loop => nested = true,
+                ScopeKind::Block => {}
+                _ => break,
+            }
+            scope = self.scopes.parent(s);
+        }
+        for (name, ty, span) in self.bound_by(pattern) {
+            let Some(outer) = self.scopes.enclosing_local(self.current_scope, name) else { continue };
+            let outer = outer.ty.clone();
+            // An element of unknown type may be anything, a tensor handle
+            // included, which only a tensor's name can take.
+            let unknown = ty == Type::Unknown && !outer.is_indeterminate() && !outer.is_tensor();
+            let same = outer.is_indeterminate()
+                || ty.is_indeterminate()
+                || (fits(&ty, &outer) && fits(&outer, &ty));
+            if same && !unknown {
+                continue;
+            }
+            if nested {
+                let now = if unknown { "a value of unknown type".to_string() } else { self.describe(&ty) };
+                self.error(
+                    format!(
+                        "`{}` is {} outside this loop and cannot become {now} in it: \
+                         an enclosing loop could use it again",
+                        self.resolve_name(name),
+                        self.describe(&outer),
+                    ),
+                    span,
+                    "use another name",
+                );
+                continue;
+            }
+            let parent = self.scopes.parent(self.current_scope);
+            if let Some((declared_in, _)) = parent.and_then(|p| self.scopes.lookup(p, name)) {
+                self.retyped_by_loop.insert((declared_in, name), LoopRetype { function, ty, at: span });
+            }
+        }
+    }
+
+    /// `name`, declared in `scope`, is being used: see
+    /// [`Self::note_retyping_by_loop`].
+    pub(crate) fn refuse_retyped_use(&mut self, scope: ScopeId, name: Symbol, was: &Type, span: Span) {
+        let Some(retype) = self.retyped_by_loop.get(&(scope, name)) else { return };
+        // A function reading a module's variable of that name is unaffected.
+        if retype.function != self.scopes.enclosing_function(self.current_scope) {
+            return;
+        }
+        let now = match &retype.ty {
+            Type::Unknown => "of unknown type".to_string(),
+            ty => self.describe(ty),
+        };
+        let at = retype.at;
+        let name_text = self.resolve_name(name);
+        self.diagnostics.push(
+            Diagnostic::error(format!(
+                "`{name_text}` cannot be used here: the loop above reused it for a value {now}, \
+                 and it does not get its {} back",
+                self.describe(was)
+            ))
+            .with_label(span, "used after the loop")
+            .with_label(at, "give the loop variable another name"),
+        );
+        // Once per variable.
+        self.retyped_by_loop.remove(&(scope, name));
+    }
+
     /// The type of one element of `ty` in a `for` loop or comprehension.
     pub(crate) fn iterated_type(&mut self, ty: &Type, span: Span) -> Type {
         match ty.strip_borrow() {

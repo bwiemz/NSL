@@ -692,6 +692,7 @@ macro_rules! for_each_runtime_fn {
             [training] nsl_tensor_full(i64, f64) -> i64 = tensor::creation::nsl_tensor_full;
             [training] nsl_tensor_arange(f64, f64, f64) -> i64 = tensor::creation::nsl_tensor_arange;
             // Autodiff tape management
+            [training] nsl_tape_assert_idle() -> () = autodiff::nsl_tape_assert_idle;
             // What a grad block or train step of a compiled program starts
             // with: `nsl_tape_start`, refused while a tape is recording.
             [training] nsl_tape_begin(i64) -> () = autodiff::nsl_tape_begin;
@@ -1437,6 +1438,7 @@ mod tests {
         // lists that hold their tensors, nsl_tape_begin, the two optimizer
         // parameter list rows and the `cast_like` and `half_to_f32` rows.
         // 659: with the two rows for a train block over unset fields.
-        assert_eq!(RUNTIME_ABI.len(), 659);
+        // 660: the train step's idle-tape check.
+        assert_eq!(RUNTIME_ABI.len(), 660);
     }
 }

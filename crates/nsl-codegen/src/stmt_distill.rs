@@ -103,6 +103,7 @@ impl Compiler<'_> {
         // verbatim `sections`, so it matches `StmtKind::DistillBlock` directly
         // rather than cloning a step body to answer a boolean.
         let synthetic = presented.train;
+        self.record_model_types(state, &distill.config);
 
         // Per-block @fused_kl_ce dispatch (mirrors CFTP v10 item 3's
         // per-train-block @fused_lm_ce lookup by stmt id).
