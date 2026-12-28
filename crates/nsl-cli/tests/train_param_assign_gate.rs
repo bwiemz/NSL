@@ -329,6 +329,68 @@ train(model = m, epochs = 3):
     prints(&BOTH_AD, tied, &[1.44, 1.44, 0.66, 0.66, 0.27, 0.27]);
 }
 
+/// An adapter weight stored by name stays the side table's after the name is
+/// gone: the next store to the slot releases what the slot held. The weights
+/// are random, so what is checked is that each printed pair is the value
+/// after one call of `put` and after two.
+#[test]
+fn an_adapter_weight_stored_by_name_is_not_freed_with_the_name() {
+    let source = r#"
+model Net:
+    w: Tensor = ones([4, 4]) * 0.3
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return x @ self.w
+
+@adapter(type=lora, target=["Net.w"], rank=2, alpha=2)
+let m = Net()
+let x = ones([2, 4])
+
+fn put(mm: Net):
+    let v = mm.lora_A_Net_w__lora * 0.9
+    mm.lora_A_Net_w__lora = v
+
+train(model = m, epochs = 3):
+    optimizer: SGD(lr = 0.01)
+    step(batch):
+        put(m)
+        let loss = sum(m.forward(x))
+    callbacks:
+        on_step(step, loss):
+            put(m)
+            let q = m.lora_A_Net_w__lora
+            put(m)
+            let v2 = m.lora_A_Net_w__lora * 1.0
+            m.lora_A_Net_w__lora = v2
+            print(sum(q).item())
+            print(sum(v2).item())
+
+print(sum(m.lora_A_Net_w__lora).item())
+"#;
+    for flags in BOTH_AD {
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = vec!["run"];
+        args.extend(flags);
+        let out = nsl(dir.path(), source, &args);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{flags:?}: {:?}\n{stdout}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let got: Vec<f64> = stdout.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+        assert_eq!(got.len(), 7, "{flags:?}: {stdout}");
+        for pair in got[..6].chunks(2) {
+            assert!(
+                pair[0] != 0.0 && (pair[1] - 0.9 * pair[0]).abs() <= 1e-4 * pair[0].abs(),
+                "{flags:?}: {stdout}"
+            );
+        }
+        assert!((got[6] - got[5]).abs() <= 1e-4 * got[5].abs(), "{flags:?}: {stdout}");
+    }
+}
+
 #[test]
 fn tied_weights_stay_tied() {
     let source = r#"

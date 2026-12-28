@@ -36,7 +36,8 @@ use crate::list::NslList;
 use crate::tensor::{self, NslTensor};
 
 /// A slot address with this bit set is in a model's adapter side table, which
-/// owns what it holds without the record a struct field keeps.
+/// owns one reference on what it holds, without the record a struct field
+/// keeps.
 const SIDE_TABLE: i64 = 1;
 
 /// [`nsl_train_params_sync`] after a backward whose gradients are filed by the
@@ -247,10 +248,13 @@ impl TrainParams {
 
     /// Put `tensor` in the field, which takes a reference of its own.
     fn lend(&mut self, slot: i64, tensor: i64) {
-        self.keep(read(slot));
+        let previous = read(slot);
+        self.keep(previous);
         self.keep(tensor);
         if slot & SIDE_TABLE != 0 {
+            // The slot owns one reference, which goes with what it held.
             tensor::nsl_tensor_retain(tensor);
+            tensor::nsl_tensor_free(previous);
         } else {
             tensor::nsl_tensor_slot_hold(field(slot) as i64, tensor, 1);
         }
@@ -750,6 +754,40 @@ mod tests {
             all.contains("cannot assign the parameter `w` during training with param_dtype="),
             "{all}"
         );
+    }
+
+    /// An adapter's side table owns one reference on what a slot holds, so
+    /// putting the parameter back releases the one on what was stored there.
+    #[test]
+    fn putting_a_parameter_back_in_an_adapter_slot_releases_what_was_stored() {
+        use std::sync::atomic::Ordering;
+        let tensor = || crate::cpu::create_tensor_with_shape_rs_dtype(&[4], tensor::DTYPE_F32);
+        let refs = |t: i64| NslTensor::from_ptr_ref(t).refcount.load(Ordering::SeqCst);
+        let (p, x) = (tensor(), tensor());
+        let list = nsl_list_new();
+        nsl_list_push(list, p);
+        let table = Box::into_raw(Box::new(p));
+        let slots = [table as i64 | SIDE_TABLE];
+        let handle =
+            nsl_train_params_new(list, slots.as_ptr() as i64, c"w".as_ptr() as i64, 1, 0);
+        nsl_train_params_connect(handle, 0);
+        // What the program's store does: release the slot's reference and
+        // move `x` in. The test keeps a reference of its own to look at it.
+        tensor::nsl_tensor_retain(x);
+        tensor::nsl_tensor_free(p);
+        // SAFETY: `table` is live until it is boxed again below.
+        unsafe { *table = x };
+        nsl_train_params_sync(handle, slots.as_ptr() as i64, 0, 0);
+        // SAFETY: as above.
+        assert_eq!(unsafe { *table }, p);
+        assert_eq!(refs(x), 1);
+        nsl_train_params_free(handle);
+        assert_eq!(refs(p), 1);
+        tensor::nsl_tensor_free(p);
+        tensor::nsl_tensor_free(x);
+        crate::list::nsl_list_free(list);
+        // SAFETY: from `Box::into_raw`, freed once.
+        drop(unsafe { Box::from_raw(table) });
     }
 
     #[test]

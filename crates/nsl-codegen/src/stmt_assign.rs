@@ -652,6 +652,19 @@ impl Compiler<'_> {
             if matches!(self.node_type(object.id).strip_borrow(), Type::Model { .. }))
     }
 
+    /// Whether `val`, compiled from `value`, is a tensor no name holds, so
+    /// that what it is stored in gets the one reference there is.
+    fn stores_computed_tensor(
+        &mut self,
+        state: &mut FuncState,
+        value: &nsl_ast::expr::Expr,
+        val: Value,
+    ) -> bool {
+        matches!(self.get_ownership(state, val), crate::ownership_expr::Ownership::Owned)
+            || self.expr_call_returns_owning_ref(value)
+            || state.cleanup.tensor_temporaries.contains(&val)
+    }
+
     /// A field keeps the tensor stored in it. A computed tensor is moved in.
     /// A named one gets a reference for the field, which the next store to
     /// the field releases, so a loop that updates a field neither reads a
@@ -665,11 +678,8 @@ impl Compiler<'_> {
         val: Value,
         op: AssignOp,
     ) -> Result<(), CodegenError> {
-        use crate::ownership_expr::Ownership;
-        let computed = op.binary().is_some()
-            || matches!(self.get_ownership(state, val), Ownership::Owned)
-            || self.expr_call_returns_owning_ref(value)
-            || state.cleanup.tensor_temporaries.contains(&val);
+        let computed =
+            op.binary().is_some() || self.stores_computed_tensor(state, value, val);
         let slot = builder.ins().iadd_imm_s(object, i64::from(offset));
         let retain = builder.ins().iconst(cl_types::I8, i64::from(!computed));
         self.compile_call_by_name(builder, "nsl_tensor_slot_hold", &[slot, val, retain])?;
@@ -939,7 +949,17 @@ impl Compiler<'_> {
                             let byte_off = (index * 8) as i32;
                             // Free the existing tensor in the slot
                             // before overwriting (side-table owns
-                            // the tensors it holds).
+                            // the tensors it holds). A named value
+                            // stays its name's too, so the table takes
+                            // a reference of its own, first: the value
+                            // may be what the slot already holds.
+                            if !self.stores_computed_tensor(state, value, new_val) {
+                                self.compile_call_by_name(
+                                    builder,
+                                    "nsl_tensor_retain",
+                                    &[new_val],
+                                )?;
+                            }
                             let old_ptr = builder.ins().load(
                                 cl_types::I64,
                                 cranelift_codegen::ir::MemFlagsData::trusted(),
