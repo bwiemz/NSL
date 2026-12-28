@@ -194,14 +194,19 @@ impl Visitor for Scan<'_, '_> {
 /// an iterable and a value that is only printed are read and left behind.
 struct Keeps<'a, 'c> {
     compiler: &'a Compiler<'c>,
-    locals: &'a HashMap<Symbol, (Variable, cranelift_codegen::ir::Type)>,
+    /// Whether a name is a local, which hides a function or builtin.
+    is_local: &'a dyn Fn(Symbol) -> bool,
     name: Symbol,
     found: bool,
     /// Inside a lambda or a nested function, which keeps whatever it names.
     captured: bool,
 }
 
-impl Keeps<'_, '_> {
+impl<'a, 'c> Keeps<'a, 'c> {
+    fn new(compiler: &'a Compiler<'c>, is_local: &'a dyn Fn(Symbol) -> bool, name: Symbol) -> Self {
+        Keeps { compiler, is_local, name, found: false, captured: false }
+    }
+
     /// `expr`, where its value is only read.
     fn read(&mut self, expr: &Expr) {
         if self.captured || !matches!(unparen(expr).kind, ExprKind::Ident(_)) {
@@ -217,7 +222,7 @@ impl Keeps<'_, '_> {
         let name = self.compiler.resolve_sym(function);
         (matches!(name, "print" | "str" | "len") || crate::expr::builtin_returns_owned_ref(name))
             && !self.compiler.registry.functions.contains_key(name)
-            && !self.locals.contains_key(&function)
+            && !(self.is_local)(function)
     }
 
     /// The parameter types of a function or model method written in the
@@ -226,7 +231,7 @@ impl Keeps<'_, '_> {
     fn declared_params(&self, callee: &Expr) -> &[Type] {
         let written = match &callee.kind {
             ExprKind::Ident(function) => {
-                !self.locals.contains_key(function)
+                !(self.is_local)(*function)
                     && self.compiler.registry.functions.contains_key(self.compiler.resolve_sym(*function))
             }
             ExprKind::MemberAccess { object, .. } => {
@@ -339,17 +344,24 @@ impl Compiler<'_> {
     /// Whether a `match` arm may leave the value of `name`, the arm's own,
     /// somewhere it is still used after the match.
     pub(crate) fn arm_may_keep(&self, state: &FuncState, name: Symbol, arm: &MatchArm) -> bool {
-        let mut scan = Keeps {
-            compiler: self,
-            locals: &state.variables,
-            name,
-            found: false,
-            captured: false,
-        };
+        let is_local = |local| state.variables.contains_key(&local);
+        let mut scan = Keeps::new(self, &is_local, name);
         if let Some(guard) = &arm.guard {
             scan.read(guard);
         }
         scan.visit_block(&arm.body);
+        scan.found
+    }
+
+    /// The same for the body of a loop and one of the loop's names.
+    pub(crate) fn body_may_keep(
+        &self,
+        is_local: &dyn Fn(Symbol) -> bool,
+        name: Symbol,
+        body: &Block,
+    ) -> bool {
+        let mut scan = Keeps::new(self, is_local, name);
+        scan.visit_block(body);
         scan.found
     }
 

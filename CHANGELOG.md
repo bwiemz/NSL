@@ -2271,6 +2271,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Loop names over lists, and bindings on paths not taken (2026-12-28). -->
+- **A `for` loop's name no longer reads a freed tensor after the loop.** With `for b in [a * 2.0, a]:` followed by `a = ...`, reading `b` read freed memory (a wrong value, or `invalid tensor handle`); so did a list bound to a name, a zipped, enumerated or chained one, and one a function built around `a`. Where the loop's name is read after the loop, or the body may keep it, and what the list holds may be released from then on, the list now takes its own reference. That reference is never given back, so such a list keeps those tensors each time it is made.
+- **A `let` or a row loop on a path that is not taken no longer makes a borrowed name an owner.** After `let m = l[0]`, a `for i in range(0):` or `if false:` holding `let m = ...` or a row loop over `m` let the next `m = ...` free the tensor `l[0]` still held.
+- **Binding a `match` subject of unknown type again inside its arm no longer frees what the arm's name holds.** In `match d:` / `case v:` / `d = x * 3.0`, where `d` has no declared type, `v` was then read from freed memory. The first such rebinding now releases nothing, so the old tensor is never freed.
+
 <!-- Loops that bind nothing (2026-12-28). -->
 - **A `for` or `while let` that binds nothing leaves an existing variable of the same name as it was.** It left a tensor name reading a null handle (`invalid tensor handle 0x0`), an int `0`, a string `(null)` and a list a crash. A tensor kept this way is never released, so a loop that rebinds such a name each turn around an empty loop over it now keeps one tensor per turn.
 

@@ -20,8 +20,18 @@ use nsl_semantic::types::Type;
 use crate::compiler::Compiler;
 use crate::context::{FuncState, LoopContext};
 use crate::error::CodegenError;
+use crate::tuple_ownership::unparen;
 use crate::types::is_block_filled;
 use cranelift_codegen::ir::Value;
+
+/// `sym` was given a reference of its own ahead of the statement that is
+/// about to split into paths, so it owns on each of them.
+fn took_reference(state: &mut FuncState, sym: nsl_ast::Symbol) {
+    state.non_owning_symbols.remove(&sym);
+    if let Some(lent) = state.lent_paths.last_mut() {
+        lent.remove(&sym);
+    }
+}
 
 impl Compiler<'_> {
     /// Before an `if` or `match`: each borrowed tensor name that a branch
@@ -70,7 +80,7 @@ impl Compiler<'_> {
         for (sym, var) in materialize {
             let current_val = builder.use_var(var);
             self.compile_call_by_name(builder, "nsl_tensor_retain", &[current_val])?;
-            state.non_owning_symbols.remove(&sym);
+            took_reference(state, sym);
         }
 
         Ok(())
@@ -183,7 +193,7 @@ impl Compiler<'_> {
         for (sym, var) in materialize {
             let current_val = builder.use_var(var);
             let _ = self.compile_call_by_name(builder, "nsl_tensor_retain", &[current_val])?;
-            state.non_owning_symbols.remove(&sym);
+            took_reference(state, sym);
         }
 
         Ok(())
@@ -202,6 +212,7 @@ impl Compiler<'_> {
             .chain(elif_clauses.iter().map(|(_, block)| block))
             .chain(else_block.as_ref())
             .collect();
+        self.begin_paths(state);
         self.materialize_non_owning_aliases_before_branch(builder, state, &branches)?;
         let merge_block = builder.create_block();
         state.flags.conditional_depth += 1;
@@ -260,6 +271,7 @@ impl Compiler<'_> {
             builder.switch_to_block(elif_then);
             builder.seal_block(elif_then);
             state.current_block = Some(elif_then);
+            self.keep_lent(state);
             state.dataloader_symbols = incoming_loader_symbols.clone();
             state.cleanup.dataloader_vars = incoming_loader_vars.clone();
             state.flags.conditional_depth += 1;
@@ -283,6 +295,7 @@ impl Compiler<'_> {
             builder.switch_to_block(current_else);
             builder.seal_block(current_else);
             state.current_block = Some(current_else);
+            self.keep_lent(state);
             state.dataloader_symbols = incoming_loader_symbols.clone();
             state.cleanup.dataloader_vars = incoming_loader_vars.clone();
             state.flags.conditional_depth += 1;
@@ -336,6 +349,7 @@ impl Compiler<'_> {
         builder.switch_to_block(merge_block);
         builder.seal_block(merge_block);
         state.current_block = Some(merge_block);
+        self.end_paths(state);
         Ok(())
     }
 
@@ -360,6 +374,7 @@ impl Compiler<'_> {
         // by the flow-insensitive non_owning_symbols set, so their single
         // generated rebind-free site never fires. Give them their own
         // reference first — see materialize_non_owning_aliases_before_loop.
+        self.begin_paths(state);
         self.materialize_non_owning_aliases_before_loop(builder, state, body, None)?;
         let predecl_syms = self.eltls_predeclare_loop_lets_checked(builder, state, body);
 
@@ -390,6 +405,7 @@ impl Compiler<'_> {
         builder.seal_block(exit_block);
         state.current_block = Some(exit_block);
         self.free_loop_lets(builder, state, &predecl_syms);
+        self.end_paths(state);
         Ok(())
     }
 
@@ -433,6 +449,7 @@ impl Compiler<'_> {
         // by the flow-insensitive non_owning_symbols set, so their single
         // generated rebind-free site never fires. Give them their own
         // reference first — see materialize_non_owning_aliases_before_loop.
+        self.begin_paths(state);
         self.materialize_non_owning_aliases_before_loop(builder, state, body, Some(pattern))?;
         let predecl_syms = self.eltls_predeclare_loop_lets_checked(builder, state, body);
 
@@ -505,6 +522,7 @@ impl Compiler<'_> {
             let ran = builder.use_var(ran);
             self.hold_unbound(builder, &carried, ran)?;
         }
+        self.end_paths(state);
         Ok(())
     }
 
@@ -517,7 +535,9 @@ impl Compiler<'_> {
         body: &nsl_ast::stmt::Block,
     ) -> Result<(), CodegenError> {
         let base = state.cleanup.tensor_temporaries.len();
+        self.begin_paths(state);
         self.compile_for_form(builder, state, pattern, iterable, body)?;
+        self.end_paths(state);
         // What evaluating the iterable left listed is freed here: a later
         // statement may be outside the block this one is in.
         let base = base.min(state.cleanup.tensor_temporaries.len());
@@ -932,6 +952,7 @@ impl Compiler<'_> {
         arms: &[nsl_ast::expr::MatchArm],
     ) -> Result<(), CodegenError> {
         let branches: Vec<_> = arms.iter().map(|arm| &arm.body).collect();
+        self.begin_paths(state);
         self.materialize_non_owning_aliases_before_branch(builder, state, &branches)?;
         let subject_ty = self.node_type(subject.id).clone();
         let subject_val = self.compile_expr(builder, state, subject)?;
@@ -952,13 +973,16 @@ impl Compiler<'_> {
             if let (Some(accepts), Some(next)) = (test, next_block) {
                 self.branch_or_skip(builder, state, accepts, next);
             }
+            self.keep_lent(state);
             // The arm's name is the arm's own: what it meant before comes
             // back afterwards.
             let mut shadowed = None;
             let mut lent_before = None;
+            let mut lent_subject = None;
             if let PatternKind::Ident(name) = &arm.pattern.kind
                 && test.is_none()
             {
+                lent_subject = self.lend_subject(state, subject, &subject_ty, *name, &arm.body);
                 // A subject made for this statement is freed after the arms.
                 // The name is not that temporary: what stores it or loops
                 // over it takes a reference of its own, as from any name.
@@ -1020,6 +1044,11 @@ impl Compiler<'_> {
                     state.non_owning_symbols.remove(&name);
                 }
             }
+            if let Some(subject) = lent_subject
+                && self.sym_bindings_all_owning_in_block(&arm.body, subject)
+            {
+                state.non_owning_symbols.remove(&subject);
+            }
             if let Some(block) = state.current_block
                 && !is_block_filled(builder, block)
             {
@@ -1042,7 +1071,32 @@ impl Compiler<'_> {
         state.cleanup.tensor_temporaries.truncate(state.cleanup.temp_floor);
         state.cleanup.temp_floor = outer_floor;
         self.free_tensor_temporaries(builder, state, None);
+        self.end_paths(state);
         Ok(())
+    }
+
+    /// `match d:` where `d` has no known type, in an arm that binds `name` to
+    /// it and binds `d` again: no statement hold keeps the tensor for `name`,
+    /// so `d` is a borrow as the arm starts and its first rebinding releases
+    /// nothing (the tensor is stranded). Returns `d` if it was an owner.
+    fn lend_subject(
+        &self,
+        state: &mut FuncState,
+        subject: &nsl_ast::expr::Expr,
+        subject_ty: &Type,
+        name: nsl_ast::Symbol,
+        body: &nsl_ast::stmt::Block,
+    ) -> Option<nsl_ast::Symbol> {
+        let nsl_ast::expr::ExprKind::Ident(subject) = unparen(subject).kind else {
+            return None;
+        };
+        if subject == name || !subject_ty.is_indeterminate() {
+            return None;
+        }
+        let mut bound = std::collections::HashSet::new();
+        self.collect_assignment_targets_from_block(body, &mut bound);
+        let lent = bound.contains(&subject) && state.non_owning_symbols.insert(subject);
+        lent.then_some(subject)
     }
 
     /// Continue in a fresh block if `cond` holds, else go to `otherwise`.

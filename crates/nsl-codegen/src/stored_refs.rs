@@ -35,7 +35,7 @@ use std::collections::{HashMap, HashSet};
 use nsl_ast::decl::{FnDef, ModelDef, ModelMember};
 use nsl_ast::expr::{Expr, ExprKind};
 use nsl_ast::pattern::{Pattern, PatternKind};
-use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_ast::stmt::{Block, Stmt, StmtKind};
 use nsl_ast::types::TypeExpr;
 use nsl_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use nsl_ast::{NodeId, Symbol};
@@ -43,6 +43,8 @@ use nsl_ast::{NodeId, Symbol};
 use crate::escape::method_key;
 use crate::expr::builtin_returns_owned_ref;
 use crate::tuple_ownership::unparen;
+
+mod loop_borrows;
 
 #[derive(Debug, Clone, Default)]
 struct Callee {
@@ -97,6 +99,12 @@ pub(crate) struct Types<'a> {
     pub is_tensor: &'a dyn Fn(&Expr) -> bool,
     /// Whether a function declared to return this returns a tensor.
     pub declares_tensor: &'a dyn Fn(Option<&TypeExpr>) -> bool,
+    /// Whether a `for` over this value binds what the value holds: not the
+    /// rows of a tensor, the keys of a dict or the numbers of a range.
+    pub lends_elements: &'a dyn Fn(&Expr) -> bool,
+    /// Whether a loop body may leave the value of one of the loop's names
+    /// somewhere, given which names are locals there.
+    pub keeps: &'a dyn Fn(&dyn Fn(Symbol) -> bool, Symbol, &Block) -> bool,
 }
 
 /// What [`StoredRefs::analyze`] reads.
@@ -330,6 +338,7 @@ impl StoredRefs {
             if !changed {
                 refs.outlives = outlives;
                 for body in bodies.iter().filter(|body| body.local) {
+                    refs.lend_to_loops(&body.facts, resolve, &types);
                     let exposed = refs.exposed(&body.facts, resolve);
                     refs.bindings(&body.facts, &exposed, resolve, handle_returns, &types);
                 }
@@ -490,6 +499,12 @@ struct Facts {
     reassigned: HashMap<Symbol, Vec<(u32, u32)>>,
     /// The start and end of each loop.
     loops: Vec<(u32, u32)>,
+    /// The patterns that bind names to what a value holds.
+    binders: Vec<loop_borrows::Binder>,
+    /// Where each name is read, but for where it is only assigned.
+    reads: HashMap<Symbol, Vec<u32>>,
+    /// Where each `let` or `grad` block binds a name.
+    declared_at: HashMap<Symbol, Vec<u32>>,
     /// The last place each name is read.
     last_read: HashMap<Symbol, u32>,
     params: HashSet<Symbol>,
@@ -572,6 +587,7 @@ struct Collect<'r> {
 
 impl Collect<'_> {
     fn declare(&mut self, name: Symbol, stmt: &Stmt) {
+        self.facts.declared_at.entry(name).or_default().push(stmt.span.start.0);
         if !self.facts.declared.insert(name) {
             self.facts
                 .reassigned
@@ -771,7 +787,7 @@ impl Visitor for Collect<'_> {
                     self.declare_pattern(outputs, stmt);
                 }
             }
-            StmtKind::Assign { target, value, .. } => {
+            StmtKind::Assign { target, op, value } => {
                 if let ExprKind::Ident(name) = target.kind {
                     // An assigned tensor gets a reference, a name's or a
                     // field's too; what else may hand out a borrow is read
@@ -799,11 +815,21 @@ impl Visitor for Collect<'_> {
                         .push((stmt.span.start.0, stmt.span.end.0));
                 }
                 self.facts.stored.push(value.clone());
+                // `x = ...` does not read `x`.
+                if matches!(target.kind, ExprKind::Ident(_)) && op.binary().is_none() {
+                    self.visit_expr(value);
+                    return;
+                }
             }
             StmtKind::Return(Some(value)) => self.facts.returned.push(value.clone()),
-            StmtKind::For { pattern, .. } | StmtKind::WhileLet { pattern, .. } => {
+            StmtKind::For { pattern, iterable: source, body }
+            | StmtKind::WhileLet { pattern, expr: source, body } => {
                 self.borrow_pattern(pattern, stmt);
                 self.facts.loops.push((stmt.span.start.0, stmt.span.end.0));
+                let walked = matches!(stmt.kind, StmtKind::For { .. });
+                self.facts.binders.push(loop_borrows::Binder::of_loop(
+                    pattern, source, body, stmt, walked,
+                ));
             }
             // A training step and its callbacks run once a batch: a loop
             // like any other.
@@ -814,8 +840,12 @@ impl Visitor for Collect<'_> {
                 self.facts.trains = true;
                 self.facts.loops.push((stmt.span.start.0, stmt.span.end.0));
             }
-            StmtKind::Match { arms, .. } => {
-                arms.iter().for_each(|arm| self.borrow_pattern(&arm.pattern, stmt));
+            StmtKind::Match { subject, arms } => {
+                for arm in arms {
+                    self.borrow_pattern(&arm.pattern, stmt);
+                    let binder = loop_borrows::Binder::of_arm(&arm.pattern, subject);
+                    self.facts.binders.push(binder);
+                }
             }
             _ => {}
         }
@@ -827,6 +857,7 @@ impl Visitor for Collect<'_> {
             ExprKind::Ident(name) => {
                 let last = self.facts.last_read.entry(*name).or_insert(0);
                 *last = (*last).max(expr.span.start.0);
+                self.facts.reads.entry(*name).or_default().push(expr.span.start.0);
             }
             ExprKind::Lambda { params, body } => {
                 let mut names = NameSet(HashSet::new());

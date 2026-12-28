@@ -246,6 +246,16 @@ pub enum SelfResolution {
 }
 
 
+/// How a name held what it had no reference to, where paths split; see
+/// [`crate::compiler::Compiler::begin_paths`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Lent {
+    /// It was a borrow.
+    pub(crate) borrowed: bool,
+    /// Its type was not a tensor's, so nothing released it.
+    pub(crate) untyped: bool,
+}
+
 /// Per-function compilation state (variables, loops).
 pub struct FuncState {
     pub variables: HashMap<Symbol, (Variable, cl_types::Type)>,
@@ -288,6 +298,9 @@ pub struct FuncState {
     /// Names that so far only a loop has bound. The program cannot read such
     /// a name after its loop, so a later loop has no value to keep for it.
     pub(crate) loop_only_names: HashSet<Symbol>,
+    /// For each statement being compiled whose parts may not all run, the
+    /// names that held no reference of their own where it began.
+    pub(crate) lent_paths: Vec<HashMap<Symbol, Lent>>,
     pub dataloader_symbols: HashSet<Symbol>,
     pub borrowed_batch_symbols: HashSet<Symbol>,
     pub loop_stack: Vec<LoopContext>,
@@ -390,6 +403,7 @@ impl FuncState {
             tuples: Default::default(),
             pattern_bound_symbols: HashSet::new(),
             loop_only_names: HashSet::new(),
+            lent_paths: Vec::new(),
             dataloader_symbols: HashSet::new(),
             borrowed_batch_symbols: HashSet::new(),
             loop_stack: Vec::new(),

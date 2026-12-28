@@ -578,3 +578,257 @@ f([])
     assert_eq!(out.len(), 3, "{out:?}");
     assert_eq!(out[0], FOURS);
 }
+
+/// A list written around a named tensor took no reference of its own, so the
+/// loop's name, read after the loop, read a tensor freed when the name it came
+/// from was bound again, zipped, chained, returned or captured.
+#[test]
+fn a_loop_name_outlives_the_name_its_list_was_written_around() {
+    let out = lines_of(
+        r#"model M:
+    w: Tensor = ones([4]) * 3.0
+
+    fn forward(self) -> Tensor:
+        let a = self.w * 2.0
+        let b = ones([4])
+        for b in [a, self.w]:
+            pass
+        a = self.w * 3.0
+        self.w = ones([4]) * 5.0
+        let z = ones([4]) * 7.0
+        return b
+
+fn wrap(p: Tensor) -> List<Tensor>:
+    return [p]
+
+fn returned(t: Tensor) -> Tensor:
+    let a = ones([4]) * 2.0
+    let b = ones([4])
+    for b in [a]:
+        pass
+    a = t * 3.0
+    return b
+
+fn captured() -> int:
+    let a = ones([4]) * 2.0
+    let b = ones([4])
+    for b in [a]:
+        pass
+    a = ones([4]) * 3.0
+    let z = ones([4]) * 7.0
+    let times = |x: float| b * x
+    print(times(1.0))
+    return 0
+
+let a = ones([4])
+let b = ones([4])
+for b in [a * 2.0, a]:
+    pass
+a = ones([4]) * 9.0
+let z1 = ones([4]) * 7.0
+print(b)
+
+let c = ones([4]) * 2.0
+let listed = [c]
+let d = ones([4])
+for d in listed:
+    pass
+c = ones([4]) * 9.0
+let z2 = ones([4]) * 7.0
+print(d)
+
+let e = ones([4])
+for i in range(3):
+    let f = ones([4]) * 2.0
+    for e in [f]:
+        pass
+let z3 = ones([4]) * 7.0
+print(e)
+
+let g = ones([4])
+let h = ones([4])
+let k = ones([4])
+for h in [g]:
+    pass
+for k in [h]:
+    pass
+g = ones([4]) * 9.0
+let z4 = ones([4]) * 7.0
+print(k)
+
+let m = ones([4]) * 3.0
+let n = ones([4])
+for (i, n) in enumerate([m]):
+    pass
+m = ones([4]) * 9.0
+let z5 = ones([4]) * 7.0
+print(n)
+for (n, j) in zip([m], [1]):
+    pass
+m = ones([4])
+let z6 = ones([4]) * 7.0
+print(n)
+
+let wrapped = ones([4]) * 2.0
+let o = ones([4])
+for o in wrap(wrapped):
+    pass
+wrapped = ones([4]) * 9.0
+let z7 = ones([4]) * 7.0
+print(o)
+
+let rows = ones([2, 4]) * 2.0
+let p = ones([4])
+for row in rows:
+    for p in [row]:
+        pass
+let z8 = ones([4]) * 7.0
+print(p)
+
+print(returned(ones([4])))
+captured()
+print(M().forward())
+"#,
+    );
+    let threes = "tensor([3.0, 3.0, 3.0, 3.0])";
+    let nines = "tensor([9.0, 9.0, 9.0, 9.0])";
+    assert_eq!(
+        out,
+        [FOURS, TWOS, TWOS, FOURS, threes, nines, TWOS, TWOS, TWOS, TWOS, threes]
+    );
+}
+
+/// A loop that bound nothing now leaves a name its borrowed tensor, where it
+/// left a null handle before. A `let` or a row loop on a path that was not
+/// taken still made the name its owner, and the next binding freed what the
+/// list held.
+#[test]
+fn a_binding_on_a_path_not_taken_does_not_make_a_borrow_an_owner() {
+    let skipped = [
+        "for i in range(0):\n    let m = ones([4])",
+        "if false:\n    let m = ones([4])",
+        "while let x = 0:\n    let m = ones([4])",
+        "let go = 0\nwhile go > 0:\n    let m = ones([4])",
+        "for i in range(0):\n    for m in ones([2, 4]):\n        pass",
+        "if false:\n    for m in ones([2, 4]):\n        pass",
+        "for m in ones([0, 4]):\n    pass",
+    ];
+    for path in skipped {
+        let out = lines_of(&format!(
+            r#"let l = [ones([4]) * 2.0]
+let empty: List<Tensor> = []
+let m = l[0]
+for m in empty:
+    pass
+{path}
+m = ones([4]) * 3.0
+let z = ones([4]) * 7.0
+print(l[0])
+"#,
+        ));
+        assert_eq!(out, [TWOS], "{path}");
+    }
+    // The other branch of the same `if` or `match` starts where this one did.
+    let out = lines_of(
+        r#"let l = [ones([4]) * 2.0]
+let empty: List<Tensor> = []
+let m = l[0]
+for m in empty:
+    pass
+if false:
+    let m = ones([4])
+else:
+    m = ones([4]) * 3.0
+match 1:
+    case 0:
+        let m = ones([4])
+    case _:
+        m = ones([4]) * 4.0
+let z = ones([4]) * 7.0
+print(l[0])
+"#,
+    );
+    assert_eq!(out, [TWOS]);
+}
+
+/// No statement hold covers a value of unknown type, so binding a `match`
+/// subject again in the arm freed what the arm's name was bound to.
+#[test]
+fn an_arm_name_survives_rebinding_an_untyped_subject() {
+    let out = lines_of(
+        r#"fn show(t: Tensor):
+    print(t)
+
+fn once(x) -> int:
+    let d = x * 2.0
+    match d:
+        case v:
+            d = x * 3.0
+            let z = ones([4]) * 7.0
+            show(v)
+    let z2 = ones([4]) * 8.0
+    show(d)
+    return 0
+
+fn branched(x, again: int) -> int:
+    let d = x * 2.0
+    for i in range(2):
+        match d:
+            case v:
+                if again > 0:
+                    d = x * 3.0
+                let z = ones([4]) * 7.0
+                show(v)
+    return 0
+
+once(ones([4]))
+branched(ones([4]), 1)
+branched(ones([4]), 0)
+"#,
+    );
+    let threes = "tensor([3.0, 3.0, 3.0, 3.0])";
+    assert_eq!(out, [TWOS, threes, TWOS, threes, TWOS, TWOS]);
+}
+
+/// A loop whose names are only read inside it takes no reference, and a name
+/// that took its own before a branch or a loop still releases it: 4 MB tensors
+/// over 200 turns.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_loop_that_only_reads_and_a_materialised_name_still_release() {
+    runs_in_150_mb(
+        r#"fn score(t: Tensor) -> float:
+    return sum(t).item()
+
+fn reads() -> float:
+    let a = ones([1000000])
+    let b = ones([1000000])
+    let total = 0.0
+    for i in range(200):
+        for w in [a, b]:
+            total += sum(w * 2.0).item() + score(w)
+            print(w.shape)
+        for w in [a]:
+            total += w.sum().item()
+        a = a * 1.0
+        b = ones([1000000])
+    return total
+
+fn carried(x: Tensor, flag: int) -> float:
+    let h = x
+    for i in range(3):
+        h = h * 1.0
+    let g = x
+    if flag > 0:
+        g = g * 2.0
+    return sum(h).item() + sum(g).item()
+
+reads()
+let x = ones([1000000])
+let t = 0.0
+for i in range(200):
+    t += carried(x, i)
+print("done")
+"#,
+    );
+}
