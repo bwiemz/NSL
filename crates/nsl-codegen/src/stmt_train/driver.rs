@@ -19,7 +19,7 @@ use cranelift_codegen::ir::types as cl_types;
 use cranelift_codegen::ir::InstBuilder;
 use cranelift_frontend::{FunctionBuilder, Variable};
 
-use nsl_semantic::types::Type;
+use nsl_semantic::types::{DType, Device, Shape, Type};
 
 use crate::compiler::Compiler;
 use crate::stmt::ParamHookEntry;
@@ -2768,17 +2768,58 @@ impl Compiler<'_> {
         // The names that hold what the step frees itself, noted before the
         // callbacks: a loop in one can leave the same value under a new SSA
         // name, so the sweep below cannot go by value alone, and freed the
-        // loss twice. Only looked up when there is such a loop: each lookup
-        // numbers a value.
+        // loss twice. Only looked up when there is such a loop, or an
+        // `on_step` under --source-ad (below): each lookup numbers a value.
         let mut freed_by_step: std::collections::HashSet<nsl_ast::Symbol> =
             std::collections::HashSet::new();
         let callback_loops = callbacks
             .iter()
             .any(|cb| self.resolve_sym(cb.name) == "on_step" && has_loop(&cb.body));
-        if callback_loops {
+        let on_step = callbacks
+            .iter()
+            .any(|cb| self.resolve_sym(cb.name) == "on_step");
+        // The epilogue frees the loss, so the sweep must not free what `loss`
+        // holds. It cannot tell by value: a branch in a callback gives the same
+        // value a new SSA name.
+        let mut epilogue_loss = state
+            .variables
+            .keys()
+            .copied()
+            .find(|sym| on_step && source_ad_loss_owned && self.resolve_sym(*sym) == "loss");
+        // A step's `let other = loss` took a reference of its own on the tape
+        // path, though its value is the loss's: the sweep frees it.
+        let loss_copies: Vec<nsl_ast::Symbol> = step_body
+            .stmts
+            .iter()
+            .filter_map(|stmt| {
+                use nsl_ast::{expr::ExprKind, pattern::PatternKind, stmt::StmtKind};
+                let StmtKind::VarDecl { pattern, value: Some(value), .. } = &stmt.kind else {
+                    return None;
+                };
+                let (PatternKind::Ident(name), ExprKind::Ident(source)) =
+                    (&pattern.kind, &value.kind)
+                else {
+                    return None;
+                };
+                (Some(*source) == epilogue_loss
+                    && *name != *source
+                    && !self.features.source_ad_enabled
+                    && state.ownership.lowering.is_none())
+                .then_some(*name)
+            })
+            .collect();
+        // Under --source-ad other names of the step hold the loss too, with no
+        // reference of their own, and any branch in a callback renames them.
+        // Only the step's names are looked up there: the sweep frees no other.
+        if callback_loops || (on_step && self.features.source_ad_enabled) {
             for sym in self.variables_in_name_order(state) {
+                if !callback_loops && vars_before_step.contains(&sym) {
+                    continue;
+                }
                 let val = builder.use_var(state.variables[&sym].0);
-                if wengert_freed_vals.contains(&val) || (source_ad_loss_owned && val == loss_val) {
+                if (wengert_freed_vals.contains(&val) || (source_ad_loss_owned && val == loss_val))
+                    && !loss_copies.contains(&sym)
+                {
                     freed_by_step.insert(sym);
                 }
             }
@@ -2788,6 +2829,7 @@ impl Compiler<'_> {
         for cb in &callbacks {
             let cb_name = self.resolve_sym(cb.name).to_string();
             if cb_name == "on_step" {
+                let mut owned_loss = None;
                 // Bind callback params: on_step(step, loss)
                 for param in &cb.params {
                     let pname = self.resolve_sym(param.name).to_string();
@@ -2815,9 +2857,45 @@ impl Compiler<'_> {
                         "loss" => {
                             // loss is already in state.variables, but rebind for callback scope
                             let var = builder.declare_var(cl_types::I64);
-                            builder.def_var(var, loss_val);
+                            // A body that binds the name again frees what it
+                            // held and may be handed a borrow, so the name then
+                            // takes a reference of its own, released below.
+                            let owns = state.ownership.lowering.is_none()
+                                && self.rebinds(&cb.body, param.name) == Rebinds::ByName;
+                            if owns {
+                                self.compile_call_by_name(
+                                    builder,
+                                    "nsl_tensor_retain",
+                                    &[loss_val],
+                                )?;
+                                // A value id of its own: `let l = loss` holds a
+                                // reference too, which the sweep has to free.
+                                let held = builder.ins().iadd_imm_s(loss_val, 0);
+                                builder.def_var(var, held);
+                                state.param_symbols.remove(&param.name);
+                                state.non_owning_symbols.remove(&param.name);
+                                let ty = state.variable_types.get(&param.name);
+                                if !ty.is_some_and(Type::is_tensor) {
+                                    state.variable_types.insert(
+                                        param.name,
+                                        Type::Tensor {
+                                            shape: Shape::unknown(),
+                                            dtype: DType::Unknown,
+                                            device: Device::Unknown,
+                                        },
+                                    );
+                                }
+                                let outer = state.owning_names.insert(param.name, true);
+                                owned_loss = Some((param.name, var, outer));
+                            } else {
+                                builder.def_var(var, loss_val);
+                                state.param_symbols.insert(param.name);
+                            }
                             state.variables.insert(param.name, (var, cl_types::I64));
-                            state.param_symbols.insert(param.name);
+                            // Under --source-ad the step bound no `loss`.
+                            if source_ad_loss_owned {
+                                epilogue_loss = Some(param.name);
+                            }
                             if source_ad_loss_owned && callback_loops {
                                 freed_by_step.insert(param.name);
                             }
@@ -2850,6 +2928,15 @@ impl Compiler<'_> {
                     self.compile_stmt(builder, state, stmt)?;
                 }
                 state.flags.conditional_depth -= 1;
+                if let Some((sym, var, outer)) = owned_loss {
+                    self.release_callback_loss(builder, state, sym, var, loss_val)?;
+                    match outer {
+                        Some(all) => state.owning_names.insert(sym, all),
+                        None => state.owning_names.remove(&sym),
+                    };
+                    // As where the name was not rebound.
+                    state.param_symbols.insert(sym);
+                }
                 self.emit_callback_residency_close(builder, ws_guard)?;
             }
         }
@@ -2923,7 +3010,11 @@ impl Compiler<'_> {
                 .collect();
             for (var, is_tensor) in step_tensor_vars {
                 let val = builder.use_var(var);
-                if !wengert_freed_vals.contains(&val) {
+                let is_loss = epilogue_loss.is_some_and(|sym| state.variables[&sym].0 == var);
+                let is_copy = loss_copies
+                    .iter()
+                    .any(|sym| state.variables.get(sym).is_some_and(|&(held, _)| held == var));
+                if !is_loss && (is_copy || !wengert_freed_vals.contains(&val)) {
                     if is_tensor {
                         let _ = self.compile_call_by_name(builder, "nsl_tensor_free", &[val]);
                     } else {
@@ -3066,6 +3157,108 @@ impl Compiler<'_> {
         // otherwise alias against leftover keys).
         self.clear_csha_per_function_caches();
 
+        Ok(())
+    }
+}
+
+/// How a block binds a name again: not at all, only by `let` and assignment
+/// of the bare name, or through some other pattern.
+#[derive(Clone, Copy, PartialEq)]
+enum Rebinds {
+    No,
+    ByName,
+    Otherwise,
+}
+
+impl Compiler<'_> {
+    fn rebinds(&self, block: &nsl_ast::stmt::Block, sym: nsl_ast::Symbol) -> Rebinds {
+        use nsl_ast::expr::ExprKind;
+        use nsl_ast::pattern::{Pattern, PatternKind};
+        use nsl_ast::stmt::{Stmt, StmtKind};
+        use nsl_ast::visitor::{walk_stmt, Visitor};
+
+        struct Finds<'c, 'a> {
+            compiler: &'c Compiler<'a>,
+            sym: nsl_ast::Symbol,
+            found: Rebinds,
+        }
+        impl Finds<'_, '_> {
+            fn by_name(&mut self) {
+                if self.found == Rebinds::No {
+                    self.found = Rebinds::ByName;
+                }
+            }
+        }
+        impl Visitor for Finds<'_, '_> {
+            fn visit_stmt(&mut self, stmt: &Stmt) {
+                match &stmt.kind {
+                    StmtKind::VarDecl { pattern, value, .. }
+                        if matches!(pattern.kind, PatternKind::Ident(s) if s == self.sym) =>
+                    {
+                        self.by_name();
+                        if let Some(value) = value {
+                            self.visit_expr(value);
+                        }
+                    }
+                    StmtKind::Assign { target, value, .. }
+                        if matches!(target.kind, ExprKind::Ident(s) if s == self.sym) =>
+                    {
+                        self.by_name();
+                        self.visit_expr(value);
+                    }
+                    _ => walk_stmt(self, stmt),
+                }
+            }
+            fn visit_pattern(&mut self, pattern: &Pattern) {
+                if self.compiler.pattern_binds_sym(pattern, self.sym) {
+                    self.found = Rebinds::Otherwise;
+                }
+            }
+        }
+        let mut finds = Finds { compiler: self, sym, found: Rebinds::No };
+        finds.visit_block(block);
+        finds.found
+    }
+
+    /// After an `on_step` body that bound `loss` again: release the reference
+    /// the name, first held in `var`, owns.
+    fn release_callback_loss(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        sym: nsl_ast::Symbol,
+        var: Variable,
+        loss_val: Value,
+    ) -> Result<(), CodegenError> {
+        if state.current_block.is_some_and(|block| is_block_filled(builder, block)) {
+            return Ok(());
+        }
+        let held = builder.use_var(var);
+        if state.variables.get(&sym).is_some_and(|&(now, _)| now == var) {
+            // Not where the name now holds a number or a borrow.
+            if state.variable_types.get(&sym).is_some_and(Type::is_tensor)
+                && !state.non_owning_symbols.contains(&sym)
+            {
+                self.compile_call_by_name(builder, "nsl_tensor_free", &[held])?;
+            }
+        } else {
+            // `let loss = loss.item()` gave the name another slot. This one
+            // still holds the loss unless something else was stored in it,
+            // which is then leaked.
+            let free_block = builder.create_block();
+            let join_block = builder.create_block();
+            let unchanged = builder.ins().icmp(IntCC::Equal, held, loss_val);
+            builder.ins().brif(unchanged, free_block, &[], join_block, &[]);
+            builder.switch_to_block(free_block);
+            builder.seal_block(free_block);
+            self.compile_call_by_name(builder, "nsl_tensor_free", &[loss_val])?;
+            builder.ins().jump(join_block, &[]);
+            builder.switch_to_block(join_block);
+            builder.seal_block(join_block);
+            state.current_block = Some(join_block);
+        }
+        let none = builder.ins().iconst(cl_types::I64, 0);
+        builder.def_var(var, none);
         Ok(())
     }
 }

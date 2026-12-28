@@ -2271,6 +2271,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- `on_step(step, loss)` no longer frees the loss twice. This could abort with
+  `invalid tensor handle`, or read freed memory without a message, when the
+  callback reassigned or redeclared `loss`, or used it beside an `if` or a
+  loop. Under `--source-ad` any callback with a `loss` parameter was affected.
+
 - A train block no longer crashes on a model that has an unset tensor or
   sub-model (`cache: Tensor = none`, `child: Child = none`, a field with no
   initializer): it aborted on `invalid tensor handle 0x0` or segfaulted. The
