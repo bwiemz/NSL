@@ -734,6 +734,11 @@ macro_rules! for_each_runtime_fn {
             [training] nsl_train_optim_params_free(i64, i64) -> () = tensor::nsl_train_optim_params_free;
             [training] nsl_train_param_slot(i64, i64) -> i64 = tensor::nsl_train_param_slot;
             [training] nsl_train_param_alias_guard(i64, i64) -> () = tensor::nsl_train_param_alias_guard;
+            // A field on the way to a parameter may be unset: the slot at
+            // (object, offset), or null for a null object; and the parameter
+            // at its place in the list, or a zero where there is none (ptr, name).
+            [training] nsl_field_or_null(i64, i64) -> i64 = tensor::nsl_field_or_null;
+            [training] nsl_train_param_or_placeholder(i64, i64) -> i64 = tensor::nsl_train_param_or_placeholder;
             // Checkpoint I/O (M14)
             [training] nsl_model_save(i64, i64, i64, i64) -> () = checkpoint::nsl_model_save;
             [training] nsl_model_load(i64, i64, i64) -> () = checkpoint::nsl_model_load;
@@ -1420,6 +1425,7 @@ mod tests {
         // operation rows, the three aliased-parameter rows, the two rows for
         // lists that hold their tensors, nsl_tape_begin, the two optimizer
         // parameter list rows and the `cast_like` and `half_to_f32` rows.
-        assert_eq!(RUNTIME_ABI.len(), 652);
+        // 654: the two rows for a train block over unset fields.
+        assert_eq!(RUNTIME_ABI.len(), 654);
     }
 }

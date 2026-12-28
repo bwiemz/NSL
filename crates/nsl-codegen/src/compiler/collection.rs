@@ -439,6 +439,7 @@ impl Compiler<'_> {
                             cl_type,
                             offset,
                             kind: field_kind_of_type(field_type),
+                            may_be_unset: matches!(field_type, Type::Optional(_)),
                         });
                         offset += size;
                     }
@@ -455,11 +456,16 @@ impl Compiler<'_> {
                         let kind = field_kind_of_annotation(&field.type_ann, &|s| {
                             self.resolve_sym(s).to_string()
                         });
+                        let may_be_unset = matches!(
+                            &field.type_ann.kind,
+                            TypeExprKind::Generic { name, .. } if self.resolve_sym(*name) == "Optional"
+                        );
                         fields.push(StructField {
                             name: field_name,
                             cl_type,
                             offset,
                             kind,
+                            may_be_unset,
                         });
                         offset += size;
                     }
@@ -511,6 +517,14 @@ impl Compiler<'_> {
                     } = member
                     {
                         let field_name = self.resolve_sym(*field_sym).to_string();
+                        let may_be_unset = init.as_ref().is_none_or(|init| {
+                            matches!(init.kind, nsl_ast::expr::ExprKind::NoneLiteral)
+                                || matches!(self.node_type(init.id), Type::Optional(_))
+                        }) || matches!(
+                            &type_ann.kind,
+                            nsl_ast::types::TypeExprKind::Generic { name, .. }
+                                if self.resolve_sym(*name) == "Optional"
+                        );
                         // B.2.1 Task 5.5: for Tensor fields with a shape-bearing
                         // init like `zeros([8, 8])`, record a structured
                         // `Tensor<[d0, d1], f32>` string (the two dims in
@@ -617,6 +631,7 @@ impl Compiler<'_> {
                                 cl_type: cl_types::I64,
                                 offset,
                                 kind: FieldKind::Nested,
+                                may_be_unset,
                             });
                             offset += (*size as usize) * 8;
 
@@ -651,6 +666,7 @@ impl Compiler<'_> {
                             cl_type,
                             offset,
                             kind,
+                            may_be_unset,
                         });
                         offset += size;
 

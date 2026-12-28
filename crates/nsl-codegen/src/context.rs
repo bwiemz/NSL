@@ -23,6 +23,8 @@ pub struct StructField {
     pub offset: usize,
     /// What the field holds, from its declared type.
     pub kind: FieldKind,
+    /// Whether the slot can be null: no initializer, `none`, or `Optional`.
+    pub may_be_unset: bool,
 }
 
 /// What a model (or struct) field holds, decided from its DECLARED type when

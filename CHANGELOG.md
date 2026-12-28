@@ -2271,6 +2271,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- A train block no longer crashes on a model that has an unset tensor or
+  sub-model (`cache: Tensor = none`, `child: Child = none`, a field with no
+  initializer): it aborted on `invalid tensor handle 0x0` or segfaulted. The
+  other parameters train, and a warning names each field that holds no tensor
+  when training starts. Such a field is not trained.
+
 - A `float` can be passed to an `f32` or `bf16` parameter. The build failed in
   the Cranelift verifier (`arg 0 has type f64, expected f32`).
 
