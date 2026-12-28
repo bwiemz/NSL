@@ -182,11 +182,26 @@ impl Compiler<'_> {
                 && rests.names.iter().all(|name| !state.variables.contains_key(name)))
     }
 
+    /// Whether what keeps the value of `expr` alive is not a field a store
+    /// could release: it is read from one, which the statement holds, or a
+    /// name with a reference of its own.
+    fn holds_itself(&self, state: &FuncState, expr: &Expr) -> bool {
+        let ExprKind::Ident(name) = crate::tuple_ownership::unparen(expr).kind else {
+            return true;
+        };
+        state.variables.contains_key(&name)
+            && !state.param_symbols.contains(&name)
+            && !state.non_owning_symbols.contains(&name)
+            && !state.borrowed_batch_symbols.contains(&name)
+    }
+
     /// An argument or element of a struct, model, list or dict being built,
     /// `val` being the value of `expr`. A computed tensor is moved in, so the
     /// statement's cleanup leaves it alone. A named one is retained when the
     /// container `outlives` the name; otherwise it is only borrowed, and a
-    /// reference taken here would never be released.
+    /// reference taken here would never be released. A borrowed one that a
+    /// field releases is marked as lent (see `nsl_tensor_lend_uncounted`):
+    /// the container may yet reach somewhere the analysis does not follow.
     pub(crate) fn store_in_new_container(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -196,16 +211,25 @@ impl Compiler<'_> {
         outlives: bool,
     ) {
         use crate::ownership_expr::Ownership;
-        if !self.node_type(expr.id).is_tensor() || builder.func.dfg.value_type(val) != cl_types::I64 {
+        let ty = self.node_type(expr.id);
+        let tensor = ty.is_tensor();
+        let optional = matches!(ty, Type::Optional(inner) if inner.is_tensor());
+        if !(tensor || optional) || builder.func.dfg.value_type(val) != cl_types::I64 {
             return;
         }
-        if outlives
-            || matches!(self.get_ownership(state, val), Ownership::Owned)
-            || self.expr_call_returns_owning_ref(expr)
-            || state.cleanup.tensor_temporaries.contains(&val)
-            || state.cleanup.match_aliases.contains(&val)
+        if tensor
+            && (outlives
+                || matches!(self.get_ownership(state, val), Ownership::Owned)
+                || self.expr_call_returns_owning_ref(expr)
+                || state.cleanup.tensor_temporaries.contains(&val)
+                || state.cleanup.match_aliases.contains(&val))
         {
             self.hand_to_container(builder, state, expr, val);
+        } else if !(state.flags.in_dtype_method
+            || self.stored_refs.only_read(expr.id) && self.holds_itself(state, expr))
+        {
+            // In a dtype method a value typed as a tensor may be one element.
+            let _ = self.compile_call_by_name(builder, "nsl_tensor_lend_uncounted", &[val]);
         }
     }
 

@@ -3897,6 +3897,7 @@ mod tests {
             data_owner: 0,
             slab_managed: 0,
             traced: 0,
+            field_flags: Default::default(),
             tape_id: 0,
         };
 
@@ -3934,6 +3935,7 @@ mod tests {
             data_owner: 0,
             slab_managed: 0,
             traced: 0,
+            field_flags: Default::default(),
             tape_id: 0,
         }
     }
@@ -4105,6 +4107,7 @@ mod tests {
             data_owner: 0,
             slab_managed: 0,
             traced: 0,
+            field_flags: Default::default(),
             tape_id: 0,
         }
     }

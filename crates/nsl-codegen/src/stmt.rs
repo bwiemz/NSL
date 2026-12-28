@@ -370,6 +370,10 @@ impl Compiler<'_> {
                             took_reference = true;
                         }
 
+                        // See `releasing.rs`.
+                        took_reference |=
+                            value.as_ref().is_some_and(|v| self.hands_its_own_reference(v));
+
                         // The checker recorded the declared type; `let x: float = 3`
                         // holds a float, whatever the type of its initializer.
                         let declared = match (self.node_type(pattern.id), value) {
@@ -397,7 +401,11 @@ impl Compiler<'_> {
                             // Not for `let x = x` on a value that got no
                             // reference above: that would free the new one.
                             if took_reference || builder.use_var(var) != init_val {
-                                self.eltls_clear_old_slot(builder, state, sym);
+                                let incoming = value
+                                    .as_ref()
+                                    .filter(|e| !took_reference && self.may_hand_back_unknown(e))
+                                    .map(|_| init_val);
+                                self.eltls_clear_old_slot_unless(builder, state, sym, incoming);
                             }
                             // Dict twin of the slot clear: scan-admitted
                             // loop-body dict locals free the previous
@@ -554,16 +562,14 @@ impl Compiler<'_> {
                             }
                         }
                     }
-                    // A parameter with no declared type is lent like any
-                    // other, and under `-> Tensor` the caller takes what comes
-                    // back for its own.
+                    // Under `-> Tensor` the caller takes what comes back for
+                    // its own, whatever the checker knows of it here.
                     if state.returns_tensor
                         && val_is_ptr
                         && ret_ty.is_indeterminate()
                         && !state.flags.in_dtype_method
-                        && self.stored_refs.returns_param(e.id)
                     {
-                        self.compile_call_by_name(builder, "nsl_tensor_retain", &[val])?;
+                        self.retain_lent_return(builder, state, e, val)?;
                     }
                     // The caller gets a reference with the tuple, also where
                     // the value returned is not tuple-typed.
@@ -1229,6 +1235,20 @@ impl Compiler<'_> {
         state: &mut FuncState,
         sym: nsl_ast::Symbol,
     ) {
+        self.eltls_clear_old_slot_unless(builder, state, sym, None);
+    }
+
+    /// [`Compiler::eltls_clear_old_slot`], releasing nothing where the slot
+    /// already holds `incoming`: a call that may hand back an argument of
+    /// unknown type can return the very tensor the name has, with no second
+    /// reference for it, as in `z = g(z)` with `g = |v| v`.
+    pub(crate) fn eltls_clear_old_slot_unless(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        sym: nsl_ast::Symbol,
+        incoming: Option<cranelift_codegen::ir::Value>,
+    ) {
         // Dtype method bodies run on scalar-valued slots — do NOT emit
         // tensor frees on them, even if the slot type says indeterminate.
         if state.flags.in_dtype_method {
@@ -1280,7 +1300,15 @@ impl Compiler<'_> {
         // the first iteration, and is a safer default for reassignment
         // paths generally (a stale non-tensor would otherwise crash).
         let old_val = builder.use_var(var);
-        let _ = self.compile_call_by_name(builder, "nsl_tensor_free_if_valid", &[old_val]);
+        let released = match incoming {
+            Some(new) if builder.func.dfg.value_type(new) == cl_types::I64 => {
+                let same = builder.ins().icmp(IntCC::Equal, old_val, new);
+                let zero = builder.ins().iconst(cl_types::I64, 0);
+                builder.ins().select(same, zero, old_val)
+            }
+            _ => old_val,
+        };
+        let _ = self.compile_call_by_name(builder, "nsl_tensor_free_if_valid", &[released]);
         // Purge tracking queues so the statement/function cleanup paths don't
         // try to free this value again.
         state.cleanup.expr_ownership.remove(&old_val);

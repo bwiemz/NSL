@@ -317,6 +317,9 @@ fn run_build_multi(
         let all_modules: Vec<&nsl_ast::Module> =
             graph.dep_order.iter().map(|p| &graph.modules[p].ast).collect();
         crate::pipeline::bind_weights_file(&mut bound, &all_modules, &interner, entry);
+        // A module reads fields that another one stores into.
+        bound.imported_model.stored_fields =
+            nsl_codegen::stored_field_names(&all_modules, &interner);
         bound
     };
     let options = &bound_options;
@@ -325,7 +328,8 @@ fn run_build_multi(
     // model layouts are collected with: the entry's `@adapter` decorators go
     // with them (see `options_for_imported_module`).
     let entry_data = &graph.modules[&graph.entry];
-    let imported_options = crate::pipeline::options_for_imported_module(options, entry_data);
+    let mut imported_options = crate::pipeline::options_for_imported_module(options, entry_data);
+    imported_options.imported_model.functions.stored_fields = graph.stored_fields(&interner);
     let layout_options = crate::pipeline::options_for_imported_module(
         &nsl_codegen::CompileOptions::default(),
         entry_data,
