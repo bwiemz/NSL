@@ -72,6 +72,8 @@ pub struct StoredRefs {
     outlives: HashSet<NodeId>,
     /// Field names a statement of the program assigns to.
     reassigned_fields: HashSet<String>,
+    /// Whether the program has a `train` or `distill` block.
+    trains: bool,
     /// Binding patterns whose name may release its tensor when bound again.
     releases: HashSet<NodeId>,
     /// By the node of a returned value.
@@ -137,6 +139,11 @@ impl StoredRefs {
         self.reassigned_fields.contains(field)
     }
 
+    /// Whether the program has a `train` or `distill` block anywhere.
+    pub fn trains(&self) -> bool {
+        self.trains
+    }
+
     /// Whether the name `pattern` binds holds a reference to every tensor it
     /// is ever bound to in its body, so that binding it again may release the
     /// one before.
@@ -200,6 +207,9 @@ impl StoredRefs {
             stores.visit_block(&def.body);
         }
         refs.reassigned_fields.extend(stores.0.iter().map(|&field| resolve(field)));
+        for body in &bodies {
+            refs.trains |= body.facts.trains;
+        }
         for body in &bodies {
             let Some(key) = &body.key else { continue };
             let Some(def) = local.get(key).or_else(|| imported.get(key)) else {
@@ -464,6 +474,8 @@ struct Facts {
     returned: Vec<Expr>,
     /// Assigned to a name, field or element that already exists.
     stored: Vec<Expr>,
+    /// A `train` or `distill` block is among the statements.
+    trains: bool,
     /// Passed to `append`, `push` or `insert`.
     appended: Vec<Expr>,
     /// A model's field initializers.
@@ -795,7 +807,11 @@ impl Visitor for Collect<'_> {
             }
             // A training step and its callbacks run once a batch: a loop
             // like any other.
-            StmtKind::While { .. } | StmtKind::TrainBlock(_) | StmtKind::DistillBlock(_) => {
+            StmtKind::While { .. } => {
+                self.facts.loops.push((stmt.span.start.0, stmt.span.end.0));
+            }
+            StmtKind::TrainBlock(_) | StmtKind::DistillBlock(_) => {
+                self.facts.trains = true;
                 self.facts.loops.push((stmt.span.start.0, stmt.span.end.0));
             }
             StmtKind::Match { arms, .. } => {
