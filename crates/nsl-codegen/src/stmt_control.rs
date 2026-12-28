@@ -591,6 +591,9 @@ impl Compiler<'_> {
         let mut predecl_syms = self.eltls_predeclare_loop_lets_checked(builder, state, body);
         if let Some(name) = row {
             if self.sym_bindings_all_owning_in_block(body, name) {
+                if !state.variables.contains_key(&name) {
+                    state.loop_only_names.insert(name);
+                }
                 predecl_syms.extend(self.eltls_predeclare_loop_lets(builder, state, &[name]));
             } else if !state.variables.contains_key(&name) {
                 self.predeclare_pattern(builder, state, pattern);

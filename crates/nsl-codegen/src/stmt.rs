@@ -279,6 +279,9 @@ impl Compiler<'_> {
 
         match &stmt.kind {
             StmtKind::VarDecl { pattern, value, .. } => {
+                let mut declared_names = std::collections::HashSet::new();
+                self.collect_pattern_bound_symbols(pattern, &mut declared_names);
+                state.loop_only_names.retain(|name| !declared_names.contains(name));
                 match &pattern.kind {
                     PatternKind::Ident(sym) => {
                         let sym = *sym;

@@ -342,8 +342,9 @@ impl Compiler<'_> {
 
     /// Bring the names a loop pattern binds into scope before the loop: the
     /// pre-loop passes ask which names already exist. A new name is zero. One
-    /// that already had a value gets a variable that starts with it, so a
-    /// loop that binds nothing leaves it as it was, and is returned.
+    /// the program can already read gets a variable that starts with its
+    /// value, so a loop that binds nothing leaves it as it was, and is
+    /// returned.
     pub(crate) fn predeclare_pattern(
         &self,
         builder: &mut FunctionBuilder,
@@ -359,7 +360,9 @@ impl Compiler<'_> {
         builder.def_var(placeholder, zero);
         let mut carried = Vec::new();
         for name in names {
-            let Some(&(before, ty)) = state.variables.get(&name) else {
+            let before = state.variables.get(&name).copied();
+            let Some((before, ty)) = before.filter(|_| !state.loop_only_names.contains(&name)) else {
+                state.loop_only_names.insert(name);
                 state.variables.insert(name, (placeholder, cl_types::I64));
                 continue;
             };

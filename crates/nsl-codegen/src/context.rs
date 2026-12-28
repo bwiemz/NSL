@@ -285,6 +285,9 @@ pub struct FuncState {
     /// What they hold may belong to what it came from, so `return |x| ...`
     /// does not release them.
     pub pattern_bound_symbols: HashSet<Symbol>,
+    /// Names that so far only a loop has bound. The program cannot read such
+    /// a name after its loop, so a later loop has no value to keep for it.
+    pub(crate) loop_only_names: HashSet<Symbol>,
     pub dataloader_symbols: HashSet<Symbol>,
     pub borrowed_batch_symbols: HashSet<Symbol>,
     pub loop_stack: Vec<LoopContext>,
@@ -380,6 +383,7 @@ impl FuncState {
             returns_tensor: false,
             tuples: Default::default(),
             pattern_bound_symbols: HashSet::new(),
+            loop_only_names: HashSet::new(),
             dataloader_symbols: HashSet::new(),
             borrowed_batch_symbols: HashSet::new(),
             loop_stack: Vec::new(),

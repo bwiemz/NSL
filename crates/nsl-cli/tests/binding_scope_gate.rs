@@ -509,11 +509,20 @@ let c = 3
 while let c = c - 1:
     print(c)
 print(c)
+for q in range(3):
+    let y = q
+let q = 42
+for q in range(0):
+    print(q)
+print(q)
 "#,
     );
     assert_eq!(
         out,
-        [FOURS, "100", "hi", "[1, 2]", "2.5", "1", TWOS, "5", FOURS, TWOS, "2", "3", "2", "1", "1"]
+        [
+            FOURS, "100", "hi", "[1, 2]", "2.5", "1", TWOS, "5", FOURS, TWOS, "2", "3", "2", "1",
+            "1", "42",
+        ]
     );
 }
 
