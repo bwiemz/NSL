@@ -1,0 +1,208 @@
+//! A call through a function value releases its temporaries when the
+//! statement ends, so whatever the callee keeps of them it must hold a
+//! reference to itself: lambdas, nested functions, and named functions used
+//! as values.
+
+use std::process::Command;
+
+/// The lines `source` prints, after a `churn()` it can call to reuse freed
+/// memory.
+fn assert_prints(source: &str, tag: &str, expected: &[&str]) {
+    assert_prints_with(&[], source, tag, expected);
+}
+
+/// [`assert_prints`] for a program that imports `modules`.
+fn assert_prints_with(modules: &[(&str, &str)], source: &str, tag: &str, expected: &[&str]) {
+    let source = format!(
+        "fn churn() -> float:\n    let acc = 0.0\n    for i in range(20):\n        let z = ones([2]) * 36.0\n        acc = acc + z.sum().item()\n    return acc\n\n{source}"
+    );
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("main.nsl"), source).unwrap();
+    for (name, module) in modules {
+        std::fs::write(dir.path().join(name), module).unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_nsl"))
+        .args(["run", "--deterministic", "main.nsl"])
+        .current_dir(dir.path())
+        .env("NSL_STDLIB_PATH", root.join("stdlib"))
+        .env("MALLOC_PERTURB_", "165")
+        .output()
+        .expect("spawn nsl run");
+    assert!(
+        out.status.success(),
+        "[{tag}] run failed ({:?}):\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().filter(|l| *l != "1440").collect();
+    assert_eq!(lines, expected, "[{tag}]");
+}
+
+const THREE: &str = "tensor([3.0, 3.0])";
+
+/// The value `ys`, made by `make` from a temporary, read after the temporary's
+/// memory is reused.
+fn holds(make: &str, read: &str, tag: &str) {
+    let source = format!(
+        "fn run():\n{make}    print(churn())\n    print({read})\n\nrun()\n"
+    );
+    assert_prints(&source, tag, &[THREE]);
+}
+
+#[test]
+fn a_lambda_holds_what_it_puts_in_a_container() {
+    let call = "    let y = f(ones([2]) * 3.0)\n";
+    for (lambda, read) in [
+        ("|x: Tensor| [x]", "y[0]"),
+        ("|x: Tensor| {\"k\": x}", "y[\"k\"]"),
+        ("|x: Tensor| [x * 1.0, x]", "y[1]"),
+    ] {
+        holds(&format!("    let f = {lambda}\n{call}"), read, lambda);
+    }
+    holds(
+        "    let f = |x: Tensor| [x]\n    let g = |x: Tensor| f(x)\n    let y = g(ones([2]) * 3.0)\n",
+        "y[0]",
+        "a lambda calling another",
+    );
+}
+
+#[test]
+fn a_struct_built_by_a_lambda_holds_its_field() {
+    let source = "struct B:\n    t: Tensor\n\nfn run():\n    let f = |x: Tensor| B(x)\n    let y = f(ones([2]) * 3.0)\n    print(churn())\n    print(y.t)\n\nrun()\n";
+    assert_prints(source, "struct", &[THREE]);
+}
+
+#[test]
+fn a_function_held_in_a_field_holds_what_it_returns() {
+    let source = "struct H:\n    step: (Tensor) -> List<Tensor>\n\nfn go(h: H, p: Tensor) -> List<Tensor>:\n    return h.step(p)\n\nfn run():\n    let h = H(|x: Tensor| [x])\n    let y = go(h, ones([2]) * 3.0)\n    print(churn())\n    print(y[0])\n\nrun()\n";
+    assert_prints(source, "field", &[THREE]);
+}
+
+#[test]
+fn a_nested_function_holds_what_it_returns() {
+    let nested = "    fn wrap(x: Tensor) -> List<Tensor>:\n        return [x]\n";
+    holds(
+        &format!("{nested}    let y = wrap(ones([2]) * 3.0)\n"),
+        "y[0]",
+        "direct",
+    );
+    holds(
+        &format!("{nested}    let f = wrap\n    let y = f(ones([2]) * 3.0)\n"),
+        "y[0]",
+        "as a value",
+    );
+}
+
+#[test]
+fn a_named_function_used_as_a_value_holds_what_it_returns() {
+    let source = "fn wrap(x: Tensor) -> List<Tensor>:\n    return [x]\n\nfn pair(x: Tensor, c: int) -> List<Tensor>:\n    match c:\n        case 0:\n            return [x]\n        case _:\n            return [x, x]\n\nfn go(f: (Tensor) -> List<Tensor>, p: Tensor) -> List<Tensor>:\n    return f(p)\n\nfn run():\n    let f = wrap\n    let a = f(ones([2]) * 3.0)\n    let g = pair\n    let b = g(ones([2]) * 3.0, 1)\n    let c = go(wrap, ones([2]) * 3.0)\n    print(churn())\n    print(a[0])\n    print(b[1])\n    print(c[0])\n\nrun()\n";
+    assert_prints(source, "named", &[THREE, THREE, THREE]);
+}
+
+#[test]
+fn a_method_of_the_same_name_does_not_stand_in_for_a_field() {
+    // `h.step` is the field's function, which keeps `p`, not `Other.step`,
+    // which does not.
+    let source = "struct H:\n    step: (Tensor) -> List<Tensor>\n\nmodel Other:\n    w: Tensor = ones([2])\n    fn step(self, x: Tensor) -> int:\n        return 1\n\nfn go(h: H, p: Tensor) -> List<Tensor>:\n    return h.step(p)\n\nfn run():\n    let h = H(|x: Tensor| [x])\n    let y = go(h, ones([2]) * 3.0)\n    print(churn())\n    print(y[0])\n\nrun()\n";
+    assert_prints(source, "same name", &[THREE]);
+}
+
+#[test]
+fn what_a_lambda_passes_to_a_keeper_or_comprehends_is_held() {
+    let call = "    let y = f(ones([2]) * 3.0)\n";
+    holds(
+        &format!("    let f = |x: Tensor| [x for i in range(2)]\n{call}"),
+        "y[1]",
+        "comprehension",
+    );
+    holds(
+        &format!("    let f = |x: Tensor| [x if true else x * 2.0]\n{call}"),
+        "y[0]",
+        "inline if",
+    );
+    let source = "fn wrap(x: Tensor) -> List<Tensor>:\n    return [x]\n\nfn run():\n    let f = |x: Tensor| wrap(x)\n    let y = f(ones([2]) * 3.0)\n    print(churn())\n    print(y[0])\n\nrun()\n";
+    assert_prints(source, "keeper", &[THREE]);
+}
+
+#[test]
+fn an_untyped_lambda_holds_what_it_puts_in_a_container() {
+    // Nothing in the lambda says `x` is a tensor.
+    let source = "fn show(t: Tensor):\n    print(t)\n\nfn run():\n    let f = |x| [x]\n    let y = f(ones([2]) * 3.0)\n    print(churn())\n    show(y[0])\n\nrun()\n";
+    assert_prints(source, "untyped", &[THREE]);
+}
+
+#[test]
+fn an_imported_function_used_as_a_value_holds_what_it_returns() {
+    let source = "from helpers import wrap\n\nfn run():\n    let f = wrap\n    let y = f(ones([2]) * 3.0)\n    print(churn())\n    print(y[0])\n\nrun()\n";
+    assert_prints_with(
+        &[("helpers.nsl", "fn wrap(x: Tensor) -> List<Tensor>:\n    return [x]\n")],
+        source,
+        "imported",
+        &[THREE],
+    );
+}
+
+#[test]
+fn a_nested_function_that_calls_itself_holds_what_it_returns() {
+    let source = "fn rec(x: Tensor, n: int) -> List<Tensor>:\n    fn go(y: Tensor, k: int) -> List<Tensor>:\n        if k == 0:\n            return [y]\n        return go(y * 2.0, k - 1)\n    return go(x, n)\n\nfn run():\n    let y = rec(ones([2]), 3)\n    print(churn())\n    print(y[0])\n\nrun()\n";
+    assert_prints(source, "recursion", &["tensor([8.0, 8.0])"]);
+}
+
+#[test]
+fn a_captured_tensor_in_a_kept_result_outlives_the_closure() {
+    let source = "fn run():\n    let out: List<List<Tensor>> = []\n    for i in range(2):\n        let w = ones([2]) * 3.0\n        let f = |k: int| [w]\n        out.append(f(0))\n    for i in range(2):\n        let t = ones([2]) * 3.0\n        out.append(map(|k: int| [t], [1])[0])\n    print(churn())\n    for l in out:\n        print(l[0])\n\nrun()\n";
+    assert_prints(source, "captured", &[THREE, THREE, THREE, THREE]);
+}
+
+#[test]
+fn map_holds_the_elements_its_function_keeps() {
+    let source = "fn wrap(x: Tensor) -> List<Tensor>:\n    return [x]\n\nfn lists() -> List<List<Tensor>>:\n    let xs = [ones([2]) * 3.0]\n    return map(wrap, xs)\n\nfn run():\n    let a = lists()\n    let b = map(|x: Tensor| [x], [ones([2]) * 3.0])\n    print(churn())\n    print(a[0][0])\n    print(b[0][0])\n\nrun()\n";
+    assert_prints(source, "map", &[THREE, THREE]);
+}
+
+/// What a result only holds while its argument's name lives needs no
+/// reference, so a loop keeps one batch at a time, as with a direct call.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_call_through_a_value_keeps_no_more_than_a_direct_call() {
+    // 4 MB a batch: 200 of them do not fit in the limit unless each is freed.
+    let source = "fn wrap(x: Tensor) -> List<Tensor>:\n    return [x]\n\nfn run():\n    let f = wrap\n    let g = |x: Tensor| [x]\n    let h = |x| {\"x\": x}\n    fn nested(x: Tensor) -> List<Tensor>:\n        return [x]\n    let acc = 0.0\n    for i in range(200):\n        let batch = ones([1000000])\n        let a = f(batch)\n        let b = g(batch)\n        let c = h(batch)\n        let d = nested(batch)\n        let e = map(wrap, [batch])\n        acc = acc + a[0].sum().item() + b[0].sum().item() + d[0].sum().item()\n    print(\"done\")\n\nrun()\n";
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("main.nsl"), source).unwrap();
+    let built = Command::new(env!("CARGO_BIN_EXE_nsl"))
+        .args(["build", "main.nsl", "-o", "prog"])
+        .current_dir(dir.path())
+        .env("NSL_STDLIB_PATH", root.join("stdlib"))
+        .output()
+        .expect("spawn nsl build");
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg("ulimit -v 200000; exec ./prog")
+        .current_dir(dir.path())
+        .env("MALLOC_ARENA_MAX", "1")
+        .env("NSL_CPU_THREADS", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && out.stdout.ends_with(b"done\n"),
+        "{:?}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn an_untyped_inline_if_takes_its_reference_in_the_lambda() {
+    let source = "fn show(t: Tensor):\n    print(t)\n\nfn run():\n    let f = |x| [x if true else x]\n    let y = f(ones([2]) * 3.0)\n    print(churn())\n    show(y[0])\n\nrun()\n";
+    assert_prints(source, "untyped if", &[THREE]);
+}
+
+#[test]
+fn a_field_function_is_not_taken_for_a_method_of_its_name() {
+    let source = "struct H:\n    step: (Tensor) -> Dict<str, Tensor>\n\nmodel Other:\n    w: Tensor = ones([2])\n    fn step(self, x: Tensor) -> int:\n        return 1\n\nfn go(h: H, p: Tensor) -> Dict<str, Tensor>:\n    return h.step(p)\n\nfn run():\n    let h = H(|x: Tensor| {\"k\": x})\n    let y = go(h, ones([2]) * 3.0)\n    print(churn())\n    print(y[\"k\"])\n\nrun()\n";
+    assert_prints(source, "field dict", &[THREE]);
+}

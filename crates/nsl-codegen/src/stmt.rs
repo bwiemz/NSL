@@ -757,6 +757,9 @@ impl Compiler<'_> {
                     .functions
                     .insert(base_name.clone(), (func_id, sig.clone()));
 
+                let kept = self.stored_refs.value_mask(stmt.id);
+                self.registry.nested_masks.insert(func_id, kept);
+
                 // Compile the nested function body. While it compiles, the
                 // name is this function, not a top-level one that returns
                 // only new closures.

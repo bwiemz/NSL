@@ -123,6 +123,12 @@ impl Compiler<'_> {
         modules.declared.extend(self.registry.functions.keys().cloned());
         modules.declared.extend(self.types.struct_layouts.keys().cloned());
         modules.declared.extend(imported.declared_names.iter().cloned());
+        modules.fields.extend(
+            self.types
+                .struct_layouts
+                .values()
+                .flat_map(|layout| layout.fields.iter().map(|field| field.name.clone())),
+        );
         for (module, fns) in &imported.by_module {
             let declares = modules.declares.entry(module.clone()).or_default();
             for (name, def) in fns {
@@ -163,7 +169,22 @@ impl Compiler<'_> {
         let resolve = |sym: nsl_ast::Symbol| {
             interner.resolve(sym.0).unwrap_or("<unknown>").to_string()
         };
-        self.escape = crate::escape::EscapeAnalysis::analyze_in_modules(&defs, &modules, &resolve);
+        let receiver = |object: &nsl_ast::expr::Expr| {
+            use crate::escape::Receiver;
+            use nsl_semantic::types::Type;
+            let mut ty = self.node_type(object.id).strip_borrow();
+            while let Type::Optional(inner) = ty {
+                ty = inner.strip_borrow();
+            }
+            match ty {
+                Type::Model { name, .. } => Receiver::Model(resolve(*name)),
+                Type::Struct { .. } => Receiver::Struct,
+                Type::Unknown | Type::Error => Receiver::Unknown,
+                _ => Receiver::Other,
+            }
+        };
+        self.escape =
+            crate::escape::EscapeAnalysis::analyze_typed(&defs, &modules, &receiver, &resolve);
         // After it: what a loop body keeps of the loop's names asks it.
         let nested = nested_function_names(stmts);
         self.registry.nested_fns = nested

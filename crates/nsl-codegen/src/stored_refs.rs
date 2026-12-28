@@ -76,6 +76,14 @@ pub struct StoredRefs {
     /// every argument.
     constructors: HashSet<String>,
     outlives: HashSet<NodeId>,
+    /// See [`Self::borrowed_element`].
+    borrowed_elements: HashSet<NodeId>,
+    /// See [`Self::value_mask`], by the lambda or the nested `fn` statement.
+    value_masks: HashMap<NodeId, u16>,
+    /// Arguments that what a call returns may hold once the call is over.
+    escaping_args: HashSet<NodeId>,
+    /// Calls, by callee, whose result may outlast the statement.
+    escaping_calls: HashSet<NodeId>,
     /// Elements that take a reference because a loop's names borrow them
     /// beyond the loop. Apart from `outlives`: a mark does not show that a
     /// reference is taken (a call to a function value takes none), so it must
@@ -150,6 +158,32 @@ impl StoredRefs {
             Some(info) => info.kept.get(arg + info.offset).copied().unwrap_or(false),
             None => self.constructors.contains(callee),
         }
+    }
+
+    /// The mask of the parameters that the result of the lambda or nested
+    /// function `id` holds without a reference of its own. A call through the
+    /// value takes it one: see [`mask_bit`].
+    pub fn value_mask(&self, id: NodeId) -> u16 {
+        self.value_masks.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Whether, where `arg` is given to a function value, the call's result
+    /// may still hold it when the call is over: it is stored, returned, or
+    /// outlives a rebinding of the name `arg` reads.
+    pub fn escaping_arg(&self, arg: NodeId) -> bool {
+        self.escaping_args.contains(&arg)
+    }
+
+    /// Whether what the call of `callee` returns may outlast the statement:
+    /// it is stored, returned, or outlives a rebinding.
+    pub fn escaping_call(&self, callee: NodeId) -> bool {
+        self.escaping_calls.contains(&callee)
+    }
+
+    /// Whether the expression is what a lambda or nested function was lent
+    /// and puts where nothing else takes a reference for it.
+    pub fn borrowed_element(&self, element: NodeId) -> bool {
+        self.borrowed_elements.contains(&element)
     }
 
     /// Whether the element expression is to take a reference where it is
@@ -268,6 +302,7 @@ impl StoredRefs {
             is_model: types.is_model,
         };
         refs.only_read = only_read(stmts, calls, &refs.constructors);
+        let unannounced = unannounced(stmts, resolve, types.is_tensor);
         for body in &bodies {
             refs.trains |= body.facts.trains;
         }
@@ -334,6 +369,7 @@ impl StoredRefs {
                     refs: &refs,
                     facts: &body.facts,
                     resolve,
+                    values_keep: None,
                 };
                 let mut returned = Marks::default();
                 for expr in &body.facts.returned {
@@ -342,26 +378,7 @@ impl StoredRefs {
                 for expr in &body.facts.fields {
                     walk.hold(expr, &mut returned);
                 }
-                let mut kept = Marks::default();
-                for expr in &body.facts.stored {
-                    walk.value(expr, &mut kept);
-                }
-                for expr in &body.facts.appended {
-                    walk.hold(expr, &mut kept);
-                }
-                // A container handed to a function that stores it is kept.
-                for (callee, args) in &body.facts.calls {
-                    for key in walk.callee_keys(callee) {
-                        let Some(info) = refs.callees.get(&key) else {
-                            continue;
-                        };
-                        for (i, arg) in args.iter().enumerate() {
-                            if info.stored.get(i + info.offset).copied().unwrap_or(false) {
-                                walk.value(arg, &mut kept);
-                            }
-                        }
-                    }
-                }
+                let mut kept = walk.kept();
                 // What is stored, before the names rebinding adds: a name
                 // only read after a rebind is not one the body gives away.
                 let stored: HashSet<Symbol> = kept.held.union(&kept.seen).copied().collect();
@@ -379,6 +396,42 @@ impl StoredRefs {
                     found.push((key.clone(), kept_params, stored_params));
                 }
             }
+            // What a nested function or a lambda stores takes its reference
+            // there, as in any body. What it returns is for the call through
+            // the value to hold, by its mask; only what a lambda captured and
+            // returns has no caller that could.
+            let mut borrowed = HashSet::new();
+            let mut value_masks = HashMap::new();
+            for body in &unannounced {
+                let walk = Walk {
+                    refs: &refs,
+                    facts: &body.facts,
+                    resolve,
+                    values_keep: None,
+                };
+                let mut kept = walk.kept();
+                walk.rebound(&mut kept);
+                let mut returned = Marks::default();
+                for expr in &body.facts.returned {
+                    walk.value(expr, &mut returned);
+                }
+                borrowed.extend(kept.elements.intersection(&body.lent).copied());
+                borrowed.extend(returned.elements.intersection(&body.choices).copied());
+                borrowed.extend(body.assigned.iter().copied());
+                outlives.extend(kept.elements);
+                outlives.extend(walk.fields_in_named_containers());
+                outlives.extend(returned.fields.iter().copied());
+                let mut mask = body
+                    .params
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| returned.held.contains(p) || body.unshared.contains(p))
+                    .fold(0, |mask, (i, _)| mask | mask_bit(i));
+                if !returned.elements.is_disjoint(&body.captured) {
+                    mask |= CAPTURES_HELD;
+                }
+                value_masks.insert(body.id, mask);
+            }
             for (key, kept, stored) in found {
                 let Some(callee) = refs.callees.get_mut(&key) else {
                     continue;
@@ -391,7 +444,38 @@ impl StoredRefs {
                 }
             }
             if !changed {
+                outlives.extend(borrowed.iter().copied());
                 refs.outlives = outlives;
+                refs.value_masks = value_masks;
+                let mut escaping = HashSet::new();
+                let mut escaping_calls = HashSet::new();
+                let local_bodies = bodies.iter().filter(|body| body.local).map(|body| &body.facts);
+                for facts in local_bodies.chain(unannounced.iter().map(|body| &body.facts)) {
+                    let walk = Walk {
+                        refs: &refs,
+                        facts,
+                        resolve,
+                        values_keep: Some(types.is_model),
+                    };
+                    let mut marks = walk.kept();
+                    for expr in &facts.returned {
+                        walk.value(expr, &mut marks);
+                    }
+                    walk.rebound(&mut marks);
+                    escaping.extend(marks.elements);
+                    escaping_calls.extend(marks.calls);
+                }
+                // What a lambda was lent and hands on to a function value
+                // that may hand it straight back.
+                for body in &unannounced {
+                    for (_, args) in &body.facts.calls {
+                        let lent = args.iter().filter(|arg| body.lent.contains(&arg.id));
+                        borrowed.extend(lent.filter(|arg| escaping.contains(&arg.id)).map(|arg| arg.id));
+                    }
+                }
+                refs.escaping_args = escaping;
+                refs.escaping_calls = escaping_calls;
+                refs.borrowed_elements = borrowed;
                 for body in bodies.iter().filter(|body| body.local) {
                     refs.lend_to_loops(&body.facts, resolve, &types);
                     let exposed = refs.exposed(&body.facts, resolve);
@@ -421,6 +505,7 @@ impl StoredRefs {
             refs: self,
             facts,
             resolve,
+            values_keep: None,
         };
         // Literals handed straight to a builtin that is done with them.
         let mut consumed = HashSet::new();
@@ -980,6 +1065,213 @@ impl<'a> Callees<'a> {
                 .iter()
                 .all(|(name, def, param)| self.takes_elements_only(name, def, *param, &mut seen))
     }
+}
+
+/// The bit of parameter `i` in a function value's mask. The bit of the
+/// fifteenth parameter stands for every later one too.
+pub(crate) fn mask_bit(i: usize) -> u16 {
+    1 << i.min(14)
+}
+
+/// The mask bit of a lambda whose result holds something it captured: a
+/// caller that keeps the result keeps the closure, which holds it.
+pub(crate) const CAPTURES_HELD: u16 = 1 << 15;
+
+/// A lambda, or a function declared inside another body: it is only ever
+/// called through its value, so no caller knows what it keeps.
+struct Unannounced {
+    /// The lambda expression or the `fn` statement.
+    id: NodeId,
+    params: Vec<Symbol>,
+    facts: Facts,
+    /// Expressions that read a parameter or a capture.
+    lent: HashSet<NodeId>,
+    /// Those of `lent` that read a capture.
+    captured: HashSet<NodeId>,
+    /// Those of `lent` assigned to a name, a field or an element.
+    assigned: HashSet<NodeId>,
+    /// Those of `lent` that are an `if` of unknown type: which value it
+    /// gives is only known where it is stored.
+    choices: HashSet<NodeId>,
+    /// Parameters of unknown type that a returned tuple or inner lambda
+    /// holds: neither takes a reference of its own to such a value.
+    unshared: HashSet<Symbol>,
+}
+
+fn unannounced(
+    stmts: &[Stmt],
+    resolve: &dyn Fn(Symbol) -> String,
+    is_tensor: &dyn Fn(&Expr) -> bool,
+) -> Vec<Unannounced> {
+    /// The reads of the names in `of`, and the values assigned that are one.
+    struct Reads<'a> {
+        of: &'a HashSet<Symbol>,
+        is_tensor: &'a dyn Fn(&Expr) -> bool,
+        found: HashSet<NodeId>,
+        assigned: HashSet<NodeId>,
+        choices: HashSet<NodeId>,
+    }
+    impl Reads<'_> {
+        fn reads(&self, expr: &Expr) -> bool {
+            match &unparen(expr).kind {
+                ExprKind::Ident(name) => self.of.contains(name),
+                ExprKind::IfExpr { then_expr, else_expr, .. } => {
+                    self.reads(then_expr) || self.reads(else_expr)
+                }
+                _ => false,
+            }
+        }
+    }
+    impl Visitor for Reads<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if let StmtKind::Assign { value, .. } = &stmt.kind
+                && self.reads(value)
+            {
+                self.assigned.insert(value.id);
+            }
+            walk_stmt(self, stmt);
+        }
+
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.reads(expr) {
+                self.found.insert(expr.id);
+                if matches!(expr.kind, ExprKind::IfExpr { .. }) && !(self.is_tensor)(expr) {
+                    self.choices.insert(expr.id);
+                }
+            }
+            walk_expr(self, expr);
+        }
+    }
+    /// Parameters of unknown type that a tuple or an inner lambda reads.
+    struct Unshared<'a> {
+        params: &'a HashSet<Symbol>,
+        is_tensor: &'a dyn Fn(&Expr) -> bool,
+        inside_lambda: bool,
+        found: HashSet<Symbol>,
+    }
+    impl Unshared<'_> {
+        fn note(&mut self, expr: &Expr) {
+            if let ExprKind::Ident(name) = unparen(expr).kind
+                && self.params.contains(&name)
+                && !(self.is_tensor)(expr)
+            {
+                self.found.insert(name);
+            }
+        }
+    }
+    impl Visitor for Unshared<'_> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            match &expr.kind {
+                ExprKind::TupleLiteral(items) => items.iter().for_each(|item| self.note(item)),
+                ExprKind::Lambda { .. } => {
+                    let outer = std::mem::replace(&mut self.inside_lambda, true);
+                    walk_expr(self, expr);
+                    self.inside_lambda = outer;
+                    return;
+                }
+                ExprKind::Ident(_) if self.inside_lambda => self.note(expr),
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    struct Find<'a> {
+        /// How many blocks deep.
+        depth: u32,
+        found: Vec<Unannounced>,
+        resolve: &'a dyn Fn(Symbol) -> String,
+        is_tensor: &'a dyn Fn(&Expr) -> bool,
+    }
+    impl Find<'_> {
+        fn body(&mut self, id: NodeId, stmts: &[Stmt], params: Vec<Symbol>, lambda: bool) {
+            let facts = Facts::of(stmts, &params, self.resolve);
+            let own: HashSet<Symbol> = params.iter().copied().collect();
+            // A lambda reads the names around it; a nested `fn` reads none.
+            let captures: HashSet<Symbol> = facts
+                .reads
+                .keys()
+                .filter(|name| lambda && !own.contains(name))
+                .copied()
+                .collect();
+            let lent_names: HashSet<Symbol> = own.union(&captures).copied().collect();
+            let reads = |of| {
+                let mut reads = Reads {
+                    of,
+                    is_tensor: self.is_tensor,
+                    found: HashSet::new(),
+                    assigned: HashSet::new(),
+                    choices: HashSet::new(),
+                };
+                stmts.iter().for_each(|stmt| reads.visit_stmt(stmt));
+                reads
+            };
+            let Reads {
+                found: lent,
+                assigned,
+                choices,
+                ..
+            } = reads(&lent_names);
+            let captured = reads(&captures).found;
+            let mut unshared = Unshared {
+                params: &own,
+                is_tensor: self.is_tensor,
+                inside_lambda: false,
+                found: HashSet::new(),
+            };
+            for returned in &facts.returned {
+                unshared.visit_expr(returned);
+            }
+            let unshared = unshared.found;
+            self.found.push(Unannounced {
+                id,
+                params,
+                facts,
+                lent,
+                captured,
+                assigned,
+                choices,
+                unshared,
+            });
+        }
+    }
+    impl Visitor for Find<'_> {
+        fn visit_block(&mut self, block: &Block) {
+            self.depth += 1;
+            walk_block(self, block);
+            self.depth -= 1;
+        }
+
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if let StmtKind::FnDef(def) = &stmt.kind
+                && self.depth > 0
+            {
+                let params = def.params.iter().map(|p| p.name).collect();
+                self.body(stmt.id, &def.body.stmts, params, false);
+            }
+            walk_stmt(self, stmt);
+        }
+
+        fn visit_expr(&mut self, expr: &Expr) {
+            if let ExprKind::Lambda { params, body } = &expr.kind {
+                let params = params.iter().map(|p| p.name).collect();
+                let returned = Stmt {
+                    span: body.span,
+                    id: NodeId(u32::MAX),
+                    kind: StmtKind::Return(Some(body.as_ref().clone())),
+                };
+                self.body(expr.id, &[returned], params, true);
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut find = Find {
+        depth: 0,
+        found: Vec::new(),
+        resolve,
+        is_tensor,
+    };
+    stmts.iter().for_each(|stmt| find.visit_stmt(stmt));
+    find.found
 }
 
 /// The names among the elements of a list or dict literal, or the arguments
@@ -1554,6 +1846,8 @@ struct Marks {
     elements: HashSet<NodeId>,
     /// Names that are elements of them.
     held: HashSet<Symbol>,
+    /// Calls reached, by callee.
+    calls: HashSet<NodeId>,
     /// Elements that read a field the program stores into. No name holds the
     /// tensor for the container, and the store may be inside any call.
     fields: HashSet<NodeId>,
@@ -1564,6 +1858,9 @@ struct Walk<'b> {
     refs: &'b StoredRefs,
     facts: &'b Facts,
     resolve: &'b dyn Fn(Symbol) -> String,
+    /// Given `Types::is_model`: take every call of a function value to keep
+    /// all it is given.
+    values_keep: Option<&'b dyn Fn(&Expr) -> bool>,
 }
 
 impl Walk<'_> {
@@ -1637,7 +1934,16 @@ impl Walk<'_> {
                 self.value(else_expr, marks);
             }
             ExprKind::Call { callee, args } => {
+                marks.calls.insert(callee.id);
                 self.arguments(callee, args.iter().map(|a| &a.value), marks);
+            }
+            // An element read out of what a call returns may be one the call
+            // was given. Only where calls are taken to keep: a mark of
+            // `outlives` here would take a reference nothing gives back.
+            ExprKind::Subscript { object, .. } | ExprKind::MemberAccess { object, .. }
+                if self.values_keep.is_some() =>
+            {
+                self.value(object, marks);
             }
             // `x |> f(y)` is `f(x, y)`.
             ExprKind::Pipe { left, right } => {
@@ -1646,6 +1952,7 @@ impl Walk<'_> {
                     _ => (right.as_ref(), &[][..]),
                 };
                 let args = std::iter::once(left.as_ref()).chain(rest.iter().map(|a| &a.value));
+                marks.calls.insert(callee.id);
                 self.arguments(callee, args, marks);
             }
             _ => {}
@@ -1688,11 +1995,65 @@ impl Walk<'_> {
         marks: &mut Marks,
     ) {
         let keys = self.callee_keys(callee);
+        let unseen = self
+            .values_keep
+            .is_some_and(|is_model| self.calls_a_value(callee, &keys, is_model));
         for (i, arg) in args.enumerate() {
-            if keys.iter().any(|key| self.refs.keeps(key, i)) {
+            if unseen || keys.iter().any(|key| self.refs.keeps(key, i)) {
                 self.hold(arg, marks);
             }
         }
+    }
+
+    /// Whether `callee` may be a function value: a local, a name that no
+    /// function or constructor has, a member of something that is not a
+    /// model, or any other expression.
+    fn calls_a_value(
+        &self,
+        callee: &Expr,
+        keys: &[String],
+        is_model: &dyn Fn(&Expr) -> bool,
+    ) -> bool {
+        let known = |key: &String| {
+            self.refs.callees.contains_key(key) || self.refs.constructors.contains(key)
+        };
+        match &callee.kind {
+            ExprKind::Ident(sym) => {
+                let name = (self.resolve)(*sym);
+                self.facts.is_local(*sym)
+                    || (!keys.iter().any(known)
+                        // `map` calls the function value it is given.
+                        && (name == "map" || !builtin_returns_owned_ref(&name)))
+            }
+            // A struct may hold a function under the name of a model's method.
+            ExprKind::MemberAccess { object, .. } => !is_model(object),
+            _ => true,
+        }
+    }
+
+    /// What the body stores, appends, or hands to a function that stores it.
+    fn kept(&self) -> Marks {
+        let mut kept = Marks::default();
+        for expr in &self.facts.stored {
+            self.value(expr, &mut kept);
+        }
+        for expr in &self.facts.appended {
+            self.hold(expr, &mut kept);
+        }
+        // A container handed to a function that stores it is kept.
+        for (callee, args) in &self.facts.calls {
+            for key in self.callee_keys(callee) {
+                let Some(info) = self.refs.callees.get(&key) else {
+                    continue;
+                };
+                for (i, arg) in args.iter().enumerate() {
+                    if info.stored.get(i + info.offset).copied().unwrap_or(false) {
+                        self.value(arg, &mut kept);
+                    }
+                }
+            }
+        }
+        kept
     }
 
     /// `let xs = [m.w]` followed by a read of `xs`: a store into the field in

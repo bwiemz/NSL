@@ -2271,6 +2271,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Function values and the tensors they keep (2026-12-28). -->
+- **A function called through a value no longer hands back freed tensors.**
+  - `let f = |x: Tensor| [x]` followed by `f(t * 1.0)` returned a list holding a tensor the call had already freed: the program stopped with `invalid tensor handle`, or read whatever had taken its place. The same went for a lambda that built a dict or a struct or returned something it had captured, a function declared inside another function, a named function passed around as a value, and `map` with a function that keeps its argument.
+  - Each function value now records which parameters its result holds, and a call through it takes a reference under the rule a direct call follows: for a temporary, and for a named value only where the result may outlast the name. A loop that calls through a value keeps no more memory than one that calls directly.
+  - A call of a struct's function field (`h.step(x)`) is no longer analysed as a call of a model method that happens to have the same name.
+
 - **A temporary a lambda hands back outlives the `if` arm or lambda body that made it.** `a if c else g(a * 2.0)` with `let g = |v| v` released the arm's temporary as the arm ended, and `let h = |v| g(v * 1.0)` released it before returning it (`invalid tensor handle`). A reference is now taken there too.
 
 - **A name handed back its own tensor by a lambda keeps it.** With `let g = |v| v` and `z` of unknown type, `z = g(z)` (and `let z = g(z)`) released the old value before storing the result, which was the same tensor (`invalid tensor handle`). The old value is now released only where the result is a different one.
