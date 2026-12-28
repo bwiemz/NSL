@@ -194,6 +194,7 @@ impl Compiler<'_> {
                 crate::tuple_ownership::declares_tuple(fn_def.return_type.as_ref());
             state.returns_tensor =
                 self.declares_tensor(fn_def.return_type.as_ref());
+            self.note_return_sources(&mut builder, &mut state, &fn_def.params, &fn_def.body.stmts);
 
             // A stdlib optimizer step: try the native kernel first. Such a
             // module is this one function, so there is no other to mistake

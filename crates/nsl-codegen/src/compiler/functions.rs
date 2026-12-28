@@ -1,10 +1,12 @@
-use cranelift_codegen::ir::{types as cl_types, Function, InstBuilder, MemFlagsData, UserFuncName};
+use cranelift_codegen::ir::{types as cl_types, Function, InstBuilder, MemFlagsData, UserFuncName, Value};
 use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::Module;
 
 use nsl_ast::decl::ModelMember;
+use nsl_ast::expr::ExprKind;
 use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_semantic::types::Type;
 
 use super::{Compiler, PendingLambda};
 use crate::context::FuncState;
@@ -169,6 +171,10 @@ impl Compiler<'_> {
             .map(|name| self.resolve_sym(name).to_string())
             .collect();
         self.build_stored_refs(stmts, &local_defs);
+        // After the stored refs: an argument a function keeps is kept.
+        self.find_lent_calls(stmts);
+        // After the lent calls: which of them a caller claims.
+        self.find_releasing(stmts);
 
         if std::env::var("NSL_DEBUG_ESCAPE").as_deref() == Ok("1") {
             nsl_log::nsl_log!(INFO, "escape", "[escape] analysed {} functions/methods", self.escape.len());
@@ -402,6 +408,12 @@ impl Compiler<'_> {
         let is_tensor = |value: &nsl_ast::expr::Expr| self.node_type(value.id).is_tensor();
         let declares_tensor =
             |declared: Option<&nsl_ast::types::TypeExpr>| self.declares_tensor(declared);
+        let is_model = |object: &nsl_ast::expr::Expr| match self.node_type(object.id).strip_borrow() {
+            Type::Model { .. } => true,
+            // The types of an imported body are not known here.
+            Type::Unknown => matches!(object.kind, ExprKind::SelfRef),
+            _ => false,
+        };
         let lends_elements = |value: &nsl_ast::expr::Expr| {
             use nsl_semantic::types::Type;
             let ty = self.node_type(value.id);
@@ -418,18 +430,22 @@ impl Compiler<'_> {
             stmts,
             models,
             constructors: self.types.struct_layouts.keys().cloned().collect(),
+            stored_elsewhere: &self.compile_options.imported_model.stored_fields,
             handle_returns: &self.handle_returns,
             types: crate::stored_refs::Types {
                 untaken: &untaken,
                 reads_tuple_tensor: &reads_tuple_tensor,
                 is_tensor: &is_tensor,
                 declares_tensor: &declares_tensor,
+                is_model: &is_model,
                 lends_elements: &lends_elements,
                 keeps: &keeps,
             },
         };
         let refs = crate::stored_refs::StoredRefs::analyze(program, &resolve);
         self.stored_refs = refs;
+        self.stored_refs
+            .also_reassigned(&self.compile_options.imported_model.functions.stored_fields);
         // Under linear types a use gives the reference up: nothing is
         // released on rebinding.
         if self.features.linear_types_enabled {
@@ -593,6 +609,44 @@ impl Compiler<'_> {
             .map_err(|e| {
                 CodegenError::new(format!("failed to define struct ctor '{name}': {e}"))
             })?;
+        Ok(())
+    }
+
+    /// The field at `slot` was initialized with `val`, the value of `init`.
+    /// A tensor read from another field gets a reference of this field's own,
+    /// as `self.f = other.f` would give it. One taken from a list, or picked
+    /// by an `if`, is lent: nothing counts it, so whoever releases it must
+    /// not. A parameter's is the caller's to keep.
+    fn keep_initializer(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        md: &nsl_ast::decl::ModelDef,
+        init: &nsl_ast::expr::Expr,
+        (object, offset): (Value, i64),
+        val: Value,
+    ) -> Result<(), CodegenError> {
+        let ty = self.node_type(init.id);
+        let tensor = ty.is_tensor()
+            || matches!(ty, Type::Optional(inner) if inner.is_tensor());
+        if !tensor
+            || builder.func.dfg.value_type(val) != cl_types::I64
+            || self.hands_over_reference(state, init)
+        {
+            return Ok(());
+        }
+        match &crate::tuple_ownership::unparen(init).kind {
+            ExprKind::MemberAccess { .. } => {
+                // 1 retains; see `nsl_tensor_slot_hold`.
+                let slot = builder.ins().iadd_imm_s(object, offset);
+                let how = builder.ins().iconst(cl_types::I8, 1);
+                self.compile_call_by_name(builder, "nsl_tensor_slot_hold", &[slot, val, how])?;
+            }
+            ExprKind::Ident(name) if md.params.iter().any(|p| p.name == *name) => {}
+            _ => {
+                self.compile_call_by_name(builder, "nsl_tensor_lend_uncounted", &[val])?;
+            }
+        }
         Ok(())
     }
 
@@ -771,11 +825,17 @@ impl Compiler<'_> {
                             field_info.iter().find(|(n, _, _)| *n == field_name)
                         {
                             if let Some(init_expr) = init {
+                                // What the initializer reads is held until
+                                // the field has its own reference.
+                                let mark = self.begin_value_holds(&mut state);
                                 let val = self.compile_expr(&mut builder, &mut state, init_expr)?;
                                 let val = self.coerce(&mut builder, val, *cl_type);
                                 builder
                                     .ins()
                                     .store(MemFlagsData::trusted(), val, ptr, *offset as i32);
+                                let field = (ptr, *offset as i64);
+                                self.keep_initializer(&mut builder, &mut state, md, init_expr, field, val)?;
+                                self.end_value_holds(&mut builder, &mut state, mark)?;
                             } else {
                                 // Store zero for uninitialized fields
                                 let zero = if cl_type.is_float() {
@@ -945,6 +1005,7 @@ impl Compiler<'_> {
                             crate::tuple_ownership::declares_tuple(fn_def.return_type.as_ref());
                         state.returns_tensor =
                             self.declares_tensor(fn_def.return_type.as_ref());
+                        self.note_return_sources(&mut builder, &mut state, &fn_def.params, &rewritten_stmts);
                         self.open_owned_slots(&mut builder, &mut state, &rewritten_stmts);
                         for stmt in &rewritten_stmts {
                             if let Err(e) = self.compile_stmt(&mut builder, &mut state, stmt) {
@@ -1108,6 +1169,7 @@ impl Compiler<'_> {
                             crate::tuple_ownership::declares_tuple(fn_def.return_type.as_ref());
                         state.returns_tensor =
                             self.declares_tensor(fn_def.return_type.as_ref());
+                        self.note_return_sources(&mut builder, &mut state, &fn_def.params, &fn_def.body.stmts);
                         self.open_owned_slots(&mut builder, &mut state, &fn_def.body.stmts);
                         for stmt in &fn_def.body.stmts {
                             if let Err(e) = self.compile_stmt(&mut builder, &mut state, stmt) {

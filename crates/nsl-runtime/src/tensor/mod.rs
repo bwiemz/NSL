@@ -39,7 +39,9 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicUsize;
 
 use crate::autodiff;
 use crate::elementwise::{self, Float, Kernel, CHEAP};
@@ -247,6 +249,8 @@ pub struct NslTensor {
     /// 1 = created while `to_onnx` was recording. An op whose operand is one
     /// of these and was neither recorded nor a constant cannot be exported.
     pub(crate) traced: u8,
+    /// [`FIELD_RECORDED`] and [`LENT_UNCOUNTED`].
+    pub(crate) field_flags: AtomicU8,
     /// Monotonic ID assigned during tape recording (0 = unassigned).
     /// Decouples tensor identity from memory address for safe intermediate cleanup.
     pub(crate) tape_id: i64,
@@ -538,6 +542,7 @@ impl NslTensor {
             data_owner,
             slab_managed: 0,
             traced: is_tracing() as u8,
+            field_flags: AtomicU8::new(0),
             tape_id: 0,
         }
     }
@@ -1500,22 +1505,83 @@ pub(crate) const SLOT_RETAINS: i8 = 1;
 /// [`nsl_tensor_slot_hold`]: the tensor is new and its only reference is now
 /// the field's.
 pub(crate) const SLOT_MOVED_IN: i8 = 2;
+/// [`nsl_tensor_slot_hold`]: the value comes with a reference of its own,
+/// which is now the field's. It may be a second one to the tensor the field
+/// already holds (`self.w = self.w.contiguous()`).
+pub(crate) const SLOT_HANDED_OVER: i8 = 3;
+/// [`nsl_tensor_slot_hold`]: the value is a function's result, with a
+/// reference of its own, but the tensor may have other holders that count
+/// none. The field never releases it, unless it is the one the field already
+/// holds, where the second reference is given up.
+pub(crate) const SLOT_SPARE: i8 = 4;
+
+/// [`NslTensor::field_flags`]: a field has had a reference of its own to the
+/// tensor, which a later store releases.
+const FIELD_RECORDED: u8 = 1;
+/// [`NslTensor::field_flags`]: something that counts no reference has held the
+/// tensor.
+const LENT_UNCOUNTED: u8 = 2;
+/// [`NslTensor::field_flags`]: a reference that is never given up was taken
+/// for such a holder.
+const PINNED: u8 = 4;
+
+/// Notes that a field has a reference to `tensor` that a later store releases.
+fn note_field_record(tensor: i64) {
+    NslTensor::from_ptr_ref(tensor).field_flags.fetch_or(FIELD_RECORDED, Ordering::SeqCst);
+}
+
+/// Whether a field may take the only reference to `tensor` for its own, to be
+/// released at a later store. Not where something that counts no reference
+/// has held the tensor: the field then keeps it for good.
+fn field_may_take(tensor: i64) -> bool {
+    NslTensor::from_ptr_ref(tensor).field_flags.load(Ordering::SeqCst) & LENT_UNCOUNTED == 0
+}
+
+/// Called when a list, dict or struct that takes no reference of its own is
+/// about to hold `tensor`. One that a field releases is given a reference
+/// that is never given up: the next store to the field would otherwise free
+/// it under that holder. One that no field has held yet is only marked: a
+/// field that takes its own reference to it, as to a name's, releases only
+/// that one.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_tensor_lend_uncounted(tensor: i64) {
+    // A value typed as a tensor that is not a handle of one is left alone.
+    if (tensor as u64) < 0x10000 || !(tensor as usize).is_multiple_of(8) {
+        return;
+    }
+    if unsafe { (tensor as *const u32).read() } != TENSOR_MAGIC {
+        return;
+    }
+    let flags = &NslTensor::from_ptr_ref(tensor).field_flags;
+    if flags.fetch_or(LENT_UNCOUNTED, Ordering::SeqCst) & FIELD_RECORDED != 0
+        && flags.fetch_or(PINNED, Ordering::SeqCst) & PINNED == 0
+    {
+        nsl_tensor_retain(tensor);
+    }
+}
 
 /// Called before `tensor` is stored in the field at `slot`. `how` is
-/// [`SLOT_RETAINS`], [`SLOT_MOVED_IN`], or 0 for a tensor that comes with a
-/// reference but may have other holders that count none: that one is never
-/// released. The reference the field has to what it held before is released.
+/// [`SLOT_RETAINS`], [`SLOT_MOVED_IN`], [`SLOT_HANDED_OVER`], [`SLOT_SPARE`],
+/// or 0 for a tensor that comes with a reference but may have other holders
+/// that count none: that one is never released. The reference the field has
+/// to what it held before is released.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_slot_hold(slot: i64, tensor: i64, how: i8) {
     let previous = {
         let mut held = FIELD_REFS.lock().unwrap_or_else(|e| e.into_inner());
         if how == SLOT_RETAINS && tensor != 0 {
             nsl_tensor_retain(tensor);
+            note_field_record(tensor);
             held.insert(slot, tensor)
         } else if held.get(&slot) == Some(&tensor) {
-            // The same tensor again (updated in place): keep the reference.
-            None
-        } else if how == SLOT_MOVED_IN && tensor != 0 {
+            // The same tensor again (updated in place): keep the record's
+            // reference, and give up one that came with this value.
+            matches!(how, SLOT_HANDED_OVER | SLOT_SPARE).then_some(tensor)
+        } else if matches!(how, SLOT_MOVED_IN | SLOT_HANDED_OVER)
+            && tensor != 0
+            && field_may_take(tensor)
+        {
+            note_field_record(tensor);
             held.insert(slot, tensor)
         } else {
             held.remove(&slot)
@@ -1532,6 +1598,7 @@ fn slot_replaced(slot: i64, old: i64, new: i64) {
     let mut held = FIELD_REFS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(tensor) = held.get_mut(&slot).filter(|t| **t == old) {
         *tensor = new;
+        note_field_record(new);
     }
 }
 
@@ -1681,6 +1748,63 @@ pub extern "C" fn nsl_tensor_free(tensor_ptr: i64) {
     }
 }
 
+/// Pages (of 4 KiB) a tensor header has been found in: the guarded free reads
+/// these without asking the kernel again.
+#[cfg(unix)]
+static TENSOR_PAGES: [AtomicUsize; 64] = [const { AtomicUsize::new(0) }; 64];
+
+/// The word at `ptr` (8-aligned, not null), or `None` where reading it would
+/// fault: a value of unknown type may be an integer, and any large multiple
+/// of 8 looks like an address.
+#[cfg(unix)]
+fn guarded_magic(ptr: i64) -> Option<u32> {
+    let page = (ptr as usize) >> 12;
+    let seen = &TENSOR_PAGES[(page ^ (page >> 6)) % TENSOR_PAGES.len()];
+    if seen.load(Ordering::Relaxed) == page {
+        // SAFETY: a tensor header was read from this page.
+        return Some(unsafe { (ptr as *const u32).read() });
+    }
+    let magic = readable_word(ptr as usize)?;
+    if magic == TENSOR_MAGIC {
+        seen.store(page, Ordering::Relaxed);
+    }
+    Some(magic)
+}
+
+#[cfg(not(unix))]
+fn guarded_magic(ptr: i64) -> Option<u32> {
+    // SAFETY: not checked here; `ptr` is a tensor or an integer below 0x10000.
+    Some(unsafe { (ptr as *const u32).read() })
+}
+
+#[cfg(unix)]
+fn readable_word(addr: usize) -> Option<u32> {
+    // Linux can copy the word and report a fault, reserved pages included.
+    #[cfg(target_os = "linux")]
+    {
+        let mut word = 0u32;
+        let local = libc::iovec { iov_base: (&raw mut word).cast(), iov_len: 4 };
+        let remote = libc::iovec { iov_base: addr as *mut c_void, iov_len: 4 };
+        // SAFETY: the kernel checks the address read; the one written is ours.
+        let read = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
+        if read == 4 {
+            return Some(word);
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EFAULT) {
+            return None;
+        }
+        // Not allowed in this sandbox: ask whether the page is mapped.
+    }
+    // SAFETY: sysconf and msync only look things up.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let base = (addr & !(page - 1)) as *mut c_void;
+    if unsafe { libc::msync(base, page, libc::MS_ASYNC) } != 0 {
+        return None;
+    }
+    // SAFETY: the page is mapped.
+    Some(unsafe { (addr as *const u32).read() })
+}
+
 /// Safe version of nsl_tensor_free that probes the magic field before freeing.
 /// Used for Type::Unknown variables where we can't be sure the i64 is a tensor pointer.
 #[unsafe(no_mangle)]
@@ -1688,11 +1812,34 @@ pub extern "C" fn nsl_tensor_free_if_valid(ptr: i64) {
     if ptr == 0 { return; }
     if (ptr as u64) < 0x10000 { return; }
     if !(ptr as usize).is_multiple_of(8) { return; }
-    let magic = unsafe { *(ptr as *const u32) };
-    if magic == TENSOR_MAGIC {
+    if guarded_magic(ptr) == Some(TENSOR_MAGIC) {
         nsl_tensor_free(ptr);
         NSL_DEBUG_EPILOG_FREE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Whether a value of unknown type is a live tensor, without faulting on an
+/// integer. The twin of [`nsl_tensor_free_if_valid`]'s test: what
+/// [`nsl_value_retain`] takes, that releases.
+fn is_live_tensor(ptr: i64) -> bool {
+    ptr as u64 >= 0x10000
+        && (ptr as usize).is_multiple_of(8)
+        && guarded_magic(ptr) == Some(TENSOR_MAGIC)
+}
+
+/// Take a reference to a value of unknown type, if it is a tensor.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_value_retain(value: i64) {
+    if is_live_tensor(value) {
+        nsl_tensor_retain(value);
+    }
+}
+
+/// `value` if it is a tensor, else 0: what a statement's cleanup, which only
+/// takes tensors, releases.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_value_handle(value: i64) -> i64 {
+    if is_live_tensor(value) { value } else { 0 }
 }
 
 /// Release a compiler-emitted *transient*: an intermediate that exists only
@@ -7761,6 +7908,32 @@ mod offload_envelope_tests {
 #[cfg(test)]
 mod epilog_counter_tests {
     use super::*;
+
+    /// A value of unknown type may be an integer: the guarded free leaves one
+    /// alone where nothing is mapped, or where a page is only reserved.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_integer_is_not_read() {
+        // SAFETY: a private mapping of our own, never read.
+        unsafe {
+            let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let reserved = libc::mmap(
+                std::ptr::null_mut(),
+                page,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            );
+            assert_ne!(reserved, libc::MAP_FAILED);
+            nsl_tensor_free_if_valid(reserved as i64);
+            assert_eq!(libc::munmap(reserved, page), 0);
+            nsl_tensor_free_if_valid(reserved as i64);
+        }
+        nsl_tensor_free_if_valid(100_000_000);
+        nsl_tensor_free_if_valid(i64::MAX - 7);
+        nsl_tensor_free_if_valid(-8);
+    }
 
     /// Helper: create a 1-D f64 tensor (CPU, dtype=0, contiguous, refcount=1).
     fn make_tensor_f64(data: &[f64]) -> i64 {
