@@ -2271,6 +2271,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Unowned results, follow-up: pipes that released what they were not given. -->
+- Freeing the value of a pipe never releases a tensor that nothing handed over. Without this the pipe fix below stopped programs with "invalid tensor handle":
+  - `x |> w` with a model's tensor field, returned in a tuple or written in a comprehension given to `tensor_cat`.
+  - A pipe to a function that passes on what a function value returned, when its result was rebound or collected by such a comprehension.
+
+<!-- Unowned results: negation, pipes, inline comprehensions, compound element stores. -->
+- **Four per-iteration tensor leaks: results that nothing owned.** Each kept one tensor (or one list of tensors) every time the statement ran; memory now stays flat, outside and inside `grad` blocks.
+  - Unary minus on a tensor anywhere but directly in a `let`, e.g. `exp(-x)`, `(-x).sum()`, `w - (-g)`, `return -x`.
+  - The value of a pipe to a builtin or a named function, e.g. `x |> double` or `x |> relu`. A pipe to a function value (`x |> g` with `g` a lambda) still leaks.
+  - A comprehension written as the argument of `tensor_cat` or `stack`, as in `tensor_cat([self.head(x, h) for h in range(4)], dim=1)`: neither the list nor its elements were freed.
+  - A list of tensors with a compound element store (`ws[0] -= g`) was never freed, nor was any tensor it held.
+
 - In a `@flash_attention` method, a tensor read before the attention call in the same statement (`return self.bias + scaled_dot_product_attention(...)`) got a reference that was never released, so the tensor leaked once the field was stored again. It is now released after the call.
 
 - **A tensor read from a name or a model field could be freed while the statement was still using it.** The program aborted on a freed tensor or printed wrong numbers. This happened when a call stored into the field (`sgd(m, m.w)`, `m.w * m.bump()`, `for w in [m.a, m.b]:` with `m.a = ...` in the body, `match` and `while let` on a field), and when the same statement bound the name again (`a + if c:` with `a = ...` in the branch, `match a:` or `for v in [a, b]:` with `a = ...` in the body). Such a read now takes a reference until the value is no longer in use. A store in a `fn` declared inside another function now counts as a store into that field.

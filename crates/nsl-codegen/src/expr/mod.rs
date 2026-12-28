@@ -6,6 +6,8 @@ mod calls;
 mod literals;
 mod scalar;
 
+use literals::Elements;
+
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types as cl_types;
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value};
@@ -514,7 +516,11 @@ impl Compiler<'_> {
                 element,
                 generators,
             } => {
-                let takes = state.owned.takes_tensors(expr.id);
+                let takes = if state.owned.takes_tensors(expr.id) {
+                    Elements::Held
+                } else {
+                    Elements::Stored
+                };
                 self.compile_list_comp(builder, state, element, generators, takes)
             }
             ExprKind::Lambda { params, body } => {
@@ -553,7 +559,7 @@ impl Compiler<'_> {
                 };
                 let args = std::iter::once(left.as_ref()).chain(rest.iter().map(|a| &a.value));
                 let passed = self.pass_tuples(state, callee, args);
-                let result = self.compile_pipe(builder, state, left, right)?;
+                let result = self.compile_pipe(builder, state, left, right, expr)?;
                 self.release_passed_tuples(builder, state, passed)?;
                 Ok(result)
             }
@@ -588,11 +594,14 @@ impl Compiler<'_> {
         state: &mut FuncState,
         left: &Expr,
         right: &Expr,
+        pipe: &Expr,
     ) -> Result<Value, CodegenError> {
-        let left_val = self.compile_expr(builder, state, left)?;
         match &right.kind {
-            // `x |> f` where `f` holds a function.
+            // `x |> f` where `f` holds a function. It may hand back what it
+            // was given with no reference of its own, so the result is left
+            // alone.
             ExprKind::Ident(_) if self.is_local_function_value(state, right) => {
+                let left_val = self.compile_expr(builder, state, left)?;
                 let function = self.compile_callee(builder, state, right)?;
                 self.hold_cast_for_function_value(builder, left, left_val)?;
                 self.finish_indirect_call(builder, state, right, &function, &[left_val])
@@ -600,13 +609,24 @@ impl Compiler<'_> {
             ExprKind::Ident(_) => {
                 let func_name = self.expr_as_func_name(right);
                 if let Some(name) = func_name {
+                    let left_val = self.compile_pipe_argument(builder, state, &name, 0, left)?;
                     if let Some(result) =
                         self.try_compile_model_tensor_pipe(builder, state, &name, left_val)?
                     {
+                        // A matmul with the field, so a new tensor. The
+                        // checker may not type the pipe, and then nothing
+                        // that stores it takes a reference: it is left to
+                        // them, and released only as an operand; see
+                        // `compile_nested_expr`.
+                        if self.node_type(pipe.id).is_tensor() {
+                            self.own_new_tensor(builder, state, result);
+                        }
                         return Ok(result);
                     }
                     self.hold_if_kept(builder, state, &name, 0, left, left_val)?;
-                    self.compile_call_by_name(builder, &name, &[left_val])
+                    let result = self.compile_call_by_name(builder, &name, &[left_val])?;
+                    self.own_pipe_result(builder, state, pipe, &name, result);
+                    Ok(result)
                 } else {
                     Err(CodegenError::new("pipe target is not a function"))
                 }
@@ -614,19 +634,103 @@ impl Compiler<'_> {
             ExprKind::Call { callee, args } => {
                 let func_name = self.expr_as_func_name(callee);
                 if let Some(name) = func_name {
+                    let left_val = self.compile_pipe_argument(builder, state, &name, 0, left)?;
                     self.hold_if_kept(builder, state, &name, 0, left, left_val)?;
                     let mut arg_vals = vec![left_val];
                     for (i, arg) in args.iter().enumerate() {
-                        let v = self.compile_expr(builder, state, &arg.value)?;
+                        let v =
+                            self.compile_pipe_argument(builder, state, &name, i + 1, &arg.value)?;
                         self.hold_if_kept(builder, state, &name, i + 1, &arg.value, v)?;
                         arg_vals.push(v);
                     }
-                    self.compile_call_by_name(builder, &name, &arg_vals)
+                    let result = self.compile_call_by_name(builder, &name, &arg_vals)?;
+                    self.own_pipe_result(builder, state, pipe, &name, result);
+                    Ok(result)
                 } else {
                     Err(CodegenError::new("pipe call target is not a function"))
                 }
             }
             _ => Err(CodegenError::new("unsupported pipe target")),
+        }
+    }
+
+    /// Argument `index` of the call a pipe makes to `name`. As for a direct
+    /// call, a result may only be released with the statement where the
+    /// callee is known not to keep it without a reference of its own.
+    fn compile_pipe_argument(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        name: &str,
+        index: usize,
+        arg: &Expr,
+    ) -> Result<Value, CodegenError> {
+        if !self.registry.functions.contains_key(name)
+            || self.escape.param_is_captive(name, index)
+        {
+            self.compile_released_operand(builder, state, arg)
+        } else {
+            self.compile_expr(builder, state, arg)
+        }
+    }
+
+    /// The result of the call a pipe makes to `name` is the statement's to
+    /// release where the callee is sure to hand over a reference: a builtin
+    /// that allocates, or a function every return of which is a new tensor or
+    /// a view of its own (`handle_returns`).
+    /// Anything else is left alone: a function typed to return a tensor may
+    /// pass on what a function value handed back with no reference.
+    fn own_pipe_result(
+        &mut self,
+        builder: &FunctionBuilder,
+        state: &mut FuncState,
+        pipe: &Expr,
+        name: &str,
+        result: Value,
+    ) {
+        let hands_over = if self.registry.functions.contains_key(name) {
+            self.handle_returns.contains(name)
+        } else {
+            builtin_returns_owned_ref(name)
+        };
+        if hands_over && self.node_type(pipe.id).is_tensor() {
+            self.own_new_tensor(builder, state, result);
+        }
+    }
+
+    /// `value` is a tensor this statement made: the statement releases it
+    /// unless something takes it over, as with the result of a binary
+    /// operator.
+    pub(crate) fn own_new_tensor(
+        &mut self,
+        builder: &FunctionBuilder,
+        state: &mut FuncState,
+        value: Value,
+    ) {
+        // In a dtype method a value typed as a tensor may be one element.
+        if state.flags.in_dtype_method || builder.func.dfg.value_type(value) != cl_types::I64 {
+            return;
+        }
+        self.set_ownership(builder, state, value, Ownership::Owned);
+        Self::track_tensor_temporary(state, value);
+    }
+
+    /// [`Self::compile_nested_expr`], except that the result of calling a
+    /// function value is left alone: it may hand back what it was given with
+    /// no reference of its own.
+    pub(crate) fn compile_released_operand(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        expr: &Expr,
+    ) -> Result<Value, CodegenError> {
+        match &unparenthesized(expr).kind {
+            ExprKind::Call { callee, .. }
+                if self.registry.indirect_callees.contains(&callee.id) =>
+            {
+                self.compile_expr(builder, state, expr)
+            }
+            _ => self.compile_nested_expr(builder, state, expr),
         }
     }
 
@@ -643,13 +747,19 @@ impl Compiler<'_> {
             let holds = self.compile_condition(builder, state, operand)?;
             return Ok(builder.ins().icmp_imm_s(IntCC::Equal, holds, 0));
         }
-        let val = self.compile_expr(builder, state, operand)?;
+        let val = self.compile_released_operand(builder, state, operand)?;
         let ty = self.node_type(operand.id).clone();
         match op {
             UnaryOp::Neg
                 if ty.is_tensor() || (ty.is_indeterminate() && !state.flags.in_dtype_method) =>
             {
-                self.compile_call_by_name(builder, "nsl_tensor_neg", &[val])
+                let result = self.compile_call_by_name(builder, "nsl_tensor_neg", &[val])?;
+                // Of an operand of unknown type the result stays as it was:
+                // it may be in a container that was not given a reference.
+                if ty.is_tensor() {
+                    self.own_new_tensor(builder, state, result);
+                }
+                Ok(result)
             }
             UnaryOp::Neg if is_float_type(&ty) || builder.func.dfg.value_type(val).is_float() => {
                 Ok(builder.ins().fneg(val))
@@ -683,12 +793,7 @@ impl Compiler<'_> {
         let Some(model_name) = self.current_method_model_name.clone() else {
             return Ok(None);
         };
-        let is_tensor_field = self
-            .models
-            .model_tensor_field_shapes
-            .get(&model_name)
-            .is_some_and(|fields| fields.contains_key(field_name));
-        if !is_tensor_field {
+        if !self.is_tensor_field(field_name) {
             return Ok(None);
         }
 
@@ -912,7 +1017,7 @@ impl Compiler<'_> {
     /// user fn can return a list; freeing either as a tensor is memory
     /// corruption, so those keep the strict tensor-type requirement
     /// (leak-not-crash).
-    fn expr_is_owning_tensor_method_call(&self, expr: &Expr) -> bool {
+    pub(crate) fn expr_is_owning_tensor_method_call(&self, expr: &Expr) -> bool {
         if let ExprKind::Call { callee, .. } = &expr.kind
             && let ExprKind::MemberAccess { object, member } = &callee.kind
         {
@@ -997,8 +1102,35 @@ impl Compiler<'_> {
         expr: &Expr,
     ) -> Result<Value, CodegenError> {
         let value = self.compile_expr(builder, state, expr)?;
-        self.track_owned_tensor_expr_result(builder, state, expr, value);
+        if self.is_field_tensor_pipe(state, expr) {
+            self.own_new_tensor(builder, state, value);
+        } else {
+            self.track_owned_tensor_expr_result(builder, state, expr, value);
+        }
         Ok(value)
+    }
+
+    /// Whether `expr` is `x |> w`, `w` being a tensor field of the model
+    /// whose method this is: a matmul, typed or not.
+    fn is_field_tensor_pipe(&self, state: &FuncState, expr: &Expr) -> bool {
+        matches!(
+            &unparenthesized(expr).kind,
+            ExprKind::Pipe { right, .. }
+                if matches!(right.kind, ExprKind::Ident(_))
+                    && !self.is_local_function_value(state, right)
+                    && self.expr_as_func_name(right).is_some_and(|name| self.is_tensor_field(&name))
+        )
+    }
+
+    /// Whether the model whose method is being compiled has a tensor field
+    /// of that name.
+    fn is_tensor_field(&self, field_name: &str) -> bool {
+        self.current_method_model_name.as_ref().is_some_and(|model| {
+            self.models
+                .model_tensor_field_shapes
+                .get(model)
+                .is_some_and(|fields| fields.contains_key(field_name))
+        })
     }
 
     // ── Trace instrumentation (M45) ─────────────────────────────────

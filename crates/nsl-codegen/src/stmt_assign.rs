@@ -836,7 +836,11 @@ impl Compiler<'_> {
                         // A list freed with its tensors holds a reference
                         // to each, and gives up the one it replaces.
                         let holds = state.owned.holds_tensors(object);
-                        if holds {
+                        if holds && op.binary().is_some() {
+                            // The operator's result is new and only this
+                            // statement's: the list takes that reference.
+                            self.consume_ownership(state, final_val);
+                        } else if holds {
                             self.hand_to_tensor_list(builder, state, value, final_val)?;
                         } else if op.binary().is_none() {
                             self.hand_to_container(builder, state, value, final_val);
