@@ -13,10 +13,10 @@
 //! and workers left inside would then run code that is gone. So does every
 //! build elsewhere, where the two are not told apart.
 //!
-//! Workers allocate only a matmul's packing buffers. glibc would give each
-//! thread that allocates an arena of its own, 64 MB of address space that stays
-//! with it, and a program near an address-space limit then runs out; a program
-//! therefore runs with two arenas at most (`memory.rs`).
+//! Workers allocate only a matmul's packing buffers and `topk`'s lanes. glibc
+//! would give each thread that allocates an arena of its own, 64 MB of address
+//! space that stays with it, and a program near an address-space limit then
+//! runs out; a program therefore runs with two arenas at most (`memory.rs`).
 //!
 //! A job is cut into one chunk per thread asked for. The workers and the caller
 //! each take the next chunk nobody has, so a worker that wakes late, or not at

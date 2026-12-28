@@ -2277,6 +2277,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - A window wholly in the padding (a padding of more than half the kernel) did the same. It now gives no input a gradient.
   - NaN was ignored. A window holding a NaN is now NaN, and its gradient goes to the last NaN, as in PyTorch.
 - **Fixed: operands that do not fit are refused.** `conv2d` with a weight for another number of channels, or a bias of the wrong length, ran and returned a result. These, a stride below 1, a negative padding, a pooling kernel below 1, a `maxpool2d`/`avgpool2d` of an integer tensor, and a `conv2d`/`maxpool2d` input that is not 4-D now stop the program with a message.
+<!-- topk with NaN (2026-12-28). -->
+- **Fixed: `topk` returned the wrong elements for a tensor with NaN.** `topk([1, NaN, 2, 4], 2)` gave `[1.0, NaN]`, and some such inputs aborted the program inside the sort. NaN now ranks above every number, as in PyTorch; equal values still come lowest index first, and -0.0 equals 0.0.
+- **Fixed: the function `argmax(x)` aborted on an integer (i32 or u16) operand in the runtime.**
 
 - **A temporary a lambda hands back outlives the `if` arm or lambda body that made it.** `a if c else g(a * 2.0)` with `let g = |v| v` released the arm's temporary as the arm ended, and `let h = |v| g(v * 1.0)` released it before returning it (`invalid tensor handle`). A reference is now taken there too.
 
@@ -4262,6 +4265,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - The five-shape benchmark's peak memory is 150 MB (146 MB before; PyTorch 706 MB). One 3x3 convolution of a `[1, 64, 512, 512]` input peaks at 330 MB (323 MB before).
   - **Rounding changes.** An f32 `conv2d` (and an fp16 or bf16 one, which computes in f32) adds its terms in f32, as PyTorch does; each output value used to be summed in f64 and rounded once. Outputs and gradients can differ in their last digits. f64 results can differ in their last bits too (another order of addition, fused multiply-adds). Results do not depend on the thread count.
   - **Padding takes part as zeros**, as in PyTorch's reference kernel: an infinite or NaN weight, or output gradient, now gives NaN where a window reaches into the padding. Those terms used to be skipped.
+<!-- CPU topk, max/min/argmax, last-axis sum/mean and cumsum kernels (2026-12-28). -->
+- **CPU `topk`, `max`, `min`, `argmax`, `argmin`, `reduce_max`, `sum`/`mean` over the last axis and `cumsum` are faster.** Results are the same bit for bit, gradients included: float sums add in the same order and round as before. The only changes in results are the `topk` and `argmax` fixes under Fixed.
+  - `topk(50)` of 50257 f32 values: 1.8 ms to 22 µs on `randn` data, 110 µs to 11 µs on sorted data.
+  - 1024 x 1024 f32, ms per call on one thread: `max` 0.85-0.95 to 0.2, `argmax` 0.8-0.96 to 0.2-0.3, `sum(1)` and `mean(1)` 0.65 to 0.27, `cumsum(1)` 3.6 to 1.0, `cumsum(0)` 25 to 0.8.
+  - `max`, `min`, `argmax`, `cumsum` and a `topk` of several rows now use the CPU threads.
 <!-- Toolchain bump for smallvec 2.0 (2026-12-28). -->
 - **Building NSL from source now needs Rust 1.101.0** (was 1.95.0); `rustup` installs it from `rust-toolchain.toml`. `nsl-runtime` moves to `smallvec` 2.0, which needs 1.100 or later.
 

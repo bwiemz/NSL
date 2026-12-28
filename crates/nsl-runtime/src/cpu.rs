@@ -807,13 +807,6 @@ pub(crate) fn get_shape_vec(tensor: &NslTensor) -> Vec<i64> {
         .collect()
 }
 
-/// Helper: get the strides of a tensor as a Vec<usize>.
-pub(crate) fn get_strides_vec(tensor: &NslTensor) -> Vec<usize> {
-    (0..tensor.ndim as usize)
-        .map(|i| unsafe { *tensor.strides.add(i) } as usize)
-        .collect()
-}
-
 /// Helper: create an f64 tensor with a given shape (Rust slice).
 pub(crate) fn create_tensor_with_shape_rs(shape: &[i64]) -> i64 {
     create_tensor_with_shape_rs_dtype(shape, 0)
