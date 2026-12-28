@@ -130,11 +130,7 @@ fn try_merge_pair(
     // Non-overlap (half-open intervals): death_a <= birth_b || death_b <= birth_a.
     // Using <= matches intervals_overlap's strict-< semantics so that adjacent
     // intervals ([0,5) and [5,10)) are correctly treated as non-overlapping.
-    let disjoint = aa.death <= bb.birth || bb.death <= aa.birth;
-    if !disjoint {
-        return false;
-    }
-    true
+    aa.death <= bb.birth || bb.death <= aa.birth
 }
 
 // ---------------------------------------------------------------------------

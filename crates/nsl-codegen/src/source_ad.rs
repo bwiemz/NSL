@@ -5997,11 +5997,7 @@ impl<'a> WengertExtractor<'a> {
                 // Extract arguments
                 let mut input_vars = Vec::new();
                 for arg in args {
-                    if let Some(var) = self.extract_expr(&arg.value) {
-                        input_vars.push(var);
-                    } else {
-                        return None;
-                    }
+                    input_vars.push(self.extract_expr(&arg.value)?);
                 }
 
                 // A function the module this call is written in declares is
@@ -7865,11 +7861,8 @@ impl<'a> WengertExtractor<'a> {
                 continue;
             }
             if arg_idx < call_args.len() {
-                if let Some(var) = self.extract_expr(&call_args[arg_idx].value) {
-                    result.push((param.name, param_name, var));
-                } else {
-                    return None;
-                }
+                let var = self.extract_expr(&call_args[arg_idx].value)?;
+                result.push((param.name, param_name, var));
                 arg_idx += 1;
             }
         }

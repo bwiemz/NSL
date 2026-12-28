@@ -8,7 +8,7 @@ Get a working NSL build. First `--release` build takes 10–30 minutes depending
 
 ### Rust toolchain
 
-Pinned via [`rust-toolchain.toml`](../../rust-toolchain.toml): `1.95.0`.
+Pinned via [`rust-toolchain.toml`](../../rust-toolchain.toml): `1.101.0`.
 
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh

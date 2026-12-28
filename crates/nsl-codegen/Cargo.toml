@@ -47,11 +47,9 @@ nsl-kir.workspace = true
 nsl-parser.workspace = true
 serde.workspace = true
 serde_json = "1"
-regex = "1"
 sha2 = "0.11"
 safetensors = "0.8"
 half = { version = "2.4", features = ["std"] }
-base64 = "0.23"
 # Default features minus `compression`: nothing here reads compressed
 # sections, and that feature pulls in `ruzstd` (RUSTSEC-2026-0344).
 object = { version = "0.39", default-features = false, features = ["read", "write"] }
@@ -90,6 +88,7 @@ experimental-cpdt = []
 nsl-runtime = { path = "../nsl-runtime", features = ["interop"] }
 insta = { version = "1.40", features = ["yaml"] }
 tempfile = "3"
+regex = "1"
 rand = "0.10"
 libloading = "0.9"
 assert_cmd = "2"

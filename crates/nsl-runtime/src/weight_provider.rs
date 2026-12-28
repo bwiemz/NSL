@@ -393,9 +393,9 @@ fn print_usage(state: &ArgState) {
         let name = &state.param_names[i];
         let default = &state.param_defaults[i];
         if default.is_empty() {
-            usage.push_str(&format!(" --{} <{}>", name, &state.param_types[i]));
+            usage.push_str(&format!(" --{} <{}>", name, state.param_types[i]));
         } else {
-            usage.push_str(&format!(" [--{} <{}>]", name, &state.param_types[i]));
+            usage.push_str(&format!(" [--{} <{}>]", name, state.param_types[i]));
         }
     }
     crate::nsl_log!(INFO, "weight-provider", "{}", usage);
