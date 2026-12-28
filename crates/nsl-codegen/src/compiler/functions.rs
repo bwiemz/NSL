@@ -106,7 +106,7 @@ impl Compiler<'_> {
         }
         collect_fn_defs(self, stmts, &mut defs);
         self.build_new_returns(stmts);
-        self.build_stored_refs(stmts, &defs);
+        let local_defs = defs.clone();
 
         // The free functions of the imported modules (the standard library
         // included). Without their bodies every argument passed to one
@@ -162,6 +162,13 @@ impl Compiler<'_> {
             interner.resolve(sym.0).unwrap_or("<unknown>").to_string()
         };
         self.escape = crate::escape::EscapeAnalysis::analyze_in_modules(&defs, &modules, &resolve);
+        // After it: what a loop body keeps of the loop's names asks it.
+        let nested = nested_function_names(stmts);
+        self.registry.nested_fns = nested
+            .into_iter()
+            .map(|name| self.resolve_sym(name).to_string())
+            .collect();
+        self.build_stored_refs(stmts, &local_defs);
 
         if std::env::var("NSL_DEBUG_ESCAPE").as_deref() == Ok("1") {
             nsl_log::nsl_log!(INFO, "escape", "[escape] analysed {} functions/methods", self.escape.len());
@@ -395,6 +402,16 @@ impl Compiler<'_> {
         let is_tensor = |value: &nsl_ast::expr::Expr| self.node_type(value.id).is_tensor();
         let declares_tensor =
             |declared: Option<&nsl_ast::types::TypeExpr>| self.declares_tensor(declared);
+        let lends_elements = |value: &nsl_ast::expr::Expr| {
+            use nsl_semantic::types::Type;
+            let ty = self.node_type(value.id);
+            !matches!(ty.strip_borrow(), Type::Dict(..) | Type::Str) && !ty.is_tensor()
+        };
+        let keeps = |is_local: &dyn Fn(nsl_ast::Symbol) -> bool,
+                     name: nsl_ast::Symbol,
+                     body: &nsl_ast::stmt::Block| {
+            self.body_may_keep(is_local, name, body)
+        };
         let program = crate::stored_refs::Program {
             local,
             imported,
@@ -407,6 +424,8 @@ impl Compiler<'_> {
                 reads_tuple_tensor: &reads_tuple_tensor,
                 is_tensor: &is_tensor,
                 declares_tensor: &declares_tensor,
+                lends_elements: &lends_elements,
+                keeps: &keeps,
             },
         };
         let refs = crate::stored_refs::StoredRefs::analyze(program, &resolve);

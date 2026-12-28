@@ -2312,6 +2312,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   call, made the build panic with `block is not filled`. A launch also no longer
   leaks the list and tensors it builds for the softmax normalisers.
 
+<!-- Loop names over lists, and bindings on paths not taken (2026-12-28). -->
+- **A `for` loop's name no longer reads a freed tensor after the loop.** With `for b in [a * 2.0, a]:` followed by `a = ...`, reading `b` read freed memory (a wrong value, or `invalid tensor handle`); so did a list bound to a name, a zipped, enumerated or chained one, and one a function built around `a`. Where the loop's name is read after the loop, or the body may keep it without a reference of its own, and what the list holds may be released from then on, the list now takes its own reference. Assigning or returning a tensor takes one, and a function proven to keep nothing of its argument needs none. That reference is never given back, so such a list keeps those tensors each time it is made.
+- **A `let` or a row loop on a path that is not taken no longer makes a borrowed name an owner.** After `let m = l[0]`, a `for i in range(0):` or `if false:` holding `let m = ...` or a row loop over `m` let the next `m = ...` free the tensor `l[0]` still held.
+- **Binding a `match` subject of unknown type again inside its arm no longer frees what the arm's name holds.** In `match d:` / `case v:` / `d = x * 3.0`, where `d` has no declared type, `v` was then read from freed memory. Where the arm keeps `v`, or can still name it once `d` is bound again, the first such rebinding now releases nothing, so the old tensor is never freed.
+
+<!-- Loops that bind nothing (2026-12-28). -->
+- **A `for` or `while let` that binds nothing leaves an existing variable of the same name as it was.** It left a tensor name reading a null handle (`invalid tensor handle 0x0`), an int `0`, a string `(null)` and a list a crash. A tensor kept this way is never released, so a loop that rebinds such a name each turn around an empty loop over it now keeps one tensor per turn. An empty loop inside a branch not taken, or inside a loop that never runs, still leaves the name reading null.
+
+<!-- Comprehension names (2026-12-28). -->
+- **A comprehension variable no longer replaces an outer variable of the same name.** After `[sum(t).item() for t in m]`, an outer `t` read a freed row (`invalid tensor handle`), printed the last element, or, when the types differed, printed a pointer, panicked in the runtime or failed the Cranelift verifier. The name is now the comprehension's own, as in Python.
+
+<!-- Loops inside branches (2026-12-28). -->
+- **A `for` over a computed iterable compiles inside an `if`, a `match` arm or another loop.** `for t in [x * 2.0 + 1.0]:`, the rows of `x * 2.0 + 1.0`, `range(int(sum(x).item()))` and a model array of `make(x * 2.0).blocks` failed there with `Verifier errors` ("uses value from non-dominating inst"). What the iterable computes on the way is now freed when the loop ends.
+
+<!-- Match arm names (2026-12-28). -->
+- **A name bound by a `match` arm can be stored, looped over and kept when the subject was computed.** With `match x * 2.0:` / `case v:`, a model or struct field store, a `for` or a comprehension over `v` took the match's own reference for theirs, so the tensor was freed under them (`invalid tensor handle`). Where `x` has no declared type, `a = v`, `let b = v` and `l.append(v)` kept a freed tensor too; there an arm that may keep `v` (binds, stores or returns it, or passes it to a function whose parameter declares no tensor type) now never frees the computed tensor, which costs its memory once per execution of the arm. An arm that only reads `v`, or passes it where a tensor type is declared, frees it as before.
+
+<!-- Parenthesised reads (2026-12-28). -->
+- **`let q = (p)` no longer frees what `p` lent.** A parameter, a model field or a list element read in parentheses was taken for the new name's own tensor and freed with it, so the next read of the original aborted with `invalid tensor handle`. The same happened to `q = (p)` where `p` has no declared type.
+
 <!-- Unowned results, follow-up: pipes that released what they were not given. -->
 - Freeing the value of a pipe never releases a tensor that nothing handed over. Without this the pipe fix below stopped programs with "invalid tensor handle":
   - `x |> w` with a model's tensor field, returned in a tuple or written in a comprehension given to `tensor_cat`.
