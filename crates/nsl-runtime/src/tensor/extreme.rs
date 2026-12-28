@@ -233,8 +233,7 @@ fn summary<T: Element, const MIN: bool, const NANS: bool>(lane: &[T]) -> (T, boo
     // The NaNs themselves, not flags: the compiler keeps an array of `bool`
     // as bytes, which made this loop several times slower.
     let mut seen = [T::ZERO; WIDE];
-    let chunks = lane.chunks_exact(WIDE);
-    let rest = chunks.remainder();
+    let (chunks, rest) = lane.as_chunks::<WIDE>();
     for chunk in chunks {
         for i in 0..WIDE {
             let v = chunk[i];
@@ -268,7 +267,7 @@ fn summary_for<T: Element, const MIN: bool>(lane: &[T], nan: Nan) -> (T, bool) {
 #[inline(always)]
 fn first<T: Element>(x: &[T], wanted: impl Fn(T) -> bool) -> Option<usize> {
     let mut at = 0;
-    for chunk in x.chunks_exact(WIDE) {
+    for chunk in x.as_chunks::<WIDE>().0 {
         let mut any = false;
         for &v in chunk {
             any |= wanted(v);
