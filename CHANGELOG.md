@@ -2271,6 +2271,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Audit of the field-store release (#955), 2026-12-28. -->
+- **A field store no longer frees a tensor something else still reads.** Since the field-store release, these printed wrong numbers or stopped with `invalid tensor handle`:
+  - a field read by a module that does not itself store it (a library model the program assigns, a `serve` endpoint's store);
+  - a tensor taken out of a list or dict literal, or passed on by a constructor, to a function value, a lambda, `zip` or `enumerate`;
+  - a model field initialized from another object's field.
+  - A field tensor lent to a container that takes no reference of its own is now kept (it leaks, as it did before).
+  - `self.w = self.w.contiguous()`, `.to()` with the field's own dtype and a function returning its argument no longer keep one replaced tensor per store.
+  - A local list of field tensors now releases them, so the field's replaced tensors are freed.
+  - Still kept until exit: a field tensor put into a dict or struct, or returned in a list (`return [self.w]`), and then replaced.
+
 <!-- Unowned results, follow-up: pipes that released what they were not given. -->
 - Freeing the value of a pipe never releases a tensor that nothing handed over. Without this the pipe fix below stopped programs with "invalid tensor handle":
   - `x |> w` with a model's tensor field, returned in a tuple or written in a comprehension given to `tensor_cat`.
