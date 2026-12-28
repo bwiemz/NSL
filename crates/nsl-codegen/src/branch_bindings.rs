@@ -220,6 +220,26 @@ impl Keeps<'_, '_> {
             && !self.locals.contains_key(&function)
     }
 
+    /// The parameter types of a function or model method written in the
+    /// program. One whose parameter is declared a tensor takes its own
+    /// reference to whatever it keeps of the argument.
+    fn declared_params(&self, callee: &Expr) -> &[Type] {
+        let written = match &callee.kind {
+            ExprKind::Ident(function) => {
+                !self.locals.contains_key(function)
+                    && self.compiler.registry.functions.contains_key(self.compiler.resolve_sym(*function))
+            }
+            ExprKind::MemberAccess { object, .. } => {
+                matches!(self.compiler.node_type(object.id), Type::Model { .. })
+            }
+            _ => false,
+        };
+        match self.compiler.node_type(callee.id) {
+            Type::Function { params, .. } if written => params,
+            _ => &[],
+        }
+    }
+
     fn inside_capture(&mut self, walk: impl FnOnce(&mut Self)) {
         let outer = std::mem::replace(&mut self.captured, true);
         walk(self);
@@ -275,6 +295,22 @@ impl Visitor for Keeps<'_, '_> {
                     self.read(&arg.value);
                 }
             }
+            ExprKind::Call { callee, args } => {
+                self.visit_expr(callee);
+                let params = self.declared_params(callee);
+                let lent: Vec<bool> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, arg)| arg.name.is_none() && params.get(i).is_some_and(Type::is_tensor))
+                    .collect();
+                for (arg, lent) in args.iter().zip(lent) {
+                    if lent {
+                        self.read(&arg.value);
+                    } else {
+                        self.visit_expr(&arg.value);
+                    }
+                }
+            }
             ExprKind::FString(parts) => {
                 for part in parts {
                     if let FStringPart::Expr(value) = part {
@@ -283,6 +319,17 @@ impl Visitor for Keeps<'_, '_> {
                 }
             }
             ExprKind::Lambda { .. } => self.inside_capture(|scan| walk_expr(scan, expr)),
+            // The branch of an `if` yields its last line: that one is not
+            // only read.
+            ExprKind::BlockExpr(block) => match block.stmts.split_last() {
+                Some((Stmt { kind: StmtKind::Expr(value), .. }, before)) => {
+                    for stmt in before {
+                        self.visit_stmt(stmt);
+                    }
+                    self.visit_expr(value);
+                }
+                _ => walk_expr(self, expr),
+            },
             _ => walk_expr(self, expr),
         }
     }

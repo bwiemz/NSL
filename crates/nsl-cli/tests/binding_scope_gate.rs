@@ -235,6 +235,18 @@ fn appended(x) -> int:
     print(l)
     return 0
 
+fn branched(x, side: int) -> int:
+    let a = x.clone()
+    match x * 2.0:
+        case v:
+            a = if side > 0:
+                v
+            else:
+                v
+    let later = ones([4]) * 7.0
+    show(a)
+    return 0
+
 fn renamed_lent(x) -> int:
     let s = x.clone()
     match s:
@@ -256,6 +268,8 @@ let ones_ = ones([4])
 assigned(ones_)
 renamed(ones_)
 appended(ones_)
+branched(ones_, 1)
+branched(ones_, 0)
 renamed_lent(ones_)
 lent(ones_)
 lent(ones_)
@@ -264,11 +278,12 @@ print(ones_)
     );
     let threes = "tensor([3.0, 3.0, 3.0, 3.0])";
     let both = format!("[{TWOS}, {threes}]");
-    assert_eq!(out, [TWOS, TWOS, both.as_str(), FOURS, FOURS, FOURS, FOURS, FOURS]);
+    assert_eq!(out, [TWOS, TWOS, both.as_str(), TWOS, TWOS, FOURS, FOURS, FOURS, FOURS, FOURS]);
 }
 
-/// Storing into a field, looping and reading leave nothing behind: 4 MB
-/// tensors over 200 turns of each.
+/// Storing into a field, looping, reading and passing to a function or method
+/// that declares a tensor leave nothing behind: 4 MB tensors over 200 turns of
+/// each.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_temporary_subject_is_still_freed_after_its_arms() {
@@ -276,7 +291,20 @@ fn a_temporary_subject_is_still_freed_after_its_arms() {
         r#"model M:
     w: Tensor = ones([1000000])
 
+    fn forward(self, x: Tensor) -> float:
+        return sum(x * self.w).item()
+
 let m = M()
+
+fn score(t: Tensor) -> float:
+    return sum(t).item()
+
+fn passes(x, m: M) -> float:
+    let total = 0.0
+    match x * 2.0:
+        case v:
+            total = score(v) + m.forward((v))
+    return total
 
 fn reads(x: Tensor) -> int:
     let total = 0.0
@@ -301,6 +329,7 @@ for i in range(200):
             for row in x:
                 t += sum(row).item()
     reads(base)
+    passes(base, m)
 print("done")
 "#,
     );
