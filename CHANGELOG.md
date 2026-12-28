@@ -4226,6 +4226,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+<!-- Toolchain bump for smallvec 2.0 (2026-12-28). -->
+- **Building NSL from source now needs Rust 1.101.0** (was 1.95.0); `rustup` installs it from `rust-toolchain.toml`. `nsl-runtime` moves to `smallvec` 2.0, which needs 1.100 or later.
+
 <!-- Optimizer defaults follow the spec (2026-12-25). -->
 - **An optimizer argument a program leaves out now takes the value in the spec** (`spec/05`'s table). For `Adam` and `AdamW` these are also PyTorch's defaults; `SGD`'s are too except `lr`, which is 0.01 here and 0.001 in PyTorch. Results of programs that rely on a default change. Values a program writes are never changed.
 
