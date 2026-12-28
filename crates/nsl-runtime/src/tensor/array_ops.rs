@@ -888,7 +888,7 @@ fn extreme_of_last(a_ptr: i64, min: bool) -> i64 {
     if n == 0 && outer > 0 {
         fail(&format!("{what} of an empty tensor"));
     }
-    let found = arg_extremes(&a, outer, n, 1, min, true);
+    let found = arg_extremes(&a, outer, n, 1, min, Nan::Wins);
     shape.push(1);
     let out = alloc(&shape, dtype);
     for (o, &j) in found.iter().enumerate().take(outer) {
