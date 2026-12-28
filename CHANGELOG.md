@@ -2271,6 +2271,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- A `@flash_attention` method compiles when the attention call is not its
+  `return` expression: binding the result to a name, or any statement after the
+  call, made the build panic with `block is not filled`. A launch also no longer
+  leaks the list and tensors it builds for the softmax normalisers.
+
 - `fp16` values smaller than 6.1e-5 in magnitude (subnormals) were read as half
   their value by casts, printing, elementwise ops and the tensor-parallel
   all-reduce.
