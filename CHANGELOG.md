@@ -2271,6 +2271,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- topk with NaN (2026-12-28). -->
+- **Fixed: `topk` returned the wrong elements for a tensor with NaN.** `topk([1, NaN, 2, 4], 2)` gave `[1.0, NaN]`, and some such inputs aborted the program inside the sort. NaN now ranks above every number, as in PyTorch; equal values still come lowest index first, and -0.0 equals 0.0.
+- **Fixed: the function `argmax(x)` aborted on an integer (i32 or u16) operand in the runtime.**
+
 - `on_step(step, loss)` no longer frees the loss twice. This could abort with
   `invalid tensor handle`, or read freed memory without a message, when the
   callback reassigned or redeclared `loss`, or used it in or after an `if` or a
@@ -4210,6 +4214,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   restored to their pre-700bfaa8 structural assertions now that R7 is retired.
 
 ### Changed
+
+<!-- CPU topk, max/min/argmax, last-axis sum/mean and cumsum kernels (2026-12-28). -->
+- **CPU `topk`, `max`, `min`, `argmax`, `argmin`, `reduce_max`, `sum`/`mean` over the last axis and `cumsum` are faster.** Results are the same bit for bit, gradients included: float sums add in the same order and round as before. The only changes in results are the `topk` and `argmax` fixes under Fixed.
+  - `topk(50)` of 50257 f32 values: 1.3 ms to 13 µs on random data, 0.1 ms to 10 µs on sorted data.
+  - 1024 x 1024 f32, ms per call on one thread: `max` 0.85-0.95 to 0.2, `argmax` 0.8-0.96 to 0.2-0.3, `sum(1)` and `mean(1)` 0.65 to 0.27, `cumsum(1)` 3.6 to 1.0, `cumsum(0)` 25 to 0.8.
+  - `max`, `min`, `argmax`, `cumsum` and a `topk` of several rows now use the CPU threads.
 
 <!-- Optimizer defaults follow the spec (2026-12-25). -->
 - **An optimizer argument a program leaves out now takes the value in the spec** (`spec/05`'s table). For `Adam` and `AdamW` these are also PyTorch's defaults; `SGD`'s are too except `lr`, which is 0.01 here and 0.001 in PyTorch. Results of programs that rely on a default change. Values a program writes are never changed.
