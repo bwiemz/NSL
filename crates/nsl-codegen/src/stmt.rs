@@ -1467,6 +1467,9 @@ impl Compiler<'_> {
         for temp in state.cleanup.tensor_temporaries.clone() {
             let _ = self.compile_call_by_name(builder, "nsl_tensor_free", &[temp]);
         }
+        for list in state.cleanup.loop_containers.clone() {
+            let _ = self.compile_call_by_name(builder, "nsl_list_free", &[list]);
+        }
     }
 
     /// Free the tensor temporaries a loop CONDITION registered during one

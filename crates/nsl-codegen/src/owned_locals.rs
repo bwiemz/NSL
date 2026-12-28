@@ -244,7 +244,7 @@ struct Scan<'a, 'f> {
     /// expression. A closure holds a reference of its own on a function value
     /// it captures; on nothing else here.
     captured: HashSet<Symbol>,
-    /// Lists a `for` walks.
+    /// Lists and strings a `for` walks.
     iterated: HashSet<Symbol>,
     /// Names a `return` hands over as they are.
     returned: HashSet<Symbol>,
@@ -306,10 +306,12 @@ impl Scan<'_, '_> {
     }
 
     /// The iterable of a `for` or a comprehension. A list's elements are
-    /// copied out one by one.
+    /// copied out one by one, and so are a string's characters.
     fn walk_over(&mut self, iterable: &Expr) {
         match &iterable.kind {
-            ExprKind::Ident(sym) if matches!(self.facts.ty(iterable), Type::List(_)) => {
+            ExprKind::Ident(sym)
+                if matches!(self.facts.ty(iterable), Type::List(_) | Type::Str) =>
+            {
                 self.iterated.insert(*sym);
                 self.read(iterable);
             }
