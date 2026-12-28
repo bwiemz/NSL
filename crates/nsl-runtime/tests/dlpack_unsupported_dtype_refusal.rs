@@ -1704,10 +1704,11 @@ fn cleanup_scratch(tmp: &std::path::Path) {
 /// sibling `nsl-cli` crate, so Cargo does not set `CARGO_BIN_EXE_nsl` here.
 fn nsl_bin() -> std::path::PathBuf {
     let mut dir = std::env::current_exe().expect("locate test executable");
-    dir.pop();
-    if dir.ends_with("deps") {
-        dir.pop();
+    // `<profile>/build/<package>/<hash>/out/<test>`: up to `<profile>`.
+    while !dir.ends_with("build") {
+        assert!(dir.pop(), "test executable is not under a `build` directory");
     }
+    dir.pop();
     dir.join(format!("nsl{}", std::env::consts::EXE_SUFFIX))
 }
 

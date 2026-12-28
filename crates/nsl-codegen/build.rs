@@ -7,15 +7,15 @@ fn main() {
     // root package. Only the path is computed; the file need not exist yet
     // (see the end of this function).
     let out_dir = env::var("OUT_DIR").unwrap();
-    // OUT_DIR is something like target/debug/build/nsl-codegen-<hash>/out
     // The static lib is at target/<profile>/nsl_runtime.lib (Windows) or libnsl_runtime.a (Unix)
     let out_path = PathBuf::from(&out_dir);
-    // Walk up from OUT_DIR to find the target/<profile> directory
-    // OUT_DIR = target/debug/build/nsl-codegen-HASH/out → go up 3 levels to target/debug
+    // OUT_DIR is target/<profile>/build/nsl-codegen/<hash>/out, so the profile
+    // directory is the parent of the nearest `build` directory above it.
+    // Counting levels would depend on Cargo's layout, which has changed.
     let target_profile = out_path
-        .parent() // nsl-codegen-HASH
-        .and_then(|p| p.parent()) // build
-        .and_then(|p| p.parent()) // debug (or release)
+        .ancestors()
+        .find(|dir| dir.ends_with("build"))
+        .and_then(|dir| dir.parent())
         .expect("could not find target profile directory from OUT_DIR");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
