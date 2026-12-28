@@ -482,3 +482,35 @@ main()
         "8\n8\n8\n8",
     );
 }
+
+/// Storing back the tensor the field already holds, as `.contiguous()`, `.to()`
+/// with its own dtype and a function returning its argument do, keeps one
+/// reference: the next computed store frees it.
+#[test]
+#[cfg(target_os = "linux")]
+fn storing_a_field_s_own_tensor_back_keeps_one_reference() {
+    runs_in_150_mb(
+        r#"fn same(t: Tensor) -> Tensor:
+    return t
+
+model M:
+    a: Tensor = ones([512, 512])
+    b: Tensor = ones([512, 512])
+    c: Tensor = ones([512, 512])
+
+fn main():
+    let m = M()
+    for i in range(300):
+        m.a = m.a * 1.0
+        m.a = m.a.contiguous()
+        m.b = m.b * 1.0
+        m.b = m.b.to(f32)
+        m.c = m.c * 1.0
+        m.c = same(m.c)
+    print((m.a + m.b + m.c).sum().item())
+    print("done")
+
+main()
+"#,
+    );
+}

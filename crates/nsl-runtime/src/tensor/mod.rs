@@ -1502,6 +1502,15 @@ pub(crate) const SLOT_RETAINS: i8 = 1;
 /// [`nsl_tensor_slot_hold`]: the tensor is new and its only reference is now
 /// the field's.
 pub(crate) const SLOT_MOVED_IN: i8 = 2;
+/// [`nsl_tensor_slot_hold`]: the value comes with a reference of its own,
+/// which is now the field's. It may be a second one to the tensor the field
+/// already holds (`self.w = self.w.contiguous()`).
+pub(crate) const SLOT_HANDED_OVER: i8 = 3;
+/// [`nsl_tensor_slot_hold`]: the value is a function's result, with a
+/// reference of its own, but the tensor may have other holders that count
+/// none. The field never releases it, unless it is the one the field already
+/// holds, where the second reference is given up.
+pub(crate) const SLOT_SPARE: i8 = 4;
 
 /// [`NslTensor::field_flags`]: a field has had a reference of its own to the
 /// tensor, which a later store releases.
@@ -1542,9 +1551,10 @@ pub extern "C" fn nsl_tensor_lend_uncounted(tensor: i64) {
 }
 
 /// Called before `tensor` is stored in the field at `slot`. `how` is
-/// [`SLOT_RETAINS`], [`SLOT_MOVED_IN`], or 0 for a tensor that comes with a
-/// reference but may have other holders that count none: that one is never
-/// released. The reference the field has to what it held before is released.
+/// [`SLOT_RETAINS`], [`SLOT_MOVED_IN`], [`SLOT_HANDED_OVER`], [`SLOT_SPARE`],
+/// or 0 for a tensor that comes with a reference but may have other holders
+/// that count none: that one is never released. The reference the field has
+/// to what it held before is released.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_slot_hold(slot: i64, tensor: i64, how: i8) {
     let previous = {
@@ -1557,9 +1567,13 @@ pub extern "C" fn nsl_tensor_slot_hold(slot: i64, tensor: i64, how: i8) {
                 held.remove(&slot)
             }
         } else if held.get(&slot) == Some(&tensor) {
-            // The same tensor again (updated in place): keep the reference.
-            None
-        } else if how == SLOT_MOVED_IN && tensor != 0 && field_may_release(tensor) {
+            // The same tensor again (updated in place): keep the record's
+            // reference, and give up one that came with this value.
+            matches!(how, SLOT_HANDED_OVER | SLOT_SPARE).then_some(tensor)
+        } else if matches!(how, SLOT_MOVED_IN | SLOT_HANDED_OVER)
+            && tensor != 0
+            && field_may_release(tensor)
+        {
             held.insert(slot, tensor)
         } else {
             held.remove(&slot)
