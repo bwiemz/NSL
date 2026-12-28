@@ -2271,6 +2271,47 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- `on_step(step, loss)` no longer frees the loss twice. This could abort with
+  `invalid tensor handle`, or read freed memory without a message, when the
+  callback reassigned or redeclared `loss`, or used it in or after an `if` or a
+  loop.
+
+- A train block no longer crashes on a model that has an unset tensor or
+  sub-model (`cache: Tensor = none`, `child: Child = none`, a field with no
+  initializer): it aborted on `invalid tensor handle 0x0` or segfaulted. The
+  other parameters train, and a warning names each field that holds no tensor
+  when training starts. Such a field is not trained. The elements of a model
+  array field with no initializer (`blocks: [Block; 2]`) now start as unset like
+  other fields; they held whatever the allocation did.
+
+- A `float` can be passed to an `f32` or `bf16` parameter. The build failed in
+  the Cranelift verifier (`arg 0 has type f64, expected f32`). `float()`,
+  `int()` and `bool()` of a `bf16` or `fp16` value, which failed the same way,
+  work too.
+
+- `m.blocks[i] = Block()` stores element `i` of a fixed model array; it
+  corrupted memory and aborted with `invalid tensor handle`. A literal index
+  out of range is a compile error and a computed one stops the program.
+  Assigning a whole model array (`m.blocks = other.blocks`), which corrupted
+  memory in the same way, and compound assignment to an element (`+=`) are
+  compile errors. An `int32`
+  index, for a read or a store, failed in the verifier and works.
+  Storing a new block in an element while the model is being trained stops the
+  program, as assigning a sub-model does.
+
+- The endpoint bodies of a disaggregated `serve` block (`prefill_workers` or
+  `decode_workers` above 1) run on the router. Every statement in them was
+  silently left out of the program. An error in such a body now fails the build,
+  and `generate()` there is refused: this path has no decode loop. There is no
+  request to read a prompt from yet, so a `str` parameter of an endpoint is the
+  empty string, with or without workers; it was null, and `len(prompt)` or
+  `prompt + "x"` crashed.
+
+- A `@flash_attention` method compiles when the attention call is not its
+  `return` expression: binding the result to a name, or any statement after the
+  call, made the build panic with `block is not filled`. A launch also no longer
+  leaks the list and tensors it builds for the softmax normalisers.
+
 <!-- Loop names over lists, and bindings on paths not taken (2026-12-28). -->
 - **A `for` loop's name no longer reads a freed tensor after the loop.** With `for b in [a * 2.0, a]:` followed by `a = ...`, reading `b` read freed memory (a wrong value, or `invalid tensor handle`); so did a list bound to a name, a zipped, enumerated or chained one, and one a function built around `a`. Where the loop's name is read after the loop, or the body may keep it without a reference of its own, and what the list holds may be released from then on, the list now takes its own reference. Assigning or returning a tensor takes one, and a function proven to keep nothing of its argument needs none. That reference is never given back, so such a list keeps those tensors each time it is made.
 - **A `let` or a row loop on a path that is not taken no longer makes a borrowed name an owner.** After `let m = l[0]`, a `for i in range(0):` or `if false:` holding `let m = ...` or a row loop over `m` let the next `m = ...` free the tensor `l[0]` still held.
