@@ -990,3 +990,131 @@ kept_by_callees()
     let threes = "tensor([3.0, 3.0, 3.0, 3.0])";
     assert_eq!(out, [TWOS, threes, TWOS, threes, TWOS, threes]);
 }
+
+/// The first rebinding of an untyped subject strands its tensor only where the
+/// arm can still use its name afterwards: 4 MB tensors over 200 turns.
+#[test]
+#[cfg(target_os = "linux")]
+fn an_arm_that_is_done_with_its_name_still_releases_the_subject() {
+    runs_in_150_mb(
+        r#"fn size(t: Tensor) -> float:
+    return sum(t).item()
+
+fn rebinds(x) -> int:
+    let d = x * 2.0
+    match d:
+        case v:
+            let n = size(v)
+            for i in range(200):
+                d = x * 3.0
+    return 0
+
+rebinds(ones([1000000]))
+print("done")
+"#,
+    );
+}
+
+/// Where the arm can, in any of these ways, its name still reads the tensor.
+#[test]
+fn an_arm_name_used_after_its_untyped_subject_is_bound_again_still_reads() {
+    let out = lines_of(
+        r#"fn show(t: Tensor):
+    print(t)
+
+fn same(t) -> Tensor:
+    return t
+
+fn keep_it(t) -> int:
+    return 0
+
+fn through_a_local(x) -> int:
+    let d = x * 2.0
+    let out = [ones([4])]
+    match d:
+        case v:
+            let keep_it = |t: Tensor| [t]
+            out = keep_it(v)
+            d = x * 3.0
+            let z = ones([4]) * 7.0
+            show(out[0])
+    return 0
+
+fn through_call(x) -> int:
+    let d = x * 2.0
+    match d:
+        case v:
+            d = same(v)
+            d = x * 3.0
+            let z = ones([4]) * 7.0
+            show(v)
+    return 0
+
+fn aliased(x) -> int:
+    let d = x * 2.0
+    match d:
+        case v:
+            let k = v
+            d = x * 3.0
+            let z = ones([4]) * 7.0
+            show(k)
+    return 0
+
+fn from_itself(x) -> int:
+    let d = x * 2.0
+    match d:
+        case v:
+            d = v * 2.0
+            let z = ones([4]) * 7.0
+            show(d)
+    return 0
+
+fn inside_an_if(x) -> int:
+    let d = x * 2.0
+    match d:
+        case v:
+            d = x * 3.0
+            let z = ones([4]) * 7.0
+            if true:
+                print(sum(v).item())
+    return 0
+
+fn in_a_branch(x) -> int:
+    let d = x * 2.0
+    match d:
+        case v:
+            let y = if true:
+                d = x * 3.0
+                let z = ones([4]) * 7.0
+                show(v)
+                1
+            else:
+                2
+            d = x * 4.0
+    return 0
+
+fn only_in_a_branch(x) -> int:
+    let d = x * 2.0
+    match d:
+        case v:
+            let y = if true:
+                d = x * 3.0
+                let z = ones([4]) * 7.0
+                show(v)
+                1
+            else:
+                2
+    return 0
+
+through_call(ones([4]))
+aliased(ones([4]))
+from_itself(ones([4]))
+inside_an_if(ones([4]))
+in_a_branch(ones([4]))
+only_in_a_branch(ones([4]))
+through_a_local(ones([4]))
+"#,
+    );
+    let fours = "tensor([4.0, 4.0, 4.0, 4.0])";
+    assert_eq!(out, [TWOS, TWOS, fours, "8", TWOS, TWOS, TWOS]);
+}

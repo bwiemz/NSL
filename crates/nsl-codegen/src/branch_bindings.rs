@@ -399,6 +399,44 @@ impl Visitor for Keeps<'_, '_> {
     }
 }
 
+/// Looks for a statement that binds `name`, also inside expressions.
+struct Binds<'a, 'c> {
+    compiler: &'a Compiler<'c>,
+    name: Symbol,
+    found: bool,
+}
+
+impl<'a, 'c> Binds<'a, 'c> {
+    fn new(compiler: &'a Compiler<'c>, name: Symbol) -> Self {
+        Binds { compiler, name, found: false }
+    }
+}
+
+impl Visitor for Binds<'_, '_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        let mut bound = HashSet::new();
+        self.compiler.collect_assignment_targets_from_stmt(stmt, &mut bound);
+        self.found |= bound.contains(&self.name);
+        walk_stmt(self, stmt);
+    }
+}
+
+/// Whether `stmt` names `name` anywhere.
+fn mentions(stmt: &Stmt, name: Symbol) -> bool {
+    struct Mentions(Symbol, bool);
+    impl Visitor for Mentions {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if let ExprKind::Ident(other) = expr.kind {
+                self.1 |= other == self.0;
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut scan = Mentions(name, false);
+    scan.visit_stmt(stmt);
+    scan.1
+}
+
 impl Compiler<'_> {
     /// Whether a `match` arm may leave the value of `name`, the arm's own,
     /// somewhere it is still used after the match.
@@ -410,6 +448,53 @@ impl Compiler<'_> {
         }
         scan.visit_block(&arm.body);
         scan.found
+    }
+
+    /// Whether a `match` arm binds `subject` again, which releases the tensor
+    /// the arm's `name` was bound to, and also keeps `name` or names it once
+    /// that has happened.
+    pub(crate) fn arm_needs_subject(
+        &self,
+        state: &FuncState,
+        name: Symbol,
+        subject: Symbol,
+        arm: &MatchArm,
+    ) -> bool {
+        // Also in a block of an expression, such as a branch of an `if`.
+        let binds = |stmt: &Stmt, bound: Symbol| {
+            let mut scan = Binds::new(self, bound);
+            scan.visit_stmt(stmt);
+            scan.found
+        };
+        let Some(first) = arm.body.stmts.iter().position(|stmt| binds(stmt, subject)) else {
+            return false;
+        };
+        // A local of the arm's own hides a function of its name too.
+        let is_local = |local| {
+            state.variables.contains_key(&local)
+                || arm.body.stmts.iter().any(|stmt| binds(stmt, local))
+        };
+        let mut scan = Keeps::new(self, &is_local, name);
+        scan.counted_is_read = true;
+        if let Some(guard) = &arm.guard {
+            scan.read(guard);
+        }
+        scan.visit_block(&arm.body);
+        if scan.found {
+            return true;
+        }
+        // Where the statement only binds the subject, the value is evaluated
+        // before the old one is let go.
+        let value_first = match &arm.body.stmts[first].kind {
+            StmtKind::Assign { target, value, .. } => {
+                let mut inside = Binds::new(self, subject);
+                inside.visit_expr(value);
+                matches!(target.kind, ExprKind::Ident(bound) if bound == subject) && !inside.found
+            }
+            _ => false,
+        };
+        let after = &arm.body.stmts[first + usize::from(value_first)..];
+        after.iter().any(|stmt| mentions(stmt, name))
     }
 
     /// Whether the body of a loop may leave the value of one of the loop's

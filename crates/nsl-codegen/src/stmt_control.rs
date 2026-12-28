@@ -982,7 +982,7 @@ impl Compiler<'_> {
             if let PatternKind::Ident(name) = &arm.pattern.kind
                 && test.is_none()
             {
-                lent_subject = self.lend_subject(state, subject, &subject_ty, *name, &arm.body);
+                lent_subject = self.lend_subject(state, subject, &subject_ty, *name, arm);
                 // A subject made for this statement is freed after the arms.
                 // The name is not that temporary: what stores it or loops
                 // over it takes a reference of its own, as from any name.
@@ -1076,16 +1076,17 @@ impl Compiler<'_> {
     }
 
     /// `match d:` where `d` has no known type, in an arm that binds `name` to
-    /// it and binds `d` again: no statement hold keeps the tensor for `name`,
-    /// so `d` is a borrow as the arm starts and its first rebinding releases
-    /// nothing (the tensor is stranded). Returns `d` if it was an owner.
+    /// it and binds `d` again while `name` is still of use: no statement hold
+    /// keeps the tensor for `name`, so `d` is a borrow as the arm starts and
+    /// its first rebinding releases nothing (the tensor is stranded). Returns
+    /// `d` if it was an owner.
     fn lend_subject(
         &self,
         state: &mut FuncState,
         subject: &nsl_ast::expr::Expr,
         subject_ty: &Type,
         name: nsl_ast::Symbol,
-        body: &nsl_ast::stmt::Block,
+        arm: &nsl_ast::expr::MatchArm,
     ) -> Option<nsl_ast::Symbol> {
         let nsl_ast::expr::ExprKind::Ident(subject) = unparen(subject).kind else {
             return None;
@@ -1093,9 +1094,8 @@ impl Compiler<'_> {
         if subject == name || !subject_ty.is_indeterminate() {
             return None;
         }
-        let mut bound = std::collections::HashSet::new();
-        self.collect_assignment_targets_from_block(body, &mut bound);
-        let lent = bound.contains(&subject) && state.non_owning_symbols.insert(subject);
+        let lent = self.arm_needs_subject(state, name, subject, arm)
+            && state.non_owning_symbols.insert(subject);
         lent.then_some(subject)
     }
 
