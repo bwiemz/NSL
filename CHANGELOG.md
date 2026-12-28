@@ -2271,6 +2271,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **A large integer of unknown type held by a local no longer segfaults.** A local whose type the checker does not know (an untyped lambda's result, an element of a mixed list or dict) is released by looking for a tensor's mark at the address it holds. An integer of 65536 or more that is a multiple of 8 was read as that address. On Linux and macOS the runtime now asks whether the address can be read before reading it (Windows is unchanged).
+
 - `fp16` values smaller than 6.1e-5 in magnitude (subnormals) were read as half
   their value by casts, printing, elementwise ops and the tensor-parallel
   all-reduce.
