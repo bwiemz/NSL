@@ -236,7 +236,7 @@ ranked!(f32, u32, u64, u32::MAX as u64);
 ranked!(f64, u64, u128, u64::MAX);
 
 /// Elements looked over at once for one that can still enter the best `k`.
-const TOPK_BLOCK: usize = 64;
+const TOPK_BLOCK: usize = 32;
 /// Elements of a long lane looked at to guess where its k-th value lies.
 const TOPK_SAMPLE: usize = 1024;
 
@@ -253,16 +253,19 @@ fn gather_keys<V: Ranked>(lane: &[V], k: usize, floor: Option<V>, best: &mut Vec
     // still to come follows even when equal to it.
     let mut limit: Option<(V::Key, V)> = floor.map(|v| (v.key(0), v));
     for (block, chunk) in lane.chunks(TOPK_BLOCK).enumerate() {
-        if let Some((_, floor)) = limit {
-            let mut any = false;
-            for &v in chunk {
-                any |= (v > floor) | v.is_nan();
-            }
-            if !any {
-                continue;
-            }
+        // What a key has to be under `limit`, asked without making the key.
+        let above = |v: V| limit.is_none_or(|(_, floor)| (v > floor) | v.is_nan());
+        let mut any = false;
+        for &v in chunk {
+            any |= above(v);
+        }
+        if !any {
+            continue;
         }
         for (i, &v) in chunk.iter().enumerate() {
+            if !above(v) {
+                continue;
+            }
             let key = v.key(block * TOPK_BLOCK + i);
             if limit.is_none_or(|(held, _)| key < held) {
                 best.push(key);
@@ -766,12 +769,14 @@ impl<E: Copy, O: Copy, R: Fn(E) -> f64, W: Fn(f64) -> O> Vectorised for RunningS
             }
             return;
         }
+        // Set up once: a block of few lanes must not pay for the room of many.
+        let mut totals = [0.0_f64; RUNNING_BLOCK];
         while first < self.lanes.end {
             let (o, c) = (first / inner, first % inner);
             let width = RUNNING_BLOCK.min(inner - c).min(self.lanes.end - first);
             let base = o * n * inner + c;
-            let mut running = [0.0_f64; RUNNING_BLOCK];
-            let running = &mut running[..width];
+            let running = &mut totals[..width];
+            running.fill(0.0);
             for i in 0..n {
                 let row = &x[base + i * inner..][..width];
                 // SAFETY: as above, for this stretch of the row.

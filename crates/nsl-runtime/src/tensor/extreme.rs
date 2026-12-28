@@ -77,6 +77,9 @@ const CHUNK: usize = 1 << 16;
 const BLOCK: usize = 512;
 /// Running extremes of a contiguous scan.
 const WIDE: usize = 32;
+/// Contiguous lanes shorter than this are read one element at a time: a wide
+/// scan's fixed cost is more than all of theirs.
+const SHORT: usize = 64;
 
 /// What is asked for: one slot per lane.
 #[derive(Clone, Copy)]
@@ -153,17 +156,11 @@ fn scan_by<T: Element, const MIN: bool>(
         });
     } else {
         par::split(outer * inner, per_lane, |cells| {
-            let mut first = cells.start;
-            while first < cells.end {
-                let (o, i) = (first / inner, first % inner);
-                let width = BLOCK.min(inner - i).min(cells.end - first);
-                let columns = Columns { base: o * n * inner + i, n, inner, first, width };
-                if (n as u64) < <T::Index as Position>::COUNT {
-                    vectorised(SideBySide::<T, T::Index, MIN> { x, columns, nan, out, index: std::marker::PhantomData });
-                } else {
-                    vectorised(SideBySide::<T, u64, MIN> { x, columns, nan, out, index: std::marker::PhantomData });
-                }
-                first += width;
+            let walk = (n, inner);
+            if (n as u64) < <T::Index as Position>::COUNT {
+                vectorised(SideBySide::<T, T::Index, MIN> { x, walk, cells, nan, out, index: std::marker::PhantomData });
+            } else {
+                vectorised(SideBySide::<T, u64, MIN> { x, walk, cells, nan, out, index: std::marker::PhantomData });
             }
         });
     }
@@ -188,21 +185,63 @@ fn worst<T: Element, const MIN: bool>() -> T {
     }
 }
 
+// What a scan takes in place of the element it holds. `SkippedFromFloor`
+// takes a `better` one; these are the other two modes.
+
+/// `Nan::Wins`: a better value, or the first NaN.
+#[inline(always)]
+fn nan_wins<T: Element, const MIN: bool>(v: T, held: T) -> bool {
+    better::<T, MIN>(v, held) | (v.is_nan() & !held.is_nan())
+}
+
+/// `Nan::Skipped`, a NaN held standing for "nothing taken yet".
+#[inline(always)]
+fn nan_skipped<T: Element, const MIN: bool>(v: T, held: T) -> bool {
+    better::<T, MIN>(v, held) | (held.is_nan() & !v.is_nan())
+}
+
 // === Lanes each in one run ===
 
-/// The extreme of `lane` with NaNs passed over, and whether it has a NaN.
+/// Scan a short lane from the first element to the last: the value held at the
+/// end, and where it was taken from.
 #[inline(always)]
-fn summary<T: Element, const MIN: bool>(lane: &[T]) -> (T, bool) {
+fn scan_short<T: Element, const MIN: bool>(lane: &[T], nan: Nan) -> (T, usize) {
+    #[inline(always)]
+    fn scan<T: Element>(lane: &[T], start: T, take: impl Fn(T, T) -> bool) -> (T, usize) {
+        let (mut best, mut at) = (start, 0);
+        for (j, &v) in lane.iter().enumerate() {
+            if take(v, best) {
+                (best, at) = (v, j);
+            }
+        }
+        (best, at)
+    }
+    let worst = worst::<T, MIN>();
+    match nan {
+        Nan::Wins => scan(lane, worst, nan_wins::<T, MIN>),
+        Nan::Skipped => scan(lane, T::NAN, nan_skipped::<T, MIN>),
+        Nan::SkippedFromFloor => scan(lane, worst, better::<T, MIN>),
+    }
+}
+
+/// The extreme of `lane` with NaNs passed over, and, if `NANS` asks, whether it
+/// has a NaN.
+#[inline(always)]
+fn summary<T: Element, const MIN: bool, const NANS: bool>(lane: &[T]) -> (T, bool) {
     let worst = worst::<T, MIN>();
     let mut best = [worst; WIDE];
-    let mut unordered = [false; WIDE];
+    // The NaNs themselves, not flags: the compiler keeps an array of `bool`
+    // as bytes, which made this loop several times slower.
+    let mut seen = [T::ZERO; WIDE];
     let chunks = lane.chunks_exact(WIDE);
     let rest = chunks.remainder();
     for chunk in chunks {
         for i in 0..WIDE {
             let v = chunk[i];
             best[i] = if better::<T, MIN>(v, best[i]) { v } else { best[i] };
-            unordered[i] |= v.is_nan();
+            if NANS {
+                seen[i] = if v.is_nan() { v } else { seen[i] };
+            }
         }
     }
     let mut top = worst;
@@ -211,8 +250,18 @@ fn summary<T: Element, const MIN: bool>(lane: &[T]) -> (T, bool) {
             top = v;
         }
     }
-    let has_nan = unordered.contains(&true) || rest.iter().any(|v| v.is_nan());
+    let has_nan = NANS && seen.iter().chain(rest).any(|v| v.is_nan());
     (top, has_nan)
+}
+
+/// [`summary`], looking for NaNs only when `nan` makes them count.
+#[inline(always)]
+fn summary_for<T: Element, const MIN: bool>(lane: &[T], nan: Nan) -> (T, bool) {
+    if nan == Nan::Wins {
+        summary::<T, MIN, true>(lane)
+    } else {
+        summary::<T, MIN, false>(lane)
+    }
 }
 
 /// Where the first element of `x` that `wanted` picks is.
@@ -269,9 +318,17 @@ impl<T: Element, const MIN: bool> Vectorised for Lanes<'_, T, MIN> {
     fn run(self) {
         for o in self.lanes {
             let lane = &self.x[o * self.n..][..self.n];
-            let summary = summary::<T, MIN>(lane);
             // SAFETY: one slot per lane, and each lane is in one range.
             unsafe {
+                if self.n < SHORT {
+                    let (value, at) = scan_short::<T, MIN>(lane, self.nan);
+                    match self.out {
+                        Out::Values(out) => *out.at(o) = value,
+                        Out::Positions(out) => *out.at(o) = at,
+                    }
+                    continue;
+                }
+                let summary = summary_for::<T, MIN>(lane, self.nan);
                 match self.out {
                     Out::Values(out) => *out.at(o) = value(lane, summary, self.nan),
                     Out::Positions(out) => *out.at(o) = place::<T, MIN>(lane, summary, self.nan).unwrap_or(0),
@@ -283,6 +340,7 @@ impl<T: Element, const MIN: bool> Vectorised for Lanes<'_, T, MIN> {
 
 struct Summaries<'a, T: Element, const MIN: bool> {
     lane: &'a [T],
+    nan: Nan,
     chunks: std::ops::Range<usize>,
     out: Shared<(T, bool)>,
 }
@@ -293,7 +351,7 @@ impl<T: Element, const MIN: bool> Vectorised for Summaries<'_, T, MIN> {
         for c in self.chunks {
             let chunk = &self.lane[c * CHUNK..self.lane.len().min((c + 1) * CHUNK)];
             // SAFETY: one slot per chunk, and each chunk is in one range.
-            unsafe { *self.out.at(c) = summary::<T, MIN>(chunk) };
+            unsafe { *self.out.at(c) = summary_for::<T, MIN>(chunk, self.nan) };
         }
     }
 }
@@ -304,7 +362,7 @@ fn one_long_lane<T: Element, const MIN: bool>(lane: &[T], nan: Nan, out: Out<T>)
     let mut summaries = vec![(worst::<T, MIN>(), false); count];
     let shared = Shared(summaries.as_mut_ptr());
     par::split(count, CHUNK / 2, |chunks| {
-        vectorised(Summaries::<T, MIN> { lane, chunks, out: shared });
+        vectorised(Summaries::<T, MIN> { lane, nan, chunks, out: shared });
     });
     let mut top = worst::<T, MIN>();
     for &(v, _) in &summaries {
@@ -348,12 +406,40 @@ struct Columns {
     width: usize,
 }
 
+/// The lanes `cells` of the result, a block of columns at a time.
 struct SideBySide<'a, T: Element, I: Position, const MIN: bool> {
     x: &'a [T],
-    columns: Columns,
+    /// The length of a lane, and how far apart its elements are.
+    walk: (usize, usize),
+    cells: std::ops::Range<usize>,
     nan: Nan,
     out: Out<T>,
     index: std::marker::PhantomData<I>,
+}
+
+/// Call `each(j, row)` with every row of `columns`, in memory order.
+#[inline(always)]
+fn for_each_row<T>(x: &[T], columns: Columns, each: impl FnMut(usize, &[T])) {
+    // Rows this narrow are read as arrays: setting up a loop over a row of
+    // unknown length costs more than they have elements.
+    #[inline(always)]
+    fn narrow<T, const W: usize>(x: &[T], columns: Columns, mut each: impl FnMut(usize, &[T])) {
+        for j in 0..columns.n {
+            let row = x[columns.base + j * columns.inner..].first_chunk::<W>();
+            each(j, row.expect("a row inside the box"));
+        }
+    }
+    match columns.width {
+        2 => narrow::<T, 2>(x, columns, each),
+        3 => narrow::<T, 3>(x, columns, each),
+        4 => narrow::<T, 4>(x, columns, each),
+        width => {
+            let mut each = each;
+            for j in 0..columns.n {
+                each(j, &x[columns.base + j * columns.inner..][..width]);
+            }
+        }
+    }
 }
 
 /// Walk the rows of `columns` in memory order, `take(v, best)` saying whether
@@ -366,67 +452,71 @@ fn fold<T: Element, I: Position>(
     at: &mut [I],
     take: impl Fn(T, T) -> bool,
 ) {
-    for j in 0..columns.n {
-        let row = &x[columns.base + j * columns.inner..][..columns.width];
+    for_each_row(x, columns, |j, row| {
         let j = I::of(j);
         for ((best, at), &v) in best.iter_mut().zip(at.iter_mut()).zip(row) {
             let taken = take(v, *best);
             *best = if taken { v } else { *best };
             *at = if taken { j } else { *at };
         }
-    }
+    });
 }
 
 impl<T: Element, I: Position, const MIN: bool> Vectorised for SideBySide<'_, T, I, MIN> {
     #[inline(always)]
     fn run(self) {
-        let (x, columns, width) = (self.x, self.columns, self.columns.width);
+        let x = self.x;
+        let (n, inner) = self.walk;
         let worst = worst::<T, MIN>();
-        let mut best = [worst; BLOCK];
-        let best = &mut best[..width];
-        // What `max` takes: a greater value, or the first NaN.
-        let nan_wins = |v: T, held: T| better::<T, MIN>(v, held) | (v.is_nan() & !held.is_nan());
-        match self.out {
-            Out::Values(out) => {
-                // The values alone take one comparison an element.
-                let mut unordered = false;
-                for j in 0..columns.n {
-                    let row = &x[columns.base + j * columns.inner..][..width];
-                    for (best, &v) in best.iter_mut().zip(row) {
-                        *best = if better::<T, MIN>(v, *best) { v } else { *best };
-                        unordered |= v.is_nan();
-                    }
-                }
-                if unordered && self.nan == Nan::Wins {
-                    best.fill(worst);
-                    for j in 0..columns.n {
-                        let row = &x[columns.base + j * columns.inner..][..width];
+        // Set up once: a block of few lanes must not pay for the room of many.
+        let mut held = [worst; BLOCK];
+        let mut held_at = [I::default(); BLOCK];
+        let mut first = self.cells.start;
+        while first < self.cells.end {
+            let (o, i) = (first / inner, first % inner);
+            let width = BLOCK.min(inner - i).min(self.cells.end - first);
+            let columns = Columns { base: o * n * inner + i, n, inner, first, width };
+            first += width;
+            let best = &mut held[..width];
+            best.fill(worst);
+            match self.out {
+                Out::Values(out) => {
+                    // The values alone take one comparison an element.
+                    let mut unordered = false;
+                    for_each_row(x, columns, |_, row| {
                         for (best, &v) in best.iter_mut().zip(row) {
-                            *best = if nan_wins(v, *best) { v } else { *best };
+                            *best = if better::<T, MIN>(v, *best) { v } else { *best };
+                            unordered |= v.is_nan();
                         }
+                    });
+                    if unordered && self.nan == Nan::Wins {
+                        best.fill(worst);
+                        for_each_row(x, columns, |_, row| {
+                            for (best, &v) in best.iter_mut().zip(row) {
+                                *best = if nan_wins::<T, MIN>(v, *best) { v } else { *best };
+                            }
+                        });
+                    }
+                    for (k, &v) in best.iter().enumerate() {
+                        // SAFETY: one slot per lane, and each lane is in one block.
+                        unsafe { *out.at(columns.first + k) = v };
                     }
                 }
-                for (k, &v) in best.iter().enumerate() {
-                    // SAFETY: one slot per lane, and each lane is in one block.
-                    unsafe { *out.at(columns.first + k) = v };
-                }
-            }
-            Out::Positions(out) => {
-                let mut at = [I::default(); BLOCK];
-                let at = &mut at[..width];
-                match self.nan {
-                    Nan::Wins => fold(x, columns, best, at, nan_wins),
-                    Nan::Skipped => {
-                        // NaN stands for "nothing taken yet".
-                        best.fill(T::NAN);
-                        let take = |v: T, held: T| better::<T, MIN>(v, held) | (held.is_nan() & !v.is_nan());
-                        fold(x, columns, best, at, take);
+                Out::Positions(out) => {
+                    let at = &mut held_at[..width];
+                    at.fill(I::default());
+                    match self.nan {
+                        Nan::Wins => fold(x, columns, best, at, nan_wins::<T, MIN>),
+                        Nan::Skipped => {
+                            best.fill(T::NAN);
+                            fold(x, columns, best, at, nan_skipped::<T, MIN>);
+                        }
+                        Nan::SkippedFromFloor => fold(x, columns, best, at, better::<T, MIN>),
                     }
-                    Nan::SkippedFromFloor => fold(x, columns, best, at, better::<T, MIN>),
-                }
-                for (k, &j) in at.iter().enumerate() {
-                    // SAFETY: as above.
-                    unsafe { *out.at(columns.first + k) = j.get() };
+                    for (k, &j) in at.iter().enumerate() {
+                        // SAFETY: as above.
+                        unsafe { *out.at(columns.first + k) = j.get() };
+                    }
                 }
             }
         }
@@ -532,7 +622,26 @@ mod tests {
 
     #[test]
     fn short_lanes_agree_with_a_plain_scan() {
-        let shapes = [(1, 1, 1), (2, 41, 3), (6, 41, 1), (82, 3, 1), (1, 246, 1), (1, 7, 2), (3, 2, 600), (1, 70, 33), (2, 100, 100)];
+        let shapes = [
+            (1, 1, 1),
+            (2, 41, 3),
+            (6, 41, 1),
+            (82, 3, 1),
+            (1, 246, 1),
+            (1, 7, 2),
+            (3, 2, 600),
+            (1, 70, 33),
+            (2, 100, 100),
+            // Contiguous lanes on either side of the length from which they
+            // are scanned several elements at a time.
+            (3, SHORT - 1, 1),
+            (3, SHORT, 1),
+            (3, SHORT + 1, 1),
+            // Rows of few lanes, on their own and after a whole block of them.
+            (3, 50, 4),
+            (2, 30, 5),
+            (2, 9, BLOCK + 3),
+        ];
         check::<f32>(&shapes);
         check::<f64>(&shapes);
     }

@@ -4217,7 +4217,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 <!-- CPU topk, max/min/argmax, last-axis sum/mean and cumsum kernels (2026-12-28). -->
 - **CPU `topk`, `max`, `min`, `argmax`, `argmin`, `reduce_max`, `sum`/`mean` over the last axis and `cumsum` are faster.** Results are the same bit for bit, gradients included: float sums add in the same order and round as before. The only changes in results are the `topk` and `argmax` fixes under Fixed.
-  - `topk(50)` of 50257 f32 values: 1.3 ms to 13 µs on random data, 0.1 ms to 10 µs on sorted data.
+  - `topk(50)` of 50257 f32 values: 1.8 ms to 22 µs on `randn` data, 110 µs to 11 µs on sorted data.
   - 1024 x 1024 f32, ms per call on one thread: `max` 0.85-0.95 to 0.2, `argmax` 0.8-0.96 to 0.2-0.3, `sum(1)` and `mean(1)` 0.65 to 0.27, `cumsum(1)` 3.6 to 1.0, `cumsum(0)` 25 to 0.8.
   - `max`, `min`, `argmax`, `cumsum` and a `topk` of several rows now use the CPU threads.
 
