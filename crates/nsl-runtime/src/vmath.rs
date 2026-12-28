@@ -181,6 +181,19 @@ pub(crate) fn vectorised(kernel: impl Vectorised) {
     unsafe { run_on(Isa::widest(), kernel) }
 }
 
+/// `vectorised` with AVX2 at most: for a loop that AVX-512 makes slower.
+pub(crate) fn vectorised_to_avx2(kernel: impl Vectorised) {
+    #[cfg(target_arch = "x86_64")]
+    let isa = match Isa::widest() {
+        Isa::Avx512 => Isa::Avx2,
+        other => other,
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let isa = Isa::widest();
+    // SAFETY: a CPU with AVX-512 has AVX2.
+    unsafe { run_on(isa, kernel) }
+}
+
 /// # Safety
 /// The CPU has `isa`.
 pub(crate) unsafe fn run_on(isa: Isa, kernel: impl Vectorised) {

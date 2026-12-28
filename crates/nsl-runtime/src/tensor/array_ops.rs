@@ -19,6 +19,7 @@ use crate::list::{NslList, nsl_list_free, nsl_list_new, nsl_list_push};
 use crate::memory::{checked_alloc, checked_alloc_zeroed};
 
 use super::creation::constant;
+use super::extreme::{self, Nan};
 use super::halfprec;
 use super::{
     DTYPE_BF16, DTYPE_F32, DTYPE_F64, DTYPE_FP16, DTYPE_I32, NslTensor, dtype_element_size,
@@ -640,23 +641,17 @@ pub extern "C" fn nsl_tensor_matrix_t(a_ptr: i64) -> i64 {
 // === min / max / argmin / argmax ===
 
 /// Where the maximum (or minimum) of each lane is, the lanes running along a
-/// dimension of `n` elements `inner` apart. A NaN wins and stays when `nan`
-/// is true, and is never picked when it is false; the first of equal values is
-/// picked.
+/// dimension of `n` elements `inner` apart; see [`extreme`] for what `nan`
+/// says of NaNs. The first of equal values is picked.
 fn arg_extremes(
     a: &Host,
     outer: usize,
     n: usize,
     inner: usize,
     min: bool,
-    nan: bool,
+    nan: Nan,
 ) -> Vec<usize> {
     let (t, len) = (a.t(), a.len());
-    let worst = if min {
-        f64::INFINITY
-    } else {
-        f64::NEG_INFINITY
-    };
     let shape = (outer, n, inner);
     match t.dtype {
         // An empty buffer's pointer may be null.
@@ -664,83 +659,69 @@ fn arg_extremes(
         DTYPE_F32 => {
             // SAFETY: `Host` holds `len` row-major elements of its dtype.
             let x = unsafe { std::slice::from_raw_parts(t.data_f32(), len) };
-            scan_lanes(x, shape, min, nan, worst as f32)
+            extreme::positions(x, shape, min, nan)
         }
         DTYPE_F64 => {
             // SAFETY: as above.
             let x = unsafe { std::slice::from_raw_parts(t.data_f64(), len) };
-            scan_lanes(x, shape, min, nan, worst)
+            extreme::positions(x, shape, min, nan)
+        }
+        // f32 holds every f16 and bf16 value.
+        dtype @ (DTYPE_FP16 | DTYPE_BF16) => {
+            // SAFETY: as above, two bytes an element.
+            let x = unsafe { std::slice::from_raw_parts(t.data as *const u16, len) };
+            let wide: Vec<f32> = x.iter().map(|&v| halfprec::value(v, dtype)).collect();
+            extreme::positions(&wide, shape, min, nan)
         }
         _ => {
             let values: Vec<f64> = (0..len).map(|i| a.get(i)).collect();
-            scan_lanes(&values, shape, min, nan, worst)
+            extreme::positions(&values, shape, min, nan)
         }
     }
 }
 
-/// `arg_extremes` of `x`, `worst` being the value every other one beats.
-#[allow(clippy::eq_op)] // `v != v` asks for a NaN, of either float type.
-fn scan_lanes<T: Copy + PartialOrd>(
-    x: &[T],
-    (outer, n, inner): (usize, usize, usize),
-    min: bool,
-    nan: bool,
-    worst: T,
-) -> Vec<usize> {
-    let better = |v: T, than: T| if min { v < than } else { v > than };
-    let mut found = vec![0usize; outer * inner];
-    if inner == 1 {
-        // Contiguous lanes: the value first, several at a time, then where.
-        const WIDE: usize = 16;
-        for (lane, at) in x.chunks_exact(n.max(1)).zip(&mut found) {
-            let mut best = [worst; WIDE];
-            let mut unordered = [false; WIDE];
-            let (chunks, rest) = lane.as_chunks::<WIDE>();
-            for chunk in chunks {
-                for i in 0..WIDE {
-                    let v = chunk[i];
-                    best[i] = if better(v, best[i]) { v } else { best[i] };
-                    unordered[i] |= v != v;
-                }
-            }
-            let top = best
-                .iter()
-                .chain(rest)
-                .fold(worst, |top, &v| if better(v, top) { v } else { top });
-            let has_nan = unordered.contains(&true) || rest.iter().any(|&v| v != v);
-            *at = if nan && has_nan {
-                lane.iter().position(|&v| v != v)
-            } else {
-                lane.iter().position(|&v| v == top)
-            }
-            .unwrap_or(0);
+/// Where `argmax(x[, dim])` finds the maximum of each lane of `tensor_ptr`
+/// seen as `outer x n x inner`: only an element above -inf is picked, and 0
+/// where there is none.
+pub(crate) fn argmax_positions(tensor_ptr: i64, (outer, n, inner): (usize, usize, usize)) -> Vec<usize> {
+    let a = Host::new(tensor_ptr);
+    assert_eq!(a.len(), outer * n * inner);
+    arg_extremes(&a, outer, n, inner, false, Nan::SkippedFromFloor)
+}
+
+/// The values of `max` (`min`) of the f32 or f64 `a` into the new tensor
+/// `out`, one per lane. `false`, with nothing done, for another dtype.
+fn extreme_values(a: &Host, walk: (usize, usize, usize), min: bool, out: i64) -> bool {
+    let (t, len) = (a.t(), a.len());
+    let out = NslTensor::from_ptr_ref(out);
+    let cells = out.len as usize;
+    match t.dtype {
+        // No lanes, or lanes the caller has refused.
+        DTYPE_F32 | DTYPE_F64 if len == 0 => {}
+        DTYPE_F32 => {
+            // SAFETY: `Host` holds `len` row-major elements of its dtype, and
+            // `out` is new, with `cells` of the same.
+            let (x, out) = unsafe {
+                (
+                    std::slice::from_raw_parts(t.data_f32(), len),
+                    std::slice::from_raw_parts_mut(out.data_f32(), cells),
+                )
+            };
+            extreme::values(x, walk, min, Nan::Wins, out);
         }
-        return found;
-    }
-    // Lanes side by side: walk the memory in order, one row at a time.
-    let mut best = vec![worst; inner];
-    for (o, at) in found.chunks_exact_mut(inner).enumerate() {
-        best.fill(worst);
-        for j in 0..n {
-            let row = &x[(o * n + j) * inner..][..inner];
-            for k in 0..inner {
-                let v = row[k];
-                // The last test: a NaN passed over must not stay the answer
-                // when every other element is `worst` (`[NaN, -inf]`).
-                if better(v, best[k])
-                    || (nan && v != v && best[k] == best[k])
-                    || (!nan && v == worst && {
-                        let held = x[(o * n + at[k]) * inner + k];
-                        held != held
-                    })
-                {
-                    best[k] = v;
-                    at[k] = j;
-                }
-            }
+        DTYPE_F64 => {
+            // SAFETY: as above.
+            let (x, out) = unsafe {
+                (
+                    std::slice::from_raw_parts(t.data_f64(), len),
+                    std::slice::from_raw_parts_mut(out.data_f64(), cells),
+                )
+            };
+            extreme::values(x, walk, min, Nan::Wins, out);
         }
+        _ => return false,
     }
-    found
+    true
 }
 
 /// The sizes before, of and after dimension `d` of `shape`, and the shape the
@@ -799,16 +780,21 @@ pub extern "C" fn nsl_tensor_extreme(
     if n == 0 && outer * inner > 0 {
         fail(&format!("{what} of an empty tensor"));
     }
-    let found = arg_extremes(&a, outer, n, inner, is_min != 0, true);
     let out = alloc(&out_shape, dtype);
-    for o in 0..outer {
-        for k in 0..inner {
-            let j = found[o * inner + k];
-            set(out, o * inner + k, a.get((o * n + j) * inner + k));
+    let record = autodiff::is_recording() && is_float(dtype);
+    // Only the backward pass needs to know where the values were.
+    let mut found = Vec::new();
+    if record || !extreme_values(&a, walk, is_min != 0, out) {
+        found = arg_extremes(&a, outer, n, inner, is_min != 0, Nan::Wins);
+        for o in 0..outer {
+            for k in 0..inner {
+                let j = found[o * inner + k];
+                set(out, o * inner + k, a.get((o * n + j) * inner + k));
+            }
         }
     }
     let out = on_device(out, device);
-    if !(autodiff::is_recording() && is_float(dtype)) {
+    if !record {
         return out;
     }
     if whole {
@@ -1013,7 +999,7 @@ pub extern "C" fn nsl_tensor_arg_extreme(
         ));
     }
     let out = alloc(&out_shape, dtype);
-    for (i, j) in arg_extremes(&a, outer, n, inner, is_min != 0, false)
+    for (i, j) in arg_extremes(&a, outer, n, inner, is_min != 0, Nan::Skipped)
         .into_iter()
         .enumerate()
     {
@@ -1405,7 +1391,8 @@ mod tests {
                         );
                     }
                 }
-                let got = scan_lanes(&x, (outer, n, inner), min, nan, worst);
+                let mode = if nan { Nan::Wins } else { Nan::Skipped };
+                let got = extreme::positions(&x, (outer, n, inner), min, mode);
                 assert_eq!(got, want, "({outer}, {n}, {inner}) min={min} nan={nan}");
             }
         }
@@ -1424,11 +1411,10 @@ mod tests {
             ([L, N, L], false, 0),
             ([N, N, N], false, 0),
         ] {
-            let worst = if min { H } else { L };
             let pairs: Vec<f32> = lane.iter().flat_map(|&v| [v, v]).collect();
-            assert_eq!(scan_lanes(&lane, (1, 3, 1), min, false, worst), [expected]);
+            assert_eq!(extreme::positions(&lane, (1, 3, 1), min, Nan::Skipped), [expected]);
             assert_eq!(
-                scan_lanes(&pairs, (1, 3, 2), min, false, worst),
+                extreme::positions(&pairs, (1, 3, 2), min, Nan::Skipped),
                 [expected, expected],
                 "{lane:?}"
             );
