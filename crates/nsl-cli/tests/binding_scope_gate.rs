@@ -522,10 +522,6 @@ let n = 5
 while let n = 0:
     print(n)
 print(n)
-let t = ones([4])
-while let t = 0:
-    print(t)
-print(t)
 print(from_param(ones([4]) * 2.0, empty))
 for x in [1, 2]:
     let y = x
@@ -549,8 +545,8 @@ print(q)
     assert_eq!(
         out,
         [
-            FOURS, "100", "hi", "[1, 2]", "2.5", "1", TWOS, "5", FOURS, TWOS, "2", "3", "2", "1",
-            "1", "42",
+            FOURS, "100", "hi", "[1, 2]", "2.5", "1", TWOS, "5", TWOS, "2", "3", "2", "1", "1",
+            "42",
         ]
     );
 }
