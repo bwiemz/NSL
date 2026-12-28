@@ -418,21 +418,31 @@ impl Visitor for Scan<'_, '_> {
                 }
             }
             StmtKind::Assign { target, op, value } => {
+                // `s += x` on a str is `s = s + x`: a new string that holds
+                // a copy of both.
+                let appends = matches!(target.kind, ExprKind::Ident(_))
+                    && *op == AssignOp::AddAssign
+                    && self.capturing == 0
+                    && self.facts.ty(target) == Type::Str;
                 if let ExprKind::Ident(sym) = &target.kind {
-                    if *op != AssignOp::Assign || self.capturing > 0 {
+                    if !appends && (*op != AssignOp::Assign || self.capturing > 0) {
                         self.escaped.insert(*sym);
                     }
-                    self.bindings.push(Binding {
-                        stmt: stmt.id,
-                        name: *sym,
-                        is_let: false,
-                        heap: self.facts.allocates(value),
-                    });
+                    let heap = if appends {
+                        Some(Heap::Str)
+                    } else {
+                        self.facts.allocates(value)
+                    };
+                    self.bindings.push(Binding { stmt: stmt.id, name: *sym, is_let: false, heap });
                 } else {
                     // `xs[i] = v` and `p.a = v` read the object.
                     self.visit_expr(target);
                 }
-                self.visit_expr(value);
+                if appends {
+                    self.read(value);
+                } else {
+                    self.visit_expr(value);
+                }
             }
             StmtKind::For { pattern, iterable, body } => {
                 self.bind(pattern);

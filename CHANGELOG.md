@@ -2271,6 +2271,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- `s += x` on a str frees the string it replaces (2026-12-28). -->
+- **Building a string with `s += x` no longer keeps every intermediate.**
+  - Each `+=` made a new string and left the one before allocated until the program exited. A function or script that appended 40000 characters one at a time peaked at 813 MB; it now peaks at 13 MB, as `s = s + x` already did.
+  - The string is still left alone where something else may hold it: `let t = s`, `f"{s}"`, `str(s)`, a list or dict it was put in, a closure, a parameter.
+
 <!-- Method calls resolve only on the model they belong to (2026-12-28). -->
 - **A function held in a struct field no longer loses its argument to a model method of the same name.**
   - `h.step(p)` on a struct was judged as the method `step` of whichever model declared one, so the tensor a caller passed on could be released while the function still held it; the program aborted with `invalid tensor handle`.
