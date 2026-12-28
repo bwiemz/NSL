@@ -726,8 +726,8 @@ fn piped_into(value: &Expr, functions: &mut Vec<Symbol>) {
 }
 
 /// The elements of the containers that lend them to nothing that lasts: a
-/// list literal that a `for`, a `print` or a `len` goes over where it is
-/// written, or that a function which only takes elements out of its list is
+/// list literal that a `for` (also through `zip`, `enumerate` or `reversed`),
+/// a `print` or a `len` goes over where it is written, or that a function which only takes elements out of its list is
 /// given; and a container bound to a name that is never read. Only elements
 /// read straight from a field, which the statement holds for as long as it
 /// runs.
@@ -862,6 +862,22 @@ impl ReadLiterals<'_> {
         }
     }
 
+    /// `for (p, g) in zip([..], [..])`, `enumerate` likewise, and
+    /// `reversed([..])`: the loop takes what the call makes apart, so none of
+    /// it lasts.
+    fn walked(&mut self, pattern: &Pattern, iterable: &Expr) {
+        let ExprKind::Call { callee, args } = &unparen(iterable).kind else {
+            return;
+        };
+        let apart = matches!(&pattern.kind, PatternKind::Tuple(parts)
+            if parts.iter().all(|p| matches!(p.kind, PatternKind::Ident(_) | PatternKind::Wildcard)));
+        if let Some((name, None)) = self.callees.get(callee)
+            && (name == "reversed" || (apart && matches!(name.as_str(), "zip" | "enumerate")))
+        {
+            args.iter().for_each(|arg| self.list(&arg.value));
+        }
+    }
+
     /// A container bound to a name nothing reads.
     fn unread(&mut self, value: &Expr) {
         match &unparen(value).kind {
@@ -883,7 +899,10 @@ impl ReadLiterals<'_> {
 impl Visitor for ReadLiterals<'_> {
     fn visit_stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
-            StmtKind::For { iterable, .. } => self.list(iterable),
+            StmtKind::For { pattern, iterable, .. } => {
+                self.list(iterable);
+                self.walked(pattern, iterable);
+            }
             StmtKind::VarDecl { pattern, value: Some(value), .. }
                 if matches!(pattern.kind, PatternKind::Ident(name) if !self.read.contains(&name)) =>
             {

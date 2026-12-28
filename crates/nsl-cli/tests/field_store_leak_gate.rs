@@ -356,6 +356,9 @@ fn main():
     let f = [m.w, m.w][0:1]
     let g = {"a": [m.w]}["a"]
     let h = zip([m.w], [1])
+    let pairs: List<(Tensor, int)> = []
+    for pair in zip([m.w], [1]):
+        pairs.append(pair)
     let i = enumerate([m.w])
     let j = if true:
         [m.w]
@@ -368,6 +371,7 @@ fn main():
     print(e.sum().item() + f[0].sum().item() + g[0].sum().item())
     print(h[0])
     print(i[0])
+    print(pairs[0])
     print(j[0].sum().item())
 
     let n = M()
@@ -381,7 +385,8 @@ fn main():
 
 main()
 "#,
-        "16\n32\n24\n(tensor([2.0, 2.0, 2.0, 2.0]), 1)\n(0, tensor([2.0, 2.0, 2.0, 2.0]))\n8\n20",
+        "16\n32\n24\n(tensor([2.0, 2.0, 2.0, 2.0]), 1)\n(0, tensor([2.0, 2.0, 2.0, 2.0]))\n\
+         (tensor([2.0, 2.0, 2.0, 2.0]), 1)\n8\n20",
     );
 }
 
@@ -415,6 +420,12 @@ fn main():
     let s = 0.0
     for i in range(300):
         for p in [m.a, m.b]:
+            s = s + p.sum().item()
+        for (p, k) in zip([m.a, m.b], [1, 2]):
+            s = s + p.sum().item()
+        for (k, p) in enumerate([m.a, m.b]):
+            s = s + p.sum().item()
+        for p in reversed([m.a, m.b]):
             s = s + p.sum().item()
         s = s + through([m.a, m.b], 1)
         let unread = [m.a]
