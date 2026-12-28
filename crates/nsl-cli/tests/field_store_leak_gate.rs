@@ -316,3 +316,104 @@ print("done")
         "8\ndone",
     );
 }
+
+/// A container built from a field read that takes no reference of its own,
+/// and then gets somewhere the compiler does not follow: returned by the
+/// function it was passed to, built by a function value, taken out of a
+/// temporary, or copied by `zip` and `enumerate`. The field keeps its
+/// reference to what it lent.
+#[test]
+fn a_tensor_lent_to_a_container_outlives_the_store() {
+    prints(
+        r#"model M:
+    w: Tensor = ones([4])
+
+fn ident(x: List<Tensor>) -> List<Tensor>:
+    return x
+
+fn as_list(t: Tensor) -> List<Tensor>:
+    return [t]
+
+fn first(xs: List<Tensor>) -> List<Tensor>:
+    return [xs[0]]
+
+fn main():
+    let m = M()
+    m.w = m.w * 2.0
+    let wrap = |t: Tensor| [t]
+    let fs = [as_list]
+    let held: List<List<Tensor>> = []
+    for xs in [[m.w]]:
+        held.append(xs)
+    match [m.w]:
+        case ys:
+            held.append(ys)
+    let a = ident([m.w])
+    let b = wrap(m.w)
+    let c = fs[0](m.w)
+    let d = first([m.w])
+    let e = [m.w][0]
+    let f = [m.w, m.w][0:1]
+    let g = {"a": [m.w]}["a"]
+    let h = zip([m.w], [1])
+    let i = enumerate([m.w])
+    let j = if true:
+        [m.w]
+    else:
+        [ones([4])]
+    m.w = m.w * 3.0
+    let other = ones([4]) * 100.0
+    print(held[0][0].sum().item() + held[1][0].sum().item())
+    print(a[0].sum().item() + b[0].sum().item() + c[0].sum().item() + d[0].sum().item())
+    print(e.sum().item() + f[0].sum().item() + g[0].sum().item())
+    print(h[0])
+    print(i[0])
+    print(j[0].sum().item())
+
+    let n = M()
+    let named = ones([4]) * 5.0
+    n.w = named
+    named = zeros([4])
+    let k = wrap(n.w)
+    n.w = n.w * 3.0
+    let after = ones([4]) * 100.0
+    print(k[0].sum().item())
+
+main()
+"#,
+        "16\n32\n24\n(tensor([2.0, 2.0, 2.0, 2.0]), 1)\n(0, tensor([2.0, 2.0, 2.0, 2.0]))\n8\n20",
+    );
+}
+
+/// A list literal that is only read where it is written lends nothing: the
+/// tensors it was built from are freed by the next store as before.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_list_that_is_only_read_lets_the_field_free() {
+    runs_in_150_mb(
+        r#"model M:
+    a: Tensor = ones([512, 512])
+    b: Tensor = ones([512, 512])
+
+fn total(ps: List<Tensor>) -> float:
+    let s = 0.0
+    for p in ps:
+        s = s + p.sum().item()
+    return s + ps[0].sum().item() * 0.0 + float(len(ps))
+
+fn main():
+    let m = M()
+    let s = 0.0
+    for i in range(300):
+        for p in [m.a, m.b]:
+            s = s + p.sum().item()
+        s = s + total([m.a, m.b])
+        m.a = m.a * 1.0
+        m.b = m.b * 1.0
+    print(s)
+    print("done")
+
+main()
+"#,
+    );
+}

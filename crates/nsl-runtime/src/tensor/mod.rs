@@ -38,7 +38,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 
 use crate::autodiff;
 use crate::elementwise::{self, Float, Kernel, CHEAP};
@@ -246,6 +246,8 @@ pub struct NslTensor {
     /// 1 = created while `to_onnx` was recording. An op whose operand is one
     /// of these and was neither recorded nor a constant cannot be exported.
     pub(crate) traced: u8,
+    /// [`FIELD_RECORDED`] and [`LENT_UNCOUNTED`].
+    pub(crate) field_flags: AtomicU8,
     /// Monotonic ID assigned during tape recording (0 = unassigned).
     /// Decouples tensor identity from memory address for safe intermediate cleanup.
     pub(crate) tape_id: i64,
@@ -537,6 +539,7 @@ impl NslTensor {
             data_owner,
             slab_managed: 0,
             traced: is_tracing() as u8,
+            field_flags: AtomicU8::new(0),
             tape_id: 0,
         }
     }
@@ -1500,6 +1503,44 @@ pub(crate) const SLOT_RETAINS: i8 = 1;
 /// the field's.
 pub(crate) const SLOT_MOVED_IN: i8 = 2;
 
+/// [`NslTensor::field_flags`]: a field has had a reference of its own to the
+/// tensor, which a later store releases.
+const FIELD_RECORDED: u8 = 1;
+/// [`NslTensor::field_flags`]: something that counts no reference has held the
+/// tensor.
+const LENT_UNCOUNTED: u8 = 2;
+
+/// Whether a field may release its reference to `tensor` at a later store,
+/// noting that it will. Not where something that counts no reference holds
+/// the tensor: the field then keeps the reference for good.
+fn field_may_release(tensor: i64) -> bool {
+    let flags = &NslTensor::from_ptr_ref(tensor).field_flags;
+    if flags.load(Ordering::SeqCst) & LENT_UNCOUNTED != 0 {
+        return false;
+    }
+    flags.fetch_or(FIELD_RECORDED, Ordering::SeqCst);
+    true
+}
+
+/// Called when a list, dict or struct that takes no reference of its own is
+/// about to hold `tensor`. One that a field releases is given a reference
+/// that is never given up: the next store to the field would otherwise free
+/// it under that holder.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_tensor_lend_uncounted(tensor: i64) {
+    // A value typed as a tensor that is not a handle of one is left alone.
+    if (tensor as u64) < 0x10000 || !(tensor as usize).is_multiple_of(8) {
+        return;
+    }
+    if unsafe { (tensor as *const u32).read() } != TENSOR_MAGIC {
+        return;
+    }
+    let flags = &NslTensor::from_ptr_ref(tensor).field_flags;
+    if flags.fetch_or(LENT_UNCOUNTED, Ordering::SeqCst) == FIELD_RECORDED {
+        nsl_tensor_retain(tensor);
+    }
+}
+
 /// Called before `tensor` is stored in the field at `slot`. `how` is
 /// [`SLOT_RETAINS`], [`SLOT_MOVED_IN`], or 0 for a tensor that comes with a
 /// reference but may have other holders that count none: that one is never
@@ -1510,11 +1551,15 @@ pub extern "C" fn nsl_tensor_slot_hold(slot: i64, tensor: i64, how: i8) {
         let mut held = FIELD_REFS.lock().unwrap_or_else(|e| e.into_inner());
         if how == SLOT_RETAINS && tensor != 0 {
             nsl_tensor_retain(tensor);
-            held.insert(slot, tensor)
+            if field_may_release(tensor) {
+                held.insert(slot, tensor)
+            } else {
+                held.remove(&slot)
+            }
         } else if held.get(&slot) == Some(&tensor) {
             // The same tensor again (updated in place): keep the reference.
             None
-        } else if how == SLOT_MOVED_IN && tensor != 0 {
+        } else if how == SLOT_MOVED_IN && tensor != 0 && field_may_release(tensor) {
             held.insert(slot, tensor)
         } else {
             held.remove(&slot)
@@ -1531,6 +1576,7 @@ fn slot_replaced(slot: i64, old: i64, new: i64) {
     let mut held = FIELD_REFS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(tensor) = held.get_mut(&slot).filter(|t| **t == old) {
         *tensor = new;
+        field_may_release(new);
     }
 }
 

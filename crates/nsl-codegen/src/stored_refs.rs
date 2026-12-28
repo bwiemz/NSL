@@ -16,6 +16,9 @@
 //!
 //! * [`StoredRefs::field_reassigned`]: some statement stores into a field of
 //!   this name, which releases the tensor the field held.
+//! * [`StoredRefs::only_read`]: this element is in a list literal that is
+//!   only read where it is written, so it lends the tensor to nothing that
+//!   lasts.
 //!
 //! A callee that appends its parameter, or stores it in a field, takes the
 //! reference there, so it does not `keep` it. A container handed to such a
@@ -34,11 +37,11 @@
 use std::collections::{HashMap, HashSet};
 
 use nsl_ast::decl::{FnDef, ModelDef, ModelMember};
-use nsl_ast::expr::{Expr, ExprKind};
+use nsl_ast::expr::{Expr, ExprKind, SubscriptKind};
 use nsl_ast::pattern::{Pattern, PatternKind};
 use nsl_ast::stmt::{Stmt, StmtKind};
 use nsl_ast::types::TypeExpr;
-use nsl_ast::visitor::{Visitor, walk_expr, walk_stmt};
+use nsl_ast::visitor::{Visitor, walk_expr, walk_pattern, walk_stmt};
 use nsl_ast::{NodeId, Symbol};
 
 use crate::escape::method_key;
@@ -73,6 +76,7 @@ pub struct StoredRefs {
     outlives: HashSet<NodeId>,
     /// Field names a statement of the program assigns to.
     reassigned_fields: HashSet<String>,
+    only_read: HashSet<NodeId>,
     /// Whether the program has a `train` or `distill` block.
     trains: bool,
     /// Binding patterns whose name may release its tensor when bound again.
@@ -140,6 +144,12 @@ impl StoredRefs {
     /// Whether the program stores into a field named `field`, on any object.
     pub fn field_reassigned(&self, field: &str) -> bool {
         self.reassigned_fields.contains(field)
+    }
+
+    /// Whether this element is in a list literal that is only read where it
+    /// is written.
+    pub fn only_read(&self, element: NodeId) -> bool {
+        self.only_read.contains(&element)
     }
 
     /// Whether the program has a `train` or `distill` block anywhere.
@@ -220,6 +230,7 @@ impl StoredRefs {
         }
         refs.reassigned_fields.extend(stores.0.iter().map(|&field| resolve(field)));
         refs.reassigned_fields.extend(stored_elsewhere.iter().cloned());
+        refs.only_read = only_read(stmts, &local, &imported, resolve);
         for body in &bodies {
             refs.trains |= body.facts.trains;
         }
@@ -711,6 +722,184 @@ fn piped_into(value: &Expr, functions: &mut Vec<Symbol>) {
         }
         ExprKind::Pipe { right, .. } => functions.extend(pipe_callee(right)),
         _ => {}
+    }
+}
+
+/// The elements of the list literals that are only read where they are
+/// written: a `for` or a `print` or `len` goes over one, or a function that
+/// only takes elements out of it is given one. Elements read straight from a
+/// field are held by the statement for as long as that takes.
+fn only_read(
+    stmts: &[Stmt],
+    local: &HashMap<String, &FnDef>,
+    imported: &HashMap<String, &FnDef>,
+    resolve: &dyn Fn(Symbol) -> String,
+) -> HashSet<NodeId> {
+    let mut bound = BoundNames(HashSet::new());
+    stmts.iter().for_each(|stmt| bound.visit_stmt(stmt));
+    for def in local.values() {
+        def.params.iter().for_each(|param| {
+            bound.0.insert(param.name);
+        });
+        bound.visit_block(&def.body);
+    }
+    let mut literals = ReadLiterals {
+        local,
+        imported,
+        bound: bound.0,
+        resolve,
+        elements: HashSet::new(),
+    };
+    stmts.iter().for_each(|stmt| literals.visit_stmt(stmt));
+    for def in local.values() {
+        literals.visit_block(&def.body);
+    }
+    literals.elements
+}
+
+/// Every name a pattern binds.
+struct BoundNames(HashSet<Symbol>);
+
+impl Visitor for BoundNames {
+    fn visit_pattern(&mut self, pattern: &Pattern) {
+        if let PatternKind::Ident(name) = pattern.kind {
+            self.0.insert(name);
+        }
+        walk_pattern(self, pattern);
+    }
+}
+
+struct ReadLiterals<'a> {
+    local: &'a HashMap<String, &'a FnDef>,
+    imported: &'a HashMap<String, &'a FnDef>,
+    /// The names that are variables somewhere, which a call may mean instead
+    /// of a function.
+    bound: HashSet<Symbol>,
+    resolve: &'a dyn Fn(Symbol) -> String,
+    elements: HashSet<NodeId>,
+}
+
+impl ReadLiterals<'_> {
+    /// Note the elements of `list` read straight from a field.
+    fn fields_of(&mut self, list: &Expr) {
+        if let ExprKind::ListLiteral(items) = &unparen(list).kind {
+            let fields = items
+                .iter()
+                .filter(|item| matches!(unparen(item).kind, ExprKind::MemberAccess { .. }));
+            self.elements.extend(fields.map(|item| item.id));
+        }
+    }
+}
+
+impl Visitor for ReadLiterals<'_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        if let StmtKind::For { iterable, .. } = &stmt.kind {
+            self.fields_of(iterable);
+        }
+        walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        if let ExprKind::Call { callee, args } = &expr.kind
+            && let ExprKind::Ident(callee) = callee.kind
+            && !self.bound.contains(&callee)
+        {
+            let name = (self.resolve)(callee);
+            match self.local.get(&name).or_else(|| self.imported.get(&name)) {
+                Some(def) => {
+                    for (i, arg) in args.iter().enumerate() {
+                        let param = match arg.name {
+                            Some(named) => def.params.iter().find(|p| p.name == named),
+                            None => def.params.get(i),
+                        };
+                        if param.is_some_and(|p| takes_elements_only(def, p.name, self.resolve)) {
+                            self.fields_of(&arg.value);
+                        }
+                    }
+                }
+                None if name == "print" || name == "len" => {
+                    for arg in args {
+                        self.fields_of(&arg.value);
+                    }
+                }
+                None => {}
+            }
+        }
+        walk_expr(self, expr);
+    }
+}
+
+/// Whether all `def` does with the list it is given as `param` is to index
+/// it, go over it, or hand it to a builtin that copies.
+fn takes_elements_only(def: &FnDef, param: Symbol, resolve: &dyn Fn(Symbol) -> String) -> bool {
+    let mut uses = ElementUses { name: param, resolve, inside: false, only: true };
+    uses.visit_block(&def.body);
+    uses.only
+}
+
+struct ElementUses<'a> {
+    name: Symbol,
+    resolve: &'a dyn Fn(Symbol) -> String,
+    /// In a lambda or a nested function, which may be called later.
+    inside: bool,
+    only: bool,
+}
+
+impl ElementUses<'_> {
+    fn is_param(&self, expr: &Expr) -> bool {
+        !self.inside && matches!(unparen(expr).kind, ExprKind::Ident(name) if name == self.name)
+    }
+}
+
+impl Visitor for ElementUses<'_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::For { pattern, iterable, body } if self.is_param(iterable) => {
+                self.visit_pattern(pattern);
+                self.visit_block(body);
+            }
+            StmtKind::FnDef(def) => {
+                let outside = std::mem::replace(&mut self.inside, true);
+                self.visit_block(&def.body);
+                self.inside = outside;
+            }
+            _ => walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_pattern(&mut self, pattern: &Pattern) {
+        if matches!(pattern.kind, PatternKind::Ident(name) if name == self.name) {
+            self.only = false;
+        }
+        walk_pattern(self, pattern);
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Ident(name) => self.only &= *name != self.name,
+            ExprKind::Subscript { object, index } if self.is_param(object) => match index.as_ref() {
+                SubscriptKind::Index(index) => self.visit_expr(index),
+                _ => self.only = false,
+            },
+            ExprKind::Call { callee, args }
+                if matches!(callee.kind, ExprKind::Ident(callee) if matches!(
+                    (self.resolve)(callee).as_str(),
+                    "len" | "print" | "stack" | "tensor_cat"
+                )) =>
+            {
+                for arg in args {
+                    if !self.is_param(&arg.value) {
+                        self.visit_expr(&arg.value);
+                    }
+                }
+            }
+            ExprKind::Lambda { body, .. } => {
+                let outside = std::mem::replace(&mut self.inside, true);
+                self.visit_expr(body);
+                self.inside = outside;
+            }
+            _ => walk_expr(self, expr),
+        }
     }
 }
 
