@@ -2092,10 +2092,9 @@ fn norm_backward_groups(
         };
         let (sfx, fixed) = if let Some(s) = name.strip_prefix("rmsnorm_dx_backward_add:") {
             (s, 4)
-        } else if let Some(s) = name.strip_prefix("rmsnorm_dx_backward:") {
-            (s, 3)
         } else {
-            return None;
+            let s = name.strip_prefix("rmsnorm_dx_backward:")?;
+            (s, 3)
         };
         let var = sfx == "var";
         if op.inputs.len() != fixed + usize::from(var) {

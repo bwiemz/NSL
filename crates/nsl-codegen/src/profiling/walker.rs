@@ -467,10 +467,7 @@ fn estimate_time_us(flops: u64, br: u64, bw: u64, gpu: &GpuSpec, dtype: &str) ->
 fn resolve_shape(shape: &Shape, interner: &Interner, env: &ShapeEnv) -> Option<Vec<u64>> {
     let mut out = Vec::with_capacity(shape.dims.len());
     for d in &shape.dims {
-        match resolve_dim(d, interner, env) {
-            Some(v) => out.push(v),
-            None => return None,
-        }
+        out.push(resolve_dim(d, interner, env)?);
     }
     Some(out)
 }

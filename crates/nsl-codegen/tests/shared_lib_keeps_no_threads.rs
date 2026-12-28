@@ -24,10 +24,11 @@ fn main_in_a_shared_library_keeps_no_kernel_threads() {
     std::fs::write(&source, "let x = ones([1000000])\nprint(sum(exp(x)).item())\n").unwrap();
     let library = tmp.path().join("libscript.so");
     let mut nsl = std::env::current_exe().unwrap();
-    nsl.pop();
-    if nsl.ends_with("deps") {
-        nsl.pop();
+    // `<profile>/build/<package>/<hash>/out/<test>`: up to `<profile>`.
+    while !nsl.ends_with("build") {
+        assert!(nsl.pop(), "test executable is not under a `build` directory");
     }
+    nsl.pop();
     let status = Command::new(nsl.join("nsl"))
         .env("NSL_STDLIB_PATH", std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib"))
         .args(["build", "--shared-lib"])

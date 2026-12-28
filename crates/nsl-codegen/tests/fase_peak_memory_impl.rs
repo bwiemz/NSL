@@ -48,27 +48,21 @@ fn fixture_path() -> PathBuf {
 ///
 /// The `find_feature_matched_runtime_lib` heuristic in `linker.rs` only
 /// checks the CUDA feature, so when both test-hooks and non-test-hooks libs
-/// coexist in `target/debug/deps/` it might select the wrong one.
+/// coexist in `target/debug/build/` it might select the wrong one.
 ///
 /// We scan the fingerprints ourselves, filter to only those that list
 /// "test-hooks" in their features, and return the newest matching lib.
 /// If none is found we return `None` and let the linker use its own heuristic.
 fn find_test_hooks_runtime_lib() -> Option<PathBuf> {
-    // This test binary lives at `<target>/<profile>/deps/<name>-<hash>`, so
-    // the profile dir is two levels up from it. Deriving it from the
+    // This test binary lives under `<target>/<profile>/build/`, so the profile
+    // dir is above that `build` directory. Deriving it from the
     // executable rather than walking up from CARGO_MANIFEST_DIR for a
     // literal `target/` keeps the lookup correct under CARGO_TARGET_DIR,
     // where the old walk found nothing and silently handed the linker its
     // own (feature-blind) heuristic.
     let exe = std::env::current_exe().ok()?;
-    let profile_dir = exe.parent()?.parent()?;
-    let fingerprints_dir = profile_dir.join(".fingerprint");
-    let deps_dir = profile_dir.join("deps");
-    if fingerprints_dir.is_dir() && deps_dir.is_dir() {
-        find_test_hooks_lib_in(&fingerprints_dir, &deps_dir)
-    } else {
-        None
-    }
+    let build_dir = exe.ancestors().find(|dir| dir.ends_with("build"))?;
+    find_test_hooks_lib_in(&build_dir.join("nsl-runtime"))
 }
 
 /// Return true iff the fingerprint JSON content has "test-hooks" in the
@@ -93,7 +87,7 @@ fn active_features_include_test_hooks(json: &str) -> bool {
     features_value.contains("test-hooks")
 }
 
-fn find_test_hooks_lib_in(fingerprints_dir: &Path, deps_dir: &Path) -> Option<PathBuf> {
+fn find_test_hooks_lib_in(units_dir: &Path) -> Option<PathBuf> {
     let ext = if cfg!(windows) { "lib" } else { "a" };
     let prefix = if cfg!(windows) {
         "nsl_runtime-"
@@ -101,17 +95,13 @@ fn find_test_hooks_lib_in(fingerprints_dir: &Path, deps_dir: &Path) -> Option<Pa
         "libnsl_runtime-"
     };
 
-    let entries = std::fs::read_dir(fingerprints_dir).ok()?;
+    let entries = std::fs::read_dir(units_dir).ok()?;
     let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
 
     for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let file_name_str = file_name.to_string_lossy();
-        let Some(hash) = file_name_str.strip_prefix("nsl-runtime-") else {
-            continue;
-        };
-
-        let fingerprint_path = entry.path().join("lib-nsl_runtime.json");
+        let hash = entry.file_name();
+        let hash = hash.to_string_lossy();
+        let fingerprint_path = entry.path().join("fingerprint").join("lib-nsl_runtime.json");
         let Ok(content) = std::fs::read_to_string(&fingerprint_path) else {
             continue;
         };
@@ -126,9 +116,9 @@ fn find_test_hooks_lib_in(fingerprints_dir: &Path, deps_dir: &Path) -> Option<Pa
             continue;
         }
 
-        // Find the corresponding .lib / .a in deps.
+        // Find the corresponding .lib / .a in the unit's outputs.
         let lib_name = format!("{}{}.{}", prefix, hash, ext);
-        let lib_path = deps_dir.join(&lib_name);
+        let lib_path = entry.path().join("out").join(&lib_name);
         if lib_path.exists() {
             let mtime = lib_path
                 .metadata()
@@ -152,7 +142,7 @@ fn find_test_hooks_lib_in(fingerprints_dir: &Path, deps_dir: &Path) -> Option<Pa
 /// forwarded automatically.
 ///
 /// If a test-hooks runtime lib can be located in this test binary's
-/// `<profile>/deps/`, it is passed via `NSL_RUNTIME_LIB_PATH_OVERRIDE` to
+/// `<profile>/build/`, it is passed via `NSL_RUNTIME_LIB_PATH_OVERRIDE` to
 /// ensure the linker inside the spawned nsl-cli process picks the right
 /// library.
 fn build_fixture(fixture: &Path, source_ad: bool, out_dir: &Path) -> PathBuf {
