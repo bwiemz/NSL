@@ -256,7 +256,7 @@ impl TrainParams {
             tensor::nsl_tensor_retain(tensor);
             tensor::nsl_tensor_free(previous);
         } else {
-            tensor::nsl_tensor_slot_hold(field(slot) as i64, tensor, 1);
+            tensor::nsl_tensor_slot_hold(field(slot) as i64, tensor, tensor::SLOT_RETAINS);
         }
         // SAFETY: as in `read`.
         unsafe { *field(slot) = tensor };

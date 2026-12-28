@@ -159,14 +159,7 @@ impl Compiler<'_> {
         val: Value,
     ) -> Result<(), CodegenError> {
         use crate::ownership_expr::Ownership;
-        let mut rests = Rests::default();
-        let new = self.with_values(|values| values.is_new(element, &mut rests));
-        let hands_over = self.expr_is_owning_tensor_method_call(element)
-            || (new
-                && rests.functions.iter().all(|f| self.handle_returns.contains(f))
-                // A local of a builtin's name is called instead of it.
-                && rests.names.iter().all(|name| !state.variables.contains_key(name)));
-        if hands_over
+        if self.hands_over_reference(state, element)
             && (matches!(self.get_ownership(state, val), Ownership::Owned)
                 || self.expr_call_returns_owning_ref(element))
         {
@@ -174,6 +167,19 @@ impl Compiler<'_> {
             return Ok(());
         }
         self.hand_to_tensor_list(builder, state, element, val)
+    }
+
+    /// Whether the value of `expr` is sure to come with a reference that is
+    /// this statement's alone: a new tensor, a view, or the result of a
+    /// function every return of which has a reference of its own.
+    pub(crate) fn hands_over_reference(&self, state: &FuncState, expr: &Expr) -> bool {
+        let mut rests = Rests::default();
+        let new = self.with_values(|values| values.is_new(expr, &mut rests));
+        self.expr_is_owning_tensor_method_call(expr)
+            || (new
+                && rests.functions.iter().all(|f| self.handle_returns.contains(f))
+                // A local of a builtin's name is called instead of it.
+                && rests.names.iter().all(|name| !state.variables.contains_key(name)))
     }
 
     /// An argument or element of a struct, model, list or dict being built,
