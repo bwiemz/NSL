@@ -737,6 +737,7 @@ const NOT_A_PASS: &[(&str, &str)] = &[
     ("profiling", "dev-tools capture"),
     ("ptx_metadata", "PTX metadata"),
     ("ptxas_validation", "ptxas syntax validation"),
+    ("releasing", "which values of unknown type a name or statement may release; an AST analysis like lent_results"),
     ("serve", "serving entry point"),
     ("source_ad", "the source-AD extractor - produces the WengertList passes consume"),
     ("speculative", "speculative decoding support"),

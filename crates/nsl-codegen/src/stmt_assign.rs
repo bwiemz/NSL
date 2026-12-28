@@ -816,6 +816,7 @@ impl Compiler<'_> {
                 // after the new one has its reference, since they may be one
                 // tensor. A value of unknown type gets no reference, so
                 // where it is the old one, that keeps its own.
+                took_reference |= self.hands_its_own_reference(value);
                 if took_reference || !same_value {
                     let incoming = (!took_reference && self.may_hand_back_unknown(value))
                         .then_some(final_val);
@@ -1202,8 +1203,9 @@ impl Compiler<'_> {
                 else_expr,
                 ..
             } => {
-                self.loop_binding_rhs_is_owning(then_expr)
-                    && self.loop_binding_rhs_is_owning(else_expr)
+                self.hands_its_own_reference(expr)
+                    || (self.loop_binding_rhs_is_owning(then_expr)
+                        && self.loop_binding_rhs_is_owning(else_expr))
             }
             ExprKind::Subscript { object, .. } => {
                 matches!(self.node_type(object.id), nsl_semantic::types::Type::Dict(_, _))

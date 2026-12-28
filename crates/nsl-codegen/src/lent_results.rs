@@ -123,19 +123,54 @@ impl LentCalls {
     pub(crate) fn lends(&self, callee: NodeId) -> bool {
         self.lending.contains(&callee)
     }
+
+    /// The caller takes a reference to what this call hands back, see
+    /// [`crate::releasing`].
+    pub(crate) fn claim(&mut self, callee: NodeId) {
+        self.lending.remove(&callee);
+    }
 }
 
 /// Every name a module binds as a variable.
 #[derive(Default)]
-struct Variables {
+pub(crate) struct Variables {
     names: HashSet<Symbol>,
     /// `let name = value` and `name = value`.
-    values: HashMap<Symbol, Vec<Expr>>,
+    pub(crate) values: HashMap<Symbol, Vec<Expr>>,
     /// Names bound some other way too, to a value nothing here shows.
-    opaque: HashSet<Symbol>,
+    pub(crate) opaque: HashSet<Symbol>,
 }
 
 impl Variables {
+    pub(crate) fn of(stmts: &[Stmt]) -> Self {
+        let mut variables = Self::default();
+        for stmt in stmts {
+            variables.visit_stmt(stmt);
+        }
+        variables
+    }
+
+    /// Whether `callee` is a function value rather than a function, a method
+    /// or a builtin called by name.
+    pub(crate) fn through_value(&self, compiler: &Compiler<'_>, callee: &Expr) -> bool {
+        let callee = unparen(callee);
+        match &callee.kind {
+            ExprKind::Ident(name) => {
+                self.names.contains(name)
+                    && !matches!(compiler.node_type(callee.id), Type::Model { .. })
+            }
+            ExprKind::MemberAccess { object, .. } => matches!(
+                compiler.node_type(object.id).strip_borrow(),
+                Type::Struct { .. }
+            ),
+            ExprKind::Subscript { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::Lambda { .. }
+            | ExprKind::IfExpr { .. } => true,
+            _ => false,
+        }
+    }
+
     fn pattern(&mut self, pattern: &nsl_ast::pattern::Pattern) {
         pattern_names(pattern, &mut self.names);
         pattern_names(pattern, &mut self.opaque);
@@ -229,7 +264,7 @@ impl Calls<'_, '_> {
                     self.note_kept(callee.id, goes);
                 }
                 // What it is given may be what it hands back.
-                if self.through_value(callee) {
+                if self.variables.through_value(self.compiler, callee) {
                     for arg in args {
                         self.keep(&arg.value, goes);
                     }
@@ -243,7 +278,7 @@ impl Calls<'_, '_> {
                 if self.compiler.node_type(value.id).is_indeterminate() {
                     self.note_kept(callee.id, goes);
                 }
-                if self.through_value(callee) {
+                if self.variables.through_value(self.compiler, callee) {
                     self.keep(left, goes);
                 }
             }
@@ -258,27 +293,6 @@ impl Calls<'_, '_> {
             self.found.kept.entry(callee).or_insert(goes);
         } else {
             self.found.kept.insert(callee, goes);
-        }
-    }
-
-    /// Whether `callee` is a function value rather than a function, a method
-    /// or a builtin called by name.
-    fn through_value(&self, callee: &Expr) -> bool {
-        let callee = unparen(callee);
-        match &callee.kind {
-            ExprKind::Ident(name) => {
-                self.variables.names.contains(name)
-                    && !matches!(self.compiler.node_type(callee.id), Type::Model { .. })
-            }
-            ExprKind::MemberAccess { object, .. } => matches!(
-                self.compiler.node_type(object.id).strip_borrow(),
-                Type::Struct { .. }
-            ),
-            ExprKind::Subscript { .. }
-            | ExprKind::Call { .. }
-            | ExprKind::Lambda { .. }
-            | ExprKind::IfExpr { .. } => true,
-            _ => false,
         }
     }
 
@@ -362,7 +376,7 @@ impl Calls<'_, '_> {
 
     fn call(&mut self, expr: &Expr, callee: &Expr, args: &[&Expr]) {
         if self.compiler.node_type(expr.id).is_indeterminate()
-            && self.through_value(callee)
+            && self.variables.through_value(self.compiler, callee)
             && !self.makes_its_result(callee, &mut HashMap::new())
             && args.iter().any(|arg| self.held_of_unknown_type(arg))
         {
@@ -445,13 +459,9 @@ impl Visitor for Calls<'_, '_> {
 
 impl Compiler<'_> {
     pub(crate) fn find_lent_calls(&mut self, stmts: &[Stmt]) {
-        let mut variables = Variables::default();
-        for stmt in stmts {
-            variables.visit_stmt(stmt);
-        }
         let mut calls = Calls {
             compiler: self,
-            variables,
+            variables: Variables::of(stmts),
             found: LentCalls::default(),
         };
         for stmt in stmts {

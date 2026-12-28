@@ -366,6 +366,10 @@ impl Compiler<'_> {
                             took_reference = true;
                         }
 
+                        // See `releasing.rs`.
+                        took_reference |=
+                            value.as_ref().is_some_and(|v| self.hands_its_own_reference(v));
+
                         // The checker recorded the declared type; `let x: float = 3`
                         // holds a float, whatever the type of its initializer.
                         let declared = match (self.node_type(pattern.id), value) {

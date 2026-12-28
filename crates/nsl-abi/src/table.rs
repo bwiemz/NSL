@@ -306,6 +306,9 @@ macro_rules! for_each_runtime_fn {
             [tensor] nsl_tensor_retain(i64) -> () = tensor::nsl_tensor_retain;
             [tensor] nsl_tensor_retain_if_sole(i64) -> () = tensor::nsl_tensor_retain_if_sole;
             [tensor] nsl_tensor_slot_hold(i64, i64, i8) -> () = tensor::nsl_tensor_slot_hold;
+            // Ownership of values of unknown type
+            [tensor] nsl_value_retain(i64) -> () = tensor::nsl_value_retain;
+            [tensor] nsl_value_handle(i64) -> i64 = tensor::nsl_value_handle;
             // Element-wise tensor ops (M14)
             [tensor] nsl_tensor_exp(i64) -> i64 = tensor::activation::nsl_tensor_exp;
             [tensor] nsl_tensor_log(i64) -> i64 = tensor::activation::nsl_tensor_log;
@@ -1432,6 +1435,7 @@ mod tests {
         // lists that hold their tensors, nsl_tape_begin, the two optimizer
         // parameter list rows and the `cast_like` and `half_to_f32` rows.
         // 657: the five rows that keep assigned parameters trained.
-        assert_eq!(RUNTIME_ABI.len(), 657);
+        // 659: the two rows that own a value of unknown type.
+        assert_eq!(RUNTIME_ABI.len(), 659);
     }
 }

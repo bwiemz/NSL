@@ -810,8 +810,9 @@ impl Compiler<'_> {
                 StmtKind::VarDecl { pattern, value: Some(value), .. } => match &pattern.kind {
                     PatternKind::Ident(sym)
                         if nested
-                            && self.node_type(value.id).is_tensor()
-                            && self.owns_binding(state, pattern.id) =>
+                            && (self.releasing.lets.contains(&pattern.id)
+                                || (self.node_type(value.id).is_tensor()
+                                    && self.owns_binding(state, pattern.id))) =>
                     {
                         out.push(*sym);
                     }

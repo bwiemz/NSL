@@ -5,6 +5,10 @@
 use std::process::Command;
 
 fn run_program(files: &[(&str, &str)], tag: &str) -> std::process::Output {
+    run_program_with(&[], files, tag)
+}
+
+fn run_program_with(flags: &[&str], files: &[(&str, &str)], tag: &str) -> std::process::Output {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -17,6 +21,7 @@ fn run_program(files: &[(&str, &str)], tag: &str) -> std::process::Output {
     }
     let out = Command::new(env!("CARGO_BIN_EXE_nsl"))
         .args(["run", "--deterministic"])
+        .args(flags)
         .arg(tmp.join(files[0].0))
         .current_dir(&tmp)
         .env("NSL_STDLIB_PATH", root.join("stdlib"))
@@ -574,4 +579,342 @@ fn bump(mm: M) -> int:
         "sibling",
         expected,
     );
+}
+
+/// An `if` of unknown type with a borrowed arm and a made one: the borrowed arm
+/// takes a reference, so that what the other makes is released, 1 MB a time.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_one_arm_of_an_untyped_if_makes_is_released() {
+    runs_in_150_mb(
+        r#"
+fn use_one(t) -> float:
+    return t.sum().item()
+
+fn bound(x, n: int):
+    let s = 0.0
+    for i in range(n):
+        let y = x if i < 0 else x * 2.0
+        s = s + y.sum().item()
+
+fn nested(x, n: int):
+    let s = 0.0
+    for i in range(n):
+        if i > -1:
+            let y = x if i < 0 else x * 2.0
+            s = s + y.sum().item()
+
+fn assigned(x, n: int):
+    let y = x * 1.0
+    let s = 0.0
+    for i in range(n):
+        y = x if i < 0 else x * 2.0
+        s = s + y.sum().item()
+
+fn read(x, n: int):
+    let s = 0.0
+    for i in range(n):
+        s = s + (x if i < 0 else x * 2.0).sum().item()
+        s = s + use_one(x if i < 0 else x * 2.0)
+
+# One arm is what a call did: nothing is bound to the value.
+fn called(x, n: int):
+    let same = |v| v
+    let doubled = |v| v * 2.0
+    let s = 0.0
+    for i in range(n):
+        s = s + use_one(x if i < 0 else same(x * 2.0))
+        s = s + use_one(x * 2.0 if i > -1 else doubled(x))
+        s = s + use_one(doubled(x) if i > -1 else doubled(x * 2.0))
+
+let x = ones([262144])
+bound(x, 200)
+nested(x, 200)
+assigned(x, 200)
+read(x, 200)
+called(x, 200)
+print("done")
+"#,
+        "if_flat",
+    );
+}
+
+/// A function value that may hand back an argument of unknown type or make a
+/// value: its caller takes a reference to the argument, and releases either.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_a_function_value_may_make_is_released() {
+    runs_in_150_mb(
+        r#"
+fn run(x, pair, n: int):
+    let either = |v| v if false else v * 2.0
+    let block = |v| if n > 0:
+        v * 2.0
+    else:
+        v * 3.0
+    let row = |v| v[0]
+    let s = 0.0
+    for i in range(n):
+        # `v` is also every lambda's parameter, which is another value.
+        let v = either(x)
+        s = s + v.sum().item()
+        let b = block(x)
+        s = s + b.sum().item()
+        let c = row(pair)
+        s = s + c.sum().item()
+        s = s + either(x).sum().item()
+
+# A cast made for the call: it got a second reference for the function to
+# keep, which a claimed function does not.
+fn cast(x: Tensor, n: int):
+    let same = |v| v
+    let s = 0.0
+    for i in range(n):
+        let z = same(x.to(f64))
+        s = s + z.sum().item()
+        s = s + same(x.to(f64)).sum().item()
+        # The arm of a tensor `if` takes a reference, which a claimed call
+        # has already.
+        s = s + (x if i < 0 else same(x * 2.0)).sum().item()
+
+model Twice:
+    w: Tensor = ones([1])
+    fn forward(self, a: Tensor) -> Tensor:
+        return a * 2.0
+    fn again(self, a: Tensor) -> Tensor:
+        return a * 2.0
+
+# What is made for the call and held by nothing hands its one reference on
+# with the result: one more would never be given back.
+fn made(x: Tensor, square: Tensor, n: int):
+    let same = |v| v
+    let m = Twice()
+    let s = 0.0
+    for i in range(n):
+        let a = same(m(x))
+        s = s + a.sum().item()
+        s = s + same(m.again(x)).sum().item()
+        let b = same(x[0:262144])
+        s = s + b.sum().item()
+        s = s + same(x[0:262144]).sum().item()
+        let c = same((square * 2.0).T)
+        s = s + c.sum().item()
+        s = s + same((square * 2.0).T).sum().item()
+
+fn cloned(x, n: int):
+    let same = |v| v
+    let s = 0.0
+    for i in range(n):
+        let a = same(x.clone())
+        s = s + a.sum().item()
+        s = s + same(x.clone()).sum().item()
+        let b = same(x[0:262144])
+        s = s + b.sum().item()
+        s = s + same(x[0:262144]).sum().item()
+
+run(ones([262144]), ones([2, 262144]), 200)
+cast(ones([262144]), 200)
+made(ones([262144]), ones([512, 512]), 200)
+cloned(ones([262144]), 200)
+print("done")
+"#,
+        "call_flat",
+    );
+}
+
+/// `|v| v` called by a `let` inside an `if` or a `match` of a loop takes a
+/// reference to the argument, which the loop gives back each time round.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_let_under_an_if_or_match_gives_back_what_it_was_lent() {
+    runs_in_150_mb(
+        r#"
+fn run(n: int):
+    let same = |v| v
+    let s = 0.0
+    for i in range(n):
+        let a = ones([262144]) * 2.0
+        if i > -1:
+            let z = same(a)
+            s = s + z.sum().item()
+        let b = ones([262144]) * 3.0
+        match i % 2:
+            case 0:
+                let w = same(b)
+                s = s + w.sum().item()
+            case _:
+                let w = same(b)
+                s = s + w.sum().item()
+
+run(400)
+print("done")
+"#,
+        "nested_flat",
+    );
+}
+
+/// What something else still holds is not released: a value that is stored,
+/// renamed or handed to a function that keeps it, and an argument or element
+/// that a release would be one too many for. `again` crashed before the arm
+/// took a reference.
+#[test]
+fn releasing_what_was_made_frees_nothing_still_held() {
+    let source = r#"
+fn total(t) -> float:
+    return t.sum().item()
+
+fn stored(x, n: int):
+    let keep = []
+    for i in range(n):
+        let y = x if i == 0 else x * 2.0
+        keep.append(y)
+    for t in keep:
+        print(t.sum())
+
+fn again(x, n: int):
+    let y = x * 1.0
+    let s = 0.0
+    for i in range(n):
+        y = x if i == 0 else x * 2.0
+        s = s + total(y)
+        y = y if i == 0 else y * 1.0
+        s = s + total(y)
+    print(s)
+
+fn handed_back(x, n: int):
+    let same = |v| v
+    let pick = |a, b| a if total(a) > 0.0 else b
+    let z = x * 1.0
+    let s = 0.0
+    for i in range(n):
+        z = same(z)
+        s = s + total(z)
+        let w = same(x)
+        w = same(w)
+        s = s + total(w) + total(pick(x, z)) + total(pick(x * 0.0, z))
+        let q = pick(z, z)
+        s = s + total(q) + total(same(x * 2.0))
+    print(s)
+    print(z.sum())
+
+fn elements(n: int):
+    let a = ones([4]) * 2.0
+    let b = ones([4]) * 3.0
+    let first = |v: list<Tensor>| v[0]
+    let held = [a, b]
+    let s = 0.0
+    for i in range(n):
+        let z = first(held)
+        s = s + z.sum().item() + first(held).sum().item()
+        let y = held[1] if i == 0 else a * 2.0
+        s = s + total(y)
+    print(s)
+    print(held[0].sum())
+    print(held[1].sum())
+
+let x = ones([4])
+stored(x, 3)
+again(x, 3)
+handed_back(x, 3)
+elements(3)
+let junk = full([4], 9.0)
+print(x.sum())
+"#;
+    assert_main_prints(
+        source,
+        "still_held",
+        &["4.0", "8.0", "8.0", "40", "84", "4.0", "92", "8.0", "12.0", "4.0"],
+    );
+}
+
+/// A callback of a `train` block that rebinds what it was given through `|v| v`
+/// ran into a freed tensor under `--source-ad`.
+#[test]
+fn a_callback_rebinds_through_an_identity_lambda_under_source_ad() {
+    let source = r#"
+from nsl.nn.losses import mse_loss
+
+model Linear:
+    w: Tensor = ones([2, 1])
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return x @ self.w
+
+let m = Linear()
+let x = ones([4, 2])
+let y = zeros([4, 1])
+let f = |v| v
+
+fn value(t) -> float:
+    return t.sum().item()
+
+fn positive(t) -> bool:
+    return value(t) > 0.0
+
+train(model = m, epochs = 4):
+    optimizer: AdamW(lr = 0.05)
+    step(batch):
+        let pred = m.forward(x)
+        let loss = mse_loss(pred, y)
+    callbacks:
+        on_step(step, loss):
+            loss = f(loss)
+            let z = f(loss)
+            print(positive(z))
+            x = f(x)
+
+print("done")
+"#;
+    for (flags, tag) in [(&["--source-ad"][..], "source_ad"), (&[][..], "tape")] {
+        let out = run_program_with(flags, &[("main.nsl", source)], tag);
+        assert!(
+            out.status.success(),
+            "[{tag}] run failed ({:?}):\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines, ["true", "true", "true", "true", "done"], "[{tag}]");
+    }
+}
+
+/// What may not be released: the result of a call with named arguments, which
+/// no reference is taken for, and an element of a dict, which is the dict's.
+#[test]
+fn a_named_argument_or_a_dict_element_is_not_released() {
+    let source = r#"
+fn total(t) -> float:
+    return t.sum().item()
+
+fn named(x, n: int):
+    let g = |v| v
+    let s = 0.0
+    for i in range(n):
+        let y = x if i < 0 else g(v = x)
+        s = s + total(y)
+        let z = g(v = x)
+        s = s + total(z)
+    print(s)
+    print(total(x))
+
+fn element(x, n: int):
+    let d = {"a": ones([4]) * 3.0, "b": "s"}
+    let s = 0.0
+    for i in range(n):
+        let y = d["a"] if i < 1 else x * 2.0
+        s = s + total(y)
+        let w = d["a"] if i < 2 else x
+        s = s + total(w)
+    print(s)
+    let junk = full([4], 9.0)
+    print(total(d["a"]))
+
+let x = ones([4])
+named(x, 4)
+element(x, 4)
+let junk = full([4], 9.0)
+print(total(x))
+"#;
+    assert_main_prints(source, "named_dict", &["32", "4", "68", "12", "4"]);
 }

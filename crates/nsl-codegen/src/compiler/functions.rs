@@ -109,6 +109,8 @@ impl Compiler<'_> {
         self.build_stored_refs(stmts, &defs);
         // After the stored refs: an argument a function keeps is kept.
         self.find_lent_calls(stmts);
+        // After the lent calls: which of them a caller claims.
+        self.find_releasing(stmts);
 
         // The free functions of the imported modules (the standard library
         // included). Without their bodies every argument passed to one

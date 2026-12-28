@@ -1734,6 +1734,30 @@ pub extern "C" fn nsl_tensor_free_if_valid(ptr: i64) {
     }
 }
 
+/// Whether a value of unknown type is a live tensor, without faulting on an
+/// integer. The twin of [`nsl_tensor_free_if_valid`]'s test: what
+/// [`nsl_value_retain`] takes, that releases.
+fn is_live_tensor(ptr: i64) -> bool {
+    ptr as u64 >= 0x10000
+        && (ptr as usize).is_multiple_of(8)
+        && guarded_magic(ptr) == Some(TENSOR_MAGIC)
+}
+
+/// Take a reference to a value of unknown type, if it is a tensor.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_value_retain(value: i64) {
+    if is_live_tensor(value) {
+        nsl_tensor_retain(value);
+    }
+}
+
+/// `value` if it is a tensor, else 0: what a statement's cleanup, which only
+/// takes tensors, releases.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_value_handle(value: i64) -> i64 {
+    if is_live_tensor(value) { value } else { 0 }
+}
+
 /// Release a compiler-emitted *transient*: an intermediate that exists only
 /// for the span of one builtin lowering and is never named in NSL source, so
 /// nothing downstream can observe it.

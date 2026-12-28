@@ -724,6 +724,8 @@ pub struct Compiler<'a> {
     /// What the module's calls through function values may lend, see
     /// [`crate::lent_results`].
     pub(crate) lent_calls: crate::lent_results::LentCalls,
+    /// Where a value of unknown type is given a release, see `releasing.rs`.
+    pub(crate) releasing: crate::releasing::Releasing,
     /// Functions and methods every return of which is a new tensor; see
     /// [`crate::new_tensors`].
     pub(crate) new_returns: std::collections::HashSet<String>,
@@ -1318,6 +1320,7 @@ impl<'a> Compiler<'a> {
             escape: crate::escape::EscapeAnalysis::disabled(),
             stored_refs: Default::default(),
             lent_calls: Default::default(),
+            releasing: Default::default(),
             new_returns: Default::default(),
             handle_returns: Default::default(),
             free_fn_bodies: HashMap::new(),

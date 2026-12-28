@@ -1395,6 +1395,8 @@ const EXEMPT: &[(&str, &[&str])] = &[
             "nsl_tensor_retain",
             "nsl_tensor_retain_if_sole",
             "nsl_tensor_slot_hold",
+            "nsl_value_retain",
+            "nsl_value_handle",
             "nsl_tensor_data_ptr",
             "nsl_tensor_copy_data_async",
             "nsl_offload_drain",

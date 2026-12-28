@@ -3913,9 +3913,14 @@ impl Compiler<'_> {
     ) -> Result<Value, CodegenError> {
         let function = self.compile_callee(builder, state, callee)?;
         let mut values = Vec::with_capacity(args.len());
+        // A function whose result is claimed keeps nothing it is given, so a
+        // cast's result needs no reference for it to keep.
+        let claimed = self.releasing.calls.contains_key(&callee.id);
         for arg in args {
             let value = self.compile_expr(builder, state, &arg.value)?;
-            self.hold_cast_for_function_value(builder, &arg.value, value)?;
+            if !claimed {
+                self.hold_cast_for_function_value(builder, &arg.value, value)?;
+            }
             values.push((&arg.value, value));
         }
         self.finish_indirect_call(builder, state, callee, &function, &values)
@@ -3941,7 +3946,11 @@ impl Compiler<'_> {
         let result = self.call_callee(builder, function, &values);
         self.registry.indirect_callees.insert(callee.id);
         // Before any closure or temporary is released.
-        self.hold_lent_argument(builder, state, callee, args, result)?;
+        if self.releasing.calls.contains_key(&callee.id) {
+            self.claim_result(builder, state, callee.id, args, result)?;
+        } else {
+            self.hold_lent_argument(builder, state, callee, args, result)?;
+        }
         // A closure made to be called once, as in `make(k)(x)`.
         if self.expr_is_new_closure(state, callee) {
             self.release_closure(builder, function.value)?;
