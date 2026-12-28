@@ -7,6 +7,10 @@
 //! model's class, and calls the copy. The copy stays in the module declaring
 //! the function, so every name in its body means what it meant there. A
 //! function that no call is left to is not compiled.
+//!
+//! A copy is made only where the function calls the parameter, or a method
+//! the model declares, on it, itself or through a function it passes it to;
+//! and only of a function whose name means nothing else in its module.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -101,10 +105,40 @@ fn binds_other(stmt: &Stmt, name: Symbol) -> bool {
     match &stmt.kind {
         StmtKind::VarDecl { pattern: p, .. } => pattern(p, name),
         StmtKind::Assign { target, .. } => matches!(target.kind, ExprKind::Ident(n) if n == name),
+        StmtKind::GradBlock(grad) => grad.outputs.as_ref().is_some_and(|p| pattern(p, name)),
         StmtKind::ModelDef(def) => def.name == name,
         StmtKind::StructDef(def) => def.name == name,
+        StmtKind::EnumDef(def) => def.name == name,
         StmtKind::Decorated { stmt, .. } => binds_other(stmt, name),
         _ => false,
+    }
+}
+
+/// How a function uses one of its untyped parameters as a model.
+#[derive(Clone, Default)]
+struct ModelUse {
+    /// The parameter itself is called.
+    called: bool,
+    /// The methods called on it.
+    methods: HashSet<Symbol>,
+}
+
+impl ModelUse {
+    /// Take on the uses of a parameter this one is passed to; whether that
+    /// added any.
+    fn absorb(&mut self, other: &ModelUse) -> bool {
+        let before = (self.called, self.methods.len());
+        self.called |= other.called;
+        self.methods.extend(&other.methods);
+        before != (self.called, self.methods.len())
+    }
+
+    /// Whether the function is to be copied for a model with `methods`. One
+    /// that only calls methods the model does not declare, `v.sum()`, is left
+    /// as it is: without a type those are tensor methods, on a path that no
+    /// model has to reach.
+    fn needs(&self, methods: &[(Symbol, Type)]) -> bool {
+        self.called || methods.iter().any(|(name, _)| self.methods.contains(name))
     }
 }
 
@@ -125,15 +159,22 @@ impl<'a> Program<'a> {
         Self { asts, imports, functions }
     }
 
+    /// `name` in `module`, where that module defines it once as a function
+    /// and binds it to nothing else: after `let f = g`, or with a second
+    /// `fn f`, a call of `f` need not mean the function a copy would be of.
+    fn defined(&self, module: usize, name: Symbol) -> Option<(usize, Symbol)> {
+        let stmts = &self.asts[module].stmts;
+        let definitions = stmts.iter().filter(|s| top_level_fn(s).is_some_and(|f| f.def.name == name)).count();
+        (definitions == 1 && !stmts.iter().any(|s| binds_other(s, name))).then_some((module, name))
+    }
+
     /// The function a call of `name`, or of `alias.name`, in `module` means.
     fn resolve(&self, module: usize, alias: Option<Symbol>, name: Symbol) -> Option<(usize, Symbol)> {
         match alias {
             None => self.find(module, name, &mut HashSet::new()),
             // `alias.name` reaches only what that module defines.
             Some(alias) => self.imports[module].iter().find_map(|(dep, info)| match info {
-                ImportInfo::Alias { alias: a, .. } if *a == alias => {
-                    self.functions.contains_key(&(*dep, name)).then_some((*dep, name))
-                }
+                ImportInfo::Alias { alias: a, .. } if *a == alias => self.defined(*dep, name),
                 _ => None,
             }),
         }
@@ -141,7 +182,7 @@ impl<'a> Program<'a> {
 
     fn find(&self, module: usize, name: Symbol, seen: &mut HashSet<usize>) -> Option<(usize, Symbol)> {
         if self.functions.contains_key(&(module, name)) {
-            return Some((module, name));
+            return self.defined(module, name);
         }
         if !seen.insert(module) || self.asts[module].stmts.iter().any(|s| binds_other(s, name)) {
             return None;
@@ -157,11 +198,11 @@ impl<'a> Program<'a> {
         })
     }
 
-    /// The untyped parameters used as a model, as (module, function,
+    /// The untyped parameters used as a model, by (module, function,
     /// position): the body calls them or a method on them, or passes them to a
     /// parameter that is used as one.
-    fn model_params(&self) -> HashSet<(usize, Symbol, usize)> {
-        let mut used = HashSet::new();
+    fn model_params(&self) -> HashMap<(usize, Symbol, usize), ModelUse> {
+        let mut used: HashMap<(usize, Symbol, usize), ModelUse> = HashMap::new();
         let mut passed = Vec::new();
         for (&(module, name), function) in &self.functions {
             let params: HashMap<Symbol, usize> = function
@@ -175,22 +216,27 @@ impl<'a> Program<'a> {
             if params.is_empty() {
                 continue;
             }
-            let mut uses = ParamUses { params, called: HashSet::new(), passed: Vec::new() };
+            let mut uses = ParamUses { params, called: Vec::new(), methods: Vec::new(), passed: Vec::new() };
             uses.visit_block(&function.def.body);
-            used.extend(uses.called.into_iter().map(|i| (module, name, i)));
+            for i in uses.called {
+                used.entry((module, name, i)).or_default().called = true;
+            }
+            for (i, method) in uses.methods {
+                used.entry((module, name, i)).or_default().methods.insert(method);
+            }
             passed.extend(uses.passed.into_iter().filter_map(|(i, (alias, callee), j)| {
                 let (m, f) = self.resolve(module, alias, callee)?;
                 Some(((module, name, i), (m, f, j)))
             }));
         }
         loop {
-            let before = used.len();
+            let mut changed = false;
             for (from, to) in &passed {
-                if used.contains(to) {
-                    used.insert(*from);
+                if let Some(target) = used.get(to).cloned() {
+                    changed |= used.entry(*from).or_default().absorb(&target);
                 }
             }
-            if used.len() == before {
+            if !changed {
                 return used;
             }
         }
@@ -200,8 +246,10 @@ impl<'a> Program<'a> {
 /// How a function's body uses its untyped parameters.
 struct ParamUses {
     params: HashMap<Symbol, usize>,
-    /// The parameters it calls, or calls a method on.
-    called: HashSet<usize>,
+    /// The parameters it calls.
+    called: Vec<usize>,
+    /// (parameter, a method called on it)
+    methods: Vec<(usize, Symbol)>,
     /// (parameter, the function it is passed to, argument position)
     passed: Vec<(usize, (Option<Symbol>, Symbol), usize)>,
 }
@@ -230,7 +278,7 @@ impl Visitor for ParamUses {
                 let target = match &unparen(callee).kind {
                     ExprKind::Ident(f) => Some((None, *f)),
                     ExprKind::MemberAccess { object, member } => {
-                        self.called.extend(self.param(object));
+                        self.methods.extend(self.param(object).map(|i| (i, *member)));
                         match unparen(object).kind {
                             ExprKind::Ident(alias) => Some((Some(alias), *member)),
                             _ => None,
@@ -315,9 +363,10 @@ impl Specializer {
                     .args
                     .iter()
                     .filter_map(|(i, ty)| {
-                        let Type::Model { name, .. } = ty else { return None };
+                        let Type::Model { name, methods, .. } = ty else { return None };
                         let untyped = found.def.params.get(*i).is_some_and(|p| p.type_ann.is_none());
-                        (untyped && model_params.contains(&(home, function, *i))).then_some((*i, *name, ty))
+                        let used = model_params.get(&(home, function, *i)).is_some_and(|u| u.needs(methods));
+                        (untyped && used).then_some((*i, *name, ty))
                     })
                     .collect();
                 if bound.is_empty() {
@@ -436,7 +485,7 @@ impl Specializer {
             let entry = asts.len() - 1;
             program
                 .model_params()
-                .into_iter()
+                .into_keys()
                 .map(|(module, function, _)| (module, function))
                 .filter(|&(module, function)| {
                     decorators_stay_with_the_body(program.functions[&(module, function)].decorators, interner)

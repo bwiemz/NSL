@@ -2273,8 +2273,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 <!-- A model passed to an untyped parameter (2026-12-28). -->
 - **`nsl.inference.generate` builds and runs, as does a top-level `fn` of your own that uses an untyped parameter as a model.** It failed with "cannot dispatch '.forward()' on a generic (untyped) value here". A call that passes a model to such a parameter now gets a copy of the function compiled for that model's class (`fn generate(lm, ...)`, one per class). Greedy `generate` gives the tokens of the hand-written `argmax` loop.
-  - Behaviour change: a function of an imported module that uses an untyped parameter as a model, and that nothing calls, is no longer compiled. Importing `generate` without calling it builds.
-  - `generate` takes batched prompts `[batch, seq]` (and `[1, seq]`). It only worked for `[seq]`.
+  - The copy is made where the function calls the parameter, or a method that the model declares, on it (itself, or through a function it passes it to). A parameter that only calls other methods, such as `v.sum()`, is compiled as before.
+  - Still refused, as before: a function whose name the module also binds to something else (`let run = other`) or defines twice.
+  - Behaviour change: a function of an imported module that calls an untyped parameter or a method on it, and that nothing refers to, is no longer compiled. Importing `generate` without calling it builds.
+  - `generate` takes batched prompts `[batch, seq]` (and `[1, seq]`). Its loop body appended correctly only for `[seq]`.
   - Still refused, as before: reading a field of an untyped parameter, a *method* that takes a model through an untyped parameter, and a list of models passed to one.
 - **An imported module can construct an imported struct.** The link failed with "multiple definition of `__nsl_struct_…`".
 

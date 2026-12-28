@@ -406,3 +406,54 @@ fn an_imported_module_can_construct_an_imported_struct() {
     let files = [("shapes.nsl", shapes), ("user.nsl", user), ("main.nsl", main)];
     assert_eq!(run(&files), ["3", "4"]);
 }
+
+/// Where the module binds a function's name to something else, or defines it
+/// twice, a call of that name need not mean the function, so it gets no copy.
+/// `run(M(), x)` after `let run = other` once ran a copy of the first `run`
+/// and printed 2.0, where `other` gives 200.0.
+#[test]
+fn a_name_that_means_something_else_gets_no_copy() {
+    let head = "\
+model M:
+    fn forward(self, x: Tensor) -> Tensor:
+        return x * 2.0
+
+fn run(m, x: Tensor) -> Tensor:
+    return m.forward(x)
+
+fn other(m: M, x: Tensor) -> Tensor:
+    return m.forward(x) * 100.0
+";
+    let call = "print(run(M(), ones([1])))\n";
+    for rebind in ["let run = other", "let (run, k) = (other, 1)", "fn run(m, x: Tensor) -> Tensor:\n    return x"] {
+        let main = format!("{head}\n{rebind}\n{call}");
+        let out = nsl(&[("main.nsl", &main)], &["run", "main.nsl"]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.status.success() && stdout.is_empty(), "{rebind}: {stdout}");
+    }
+}
+
+/// A method only a tensor has, on a path a model does not take, leaves the
+/// function as it was: a copy for the model would refuse `v.sum()`.
+#[test]
+fn a_tensor_method_on_a_branch_no_model_takes_stays_as_it_was() {
+    let main = "\
+model M:
+    fn forward(self, x: Tensor) -> Tensor:
+        return x
+
+fn show(v, is_model: bool):
+    if is_model:
+        print(\"a model\")
+    else:
+        print(v.sum())
+
+fn relay(v, is_model: bool):
+    show(v, is_model)
+
+show(M(), true)
+relay(M(), true)
+relay(full([3], 1.0), false)
+";
+    assert_eq!(run(&[("main.nsl", main)]), ["a model", "a model", "3.0"]);
+}
