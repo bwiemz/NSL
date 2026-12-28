@@ -1537,6 +1537,26 @@ fn field_may_take(tensor: i64) -> bool {
     NslTensor::from_ptr_ref(tensor).field_flags.load(Ordering::SeqCst) & LENT_UNCOUNTED == 0
 }
 
+/// Gives up a reference a container has to `tensor`, one it counted for
+/// itself, when it replaces the value or is freed. A tensor that something
+/// counting no reference has held ([`nsl_tensor_lend_uncounted`]) is left, to
+/// leak. While a `grad` block or train step is open, also under `@no_grad`,
+/// the release waits for `nsl_tape_stop`: the tape records some tensors
+/// without a reference.
+///
+/// Only for a reference that was taken: releasing one that was not frees a
+/// tensor something else still uses.
+pub(crate) fn release_held(tensor: i64) {
+    if tensor == 0 || !field_may_take(tensor) {
+        return;
+    }
+    if autodiff::is_tape_open() {
+        autodiff::defer_transient_free(tensor);
+    } else {
+        nsl_tensor_free(tensor);
+    }
+}
+
 /// Called when a list, dict or struct that takes no reference of its own is
 /// about to hold `tensor`. One that a field releases is given a reference
 /// that is never given up: the next store to the field would otherwise free

@@ -125,7 +125,7 @@ fn equal(a: i64, b: i64, d: Desc) -> bool {
         b'{' => {
             crate::dict::nsl_dict_len(a) == crate::dict::nsl_dict_len(b)
                 && crate::dict::entries(a)
-                    .all(|(k, x)| crate::dict::get(b, k).is_some_and(|y| equal(x, y, &d[1..])))
+                    .all(|(k, x)| crate::dict::peek(b, k).is_some_and(|y| equal(x, y, &d[1..])))
         }
         _ => a == b,
     }

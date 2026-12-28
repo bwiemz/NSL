@@ -192,7 +192,9 @@ macro_rules! for_each_runtime_fn {
             // Dict
             [collections] nsl_dict_new() -> i64 = dict::nsl_dict_new;
             [collections] nsl_dict_set_str(i64, i64, i64) -> () = dict::nsl_dict_set_str;
+            [collections] nsl_dict_set_owned(i64, i64, i64) -> () = dict::nsl_dict_set_owned;
             [collections] nsl_dict_get_str(i64, i64) -> i64 = dict::nsl_dict_get_str;
+            [collections] nsl_dict_peek_str(i64, i64) -> i64 = dict::nsl_dict_peek_str;
             [collections] nsl_dict_len(i64) -> i64 = dict::nsl_dict_len;
             [collections] nsl_dict_contains(i64, i64) -> i8 = dict::nsl_dict_contains;
             [collections] nsl_dict_keys(i64) -> i64 = dict::nsl_dict_keys;
@@ -1446,6 +1448,7 @@ mod tests {
         // 660: the train step's idle-tape check.
         // 662: the two rows that own a value of unknown type.
         // 663: the row that keeps a field tensor lent without a reference.
-        assert_eq!(RUNTIME_ABI.len(), 663);
+        // 665: the two rows for dict values a dict releases.
+        assert_eq!(RUNTIME_ABI.len(), 665);
     }
 }

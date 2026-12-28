@@ -784,7 +784,9 @@ impl Compiler<'_> {
             }
 
             StmtKind::GradBlock(grad) => {
+                let outer = std::mem::replace(&mut state.flags.in_ad_block, true);
                 self.compile_grad_block(builder, state, grad)?;
+                state.flags.in_ad_block = outer;
             }
 
             StmtKind::TrainBlock(train) => {
@@ -792,14 +794,18 @@ impl Compiler<'_> {
                 // `compile_train_block` can look up its `@fused_lm_ce`
                 // config by AST NodeId instead of hitting
                 // `fused_ce_configs.first()`.
+                let outer = std::mem::replace(&mut state.flags.in_ad_block, true);
                 self.compile_train_block(builder, state, train, stmt.id)?;
+                state.flags.in_ad_block = outer;
             }
 
             StmtKind::DistillBlock(distill) => {
                 // CPKD: distillation training loop with a structurally
                 // frozen teacher (I-11); delegates into the train-block
                 // lowering with an `active_distill_context` installed.
+                let outer = std::mem::replace(&mut state.flags.in_ad_block, true);
                 self.compile_distill_block(builder, state, distill, stmt.id)?;
+                state.flags.in_ad_block = outer;
             }
 
             StmtKind::StructDef(_)

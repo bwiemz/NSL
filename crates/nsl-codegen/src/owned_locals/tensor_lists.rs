@@ -142,6 +142,11 @@ struct Walk<'a, 'f> {
     returned: Vec<Returned>,
     /// Inside a lambda, a nested function or a block expression.
     capturing: u32,
+    /// Whether a value put into a dict is read there and its address not kept
+    /// without a reference (see [`given_to_dicts`]).
+    dicts_count: bool,
+    /// The names put into a dict, when `dicts_count`.
+    in_dicts: HashSet<Symbol>,
 }
 
 impl Walk<'_, '_> {
@@ -189,6 +194,17 @@ impl Walk<'_, '_> {
             }
             ExprKind::Ident(name) => self.loop_binding(*name).is_some(),
             _ => false,
+        }
+    }
+
+    /// `value` put into a dict by a literal or `d[k] = value`.
+    fn put_into_dict(&mut self, value: &Expr) {
+        match self.plain_name(value) {
+            Some(name) if self.dicts_count && self.capturing == 0 => {
+                self.stray.insert(name);
+                self.in_dicts.insert(name);
+            }
+            _ => self.visit_expr(value),
         }
     }
 
@@ -481,7 +497,13 @@ impl Walk<'_, '_> {
                     }
                 } else {
                     self.visit_expr(target);
-                    self.visit_expr(value);
+                    if op == AssignOp::Assign
+                        && matches!(self.facts.ty(object).strip_borrow(), Type::Dict { .. })
+                    {
+                        self.put_into_dict(value);
+                    } else {
+                        self.visit_expr(value);
+                    }
                 }
             }
             _ => {
@@ -624,6 +646,15 @@ impl Visitor for Walk<'_, '_> {
                 }
             }
             ExprKind::Call { callee, args } => self.call(callee, args),
+            ExprKind::DictLiteral(pairs) if self.dicts_count => {
+                for (key, value) in pairs {
+                    // A bare name as a key is a string, not a use of it.
+                    if !matches!(key.kind, ExprKind::Ident(_)) {
+                        self.visit_expr(key);
+                    }
+                    self.put_into_dict(value);
+                }
+            }
             ExprKind::FString(parts) => {
                 for part in parts {
                     if let FStringPart::Expr(value) = part {
@@ -654,7 +685,12 @@ impl Visitor for Walk<'_, '_> {
 }
 
 /// Everything the walk of `body` finds.
-fn walk<'a, 'f>(body: &[Stmt], facts: &'a Facts<'f>, candidates: HashSet<Symbol>) -> Walk<'a, 'f> {
+fn walk<'a, 'f>(
+    body: &[Stmt],
+    facts: &'a Facts<'f>,
+    candidates: HashSet<Symbol>,
+    dicts_count: bool,
+) -> Walk<'a, 'f> {
     let mut walk = Walk {
         facts,
         candidates,
@@ -673,6 +709,8 @@ fn walk<'a, 'f>(body: &[Stmt], facts: &'a Facts<'f>, candidates: HashSet<Symbol>
         needs: Vec::new(),
         returned: Vec::new(),
         capturing: 0,
+        dicts_count,
+        in_dicts: HashSet::new(),
     };
     for stmt in body {
         walk.visit_stmt(stmt);
@@ -810,7 +848,7 @@ pub(super) fn find(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> Te
     if candidates.is_empty() {
         return TensorLists::default();
     }
-    let mut walk = walk(body, facts, candidates);
+    let mut walk = walk(body, facts, candidates, false);
     if walk.shadowed(params) {
         return TensorLists::default();
     }
@@ -824,6 +862,38 @@ pub(super) fn find(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> Te
     TensorLists { names, values }
 }
 
+/// The names of `body` whose tensors a dict may release the reference it takes
+/// to: each is alone in the sense of a list's names, and is neither returned
+/// nor put into a list.
+pub(super) fn given_to_dicts(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> HashSet<Symbol> {
+    let walk = walk(body, facts, candidates(body), true);
+    if walk.shadowed(params) {
+        return HashSet::new();
+    }
+    let elsewhere: HashSet<Symbol> = walk
+        .stored
+        .iter()
+        .filter_map(|(_, source)| match source {
+            Source::Name(name) => Some(*name),
+            Source::Element(_) => None,
+        })
+        .chain(walk.returned.iter().filter_map(|returned| match returned {
+            Returned::Name(name) => Some(*name),
+            Returned::New(_) | Returned::Other => None,
+        }))
+        .collect();
+    walk.in_dicts
+        .iter()
+        .copied()
+        .filter(|name| {
+            !elsewhere.contains(name)
+                && walk.alone(*name, params).is_some_and(|functions| {
+                    functions.iter().all(|f| facts.new_returns.contains(f))
+                })
+        })
+        .collect()
+}
+
 /// The functions that must return new tensors for every `return` of this
 /// function's body to, or `None` when one does not whatever they do.
 pub(super) fn returns(def: &FnDef, facts: &Facts) -> Option<Vec<String>> {
@@ -832,7 +902,7 @@ pub(super) fn returns(def: &FnDef, facts: &Facts) -> Option<Vec<String>> {
     }
     let body = &def.body.stmts;
     let params: HashSet<Symbol> = def.params.iter().map(|param| param.name).collect();
-    let walk = walk(body, facts, candidates(body));
+    let walk = walk(body, facts, candidates(body), false);
     if walk.shadowed(&params) {
         return None;
     }

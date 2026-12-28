@@ -2271,6 +2271,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Dict values are released when replaced or freed with their dict (2026-12-28). -->
+- **A dict releases a tensor when its entry is replaced, and when the dict is freed.** A dict never gave up a value, so a loop that updated one leaked a tensor a step.
+  - A key-value cache grown with `tensor_cat` for 600 steps peaked at 415 MB and now peaks at 13 MB; one of 1,000 steps went from 384 MB to 13 MB.
+  - This covers `d[k] = v`, `d[k] op= v` and dict literals, when `v` is a new tensor (an operation, a slice, a function that returns a new one) or a name that nothing else holds.
+  - `d[k]` copies a tensor as before. A value read by name (`d.k`, a `grad` target, a dict with mixed value types) stays alive for good.
+  - Still kept, as before: a value taken from a parameter, field or list, anything stored inside a `grad`, `train` or `distill` block, and everything under `--source-ad` or `--linear-types`.
+  - While a `grad` block or train step is open, also in a `@no_grad` function it calls, a release waits until the block ends.
+
 <!-- topk with NaN (2026-12-28). -->
 - **Fixed: `topk` returned the wrong elements for a tensor with NaN.** `topk([1, NaN, 2, 4], 2)` gave `[1.0, NaN]`, and some such inputs aborted the program inside the sort. NaN now ranks above every number, as in PyTorch; equal values still come lowest index first, and -0.0 equals 0.0.
 - **Fixed: the function `argmax(x)` aborted on an integer (i32 or u16) operand in the runtime.**

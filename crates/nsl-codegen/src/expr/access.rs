@@ -453,7 +453,14 @@ impl Compiler<'_> {
                 let obj_type = self.node_type(object.id).clone();
                 match &obj_type {
                     Type::Dict(_, value_ty) => {
-                        let fid = self.registry.runtime_fns["nsl_dict_get_str"].0;
+                        // A tensor is copied at once, so the dict may go on
+                        // to release it.
+                        let get = if value_ty.is_tensor() {
+                            "nsl_dict_peek_str"
+                        } else {
+                            "nsl_dict_get_str"
+                        };
+                        let fid = self.registry.runtime_fns[get].0;
                         let fref = self.module.declare_func_in_func(fid, builder.func);
                         let call = builder.ins().call(fref, &[obj_val, idx_val]);
                         let value = builder.inst_results(call)[0];

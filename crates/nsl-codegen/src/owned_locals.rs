@@ -89,6 +89,8 @@ struct Plan {
     tensor_lists: HashSet<Symbol>,
     /// The list literals and comprehensions those names are bound to.
     tensor_list_values: HashSet<NodeId>,
+    /// Names whose tensors a dict that takes a reference to them may release.
+    dict_values: HashSet<Symbol>,
 }
 
 /// A function body's slots.
@@ -108,6 +110,12 @@ impl OwnedSlots {
     /// Whether the list literal or comprehension `value` makes such a list.
     pub(crate) fn takes_tensors(&self, value: NodeId) -> bool {
         self.plan.tensor_list_values.contains(&value)
+    }
+
+    /// Whether a dict may release the reference it takes to the tensor `name`
+    /// holds: nothing holds that tensor without a reference of its own.
+    pub(crate) fn releases_from_dict(&self, name: Symbol) -> bool {
+        self.plan.dict_values.contains(&name)
     }
 }
 
@@ -578,8 +586,9 @@ fn plan(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts, release_tensors:
             assigned.insert(binding.name);
         }
     }
-    let lists = if release_tensors && !scan.lowered {
-        tensor_lists::find(body, params, facts)
+    let (lists, dict_values) = if release_tensors && !scan.lowered {
+        let lists = tensor_lists::find(body, params, facts);
+        (lists, tensor_lists::given_to_dicts(body, params, facts))
     } else {
         Default::default()
     };
@@ -627,6 +636,7 @@ fn plan(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts, release_tensors:
     }
     plan.tensor_lists = lists.names;
     plan.tensor_list_values = lists.values;
+    plan.dict_values = dict_values;
     plan
 }
 

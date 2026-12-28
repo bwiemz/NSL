@@ -934,7 +934,14 @@ impl Compiler<'_> {
                             _ => Type::Unknown,
                         };
                         let (get, set) = if is_dict {
-                            ("nsl_dict_get_str", "nsl_dict_set_str")
+                            // A tensor is only computed with: the dict may
+                            // go on to release it.
+                            let get = if elem_ty.is_tensor() {
+                                "nsl_dict_peek_str"
+                            } else {
+                                "nsl_dict_get_str"
+                            };
+                            (get, "nsl_dict_set_str")
                         } else {
                             ("nsl_list_get", "nsl_list_set")
                         };
@@ -950,6 +957,13 @@ impl Compiler<'_> {
                         // A list freed with its tensors holds a reference
                         // to each, and gives up the one it replaces.
                         let holds = state.owned.holds_tensors(object);
+                        // Whether a dict may release what it is now given.
+                        // An operator's result is new, and the dict takes
+                        // this statement's reference to it.
+                        let mut owned = is_dict
+                            && op.binary().is_some()
+                            && elem_ty.is_tensor()
+                            && self.dicts_release_here(state);
                         if holds && op.binary().is_some() {
                             // The operator's result is new and only this
                             // statement's: the list takes that reference.
@@ -957,10 +971,17 @@ impl Compiler<'_> {
                         } else if holds {
                             self.hand_to_tensor_list(builder, state, value, final_val)?;
                         } else if op.binary().is_none() {
-                            self.hand_to_container(builder, state, value, final_val);
+                            let handed = self.hand_to_container(builder, state, value, final_val);
+                            owned = is_dict && self.dict_may_release(state, value, handed);
                         }
                         let slot = self.element_slot(builder, final_val, &elem_ty);
-                        let set = if holds { "nsl_list_replace_tensor" } else { set };
+                        let set = if holds {
+                            "nsl_list_replace_tensor"
+                        } else if owned {
+                            "nsl_dict_set_owned"
+                        } else {
+                            set
+                        };
                         self.compile_call_by_name(builder, set, &[obj_val, idx_val, slot])?;
                         if holds {
                             // The list has its own, so the value's temporary
