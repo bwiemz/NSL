@@ -2271,6 +2271,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **A name handed back its own tensor by a lambda keeps it.** With `let g = |v| v` and `z` of unknown type, `z = g(z)` (and `let z = g(z)`) released the old value before storing the result, which was the same tensor (`invalid tensor handle`). The old value is now released only where the result is a different one.
+
 - **A field read in an imported module is held when another module stores into the field.** `let old = m.w` took a reference only where the module reading it, or a function it imports, stored into a field named `w`. When only the program's main file or a sibling module stored into it, the store freed the tensor under `old` (`invalid tensor handle`). Every module is now compiled knowing the field names the whole program assigns to.
 
 - **A lambda with untyped parameters that hands back an argument no longer gets it freed.** With `let g = |v| v`, `let z = g(b)` released `b` when `z` was released (`invalid tensor handle`), and `let z = g(a * 2.0)` held a tensor already freed. Where the result of such a call is bound, stored or returned and is one of the arguments, a reference is now taken to it. Where an argument's type is unknown, no reference can be taken, so a name bound to the result releases nothing, and a new tensor such a call makes is then never freed. A function that is a lambda whose body is an operation (`|v| v * 2.0`, `|v| -v`, `|v| v.clone()`, or a call of another such lambda) cannot hand an argument back, and is released as before.

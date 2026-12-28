@@ -139,8 +139,8 @@ impl Compiler<'_> {
 
     /// Whether `expr` is a call that may hand back an argument of unknown
     /// type, see [`crate::lent_results`].
-    fn may_hand_back_unknown(&self, expr: &nsl_ast::expr::Expr) -> bool {
-        match &expr.kind {
+    pub(crate) fn may_hand_back_unknown(&self, expr: &nsl_ast::expr::Expr) -> bool {
+        match &crate::tuple_ownership::unparen(expr).kind {
             ExprKind::Call { callee, .. } => self.lent_calls.lends(callee.id),
             ExprKind::Pipe { right, .. } => self.lent_calls.lends(match &right.kind {
                 ExprKind::Call { callee, .. } => callee.id,
@@ -793,7 +793,9 @@ impl Compiler<'_> {
                 // tensor. A value of unknown type gets no reference, so
                 // where it is the old one, that keeps its own.
                 if took_reference || !same_value {
-                    self.eltls_clear_old_slot(builder, state, *sym);
+                    let incoming = (!took_reference && self.may_hand_back_unknown(value))
+                        .then_some(final_val);
+                    self.eltls_clear_old_slot_unless(builder, state, *sym, incoming);
                 }
                 builder.def_var(var, final_val);
                 if matches!(op, AssignOp::Assign) {

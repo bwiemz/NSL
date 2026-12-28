@@ -455,12 +455,32 @@ fn show(a):
     for i in range(3):
         let y = through(a)
 
+# The name already holds what it is handed back: releasing the old value
+# first would release that.
+fn again(v):
+    let g = |u| u
+    let z = v * 1.0
+    z = g(z)
+    print_sum(z)
+    let w = v * 1.0
+    let w = g(w)
+    print_sum(w)
+    let each = v * 1.0
+    for i in range(3):
+        each = g(each)
+    print_sum(each)
+
+fn print_sum(t: Tensor):
+    let junk = full([4], 9.0)
+    print(sum(t).item())
+
 let x = full([4], 5.0) * 1.0
 show(x)
 let junk = full([4], 9.0)
 print(x)
+again(x)
 "#;
-    assert_main_prints(source, "identity", &["tensor([5.0, 5.0, 5.0, 5.0])"]);
+    assert_main_prints(source, "identity", &["tensor([5.0, 5.0, 5.0, 5.0])", "20", "20", "20"]);
 }
 
 /// A module that reads a field into a name holds what it read, whichever
