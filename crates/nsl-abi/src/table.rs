@@ -735,6 +735,11 @@ macro_rules! for_each_runtime_fn {
             [training] nsl_train_optim_params_free(i64, i64) -> () = tensor::nsl_train_optim_params_free;
             [training] nsl_train_param_slot(i64, i64) -> i64 = tensor::nsl_train_param_slot;
             [training] nsl_train_param_alias_guard(i64, i64) -> () = tensor::nsl_train_param_alias_guard;
+            // A field on the way to a parameter may be unset: the slot at
+            // (object, offset), or null for a null object; and the parameter
+            // at its place in the list, or a zero where there is none (ptr, name).
+            [training] nsl_field_or_null(i64, i64) -> i64 = tensor::nsl_field_or_null;
+            [training] nsl_train_param_or_placeholder(i64, i64) -> i64 = tensor::nsl_train_param_or_placeholder;
             // A train block whose model the program assigns a field of: what
             // was stored goes into the parameter the optimizer steps.
             // (param_list, field_addresses, names, count, layerwise_accum)
@@ -1433,7 +1438,8 @@ mod tests {
         // lists that hold their tensors, nsl_tape_begin, the two optimizer
         // parameter list rows and the `cast_like` and `half_to_f32` rows.
         // 657: the five rows that keep assigned parameters trained.
-        // 658: the row that keeps a field tensor lent without a reference.
-        assert_eq!(RUNTIME_ABI.len(), 658);
+        // 659: with the two rows for a train block over unset fields.
+        // 660: the row that keeps a field tensor lent without a reference.
+        assert_eq!(RUNTIME_ABI.len(), 660);
     }
 }

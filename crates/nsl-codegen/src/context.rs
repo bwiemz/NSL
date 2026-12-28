@@ -23,6 +23,8 @@ pub struct StructField {
     pub offset: usize,
     /// What the field holds, from its declared type.
     pub kind: FieldKind,
+    /// Whether the slot can be null: no initializer, `none`, or `Optional`.
+    pub may_be_unset: bool,
 }
 
 /// What a model (or struct) field holds, decided from its DECLARED type when
@@ -83,6 +85,10 @@ pub struct TensorCleanupState {
     /// statement (a `match` subject, while its arms run): a statement's end
     /// does not free them.
     pub temp_floor: usize,
+    /// What a `match` arm's name is bound to when the subject is one of the
+    /// temporaries above: the same tensor under a value of its own, so that
+    /// nothing takes the name for this statement's to give away.
+    pub match_aliases: std::collections::HashSet<ir::Value>,
     /// Non-loop batch dict variables that must be freed on explicit return.
     pub active_batch_vars: Vec<Variable>,
     /// True when inside a DataLoader for-loop with runtime scope tracking.
@@ -130,6 +136,7 @@ impl TensorCleanupState {
             row_loader_vars: std::collections::HashSet::new(),
             temp_scope_stack: Vec::new(),
             temp_floor: 0,
+            match_aliases: std::collections::HashSet::new(),
             active_batch_vars: Vec::new(),
             in_scoped_loop: false,
             expr_ownership: HashMap::new(),
@@ -241,6 +248,16 @@ pub enum SelfResolution {
 }
 
 
+/// How a name held what it had no reference to, where paths split; see
+/// [`crate::compiler::Compiler::begin_paths`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Lent {
+    /// It was a borrow.
+    pub(crate) borrowed: bool,
+    /// Its type was not a tensor's, so nothing released it.
+    pub(crate) untyped: bool,
+}
+
 /// Per-function compilation state (variables, loops).
 pub struct FuncState {
     pub variables: HashMap<Symbol, (Variable, cl_types::Type)>,
@@ -280,6 +297,12 @@ pub struct FuncState {
     /// What they hold may belong to what it came from, so `return |x| ...`
     /// does not release them.
     pub pattern_bound_symbols: HashSet<Symbol>,
+    /// Names that so far only a loop has bound. The program cannot read such
+    /// a name after its loop, so a later loop has no value to keep for it.
+    pub(crate) loop_only_names: HashSet<Symbol>,
+    /// For each statement being compiled whose parts may not all run, the
+    /// names that held no reference of their own where it began.
+    pub(crate) lent_paths: Vec<HashMap<Symbol, Lent>>,
     pub dataloader_symbols: HashSet<Symbol>,
     pub borrowed_batch_symbols: HashSet<Symbol>,
     pub loop_stack: Vec<LoopContext>,
@@ -381,6 +404,8 @@ impl FuncState {
             returns_tensor: false,
             tuples: Default::default(),
             pattern_bound_symbols: HashSet::new(),
+            loop_only_names: HashSet::new(),
+            lent_paths: Vec::new(),
             dataloader_symbols: HashSet::new(),
             borrowed_batch_symbols: HashSet::new(),
             loop_stack: Vec::new(),

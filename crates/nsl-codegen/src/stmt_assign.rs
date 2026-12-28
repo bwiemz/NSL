@@ -12,8 +12,10 @@
 //! control-flow lowerings went to `stmt_control.rs`; the statement dispatch
 //! (`stmt.rs::compile_stmt_dispatch`) still calls `compile_assign`.
 
+use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types as cl_types;
 use cranelift_codegen::ir::InstBuilder;
+use cranelift_codegen::ir::MemFlagsData;
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 
@@ -25,6 +27,7 @@ use nsl_semantic::types::Type;
 use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::error::CodegenError;
+use crate::tuple_ownership::unparen;
 use cranelift_codegen::ir::Value;
 impl Compiler<'_> {
     pub(crate) fn collect_pattern_bound_symbols(
@@ -818,7 +821,10 @@ impl Compiler<'_> {
                     } else {
                         state.dataloader_symbols.remove(sym);
                     }
-                    self.update_non_owning_binding(state, *sym, Some(value));
+                    // `q = (p)` borrows as `q = p` does, unless a reference
+                    // was taken above: that one is the name's to release.
+                    let source = if took_reference { value } else { unparen(value) };
+                    self.update_non_owning_binding(state, *sym, Some(source));
                 }
                 // Free intermediate tensor temporaries (keep final_val which is now owned by the variable)
                 self.free_tensor_temporaries(builder, state, Some(final_val));
@@ -848,6 +854,46 @@ impl Compiler<'_> {
                             op,
                             new_val,
                         )?;
+                    }
+                    // `blocks[i] = block` on a `[Block; N]` field: N inline
+                    // element pointers, as `compile_subscript` reads them. The
+                    // list path below took the array for a list header.
+                    SubscriptKind::Index(idx_expr)
+                        if matches!(obj_type.strip_borrow(), Type::FixedModelArray { .. }) =>
+                    {
+                        let Type::FixedModelArray { size, .. } = obj_type.strip_borrow() else {
+                            unreachable!("guarded above");
+                        };
+                        let size = *size;
+                        if op.binary().is_some() {
+                            return Err(CodegenError::new(
+                                "a model array element cannot be updated with an operator; assign a model to it",
+                            ));
+                        }
+                        if let ExprKind::IntLiteral(i) = &idx_expr.kind
+                            && !(0..size).contains(i)
+                        {
+                            return Err(CodegenError::new(format!(
+                                "index {i} is out of range for a model array of {size} element(s)"
+                            )));
+                        }
+                        let idx_val = self.compile_expr(builder, state, idx_expr)?;
+                        // An `int32` index, at the width of the address.
+                        let idx_val = self.coerce_arg(builder, idx_val, cl_types::I64);
+                        let zero = builder.ins().iconst(cl_types::I64, 0);
+                        let limit = builder.ins().iconst(cl_types::I64, size);
+                        let non_negative =
+                            builder.ins().icmp(IntCC::SignedGreaterThanOrEqual, idx_val, zero);
+                        let below_limit = builder.ins().icmp(IntCC::SignedLessThan, idx_val, limit);
+                        let in_range = builder.ins().band(non_negative, below_limit);
+                        let message = "nsl: model array index out of range";
+                        self.intern_string(message)?;
+                        let message_ptr = self.compile_string_literal(builder, message)?;
+                        self.compile_call_by_name(builder, "nsl_assert", &[in_range, message_ptr])?;
+                        let offset = builder.ins().imul_imm_s(idx_val, 8);
+                        let addr = builder.ins().iadd(obj_val, offset);
+                        builder.ins().store(MemFlagsData::trusted(), new_val, addr, 0);
+                        self.assign_container_store_tail(builder, state, new_val);
                     }
                     SubscriptKind::Index(idx_expr) => {
                         let idx_val = self.compile_expr(builder, state, idx_expr)?;
@@ -918,6 +964,18 @@ impl Compiler<'_> {
                 }
             }
             nsl_ast::expr::ExprKind::MemberAccess { object, member } => {
+                // The slot is the first of the array's element pointers, not a
+                // pointer to an array: a store here would replace element 0
+                // with the address of the other array.
+                if matches!(
+                    self.node_type(target.id).strip_borrow(),
+                    Type::FixedModelArray { .. }
+                ) {
+                    return Err(CodegenError::new(format!(
+                        "a whole model array cannot be assigned; assign its elements (`{}[i] = ...`)",
+                        self.resolve_sym(*member)
+                    )));
+                }
                 let obj_val = self.compile_expr(builder, state, object)?;
                 let member_name = self.resolve_sym(*member).to_string();
                 let obj_type = self.node_type(object.id).clone();

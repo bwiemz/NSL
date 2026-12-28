@@ -5219,6 +5219,37 @@ pub extern "C" fn nsl_train_optim_params_free(optim_list_ptr: i64, param_list_pt
     crate::list::nsl_list_free(optim_list_ptr);
 }
 
+/// The 8 bytes `offset` bytes into `object`, or null for a null object: one
+/// step of the way to a field through a sub-model that may be `none`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_field_or_null(object: i64, offset: i64) -> i64 {
+    if object == 0 {
+        return 0;
+    }
+    // Safety: the compiler passes a live object and an offset inside it.
+    unsafe { *((object + offset) as *const i64) }
+}
+
+/// The tensor a train block's parameter list takes for one field. A field that
+/// is `none`, or whose sub-model is, gets a zero of its own, so that the other
+/// parameters keep their places; nothing is learned through it.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_train_param_or_placeholder(param_ptr: i64, name: i64) -> i64 {
+    if param_ptr != 0 {
+        return param_ptr;
+    }
+    // Safety: a NUL-terminated string constant of the compiled program.
+    let name = unsafe { std::ffi::CStr::from_ptr(name as *const std::ffi::c_char) };
+    crate::nsl_log!(WARN, "nsl", "nsl: `{}` holds no tensor when training starts; it is not trained",
+        name.to_string_lossy()
+    );
+    let shape = crate::list::nsl_list_new();
+    crate::list::nsl_list_push(shape, 1);
+    let zero = nsl_tensor_zeros(shape);
+    crate::list::nsl_list_free(shape);
+    zero
+}
+
 /// The first `param_list` slot holding `tensor_ptr`, or -1. A step input that
 /// is a parameter (`let w0 = m.w` outside the step), or a `@freeze`-frozen
 /// field tied to a trainable one, has its gradient added into that slot; the

@@ -48,6 +48,8 @@ use crate::escape::method_key;
 use crate::expr::builtin_returns_owned_ref;
 use crate::tuple_ownership::unparen;
 
+mod loop_borrows;
+
 #[derive(Debug, Clone, Default)]
 struct Callee {
     /// 1 for a method, whose first parameter is the receiver.
@@ -74,9 +76,15 @@ pub struct StoredRefs {
     /// every argument.
     constructors: HashSet<String>,
     outlives: HashSet<NodeId>,
+    /// Elements that take a reference because a loop's names borrow them
+    /// beyond the loop. Apart from `outlives`: a mark does not show that a
+    /// reference is taken (a call to a function value takes none), so it must
+    /// not let a destructured name release what it holds.
+    lent_to_loops: HashSet<NodeId>,
     /// Field names a statement of the program assigns to.
     reassigned_fields: HashSet<String>,
     only_read: HashSet<NodeId>,
+    element_stored_fields: HashSet<String>,
     /// Whether the program has a `train` or `distill` block.
     trains: bool,
     /// Binding patterns whose name may release its tensor when bound again.
@@ -105,6 +113,12 @@ pub(crate) struct Types<'a> {
     /// Whether `object` in `object.method(..)` is a model, so that the call
     /// runs a method. A struct or dict may hold a function under that name.
     pub is_model: &'a dyn Fn(&Expr) -> bool,
+    /// Whether a `for` over this value binds what the value holds: not the
+    /// rows of a tensor, the keys of a dict or the numbers of a range.
+    pub lends_elements: &'a dyn Fn(&Expr) -> bool,
+    /// Whether a loop body may leave the value of one of the loop's names
+    /// somewhere, given which names are locals there.
+    pub keeps: &'a dyn Fn(&dyn Fn(Symbol) -> bool, Symbol, &Block) -> bool,
 }
 
 /// What [`StoredRefs::analyze`] reads.
@@ -138,10 +152,11 @@ impl StoredRefs {
         }
     }
 
-    /// Whether the container this element expression is in may outlive the
-    /// name the element is read from.
+    /// Whether the element expression is to take a reference where it is
+    /// stored: its container may outlive the name the element is read from,
+    /// or a loop's name borrows it beyond the loop.
     pub fn outlives(&self, element: NodeId) -> bool {
-        self.outlives.contains(&element)
+        self.outlives.contains(&element) || self.lent_to_loops.contains(&element)
     }
 
     /// Whether the program stores into a field named `field`, on any object.
@@ -153,6 +168,12 @@ impl StoredRefs {
     /// is written.
     pub fn only_read(&self, element: NodeId) -> bool {
         self.only_read.contains(&element)
+    }
+
+    /// Whether the program stores an element of a field named `field`. For a
+    /// model array that replaces a sub-model.
+    pub fn element_stored(&self, field: &str) -> bool {
+        self.element_stored_fields.contains(field)
     }
 
     /// Whether the program has a `train` or `distill` block anywhere.
@@ -226,13 +247,14 @@ impl StoredRefs {
             }
         }
         // Every store, also one in a `fn` declared inside another body.
-        let mut stores = FieldStores(Vec::new());
+        let mut stores = FieldStores::default();
         stmts.iter().for_each(|stmt| stores.visit_stmt(stmt));
         for def in local.values().chain(imported.values()) {
             stores.visit_block(&def.body);
         }
-        refs.reassigned_fields.extend(stores.0.iter().map(|&field| resolve(field)));
+        refs.reassigned_fields.extend(stores.fields.iter().map(|&field| resolve(field)));
         refs.reassigned_fields.extend(stored_elsewhere.iter().cloned());
+        refs.element_stored_fields.extend(stores.elements.iter().map(|&field| resolve(field)));
         let calls = Callees {
             local: &local,
             imported: &imported,
@@ -366,6 +388,7 @@ impl StoredRefs {
             if !changed {
                 refs.outlives = outlives;
                 for body in bodies.iter().filter(|body| body.local) {
+                    refs.lend_to_loops(&body.facts, resolve, &types);
                     let exposed = refs.exposed(&body.facts, resolve);
                     refs.bindings(&body.facts, &exposed, resolve, handle_returns, &types);
                 }
@@ -526,6 +549,12 @@ struct Facts {
     reassigned: HashMap<Symbol, Vec<(u32, u32)>>,
     /// The start and end of each loop.
     loops: Vec<(u32, u32)>,
+    /// The patterns that bind names to what a value holds.
+    binders: Vec<loop_borrows::Binder>,
+    /// Where each name is read, but for where it is only assigned.
+    reads: HashMap<Symbol, Vec<u32>>,
+    /// Where each `let` or `grad` block binds a name.
+    declared_at: HashMap<Symbol, Vec<u32>>,
     /// The last place each name is read.
     last_read: HashMap<Symbol, u32>,
     params: HashSet<Symbol>,
@@ -608,6 +637,7 @@ struct Collect<'r> {
 
 impl Collect<'_> {
     fn declare(&mut self, name: Symbol, stmt: &Stmt) {
+        self.facts.declared_at.entry(name).or_default().push(stmt.span.start.0);
         if !self.facts.declared.insert(name) {
             self.facts
                 .reassigned
@@ -1282,12 +1312,12 @@ pub fn stored_field_names(
     modules: &[&nsl_ast::Module],
     interner: &nsl_lexer::Interner,
 ) -> HashSet<String> {
-    let mut stores = FieldStores(Vec::new());
+    let mut stores = FieldStores::default();
     for module in modules {
         stores.visit_module(module);
     }
     stores
-        .0
+        .fields
         .iter()
         .filter_map(|field| interner.resolve(field.0))
         .map(str::to_string)
@@ -1295,14 +1325,25 @@ pub fn stored_field_names(
 }
 
 /// The fields assigned to.
-struct FieldStores(Vec<Symbol>);
+#[derive(Default)]
+struct FieldStores {
+    fields: Vec<Symbol>,
+    /// The fields an element of which is stored: `m.blocks[i] = block`.
+    elements: Vec<Symbol>,
+}
 
 impl Visitor for FieldStores {
     fn visit_stmt(&mut self, stmt: &Stmt) {
-        if let StmtKind::Assign { target, .. } = &stmt.kind
-            && let ExprKind::MemberAccess { member, .. } = target.kind
-        {
-            self.0.push(member);
+        if let StmtKind::Assign { target, .. } = &stmt.kind {
+            match &target.kind {
+                ExprKind::MemberAccess { member, .. } => self.fields.push(*member),
+                ExprKind::Subscript { object, .. } => {
+                    if let ExprKind::MemberAccess { member, .. } = object.kind {
+                        self.elements.push(member);
+                    }
+                }
+                _ => {}
+            }
         }
         // The walk does not go into these.
         if let StmtKind::ServeBlock(serve) = &stmt.kind {
@@ -1372,7 +1413,7 @@ impl Visitor for Collect<'_> {
                     self.declare_pattern(outputs, stmt);
                 }
             }
-            StmtKind::Assign { target, value, .. } => {
+            StmtKind::Assign { target, op, value } => {
                 if let ExprKind::Ident(name) = target.kind {
                     // An assigned tensor gets a reference, a name's or a
                     // field's too; what else may hand out a borrow is read
@@ -1400,11 +1441,21 @@ impl Visitor for Collect<'_> {
                         .push((stmt.span.start.0, stmt.span.end.0));
                 }
                 self.facts.stored.push(value.clone());
+                // `x = ...` does not read `x`.
+                if matches!(target.kind, ExprKind::Ident(_)) && op.binary().is_none() {
+                    self.visit_expr(value);
+                    return;
+                }
             }
             StmtKind::Return(Some(value)) => self.facts.returned.push(value.clone()),
-            StmtKind::For { pattern, .. } | StmtKind::WhileLet { pattern, .. } => {
+            StmtKind::For { pattern, iterable: source, body }
+            | StmtKind::WhileLet { pattern, expr: source, body } => {
                 self.borrow_pattern(pattern, stmt);
                 self.facts.loops.push((stmt.span.start.0, stmt.span.end.0));
+                let walked = matches!(stmt.kind, StmtKind::For { .. });
+                self.facts.binders.push(loop_borrows::Binder::of_loop(
+                    pattern, source, body, stmt, walked,
+                ));
             }
             // A training step and its callbacks run once a batch: a loop
             // like any other.
@@ -1415,8 +1466,12 @@ impl Visitor for Collect<'_> {
                 self.facts.trains = true;
                 self.facts.loops.push((stmt.span.start.0, stmt.span.end.0));
             }
-            StmtKind::Match { arms, .. } => {
-                arms.iter().for_each(|arm| self.borrow_pattern(&arm.pattern, stmt));
+            StmtKind::Match { subject, arms } => {
+                for arm in arms {
+                    self.borrow_pattern(&arm.pattern, stmt);
+                    let binder = loop_borrows::Binder::of_arm(&arm.pattern, subject);
+                    self.facts.binders.push(binder);
+                }
             }
             _ => {}
         }
@@ -1428,6 +1483,7 @@ impl Visitor for Collect<'_> {
             ExprKind::Ident(name) => {
                 let last = self.facts.last_read.entry(*name).or_insert(0);
                 *last = (*last).max(expr.span.start.0);
+                self.facts.reads.entry(*name).or_default().push(expr.span.start.0);
             }
             ExprKind::Lambda { params, body } => {
                 let mut names = NameSet(HashSet::new());

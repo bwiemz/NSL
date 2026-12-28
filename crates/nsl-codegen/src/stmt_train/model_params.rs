@@ -135,14 +135,25 @@ impl Compiler<'_> {
         self.check_wrga_decorators(&model_var_name, &model_type_name, &param_paths)?;
         let param_list = self.compile_call_by_name(builder, "nsl_list_new", &[])?;
         for path in &param_paths {
-            let param_ptr = self
-                .load_nested_field(builder, model_ptr, &layout, &model_type_name, path)
-                .ok_or_else(|| {
+            let plan = self.plan_nested_field(&layout, &model_type_name, path);
+            let mut param_ptr =
+                self.emit_field_walk(builder, model_ptr, &plan)?.ok_or_else(|| {
                     CodegenError::new(format!(
                         "could not resolve model parameter '{}' in train block",
                         path,
                     ))
                 })?;
+            // A `none` field, or a field of a `none` sub-model, holds no
+            // tensor to train. A zero keeps the others in their places.
+            if plan.may_be_unset {
+                let display = path.strip_prefix("$model.").unwrap_or(path);
+                let name = self.compile_string_literal(builder, display)?;
+                param_ptr = self.compile_call_by_name(
+                    builder,
+                    "nsl_train_param_or_placeholder",
+                    &[param_ptr, name],
+                )?;
+            }
             self.compile_call_by_name(builder, "nsl_list_push", &[param_list, param_ptr])?;
         }
         // End of the Weights bracket — restore the caller's surface.

@@ -2280,6 +2280,66 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - `self.w = self.w.contiguous()`, `.to()` with the field's own dtype and a function returning its argument no longer keep one replaced tensor per store.
   - A local list of field tensors now releases them, so the field's replaced tensors are freed.
   - Still kept until exit, once the field replaces it: a field tensor put into a dict or struct that is read, returned in a list (`return [self.w]`), or given in a list to a function that does more than read it.
+- `on_step(step, loss)` no longer frees the loss twice. This could abort with
+  `invalid tensor handle`, or read freed memory without a message, when the
+  callback reassigned or redeclared `loss`, or used it in or after an `if` or a
+  loop.
+
+- A train block no longer crashes on a model that has an unset tensor or
+  sub-model (`cache: Tensor = none`, `child: Child = none`, a field with no
+  initializer): it aborted on `invalid tensor handle 0x0` or segfaulted. The
+  other parameters train, and a warning names each field that holds no tensor
+  when training starts. Such a field is not trained. The elements of a model
+  array field with no initializer (`blocks: [Block; 2]`) now start as unset like
+  other fields; they held whatever the allocation did.
+
+- A `float` can be passed to an `f32` or `bf16` parameter. The build failed in
+  the Cranelift verifier (`arg 0 has type f64, expected f32`). `float()`,
+  `int()` and `bool()` of a `bf16` or `fp16` value, which failed the same way,
+  work too.
+
+- `m.blocks[i] = Block()` stores element `i` of a fixed model array; it
+  corrupted memory and aborted with `invalid tensor handle`. A literal index
+  out of range is a compile error and a computed one stops the program.
+  Assigning a whole model array (`m.blocks = other.blocks`), which corrupted
+  memory in the same way, and compound assignment to an element (`+=`) are
+  compile errors. An `int32`
+  index, for a read or a store, failed in the verifier and works.
+  Storing a new block in an element while the model is being trained stops the
+  program, as assigning a sub-model does.
+
+- The endpoint bodies of a disaggregated `serve` block (`prefill_workers` or
+  `decode_workers` above 1) run on the router. Every statement in them was
+  silently left out of the program. An error in such a body now fails the build,
+  and `generate()` there is refused: this path has no decode loop. There is no
+  request to read a prompt from yet, so a `str` parameter of an endpoint is the
+  empty string, with or without workers; it was null, and `len(prompt)` or
+  `prompt + "x"` crashed.
+
+- A `@flash_attention` method compiles when the attention call is not its
+  `return` expression: binding the result to a name, or any statement after the
+  call, made the build panic with `block is not filled`. A launch also no longer
+  leaks the list and tensors it builds for the softmax normalisers.
+
+<!-- Loop names over lists, and bindings on paths not taken (2026-12-28). -->
+- **A `for` loop's name no longer reads a freed tensor after the loop.** With `for b in [a * 2.0, a]:` followed by `a = ...`, reading `b` read freed memory (a wrong value, or `invalid tensor handle`); so did a list bound to a name, a zipped, enumerated or chained one, and one a function built around `a`. Where the loop's name is read after the loop, or the body may keep it without a reference of its own, and what the list holds may be released from then on, the list now takes its own reference. Assigning or returning a tensor takes one, and a function proven to keep nothing of its argument needs none. That reference is never given back, so such a list keeps those tensors each time it is made.
+- **A `let` or a row loop on a path that is not taken no longer makes a borrowed name an owner.** After `let m = l[0]`, a `for i in range(0):` or `if false:` holding `let m = ...` or a row loop over `m` let the next `m = ...` free the tensor `l[0]` still held.
+- **Binding a `match` subject of unknown type again inside its arm no longer frees what the arm's name holds.** In `match d:` / `case v:` / `d = x * 3.0`, where `d` has no declared type, `v` was then read from freed memory. Where the arm keeps `v`, or can still name it once `d` is bound again, the first such rebinding now releases nothing, so the old tensor is never freed.
+
+<!-- Loops that bind nothing (2026-12-28). -->
+- **A `for` or `while let` that binds nothing leaves an existing variable of the same name as it was.** It left a tensor name reading a null handle (`invalid tensor handle 0x0`), an int `0`, a string `(null)` and a list a crash. A tensor kept this way is never released, so a loop that rebinds such a name each turn around an empty loop over it now keeps one tensor per turn. An empty loop inside a branch not taken, or inside a loop that never runs, still leaves the name reading null.
+
+<!-- Comprehension names (2026-12-28). -->
+- **A comprehension variable no longer replaces an outer variable of the same name.** After `[sum(t).item() for t in m]`, an outer `t` read a freed row (`invalid tensor handle`), printed the last element, or, when the types differed, printed a pointer, panicked in the runtime or failed the Cranelift verifier. The name is now the comprehension's own, as in Python.
+
+<!-- Loops inside branches (2026-12-28). -->
+- **A `for` over a computed iterable compiles inside an `if`, a `match` arm or another loop.** `for t in [x * 2.0 + 1.0]:`, the rows of `x * 2.0 + 1.0`, `range(int(sum(x).item()))` and a model array of `make(x * 2.0).blocks` failed there with `Verifier errors` ("uses value from non-dominating inst"). What the iterable computes on the way is now freed when the loop ends.
+
+<!-- Match arm names (2026-12-28). -->
+- **A name bound by a `match` arm can be stored, looped over and kept when the subject was computed.** With `match x * 2.0:` / `case v:`, a model or struct field store, a `for` or a comprehension over `v` took the match's own reference for theirs, so the tensor was freed under them (`invalid tensor handle`). Where `x` has no declared type, `a = v`, `let b = v` and `l.append(v)` kept a freed tensor too; there an arm that may keep `v` (binds, stores or returns it, or passes it to a function whose parameter declares no tensor type) now never frees the computed tensor, which costs its memory once per execution of the arm. An arm that only reads `v`, or passes it where a tensor type is declared, frees it as before.
+
+<!-- Parenthesised reads (2026-12-28). -->
+- **`let q = (p)` no longer frees what `p` lent.** A parameter, a model field or a list element read in parentheses was taken for the new name's own tensor and freed with it, so the next read of the original aborted with `invalid tensor handle`. The same happened to `q = (p)` where `p` has no declared type.
 
 <!-- Unowned results, follow-up: pipes that released what they were not given. -->
 - Freeing the value of a pipe never releases a tensor that nothing handed over. Without this the pipe fix below stopped programs with "invalid tensor handle":
