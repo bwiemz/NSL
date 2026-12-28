@@ -557,7 +557,7 @@ impl Compiler<'_> {
     /// Compile all pending lambda bodies. Drains in a loop to handle nested lambdas.
     pub fn compile_pending_lambdas(&mut self) -> Result<(), CodegenError> {
         while !self.registry.pending_lambdas.is_empty() {
-            let lambdas: Vec<PendingLambda> = self.registry.pending_lambdas.drain(..).collect();
+            let lambdas: Vec<PendingLambda> = std::mem::take(&mut self.registry.pending_lambdas);
             for lambda in lambdas {
                 self.compile_lambda_body(&lambda)?;
             }

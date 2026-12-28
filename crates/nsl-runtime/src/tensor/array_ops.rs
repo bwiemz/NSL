@@ -695,8 +695,7 @@ fn scan_lanes<T: Copy + PartialOrd>(
         for (lane, at) in x.chunks_exact(n.max(1)).zip(&mut found) {
             let mut best = [worst; WIDE];
             let mut unordered = [false; WIDE];
-            let chunks = lane.chunks_exact(WIDE);
-            let rest = chunks.remainder();
+            let (chunks, rest) = lane.as_chunks::<WIDE>();
             for chunk in chunks {
                 for i in 0..WIDE {
                     let v = chunk[i];

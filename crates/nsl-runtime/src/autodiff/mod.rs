@@ -42,7 +42,7 @@ pub(crate) fn ones_from_shape(shape: &[i64], dtype: u16) -> i64 {
 /// two words wider than a `Vec`, which leaves the `TapeOp` enum the same size
 /// (the `Fp8MatMul`/`FlashAttention` variants set it); six would grow every
 /// node. Derefs to `&[i64]`, which is all the backward consumers take.
-pub type TapeShape = smallvec::SmallVec<[i64; 4]>;
+pub type TapeShape = smallvec::SmallVec<i64, 4>;
 
 /// Capture `t`'s shape for a tape node — a copy of `shape[..ndim]` into
 /// inline storage, no heap traffic for ≤ 4 dims.
@@ -1106,7 +1106,7 @@ pub(crate) fn release_tape_op_refs(ops: &[TapeOp]) {
         if crate::tensor::tensor_trace_on() {
             crate::nsl_log!(INFO, "tape-trace", "[tape-trace] release {}", tape_op_trace(op));
         }
-        for_each_saved_ref(op, |p| tensor_free(p));
+        for_each_saved_ref(op, tensor_free);
     }
 }
 

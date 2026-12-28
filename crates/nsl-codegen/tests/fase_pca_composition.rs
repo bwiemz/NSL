@@ -357,7 +357,7 @@ fn workspace_root() -> PathBuf {
 /// `nsl` lives in the sibling `nsl-cli` crate, so Cargo does NOT set
 /// `CARGO_BIN_EXE_nsl` for `nsl-codegen`'s integration tests. Instead
 /// we walk up from `current_exe()`:
-///   `target/<profile>/deps/<test-binary>` → `target/<profile>/nsl(.exe)`
+///   `target/<profile>/build/.../<test-binary>` → `target/<profile>/nsl(.exe)`
 ///
 /// This is markedly faster than `cargo run -p nsl-cli` (avoids the
 /// per-invocation freshness scan / lock contention). Mirrors the
@@ -365,10 +365,11 @@ fn workspace_root() -> PathBuf {
 /// `crates/nsl-codegen/tests/exported_symbols_are_dlsym_findable.rs`.
 fn nsl_bin() -> PathBuf {
     let mut dir = std::env::current_exe().expect("locate test executable");
-    dir.pop(); // drop the test-binary file name
-    if dir.ends_with("deps") {
-        dir.pop();
+    // `<profile>/build/<package>/<hash>/out/<test>`: up to `<profile>`.
+    while !dir.ends_with("build") {
+        assert!(dir.pop(), "test executable is not under a `build` directory");
     }
+    dir.pop();
     dir.join(format!("nsl{}", std::env::consts::EXE_SUFFIX))
 }
 

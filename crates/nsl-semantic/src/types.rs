@@ -322,10 +322,7 @@ pub fn is_assignable(source: &Type, target: &Type) -> bool {
     // Numeric widening: only within same family (int->int or float->float)
     let (src_family, src_rank) = dtype_rank(source);
     let (tgt_family, tgt_rank) = dtype_rank(target);
-    if src_family > 0 && tgt_family > 0 && src_family == tgt_family && src_rank <= tgt_rank {
-        return true;
-    }
-    false
+    src_family > 0 && tgt_family > 0 && src_family == tgt_family && src_rank <= tgt_rank
 }
 
 /// What a device does with a tensor of a given dtype: the (device, dtype)

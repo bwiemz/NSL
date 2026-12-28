@@ -1607,54 +1607,48 @@ fn convert_weight_to_f32(
 ) -> Result<Vec<f32>, String> {
     match dtype {
         safetensors::Dtype::F32 => Ok(data
-            .chunks_exact(std::mem::size_of::<f32>())
+            .as_chunks::<4>()
+            .0
+            .iter()
             .take(len)
-            .map(|chunk| {
-                let bytes: [u8; 4] = chunk.try_into().expect("f32 chunks are 4 bytes");
-                f32::from_le_bytes(bytes)
-            })
+            .map(|&bytes| f32::from_le_bytes(bytes))
             .collect()),
         safetensors::Dtype::F64 => Ok(data
-            .chunks_exact(std::mem::size_of::<f64>())
+            .as_chunks::<8>()
+            .0
+            .iter()
             .take(len)
-            .map(|chunk| {
-                let bytes: [u8; 8] = chunk.try_into().expect("f64 chunks are 8 bytes");
-                f64::from_le_bytes(bytes) as f32
-            })
+            .map(|&bytes| f64::from_le_bytes(bytes) as f32)
             .collect()),
         safetensors::Dtype::F16 => Ok(data
-            .chunks_exact(std::mem::size_of::<u16>())
+            .as_chunks::<2>()
+            .0
+            .iter()
             .take(len)
-            .map(|chunk| {
-                let bytes: [u8; 2] = chunk.try_into().expect("f16 chunks are 2 bytes");
-                half::f16::from_bits(u16::from_le_bytes(bytes)).to_f32()
-            })
+            .map(|&bytes| half::f16::from_bits(u16::from_le_bytes(bytes)).to_f32())
             .collect()),
         safetensors::Dtype::BF16 => Ok(data
-            .chunks_exact(std::mem::size_of::<u16>())
+            .as_chunks::<2>()
+            .0
+            .iter()
             .take(len)
-            .map(|chunk| {
-                let bytes: [u8; 2] = chunk.try_into().expect("bf16 chunks are 2 bytes");
-                half::bf16::from_bits(u16::from_le_bytes(bytes)).to_f32()
-            })
+            .map(|&bytes| half::bf16::from_bits(u16::from_le_bytes(bytes)).to_f32())
             .collect()),
         // Integer weights convert to f32 (same semantics as the NSL builtin
         // safetensors loader — keeps the two loaders' supported sets in sync).
         safetensors::Dtype::I32 => Ok(data
-            .chunks_exact(std::mem::size_of::<i32>())
+            .as_chunks::<4>()
+            .0
+            .iter()
             .take(len)
-            .map(|chunk| {
-                let bytes: [u8; 4] = chunk.try_into().expect("i32 chunks are 4 bytes");
-                i32::from_le_bytes(bytes) as f32
-            })
+            .map(|&bytes| i32::from_le_bytes(bytes) as f32)
             .collect()),
         safetensors::Dtype::I64 => Ok(data
-            .chunks_exact(std::mem::size_of::<i64>())
+            .as_chunks::<8>()
+            .0
+            .iter()
             .take(len)
-            .map(|chunk| {
-                let bytes: [u8; 8] = chunk.try_into().expect("i64 chunks are 8 bytes");
-                i64::from_le_bytes(bytes) as f32
-            })
+            .map(|&bytes| i64::from_le_bytes(bytes) as f32)
             .collect()),
         other => Err(format!(
             "unsupported dtype {other:?}; supported dtypes: F32, F64, F16, BF16, I32, I64"

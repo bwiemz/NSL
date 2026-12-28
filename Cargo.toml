@@ -24,7 +24,6 @@ publish = false
 license = "Apache-2.0"
 authors = ["Brandon Wiemer"]
 repository = "https://github.com/bwiemz/NSL"
-homepage = "https://github.com/bwiemz/NSL"
 
 [workspace.dependencies]
 nsl-errors = { path = "crates/nsl-errors" }
@@ -49,10 +48,7 @@ cranelift-frontend = "0.135"
 cranelift-module = "0.135"
 cranelift-object = "0.135"
 cranelift-native = "0.135"
-rand = "0.10"
-rand_chacha = "0.10"
 toml = "1.1"
-bytemuck = { version = "1", features = ["derive"] }
 # Structured logging front door (roadmap C3): the runtime's prints go
 # through `tracing` events so a host can subscribe, while nsl-runtime's own
 # subscriber keeps stderr byte-identical. `std` only — no `attributes`

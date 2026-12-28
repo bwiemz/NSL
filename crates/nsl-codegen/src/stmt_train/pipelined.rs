@@ -271,7 +271,7 @@ impl Compiler<'_> {
         let model_var_name = self.resolve_sym(model_sym).to_string();
         let model_type_name = {
             let mut found_name = None;
-            for (_node_id, ty) in self.type_map.iter() {
+            for ty in self.type_map.values() {
                 match ty {
                     nsl_semantic::types::Type::Model { name, .. } => {
                         let n = self.resolve_sym(*name).to_string();
