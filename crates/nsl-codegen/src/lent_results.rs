@@ -22,7 +22,7 @@ use cranelift_frontend::FunctionBuilder;
 
 use nsl_ast::decl::Param;
 use nsl_ast::expr::{Arg, Expr, ExprKind};
-use nsl_ast::operator::AssignOp;
+use nsl_ast::operator::{AssignOp, BinOp};
 use nsl_ast::pattern::PatternKind;
 use nsl_ast::stmt::{Stmt, StmtKind};
 use nsl_ast::visitor::{walk_expr, walk_stmt, Visitor};
@@ -116,24 +116,61 @@ impl LentCalls {
 
 /// Every name a module binds as a variable.
 #[derive(Default)]
-struct Variables(HashSet<Symbol>);
+struct Variables {
+    names: HashSet<Symbol>,
+    /// `let name = value` and `name = value`.
+    values: HashMap<Symbol, Vec<Expr>>,
+    /// Names bound some other way too, to a value nothing here shows.
+    opaque: HashSet<Symbol>,
+}
+
+impl Variables {
+    fn pattern(&mut self, pattern: &nsl_ast::pattern::Pattern) {
+        pattern_names(pattern, &mut self.names);
+        pattern_names(pattern, &mut self.opaque);
+    }
+
+    fn params(&mut self, params: impl Iterator<Item = Symbol>) {
+        for name in params {
+            self.names.insert(name);
+            self.opaque.insert(name);
+        }
+    }
+}
 
 impl Visitor for Variables {
     fn visit_stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
-            StmtKind::VarDecl { pattern, .. }
-            | StmtKind::For { pattern, .. }
-            | StmtKind::WhileLet { pattern, .. } => pattern_names(pattern, &mut self.0),
-            StmtKind::Match { arms, .. } => {
-                for arm in arms {
-                    pattern_names(&arm.pattern, &mut self.0);
+            StmtKind::VarDecl { pattern, value, .. } => match (&pattern.kind, value) {
+                (PatternKind::Ident(name), Some(value)) => {
+                    self.names.insert(*name);
+                    self.values.entry(*name).or_default().push(value.clone());
+                }
+                _ => self.pattern(pattern),
+            },
+            StmtKind::Assign { target, op: AssignOp::Assign, value } => {
+                if let ExprKind::Ident(name) = target.kind {
+                    self.values.entry(name).or_default().push(value.clone());
                 }
             }
-            StmtKind::FnDef(def) => self.0.extend(def.params.iter().map(|p| p.name)),
+            StmtKind::For { pattern, .. } | StmtKind::WhileLet { pattern, .. } => {
+                self.pattern(pattern);
+            }
+            StmtKind::Match { arms, .. } => {
+                for arm in arms {
+                    self.pattern(&arm.pattern);
+                }
+            }
+            StmtKind::GradBlock(grad) => {
+                if let Some(outputs) = &grad.outputs {
+                    pattern_names(outputs, &mut self.opaque);
+                }
+            }
+            StmtKind::FnDef(def) => self.params(def.params.iter().map(|p| p.name)),
             StmtKind::ModelDef(model) => {
                 for member in &model.members {
                     if let nsl_ast::decl::ModelMember::Method(def, _) = member {
-                        self.0.extend(def.params.iter().map(|p| p.name));
+                        self.params(def.params.iter().map(|p| p.name));
                     }
                 }
             }
@@ -144,10 +181,10 @@ impl Visitor for Variables {
 
     fn visit_expr(&mut self, expr: &Expr) {
         match &expr.kind {
-            ExprKind::Lambda { params, .. } => self.0.extend(params.iter().map(|p| p.name)),
+            ExprKind::Lambda { params, .. } => self.params(params.iter().map(|p| p.name)),
             ExprKind::ListComp { generators, .. } => {
                 for generator in generators {
-                    pattern_names(&generator.pattern, &mut self.0);
+                    self.pattern(&generator.pattern);
                 }
             }
             _ => {}
@@ -158,7 +195,7 @@ impl Visitor for Variables {
 
 struct Calls<'c, 'a> {
     compiler: &'c Compiler<'a>,
-    variables: HashSet<Symbol>,
+    variables: Variables,
     found: LentCalls,
 }
 
@@ -209,7 +246,7 @@ impl Calls<'_, '_> {
         let callee = unparen(callee);
         match &callee.kind {
             ExprKind::Ident(name) => {
-                self.variables.contains(name)
+                self.variables.names.contains(name)
                     && !matches!(self.compiler.node_type(callee.id), Type::Model { .. })
             }
             ExprKind::MemberAccess { object, .. } => matches!(
@@ -229,7 +266,7 @@ impl Calls<'_, '_> {
         let value = unparen(value);
         self.compiler.node_type(value.id).is_indeterminate()
             && match &value.kind {
-                ExprKind::Ident(name) => self.variables.contains(name),
+                ExprKind::Ident(name) => self.variables.names.contains(name),
                 ExprKind::IfExpr { then_expr, else_expr, .. } => {
                     self.held_of_unknown_type(then_expr) || self.held_of_unknown_type(else_expr)
                 }
@@ -237,9 +274,71 @@ impl Calls<'_, '_> {
             }
     }
 
+    /// Whether every function `callee` can be makes what it returns, so that
+    /// none hands an argument back: each is a lambda written in the module
+    /// whose body is an operation. A name bound to the result of any other
+    /// call releases nothing, so this keeps `|v| v * 2.0` from leaking.
+    fn makes_its_result(&self, callee: &Expr, seen: &mut Vec<Symbol>) -> bool {
+        match &unparen(callee).kind {
+            ExprKind::Lambda { body, .. } => self.is_made(body, seen),
+            ExprKind::IfExpr { then_expr, else_expr, .. } => {
+                self.makes_its_result(then_expr, seen) && self.makes_its_result(else_expr, seen)
+            }
+            ExprKind::Ident(name) => {
+                if self.variables.opaque.contains(name) || seen.contains(name) {
+                    return false;
+                }
+                let Some(values) = self.variables.values.get(name) else {
+                    return false;
+                };
+                seen.push(*name);
+                let all = values.iter().all(|value| self.makes_its_result(value, seen));
+                seen.pop();
+                all
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `value` is computed where it is written: never a tensor that
+    /// was passed in or that something holds.
+    fn is_made(&self, value: &Expr, seen: &mut Vec<Symbol>) -> bool {
+        match &unparen(value).kind {
+            ExprKind::IntLiteral(_)
+            | ExprKind::FloatLiteral(_)
+            | ExprKind::BoolLiteral(_)
+            | ExprKind::StringLiteral(_)
+            | ExprKind::NoneLiteral
+            | ExprKind::UnaryOp { .. } => true,
+            // `and` and `or` yield an operand.
+            ExprKind::BinaryOp { op, .. } => !matches!(op, BinOp::And | BinOp::Or),
+            ExprKind::IfExpr { then_expr, else_expr, .. } => {
+                self.is_made(then_expr, seen) && self.is_made(else_expr, seen)
+            }
+            ExprKind::Call { callee, .. } => match &callee.kind {
+                ExprKind::MemberAccess { object, member }
+                    if !matches!(
+                        self.compiler.node_type(object.id).strip_borrow(),
+                        Type::Struct { .. } | Type::Model { .. }
+                    ) =>
+                {
+                    crate::expr::tensor_method_returns_owned_ref(self.compiler.resolve_sym(*member))
+                        == Some(true)
+                }
+                _ => self.makes_its_result(callee, seen),
+            },
+            ExprKind::Pipe { right, .. } => match &right.kind {
+                ExprKind::Call { callee, .. } => self.makes_its_result(callee, seen),
+                _ => self.makes_its_result(right, seen),
+            },
+            _ => false,
+        }
+    }
+
     fn call(&mut self, expr: &Expr, callee: &Expr, args: &[&Expr]) {
         if self.compiler.node_type(expr.id).is_indeterminate()
             && self.through_value(callee)
+            && !self.makes_its_result(callee, &mut Vec::new())
             && args.iter().any(|arg| self.held_of_unknown_type(arg))
         {
             self.found.lending.insert(callee.id);
@@ -322,7 +421,7 @@ impl Compiler<'_> {
         }
         let mut calls = Calls {
             compiler: self,
-            variables: variables.0,
+            variables,
             found: LentCalls::default(),
         };
         for stmt in stmts {

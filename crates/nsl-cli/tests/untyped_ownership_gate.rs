@@ -408,6 +408,61 @@ print("done")
     );
 }
 
+/// An argument of unknown type cannot be given a reference, so a name bound to
+/// a call that may hand it back releases nothing. A lambda whose body is an
+/// operation cannot: what it returns is still released, 1 MB a call.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_a_computing_lambda_makes_is_not_kept() {
+    runs_in_150_mb(
+        r#"
+fn run(x):
+    let scale = |v| v * 2.0
+    let negate = |v| -v
+    let copy = |v| v.clone()
+    let either = |v| v * 2.0 if false else v * 3.0
+    let through = |v| scale(v)
+    let alias = scale
+    for i in range(200):
+        let a = scale(x)
+        let b = scale(a)
+        let c = negate(b)
+        let d = copy(c)
+        let e = either(d)
+        let f = through(e)
+        let g = alias(f)
+        let h = f |> scale
+
+run(ones([262144]))
+print("done")
+"#,
+        "computing_lambda",
+    );
+}
+
+/// One lambda of those a name can be may hand its argument back: the name
+/// bound to the result must not release it.
+#[test]
+fn a_name_that_may_be_an_identity_lambda_borrows() {
+    let source = r#"
+fn show(a):
+    let g = |v| v * 2.0
+    g = |v| v
+    for i in range(3):
+        let z = g(a)
+    let pick = |v| v if true else v * 2.0
+    let through = |v| pick(v)
+    for i in range(3):
+        let y = through(a)
+
+let x = full([4], 5.0) * 1.0
+show(x)
+let junk = full([4], 9.0)
+print(x)
+"#;
+    assert_main_prints(source, "identity", &["tensor([5.0, 5.0, 5.0, 5.0])"]);
+}
+
 /// A module that reads a field into a name holds what it read, whichever
 /// module stores into the field.
 #[test]
