@@ -2295,7 +2295,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - The endpoint bodies of a disaggregated `serve` block (`prefill_workers` or
   `decode_workers` above 1) run on the router. Every statement in them was
   silently left out of the program. An error in such a body now fails the build,
-  and `generate()` there is refused: this path has no decode loop.
+  and `generate()` there is refused: this path has no decode loop. There is no
+  request to read a prompt from yet, so a `str` parameter of an endpoint is the
+  empty string, with or without workers; it was null, and `len(prompt)` or
+  `prompt + "x"` crashed.
 
 - A `@flash_attention` method compiles when the attention call is not its
   `return` expression: binding the result to a name, or any statement after the

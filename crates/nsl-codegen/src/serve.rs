@@ -497,7 +497,7 @@ impl Compiler<'_> {
             // CFIE Cycle 11: the FIRST param (the prompt) is initialised to
             // the baked prompt-token host i64 array pointer.
             for endpoint in &serve.endpoints {
-                bind_endpoint_params(builder, state, endpoint, cfie_prompt_ptr);
+                self.bind_endpoint_params(builder, state, endpoint, cfie_prompt_ptr)?;
                 // Endpoint bodies are checker-scoped; scope their
                 // fn-value bindings (review MEDIUM on 682641ca, same
                 // class as the grad-body gap).
@@ -1389,7 +1389,7 @@ impl Compiler<'_> {
         let dataloader_vars = state.cleanup.dataloader_vars.clone();
         state.flags.conditional_depth += 1;
         for endpoint in &serve.endpoints {
-            bind_endpoint_params(builder, state, endpoint, None);
+            self.bind_endpoint_params(builder, state, endpoint, None)?;
             // Same scoping as the monolithic serve path above.
             state.push_fn_binding_scope();
             for stmt in &endpoint.body.stmts {
@@ -1460,28 +1460,36 @@ impl Compiler<'_> {
 
         Ok(())
     }
-}
 
-/// Bind an endpoint's params as locals of the function the serve block is in,
-/// so the body can reference them (mirrors func.rs::compile_fn_def_named).
-/// A one-shot serve binary has no caller: the first param gets `first` where
-/// there is one, and every other a defined 0 (DEFERRED: live per-request param
-/// sourcing needs the request loop this v1 does not build).
-fn bind_endpoint_params(
-    builder: &mut FunctionBuilder,
-    state: &mut FuncState,
-    endpoint: &nsl_ast::block::EndpointDef,
-    first: Option<cranelift_codegen::ir::Value>,
-) {
-    for (i, param) in endpoint.params.iter().enumerate() {
-        let init_val = match first {
-            Some(prompt) if i == 0 => prompt,
-            _ => builder.ins().iconst(cl_types::I64, 0),
-        };
-        let var = builder.declare_var(cl_types::I64);
-        builder.def_var(var, init_val);
-        state.variables.insert(param.name, (var, cl_types::I64));
-        state.param_symbols.insert(param.name);
+    /// Bind an endpoint's params as locals of the function the serve block is
+    /// in, so the body can reference them (mirrors func.rs::compile_fn_def_named).
+    /// A one-shot serve binary has no caller: the first param gets `first` where
+    /// there is one, a `str` the empty string, and every other param a 0
+    /// (DEFERRED: live per-request param sourcing needs the request loop this v1
+    /// does not build). A null string crashed `len(prompt)` and the like.
+    fn bind_endpoint_params(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        endpoint: &nsl_ast::block::EndpointDef,
+        first: Option<cranelift_codegen::ir::Value>,
+    ) -> Result<(), CodegenError> {
+        for (i, param) in endpoint.params.iter().enumerate() {
+            let is_str = param.type_ann.as_ref().is_some_and(|ann| {
+                matches!(ann.kind, nsl_ast::types::TypeExprKind::Named(sym)
+                    if self.resolve_sym(sym) == "str")
+            });
+            let init_val = match first {
+                Some(prompt) if i == 0 => prompt,
+                _ if is_str => self.compile_string_literal(builder, "")?,
+                _ => builder.ins().iconst(cl_types::I64, 0),
+            };
+            let var = builder.declare_var(cl_types::I64);
+            builder.def_var(var, init_val);
+            state.variables.insert(param.name, (var, cl_types::I64));
+            state.param_symbols.insert(param.name);
+        }
+        Ok(())
     }
 }
 
