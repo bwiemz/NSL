@@ -2271,6 +2271,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- `m.blocks[i] = Block()` stores element `i` of a fixed model array; it
+  corrupted memory and aborted with `invalid tensor handle`. A literal index
+  out of range is a compile error and a computed one stops the program.
+  Assigning a whole model array (`m.blocks = other.blocks`), which corrupted
+  memory in the same way, and compound assignment to an element (`+=`) are
+  compile errors.
+
 - The endpoint bodies of a disaggregated `serve` block (`prefill_workers` or
   `decode_workers` above 1) run on the router. Every statement in them was
   silently left out of the program. An error in such a body now fails the build,
