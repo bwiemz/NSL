@@ -76,3 +76,45 @@ print(g(v=2.5))
         "stderr:\n{stderr}"
     );
 }
+
+/// Now that such a function can be called, its parameter converts like any
+/// other number: `float`, `int` and `bool` of a `bf16` or `fp16` value failed
+/// the verifier too.
+#[test]
+fn a_narrow_float_parameter_converts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prog.nsl");
+    std::fs::write(
+        &path,
+        r#"fn a(v: bf16):
+    print(float(v))
+    print(int(v))
+    print(bool(v))
+
+fn b(v: fp16):
+    print(float(v))
+    print(int(v))
+    print(bool(v))
+
+a(2.5)
+b(0.0)
+"#,
+    )
+    .unwrap();
+    let out = Command::cargo_bin("nsl")
+        .unwrap()
+        .env("NSL_STDLIB_PATH", workspace_root().join("stdlib"))
+        .current_dir(dir.path())
+        .arg("run")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "run failed:\n{stderr}");
+    let printed = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        printed.split_whitespace().collect::<Vec<_>>(),
+        ["2.5", "2", "true", "0", "0", "false"],
+        "stderr:\n{stderr}"
+    );
+}

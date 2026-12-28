@@ -664,7 +664,8 @@ impl Compiler<'_> {
                 Type::Int16 => Ok(builder.ins().sextend(cl_types::I64, val)),
                 Type::Int8 => Ok(builder.ins().sextend(cl_types::I64, val)),
                 Type::Float | Type::F64 => Ok(builder.ins().fcvt_to_sint_sat(cl_types::I64, val)),
-                Type::F32 => {
+                // The narrow float types are all held as f32.
+                Type::F32 | Type::Fp16 | Type::Bf16 | Type::Fp8E4m3 | Type::Fp8E5m2 => {
                     let promoted = builder.ins().fpromote(cl_types::F64, val);
                     Ok(builder.ins().fcvt_to_sint_sat(cl_types::I64, promoted))
                 }
@@ -679,7 +680,9 @@ impl Compiler<'_> {
             },
             "float" => match &src_type {
                 Type::Float | Type::F64 => Ok(val),
-                Type::F32 => Ok(builder.ins().fpromote(cl_types::F64, val)),
+                Type::F32 | Type::Fp16 | Type::Bf16 | Type::Fp8E4m3 | Type::Fp8E5m2 => {
+                    Ok(builder.ins().fpromote(cl_types::F64, val))
+                }
                 Type::Int | Type::Int64 => Ok(builder.ins().fcvt_from_sint(cl_types::F64, val)),
                 Type::Int32 | Type::Int16 | Type::Int8 => {
                     let widened = builder.ins().sextend(cl_types::I64, val);
@@ -707,7 +710,7 @@ impl Compiler<'_> {
                     let zero = builder.ins().f64const(0.0);
                     Ok(builder.ins().fcmp(FloatCC::NotEqual, val, zero))
                 }
-                Type::F32 => {
+                Type::F32 | Type::Fp16 | Type::Bf16 | Type::Fp8E4m3 | Type::Fp8E5m2 => {
                     let zero = builder.ins().f32const(0.0);
                     Ok(builder.ins().fcmp(FloatCC::NotEqual, val, zero))
                 }

@@ -2285,7 +2285,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   other fields; they held whatever the allocation did.
 
 - A `float` can be passed to an `f32` or `bf16` parameter. The build failed in
-  the Cranelift verifier (`arg 0 has type f64, expected f32`).
+  the Cranelift verifier (`arg 0 has type f64, expected f32`). `float()`,
+  `int()` and `bool()` of a `bf16` or `fp16` value, which failed the same way,
+  work too.
 
 - `m.blocks[i] = Block()` stores element `i` of a fixed model array; it
   corrupted memory and aborted with `invalid tensor handle`. A literal index
