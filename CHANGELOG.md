@@ -2277,7 +2277,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **Binding a `match` subject of unknown type again inside its arm no longer frees what the arm's name holds.** In `match d:` / `case v:` / `d = x * 3.0`, where `d` has no declared type, `v` was then read from freed memory. Where the arm keeps `v`, or can still name it once `d` is bound again, the first such rebinding now releases nothing, so the old tensor is never freed.
 
 <!-- Loops that bind nothing (2026-12-28). -->
-- **A `for` or `while let` that binds nothing leaves an existing variable of the same name as it was.** It left a tensor name reading a null handle (`invalid tensor handle 0x0`), an int `0`, a string `(null)` and a list a crash. A tensor kept this way is never released, so a loop that rebinds such a name each turn around an empty loop over it now keeps one tensor per turn.
+- **A `for` or `while let` that binds nothing leaves an existing variable of the same name as it was.** It left a tensor name reading a null handle (`invalid tensor handle 0x0`), an int `0`, a string `(null)` and a list a crash. A tensor kept this way is never released, so a loop that rebinds such a name each turn around an empty loop over it now keeps one tensor per turn. An empty loop inside a branch not taken, or inside a loop that never runs, still leaves the name reading null.
 
 <!-- Comprehension names (2026-12-28). -->
 - **A comprehension variable no longer replaces an outer variable of the same name.** After `[sum(t).item() for t in m]`, an outer `t` read a freed row (`invalid tensor handle`), printed the last element, or, when the types differed, printed a pointer, panicked in the runtime or failed the Cranelift verifier. The name is now the comprehension's own, as in Python.
