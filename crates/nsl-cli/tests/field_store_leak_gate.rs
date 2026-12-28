@@ -949,3 +949,32 @@ main()
 "#,
     );
 }
+
+/// A variable or parameter in one body says nothing about what a call of the
+/// same name runs in another.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_name_bound_elsewhere_does_not_hide_a_reading_function() {
+    runs_in_150_mb(
+        r#"model M:
+    w: Tensor = ones([512, 512])
+
+fn total(ps: List<Tensor>) -> float:
+    return ps[0].sum().item()
+
+fn other(total: float) -> float:
+    let x = total
+    return x
+
+fn main():
+    let m = M()
+    let s = 0.0
+    for i in range(300):
+        s = s + other(total([m.w]))
+        m.w = m.w * 0.999
+    print("done")
+
+main()
+"#,
+    );
+}

@@ -752,7 +752,7 @@ fn only_read<'a>(
     stmts.iter().for_each(|stmt| names.visit_stmt(stmt));
     local.values().for_each(|def| names.function(def));
     let mut literals = ReadLiterals {
-        callees: Callees { bound: names.bound, ..callees },
+        callees,
         read: names.read,
         constructors,
         elements: HashSet::new(),
@@ -760,8 +760,17 @@ fn only_read<'a>(
     };
     // A top-level function sees none of the top level's names.
     let top = stmts.iter().filter(|stmt| !declares(stmt)).collect::<Vec<_>>();
-    let bodies = local.values().map(|def| def.body.stmts.iter().collect::<Vec<_>>());
-    for body in std::iter::once(top).chain(bodies) {
+    let bodies = local
+        .values()
+        .map(|def| (Some(*def), def.body.stmts.iter().collect::<Vec<_>>()));
+    for (def, body) in std::iter::once((None, top)).chain(bodies) {
+        // A name means a variable only in the body that binds it.
+        let mut own = BoundAndRead::default();
+        match def {
+            Some(def) => own.function(def),
+            None => body.iter().for_each(|stmt| own.visit_stmt(stmt)),
+        }
+        literals.callees.bound = own.bound;
         let mut containers = NameContainers::default();
         body.iter().for_each(|stmt| containers.visit_stmt(stmt));
         let again = containers.bindings.iter().filter(|(_, n)| **n > 1);
@@ -836,8 +845,9 @@ impl Visitor for BoundAndRead {
 struct Callees<'a> {
     local: &'a HashMap<String, &'a FnDef>,
     imported: &'a HashMap<String, &'a FnDef>,
-    /// The names that are variables or nested functions somewhere, which a
-    /// call may mean instead of the function of that name.
+    /// The names that are variables or nested functions in the body being
+    /// walked, which a call there may mean instead of the function of that
+    /// name.
     bound: HashSet<Symbol>,
     resolve: &'a dyn Fn(Symbol) -> String,
     is_model: &'a dyn Fn(&Expr) -> bool,
@@ -896,10 +906,9 @@ impl<'a> Callees<'a> {
         if !seen.insert((name.to_string(), param)) {
             return true;
         }
-        // The body's own parameters and names are not this module's functions.
+        // Its own parameters and names are not the functions of those names.
         let mut names = BoundAndRead::default();
         names.function(def);
-        names.bound.extend(&self.bound);
         let inside = Callees { bound: names.bound, ..*self };
         let mut uses = ElementUses {
             name: param,
