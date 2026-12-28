@@ -749,17 +749,19 @@ fn only_read(
         read: names.read,
         constructors,
         elements: HashSet::new(),
+        rebound: HashSet::new(),
     };
-    stmts.iter().for_each(|stmt| literals.visit_stmt(stmt));
-    for def in local.values() {
-        literals.visit_block(&def.body);
-    }
-    let bodies = local.values().map(|def| def.body.stmts.as_slice());
-    for body in std::iter::once(stmts).chain(bodies) {
-        let mut containers = NameContainers(Vec::new());
+    // A top-level function sees none of the top level's names.
+    let top = stmts.iter().filter(|stmt| !declares(stmt)).collect::<Vec<_>>();
+    let bodies = local.values().map(|def| def.body.stmts.iter().collect::<Vec<_>>());
+    for body in std::iter::once(top).chain(bodies) {
+        let mut containers = NameContainers::default();
         body.iter().for_each(|stmt| containers.visit_stmt(stmt));
-        for (name, value) in &containers.0 {
-            if literals.callees.only_reads_let(*name, value.id, body) {
+        let again = containers.bindings.iter().filter(|(_, n)| **n > 1);
+        literals.rebound = again.map(|(name, _)| *name).collect();
+        body.iter().for_each(|stmt| literals.visit_stmt(stmt));
+        for (name, value) in &containers.found {
+            if literals.callees.only_reads_let(*name, value.id, &body) {
                 literals.unread(value);
             }
         }
@@ -872,7 +874,7 @@ impl<'a> Callees<'a> {
 
     /// Whether all `body` does with the container that `let name = value`
     /// binds in it is to read what it holds.
-    fn only_reads_let(&self, name: Symbol, value: NodeId, body: &[Stmt]) -> bool {
+    fn only_reads_let(&self, name: Symbol, value: NodeId, body: &[&Stmt]) -> bool {
         let mut uses = ElementUses {
             name,
             callees: self,
@@ -891,26 +893,60 @@ impl<'a> Callees<'a> {
     }
 }
 
-/// Each `let name = value` whose value is a container that names a variable.
-struct NameContainers(Vec<(Symbol, Expr)>);
+/// The names among the elements of a list or dict literal, or the arguments
+/// of a constructor.
+fn named_items(value: &Expr) -> Vec<Symbol> {
+    let name = |item: &Expr| match unparen(item).kind {
+        ExprKind::Ident(name) => Some(name),
+        _ => None,
+    };
+    match &unparen(value).kind {
+        ExprKind::ListLiteral(items) => items.iter().filter_map(name).collect(),
+        ExprKind::DictLiteral(pairs) => pairs.iter().filter_map(|(_, value)| name(value)).collect(),
+        ExprKind::Call { args, .. } => args.iter().filter_map(|arg| name(&arg.value)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Of one body: each `let name = value` whose value is a container that names
+/// a variable, and how often the body binds each name, a function declared in
+/// it included.
+#[derive(Default)]
+struct NameContainers {
+    found: Vec<(Symbol, Expr)>,
+    bindings: HashMap<Symbol, u32>,
+}
 
 impl Visitor for NameContainers {
     fn visit_stmt(&mut self, stmt: &Stmt) {
-        if let StmtKind::VarDecl { pattern, value: Some(value), .. } = &stmt.kind
-            && let PatternKind::Ident(name) = pattern.kind
-        {
-            let is_name = |item: &Expr| matches!(unparen(item).kind, ExprKind::Ident(_));
-            let names = match &unparen(value).kind {
-                ExprKind::ListLiteral(items) => items.iter().any(is_name),
-                ExprKind::DictLiteral(pairs) => pairs.iter().any(|(_, value)| is_name(value)),
-                ExprKind::Call { args, .. } => args.iter().any(|arg| is_name(&arg.value)),
-                _ => false,
-            };
-            if names {
-                self.0.push((name, value.clone()));
+        match &stmt.kind {
+            StmtKind::VarDecl { pattern, value, .. } => {
+                if let PatternKind::Ident(name) = pattern.kind {
+                    *self.bindings.entry(name).or_default() += 1;
+                    if let Some(value) = value
+                        && !named_items(value).is_empty()
+                    {
+                        self.found.push((name, value.clone()));
+                    }
+                }
             }
+            StmtKind::Assign { target, .. } => {
+                if let ExprKind::Ident(name) = target.kind {
+                    *self.bindings.entry(name).or_default() += 1;
+                }
+            }
+            _ => {}
         }
         walk_stmt(self, stmt);
+    }
+}
+
+/// Whether `stmt` declares a function or a model.
+fn declares(stmt: &Stmt) -> bool {
+    match &stmt.kind {
+        StmtKind::FnDef(_) | StmtKind::ModelDef(_) => true,
+        StmtKind::Decorated { stmt, .. } => declares(stmt),
+        _ => false,
     }
 }
 
@@ -947,14 +983,20 @@ struct ReadLiterals<'a> {
     read: HashSet<Symbol>,
     constructors: &'a HashSet<String>,
     elements: HashSet<NodeId>,
+    /// The names the body being walked binds more than once. One of them
+    /// gives its reference up when bound again, maybe while what a loop or a
+    /// caller took from a container that borrowed it is still in use.
+    rebound: HashSet<Symbol>,
 }
 
 impl ReadLiterals<'_> {
     /// Note the values among `items` that are read straight from a field or
     /// a name.
     fn borrowed<'e>(&mut self, items: impl Iterator<Item = &'e Expr>) {
-        let borrowed = items.filter(|item| {
-            matches!(unparen(item).kind, ExprKind::MemberAccess { .. } | ExprKind::Ident(_))
+        let borrowed = items.filter(|item| match unparen(item).kind {
+            ExprKind::MemberAccess { .. } => true,
+            ExprKind::Ident(name) => !self.rebound.contains(&name),
+            _ => false,
         });
         self.elements.extend(borrowed.map(|item| item.id));
     }

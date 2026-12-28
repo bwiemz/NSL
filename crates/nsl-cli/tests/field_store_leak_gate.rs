@@ -732,3 +732,38 @@ main()
         "tensor([2.0, 2.0, 2.0, 2.0])\n(tensor([2.0, 2.0, 2.0, 2.0]), 1)",
     );
 }
+
+/// An element taken from a local list of names outlives the name's next
+/// binding.
+#[test]
+fn an_element_of_a_list_of_names_outlives_a_rebinding() {
+    prints(
+        r#"model M:
+    w: Tensor = ones([4])
+
+fn main():
+    let m = M()
+    m.w = m.w * 2.0
+    for i in range(1):
+        let w = m.w
+        let xs = [w]
+        let a = xs[0]
+        w = zeros([4])
+        m.w = m.w * 3.0
+        let other = ones([4]) * 7.0
+        print(a)
+        print(w.sum().item() + other.sum().item() * 0.0)
+    for i in range(1):
+        let w = m.w
+        for p in [w]:
+            w = zeros([4])
+            m.w = m.w * 3.0
+            let other = ones([4]) * 7.0
+            print(p)
+            print(other.sum().item() * 0.0)
+
+main()
+"#,
+        "tensor([2.0, 2.0, 2.0, 2.0])\n0\ntensor([6.0, 6.0, 6.0, 6.0])\n0",
+    );
+}
