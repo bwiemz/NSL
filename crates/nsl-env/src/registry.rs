@@ -1707,6 +1707,15 @@ pub static REGISTRY: &[EnvVar] = &[
         "Path of the spawner's shared-memory file for multi-rank collectives; required when world size > 1, also enables rank-striped GPU binding."
     ),
     var!(
+        "NSL_TRAIN_PARAMS_STORED_CHILD",
+        Str,
+        "any value",
+        "unset (child test body returns immediately)",
+        Test,
+        Test,
+        "Test harness only: makes the re-exec'd child assign to a bf16-stored parameter, which must be refused."
+    ),
+    var!(
         "NSL_TRANSPOSE_DEFAULT_PROBE",
         Bool,
         "1 only",
