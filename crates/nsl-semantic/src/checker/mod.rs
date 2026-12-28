@@ -564,7 +564,20 @@ impl<'a> TypeChecker<'a> {
                     .collect();
                 let rest_index = rest_positions.first().copied();
 
-                if matches!(ty, Type::Tuple(_) | Type::List(_)) {
+                let ty = ty.strip_borrow();
+                // `let (a, b) = batch`: a data loader's batch is a dict, and
+                // codegen reads the two fields. It refuses any other dict.
+                let batch = matches!(ty, Type::Dict(_, value) if value.is_tensor())
+                    && pats.len() == 2
+                    && pats
+                        .iter()
+                        .all(|p| matches!(p.kind, PatternKind::Ident(_) | PatternKind::Wildcard));
+
+                if let (true, Type::Dict(_, value)) = (batch, ty) {
+                    for p in pats {
+                        self.declare_pattern_with_const(p, value, is_const);
+                    }
+                } else if matches!(ty, Type::Tuple(_) | Type::List(_)) {
                     for (i, p) in pats.iter().enumerate() {
                         match &p.kind {
                             PatternKind::Rest(Some(sym)) => {
@@ -579,13 +592,7 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
                 } else {
-                    if ty.is_tensor() {
-                        self.error(
-                            "a tensor cannot be unpacked",
-                            pattern.span,
-                            "name it, and take its rows by index: `t[0]`",
-                        );
-                    }
+                    self.refuse_unpacking(ty, pattern.span);
                     for p in pats {
                         self.declare_pattern_with_const(p, &Type::Unknown, is_const);
                     }
@@ -597,6 +604,46 @@ impl<'a> TypeChecker<'a> {
             }
             _ => {} // Literal, Constructor, etc. — no bindings in M2
         }
+    }
+
+    /// Report unpacking a value of type `ty`, which is known to have no
+    /// positions to take apart. Unpacking one read whatever its address held.
+    fn refuse_unpacking(&mut self, ty: &Type, span: Span) {
+        let (what, hint) = match ty {
+            t if t.is_tensor() => (
+                "a tensor".to_string(),
+                "name it, and take its rows by index: `t[0]`",
+            ),
+            Type::Dict(..) => (
+                "a dict".to_string(),
+                "read its entries by key, as in `d[\"name\"]`; a data loader's batch has \
+                 the fields `batch.x` and `batch.y`, or `batch.input_ids` and `batch.labels`",
+            ),
+            Type::Int
+            | Type::Float
+            | Type::Bool
+            | Type::Str
+            | Type::F32
+            | Type::F64
+            | Type::Fp16
+            | Type::Bf16
+            | Type::Int8
+            | Type::Int16
+            | Type::Int32
+            | Type::Int64
+            | Type::Uint8
+            | Type::Struct { .. }
+            | Type::Enum { .. }
+            | Type::Model { .. }
+            | Type::Function { .. }
+            | Type::QuantizedTensor => (
+                format!("a value of type {}", self.describe(ty)),
+                "only a tuple or a list can be unpacked",
+            ),
+            // Not known to be one or the other: the runtime checks.
+            _ => return,
+        };
+        self.error(format!("{what} cannot be unpacked"), span, hint);
     }
 
     fn resolve_name(&self, sym: Symbol) -> String {

@@ -521,6 +521,20 @@ impl<'a> VmapTransformer<'a> {
                     || arg.name.is_none(); // positional second arg is dim
 
                 if is_dim_arg {
+                    // `sum(x, (0, 1), ..)` names several of the example's dims.
+                    if let ExprKind::TupleLiteral(dims) | ExprKind::ListLiteral(dims) =
+                        &mut arg.value.kind
+                    {
+                        for dim in dims {
+                            if let ExprKind::IntLiteral(d) = &dim.kind
+                                && *d >= 0
+                            {
+                                let shifted = shift_dim(*d, self.config.batch_dim, 2);
+                                dim.kind = ExprKind::IntLiteral(shifted);
+                            }
+                        }
+                        break;
+                    }
                     if let ExprKind::IntLiteral(d) = &arg.value.kind {
                         // For negative dims, we need the original tensor rank to
                         // convert correctly. Since type info is not available at

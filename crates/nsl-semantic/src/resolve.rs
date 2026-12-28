@@ -165,10 +165,17 @@ impl<'a> TypeResolver<'a> {
             }
             "dict" | "Dict" => {
                 if args.len() == 2 {
-                    Type::Dict(
-                        Box::new(self.resolve(&args[0], scope)),
-                        Box::new(self.resolve(&args[1], scope)),
-                    )
+                    let key = self.resolve(&args[0], scope);
+                    if !(matches!(key, Type::Str) || key.is_indeterminate()) {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "a dict's keys are strs, not {}",
+                                crate::types::display_type(&key)
+                            ))
+                            .with_label(args[0].span, "write `str`"),
+                        );
+                    }
+                    Type::Dict(Box::new(key), Box::new(self.resolve(&args[1], scope)))
                 } else {
                     self.diagnostics.push(
                         Diagnostic::error("dict<K, V> expects exactly 2 type arguments")

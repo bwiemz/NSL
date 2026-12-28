@@ -961,6 +961,45 @@ impl Compiler<'_> {
         for arg in args {
             arg_vals.push(self.compile_expr(builder, state, &arg.value)?);
         }
+        match method {
+            "split" => {
+                // `sep` and `maxsplit`, by position or by name; 0 is no sep.
+                let mut given = [None, None];
+                for (i, (arg, &value)) in args.iter().zip(&arg_vals[1..]).enumerate() {
+                    let slot = match arg.name.map(|name| self.resolve_sym(name)) {
+                        None => i,
+                        Some("sep") => 0,
+                        Some("maxsplit") => 1,
+                        Some(_) => 2,
+                    };
+                    let none = matches!(arg.value.kind, ExprKind::NoneLiteral);
+                    match given.get_mut(slot) {
+                        Some(place) => *place = (!none).then_some(value),
+                        None => return Err(CodegenError::new("split() takes `sep` and `maxsplit`")),
+                    }
+                }
+                let [sep, maxsplit] = given;
+                let sep = sep.unwrap_or_else(|| self.int_const(builder, 0));
+                let maxsplit = match maxsplit {
+                    Some(value) => self.coerce(builder, value, cl_types::I64),
+                    None => self.int_const(builder, -1),
+                };
+                return self.compile_call_by_name(
+                    builder,
+                    "nsl_str_split_max",
+                    &[obj_val, sep, maxsplit],
+                );
+            }
+            "strip" if !args.is_empty() => {
+                // `strip(none)` strips white space, as `strip()` does.
+                if matches!(args[0].value.kind, ExprKind::NoneLiteral) {
+                    arg_vals.truncate(1);
+                } else {
+                    return self.compile_call_by_name(builder, "nsl_str_strip_chars", &arg_vals);
+                }
+            }
+            _ => {}
+        }
         self.compile_call_by_name(builder, &rt_name, &arg_vals)
     }
 

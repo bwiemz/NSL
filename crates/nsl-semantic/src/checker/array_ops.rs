@@ -17,6 +17,45 @@ fn literal_int(e: &Expr) -> Option<i64> {
     }
 }
 
+fn unparen(e: &Expr) -> &Expr {
+    match &e.kind {
+        ExprKind::Paren(inner) => unparen(inner),
+        _ => e,
+    }
+}
+
+/// Whether a value of type `ty` can name a dim.
+fn is_dim_type(ty: &Type) -> bool {
+    ty.is_indeterminate()
+        || matches!(
+            ty.strip_borrow(),
+            Type::Int | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::Uint8
+        )
+}
+
+/// The shape a reduction over every dim in `dims` leaves.
+fn reduced_shape_over(shape: &Shape, dims: &[i64], keepdim: bool) -> Result<Shape, i64> {
+    let rank = shape.dims.len() as i64;
+    let mut named = vec![false; shape.dims.len()];
+    for &dim in dims {
+        let d = if dim < 0 { dim + rank } else { dim };
+        // Out of range is left to the runtime, which knows the rank.
+        if d < 0 || d >= rank {
+            return Ok(Shape::unknown());
+        }
+        if std::mem::replace(&mut named[d as usize], true) {
+            return Err(dim);
+        }
+    }
+    let left = shape.dims.iter().zip(named).filter_map(|(size, named)| match named {
+        false => Some(size.clone()),
+        true => keepdim.then_some(Dim::Concrete(1)),
+    });
+    Ok(Shape {
+        dims: left.collect(),
+    })
+}
+
 /// `keepdim`, when it is written out: a bool, or 0 / 1.
 fn literal_flag(e: &Expr) -> Option<bool> {
     match &e.kind {
@@ -355,12 +394,22 @@ impl<'a> TypeChecker<'a> {
         types: &[Type],
         span: Span,
     ) -> Type {
-        let dim = rest.first().copied().flatten();
+        // `dim=none` is no dim at all.
+        let dim = rest
+            .first()
+            .copied()
+            .flatten()
+            .filter(|arg| !matches!(unparen(&arg.value).kind, ExprKind::NoneLiteral));
         let keepdim = rest.get(1).copied().flatten();
         if let Some(arg) = keepdim {
             self.refuse_tensor_where_number(&format!("{name}() argument"), &arg.value, &types[1]);
         }
-        if let Some(arg) = dim {
+        let listed = match dim.map(|arg| self.listed_dims(name, arg, &types[0])) {
+            Some(Err(error)) => return error,
+            Some(Ok(listed)) => listed,
+            None => None,
+        };
+        if let (Some(arg), None) = (dim, &listed) {
             if types[0].is_tensor() {
                 // `max(a, b)` of two tensors is asked for by name elsewhere.
                 if matches!(name, "max" | "min") {
@@ -402,7 +451,20 @@ impl<'a> TypeChecker<'a> {
             *dtype
         };
         // `argmax(x)` without a dim looks along the last one, as it always has.
-        let shape = if matches!(name, "argmax" | "argmin") && dim.is_none() {
+        let shape = if let Some(listed) = listed {
+            match (listed, keep) {
+                (Some(dims), Some(keep)) => match reduced_shape_over(shape, &dims, keep) {
+                    Ok(shape) => shape,
+                    Err(twice) => {
+                        let message = format!("`{name}`: dim {twice} is listed twice");
+                        self.diagnostics
+                            .push(Diagnostic::error(message).with_label(span, "in this call"));
+                        return Type::Error;
+                    }
+                },
+                _ => Shape::unknown(),
+            }
+        } else if matches!(name, "argmax" | "argmin") && dim.is_none() {
             Shape::unknown()
         } else {
             reduced_shape(shape, dim.map(|a| literal_int(&a.value)), keep)
@@ -412,6 +474,53 @@ impl<'a> TypeChecker<'a> {
             dtype,
             device,
         }
+    }
+
+    /// A `dim` given as a list or a tuple of ints: the ints, where all are
+    /// written out. `Ok(None)` for any other dim, `Err` once reported.
+    fn listed_dims(
+        &mut self,
+        name: &str,
+        arg: &Arg,
+        ty: &Type,
+    ) -> Result<Option<Option<Vec<i64>>>, Type> {
+        let items: Vec<&Type> = match ty.strip_borrow() {
+            Type::Tuple(items) => items.iter().collect(),
+            Type::List(item) => vec![item.as_ref()],
+            Type::Str | Type::Dict(..) => {
+                let message = format!(
+                    "`{name}`: the dim must be an int, not {}",
+                    self.describe(ty)
+                );
+                self.diagnostics
+                    .push(Diagnostic::error(message).with_label(arg.value.span, "here"));
+                return Err(Type::Error);
+            }
+            _ => return Ok(None),
+        };
+        let written = match &unparen(&arg.value).kind {
+            ExprKind::TupleLiteral(items) | ExprKind::ListLiteral(items) => Some(items),
+            _ => None,
+        };
+        let problem = if matches!(name, "argmax" | "argmin") {
+            Some("looks along one dim, so its dim must be an int")
+        } else if written.is_some_and(|items| items.is_empty()) {
+            Some("was given an empty list of dims: leave the dim out to reduce every element")
+        } else if !items.iter().all(|t| is_dim_type(t)) {
+            Some("takes dims that are ints")
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            self.diagnostics.push(
+                Diagnostic::error(format!("`{name}` {problem}"))
+                    .with_label(arg.value.span, "here"),
+            );
+            return Err(Type::Error);
+        }
+        Ok(Some(written.and_then(|items| {
+            items.iter().map(literal_int).collect::<Option<Vec<_>>>()
+        })))
     }
 
     /// The type of `tensor(data)`, with the shape of a literal `data`.

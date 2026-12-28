@@ -491,16 +491,15 @@ impl Compiler<'_> {
             func_name.as_str(),
             "enumerate" | "zip" | "sorted" | "reversed"
         ) {
+            for arg in args {
+                self.refuse_loader_value(state, &arg.value, &format!("given to `{func_name}`"))?;
+            }
+            if func_name == "sorted" {
+                return self.compile_sorted(builder, state, args);
+            }
             let mut arg_vals = Vec::new();
             for arg in args {
                 arg_vals.push(self.compile_expr(builder, state, &arg.value)?);
-            }
-            if func_name == "sorted" {
-                let elem = match args.first().map(|a| self.node_type(a.value.id)) {
-                    Some(Type::List(elem)) => elem.as_ref().clone(),
-                    _ => Type::Unknown,
-                };
-                arg_vals.push(self.compile_type_descriptor(builder, &elem)?);
             }
             let rt_name = format!("nsl_{func_name}");
             return self.compile_call_by_name(builder, &rt_name, &arg_vals);
@@ -854,8 +853,18 @@ impl Compiler<'_> {
                 ));
             }
             let t = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let listed = self.listed_dims(state, Some(&args[1].value));
             let dim = self.compile_nested_expr(builder, state, &args[1].value)?;
             let keepdim = self.compile_nested_expr(builder, state, &args[2].value)?;
+            if let Some(written) = listed {
+                return self.compile_reduction_over(
+                    builder,
+                    &func_name,
+                    t,
+                    (written, dim),
+                    Some(keepdim),
+                );
+            }
             return self.compile_call_by_name(builder, "nsl_tensor_reduce_max", &[t, dim, keepdim]);
         }
         if func_name == "gather" {
@@ -1492,8 +1501,18 @@ impl Compiler<'_> {
                 return self.compile_traced_call(builder, &rt_name, &[val]);
             } else if args.len() == 3 {
                 let t = self.compile_nested_expr(builder, state, &args[0].value)?;
+                let listed = self.listed_dims(state, Some(&args[1].value));
                 let dim = self.compile_nested_expr(builder, state, &args[1].value)?;
                 let keepdim = self.compile_nested_expr(builder, state, &args[2].value)?;
+                if let Some(written) = listed {
+                    return self.compile_reduction_over(
+                        builder,
+                        &func_name,
+                        t,
+                        (written, dim),
+                        Some(keepdim),
+                    );
+                }
                 // To the user `-1` is the LAST dim, as for reduce_max and
                 // softmax (and source AD's lowering); to nsl_tensor_sum_dim
                 // and mean_dim it is the GLOBAL-reduction sentinel, so
@@ -3993,6 +4012,80 @@ impl Compiler<'_> {
             this.compile_call_by_name(builder, "nsl_list_push", &[result, slot])?;
             Ok(())
         })?;
+        if temporary {
+            self.release_closure(builder, function.value)?;
+        }
+        Ok(result)
+    }
+
+    /// `sorted(xs, key=f, reverse=b)`. `f` is called once with each element,
+    /// in the list's order, and the elements are ordered by what it returned.
+    pub(crate) fn compile_sorted(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        args: &[nsl_ast::expr::Arg],
+    ) -> Result<Value, CodegenError> {
+        let usage = || CodegenError::new("`sorted` takes one list, then `key=` and `reverse=`");
+        let first = args.first().filter(|a| a.name.is_none()).ok_or_else(usage)?;
+        let elem = match self.node_type(first.value.id).strip_borrow() {
+            Type::List(elem) => elem.as_ref().clone(),
+            Type::Tuple(items) => items.first().cloned().unwrap_or(Type::Unknown),
+            _ => Type::Unknown,
+        };
+        // Each argument in the order written.
+        let list = self.compile_expr(builder, state, &first.value)?;
+        let mut key = None;
+        let mut reverse = None;
+        for arg in &args[1..] {
+            match arg.name.map(|name| self.resolve_sym(name).to_string()).as_deref() {
+                Some("key") => {
+                    // A lambda written in the call is released after it.
+                    let temporary = self.expr_is_new_closure(state, &arg.value);
+                    key = Some((self.compile_callee(builder, state, &arg.value)?, temporary));
+                }
+                Some("reverse") => {
+                    let value = self.compile_expr(builder, state, &arg.value)?;
+                    reverse = Some(self.coerce(builder, value, cl_types::I64));
+                }
+                _ => return Err(usage()),
+            }
+        }
+        let Some((function, temporary)) = key else {
+            let desc = self.compile_type_descriptor(builder, &elem)?;
+            return match reverse {
+                None => self.compile_call_by_name(builder, "nsl_sorted", &[list, desc]),
+                Some(reverse) => {
+                    let none = self.int_const(builder, 0);
+                    self.compile_call_by_name(
+                        builder,
+                        "nsl_sorted_by",
+                        &[list, none, desc, reverse],
+                    )
+                }
+            };
+        };
+        let keys = self.compile_call_by_name(builder, "nsl_list_new", &[])?;
+        let it = self.list_iteration(builder, list, elem)?;
+        self.for_each(builder, state, &it, |this, builder, _, element, _| {
+            let key = this.call_callee(builder, &function, &[element]);
+            let slot = this.to_slot(builder, key);
+            this.compile_call_by_name(builder, "nsl_list_push", &[keys, slot])?;
+            Ok(())
+        })?;
+        let desc = self.compile_type_descriptor(builder, &function.ret)?;
+        let reverse = reverse.unwrap_or_else(|| self.int_const(builder, 0));
+        let result =
+            self.compile_call_by_name(builder, "nsl_sorted_by", &[list, keys, desc, reverse])?;
+        // A key that is a tuple came with a reference to it.
+        if matches!(function.ret, Type::Tuple(_)) {
+            let made = self.list_iteration(builder, keys, function.ret.clone())?;
+            self.for_each(builder, state, &made, |this, builder, _, key, _| {
+                this.compile_call_by_name(builder, "nsl_tuple_release", &[key])?;
+                Ok(())
+            })?;
+        }
+        self.compile_call_by_name(builder, "nsl_list_free", &[keys])?;
         if temporary {
             self.release_closure(builder, function.value)?;
         }

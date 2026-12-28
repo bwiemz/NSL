@@ -2271,6 +2271,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Crashes on dicts, batches, tuple dims, sorted, str methods and bare returns (2026-12-28). -->
+- **Programs that segfaulted, dumped a Cranelift verifier error or printed a wrong value now work or say why.**
+  - `let (x, y) = batch`, on a data loader's batch in its loop or in a train step, binds the batch's `x` and `y` (`input_ids` and `labels` for a `DataLoader`). Unpacking any other dict, an int, a str or a struct is a compile error. Indexing or unpacking a value of unknown type that is not a list stops with a message.
+  - `sum`, `mean`, `max` and `min` take a tuple or list of dims, as in `x.sum((0, 2))`, and reduce over all of them at once. A `max` or `min` over several dims splits its gradient evenly between ties, as `torch.amax` does.
+  - **Behaviour change:** `dim=none` reduces every element, as in NumPy and PyTorch. It reduced dim 0. With `keepdim`, `sum` and `mean` now refuse it, as they do `keepdim` with no `dim`.
+  - `sorted` takes `key=` and `reverse=`, keeping equal keys in their order as Python does. `sorted`, `reversed`, `enumerate` and `zip` refuse a tensor, str, dict or scalar, which crashed. `sorted` orders one-element tensors by their value and stops on larger ones, and refuses dicts, structs and models without a `key`; it ordered all of these by address. `filter` over a tensor, str or dict gives a list that prints its values, not addresses.
+  - A dict key must be a str: another type is a compile error, in a literal, a subscript or a `Dict<K, V>` annotation.
+  - `str.split` takes no arguments (split on white space), a separator and `maxsplit`; `str.strip` takes the characters to strip. A wrong number or type of arguments to a str method is a compile error. **Behaviour change:** `s.split("")` stops with a message, as Python does. It gave the characters.
+  - **Behaviour change:** a model method that returns a value must declare its return type, as a function must. Without one, a value of unknown type printed as its address.
+  - A bare `return` works in a model method with no return type, and is a compile error where a value is declared. Both were verifier errors.
+
 - `on_step(step, loss)` no longer frees the loss twice. This could abort with
   `invalid tensor handle`, or read freed memory without a message, when the
   callback reassigned or redeclared `loss`, or used it in or after an `if` or a

@@ -17,12 +17,17 @@ use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::error::CodegenError;
 use crate::ownership_expr::Ownership;
+use crate::tuple_ownership::{is_place, unparen};
 use crate::types::{is_float_type, is_int_type};
 
 /// How the runtime reads a leaf of `tensor(..)`.
 const LEAF_FLOAT: i64 = 0;
 const LEAF_INT: i64 = 1;
 const LEAF_BOOL: i64 = 2;
+
+fn is_none_literal(expr: &Expr) -> bool {
+    matches!(unparen(expr).kind, ExprKind::NoneLiteral)
+}
 
 fn is_number(ty: &Type) -> bool {
     let ty = ty.strip_borrow();
@@ -38,7 +43,7 @@ pub(crate) fn is_tensor_operator(op: BinOp, scalar_left: bool) -> bool {
 }
 
 impl Compiler<'_> {
-    fn int_const(&self, builder: &mut FunctionBuilder, v: i64) -> Value {
+    pub(crate) fn int_const(&self, builder: &mut FunctionBuilder, v: i64) -> Value {
         builder.ins().iconst(cl_types::I64, v)
     }
 
@@ -187,6 +192,14 @@ impl Compiler<'_> {
                 .map(Some);
         }
 
+        let dim = matches!(
+            name,
+            "sum" | "mean" | "max" | "min" | "argmax" | "argmin" | "reduce_max"
+        )
+        .then(|| bound.get(1).copied().flatten())
+        .flatten()
+        .map(|arg| &arg.value);
+        let listed = self.listed_dims(state, dim);
         // Each argument's value, in the order written.
         let mut values = Vec::with_capacity(args.len());
         for arg in args {
@@ -196,7 +209,11 @@ impl Compiler<'_> {
             slot.and_then(|arg| args.iter().position(|a| std::ptr::eq(a, arg)))
                 .map(|i| values[i])
         };
-        let slots: Vec<Option<Value>> = bound.iter().map(|slot| value_of(*slot)).collect();
+        let mut slots: Vec<Option<Value>> = bound.iter().map(|slot| value_of(*slot)).collect();
+        // `dim=none` is no dim at all, as in NumPy and PyTorch.
+        if dim.is_some_and(is_none_literal) {
+            slots[1] = None;
+        }
         let needed = |i: usize| {
             slots[i].ok_or_else(|| CodegenError::new(format!("`{name}` is missing an argument")))
         };
@@ -204,7 +221,7 @@ impl Compiler<'_> {
 
         let result = match name {
             "sum" | "mean" | "max" | "min" | "argmax" | "argmin" | "reduce_max" => {
-                self.compile_reduction(builder, name, false, needed(0)?, slots[1], slots[2])?
+                self.compile_reduction(builder, name, false, needed(0)?, slots[1], listed, slots[2])?
             }
             "floor" | "ceil" | "round" => self.compile_rounding(builder, name, needed(0)?)?,
             "zeros_like" => {
@@ -283,6 +300,11 @@ impl Compiler<'_> {
     ) -> Result<Value, CodegenError> {
         let bound = bind_array_args(method, true, args, |s| self.resolve_sym(s))
             .map_err(|(message, _)| CodegenError::new(message))?;
+        let dim = (!matches!(method, "floor" | "ceil" | "round"))
+            .then(|| bound.first().copied().flatten())
+            .flatten()
+            .map(|arg| &arg.value);
+        let listed = self.listed_dims(state, dim);
         let mut values = Vec::with_capacity(args.len());
         for arg in args {
             values.push(self.compile_nested_expr(builder, state, &arg.value)?);
@@ -297,7 +319,10 @@ impl Compiler<'_> {
         };
         match method {
             "floor" | "ceil" | "round" => self.compile_rounding(builder, method, obj),
-            _ => self.compile_reduction(builder, method, true, obj, slot(0), slot(1)),
+            _ => {
+                let at = slot(0).filter(|_| !dim.is_some_and(is_none_literal));
+                self.compile_reduction(builder, method, true, obj, at, listed, slot(1))
+            }
         }
     }
 
@@ -323,8 +348,12 @@ impl Compiler<'_> {
         method: bool,
         tensor: Value,
         dim: Option<Value>,
+        listed: Option<&Expr>,
         keepdim: Option<Value>,
     ) -> Result<Value, CodegenError> {
+        if let (Some(dims), Some(written)) = (dim, listed) {
+            return self.compile_reduction_over(builder, name, tensor, (written, dims), keepdim);
+        }
         // A constant is emitted only where a call takes it: `sum(t)` and
         // `argmax(t)` lower to exactly the calls they always did.
         let dim = dim.map(|v| self.coerce(builder, v, cl_types::I64));
@@ -389,6 +418,65 @@ impl Compiler<'_> {
             }
             _ => Err(CodegenError::new(format!("`{name}` is not a reduction"))),
         }
+    }
+
+    /// `dim`, when it is a list or a tuple of dims. A tuple that lives
+    /// somewhere else is only read by the reduction.
+    pub(crate) fn listed_dims<'e>(
+        &self,
+        state: &mut FuncState,
+        dim: Option<&'e Expr>,
+    ) -> Option<&'e Expr> {
+        let dim = dim.filter(|e| {
+            matches!(
+                self.node_type(e.id).strip_borrow(),
+                Type::List(_) | Type::Tuple(_)
+            )
+        })?;
+        if is_place(dim) {
+            Self::read_tuple(state, dim);
+        }
+        Some(dim)
+    }
+
+    /// `x.sum((0, 1))`: one reduction over every dim `dims`, a list or a
+    /// tuple of ints, names.
+    pub(crate) fn compile_reduction_over(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        name: &str,
+        tensor: Value,
+        (written, dims): (&Expr, Value),
+        keepdim: Option<Value>,
+    ) -> Result<Value, CodegenError> {
+        let kind = match name {
+            "sum" => 0,
+            "mean" => 1,
+            "max" | "reduce_max" => 2,
+            "min" => 3,
+            _ => {
+                return Err(CodegenError::new(format!(
+                    "`{name}` looks along one dim, so its dim must be an int"
+                )))
+            }
+        };
+        let keep = self.keepdim_flag(builder, keepdim);
+        let kind = self.int_const(builder, kind);
+        let exact = i64::from(self.compile_options.determinism.enabled);
+        let exact = self.int_const(builder, exact);
+        let result = self.compile_traced_call(
+            builder,
+            "nsl_tensor_reduce_dims",
+            &[tensor, dims, keep, kind, exact],
+        )?;
+        // The runtime reads the dims and keeps nothing: what was made for
+        // this call goes with it.
+        if !is_place(written) && self.is_tuple(written) {
+            self.compile_call_by_name(builder, "nsl_tuple_release", &[dims])?;
+        } else {
+            self.free_shape_literal(builder, written, dims)?;
+        }
+        Ok(result)
     }
 
     /// A reduction's `keepdim` argument as the kernels take it, false when not

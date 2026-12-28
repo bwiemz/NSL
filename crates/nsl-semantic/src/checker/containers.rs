@@ -101,6 +101,36 @@ fn holds_float(ty: &Type) -> bool {
     }
 }
 
+/// The type of each element of a list, or of a tuple whose places agree.
+pub(super) fn sequence_element(ty: &Type) -> Option<Type> {
+    match ty.strip_borrow() {
+        Type::List(elem) => Some(elem.as_ref().clone()),
+        Type::Tuple(items) if !is_mixed(items) => items.first().cloned(),
+        _ => None,
+    }
+}
+
+/// Whether the runtime can order two values of this type. It compared dicts
+/// and structs by their addresses. A tensor is ordered by its one number, or
+/// stops the program.
+fn orderable(ty: &Type) -> bool {
+    match ty.strip_borrow() {
+        Type::List(item) => orderable(item),
+        Type::Tuple(items) => items.iter().all(orderable),
+        Type::Dict(..)
+        | Type::Struct { .. }
+        | Type::Model { .. }
+        | Type::Module { .. }
+        | Type::Function { .. }
+        | Type::FixedModelArray { .. }
+        | Type::QuantizedTensor
+        | Type::NoneType
+        | Type::Optional(_)
+        | Type::Void => false,
+        _ => true,
+    }
+}
+
 fn int_literal(expr: &Expr) -> Option<i64> {
     match &expr.kind {
         ExprKind::IntLiteral(n) => Some(*n),
@@ -190,6 +220,118 @@ impl TypeChecker<'_> {
                 format!("`in` cannot look for {} in {}", self.describe(needle), self.describe(haystack)),
                 span,
                 "a list holds elements of its type; a str contains strs; a dict has str keys",
+            );
+        }
+    }
+
+    /// The arguments of a str method. The runtime reads each as what the
+    /// method takes, so another count was a compiler crash and another type a
+    /// segfault.
+    pub(crate) fn check_str_method(
+        &mut self,
+        method: &str,
+        args: &[Arg],
+        types: &[Type],
+        span: Span,
+    ) {
+        #[derive(Clone, Copy)]
+        enum Takes {
+            Str,
+            /// A str, or `none` for white space.
+            Space,
+            Int,
+            Strs,
+        }
+        let (params, required): (&[(&str, Takes)], usize) = match method {
+            "upper" | "lower" => (&[], 0),
+            "strip" => (&[("chars", Takes::Space)], 0),
+            "split" => (&[("sep", Takes::Space), ("maxsplit", Takes::Int)], 0),
+            "replace" => (&[("old", Takes::Str), ("new", Takes::Str)], 2),
+            "join" => (&[("parts", Takes::Strs)], 1),
+            "find" | "contains" => (&[("sub", Takes::Str)], 1),
+            "startswith" => (&[("prefix", Takes::Str)], 1),
+            "endswith" => (&[("suffix", Takes::Str)], 1),
+            _ => return,
+        };
+        // Which parameter each argument is for.
+        let mut filled = vec![false; params.len()];
+        for (i, (arg, ty)) in args.iter().zip(types).enumerate() {
+            let slot = match arg.name {
+                // Only `split` takes its arguments by name.
+                Some(name) if method == "split" => {
+                    let name = self.resolve_name(name);
+                    params.iter().position(|(param, _)| *param == name)
+                }
+                Some(_) => None,
+                None => (i < params.len()).then_some(i),
+            };
+            let Some(slot) = slot.filter(|&slot| !filled[slot]) else {
+                let takes = match params.len() {
+                    0 => "no arguments".to_string(),
+                    1 => "one argument, by position".to_string(),
+                    _ => format!(
+                        "`{}`",
+                        params.iter().map(|(p, _)| *p).collect::<Vec<_>>().join("` and `")
+                    ),
+                };
+                self.error(
+                    format!("str.{method}() takes {takes}"),
+                    arg.span,
+                    "this argument is not one of them",
+                );
+                return;
+            };
+            filled[slot] = true;
+            let ty = ty.strip_borrow();
+            let text = |t: &Type| t.is_indeterminate() || matches!(t, Type::Str);
+            let (ok, wanted) = match params[slot].1 {
+                Takes::Str => (text(ty) || matches!(ty, Type::Optional(t) if text(t)), "a str"),
+                Takes::Space => (
+                    text(ty)
+                        || matches!(ty, Type::NoneType)
+                        || matches!(ty, Type::Optional(t) if text(t)),
+                    "a str or none",
+                ),
+                Takes::Int => (ty.is_indeterminate() || matches!(ty, Type::Int), "an int"),
+                Takes::Strs => (
+                    ty.is_indeterminate()
+                        || matches!(ty, Type::List(item) if text(item))
+                        || matches!(ty, Type::Tuple(items) if items.iter().all(text)),
+                    "a list of strs",
+                ),
+            };
+            if !ok {
+                let got = self.describe(ty);
+                self.error(
+                    format!("str.{method}() takes {wanted}, not {got}"),
+                    arg.value.span,
+                    "here",
+                );
+            }
+        }
+        if filled.iter().take(required).any(|&given| !given) {
+            let s = if required == 1 { "" } else { "s" };
+            self.error(
+                format!("str.{method}() takes {required} argument{s}"),
+                span,
+                "too few here",
+            );
+        }
+    }
+
+    /// The runtime's dicts are keyed by strs: any other key was read as the
+    /// address of one.
+    pub(crate) fn refuse_non_str_key(&mut self, ty: &Type, span: Span) {
+        let str_key = match ty.strip_borrow() {
+            Type::Str => true,
+            Type::Optional(inner) => matches!(**inner, Type::Str),
+            other => other.is_indeterminate(),
+        };
+        if !str_key {
+            self.error(
+                format!("a dict key must be a str, not {}", self.describe(ty)),
+                span,
+                "`str(x)` makes one",
             );
         }
     }
@@ -664,6 +806,187 @@ impl TypeChecker<'_> {
         vec![function_ty, list_ty]
     }
 
+    /// `enumerate`, `zip` and `reversed` walk a list or a tuple. Given
+    /// anything else, the runtime read it as one.
+    pub(crate) fn check_sequence_arguments(
+        &mut self,
+        name: &str,
+        args: &[Arg],
+        types: &[Type],
+        span: Span,
+    ) {
+        let wanted = if name == "zip" { 2 } else { 1 };
+        if args.len() != wanted || args.iter().any(|a| a.name.is_some()) {
+            let lists = if wanted == 1 { "list" } else { "lists" };
+            self.error(
+                format!("`{name}` takes {wanted} {lists} and nothing else"),
+                span,
+                "in this call",
+            );
+            return;
+        }
+        for (arg, ty) in args.iter().zip(types) {
+            self.refuse_non_sequence(name, arg.value.span, ty);
+        }
+    }
+
+    fn refuse_non_sequence(&mut self, name: &str, span: Span, ty: &Type) {
+        let hint = match ty.strip_borrow() {
+            Type::List(_) | Type::Tuple(_) | Type::Unknown | Type::Error | Type::Optional(_) => {
+                return
+            }
+            t if t.is_tensor() => {
+                "make a list first: `[row for row in t]`, or `[x.item() for x in t]` for the \
+                 numbers of a 1-d tensor"
+            }
+            Type::Str => "`[c for c in s]` is the list of its characters",
+            Type::Dict(..) => "`[k for k in d]` is the list of its keys",
+            _ => "give it a list",
+        };
+        self.error(
+            format!("`{name}` takes a list, not {}", self.describe(ty)),
+            span,
+            hint,
+        );
+    }
+
+    /// The arguments of `sorted(xs, key=f, reverse=b)`: the list first, as its
+    /// element type is what `f` takes.
+    pub(crate) fn check_sorted_arguments(&mut self, args: &[Arg], span: Span) -> Vec<Type> {
+        let positional = args.iter().filter(|a| a.name.is_none()).count();
+        if positional != 1 || args.first().is_none_or(|a| a.name.is_some()) {
+            self.error(
+                "`sorted` takes one list, then `key=` and `reverse=`",
+                span,
+                "in this call",
+            );
+            return args.iter().map(|a| self.check_expr(&a.value)).collect();
+        }
+        let list = &args[0];
+        let list_ty = self.check_expr(&list.value);
+        self.refuse_non_sequence("sorted", list.value.span, &list_ty);
+        let elem = sequence_element(&list_ty);
+        if let Type::Tuple(items) = list_ty.strip_borrow()
+            && elem.is_none()
+            && !items.is_empty()
+        {
+            self.error(
+                format!("cannot sort {}: its elements have different types", self.describe(&list_ty)),
+                list.value.span,
+                "in this call",
+            );
+        }
+        let elem = elem.unwrap_or(Type::Unknown);
+
+        let mut types = vec![list_ty];
+        let mut key = None;
+        let mut given = Vec::new();
+        for arg in &args[1..] {
+            let name = arg.name.map(|sym| self.resolve_name(sym)).unwrap_or_default();
+            if given.contains(&name) {
+                self.error(format!("`{name}` is given twice"), arg.span, "in this call");
+            }
+            let ty = match name.as_str() {
+                "key" => {
+                    let wanted = Type::Function {
+                        params: vec![elem.clone()],
+                        ret: Box::new(Type::Unknown),
+                    };
+                    let ty = self.check_expr_as(&arg.value, Some(&wanted));
+                    key = Some((self.check_key(&ty, &elem, arg.value.span), arg.value.span));
+                    ty
+                }
+                "reverse" => {
+                    let ty = self.check_expr(&arg.value);
+                    if !(ty.is_indeterminate() || matches!(ty.strip_borrow(), Type::Bool | Type::Int))
+                    {
+                        self.error(
+                            format!("`reverse` is true or false, not {}", self.describe(&ty)),
+                            arg.value.span,
+                            "in this call",
+                        );
+                    }
+                    ty
+                }
+                _ => {
+                    self.error(
+                        format!("`sorted` has no argument `{name}`"),
+                        arg.span,
+                        "it takes `key=` and `reverse=`",
+                    );
+                    self.check_expr(&arg.value)
+                }
+            };
+            given.push(name);
+            types.push(ty);
+        }
+
+        match key {
+            Some((compared, at)) => {
+                if compared.is_indeterminate() && compared != Type::Error {
+                    self.error(
+                        "the type of what `key` returns is not known, so it cannot be ordered",
+                        at,
+                        "annotate the parameter it reads, or the list it comes from",
+                    );
+                } else if !orderable(&compared) || compared.is_tensor() {
+                    // A key that is a tensor would have to be kept alive for
+                    // the sort: its number serves as well.
+                    self.error(
+                        format!("cannot order by {}", self.describe(&compared)),
+                        at,
+                        "`key` must return a number, a bool, a str, or a tuple or list of them \
+                         (`t.item()` for a tensor)",
+                    );
+                }
+            }
+            None if !orderable(&elem) => self.error(
+                format!("cannot order {}", self.describe(&elem)),
+                list.value.span,
+                "give a `key` that returns a number or a str",
+            ),
+            None => {}
+        }
+        types
+    }
+
+    /// What a `key` function of type `ty`, called with each `elem`, returns.
+    fn check_key(&mut self, ty: &Type, elem: &Type, span: Span) -> Type {
+        let Type::Function { params, ret } = ty else {
+            if !ty.is_indeterminate() {
+                self.error(
+                    format!("`key` must be a function, not {}", self.describe(ty)),
+                    span,
+                    "called once with each element",
+                );
+            }
+            return Type::Error;
+        };
+        match params.as_slice() {
+            [Type::Unknown] if elem.is_indeterminate() => self.error(
+                "this function's parameter has no known type",
+                span,
+                "annotate it: `|x: int| ...`",
+            ),
+            [param] if is_assignable(elem, param) => {}
+            [param] => self.error(
+                format!(
+                    "the list holds {}, but the function takes {}",
+                    self.describe(elem),
+                    self.describe(param)
+                ),
+                span,
+                "called once with each element",
+            ),
+            _ => self.error(
+                format!("the function must take 1 argument, not {}", params.len()),
+                span,
+                "called once with each element",
+            ),
+        }
+        ret.as_ref().clone()
+    }
+
     /// An argument for a parameter with no type annotation, whose body was
     /// compiled for a tensor.
     pub(crate) fn check_untyped_argument(&mut self, i: usize, arg: &Arg, ty: &Type) {
@@ -805,7 +1128,7 @@ impl TypeChecker<'_> {
 
 /// A tensor like `tensor` whose shape, where it is known, `change` edits. It
 /// is a value of its own, not the parameter or buffer it was read from.
-fn tensor_with_dims(tensor: &Type, change: impl FnOnce(&mut Vec<Dim>)) -> Type {
+pub(super) fn tensor_with_dims(tensor: &Type, change: impl FnOnce(&mut Vec<Dim>)) -> Type {
     let Some((shape, dtype, device)) = tensor.as_tensor_parts() else { return Type::Unknown };
     let mut dims = shape.dims.clone();
     if !dims.is_empty() {

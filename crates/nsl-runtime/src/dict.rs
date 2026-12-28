@@ -15,7 +15,7 @@ struct Entry {
 }
 
 /// What a dict starts with, so that a read by name of anything else stops.
-const DICT_MAGIC: u64 = u64::from_le_bytes(*b"NSLDICT\0");
+pub(crate) const DICT_MAGIC: u64 = u64::from_le_bytes(*b"NSLDICT\0");
 
 #[derive(Default)]
 #[repr(C)]
@@ -82,8 +82,39 @@ impl NslDict {
     }
 }
 
-unsafe fn as_cstr(ptr: i64) -> &'static CStr {
-    unsafe { CStr::from_ptr(ptr as *const c_char) }
+/// `key` as a str. The compiler refuses any other key type it can see; one it
+/// could not is stopped here when it is no pointer (an int, a float) or one of
+/// the runtime's containers, rather than read as text.
+fn key_of(key: i64) -> &'static CStr {
+    let container = crate::value::magic_of(key).is_some_and(|magic| {
+        magic == DICT_MAGIC
+            || magic == crate::list::LIST_MAGIC
+            || magic as u32 == crate::tensor::TENSOR_MAGIC
+    });
+    if !crate::value::is_address(key) || container {
+        crate::fatal::die(
+            crate::fatal::Fatal::Unsupported,
+            "nsl: a dict key must be a str, and this one is not. The compiler did not know its \
+             type; annotate the parameter it comes from",
+        );
+    }
+    // SAFETY: a str is a NUL-terminated string.
+    unsafe { CStr::from_ptr(key as *const c_char) }
+}
+
+/// `ptr` as a dict, for what compiled code calls on a value it may not have
+/// known the type of: anything else stops with a message.
+fn checked(ptr: i64, what: &str) -> &'static mut NslDict {
+    if crate::value::magic_of(ptr) != Some(DICT_MAGIC) {
+        crate::fatal::die(
+            crate::fatal::Fatal::Unsupported,
+            &format!(
+                "nsl: cannot {what} this value: it is not a dict. The compiler did not know its \
+                 type; annotate the parameter it comes from"
+            ),
+        );
+    }
+    NslDict::from_ptr(ptr)
 }
 
 /// Every `(key, value slot)` of a dict, in insertion order.
@@ -102,15 +133,15 @@ pub extern "C" fn nsl_dict_new() -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dict_set_str(dict_ptr: i64, key: i64, value: i64) {
-    NslDict::from_ptr(dict_ptr).set(unsafe { as_cstr(key) }, value);
+    checked(dict_ptr, "store into").set(key_of(key), value);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dict_get_str(dict_ptr: i64, key: i64) -> i64 {
-    let key = unsafe { as_cstr(key) };
+    let key = key_of(key);
     // The compiler reads by name what it cannot type, so this may be a
     // tensor or a struct.
-    if dict_ptr == 0 || dict_ptr % 8 != 0 || unsafe { *(dict_ptr as *const u64) } != DICT_MAGIC {
+    if crate::value::magic_of(dict_ptr) != Some(DICT_MAGIC) {
         crate::fatal::die(
             crate::fatal::Fatal::Unsupported,
             &format!(
@@ -128,18 +159,18 @@ pub extern "C" fn nsl_dict_get_str(dict_ptr: i64, key: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dict_len(dict_ptr: i64) -> i64 {
-    NslDict::from_ptr(dict_ptr).entries.len() as i64
+    checked(dict_ptr, "take the length of").entries.len() as i64
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dict_contains(dict_ptr: i64, key: i64) -> i8 {
-    NslDict::from_ptr(dict_ptr).get(unsafe { as_cstr(key) }).is_some() as i8
+    checked(dict_ptr, "look for a key in").get(key_of(key)).is_some() as i8
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dict_keys(dict_ptr: i64) -> i64 {
     let result = nsl_list_new();
-    for entry in &NslDict::from_ptr(dict_ptr).entries {
+    for entry in &checked(dict_ptr, "list the keys of").entries {
         nsl_list_push(result, entry.key.as_ptr() as i64);
     }
     result
