@@ -120,7 +120,8 @@ fn same_place(a: &Expr, b: &Expr) -> bool {
 impl Compiler<'_> {
     /// Whether the program can put another tensor under one of the model's
     /// parameter paths: it assigns a field named like one on the way there
-    /// (a weight, a sub-model, an array), or the block assigns the model.
+    /// (a weight, a sub-model, an array) or an element of it, or the block
+    /// assigns the model.
     pub(crate) fn trained_model_is_assigned(
         &self,
         model_sym: Symbol,
@@ -131,7 +132,9 @@ impl Compiler<'_> {
         let field_assigned = param_paths.iter().any(|path| {
             path.split('.')
                 .skip(1)
-                .any(|part| self.stored_refs.field_reassigned(part))
+                .any(|part| {
+                    self.stored_refs.field_reassigned(part) || self.stored_refs.element_stored(part)
+                })
         });
         let mut rebinds = Rebinds { sym: model_sym, found: false };
         for block in std::iter::once(step_body).chain(callbacks.iter().map(|cb| &cb.body)) {

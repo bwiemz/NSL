@@ -471,3 +471,37 @@ fn an_int32_index_reads_and_stores() {
         ["12", "4"]
     );
 }
+
+/// Storing a new block in a model that is being trained stops the program, as
+/// assigning a sub-model does: the optimizer holds the old block's weights and
+/// would go on updating those, with the forward reading the new ones.
+#[test]
+fn an_element_replaced_during_training_stops_the_program() {
+    let source = r#"model B:
+    w: Tensor = ones([2])
+
+model M:
+    blocks: [B; 2] = B()
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return x * self.blocks[0].w * self.blocks[1].w
+
+let m = M()
+train(model = m, epochs = 3):
+    optimizer: SGD(lr = 0.1)
+    step(batch):
+        let loss = sum(m.forward(ones([2])))
+    callbacks:
+        on_step(step, loss):
+            print(loss)
+            if step == 2:
+                m.blocks[0] = B()
+"#;
+    let out = run(source);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("was replaced during training"),
+        "{:?}\n{stderr}",
+        out.status
+    );
+}

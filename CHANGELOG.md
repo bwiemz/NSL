@@ -2296,6 +2296,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   memory in the same way, and compound assignment to an element (`+=`) are
   compile errors. An `int32`
   index, for a read or a store, failed in the verifier and works.
+  Storing a new block in an element while the model is being trained stops the
+  program, as assigning a sub-model does.
 
 - The endpoint bodies of a disaggregated `serve` block (`prefill_workers` or
   `decode_workers` above 1) run on the router. Every statement in them was

@@ -72,6 +72,7 @@ pub struct StoredRefs {
     outlives: HashSet<NodeId>,
     /// Field names a statement of the program assigns to.
     reassigned_fields: HashSet<String>,
+    element_stored_fields: HashSet<String>,
     /// Whether the program has a `train` or `distill` block.
     trains: bool,
     /// Binding patterns whose name may release its tensor when bound again.
@@ -139,6 +140,12 @@ impl StoredRefs {
         self.reassigned_fields.contains(field)
     }
 
+    /// Whether the program stores an element of a field named `field`. For a
+    /// model array that replaces a sub-model.
+    pub fn element_stored(&self, field: &str) -> bool {
+        self.element_stored_fields.contains(field)
+    }
+
     /// Whether the program has a `train` or `distill` block anywhere.
     pub fn trains(&self) -> bool {
         self.trains
@@ -201,12 +208,13 @@ impl StoredRefs {
             }
         }
         // Every store, also one in a `fn` declared inside another body.
-        let mut stores = FieldStores(Vec::new());
+        let mut stores = FieldStores::default();
         stmts.iter().for_each(|stmt| stores.visit_stmt(stmt));
         for def in local.values().chain(imported.values()) {
             stores.visit_block(&def.body);
         }
-        refs.reassigned_fields.extend(stores.0.iter().map(|&field| resolve(field)));
+        refs.reassigned_fields.extend(stores.fields.iter().map(|&field| resolve(field)));
+        refs.element_stored_fields.extend(stores.elements.iter().map(|&field| resolve(field)));
         for body in &bodies {
             refs.trains |= body.facts.trains;
         }
@@ -700,14 +708,25 @@ fn piped_into(value: &Expr, functions: &mut Vec<Symbol>) {
 }
 
 /// The fields assigned to.
-struct FieldStores(Vec<Symbol>);
+#[derive(Default)]
+struct FieldStores {
+    fields: Vec<Symbol>,
+    /// The fields an element of which is stored: `m.blocks[i] = block`.
+    elements: Vec<Symbol>,
+}
 
 impl Visitor for FieldStores {
     fn visit_stmt(&mut self, stmt: &Stmt) {
-        if let StmtKind::Assign { target, .. } = &stmt.kind
-            && let ExprKind::MemberAccess { member, .. } = target.kind
-        {
-            self.0.push(member);
+        if let StmtKind::Assign { target, .. } = &stmt.kind {
+            match &target.kind {
+                ExprKind::MemberAccess { member, .. } => self.fields.push(*member),
+                ExprKind::Subscript { object, .. } => {
+                    if let ExprKind::MemberAccess { member, .. } = object.kind {
+                        self.elements.push(member);
+                    }
+                }
+                _ => {}
+            }
         }
         walk_stmt(self, stmt);
     }
