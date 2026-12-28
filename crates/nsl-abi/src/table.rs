@@ -307,6 +307,9 @@ macro_rules! for_each_runtime_fn {
             [tensor] nsl_tensor_retain_if_sole(i64) -> () = tensor::nsl_tensor_retain_if_sole;
             [tensor] nsl_tensor_slot_hold(i64, i64, i8) -> () = tensor::nsl_tensor_slot_hold;
             [tensor] nsl_tensor_lend_uncounted(i64) -> () = tensor::nsl_tensor_lend_uncounted;
+            // Ownership of values of unknown type
+            [tensor] nsl_value_retain(i64) -> () = tensor::nsl_value_retain;
+            [tensor] nsl_value_handle(i64) -> i64 = tensor::nsl_value_handle;
             // Element-wise tensor ops (M14)
             [tensor] nsl_tensor_exp(i64) -> i64 = tensor::activation::nsl_tensor_exp;
             [tensor] nsl_tensor_log(i64) -> i64 = tensor::activation::nsl_tensor_log;
@@ -1441,7 +1444,8 @@ mod tests {
         // 657: the five rows that keep assigned parameters trained.
         // 659: with the two rows for a train block over unset fields.
         // 660: the train step's idle-tape check.
-        // 661: the row that keeps a field tensor lent without a reference.
-        assert_eq!(RUNTIME_ABI.len(), 661);
+        // 662: the two rows that own a value of unknown type.
+        // 663: the row that keeps a field tensor lent without a reference.
+        assert_eq!(RUNTIME_ABI.len(), 663);
     }
 }

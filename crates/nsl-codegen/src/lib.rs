@@ -65,6 +65,8 @@ mod holds;
 mod new_tensors;
 mod stored_refs;
 pub use stored_refs::stored_field_names;
+mod lent_results;
+mod releasing;
 mod tuple_ownership;
 pub mod ew_chain_fusion;
 pub mod ew_chain_ptx;
@@ -1411,6 +1413,10 @@ pub struct ImportedFunctions {
     pub no_grad_methods: std::collections::HashSet<nsl_ast::Span>,
     /// Each imported model's [`container_fields`].
     pub container_fields: std::collections::HashMap<String, ContainerFields>,
+    /// The fields any module of the program assigns to, the entry included.
+    /// Set for every module: one that reads such a field into a name takes a
+    /// reference of its own, wherever the store is written.
+    pub stored_fields: std::collections::HashSet<String>,
 }
 
 /// A model's `list`, `dict` and tuple fields, each with the type names its

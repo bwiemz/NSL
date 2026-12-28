@@ -122,6 +122,19 @@ impl Compiler<'_> {
         let result_sem_ty = self.node_type(full_expr.id).clone();
         let result_type = nsl_type_to_cl(&result_sem_ty);
         builder.append_block_param(merge_block, result_type);
+        // Where the checker does not know the type, no arm is given a
+        // reference here (the value may not be a tensor), so the two have to
+        // agree on whether one comes with it.
+        let untyped = result_sem_ty.is_indeterminate();
+        let (mut arm_borrows, mut arm_untracked) = (false, false);
+        // Each arm comes with a reference here, and whether the statement
+        // only reads the result, see `releasing.rs`.
+        let converted = self
+            .releasing
+            .ifs
+            .get(&full_expr.id)
+            .copied()
+            .filter(|_| !state.flags.in_dtype_method);
         builder
             .ins()
             .brif(cond_val, then_block, &[], else_block, &[]);
@@ -167,8 +180,22 @@ impl Compiler<'_> {
                 && state.cleanup.tensor_temporaries[temp_base_len..].contains(&then_val);
 
             if result_sem_ty.is_tensor() && !then_result_is_linear && !then_result_is_temp {
-                let _ = self.compile_call_by_name(builder, "nsl_tensor_retain", &[then_val]);
+                // A claimed call already handed over a reference.
+                if !self.is_claimed_call(then_expr) {
+                    let _ = self.compile_call_by_name(builder, "nsl_tensor_retain", &[then_val]);
+                }
                 then_result_is_temp = true;
+            }
+            if converted.is_some() {
+                if !then_result_is_temp && self.releasing.arms.contains(&then_expr.id) {
+                    self.retain_unknown(builder, then_val)?;
+                }
+            } else if untyped && !then_result_is_temp {
+                if self.arm_hands_reference(state, then_expr) {
+                    arm_untracked = true;
+                } else {
+                    arm_borrows = true;
+                }
             }
 
             for temp in state.cleanup.tensor_temporaries[temp_base_len..].iter().copied() {
@@ -252,8 +279,21 @@ impl Compiler<'_> {
                 && state.cleanup.tensor_temporaries[temp_base_len..].contains(&else_val);
 
             if result_sem_ty.is_tensor() && !else_result_is_linear && !else_result_is_temp {
-                let _ = self.compile_call_by_name(builder, "nsl_tensor_retain", &[else_val]);
+                if !self.is_claimed_call(else_expr) {
+                    let _ = self.compile_call_by_name(builder, "nsl_tensor_retain", &[else_val]);
+                }
                 else_result_is_temp = true;
+            }
+            if converted.is_some() {
+                if !else_result_is_temp && self.releasing.arms.contains(&else_expr.id) {
+                    self.retain_unknown(builder, else_val)?;
+                }
+            } else if untyped && !else_result_is_temp {
+                if self.arm_hands_reference(state, else_expr) {
+                    arm_untracked = true;
+                } else {
+                    arm_borrows = true;
+                }
             }
 
             for temp in state.cleanup.tensor_temporaries[temp_base_len..].iter().copied() {
@@ -329,6 +369,19 @@ impl Compiler<'_> {
         let merged_result = builder.block_params(merge_block)[0];
         if then_result_is_linear || else_result_is_linear {
             state.ownership.linear_consume_pending.push(merged_result);
+        } else if let Some(read) = converted {
+            // The name it is bound to releases it, or else the statement.
+            if read {
+                self.release_with_statement(builder, state, merged_result)?;
+            }
+        } else if arm_borrows {
+            // Releasing the merged value would release someone else's tensor
+            // on that path. What the other arm made leaks.
+            state.borrowed_ifs.insert(full_expr.id);
+        } else if arm_untracked {
+            // A call's result may be no tensor at all, which the statement's
+            // cleanup cannot take. What a temporary arm made leaks unless a
+            // name is bound to it.
         } else if then_result_is_temp || else_result_is_temp {
             state.cleanup.tensor_temporaries.push(merged_result);
         } else if result_sem_ty.is_tensor() {
@@ -341,10 +394,27 @@ impl Compiler<'_> {
         // merge_block param is a fresh Cranelift Value distinct from either
         // branch's result, so tracking it here does not double-register
         // arm values. Phase 1 is instrumentation only.
-        if result_sem_ty.is_tensor() || result_sem_ty.is_indeterminate() {
+        if result_sem_ty.is_tensor() || (untyped && !arm_borrows) {
             self.set_ownership(builder, state, merged_result, Ownership::Owned);
         }
         Ok(merged_result)
+    }
+
+    /// Whether an arm of an `if` of unknown type that registered no temporary
+    /// still hands over a reference: a call's result, an inner `if` whose
+    /// arms do, or a literal, which holds nothing. A name, an element or a
+    /// field read is someone else's.
+    fn arm_hands_reference(&self, state: &FuncState, arm: &Expr) -> bool {
+        let arm = super::unparenthesized(arm);
+        match &arm.kind {
+            ExprKind::IntLiteral(_)
+            | ExprKind::FloatLiteral(_)
+            | ExprKind::BoolLiteral(_)
+            | ExprKind::StringLiteral(_)
+            | ExprKind::NoneLiteral => true,
+            ExprKind::IfExpr { .. } => !state.borrowed_ifs.contains(&arm.id),
+            _ => self.expr_call_returns_owning_ref(arm),
+        }
     }
 
     fn coerce_expr_value(

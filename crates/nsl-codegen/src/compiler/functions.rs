@@ -171,6 +171,10 @@ impl Compiler<'_> {
             .map(|name| self.resolve_sym(name).to_string())
             .collect();
         self.build_stored_refs(stmts, &local_defs);
+        // After the stored refs: an argument a function keeps is kept.
+        self.find_lent_calls(stmts);
+        // After the lent calls: which of them a caller claims.
+        self.find_releasing(stmts);
 
         if std::env::var("NSL_DEBUG_ESCAPE").as_deref() == Ok("1") {
             nsl_log::nsl_log!(INFO, "escape", "[escape] analysed {} functions/methods", self.escape.len());
@@ -440,6 +444,8 @@ impl Compiler<'_> {
         };
         let refs = crate::stored_refs::StoredRefs::analyze(program, &resolve);
         self.stored_refs = refs;
+        self.stored_refs
+            .also_reassigned(&self.compile_options.imported_model.functions.stored_fields);
         // Under linear types a use gives the reference up: nothing is
         // released on rebinding.
         if self.features.linear_types_enabled {
@@ -999,6 +1005,7 @@ impl Compiler<'_> {
                             crate::tuple_ownership::declares_tuple(fn_def.return_type.as_ref());
                         state.returns_tensor =
                             self.declares_tensor(fn_def.return_type.as_ref());
+                        self.note_return_sources(&mut builder, &mut state, &fn_def.params, &rewritten_stmts);
                         self.open_owned_slots(&mut builder, &mut state, &rewritten_stmts);
                         for stmt in &rewritten_stmts {
                             if let Err(e) = self.compile_stmt(&mut builder, &mut state, stmt) {
@@ -1162,6 +1169,7 @@ impl Compiler<'_> {
                             crate::tuple_ownership::declares_tuple(fn_def.return_type.as_ref());
                         state.returns_tensor =
                             self.declares_tensor(fn_def.return_type.as_ref());
+                        self.note_return_sources(&mut builder, &mut state, &fn_def.params, &fn_def.body.stmts);
                         self.open_owned_slots(&mut builder, &mut state, &fn_def.body.stmts);
                         for stmt in &fn_def.body.stmts {
                             if let Err(e) = self.compile_stmt(&mut builder, &mut state, stmt) {

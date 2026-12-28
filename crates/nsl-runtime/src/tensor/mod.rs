@@ -39,6 +39,8 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicUsize;
 
 use crate::autodiff;
 use crate::elementwise::{self, Float, Kernel, CHEAP};
@@ -1745,6 +1747,63 @@ pub extern "C" fn nsl_tensor_free(tensor_ptr: i64) {
     }
 }
 
+/// Pages (of 4 KiB) a tensor header has been found in: the guarded free reads
+/// these without asking the kernel again.
+#[cfg(unix)]
+static TENSOR_PAGES: [AtomicUsize; 64] = [const { AtomicUsize::new(0) }; 64];
+
+/// The word at `ptr` (8-aligned, not null), or `None` where reading it would
+/// fault: a value of unknown type may be an integer, and any large multiple
+/// of 8 looks like an address.
+#[cfg(unix)]
+fn guarded_magic(ptr: i64) -> Option<u32> {
+    let page = (ptr as usize) >> 12;
+    let seen = &TENSOR_PAGES[(page ^ (page >> 6)) % TENSOR_PAGES.len()];
+    if seen.load(Ordering::Relaxed) == page {
+        // SAFETY: a tensor header was read from this page.
+        return Some(unsafe { (ptr as *const u32).read() });
+    }
+    let magic = readable_word(ptr as usize)?;
+    if magic == TENSOR_MAGIC {
+        seen.store(page, Ordering::Relaxed);
+    }
+    Some(magic)
+}
+
+#[cfg(not(unix))]
+fn guarded_magic(ptr: i64) -> Option<u32> {
+    // SAFETY: not checked here; `ptr` is a tensor or an integer below 0x10000.
+    Some(unsafe { (ptr as *const u32).read() })
+}
+
+#[cfg(unix)]
+fn readable_word(addr: usize) -> Option<u32> {
+    // Linux can copy the word and report a fault, reserved pages included.
+    #[cfg(target_os = "linux")]
+    {
+        let mut word = 0u32;
+        let local = libc::iovec { iov_base: (&raw mut word).cast(), iov_len: 4 };
+        let remote = libc::iovec { iov_base: addr as *mut c_void, iov_len: 4 };
+        // SAFETY: the kernel checks the address read; the one written is ours.
+        let read = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
+        if read == 4 {
+            return Some(word);
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EFAULT) {
+            return None;
+        }
+        // Not allowed in this sandbox: ask whether the page is mapped.
+    }
+    // SAFETY: sysconf and msync only look things up.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let base = (addr & !(page - 1)) as *mut c_void;
+    if unsafe { libc::msync(base, page, libc::MS_ASYNC) } != 0 {
+        return None;
+    }
+    // SAFETY: the page is mapped.
+    Some(unsafe { (addr as *const u32).read() })
+}
+
 /// Safe version of nsl_tensor_free that probes the magic field before freeing.
 /// Used for Type::Unknown variables where we can't be sure the i64 is a tensor pointer.
 #[unsafe(no_mangle)]
@@ -1752,11 +1811,34 @@ pub extern "C" fn nsl_tensor_free_if_valid(ptr: i64) {
     if ptr == 0 { return; }
     if (ptr as u64) < 0x10000 { return; }
     if !(ptr as usize).is_multiple_of(8) { return; }
-    let magic = unsafe { *(ptr as *const u32) };
-    if magic == TENSOR_MAGIC {
+    if guarded_magic(ptr) == Some(TENSOR_MAGIC) {
         nsl_tensor_free(ptr);
         NSL_DEBUG_EPILOG_FREE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Whether a value of unknown type is a live tensor, without faulting on an
+/// integer. The twin of [`nsl_tensor_free_if_valid`]'s test: what
+/// [`nsl_value_retain`] takes, that releases.
+fn is_live_tensor(ptr: i64) -> bool {
+    ptr as u64 >= 0x10000
+        && (ptr as usize).is_multiple_of(8)
+        && guarded_magic(ptr) == Some(TENSOR_MAGIC)
+}
+
+/// Take a reference to a value of unknown type, if it is a tensor.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_value_retain(value: i64) {
+    if is_live_tensor(value) {
+        nsl_tensor_retain(value);
+    }
+}
+
+/// `value` if it is a tensor, else 0: what a statement's cleanup, which only
+/// takes tensors, releases.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_value_handle(value: i64) -> i64 {
+    if is_live_tensor(value) { value } else { 0 }
 }
 
 /// Release a compiler-emitted *transient*: an intermediate that exists only
@@ -7825,6 +7907,32 @@ mod offload_envelope_tests {
 #[cfg(test)]
 mod epilog_counter_tests {
     use super::*;
+
+    /// A value of unknown type may be an integer: the guarded free leaves one
+    /// alone where nothing is mapped, or where a page is only reserved.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_integer_is_not_read() {
+        // SAFETY: a private mapping of our own, never read.
+        unsafe {
+            let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let reserved = libc::mmap(
+                std::ptr::null_mut(),
+                page,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            );
+            assert_ne!(reserved, libc::MAP_FAILED);
+            nsl_tensor_free_if_valid(reserved as i64);
+            assert_eq!(libc::munmap(reserved, page), 0);
+            nsl_tensor_free_if_valid(reserved as i64);
+        }
+        nsl_tensor_free_if_valid(100_000_000);
+        nsl_tensor_free_if_valid(i64::MAX - 7);
+        nsl_tensor_free_if_valid(-8);
+    }
 
     /// Helper: create a 1-D f64 tensor (CPU, dtype=0, contiguous, refcount=1).
     fn make_tensor_f64(data: &[f64]) -> i64 {

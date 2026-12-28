@@ -88,13 +88,40 @@ pub struct ModuleGraph {
 }
 
 impl ModuleGraph {
+    /// Every field name a statement of any module assigns to
+    /// (`ImportedFunctions::stored_fields`).
+    pub fn stored_fields(&self, interner: &Interner) -> std::collections::HashSet<String> {
+        struct Stored<'a>(&'a Interner, std::collections::HashSet<String>);
+        impl Visitor for Stored<'_> {
+            fn visit_stmt(&mut self, stmt: &Stmt) {
+                if let StmtKind::Assign { target, .. } = &stmt.kind
+                    && let ExprKind::MemberAccess { member, .. } = &target.kind
+                    && let Some(name) = self.0.resolve(member.0)
+                {
+                    self.1.insert(name.to_string());
+                }
+                walk_stmt(self, stmt);
+            }
+        }
+        let mut stored = Stored(interner, Default::default());
+        for module in self.modules.values() {
+            for stmt in &module.ast.stmts {
+                stored.visit_stmt(stmt);
+            }
+        }
+        stored.1
+    }
+
     /// The undecorated free functions and the models of every module but
     /// the entry, for source AD to inline
     /// (`ImportedModelOptions::functions`).
     ///
     /// A name identifies one of them: see [`crate::unique_names`].
     pub fn imported_functions(&self, interner: &Interner) -> nsl_codegen::ImportedFunctions {
-        let mut out = nsl_codegen::ImportedFunctions::default();
+        let mut out = nsl_codegen::ImportedFunctions {
+            stored_fields: self.stored_fields(interner),
+            ..Default::default()
+        };
         for path in &self.dep_order {
             if *path == self.entry {
                 continue;
