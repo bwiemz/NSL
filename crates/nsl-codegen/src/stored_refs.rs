@@ -1201,7 +1201,15 @@ impl Visitor for ElementUses<'_, '_> {
             ExprKind::MemberAccess { object, .. } if self.is_param(object) => {}
             ExprKind::ListComp { element, generators } => {
                 for generator in generators {
-                    if !self.is_param(&generator.iterable) {
+                    let walked =
+                        walked_lists(self.callees, &generator.pattern, &generator.iterable);
+                    if let Some(args) = walked {
+                        for arg in args {
+                            if !self.is_param(&arg.value) {
+                                self.visit_expr(&arg.value);
+                            }
+                        }
+                    } else if !self.is_param(&generator.iterable) {
                         self.visit_expr(&generator.iterable);
                     }
                     self.visit_pattern(&generator.pattern);

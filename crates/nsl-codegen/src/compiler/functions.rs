@@ -400,7 +400,7 @@ impl Compiler<'_> {
         let is_model = |object: &nsl_ast::expr::Expr| match self.node_type(object.id).strip_borrow() {
             Type::Model { .. } => true,
             // The types of an imported body are not known here.
-            Type::Unknown => matches!(object.kind, ExprKind::Ident(name) if resolve(name) == "self"),
+            Type::Unknown => matches!(object.kind, ExprKind::SelfRef),
             _ => false,
         };
         let program = crate::stored_refs::Program {

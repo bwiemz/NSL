@@ -45,8 +45,16 @@ fn prints(source: &str, expected: &str) {
 #[cfg(target_os = "linux")]
 #[track_caller]
 fn runs_in_150_mb(source: &str) {
+    runs_in_150_mb_with_library("", source);
+}
+
+/// The same for a program beside a module `lib`.
+#[cfg(target_os = "linux")]
+#[track_caller]
+fn runs_in_150_mb_with_library(library: &str, source: &str) {
     for flags in BOTH_AD {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lib.nsl"), library).unwrap();
         let program = dir.path().join("prog");
         let args = [&["build", "-o", program.to_str().unwrap()], flags].concat();
         let out = nsl(dir.path(), source, &args);
@@ -898,5 +906,46 @@ print(held)
          (tensor([2.0, 2.0, 2.0, 2.0]), tensor([2.0, 2.0, 2.0, 2.0]))\n\
          tensor([2.0, 2.0, 2.0, 2.0])\n\
          [tensor([2.0, 2.0, 2.0, 2.0])]",
+    );
+}
+
+/// A function or method of an imported module that only reads its list, also
+/// through `reversed` in a comprehension and through another method of `self`,
+/// keeps nothing of it.
+#[test]
+#[cfg(target_os = "linux")]
+fn an_imported_reader_of_a_list_lets_the_field_free() {
+    runs_in_150_mb_with_library(
+        r#"fn backwards(ps: List<Tensor>) -> float:
+    let n = [p.sum().item() for p in reversed(ps)]
+    return n[0]
+
+model Norm:
+    k: Tensor = ones([1])
+
+    fn total(self, ps: List<Tensor>) -> float:
+        return ps[0].sum().item()
+
+    fn twice(self, ps: List<Tensor>) -> float:
+        return self.total(ps) * 2.0
+"#,
+        r#"from lib import backwards, Norm
+
+model M:
+    w: Tensor = ones([512, 512])
+    b: Tensor = ones([512, 512])
+
+fn main():
+    let m = M()
+    let h = Norm()
+    let s = 0.0
+    for i in range(300):
+        s = s + backwards([m.w]) + h.twice([m.b])
+        m.w = m.w * 0.999
+        m.b = m.b * 0.999
+    print("done")
+
+main()
+"#,
     );
 }
