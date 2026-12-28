@@ -129,6 +129,11 @@ impl StoredRefs {
     }
 
     /// Whether the program stores into a field named `field`, on any object.
+    /// A statement of another module of the program stores into these.
+    pub(crate) fn also_reassigned(&mut self, fields: &HashSet<String>) {
+        self.reassigned_fields.extend(fields.iter().cloned());
+    }
+
     pub fn field_reassigned(&self, field: &str) -> bool {
         self.reassigned_fields.contains(field)
     }

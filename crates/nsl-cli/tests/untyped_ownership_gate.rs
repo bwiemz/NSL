@@ -407,3 +407,44 @@ print("done")
         "lambda_flat",
     );
 }
+
+/// A module that reads a field into a name holds what it read, whichever
+/// module stores into the field.
+#[test]
+fn a_field_stored_by_another_module_is_held_where_it_is_read() {
+    let lib = r#"
+model M:
+    w: Tensor = zeros([4])
+
+fn use_after(m: M, cb: (int) -> int) -> Tensor:
+    let old = m.w
+    let z = cb(0)
+    let junk = full([4], 7.0)
+    return old * 1.0
+"#;
+    // The store is the entry's, and then another imported module's.
+    let stores = r#"
+from lib import M, use_after
+
+fn put(m: M, v: Tensor):
+    m.w = v
+
+fn run():
+    let m = M()
+    put(m, full([4], 1.0) * 1.0)
+    let cb = |z: int| bump(m)
+    print(use_after(m, cb))
+
+fn bump(mm: M) -> int:
+    put(mm, full([4], 2.0) * 1.0)
+    return 1
+"#;
+    let expected = &["tensor([1.0, 1.0, 1.0, 1.0])"];
+    let entry = format!("{stores}\nrun()\n");
+    assert_prints(&[("main.nsl", &entry), ("lib.nsl", lib)], "cross", expected);
+    assert_prints(
+        &[("main.nsl", "from other import run\n\nrun()\n"), ("other.nsl", stores), ("lib.nsl", lib)],
+        "sibling",
+        expected,
+    );
+}

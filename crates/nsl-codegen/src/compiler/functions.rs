@@ -362,6 +362,8 @@ impl Compiler<'_> {
         };
         let refs = crate::stored_refs::StoredRefs::analyze(program, &resolve);
         self.stored_refs = refs;
+        self.stored_refs
+            .also_reassigned(&self.compile_options.imported_model.functions.stored_fields);
         // Under linear types a use gives the reference up: nothing is
         // released on rebinding.
         if self.features.linear_types_enabled {
