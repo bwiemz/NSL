@@ -409,6 +409,51 @@ main()
     );
 }
 
+/// The check of an attention launch ends the block it is in, partway through a
+/// statement. A hold taken before it is still given up after it. (The launch
+/// needs a GPU, so this reads the code instead of running it.)
+#[test]
+fn holds_are_given_up_after_an_attention_launch() {
+    let source = r#"model M:
+    k: Tensor = ones([1, 1, 4, 32])
+
+    @flash_attention(head_dim=32, causal=false)
+    fn forward(self, q: Tensor) -> Tensor:
+        return self.k + scaled_dot_product_attention(q, self.k, self.k, 1.0)
+
+    fn put(self, t: Tensor):
+        let n = t * 1.0
+        self.k = n
+
+fn main():
+    let m = M()
+    print(m.forward(ones([1, 1, 4, 32])).sum())
+
+main()
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("prog");
+    let out = nsl(dir.path(), source, &["build", "--dump-ir", "-o", program.to_str().unwrap()]);
+    let ir = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{ir}");
+    let method = ir.split("IR: ").find(|part| part.contains("M_forward")).expect("the method's IR");
+    // The three reads of `self.k`: each is retained, and freed again.
+    let reads: Vec<&str> = method
+        .lines()
+        .filter(|line| line.contains("= load.i64") && line.ends_with(" v0"))
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    assert_eq!(reads.len(), 3, "{method}");
+    for read in reads {
+        let alone = format!("({read})");
+        let calls = method
+            .lines()
+            .filter(|line| line.trim_start().starts_with("call ") && line.ends_with(&alone))
+            .count();
+        assert_eq!(calls, 2, "the retain and the free of {read}:\n{method}");
+    }
+}
+
 /// A hold not given up keeps a tensor of 4 MB each time round: 250 of them
 /// cannot fit in 150 MB of address space.
 #[cfg(target_os = "linux")]

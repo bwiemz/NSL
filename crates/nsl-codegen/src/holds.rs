@@ -122,6 +122,14 @@ fn can_refer_to_tensor(ty: &Type) -> bool {
     }
 }
 
+/// Whether the block the builder is in already ends, so that nothing more can
+/// be emitted. `state.current_block` does not always say: the check of an
+/// attention launch moves the builder on without it, and a release skipped
+/// there would leak.
+fn block_ended(builder: &FunctionBuilder) -> bool {
+    builder.current_block().is_some_and(|block| is_block_filled(builder, block))
+}
+
 impl Compiler<'_> {
     /// The locals `stmt` may bind again while what it read from them is still
     /// in use: in a block expression among its own expressions, or in the arms
@@ -242,7 +250,7 @@ impl Compiler<'_> {
             }
             _ => false,
         };
-        if !releasable || state.current_block.is_some_and(|block| is_block_filled(builder, block)) {
+        if !releasable || block_ended(builder) {
             return Ok(());
         }
         self.compile_call_by_name(builder, "nsl_tensor_retain", &[value])?;
@@ -258,7 +266,7 @@ impl Compiler<'_> {
         state: &mut FuncState,
         mark: usize,
     ) -> Result<(), CodegenError> {
-        if state.current_block.is_some_and(|block| is_block_filled(builder, block)) {
+        if block_ended(builder) {
             return Ok(());
         }
         for index in mark..state.holds.held.len() {
