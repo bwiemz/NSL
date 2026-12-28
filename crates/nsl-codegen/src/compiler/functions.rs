@@ -591,7 +591,7 @@ impl Compiler<'_> {
         state: &mut FuncState,
         md: &nsl_ast::decl::ModelDef,
         init: &nsl_ast::expr::Expr,
-        slot: Value,
+        (object, offset): (Value, i64),
         val: Value,
     ) -> Result<(), CodegenError> {
         let ty = self.node_type(init.id);
@@ -606,6 +606,7 @@ impl Compiler<'_> {
         match &crate::tuple_ownership::unparen(init).kind {
             ExprKind::MemberAccess { .. } => {
                 // 1 retains; see `nsl_tensor_slot_hold`.
+                let slot = builder.ins().iadd_imm_s(object, offset);
                 let how = builder.ins().iconst(cl_types::I8, 1);
                 self.compile_call_by_name(builder, "nsl_tensor_slot_hold", &[slot, val, how])?;
             }
@@ -786,8 +787,8 @@ impl Compiler<'_> {
                                 builder
                                     .ins()
                                     .store(MemFlagsData::trusted(), val, ptr, *offset as i32);
-                                let slot = builder.ins().iadd_imm_s(ptr, *offset as i64);
-                                self.keep_initializer(&mut builder, &mut state, md, init_expr, slot, val)?;
+                                let field = (ptr, *offset as i64);
+                                self.keep_initializer(&mut builder, &mut state, md, init_expr, field, val)?;
                                 self.end_value_holds(&mut builder, &mut state, mark)?;
                             } else {
                                 // Store zero for uninitialized fields
