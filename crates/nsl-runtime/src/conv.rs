@@ -367,8 +367,7 @@ struct PlaneSum<'a, T> {
 impl<T: Real> Kernel for PlaneSum<'_, T> {
     #[inline(always)]
     fn run(self) {
-        let chunks = self.plane.chunks_exact(8);
-        let rest = chunks.remainder();
+        let (chunks, rest) = self.plane.as_chunks::<8>();
         for chunk in chunks {
             for (s, &v) in self.sums.iter_mut().zip(chunk) {
                 *s += v.wide();
@@ -627,7 +626,7 @@ fn max_lanes<T: Real>(g: &Window, plane: &[T], rows: Range<usize>, left: usize) 
             match g.sw {
                 1 => v.copy_from_slice(src),
                 2 => {
-                    for (v, pair) in v.iter_mut().zip(src.chunks_exact(2)) {
+                    for (v, pair) in v.iter_mut().zip(src.as_chunks::<2>().0) {
                         *v = pair[0];
                     }
                     v[LANES - 1] = src[2 * (LANES - 1)];
