@@ -2271,6 +2271,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Comprehension names (2026-12-28). -->
+- **A comprehension variable no longer replaces an outer variable of the same name.** After `[sum(t).item() for t in m]`, an outer `t` read a freed row (`invalid tensor handle`), printed the last element, or, when the types differed, printed a pointer, panicked in the runtime or failed the Cranelift verifier. The name is now the comprehension's own, as in Python.
+
 <!-- Loops inside branches (2026-12-28). -->
 - **A `for` over a computed iterable compiles inside an `if`, a `match` arm or another loop.** `for t in [x * 2.0 + 1.0]:`, the rows of `x * 2.0 + 1.0`, `range(int(sum(x).item()))` and a model array of `make(x * 2.0).blocks` failed there with `Verifier errors` ("uses value from non-dominating inst"). What the iterable computes on the way is now freed when the loop ends.
 

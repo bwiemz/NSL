@@ -396,3 +396,54 @@ print("done")
 "#,
     );
 }
+
+/// A comprehension's variable replaced an outer variable of the same name, so
+/// the outer one read a freed row, the wrong value or did not compile.
+#[test]
+fn a_comprehension_variable_is_its_own() {
+    let out = lines_of(
+        r#"fn inside() -> int:
+    let t = ones([4]) * 5.0
+    let l = [sum(t).item() for t in ones([2, 3])]
+    print(t)
+    return 0
+
+let t = ones([4])
+let rows = [sum(t).item() for t in ones([2, 3])]
+print(rows)
+print(t)
+let n = 100
+print([n * 2 for n in [1, 2]])
+print(n)
+print([n for n in ["a", "b"]])
+print(n + 1)
+let x = [1, 2, 3]
+print([x for x in x])
+print(x)
+let y = ones([4])
+print([y * 2.0 for y in [1.5, 2.5]])
+print(y)
+let a = 7
+let b = "s"
+let pairs = [(1, ones([2]))]
+print([a + int(sum(b).item()) for (a, b) in pairs])
+print(a)
+print(b)
+let nest = [[1, 2], [3]]
+print([[v * 10 for v in v] for v in nest])
+for i in range(2):
+    print([t for t in [i, i]])
+    print(t)
+inside()
+"#,
+    );
+    let fives = "tensor([5.0, 5.0, 5.0, 5.0])";
+    assert_eq!(
+        out,
+        [
+            "[3, 3]", FOURS, "[2, 4]", "100", "[\"a\", \"b\"]", "101", "[1, 2, 3]", "[1, 2, 3]",
+            "[3, 5]", FOURS, "[3]", "7", "s", "[[10, 20], [30]]", "[0, 0]", FOURS, "[1, 1]",
+            FOURS, fives,
+        ]
+    );
+}
