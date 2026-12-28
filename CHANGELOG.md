@@ -2271,6 +2271,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- In a `@flash_attention` method, a tensor read before the attention call in the same statement (`return self.bias + scaled_dot_product_attention(...)`) got a reference that was never released, so the tensor leaked once the field was stored again. It is now released after the call.
+
+- **A tensor read from a name or a model field could be freed while the statement was still using it.** The program aborted on a freed tensor or printed wrong numbers. This happened when a call stored into the field (`sgd(m, m.w)`, `m.w * m.bump()`, `for w in [m.a, m.b]:` with `m.a = ...` in the body, `match` and `while let` on a field), and when the same statement bound the name again (`a + if c:` with `a = ...` in the branch, `match a:` or `for v in [a, b]:` with `a = ...` in the body). Such a read now takes a reference until the value is no longer in use. A store in a `fn` declared inside another function now counts as a store into that field.
+  - The tensor that was replaced now lives until the statement ends: to the end of the loop for a `for`, of the current turn for a `while let`, of the whole statement for a `match`.
+  - Programs that neither store into a field that is read nor bind a name again in these places compile to the same code as before.
+
+- A statement inside a block expression (`x + if c: ... else: ...`) no longer frees what the surrounding statement is still using. It stopped compilation with a Cranelift verifier error or a compiler panic.
 - `fp16` values smaller than 6.1e-5 in magnitude (subnormals) were read as half
   their value by casts, printing, elementwise ops and the tensor-parallel
   all-reduce.

@@ -189,9 +189,13 @@ impl StoredRefs {
                 });
             }
         }
-        for body in &bodies {
-            refs.reassigned_fields.extend(body.facts.assigned_fields.iter().map(|&f| resolve(f)));
+        // Every store, also one in a `fn` declared inside another body.
+        let mut stores = FieldStores(Vec::new());
+        stmts.iter().for_each(|stmt| stores.visit_stmt(stmt));
+        for def in local.values().chain(imported.values()) {
+            stores.visit_block(&def.body);
         }
+        refs.reassigned_fields.extend(stores.0.iter().map(|&field| resolve(field)));
         for body in &bodies {
             let Some(key) = &body.key else { continue };
             let Some(def) = local.get(key).or_else(|| imported.get(key)) else {
@@ -434,8 +438,6 @@ struct Facts {
     returned: Vec<Expr>,
     /// Assigned to a name, field or element that already exists.
     stored: Vec<Expr>,
-    /// The fields assigned to.
-    assigned_fields: Vec<Symbol>,
     /// Passed to `append`, `push` or `insert`.
     appended: Vec<Expr>,
     /// A model's field initializers.
@@ -620,6 +622,20 @@ impl Collect<'_> {
     }
 }
 
+/// The fields assigned to.
+struct FieldStores(Vec<Symbol>);
+
+impl Visitor for FieldStores {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        if let StmtKind::Assign { target, .. } = &stmt.kind
+            && let ExprKind::MemberAccess { member, .. } = target.kind
+        {
+            self.0.push(member);
+        }
+        walk_stmt(self, stmt);
+    }
+}
+
 /// Every name read in an expression.
 struct NameSet(HashSet<Symbol>);
 
@@ -702,9 +718,6 @@ impl Visitor for Collect<'_> {
                         .entry(name)
                         .or_default()
                         .push((stmt.span.start.0, stmt.span.end.0));
-                }
-                if let ExprKind::MemberAccess { member, .. } = target.kind {
-                    self.facts.assigned_fields.push(member);
                 }
                 self.facts.stored.push(value.clone());
             }
