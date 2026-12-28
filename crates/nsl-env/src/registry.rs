@@ -861,6 +861,15 @@ pub static REGISTRY: &[EnvVar] = &[
         "Test hook: miscount parameter <idx>'s gradient contributions on purpose (double or drop) so the grad-integrity failing arm is reachable."
     ),
     var!(
+        "NSL_HALF_CASE",
+        Str,
+        "fwd:<name>:<dtype> or grad:<name>:<dtype>",
+        "unset (child test body returns immediately)",
+        Test,
+        Test,
+        "Test harness only: names the one fp16 or bf16 case the re-exec'd child of the half-precision sweep runs."
+    ),
+    var!(
         "NSL_HANDLE_GATE_SCENARIO",
         Str,
         "null | poisoned | garbage | freed | valid",

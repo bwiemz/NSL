@@ -177,6 +177,10 @@ pub(crate) fn builtin_returns_owned_ref(name: &str) -> bool {
             | "tensor"
             | "ones_like"
             | "full_like"
+            // The argument itself (with a new reference) when nothing is
+            // converted.
+            | "cast_like"
+            | "half_to_f32"
             | "one_hot"
             | "randint"
             | "randperm"

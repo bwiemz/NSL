@@ -475,6 +475,8 @@ macro_rules! for_each_runtime_fn {
             [abi_tensor] nsl_tensor_to_fp16(i64) -> i64 = tensor::precision_cast::nsl_tensor_to_fp16;
             [abi_tensor] nsl_tensor_to_f32(i64) -> i64 = tensor::precision_cast::nsl_tensor_to_f32;
             [abi_tensor] nsl_tensor_to_dtype(i64, i64) -> i64 = tensor::precision_cast::nsl_tensor_to_dtype;
+            [abi_tensor] nsl_tensor_cast_like(i64, i64) -> i64 = tensor::precision_cast::nsl_tensor_cast_like;
+            [abi_tensor] nsl_tensor_half_to_f32(i64) -> i64 = tensor::precision_cast::nsl_tensor_half_to_f32;
             // M52c: CSR sparse matmul (row_ptrs, col_indices, values, B, nrows, ncols, nnz) -> C
             // Fused RoPE backward: -rotate_half(dy) in one launch (bit-exact)
             [abi_tensor] nsl_tensor_rotate_half_neg(i64) -> i64 = tensor::shape_ops::nsl_tensor_rotate_half_neg;
@@ -1416,8 +1418,8 @@ mod tests {
         // two closure reference rows, the two optimizer step rows, nine format
         // and dataloader rows and three tuple rows), the seventeen array
         // operation rows, the three aliased-parameter rows, the two rows for
-        // lists that hold their tensors, nsl_tape_begin and the two optimizer
-        // parameter list rows.
-        assert_eq!(RUNTIME_ABI.len(), 650);
+        // lists that hold their tensors, nsl_tape_begin, the two optimizer
+        // parameter list rows and the `cast_like` and `half_to_f32` rows.
+        assert_eq!(RUNTIME_ABI.len(), 652);
     }
 }

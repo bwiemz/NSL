@@ -681,6 +681,13 @@ fn plan_train_block(
             .with_checkpoint_policies(compiler.compile_options.checkpoint.policies.clone())
             .with_fused_ce_config(fused_ce_cfg);
         extractor.set_model_method_bodies(compiler.models.model_method_bodies.clone());
+        // The same functions the real extraction inlines: a method that calls
+        // one, as the stdlib attention does, fails here without them.
+        extractor.set_no_grad_defs(compiler.registry.no_grad_defs.clone());
+        extractor.set_user_fn_bodies(
+            compiler.free_fn_bodies.clone(),
+            compiler.compile_options.imported_model.functions.clone(),
+        );
         extractor.set_type_map(compiler.type_map);
         extractor.set_model_field_types(compiler.models.model_field_types.clone());
         extractor.set_model_field_ranks(compiler.models.model_field_ranks.clone());

@@ -21,7 +21,8 @@
 //! diagnostic) makes them round it, which reproduces the unfused bf16 chain
 //! bit for bit.
 
-use crate::tensor::{DTYPE_BF16, DTYPE_F32, NslTensor};
+use crate::tensor::precision_cast::nsl_tensor_to_dtype;
+use crate::tensor::{halfprec, DTYPE_BF16, DTYPE_F32, NslTensor};
 
 /// `NSL_SWIGLU_ROUND_SILU=1`: round `silu(g)` to bf16 inside the fused
 /// kernels when `g` is bf16, as the unfused chain's store does. Read once.
@@ -61,6 +62,10 @@ fn storage(tag: u16) -> nsl_kir::kernels::storage::Storage {
 /// An owned f32 handle on `t`'s values: `t` (a new reference) or a widened copy.
 fn widened(t: i64) -> i64 {
     let tt = NslTensor::from_ptr_ref(t);
+    if tt.device == 0 && halfprec::is_half(tt.dtype) {
+        // A cast the tape records, so the gradient reaches `t`.
+        return nsl_tensor_to_dtype(t, i64::from(DTYPE_F32));
+    }
     if tt.dtype == DTYPE_BF16 {
         return crate::tensor::precision_cast::convert_untaped(t, DTYPE_F32);
     }
@@ -71,6 +76,12 @@ fn widened(t: i64) -> i64 {
 
 /// `r` (owned) stored as `out`, freeing `r` if it had to be converted.
 fn narrowed(r: i64, out: u16) -> i64 {
+    let tr = NslTensor::from_ptr_ref(r);
+    if tr.device == 0 && halfprec::is_half(out) && tr.dtype != out {
+        let n = nsl_tensor_to_dtype(r, i64::from(out));
+        crate::tensor::nsl_tensor_free(r);
+        return n;
+    }
     if out == DTYPE_BF16 && NslTensor::from_ptr_ref(r).dtype != DTYPE_BF16 {
         let n = crate::tensor::precision_cast::convert_untaped(r, DTYPE_BF16);
         crate::tensor::nsl_tensor_free(r);

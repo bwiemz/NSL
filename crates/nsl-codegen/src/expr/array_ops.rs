@@ -165,7 +165,10 @@ impl Compiler<'_> {
             .first()
             .is_some_and(|a| self.node_type(a.value.id).is_tensor());
         let always = is_array_constructor(name)
-            || matches!(name, "zeros_like" | "ones_like" | "full_like" | "one_hot");
+            || matches!(
+                name,
+                "zeros_like" | "ones_like" | "full_like" | "one_hot" | "cast_like" | "half_to_f32"
+            );
         // `reduce_max(t, dim, keepdim)` has its own lowering.
         let positional_reduce_max =
             name == "reduce_max" && args.len() == 3 && args.iter().all(|a| a.name.is_none());
@@ -213,6 +216,14 @@ impl Compiler<'_> {
             "full_like" => {
                 let value = self.coerce(builder, needed(1)?, cl_types::F64);
                 self.compile_call_by_name(builder, "nsl_tensor_full_like", &[needed(0)?, value])?
+            }
+            "cast_like" => self.compile_call_by_name(
+                builder,
+                "nsl_tensor_cast_like",
+                &[needed(0)?, needed(1)?],
+            )?,
+            "half_to_f32" => {
+                self.compile_call_by_name(builder, "nsl_tensor_half_to_f32", &[needed(0)?])?
             }
             "one_hot" => {
                 let classes = self.coerce(builder, needed(1)?, cl_types::I64);

@@ -498,10 +498,11 @@ enum BuiltinEffect {
 /// `None` for a name whose arguments it may keep (or that is not listed).
 fn builtin_effect(name: &str) -> Option<BuiltinEffect> {
     match name {
-        // `contiguous` and `unsqueeze` hold a count on their source; `str` of
-        // a string and `int` of a tensor are their argument itself.
-        // `max` / `min` of strings hand back one of them.
-        "contiguous" | "unsqueeze" | "int" | "float" | "str" | "bool" | "max" | "min" => {
+        // `contiguous`, `unsqueeze`, `cast_like` and `half_to_f32` hold a count
+        // on their source; `str` of a string and `int` of a tensor are their
+        // argument itself. `max` / `min` of strings hand back one of them.
+        "contiguous" | "unsqueeze" | "cast_like" | "half_to_f32" | "int" | "float" | "str"
+        | "bool" | "max" | "min" => {
             Some(BuiltinEffect::MayReturnArgument)
         }
         "print" | "len" => Some(BuiltinEffect::Reads),

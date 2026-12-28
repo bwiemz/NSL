@@ -11,6 +11,7 @@ use crate::memory::checked_alloc;
 
 #[cfg(feature = "cuda")]
 use super::get_shape_vec;
+use super::halfprec;
 use super::{nsl_tensor_contiguous, nsl_tensor_free, nsl_tensor_to_device, NslTensor};
 
 /// If `b` is on a different device than `a`, transfer `b` to `a`'s device.
@@ -963,6 +964,20 @@ pub extern "C" fn nsl_tensor_wgrad_accum_mx_h(
 /// fallen back — testing the decomposed chain against itself.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_wgrad_accum(m_ptr: i64, x_ptr: i64, g_ptr: i64, s: f64) {
+    // A host f16 or bf16 accumulator: the whole chain in f32, then `m` holds
+    // the sum rounded once.
+    if let Some(dtype) = halfprec::host_half(m_ptr) {
+        crate::accum_fresh::materialize(m_ptr);
+        let wide = halfprec::unrecorded(|| halfprec::widen(m_ptr));
+        halfprec::with_f32([x_ptr, g_ptr], |[x, g]| {
+            nsl_tensor_wgrad_accum(wide, x, g, s);
+            0
+        });
+        let rounded = halfprec::narrow(wide, dtype);
+        crate::tensor::nsl_tensor_copy_data(m_ptr, rounded);
+        nsl_tensor_free(rounded);
+        return;
+    }
     let m = NslTensor::from_ptr_ref(m_ptr);
     let x = NslTensor::from_ptr_ref(x_ptr);
     let g = NslTensor::from_ptr_ref(g_ptr);
@@ -1069,6 +1084,23 @@ pub extern "C" fn nsl_tensor_wgrad_accum(m_ptr: i64, x_ptr: i64, g_ptr: i64, s: 
 
 // === Matrix multiply ===
 
+/// Tape and trace records of a host matmul.
+fn record_matmul(a_ptr: i64, b_ptr: i64, result: i64) {
+    if autodiff::is_recording() {
+        NslTensor::from_ptr(a_ptr).refcount.fetch_add(1, Ordering::SeqCst);
+        NslTensor::from_ptr(b_ptr).refcount.fetch_add(1, Ordering::SeqCst);
+        autodiff::maybe_record(autodiff::TapeOp::MatMul {
+            a: a_ptr,
+            b: b_ptr,
+            out: result,
+            saved_a: a_ptr,
+            saved_b: b_ptr,
+        });
+    }
+    #[cfg(feature = "interop")]
+    crate::trace::record(crate::trace::OpType::MatMul, &[a_ptr, b_ptr], result, vec![]);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_matmul(a_ptr: i64, b_ptr: i64, flags: u8) -> i64 {
     super::require_same_dtype("nsl_tensor_matmul", a_ptr, b_ptr);
@@ -1159,6 +1191,16 @@ pub extern "C" fn nsl_tensor_matmul(a_ptr: i64, b_ptr: i64, flags: u8) -> i64 {
             #[cfg(not(feature = "cuda"))]
             { crate::fatal::cuda_not_compiled(); }
         }
+    }
+
+    // f16 and bf16: the f32 kernel, rounded once.
+    if let Some(dtype) = halfprec::host_half(a_ptr) {
+        let result = halfprec::in_f32(dtype, [a_ptr, b_ptr], |[a, b]| nsl_tensor_matmul(a, b, 0));
+        record_matmul(a_ptr, b_ptr, result);
+        if relinq_a { nsl_tensor_free(a_ptr); }
+        if relinq_b { nsl_tensor_free(b_orig); }
+        if b_transferred { nsl_tensor_free(b_ptr); }
+        return result;
     }
 
     // The CPU kernels read a view (a Linear's transposed weight, say) through
@@ -1280,19 +1322,7 @@ pub extern "C" fn nsl_tensor_matmul(a_ptr: i64, b_ptr: i64, flags: u8) -> i64 {
         0,
     ));
     let result = NslTensor::publish(result);
-    if autodiff::is_recording() {
-        NslTensor::from_ptr(a_ptr).refcount.fetch_add(1, Ordering::SeqCst);
-        NslTensor::from_ptr(b_ptr).refcount.fetch_add(1, Ordering::SeqCst);
-        autodiff::maybe_record(autodiff::TapeOp::MatMul {
-            a: a_ptr,
-            b: b_ptr,
-            out: result,
-            saved_a: a_ptr,
-            saved_b: b_ptr,
-        });
-    }
-    #[cfg(feature = "interop")]
-    crate::trace::record(crate::trace::OpType::MatMul, &[a_ptr, b_ptr], result, vec![]);
+    record_matmul(a_ptr, b_ptr, result);
     // FBIP-3: CPU matmul always allocates fresh output; honor relinquish flags.
     if relinq_a { nsl_tensor_free(a_ptr); }
     if relinq_b { nsl_tensor_free(b_orig); }

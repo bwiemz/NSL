@@ -43,6 +43,9 @@ pub extern "C" fn nsl_tensor_sin(tensor_ptr: i64) -> i64 {
             unsafe { *buf.add(i) = (*a.data_f32().add(i)).sin() };
         }
         buf as *mut c_void
+    } else if super::halfprec::is_half(a.dtype) {
+        // Computed in f32, rounded once.
+        crate::elementwise::map_dtype(a, f32::sin, f64::sin)
     } else {
         let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
         for i in 0..len as usize {
@@ -107,6 +110,9 @@ pub extern "C" fn nsl_tensor_cos(tensor_ptr: i64) -> i64 {
             unsafe { *buf.add(i) = (*a.data_f32().add(i)).cos() };
         }
         buf as *mut c_void
+    } else if super::halfprec::is_half(a.dtype) {
+        // Computed in f32, rounded once.
+        crate::elementwise::map_dtype(a, f32::cos, f64::cos)
     } else {
         let buf = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
         for i in 0..len as usize {

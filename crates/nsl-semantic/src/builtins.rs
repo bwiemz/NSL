@@ -723,7 +723,7 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
     }
     for name in &[
         "tensor", "zeros_like", "ones_like", "full_like", "one_hot", "randint", "randperm", "eye",
-        "linspace", "argmin",
+        "linspace", "argmin", "cast_like", "half_to_f32",
     ] {
         def(
             name,

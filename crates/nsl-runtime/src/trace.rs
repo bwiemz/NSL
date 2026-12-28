@@ -122,7 +122,28 @@ pub fn is_tracing() -> bool {
     if !TRACE_TEST_RECORDING.with(|c| c.get()) {
         return false;
     }
-    TRACING.load(Ordering::Relaxed)
+    TRACING.load(Ordering::Relaxed) && PAUSED.with(|p| p.get()) == 0
+}
+
+thread_local! {
+    static PAUSED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// RAII guard: the ops this thread runs are not traced. For an op that is
+/// computed through other ops and records itself as one.
+pub(crate) struct TracePause;
+
+impl TracePause {
+    pub(crate) fn new() -> Self {
+        PAUSED.with(|p| p.set(p.get() + 1));
+        TracePause
+    }
+}
+
+impl Drop for TracePause {
+    fn drop(&mut self) {
+        PAUSED.with(|p| p.set(p.get() - 1));
+    }
 }
 
 pub(crate) fn shape_of(t: &NslTensor) -> Vec<i64> {
