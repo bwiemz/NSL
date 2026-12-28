@@ -483,6 +483,22 @@ again(x)
     assert_main_prints(source, "identity", &["tensor([5.0, 5.0, 5.0, 5.0])", "20", "20", "20"]);
 }
 
+/// The walk over what a returned name was bound to visits each name once:
+/// two branches to the name before, 60 deep, is 2^60 paths.
+#[test]
+fn a_long_chain_of_names_compiles() {
+    let mut source = String::from("fn f(v, c: bool) -> Tensor:\n    let a0 = v\n");
+    source.push_str("    let g0 = |u| u * 1.0\n");
+    for i in 1..60 {
+        let j = i - 1;
+        source.push_str(&format!("    let a{i} = a{j} if c else a{j}\n"));
+        source.push_str(&format!("    let g{i} = g{j}\n    g{i} = g{j}\n"));
+    }
+    source.push_str("    let z = g59(v)\n    return a59\n\n");
+    source.push_str("print(sum(f(ones([2]), true)).item())\n");
+    assert_main_prints(&source, "chain", &["2"]);
+}
+
 /// A module that reads a field into a name holds what it read, whichever
 /// module stores into the field.
 #[test]

@@ -278,22 +278,26 @@ impl Calls<'_, '_> {
     /// none hands an argument back: each is a lambda written in the module
     /// whose body is an operation. A name bound to the result of any other
     /// call releases nothing, so this keeps `|v| v * 2.0` from leaking.
-    fn makes_its_result(&self, callee: &Expr, seen: &mut Vec<Symbol>) -> bool {
+    fn makes_its_result(&self, callee: &Expr, seen: &mut HashMap<Symbol, bool>) -> bool {
         match &unparen(callee).kind {
             ExprKind::Lambda { body, .. } => self.is_made(body, seen),
             ExprKind::IfExpr { then_expr, else_expr, .. } => {
                 self.makes_its_result(then_expr, seen) && self.makes_its_result(else_expr, seen)
             }
             ExprKind::Ident(name) => {
-                if self.variables.opaque.contains(name) || seen.contains(name) {
+                // Each name is judged once, and reads as `false` while it is.
+                if let Some(&known) = seen.get(name) {
+                    return known;
+                }
+                if self.variables.opaque.contains(name) {
                     return false;
                 }
                 let Some(values) = self.variables.values.get(name) else {
                     return false;
                 };
-                seen.push(*name);
+                seen.insert(*name, false);
                 let all = values.iter().all(|value| self.makes_its_result(value, seen));
-                seen.pop();
+                seen.insert(*name, all);
                 all
             }
             _ => false,
@@ -302,7 +306,7 @@ impl Calls<'_, '_> {
 
     /// Whether `value` is computed where it is written: never a tensor that
     /// was passed in or that something holds.
-    fn is_made(&self, value: &Expr, seen: &mut Vec<Symbol>) -> bool {
+    fn is_made(&self, value: &Expr, seen: &mut HashMap<Symbol, bool>) -> bool {
         match &unparen(value).kind {
             ExprKind::IntLiteral(_)
             | ExprKind::FloatLiteral(_)
@@ -338,7 +342,7 @@ impl Calls<'_, '_> {
     fn call(&mut self, expr: &Expr, callee: &Expr, args: &[&Expr]) {
         if self.compiler.node_type(expr.id).is_indeterminate()
             && self.through_value(callee)
-            && !self.makes_its_result(callee, &mut Vec::new())
+            && !self.makes_its_result(callee, &mut HashMap::new())
             && args.iter().any(|arg| self.held_of_unknown_type(arg))
         {
             self.found.lending.insert(callee.id);
@@ -569,7 +573,9 @@ impl Compiler<'_> {
     }
 
     /// Whether `expr` may hand out a tensor somebody else holds, other than a
-    /// parameter's (those are told apart by their value).
+    /// parameter's (those are told apart by their value). `seen` is the names
+    /// already walked: the answer is an "or" over all that is reached, so
+    /// each is walked once.
     fn return_may_borrow(
         &self,
         state: &FuncState,
@@ -608,12 +614,12 @@ impl Compiler<'_> {
                         if matches!(self.resolve_sym(*member), "get" | "pop" | "first" | "last" | "remove"))
                     // It may hand back what it was given.
                     || (self.lent_calls.lends(callee.id)
-                        && args.iter().any(|arg| {
-                            self.return_may_borrow(state, sources, &arg.value, &mut seen.clone())
-                        }))
+                        && args
+                            .iter()
+                            .any(|arg| self.return_may_borrow(state, sources, &arg.value, seen)))
             }
             ExprKind::IfExpr { then_expr, else_expr, .. } => {
-                self.return_may_borrow(state, sources, then_expr, &mut seen.clone())
+                self.return_may_borrow(state, sources, then_expr, seen)
                     || self.return_may_borrow(state, sources, else_expr, seen)
             }
             ExprKind::BlockExpr(_) => true,
