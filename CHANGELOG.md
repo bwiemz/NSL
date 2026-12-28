@@ -2271,6 +2271,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **Memory safety of the change above.** A tensor the train block puts in a weight's field, or takes out of one, is held until that step or callback is over, so an argument, list, struct or tied field that borrowed it is not left pointing at a freed tensor.
+- **An adapter weight stored by name** (`let v = ...; m.lora_A_... = v`) was freed by the next store while the name still held it. The slot now takes its own reference.
+
 <!-- Assigned parameters keep training (2026-12-28). -->
 - **A weight assigned in a train step or callback keeps training.** `m.w = clamp(m.w, -1.0, 1.0)` in `on_step`, or `m.w = m.w * 1.0`, put a new tensor in the field while the optimizer went on updating the old one: the weight stopped training, or the run died with `gradient for NONE`.
   - The stored values now go into the parameter the optimizer steps, as PyTorch's `w.copy_(v)` under `no_grad`. Optimizer state, weight tying, sub-models, `[Block; N]` arrays, accumulation, clipping, distill and `--source-ad` follow.
