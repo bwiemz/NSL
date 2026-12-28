@@ -72,6 +72,11 @@ pub struct StoredRefs {
     /// every argument.
     constructors: HashSet<String>,
     outlives: HashSet<NodeId>,
+    /// Elements that take a reference because a loop's names borrow them
+    /// beyond the loop. Apart from `outlives`: a mark does not show that a
+    /// reference is taken (a call to a function value takes none), so it must
+    /// not let a destructured name release what it holds.
+    lent_to_loops: HashSet<NodeId>,
     /// Field names a statement of the program assigns to.
     reassigned_fields: HashSet<String>,
     /// Whether the program has a `train` or `distill` block.
@@ -136,10 +141,11 @@ impl StoredRefs {
         }
     }
 
-    /// Whether the container this element expression is in may outlive the
-    /// name the element is read from.
+    /// Whether the element expression is to take a reference where it is
+    /// stored: its container may outlive the name the element is read from,
+    /// or a loop's name borrows it beyond the loop.
     pub fn outlives(&self, element: NodeId) -> bool {
-        self.outlives.contains(&element)
+        self.outlives.contains(&element) || self.lent_to_loops.contains(&element)
     }
 
     /// Whether the program stores into a field named `field`, on any object.

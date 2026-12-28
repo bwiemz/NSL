@@ -251,7 +251,7 @@ impl StoredRefs {
                         || (types.keeps)(&is_local, name, &in_loop.body)
                 });
             if escapes {
-                self.outlives.extend(elements.iter().map(|element| element.id));
+                self.lent_to_loops.extend(elements.iter().map(|element| element.id));
             }
         }
     }

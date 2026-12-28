@@ -832,3 +832,35 @@ print("done")
 "#,
     );
 }
+
+/// A function value takes no reference to what it is handed, whatever a loop
+/// marks for its names, so a destructured name passed to one must still keep
+/// its tensor when it is bound again.
+#[test]
+fn a_loop_over_what_a_function_value_returns_keeps_the_destructured_argument() {
+    let out = lines_of(
+        r#"let keep = |t: Tensor| [t]
+let (w, v) = (ones([4]) * 2.0, ones([4]))
+let b = ones([4])
+for b in keep(w):
+    pass
+let c = ones([4])
+for c in w |> keep:
+    pass
+let (w, v) = (ones([4]) * 9.0, ones([4]))
+let z = ones([4]) * 7.0
+print(b)
+print(c)
+
+let d = ones([4])
+for i in range(3):
+    let (x, y) = (ones([4]) * 2.0, ones([4]))
+    if i == 0:
+        for d in keep(x):
+            pass
+let z2 = ones([4]) * 7.0
+print(d)
+"#,
+    );
+    assert_eq!(out, [TWOS, TWOS, TWOS]);
+}
