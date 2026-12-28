@@ -473,6 +473,8 @@ pub(crate) fn dispatch(args: crate::args::BuildArgs) {
                     // Filled by the shared-lib build path with the slot it reads
                     // back for the C header.
                     functions_out: None,
+                    // Set by the multi-file build paths.
+                    model_symbols: false,
                 },
                 wggo: nsl_codegen::WggoOptions {
                     mode: wggo.clone(),

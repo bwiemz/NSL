@@ -14,6 +14,7 @@ use nsl_semantic::types::Type;
 use nsl_ast::expr::ExprKind;
 
 use crate::resolver;
+use crate::specialize::{Imports, Specializer};
 
 /// Data for a single parsed and analyzed module.
 // Reserved for the tooling that reads a loaded module (LSP, debugger).
@@ -38,6 +39,9 @@ pub struct ModuleData {
     pub enum_defs: HashMap<String, Vec<(String, i64)>>,
     /// Paths this module imports from
     pub dependencies: Vec<PathBuf>,
+    /// Other modules declaring models that functions of this one were copied
+    /// for (see `specialize`), whose symbols its object file refers to.
+    pub model_modules: Vec<PathBuf>,
     /// Module prefix for name mangling (empty for entry module)
     pub module_prefix: String,
     /// WRGA decorator configs captured by nsl-semantic (Milestone B.1).
@@ -79,6 +83,13 @@ pub struct ModuleData {
         std::collections::HashMap<String, nsl_semantic::effects::CheckpointPolicy>,
 }
 
+/// What one round of checking learns about a module.
+struct Analyzed {
+    analysis: nsl_semantic::AnalysisResult,
+    exports: HashMap<Symbol, Type>,
+    param_names: nsl_semantic::ParamNames,
+}
+
 /// The complete module graph for a compilation unit.
 pub struct ModuleGraph {
     pub entry: PathBuf,
@@ -88,15 +99,20 @@ pub struct ModuleGraph {
 }
 
 impl ModuleGraph {
+    /// Whether another module has a function copied for a model of `module`.
+    pub fn lends_models(&self, module: &PathBuf) -> bool {
+        self.modules.values().any(|m| m.model_modules.contains(module))
+    }
+
     /// The undecorated free functions and the models of every module but
-    /// the entry, for source AD to inline
+    /// `except` (the one being compiled), for source AD to inline
     /// (`ImportedModelOptions::functions`).
     ///
     /// A name identifies one of them: see [`crate::unique_names`].
-    pub fn imported_functions(&self, interner: &Interner) -> nsl_codegen::ImportedFunctions {
+    pub fn imported_functions(&self, interner: &Interner, except: &PathBuf) -> nsl_codegen::ImportedFunctions {
         let mut out = nsl_codegen::ImportedFunctions::default();
         for path in &self.dep_order {
-            if *path == self.entry {
+            if path == except {
                 continue;
             }
             let module = path.display().to_string();
@@ -664,57 +680,78 @@ pub fn load_all_modules(
         resolver::is_stdlib,
     );
 
-    // Phase 3: Analyze in dependency order
-    let mut modules: HashMap<PathBuf, ModuleData> = HashMap::new();
-
+    // Phase 3: Analyze in dependency order. A call that passes a model to an
+    // untyped parameter gets a copy of the function (see `specialize`), and
+    // the program is then checked again.
+    let index: HashMap<&PathBuf, usize> = dep_order.iter().zip(0..).collect();
+    let mut asts = Vec::with_capacity(dep_order.len());
+    let mut imports: Vec<Imports> = Vec::with_capacity(dep_order.len());
     for path in &dep_order {
-        let (ast, imports) = parsed.remove(path).unwrap();
+        let (ast, its) = parsed.remove(path).unwrap();
+        asts.push(ast);
+        imports.push(its.into_iter().filter_map(|(dep, info)| Some((*index.get(&dep)?, info))).collect());
+    }
 
-        // Build import_types from already-analyzed dependencies
-        let mut import_types: HashMap<Symbol, Type> = HashMap::new();
-        for (dep_path, import_info) in &imports {
-            if let Some(dep_data) = modules.get(dep_path) {
+    let mut specializer = Specializer::default();
+    let analyzed = loop {
+        let mut analyzed: Vec<Analyzed> = Vec::with_capacity(dep_order.len());
+        let mut diagnostics = Vec::new();
+        for (i, path) in dep_order.iter().enumerate() {
+            // Build import_types from already-analyzed dependencies
+            let mut import_types: HashMap<Symbol, Type> = specializer.model_types.get(&i).cloned().unwrap_or_default();
+            // The parameter names of what this module imports: types carry
+            // none, and a named argument is only checkable against them.
+            let mut import_param_names = nsl_semantic::ImportedParamNames::default();
+            for (dep, import_info) in &imports[i] {
+                let Some(dep) = analyzed.get(*dep) else { continue };
                 match import_info {
                     ImportInfo::From(from_import) => {
-                        inject_import_types(from_import, &dep_data.exports, &mut import_types);
+                        inject_import_types(from_import, &dep.exports, &mut import_types);
                     }
                     ImportInfo::Alias { alias, .. } => {
-                        inject_alias_import(*alias, &dep_data.exports, &mut import_types);
+                        inject_alias_import(*alias, &dep.exports, &mut import_types);
                     }
                 }
+                inject_import_param_names(import_info, &dep.param_names, &mut import_param_names);
             }
-        }
 
-        // The parameter names of what this module imports: types carry
-        // none, and a named argument is only checkable against them.
-        let mut import_param_names = nsl_semantic::ImportedParamNames::default();
-        for (dep_path, import_info) in &imports {
-            if let Some(dep_data) = modules.get(dep_path) {
-                inject_import_param_names(import_info, &dep_data.param_names, &mut import_param_names);
+            // Analyze with real imported types
+            let mut analysis = nsl_semantic::analyze_with_import_context(
+                &asts[i],
+                interner,
+                &import_types,
+                &import_param_names,
+                false,
+            );
+
+            let mut has_errors = false;
+            for mut diag in std::mem::take(&mut analysis.diagnostics) {
+                specializer.explain(&mut diag, interner);
+                names.restore(path, &mut diag, interner);
+                has_errors |= diag.level == Level::Error;
+                diagnostics.push(diag);
             }
-        }
+            if has_errors {
+                diagnostics.iter().for_each(|d| source_map.emit_diagnostic(d));
+                return Err(format!("type errors in '{}'", path.display()));
+            }
 
-        // Analyze with real imported types
-        let analysis = nsl_semantic::analyze_with_import_context(
-            &ast,
-            interner,
-            &import_types,
-            &import_param_names,
-            false,
-        );
-
-        for diag in &analysis.diagnostics {
-            let mut diag = diag.clone();
-            names.restore(path, &mut diag, interner);
-            source_map.emit_diagnostic(&diag);
+            // Extract exports for downstream modules
+            let exports = extract_exports(&asts[i].stmts, &analysis.scopes, interner);
+            let param_names = nsl_semantic::declared_param_names(&asts[i].stmts, interner);
+            analyzed.push(Analyzed { analysis, exports, param_names });
         }
-        let has_errors = analysis.diagnostics.iter().any(|d| d.level == Level::Error);
-        if has_errors {
-            return Err(format!("type errors in '{}'", path.display()));
+        let calls: Vec<_> = analyzed.iter_mut().map(|a| std::mem::take(&mut a.analysis.model_calls)).collect();
+        if !specializer.apply(&mut asts, &mut imports, &calls, interner) {
+            diagnostics.iter().for_each(|d| source_map.emit_diagnostic(d));
+            break analyzed;
         }
+    };
+    specializer.drop_unused(&mut asts, &imports, interner);
 
-        // Extract exports for downstream modules
-        let exports = extract_exports(&ast.stmts, &analysis.scopes, interner);
+    let mut modules: HashMap<PathBuf, ModuleData> = HashMap::new();
+    for (i, ((path, ast), analyzed)) in dep_order.iter().zip(asts).zip(analyzed).enumerate() {
+        let Analyzed { analysis, exports, param_names } = analyzed;
 
         // Extract enum info
         let (enum_variants, enum_defs) = extract_enum_info(&ast.stmts, interner);
@@ -728,12 +765,15 @@ pub fn load_all_modules(
             }
         }).collect();
 
-        let dep_paths: Vec<PathBuf> = imports.iter().map(|(p, _)| p.clone()).collect();
+        let dep_paths: Vec<PathBuf> = imports[i].iter().map(|(dep, _)| dep_order[*dep].clone()).collect();
+        let model_modules = specializer
+            .model_modules
+            .get(&i)
+            .map(|m| m.iter().map(|dep| dep_order[*dep].clone()).collect())
+            .unwrap_or_default();
 
         // Entry module gets empty prefix (no mangling).
         let module_prefix = if *path == entry_path { String::new() } else { module_prefix(path) };
-
-        let param_names = nsl_semantic::declared_param_names(&ast.stmts, interner);
 
         modules.insert(path.clone(), ModuleData {
             path: path.clone(),
@@ -746,6 +786,7 @@ pub fn load_all_modules(
             enum_variants,
             enum_defs,
             dependencies: dep_paths,
+            model_modules,
             module_prefix,
             wrga_configs: analysis.wrga_configs,
             freeze_configs: analysis.freeze_configs,

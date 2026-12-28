@@ -204,6 +204,7 @@ impl<'a> TypeChecker<'a> {
             ExprKind::Pipe { left, right } => {
                 let left_ty = self.check_expr(left);
                 let right_ty = self.check_expr(right);
+                self.record_model_arguments(right, std::slice::from_ref(&left_ty));
                 match &right_ty {
                     Type::Function { ret, .. } => *ret.clone(),
                     _ => {

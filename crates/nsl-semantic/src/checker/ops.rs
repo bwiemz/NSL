@@ -501,6 +501,37 @@ impl<'a> TypeChecker<'a> {
             .is_none_or(|(_, info)| info.is_builtin)
     }
 
+    /// Note a call of a module-level or imported function with a model among
+    /// its arguments ([`crate::ModelArgCall`]).
+    pub(crate) fn record_model_arguments(&mut self, callee: &Expr, arg_types: &[Type]) {
+        let models: Vec<(usize, Type)> = arg_types
+            .iter()
+            .map(Type::strip_borrow)
+            .enumerate()
+            .filter(|(_, ty)| matches!(ty, Type::Model { .. }))
+            .map(|(i, ty)| (i, ty.clone()))
+            .collect();
+        if models.is_empty() {
+            return;
+        }
+        let (function, module) = match &callee.kind {
+            ExprKind::Ident(sym) => match self.scopes.lookup(self.current_scope, *sym) {
+                Some((ScopeId::ROOT, info)) if !info.is_builtin && matches!(info.ty, Type::Function { .. }) => {
+                    (*sym, None)
+                }
+                _ => return,
+            },
+            ExprKind::MemberAccess { object, member } => match &object.kind {
+                ExprKind::Ident(alias) if matches!(self.type_map.get(&object.id), Some(Type::Module { .. })) => {
+                    (*member, Some(*alias))
+                }
+                _ => return,
+            },
+            _ => return,
+        };
+        self.model_calls.push(crate::ModelArgCall { callee: callee.id, function, module, args: models });
+    }
+
     pub(crate) fn check_call(&mut self, callee: &Expr, args: &[Arg], span: Span) -> Type {
         self.callee = Some(callee.id);
         let callee_ty = self.check_expr(callee);
@@ -518,6 +549,7 @@ impl<'a> TypeChecker<'a> {
         };
         self.check_named_argument_order(callee, args);
         self.check_kl_ce_literals(callee, args);
+        self.record_model_arguments(callee, &arg_types);
 
         if let (ExprKind::MemberAccess { object, member }, [arg]) = (&callee.kind, args)
             && let Some(Type::List(elem)) = self.type_map.get(&object.id).cloned()

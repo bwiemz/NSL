@@ -2271,6 +2271,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- A model passed to an untyped parameter (2026-12-28). -->
+- **`nsl.inference.generate` builds and runs, as does a top-level `fn` of your own that uses an untyped parameter as a model.** It failed with "cannot dispatch '.forward()' on a generic (untyped) value here". A call that passes a model to such a parameter now gets a copy of the function compiled for that model's class (`fn generate(lm, ...)`, one per class). Greedy `generate` gives the tokens of the hand-written `argmax` loop.
+  - Behaviour change: a function of an imported module that uses an untyped parameter as a model, and that nothing calls, is no longer compiled. Importing `generate` without calling it builds.
+  - `generate` takes batched prompts `[batch, seq]` (and `[1, seq]`). It only worked for `[seq]`.
+  - Still refused, as before: reading a field of an untyped parameter, a *method* that takes a model through an untyped parameter, and a list of models passed to one.
+- **An imported module can construct an imported struct.** The link failed with "multiple definition of `__nsl_struct_…`".
+
 <!-- Decorated functions can be imported (2026-12-28). -->
 - **A function decorated with `@no_grad`, `@pure` or `@deterministic` can be imported.** It was refused with "cannot call expression of type Unknown", `nsl.inference.generate` among them.
 

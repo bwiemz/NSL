@@ -29,11 +29,9 @@ fn generate(lm, prompt: Tensor, max_tokens: int, temperature: float, top_k: int)
         let logits = lm.forward(tokens)
         # Logits at the final position: [.., seq, vocab] -> [.., vocab].
         let next_logit = logits.select(-2, -1)
-        # Sampled next token id (a 0-d tensor for 1-D sequences).
+        # One sampled id per sequence, without the sequence axis.
         let next_token = sample_top_k(next_logit, top_k, temperature)
-        # Materialize as a length-1 tensor so it concatenates along the
-        # sequence dimension.
-        let next_1d = next_token.reshape([1])
-        let parts = [tokens, next_1d]
+        # Give it that axis back, as one step to append.
+        let parts = [tokens, unsqueeze(next_token, -1)]
         tokens = tensor_cat(parts, -1)
     return tokens

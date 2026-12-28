@@ -42,6 +42,8 @@ pub struct TypeChecker<'a> {
     pub scopes: &'a mut ScopeMap,
     pub diagnostics: Vec<Diagnostic>,
     pub type_map: TypeMap,
+    /// See [`crate::ModelArgCall`].
+    pub(crate) model_calls: Vec<crate::ModelArgCall>,
     pub effect_checker: crate::effects::EffectChecker,
     current_scope: ScopeId,
     current_return_type: Option<Type>,
@@ -132,6 +134,7 @@ impl<'a> TypeChecker<'a> {
             scopes,
             diagnostics: Vec::new(),
             type_map: HashMap::new(),
+            model_calls: Vec::new(),
             effect_checker: crate::effects::EffectChecker::new(),
             current_scope: ScopeId::ROOT,
             current_return_type: None,
