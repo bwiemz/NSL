@@ -499,3 +499,99 @@ print(m.forward(ones([2])))
         &["tensor([2.0, 2.0])"],
     );
 }
+
+/// The runtime tells a str from a container by its first bytes, which a str
+/// built at run time may well spell.
+#[test]
+fn a_str_that_spells_a_container_header_is_a_key() {
+    assert_prints(
+        "\
+let d = {\"a\": 1}
+for w in \"NSLDICT NSLLIST TLSNegotiation TLSN\".split(\" \"):
+    d[w] = len(w)
+print(d)
+print(d[\"NSL\" + \"DICT\"], \"nsllist\".upper() in d, d[\"tlsn\".upper()])
+",
+        &[
+            "{\"a\": 1, \"NSLDICT\": 7, \"NSLLIST\": 7, \"TLSNegotiation\": 14, \"TLSN\": 4}",
+            "7 true 4",
+        ],
+    );
+    let out = run_with(
+        "\
+fn put(d: Dict<str, int>, k):
+    d[k] = 1
+
+let d = {\"a\": 1}
+put(d, ones([2]))
+print(d)
+",
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(19), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("a dict key must be a str"));
+}
+
+#[test]
+fn a_dim_of_none_is_no_dim_when_given_by_position() {
+    assert_prints(
+        "\
+fn largest(t) -> Tensor:
+    return reduce_max(t, none, false)
+
+let x = tensor([[1.0, 5.0], [7.0, 3.0]])
+print(reduce_max(x, none, false), reduce_max(x, none, true))
+print(largest(x))
+",
+        &["tensor(7.0) tensor([[7.0]])", "tensor(7.0)"],
+    );
+    assert_refused(
+        "\
+fn total(t) -> Tensor:
+    return sum(t, none, false)
+
+print(total(ones([2, 2])))
+",
+        "only together with a `dim`",
+    );
+}
+
+/// `@vmap` puts a batch axis first: dims that are not moved past it would
+/// reduce the batch.
+#[test]
+fn vmap_moves_listed_dims_past_the_batch_axis_or_refuses_them() {
+    // Two examples of shape [2, 3].
+    assert_prints(
+        "\
+@vmap
+fn total(x: Tensor) -> Tensor:
+    return sum(x, (0, 1))
+
+@vmap
+fn rows(x: Tensor) -> Tensor:
+    return sum(x, [-1])
+
+let x = arange(0.0, 12.0).reshape([2, 2, 3])
+print(total(x))
+print(rows(x))
+",
+        &["tensor([15.0, 51.0])", "tensor([[3.0, 12.0], [21.0, 30.0]])"],
+    );
+    for body in [
+        "    return x.sum((0, 1))",
+        "    return x.mean([0])",
+        "    let d = (0, 1)\n    return sum(x, d)",
+        "    return sum(x.relu(), (0, 1))",
+        "    return sum(x, (0, 1)).unsqueeze(0)",
+        "    return reduce_max(x, (0, 1), false)",
+        "    let a = 0\n    return sum(x, (a, 1))",
+    ] {
+        assert_refused(
+            &format!(
+                "@vmap\nfn f(x: Tensor) -> Tensor:\n{body}\n\n\
+                 print(f(arange(0.0, 12.0).reshape([2, 2, 3])))\n"
+            ),
+            "a reduction over several dims",
+        );
+    }
+}

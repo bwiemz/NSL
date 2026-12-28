@@ -3,8 +3,9 @@ use crate::memory::{checked_alloc, checked_realloc};
 const INITIAL_CAP: i64 = 8;
 
 /// What a list starts with, so that indexing anything else stops with a
-/// message. Its low half is not a tensor's magic number.
-pub(crate) const LIST_MAGIC: u64 = u64::from_le_bytes(*b"NSLLIST\0");
+/// message. No str begins with it (`0xFF` is in no UTF-8 text), and its low
+/// half is not a tensor's magic number.
+pub(crate) const LIST_MAGIC: u64 = u64::from_le_bytes(*b"\xffNSLIST\xff");
 
 /// A list, or a tuple. A tuple is shared by reference count: compiled code
 /// takes a reference for each holder and releases it (`nsl_tuple_retain`,

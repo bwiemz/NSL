@@ -3884,6 +3884,7 @@ mod tests {
 
         let mut tensor = NslTensor {
             magic: crate::tensor::TENSOR_MAGIC,
+            guard: crate::tensor::TENSOR_GUARD,
             data: data.as_mut_ptr() as *mut c_void,
             shape: shape.as_ptr() as *mut i64,
             strides: strides.as_ptr() as *mut i64,
@@ -3920,6 +3921,7 @@ mod tests {
     ) -> NslTensor {
         NslTensor {
             magic: crate::tensor::TENSOR_MAGIC,
+            guard: crate::tensor::TENSOR_GUARD,
             data,
             shape,
             strides,
@@ -4090,6 +4092,7 @@ mod tests {
     fn owned_cpu_tensor(data: *mut c_void, shape: *mut i64, strides: *mut i64, len: i64) -> NslTensor {
         NslTensor {
             magic: crate::tensor::TENSOR_MAGIC,
+            guard: crate::tensor::TENSOR_GUARD,
             data,
             shape,
             strides,

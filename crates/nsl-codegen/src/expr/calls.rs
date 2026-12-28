@@ -9,6 +9,7 @@ use nsl_ast::stmt::StmtKind;
 use nsl_ast::expr::{Expr, ExprKind};
 use nsl_semantic::types::Type;
 
+use super::array_ops::is_none_literal;
 use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::error::CodegenError;
@@ -865,6 +866,18 @@ impl Compiler<'_> {
                     Some(keepdim),
                 );
             }
+            // `dim=none` is no dim at all, not dim 0.
+            if is_none_literal(&args[1].value) {
+                return self.compile_reduction(
+                    builder,
+                    &func_name,
+                    false,
+                    t,
+                    None,
+                    None,
+                    Some(keepdim),
+                );
+            }
             return self.compile_call_by_name(builder, "nsl_tensor_reduce_max", &[t, dim, keepdim]);
         }
         if func_name == "gather" {
@@ -1510,6 +1523,17 @@ impl Compiler<'_> {
                         &func_name,
                         t,
                         (written, dim),
+                        Some(keepdim),
+                    );
+                }
+                if is_none_literal(&args[1].value) {
+                    return self.compile_reduction(
+                        builder,
+                        &func_name,
+                        false,
+                        t,
+                        None,
+                        None,
                         Some(keepdim),
                     );
                 }

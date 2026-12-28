@@ -25,7 +25,7 @@ const LEAF_FLOAT: i64 = 0;
 const LEAF_INT: i64 = 1;
 const LEAF_BOOL: i64 = 2;
 
-fn is_none_literal(expr: &Expr) -> bool {
+pub(super) fn is_none_literal(expr: &Expr) -> bool {
     matches!(unparen(expr).kind, ExprKind::NoneLiteral)
 }
 
@@ -341,7 +341,7 @@ impl Compiler<'_> {
         self.compile_call_by_name(builder, "nsl_tensor_rounding", &[tensor, mode])
     }
 
-    fn compile_reduction(
+    pub(crate) fn compile_reduction(
         &mut self,
         builder: &mut FunctionBuilder,
         name: &str,
