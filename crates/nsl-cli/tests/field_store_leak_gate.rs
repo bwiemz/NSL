@@ -672,6 +672,7 @@ fn a_helper_that_only_reads_lets_the_field_free() {
         return 0
 
 fn parts(ps: List<Tensor>) -> float:
+    let n = ps.len()
     let each = [p.sum().item() for p in ps]
     let t = 0.0
     for x in each:

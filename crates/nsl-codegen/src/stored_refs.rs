@@ -1121,8 +1121,9 @@ impl Visitor for ElementUses<'_, '_> {
                 self.visit_expr(element);
             }
             ExprKind::Call { callee, args } => {
-                if let ExprKind::MemberAccess { object, .. } = &callee.kind {
-                    self.only &= !self.is_param(object);
+                if let ExprKind::MemberAccess { object, member } = &callee.kind {
+                    // A list's own `len()` keeps nothing.
+                    self.only &= !self.is_param(object) || (self.callees.resolve)(*member) == "len";
                 }
                 let Some((name, def)) = self.callees.get(callee) else {
                     let Some(methods) = self.callees.methods(callee) else {
