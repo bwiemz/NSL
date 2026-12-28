@@ -2271,35 +2271,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- In a `@flash_attention` method, a tensor read before the attention call in the same statement (`return self.bias + scaled_dot_product_attention(...)`) got a reference that was never released, so the tensor leaked once the field was stored again. It is now released after the call.
 
-- Training a model passed as a parameter with no type annotation (`def fit(model, data)`) is refused with a message that says to annotate it. It used to report `no struct layout found`.
+- **A tensor read from a name or a model field could be freed while the statement was still using it.** The program aborted on a freed tensor or printed wrong numbers. This happened when a call stored into the field (`sgd(m, m.w)`, `m.w * m.bump()`, `for w in [m.a, m.b]:` with `m.a = ...` in the body, `match` and `while let` on a field), and when the same statement bound the name again (`a + if c:` with `a = ...` in the branch, `match a:` or `for v in [a, b]:` with `a = ...` in the body). Such a read now takes a reference until the value is no longer in use. A store in a `fn` declared inside another function now counts as a store into that field.
+  - The tensor that was replaced now lives until the statement ends: to the end of the loop for a `for`, of the current turn for a `while let`, of the whole statement for a `match`.
+  - Programs that neither store into a field that is read nor bind a name again in these places compile to the same code as before.
 
-- Under the default tape AD, a `train` block that runs while a `grad` block or another train step is recording (in a function called from it) now stops with a message. It would replace their recording, so their gradients came back zero.
-
-- A `train` or `distill` block in a function of an imported module now compiles. Only the file passed to `nsl` had its optimizer imported, so it failed with `undefined function` naming the optimizer step.
-
-- `clamp` with `min=` / `max=` written out of order (`clamp(x, max=1.0, min=0.0)`) is now a compile error. Arguments bind by position, so the bounds were swapped.
-
-- A train block in a program with a `@pipeline` field is refused with a message. It used to panic the compiler; pipeline-parallel training is not implemented.
-
-- A `train` or `distill` block now compiles inside a function, a model method, `for`, `while`, `if` and `match`. It used to fail with a missing optimizer function or "no struct layout found" for a model passed as a parameter or bound by a loop. `nsl run --monitor` now finds such a block too.
-- `return`, `break` and `continue` that would jump out of a train block are compile errors. Set a variable inside the block and test it afterwards. A loop inside the step can still use `break` and `continue`.
-- A train step or callback that rebinds a name holding a borrowed tensor (such as `let pred = model.w` outside the block) now releases only its own reference.
-
-- A train step that binds `loss` when a `loss` already exists outside the train block no longer leaves that name pointing at a freed tensor. After training it holds the last step's loss; reading it used to abort with `invalid tensor handle`, and rebinding it could free an unrelated tensor.
-- The `step` and `loss` parameters of `on_step` / `on_epoch` callbacks no longer change how outer variables of the same names are released after the train block.
-
-- Reading `.T`, `.shape`, `.ndim` or `.data` of a parameter with no type annotation (including `.T` inside `@`), or a field of a model or struct passed to one, is now a compile error that asks for the annotation. It used to segfault, and `nsl run` only exited with code 1. Where the compiler cannot tell what a value is (for example a copy of such a parameter), reading a name from a tensor, model, struct or list now stops with a message.
-- A function without a return type that returns a value now reports that the return type is missing instead of a Cranelift verifier error. Model methods are not affected.
-- `d["key"]` on a value of unknown type that holds a dict now reads the key instead of treating the dict as a list and crashing.
-- `nsl run` now reports a program killed by a signal (`terminated by signal 11 (segmentation fault)`) and exits with 128 plus the signal number.
-
-- Reusing a name of another type as a `for` or `while let` variable and reading it afterwards is now a compile error. It printed a pointer, gave a wrong value, stopped with `invalid tensor handle` or failed with a verifier error. Reuse that is not read afterwards, or of the same type, works as before. Inside an enclosing loop such a reuse is refused at the loop itself.
-- Unpacking `let (a, b) = ...` in a block into an outer name of another type is now a compile error, as a plain `let` already was.
-
-- `neg` and `clamp` work on numbers (`neg(2.0)`, `clamp(x, 0.0, 1.0)`); they failed to compile. `neg(3)` stopped the program with `invalid tensor handle`.
-- `neg`, `clamp`, `exp`, `log`, `sqrt`, `sin`, `cos`, `abs`, `reduce_max` and `gather` given a string, list, bool (for `neg`/`clamp`) or other non-number is now a compile error naming the argument. It used to stop the program, or fail to compile with a verifier error.
-
+- A statement inside a block expression (`x + if c: ... else: ...`) no longer frees what the surrounding statement is still using. It stopped compilation with a Cranelift verifier error or a compiler panic.
 - `fp16` values smaller than 6.1e-5 in magnitude (subnormals) were read as half
   their value by casts, printing, elementwise ops and the tensor-parallel
   all-reduce.
@@ -2338,6 +2316,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   `f32`, so most of what it lowers stops with a mixed-dtype error, down to
   `w * 2.0` (the stdlib norms, rotary positions, grouped-query attention,
   `bce_loss` and `fused_kl_ce` among it). Leave the flag off.
+
+- Training a model passed as a parameter with no type annotation (`def fit(model, data)`) is refused with a message that says to annotate it. It used to report `no struct layout found`.
+
+- Under the default tape AD, a `train` block that runs while a `grad` block or another train step is recording (in a function called from it) now stops with a message. It would replace their recording, so their gradients came back zero.
+
+- A `train` or `distill` block in a function of an imported module now compiles. Only the file passed to `nsl` had its optimizer imported, so it failed with `undefined function` naming the optimizer step.
+
+- `clamp` with `min=` / `max=` written out of order (`clamp(x, max=1.0, min=0.0)`) is now a compile error. Arguments bind by position, so the bounds were swapped.
+
+- A train block in a program with a `@pipeline` field is refused with a message. It used to panic the compiler; pipeline-parallel training is not implemented.
+
+- A `train` or `distill` block now compiles inside a function, a model method, `for`, `while`, `if` and `match`. It used to fail with a missing optimizer function or "no struct layout found" for a model passed as a parameter or bound by a loop. `nsl run --monitor` now finds such a block too.
+- `return`, `break` and `continue` that would jump out of a train block are compile errors. Set a variable inside the block and test it afterwards. A loop inside the step can still use `break` and `continue`.
+- A train step or callback that rebinds a name holding a borrowed tensor (such as `let pred = model.w` outside the block) now releases only its own reference.
+
+- A train step that binds `loss` when a `loss` already exists outside the train block no longer leaves that name pointing at a freed tensor. After training it holds the last step's loss; reading it used to abort with `invalid tensor handle`, and rebinding it could free an unrelated tensor.
+- The `step` and `loss` parameters of `on_step` / `on_epoch` callbacks no longer change how outer variables of the same names are released after the train block.
+
+- Reading `.T`, `.shape`, `.ndim` or `.data` of a parameter with no type annotation (including `.T` inside `@`), or a field of a model or struct passed to one, is now a compile error that asks for the annotation. It used to segfault, and `nsl run` only exited with code 1. Where the compiler cannot tell what a value is (for example a copy of such a parameter), reading a name from a tensor, model, struct or list now stops with a message.
+- A function without a return type that returns a value now reports that the return type is missing instead of a Cranelift verifier error. Model methods are not affected.
+- `d["key"]` on a value of unknown type that holds a dict now reads the key instead of treating the dict as a list and crashing.
+- `nsl run` now reports a program killed by a signal (`terminated by signal 11 (segmentation fault)`) and exits with 128 plus the signal number.
+
+- Reusing a name of another type as a `for` or `while let` variable and reading it afterwards is now a compile error. It printed a pointer, gave a wrong value, stopped with `invalid tensor handle` or failed with a verifier error. Reuse that is not read afterwards, or of the same type, works as before. Inside an enclosing loop such a reuse is refused at the loop itself.
+- Unpacking `let (a, b) = ...` in a block into an outer name of another type is now a compile error, as a plain `let` already was.
+
+- `neg` and `clamp` work on numbers (`neg(2.0)`, `clamp(x, 0.0, 1.0)`); they failed to compile. `neg(3)` stopped the program with `invalid tensor handle`.
+- `neg`, `clamp`, `exp`, `log`, `sqrt`, `sin`, `cos`, `abs`, `reduce_max` and `gather` given a string, list, bool (for `neg`/`clamp`) or other non-number is now a compile error naming the argument. It used to stop the program, or fail to compile with a verifier error.
 
 <!-- Gradients the autodiff tape lost (2026-12-25). -->
 - **Several programs whose gradients were silently wrong, or that read freed memory, under `grad` and `train`.**

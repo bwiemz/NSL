@@ -536,6 +536,7 @@ impl Compiler<'_> {
         for (i, stmt) in grad.body.stmts.iter().enumerate() {
             if i == grad.body.stmts.len() - 1 {
                 if let StmtKind::Expr(ref expr) = stmt.kind {
+                    let holds = self.begin_statement_holds(state, stmt);
                     let base = state.cleanup.tensor_temporaries.len();
                     let loss = self.compile_expr(builder, state, expr)?;
                     // The loss outlives this statement: `a.sum() * 2.0` is
@@ -552,6 +553,7 @@ impl Compiler<'_> {
                     // later statement may be outside the block this one is in,
                     // as after a `grad` inside an `if`.
                     self.free_condition_temporaries(builder, state, base, loss);
+                    self.end_statement_holds(builder, state, holds)?;
                     loss_val = Some(loss);
                 } else {
                     self.compile_stmt(builder, state, stmt)?;
