@@ -100,6 +100,9 @@ impl ModuleGraph {
             }
             let module = path.display().to_string();
             let stdlib = resolver::is_stdlib(path);
+            if stdlib {
+                out.stdlib_modules.insert(module.clone());
+            }
             let own = out.by_module.entry(module.clone()).or_default();
             for stmt in &self.modules[path].ast.stmts {
                 let declared = match &stmt.kind {

@@ -3264,7 +3264,7 @@ fn lower_single_op(
 
             let one_f = builder.ins().f64const(1.0);
             let zero_f = builder.ins().f64const(0.0);
-            let eps_f = builder.ins().f64const(1e-8);
+            let max_f = builder.ins().f64const(1.0e38);
             let wl_flags0_addsc1 = builder.ins().iconst(cl_types::I8, 0);
             let targets_plus_one = call(
                 compiler,
@@ -3278,21 +3278,19 @@ fn lower_single_op(
                 "nsl_tensor_clamp",
                 &[targets_plus_one, zero_f, one_f],
             )?;
+            let wide = call(compiler, builder, "nsl_tensor_half_to_f32", &[nll])?;
+            let mask = call(compiler, builder, "nsl_tensor_cast_like", &[valid_mask, wide])?;
             // ELTLS (FBIP-3): nsl_tensor_mul takes a flags byte.
             let flags0_nll = builder.ins().iconst(cl_types::I8, 0);
-            let masked_nll = call(compiler, builder, "nsl_tensor_mul", &[nll, valid_mask, flags0_nll])?;
-            let num_valid = call(compiler, builder, "nsl_tensor_sum", &[valid_mask])?;
-            let wl_flags0_addsc2 = builder.ins().iconst(cl_types::I8, 0);
-            let num_valid_eps = call(
-                compiler,
-                builder,
-                "nsl_tensor_add_scalar",
-                &[num_valid, eps_f, wl_flags0_addsc2],
-            )?;
+            let masked_nll = call(compiler, builder, "nsl_tensor_mul", &[wide, mask, flags0_nll])?;
+            // Counted in the sum's dtype: fp16 targets would overflow it.
+            let count = call(compiler, builder, "nsl_tensor_sum", &[mask])?;
+            let num_valid = call(compiler, builder, "nsl_tensor_clamp", &[count, one_f, max_f])?;
             let total = call(compiler, builder, "nsl_tensor_sum", &[masked_nll])?;
             // ELTLS (FBIP-3): nsl_tensor_div takes a flags byte.
             let flags0_div = builder.ins().iconst(cl_types::I8, 0);
-            let result = call(compiler, builder, "nsl_tensor_div", &[total, num_valid_eps, flags0_div])?;
+            let mean = call(compiler, builder, "nsl_tensor_div", &[total, num_valid, flags0_div])?;
+            let result = call(compiler, builder, "nsl_tensor_cast_like", &[mean, nll])?;
             for temp in [
                 safe_targets,
                 log_probs,
@@ -3300,10 +3298,13 @@ fn lower_single_op(
                 nll,
                 targets_plus_one,
                 valid_mask,
+                wide,
+                mask,
                 masked_nll,
+                count,
                 num_valid,
-                num_valid_eps,
                 total,
+                mean,
             ] {
                 free_tensor_value(compiler, builder, temp)?;
             }
@@ -3667,10 +3668,12 @@ fn lower_single_op(
             let masked = if *causal {
                 let dim_neg2 = builder.ins().iconst(cl_types::I64, -2_i64);
                 let seq_len = call(compiler, builder, "nsl_tensor_shape_dim", &[q, dim_neg2])?;
-                let mask = call(compiler, builder, "nsl_tensor_causal_mask", &[seq_len])?;
+                let f32_mask = call(compiler, builder, "nsl_tensor_causal_mask", &[seq_len])?;
+                let mask = call(compiler, builder, "nsl_tensor_cast_like", &[f32_mask, scaled])?;
                 // ELTLS (FBIP-3): nsl_tensor_add takes a flags byte (flags=0 here).
                 let flags_zero_add = builder.ins().iconst(cl_types::I8, 0);
                 let masked = call(compiler, builder, "nsl_tensor_add", &[scaled, mask, flags_zero_add])?;
+                free_tensor_value(compiler, builder, f32_mask)?;
                 free_tensor_value(compiler, builder, mask)?;
                 masked
             } else {

@@ -305,6 +305,20 @@ fn nsl_tensor_scatter_add_deterministic_cpu(
     // Sort by index — ensures deterministic accumulation order
     pairs.sort_by_key(|&(idx, _)| idx);
 
+    // An f16 or bf16 output element is added up in f64 and rounded once. The
+    // sort is stable, so each element's terms keep their order.
+    if crate::tensor::halfprec::is_half(out_tensor.dtype) {
+        for group in pairs.chunk_by(|a, b| a.0 == b.0) {
+            let idx = group[0].0;
+            if idx >= 0 && (idx as usize) < out_tensor.len as usize {
+                let at = idx as usize;
+                let total = group.iter().fold(out_tensor.read_scalar_as_f64(at), |t, p| t + p.1);
+                out_tensor.write_scalar_from_f64(at, total);
+            }
+        }
+        return output;
+    }
+
     // Sequential accumulate in sorted order, in the output's dtype
     for (idx, val) in &pairs {
         if *idx >= 0 && (*idx as usize) < out_tensor.len as usize {

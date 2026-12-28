@@ -25,6 +25,8 @@ fn signature(name: &str, method: bool) -> Option<(&'static [Param], usize)> {
         "zeros_like" | "ones_like" if !method => (&[INPUT], 1),
         "full_like" if !method => (&[INPUT, &["fill_value", "value"]], 2),
         "one_hot" if !method => (&[&["indices", "input"], &["num_classes"]], 2),
+        "cast_like" if !method => (&[INPUT, &["like", "other"]], 2),
+        "half_to_f32" if !method => (&[INPUT], 1),
         "tensor" if !method => (&[&["data"]], 1),
         "randint" if !method => (&[&["low"], &["high"], &["size", "shape"]], 0),
         "randperm" if !method => (&[&["n"]], 1),
