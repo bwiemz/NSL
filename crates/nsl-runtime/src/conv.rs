@@ -7,6 +7,10 @@
 //! transposed products. All of them run on `cpu_matmul`, in the tensors'
 //! precision.
 //!
+//! `col` is as large as the input times the kernel, so it is built for a tile
+//! of output pixels at a time: what a convolution needs beyond its operands
+//! does not grow with the image.
+//!
 //! Every result is the same for any number of threads. A sample's output and
 //! input gradient are its own. The weight gradient, a sum over the samples, is
 //! taken in blocks that depend on the shapes only, each summed in sample order.
@@ -54,6 +58,12 @@ real!(f64);
 const MACS_PER_NS: usize = 32;
 const COPIES_PER_NS: usize = 4;
 
+/// Most elements a thread's `im2col` buffer holds, unless a tile of the
+/// fewest pixels needs more.
+const COLUMN_ELEMENTS: usize = 1 << 20;
+/// Fewest output pixels in a tile: fewer would be poor use of the matmul.
+const MIN_TILE: usize = 64;
+
 /// Most blocks the weight gradient is summed in, and most elements their
 /// partial sums may hold together.
 const BLOCKS: usize = 16;
@@ -87,6 +97,18 @@ fn threads_over(asked: Option<usize>, items: usize, ns: usize) -> usize {
         |asked| asked.min(items),
     )
     .max(1)
+}
+
+/// `to[i] = from[i * step]`.
+#[inline(always)]
+fn stepped<T: Real>(to: &mut [T], from: &[T], step: usize) {
+    if step == 1 {
+        to.copy_from_slice(&from[..to.len()]);
+    } else {
+        for (to, &v) in to.iter_mut().zip(from.iter().step_by(step)) {
+            *to = v;
+        }
+    }
 }
 
 /// `to[i] += from[i]`.
@@ -133,52 +155,91 @@ impl Conv {
         self.kh == 1 && self.kw == 1 && self.sh == 1 && self.sw == 1 && self.ph == 0 && self.pw == 0
     }
 
-    /// Elements of the buffer `columns` needs.
-    fn column_len(&self) -> usize {
-        if self.pointwise() { 0 } else { self.k() * self.l() }
+    /// The number of output pixels `im2col` is built for at a time: all of
+    /// them when there is no buffer to fill, else whole output rows unless
+    /// one row is already too many.
+    fn tile(&self) -> usize {
+        if self.pointwise() {
+            return self.l();
+        }
+        let most = (COLUMN_ELEMENTS / self.k().max(1)).max(MIN_TILE);
+        let whole_rows = most - most % self.wo;
+        if whole_rows > 0 { whole_rows.min(self.l()) } else { most.min(self.l()) }
     }
 
-    /// `im2col` of `sample`: `[k, l]`, row-major.
+    /// The output pixels, `tile` at a time.
+    fn tiles(&self, tile: usize) -> impl Iterator<Item = Range<usize>> {
+        let l = self.l();
+        (0..l).step_by(tile).map(move |from| from..l.min(from + tile))
+    }
+
+    /// The output rows the pixels `at` lie in, each with the columns of it
+    /// that are among them.
+    #[inline(always)]
+    fn rows_of(&self, at: Range<usize>) -> impl Iterator<Item = (usize, Range<usize>)> {
+        let wo = self.wo;
+        (at.start / wo..at.end.div_ceil(wo)).map(move |oh| {
+            let row = oh * wo;
+            (oh, at.start.max(row) - row..at.end.min(row + wo) - row)
+        })
+    }
+
+    /// `im2col` of `sample` for the output pixels `at`: `[k, at.len()]`,
+    /// row-major. A 1x1 convolution takes them all, and gets the sample back.
     ///
     /// # Safety
-    /// `sample` is a readable `[ci, h, w]` and `buffer` holds `column_len`
-    /// initialised elements that nothing else touches.
-    unsafe fn columns<T: Real>(&self, sample: *const T, buffer: *mut T) -> *const T {
+    /// `sample` is a readable `[ci, h, w]` and `buffer` holds `k * at.len()`
+    /// initialised elements that nothing else touches, unless the convolution
+    /// is pointwise.
+    unsafe fn columns<T: Real>(&self, sample: *const T, buffer: *mut T, at: Range<usize>) -> *const T {
         if self.pointwise() {
+            debug_assert_eq!(at, 0..self.l());
             return sample;
         }
-        let (k, l) = (self.k(), self.l());
+        let (k, len, wo) = (self.k(), at.len(), self.wo);
+        // Every tile of an image of ordinary width, and the faster loop.
+        let whole_rows = at.start.is_multiple_of(wo) && len.is_multiple_of(wo);
         let (sample, out) = (Shared(sample as *mut T), Shared(buffer));
-        par::split(k, l / COPIES_PER_NS, |rows| {
+        par::split(k, len / COPIES_PER_NS, |rows| {
             // SAFETY: the caller's promise, and each row has one thread.
             let (x, col) = unsafe {
                 (
                     std::slice::from_raw_parts(sample.at(0), self.ci * self.h * self.w),
-                    std::slice::from_raw_parts_mut(out.at(rows.start * l), rows.len() * l),
+                    std::slice::from_raw_parts_mut(out.at(rows.start * len), rows.len() * len),
                 )
             };
-            for (r, row) in rows.zip(col.chunks_exact_mut(l)) {
+            for (r, row) in rows.zip(col.chunks_exact_mut(len)) {
                 let (ci, ky, kx) = (r / (self.kh * self.kw), r / self.kw % self.kh, r % self.kw);
                 let plane = &x[ci * self.h * self.w..][..self.h * self.w];
                 let ys = valid(self.ho, self.h, ky, self.sh, self.ph);
                 let xs = valid(self.wo, self.w, kx, self.sw, self.pw);
-                for (oh, out) in row.chunks_exact_mut(self.wo).enumerate() {
-                    if !ys.contains(&oh) || xs.is_empty() {
+                // The input row the taps of output row `oh` lie in.
+                let src = |oh: usize| &plane[(oh * self.sh + ky - self.ph) * self.w..][..self.w];
+                if whole_rows {
+                    for (oh, out) in (at.start / wo..).zip(row.chunks_exact_mut(wo)) {
+                        if !ys.contains(&oh) || xs.is_empty() {
+                            out.fill(T::ZERO);
+                            continue;
+                        }
+                        out[..xs.start].fill(T::ZERO);
+                        out[xs.end..].fill(T::ZERO);
+                        let first = xs.start * self.sw + kx - self.pw;
+                        stepped(&mut out[xs.clone()], &src(oh)[first..], self.sw);
+                    }
+                    continue;
+                }
+                for (oh, cols) in self.rows_of(at.clone()) {
+                    let out = &mut row[oh * wo + cols.start - at.start..][..cols.len()];
+                    let inside = cols.start.max(xs.start)..cols.end.min(xs.end);
+                    if !ys.contains(&oh) || inside.is_empty() {
                         out.fill(T::ZERO);
                         continue;
                     }
-                    let src = &plane[(oh * self.sh + ky - self.ph) * self.w..][..self.w];
-                    let first = xs.start * self.sw + kx - self.pw;
-                    out[..xs.start].fill(T::ZERO);
-                    out[xs.end..].fill(T::ZERO);
-                    let inside = &mut out[xs.clone()];
-                    if self.sw == 1 {
-                        inside.copy_from_slice(&src[first..][..inside.len()]);
-                    } else {
-                        for (o, &v) in inside.iter_mut().zip(src[first..].iter().step_by(self.sw)) {
-                            *o = v;
-                        }
-                    }
+                    let (from, to) = (inside.start - cols.start, inside.end - cols.start);
+                    out[..from].fill(T::ZERO);
+                    out[to..].fill(T::ZERO);
+                    let first = inside.start * self.sw + kx - self.pw;
+                    stepped(&mut out[from..to], &src(oh)[first..], self.sw);
                 }
             }
         });
@@ -194,15 +255,17 @@ impl Conv {
 /// shapes, and `out` is a `[n, co, ho, wo]` that nothing else touches.
 pub(crate) unsafe fn conv2d<T: Real>(g: &Conv, x: *const T, weight: *const T, bias: *const T, out: *mut T) {
     // SAFETY: the caller's promise.
-    unsafe { conv2d_on(None, g, x, weight, bias, out) }
+    unsafe { conv2d_on(None, g.tile(), g, x, weight, bias, out) }
 }
 
-/// `conv2d` with the number of threads given, or `None` to decide by size.
+/// `conv2d` with the number of threads given, or `None` to decide by size,
+/// and the number of output pixels in a tile (of a 1x1 convolution, all).
 ///
 /// # Safety
 /// As for `conv2d`.
 unsafe fn conv2d_on<T: Real>(
     threads: Option<usize>,
+    tile: usize,
     g: &Conv,
     x: *const T,
     weight: *const T,
@@ -216,7 +279,8 @@ unsafe fn conv2d_on<T: Real>(
     }
     let ns = (g.co * l).saturating_mul(k) / MACS_PER_NS + k * l / COPIES_PER_NS;
     let threads = threads_over(threads, g.n, ns.saturating_mul(g.n));
-    let col_len = g.column_len();
+    let tile = if g.pointwise() { l } else { tile.clamp(1, l) };
+    let col_len = if g.pointwise() { 0 } else { k * tile };
     let mut columns = vec![T::ZERO; col_len * threads];
     let columns = Shared(columns.as_mut_ptr());
     let (x, weight) = (Shared(x as *mut T), Shared(weight as *mut T));
@@ -227,11 +291,14 @@ unsafe fn conv2d_on<T: Real>(
                 // SAFETY: the caller's promise; chunk `t` alone has buffer
                 // `t` and sample `s`'s part of `out`.
                 unsafe {
-                    let col = g.columns(x.at(s * g.ci * g.h * g.w), columns.at(t * col_len));
                     let w = Operand { data: weight.at(0) as *const T, rs: k as isize, cs: 1 };
-                    let col = Operand { data: col, rs: l as isize, cs: 1 };
                     let dst = out.at(s * out_len);
-                    cpu_matmul::matmul(w, col, dst, &[], g.co, k, l);
+                    for at in g.tiles(tile) {
+                        let (from, len) = (at.start, at.len());
+                        let col = g.columns(x.at(s * g.ci * g.h * g.w), columns.at(t * col_len), at);
+                        let col = Operand { data: col, rs: len as isize, cs: 1 };
+                        cpu_matmul::matmul_into(w, col, dst.add(from), l, g.co, k, len);
+                    }
                     if !bias.at(0).is_null() {
                         for (co, row) in std::slice::from_raw_parts_mut(dst, out_len).chunks_exact_mut(l).enumerate() {
                             let b = *bias.at(co);
@@ -246,11 +313,13 @@ unsafe fn conv2d_on<T: Real>(
     });
 }
 
-/// Adds a sample's `[k, l]` column gradient back onto the input positions its
-/// values came from: the transpose of `im2col`, for one input channel.
+/// Adds a sample's `[k, at.len()]` column gradient, that of the output pixels
+/// `at`, back onto the input positions its values came from: the transpose of
+/// `im2col`, for one input channel.
 struct Fold<'a, T> {
     g: &'a Conv,
     col: &'a [T],
+    at: Range<usize>,
     ci: usize,
     /// The input gradient of channel `ci`, `[h, w]`.
     plane: &'a mut [T],
@@ -259,19 +328,20 @@ struct Fold<'a, T> {
 impl<T: Real> Kernel for Fold<'_, T> {
     #[inline(always)]
     fn run(self) {
-        let Fold { g, col, ci, plane } = self;
-        let l = g.l();
+        let Fold { g, col, at, ci, plane } = self;
+        let len = at.len();
         for ky in 0..g.kh {
             for kx in 0..g.kw {
-                let row = &col[((ci * g.kh + ky) * g.kw + kx) * l..][..l];
+                let row = &col[((ci * g.kh + ky) * g.kw + kx) * len..][..len];
                 let ys = valid(g.ho, g.h, ky, g.sh, g.ph);
                 let xs = valid(g.wo, g.w, kx, g.sw, g.pw);
-                if xs.is_empty() {
-                    continue;
-                }
-                let first = xs.start * g.sw + kx - g.pw;
-                for oh in ys {
-                    let src = &row[oh * g.wo..][xs.clone()];
+                for (oh, cols) in g.rows_of(at.clone()) {
+                    let inside = cols.start.max(xs.start)..cols.end.min(xs.end);
+                    if !ys.contains(&oh) || inside.is_empty() {
+                        continue;
+                    }
+                    let src = &row[oh * g.wo + inside.start - at.start..][..inside.len()];
+                    let first = inside.start * g.sw + kx - g.pw;
                     let dst = &mut plane[(oh * g.sh + ky - g.ph) * g.w + first..];
                     if g.sw == 1 {
                         for (d, &v) in dst[..src.len()].iter_mut().zip(src) {
@@ -327,17 +397,18 @@ pub(crate) unsafe fn conv2d_backward<T: Real>(
     db: *mut T,
 ) {
     // SAFETY: the caller's promise.
-    unsafe { conv2d_backward_on(None, g, dy, x, weight, dx, dw, db) }
+    unsafe { conv2d_backward_on(None, g.tile(), g, dy, x, weight, dx, dw, db) }
 }
 
-/// `conv2d_backward` with the number of threads given, or `None` to decide by
-/// size.
+/// `conv2d_backward` with the number of threads and the tile given, as for
+/// `conv2d_on`. `dw`'s bits depend on the tile, `dx`'s too.
 ///
 /// # Safety
 /// As for `conv2d_backward`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn conv2d_backward_on<T: Real>(
     threads: Option<usize>,
+    tile: usize,
     g: &Conv,
     dy: *const T,
     x: *const T,
@@ -374,7 +445,8 @@ unsafe fn conv2d_backward_on<T: Real>(
     let ns = product.saturating_mul(want_dx as usize + want_dw as usize) + k * l / COPIES_PER_NS;
     let threads = threads_over(threads, blocks, ns.saturating_mul(n));
 
-    let col_len = if g.pointwise() { 0 } else { k * l };
+    let tile = if g.pointwise() { l } else { tile.clamp(1, l) };
+    let col_len = if g.pointwise() { 0 } else { k * tile };
     let partial_len = if want_dw { size } else { 0 };
     let slots = if threads > 1 { blocks } else { 1 };
     let mut columns = vec![T::ZERO; col_len * threads];
@@ -391,19 +463,21 @@ unsafe fn conv2d_backward_on<T: Real>(
     let block = |b: usize, t: usize, slot: usize| {
         let samples = n * b / blocks..n * (b + 1) / blocks;
         let first = samples.start;
-        for s in samples {
+        for (s, at) in samples.flat_map(|s| g.tiles(tile).map(move |at| (s, at))) {
+            let (from, len) = (at.start, at.len());
             // SAFETY: the caller's promise; thread `t` alone has buffers `t`,
             // and this block alone has `slot` and its samples' part of `dx`.
             unsafe {
-                let grad = Operand { data: dy.at(s * g.co * l) as *const T, rs: l as isize, cs: 1 };
+                let grad = Operand { data: dy.at(s * g.co * l + from) as *const T, rs: l as isize, cs: 1 };
                 let col = columns.at(t * col_len);
                 if want_dw {
-                    let col = g.columns(x.at(s * g.ci * g.h * g.w), col);
-                    let col_t = Operand { data: col, rs: 1, cs: l as isize };
+                    let col = g.columns(x.at(s * g.ci * g.h * g.w), col, at.clone());
+                    let col_t = Operand { data: col, rs: 1, cs: len as isize };
                     let sum = partials_at.at(slot * size);
-                    let into = if s == first { sum } else { terms.at(t * size) };
-                    cpu_matmul::matmul(grad, col_t, into, &[], g.co, l, k);
-                    if s != first {
+                    let begins = s == first && from == 0;
+                    let into = if begins { sum } else { terms.at(t * size) };
+                    cpu_matmul::matmul(grad, col_t, into, &[], g.co, len, k);
+                    if !begins {
                         add_to(
                             std::slice::from_raw_parts_mut(sum, size),
                             std::slice::from_raw_parts(into, size),
@@ -416,18 +490,18 @@ unsafe fn conv2d_backward_on<T: Real>(
                     if g.pointwise() {
                         cpu_matmul::matmul(w_t, grad, dx, &[], k, g.co, l);
                     } else {
-                        cpu_matmul::matmul(w_t, grad, col, &[], k, g.co, l);
+                        cpu_matmul::matmul(w_t, grad, col, &[], k, g.co, len);
                         let plane = g.h * g.w;
                         let (col, dx) = (Shared(col), Shared(dx));
-                        par::split(g.ci, g.kh * g.kw * l / COPIES_PER_NS, |channels| {
+                        par::split(g.ci, g.kh * g.kw * len / COPIES_PER_NS, |channels| {
                             for ci in channels {
                                 // SAFETY: the columns written above, and a
                                 // channel of `dx` that this thread alone has.
                                 let (col, plane) = (
-                                    std::slice::from_raw_parts(col.at(0), k * l),
+                                    std::slice::from_raw_parts(col.at(0), k * len),
                                     std::slice::from_raw_parts_mut(dx.at(ci * plane), plane),
                                 );
-                                widest(Fold { g, col, ci, plane });
+                                widest(Fold { g, col, at: at.clone(), ci, plane });
                             }
                         });
                     }

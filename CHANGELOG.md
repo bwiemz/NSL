@@ -4220,22 +4220,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 <!-- CPU conv2d, pooling and slice-gradient kernels (2026-12-28). -->
 - **CPU `conv2d` and its gradients are over 10x faster, and slice gradients and pooling faster.**
-  - `conv2d` is a matrix product per sample on the threaded matmul (`im2col`), and its backward the two transposed products. It was one scalar loop, on one thread.
+  - `conv2d` is a matrix product per sample on the threaded matmul (`im2col`), and its backward the two transposed products. It was one scalar loop, on one thread. The rearranged input is built a bounded block of output pixels at a time, so the memory a convolution needs beyond its operands does not grow with the image.
   - Only the gradients that are wanted are computed, so a first layer no longer pays for its input gradient.
   - `maxpool2d` compares eight windows at a time, on several threads. A slice's gradient is copied in contiguous runs, where each element cost a division per dimension.
 
     | ms per call, forward / forward and weight gradient (4-core x86-64 under some load; NSL before used one thread) | before | after, 1 thread | after, 4 threads | PyTorch, 1 thread |
     |---|---:|---:|---:|---:|
-    | 7x7 stride 2, 8x3x224x224 to 64 channels | 1602 / 5091 | 59 / 110 | 36 / 75 | 38 / 71 |
-    | 3x3, 8x64x56x56 to 64 | 1906 / 5832 | 35 / 64 | 24 / 46 | 17 / 37 |
-    | 1x1, 8x256x28x28 to 256 | 1382 / 4315 | 9.4 / 22 | 5.2 / 12 | 7.4 / 15 |
-    | 3x3, 1x256x14x14 to 256 | 220 / 638 | 2.7 / 6.5 | 1.8 / 4.6 | 2.5 / 5.9 |
-    | 3x3, 256x3x8x8 to 8 | 6.9 / 19 | 0.57 / 1.4 | 0.44 / 1.2 | 0.34 / 0.81 |
+    | 7x7 stride 2, 8x3x224x224 to 64 channels | 1602 / 5091 | 50 / 104 | 26 / 57 | 36 / 66 |
+    | 3x3, 8x64x56x56 to 64 | 1906 / 5832 | 34 / 64 | 16 / 36 | 16 / 37 |
+    | 1x1, 8x256x28x28 to 256 | 1382 / 4315 | 9.4 / 22 | 5.1 / 12 | 7.2 / 15 |
+    | 3x3, 1x256x14x14 to 256 | 220 / 638 | 2.6 / 6.2 | 1.8 / 4.5 | 2.5 / 5.9 |
+    | 3x3, 256x3x8x8 to 8 | 6.9 / 19 | 0.60 / 1.4 | 0.40 / 1.0 | 0.32 / 0.82 |
 
-  - A CNN training run (two conv layers, batch 64, 20 steps) takes 0.28 s, where it took 8.1 s (0.35 s on one thread; PyTorch on one thread 0.36 s). Its losses are unchanged to 6 decimals.
-  - 100 gradients of a slice of a `[64, 16, 30, 30]` tensor: 1.65 s to 0.28 s. 100 3x3 `maxpool2d` calls: 1.41 s to 0.31 s; 200 2x2 ones: 0.41 s to 0.24 s.
-  - The five-shape benchmark's peak memory rose from 146 MB to 172 MB (PyTorch: 717 MB).
-  - **Rounding changes.** An f32 `conv2d` adds its terms in f32, as PyTorch does; each output value used to be summed in f64 and rounded once. Outputs and gradients can differ in their last digits. f64 results can differ in their last bits too (another order of addition, fused multiply-adds). Results do not depend on the thread count.
+  - A CNN training run (two conv layers, batch 64, 20 steps) takes 0.21 s, where it took 8.1 s (0.34 s on one thread; PyTorch on one thread 0.34 s). Its losses are unchanged to 6 decimals.
+  - 100 gradients of a slice of a `[64, 16, 30, 30]` tensor: 1.65 s to 0.25 s. 100 3x3 `maxpool2d` calls: 1.41 s to 0.31 s; 200 2x2 ones: 0.41 s to 0.24 s.
+  - The five-shape benchmark's peak memory is 150 MB (146 MB before; PyTorch 706 MB). One 3x3 convolution of a `[1, 64, 512, 512]` input peaks at 330 MB (323 MB before).
+  - **Rounding changes.** An f32 `conv2d` (and an fp16 or bf16 one, which computes in f32) adds its terms in f32, as PyTorch does; each output value used to be summed in f64 and rounded once. Outputs and gradients can differ in their last digits. f64 results can differ in their last bits too (another order of addition, fused multiply-adds). Results do not depend on the thread count.
   - **Padding takes part as zeros**, as in PyTorch's reference kernel: an infinite or NaN weight, or output gradient, now gives NaN where a window reaches into the padding. Those terms used to be skipped.
 
 <!-- Optimizer defaults follow the spec (2026-12-25). -->

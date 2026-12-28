@@ -107,14 +107,27 @@ fn reference(g: &Conv, x: &[f64], w: &[f64], bias: &[f64], dy: &[f64]) -> Values
 }
 
 fn run<T: Real>(g: &Conv, threads: Option<usize>, x: &[f64], w: &[f64], bias: &[f64], dy: &[f64]) -> Values {
+    run_tiled::<T>(g, threads, g.tile(), x, w, bias, dy)
+}
+
+fn run_tiled<T: Real>(
+    g: &Conv,
+    threads: Option<usize>,
+    tile: usize,
+    x: &[f64],
+    w: &[f64],
+    bias: &[f64],
+    dy: &[f64],
+) -> Values {
     let (x, w, bias, dy) = (narrow::<T>(x), narrow::<T>(w), narrow::<T>(bias), narrow::<T>(dy));
     let mut out = vec![T::ZERO; g.n * g.co * g.ho * g.wo];
     let (mut dx, mut dw, mut db) = (vec![T::ZERO; x.len()], vec![T::ZERO; w.len()], vec![T::ZERO; g.co]);
     // SAFETY: every buffer has the geometry's size.
     unsafe {
-        conv2d_on(threads, g, x.as_ptr(), w.as_ptr(), bias.as_ptr(), out.as_mut_ptr());
+        conv2d_on(threads, tile, g, x.as_ptr(), w.as_ptr(), bias.as_ptr(), out.as_mut_ptr());
         conv2d_backward_on(
             threads,
+            tile,
             g,
             dy.as_ptr(),
             x.as_ptr(),
@@ -191,6 +204,56 @@ fn large_convolutions_are_close_to_the_definition_and_the_same_for_any_thread_co
             assert_eq!(bits(&many.db), bits(&one.db), "db of {g:?} on {threads:?} threads");
         }
     }
+}
+
+/// A tile ends inside an output row, on its end or past it.
+#[test]
+fn convolutions_in_tiles_match_the_definition_exactly_on_whole_numbers() {
+    for g in shapes() {
+        let [x, w, bias, dy] = inputs(&g, whole);
+        let want = reference(&g, &x, &w, &bias, &dy);
+        for tile in [1, 2, g.wo, g.wo + 1, 2 * g.wo + 3] {
+            let got = run_tiled::<f32>(&g, None, tile, &x, &w, &bias, &dy);
+            assert_eq!(got.out, want.out, "out of {g:?} in tiles of {tile}");
+            assert_eq!(got.dx, want.dx, "dx of {g:?} in tiles of {tile}");
+            assert_eq!(got.dw, want.dw, "dw of {g:?} in tiles of {tile}");
+        }
+    }
+}
+
+/// The buffer a large image is convolved through stays small, and in tiles the
+/// output has the same bits and no number of threads changes a gradient's.
+#[test]
+fn a_large_image_is_convolved_in_tiles() {
+    let g = conv(2, 8, [60, 211], 6, [5, 5], [1, 1], [2, 2]).unwrap();
+    assert!(g.tile() < g.ho * g.wo && g.k() * g.tile() <= COLUMN_ELEMENTS, "tile {}", g.tile());
+    // Tiles are whole output rows. A kernel too large for the budget still
+    // gets the fewest pixels, and part of a row if the row is wider.
+    assert_eq!(g.tile() % g.wo, 0, "tile {}", g.tile());
+    let deep = conv(1, 2048, [3, 202], 1, [3, 3], [1, 1], [0, 0]).unwrap();
+    assert_eq!(deep.tile(), MIN_TILE);
+
+    let [x, w, bias, dy] = inputs(&g, fractions);
+    let one = run::<f32>(&g, Some(1), &x, &w, &bias, &dy);
+    let whole_image = run_tiled::<f32>(&g, Some(1), g.ho * g.wo, &x, &w, &bias, &dy);
+    let bits = |v: &[f64]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&one.out), bits(&whole_image.out), "out of {g:?}");
+    for threads in [None, Some(3)] {
+        let many = run::<f32>(&g, threads, &x, &w, &bias, &dy);
+        assert_eq!(bits(&many.out), bits(&one.out), "out on {threads:?} threads");
+        assert_eq!(bits(&many.dx), bits(&one.dx), "dx on {threads:?} threads");
+        assert_eq!(bits(&many.dw), bits(&one.dw), "dw on {threads:?} threads");
+    }
+    let want = reference(&g, &x, &w, &bias, &dy);
+    let close = |got: &[f64], want: &[f64], what: &str| {
+        // The weight gradient sums 25 000 products an element.
+        for (i, (&got, &want)) in got.iter().zip(want).enumerate() {
+            assert!((got - want).abs() <= 2e-5 * (50.0 + want.abs()), "{what}[{i}]: {got} != {want}");
+        }
+    };
+    close(&one.out, &want.out, "out");
+    close(&one.dx, &want.dx, "dx");
+    close(&one.dw, &want.dw, "dw");
 }
 
 /// A gradient not asked for is not written, and the others do not change.
