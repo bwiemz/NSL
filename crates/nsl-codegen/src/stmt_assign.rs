@@ -635,7 +635,21 @@ impl Compiler<'_> {
         }
         builder.ins().store(trusted, val, object, offset);
         self.assign_container_store_tail(builder, state, val);
+        if self.node_type(target.id).is_tensor()
+            && cl_type == cl_types::I64
+            && self.stored_into_model(target)
+        {
+            let slot = builder.ins().iadd_imm_s(object, i64::from(offset));
+            let compound = op.binary().is_some();
+            self.emit_param_written(builder, state, slot, target, value, compound)?;
+        }
         Ok(())
+    }
+
+    /// Whether `target` is a field of a model.
+    fn stored_into_model(&self, target: &nsl_ast::expr::Expr) -> bool {
+        matches!(&target.kind, ExprKind::MemberAccess { object, .. }
+            if matches!(self.node_type(object.id).strip_borrow(), Type::Model { .. }))
     }
 
     /// A field keeps the tensor stored in it. A computed tensor is moved in.
@@ -948,6 +962,8 @@ impl Compiler<'_> {
                             // swept owned temp here became a later
                             // double free.
                             self.assign_container_store_tail(builder, state, new_val);
+                            let slot = builder.ins().iadd_imm_s(table_ptr, i64::from(byte_off));
+                            self.emit_param_written(builder, state, slot, target, value, false)?;
                             return Ok(());
                         }
                         return Err(CodegenError::new(format!(

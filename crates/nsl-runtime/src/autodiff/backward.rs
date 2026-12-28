@@ -2463,6 +2463,9 @@ pub(crate) fn run_backward_core_strict(
         }
         if let Some(grad) = grad_map.remove(&key) {
             crate::list::nsl_list_push(result_list, dense_grad(grad));
+            if strict {
+                crate::train_params::reached(*ptr);
+            }
         } else {
             // No gradient computed for this param — return zeros_like
             zeros_fallbacks += 1;

@@ -184,7 +184,7 @@ pub(crate) struct Tape {
 /// The tensor that owns `ptr`'s data buffer: the end of its `data_owner`
 /// chain. `new_view_i64` points a view straight at it; only a view of a
 /// read-only alias (a TensorLoader batch) has one step in between.
-fn storage_owner(ptr: i64) -> i64 {
+pub(crate) fn storage_owner(ptr: i64) -> i64 {
     let mut owner = ptr;
     loop {
         match crate::tensor::NslTensor::from_ptr_ref(owner).data_owner {
@@ -693,6 +693,119 @@ impl Drop for TapePause {
     fn drop(&mut self) {
         TAPE.with(|t| t.borrow_mut().pause_depth -= 1);
     }
+}
+
+/// Whether a `grad` block or train step is running (also under `@no_grad`).
+pub(crate) fn is_tape_open() -> bool {
+    TAPE.with(|t| t.borrow().recording)
+}
+
+/// What a value computed inside a train step is, when it is stored into the
+/// field of a parameter.
+pub(crate) enum Stored {
+    /// State the model keeps there (a running mean, a recurrent `h`): the
+    /// optimizer is not to step it.
+    State,
+    /// A new value of the weight. `id` is the tape id to give it, so that the
+    /// gradient of what reads the field is filed under the parameter, as for
+    /// an in-place write of it. `None` when the value was computed from other
+    /// parameters (`m.head = m.embed.transpose(0, 1)`), whose gradient has to
+    /// keep flowing through it.
+    Weight { id: Option<i64> },
+}
+
+/// How a tensor came to be stored in a parameter's field.
+pub(crate) struct Store<'a> {
+    /// By a method of a model.
+    pub(crate) in_method: bool,
+    /// Computed from the field's value and no other tensor the program names.
+    pub(crate) update: bool,
+    /// The tensor is another field's.
+    pub(crate) from_field: bool,
+    /// Tensors that are neither data nor a parameter: the model's buffers,
+    /// frozen weights and the fields of weights the loss does not read.
+    pub(crate) constants: &'a [i64],
+}
+
+/// Judge `x`, about to be stored in the field of the parameter `p`, by what the
+/// tape says it was computed from. Data is any tensor no op made that is
+/// neither a parameter nor one of `constants`. Data makes the value state
+/// (`m.h = out`, a running mean, a cache), except in an update of the field
+/// (weight noise). In a method of a model so does not coming from the field at
+/// all (`self.h = n`). What a `@no_grad` function computed has no record: there
+/// the program maintains the field by hand, as in a callback, unless it is a
+/// method and the value is not an update.
+pub(crate) fn classify_stored(x: i64, p: i64, store: &Store) -> Stored {
+    TAPE.with(|t| {
+        let tape = t.borrow();
+        if !tape.param_set.contains(&p) {
+            return Stored::Weight { id: None };
+        }
+        // In-place writes: each version id to the one it replaced.
+        let written_from: HashMap<i64, i64> = tape
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                TapeOp::IndexWrite { a, out, .. } => Some((*out, *a)),
+                _ => None,
+            })
+            .collect();
+        let entry = |mut id: i64| {
+            while let Some(&before) = written_from.get(&id) {
+                id = before;
+            }
+            id
+        };
+        let own_id = entry(activity::tensor_key(p));
+        let constants: HashSet<i64> = store
+            .constants
+            .iter()
+            .map(|&c| entry(activity::tensor_key(c)))
+            .collect();
+        // A constant that carries a parameter's id stands for no parameter.
+        let params: HashSet<i64> = tape
+            .param_set
+            .iter()
+            .filter(|&&q| q != 0)
+            .map(|&q| entry(activity::tensor_key(q)))
+            .filter(|k| !constants.contains(k))
+            .collect();
+        // Everything `x` was computed from, and which of those an op made.
+        let x_id = activity::tensor_key(x);
+        let mut from = HashSet::from([x_id]);
+        let mut computed = HashSet::new();
+        for op in tape.ops.iter().rev() {
+            let out = activity::out_key(op);
+            if from.contains(&out) {
+                computed.insert(out);
+                op.for_each_input_id(|id| {
+                    from.insert(id);
+                });
+            }
+        }
+        let own = from.iter().any(|&k| entry(k) == own_id);
+        let others = from.iter().any(|&k| {
+            let k = entry(k);
+            k != own_id && params.contains(&k)
+        });
+        if tape.pause_depth > 0 && !store.in_method && !computed.contains(&x_id) {
+            return Stored::Weight { id: Some(own_id) };
+        }
+        let from_the_field = store.update || store.from_field;
+        let data = from.iter().any(|&k| {
+            (k != x_id || !from_the_field)
+                && !computed.contains(&k)
+                && !params.contains(&entry(k))
+                && !constants.contains(&entry(k))
+        });
+        let weight_noise = own && store.update;
+        let state = (data && !weight_noise) || (store.in_method && !own && !from_the_field);
+        if state {
+            Stored::State
+        } else {
+            Stored::Weight { id: (!others).then_some(own_id) }
+        }
+    })
 }
 
 /// Records an operation on the tape if recording is active.

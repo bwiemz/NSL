@@ -485,6 +485,11 @@ impl Compiler<'_> {
             }
 
             StmtKind::Return(expr) => {
+                // Out of a train block's callback: the runtime stops watching
+                // its model's fields.
+                for handle in state.param_syncs.clone() {
+                    self.compile_call_by_name(builder, "nsl_train_params_free", &[handle])?;
+                }
                 if let Some(e) = expr {
                     if self.expr_is_dataloader_handle(state, e) {
                         return Err(CodegenError::new(
@@ -3609,6 +3614,29 @@ pub(crate) fn emit_field_plan(builder: &mut FunctionBuilder, base_ptr: Value, pl
         };
     }
     plan.resolved.then_some(current)
+}
+
+/// The address of the field a resolved [`FieldPlan`] ends at, with bit 0 set
+/// when it is in an adapter side table. `None` for an unresolved plan.
+pub(crate) fn emit_field_slot(
+    builder: &mut FunctionBuilder,
+    base_ptr: Value,
+    plan: &FieldPlan,
+) -> Option<Value> {
+    let flags = cranelift_codegen::ir::MemFlagsData::trusted();
+    let (last, before) = plan.steps.split_last().filter(|_| plan.resolved)?;
+    let before = FieldPlan { steps: before.to_vec(), resolved: true };
+    let current = emit_field_plan(builder, base_ptr, &before)?;
+    Some(match *last {
+        FieldStep::ArrayElement { offset } | FieldStep::Load { offset, .. } => {
+            builder.ins().iadd_imm_s(current, i64::from(offset))
+        }
+        FieldStep::InlineArrayBase { .. } => return None,
+        FieldStep::AdapterSlot { slot_offset, byte_offset } => {
+            let table = builder.ins().load(cl_types::I64, flags, current, slot_offset);
+            builder.ins().iadd_imm_s(table, i64::from(byte_offset) | 1)
+        }
+    })
 }
 
 /// Simple glob matching supporting `*` (any sequence) and `?` (single char) wildcards.
