@@ -51,6 +51,36 @@ fn holds(make: &str, read: &str, tag: &str) {
     assert_prints(&source, tag, &[THREE]);
 }
 
+/// Build `source` and run it with `limit` KB of address space, expecting it
+/// to print `done` last.
+#[cfg(target_os = "linux")]
+fn assert_runs_within(source: &str, limit: u32) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("main.nsl"), source).unwrap();
+    let built = Command::new(env!("CARGO_BIN_EXE_nsl"))
+        .args(["build", "main.nsl", "-o", "prog"])
+        .current_dir(dir.path())
+        .env("NSL_STDLIB_PATH", root.join("stdlib"))
+        .output()
+        .expect("spawn nsl build");
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(format!("ulimit -v {limit}; exec ./prog"))
+        .current_dir(dir.path())
+        .env("MALLOC_ARENA_MAX", "1")
+        .env("NSL_CPU_THREADS", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && out.stdout.ends_with(b"done\n"),
+        "{:?}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn a_lambda_holds_what_it_puts_in_a_container() {
     let call = "    let y = f(ones([2]) * 3.0)\n";
@@ -169,30 +199,7 @@ fn map_holds_the_elements_its_function_keeps() {
 fn a_call_through_a_value_keeps_no_more_than_a_direct_call() {
     // 4 MB a batch: 200 of them do not fit in the limit unless each is freed.
     let source = "fn wrap(x: Tensor) -> List<Tensor>:\n    return [x]\n\nfn run():\n    let f = wrap\n    let g = |x: Tensor| [x]\n    let h = |x| {\"x\": x}\n    fn nested(x: Tensor) -> List<Tensor>:\n        return [x]\n    let acc = 0.0\n    for i in range(200):\n        let batch = ones([1000000])\n        let a = f(batch)\n        let b = g(batch)\n        let c = h(batch)\n        let d = nested(batch)\n        let e = map(wrap, [batch])\n        acc = acc + a[0].sum().item() + b[0].sum().item() + d[0].sum().item()\n    print(\"done\")\n\nrun()\n";
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("main.nsl"), source).unwrap();
-    let built = Command::new(env!("CARGO_BIN_EXE_nsl"))
-        .args(["build", "main.nsl", "-o", "prog"])
-        .current_dir(dir.path())
-        .env("NSL_STDLIB_PATH", root.join("stdlib"))
-        .output()
-        .expect("spawn nsl build");
-    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
-    let out = Command::new("sh")
-        .arg("-c")
-        .arg("ulimit -v 200000; exec ./prog")
-        .current_dir(dir.path())
-        .env("MALLOC_ARENA_MAX", "1")
-        .env("NSL_CPU_THREADS", "1")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success() && out.stdout.ends_with(b"done\n"),
-        "{:?}\n{}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_runs_within(source, 200_000);
 }
 
 #[test]
@@ -205,4 +212,32 @@ fn an_untyped_inline_if_takes_its_reference_in_the_lambda() {
 fn a_field_function_is_not_taken_for_a_method_of_its_name() {
     let source = "struct H:\n    step: (Tensor) -> Dict<str, Tensor>\n\nmodel Other:\n    w: Tensor = ones([2])\n    fn step(self, x: Tensor) -> int:\n        return 1\n\nfn go(h: H, p: Tensor) -> Dict<str, Tensor>:\n    return h.step(p)\n\nfn run():\n    let h = H(|x: Tensor| {\"k\": x})\n    let y = go(h, ones([2]) * 3.0)\n    print(churn())\n    print(y[\"k\"])\n\nrun()\n";
     assert_prints(source, "field dict", &[THREE]);
+}
+
+#[test]
+fn a_closure_that_dies_first_leaves_what_its_result_captured() {
+    // Made for one call, rebound, or given to `map` and dropped.
+    let source = "fn mk(v: float) -> (int) -> List<Tensor>:\n    let t: Tensor = full([2], v)\n    return |k: int| [t]\n\nfn run():\n    let once = mk(3.0)(0)\n    let g = mk(3.0)\n    let rebound = g(0)\n    g = mk(4.0)\n    let t: Tensor = full([2], 3.0)\n    let inline = (|k: int| [t])(0)\n    t = zeros([2])\n    let mapped = map(mk(3.0), [1, 2])\n    print(churn())\n    print(once[0])\n    print(rebound[0])\n    print(inline[0])\n    print(mapped[1][0])\n\nrun()\n";
+    assert_prints(source, "dying closures", &[THREE, THREE, THREE, THREE]);
+}
+
+#[test]
+fn a_field_initializer_and_a_swapping_recursion_hold_what_they_are_given() {
+    let source = "fn wrap(x: Tensor) -> List<Tensor>:\n    return [x]\n\nmodel M(x: Tensor, f: (Tensor) -> List<Tensor>):\n    items: List<Tensor> = f(x)\n\nfn run():\n    let m = M(ones([2]) * 3.0, wrap)\n    fn go(a: Tensor, b: Tensor, k: int) -> List<Tensor>:\n        if k == 0:\n            return [a]\n        return go(b, a, k - 1)\n    let r = go(ones([2]) * 4.0, ones([2]) * 3.0, 1)\n    print(churn())\n    print(m.items[0])\n    print(r[0])\n\nrun()\n";
+    assert_prints(source, "fields and recursion", &[THREE, THREE]);
+}
+
+#[test]
+fn a_tuple_the_result_holds_keeps_its_untyped_parts() {
+    let source = "fn show(t: Tensor):\n    print(t)\n\nfn id(p: (Tensor, int)) -> (Tensor, int):\n    return p\n\nfn run():\n    let pair = |a| (a, 1)\n    let second = |t| (1.0, t)[1]\n    let listed = |t| [(t, 1)]\n    let through = |t| id((t, 1))\n    let p = pair(ones([2]) * 3.0)\n    let q = second(ones([2]) * 3.0)\n    let l = listed(ones([2]) * 3.0)\n    let i = through(ones([2]) * 3.0)\n    print(churn())\n    let (a, n) = p\n    let (b, m) = l[0]\n    let (c, k) = i\n    show(a)\n    show(q)\n    show(b)\n    show(c)\n\nrun()\n";
+    assert_prints(source, "tuples", &[THREE, THREE, THREE, THREE]);
+}
+
+/// A tuple or closure used up inside the body reaches no result, so nothing
+/// takes a reference the caller's temporary would never give back.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_a_function_value_only_reads_is_freed_with_the_call() {
+    let source = "fn mse(p: (Tensor, Tensor)) -> float:\n    let (a, b) = p\n    return (a - b).sum().item()\n\nfn addp(p: (Tensor, Tensor)) -> Tensor:\n    let (a, b) = p\n    return a + b\n\nfn use(t: Tensor, k: int) -> int:\n    return k\n\nfn run():\n    let loss = |a, b| mse((a, b))\n    let add = |a, b| addp((a, b))\n    let item = |t| (t.sum().item(), t)[0]\n    let count = |t| len(map(|k: int| use(t, k), [1, 2]))\n    let x = ones([1000000])\n    let total = 0.0\n    for i in range(200):\n        total = total + loss(x * 2.0, x * 1.0) + add(x * 2.0, x * 1.0).sum().item()\n        total = total + item(x * 2.0) + float(count(x * 2.0))\n    print(\"done\")\n\nrun()\n";
+    assert_runs_within(source, 200_000);
 }

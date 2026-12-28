@@ -116,6 +116,9 @@ pub(crate) struct Types<'a> {
     /// Whether a value of this module has a tensor type, by which `return`
     /// takes a reference.
     pub is_tensor: &'a dyn Fn(&Expr) -> bool,
+    /// Whether a value of this module can hold no tensor: a number, a str,
+    /// or a container of such.
+    pub holds_no_tensor: &'a dyn Fn(&Expr) -> bool,
     /// Whether a function declared to return this returns a tensor.
     pub declares_tensor: &'a dyn Fn(Option<&TypeExpr>) -> bool,
     /// Whether `object` in `object.method(..)` is a model, so that the call
@@ -370,6 +373,7 @@ impl StoredRefs {
                     facts: &body.facts,
                     resolve,
                     values_keep: None,
+                    itself: None,
                 };
                 let mut returned = Marks::default();
                 for expr in &body.facts.returned {
@@ -403,30 +407,43 @@ impl StoredRefs {
             let mut borrowed = HashSet::new();
             let mut value_masks = HashMap::new();
             for body in &unannounced {
-                let walk = Walk {
+                let mut walk = Walk {
                     refs: &refs,
                     facts: &body.facts,
                     resolve,
                     values_keep: None,
+                    itself: None,
                 };
                 let mut kept = walk.kept();
                 walk.rebound(&mut kept);
-                let mut returned = Marks::default();
-                for expr in &body.facts.returned {
-                    walk.value(expr, &mut returned);
-                }
+                // What a function hands back through a call of itself counts
+                // too, so its own mask is read until it stops growing.
+                let mut mask = 0;
+                let returned = loop {
+                    walk.itself = body.name.map(|name| (name, mask));
+                    let mut returned = Marks::default();
+                    for expr in &body.facts.returned {
+                        walk.value(expr, &mut returned);
+                    }
+                    let unshared = walk.unshared(&body.params, &types);
+                    let found = body
+                        .params
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| returned.held.contains(p) || unshared.contains(p))
+                        .fold(mask, |mask, (i, _)| mask | mask_bit(i));
+                    if found == mask || body.name.is_none() {
+                        mask = found;
+                        break returned;
+                    }
+                    mask = found;
+                };
                 borrowed.extend(kept.elements.intersection(&body.lent).copied());
                 borrowed.extend(returned.elements.intersection(&body.choices).copied());
                 borrowed.extend(body.assigned.iter().copied());
                 outlives.extend(kept.elements);
                 outlives.extend(walk.fields_in_named_containers());
                 outlives.extend(returned.fields.iter().copied());
-                let mut mask = body
-                    .params
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, p)| returned.held.contains(p) || body.unshared.contains(p))
-                    .fold(0, |mask, (i, _)| mask | mask_bit(i));
                 if !returned.elements.is_disjoint(&body.captured) {
                     mask |= CAPTURES_HELD;
                 }
@@ -456,10 +473,15 @@ impl StoredRefs {
                         facts,
                         resolve,
                         values_keep: Some(types.is_model),
+                        itself: None,
                     };
                     let mut marks = walk.kept();
                     for expr in &facts.returned {
                         walk.value(expr, &mut marks);
+                    }
+                    // A model's field initializers are stored in the model.
+                    for expr in &facts.fields {
+                        walk.hold(expr, &mut marks);
                     }
                     walk.rebound(&mut marks);
                     escaping.extend(marks.elements);
@@ -506,6 +528,7 @@ impl StoredRefs {
             facts,
             resolve,
             values_keep: None,
+            itself: None,
         };
         // Literals handed straight to a builtin that is done with them.
         let mut consumed = HashSet::new();
@@ -1082,6 +1105,8 @@ pub(crate) const CAPTURES_HELD: u16 = 1 << 15;
 struct Unannounced {
     /// The lambda expression or the `fn` statement.
     id: NodeId,
+    /// The name a nested function calls itself by.
+    name: Option<Symbol>,
     params: Vec<Symbol>,
     facts: Facts,
     /// Expressions that read a parameter or a capture.
@@ -1093,9 +1118,6 @@ struct Unannounced {
     /// Those of `lent` that are an `if` of unknown type: which value it
     /// gives is only known where it is stored.
     choices: HashSet<NodeId>,
-    /// Parameters of unknown type that a returned tuple or inner lambda
-    /// holds: neither takes a reference of its own to such a value.
-    unshared: HashSet<Symbol>,
 }
 
 fn unannounced(
@@ -1142,39 +1164,6 @@ fn unannounced(
             walk_expr(self, expr);
         }
     }
-    /// Parameters of unknown type that a tuple or an inner lambda reads.
-    struct Unshared<'a> {
-        params: &'a HashSet<Symbol>,
-        is_tensor: &'a dyn Fn(&Expr) -> bool,
-        inside_lambda: bool,
-        found: HashSet<Symbol>,
-    }
-    impl Unshared<'_> {
-        fn note(&mut self, expr: &Expr) {
-            if let ExprKind::Ident(name) = unparen(expr).kind
-                && self.params.contains(&name)
-                && !(self.is_tensor)(expr)
-            {
-                self.found.insert(name);
-            }
-        }
-    }
-    impl Visitor for Unshared<'_> {
-        fn visit_expr(&mut self, expr: &Expr) {
-            match &expr.kind {
-                ExprKind::TupleLiteral(items) => items.iter().for_each(|item| self.note(item)),
-                ExprKind::Lambda { .. } => {
-                    let outer = std::mem::replace(&mut self.inside_lambda, true);
-                    walk_expr(self, expr);
-                    self.inside_lambda = outer;
-                    return;
-                }
-                ExprKind::Ident(_) if self.inside_lambda => self.note(expr),
-                _ => {}
-            }
-            walk_expr(self, expr);
-        }
-    }
     struct Find<'a> {
         /// How many blocks deep.
         depth: u32,
@@ -1212,25 +1201,15 @@ fn unannounced(
                 ..
             } = reads(&lent_names);
             let captured = reads(&captures).found;
-            let mut unshared = Unshared {
-                params: &own,
-                is_tensor: self.is_tensor,
-                inside_lambda: false,
-                found: HashSet::new(),
-            };
-            for returned in &facts.returned {
-                unshared.visit_expr(returned);
-            }
-            let unshared = unshared.found;
             self.found.push(Unannounced {
                 id,
+                name: None,
                 params,
                 facts,
                 lent,
                 captured,
                 assigned,
                 choices,
-                unshared,
             });
         }
     }
@@ -1247,6 +1226,9 @@ fn unannounced(
             {
                 let params = def.params.iter().map(|p| p.name).collect();
                 self.body(stmt.id, &def.body.stmts, params, false);
+                if let Some(body) = self.found.iter_mut().find(|body| body.id == stmt.id) {
+                    body.name = Some(def.name);
+                }
             }
             walk_stmt(self, stmt);
         }
@@ -1272,6 +1254,142 @@ fn unannounced(
     };
     stmts.iter().for_each(|stmt| find.visit_stmt(stmt));
     find.found
+}
+
+/// The parameters of unknown type that a tuple or an inner closure of the
+/// returned value holds: neither takes a reference of its own to such a value.
+/// Only what can reach the result is looked at.
+struct Unshared<'w, 'b, 't> {
+    walk: &'w Walk<'b>,
+    types: &'w Types<'t>,
+    params: &'w [Symbol],
+    inside_lambda: bool,
+    followed: HashSet<Symbol>,
+    found: HashSet<Symbol>,
+}
+
+impl Unshared<'_, '_, '_> {
+    fn note(&mut self, expr: &Expr) {
+        if let ExprKind::Ident(name) = unparen(expr).kind
+            && self.params.contains(&name)
+            && !(self.types.is_tensor)(expr)
+        {
+            self.found.insert(name);
+        }
+    }
+
+    /// An argument reaches the result of a call only where the result can
+    /// hold it, or where the callee stores it.
+    fn call(&mut self, call: &Expr, callee: &Expr, args: &[&Expr]) {
+        let walk = self.walk;
+        let keys = walk.callee_keys(callee);
+        let (stores, copies) = match &callee.kind {
+            ExprKind::MemberAccess { member, .. } => {
+                (is_store_method(&(walk.resolve)(*member)), false)
+            }
+            ExprKind::Ident(name) => {
+                let builtin = !walk.facts.is_local(*name)
+                    && !walk.refs.callees.contains_key(&(walk.resolve)(*name))
+                    && COPYING_BUILTINS.contains(&(walk.resolve)(*name).as_str());
+                (false, builtin)
+            }
+            _ => (false, false),
+        };
+        let holds = stores
+            || !(copies || (self.types.holds_no_tensor)(call) || (self.types.is_tensor)(call));
+        self.visit_expr(callee);
+        for (i, arg) in args.iter().enumerate() {
+            let stored = keys.iter().any(|key| {
+                walk.refs.callees.get(key).is_some_and(|info| {
+                    info.stored.get(i + info.offset).copied().unwrap_or(false)
+                })
+            });
+            if holds || stored {
+                self.visit_expr(arg);
+            }
+        }
+    }
+}
+
+impl Visitor for Unshared<'_, '_, '_> {
+    fn visit_expr(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Call { callee, args } => {
+                let args: Vec<&Expr> = args.iter().map(|a| &a.value).collect();
+                self.call(expr, callee, &args);
+            }
+            ExprKind::Pipe { left, right } => {
+                let (callee, rest) = match &right.kind {
+                    ExprKind::Call { callee, args } => (callee.as_ref(), args.as_slice()),
+                    _ => (right.as_ref(), &[][..]),
+                };
+                let args: Vec<&Expr> = std::iter::once(left.as_ref())
+                    .chain(rest.iter().map(|a| &a.value))
+                    .collect();
+                self.call(expr, callee, &args);
+            }
+            _ if (self.types.holds_no_tensor)(expr) => {}
+            ExprKind::IfExpr { then_expr, else_expr, .. } => {
+                self.visit_expr(then_expr);
+                self.visit_expr(else_expr);
+            }
+            ExprKind::TupleLiteral(items) => {
+                items.iter().for_each(|item| self.note(item));
+                walk_expr(self, expr);
+            }
+            // `(a, b)[1]` is one of them.
+            ExprKind::Subscript { object, index }
+                if matches!(
+                    (&unparen(object).kind, index.as_ref()),
+                    (ExprKind::TupleLiteral(_), SubscriptKind::Index(at))
+                        if matches!(at.kind, ExprKind::IntLiteral(_))
+                ) =>
+            {
+                if let (ExprKind::TupleLiteral(items), SubscriptKind::Index(at)) =
+                    (&unparen(object).kind, index.as_ref())
+                    && let ExprKind::IntLiteral(at) = at.kind
+                    && let Some(item) = usize::try_from(at).ok().and_then(|at| items.get(at))
+                {
+                    self.note(item);
+                    self.visit_expr(item);
+                }
+            }
+            ExprKind::Lambda { .. } => {
+                let outer = std::mem::replace(&mut self.inside_lambda, true);
+                walk_expr(self, expr);
+                self.inside_lambda = outer;
+            }
+            ExprKind::Ident(name) => {
+                if self.inside_lambda {
+                    self.note(expr);
+                }
+                let facts = self.walk.facts;
+                if !self.params.contains(name) && self.followed.insert(*name) {
+                    for value in facts.bound.get(name).into_iter().flatten() {
+                        self.visit_expr(value);
+                    }
+                }
+            }
+            _ => walk_expr(self, expr),
+        }
+    }
+}
+
+impl Walk<'_> {
+    fn unshared(&self, params: &[Symbol], types: &Types<'_>) -> HashSet<Symbol> {
+        let mut unshared = Unshared {
+            walk: self,
+            types,
+            params,
+            inside_lambda: false,
+            followed: HashSet::new(),
+            found: HashSet::new(),
+        };
+        for returned in &self.facts.returned {
+            unshared.visit_expr(returned);
+        }
+        unshared.found
+    }
 }
 
 /// The names among the elements of a list or dict literal, or the arguments
@@ -1848,6 +1966,9 @@ struct Marks {
     held: HashSet<Symbol>,
     /// Calls reached, by callee.
     calls: HashSet<NodeId>,
+    /// The function values those calls go through, by name, where calls are
+    /// taken to keep.
+    called: HashSet<Symbol>,
     /// Elements that read a field the program stores into. No name holds the
     /// tensor for the container, and the store may be inside any call.
     fields: HashSet<NodeId>,
@@ -1861,6 +1982,9 @@ struct Walk<'b> {
     /// Given `Types::is_model`: take every call of a function value to keep
     /// all it is given.
     values_keep: Option<&'b dyn Fn(&Expr) -> bool>,
+    /// The function being walked, by the name it calls itself by, and what
+    /// its mask says so far.
+    itself: Option<(Symbol, u16)>,
 }
 
 impl Walk<'_> {
@@ -1935,6 +2059,14 @@ impl Walk<'_> {
             }
             ExprKind::Call { callee, args } => {
                 marks.calls.insert(callee.id);
+                // A closure holds what it captured: rebinding the name of
+                // one releases that while the result still holds it.
+                if self.values_keep.is_some()
+                    && let ExprKind::Ident(name) = callee.kind
+                    && self.facts.is_local(name)
+                {
+                    marks.called.insert(name);
+                }
                 self.arguments(callee, args.iter().map(|a| &a.value), marks);
             }
             // An element read out of what a call returns may be one the call
@@ -1994,6 +2126,16 @@ impl Walk<'_> {
         args: impl Iterator<Item = &'e Expr>,
         marks: &mut Marks,
     ) {
+        if let Some((name, mask)) = self.itself
+            && matches!(callee.kind, ExprKind::Ident(called) if called == name)
+        {
+            for (i, arg) in args.enumerate() {
+                if mask & mask_bit(i) != 0 {
+                    self.hold(arg, marks);
+                }
+            }
+            return;
+        }
         let keys = self.callee_keys(callee);
         let unseen = self
             .values_keep
@@ -2082,7 +2224,7 @@ impl Walk<'_> {
             };
             let mut inside = Marks::default();
             self.value(value, &mut inside);
-            let stale = inside.held.iter().any(|held| {
+            let stale = inside.held.iter().chain(&inside.called).any(|held| {
                 let assignments = self.facts.reassigned.get(held).into_iter().flatten();
                 assignments.into_iter().any(|&(start, end)| {
                     // Between the `let` and the read, or anywhere in a loop

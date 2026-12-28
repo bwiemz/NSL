@@ -3948,19 +3948,22 @@ impl Compiler<'_> {
         let values: Vec<Value> = args.iter().map(|&(_, value)| value).collect();
         let result = self.call_callee(builder, function, &values);
         self.registry.indirect_callees.insert(callee.id);
+        // A closure made to be called once, as in `make(k)(x)`.
+        let once = self.expr_is_new_closure(state, callee);
         // Before any closure or temporary is released.
         if self.releasing.calls.contains_key(&callee.id) {
             // A function whose result is claimed keeps nothing it is given.
             self.claim_result(builder, state, callee.id, args, result)?;
         } else {
             self.hold_kept_arguments(builder, function.value, args)?;
-            if self.stored_refs.escaping_call(callee.id) {
+            // A closure that dies with this call, or one whose result
+            // outlasts the statement, stays for what it captured.
+            if once || self.stored_refs.escaping_call(callee.id) {
                 self.keep_if_captures_held(builder, function.value)?;
             }
             self.hold_lent_argument(builder, state, callee, args, result)?;
         }
-        // A closure made to be called once, as in `make(k)(x)`.
-        if self.expr_is_new_closure(state, callee) {
+        if once {
             self.release_closure(builder, function.value)?;
         }
         Ok(result)
@@ -4026,7 +4029,7 @@ impl Compiler<'_> {
         );
         let may_hold = !(written || self.is_held_value(&list.value))
             || self.stored_refs.escaping_arg(list.value.id);
-        if self.stored_refs.escaping_call(callee) {
+        if temporary || self.stored_refs.escaping_call(callee) {
             self.keep_if_captures_held(builder, function.value)?;
         }
         let it = self.begin_iteration(builder, state, &list.value)?;

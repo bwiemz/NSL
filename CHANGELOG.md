@@ -2273,9 +2273,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 <!-- Function values and the tensors they keep (2026-12-28). -->
 - **A function called through a value no longer hands back freed tensors.**
-  - `let f = |x: Tensor| [x]` followed by `f(t * 1.0)` returned a list holding a tensor the call had already freed: the program stopped with `invalid tensor handle`, or read whatever had taken its place. The same went for a lambda that built a dict or a struct or returned something it had captured, a function declared inside another function, a named function passed around as a value, and `map` with a function that keeps its argument.
+  - `let f = |x: Tensor| [x]` followed by `f(t * 1.0)` returned a list holding a tensor the call had already freed: the program stopped with `invalid tensor handle`, or read whatever had taken its place. The same went for a lambda that built a dict or a struct or returned something it had captured (including a closure made for one call, or rebound afterwards), a function declared inside another function, a named function passed around as a value, a function value called in a model's field initializer, and `map` with a function that keeps its argument.
   - Each function value now records which parameters its result holds, and a call through it takes a reference under the rule a direct call follows: for a temporary, and for a named value only where the result may outlast the name. A loop that calls through a value keeps no more memory than one that calls directly.
   - A call of a struct's function field (`h.step(x)`) is no longer analysed as a call of a model method that happens to have the same name.
+  - `x.to(f64) |> f` through a function value no longer leaks the converted tensor on every call.
 
 - **A temporary a lambda hands back outlives the `if` arm or lambda body that made it.** `a if c else g(a * 2.0)` with `let g = |v| v` released the arm's temporary as the arm ended, and `let h = |v| g(v * 1.0)` released it before returning it (`invalid tensor handle`). A reference is now taken there too.
 
