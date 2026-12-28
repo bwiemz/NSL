@@ -140,9 +140,36 @@ impl Compiler<'_> {
         }
     }
 
+    /// Whether `expr` is a call that may hand back an argument of unknown
+    /// type: see [`crate::lent_results`], and `min` and `max` of values.
+    pub(crate) fn may_hand_back_unknown(&self, expr: &nsl_ast::expr::Expr) -> bool {
+        match &crate::tuple_ownership::unparen(expr).kind {
+            ExprKind::Call { callee, args } => {
+                self.lent_calls.lends(callee.id)
+                    || matches!(&callee.kind, ExprKind::Ident(name)
+                        if !self.registry.functions.contains_key(self.resolve_sym(*name))
+                            && self.extremum_hands_back(self.resolve_sym(*name), args))
+            }
+            ExprKind::Pipe { right, .. } => self.lent_calls.lends(match &right.kind {
+                ExprKind::Call { callee, .. } => callee.id,
+                _ => right.id,
+            }),
+            _ => false,
+        }
+    }
+
     /// Whether `expr` hands out a tensor somebody else owns, with no reference
     /// for the name bound to it.
     pub(crate) fn binding_borrows(&self, state: &FuncState, expr: &nsl_ast::expr::Expr) -> bool {
+        // Recorded where the `if` was compiled, see `compile_if_expr`.
+        let mut bare = expr;
+        while let ExprKind::Paren(inner) = &bare.kind {
+            bare = inner;
+        }
+        if state.borrowed_ifs.contains(&bare.id) || self.may_hand_back_unknown(bare) {
+            return true;
+        }
+
         if let ExprKind::Ident(source_sym) = &expr.kind
             && (state.param_symbols.contains(source_sym)
                 || state.non_owning_symbols.contains(source_sym)
@@ -807,8 +834,11 @@ impl Compiler<'_> {
                 // after the new one has its reference, since they may be one
                 // tensor. A value of unknown type gets no reference, so
                 // where it is the old one, that keeps its own.
+                took_reference |= self.hands_its_own_reference(value);
                 if took_reference || !same_value {
-                    self.eltls_clear_old_slot(builder, state, *sym);
+                    let incoming = (!took_reference && self.may_hand_back_unknown(value))
+                        .then_some(final_val);
+                    self.eltls_clear_old_slot_unless(builder, state, *sym, incoming);
                 }
                 builder.def_var(var, final_val);
                 if matches!(op, AssignOp::Assign) {
@@ -1239,14 +1269,16 @@ impl Compiler<'_> {
                         && self.node_type(expr.id).is_tensor())
             }
             ExprKind::BlockExpr(_) => false,
+            ExprKind::Call { .. } | ExprKind::Pipe { .. } => !self.may_hand_back_unknown(expr),
             ExprKind::Paren(inner) => self.loop_binding_rhs_is_owning(inner),
             ExprKind::IfExpr {
                 then_expr,
                 else_expr,
                 ..
             } => {
-                self.loop_binding_rhs_is_owning(then_expr)
-                    && self.loop_binding_rhs_is_owning(else_expr)
+                self.hands_its_own_reference(expr)
+                    || (self.loop_binding_rhs_is_owning(then_expr)
+                        && self.loop_binding_rhs_is_owning(else_expr))
             }
             ExprKind::Subscript { object, .. } => {
                 matches!(self.node_type(object.id), nsl_semantic::types::Type::Dict(_, _))

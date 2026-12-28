@@ -19,7 +19,7 @@ use crate::context::FuncState;
 use crate::error::CodegenError;
 use crate::ownership_expr::Ownership;
 use crate::types::is_float_type;
-use nsl_ast::expr::{Expr, ExprKind};
+use nsl_ast::expr::{Arg, Expr, ExprKind};
 use nsl_ast::operator::{BinOp, UnaryOp};
 use nsl_semantic::types::Type;
 
@@ -604,7 +604,7 @@ impl Compiler<'_> {
                 let left_val = self.compile_expr(builder, state, left)?;
                 let function = self.compile_callee(builder, state, right)?;
                 self.hold_cast_for_function_value(builder, left, left_val)?;
-                self.finish_indirect_call(builder, state, right, &function, &[left_val])
+                self.finish_indirect_call(builder, state, right, &function, &[(left, left_val)])
             }
             ExprKind::Ident(_) => {
                 let func_name = self.expr_as_func_name(right);
@@ -855,6 +855,17 @@ impl Compiler<'_> {
         }
     }
 
+    /// Whether the builtin `name` is `min` or `max` of two or more values, or
+    /// of a list, which hands back one of them. Only of a tensor are they
+    /// reductions, which make a new one.
+    pub(crate) fn extremum_hands_back(&self, name: &str, args: &[Arg]) -> bool {
+        matches!(name, "min" | "max")
+            && args.first().is_some_and(|first| {
+                let ty = self.node_type(first.value.id);
+                !ty.is_tensor() && (args.len() > 1 || matches!(ty.strip_borrow(), Type::List(_)))
+            })
+    }
+
     fn expr_result_is_owned_temporary(&self, expr: &Expr) -> bool {
         match &unparenthesized(expr).kind {
             // Only calls whose result is a reference of the caller's own are
@@ -862,9 +873,12 @@ impl Compiler<'_> {
             // because some calls alias existing buffers (model .to() returns
             // the model itself) or are already handled by normal statement
             // ownership paths.
-            ExprKind::Call { callee, .. } => {
+            ExprKind::Call { callee, args } => {
                 if let ExprKind::Ident(sym) = &callee.kind {
-                    return builtin_returns_owned_ref(self.resolve_sym(*sym));
+                    let name = self.resolve_sym(*sym);
+                    // A function of the user's by one of these names owns its
+                    // result: `expr_call_returns_owning_ref` says so.
+                    return builtin_returns_owned_ref(name) && !self.extremum_hands_back(name, args);
                 }
                 // Method-form calls. `y.sum()` parses as Call with a
                 // MemberAccess callee — the Ident arm above never matched it,
@@ -937,9 +951,10 @@ impl Compiler<'_> {
             return true;
         }
         if let ExprKind::Call { callee, .. } = &expr.kind {
-            // Every function value's code returns as a compiled function does.
+            // Every function value's code returns as a compiled function does,
+            // except where it may hand back an argument of unknown type.
             if self.registry.indirect_callees.contains(&callee.id) {
-                return true;
+                return !self.lent_calls.lends(callee.id);
             }
             if let ExprKind::Ident(sym) = &callee.kind {
                 let name = self.resolve_sym(*sym);
