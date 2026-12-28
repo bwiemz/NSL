@@ -514,3 +514,58 @@ main()
 "#,
     );
 }
+
+/// A local list of tensors read from fields gives its references up with
+/// itself, so the tensors a field replaces are still freed.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_local_list_of_fields_releases_its_references() {
+    runs_in_150_mb(
+        r#"model M:
+    w: Tensor = ones([512, 512])
+
+fn norm(m: M) -> float:
+    let xs = [m.w]
+    let t = 0.0
+    for p in xs:
+        t = t + p.sum().item()
+    return t
+
+fn main():
+    let m = M()
+    let s = 0.0
+    for i in range(300):
+        let xs = [m.w]
+        s = s + xs[0].sum().item() + norm(m)
+        let n = m.w * 1.0
+        m.w = n
+    print(s)
+    print("done")
+
+main()
+"#,
+    );
+}
+
+/// The list's reference keeps the tensor while the list is alive.
+#[test]
+fn a_local_list_of_fields_keeps_what_the_field_replaced() {
+    prints(
+        r#"model M:
+    w: Tensor = ones([4])
+
+fn main():
+    let m = M()
+    for i in range(3):
+        let xs = [m.w]
+        m.w = m.w * 2.0
+        let n = m.w * 1.0
+        m.w = n
+        let other = ones([4]) * 100.0
+        print(xs[0].sum().item() + other.sum().item() * 0.0)
+
+main()
+"#,
+        "4\n8\n16",
+    );
+}
