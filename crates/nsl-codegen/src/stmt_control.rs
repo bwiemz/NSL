@@ -442,6 +442,7 @@ impl Compiler<'_> {
         builder.switch_to_block(header_block);
         state.current_block = Some(header_block);
         let expr_base = state.cleanup.tensor_temporaries.len();
+        let header_holds = state.holds.mark();
         let val = self.compile_expr(builder, state, expr)?;
         // Per-evaluation sub-temporaries of the while-let expression free
         // in the header, same as compile_while. `val` itself is excluded
@@ -480,8 +481,20 @@ impl Compiler<'_> {
             builder.def_var(ran, yes);
         }
 
-        let context = LoopContext { continue_block: header_block, exit_block, batch_var: None };
+        // What the header held is held through the body. A turn that goes
+        // round gives it up on the way back; the one that leaves the loop, at
+        // the end of this statement.
+        let latch = (state.holds.mark() > header_holds).then(|| builder.create_block());
+        let continue_block = latch.unwrap_or(header_block);
+        let context = LoopContext { continue_block, exit_block, batch_var: None };
         self.compile_loop_body(builder, state, body, context, &predecl_syms)?;
+        if let Some(latch) = latch {
+            builder.switch_to_block(latch);
+            builder.seal_block(latch);
+            state.current_block = Some(latch);
+            self.emit_hold_releases(builder, state, header_holds)?;
+            builder.ins().jump(header_block, &[]);
+        }
 
         builder.seal_block(header_block);
         builder.switch_to_block(exit_block);
@@ -1132,11 +1145,13 @@ impl Compiler<'_> {
             .temp_scope_stack
             .push(state.cleanup.tensor_temporaries.len());
         state.loop_stack.push(context);
+        state.holds.enter_loop();
         state.push_fn_binding_scope();
         for s in &body.stmts {
             self.compile_stmt(builder, state, s)?;
         }
         state.pop_fn_binding_scope();
+        state.holds.leave_loop();
         state.loop_stack.pop();
         for sym in predeclared {
             state.eltls_loop_predeclared.remove(sym);

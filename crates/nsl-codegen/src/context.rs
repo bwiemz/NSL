@@ -291,6 +291,9 @@ pub struct FuncState {
     pub dataloader_symbols: HashSet<Symbol>,
     pub borrowed_batch_symbols: HashSet<Symbol>,
     pub loop_stack: Vec<LoopContext>,
+    /// The handles of the train blocks being lowered that follow their model's
+    /// fields (`stmt_train::param_sync`), which a `return` has to release.
+    pub(crate) param_syncs: Vec<ir::Value>,
     pub current_block: Option<ir::Block>,
     /// Tensor temporary and cleanup tracking.
     pub cleanup: TensorCleanupState,
@@ -362,6 +365,9 @@ pub struct FuncState {
     pub self_resolution: SelfResolution,
     /// Strings, lists, dicts, structs and closures that names here own.
     pub(crate) owned: crate::owned_locals::OwnedSlots,
+    /// The references the statements being compiled have taken to what they
+    /// read, see [`crate::holds`].
+    pub(crate) holds: crate::holds::Holds,
 }
 
 impl Default for FuncState {
@@ -387,6 +393,7 @@ impl FuncState {
             dataloader_symbols: HashSet::new(),
             borrowed_batch_symbols: HashSet::new(),
             loop_stack: Vec::new(),
+            param_syncs: Vec::new(),
             current_block: None,
             cleanup: TensorCleanupState::new(),
             ownership: OwnershipState::new(),
@@ -404,6 +411,7 @@ impl FuncState {
             dict_loop_predeclared: HashSet::new(),
             self_resolution: SelfResolution::StructPointer,
             owned: Default::default(),
+            holds: Default::default(),
         }
     }
 

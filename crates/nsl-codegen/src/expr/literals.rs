@@ -9,8 +9,22 @@ use nsl_semantic::types::Type;
 use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::error::CodegenError;
+use crate::new_tensors::Rests;
 use crate::tuple_ownership::unparen;
 use crate::types::{is_float_type, is_int_type, pointer_type};
+
+/// What reference a comprehension's list takes to each element.
+#[derive(Clone, Copy)]
+pub(super) enum Elements {
+    /// As any list: a computed tensor moves in and a named one is retained,
+    /// and nothing releases them.
+    Stored,
+    /// The list is freed with its tensors, so it holds one to each.
+    Held,
+    /// The argument of `stack` or `tensor_cat`, released with its tensors
+    /// once the call returns.
+    ForOneCall,
+}
 
 impl Compiler<'_> {
     pub(crate) fn compile_string_literal(
@@ -72,14 +86,20 @@ impl Compiler<'_> {
     /// The list argument of `stack` and `tensor_cat`, which only read it. A
     /// tensor computed for a literal written there (`x.to(f32)`, `a * 2.0`)
     /// is the statement's to free: moved into the list it was never released,
-    /// since nothing releases what a list holds. The caller frees the list
-    /// after the call. Any other expression is compiled as it is.
+    /// since nothing releases what a list holds. A comprehension of tensors
+    /// written there holds a reference to each. The caller gives the list up
+    /// after the call with [`Self::free_read_only_list`]. Any other
+    /// expression is compiled as it is.
     pub(crate) fn compile_read_only_list(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
         list: &Expr,
     ) -> Result<Value, CodegenError> {
+        if let Some((element, generators)) = self.tensor_comprehension(state, list) {
+            let takes = Elements::ForOneCall;
+            return self.compile_list_comp(builder, state, element, generators, takes);
+        }
         let ExprKind::ListLiteral(elements) = &list.kind else {
             return self.compile_nested_expr(builder, state, list);
         };
@@ -89,6 +109,71 @@ impl Compiler<'_> {
             self.compile_call_by_name(builder, "nsl_list_push", &[list_ptr, val])?;
         }
         Ok(list_ptr)
+    }
+
+    /// Give up the list [`Self::compile_read_only_list`] made for `list`,
+    /// once the call that read it has returned.
+    pub(crate) fn free_read_only_list(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &FuncState,
+        list: &Expr,
+        list_val: Value,
+    ) -> Result<(), CodegenError> {
+        if self.tensor_comprehension(state, list).is_some() {
+            self.compile_call_by_name(builder, "nsl_list_release_tensors", &[list_val])?;
+            return Ok(());
+        }
+        self.free_shape_literal(builder, list, list_val)
+    }
+
+    /// The parts of `expr`, when it is a comprehension of tensors.
+    fn tensor_comprehension<'e>(
+        &self,
+        state: &FuncState,
+        expr: &'e Expr,
+    ) -> Option<(&'e Expr, &'e [nsl_ast::expr::CompGenerator])> {
+        match &unparen(expr).kind {
+            // In a dtype method a value typed as a tensor may be one element.
+            ExprKind::ListComp {
+                element,
+                generators,
+            } if self.node_type(element.id).is_tensor() && !state.flags.in_dtype_method => {
+                Some((element, generators))
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Self::hand_to_tensor_list`] for a list that one call reads and that
+    /// is then released. The statement's reference also moves in where the
+    /// element is a view (`reshape`, `transpose`), or comes from a function
+    /// every return of which has a reference of its own: taking another would
+    /// strand one for each element. Any other gets another, and so leaks
+    /// rather than be freed early.
+    fn hand_to_call_list(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        element: &Expr,
+        val: Value,
+    ) -> Result<(), CodegenError> {
+        use crate::ownership_expr::Ownership;
+        let mut rests = Rests::default();
+        let new = self.with_values(|values| values.is_new(element, &mut rests));
+        let hands_over = self.expr_is_owning_tensor_method_call(element)
+            || (new
+                && rests.functions.iter().all(|f| self.handle_returns.contains(f))
+                // A local of a builtin's name is called instead of it.
+                && rests.names.iter().all(|name| !state.variables.contains_key(name)));
+        if hands_over
+            && (matches!(self.get_ownership(state, val), Ownership::Owned)
+                || self.expr_call_returns_owning_ref(element))
+        {
+            self.consume_ownership(state, val);
+            return Ok(());
+        }
+        self.hand_to_tensor_list(builder, state, element, val)
     }
 
     /// An argument or element of a struct, model, list or dict being built,
@@ -428,13 +513,13 @@ impl Compiler<'_> {
         self.compile_call_by_name(builder, rt_fn, &[val])
     }
 
-    pub(crate) fn compile_list_comp(
+    pub(super) fn compile_list_comp(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
         element: &Expr,
         generators: &[nsl_ast::expr::CompGenerator],
-        takes_tensors: bool,
+        takes: Elements,
     ) -> Result<Value, CodegenError> {
         if generators.is_empty() {
             return Err(CodegenError::new(
@@ -449,7 +534,7 @@ impl Compiler<'_> {
             self.collect_pattern_bound_symbols(&generator.pattern, &mut names);
         }
         let outer: Vec<_> = names.into_iter().map(|name| NameState::of(state, name)).collect();
-        self.compile_generators(builder, state, element, generators, result_list, takes_tensors)?;
+        self.compile_generators(builder, state, element, generators, result_list, takes)?;
         for name in outer {
             name.restore(state);
         }
@@ -466,14 +551,14 @@ impl Compiler<'_> {
         element: &Expr,
         generators: &[nsl_ast::expr::CompGenerator],
         result: Value,
-        takes_tensors: bool,
+        takes: Elements,
     ) -> Result<(), CodegenError> {
         let Some((generator, inner)) = generators.split_first() else {
             let val = self.compile_expr(builder, state, element)?;
-            if takes_tensors {
-                self.hand_to_tensor_list(builder, state, element, val)?;
-            } else {
-                self.hand_to_container(builder, state, element, val);
+            match takes {
+                Elements::Stored => self.hand_to_container(builder, state, element, val),
+                Elements::Held => self.hand_to_tensor_list(builder, state, element, val)?,
+                Elements::ForOneCall => self.hand_to_call_list(builder, state, element, val)?,
             }
             let slot = self.to_slot(builder, val);
             self.compile_call_by_name(builder, "nsl_list_push", &[result, slot])?;
@@ -482,6 +567,8 @@ impl Compiler<'_> {
         let it = self.begin_iteration(builder, state, &generator.iterable)?;
         self.predeclare_pattern(builder, state, &generator.pattern);
         self.for_each(builder, state, &it, |this, builder, state, value, next| {
+            // What one element reads is held for that element only.
+            let held = state.holds.mark();
             this.bind_iteration_element(builder, state, &generator.pattern, &it, value)?;
             // A row of a tensor is this loop's to free, once nothing the
             // comprehension built can still refer to it: a list or tuple of
@@ -504,8 +591,9 @@ impl Compiler<'_> {
             // What one element's expression allocates is freed before the
             // next element, not at the end of the statement.
             state.cleanup.temp_scope_stack.push(state.cleanup.tensor_temporaries.len());
-            this.compile_generators(builder, state, element, inner, result, takes_tensors)?;
+            this.compile_generators(builder, state, element, inner, result, takes)?;
             this.cleanup_loop_scope(builder, state);
+            this.release_holds(builder, state, held)?;
             if it.makes_rows() && !this.node_type(element.id).holds_handles() {
                 builder.ins().jump(next, &[]);
                 builder.switch_to_block(next);

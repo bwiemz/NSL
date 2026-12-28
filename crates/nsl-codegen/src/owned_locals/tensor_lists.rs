@@ -447,7 +447,10 @@ impl Walk<'_, '_> {
             }
             ExprKind::Subscript { object, index } => {
                 if let Some(list) = self.candidate(object) {
-                    if op != AssignOp::Assign
+                    // `xs[i] -= g` puts in the result of the operator, which
+                    // is a new tensor, and only reads `g`.
+                    let update = op != AssignOp::Assign;
+                    if (update && !self.is_tensor(target))
                         || !matches!(**index, SubscriptKind::Index(_))
                         || self.walking(list)
                     {
@@ -456,7 +459,11 @@ impl Walk<'_, '_> {
                     for part in index.exprs() {
                         self.visit_expr(part);
                     }
-                    self.put_into(list, value);
+                    if update {
+                        self.operand(value);
+                    } else {
+                        self.put_into(list, value);
+                    }
                 } else {
                     self.visit_expr(target);
                     self.visit_expr(value);

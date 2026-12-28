@@ -105,8 +105,8 @@ impl Compiler<'_> {
             }
         }
         collect_fn_defs(self, stmts, &mut defs);
-        self.build_stored_refs(stmts, &defs);
         self.build_new_returns(stmts);
+        self.build_stored_refs(stmts, &defs);
 
         // The free functions of the imported modules (the standard library
         // included). Without their bodies every argument passed to one
@@ -186,6 +186,9 @@ impl Compiler<'_> {
                 .or_insert(needs);
         }
         let mut bodies = Bodies::new();
+        // The bodies that can be read for `handle_returns`; `None` for a key
+        // that two have.
+        let mut plain_bodies = std::collections::HashMap::new();
         let mut local_models = std::collections::HashSet::new();
         // An adapter rewrites the body of the model it targets.
         let adapted = |model: &str| {
@@ -202,7 +205,12 @@ impl Compiler<'_> {
             match &stmt.kind {
                 StmtKind::FnDef(def) => {
                     let needs = if decorated { None } else { self.new_return_needs(def) };
-                    add(&mut bodies, self.resolve_sym(def.name).to_string(), needs);
+                    let key = self.resolve_sym(def.name).to_string();
+                    plain_bodies
+                        .entry(key.clone())
+                        .and_modify(|seen| *seen = None)
+                        .or_insert((!decorated).then_some(def));
+                    add(&mut bodies, key, needs);
                 }
                 StmtKind::ModelDef(md) => {
                     let model = self.resolve_sym(md.name).to_string();
@@ -211,7 +219,12 @@ impl Compiler<'_> {
                             let plain = !decorated && !adapted(&model) && decorators.is_empty();
                             let needs = if plain { self.new_return_needs(def) } else { None };
                             let method = self.resolve_sym(def.name);
-                            add(&mut bodies, crate::escape::method_key(&model, method), needs);
+                            let key = crate::escape::method_key(&model, method);
+                            plain_bodies
+                                .entry(key.clone())
+                                .and_modify(|seen| *seen = None)
+                                .or_insert(plain.then_some(def));
+                            add(&mut bodies, key, needs);
                         }
                     }
                     local_models.insert(model);
@@ -234,9 +247,46 @@ impl Compiler<'_> {
         }
         // A function declared inside another takes the name where it is called.
         for name in nested_function_names(stmts) {
-            bodies.insert(self.resolve_sym(name).to_string(), None);
+            let name = self.resolve_sym(name).to_string();
+            plain_bodies.remove(&name);
+            bodies.insert(name, None);
         }
         self.new_returns = crate::new_tensors::new_returns(bodies);
+        let handles = plain_bodies
+            .into_iter()
+            .filter(|(_, def)| def.is_some_and(|def| self.returns_handles(def)))
+            .map(|(key, _)| key);
+        self.handle_returns = self.new_returns.iter().cloned().chain(handles).collect();
+    }
+
+    /// Whether every `return` of `def` is a new tensor or the result of a
+    /// tensor method that counts a reference, so that none hands on what a
+    /// function value returned.
+    fn returns_handles(&self, def: &nsl_ast::decl::FnDef) -> bool {
+        struct Returns<'a, 'c> {
+            compiler: &'a crate::compiler::Compiler<'c>,
+            every: bool,
+        }
+        impl nsl_ast::visitor::Visitor for Returns<'_, '_> {
+            fn visit_stmt(&mut self, stmt: &Stmt) {
+                match &stmt.kind {
+                    StmtKind::Return(value) => {
+                        self.every &= value.as_ref().is_some_and(|value| {
+                            self.compiler.node_type(value.id).is_tensor()
+                                && (self.compiler.expr_is_owning_tensor_method_call(value)
+                                    || self.compiler.is_new_tensor(value))
+                        });
+                    }
+                    StmtKind::FnDef(_) => self.every = false,
+                    _ => nsl_ast::visitor::walk_stmt(self, stmt),
+                }
+            }
+        }
+        let mut returns = Returns { compiler: self, every: true };
+        for stmt in &def.body.stmts {
+            nsl_ast::visitor::Visitor::visit_stmt(&mut returns, stmt);
+        }
+        returns.every && crate::new_tensors::always_returns(&def.body)
     }
 
     /// [`Compiler::new_return_needs`] for a method of an imported module,
@@ -351,6 +401,7 @@ impl Compiler<'_> {
             stmts,
             models,
             constructors: self.types.struct_layouts.keys().cloned().collect(),
+            handle_returns: &self.handle_returns,
             types: crate::stored_refs::Types {
                 untaken: &untaken,
                 reads_tuple_tensor: &reads_tuple_tensor,
