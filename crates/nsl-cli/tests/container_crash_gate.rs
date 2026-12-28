@@ -543,7 +543,7 @@ let x = tensor([[1.0, 5.0], [7.0, 3.0]])
 print(reduce_max(x, none, false), reduce_max(x, none, true))
 print(largest(x))
 ",
-        &["tensor(7.0) tensor([[7.0]])", "tensor(7.0)"],
+        &["7.0 tensor([[7.0]])", "7.0"],
     );
     assert_refused(
         "\
