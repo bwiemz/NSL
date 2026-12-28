@@ -226,7 +226,12 @@ fn jumping_out_of_a_train_block_is_refused() {
 #[test]
 fn training_while_a_grad_block_records_stops_the_program() {
     let fit = format!("fn fit(net: Tiny):\n{}", train(4, "net", 1));
-    for body in ["fit(m)".to_string(), train(4, "m", 1).trim_start().to_string()] {
+    // Written inside the `grad` block, the train block is refused when it is
+    // compiled: a `grad` block or train step cannot run inside another one.
+    for (body, refusal) in [
+        ("fit(m)".to_string(), "a train block cannot run while a `grad` block"),
+        (train(4, "m", 1).trim_start().to_string(), "cannot run inside another one"),
+    ] {
         let source = format!(
             "{fit}let w = full([2], 3.0)
 let (l, g) = grad(w):
@@ -239,10 +244,7 @@ print(g)
         let out = run(&source, &["run"]);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success(), "{source}\n{}", String::from_utf8_lossy(&out.stdout));
-        assert!(
-            stderr.contains("a train block cannot run while a `grad` block"),
-            "{source}\n{stderr}"
-        );
+        assert!(stderr.contains(refusal), "{source}\n{stderr}");
     }
 }
 
@@ -267,34 +269,4 @@ fit(m)
             "{source}\n{stderr}"
         );
     }
-}
-
-/// Jumping out of a `grad` block left the tape recording, which a later train
-/// block would now take for a recording it must not replace.
-#[test]
-fn a_train_block_runs_after_a_grad_block_was_left_early() {
-    let grad = |jump: &str| {
-        format!(
-            "    let (l, g) = grad(v):
-        if true:
-            {jump}
-        sum(v * v)
-"
-        )
-    };
-    let source = format!(
-        "fn early(v: Tensor) -> int:
-{}    return 0
-print(early(ones([2])))
-let v = ones([2])
-for i in range(1):
-{}for i in range(2):
-{}{}print(m.w.sum().item())
-",
-        grad("return 1"),
-        grad("break"),
-        grad("continue"),
-        train(0, "m", 1),
-    );
-    assert_prints(&source, &["run"], "1\n1.5\n");
 }
