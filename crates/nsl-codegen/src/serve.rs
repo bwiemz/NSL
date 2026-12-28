@@ -10,6 +10,7 @@ use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::error::CodegenError;
 use crate::speculative::SpeculativeMethod;
+use crate::types::is_block_filled;
 
 const WORKER_CONFIG_SIZE: u32 = 48;
 const WORKER_CONFIG_ALIGN: u8 = 8;
@@ -372,6 +373,23 @@ impl Compiler<'_> {
         let cfie_init = self.run_cfie_for_serve(serve, is_disaggregated)?;
 
         if is_disaggregated {
+            // No CFIE wiring on this path: say so where `generate()` is called.
+            if cfie_init.is_some() {
+                self.bus.publish_cfie_serve_gen(CfieServeGen {
+                    refusal: Some(
+                        "a disaggregated `serve` block (prefill_workers or decode_workers above 1) \
+                         has no CFIE decode path"
+                            .to_string(),
+                    ),
+                    max_new_tokens: 0,
+                    eos_token_id: -1,
+                    rng_seed: 0,
+                    prompt_len: 0,
+                    prompt_len_val: None,
+                    tok_handle: None,
+                    speculative_k: None,
+                });
+            }
             self.compile_disaggregated_serve(
                 builder,
                 state,
@@ -384,6 +402,7 @@ impl Compiler<'_> {
                 decode_workers,
                 &kv_transfer_backend,
             )?;
+            self.bus.clear_cfie_serve_gen();
         } else {
             // Monolithic M29 path (unchanged)
             let v_max_batch = builder.ins().iconst(cl_types::I64, max_batch);
@@ -475,27 +494,10 @@ impl Compiler<'_> {
                 }
             }
 
-            // CFIE Cycle 11: bind each endpoint's params as real
-            // function-scope locals so the body can reference them
-            // (mirrors func.rs::compile_fn_def_named param binding).
-            // Since a one-shot serve binary has no caller, the FIRST
-            // param (the prompt) is initialised to the baked prompt-token
-            // host i64 array pointer; any remaining params are bound to a
-            // defined 0 sentinel (DEFERRED: live per-request param
-            // sourcing needs the request loop this v1 does not build).
+            // CFIE Cycle 11: the FIRST param (the prompt) is initialised to
+            // the baked prompt-token host i64 array pointer.
             for endpoint in &serve.endpoints {
-                for (i, param) in endpoint.params.iter().enumerate() {
-                    let init_val = if i == 0 {
-                        cfie_prompt_ptr
-                            .unwrap_or_else(|| builder.ins().iconst(cl_types::I64, 0))
-                    } else {
-                        builder.ins().iconst(cl_types::I64, 0)
-                    };
-                    let var = builder.declare_var(cl_types::I64);
-                    builder.def_var(var, init_val);
-                    state.variables.insert(param.name, (var, cl_types::I64));
-                    state.param_symbols.insert(param.name);
-                }
+                self.bind_endpoint_params(builder, state, endpoint, cfie_prompt_ptr)?;
                 // Endpoint bodies are checker-scoped; scope their
                 // fn-value bindings (review MEDIUM on 682641ca, same
                 // class as the grad-body gap).
@@ -1330,6 +1332,10 @@ impl Compiler<'_> {
         );
 
         // Step 2: Branch on role
+        // As before an `if`: a borrowed name a body assigns takes its
+        // reference while every role still runs this code.
+        let bodies: Vec<_> = serve.endpoints.iter().map(|endpoint| &endpoint.body).collect();
+        self.materialize_non_owning_aliases_before_branch(builder, state, &bodies)?;
         let router_block = builder.create_block();
         let check_prefill_block = builder.create_block();
         let prefill_block = builder.create_block();
@@ -1361,6 +1367,9 @@ impl Compiler<'_> {
         // --- Router block ---
         builder.switch_to_block(router_block);
         builder.seal_block(router_block);
+        // The entry block ended at the role branch; left there, `compile_stmt`
+        // took the endpoint bodies for unreachable code and dropped them.
+        state.current_block = Some(router_block);
         let v_prefill = builder.ins().iconst(cl_types::I64, prefill_workers);
         let v_decode = builder.ins().iconst(cl_types::I64, decode_workers);
         let v_batch = builder.ins().iconst(cl_types::I64, max_batch);
@@ -1370,8 +1379,17 @@ impl Compiler<'_> {
             "nsl_disagg_init",
             &[v_prefill, v_decode, v_batch, v_kv],
         )?;
-        // Router runs endpoint bodies (sets up the event loop)
+        // Router runs endpoint bodies (sets up the event loop). The other
+        // roles skip them, so the names bound there end with them.
+        let variables = state.variables.clone();
+        let variable_types = state.variable_types.clone();
+        let param_symbols = state.param_symbols.clone();
+        let non_owning_symbols = state.non_owning_symbols.clone();
+        let dataloader_symbols = state.dataloader_symbols.clone();
+        let dataloader_vars = state.cleanup.dataloader_vars.clone();
+        state.flags.conditional_depth += 1;
         for endpoint in &serve.endpoints {
+            self.bind_endpoint_params(builder, state, endpoint, None)?;
             // Same scoping as the monolithic serve path above.
             state.push_fn_binding_scope();
             for stmt in &endpoint.body.stmts {
@@ -1379,8 +1397,17 @@ impl Compiler<'_> {
             }
             state.pop_fn_binding_scope();
         }
-        self.compile_call_by_name(builder, "nsl_disagg_destroy", &[])?;
-        builder.ins().jump(merge_block, &[]);
+        state.flags.conditional_depth -= 1;
+        state.variables = variables;
+        state.variable_types = variable_types;
+        state.param_symbols = param_symbols;
+        state.non_owning_symbols = non_owning_symbols;
+        state.dataloader_symbols = dataloader_symbols;
+        state.cleanup.dataloader_vars = dataloader_vars;
+        if !is_block_filled(builder, state.current_block.unwrap_or(router_block)) {
+            self.compile_call_by_name(builder, "nsl_disagg_destroy", &[])?;
+            builder.ins().jump(merge_block, &[]);
+        }
 
         // --- Prefill worker block ---
         builder.switch_to_block(prefill_block);
@@ -1431,6 +1458,37 @@ impl Compiler<'_> {
         builder.seal_block(merge_block);
         state.current_block = Some(merge_block);
 
+        Ok(())
+    }
+
+    /// Bind an endpoint's params as locals of the function the serve block is
+    /// in, so the body can reference them (mirrors func.rs::compile_fn_def_named).
+    /// A one-shot serve binary has no caller: the first param gets `first` where
+    /// there is one, a `str` the empty string, and every other param a 0
+    /// (DEFERRED: live per-request param sourcing needs the request loop this v1
+    /// does not build). A null string crashed `len(prompt)` and the like.
+    fn bind_endpoint_params(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        endpoint: &nsl_ast::block::EndpointDef,
+        first: Option<cranelift_codegen::ir::Value>,
+    ) -> Result<(), CodegenError> {
+        for (i, param) in endpoint.params.iter().enumerate() {
+            let is_str = param.type_ann.as_ref().is_some_and(|ann| {
+                matches!(ann.kind, nsl_ast::types::TypeExprKind::Named(sym)
+                    if self.resolve_sym(sym) == "str")
+            });
+            let init_val = match first {
+                Some(prompt) if i == 0 => prompt,
+                _ if is_str => self.compile_string_literal(builder, "")?,
+                _ => builder.ins().iconst(cl_types::I64, 0),
+            };
+            let var = builder.declare_var(cl_types::I64);
+            builder.def_var(var, init_val);
+            state.variables.insert(param.name, (var, cl_types::I64));
+            state.param_symbols.insert(param.name);
+        }
         Ok(())
     }
 }

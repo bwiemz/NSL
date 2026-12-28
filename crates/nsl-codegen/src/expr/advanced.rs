@@ -1040,7 +1040,16 @@ impl Compiler<'_> {
     /// hands zeros to the rest of the program as the attention output (and,
     /// on the path that saves activations, zeroed saves to the backward).
     /// `TrapCode::unwrap_user(3)` is the code for "attention launch failed".
-    fn trap_on_attention_launch_failure(builder: &mut FunctionBuilder, launch_rc: Value) {
+    ///
+    /// The code after the launch goes in the block this leaves the builder in,
+    /// so `state.current_block` has to name it: while it named the block the
+    /// check ends, the rest of the body was taken for unreachable (no
+    /// temporary freed, and a statement after the launch not compiled at all).
+    fn trap_on_attention_launch_failure(
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        launch_rc: Value,
+    ) {
         use cranelift_codegen::ir::{condcodes::IntCC, TrapCode};
         let ok_block = builder.create_block();
         let trap_block = builder.create_block();
@@ -1051,6 +1060,7 @@ impl Compiler<'_> {
         builder.ins().trap(TrapCode::unwrap_user(3));
         builder.switch_to_block(ok_block);
         builder.seal_block(ok_block);
+        state.current_block = Some(ok_block);
     }
 
     pub(crate) fn compile_flash_attention_call(
@@ -1223,10 +1233,12 @@ impl Compiler<'_> {
         self.compile_call_by_name(builder, "nsl_list_push", &[lse_shape, heads])?;
         self.compile_call_by_name(builder, "nsl_list_push", &[lse_shape, seq_len])?;
         let lse_cpu = self.compile_call_by_name(builder, "nsl_tensor_zeros", &[lse_shape])?;
+        self.compile_call_by_name(builder, "nsl_list_free", &[lse_shape])?;
         // Move to GPU so the PTX kernel can write to it (managed memory)
         let cuda_device = builder.ins().iconst(cl_types::I64, 1);
         let lse_val =
             self.compile_call_by_name(builder, "nsl_tensor_to_device", &[lse_cpu, cuda_device])?;
+        self.compile_call_by_name(builder, "nsl_tensor_free", &[lse_cpu])?;
 
         // A.1/A.2.0: dispatch to CSHA-aware FFI when the active CSHA
         // plan produced extras for at least one layer. The extras
@@ -1526,7 +1538,7 @@ impl Compiler<'_> {
                         null,
                     ],
                 )?;
-                Self::trap_on_attention_launch_failure(builder, launch_rc);
+                Self::trap_on_attention_launch_failure(builder, state, launch_rc);
 
                 // Scope-immediate free (save-buffer-leak fix, 2026-07-02).
                 //
@@ -1645,7 +1657,7 @@ impl Compiler<'_> {
                         null,
                     ],
                 )?;
-                Self::trap_on_attention_launch_failure(builder, launch_rc);
+                Self::trap_on_attention_launch_failure(builder, state, launch_rc);
             }
         } else {
             // PCA Tier B planner spec §4: the non-CSHA path has no Tier-B-on
@@ -1691,12 +1703,14 @@ impl Compiler<'_> {
                     tier_b_non_csha[1],
                 ],
             )?;
-            Self::trap_on_attention_launch_failure(builder, launch_rc);
+            Self::trap_on_attention_launch_failure(builder, state, launch_rc);
         }
 
-        // Logsumexp is consumed by the runtime's tape recording in nsl_flash_attention.
-        // The TapeOp::FlashAttention variant is recorded there with the logsumexp pointer.
-        let _ = lse_val;
+        // A launcher that records on the tape takes its own reference to the
+        // logsumexp, which the backward releases. This one is done with: freed
+        // like the inputs, the statement's temporaries, after an asynchronous
+        // launch.
+        self.compile_call_by_name(builder, "nsl_tensor_free", &[lse_val])?;
 
         // Return the output tensor (not the FFI error code)
         Ok(out_val)

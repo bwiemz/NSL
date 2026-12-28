@@ -151,10 +151,10 @@ function <model method '__nsl_model_Blk_forward'>(i64, i64) -> i64 <callconv> {
     sig16 = (i64, i64) <callconv>
     sig17 = (i64, i64) <callconv>
     sig18 = (i64) -> i64 <callconv>
-    sig19 = (i64, i64) -> i64 <callconv>
-    sig20 = (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 <callconv>
+    sig19 = (i64) <callconv>
+    sig20 = (i64, i64) -> i64 <callconv>
     sig21 = (i64) <callconv>
-    sig22 = (i64) <callconv>
+    sig22 = (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 <callconv>
     sig23 = (i64) <callconv>
     sig24 = (i64) <callconv>
     sig25 = (i64) <callconv>
@@ -162,6 +162,9 @@ function <model method '__nsl_model_Blk_forward'>(i64, i64) -> i64 <callconv> {
     sig27 = (i64) <callconv>
     sig28 = (i64) <callconv>
     sig29 = (i64) <callconv>
+    sig30 = (i64) <callconv>
+    sig31 = (i64) <callconv>
+    sig32 = (i64) <callconv>
     fn0 = nsl_tensor_rmsnorm sig0
     fn1 = nsl_tensor_matmul sig1
     fn2 = nsl_tensor_matmul sig2
@@ -181,17 +184,20 @@ function <model method '__nsl_model_Blk_forward'>(i64, i64) -> i64 <callconv> {
     fn16 = nsl_list_push sig16
     fn17 = nsl_list_push sig17
     fn18 = nsl_tensor_zeros sig18
-    fn19 = nsl_tensor_to_device sig19
-    fn20 = nsl_flash_attention sig20
-    fn21 = nsl_tensor_free_transient sig21
-    fn22 = nsl_tensor_free_transient sig22
-    fn23 = nsl_tensor_free_transient sig23
+    fn19 = nsl_list_free sig19
+    fn20 = nsl_tensor_to_device sig20
+    fn21 = nsl_tensor_free sig21
+    fn22 = nsl_flash_attention sig22
+    fn23 = nsl_tensor_free sig23
     fn24 = nsl_tensor_free_transient sig24
     fn25 = nsl_tensor_free_transient sig25
-    fn26 = nsl_tensor_free_if_valid sig26
-    fn27 = nsl_tensor_free_if_valid sig27
-    fn28 = nsl_tensor_free_if_valid sig28
+    fn26 = nsl_tensor_free_transient sig26
+    fn27 = nsl_tensor_free_transient sig27
+    fn28 = nsl_tensor_free_transient sig28
     fn29 = nsl_tensor_free_if_valid sig29
+    fn30 = nsl_tensor_free_if_valid sig30
+    fn31 = nsl_tensor_free_if_valid sig31
+    fn32 = nsl_tensor_free_if_valid sig32
 
 block0(v0: i64, v1: i64):
     v2 = load.i64 notrap aligned v0
@@ -248,37 +254,43 @@ block0(v0: i64, v1: i64):
     call fn17(v48, v46)
     v51 = iconst.i64 0
     v52 = call fn18(v48)
-    v53 = iconst.i64 1
-    v54 = call fn19(v52, v53)  ; v53 = 1
-    v55 = iconst.i64 0
+    call fn19(v48)
+    v53 = iconst.i64 0
+    v54 = iconst.i64 1
+    v55 = call fn20(v52, v54)  ; v54 = 1
+    call fn21(v52)
     v56 = iconst.i64 0
-    v57 = call fn20(v26, v27, v28, v29, v54, v39, v44, v45, v46, v47, v36, v36, v36, v36, v36, v36, v36, v36, v34, v30, v31, v32, v33, v35, v55, v56)  ; v36 = 0, v36 = 0, v36 = 0, v36 = 0, v36 = 0, v36 = 0, v36 = 0, v36 = 0, v34 = 9216, v32 = 64, v33 = 64, v35 = 1, v55 = 0, v56 = 0
+    v57 = iconst.i64 0
     v58 = iconst.i64 0
-    v59 = icmp ne v57, v58  ; v58 = 0
-    brif v59, block2, block1
+    v59 = call fn22(v26, v27, v28, v29, v55, v39, v44, v45, v46, v47, v36, v36, v36, v36, v36, v36, v36, v36, v34, v30, v31, v32, v33, v35, v57, v58)  ; v36 = 0, v36 = 0, v36 = 0, v36 = 0, v36 = 0, v36 = 0, v36 = 0, v36 = 0, v34 = 9216, v32 = 64, v33 = 64, v35 = 1, v57 = 0, v58 = 0
+    v60 = iconst.i64 0
+    v61 = icmp ne v59, v60  ; v60 = 0
+    brif v61, block2, block1
 
 block2:
     trap user3
 
 block1:
-    call fn21(v26)
-    v60 = iconst.i64 0
-    call fn22(v27)
-    v61 = iconst.i64 0
-    call fn23(v28)
+    call fn23(v55)
     v62 = iconst.i64 0
-    call fn24(v18)
+    call fn24(v26)
     v63 = iconst.i64 0
-    call fn25(v19)
+    call fn25(v27)
     v64 = iconst.i64 0
-    call fn26(v10)
+    call fn26(v28)
     v65 = iconst.i64 0
-    call fn27(v7)
+    call fn27(v18)
     v66 = iconst.i64 0
-    call fn28(v13)
+    call fn28(v19)
     v67 = iconst.i64 0
-    call fn29(v4)
+    call fn29(v10)
     v68 = iconst.i64 0
+    call fn30(v7)
+    v69 = iconst.i64 0
+    call fn31(v13)
+    v70 = iconst.i64 0
+    call fn32(v4)
+    v71 = iconst.i64 0
     return v29
 }
 

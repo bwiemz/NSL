@@ -729,6 +729,20 @@ impl Compiler<'_> {
                                     builder.switch_to_block(loop_exit);
                                     builder.seal_block(loop_exit);
                                     state.current_block = Some(loop_exit);
+                                } else {
+                                    // As for any other field with no
+                                    // initializer: null, not whatever the
+                                    // allocation held, which a train block
+                                    // read as a model.
+                                    let zero = builder.ins().iconst(cl_types::I64, 0);
+                                    for i in 0..arr_size as usize {
+                                        builder.ins().store(
+                                            MemFlagsData::trusted(),
+                                            zero,
+                                            ptr,
+                                            (field_offset + i * 8) as i32,
+                                        );
+                                    }
                                 }
                             }
                             continue;
