@@ -3211,10 +3211,6 @@ impl Compiler<'_> {
         if !plan.may_be_unset {
             return Ok(emit_field_plan(builder, base_ptr, plan));
         }
-        let mut current = base_ptr;
-        // An inline array's offset, added to the next load's: added to the
-        // pointer it would turn a null object into a pointer.
-        let mut inline = 0;
         // A scalar at the end of the walk (a config field the forward reads)
         // is loaded as its own type: it is not the pointer-sized word the
         // calls hand back, and may be narrower.
@@ -3223,26 +3219,8 @@ impl Compiler<'_> {
             _ => None,
         };
         let walked = plan.steps.len() - usize::from(scalar.is_some());
-        for step in &plan.steps[..walked] {
-            let loads = match *step {
-                FieldStep::InlineArrayBase { offset } => {
-                    inline += offset;
-                    continue;
-                }
-                FieldStep::ArrayElement { offset } | FieldStep::Load { offset, .. } => {
-                    [Some(inline + i64::from(offset)), None]
-                }
-                FieldStep::AdapterSlot { slot_offset, byte_offset } => {
-                    [Some(i64::from(slot_offset)), Some(i64::from(byte_offset))]
-                }
-            };
-            inline = 0;
-            for offset in loads.into_iter().flatten() {
-                let offset = builder.ins().iconst(cl_types::I64, offset);
-                current =
-                    self.compile_call_by_name(builder, "nsl_field_or_null", &[current, offset])?;
-            }
-        }
+        let (mut current, inline) =
+            self.emit_null_safe_steps(builder, base_ptr, &plan.steps[..walked])?;
         if let Some((ty, offset)) = scalar {
             // Zero for a null object, read from a zeroed stack slot.
             let slot = builder.create_sized_stack_slot(StackSlotData::new(
@@ -3259,6 +3237,71 @@ impl Compiler<'_> {
             current = builder.ins().load(ty, flags, addr, 0);
         }
         Ok(plan.resolved.then_some(current))
+    }
+
+    /// The loads of `steps`, each null for a null object, and the offset of
+    /// an inline array still to be added to the next one. It is not added to
+    /// the pointer, where it would turn a null object into a pointer.
+    fn emit_null_safe_steps(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        base_ptr: Value,
+        steps: &[FieldStep],
+    ) -> Result<(Value, i64), CodegenError> {
+        let mut current = base_ptr;
+        let mut inline = 0;
+        for step in steps {
+            let loads = match *step {
+                FieldStep::InlineArrayBase { offset } => {
+                    inline += offset;
+                    continue;
+                }
+                FieldStep::ArrayElement { offset } | FieldStep::Load { offset, .. } => {
+                    [Some(inline + i64::from(offset)), None]
+                }
+                FieldStep::AdapterSlot { slot_offset, byte_offset } => {
+                    [Some(inline + i64::from(slot_offset)), Some(i64::from(byte_offset))]
+                }
+            };
+            inline = 0;
+            for offset in loads.into_iter().flatten() {
+                let offset = builder.ins().iconst(cl_types::I64, offset);
+                current =
+                    self.compile_call_by_name(builder, "nsl_field_or_null", &[current, offset])?;
+            }
+        }
+        Ok((current, inline))
+    }
+
+    /// [`emit_field_slot`], zero where the walk passes through an object that
+    /// is unset.
+    pub(crate) fn emit_field_slot_walk(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        base_ptr: Value,
+        plan: &FieldPlan,
+    ) -> Result<Option<Value>, CodegenError> {
+        if !plan.may_be_unset {
+            return Ok(emit_field_slot(builder, base_ptr, plan));
+        }
+        let Some((last, before)) = plan.steps.split_last().filter(|_| plan.resolved) else {
+            return Ok(None);
+        };
+        let (mut object, inline) = self.emit_null_safe_steps(builder, base_ptr, before)?;
+        let offset = match *last {
+            FieldStep::ArrayElement { offset } | FieldStep::Load { offset, .. } => {
+                inline + i64::from(offset)
+            }
+            FieldStep::InlineArrayBase { .. } => return Ok(None),
+            FieldStep::AdapterSlot { slot_offset, byte_offset } => {
+                let at = builder.ins().iconst(cl_types::I64, inline + i64::from(slot_offset));
+                object = self.compile_call_by_name(builder, "nsl_field_or_null", &[object, at])?;
+                i64::from(byte_offset) | 1
+            }
+        };
+        let address = builder.ins().iadd_imm_s(object, offset);
+        let none = builder.ins().iconst(cl_types::I64, 0);
+        Ok(Some(builder.ins().select(object, address, none)))
     }
 
     /// The walk [`Self::load_nested_field`] makes, as data (TrainPlan step

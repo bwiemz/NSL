@@ -206,3 +206,45 @@ train(model = m, epochs = 3):
 "#;
     assert_close(source, &[8.0, 7.5295367, 7.0954204]);
 }
+
+/// A program that assigns fields of the model it trains has them followed, and
+/// the walk to each goes through the sub-model that is `none`. What is assigned
+/// to a field that held nothing when training started is left alone.
+#[test]
+fn assigned_fields_are_followed_beside_unset_ones() {
+    // `v` is not first in `C`: its address in a null `C` is not null.
+    let source = r#"model C:
+    k: float = 2.0
+    v: Tensor = ones([4])
+
+model M:
+    w: Tensor = ones([4])
+    extra: Tensor = none
+    child: C = none
+
+    fn forward(self, x: Tensor) -> Tensor:
+        let y = x * self.w
+        if self.extra != none:
+            return y + self.extra
+        if self.child != none:
+            return y + self.child.v * self.child.k
+        return y
+
+let m = M()
+train(model = m, epochs = 4):
+    optimizer: SGD(lr = 0.1)
+    step(batch):
+        let loss = sum(m.forward(ones([4])))
+    callbacks:
+        on_step(step, loss):
+            print(loss)
+            if step == 2:
+                m.child = C()
+            if step == 3:
+                m.extra = ones([4])
+            m.w = m.w * 0.5
+let total: Tensor = m.w.sum()
+print(total.item())
+"#;
+    assert_close(source, &[4.0, 1.8, 8.7, 4.15, -0.125]);
+}

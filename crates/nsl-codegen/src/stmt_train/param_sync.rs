@@ -17,7 +17,7 @@ use nsl_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use crate::compiler::Compiler;
 use crate::context::{FuncState, StructLayout};
 use crate::error::CodegenError;
-use crate::stmt::{FieldPlan, emit_field_slot};
+use crate::stmt::FieldPlan;
 
 pub(crate) struct ParamSync {
     /// What `nsl_train_params_new` returned.
@@ -174,7 +174,7 @@ impl Compiler<'_> {
             8 * plans.len() as u32,
             3,
         ));
-        let addresses = emit_param_slots(builder, model_var, slots, &plans, param_paths)?;
+        let addresses = self.emit_param_slots(builder, model_var, slots, &plans, param_paths)?;
         let names = param_paths
             .iter()
             .map(|path| path.strip_prefix("$model.").unwrap_or(path))
@@ -214,7 +214,7 @@ impl Compiler<'_> {
         after: SyncAfter,
     ) -> Result<(), CodegenError> {
         let addresses =
-            emit_param_slots(builder, sync.model_var, sync.slots, &sync.plans, &[])?;
+            self.emit_param_slots(builder, sync.model_var, sync.slots, &sync.plans, &[])?;
         // The second value is what `nsl_runtime::train_params` takes it for.
         let (grads, after) = match after {
             SyncAfter::Code => (builder.ins().iconst(cl_types::I64, 0), 0),
@@ -270,26 +270,28 @@ impl Compiler<'_> {
         self.compile_call_by_name(builder, "nsl_train_param_written", &[slot, flags])?;
         Ok(())
     }
-}
 
-/// Store each parameter field's address, walked from the model the variable
-/// holds now, and return where they are.
-fn emit_param_slots(
-    builder: &mut FunctionBuilder,
-    model_var: Variable,
-    slots: StackSlot,
-    plans: &[FieldPlan],
-    param_paths: &[String],
-) -> Result<Value, CodegenError> {
-    let model = builder.use_var(model_var);
-    for (i, plan) in plans.iter().enumerate() {
-        let address = emit_field_slot(builder, model, plan).ok_or_else(|| {
-            CodegenError::new(format!(
-                "could not resolve model parameter '{}' in train block",
-                param_paths.get(i).map_or("?", String::as_str),
-            ))
-        })?;
-        builder.ins().stack_store(cl_types::I64, address, slots, 8 * i as i32);
+    /// Store each parameter field's address, walked from the model the
+    /// variable holds now, and return where they are. Zero for a field of a
+    /// sub-model that is unset.
+    fn emit_param_slots(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        model_var: Variable,
+        slots: StackSlot,
+        plans: &[FieldPlan],
+        param_paths: &[String],
+    ) -> Result<Value, CodegenError> {
+        let model = builder.use_var(model_var);
+        for (i, plan) in plans.iter().enumerate() {
+            let address = self.emit_field_slot_walk(builder, model, plan)?.ok_or_else(|| {
+                CodegenError::new(format!(
+                    "could not resolve model parameter '{}' in train block",
+                    param_paths.get(i).map_or("?", String::as_str),
+                ))
+            })?;
+            builder.ins().stack_store(cl_types::I64, address, slots, 8 * i as i32);
+        }
+        Ok(builder.ins().stack_addr(cl_types::I64, slots, 0))
     }
-    Ok(builder.ins().stack_addr(cl_types::I64, slots, 0))
 }
