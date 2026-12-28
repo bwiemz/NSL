@@ -39,9 +39,9 @@ use std::collections::{HashMap, HashSet};
 use nsl_ast::decl::{FnDef, ModelDef, ModelMember};
 use nsl_ast::expr::{Arg, Expr, ExprKind, SubscriptKind};
 use nsl_ast::pattern::{Pattern, PatternKind};
-use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_ast::stmt::{Block, Stmt, StmtKind};
 use nsl_ast::types::TypeExpr;
-use nsl_ast::visitor::{Visitor, walk_expr, walk_pattern, walk_stmt};
+use nsl_ast::visitor::{Visitor, walk_block, walk_expr, walk_pattern, walk_stmt};
 use nsl_ast::{NodeId, Symbol};
 
 use crate::escape::method_key;
@@ -102,6 +102,9 @@ pub(crate) struct Types<'a> {
     pub is_tensor: &'a dyn Fn(&Expr) -> bool,
     /// Whether a function declared to return this returns a tensor.
     pub declares_tensor: &'a dyn Fn(Option<&TypeExpr>) -> bool,
+    /// Whether `object` in `object.method(..)` is a model, so that the call
+    /// runs a method. A struct or dict may hold a function under that name.
+    pub is_model: &'a dyn Fn(&Expr) -> bool,
 }
 
 /// What [`StoredRefs::analyze`] reads.
@@ -230,7 +233,14 @@ impl StoredRefs {
         }
         refs.reassigned_fields.extend(stores.0.iter().map(|&field| resolve(field)));
         refs.reassigned_fields.extend(stored_elsewhere.iter().cloned());
-        refs.only_read = only_read(stmts, &local, &imported, &refs.constructors, resolve);
+        let calls = Callees {
+            local: &local,
+            imported: &imported,
+            bound: HashSet::new(),
+            resolve,
+            is_model: types.is_model,
+        };
+        refs.only_read = only_read(stmts, calls, &refs.constructors);
         for body in &bodies {
             refs.trains |= body.facts.trains;
         }
@@ -731,21 +741,17 @@ fn piped_into(value: &Expr, functions: &mut Vec<Symbol>) {
 /// given; and a container bound to a name that is never read. Only elements
 /// read straight from a field, which the statement holds for as long as it
 /// runs.
-fn only_read(
+fn only_read<'a>(
     stmts: &[Stmt],
-    local: &HashMap<String, &FnDef>,
-    imported: &HashMap<String, &FnDef>,
-    constructors: &HashSet<String>,
-    resolve: &dyn Fn(Symbol) -> String,
+    callees: Callees<'a>,
+    constructors: &'a HashSet<String>,
 ) -> HashSet<NodeId> {
+    let local = callees.local;
     let mut names = BoundAndRead::default();
     stmts.iter().for_each(|stmt| names.visit_stmt(stmt));
-    for def in local.values() {
-        names.bound.extend(def.params.iter().map(|param| param.name));
-        names.visit_block(&def.body);
-    }
+    local.values().for_each(|def| names.function(def));
     let mut literals = ReadLiterals {
-        callees: Callees { local, imported, bound: names.bound, resolve },
+        callees: Callees { bound: names.bound, ..callees },
         read: names.read,
         constructors,
         elements: HashSet::new(),
@@ -769,14 +775,41 @@ fn only_read(
     literals.elements
 }
 
-/// Every name a pattern binds, and every name an expression mentions.
+/// Every name a pattern or a parameter binds, every function declared inside
+/// a block, and every name an expression mentions.
 #[derive(Default)]
 struct BoundAndRead {
     bound: HashSet<Symbol>,
     read: HashSet<Symbol>,
+    /// The blocks the walk is inside.
+    depth: u32,
+}
+
+impl BoundAndRead {
+    fn function(&mut self, def: &FnDef) {
+        self.bound.extend(def.params.iter().map(|param| param.name));
+        self.visit_block(&def.body);
+    }
 }
 
 impl Visitor for BoundAndRead {
+    fn visit_block(&mut self, block: &Block) {
+        self.depth += 1;
+        walk_block(self, block);
+        self.depth -= 1;
+    }
+
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        if let StmtKind::FnDef(def) = &stmt.kind {
+            self.bound.extend(def.params.iter().map(|param| param.name));
+            // A call of a nested function's name means that one.
+            if self.depth > 0 {
+                self.bound.insert(def.name);
+            }
+        }
+        walk_stmt(self, stmt);
+    }
+
     fn visit_pattern(&mut self, pattern: &Pattern) {
         if let PatternKind::Ident(name) = pattern.kind {
             self.bound.insert(name);
@@ -785,8 +818,14 @@ impl Visitor for BoundAndRead {
     }
 
     fn visit_expr(&mut self, expr: &Expr) {
-        if let ExprKind::Ident(name) = expr.kind {
-            self.read.insert(name);
+        match &expr.kind {
+            ExprKind::Ident(name) => {
+                self.read.insert(*name);
+            }
+            ExprKind::Lambda { params, .. } => {
+                self.bound.extend(params.iter().map(|param| param.name));
+            }
+            _ => {}
         }
         walk_expr(self, expr);
     }
@@ -796,10 +835,11 @@ impl Visitor for BoundAndRead {
 struct Callees<'a> {
     local: &'a HashMap<String, &'a FnDef>,
     imported: &'a HashMap<String, &'a FnDef>,
-    /// The names that are variables somewhere, which a call may mean instead
-    /// of a function.
+    /// The names that are variables or nested functions somewhere, which a
+    /// call may mean instead of the function of that name.
     bound: HashSet<Symbol>,
     resolve: &'a dyn Fn(Symbol) -> String,
+    is_model: &'a dyn Fn(&Expr) -> bool,
 }
 
 impl<'a> Callees<'a> {
@@ -816,17 +856,16 @@ impl<'a> Callees<'a> {
         Some((name, def))
     }
 
-    /// What `object.method(..)` may run: every model's method of that name,
-    /// each with how many of its parameters come before the first argument.
-    /// Not for `append` and its like, which are the list's own and keep what
-    /// they are given, nor for the function of an imported module.
+    /// What `object.method(..)` may run when `object` is a model: every
+    /// model's method of that name, each with how many of its parameters come
+    /// before the first argument. Not for `append` and its like, which are the
+    /// list's own and keep what they are given.
     fn methods(&self, callee: &Expr) -> Option<Vec<(String, &'a FnDef, usize)>> {
         let ExprKind::MemberAccess { object, member } = &callee.kind else {
             return None;
         };
         let method = (self.resolve)(*member);
-        let module = matches!(object.kind, ExprKind::Ident(name) if !self.bound.contains(&name));
-        if module || is_store_method(&method) {
+        if is_store_method(&method) || !(self.is_model)(object) {
             return None;
         }
         let suffix = method_key("", &method);
@@ -856,9 +895,14 @@ impl<'a> Callees<'a> {
         if !seen.insert((name.to_string(), param)) {
             return true;
         }
+        // The body's own parameters and names are not this module's functions.
+        let mut names = BoundAndRead::default();
+        names.function(def);
+        names.bound.extend(&self.bound);
+        let inside = Callees { bound: names.bound, ..*self };
         let mut uses = ElementUses {
             name: param,
-            callees: self,
+            callees: &inside,
             inside: false,
             only: true,
             passed: Vec::new(),

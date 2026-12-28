@@ -767,3 +767,66 @@ main()
         "tensor([2.0, 2.0, 2.0, 2.0])\n0\ntensor([6.0, 6.0, 6.0, 6.0])\n0",
     );
 }
+
+/// A call written like one to a function that only reads its list may run
+/// something that keeps it: a function held by a struct or a dict under the
+/// name of a model method, a parameter or a nested function of that name.
+#[test]
+fn a_callee_of_the_same_name_as_a_reading_function_keeps_the_tensor() {
+    prints_with_library(
+        r#"fn apply(total: (List<Tensor>) -> List<Tensor>, ps: List<Tensor>) -> List<Tensor>:
+    return total(ps)
+"#,
+        r#"from lib import apply
+
+model M:
+    w: Tensor = ones([4])
+
+model R:
+    fn keep(self, ps: List<Tensor>) -> int:
+        return len(ps)
+
+struct S:
+    keep: (List<Tensor>) -> List<Tensor>
+
+fn total(ps: List<Tensor>) -> int:
+    return len(ps)
+
+fn same(ps: List<Tensor>) -> List<Tensor>:
+    return ps
+
+fn through(s: S, m: M) -> List<Tensor>:
+    return s.keep([m.w])
+
+fn by_parameter(m: M) -> List<Tensor>:
+    fn inner(total: (List<Tensor>) -> List<Tensor>, m: M) -> List<Tensor>:
+        return total([m.w])
+    return inner(same, m)
+
+fn by_name(m: M) -> List<Tensor>:
+    fn total(ps: List<Tensor>) -> List<Tensor>:
+        return ps
+    return total([m.w])
+
+let m = M()
+m.w = m.w * 2.0
+let s = S(keep = same)
+let d = {"keep": same}
+let a = s.keep([m.w])
+let b = d.keep([m.w])
+let c = through(s, m)
+let e = by_parameter(m)
+let f = by_name(m)
+let g = apply(same, [m.w])
+m.w = m.w * 3.0
+let z = ones([4]) * 7.0
+print(a)
+print(b)
+print(c)
+print(e)
+print(f)
+print(g)
+"#,
+        &["[tensor([2.0, 2.0, 2.0, 2.0])]"; 6].join("\n"),
+    );
+}
