@@ -123,7 +123,9 @@ model RotaryEmbedding(dim: int, max_seq_len: int, theta: float):
         let sin_emb = tensor_sin(emb)
 
         # Per-row tables broadcast over heads: [batch, 1, seq, dim]
-        let cos_4d = cos_emb.reshape([batch, 1, seq_len, d])
-        let sin_4d = sin_emb.reshape([batch, 1, seq_len, d])
+        # fp16 and bf16 rotate in f32 and round once, as `forward` does.
+        let wide = half_to_f32(x)
+        let cos_4d = cast_like(cos_emb.reshape([batch, 1, seq_len, d]), wide)
+        let sin_4d = cast_like(sin_emb.reshape([batch, 1, seq_len, d]), wide)
 
-        return x * cos_4d + rotate_half(x) * sin_4d
+        return cast_like(wide * cos_4d + rotate_half(wide) * sin_4d, x)

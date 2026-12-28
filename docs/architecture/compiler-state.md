@@ -107,6 +107,7 @@ including the autodiff `TAPE` itself.)
 | `nsl-runtime/src/tensor/mod.rs` | `STAGING_REGISTRY` | FFI/RUNTIME-OK | Write-once-at-init custom-dtype registry. |
 | `nsl-runtime/src/tensor_trace.rs` | `RECORDER` | TEST | Tensor-op trace recorder; records only when armed. |
 | `nsl-runtime/src/muon_prof.rs` | `OPEN` | FFI/RUNTIME-OK | Muon profiling scope stack — armed in production by `NSL_MUON_PROF` via the extern-C begin/end pair, so not test-only. |
+| `nsl-runtime/src/trace.rs` | `PAUSED` | FFI/RUNTIME-OK | Depth of `TracePause` guards on this thread: an f16/bf16 kernel that computes in f32 traces one op, not its conversions. Scoped to one runtime call and released on drop. |
 | `nsl-runtime/src/trace.rs` | `TRACE_TEST_RECORDING` | TEST | `#[cfg(test)]`; exists precisely because a process-global flag let parallel test threads inject stray ops (the bug class this whole doc is about). |
 | `nsl-runtime/src/memory.rs` | `ALLOC_COUNT`, `FREE_COUNT`, `ALLOC_BYTES`, `FREE_BYTES`, `CUDA_ALLOC_COUNT`, `CUDA_FREE_COUNT`, `CUDA_ALLOC_BYTES`, `CUDA_FREE_BYTES` | TEST | `#[cfg(test)]` fuzz counters (NOT feature-gated, as previously claimed). |
 <!-- TL-INVENTORY-END -->

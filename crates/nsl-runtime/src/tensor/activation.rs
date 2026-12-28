@@ -8,7 +8,11 @@ use crate::autodiff;
 use crate::memory::checked_alloc;
 use crate::vmath;
 
-use super::{nsl_tensor_contiguous, nsl_tensor_free, NslTensor};
+use super::halfprec;
+use super::{
+    bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits, nsl_tensor_contiguous,
+    nsl_tensor_free, NslTensor, DTYPE_FP16,
+};
 
 // === Elementwise loops ===
 
@@ -22,10 +26,13 @@ const EXP: Cost = [1, 10];
 const TANH: Cost = [2, 20];
 /// A libm call for either dtype.
 const LIBM: Cost = [10, 10];
+/// What converting one f16 or bf16 element in and out adds to the f32 cost.
+const HALF_NS: usize = 4;
 
 /// A new tensor with the last operand's shape and dtype. Each element is
 /// computed from the operands' elements at the same position. The operands
-/// have the same shape and the same dtype, f32 or f64; views are fine.
+/// have the same shape and the same float dtype; views are fine. f16 and bf16
+/// compute in f32 with `f32_op` and round each result once.
 ///
 /// The ops should own what they use (`move`). Each thread works on local
 /// copies of them and of the pointers, so that the compiler can keep all of
@@ -45,6 +52,29 @@ fn map_new<const N: usize>(
         // SAFETY: every operand has `len` elements and `dst` is new.
         unsafe { vmath::map_into(src, dst, len, f32_ns, f32_op) };
         dst as *mut c_void
+    } else if halfprec::is_half(like.dtype) {
+        let dtype = like.dtype;
+        let src = rows.map(|p| {
+            let t = NslTensor::from_ptr_ref(p);
+            // An f32 gradient against a half input would be read as half.
+            assert!(t.dtype == dtype, "elementwise op: dtype mismatch ({} and {dtype})", t.dtype);
+            t.data as *const u16
+        });
+        let dst = checked_alloc(len * std::mem::size_of::<u16>()) as *mut u16;
+        let ns = f32_ns + HALF_NS;
+        // SAFETY: as above.
+        unsafe {
+            if dtype == DTYPE_FP16 {
+                vmath::map_into(src, dst, len, ns, move |x| {
+                    f32_to_f16_bits(f32_op(x.map(f16_bits_to_f32)))
+                });
+            } else {
+                vmath::map_into(src, dst, len, ns, move |x| {
+                    f32_to_bf16_bits(f32_op(x.map(bf16_bits_to_f32)))
+                });
+            }
+        }
+        dst as *mut c_void
     } else {
         let src = rows.map(|p| NslTensor::from_ptr_ref(p).data_f64() as *const f64);
         let dst = checked_alloc(len * std::mem::size_of::<f64>()) as *mut f64;
@@ -63,7 +93,7 @@ fn map_new<const N: usize>(
     out
 }
 
-/// Replaces every element of an f32 or f64 host tensor.
+/// Replaces every element of a float host tensor.
 fn map_in_place(
     t: &NslTensor,
     [f32_ns, f64_ns]: Cost,
@@ -75,6 +105,9 @@ fn map_in_place(
     // an in-place op has no other use for them meanwhile.
     if t.dtype == super::DTYPE_F32 {
         unsafe { vmath::map_in_place(t.data_f32(), len, f32_ns, f32_op) };
+    } else if halfprec::is_half(t.dtype) {
+        // Rounds each f32 result once.
+        crate::elementwise::map_dtype_in_place(t, f32_op, f64_op);
     } else {
         unsafe { vmath::map_in_place(t.data_f64(), len, f64_ns, f64_op) };
     }
@@ -240,8 +273,8 @@ pub extern "C" fn nsl_tensor_clamp(tensor_ptr: i64, min_val: f64, max_val: f64) 
             { crate::fatal::cuda_not_compiled(); }
         }
     }
-    let (lo, hi) = (min_val as f32, max_val as f32);
     let t = NslTensor::from_ptr_ref(tensor_ptr);
+    let (lo, hi) = (min_val as f32, max_val as f32);
     super::fbip_record_alloc();
     let out = if t.dtype == super::DTYPE_I32 {
         // Integers become f32 (token-id masking in cross_entropy).
@@ -304,14 +337,18 @@ pub(crate) fn nsl_tensor_clamp_backward(
 /// decomposed path's per-op kernels do.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_silu_backward(grad_ptr: i64, x_ptr: i64) -> i64 {
+    if let Some(dtype) = halfprec::all_half([grad_ptr, x_ptr]) {
+        return halfprec::in_f32(dtype, [grad_ptr, x_ptr], |[g, x]| nsl_tensor_silu_backward(g, x));
+    }
     let xt = NslTensor::from_ptr_ref(x_ptr);
     let gt = NslTensor::from_ptr_ref(grad_ptr);
-    // Only f64/f32 are handled (both the fused kernel and the decomposed
-    // fallback branch f32-vs-f64). Reject f16/bf16 loudly rather than let a
-    // `data_f64()`/`data_f32()` accessor over-read a narrower buffer.
+    // Past the half case above, only f64/f32 are handled (both the fused
+    // kernel and the decomposed fallback branch f32-vs-f64). Reject the rest
+    // loudly rather than let a `data_f64()`/`data_f32()` accessor over-read a
+    // narrower buffer.
     assert!(
         (xt.dtype == 0 || xt.dtype == 1) && (gt.dtype == 0 || gt.dtype == 1),
-        "silu_backward: unsupported dtype (x={}, grad={}); f16/bf16 activation backward is not implemented",
+        "silu_backward: unsupported dtype (x={}, grad={}); the operands must be f32/f64, or all of one f16/bf16 dtype",
         xt.dtype, gt.dtype
     );
     // Broadcast/mismatched-grad fallback: when the incoming adjoint does not
@@ -396,6 +433,11 @@ pub extern "C" fn nsl_tensor_swiglu_gate_backward(
     up_ptr: i64,
     x_ptr: i64,
 ) -> i64 {
+    if let Some(dtype) = halfprec::all_half([grad_ptr, up_ptr, x_ptr]) {
+        return halfprec::in_f32(dtype, [grad_ptr, up_ptr, x_ptr], |[g, u, x]| {
+            nsl_tensor_swiglu_gate_backward(g, u, x)
+        });
+    }
     let xt = NslTensor::from_ptr_ref(x_ptr);
     let gt = NslTensor::from_ptr_ref(grad_ptr);
     let ut = NslTensor::from_ptr_ref(up_ptr);
@@ -403,7 +445,7 @@ pub extern "C" fn nsl_tensor_swiglu_gate_backward(
         (xt.dtype == 0 || xt.dtype == 1)
             && (gt.dtype == 0 || gt.dtype == 1)
             && (ut.dtype == 0 || ut.dtype == 1),
-        "swiglu_gate_backward: unsupported dtype (x={}, grad={}, up={})",
+        "swiglu_gate_backward: unsupported dtype (x={}, grad={}, up={}); the operands must be f32/f64, or all of one f16/bf16 dtype",
         xt.dtype, gt.dtype, ut.dtype
     );
     let uniform = gt.shape_eq(xt)
@@ -467,11 +509,14 @@ pub extern "C" fn nsl_tensor_swiglu_gate_backward(
 /// first, as the decomposed path's per-op kernels do.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_sigmoid_backward(grad_ptr: i64, y_ptr: i64) -> i64 {
+    if let Some(dtype) = halfprec::all_half([grad_ptr, y_ptr]) {
+        return halfprec::in_f32(dtype, [grad_ptr, y_ptr], |[g, y]| nsl_tensor_sigmoid_backward(g, y));
+    }
     let yt = NslTensor::from_ptr_ref(y_ptr);
     let gt = NslTensor::from_ptr_ref(grad_ptr);
     assert!(
         (yt.dtype == 0 || yt.dtype == 1) && (gt.dtype == 0 || gt.dtype == 1),
-        "sigmoid_backward: unsupported dtype (y={}, grad={}); f16/bf16 activation backward is not implemented",
+        "sigmoid_backward: unsupported dtype (y={}, grad={}); the operands must be f32/f64, or all of one f16/bf16 dtype",
         yt.dtype, gt.dtype
     );
     // Broadcast/mismatched-grad fallback (scalar sum/mean seed vs y[n],
@@ -522,11 +567,14 @@ pub extern "C" fn nsl_tensor_sigmoid_backward(grad_ptr: i64, y_ptr: i64) -> i64 
 /// computes the same order in f64/f32. `grad` and `y` are made contiguous first.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_tanh_backward(grad_ptr: i64, y_ptr: i64) -> i64 {
+    if let Some(dtype) = halfprec::all_half([grad_ptr, y_ptr]) {
+        return halfprec::in_f32(dtype, [grad_ptr, y_ptr], |[g, y]| nsl_tensor_tanh_backward(g, y));
+    }
     let yt = NslTensor::from_ptr_ref(y_ptr);
     let gt = NslTensor::from_ptr_ref(grad_ptr);
     assert!(
         (yt.dtype == 0 || yt.dtype == 1) && (gt.dtype == 0 || gt.dtype == 1),
-        "tanh_backward: unsupported dtype (y={}, grad={}); f16/bf16 activation backward is not implemented",
+        "tanh_backward: unsupported dtype (y={}, grad={}); the operands must be f32/f64, or all of one f16/bf16 dtype",
         yt.dtype, gt.dtype
     );
     // Broadcast/mismatched-grad fallback (scalar sum/mean seed vs y[n],
@@ -604,11 +652,14 @@ pub(crate) fn gelu_tanh_deriv_f64(x: f64) -> f64 {
 /// 0.5 at x=0. Fusing eliminates the temp; no aliasing exists inside one kernel.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_gelu_backward(grad_ptr: i64, x_ptr: i64) -> i64 {
+    if let Some(dtype) = halfprec::all_half([grad_ptr, x_ptr]) {
+        return halfprec::in_f32(dtype, [grad_ptr, x_ptr], |[g, x]| nsl_tensor_gelu_backward(g, x));
+    }
     let xt = NslTensor::from_ptr_ref(x_ptr);
     let gt = NslTensor::from_ptr_ref(grad_ptr);
     assert!(
         (xt.dtype == 0 || xt.dtype == 1) && (gt.dtype == 0 || gt.dtype == 1),
-        "gelu_backward: unsupported dtype (x={}, grad={}); f16/bf16 activation backward is not implemented",
+        "gelu_backward: unsupported dtype (x={}, grad={}); the operands must be f32/f64, or all of one f16/bf16 dtype",
         xt.dtype, gt.dtype
     );
     // Broadcast/mismatched-grad fallback (scalar sum/mean seed vs x[n],
