@@ -200,11 +200,54 @@ struct Keeps<'a, 'c> {
     found: bool,
     /// Inside a lambda or a nested function, which keeps whatever it names.
     captured: bool,
+    /// Leave out the uses that take a reference of their own, or keep
+    /// nothing: a tensor assigned or returned, and an argument the callee is
+    /// proven not to keep.
+    counted_is_read: bool,
 }
 
 impl<'a, 'c> Keeps<'a, 'c> {
     fn new(compiler: &'a Compiler<'c>, is_local: &'a dyn Fn(Symbol) -> bool, name: Symbol) -> Self {
-        Keeps { compiler, is_local, name, found: false, captured: false }
+        Keeps {
+            compiler,
+            is_local,
+            name,
+            found: false,
+            captured: false,
+            counted_is_read: false,
+        }
+    }
+
+    /// Whether `expr` is stored or returned with a reference of its own.
+    fn takes_reference(&self, expr: &Expr) -> bool {
+        self.counted_is_read && self.compiler.node_type(expr.id).is_tensor()
+    }
+
+    /// Whether the callee is proven to keep nothing of its argument `index`;
+    /// see [`crate::escape`].
+    fn keeps_nothing_of(&self, callee: &Expr, index: usize) -> bool {
+        if !self.counted_is_read {
+            return false;
+        }
+        match &callee.kind {
+            ExprKind::Ident(function) => {
+                let name = self.compiler.resolve_sym(*function);
+                !self.hidden(*function)
+                    && self.compiler.registry.functions.contains_key(name)
+                    && self.compiler.escape.param_is_captive(name, index)
+            }
+            ExprKind::MemberAccess { object, member } => {
+                let Type::Model { name, .. } = self.compiler.node_type(object.id).strip_borrow() else {
+                    return false;
+                };
+                let method = crate::escape::method_key(
+                    self.compiler.resolve_sym(*name),
+                    self.compiler.resolve_sym(*member),
+                );
+                self.compiler.escape.param_is_captive(&method, index)
+            }
+            _ => false,
+        }
     }
 
     /// `expr`, where its value is only read.
@@ -212,6 +255,13 @@ impl<'a, 'c> Keeps<'a, 'c> {
         if self.captured || !matches!(unparen(expr).kind, ExprKind::Ident(_)) {
             self.visit_expr(expr);
         }
+    }
+
+    /// Whether a call of `function` may reach something else than the builtin
+    /// or top-level function of that name.
+    fn hidden(&self, function: Symbol) -> bool {
+        let name = self.compiler.resolve_sym(function);
+        (self.is_local)(function) || self.compiler.registry.nested_fns.contains(name)
     }
 
     /// A builtin that returns a value of its own or none.
@@ -222,7 +272,7 @@ impl<'a, 'c> Keeps<'a, 'c> {
         let name = self.compiler.resolve_sym(function);
         (matches!(name, "print" | "str" | "len") || crate::expr::builtin_returns_owned_ref(name))
             && !self.compiler.registry.functions.contains_key(name)
-            && !(self.is_local)(function)
+            && !self.hidden(function)
     }
 
     /// The parameter types of a function or model method written in the
@@ -259,12 +309,17 @@ impl Visitor for Keeps<'_, '_> {
                 if !matches!(target.kind, ExprKind::Ident(_)) {
                     self.visit_expr(target);
                 }
-                if op.binary().is_some() {
+                // A field takes one only where it is declared a tensor.
+                let counted = self.takes_reference(value)
+                    && (!matches!(target.kind, ExprKind::MemberAccess { .. })
+                        || self.takes_reference(target));
+                if op.binary().is_some() || counted {
                     self.read(value);
                 } else {
                     self.visit_expr(value);
                 }
             }
+            StmtKind::Return(Some(value)) if self.takes_reference(value) => self.read(value),
             StmtKind::Expr(expr) => self.read(expr),
             StmtKind::For { iterable, body, .. } => {
                 self.read(iterable);
@@ -306,7 +361,11 @@ impl Visitor for Keeps<'_, '_> {
                 let lent: Vec<bool> = args
                     .iter()
                     .enumerate()
-                    .map(|(i, arg)| arg.name.is_none() && params.get(i).is_some_and(Type::is_tensor))
+                    .map(|(i, arg)| {
+                        arg.name.is_none()
+                            && (params.get(i).is_some_and(Type::is_tensor)
+                                || self.keeps_nothing_of(callee, i))
+                    })
                     .collect();
                 for (arg, lent) in args.iter().zip(lent) {
                     if lent {
@@ -353,7 +412,9 @@ impl Compiler<'_> {
         scan.found
     }
 
-    /// The same for the body of a loop and one of the loop's names.
+    /// Whether the body of a loop may leave the value of one of the loop's
+    /// names somewhere without a reference of its own. A call that releases a
+    /// field while the body runs is covered by the statement's hold.
     pub(crate) fn body_may_keep(
         &self,
         is_local: &dyn Fn(Symbol) -> bool,
@@ -361,6 +422,7 @@ impl Compiler<'_> {
         body: &Block,
     ) -> bool {
         let mut scan = Keeps::new(self, is_local, name);
+        scan.counted_is_read = true;
         scan.visit_block(body);
         scan.found
     }

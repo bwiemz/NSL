@@ -864,3 +864,129 @@ print(d)
     );
     assert_eq!(out, [TWOS, TWOS, TWOS]);
 }
+
+/// A tensor the body assigns or returns has a reference of its own, and a
+/// function proven to keep nothing of its argument needs none, so the list
+/// takes none either: 4 MB tensors over 200 turns.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_loop_that_stores_or_hands_on_its_name_with_a_reference_still_releases() {
+    runs_in_150_mb(
+        r#"model M:
+    last: Tensor = ones([4])
+
+    fn run(self) -> float:
+        let total = 0.0
+        for i in range(200):
+            let a = ones([1000000]) * 2.0
+            for w in [a]:
+                self.last = w
+            total += sum(self.last).item()
+        return total
+
+fn ignore(t):
+    let n = 1
+
+fn pick() -> Tensor:
+    for i in range(1):
+        let a = ones([1000000]) * 2.0
+        for w in [a]:
+            return w
+    return ones([4])
+
+fn f() -> float:
+    let best = ones([1000000])
+    let total = 0.0
+    for i in range(200):
+        let a = ones([1000000]) * 2.0
+        for w in [a]:
+            ignore(w)
+            best = w
+        let t = pick()
+        total += sum(t).item()
+    return total + sum(best).item()
+
+f()
+M().run()
+print("done")
+"#,
+    );
+}
+
+/// The list still takes its reference where the callee may keep its argument,
+/// also where a function declared inside another has the name of a top-level
+/// function or builtin that keeps nothing.
+#[test]
+fn a_loop_name_handed_to_a_function_that_keeps_it_outlives_its_source() {
+    let out = lines_of(
+        r#"model Box:
+    held: Tensor = ones([4])
+
+    fn put(self, t):
+        self.held = t
+
+fn same(t) -> Tensor:
+    return t
+
+fn wrapped(t) -> List<Tensor>:
+    return [t]
+
+fn append_to(t, kept: List<Tensor>):
+    kept.append(t)
+
+fn peek(t) -> List<Tensor>:
+    let empty: List<Tensor> = []
+    return empty
+
+fn nested() -> int:
+    fn peek(t) -> List<Tensor>:
+        return [t]
+    fn sum(t) -> List<Tensor>:
+        return [t]
+    let x: List<Tensor> = []
+    let y: List<Tensor> = []
+    for i in range(1):
+        let a = ones([4]) * 2.0
+        let b = ones([4]) * 3.0
+        for w in [a]:
+            x = peek(w)
+        for w in [b]:
+            y = sum(w)
+    let z = ones([4]) * 7.0
+    print(x[0])
+    print(y[0])
+    return 0
+
+fn kept_by_callees() -> int:
+    let box = Box()
+    let r = ones([4])
+    let l = [ones([4])]
+    let kept: List<Tensor> = []
+    for i in range(1):
+        let a = ones([4]) * 2.0
+        let b = ones([4]) * 3.0
+        let c = ones([4]) * 2.0
+        let d = ones([4]) * 3.0
+        for w in [a]:
+            box.put(w)
+        for w in [b]:
+            r = same(w)
+        for w in [c]:
+            l = wrapped(w)
+        for w in [d]:
+            append_to(w, kept)
+    let z = ones([4]) * 7.0
+    let z2 = ones([4]) * 8.0
+    print(box.held)
+    print(r)
+    print(l[0])
+    print(kept[0])
+    return 0
+
+nested()
+kept_by_callees()
+"#,
+    );
+    let threes = "tensor([3.0, 3.0, 3.0, 3.0])";
+    assert_eq!(out, [TWOS, threes, TWOS, threes, TWOS, threes]);
+}
