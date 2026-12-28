@@ -63,6 +63,7 @@ pub mod error;
 pub mod escape;
 mod new_tensors;
 mod stored_refs;
+mod lent_results;
 mod tuple_ownership;
 pub mod ew_chain_fusion;
 pub mod ew_chain_ptx;

@@ -404,7 +404,7 @@ impl StoredRefs {
 }
 
 /// Every name `pattern` binds.
-fn pattern_names(pattern: &Pattern, names: &mut HashSet<Symbol>) {
+pub(crate) fn pattern_names(pattern: &Pattern, names: &mut HashSet<Symbol>) {
     match &pattern.kind {
         PatternKind::Ident(name) | PatternKind::Rest(Some(name)) => {
             names.insert(*name);

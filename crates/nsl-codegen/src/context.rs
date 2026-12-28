@@ -277,6 +277,9 @@ pub struct FuncState {
     pub(crate) owning_names: HashMap<Symbol, bool>,
     /// The function is declared `-> Tensor`.
     pub(crate) returns_tensor: bool,
+    /// And what it can then hand back without holding, see
+    /// [`crate::lent_results`].
+    pub(crate) return_sources: Option<std::rc::Rc<crate::lent_results::ReturnSources>>,
     /// The references this function holds to tuples.
     pub(crate) tuples: crate::tuple_ownership::TupleState,
     /// Names a pattern bound (destructuring, `for`, `while let`, `match`).
@@ -377,6 +380,7 @@ impl FuncState {
             borrowed_ifs: HashSet::new(),
             owning_names: HashMap::new(),
             returns_tensor: false,
+            return_sources: None,
             tuples: Default::default(),
             pattern_bound_symbols: HashSet::new(),
             dataloader_symbols: HashSet::new(),

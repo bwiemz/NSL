@@ -861,6 +861,7 @@ impl Compiler<'_> {
                             crate::tuple_ownership::declares_tuple(fn_def.return_type.as_ref());
                         state.returns_tensor =
                             self.declares_tensor(fn_def.return_type.as_ref());
+                        self.note_return_sources(&mut builder, &mut state, &fn_def.params, &rewritten_stmts);
                         self.open_owned_slots(&mut builder, &mut state, &rewritten_stmts);
                         for stmt in &rewritten_stmts {
                             if let Err(e) = self.compile_stmt(&mut builder, &mut state, stmt) {
@@ -1024,6 +1025,7 @@ impl Compiler<'_> {
                             crate::tuple_ownership::declares_tuple(fn_def.return_type.as_ref());
                         state.returns_tensor =
                             self.declares_tensor(fn_def.return_type.as_ref());
+                        self.note_return_sources(&mut builder, &mut state, &fn_def.params, &fn_def.body.stmts);
                         self.open_owned_slots(&mut builder, &mut state, &fn_def.body.stmts);
                         for stmt in &fn_def.body.stmts {
                             if let Err(e) = self.compile_stmt(&mut builder, &mut state, stmt) {

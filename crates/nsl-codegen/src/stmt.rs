@@ -539,16 +539,14 @@ impl Compiler<'_> {
                             }
                         }
                     }
-                    // A parameter with no declared type is lent like any
-                    // other, and under `-> Tensor` the caller takes what comes
-                    // back for its own.
+                    // Under `-> Tensor` the caller takes what comes back for
+                    // its own, whatever the checker knows of it here.
                     if state.returns_tensor
                         && val_is_ptr
                         && ret_ty.is_indeterminate()
                         && !state.flags.in_dtype_method
-                        && self.stored_refs.returns_param(e.id)
                     {
-                        self.compile_call_by_name(builder, "nsl_tensor_retain", &[val])?;
+                        self.retain_lent_return(builder, state, e, val)?;
                     }
                     // The caller gets a reference with the tuple, also where
                     // the value returned is not tuple-typed.

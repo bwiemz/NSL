@@ -685,6 +685,7 @@ const NOT_A_PASS: &[(&str, &str)] = &[
     ("iteration", "what a `for` loop steps over — statement lowering"),
     ("kernel", "kernel skeleton/IR/lowering machinery"),
     ("layerwise", "CSLA layerwise accumulation scheduling"),
+    ("lent_results", "which values of unknown type a function or call only lends; codegen bookkeeping"),
     (
         "lce_grad_in_forward",
         "perf round 2: the fused LM heads whose gradient the forward computes — a plan over \
