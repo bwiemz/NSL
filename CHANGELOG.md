@@ -2277,6 +2277,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - Each function value now records which parameters its result holds, and a call through it takes a reference under the rule a direct call follows: for a temporary, and for a named value only where the result may outlast the name. A loop that calls through a value keeps no more memory than one that calls directly.
   - A call of a struct's function field (`h.step(x)`) is no longer analysed as a call of a model method that happens to have the same name.
   - `x.to(f64) |> f` through a function value no longer leaks the converted tensor on every call.
+<!-- topk with NaN (2026-12-28). -->
+- **Fixed: `topk` returned the wrong elements for a tensor with NaN.** `topk([1, NaN, 2, 4], 2)` gave `[1.0, NaN]`, and some such inputs aborted the program inside the sort. NaN now ranks above every number, as in PyTorch; equal values still come lowest index first, and -0.0 equals 0.0.
+- **Fixed: the function `argmax(x)` aborted on an integer (i32 or u16) operand in the runtime.**
 
 - **A temporary a lambda hands back outlives the `if` arm or lambda body that made it.** `a if c else g(a * 2.0)` with `let g = |v| v` released the arm's temporary as the arm ended, and `let h = |v| g(v * 1.0)` released it before returning it (`invalid tensor handle`). A reference is now taken there too.
 
@@ -4243,6 +4246,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+<!-- CPU topk, max/min/argmax, last-axis sum/mean and cumsum kernels (2026-12-28). -->
+- **CPU `topk`, `max`, `min`, `argmax`, `argmin`, `reduce_max`, `sum`/`mean` over the last axis and `cumsum` are faster.** Results are the same bit for bit, gradients included: float sums add in the same order and round as before. The only changes in results are the `topk` and `argmax` fixes under Fixed.
+  - `topk(50)` of 50257 f32 values: 1.8 ms to 22 µs on `randn` data, 110 µs to 11 µs on sorted data.
+  - 1024 x 1024 f32, ms per call on one thread: `max` 0.85-0.95 to 0.2, `argmax` 0.8-0.96 to 0.2-0.3, `sum(1)` and `mean(1)` 0.65 to 0.27, `cumsum(1)` 3.6 to 1.0, `cumsum(0)` 25 to 0.8.
+  - `max`, `min`, `argmax`, `cumsum` and a `topk` of several rows now use the CPU threads.
 <!-- Toolchain bump for smallvec 2.0 (2026-12-28). -->
 - **Building NSL from source now needs Rust 1.101.0** (was 1.95.0); `rustup` installs it from `rust-toolchain.toml`. `nsl-runtime` moves to `smallvec` 2.0, which needs 1.100 or later.
 
