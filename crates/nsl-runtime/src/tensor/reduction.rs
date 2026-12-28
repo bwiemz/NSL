@@ -6,9 +6,10 @@ use std::sync::atomic::Ordering;
 use crate::autodiff;
 use crate::memory::checked_alloc;
 use crate::par::{self, Shared};
-use crate::vmath::{vectorised, Vectorised};
+use crate::vmath::{vectorised, vectorised_to_avx2, Vectorised};
 
 use super::creation::create_scalar_tensor_dtype;
+use super::extreme::{self, Element, Nan};
 use super::halfprec;
 use super::{
     nsl_tensor_contiguous, nsl_tensor_free, with_row_major, NslTensor, DTYPE_BF16, DTYPE_FP16,
@@ -82,6 +83,54 @@ fn for_each_block<S>(
     });
 }
 
+/// Elements of each lane that are read before any of them is added.
+const TURN: usize = 8;
+
+/// Add each of `rows`, lanes of one length, onto its sum, from the first
+/// element to the last. The elements are turned first, so that one addition
+/// takes a neighbour from every lane: read lane by lane, each needs a load of
+/// its own.
+struct WholeLanes<'a, T> {
+    rows: [&'a [T]; ROW_BLOCK],
+    sums: &'a mut [f64; ROW_BLOCK],
+}
+
+impl<T: Copy + Into<f64>> Vectorised for WholeLanes<'_, T> {
+    #[inline(always)]
+    fn run(self) {
+        // Plain loops: `array::map` may not be inlined, and then it runs
+        // without the instructions this loop is compiled for.
+        let (rows, sums) = (self.rows, self.sums);
+        let n = rows[0].len();
+        let turns = n / TURN;
+        // Each lane as its turns, `turns` of them, so the loop checks no
+        // bounds.
+        let mut lanes = [rows[0].as_chunks::<TURN>().0; ROW_BLOCK];
+        for (lane, row) in lanes.iter_mut().zip(&rows) {
+            *lane = &row.as_chunks::<TURN>().0[..turns];
+        }
+        for turn in 0..turns {
+            let mut turned = [[rows[0][0]; ROW_BLOCK]; TURN];
+            for (j, lane) in lanes.iter().enumerate() {
+                let next = &lane[turn];
+                for (i, across) in turned.iter_mut().enumerate() {
+                    across[j] = next[i];
+                }
+            }
+            for across in &turned {
+                for (sum, &v) in sums.iter_mut().zip(across) {
+                    *sum += v.into();
+                }
+            }
+        }
+        for i in turns * TURN..n {
+            for (sum, row) in sums.iter_mut().zip(&rows) {
+                *sum += row[i].into();
+            }
+        }
+    }
+}
+
 /// Sum the middle axis of `x`. Every cell is added up in `f64`, from the first
 /// element of the axis to the last, and handed to `put` with its index.
 ///
@@ -99,8 +148,17 @@ fn sum_lanes<T: Copy + Sync + Into<f64>>(
     for_each_block(outer, n, inner, || [0.0f64; LANE_BLOCK], |block, acc| {
         let acc = &mut acc[..block.cols];
         acc.fill(0.0);
-        for k in 0..n {
-            block.at_k(x, k, |j, v| acc[j] += v.into());
+        match <&mut [f64; ROW_BLOCK]>::try_from(&mut *acc) {
+            // Whole lanes, each in one run (`inner == 1`).
+            Ok(sums) if block.k_step == 1 => {
+                let rows = std::array::from_fn(|j| &x[block.base + j * block.lane_step..][..n]);
+                vectorised_to_avx2(WholeLanes { rows, sums });
+            }
+            _ => {
+                for k in 0..n {
+                    block.at_k(x, k, |j, v| acc[j] += v.into());
+                }
+            }
         }
         for (j, &total) in acc.iter().enumerate() {
             let mut total = total;
@@ -115,6 +173,26 @@ fn sum_lanes<T: Copy + Sync + Into<f64>>(
             put(block.first + j, total);
         }
     });
+}
+
+/// `max_lanes` with a floor of -inf for f32 and f64, vectorised.
+fn max_of_floats<T: Element>(
+    x: &[T],
+    (outer, n, inner): (usize, usize, usize),
+    out: &mut [T],
+    argmax: Option<&mut Vec<usize>>,
+) {
+    let walk = (outer, n, inner);
+    let Some(argmax) = argmax else {
+        return extreme::values(x, walk, false, Nan::SkippedFromFloor, out);
+    };
+    *argmax = extreme::positions(x, walk, false, Nan::SkippedFromFloor);
+    for (cell, (value, &k)) in out.iter_mut().zip(argmax.iter()).enumerate() {
+        let (o, i) = (cell / inner, cell % inner);
+        // A lane with nothing above the floor reports 0, and has the floor.
+        let held = (n > 0).then(|| x[(o * n + k) * inner + i]);
+        *value = held.filter(|&v| v > T::NEG_INFINITY).unwrap_or(T::NEG_INFINITY);
+    }
 }
 
 /// Maximum of the middle axis of `x` into `out`, and where it was into
@@ -181,6 +259,18 @@ fn reduced_shape(shape: &[i64], d: usize, keepdim: bool) -> Vec<i64> {
         out.remove(d);
     }
     out
+}
+
+/// `elements`, to write.
+///
+/// # Safety
+/// As for `elements`, and nothing else reads or writes the tensor meanwhile.
+unsafe fn elements_mut<'a, T>(data: *mut T, tensor: &NslTensor) -> &'a mut [T] {
+    match tensor.len as usize {
+        0 => &mut [],
+        // SAFETY: the caller's contract.
+        len => unsafe { std::slice::from_raw_parts_mut(data, len) },
+    }
 }
 
 /// The elements of a row-major host tensor.
@@ -680,12 +770,15 @@ pub extern "C" fn nsl_tensor_reduce_max(tensor_ptr: i64, dim: i64, keepdim: i64)
     assert_eq!((tensor.len as usize, out_total), (lanes.0 * lanes.1 * lanes.2, lanes.0 * lanes.2));
 
     // Only the backward pass reads the positions.
-    let mut argmax = if autodiff::is_recording() { vec![0usize; out_total] } else { Vec::new() };
+    let recording = autodiff::is_recording();
+    let mut argmax = if recording { vec![0usize; out_total] } else { Vec::new() };
     let found = (!argmax.is_empty()).then_some(Shared(argmax.as_mut_ptr()));
     if tensor.dtype == 1 {
-        // SAFETY: an f32 tensor's data.
-        let x = unsafe { elements(tensor.data_f32(), tensor) };
-        max_lanes(x, lanes, f32::NEG_INFINITY, Shared(result.data_f32()), found);
+        // SAFETY: an f32 tensor's data, and the result's.
+        let (x, out) = unsafe {
+            (elements(tensor.data_f32(), tensor), elements_mut(result.data_f32(), result))
+        };
+        max_of_floats(x, lanes, out, recording.then_some(&mut argmax));
     } else if tensor.dtype == DTYPE_FP16 {
         // SAFETY: an f16 tensor's data, and the result's.
         let x = unsafe { elements(tensor.data as *const half::f16, tensor) };
@@ -697,9 +790,12 @@ pub extern "C" fn nsl_tensor_reduce_max(tensor_ptr: i64, dim: i64, keepdim: i64)
         let out = Shared(result.data as *mut half::bf16);
         max_lanes(x, lanes, half::bf16::NEG_INFINITY, out, found);
     } else if out_total > 0 {
-        // SAFETY: an f64 tensor's data (`data_f64` refuses any other dtype).
-        let x = unsafe { elements(tensor.data_f64(), tensor) };
-        max_lanes(x, lanes, f64::NEG_INFINITY, Shared(result.data_f64()), found);
+        // SAFETY: an f64 tensor's data (`data_f64` refuses any other dtype),
+        // and the result's.
+        let (x, out) = unsafe {
+            (elements(tensor.data_f64(), tensor), elements_mut(result.data_f64(), result))
+        };
+        max_of_floats(x, lanes, out, recording.then_some(&mut argmax));
     }
 
     nsl_tensor_free(t_c);
@@ -1492,6 +1588,11 @@ mod lane_tests {
             // Large enough for several threads.
             &[3, 200_000],
             &[2000, 700],
+            // Whole lanes a block at a time, turned, with and without a rest.
+            &[16, 8],
+            &[9, 16],
+            &[25, 43],
+            &[8, 7],
             // Nothing to reduce, or nothing to write.
             &[0, 3],
             &[3, 0],
