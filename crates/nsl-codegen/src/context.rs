@@ -357,6 +357,9 @@ pub struct FuncState {
     pub self_resolution: SelfResolution,
     /// Strings, lists, dicts, structs and closures that names here own.
     pub(crate) owned: crate::owned_locals::OwnedSlots,
+    /// The references the statements being compiled have taken to what they
+    /// read, see [`crate::holds`].
+    pub(crate) holds: crate::holds::Holds,
 }
 
 impl Default for FuncState {
@@ -399,6 +402,7 @@ impl FuncState {
             dict_loop_predeclared: HashSet::new(),
             self_resolution: SelfResolution::StructPointer,
             owned: Default::default(),
+            holds: Default::default(),
         }
     }
 

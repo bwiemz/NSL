@@ -675,6 +675,7 @@ const NOT_A_PASS: &[(&str, &str)] = &[
          for the arena's shape propagation — an AST fact-scan over model \
          defs, not a stage that rewrites anything itself",
     ),
+    ("holds", "references a statement takes to what it reads - expression and statement lowering"),
     ("inspect", "dev-tools inspection"),
     (
         "ir_capture",

@@ -251,9 +251,11 @@ impl Compiler<'_> {
         state: &mut FuncState,
         stmt: &Stmt,
     ) -> Result<(), CodegenError> {
+        let holds = self.begin_statement_holds(state, stmt);
         self.compile_stmt_dispatch(builder, state, stmt)
             .and_then(|()| self.store_owned(builder, state, stmt))
             .and_then(|()| self.store_tuple(builder, state, stmt))
+            .and_then(|()| self.end_statement_holds(builder, state, holds))
             .map_err(|e| e.with_span_if_unset(stmt.span))
     }
 
@@ -646,6 +648,7 @@ impl Compiler<'_> {
                         let to = ret.value_type;
                         val = self.coerce(builder, val, to);
                     }
+                    self.emit_hold_releases(builder, state, 0)?;
                     builder.ins().return_(&[val]);
                 } else {
                     self.free_enclosing_loop_temporaries(builder, state);
@@ -661,6 +664,7 @@ impl Compiler<'_> {
                     if state.flags.is_no_grad {
                         self.compile_call_by_name(builder, "nsl_tape_resume", &[])?;
                     }
+                    self.emit_hold_releases(builder, state, 0)?;
                     builder.ins().return_(&[]);
                 }
             }
@@ -707,6 +711,8 @@ impl Compiler<'_> {
                     .ok_or_else(|| CodegenError::new("break outside loop"))?;
                 // Free tensor temporaries from current loop iteration before jumping out
                 self.emit_loop_scope_cleanup(builder, state);
+                let body_holds = state.holds.loop_mark();
+                self.emit_hold_releases(builder, state, body_holds)?;
                 builder.ins().jump(exit, &[]);
             }
 
@@ -718,6 +724,8 @@ impl Compiler<'_> {
                     .ok_or_else(|| CodegenError::new("continue outside loop"))?;
                 // Free tensor temporaries from current loop iteration before restarting
                 self.emit_loop_scope_cleanup(builder, state);
+                let body_holds = state.holds.loop_mark();
+                self.emit_hold_releases(builder, state, body_holds)?;
                 builder.ins().jump(cont, &[]);
             }
 
