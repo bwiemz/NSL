@@ -112,6 +112,7 @@ impl Compiler<'_> {
             || matches!(self.get_ownership(state, val), Ownership::Owned)
             || self.expr_call_returns_owning_ref(expr)
             || state.cleanup.tensor_temporaries.contains(&val)
+            || state.cleanup.match_aliases.contains(&val)
         {
             self.hand_to_container(builder, state, expr, val);
         }

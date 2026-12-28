@@ -18,7 +18,8 @@ use std::collections::{HashMap, HashSet};
 use cranelift_codegen::ir::types as cl_types;
 use cranelift_codegen::ir::InstBuilder;
 use cranelift_frontend::{FunctionBuilder, Variable};
-use nsl_ast::expr::{Expr, ExprKind};
+use nsl_ast::expr::{Expr, ExprKind, FStringPart, MatchArm, SubscriptKind};
+use nsl_ast::operator::BinOp;
 use nsl_ast::pattern::{Pattern, PatternKind};
 use nsl_ast::stmt::{Block, Stmt, StmtKind};
 use nsl_ast::visitor::{walk_block, walk_expr, walk_stmt, Visitor};
@@ -188,7 +189,123 @@ impl Visitor for Scan<'_, '_> {
     }
 }
 
+/// Looks for a use of `name` that may leave its value somewhere: bound,
+/// returned, stored, captured or passed to a function. An operand, a receiver,
+/// an iterable and a value that is only printed are read and left behind.
+struct Keeps<'a, 'c> {
+    compiler: &'a Compiler<'c>,
+    locals: &'a HashMap<Symbol, (Variable, cranelift_codegen::ir::Type)>,
+    name: Symbol,
+    found: bool,
+    /// Inside a lambda or a nested function, which keeps whatever it names.
+    captured: bool,
+}
+
+impl Keeps<'_, '_> {
+    /// `expr`, where its value is only read.
+    fn read(&mut self, expr: &Expr) {
+        if self.captured || !matches!(unparen(expr).kind, ExprKind::Ident(_)) {
+            self.visit_expr(expr);
+        }
+    }
+
+    /// A builtin that returns a value of its own or none.
+    fn keeps_no_argument(&self, callee: &Expr) -> bool {
+        let ExprKind::Ident(function) = callee.kind else {
+            return false;
+        };
+        let name = self.compiler.resolve_sym(function);
+        (matches!(name, "print" | "str" | "len") || crate::expr::builtin_returns_owned_ref(name))
+            && !self.compiler.registry.functions.contains_key(name)
+            && !self.locals.contains_key(&function)
+    }
+
+    fn inside_capture(&mut self, walk: impl FnOnce(&mut Self)) {
+        let outer = std::mem::replace(&mut self.captured, true);
+        walk(self);
+        self.captured = outer;
+    }
+}
+
+impl Visitor for Keeps<'_, '_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::Assign { target, op, value } => {
+                if !matches!(target.kind, ExprKind::Ident(_)) {
+                    self.visit_expr(target);
+                }
+                if op.binary().is_some() {
+                    self.read(value);
+                } else {
+                    self.visit_expr(value);
+                }
+            }
+            StmtKind::Expr(expr) => self.read(expr),
+            StmtKind::For { iterable, body, .. } => {
+                self.read(iterable);
+                self.visit_block(body);
+            }
+            StmtKind::FnDef(_) => self.inside_capture(|scan| walk_stmt(scan, stmt)),
+            // Not walked by the visitor.
+            StmtKind::QuantBlock(_) | StmtKind::ServeBlock(_) | StmtKind::KernelDef(_) => {
+                self.found = true;
+            }
+            _ => walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Ident(name) => self.found |= *name == self.name,
+            // `and` and `or` may hand an operand back.
+            ExprKind::BinaryOp { left, op, right } if !matches!(op, BinOp::And | BinOp::Or) => {
+                self.read(left);
+                self.read(right);
+            }
+            ExprKind::UnaryOp { operand, .. } => self.read(operand),
+            ExprKind::MemberAccess { object, .. } => self.read(object),
+            ExprKind::Subscript { object, index } => {
+                self.read(object);
+                if let SubscriptKind::Index(index) = index.as_ref() {
+                    self.read(index);
+                }
+            }
+            ExprKind::Call { callee, args } if self.keeps_no_argument(callee) => {
+                for arg in args {
+                    self.read(&arg.value);
+                }
+            }
+            ExprKind::FString(parts) => {
+                for part in parts {
+                    if let FStringPart::Expr(value) = part {
+                        self.read(value);
+                    }
+                }
+            }
+            ExprKind::Lambda { .. } => self.inside_capture(|scan| walk_expr(scan, expr)),
+            _ => walk_expr(self, expr),
+        }
+    }
+}
+
 impl Compiler<'_> {
+    /// Whether a `match` arm may leave the value of `name`, the arm's own,
+    /// somewhere it is still used after the match.
+    pub(crate) fn arm_may_keep(&self, state: &FuncState, name: Symbol, arm: &MatchArm) -> bool {
+        let mut scan = Keeps {
+            compiler: self,
+            locals: &state.variables,
+            name,
+            found: false,
+            captured: false,
+        };
+        if let Some(guard) = &arm.guard {
+            scan.read(guard);
+        }
+        scan.visit_block(&arm.body);
+        scan.found
+    }
+
     /// The names of a function body that take a reference to what they borrow,
     /// and for each whether it then has one at every binding, so that a loop
     /// may release it.

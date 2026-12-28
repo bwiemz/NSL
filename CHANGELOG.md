@@ -2271,6 +2271,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Match arm names (2026-12-28). -->
+- **A name bound by a `match` arm can be stored, looped over and kept when the subject was computed.** With `match x * 2.0:` / `case v:`, a model or struct field store, a `for` or a comprehension over `v` took the match's own reference for theirs, so the tensor was freed under them (`invalid tensor handle`). Where `x` has no declared type, `a = v`, `let b = v` and `l.append(v)` kept a freed tensor too; there the computed tensor is now never freed, which costs its memory once per execution of such an arm.
+
 <!-- Parenthesised reads (2026-12-28). -->
 - **`let q = (p)` no longer frees what `p` lent.** A parameter, a model field or a list element read in parentheses was taken for the new name's own tensor and freed with it, so the next read of the original aborted with `invalid tensor handle`. The same happened to `q = (p)` where `p` has no declared type.
 

@@ -897,18 +897,40 @@ impl Compiler<'_> {
             // The arm's name is the arm's own: what it meant before comes
             // back afterwards.
             let mut shadowed = None;
+            let mut lent_before = None;
             if let PatternKind::Ident(name) = &arm.pattern.kind
                 && test.is_none()
             {
-                let ty = builder.func.dfg.value_type(subject_val);
+                // A subject made for this statement is freed after the arms.
+                // The name is not that temporary: what stores it or loops
+                // over it takes a reference of its own, as from any name.
+                let made_here = state.cleanup.tensor_temporaries.contains(&subject_val);
+                let value = if made_here {
+                    let alias = builder.ins().iadd_imm_s(subject_val, 0);
+                    state.cleanup.match_aliases.insert(alias);
+                    alias
+                } else {
+                    subject_val
+                };
+                let ty = builder.func.dfg.value_type(value);
                 let var = builder.declare_var(ty);
-                builder.def_var(var, subject_val);
+                builder.def_var(var, value);
                 shadowed = state.variables.insert(*name, (var, ty)).map(|before| {
                     (*name, before, state.variable_types.get(name).cloned())
                 });
                 // It holds no reference to the subject.
                 self.mark_borrowed_binding(state, *name, &subject_ty);
                 state.pattern_bound_symbols.insert(*name);
+                lent_before = Some((*name, state.non_owning_symbols.contains(name)));
+                // A value of unknown type gets no reference where it goes, so
+                // the names bound from this one are borrows too. Where the
+                // arm may keep a temporary one, it is never freed (a leak).
+                if subject_ty.is_indeterminate() {
+                    state.non_owning_symbols.insert(*name);
+                    if made_here && self.arm_may_keep(state, *name, arm) {
+                        self.compile_call_by_name(builder, "nsl_tensor_retain", &[value])?;
+                    }
+                }
             }
             if let (Some(guard), Some(next)) = (&arm.guard, next_block) {
                 // Freed where the guard ran: a later arm does not pass
@@ -932,6 +954,13 @@ impl Compiler<'_> {
                     Some(ty) => state.variable_types.insert(name, ty),
                     None => state.variable_types.remove(&name),
                 };
+            }
+            if let Some((name, lent)) = lent_before {
+                if lent {
+                    state.non_owning_symbols.insert(name);
+                } else {
+                    state.non_owning_symbols.remove(&name);
+                }
             }
             if let Some(block) = state.current_block
                 && !is_block_filled(builder, block)

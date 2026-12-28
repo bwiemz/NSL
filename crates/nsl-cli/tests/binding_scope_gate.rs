@@ -128,3 +128,180 @@ print("done")
 "#,
     );
 }
+
+/// `match ones([4]) * 2.0: case x:` bound `x` to the statement's own temporary,
+/// so a field store, a loop and a comprehension over `x` took the match's
+/// reference for theirs and the tensor was freed under them.
+#[test]
+fn an_arm_name_keeps_a_temporary_subject_alive_where_it_is_stored() {
+    let out = lines_of(
+        r#"struct S:
+    t: Tensor
+
+model M:
+    w: Tensor = ones([4])
+
+let m = M()
+let s = S(t = ones([4]))
+let listed: List<Tensor> = []
+let named: Dict<str, Tensor> = {}
+
+fn give() -> Tensor:
+    match ones([4]) * 2.0:
+        case v:
+            return v
+    return ones([4])
+
+match ones([4]) * 2.0:
+    case x:
+        m.w = x
+match ones([4]) * 2.0:
+    case x:
+        s.t = x
+match ones([4]) * 2.0:
+    case x:
+        match x:
+            case y:
+                listed = [y]
+match ones([4]) * 2.0:
+    case x:
+        named = {"k": x}
+let given = give()
+let later = ones([4]) * 7.0
+print(m.w)
+print(s.t)
+print(listed[0])
+print(named["k"])
+print(given)
+
+match ones([2, 2]) * 2.0:
+    case t:
+        for row in t:
+            print(row)
+        let z = ones([2, 2]) * 7.0
+        print(t)
+        let rows = [r * 1.0 for r in t]
+        let z2 = ones([2, 2]) * 8.0
+        print(t)
+        print(rows)
+"#,
+    );
+    let pair = "tensor([2.0, 2.0])";
+    let square = "tensor([[2.0, 2.0], [2.0, 2.0]])";
+    let rows = format!("[{pair}, {pair}]");
+    assert_eq!(out, [TWOS, TWOS, TWOS, TWOS, TWOS, pair, pair, square, square, rows.as_str()]);
+}
+
+/// Where the value's type is not known, nothing takes a reference where it goes,
+/// so the match must not free a temporary the arm may keep.
+#[test]
+fn an_arm_of_unknown_type_does_not_free_what_it_keeps() {
+    let out = lines_of(
+        r#"fn append(l: List<Tensor>, p):
+    l.append(p)
+
+fn show(t: Tensor):
+    print(t)
+
+fn assigned(x) -> int:
+    let a = x.clone()
+    match x * 2.0:
+        case v:
+            a = v
+    let later = ones([4]) * 7.0
+    show(a)
+    return 0
+
+fn renamed(x) -> int:
+    match x * 2.0:
+        case v:
+            match v:
+                case w:
+                    let b = w
+                    let c = b
+                    let later = ones([4]) * 7.0
+                    show(c)
+    return 0
+
+fn appended(x) -> int:
+    let l: List<Tensor> = []
+    match x * 2.0:
+        case v:
+            l.append(v)
+    match x * 3.0:
+        case v:
+            append(l, v)
+    let later = ones([4]) * 7.0
+    print(l)
+    return 0
+
+fn renamed_lent(x) -> int:
+    let s = x.clone()
+    match s:
+        case v:
+            let b = v
+            show(b)
+    let later = ones([4]) * 7.0
+    show(s)
+    return 0
+
+fn lent(p) -> int:
+    match p:
+        case v:
+            let b = v
+            show(b)
+    return 0
+
+let ones_ = ones([4])
+assigned(ones_)
+renamed(ones_)
+appended(ones_)
+renamed_lent(ones_)
+lent(ones_)
+lent(ones_)
+print(ones_)
+"#,
+    );
+    let threes = "tensor([3.0, 3.0, 3.0, 3.0])";
+    let both = format!("[{TWOS}, {threes}]");
+    assert_eq!(out, [TWOS, TWOS, both.as_str(), FOURS, FOURS, FOURS, FOURS, FOURS]);
+}
+
+/// Storing into a field, looping and reading leave nothing behind: 4 MB
+/// tensors over 200 turns of each.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_temporary_subject_is_still_freed_after_its_arms() {
+    runs_in_150_mb(
+        r#"model M:
+    w: Tensor = ones([1000000])
+
+let m = M()
+
+fn reads(x: Tensor) -> int:
+    let total = 0.0
+    match x * 2.0:
+        case v:
+            total += sum(v * 2.0).item()
+            total += v.sum().item()
+            for row in v:
+                total += 1.0
+                break
+            print(v.shape)
+    return 0
+
+let base = ones([1000000])
+for i in range(200):
+    match ones([1000000]) * 2.0:
+        case x:
+            m.w = x
+    match ones([2, 500000]) * 2.0:
+        case x:
+            let t = 0.0
+            for row in x:
+                t += sum(row).item()
+    reads(base)
+print("done")
+"#,
+    );
+}

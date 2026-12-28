@@ -83,6 +83,10 @@ pub struct TensorCleanupState {
     /// statement (a `match` subject, while its arms run): a statement's end
     /// does not free them.
     pub temp_floor: usize,
+    /// What a `match` arm's name is bound to when the subject is one of the
+    /// temporaries above: the same tensor under a value of its own, so that
+    /// nothing takes the name for this statement's to give away.
+    pub match_aliases: std::collections::HashSet<ir::Value>,
     /// Non-loop batch dict variables that must be freed on explicit return.
     pub active_batch_vars: Vec<Variable>,
     /// True when inside a DataLoader for-loop with runtime scope tracking.
@@ -130,6 +134,7 @@ impl TensorCleanupState {
             row_loader_vars: std::collections::HashSet::new(),
             temp_scope_stack: Vec::new(),
             temp_floor: 0,
+            match_aliases: std::collections::HashSet::new(),
             active_batch_vars: Vec::new(),
             in_scoped_loop: false,
             expr_ownership: HashMap::new(),
