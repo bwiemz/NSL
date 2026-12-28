@@ -599,8 +599,10 @@ pub extern "C" fn nsl_load_quantized_safetensors(path_ptr: i64, device: i64) -> 
             });
             let scales: Vec<f32> = sc_view
                 .data()
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
                 .collect();
             let zeros: Vec<u8> = if entry.has_zeros {
                 let zp_view = tensors.tensor(&zp_key).unwrap_or_else(|e| {
@@ -621,8 +623,10 @@ pub extern "C" fn nsl_load_quantized_safetensors(path_ptr: i64, device: i64) -> 
                 Some(
                     awq_view
                         .data()
-                        .chunks_exact(4)
-                        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|b| f32::from_le_bytes(*b))
                         .collect(),
                 )
             } else {

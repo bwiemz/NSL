@@ -1322,7 +1322,7 @@ fn check_types(
             let bf16x2 = KirType::Vec(Box::new(KirType::Bf16), 2);
             let frag = match ty(addr) {
                 Some(KirType::Ptr(elem, AddressSpace::Shared)) if *elem == bf16x2 => bf16x2,
-                _ => match dst.first().and_then(&ty) {
+                _ => match dst.first().and_then(ty) {
                     Some(t) if t == bf16x2 => bf16x2,
                     _ => f16x2(),
                 },

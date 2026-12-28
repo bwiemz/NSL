@@ -756,8 +756,10 @@ fn copy_nslm_into(data: &[u8], layout: &NslmLayout, tensors: &NslList, mapping: 
                     }
                 }
                 let cs_f32: Vec<f32> = q_cs
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
                     .collect();
                 crate::quantize::set_channel_scales(qt, &cs_f32);
             }
