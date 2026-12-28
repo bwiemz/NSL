@@ -822,6 +822,20 @@ pub fn maybe_record(mut op: TapeOp) {
     });
 }
 
+/// A train step takes the tape for itself, which drops whatever a `grad` block
+/// or another step was recording: its gradients came back zero. Called before
+/// the step's `nsl_tape_start`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_tape_assert_idle() {
+    if TAPE.with(|t| t.borrow().recording) {
+        crate::fatal::die(
+            crate::fatal::Fatal::Unsupported,
+            "nsl: a train block cannot run while a `grad` block or another train step is \
+             recording. Move the block, or the call that reaches it, out of them",
+        );
+    }
+}
+
 /// [`nsl_tape_start`] for a compiled `grad` block or train step. There is one
 /// tape, and starting it discards what is on it: a block that starts while
 /// another records (also under `@no_grad`) would leave the outer one with

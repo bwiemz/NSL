@@ -2271,15 +2271,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
-<!-- Audit of the field-store release (#955), 2026-12-28. -->
-- **A field store no longer frees a tensor something else still reads.** Since the field-store release, these printed wrong numbers or stopped with `invalid tensor handle`:
-  - a field read by a module that does not itself store it (a library model the program assigns, a `serve` endpoint's store);
-  - a tensor taken out of a list or dict literal, or passed on by a constructor, to a function value, a lambda, `zip` or `enumerate`;
-  - a model field initialized from another object's field.
-  - A field tensor lent to a container that takes no reference of its own is now kept (it leaks, as it did before).
-  - `self.w = self.w.contiguous()`, `.to()` with the field's own dtype and a function returning its argument no longer keep one replaced tensor per store.
-  - A local list of field tensors now releases them, so the field's replaced tensors are freed.
-  - Still kept until exit, once the field replaces it: a field tensor put into a dict or struct that is read, returned in a list (`return [self.w]`), or given in a list to a function that does more than read it.
 - `on_step(step, loss)` no longer frees the loss twice. This could abort with
   `invalid tensor handle`, or read freed memory without a message, when the
   callback reassigned or redeclared `loss`, or used it in or after an `if` or a
@@ -2345,6 +2336,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Freeing the value of a pipe never releases a tensor that nothing handed over. Without this the pipe fix below stopped programs with "invalid tensor handle":
   - `x |> w` with a model's tensor field, returned in a tuple or written in a comprehension given to `tensor_cat`.
   - A pipe to a function that passes on what a function value returned, when its result was rebound or collected by such a comprehension.
+
+<!-- Audit of the field-store release (#955), 2026-12-28. -->
+- **A field store no longer frees a tensor something else still reads.** Since the field-store release, these printed wrong numbers or stopped with `invalid tensor handle`:
+  - a field read by a module that does not itself store it (a library model the program assigns, a `serve` endpoint's store);
+  - a tensor taken out of a list or dict literal, or passed on by a constructor, to a function value, a lambda, `zip` or `enumerate`;
+  - a model field initialized from another object's field.
+  - A field tensor lent to a container that takes no reference of its own is now kept (it leaks, as it did before).
+  - `self.w = self.w.contiguous()`, `.to()` with the field's own dtype and a function returning its argument no longer keep one replaced tensor per store.
+  - A local list of field tensors now releases them, so the field's replaced tensors are freed.
+  - Still kept until exit, once the field replaces it: a field tensor put into a dict or struct that is read, returned in a list (`return [self.w]`), or given in a list to a function that does more than read it.
 
 <!-- Fields stored into repeatedly (2026-12-28). -->
 - **A model or struct field stored into over and over no longer grows memory.** A computed tensor stored in a field (`m.w = clamp(m.w, -1.0, 1.0)`, `m.w *= 0.999`, `self.h = tanh(self.h + x)`) was never freed when the next store replaced it, so a train step or callback that assigns a weight or a running average kept one tensor of that size per step. Only a tensor stored by name was released. The result of a function that may hand back a tensor something else holds, or of a function value, is still kept.
@@ -2414,6 +2415,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   `f32`, so most of what it lowers stops with a mixed-dtype error, down to
   `w * 2.0` (the stdlib norms, rotary positions, grouped-query attention,
   `bce_loss` and `fused_kl_ce` among it). Leave the flag off.
+
+- Training a model passed as a parameter with no type annotation (`def fit(model, data)`) is refused with a message that says to annotate it. It used to report `no struct layout found`.
+
+- Under the default tape AD, a `train` block that runs while a `grad` block or another train step is recording (in a function called from it) now stops with a message. It would replace their recording, so their gradients came back zero.
+
+- A `train` or `distill` block in a function of an imported module now compiles. Only the file passed to `nsl` had its optimizer imported, so it failed with `undefined function` naming the optimizer step.
+
+- `clamp` with `min=` / `max=` written out of order (`clamp(x, max=1.0, min=0.0)`) is now a compile error. Arguments bind by position, so the bounds were swapped.
+
+- A train block in a program with a `@pipeline` field is refused with a message. It used to panic the compiler; pipeline-parallel training is not implemented.
+
+- A `train` or `distill` block now compiles inside a function, a model method, `for`, `while`, `if` and `match`. It used to fail with a missing optimizer function or "no struct layout found" for a model passed as a parameter or bound by a loop. `nsl run --monitor` now finds such a block too.
+- `return`, `break` and `continue` that would jump out of a train block are compile errors. Set a variable inside the block and test it afterwards. A loop inside the step can still use `break` and `continue`.
+- A train step or callback that rebinds a name holding a borrowed tensor (such as `let pred = model.w` outside the block) now releases only its own reference.
+
+- A train step that binds `loss` when a `loss` already exists outside the train block no longer leaves that name pointing at a freed tensor. After training it holds the last step's loss; reading it used to abort with `invalid tensor handle`, and rebinding it could free an unrelated tensor.
+- The `step` and `loss` parameters of `on_step` / `on_epoch` callbacks no longer change how outer variables of the same names are released after the train block.
+
+- Reading `.T`, `.shape`, `.ndim` or `.data` of a parameter with no type annotation (including `.T` inside `@`), or a field of a model or struct passed to one, is now a compile error that asks for the annotation. It used to segfault, and `nsl run` only exited with code 1. Where the compiler cannot tell what a value is (for example a copy of such a parameter), reading a name from a tensor, model, struct or list now stops with a message.
+- A function without a return type that returns a value now reports that the return type is missing instead of a Cranelift verifier error. Model methods are not affected.
+- `d["key"]` on a value of unknown type that holds a dict now reads the key instead of treating the dict as a list and crashing.
+- `nsl run` now reports a program killed by a signal (`terminated by signal 11 (segmentation fault)`) and exits with 128 plus the signal number.
+
+- Reusing a name of another type as a `for` or `while let` variable and reading it afterwards is now a compile error. It printed a pointer, gave a wrong value, stopped with `invalid tensor handle` or failed with a verifier error. Reuse that is not read afterwards, or of the same type, works as before. Inside an enclosing loop such a reuse is refused at the loop itself.
+- Unpacking `let (a, b) = ...` in a block into an outer name of another type is now a compile error, as a plain `let` already was.
+
+- `neg` and `clamp` work on numbers (`neg(2.0)`, `clamp(x, 0.0, 1.0)`); they failed to compile. `neg(3)` stopped the program with `invalid tensor handle`.
+- `neg`, `clamp`, `exp`, `log`, `sqrt`, `sin`, `cos`, `abs`, `reduce_max` and `gather` given a string, list, bool (for `neg`/`clamp`) or other non-number is now a compile error naming the argument. It used to stop the program, or fail to compile with a verifier error.
 
 <!-- Gradients the autodiff tape lost (2026-12-25). -->
 - **Several programs whose gradients were silently wrong, or that read freed memory, under `grad` and `train`.**
