@@ -2271,6 +2271,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- A function that returns a name frees what else it owns (2026-12-28). -->
+- **A function that returns its accumulator no longer keeps what it built along the way.**
+  - `return s` counted as a use that might keep the string, so none of the values `s` had held were freed. A function that built a 2000-character string and returned it, called 20 times, peaked at 41 MB; it now peaks at 13 MB.
+  - The same holds for a returned list or dict: the return hands over what the name holds now and frees what every other name owns.
+
 <!-- `s += x` on a str frees the string it replaces (2026-12-28). -->
 - **Building a string with `s += x` no longer keeps every intermediate.**
   - Each `+=` made a new string and left the one before allocated until the program exited. A function or script that appended 40000 characters one at a time peaked at 813 MB; it now peaks at 13 MB, as `s = s + x` already did.

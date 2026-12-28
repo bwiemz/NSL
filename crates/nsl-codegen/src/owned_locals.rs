@@ -7,10 +7,13 @@
 //! (or an assignment to the name) runs again, and before the function returns.
 //!
 //! The rule is an allowlist. A name owns its values only when every use of it
-//! reads the value and cannot keep its address. Any other use (an alias, a
-//! return, an argument to a function, an element of a container, a capture)
-//! leaves the name alone, which leaks as before. A use this walk allows by
-//! mistake is a use after free, so a form it does not know is not allowed.
+//! reads the value and cannot keep its address. Any other use (an alias, an
+//! argument to a function, an element of a container, a capture) leaves the
+//! name alone, which leaks as before. A use this walk allows by mistake is a
+//! use after free, so a form it does not know is not allowed.
+//!
+//! `return name` moves a string, list or dict to the caller: that return frees
+//! what every other name owns, and the values `name` held before.
 //!
 //! A closure is reference counted, so the name only drops its own reference:
 //! one that another closure captured lives on in that closure.
@@ -57,6 +60,12 @@ pub(crate) enum Heap {
 }
 
 impl Heap {
+    /// Whether `return name` hands this to the caller, so that the name's
+    /// other values can still be freed.
+    fn can_move(self) -> bool {
+        matches!(self, Heap::Str | Heap::List | Heap::Dict)
+    }
+
     fn free_fn(self) -> &'static str {
         match self {
             Heap::Str => "nsl_string_free",
@@ -67,6 +76,13 @@ impl Heap {
             Heap::Closure => "nsl_closure_release",
         }
     }
+}
+
+/// Where a name's value is kept to be freed.
+#[derive(Debug, Clone, Copy)]
+struct Slot {
+    name: Symbol,
+    heap: Heap,
 }
 
 /// A `let` or assignment that writes a slot.
@@ -82,7 +98,7 @@ struct Store {
 #[derive(Debug, Default)]
 struct Plan {
     /// One per owning `let` site, in source order.
-    slots: Vec<Heap>,
+    slots: Vec<Slot>,
     /// By statement.
     stores: HashMap<NodeId, Store>,
     /// Names whose lists are freed with their tensors.
@@ -230,6 +246,8 @@ struct Scan<'a, 'f> {
     captured: HashSet<Symbol>,
     /// Lists a `for` walks.
     iterated: HashSet<Symbol>,
+    /// Names a `return` hands over as they are.
+    returned: HashSet<Symbol>,
     /// Every name bound in the body.
     bound: HashSet<Symbol>,
     /// Callees taken for what their name says: a builtin, or a struct.
@@ -252,6 +270,7 @@ impl<'a, 'f> Scan<'a, 'f> {
             escaped: HashSet::new(),
             captured: HashSet::new(),
             iterated: HashSet::new(),
+            returned: HashSet::new(),
             bound: HashSet::new(),
             named_callees: HashSet::new(),
             capturing: 0,
@@ -449,6 +468,13 @@ impl Visitor for Scan<'_, '_> {
                 self.walk_over(iterable);
                 self.visit_block(body);
             }
+            StmtKind::Return(Some(value))
+                if self.capturing == 0 && matches!(unparen(value).kind, ExprKind::Ident(_)) =>
+            {
+                if let ExprKind::Ident(sym) = unparen(value).kind {
+                    self.returned.insert(sym);
+                }
+            }
             StmtKind::WhileLet { pattern, .. } => {
                 self.bind(pattern);
                 walk_stmt(self, stmt);
@@ -605,6 +631,11 @@ fn plan(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts, release_tensors:
         if heap != Heap::Closure && (scan.lowered || scan.captured.contains(name)) {
             return None;
         }
+        // A returned struct or closure is left alone, as any other use of one
+        // that keeps it is.
+        if scan.returned.contains(name) && !heap.can_move() {
+            return None;
+        }
         // An assignment must write the one slot its name has, and must not
         // free a list that a `for` may still be walking.
         if assigned.contains(name)
@@ -626,7 +657,7 @@ fn plan(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts, release_tensors:
             if !fresh && !assigned.contains(&binding.name) {
                 continue;
             }
-            plan.slots.push(heap);
+            plan.slots.push(Slot { name: binding.name, heap });
             slot_of.insert(binding.name, plan.slots.len() - 1);
             plan.slots.len() - 1
         } else {
@@ -733,7 +764,7 @@ impl Compiler<'_> {
         let Some(&(var, cl_type)) = state.variables.get(&store.name) else {
             return Ok(());
         };
-        let heap = state.owned.plan.slots[store.slot];
+        let heap = state.owned.plan.slots[store.slot].heap;
         let slot = state.owned.vars[store.slot];
         let old = builder.use_var(slot);
         self.compile_call_by_name(builder, heap.free_fn(), &[old])?;
@@ -747,16 +778,25 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// Before a return: free what the slots hold.
+    /// Before a return: free what the slots hold, except what `returned` moves
+    /// to the caller.
     pub(crate) fn free_owned(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &FuncState,
+        returned: Option<&Expr>,
     ) -> Result<(), CodegenError> {
         self.release_tuple_slots(builder, state)?;
-        for (heap, var) in state.owned.plan.slots.iter().zip(&state.owned.vars) {
+        let moved = returned.and_then(|value| match unparen(value).kind {
+            ExprKind::Ident(name) => Some(name),
+            _ => None,
+        });
+        for (slot, var) in state.owned.plan.slots.iter().zip(&state.owned.vars) {
+            if moved == Some(slot.name) && slot.heap.can_move() {
+                continue;
+            }
             let value = builder.use_var(*var);
-            self.compile_call_by_name(builder, heap.free_fn(), &[value])?;
+            self.compile_call_by_name(builder, slot.heap.free_fn(), &[value])?;
         }
         Ok(())
     }

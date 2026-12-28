@@ -230,3 +230,145 @@ print("done")
 "##,
     );
 }
+
+#[test]
+fn a_returned_value_survives_the_frees_at_its_return() {
+    // from inside a loop, a match and after `if`, and two different names
+    prints_after_churn(
+        r##"fn in_for(n: int) -> str:
+    let s = "a" + str(n)
+    let other = "b" + str(n)
+    for i in range(n):
+        s += "x"
+        if i == 1:
+            return s
+    return other
+
+fn in_while(n: int) -> str:
+    let s = "w" + str(n)
+    let i = 0
+    while i < n:
+        s += "y"
+        i += 1
+        if i == 2:
+            return (s)
+    return s
+
+fn in_match(n: int) -> str:
+    let s = "m" + str(n)
+    let t = "t" + str(n)
+    match n:
+        case 1:
+            s += "one"
+            return s
+        case _:
+            t += "two"
+            return t
+
+fn copied(n: int) -> str:
+    let other = "o" + str(n)
+    let s = "q" + str(n)
+    s = other
+    return s
+
+fn shadowed(n: int) -> str:
+    let s = "outer" + str(n)
+    if n > 0:
+        let s = "inner" + str(n)
+        return s
+    return s
+
+let a = in_for(5)
+let b = in_for(1)
+let c = in_while(9)
+let d = in_match(1)
+let e = in_match(2)
+let f = copied(3)
+let g = shadowed(1)
+let h = shadowed(0)
+print(churn())
+print(a)
+print(b)
+print(c)
+print(d)
+print(e)
+print(f)
+print(g)
+print(h)
+"##,
+        r##"680
+a5xx
+b1
+w9yy
+m1one
+t2two
+o3
+inner1
+outer0"##,
+    );
+    // lists and dicts move too, and the other containers are freed around them
+    prints_after_churn(
+        r##"fn words(n: int) -> List<str>:
+    let parts = "a,b".split(",")
+    let out = [w + str(n) for w in parts]
+    let label = "l" + str(n)
+    out.append("end" + label)
+    return out
+
+fn evens(n: int) -> List<int>:
+    let xs = [n, n + 1]
+    let ys = [x * 2 for x in xs]
+    for y in ys:
+        if y > 0:
+            return ys
+    return ys
+
+fn table(n: int) -> Dict<str, int>:
+    let spare = {"b": 2}
+    let d = {"a": n}
+    d["c" + str(n)] = spare["b"]
+    return d
+
+fn closure(n: int) -> () -> int:
+    let k = [n, n]
+    let f = || n * 2
+    return f
+
+let a = words(7)
+let b = evens(8)
+let c = table(9)
+let d = closure(21)
+print(churn())
+print(a)
+print(b)
+print(c)
+print(d())
+"##,
+        r##"680
+["a7", "b7", "endl7"]
+[16, 18]
+{"a": 9, "c9": 2}
+42"##,
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_function_that_returns_its_accumulator_frees_what_it_built() {
+    // Kept until exit these would hold 400 MB.
+    runs_in_150_mb(
+        r##"fn build(n: int) -> str:
+    let s = ""
+    for i in range(n):
+        s += "x"
+    return s
+
+let total = 0
+for k in range(200):
+    let t = build(2000)
+    total += len(t)
+print(total)
+print("done")
+"##,
+    );
+}
