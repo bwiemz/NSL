@@ -175,6 +175,9 @@ pub struct FunctionRegistry {
     /// Functions whose every `return` is a lambda literal, so that the caller
     /// holds the only reference to what it gets.
     pub new_closure_fns: HashSet<String>,
+    /// Names that are also functions declared inside another or in a block:
+    /// what is known of a builtin or function by one of them may not hold.
+    pub nested_fns: HashSet<String>,
     /// The callee of every call made through a function value. Like a call
     /// to a compiled function, it returns an owning tensor reference.
     pub indirect_callees: HashSet<nsl_ast::NodeId>,
@@ -192,6 +195,7 @@ impl FunctionRegistry {
             pending_lambdas: Vec::new(),
             function_values: HashMap::new(),
             new_closure_fns: HashSet::new(),
+            nested_fns: HashSet::new(),
             indirect_callees: HashSet::new(),
             no_grad_defs: HashSet::new(),
             test_fns: Vec::new(),

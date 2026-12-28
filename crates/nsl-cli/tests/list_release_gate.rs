@@ -107,7 +107,8 @@ print(f())
 tensor([4.0, 4.0])
 tensor([4.0, 4.0])"#,
     );
-    // v2 comp var outer
+    // v2 comp var outer: the comprehension's `v` is its own, so the outer
+    // one still holds its fives, not the list's last element
     prints_after_churn(
         r#"fn f() -> float:
     let v = ones([2]) * 5.0
@@ -121,7 +122,7 @@ tensor([4.0, 4.0])"#,
 print(f())
 "#,
         r#"720
-tensor([3.0, 3.0])
+tensor([5.0, 5.0])
 0"#,
     );
 }

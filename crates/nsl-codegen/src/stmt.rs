@@ -14,6 +14,7 @@ use crate::compiler::Compiler;
 use crate::context::{FieldKind, FuncState};
 use crate::error::CodegenError;
 
+use crate::tuple_ownership::unparen;
 use crate::types::{is_block_filled, nsl_type_to_cl};
 use cranelift_codegen::ir::Value;
 
@@ -280,6 +281,9 @@ impl Compiler<'_> {
 
         match &stmt.kind {
             StmtKind::VarDecl { pattern, value, .. } => {
+                let mut declared_names = std::collections::HashSet::new();
+                self.collect_pattern_bound_symbols(pattern, &mut declared_names);
+                state.loop_only_names.retain(|name| !declared_names.contains(name));
                 match &pattern.kind {
                     PatternKind::Ident(sym) => {
                         let sym = *sym;
@@ -442,7 +446,8 @@ impl Compiler<'_> {
                         } else {
                             state.dataloader_symbols.remove(&sym);
                         }
-                        self.update_non_owning_binding(state, sym, value.as_ref());
+                        // `let q = (p)` borrows as `let q = p` does.
+                        self.update_non_owning_binding(state, sym, value.as_ref().map(unparen));
 
                         // Free intermediate tensor temporaries (keep init_val which is now owned by the variable)
                         self.free_tensor_temporaries(builder, state, Some(init_val));
