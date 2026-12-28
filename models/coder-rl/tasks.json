@@ -1,0 +1,402 @@
+[
+  {
+    "id": "t1_add_ints",
+    "tier": 1,
+    "category": "scalar",
+    "prompt": "# Implement add_ints(a, b) returning a + b.\nfn add_ints(a: int, b: int) -> int:",
+    "reference_solution": "fn add_ints(a: int, b: int) -> int:\n    return a + b\n",
+    "test_harness": "assert(add_ints(2, 3) == 5)\nassert(add_ints(-4, 10) == 6)\nassert(add_ints(0, 0) == 0)\n"
+  },
+  {
+    "id": "t1_max_of_two",
+    "tier": 1,
+    "category": "control_flow",
+    "prompt": "# Implement max2(a, b) returning the larger integer.\nfn max2(a: int, b: int) -> int:",
+    "reference_solution": "fn max2(a: int, b: int) -> int:\n    if a >= b:\n        return a\n    return b\n",
+    "test_harness": "assert(max2(7, 3) == 7)\nassert(max2(-2, 5) == 5)\nassert(max2(4, 4) == 4)\n"
+  },
+  {
+    "id": "t1_abs_int",
+    "tier": 1,
+    "category": "control_flow",
+    "prompt": "# Implement abs_i(x) returning the absolute value of x.\nfn abs_i(x: int) -> int:",
+    "reference_solution": "fn abs_i(x: int) -> int:\n    if x < 0:\n        return 0 - x\n    return x\n",
+    "test_harness": "assert(abs_i(-9) == 9)\nassert(abs_i(0) == 0)\nassert(abs_i(12) == 12)\n"
+  },
+  {
+    "id": "t1_clamp_float",
+    "tier": 1,
+    "category": "control_flow",
+    "prompt": "# Clamp scalar float x into [lo, hi].\nfn clamp_f(x: float, lo: float, hi: float) -> float:",
+    "reference_solution": "fn clamp_f(x: float, lo: float, hi: float) -> float:\n    if x < lo:\n        return lo\n    if x > hi:\n        return hi\n    return x\n",
+    "test_harness": "assert(abs(clamp_f(-2.0, 0.0, 1.0) - 0.0) < 0.0001)\nassert(abs(clamp_f(0.5, 0.0, 1.0) - 0.5) < 0.0001)\nassert(abs(clamp_f(3.0, 0.0, 1.0) - 1.0) < 0.0001)\n"
+  },
+  {
+    "id": "t1_factorial",
+    "tier": 1,
+    "category": "loops",
+    "prompt": "# Compute n! for n >= 0 iteratively.\nfn factorial(n: int) -> int:",
+    "reference_solution": "fn factorial(n: int) -> int:\n    let acc = 1\n    for i in range(n):\n        acc = acc * (i + 1)\n    return acc\n",
+    "test_harness": "assert(factorial(0) == 1)\nassert(factorial(1) == 1)\nassert(factorial(5) == 120)\nassert(factorial(6) == 720)\n"
+  },
+  {
+    "id": "t1_fibonacci",
+    "tier": 1,
+    "category": "loops",
+    "prompt": "# Return the n-th Fibonacci number (fib(0)=0, fib(1)=1).\nfn fib(n: int) -> int:",
+    "reference_solution": "fn fib(n: int) -> int:\n    let a = 0\n    let b = 1\n    for i in range(n):\n        let nxt = a + b\n        a = b\n        b = nxt\n    return a\n",
+    "test_harness": "assert(fib(0) == 0)\nassert(fib(1) == 1)\nassert(fib(7) == 13)\nassert(fib(10) == 55)\n"
+  },
+  {
+    "id": "t1_sum_to_n",
+    "tier": 1,
+    "category": "loops",
+    "prompt": "# Return the sum 1 + 2 + ... + n for n >= 0.\nfn sum_to_n(n: int) -> int:",
+    "reference_solution": "fn sum_to_n(n: int) -> int:\n    let total = 0\n    for i in range(n):\n        total = total + (i + 1)\n    return total\n",
+    "test_harness": "assert(sum_to_n(0) == 0)\nassert(sum_to_n(4) == 10)\nassert(sum_to_n(10) == 55)\n"
+  },
+  {
+    "id": "t1_gcd",
+    "tier": 1,
+    "category": "loops",
+    "prompt": "# Compute greatest common divisor of two positive integers using Euclid's algorithm.\nfn gcd(a: int, b: int) -> int:",
+    "reference_solution": "fn gcd(a: int, b: int) -> int:\n    let x = a\n    let y = b\n    while y != 0:\n        let r = x % y\n        x = y\n        y = r\n    return x\n",
+    "test_harness": "assert(gcd(48, 18) == 6)\nassert(gcd(17, 13) == 1)\nassert(gcd(100, 25) == 25)\n"
+  },
+  {
+    "id": "t1_is_power_of_two",
+    "tier": 1,
+    "category": "control_flow",
+    "prompt": "# Return true if positive integer n is a power of two, false otherwise.\nfn is_pow2(n: int) -> bool:",
+    "reference_solution": "fn is_pow2(n: int) -> bool:\n    if n <= 0:\n        return false\n    let v = n\n    while v > 1:\n        if v % 2 != 0:\n            return false\n        v = v // 2\n    return true\n",
+    "test_harness": "assert(is_pow2(1))\nassert(is_pow2(16))\nassert(not is_pow2(12))\nassert(not is_pow2(0))\n"
+  },
+  {
+    "id": "t1_lerp",
+    "tier": 1,
+    "category": "scalar",
+    "prompt": "# Linearly interpolate between a and b at fraction t.\nfn lerp(a: float, b: float, t: float) -> float:",
+    "reference_solution": "fn lerp(a: float, b: float, t: float) -> float:\n    return a + (b - a) * t\n",
+    "test_harness": "assert(abs(lerp(10.0, 20.0, 0.25) - 12.5) < 0.0001)\nassert(abs(lerp(-4.0, 4.0, 0.5) - 0.0) < 0.0001)\n"
+  },
+  {
+    "id": "t2_scale_and_shift",
+    "tier": 2,
+    "category": "tensor_ops",
+    "prompt": "# Return x * scale + shift.\nfn affine_scalar(x: Tensor, scale: float, shift: float) -> Tensor:",
+    "reference_solution": "fn affine_scalar(x: Tensor, scale: float, shift: float) -> Tensor:\n    return x * scale + shift\n",
+    "test_harness": "let y = affine_scalar(tensor([1.0, 2.0, 3.0]), 2.0, -1.0)\nassert_close(y, tensor([1.0, 3.0, 5.0]), 0.0001, 0.0001)\n"
+  },
+  {
+    "id": "t2_l2_norm_sq",
+    "tier": 2,
+    "category": "tensor_ops",
+    "prompt": "# Compute the squared L2 norm sum(x * x) as a float.\nfn l2_norm_sq(x: Tensor) -> float:",
+    "reference_solution": "fn l2_norm_sq(x: Tensor) -> float:\n    return sum(x * x).item()\n",
+    "test_harness": "let v = l2_norm_sq(tensor([3.0, 4.0]))\nassert(abs(v - 25.0) < 0.0001)\n"
+  },
+  {
+    "id": "t2_flatten_2d",
+    "tier": 2,
+    "category": "tensor_shape",
+    "prompt": "# Flatten a 2-D tensor [m, n] into 1-D [m * n].\nfn flatten_2d(x: Tensor) -> Tensor:",
+    "reference_solution": "fn flatten_2d(x: Tensor) -> Tensor:\n    let s = x.shape\n    return x.reshape([s[0] * s[1]])\n",
+    "test_harness": "let y = flatten_2d(tensor([[1.0, 2.0], [3.0, 4.0]]))\nassert(y.shape[0] == 4)\nassert_close(y, tensor([1.0, 2.0, 3.0, 4.0]), 0.0001, 0.0001)\n"
+  },
+  {
+    "id": "t2_transpose_2d",
+    "tier": 2,
+    "category": "tensor_shape",
+    "prompt": "# Return the contiguous transpose of a 2-D matrix.\nfn mat_t(x: Tensor) -> Tensor:",
+    "reference_solution": "fn mat_t(x: Tensor) -> Tensor:\n    return x.transpose(0, 1).contiguous()\n",
+    "test_harness": "let y = mat_t(tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]))\nassert(y.shape[0] == 3)\nassert(y.shape[1] == 2)\nassert_close(y, tensor([[1.0, 4.0], [2.0, 5.0], [3.0, 6.0]]), 0.0001, 0.0001)\n"
+  },
+  {
+    "id": "t2_cat_cols",
+    "tier": 2,
+    "category": "tensor_shape",
+    "prompt": "# Concatenate two 2-D tensors along columns (dim 1).\nfn cat_cols(a: Tensor, b: Tensor) -> Tensor:",
+    "reference_solution": "fn cat_cols(a: Tensor, b: Tensor) -> Tensor:\n    return tensor_cat([a, b], 1)\n",
+    "test_harness": "let y = cat_cols(tensor([[1.0], [2.0]]), tensor([[3.0, 4.0], [5.0, 6.0]]))\nassert(y.shape[0] == 2)\nassert(y.shape[1] == 3)\nassert_close(y, tensor([[1.0, 3.0, 4.0], [2.0, 5.0, 6.0]]), 0.0001, 0.0001)\n"
+  },
+  {
+    "id": "t2_center_rows",
+    "tier": 2,
+    "category": "reductions",
+    "prompt": "# Subtract the mean of each row of a 2-D tensor [m, n].\nfn center_rows(x: Tensor) -> Tensor:",
+    "reference_solution": "fn center_rows(x: Tensor) -> Tensor:\n    let mu = mean(x, 1, 1)\n    return x - mu\n",
+    "test_harness": "let y = center_rows(tensor([[2.0, 4.0], [10.0, 20.0]]))\nassert_close(y, tensor([[-1.0, 1.0], [-5.0, 5.0]]), 0.0001, 0.0001)\n"
+  },
+  {
+    "id": "t2_row_sums",
+    "tier": 2,
+    "category": "reductions",
+    "prompt": "# Return 1-D tensor of row sums for a 2-D matrix.\nfn row_sums(x: Tensor) -> Tensor:",
+    "reference_solution": "fn row_sums(x: Tensor) -> Tensor:\n    return sum(x, 1, 0)\n",
+    "test_harness": "let y = row_sums(tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]))\nassert_close(y, tensor([6.0, 15.0]), 0.0001, 0.0001)\n"
+  },
+  {
+    "id": "t2_slice_prefix",
+    "tier": 2,
+    "category": "tensor_shape",
+    "prompt": "# Return the first k elements of a 1-D tensor.\nfn take_prefix(x: Tensor, k: int) -> Tensor:",
+    "reference_solution": "fn take_prefix(x: Tensor, k: int) -> Tensor:\n    return x.slice(0, 0, k)\n",
+    "test_harness": "let y = take_prefix(tensor([10.0, 20.0, 30.0, 40.0]), 2)\nassert(y.shape[0] == 2)\nassert_close(y, tensor([10.0, 20.0]), 0.0001, 0.0001)\n"
+  },
+  {
+    "id": "t2_clamp_tensor",
+    "tier": 2,
+    "category": "tensor_ops",
+    "prompt": "# Clamp tensor values into [-1.0, 1.0].\nfn clip_unit(x: Tensor) -> Tensor:",
+    "reference_solution": "fn clip_unit(x: Tensor) -> Tensor:\n    return clamp(x, -1.0, 1.0)\n",
+    "test_harness": "let y = clip_unit(tensor([-3.0, -0.5, 0.25, 4.0]))\nassert_close(y, tensor([-1.0, -0.5, 0.25, 1.0]), 0.0001, 0.0001)\n"
+  },
+  {
+    "id": "t2_arange_scaled",
+    "tier": 2,
+    "category": "tensor_ops",
+    "prompt": "# Build a length-n 1-D tensor [0, step, 2*step, ..., (n-1)*step].\nfn make_grid(n: int, step: float) -> Tensor:",
+    "reference_solution": "fn make_grid(n: int, step: float) -> Tensor:\n    return arange(0.0, float(n)) * step\n",
+    "test_harness": "let y = make_grid(4, 0.5)\nassert_close(y, tensor([0.0, 0.5, 1.0, 1.5]), 0.0001, 0.0001)\n"
+  },
+  {
+    "id": "t3_dot_product",
+    "tier": 3,
+    "category": "linalg",
+    "prompt": "# Compute the dot product of two equal-length 1-D tensors.\nfn dot(a: Tensor, b: Tensor) -> float:",
+    "reference_solution": "fn dot(a: Tensor, b: Tensor) -> float:\n    return sum(a * b).item()\n",
+    "test_harness": "assert(abs(dot(tensor([1.0, 2.0, 3.0]), tensor([4.0, 5.0, 6.0])) - 32.0) < 0.0001)\n"
+  },
+  {
+    "id": "t3_mat_mul_add",
+    "tier": 3,
+    "category": "linalg",
+    "prompt": "# Compute x @ w + b for x:[m,k], w:[k,n], b:[n].\nfn linear_fn(x: Tensor, w: Tensor, b: Tensor) -> Tensor:",
+    "reference_solution": "fn linear_fn(x: Tensor, w: Tensor, b: Tensor) -> Tensor:\n    return x @ w + b\n",
+    "test_harness": "let x = tensor([[1.0, 2.0]])\nlet w = tensor([[3.0, 0.0], [0.0, 4.0]])\nlet b = tensor([1.0, -1.0])\nassert_close(linear_fn(x, w, b), tensor([[4.0, 7.0]]), 0.0001, 0.0001)\n"
+  },
+  {
+    "id": "t3_cosine_similarity",
+    "tier": 3,
+    "category": "linalg",
+    "prompt": "# Compute cosine similarity between two non-zero 1-D vectors.\nfn cosine_sim(a: Tensor, b: Tensor) -> float:",
+    "reference_solution": "fn cosine_sim(a: Tensor, b: Tensor) -> float:\n    let num = sum(a * b).item()\n    let da = sqrt(sum(a * a).item())\n    let db = sqrt(sum(b * b).item())\n    return num / (da * db)\n",
+    "test_harness": "assert(abs(cosine_sim(tensor([1.0, 0.0]), tensor([1.0, 0.0])) - 1.0) < 0.0001)\nassert(abs(cosine_sim(tensor([1.0, 0.0]), tensor([0.0, 1.0])) - 0.0) < 0.0001)\nassert(abs(cosine_sim(tensor([1.0, 1.0]), tensor([-1.0, -1.0])) + 1.0) < 0.0001)\n"
+  },
+  {
+    "id": "t3_relu_manual",
+    "tier": 3,
+    "category": "activations",
+    "prompt": "# Apply ReLU activation to tensor x.\nfn my_relu(x: Tensor) -> Tensor:",
+    "reference_solution": "fn my_relu(x: Tensor) -> Tensor:\n    return relu(x)\n",
+    "test_harness": "assert_close(my_relu(tensor([-2.0, 0.0, 3.5])), tensor([0.0, 0.0, 3.5]), 0.0001, 0.0001)\n"
+  },
+  {
+    "id": "t3_silu_gate",
+    "tier": 3,
+    "category": "activations",
+    "prompt": "# Compute SwiGLU gating silu(gate) * up.\nfn swiglu_act(gate: Tensor, up: Tensor) -> Tensor:",
+    "reference_solution": "fn swiglu_act(gate: Tensor, up: Tensor) -> Tensor:\n    return silu(gate) * up\n",
+    "test_harness": "let y = swiglu_act(tensor([0.0, 2.0]), tensor([5.0, 3.0]))\nassert_close(y, silu(tensor([0.0, 2.0])) * tensor([5.0, 3.0]), 0.0001, 0.0001)\nassert(abs(y.select(0, 0).item() - 0.0) < 0.0001)\n"
+  },
+  {
+    "id": "t3_softmax_probs",
+    "tier": 3,
+    "category": "activations",
+    "prompt": "# Compute row-wise softmax over dim 1 of a 2-D logits matrix.\nfn row_softmax(logits: Tensor) -> Tensor:",
+    "reference_solution": "fn row_softmax(logits: Tensor) -> Tensor:\n    return softmax(logits, 1)\n",
+    "test_harness": "let p = row_softmax(tensor([[0.0, 0.0], [1.0, 1.0]]))\nassert_close(p, tensor([[0.5, 0.5], [0.5, 0.5]]), 0.0001, 0.0001)\n"
+  },
+  {
+    "id": "t3_rmsnorm_fn",
+    "tier": 3,
+    "category": "norms",
+    "prompt": "# Implement functional RMSNorm over the last axis of x with weight w and eps=1e-5.\nfn functional_rmsnorm(x: Tensor, w: Tensor) -> Tensor:",
+    "reference_solution": "fn functional_rmsnorm(x: Tensor, w: Tensor) -> Tensor:\n    return rmsnorm(x, w, 0.00001)\n",
+    "test_harness": "let x = tensor([[3.0, 4.0]])\nlet w = ones([2])\nlet y = functional_rmsnorm(x, w)\nlet rms = sqrt((9.0 + 16.0) / 2.0 + 0.00001)\nassert_close(y, tensor([[3.0 / rms, 4.0 / rms]]), 0.001, 0.001)\n"
+  },
+  {
+    "id": "t3_l2_normalize_rows",
+    "tier": 3,
+    "category": "linalg",
+    "prompt": "# Normalize each row of a 2-D matrix to unit L2 norm (add 1e-8 for stability).\nfn normalize_rows(x: Tensor) -> Tensor:",
+    "reference_solution": "fn normalize_rows(x: Tensor) -> Tensor:\n    let norm = sqrt(sum(x * x, 1, 1) + 0.00000001)\n    return x / norm\n",
+    "test_harness": "let y = normalize_rows(tensor([[3.0, 4.0], [0.0, 5.0]]))\nassert_close(y, tensor([[0.6, 0.8], [0.0, 1.0]]), 0.001, 0.001)\n"
+  },
+  {
+    "id": "t3_gram_matrix",
+    "tier": 3,
+    "category": "linalg",
+    "prompt": "# Compute the Gram matrix x @ x^T for a 2-D matrix x.\nfn gram(x: Tensor) -> Tensor:",
+    "reference_solution": "fn gram(x: Tensor) -> Tensor:\n    return x @ x.transpose(0, 1)\n",
+    "test_harness": "let g = gram(tensor([[1.0, 2.0], [3.0, 4.0]]))\nassert_close(g, tensor([[5.0, 11.0], [11.0, 25.0]]), 0.0001, 0.0001)\n"
+  },
+  {
+    "id": "t3_temperature_scale",
+    "tier": 3,
+    "category": "activations",
+    "prompt": "# Divide logits by temperature and return softmax probabilities along dim -1.\nfn temp_probs(logits: Tensor, temp: float) -> Tensor:",
+    "reference_solution": "fn temp_probs(logits: Tensor, temp: float) -> Tensor:\n    return softmax(logits / temp, -1)\n",
+    "test_harness": "let p = temp_probs(tensor([2.0, 2.0]), 0.5)\nassert_close(p, tensor([0.5, 0.5]), 0.0001, 0.0001)\nlet p2 = temp_probs(tensor([10.0, 0.0]), 1.0)\nassert(p2.select(0, 0).item() > 0.999)\n"
+  },
+  {
+    "id": "t4_linear_model",
+    "tier": 4,
+    "category": "models",
+    "prompt": "# Define model BiasLinear(d_in, d_out) with weight w:[d_in, d_out] (ones) and bias b:[d_out] (zeros), forward(x) -> x @ w + b.\nmodel BiasLinear(d_in: int, d_out: int):",
+    "reference_solution": "model BiasLinear(d_in: int, d_out: int):\n    w: Tensor = ones([d_in, d_out])\n    b: Tensor = zeros([d_out])\n\n    fn forward(self, x: Tensor) -> Tensor:\n        return x @ self.w + self.b\n",
+    "test_harness": "let layer = BiasLinear(3, 2)\nlet out = layer.forward(ones([2, 3]))\nassert(out.shape[0] == 2)\nassert(out.shape[1] == 2)\nassert_close(out, full([2, 2], 3.0), 0.0001, 0.0001)\n"
+  },
+  {
+    "id": "t4_residual_mlp",
+    "tier": 4,
+    "category": "models",
+    "prompt": "# Define model ResidualMLP(d) applying x + relu(x @ w1) @ w2 with w1, w2 initialized to ones([d, d]) * 0.5.\nmodel ResidualMLP(d: int):",
+    "reference_solution": "model ResidualMLP(d: int):\n    w1: Tensor = full([d, d], 0.5)\n    w2: Tensor = full([d, d], 0.5)\n\n    fn forward(self, x: Tensor) -> Tensor:\n        return x + relu(x @ self.w1) @ self.w2\n",
+    "test_harness": "let m = ResidualMLP(2)\nlet out = m.forward(ones([1, 2]))\nassert_close(out, full([1, 2], 2.0), 0.0001, 0.0001)\n"
+  },
+  {
+    "id": "t4_scale_gate_model",
+    "tier": 4,
+    "category": "models",
+    "prompt": "# Define model ChannelGate(d) storing a learned vector g: ones([d]) and returning x * sigmoid(g).\nmodel ChannelGate(d: int):",
+    "reference_solution": "model ChannelGate(d: int):\n    g: Tensor = zeros([d])\n\n    fn forward(self, x: Tensor) -> Tensor:\n        return x * sigmoid(self.g)\n",
+    "test_harness": "let m = ChannelGate(4)\nlet out = m.forward(full([2, 4], 4.0))\nassert_close(out, full([2, 4], 2.0), 0.0001, 0.0001)\n"
+  },
+  {
+    "id": "t4_embedding_avg",
+    "tier": 4,
+    "category": "models",
+    "prompt": "# Define model MeanEmbed(v, d) with table: ones([v, d]) that looks up 1-D token ids and returns the mean vector [d].\nmodel MeanEmbed(v: int, d: int):",
+    "reference_solution": "model MeanEmbed(v: int, d: int):\n    table: Tensor = ones([v, d])\n\n    fn forward(self, ids: Tensor) -> Tensor:\n        let emb = embedding_lookup(self.table, ids)\n        return mean(emb, 0, 0)\n",
+    "test_harness": "let m = MeanEmbed(8, 4)\nlet out = m.forward(tensor([0.0, 2.0, 5.0]))\nassert(out.shape[0] == 4)\nassert_close(out, ones([4]), 0.0001, 0.0001)\n"
+  },
+  {
+    "id": "t4_rmsnorm_block",
+    "tier": 4,
+    "category": "models",
+    "prompt": "# Using nsl.nn.norms.RMSNorm, define model NormProj(d) applying RMSNorm(d) then linear projection w: ones([d, d]).\nfrom nsl.nn.norms import RMSNorm\nmodel NormProj(d: int):",
+    "reference_solution": "from nsl.nn.norms import RMSNorm\n\nmodel NormProj(d: int):\n    norm: RMSNorm = RMSNorm(d)\n    w: Tensor = ones([d, d])\n\n    fn forward(self, x: Tensor) -> Tensor:\n        return self.norm.forward(x) @ self.w\n",
+    "test_harness": "let m = NormProj(4)\nlet out = m.forward(full([2, 4], 3.0))\nassert(out.shape[0] == 2)\nassert(out.shape[1] == 4)\nassert_close(out, full([2, 4], 4.0), 0.01, 0.01)\n"
+  },
+  {
+    "id": "t4_lora_residual_zero",
+    "tier": 4,
+    "category": "models",
+    "prompt": "# Using nsl.peft.LoRALinear, define model AdaptedProj(d) returning x @ w + lora.forward(x) where w=ones([d,d]) and lora=LoRALinear(d, d, 2, 4.0).\nfrom nsl.peft import LoRALinear\nmodel AdaptedProj(d: int):",
+    "reference_solution": "from nsl.peft import LoRALinear\n\nmodel AdaptedProj(d: int):\n    w: Tensor = ones([d, d])\n    lora: LoRALinear = LoRALinear(d, d, 2, 4.0)\n\n    fn forward(self, x: Tensor) -> Tensor:\n        return x @ self.w + self.lora.forward(x)\n",
+    "test_harness": "let m = AdaptedProj(4)\nlet out = m.forward(ones([2, 4]))\nassert_close(out, full([2, 4], 4.0), 0.0001, 0.0001)\n"
+  },
+  {
+    "id": "t4_swiglu_stdlib",
+    "tier": 4,
+    "category": "models",
+    "prompt": "# Instantiate nsl.nn.decoder.SwiGLUFFN(8, 16, 0.0, 2) inside model TinyFFN and expose forward(x).\nfrom nsl.nn.decoder import SwiGLUFFN\nmodel TinyFFN:",
+    "reference_solution": "from nsl.nn.decoder import SwiGLUFFN\n\nmodel TinyFFN:\n    ffn: SwiGLUFFN = SwiGLUFFN(8, 16, 0.0, 2)\n\n    fn forward(self, x: Tensor) -> Tensor:\n        return self.ffn.forward(x, false)\n",
+    "test_harness": "manual_seed(1)\nlet m = TinyFFN()\nlet out = m.forward(ones([2, 4, 8]))\nassert(out.shape[0] == 2)\nassert(out.shape[1] == 4)\nassert(out.shape[2] == 8)\n"
+  },
+  {
+    "id": "t4_decoder_block_fwd",
+    "tier": 4,
+    "category": "models",
+    "prompt": "# Build model SingleBlock using nsl.nn.rope.RotaryEmbedding(8, 16, 10000.0) and nsl.nn.decoder.DecoderBlock(16, 2, 1, 8, 32, 0.0, 1).\nfrom nsl.nn.rope import RotaryEmbedding\nfrom nsl.nn.decoder import DecoderBlock\nmodel SingleBlock:",
+    "reference_solution": "from nsl.nn.rope import RotaryEmbedding\nfrom nsl.nn.decoder import DecoderBlock\n\nmodel SingleBlock:\n    rope: RotaryEmbedding = RotaryEmbedding(8, 16, 10000.0)\n    blk: DecoderBlock = DecoderBlock(16, 2, 1, 8, 32, 0.0, 1)\n\n    fn forward(self, x: Tensor) -> Tensor:\n        let seq = x.shape[1]\n        let c = self.rope.cos_table(seq)\n        let s = self.rope.sin_table(seq)\n        return self.blk.forward(x, c, s, false)\n",
+    "test_harness": "manual_seed(2)\nlet m = SingleBlock()\nlet out = m.forward(ones([1, 4, 16]))\nassert(out.shape[0] == 1)\nassert(out.shape[1] == 4)\nassert(out.shape[2] == 16)\n"
+  },
+  {
+    "id": "t4_two_layer_stack",
+    "tier": 4,
+    "category": "models",
+    "prompt": "# Define model StepLayer(d) returning x + 1.0, and model TwoSteps(d) holding [StepLayer; 2] and looping over them.\nmodel StepLayer(d: int):",
+    "reference_solution": "model StepLayer(d: int):\n    bias: Tensor = ones([d])\n\n    fn forward(self, x: Tensor) -> Tensor:\n        return x + self.bias\n\nmodel TwoSteps:\n    layers: [StepLayer; 2] = StepLayer(4)\n\n    fn forward(self, x: Tensor) -> Tensor:\n        let h = x\n        for layer in self.layers:\n            h = layer.forward(h)\n        return h\n",
+    "test_harness": "let m = TwoSteps()\nassert_close(m.forward(zeros([2, 4])), full([2, 4], 2.0), 0.0001, 0.0001)\n"
+  },
+  {
+    "id": "t4_tied_lm_logits",
+    "tier": 4,
+    "category": "models",
+    "prompt": "# Define model TiedHead(v, d) with embed: ones([v, d]) that maps 2-D token ids [b, s] to logits [b, s, v] via tied projection.\nmodel TiedHead(v: int, d: int):",
+    "reference_solution": "model TiedHead(v: int, d: int):\n    _d: int = d\n    embed: Tensor = ones([v, d])\n\n    fn forward(self, ids: Tensor) -> Tensor:\n        let sh = ids.shape\n        let h = embedding_lookup(self.embed, ids.reshape([sh[0] * sh[1]])).reshape([sh[0], sh[1], self._d])\n        return h @ self.embed.transpose(0, 1)\n",
+    "test_harness": "let m = TiedHead(6, 4)\nlet out = m.forward(tensor([[0.0, 1.0, 2.0]]))\nassert(out.shape[0] == 1)\nassert(out.shape[1] == 3)\nassert(out.shape[2] == 6)\nassert_close(out, full([1, 3, 6], 4.0), 0.0001, 0.0001)\n"
+  },
+  {
+    "id": "t5_mse_manual",
+    "tier": 5,
+    "category": "losses",
+    "prompt": "# Implement mean squared error between pred and target.\nfn my_mse(pred: Tensor, target: Tensor) -> Tensor:",
+    "reference_solution": "fn my_mse(pred: Tensor, target: Tensor) -> Tensor:\n    let diff = pred - target\n    return mean(diff * diff)\n",
+    "test_harness": "let l = my_mse(tensor([1.0, 3.0]), tensor([2.0, 1.0]))\nassert(abs(l.item() - 2.5) < 0.0001)\n"
+  },
+  {
+    "id": "t5_l1_loss",
+    "tier": 5,
+    "category": "losses",
+    "prompt": "# Implement mean absolute error (L1 loss) between pred and target.\nfn my_l1(pred: Tensor, target: Tensor) -> Tensor:",
+    "reference_solution": "fn my_l1(pred: Tensor, target: Tensor) -> Tensor:\n    return mean(abs(pred - target))\n",
+    "test_harness": "let l = my_l1(tensor([1.0, 5.0]), tensor([3.0, 1.0]))\nassert(abs(l.item() - 3.0) < 0.0001)\n"
+  },
+  {
+    "id": "t5_masked_ce",
+    "tier": 5,
+    "category": "losses",
+    "prompt": "# Using nsl.nn.losses.cross_entropy_per_token, compute the mean cross-entropy over non-ignored positions.\nfrom nsl.nn.losses import cross_entropy_per_token\nfn masked_mean_ce(logits: Tensor, targets: Tensor) -> Tensor:",
+    "reference_solution": "from nsl.nn.losses import cross_entropy_per_token\n\nfn masked_mean_ce(logits: Tensor, targets: Tensor) -> Tensor:\n    let pt = cross_entropy_per_token(logits, targets)\n    let mask = clamp(targets + 1.0, 0.0, 1.0)\n    return sum(pt) / clamp(sum(mask), 1.0, 1.0e38)\n",
+    "test_harness": "from nsl.nn.losses import cross_entropy\nlet logits = tensor([[2.0, 0.0], [0.0, 2.0], [1.0, 1.0]])\nlet targets = tensor([0.0, -100.0, 1.0])\nassert_close(masked_mean_ce(logits, targets), cross_entropy(logits, targets), 0.0001, 0.0001)\n"
+  },
+  {
+    "id": "t5_kl_schulman",
+    "tier": 5,
+    "category": "rl_losses",
+    "prompt": "# Compute Schulman's non-negative KL estimator mean(exp(ref_lp - cur_lp) - (ref_lp - cur_lp) - 1.0).\nfn schulman_kl(cur_lp: Tensor, ref_lp: Tensor) -> Tensor:",
+    "reference_solution": "fn schulman_kl(cur_lp: Tensor, ref_lp: Tensor) -> Tensor:\n    let d = ref_lp - cur_lp\n    return mean(exp(d) - d - 1.0)\n",
+    "test_harness": "let lp = tensor([-1.0, -2.0])\nassert(abs(schulman_kl(lp, lp).item() - 0.0) < 0.0001)\nassert(schulman_kl(tensor([-1.5, -2.0]), tensor([-1.0, -2.0])).item() > 0.0)\n"
+  },
+  {
+    "id": "t5_grpo_surrogate",
+    "tier": 5,
+    "category": "rl_losses",
+    "prompt": "# Compute clipped GRPO policy loss -mean(min(ratio*adv, clamp(ratio, 0.8, 1.2)*adv)) where ratio = exp(cur_lp - old_lp).\nfn grpo_pg_loss(cur_lp: Tensor, old_lp: Tensor, adv: Tensor) -> Tensor:",
+    "reference_solution": "fn grpo_pg_loss(cur_lp: Tensor, old_lp: Tensor, adv: Tensor) -> Tensor:\n    let ratio = exp(clamp(cur_lp - old_lp, -20.0, 20.0))\n    let c_ratio = clamp(ratio, 0.8, 1.2)\n    let s1 = ratio * adv\n    let s2 = c_ratio * adv\n    let m = 0.5 * (s1 + s2 - abs(s1 - s2))\n    return neg(mean(m))\n",
+    "test_harness": "let old = tensor([-1.0, -1.0])\nlet adv = tensor([1.0, -1.0])\nassert(abs(grpo_pg_loss(old, old, adv).item() - 0.0) < 0.0001)\nlet improved = tensor([-0.8, -1.2])\nassert(grpo_pg_loss(improved, old, adv).item() < 0.0)\n"
+  },
+  {
+    "id": "t5_token_log_probs_sum",
+    "tier": 5,
+    "category": "rl_losses",
+    "prompt": "# Using nsl.nn.losses.token_log_probs, return total sequence log-probability over valid positions.\nfrom nsl.nn.losses import token_log_probs\nfn seq_log_prob(logits: Tensor, targets: Tensor) -> float:",
+    "reference_solution": "from nsl.nn.losses import token_log_probs\n\nfn seq_log_prob(logits: Tensor, targets: Tensor) -> float:\n    return sum(token_log_probs(logits, targets)).item()\n",
+    "test_harness": "let logits = tensor([[0.0, 0.0], [0.0, 0.0], [10.0, 0.0]])\nlet targets = tensor([0.0, 1.0, -100.0])\nlet lp = seq_log_prob(logits, targets)\nassert(abs(lp - (-2.0 * log(2.0))) < 0.001)\n"
+  },
+  {
+    "id": "t5_wsd_lr_helper",
+    "tier": 5,
+    "category": "schedules",
+    "prompt": "# Using nsl.optim.schedulers.warmup_stable_decay, return LR at step for base=0.001, warmup=10, total=100, decay=20, min=0.0001.\nfrom nsl.optim.schedulers import warmup_stable_decay\nfn schedule_lr(step: float) -> float:",
+    "reference_solution": "from nsl.optim.schedulers import warmup_stable_decay\n\nfn schedule_lr(step: float) -> float:\n    return warmup_stable_decay(0.001, step, 10.0, 100.0, 20.0, 0.0001)\n",
+    "test_harness": "assert(abs(schedule_lr(5.0) - 0.0005) < 0.00001)\nassert(abs(schedule_lr(50.0) - 0.001) < 0.00001)\nassert(abs(schedule_lr(100.0) - 0.0001) < 0.00001)\n"
+  },
+  {
+    "id": "t5_grad_quadratic",
+    "tier": 5,
+    "category": "autograd",
+    "prompt": "# Compute d/dx of sum(x * x * 3.0) at x using a `grad(x):` block.\nfn grad_3x2(x: Tensor) -> Tensor:",
+    "reference_solution": "fn grad_3x2(x: Tensor) -> Tensor:\n    let (loss, g) = grad(x):\n        sum(x * x * 3.0)\n    return g\n",
+    "test_harness": "let g = grad_3x2(tensor([1.0, -2.0, 3.0]))\nassert_close(g, tensor([6.0, -12.0, 18.0]), 0.001, 0.001)\n"
+  },
+  {
+    "id": "t5_train_linear_fit",
+    "tier": 5,
+    "category": "training",
+    "prompt": "# Define model ScaleFit with param w: ones([1, 1]) and train it for 20 steps with AdamW to reduce MSE on x=[[1.0]], y=[[3.0]]. Return final prediction float.\nfrom nsl.nn.losses import mse_loss\nfn fit_scale() -> float:",
+    "reference_solution": "from nsl.nn.losses import mse_loss\n\nmodel ScaleFit:\n    w: Tensor = ones([1, 1])\n\n    fn forward(self, x: Tensor) -> Tensor:\n        return x @ self.w\n\nfn fit_scale() -> float:\n    let m = ScaleFit()\n    let x = full([1, 1], 1.0)\n    let y = full([1, 1], 3.0)\n    train(model=m, epochs=25):\n        optimizer: AdamW(lr=0.1, weight_decay=0.0)\n        step(batch):\n            let loss = mse_loss(m.forward(x), y)\n    return m.forward(x).item()\n",
+    "test_harness": "let pred = fit_scale()\nassert(pred > 2.0)\n"
+  },
+  {
+    "id": "t5_rep_penalty_apply",
+    "tier": 5,
+    "category": "inference",
+    "prompt": "# Using nsl.inference.sampling.apply_repetition_penalty, penalize logits with penalty=2.0 for past tokens.\nfrom nsl.inference.sampling import apply_repetition_penalty\nfn penalize_seen(logits: Tensor, past: Tensor) -> Tensor:",
+    "reference_solution": "from nsl.inference.sampling import apply_repetition_penalty\n\nfn penalize_seen(logits: Tensor, past: Tensor) -> Tensor:\n    return apply_repetition_penalty(logits, past, 2.0)\n",
+    "test_harness": "let out = penalize_seen(tensor([6.0, -3.0, 5.0]), tensor([0.0, 1.0]))\nassert_close(out, tensor([3.0, -6.0, 5.0]), 0.0001, 0.0001)\n"
+  }
+]

@@ -29,20 +29,20 @@
 //! accumulation window of a run misses everywhere — nothing has been
 //! registered yet; the cache warms at optimizer step 1.
 //!
-//! ## Compositions REFUSED (registration declines, whole run stays eager)
+//! ## Compositions
 //!
-//! * **`--cuda-graphs`**: a cache hit records no cast op, so the bf16 image
-//!   address appears in NO verified record — only inside the captured
-//!   graph's GemmEx node. A mid-window evict could then free memory a
-//!   captured graph still reads, with `mismatches=0` (the exact HookOutcome
-//!   failure shape, reincarnated); and any out-of-region GEMM (an in-run
-//!   val forward) relocates the recast, burning capture attempts until
-//!   regions go permanently eager. Until the cache can taint affected
-//!   regions on evict, the two features do not compose — same rule as SR.
-//! * **`NSL_MATMUL_BF16_ROUND=sr`**: rng_state.rs documents per-LAUNCH
-//!   re-dithering as SR's contract (forward and dgrad deliberately draw
-//!   independent dithers). A cached image would freeze one dither per step
-//!   and share it across every GEMM in the window, changing the estimator
+//! * **`--cuda-graphs`**: composes safely via [`EVICTION_EPOCH`]. Captured
+//!   regions record the resolved bf16 / MXFP8 operand pointers (`StorageGemm`
+//!   / `MxGemm`) and snapshot `EVICTION_EPOCH` at capture time. Normal
+//!   optimizer steps (`note_param_stepped`) mark images stale and reuse the
+//!   SAME persistent buffer pointers without bumping `EVICTION_EPOCH`. Any
+//!   buffer-freeing eviction (`evict`, or a length-changing replacement) bumps
+//!   `EVICTION_EPOCH`, causing captured regions to discard their stale
+//!   `CUgraphExec` at the next `region_begin` and re-record cleanly.
+//! * **`NSL_MATMUL_BF16_ROUND=sr`** (REFUSED): rng_state.rs documents
+//!   per-LAUNCH re-dithering as SR's contract (forward and dgrad deliberately
+//!   draw independent dithers). A cached image would freeze one dither per
+//!   step and share it across every GEMM in the window, changing the estimator
 //!   PR #540 measured. SR runs therefore bypass the cache entirely.
 //!
 //! ## Staleness — how theta's bytes can change, and who tells the cache
@@ -96,25 +96,15 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 struct Entry {
-    /// Element count of the parameter. A lookup with a different count (a
-    /// sub-view GEMM, or a recycled pointer that slipped registration) is a
-    /// MISS, not a resize — resizing on lookup would let a stale image
-    /// masquerade under a new shape.
     elems: usize,
-    /// Persistent bf16 image (`elems * 2` bytes), allocated on first use so
-    /// parameters that never feed a bf16 GEMM (norm scales, biases) cost
-    /// nothing. Null until then.
     buf16: u64,
-    /// False = theta has moved since the image was last cast; the next
-    /// acquire re-casts.
     valid: bool,
-    /// MXFP8 images of the same parameter, one per K direction
-    /// ([`MxOrient`]): allocated on first use, invalidated with `valid` by
-    /// every path that stales the bf16 image, freed with it.
     mx: [MxImage; 2],
+    fp8: [MxImage; 2],
+    nvfp4: [Nvfp4Image; 2],
 }
 
-/// An MXFP8 image (`crate::mxfp8`): E4M3 data and its block scales.
+/// An MXFP8 or FP8 weight image: quantized data and its scale buffer.
 #[derive(Clone, Copy, Default)]
 struct MxImage {
     data: u64,
@@ -122,10 +112,15 @@ struct MxImage {
     valid: bool,
 }
 
-/// Which K direction an MXFP8 weight image is quantized along. A weight
-/// `W [d_in, d_out]` feeds the forward with K = d_in (the image is the
-/// transpose, blocks along each column of W) and the input gradient with
-/// K = d_out (blocks along each row of W).
+/// A Blackwell NVFP4 weight image: packed E2M1 data, tiled UE4M3 scales, and level-2 f32 scale.
+#[derive(Clone, Copy, Default)]
+struct Nvfp4Image {
+    data: u64,
+    scales: u64,
+    global_scale: f32,
+    valid: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MxOrient {
     /// Blocks along each row of the stored weight (`mx_quant::Rows`).
@@ -139,6 +134,8 @@ impl Entry {
     fn buffers(&self) -> impl Iterator<Item = u64> + '_ {
         std::iter::once(self.buf16)
             .chain(self.mx.iter().flat_map(|m| [m.data, m.scales]))
+            .chain(self.fp8.iter().flat_map(|m| [m.data, m.scales]))
+            .chain(self.nvfp4.iter().flat_map(|m| [m.data, m.scales]))
             .filter(|&p| p != 0)
     }
 }
@@ -193,6 +190,12 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static HITS: AtomicU64 = AtomicU64::new(0);
 static RECASTS: AtomicU64 = AtomicU64::new(0);
 static EVICTIONS: AtomicU64 = AtomicU64::new(0);
+/// Monotonic epoch bumped ONLY when a cached persistent buffer is actually
+/// evicted/freed (`evict()` or length-changing replacement), NEVER on normal
+/// `note_param_stepped` invalidation (which reuses the same persistent buffer
+/// pointer in place). `graph_capture` snapshots this at capture time and
+/// invalidates stale `CUgraphExec`s at `region_begin` whenever it advances.
+pub(crate) static EVICTION_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// MXFP8 weight images served without quantizing / quantized (one per
 /// parameter, direction and optimizer step once warm).
 static MX_HITS: AtomicU64 = AtomicU64::new(0);
@@ -226,8 +229,8 @@ fn enabled() -> bool {
 /// Call sites MUST pass only device tensors that own their storage (see the
 /// module doc's ownership gate) — this function cannot check that from a
 /// raw pointer. Gated internally on BF16 mode, the kill switch, and the
-/// refused compositions (graphs, SR), so every other configuration stays
-/// zero-cost and permanently un-armed.
+/// refused composition (SR), so every other configuration stays zero-cost
+/// and permanently un-armed.
 pub(crate) fn note_param_stepped(data: u64, elems: usize) {
     if data == 0 || elems == 0 || !enabled() {
         return;
@@ -248,36 +251,24 @@ pub(crate) fn note_param_stepped(data: u64, elems: usize) {
     if super::cublas_inner::bf16_rounding() != super::cublas_inner::Bf16Rounding::Rne {
         return; // SR: per-launch dither is the contract; never cache.
     }
-    if super::graph_capture::enabled() {
-        // Hit-path GEMMs record no cast op, so a captured graph would be the
-        // only holder of the image address — see the module doc. Refuse, and
-        // say so once: a silent refusal would read as "the cache is broken"
-        // in an A/B that composed the two.
-        static WARNED: AtomicBool = AtomicBool::new(false);
-        if !WARNED.swap(true, Ordering::Relaxed) {
-            crate::nsl_log!(WARN, "bf16-cast-cache", 
-                "[bf16-cast-cache] disabled: --cuda-graphs is active (a cached \
-                 image's address is pinned only inside captured graphs; evict \
-                 would free memory a replay still reads). Use one or the other."
-            );
-        }
-        return;
-    }
     let old = with_images(|map| {
         match map.get_mut(&data) {
             Some(e) if e.elems == elems => {
+                // Reuses the same persistent buffer pointer in place:
+                // intentionally does NOT bump `EVICTION_EPOCH`.
                 e.valid = false;
                 for m in &mut e.mx {
+                    m.valid = false;
+                }
+                for m in &mut e.fp8 {
+                    m.valid = false;
+                }
+                for m in &mut e.nvfp4 {
                     m.valid = false;
                 }
                 None
             }
             _ => {
-                // New registration, or the same pointer reincarnated with a
-                // different length (freed + recycled into a differently-sized
-                // param without the free hook seeing it, or a reshaped
-                // model). Replace wholesale; the displaced images are an
-                // eviction and are freed outside the lock.
                 map.insert(
                     data,
                     Entry {
@@ -285,6 +276,8 @@ pub(crate) fn note_param_stepped(data: u64, elems: usize) {
                         buf16: 0,
                         valid: false,
                         mx: Default::default(),
+                        fp8: Default::default(),
+                        nvfp4: Default::default(),
                     },
                 )
             }
@@ -292,6 +285,7 @@ pub(crate) fn note_param_stepped(data: u64, elems: usize) {
     });
     if let Some(old) = old {
         EVICTIONS.fetch_add(1, Ordering::Relaxed);
+        EVICTION_EPOCH.fetch_add(1, Ordering::AcqRel);
         free_buffers(&old);
     }
     ACTIVE.store(true, Ordering::Release);
@@ -412,6 +406,7 @@ pub(crate) fn evict(data: u64) {
     let removed = with_images(|map| map.remove(&data));
     if let Some(e) = removed {
         EVICTIONS.fetch_add(1, Ordering::Relaxed);
+        EVICTION_EPOCH.fetch_add(1, Ordering::AcqRel);
         // Free-after-enqueue is safe by the process stream invariant (see
         // Bf16Scratch::drop); the nested free-hook probe finds no entry for
         // an image pointer and falls straight through.
@@ -581,6 +576,9 @@ pub(crate) fn reset_for_test() {
     let drained: Vec<Entry> =
         with_images(|map| std::mem::take(map).into_values().collect());
     ACTIVE.store(false, Ordering::Release);
+    if !drained.is_empty() {
+        EVICTION_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
     for e in drained {
         free_buffers(&e);
     }
@@ -589,4 +587,171 @@ pub(crate) fn reset_for_test() {
     EVICTIONS.store(0, Ordering::Relaxed);
     MX_HITS.store(0, Ordering::Relaxed);
     MX_REQUANTS.store(0, Ordering::Relaxed);
+}
+
+/// Acquire or allocate a cached FP8 weight image for a registered parameter.
+pub(crate) fn acquire_fp8(
+    data: u64,
+    elems: usize,
+    orient: MxOrient,
+    data_bytes: usize,
+    scale_bytes: usize,
+) -> Option<MxAcquired> {
+    if !ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    let o = orient as usize;
+    enum Probe {
+        Miss,
+        Ready(MxAcquired),
+        NeedsImage,
+    }
+    match with_images(|map| {
+        let Some(e) = map.get_mut(&data) else {
+            return Probe::Miss;
+        };
+        if e.elems != elems {
+            return Probe::Miss;
+        }
+        let m = &mut e.fp8[o];
+        if m.data != 0 {
+            let needs = !m.valid;
+            m.valid = true;
+            return Probe::Ready(MxAcquired {
+                data: m.data,
+                scales: m.scales,
+                needs_quant: needs,
+                other: None,
+            });
+        }
+        Probe::NeedsImage
+    }) {
+        Probe::Miss => return None,
+        Probe::Ready(a) => return Some(a),
+        Probe::NeedsImage => {}
+    }
+    let d = super::inner::alloc_managed(data_bytes) as u64;
+    let s = super::inner::alloc_managed(scale_bytes) as u64;
+    if d == 0 || s == 0 {
+        for p in [d, s].into_iter().filter(|&p| p != 0) {
+            super::inner::free_managed(p as *mut std::ffi::c_void);
+        }
+        return None;
+    }
+    let installed = with_images(|map| match map.get_mut(&data) {
+        Some(e) if e.elems == elems && e.fp8[o].data == 0 => {
+            e.fp8[o] = MxImage {
+                data: d,
+                scales: s,
+                valid: true,
+            };
+            true
+        }
+        _ => false,
+    });
+    if installed {
+        Some(MxAcquired {
+            data: d,
+            scales: s,
+            needs_quant: true,
+            other: None,
+        })
+    } else {
+        super::inner::free_managed(d as *mut std::ffi::c_void);
+        super::inner::free_managed(s as *mut std::ffi::c_void);
+        None
+    }
+}
+
+/// What [`acquire_nvfp4`] returns.
+pub(crate) struct Nvfp4Acquired {
+    pub(crate) data: u64,
+    pub(crate) scales: u64,
+    pub(crate) global_scale: f32,
+    pub(crate) needs_quant: bool,
+}
+
+/// Acquire or allocate a cached Blackwell NVFP4 weight image for a registered parameter.
+pub(crate) fn acquire_nvfp4(
+    data: u64,
+    elems: usize,
+    orient: MxOrient,
+    data_bytes: usize,
+    scale_bytes: usize,
+) -> Option<Nvfp4Acquired> {
+    if !ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    let o = orient as usize;
+    enum Probe {
+        Miss,
+        Ready(Nvfp4Acquired),
+        NeedsImage,
+    }
+    match with_images(|map| {
+        let Some(e) = map.get_mut(&data) else {
+            return Probe::Miss;
+        };
+        if e.elems != elems {
+            return Probe::Miss;
+        }
+        let m = &mut e.nvfp4[o];
+        if m.data != 0 {
+            let needs = !m.valid;
+            m.valid = true;
+            return Probe::Ready(Nvfp4Acquired {
+                data: m.data,
+                scales: m.scales,
+                global_scale: m.global_scale,
+                needs_quant: needs,
+            });
+        }
+        Probe::NeedsImage
+    }) {
+        Probe::Miss => return None,
+        Probe::Ready(a) => return Some(a),
+        Probe::NeedsImage => {}
+    }
+    let d = super::inner::alloc_managed(data_bytes) as u64;
+    let s = super::inner::alloc_managed(scale_bytes) as u64;
+    if d == 0 || s == 0 {
+        for p in [d, s].into_iter().filter(|&p| p != 0) {
+            super::inner::free_managed(p as *mut std::ffi::c_void);
+        }
+        return None;
+    }
+    let installed = with_images(|map| match map.get_mut(&data) {
+        Some(e) if e.elems == elems && e.nvfp4[o].data == 0 => {
+            e.nvfp4[o] = Nvfp4Image {
+                data: d,
+                scales: s,
+                global_scale: 1.0,
+                valid: true,
+            };
+            true
+        }
+        _ => false,
+    });
+    if installed {
+        Some(Nvfp4Acquired {
+            data: d,
+            scales: s,
+            global_scale: 1.0,
+            needs_quant: true,
+        })
+    } else {
+        super::inner::free_managed(d as *mut std::ffi::c_void);
+        super::inner::free_managed(s as *mut std::ffi::c_void);
+        None
+    }
+}
+
+/// Record the computed level-2 global tensor scale for a cached NVFP4 weight image.
+pub(crate) fn set_nvfp4_global_scale(data: u64, orient: MxOrient, global_scale: f32) {
+    let o = orient as usize;
+    with_images(|map| {
+        if let Some(e) = map.get_mut(&data) {
+            e.nvfp4[o].global_scale = global_scale;
+        }
+    });
 }

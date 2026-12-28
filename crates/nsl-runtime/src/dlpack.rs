@@ -8,10 +8,13 @@ use std::ffi::c_void;
 use std::os::raw::c_int;
 
 use crate::memory::checked_alloc;
-use crate::tensor::{NslTensor, DTYPE_F32, DTYPE_F64, DTYPE_FP16, DTYPE_BF16, DTYPE_INT8};
+use crate::tensor::{
+    DTYPE_BF16, DTYPE_F32, DTYPE_F64, DTYPE_FP16, DTYPE_FP8E4M3, DTYPE_FP8E5M2, DTYPE_INT8,
+    NslTensor,
+};
 
 // ---------------------------------------------------------------------------
-// DLPack v0.8 C ABI structs
+// DLPack v1.0 C ABI structs
 // ---------------------------------------------------------------------------
 
 /// DLPack device type code.
@@ -43,7 +46,7 @@ pub struct DLDevice {
     pub device_id: c_int,
 }
 
-/// DLPack data type code.
+/// DLPack data type code (DLPack v1.0).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DLDataTypeCode {
@@ -55,6 +58,10 @@ pub enum DLDataTypeCode {
     KDLFloat = 2,
     /// Brain floating point (bfloat16).
     KDLBfloat = 4,
+    /// OCP FP8 E4M3fn (`kDLFloat8_e4m3fn`, DLPack v1.0).
+    KDLFloat8E4m3fn = 10,
+    /// IEEE/OCP FP8 E5M2 (`kDLFloat8_e5m2`, DLPack v1.0).
+    KDLFloat8E5m2 = 12,
 }
 
 /// DLPack data type descriptor.
@@ -92,11 +99,8 @@ pub struct DLManagedTensor {
 
 /// Convert an NSL dtype code to a DLPack DLDataType.
 ///
-/// Returns `None` for dtypes with no DLPack representation (fp8 variants,
-/// the u16 token/segment tags, custom dtypes ≥ 256). This used to be a
-/// wildcard that *labeled every unmapped dtype as float64* — a consumer
-/// reading an fp8 buffer as f64 gets garbage values and a 8× out-of-bounds
-/// read. Refusal over mislabeling.
+/// Returns `None` for dtypes with no DLPack representation (u16 token/segment
+/// tags, blockwise int8, custom dtypes >= 256). Refusal over mislabeling.
 fn nsl_dtype_to_dl(dtype: u16) -> Option<DLDataType> {
     match dtype {
         DTYPE_F64 => Some(DLDataType { code: DLDataTypeCode::KDLFloat as u8, bits: 64, lanes: 1 }),
@@ -104,6 +108,16 @@ fn nsl_dtype_to_dl(dtype: u16) -> Option<DLDataType> {
         DTYPE_FP16 => Some(DLDataType { code: DLDataTypeCode::KDLFloat as u8, bits: 16, lanes: 1 }),
         DTYPE_BF16 => Some(DLDataType { code: DLDataTypeCode::KDLBfloat as u8, bits: 16, lanes: 1 }),
         DTYPE_INT8 => Some(DLDataType { code: DLDataTypeCode::KDLInt as u8, bits: 8, lanes: 1 }),
+        DTYPE_FP8E4M3 => Some(DLDataType {
+            code: DLDataTypeCode::KDLFloat8E4m3fn as u8,
+            bits: 8,
+            lanes: 1,
+        }),
+        DTYPE_FP8E5M2 => Some(DLDataType {
+            code: DLDataTypeCode::KDLFloat8E5m2 as u8,
+            bits: 8,
+            lanes: 1,
+        }),
         crate::tensor::DTYPE_I32 => {
             Some(DLDataType { code: DLDataTypeCode::KDLInt as u8, bits: 32, lanes: 1 })
         }
@@ -119,6 +133,8 @@ fn dl_dtype_to_nsl(dt: &DLDataType) -> Option<u16> {
         (c, 16) if c == DLDataTypeCode::KDLFloat as u8 => Some(DTYPE_FP16),
         (c, 16) if c == DLDataTypeCode::KDLBfloat as u8 => Some(DTYPE_BF16),
         (c, 8) if c == DLDataTypeCode::KDLInt as u8 => Some(DTYPE_INT8),
+        (c, 8) if c == DLDataTypeCode::KDLFloat8E4m3fn as u8 => Some(DTYPE_FP8E4M3),
+        (c, 8) if c == DLDataTypeCode::KDLFloat8E5m2 as u8 => Some(DTYPE_FP8E5M2),
         (c, 32) if c == DLDataTypeCode::KDLInt as u8 => Some(crate::tensor::DTYPE_I32),
         _ => None,
     }
@@ -621,17 +637,30 @@ mod tests {
 
     #[test]
     fn test_dl_dtype_roundtrip() {
-        for &dtype in &[DTYPE_F64, DTYPE_F32, DTYPE_FP16, DTYPE_BF16, DTYPE_INT8] {
+        for &dtype in &[
+            DTYPE_F64,
+            DTYPE_F32,
+            DTYPE_FP16,
+            DTYPE_BF16,
+            DTYPE_INT8,
+            DTYPE_FP8E4M3,
+            DTYPE_FP8E5M2,
+        ] {
             let dl = nsl_dtype_to_dl(dtype).expect("built-in dtype maps");
             let back = dl_dtype_to_nsl(&dl).unwrap();
             assert_eq!(back, dtype, "Roundtrip failed for dtype {dtype}");
         }
+        // Check exact DLPack v1.0 FP8 type codes
+        let e4 = nsl_dtype_to_dl(DTYPE_FP8E4M3).unwrap();
+        assert_eq!((e4.code, e4.bits, e4.lanes), (10, 8, 1));
+        let e5 = nsl_dtype_to_dl(DTYPE_FP8E5M2).unwrap();
+        assert_eq!((e5.code, e5.bits, e5.lanes), (12, 8, 1));
+
         // The unmapped set REFUSES rather than mislabeling as f64.
         for dtype in [
-            crate::tensor::DTYPE_FP8E4M3,
-            crate::tensor::DTYPE_FP8E5M2,
-            7, // u16-token
-            8, // u16-segment
+            7,   // u16-token
+            8,   // u16-segment
+            10,  // int8-blockwise
             256, // custom
         ] {
             assert!(nsl_dtype_to_dl(dtype).is_none(), "dtype {dtype} must refuse");
@@ -849,14 +878,13 @@ mod tests {
         crate::tensor::nsl_tensor_free(tensor_ptr);
     }
 
-    /// Export-side dtype refusal: fp8/u16/custom used to be silently LABELED
-    /// float64 (a consumer reading 8× past the buffer); both exporters must
-    /// now refuse.
+    /// Export-side dtype refusal: u16_token/blockwise/custom have no DLPack
+    /// representation and must refuse rather than silently mislabel as f64.
     #[test]
     fn export_refuses_dtypes_without_dlpack_representation() {
-        let data = vec![0u8; 8];
-        let data_ptr = checked_alloc(8);
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), data_ptr, 8) };
+        let data = vec![0u8; 16];
+        let data_ptr = checked_alloc(16);
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), data_ptr, 16) };
         let shape_ptr = checked_alloc(std::mem::size_of::<i64>()) as *mut i64;
         unsafe { *shape_ptr = 8 };
         let strides_ptr = NslTensor::compute_strides(shape_ptr, 1);
@@ -867,7 +895,7 @@ mod tests {
             1,
             8,
             0,
-            crate::tensor::DTYPE_FP8E4M3,
+            crate::tensor::DTYPE_U16_TOKEN,
             1,
             0,
         ));
@@ -876,18 +904,63 @@ mod tests {
         assert_eq!(
             nsl_dlpack_export(tensor_ptr),
             0,
-            "borrow export must refuse an fp8 tensor, not mislabel it f64"
+            "borrow export must refuse a u16_token tensor, not mislabel it f64"
         );
         let err = nsl_tensor_to_dlpack_owned(tensor_ptr).unwrap_err();
         assert!(
             err.contains("no DLPack representation"),
             "owned export must refuse with the reason: {err}"
         );
-        // NOT freed via nsl_tensor_free: `dtype_element_size` has no fp8 arm
-        // and panics inside the (nounwind) free path — a pre-existing runtime
-        // defect this test must not depend on. Drop only the struct box; the
-        // few bytes of shape/data scratch are irrelevant to a test process.
-        unsafe { drop(Box::from_raw(tensor_ptr as *mut NslTensor)) };
+        crate::tensor::nsl_tensor_free(tensor_ptr);
+    }
+
+    /// DLPack v1.0 FP8 E4M3fn and E5M2 zero-copy export & import roundtrip,
+    /// including clean freeing via `nsl_tensor_free` (proving `dtype_element_size`
+    /// handles FP8 properly).
+    #[test]
+    fn fp8_dlpack_export_and_import_roundtrip() {
+        for (dtype, expected_code) in [
+            (DTYPE_FP8E4M3, DLDataTypeCode::KDLFloat8E4m3fn as u8),
+            (DTYPE_FP8E5M2, DLDataTypeCode::KDLFloat8E5m2 as u8),
+        ] {
+            let bytes = [0x38u8, 0x3Cu8, 0xB8u8, 0x00u8];
+            let data_ptr = checked_alloc(4);
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data_ptr, 4) };
+            let shape_ptr = checked_alloc(std::mem::size_of::<i64>()) as *mut i64;
+            unsafe { *shape_ptr = 4 };
+            let strides_ptr = NslTensor::compute_strides(shape_ptr, 1);
+            let tensor = Box::new(NslTensor::new(
+                data_ptr as *mut c_void,
+                shape_ptr,
+                strides_ptr,
+                1,
+                4,
+                0,
+                dtype,
+                1,
+                0,
+            ));
+            let tensor_ptr = Box::into_raw(tensor) as i64;
+
+            let dl_ptr = nsl_dlpack_export(tensor_ptr);
+            assert_ne!(dl_ptr, 0, "FP8 dtype {dtype} must export to DLPack v1.0");
+            let managed = unsafe { &*(dl_ptr as *const DLManagedTensor) };
+            assert_eq!(managed.dl_tensor.dtype.code, expected_code);
+            assert_eq!(managed.dl_tensor.dtype.bits, 8);
+            assert_eq!(managed.dl_tensor.dtype.lanes, 1);
+
+            let imported_ptr = nsl_dlpack_import(dl_ptr);
+            assert_ne!(imported_ptr, 0);
+            let imported = NslTensor::from_ptr_ref(imported_ptr);
+            assert_eq!(imported.dtype, dtype);
+            assert_eq!(imported.len, 4);
+            let got = unsafe { std::slice::from_raw_parts(imported.data as *const u8, 4) };
+            assert_eq!(got, &bytes);
+
+            crate::tensor::nsl_tensor_free(imported_ptr);
+            nsl_dlpack_free(dl_ptr);
+            crate::tensor::nsl_tensor_free(tensor_ptr);
+        }
     }
 
     /// Import-side device refusal: unknown backends used to silently map to
@@ -990,7 +1063,7 @@ mod tests {
     #[test]
     fn import_validates_every_producer_field() {
         let data = vec![0f32; 8];
-        let mut shape = vec![2i64, 4];
+        let shape = vec![2i64, 4];
         let mut neg_shape = vec![2i64, -4];
         let mut huge_shape = vec![i64::MAX, 4];
         let mut neg_strides = vec![4i64, -1];

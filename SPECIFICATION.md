@@ -138,21 +138,28 @@ kernel matmul_naive(A, B, C, M, K, N):
 
 | Format | Precision | Method |
 |--------|-----------|--------|
-| INT8 | 8-bit integer | Per-tensor/per-channel affine |
-| INT4 | 4-bit integer | Packed (2 values/byte) |
-| FP8 E4M3 | 8-bit float (forward) | Per-tensor scale with EMA calibration |
-| FP8 E5M2 | 8-bit float (backward) | Wider dynamic range for gradients |
-| MXFP8 | Block FP8 | E8M0 scale per 32 elements (Blackwell) |
+| INT8 | 8-bit integer | Packed affine (per-tensor / per-channel / per-group) |
+| INT4 | 4-bit integer | Packed (2 values/byte, low-nibble first) |
+| AWQ4 | 4-bit integer + channel scales | Activation-aware salience scaling (`calibration:` or MSE clipping) |
+| FP8 E4M3 | 8-bit float (OCP E4M3fn) | Symmetric per-tensor/channel/group weights; cuBLASLt `SCALAR_32F`/`OUTER_VEC_32F` (`sm_89+`) |
+| FP8 E5M2 | 8-bit float (IEEE/OCP E5M2) | Wider dynamic range for backward gradients (`sm_89+`) |
+| MXFP8 | Block FP8 (`gemm_dtype="mxfp8"`) | Production Blackwell (`sm_100+`) E4M3 with UE8M0 scale per 32 elements along K (cuBLASLt) |
+| NVFP4 | Block FP4 (`gemm_dtype="nvfp4"`) | Blackwell (`sm_100+`) E2M1 with UE4M3 scale per 16 elements + FP32 tensor scale (cuBLASLt) |
 
-`quant` blocks implement `int8` and `int4`. A block quantizes each tensor
-field of the model (and of its sub-models) and stores the dequantized f32
-result in a copy of the model; there is no packed inference. `default: awq4`,
-`gptq4` and `gptq8` are refused: neither method is implemented.
+`quant` blocks implement `int8`, `int4`, `fp8_e4m3`, and `awq4` (with optional
+`calibration:` data and sample count). A `quant static` block stores packed
+`QuantizedTensor` fields directly on the source tensor's device (with tiled
+on-the-fly CPU matmul, packed embedding gather, `.nslm` & quantized
+`.safetensors` persistence, and ONNX opset-21 QDQ `DequantizeLinear` export).
+`gptq4` and `gptq8` remain refused.
 
 ```python
 quant static qm from m:
-    default: int4, per_group(128)
+    default: awq4, per_group(128)
     exclude: ["*norm*"]
+    calibration:
+        data: calib_inputs
+        samples: 32
 ```
 
 ---

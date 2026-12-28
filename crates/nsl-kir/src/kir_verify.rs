@@ -359,7 +359,8 @@ fn check_smem_layout(ir: &KernelIR, errors: &mut Vec<KirVerifyError>) {
             for (op_index, op) in block.ops.iter().enumerate() {
                 let addr = match op {
                     KirOp::LdMatrix { addr, .. } => Some(*addr),
-                    KirOp::CpAsync { dst, bytes: 16, .. } => Some(*dst),
+                    KirOp::CpAsync { dst, bytes: 16, .. }
+                    | KirOp::CpAsyncZfill { dst, bytes: 16, .. } => Some(*dst),
                     _ => None,
                 };
                 let Some(addr) = addr else { continue };
@@ -584,13 +585,66 @@ pub fn verify(ir: &KernelIR) -> Result<(), Vec<KirVerifyError>> {
         }
     }
 
-    // ── 5. Async-copy discipline ─────────────────────────────────────
-    for block in &ir.blocks {
+    // ── 5. Async-copy discipline (CFG-aware) ─────────────────────────
+    // Block-local checks: valid byte width, and no uncommitted copy at a
+    // wait or at block exit. Cross-block committed-group count is computed
+    // as the greatest fixed-point lower bound over reachable CFG edges so
+    // double-buffered loops (`prologue` commits 1 -> loop commits +1 and
+    // waits `pending: 1`) verify soundly while single-block violations still
+    // report the exact committed count.
+    let n_blocks = ir.blocks.len();
+    let mut reachable = vec![false; n_blocks];
+    let mut work = vec![0usize];
+    reachable[0] = true;
+    while let Some(b) = work.pop() {
+        if let Some(term) = &ir.blocks[b].terminator {
+            for t in terminator_targets(term) {
+                let ti = t as usize;
+                if ti < n_blocks && !reachable[ti] {
+                    reachable[ti] = true;
+                    work.push(ti);
+                }
+            }
+        }
+    }
+    let mut min_in: Vec<u8> = vec![u8::MAX; n_blocks];
+    min_in[0] = 0;
+    let block_out = |b_idx: usize, start_committed: u8| -> u8 {
+        let mut c = start_committed;
+        for op in &ir.blocks[b_idx].ops {
+            match op {
+                KirOp::CpAsyncCommit => c = c.saturating_add(1),
+                KirOp::CpAsyncWait { pending } => c = c.min(*pending),
+                _ => {}
+            }
+        }
+        c
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b_idx in 0..n_blocks {
+            if !reachable[b_idx] || min_in[b_idx] == u8::MAX {
+                continue;
+            }
+            let out_c = block_out(b_idx, min_in[b_idx]);
+            if let Some(term) = &ir.blocks[b_idx].terminator {
+                for t in terminator_targets(term) {
+                    let ti = t as usize;
+                    if ti < n_blocks && out_c < min_in[ti] {
+                        min_in[ti] = out_c;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    for (b_idx, block) in ir.blocks.iter().enumerate() {
         let mut uncommitted: u32 = 0;
-        let mut committed: u8 = 0;
+        let mut committed: u8 = if min_in[b_idx] == u8::MAX { 0 } else { min_in[b_idx] };
         for (op_index, op) in block.ops.iter().enumerate() {
             match op {
-                KirOp::CpAsync { bytes, .. } => {
+                KirOp::CpAsync { bytes, .. } | KirOp::CpAsyncZfill { bytes, .. } => {
                     if !matches!(bytes, 4 | 8 | 16) {
                         errors.push(KirVerifyError::BadAsyncCopyWidth {
                             block: block.id,
@@ -690,6 +744,7 @@ pub fn op_dsts(op: &KirOp) -> Vec<VarId> {
         KirOp::LdMatrix { dst, .. } => dst.clone(),
         KirOp::Mma { d, .. } => d.clone(),
         KirOp::LoadVec { dsts, .. } => dsts.clone(),
+        KirOp::UnpackE4m3x2 { dst, .. } | KirOp::UnpackE5m2x2 { dst, .. } => dst.to_vec(),
         KirOp::Predicated { op, .. } => op_dsts(op),
         _ => op_dst(op).into_iter().collect(),
     }
@@ -750,19 +805,22 @@ pub fn op_dst(op: &KirOp) -> Option<VarId> {
         | KirOp::SharedBase(d) => Some(*d),
         KirOp::SharedRegion { dst, .. } => Some(*dst),
         KirOp::CvtPack { dst, .. } => Some(*dst),
-        KirOp::PackE4m3x4 { dst, .. } => Some(*dst),
+        KirOp::PackE4m3x4 { dst, .. } | KirOp::PackE5m2x4 { dst, .. } => Some(*dst),
         KirOp::Store(_, _, _)
         | KirOp::AtomicAdd(_, _, _)
         | KirOp::AtomicMax(_, _, _)
         | KirOp::Barrier
         | KirOp::SharedMemFence
         | KirOp::CpAsync { .. }
+        | KirOp::CpAsyncZfill { .. }
         | KirOp::CpAsyncCommit
         | KirOp::CpAsyncWait { .. }
         | KirOp::LdMatrix { .. }
         | KirOp::Mma { .. }
         | KirOp::LoadVec { .. }
         | KirOp::StoreVec { .. }
+        | KirOp::UnpackE4m3x2 { .. }
+        | KirOp::UnpackE5m2x2 { .. }
         | KirOp::Predicated { .. } => None,
     }
 }
@@ -809,6 +867,8 @@ pub fn op_uses(op: &KirOp) -> Vec<VarId> {
         | KirOp::CastRounded { src: s, .. }
         | KirOp::LoadVec { ptr: s, .. }
         | KirOp::Vote { pred: s, .. }
+        | KirOp::UnpackE4m3x2 { src: s, .. }
+        | KirOp::UnpackE5m2x2 { src: s, .. }
         | KirOp::Load(_, s, _) => vec![*s],
         KirOp::StoreVec { ptr, vals, .. } => {
             let mut v = vec![*ptr];
@@ -822,8 +882,9 @@ pub fn op_uses(op: &KirOp) -> Vec<VarId> {
         }
         KirOp::Store(p, v, _) | KirOp::AtomicAdd(p, v, _) | KirOp::AtomicMax(p, v, _) => vec![*p, *v],
         KirOp::CpAsync { dst, src, .. } => vec![*dst, *src],
+        KirOp::CpAsyncZfill { dst, src, src_size, .. } => vec![*dst, *src, *src_size],
         KirOp::CvtPack { hi, lo, .. } => vec![*hi, *lo],
-        KirOp::PackE4m3x4 { vals, .. } => vals.to_vec(),
+        KirOp::PackE4m3x4 { vals, .. } | KirOp::PackE5m2x4 { vals, .. } => vals.to_vec(),
         KirOp::LdMatrix { addr, .. } => vec![*addr],
         KirOp::Mma { a, b, c, .. } => {
             let mut v = a.clone();
@@ -1110,10 +1171,14 @@ fn check_types(
                 KirType::U64 | KirType::I64 | KirType::F64 => Some(64),
                 _ => None,
             };
-            if let (Some(to), Some(from)) = (ty(d), ty(s))
-                && (width(&to).is_none() || width(&to) != width(&from))
-            {
-                errors.push(KirVerifyError::BitcastWidth { block, op_index, from, to });
+            if let (Some(to), Some(from)) = (ty(d), ty(s)) {
+                let same_ptr_space = matches!(
+                    (&from, &to),
+                    (KirType::Ptr(_, s1), KirType::Ptr(_, s2)) if s1 == s2
+                );
+                if !same_ptr_space && (width(&to).is_none() || width(&to) != width(&from)) {
+                    errors.push(KirVerifyError::BitcastWidth { block, op_index, from, to });
+                }
             }
         }
         KirOp::Load(d, p, _) => match ty(p) {
@@ -1225,10 +1290,43 @@ fn check_types(
                 }
             }
         }
+        KirOp::CpAsyncZfill { dst, src, src_size, .. } => {
+            expect(*src_size, "src_size", &KirType::U32);
+            for (var, role, expected) in
+                [(*dst, "dst", AddressSpace::Shared), (*src, "src", AddressSpace::Global)]
+            {
+                match ty(&var) {
+                    None => {}
+                    Some(KirType::Ptr(_, found)) if found != expected => {
+                        errors.push(KirVerifyError::AddressSpaceMismatch {
+                            var,
+                            block,
+                            op_index,
+                            role,
+                            expected,
+                            found,
+                        });
+                    }
+                    Some(KirType::Ptr(_, _)) => {}
+                    Some(found) => {
+                        errors.push(KirVerifyError::NotAPointer { var, block, op_index, found })
+                    }
+                }
+            }
+        }
         KirOp::LdMatrix { dst, addr, .. } => {
-            // The address check pushes directly, so it runs after the last
-            // use of the `expect` closure (which holds `errors` mutably).
-            let frag = f16x2();
+            // `ldmatrix` moves raw 16-bit elements, so the packed fragment
+            // class may be either `Vec(F16, 2)` or `Vec(Bf16, 2)` (consistent
+            // across `dst` and matching `addr`'s pointee when it is one of
+            // those fragment types).
+            let bf16x2 = KirType::Vec(Box::new(KirType::Bf16), 2);
+            let frag = match ty(addr) {
+                Some(KirType::Ptr(elem, AddressSpace::Shared)) if *elem == bf16x2 => bf16x2,
+                _ => match dst.first().and_then(&ty) {
+                    Some(t) if t == bf16x2 => bf16x2,
+                    _ => f16x2(),
+                },
+            };
             for v in dst {
                 expect(*v, "fragment", &frag);
             }
@@ -1300,6 +1398,24 @@ fn check_types(
             expect(*dst, "packed e4m3x4", &KirType::U32);
             for v in vals {
                 expect(*v, "e4m3 source", &KirType::F32);
+            }
+        }
+        KirOp::PackE5m2x4 { dst, vals } => {
+            expect(*dst, "packed e5m2x4", &KirType::U32);
+            for v in vals {
+                expect(*v, "e5m2 source", &KirType::F32);
+            }
+        }
+        KirOp::UnpackE4m3x2 { dst, src } => {
+            expect(*src, "packed e4m3x2", &KirType::U32);
+            for v in dst {
+                expect(*v, "unpacked e4m3", &KirType::F32);
+            }
+        }
+        KirOp::UnpackE5m2x2 { dst, src } => {
+            expect(*src, "packed e5m2x2", &KirType::U32);
+            for v in dst {
+                expect(*v, "unpacked e5m2", &KirType::F32);
             }
         }
         KirOp::CpAsyncCommit
@@ -2693,5 +2809,120 @@ mod tests {
             render_errors(&errs),
             "  - block 2 has no terminator\n  - v4 used at block 1 op 3 is never defined"
         );
+    }
+
+    #[test]
+    fn cross_block_double_buffered_cp_async_loop_verifies() {
+        let mut b = KirBuilder::new("double_buf_loop");
+        let src = b.add_param(
+            "src",
+            KirType::Ptr(Box::new(KirType::Bf16), AddressSpace::Global),
+            AddressSpace::Global,
+        );
+        let n = b.add_param("n", KirType::U32, AddressSpace::Local);
+        b.set_smem_layout(SmemLayout {
+            regions: vec![SmemRegion {
+                name: "buf".into(),
+                bytes: 64,
+                align: 16,
+                elem: MmaOperandTy::Bf16.fragment_ty(),
+            }],
+            dynamic: false,
+        });
+        let entry = b.new_block();
+        let header = b.new_block();
+        let body = b.new_block();
+        let exit = b.new_block();
+
+        b.set_block(entry);
+        let smem = b.new_typed_var(KirType::Ptr(
+            Box::new(MmaOperandTy::Bf16.fragment_ty()),
+            AddressSpace::Shared,
+        ));
+        b.emit(KirOp::SharedRegion { dst: smem, region: 0 });
+        let sz16 = b.new_typed_var(KirType::U32);
+        b.emit(KirOp::Const(sz16, KirConst { ty: KirType::U32, value: ConstValue::U32(16) }));
+        let zero = b.new_typed_var(KirType::U32);
+        b.emit(KirOp::Const(zero, KirConst { ty: KirType::U32, value: ConstValue::U32(0) }));
+        let one = b.new_typed_var(KirType::U32);
+        b.emit(KirOp::Const(one, KirConst { ty: KirType::U32, value: ConstValue::U32(1) }));
+        b.emit(KirOp::CpAsyncZfill { dst: smem, src, bytes: 16, src_size: sz16 });
+        b.emit(KirOp::CpAsyncCommit);
+        b.terminate(KirTerminator::Branch(KirEdge::with(header, vec![zero])));
+
+        let i = b.add_block_param(header, KirType::U32);
+        b.set_block(header);
+        let done = b.new_typed_var(KirType::Bool);
+        b.emit(KirOp::Cmp(done, i, n, CmpOp::Ge));
+        b.terminate(KirTerminator::CondBranch(done, KirEdge::to(exit), KirEdge::to(body)));
+
+        b.set_block(body);
+        b.emit(KirOp::CpAsyncZfill { dst: smem, src, bytes: 16, src_size: sz16 });
+        b.emit(KirOp::CpAsyncCommit);
+        b.emit(KirOp::CpAsyncWait { pending: 1 });
+        b.emit(KirOp::Barrier);
+        let i1 = b.new_typed_var(KirType::U32);
+        b.emit(KirOp::Add(i1, i, one));
+        b.terminate(KirTerminator::Branch(KirEdge::with(header, vec![i1])));
+
+        b.set_block(exit);
+        b.emit(KirOp::CpAsyncWait { pending: 0 });
+        b.terminate(KirTerminator::Return);
+
+        let ir = b.finalize();
+        assert_eq!(verify(&ir), Ok(()));
+    }
+
+    #[test]
+    fn ldmatrix_accepts_bf16x2_and_rejects_mixed_fragments() {
+        let bf = MmaOperandTy::Bf16.fragment_ty();
+        let f16 = MmaOperandTy::F16.fragment_ty();
+        let mut b = KirBuilder::new("ldm_bf16");
+        b.set_smem_layout(SmemLayout {
+            regions: vec![SmemRegion { name: "tile".into(), bytes: 256, align: 16, elem: bf.clone() }],
+            dynamic: false,
+        });
+        let e = b.new_block();
+        b.set_block(e);
+        let smem = b.new_typed_var(KirType::Ptr(Box::new(bf.clone()), AddressSpace::Shared));
+        b.emit(KirOp::SharedRegion { dst: smem, region: 0 });
+        let dst: Vec<VarId> = (0..4).map(|_| b.new_typed_var(bf.clone())).collect();
+        b.emit(KirOp::LdMatrix { dst, addr: smem, trans: false });
+        b.terminate(KirTerminator::Return);
+        assert_eq!(verify(&b.finalize()), Ok(()));
+
+        let mut b2 = KirBuilder::new("ldm_mixed");
+        b2.set_smem_layout(SmemLayout {
+            regions: vec![SmemRegion { name: "tile".into(), bytes: 256, align: 16, elem: bf.clone() }],
+            dynamic: false,
+        });
+        let e2 = b2.new_block();
+        b2.set_block(e2);
+        let smem2 = b2.new_typed_var(KirType::Ptr(Box::new(bf.clone()), AddressSpace::Shared));
+        b2.emit(KirOp::SharedRegion { dst: smem2, region: 0 });
+        let d0 = b2.new_typed_var(bf.clone());
+        let d1 = b2.new_typed_var(f16.clone());
+        b2.emit(KirOp::LdMatrix { dst: vec![d0, d1], addr: smem2, trans: false });
+        b2.terminate(KirTerminator::Return);
+        assert!(verify(&b2.finalize()).is_err());
+    }
+
+    #[test]
+    fn fp8_pack_e5m2_and_unpack_type_check() {
+        let mut b = KirBuilder::new("fp8_types");
+        let e = b.new_block();
+        b.set_block(e);
+        let f = b.new_typed_var(KirType::F32);
+        b.emit(KirOp::Const(f, KirConst { ty: KirType::F32, value: ConstValue::F32(1.0) }));
+        let p = b.new_typed_var(KirType::U32);
+        b.emit(KirOp::PackE5m2x4 { dst: p, vals: [f, f, f, f] });
+        let a0 = b.new_typed_var(KirType::F32);
+        let a1 = b.new_typed_var(KirType::F32);
+        b.emit(KirOp::UnpackE4m3x2 { dst: [a0, a1], src: p });
+        let b0 = b.new_typed_var(KirType::F32);
+        let b1 = b.new_typed_var(KirType::F32);
+        b.emit(KirOp::UnpackE5m2x2 { dst: [b0, b1], src: p });
+        b.terminate(KirTerminator::Return);
+        assert_eq!(verify(&b.finalize()), Ok(()));
     }
 }

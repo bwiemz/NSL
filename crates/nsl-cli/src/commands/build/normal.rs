@@ -372,7 +372,11 @@ fn run_build_multi(
                 };
 
                 for stmt in &dep_data.ast.stmts {
-                    if let nsl_ast::stmt::StmtKind::FnDef(fn_def) = &stmt.kind {
+                    let mut cur = stmt;
+                    while let nsl_ast::stmt::StmtKind::Decorated { stmt: inner, .. } = &cur.kind {
+                        cur = inner;
+                    }
+                    if let nsl_ast::stmt::StmtKind::FnDef(fn_def) = &cur.kind {
                         let raw_name = interner.resolve(fn_def.name.0).unwrap_or("<unknown>").to_string();
                         let mangled_name = crate::mangling::mangle(&dep_data.module_prefix, &raw_name);
                         let sig = temp_compiler.build_fn_signature(fn_def);
@@ -570,7 +574,11 @@ fn run_build_multi(
                     };
 
                     for stmt in &dep_data.ast.stmts {
-                        if let nsl_ast::stmt::StmtKind::FnDef(fn_def) = &stmt.kind {
+                        let mut cur = stmt;
+                        while let nsl_ast::stmt::StmtKind::Decorated { stmt: inner, .. } = &cur.kind {
+                            cur = inner;
+                        }
+                        if let nsl_ast::stmt::StmtKind::FnDef(fn_def) = &cur.kind {
                             let raw_name = interner.resolve(fn_def.name.0).unwrap_or("<unknown>").to_string();
                             let mangled_name = crate::mangling::mangle(&dep_data.module_prefix, &raw_name);
                             let sig = temp_compiler.build_fn_signature(fn_def);

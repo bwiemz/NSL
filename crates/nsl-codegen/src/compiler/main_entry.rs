@@ -141,11 +141,14 @@ impl Compiler<'_> {
                 {
                     fp.push_str(key);
                 }
-                // `gemm_dtype="mxfp8"` (or `NSL_MXFP8_GEMMS=1`): the
-                // projection GEMMs' operand format is arithmetic. Emitted only
-                // when MXFP8, like `act`.
-                if self.gemm_mxfp8 {
-                    fp.push_str(",gemm=mxfp8");
+                // `gemm_dtype="fp8"|"mxfp8"|"nvfp4"` (or `NSL_MXFP8_GEMMS=1`):
+                // the projection GEMMs' operand format is arithmetic. Emitted
+                // only when non-bf16, like `act`.
+                match self.program_declared_gemm_dtype(stmts) {
+                    Some(nsl_semantic::train_config::GemmDtype::Fp8) => fp.push_str(",gemm=fp8"),
+                    Some(nsl_semantic::train_config::GemmDtype::Mxfp8) => fp.push_str(",gemm=mxfp8"),
+                    Some(nsl_semantic::train_config::GemmDtype::Nvfp4) => fp.push_str(",gemm=nvfp4"),
+                    Some(nsl_semantic::train_config::GemmDtype::Bf16) | None => {}
                 }
                 // What the program was specialized on, when it was: emitted
                 // only then, like the layer-prune keys, so that a build with
@@ -234,12 +237,18 @@ impl Compiler<'_> {
                     let code = builder.ins().iconst(cl_types::I64, code);
                     self.compile_call_by_name(&mut builder, "nsl_set_param_storage", &[code])?;
                 }
-                // MXFP8 projection GEMMs: the banner, and the runtime's
-                // refusal to decline them to bf16 on a device without MXFP8.
-                if self.gemm_mxfp8 {
-                    let code = builder
-                        .ins()
-                        .iconst(cl_types::I64, nsl_abi::wire::gemm_dtype::MXFP8);
+                // Low-precision projection GEMMs (`fp8`, `mxfp8`, `nvfp4`):
+                // declare the exact wire format to the runtime at startup.
+                if let Some(wire_code) = self.program_declared_gemm_dtype(stmts).and_then(|g| {
+                    use nsl_semantic::train_config::GemmDtype;
+                    match g {
+                        GemmDtype::Bf16 => None,
+                        GemmDtype::Mxfp8 => Some(nsl_abi::wire::gemm_dtype::MXFP8),
+                        GemmDtype::Fp8 => Some(nsl_abi::wire::gemm_dtype::FP8),
+                        GemmDtype::Nvfp4 => Some(nsl_abi::wire::gemm_dtype::NVFP4),
+                    }
+                }) {
+                    let code = builder.ins().iconst(cl_types::I64, wire_code);
                     self.compile_call_by_name(&mut builder, "nsl_set_gemm_dtype", &[code])?;
                 }
             }
@@ -837,5 +846,43 @@ impl Compiler<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Resolve the program-wide projection-GEMM operand format declared by
+    /// top-level `train(..., gemm_dtype=...)` blocks, falling back to
+    /// `GemmDtype::Mxfp8` when `self.gemm_mxfp8` was activated via env.
+    fn program_declared_gemm_dtype(
+        &self,
+        stmts: &[nsl_ast::stmt::Stmt],
+    ) -> Option<nsl_semantic::train_config::GemmDtype> {
+        use nsl_ast::expr::ExprKind;
+        use nsl_semantic::train_config::GemmDtype;
+        for stmt in stmts {
+            let inner = match &stmt.kind {
+                StmtKind::Decorated { stmt: inner, .. } => &inner.kind,
+                other => other,
+            };
+            if let StmtKind::TrainBlock(tb) = inner {
+                for arg in &tb.config {
+                    if let Some(name) = arg.name
+                        && self.resolve_sym(name) == "gemm_dtype"
+                        && let ExprKind::StringLiteral(s) = &arg.value.kind
+                    {
+                        match s.as_str() {
+                            "fp8" => return Some(GemmDtype::Fp8),
+                            "mxfp8" => return Some(GemmDtype::Mxfp8),
+                            "nvfp4" => return Some(GemmDtype::Nvfp4),
+                            "bf16" => return Some(GemmDtype::Bf16),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        if self.gemm_mxfp8 {
+            Some(GemmDtype::Mxfp8)
+        } else {
+            None
+        }
     }
 }

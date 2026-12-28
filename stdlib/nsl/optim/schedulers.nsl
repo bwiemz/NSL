@@ -65,6 +65,28 @@ fn warmup_cosine(base_lr: float, step: float, warmup_steps: float, total_steps: 
         return min_lr
     return min_lr + (base_lr - min_lr) * 0.5 * (1.0 + cos(3.14159265358979323846 * progress))
 
+## Warmup-Stable-Decay (WSD): linear warmup for `warmup_steps`, constant
+## `base_lr` over the stable plateau `[warmup_steps, total_steps - decay_steps)`,
+## and cosine cooldown to `min_lr` over the final `decay_steps` steps.
+##
+## Unlike `warmup_cosine`, WSD decouples the stable pretraining phase from the
+## horizon length: setting `decay_steps = 0` runs an indefinite stable phase
+## whose checkpoints can branch into short cooldown runs at any token count.
+fn warmup_stable_decay(base_lr: float, step: float, warmup_steps: float, total_steps: float, decay_steps: float, min_lr: float) -> float:
+    if step < warmup_steps:
+        if warmup_steps > 0.0:
+            return base_lr * (step / warmup_steps)
+        return base_lr
+    if decay_steps <= 0.0:
+        return base_lr
+    let stable_end = total_steps - decay_steps
+    if step < stable_end:
+        return base_lr
+    let progress = (step - stable_end) / decay_steps
+    if progress >= 1.0:
+        return min_lr
+    return min_lr + (base_lr - min_lr) * 0.5 * (1.0 + cos(3.14159265358979323846 * progress))
+
 ## One-cycle (Smith, 2018): linear rise from `base_lr` to `max_lr` over
 ## the first `pct_start` of `total_steps`, then a cosine fall to zero.
 fn one_cycle(base_lr: float, step: float, max_lr: float, total_steps: float, pct_start: float) -> float:

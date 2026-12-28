@@ -285,142 +285,190 @@ pub fn extract_model_spec(module: &Module, resolve: Resolve) -> Result<ModelSpec
     let n_layers = n_layers_i as u32;
 
     // 2. Resolve the block constructor's positional args into a BindingCtx.
-    let (block_md, _) = models.get(&block_type).ok_or_else(|| {
-        CepExtractError::MissingStructure(format!(
-            "block type '{block_type}' is not defined in the module"
-        ))
-    })?;
     let (_call_name, block_args) = as_call(block_init, resolve).ok_or_else(|| {
         CepExtractError::MissingStructure(format!(
             "`blocks` initializer is not a {block_type}(...) call"
         ))
     })?;
     let block_arg_ctx = BindingCtx { params: HashMap::new(), consts: consts.clone() };
-    let mut params = HashMap::new();
-    for (i, param) in block_md.params.iter().enumerate() {
-        if let Some(arg) = block_args.get(i)
-            && let Ok(v) = resolve_binding(
-                &arg.value,
+
+    let (d_model, n_heads, n_kv_heads, head_dim, activation, d_ff, norm, ctx) =
+        if block_type == "DecoderBlock" && !models.contains_key(&block_type) {
+            // Imported stdlib `nsl.nn.decoder.DecoderBlock`:
+            //   DecoderBlock(d_model, n_heads, n_kv_heads, head_dim, d_ff, dropout_p, n_layers)
+            // Always uses GQAttention (QK-Norm GQA) + SwiGLUFFN + RMSNorm.
+            let d_model = resolve_binding(
+                &block_args.first().ok_or_else(arg_missing("DecoderBlock d_model"))?.value,
                 &block_arg_ctx,
                 resolve,
-                "block-param",
-            )
-        {
-            params.insert(resolve(param.name), v);
-        }
-    }
-    let ctx = BindingCtx { params, consts };
-
-    // 3. Read attention (GroupedQueryAttention) + FFN + norm from the block.
-    let mut attn: Option<Vec<Arg>> = None;
-    let mut ffn: Option<(String, Vec<Arg>)> = None;
-    let mut norm: Option<NormType> = None;
-    for member in &block_md.members {
-        let ModelMember::LayerDecl { type_ann, init, .. } = member else {
-            continue;
-        };
-        let tname = named_type(type_ann, resolve);
-        if let Some(init_expr) = init
-            && let Some((call_name, args)) = as_call(init_expr, resolve)
-        {
-            if call_name == "GroupedQueryAttention" {
-                attn = Some(args.to_vec());
-            } else if ffn_activation(&call_name).is_ok() {
-                ffn = Some((call_name, args.to_vec()));
+                "d_model",
+            )? as u32;
+            let n_heads = resolve_binding(
+                &block_args.get(1).ok_or_else(arg_missing("DecoderBlock n_heads"))?.value,
+                &block_arg_ctx,
+                resolve,
+                "n_heads",
+            )? as u32;
+            let n_kv_heads = resolve_binding(
+                &block_args.get(2).ok_or_else(arg_missing("DecoderBlock n_kv_heads"))?.value,
+                &block_arg_ctx,
+                resolve,
+                "n_kv_heads",
+            )? as u32;
+            if n_heads == 0 {
+                return Err(CepExtractError::InvalidSpec("n_heads is 0".to_string()));
             }
-        }
-        if let Some(t) = tname.as_deref().and_then(norm_type) {
-            norm.get_or_insert(t);
-        }
-    }
+            let head_dim = resolve_binding(
+                &block_args.get(3).ok_or_else(arg_missing("DecoderBlock head_dim"))?.value,
+                &block_arg_ctx,
+                resolve,
+                "head_dim",
+            )? as u32;
+            if head_dim == 0 {
+                return Err(CepExtractError::InvalidSpec("head_dim is 0".to_string()));
+            }
+            let d_ff = resolve_binding(
+                &block_args.get(4).ok_or_else(arg_missing("DecoderBlock d_ff"))?.value,
+                &block_arg_ctx,
+                resolve,
+                "d_ff",
+            )? as u32;
+            (
+                d_model,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                Activation::SwiGlu,
+                d_ff,
+                NormType::RmsNorm,
+                BindingCtx { params: HashMap::new(), consts },
+            )
+        } else {
+            let (block_md, _) = models.get(&block_type).ok_or_else(|| {
+                CepExtractError::MissingStructure(format!(
+                    "block type '{block_type}' is not defined in the module"
+                ))
+            })?;
+            let mut params = HashMap::new();
+            for (i, param) in block_md.params.iter().enumerate() {
+                if let Some(arg) = block_args.get(i)
+                    && let Ok(v) = resolve_binding(
+                        &arg.value,
+                        &block_arg_ctx,
+                        resolve,
+                        "block-param",
+                    )
+                {
+                    params.insert(resolve(param.name), v);
+                }
+            }
+            let ctx = BindingCtx { params, consts };
 
-    let attn_args = attn.ok_or_else(|| {
-        let found = block_md
-            .members
-            .iter()
-            .find_map(|m| {
-                let ModelMember::LayerDecl {
-                    init: Some(init), ..
-                } = m
-                else {
-                    return None;
+            // 3. Read attention (GroupedQueryAttention / GQAttention) + FFN + norm from the block.
+            let mut attn: Option<Vec<Arg>> = None;
+            let mut ffn: Option<(String, Vec<Arg>)> = None;
+            let mut norm: Option<NormType> = None;
+            for member in &block_md.members {
+                let ModelMember::LayerDecl { type_ann, init, .. } = member else {
+                    continue;
                 };
-                as_call(init, resolve).map(|(n, _)| n)
-            })
-            .unwrap_or_else(|| "no constructor call".to_string());
-        CepExtractError::UnrecognizedAttention {
-            expected: "GroupedQueryAttention(d_model, n_heads, n_kv_heads, head_dim, dropout)".to_string(),
-            found: format!("attention field is `{found}(...)`, not GroupedQueryAttention"),
-        }
-    })?;
+                let tname = named_type(type_ann, resolve);
+                if let Some(init_expr) = init
+                    && let Some((call_name, args)) = as_call(init_expr, resolve)
+                {
+                    if call_name == "GroupedQueryAttention" || call_name == "GQAttention" {
+                        attn = Some(args.to_vec());
+                    } else if ffn_activation(&call_name).is_ok() {
+                        ffn = Some((call_name, args.to_vec()));
+                    }
+                }
+                if let Some(t) = tname.as_deref().and_then(norm_type) {
+                    norm.get_or_insert(t);
+                }
+            }
 
-    let d_model = resolve_binding(
-        &attn_args
-            .first()
-            .ok_or_else(arg_missing("GQA d_model"))?
-            .value,
-        &ctx,
-        resolve,
-        "d_model",
-    )? as u32;
-    let n_heads = resolve_binding(
-        &attn_args
-            .get(1)
-            .ok_or_else(arg_missing("GQA n_heads"))?
-            .value,
-        &ctx,
-        resolve,
-        "n_heads",
-    )? as u32;
-    let n_kv_heads = resolve_binding(
-        &attn_args
-            .get(2)
-            .ok_or_else(arg_missing("GQA n_kv_heads"))?
-            .value,
-        &ctx,
-        resolve,
-        "n_kv_heads",
-    )? as u32;
-    if n_heads == 0 {
-        return Err(CepExtractError::InvalidSpec("n_heads is 0".to_string()));
-    }
-    // head_dim is now an EXPLICIT positional arg (slot 3 — between n_kv_heads and
-    // dropout_p) per the stdlib GQA signature `(d_model, n_heads, n_kv_heads, head_dim,
-    // dropout_p)`. Sourcing it from the call site instead of deriving as `d_model /
-    // n_heads` lets CEP-pruned models keep d_model fixed while shrinking n_heads — the
-    // SP2-emitted source preserves head_dim across the rewrite, and SP1's sliced
-    // projection width `n_heads * head_dim` agrees with the recognizer-extracted
-    // projection width by construction.
-    let head_dim = resolve_binding(
-        &attn_args
-            .get(3)
-            .ok_or_else(arg_missing("GQA head_dim"))?
-            .value,
-        &ctx,
-        resolve,
-        "head_dim",
-    )? as u32;
-    if head_dim == 0 {
-        return Err(CepExtractError::InvalidSpec("head_dim is 0".to_string()));
-    }
+            let attn_args = attn.ok_or_else(|| {
+                let found = block_md
+                    .members
+                    .iter()
+                    .find_map(|m| {
+                        let ModelMember::LayerDecl {
+                            init: Some(init), ..
+                        } = m
+                        else {
+                            return None;
+                        };
+                        as_call(init, resolve).map(|(n, _)| n)
+                    })
+                    .unwrap_or_else(|| "no constructor call".to_string());
+                CepExtractError::UnrecognizedAttention {
+                    expected: "GroupedQueryAttention(d_model, n_heads, n_kv_heads, head_dim, dropout)".to_string(),
+                    found: format!("attention field is `{found}(...)`, not GroupedQueryAttention"),
+                }
+            })?;
 
-    let (ffn_type, ffn_args) = ffn.ok_or_else(|| {
-        CepExtractError::MissingStructure(
-            "no recognized FFN field in the block (expected SwiGLUFFN(...))".to_string(),
-        )
-    })?;
-    let activation = ffn_activation(&ffn_type)?;
-    let d_ff = resolve_binding(
-        &ffn_args
-            .get(1)
-            .ok_or_else(arg_missing("FFN d_ff"))?
-            .value,
-        &ctx,
-        resolve,
-        "d_ff",
-    )? as u32;
+            let d_model = resolve_binding(
+                &attn_args
+                    .first()
+                    .ok_or_else(arg_missing("GQA d_model"))?
+                    .value,
+                &ctx,
+                resolve,
+                "d_model",
+            )? as u32;
+            let n_heads = resolve_binding(
+                &attn_args
+                    .get(1)
+                    .ok_or_else(arg_missing("GQA n_heads"))?
+                    .value,
+                &ctx,
+                resolve,
+                "n_heads",
+            )? as u32;
+            let n_kv_heads = resolve_binding(
+                &attn_args
+                    .get(2)
+                    .ok_or_else(arg_missing("GQA n_kv_heads"))?
+                    .value,
+                &ctx,
+                resolve,
+                "n_kv_heads",
+            )? as u32;
+            if n_heads == 0 {
+                return Err(CepExtractError::InvalidSpec("n_heads is 0".to_string()));
+            }
+            let head_dim = resolve_binding(
+                &attn_args
+                    .get(3)
+                    .ok_or_else(arg_missing("GQA head_dim"))?
+                    .value,
+                &ctx,
+                resolve,
+                "head_dim",
+            )? as u32;
+            if head_dim == 0 {
+                return Err(CepExtractError::InvalidSpec("head_dim is 0".to_string()));
+            }
 
-    let norm = norm.unwrap_or(NormType::RmsNorm);
+            let (ffn_type, ffn_args) = ffn.ok_or_else(|| {
+                CepExtractError::MissingStructure(
+                    "no recognized FFN field in the block (expected SwiGLUFFN(...))".to_string(),
+                )
+            })?;
+            let activation = ffn_activation(&ffn_type)?;
+            let d_ff = resolve_binding(
+                &ffn_args
+                    .get(1)
+                    .ok_or_else(arg_missing("FFN d_ff"))?
+                    .value,
+                &ctx,
+                resolve,
+                "d_ff",
+            )? as u32;
+
+            let norm = norm.unwrap_or(NormType::RmsNorm);
+            (d_model, n_heads, n_kv_heads, head_dim, activation, d_ff, norm, ctx)
+        };
 
     // 4. Embedding: first 2-int ListLiteral on an Embedding-role field.
     let mut vocab = None;

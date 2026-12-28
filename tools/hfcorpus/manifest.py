@@ -1,33 +1,16 @@
 #!/usr/bin/env python3
-"""Assemble and check the committed corpus manifest.
+"""Assemble and check committed corpus manifests (v3 default, v2 legacy).
 
-The bins under `data/tokens/mix/` are local artifacts — 45 GB that will never
-be committed, on a machine where /tmp has already eaten one tokenizer. What IS
-committed must therefore be enough to (a) verify a local copy byte-for-byte,
-(b) rebuild the corpus from sources, and (c) refuse a silent tokenizer swap.
-That is exactly what this manifest records:
-
-  * sha256 + token count + B/tok of every bin, from the per-bin manifests the
-    pipeline already writes at encode time;
-  * sha256 of the committed tokenizer JSONs — the per-bin manifests name the
-    tokenizer by PATH, and a path is not an identity: retraining to the same
-    filename would silently invalidate every recorded hash while every check
-    still passed;
-  * the Hugging Face dataset REVISIONS actually downloaded, recovered from
-    huggingface_hub's own download metadata rather than trusted to memory;
-  * the reserved-surface list and the ids the build assigned them;
-  * per-set dedup status — stated, not implied. FineWeb ships MinHash-deduped;
-    the Stack sample is 20 disjoint shards of a Spark partitioning; the
-    distillation set REQUIRED de-duplication (its repo ships two overlapping
-    shard series whose naive concatenation duplicates 41,682 traces).
-
-`build` writes models/datasets/CORPUS_MANIFEST_v2.json from local state.
-`check` verifies committed state (tokenizer hashes, id agreement) and, with
---hash-bins, re-hashes the local bins against the record (~2 min for 45 GB).
+The bins under `data/tokens/v3/` (v3) and `data/tokens/mix/` (v2) are local
+artifacts that are never committed. What IS committed must therefore be enough
+to (a) verify local copies byte-for-byte, (b) rebuild corpora from sources,
+(c) refuse a silent tokenizer swap, and (d) pin Tokenizer v3 hygiene invariants
+(exact 32,768 vocab, contiguous tail specials 32752..32767, 0 compound special
+merges, max non-special token bytes <= 16, 0 multi-digit tokens).
 
 Usage, from the repo root:
-    tools/hfcorpus/.venv/bin/python tools/hfcorpus/manifest.py build
-    tools/hfcorpus/.venv/bin/python tools/hfcorpus/manifest.py check [--hash-bins]
+    python3 tools/hfcorpus/manifest.py check [--version 3|2] [--hash-bins]
+    python3 tools/hfcorpus/manifest.py build [--version 3|2] [--committed-only]
 """
 
 from __future__ import annotations
@@ -39,16 +22,23 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-MANIFEST = REPO / "models/datasets/CORPUS_MANIFEST_v2.json"
+MANIFEST_V2 = REPO / "models/datasets/CORPUS_MANIFEST_v2.json"
+MANIFEST_V3 = REPO / "models/datasets/CORPUS_MANIFEST_v3.json"
+MANIFEST = MANIFEST_V3
 TOKENIZER_DIR = REPO / "models/tokenizers"
-MIX = REPO / "data/tokens/mix"
+MIX_V2 = REPO / "data/tokens/mix"
+MIX_V3 = REPO / "data/tokens/v3"
 HF = REPO / "data/hf"
 
-# Bins the corpus consists of. An explicit list, not a glob: a stray .bin in
-# the mix directory must show up as "unexpected", not get silently manifested.
-BINS = [
+BINS_V2 = [
     "stack_train.bin", "web_train.bin", "sft_train.bin", "nsl_train.bin",
     "web_val.bin", "sft_val.bin", "stack_val.bin", "pretrain_train.bin",
+]
+
+BINS_V3 = [
+    "stack_train.bin", "web_train.bin", "sft_train.bin", "nsl_train.bin",
+    "web_val.bin", "sft_val.bin", "stack_val.bin", "pretrain_train.bin",
+    "anneal_train.bin",
 ]
 
 DATASETS = {
@@ -71,14 +61,14 @@ DATASETS = {
         "repo": "openai/openai_humaneval",
         "sample": "the full test split (164 problems)",
         "dedup": "decontamination reference only — never enters any corpus "
-                 "bin; every validation set is scanned clean against it "
+                 "bin; train and validation sets are scanned against it "
                  "(see the decontamination record)",
     },
     "mbpp": {
         "repo": "google-research-datasets/mbpp",
         "sample": "full + sanitized configs, all splits",
         "dedup": "decontamination reference only — never enters any corpus "
-                 "bin; every validation set is scanned clean against it "
+                 "bin; train and validation sets are scanned against it "
                  "(see the decontamination record)",
     },
     "fineweb": {
@@ -98,8 +88,8 @@ DATASETS = {
                  "= 57,937 rows, matching the dataset card)",
     },
     "nsl": {
-        "repo": "local: data/tokcorpus/combined_train.txt",
-        "sample": "this repository + 15 unrelated local projects",
+        "repo": "local: tracked repository code+docs (.rs, .nsl, .py, .md) / data/tokcorpus/combined_train.txt",
+        "sample": "curated NSL compiler, runtime, stdlib, models, and docs",
         "dedup": "none (curated local corpus)",
     },
 }
@@ -113,14 +103,12 @@ def sha256_file(path: Path, chunk: int = 1 << 22) -> str:
     return h.hexdigest()
 
 
-def hf_revision(dataset_dir: Path) -> str | None:
-    """The HF commit actually downloaded, from huggingface_hub's metadata.
+def manifest_path(version: int) -> Path:
+    return MANIFEST_V3 if version >= 3 else MANIFEST_V2
 
-    Every `.metadata` file under `.cache/huggingface/download/` records the
-    repo commit hash on its first line. One download = one revision, but that
-    is an assumption worth checking, so read them ALL and refuse to pick if
-    they disagree.
-    """
+
+def hf_revision(dataset_dir: Path) -> str | None:
+    """The HF commit actually downloaded, from huggingface_hub's metadata."""
     metas = sorted((dataset_dir / ".cache/huggingface/download").rglob("*.metadata"))
     revs = set()
     for m in metas:
@@ -137,12 +125,28 @@ def hf_revision(dataset_dir: Path) -> str | None:
     return revs.pop()
 
 
-def build() -> int:
-    tokenizers = {}
-    for tj in sorted(TOKENIZER_DIR.glob("*.json")):
-        tokenizers[f"models/tokenizers/{tj.name}"] = sha256_file(tj)
+def build_v3_committed_dict(bins: dict | None = None, decontamination: dict | None = None) -> dict:
+    """Assemble the v3 corpus manifest dictionary from committed tokenizer artifacts."""
+    from train_tokenizer import verify_tokenizer_hygiene
 
-    specials = json.loads((TOKENIZER_DIR / "special_tokens.json").read_text())
+    tok_rel = "models/tokenizers/nsl_code_v3_v32768.json"
+    sp_rel = "models/tokenizers/special_tokens_v3.json"
+    tok_path = REPO / tok_rel
+    sp_path = REPO / sp_rel
+
+    specials = json.loads(sp_path.read_text(encoding="utf-8"))
+    hygiene = verify_tokenizer_hygiene(
+        tok_path,
+        specials["surfaces"],
+        vocab_size=32768,
+        max_token_bytes=16,
+        single_digit=True,
+    )
+
+    tokenizers = {
+        tok_rel: sha256_file(tok_path),
+        sp_rel: sha256_file(sp_path),
+    }
 
     sources = {}
     for name, info in DATASETS.items():
@@ -152,71 +156,172 @@ def build() -> int:
             rev = hf_revision(d)
             if rev:
                 entry["revision"] = rev
-            # The files actually on disk, not the pattern that requested them.
-            # (revision, file list) is what makes a re-fetch byte-comparable;
-            # a stride formula quoted from the fetch script is one refactor
-            # away from being a lie about historical data.
-            parquet = sorted(q.relative_to(d).as_posix()
-                             for q in d.rglob("*.parquet"))
+            parquet = sorted(q.relative_to(d).as_posix() for q in d.rglob("*.parquet"))
             if parquet:
                 entry["files"] = parquet
         sources[name] = entry
 
+    if decontamination is None:
+        from decontaminate import METHOD
+
+        decontamination = {
+            "method": METHOD,
+            "drop_contaminated_default_for": ["stack", "distill"],
+            "required_clean_splits": [
+                "stack-train",
+                "sft-train",
+                "val-stack",
+                "val-web",
+                "val-sft",
+            ],
+            "benchmarks": {"humaneval": 1981, "mbpp": 5288},
+            "status": "schema-committed; run tools/hfcorpus/decontaminate.py and manifest.py build --version 3 after full v3 extraction",
+            "sets": {},
+        }
+
+    return {
+        "_comment": (
+            "Committed identity and schema of the v3 pretraining & SFT corpus "
+            "(Tokenizer v3: 32,768 vocab, 16 contiguous tail-reserved specials "
+            "32752..32767, code pretokenizer, max_token_bytes=16, document-level "
+            "PSM/SPM FIM, default train+val decontamination, assistant-only SFT "
+            "loss masking). Regenerate after full local corpus build with "
+            "`python3 tools/hfcorpus/manifest.py build --version 3`; verify with "
+            "`python3 tools/hfcorpus/manifest.py check --version 3`."
+        ),
+        "version": 3,
+        "format": (
+            "little-endian u16 token ids, no header (load_mmap(path, 3)); "
+            "optional parallel SFT labels as little-endian i32 (-100 masked)"
+        ),
+        "tokenizer_of_record": tok_rel,
+        "special_tokens_file": sp_rel,
+        "tokenizers_sha256": tokenizers,
+        "tokenizer_hygiene": {
+            "pretokenizer": "code",
+            "vocab_size": hygiene["vocab_size"],
+            "learned_vocab_size": hygiene["learned_vocab_size"],
+            "special_token_count": hygiene["special_token_count"],
+            "special_id_range": hygiene["special_id_range"],
+            "max_token_bytes_cap": 16,
+            "max_non_special_token_bytes": hygiene["max_non_special_token_bytes"],
+            "compound_special_merges": hygiene["compound_special_merges"],
+            "multi_digit_tokens": hygiene["multi_digit_tokens"],
+            "merges": hygiene["merges"],
+        },
+        "reserved": {
+            "surfaces": specials["surfaces"],
+            "ids": specials["ids"],
+        },
+        "fim": {
+            "enabled_sources": ["stack", "code"],
+            "default_fim_rate": 0.5,
+            "default_fim_spm_ratio": 0.5,
+            "default_seed": 1337,
+            "formats": {
+                "psm": "<|fim_prefix|>P<|fim_suffix|>S<|fim_middle|>M",
+                "spm": "<|fim_prefix|><|fim_suffix|>S<|fim_middle|>PM",
+            },
+        },
+        "mixture_presets": {
+            "placement_default": "token",
+            "base": {
+                "stack_fim": 0.60,
+                "fineweb": 0.35,
+                "nsl_and_math": 0.05,
+            },
+            "anneal": {
+                "stack_fim": 0.50,
+                "sft": 0.30,
+                "nsl_and_math": 0.20,
+            },
+        },
+        "sft_loss_masking": {
+            "enabled": True,
+            "dtype": "i32",
+            "ignore_index": -100,
+            "masked_roles": ["system", "user", "tool"],
+            "supervised_roles": ["assistant"],
+            "supervise_im_end": True,
+        },
+        "sources": sources,
+        "bins": bins if bins is not None else {},
+        "decontamination": decontamination,
+    }
+
+
+def build(version: int = 3, committed_only: bool = False) -> int:
+    out_path = manifest_path(version)
+    mix_dir = MIX_V3 if version >= 3 else MIX_V2
+
+    if version >= 3 and committed_only:
+        man = build_v3_committed_dict()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(man, indent=2, ensure_ascii=False) + "\n")
+        print(f"wrote {out_path.relative_to(REPO)} (committed-only v3 schema + tokenizer pins)")
+        return 0
+
+    bin_list = BINS_V3 if version >= 3 else BINS_V2
     bins = {}
-    for b in BINS:
-        mf = MIX / f"{Path(b).stem}.manifest.json"
+    for b in bin_list:
+        mf = mix_dir / f"{Path(b).stem}.manifest.json"
         if not mf.exists():
             print(f"build: missing per-bin manifest {mf}", file=sys.stderr)
             return 1
-        if not (MIX / b).exists():
-            # A sidecar whose bin was deleted describes nothing; manifesting
-            # it would pin a hash no artifact carries.
-            print(f"build: {mf.name} exists but {b} does not — stale sidecar",
-                  file=sys.stderr)
+        if not (mix_dir / b).exists():
+            print(f"build: {mf.name} exists but {b} does not — stale sidecar", file=sys.stderr)
             return 1
         m = json.loads(mf.read_text())
         entry = {"sha256": m["sha256"], "tokens": m["tokens"]}
-        for k in ("bytes_per_token", "max_token_id", "composition", "repetition", "seed"):
+        for k in (
+            "bytes_per_token",
+            "max_token_id",
+            "composition",
+            "repetition",
+            "seed",
+            "placement",
+            "preset",
+            "sft_labels",
+        ):
             if k in m:
                 entry[k] = m[k]
         bins[b] = entry
 
-    unexpected = sorted(p.name for p in MIX.glob("*.bin") if p.name not in BINS)
+    unexpected = sorted(
+        p.name
+        for p in mix_dir.glob("*.bin")
+        if p.name not in bin_list and not p.name.endswith("_labels.bin")
+    )
     if unexpected:
-        print(f"build: unexpected bins in {MIX}: {unexpected}", file=sys.stderr)
+        print(f"build: unexpected bins in {mix_dir}: {unexpected}", file=sys.stderr)
         return 1
 
-    # The decontamination record (item 5): produced by decontaminate.py,
-    # REQUIRED here — a corpus manifested for evaluation without a stated
-    # decontamination method is a claim with no evidence.
     decon_path = REPO / "data/text/decontamination.json"
     if not decon_path.exists():
-        print("build: no decontamination report at "
-              f"{decon_path} — run tools/hfcorpus/decontaminate.py first",
-              file=sys.stderr)
+        print(
+            f"build: no decontamination report at {decon_path} — "
+            "run tools/hfcorpus/decontaminate.py first",
+            file=sys.stderr,
+        )
         return 1
     decon_raw = json.loads(decon_path.read_text())
-    # Freshness: the report's per-set document counts must match the
-    # CURRENT extractions, or a set re-cut after the scan would commit a
-    # stale-but-passing record (review finding).
     for set_name, entry in decon_raw["sets"].items():
         em = REPO / "data/text" / set_name / "manifest.json"
         if not em.exists():
             continue
         extracted = json.loads(em.read_text()).get("documents")
         if extracted is not None and extracted != entry["documents"]:
-            print(f"build: decontamination report scanned {entry['documents']} "
-                  f"documents of {set_name} but the extraction now has "
-                  f"{extracted} — re-run decontaminate.py",
-                  file=sys.stderr)
+            print(
+                f"build: decontamination report scanned {entry['documents']} "
+                f"documents of {set_name} but the extraction now has "
+                f"{extracted} — re-run decontaminate.py",
+                file=sys.stderr,
+            )
             return 1
     decontamination = {
         "method": decon_raw["method"],
         "benchmarks": decon_raw["benchmarks"],
         "benchmark_line_count": decon_raw["benchmark_line_count"],
-        # How many benchmark problems the method cannot see (all lines under
-        # its length floor). Absent from reports written before
-        # decontaminate.py measured it.
         **({"coverage": decon_raw["coverage"]} if "coverage" in decon_raw else {}),
         "sets": {
             name: {
@@ -227,23 +332,53 @@ def build() -> int:
         },
     }
 
-    manifest = {
-        "_comment": "Committed identity of the v2 pretraining corpus. The bins "
-                    "are local-only; this is what makes them checkable and "
-                    "rebuildable. Regenerate with tools/hfcorpus/manifest.py "
-                    "build; verify with check.",
-        "format": "little-endian u16 token ids, no header (load_mmap(path, 3))",
-        "tokenizer_of_record": "models/tokenizers/nsl_mix_v2_t40960_v49152.json",
-        "tokenizers_sha256": tokenizers,
-        "reserved": {"surfaces": specials["surfaces"], "ids": specials["ids"]},
-        "sources": sources,
-        "bins": bins,
-        "decontamination": decontamination,
-    }
-    MANIFEST.parent.mkdir(parents=True, exist_ok=True)
-    MANIFEST.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
-    print(f"wrote {MANIFEST.relative_to(REPO)}: {len(bins)} bins, "
-          f"{len(tokenizers)} tokenizer hashes, {len(sources)} sources")
+    if version >= 3:
+        man = build_v3_committed_dict(bins=bins, decontamination=decontamination)
+    else:
+        tokenizers = {}
+        for name in (
+            "nsl_code_v1_t40960_v49152.json",
+            "nsl_mix_v2_t40960_v49152.json",
+            "special_tokens.json",
+        ):
+            p = TOKENIZER_DIR / name
+            if p.exists():
+                tokenizers[f"models/tokenizers/{name}"] = sha256_file(p)
+        specials = json.loads((TOKENIZER_DIR / "special_tokens.json").read_text())
+        sources = {}
+        for name, info in DATASETS.items():
+            entry = dict(info)
+            d = HF / name
+            if d.is_dir():
+                rev = hf_revision(d)
+                if rev:
+                    entry["revision"] = rev
+                parquet = sorted(q.relative_to(d).as_posix() for q in d.rglob("*.parquet"))
+                if parquet:
+                    entry["files"] = parquet
+            sources[name] = entry
+        man = {
+            "_comment": (
+                "Committed identity of the v2 pretraining corpus. The bins "
+                "are local-only; this is what makes them checkable and "
+                "rebuildable. Regenerate with tools/hfcorpus/manifest.py "
+                "build --version 2; verify with check --version 2."
+            ),
+            "format": "little-endian u16 token ids, no header (load_mmap(path, 3))",
+            "tokenizer_of_record": "models/tokenizers/nsl_mix_v2_t40960_v49152.json",
+            "tokenizers_sha256": tokenizers,
+            "reserved": {"surfaces": specials["surfaces"], "ids": specials["ids"]},
+            "sources": sources,
+            "bins": bins,
+            "decontamination": decontamination,
+        }
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(man, indent=2, ensure_ascii=False) + "\n")
+    print(
+        f"wrote {out_path.relative_to(REPO)}: {len(bins)} bins, "
+        f"{len(man['tokenizers_sha256'])} tokenizer hashes, {len(man['sources'])} sources"
+    )
     return 0
 
 
@@ -252,33 +387,67 @@ def fail(msgs: list[str], msg: str) -> None:
     msgs.append(msg)
 
 
-def check(hash_bins: bool) -> int:
-    if not MANIFEST.exists():
-        print(f"check: {MANIFEST} missing — run build first", file=sys.stderr)
+def check(hash_bins: bool, version: int = 3) -> int:
+    mpath = manifest_path(version)
+    if not mpath.exists():
+        print(f"check: {mpath} missing — run build first", file=sys.stderr)
         return 1
-    man = json.loads(MANIFEST.read_text())
+    man = json.loads(mpath.read_text())
     bad: list[str] = []
 
-    for rel, want in man["tokenizers_sha256"].items():
-        p = REPO / rel
+    for rel_path, want in man["tokenizers_sha256"].items():
+        p = REPO / rel_path
         if not p.exists():
-            fail(bad, f"{rel}: file missing")
+            fail(bad, f"{rel_path}: file missing")
         elif (got := sha256_file(p)) != want:
-            fail(bad, f"{rel}: sha256 {got[:12]}… != manifest {want[:12]}…")
+            fail(bad, f"{rel_path}: sha256 {got[:12]}… != manifest {want[:12]}…")
         else:
-            print(f"  PASS  {rel} hash")
+            print(f"  PASS  {rel_path} hash")
 
-    tok = json.loads((REPO / man["tokenizer_of_record"]).read_text())
+    tok_path = REPO / man["tokenizer_of_record"]
+    tok = json.loads(tok_path.read_text())
     added = {a["content"]: a["id"] for a in tok.get("added_tokens", [])}
     for surface, tid in man["reserved"]["ids"].items():
         if added.get(surface) != tid:
             fail(bad, f"{surface}: tokenizer id {added.get(surface)} != manifest {tid}")
-    print(f"  PASS  {len(man['reserved']['ids'])} reserved ids match the tokenizer"
-          if not bad else "")
+
+    sp_rel = man.get(
+        "special_tokens_file",
+        "models/tokenizers/special_tokens_v3.json" if version >= 3 else "models/tokenizers/special_tokens.json",
+    )
+    sp_record = json.loads((REPO / sp_rel).read_text())
+    if sp_record["surfaces"] != man["reserved"]["surfaces"]:
+        fail(bad, f"reserved surfaces diverge from {sp_rel}")
+    if sp_record["ids"] != man["reserved"]["ids"]:
+        fail(bad, f"reserved ids diverge from {sp_rel}")
+
+    if not bad:
+        print(f"  PASS  {len(man['reserved']['ids'])} reserved ids match tokenizer & {sp_rel}")
+
+    if version >= 3:
+        from train_tokenizer import verify_tokenizer_hygiene
+
+        try:
+            hyg = verify_tokenizer_hygiene(
+                tok_path,
+                man["reserved"]["surfaces"],
+                vocab_size=32768,
+                max_token_bytes=16,
+                single_digit=True,
+            )
+            print(
+                f"  PASS  v3 hygiene: vocab={hyg['vocab_size']}, "
+                f"specials={hyg['special_id_range']}, "
+                f"max_bytes={hyg['max_non_special_token_bytes']}, "
+                f"compound_specials=0, multi_digit=0"
+            )
+        except ValueError as exc:
+            fail(bad, str(exc))
 
     if hash_bins:
-        for b, entry in man["bins"].items():
-            p = MIX / b
+        mix_dir = MIX_V3 if version >= 3 else MIX_V2
+        for b, entry in man.get("bins", {}).items():
+            p = mix_dir / b
             if not p.exists():
                 fail(bad, f"{b}: bin missing locally")
                 continue
@@ -295,10 +464,21 @@ def check(hash_bins: bool) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["build", "check"])
-    ap.add_argument("--hash-bins", action="store_true",
-                    help="also re-hash the local 45 GB of bins (check only)")
+    ap.add_argument("--version", type=int, choices=[2, 3], default=3)
+    ap.add_argument(
+        "--committed-only",
+        action="store_true",
+        help="build v3 manifest from committed tokenizer files without local bins",
+    )
+    ap.add_argument(
+        "--hash-bins",
+        action="store_true",
+        help="also re-hash local bins (check only)",
+    )
     args = ap.parse_args()
-    return build() if args.mode == "build" else check(args.hash_bins)
+    if args.mode == "build":
+        return build(version=args.version, committed_only=args.committed_only)
+    return check(args.hash_bins, version=args.version)
 
 
 if __name__ == "__main__":

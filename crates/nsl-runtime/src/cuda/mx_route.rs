@@ -202,7 +202,11 @@ pub(crate) const SHARE_COLS: i64 = 2;
 /// handle; `0` when the tensor or the device is outside the contract, and
 /// each reader then quantizes for itself as before.
 pub(crate) fn shared_new(t_ptr: i64, mask: i64) -> i64 {
-    if t_ptr == 0 || !super::mx_quant::supported() || super::graph_capture::enabled() {
+    let dt = crate::storage_dt::declared_gemm_dtype();
+    if dt == nsl_abi::wire::gemm_dtype::FP8 || dt == nsl_abi::wire::gemm_dtype::NVFP4 {
+        return 0;
+    }
+    if t_ptr == 0 || !super::mx_quant::supported() {
         return 0;
     }
     let t = NslTensor::from_ptr_ref(t_ptr);
@@ -419,9 +423,6 @@ fn product(a_ptr: i64, b_ptr: i64, out_tag: u16, acc: Option<i64>, h: i64) -> Op
     if !super::mx_quant::supported() {
         return unsupported_device(None);
     }
-    if super::graph_capture::enabled() {
-        return decline(None);
-    }
     if a.ndim < 2
         || b.ndim != 2
         || a.len == 0
@@ -519,20 +520,28 @@ fn product(a_ptr: i64, b_ptr: i64, out_tag: u16, acc: Option<i64>, h: i64) -> Op
 /// `a @ b` stored `out_tag` as an MXFP8 GEMM (`nsl_tensor_matmul_mx`), its
 /// activation operand from the handle `h` when that holds it (`0`: none).
 pub(crate) fn matmul(a_ptr: i64, b_ptr: i64, out_tag: u16, h: i64) -> Option<i64> {
-    product(a_ptr, b_ptr, out_tag, None, h)
+    match crate::storage_dt::declared_gemm_dtype() {
+        nsl_abi::wire::gemm_dtype::FP8 => super::fp8_route::matmul(a_ptr, b_ptr, out_tag, None),
+        nsl_abi::wire::gemm_dtype::NVFP4 => super::nvfp4_route::matmul(a_ptr, b_ptr, out_tag, None),
+        _ => product(a_ptr, b_ptr, out_tag, None, h),
+    }
 }
 
-/// `c + a @ b` into a new f32 tensor shaped like `c`, as one MXFP8 GEMM with
+/// `c + a @ b` into a new f32 tensor shaped like `c`, as one low-precision GEMM with
 /// `c` added in its epilogue (`nsl_tensor_matmul_acc` route 4).
 pub(crate) fn matmul_acc(a_ptr: i64, b_ptr: i64, c_ptr: i64, h: i64) -> Option<i64> {
-    product(a_ptr, b_ptr, DTYPE_F32, Some(c_ptr), h)
+    match crate::storage_dt::declared_gemm_dtype() {
+        nsl_abi::wire::gemm_dtype::FP8 => super::fp8_route::matmul(a_ptr, b_ptr, DTYPE_F32, Some(c_ptr)),
+        nsl_abi::wire::gemm_dtype::NVFP4 => super::nvfp4_route::matmul(a_ptr, b_ptr, DTYPE_F32, Some(c_ptr)),
+        _ => product(a_ptr, b_ptr, DTYPE_F32, Some(c_ptr), h),
+    }
 }
 
 /// `m += scale · x^T g` for f32 `m [d_in, d_out]`, `x [N, d_in]` and
-/// `g [N, d_out]` contiguous (f32 or bf16) as one MXFP8 GEMM; `false`
+/// `g [N, d_out]` contiguous (f32 or bf16) as one low-precision GEMM; `false`
 /// (nothing written, the accumulator's fresh mark untouched) outside the
 /// contract.
-#[allow(clippy::too_many_arguments)] // the GEMM's three tensors, its shape, its scale and the operands' two handles
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn wgrad_accum(
     m_ptr: i64,
     x_ptr: i64,
@@ -544,11 +553,17 @@ pub(crate) fn wgrad_accum(
     hx: i64,
     hg: i64,
 ) -> bool {
+    match crate::storage_dt::declared_gemm_dtype() {
+        nsl_abi::wire::gemm_dtype::FP8 => {
+            return super::fp8_route::wgrad_accum(m_ptr, x_ptr, g_ptr, n_rows, d_in, d_out, scale);
+        }
+        nsl_abi::wire::gemm_dtype::NVFP4 => {
+            return super::nvfp4_route::wgrad_accum(m_ptr, x_ptr, g_ptr, n_rows, d_in, d_out, scale);
+        }
+        _ => {}
+    }
     if !super::mx_quant::supported() {
         return unsupported_device(false);
-    }
-    if super::graph_capture::enabled() {
-        return decline(false);
     }
     let (m, x, g) = (
         NslTensor::from_ptr_ref(m_ptr),

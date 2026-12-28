@@ -24,12 +24,21 @@ fn rope_freq_table(dim: int, max_seq_len: int, theta: float) -> Tensor:
     let tensors = [freqs, freqs]
     return tensor_cat(tensors, 1)
 
+## Build a context-extended `[max_seq_len, dim]` rotary frequency table using
+## NTK-aware base scaling (`theta_eff = theta * ntk_factor^(dim / (dim - 2))`).
+## When `ntk_factor <= 1.0`, this is identical to `rope_freq_table`.
+fn rope_freq_table_scaled(dim: int, max_seq_len: int, theta: float, ntk_factor: float) -> Tensor:
+    let theta_eff = theta
+    if ntk_factor > 1.0:
+        theta_eff = theta * (ntk_factor ** (float(dim) / float(dim - 2)))
+    return rope_freq_table(dim, max_seq_len, theta_eff)
+
 ## Rotary position embeddings (RoPE), applied to Q and K.
 ##
 ## `cos`/`sin` are precomputed over the whole `[max_seq_len, dim]` grid
 ## at construction and gathered per call, rather than rebuilt on every
-## attention layer. Consequently `seq_len` must not exceed
-## `max_seq_len`: the bound is enforced at the gather, which aborts
+## attention layer. Consequently `seq_len` (or `offset + seq_len`) must not
+## exceed `max_seq_len`: the bound is enforced at the gather, which aborts
 ## naming the offending index.
 ##
 ## The `_`-prefixed fields are derived constants, not parameters — the
@@ -41,8 +50,8 @@ model RotaryEmbedding(dim: int, max_seq_len: int, theta: float):
     # Still needed by forward_with_positions(), whose positions are per-token
     # and therefore not a prefix of the cached table.
     inv_freq: Tensor = exp(arange(0.0, float(dim), 2.0) * (-1.0 * log(theta) / float(dim)))
-    _dim: Tensor = full([1], float(dim))
-    _half_dim: Tensor = full([1], float(dim) / 2.0)
+    _dim: int = dim
+    _half_dim: int = dim // 2
 
     # Cached cos/sin over the full [max_seq_len, dim] position grid, built
     # ONCE at construction. `forward` gathers the first `seq_len` rows instead
@@ -56,6 +65,58 @@ model RotaryEmbedding(dim: int, max_seq_len: int, theta: float):
     # constants, not weights.
     _cos_table: Tensor = tensor_cos(rope_freq_table(dim, max_seq_len, theta))
     _sin_table: Tensor = tensor_sin(rope_freq_table(dim, max_seq_len, theta))
+
+    ## Gather the `[seq_len, dim]` cosine table for positions `0..seq_len`.
+    ## Prefer `cos_table`/`sin_table` over `cos_sin` inside `--source-ad` train
+    ## blocks so every call returns a single Tensor with no tuple destructuring.
+    fn cos_table(self, seq_len: int) -> Tensor:
+        let pos = arange(0.0, float(seq_len))
+        return embedding_lookup(self._cos_table, pos)
+
+    ## Gather the `[seq_len, dim]` sine table for positions `0..seq_len`.
+    fn sin_table(self, seq_len: int) -> Tensor:
+        let pos = arange(0.0, float(seq_len))
+        return embedding_lookup(self._sin_table, pos)
+
+    ## Gather `[seq_len, dim]` cosine rows for positions `offset..offset + seq_len`.
+    fn cos_table_offset(self, seq_len: int, offset: int) -> Tensor:
+        let pos = arange(float(offset), float(offset + seq_len))
+        return embedding_lookup(self._cos_table, pos)
+
+    ## Gather `[seq_len, dim]` sine rows for positions `offset..offset + seq_len`.
+    fn sin_table_offset(self, seq_len: int, offset: int) -> Tensor:
+        let pos = arange(float(offset), float(offset + seq_len))
+        return embedding_lookup(self._sin_table, pos)
+
+    ## Gather `[batch, 1, seq_len, dim]` cosine rows from packed `position_ids`.
+    fn cos_table_positions(self, position_ids: Tensor) -> Tensor:
+        let ps = position_ids.shape
+        let batch = ps[0]
+        let seq_len = ps[1]
+        let d = self._dim
+        let flat_pos = position_ids.reshape([batch * seq_len])
+        return embedding_lookup(self._cos_table, flat_pos).reshape([batch, 1, seq_len, d])
+
+    ## Gather `[batch, 1, seq_len, dim]` sine rows from packed `position_ids`.
+    fn sin_table_positions(self, position_ids: Tensor) -> Tensor:
+        let ps = position_ids.shape
+        let batch = ps[0]
+        let seq_len = ps[1]
+        let d = self._dim
+        let flat_pos = position_ids.reshape([batch * seq_len])
+        return embedding_lookup(self._sin_table, flat_pos).reshape([batch, 1, seq_len, d])
+
+    ## Convenience tuple wrapper returning `(cos_table(seq_len), sin_table(seq_len))`.
+    fn cos_sin(self, seq_len: int) -> (Tensor, Tensor):
+        return (self.cos_table(seq_len), self.sin_table(seq_len))
+
+    ## Convenience tuple wrapper for KV-cached decoding at `offset..offset + seq_len`.
+    fn cos_sin_offset(self, seq_len: int, offset: int) -> (Tensor, Tensor):
+        return (self.cos_table_offset(seq_len, offset), self.sin_table_offset(seq_len, offset))
+
+    ## Convenience tuple wrapper for packed `position_ids`.
+    fn cos_sin_positions(self, position_ids: Tensor) -> (Tensor, Tensor):
+        return (self.cos_table_positions(position_ids), self.sin_table_positions(position_ids))
 
     fn forward(self, x: Tensor, seq_len: int) -> Tensor:
         # x shape: [batch, heads, seq, head_dim]
@@ -85,6 +146,13 @@ model RotaryEmbedding(dim: int, max_seq_len: int, theta: float):
         # The tables are constants: rope passes no gradient into them.
         return rope(x, cos_emb, sin_emb)
 
+    ## Rotate `x` (`[batch, heads, seq_len, head_dim]`) at positions
+    ## `offset..offset + seq_len` for KV-cached decoding.
+    fn forward_offset(self, x: Tensor, seq_len: int, offset: int) -> Tensor:
+        let cos_emb = self.cos_table_offset(seq_len, offset)
+        let sin_emb = self.sin_table_offset(seq_len, offset)
+        return rope(x, cos_emb, sin_emb)
+
     # Packed-sequence variant: positions come from an explicit [batch, seq]
     # tensor instead of arange(seq_len), so packed batches can reset the
     # rotary position to 0 at each document start (the DataLoader emits
@@ -106,8 +174,8 @@ model RotaryEmbedding(dim: int, max_seq_len: int, theta: float):
         let s = x.shape
         let batch = s[0]
         let seq_len = s[2]
-        let half_d = int(self._half_dim.item())
-        let d = int(self._dim.item())
+        let half_d = self._half_dim
+        let d = self._dim
 
         # Per-row outer product: freqs[b, seq, dim/2] = pos[b, :, None] * inv_freq[None, :]
         # (rank-3 @ rank-2 batched matmul — same idiom as the GQA projections).

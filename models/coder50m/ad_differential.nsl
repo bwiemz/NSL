@@ -42,7 +42,8 @@ train(model=m, epochs=1, grad_accumulation=1, grad_clip=1.0):
     scheduler: warmup_cosine(warmup_steps=10, total_steps=128, min_lr=0.00003)
     step(batch):
         let logits = m.forward_train(batch.input_ids, false)
-        let flat_logits = logits.reshape([1024, 49152])
+        let ls = logits.shape
+        let flat_logits = logits.reshape([ls[0] * ls[1], ls[2]])
         let flat_labels = batch.labels.reshape([1024])
         let loss = cross_entropy(flat_logits, flat_labels)
     callbacks:

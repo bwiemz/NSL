@@ -11,12 +11,14 @@ use prost::Message as _;
 use crate::onnx_proto::{
     AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto,
     TensorShapeDimProto, TensorShapeProto, TensorTypeProto, TypeProto, ValueInfoProto,
-    ATTRIBUTE_INT, ATTRIBUTE_INTS, DOUBLE, FLOAT, FLOAT16, INT64,
+    ATTRIBUTE_INT, ATTRIBUTE_INTS, BFLOAT16, DOUBLE, FLOAT, FLOAT16, FLOAT8E4M3FN, FLOAT8E5M2,
+    INT32, INT64, INT8, UINT4, UINT8,
 };
 use crate::tensor::{
-    nsl_tensor_contiguous, nsl_tensor_free, NslTensor, DTYPE_CUSTOM_START, DTYPE_F32, DTYPE_F64, DTYPE_FP16,
+    nsl_tensor_contiguous, nsl_tensor_free, NslTensor, DTYPE_BF16, DTYPE_CUSTOM_START, DTYPE_F32,
+    DTYPE_F64, DTYPE_FP16, DTYPE_FP8E4M3, DTYPE_FP8E5M2, DTYPE_I32, DTYPE_INT8,
 };
-use crate::trace::{shape_of, AttrValue, OpType, TraceGraph};
+use crate::trace::{shape_of, AttrValue, OpType, QdqWeightSnapshot, TraceGraph};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // OpType → ONNX op-name mapping
@@ -43,6 +45,8 @@ fn op_type_to_onnx(op: OpType) -> &'static str {
         OpType::Log => "Log",
         OpType::Sqrt => "Sqrt",
         OpType::Identity => "Identity",
+        OpType::QuantizeLinear => "QuantizeLinear",
+        OpType::DequantizeLinear => "DequantizeLinear",
     }
 }
 
@@ -74,17 +78,9 @@ fn make_value_info(name: &str, elem_type: i32, shape: &[i64]) -> ValueInfoProto 
 /// Read all tensor data as little-endian bytes.
 /// Returns (raw_bytes, onnx_data_type).
 ///
-/// f64/f32 keep their exact ONNX types (DOUBLE/FLOAT). fp16 is emitted natively
-/// as ONNX FLOAT16 — its raw little-endian IEEE-754 half bits are exactly NSL's
-/// in-memory layout. Every other *known* numeric dtype (bf16, i32, u16 token
-/// ids) is upcast losslessly to f32 and emitted as FLOAT so any ONNX consumer
-/// can read it. Custom block-packed dtypes (>= DTYPE_CUSTOM_START) have no ONNX
-/// tensor representation and refuse loudly.
-///
-/// The previous implementation silently returned an EMPTY `raw_data` with a
-/// FLOAT placeholder for every dtype other than f64/f32, corrupting exported
-/// initializers (fp16/bf16/int weights) into zero-length tensors with no error —
-/// a deferral-must-refuse violation.
+/// Emits native ONNX TensorProto types for f64 (DOUBLE), f32 (FLOAT),
+/// fp16 (FLOAT16), bf16 (BFLOAT16), int8 (INT8), fp8e4m3 (FLOAT8E4M3FN),
+/// fp8e5m2 (FLOAT8E5M2), and i32 (INT32). Custom block-packed dtypes refuse loudly.
 unsafe fn tensor_raw_bytes(t: &NslTensor) -> (Vec<u8>, i32) {
     let len = t.len as usize;
     match t.dtype {
@@ -97,9 +93,28 @@ unsafe fn tensor_raw_bytes(t: &NslTensor) -> (Vec<u8>, i32) {
             (slice.iter().flat_map(|v| v.to_le_bytes()).collect(), FLOAT)
         }
         DTYPE_FP16 => {
-            // ONNX FLOAT16 raw_data is the little-endian half bits verbatim.
             let slice = unsafe { std::slice::from_raw_parts(t.data as *const u16, len) };
             (slice.iter().flat_map(|v| v.to_le_bytes()).collect(), FLOAT16)
+        }
+        DTYPE_BF16 => {
+            let slice = unsafe { std::slice::from_raw_parts(t.data as *const u16, len) };
+            (slice.iter().flat_map(|v| v.to_le_bytes()).collect(), BFLOAT16)
+        }
+        DTYPE_INT8 => {
+            let slice = unsafe { std::slice::from_raw_parts(t.data as *const u8, len) };
+            (slice.to_vec(), INT8)
+        }
+        DTYPE_FP8E4M3 => {
+            let slice = unsafe { std::slice::from_raw_parts(t.data as *const u8, len) };
+            (slice.to_vec(), FLOAT8E4M3FN)
+        }
+        DTYPE_FP8E5M2 => {
+            let slice = unsafe { std::slice::from_raw_parts(t.data as *const u8, len) };
+            (slice.to_vec(), FLOAT8E5M2)
+        }
+        DTYPE_I32 => {
+            let slice = unsafe { std::slice::from_raw_parts(t.data as *const i32, len) };
+            (slice.iter().flat_map(|v| v.to_le_bytes()).collect(), INT32)
         }
         d if d >= DTYPE_CUSTOM_START => crate::fatal::die(
             crate::fatal::Fatal::Unsupported,
@@ -109,8 +124,7 @@ unsafe fn tensor_raw_bytes(t: &NslTensor) -> (Vec<u8>, i32) {
             ),
         ),
         _ => {
-            // Known narrow dtypes (bf16, i32, u16 token ids): upcast losslessly
-            // to f32 element-by-element via read_scalar_as_f64 and emit FLOAT.
+            // Remaining narrow token/segment tags: upcast losslessly to f32.
             let bytes: Vec<u8> = (0..len)
                 .flat_map(|i| (t.read_scalar_as_f64(i) as f32).to_le_bytes())
                 .collect();
@@ -128,7 +142,164 @@ fn onnx_dtype(dtype: u16) -> i32 {
     match dtype {
         DTYPE_F64 => DOUBLE,
         DTYPE_FP16 => FLOAT16,
+        DTYPE_BF16 => BFLOAT16,
+        DTYPE_INT8 => INT8,
+        DTYPE_FP8E4M3 => FLOAT8E4M3FN,
+        DTYPE_FP8E5M2 => FLOAT8E5M2,
+        DTYPE_I32 => INT32,
         _ => FLOAT,
+    }
+}
+
+/// Whether an ONNX data type requires opset 21 (FP8 / 4-bit / blockwise QDQ).
+fn needs_opset_21_dtype(dt: i32) -> bool {
+    matches!(dt, BFLOAT16 | FLOAT8E4M3FN | FLOAT8E5M2 | UINT4 | crate::onnx_proto::INT4)
+}
+
+/// Emit initializers and QDQ `DequantizeLinear` (+ optional AWQ `Mul`) nodes
+/// for a captured quantized weight snapshot, returning the output tensor name.
+fn emit_qdq_dequant_node(
+    snap: &QdqWeightSnapshot,
+    initializers: &mut Vec<TensorProto>,
+    nodes: &mut Vec<NodeProto>,
+) -> String {
+    use crate::quantize::{
+        DTYPE_AWQ4, DTYPE_FP8_E4M3, DTYPE_INT4, DTYPE_INT8, GRAN_PER_CHANNEL, GRAN_PER_GROUP,
+    };
+
+    let base_idx = initializers.len();
+    let qw_name = format!("qweight_{base_idx}");
+    let sc_name = format!("qscale_{base_idx}");
+
+    let (onnx_qdt, q_bytes, has_zp, zp_bytes) = match snap.dtype {
+        DTYPE_INT8 => (UINT8, snap.data.clone(), true, snap.zero_points.clone()),
+        DTYPE_INT4 | DTYPE_AWQ4 => {
+            // ONNX opset 21 UINT4 packs 2 nibbles/byte, low nibble first — exact match!
+            // Pack zero_points as UINT4 too (2 per byte, low nibble first).
+            let mut zp_packed = vec![0u8; snap.zero_points.len().div_ceil(2)];
+            for (i, &z) in snap.zero_points.iter().enumerate() {
+                if i % 2 == 0 {
+                    zp_packed[i / 2] |= z & 0x0F;
+                } else {
+                    zp_packed[i / 2] |= (z & 0x0F) << 4;
+                }
+            }
+            (UINT4, snap.data.clone(), true, zp_packed)
+        }
+        DTYPE_FP8_E4M3 => (FLOAT8E4M3FN, snap.data.clone(), false, Vec::new()),
+        _ => (UINT8, snap.data.clone(), true, snap.zero_points.clone()),
+    };
+
+    // Weight initializer
+    initializers.push(TensorProto {
+        dims: snap.shape.clone(),
+        data_type: onnx_qdt,
+        name: qw_name.clone(),
+        raw_data: q_bytes,
+    });
+
+    // Scale / zero-point shape per ONNX opset 21 DequantizeLinear rules
+    let mut attrs = Vec::new();
+    let scale_dims: Vec<i64> = match snap.granularity {
+        GRAN_PER_CHANNEL => {
+            attrs.push(AttributeProto {
+                name: "axis".to_string(),
+                r#type: ATTRIBUTE_INT,
+                i: snap.gran_axis,
+                ints: vec![],
+            });
+            vec![snap.scales.len() as i64]
+        }
+        GRAN_PER_GROUP => {
+            attrs.push(AttributeProto {
+                name: "axis".to_string(),
+                r#type: ATTRIBUTE_INT,
+                i: snap.gran_axis,
+                ints: vec![],
+            });
+            attrs.push(AttributeProto {
+                name: "block_size".to_string(),
+                r#type: ATTRIBUTE_INT,
+                i: snap.group_size,
+                ints: vec![],
+            });
+            let mut d = snap.shape.clone();
+            let ax = snap.gran_axis as usize;
+            if ax < d.len() {
+                let gs = snap.group_size.max(1);
+                d[ax] = (d[ax] + gs - 1) / gs;
+                // Keep inner dims = 1 when scales are broadcast across inner dims
+                for dim in d.iter_mut().skip(ax + 1) {
+                    *dim = 1;
+                }
+            }
+            let expected: i64 = d.iter().product();
+            if expected == snap.scales.len() as i64 {
+                d
+            } else {
+                vec![snap.scales.len() as i64]
+            }
+        }
+        _ => vec![], // scalar per-tensor scale
+    };
+
+    initializers.push(TensorProto {
+        dims: scale_dims.clone(),
+        data_type: FLOAT,
+        name: sc_name.clone(),
+        raw_data: snap.scales.iter().flat_map(|v| v.to_le_bytes()).collect(),
+    });
+
+    let mut deq_inputs = vec![qw_name, sc_name];
+    if has_zp {
+        let zp_name = format!("qzp_{base_idx}");
+        initializers.push(TensorProto {
+            dims: scale_dims,
+            data_type: onnx_qdt,
+            name: zp_name.clone(),
+            raw_data: zp_bytes,
+        });
+        deq_inputs.push(zp_name);
+    }
+
+    let deq_node_name = format!("node_{}", nodes.len());
+    let deq_out = format!("{deq_node_name}_out");
+    nodes.push(NodeProto {
+        input: deq_inputs,
+        output: vec![deq_out.clone()],
+        name: deq_node_name,
+        op_type: "DequantizeLinear".to_string(),
+        domain: String::new(),
+        attribute: attrs,
+    });
+
+    // If AWQ per-input-channel inverse scales were attached, emit `Mul(w_deq, awq_scales [K, 1])`.
+    if let Some(ch_scales) = &snap.channel_scales {
+        let awq_name = format!("awq_scales_{base_idx}");
+        let awq_dims = if snap.shape.len() == 2 {
+            vec![ch_scales.len() as i64, 1]
+        } else {
+            vec![ch_scales.len() as i64]
+        };
+        initializers.push(TensorProto {
+            dims: awq_dims,
+            data_type: FLOAT,
+            name: awq_name.clone(),
+            raw_data: ch_scales.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        });
+        let mul_name = format!("node_{}", nodes.len());
+        let mul_out = format!("{mul_name}_out");
+        nodes.push(NodeProto {
+            input: vec![deq_out, awq_name],
+            output: vec![mul_out.clone()],
+            name: mul_name,
+            op_type: "Mul".to_string(),
+            domain: String::new(),
+            attribute: vec![],
+        });
+        mul_out
+    } else {
+        deq_out
     }
 }
 
@@ -149,7 +320,7 @@ fn initializer(graph: &TraceGraph, ptr: i64, user: &str, name: String) -> Result
         return Err(format!(
             "{user} (shape {dims:?}) is computed by an operation that cannot be exported. \
              These can: + - * / @, neg, exp, log, sqrt, relu, sigmoid, tanh, softmax, reshape, \
-             transpose, unsqueeze, expand and cat"
+             transpose, unsqueeze, expand, cat, QuantizeLinear and DequantizeLinear"
         ));
     }
     let row_major = nsl_tensor_contiguous(ptr);
@@ -189,16 +360,35 @@ pub fn build_onnx_model(graph: &TraceGraph) -> Result<ModelProto, String> {
     let mut names: HashMap<i64, String> = graph.inputs.iter().cloned().collect();
     let mut initializers: Vec<TensorProto> = Vec::new();
     let mut nodes: Vec<NodeProto> = Vec::new();
+    let mut requires_opset_21 = false;
     let live = live_ops(graph);
 
     for (op, _) in graph.ops.iter().zip(live).filter(|(_, live)| *live) {
+        // Quantized weight QDQ expansion (`DequantizeLinear` [+ optional AWQ `Mul`])
+        if op.op_type == OpType::DequantizeLinear
+            && op.input_ptrs.len() == 1
+            && let Some(snap) = graph.qdq_weights.get(&op.input_ptrs[0])
+        {
+            requires_opset_21 = true;
+            let out_name = emit_qdq_dequant_node(snap, &mut initializers, &mut nodes);
+            names.insert(op.output_ptr, out_name);
+            continue;
+        }
+        if matches!(op.op_type, OpType::QuantizeLinear | OpType::DequantizeLinear) {
+            requires_opset_21 = true;
+        }
+
         let op_type = op_type_to_onnx(op.op_type);
         let mut input = Vec::with_capacity(op.input_ptrs.len() + 1);
         for (i, ptr) in op.input_ptrs.iter().enumerate() {
             if !names.contains_key(ptr) {
                 let name = format!("initializer_{}", initializers.len());
                 let user = format!("operand {i} of `{op_type}`");
-                initializers.push(initializer(graph, *ptr, &user, name.clone())?);
+                let init = initializer(graph, *ptr, &user, name.clone())?;
+                if needs_opset_21_dtype(init.data_type) {
+                    requires_opset_21 = true;
+                }
+                initializers.push(init);
                 names.insert(*ptr, name);
             }
             input.push(names[ptr].clone());
@@ -245,10 +435,11 @@ pub fn build_onnx_model(graph: &TraceGraph) -> Result<ModelProto, String> {
     let mut output = Vec::with_capacity(graph.outputs.len());
     for (ptr, name) in &graph.outputs {
         let result = NslTensor::from_ptr_ref(*ptr);
-        output.push(make_value_info(name, onnx_dtype(result.dtype), &shape_of(result)));
-        // Rename the result: the op that computes it writes to the output's
-        // name, and later readers follow. A model that returns its input or a
-        // weight computes nothing, so it copies.
+        let dt = onnx_dtype(result.dtype);
+        if needs_opset_21_dtype(dt) {
+            requires_opset_21 = true;
+        }
+        output.push(make_value_info(name, dt, &shape_of(result)));
         if graph.ptr_to_node.contains_key(ptr) {
             let old = names[ptr].clone();
             for value in nodes.iter_mut().flat_map(|n| n.input.iter_mut().chain(&mut n.output)) {
@@ -259,9 +450,13 @@ pub fn build_onnx_model(graph: &TraceGraph) -> Result<ModelProto, String> {
             continue;
         }
         if !names.contains_key(ptr) {
-            let init = format!("initializer_{}", initializers.len());
-            initializers.push(initializer(graph, *ptr, "the model's result", init.clone())?);
-            names.insert(*ptr, init);
+            let init_name = format!("initializer_{}", initializers.len());
+            let init = initializer(graph, *ptr, "the model's result", init_name.clone())?;
+            if needs_opset_21_dtype(init.data_type) {
+                requires_opset_21 = true;
+            }
+            initializers.push(init);
+            names.insert(*ptr, init_name);
         }
         nodes.push(NodeProto {
             input: vec![names[ptr].clone()],
@@ -278,17 +473,23 @@ pub fn build_onnx_model(graph: &TraceGraph) -> Result<ModelProto, String> {
         .iter()
         .map(|(ptr, name)| {
             let t = NslTensor::from_ptr_ref(*ptr);
-            make_value_info(name, onnx_dtype(t.dtype), &shape_of(t))
+            let dt = onnx_dtype(t.dtype);
+            if needs_opset_21_dtype(dt) {
+                requires_opset_21 = true;
+            }
+            make_value_info(name, dt, &shape_of(t))
         })
         .collect();
 
+    let (ir_version, opset_version) = if requires_opset_21 { (10, 21) } else { (8, 17) };
+
     Ok(ModelProto {
-        ir_version: 8,
+        ir_version,
         producer_name: "nsl".to_string(),
         producer_version: env!("CARGO_PKG_VERSION").to_string(),
         opset_import: vec![OperatorSetIdProto {
             domain: String::new(),
-            version: 17,
+            version: opset_version,
         }],
         graph: Some(GraphProto {
             name: "nsl_graph".to_string(),
@@ -375,20 +576,71 @@ mod tests {
             let bits = u16::from_le_bytes(bytes.try_into().unwrap());
             assert_eq!(half::f16::from_bits(bits).to_f32(), 3.5);
 
-            // bf16 -> FLOAT (upcast), value preserved, NOT empty
+            // bf16 -> BFLOAT16, raw bf16 bits preserved
             let b = half::bf16::from_f32(4.0);
             let t = raw_tensor(b.to_bits().to_le_bytes().to_vec(), 1, DTYPE_BF16);
             let (bytes, dt) = tensor_raw_bytes(&t);
-            assert_eq!(dt, FLOAT);
-            assert_eq!(bytes.len(), 4, "bf16 must upcast to 4-byte f32, not be empty");
-            assert_eq!(f32::from_le_bytes(bytes.try_into().unwrap()), 4.0);
+            assert_eq!(dt, BFLOAT16);
+            assert_eq!(bytes.len(), 2, "bf16 must emit 2-byte native BFLOAT16");
+            let bits = u16::from_le_bytes(bytes.try_into().unwrap());
+            assert_eq!(half::bf16::from_bits(bits).to_f32(), 4.0);
 
-            // i32 token dtype (DTYPE_I32) -> FLOAT (upcast), value preserved
-            let t = raw_tensor(7i32.to_le_bytes().to_vec(), 1, crate::tensor::DTYPE_I32);
-            let (bytes, dt) = tensor_raw_bytes(&t);
-            assert_eq!(dt, FLOAT);
-            assert_eq!(f32::from_le_bytes(bytes.try_into().unwrap()), 7.0);
+            // int8 -> INT8, fp8 -> FLOAT8E4M3FN / FLOAT8E5M2, i32 -> INT32
+            let t = raw_tensor(vec![0xFBu8], 1, DTYPE_INT8);
+            assert_eq!(tensor_raw_bytes(&t), (vec![0xFBu8], INT8));
+            let t = raw_tensor(vec![0x38u8], 1, DTYPE_FP8E4M3);
+            assert_eq!(tensor_raw_bytes(&t), (vec![0x38u8], FLOAT8E4M3FN));
+            let t = raw_tensor(vec![0x3Cu8], 1, DTYPE_FP8E5M2);
+            assert_eq!(tensor_raw_bytes(&t), (vec![0x3Cu8], FLOAT8E5M2));
+            let t = raw_tensor(7i32.to_le_bytes().to_vec(), 1, DTYPE_I32);
+            assert_eq!(tensor_raw_bytes(&t), (7i32.to_le_bytes().to_vec(), INT32));
         }
+    }
+
+    #[test]
+    fn qdq_quantized_matmul_exports_opset21_dequantizelinear() {
+        use crate::quantize::{
+            DTYPE_AWQ4, DTYPE_FP8_E4M3, DTYPE_INT4, DTYPE_INT8, GRAN_PER_CHANNEL, GRAN_PER_GROUP,
+            GRAN_PER_TENSOR, nsl_qtensor_calibrate_awq, nsl_qtensor_quantize, nsl_qtensor_release,
+        };
+        let x = full(&[2, 4], 0.5);
+        let w = full(&[4, 6], 1.25);
+
+        for (dtype, gran, axis, gs, want_qdt) in [
+            (DTYPE_INT8, GRAN_PER_TENSOR, 0, 0, UINT8),
+            (DTYPE_INT4, GRAN_PER_GROUP, 0, 2, UINT4),
+            (DTYPE_FP8_E4M3, GRAN_PER_CHANNEL, 1, 0, FLOAT8E4M3FN),
+        ] {
+            let qw = nsl_qtensor_quantize(w, dtype, gran, axis, gs);
+            let graph = traced(x, |inp| nsl_tensor_matmul(inp, qw, 0));
+            let model = build_onnx_model(&graph).expect("QDQ model builds");
+            assert_eq!(model.opset_import[0].version, 21, "QDQ requires opset 21");
+            assert_eq!(model.ir_version, 10);
+            let g = model.graph.as_ref().unwrap();
+            assert_eq!(g.node.len(), 2, "expected DequantizeLinear + MatMul, got {:?}", listing(g));
+            assert_eq!(g.node[0].op_type, "DequantizeLinear");
+            assert_eq!(g.node[1].op_type, "MatMul");
+            let qinit = g.initializer.iter().find(|i| i.name.starts_with("qweight_")).unwrap();
+            assert_eq!(qinit.data_type, want_qdt);
+            assert_eq!(qinit.dims, vec![4, 6]);
+            // Protobuf round-trip
+            let encoded = model.encode_to_vec();
+            let decoded = ModelProto::decode(&encoded[..]).expect("protobuf round-trip");
+            assert_eq!(decoded, model);
+            nsl_qtensor_release(qw);
+        }
+
+        // AWQ4 with calibration emits DequantizeLinear -> (optional Mul for awq_scales) -> MatMul
+        let qawq = nsl_qtensor_calibrate_awq(w, x, DTYPE_AWQ4, GRAN_PER_GROUP, 0, 2, 2);
+        let graph = traced(x, |inp| nsl_tensor_matmul(inp, qawq, 0));
+        let model = build_onnx_model(&graph).expect("AWQ4 QDQ model builds");
+        assert_eq!(model.opset_import[0].version, 21);
+        let g = model.graph.unwrap();
+        assert_eq!(g.node[0].op_type, "DequantizeLinear");
+        assert_eq!(g.node.last().unwrap().op_type, "MatMul");
+        nsl_qtensor_release(qawq);
+        nsl_tensor_free(x);
+        nsl_tensor_free(w);
     }
 
     /// A custom block-packed dtype (>= 256) must refuse loudly rather than

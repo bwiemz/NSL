@@ -942,6 +942,15 @@ pub static REGISTRY: &[EnvVar] = &[
         "Set to 0 at build time to keep every fused LM head's gradient in its backward (the logits recompute)."
     ),
     var!(
+        "NSL_LCE_MXFP8",
+        Bool,
+        "1 = on; anything else (incl. unset) = off",
+        "off (BF16 row-chunked GEMMs)",
+        Behavior,
+        Runtime,
+        "Set to 1 on Blackwell (sm >= 100) to run @fused_lm_ce row-chunked logits, dX, and dW GEMMs in MXFP8 when dims are multiples of 32."
+    ),
+    var!(
         "NSL_LCE_ROW_CHUNK",
         Int,
         "rows (0 = the budget's)",
@@ -1093,6 +1102,15 @@ pub static REGISTRY: &[EnvVar] = &[
         Test,
         Test,
         "Test harness only: names the mixed-dtype tensor op the re-exec'd child makes (expected to exit with the unsupported-dtype code)."
+    ),
+    var!(
+        "NSL_MUON_BATCH_BF16",
+        Bool,
+        "1 = on; anything else (incl. unset) = off",
+        "off (FP32/TF32 Newton-Schulz workspace)",
+        Behavior,
+        Runtime,
+        "Set to 1 to store batched Muon Newton-Schulz workspaces in bf16 and run batched NS GEMMs on BF16 Tensor Cores (m, g, and params stay f32)."
     ),
     var!(
         "NSL_MUON_BATCH_MB",
@@ -1588,6 +1606,24 @@ pub static REGISTRY: &[EnvVar] = &[
         Behavior,
         Runtime,
         "Set to 0 to serve unpacked scaled_dot_product_attention with the kernels before the tensor-core ones (f16 output, atomic dQ, CPU backward on tape AD)."
+    ),
+    var!(
+        "NSL_TC_ATTN_BF16_MMA",
+        Bool,
+        "0 only",
+        "on (bf16 tensor-core attention kernels execute native bf16 MMA without f16 conversion or dO prescaling)",
+        Perf,
+        Runtime,
+        "Set to 0 to run bf16-I/O tensor-core attention kernels through the legacy f16 MMA path with dynamic dO prescaling."
+    ),
+    var!(
+        "NSL_TC_ATTN_CPASYNC",
+        Bool,
+        "0 only",
+        "on (bf16 native-MMA tensor-core attention kernels double-buffer K/V/Q/dO SMEM tiles with cp.async.cg)",
+        Perf,
+        Runtime,
+        "Set to 0 to disable cp.async double-buffered SMEM pipelining in bf16 tensor-core attention kernels and fall back to register-staged TileMap loads."
     ),
     var!(
         "NSL_TC_ATTN_LPT",

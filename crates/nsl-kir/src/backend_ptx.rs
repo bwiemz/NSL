@@ -979,6 +979,18 @@ fn emit_op(ptx: &mut String, op: &KirOp, ir: &KernelIR) {
             )
             .unwrap();
         }
+        KirOp::CpAsyncZfill { dst, src, bytes, src_size } => {
+            let dst_prefix = var_reg_prefix(ir, *dst, *dst);
+            let src_prefix = var_reg_prefix(ir, *src, *src);
+            let sz_prefix = var_reg_prefix(ir, *src_size, *src_size);
+            let cache_op = if *bytes == 16 { "cg" } else { "ca" };
+            writeln!(
+                ptx,
+                "    cp.async.{}.shared.global [{}{}], [{}{}], {}, {}{};",
+                cache_op, dst_prefix, dst, src_prefix, src, bytes, sz_prefix, src_size
+            )
+            .unwrap();
+        }
         KirOp::CpAsyncCommit => {
             writeln!(ptx, "    cp.async.commit_group;").unwrap();
         }
@@ -1059,6 +1071,46 @@ fn emit_op(ptx: &mut String, op: &KirOp, ir: &KernelIR) {
                 r(vals[3]),
                 r(vals[2]),
                 r(*dst)
+            )
+            .unwrap();
+        }
+        KirOp::PackE5m2x4 { dst, vals } => {
+            let r = |v: VarId| format!("{}{}", var_reg_prefix(ir, v, v), v);
+            writeln!(
+                ptx,
+                "    {{ .reg .b16 lo, hi; cvt.rn.satfinite.e5m2x2.f32 lo, {}, {}; \
+                 cvt.rn.satfinite.e5m2x2.f32 hi, {}, {}; mov.b32 {}, {{lo, hi}}; }}",
+                r(vals[1]),
+                r(vals[0]),
+                r(vals[3]),
+                r(vals[2]),
+                r(*dst)
+            )
+            .unwrap();
+        }
+        KirOp::UnpackE4m3x2 { dst, src } => {
+            let r = |v: VarId| format!("{}{}", var_reg_prefix(ir, v, v), v);
+            writeln!(
+                ptx,
+                "    {{ .reg .b16 raw, h0, h1; .reg .b32 pair; cvt.u16.u32 raw, {}; \
+                 cvt.rn.f16x2.e4m3x2 pair, raw; mov.b32 {{h0, h1}}, pair; \
+                 cvt.f32.f16 {}, h0; cvt.f32.f16 {}, h1; }}",
+                r(*src),
+                r(dst[0]),
+                r(dst[1])
+            )
+            .unwrap();
+        }
+        KirOp::UnpackE5m2x2 { dst, src } => {
+            let r = |v: VarId| format!("{}{}", var_reg_prefix(ir, v, v), v);
+            writeln!(
+                ptx,
+                "    {{ .reg .b16 raw, h0, h1; .reg .b32 pair; cvt.u16.u32 raw, {}; \
+                 cvt.rn.f16x2.e5m2x2 pair, raw; mov.b32 {{h0, h1}}, pair; \
+                 cvt.f32.f16 {}, h0; cvt.f32.f16 {}, h1; }}",
+                r(*src),
+                r(dst[0]),
+                r(dst[1])
             )
             .unwrap();
         }
@@ -2838,6 +2890,105 @@ mod tests {
             ptx.contains("cvt.u64.u32"),
             "a 32-bit index must still widen; got:\n{ptx}"
         );
+        assert_no_undefined_registers(&ptx);
+    }
+
+    #[test]
+    fn cp_async_zfill_emits_cg_for_16b_and_ca_for_8b() {
+        let mut b = KirBuilder::new("cp_async_zfill_test");
+        let src = b.add_param(
+            "src",
+            KirType::Ptr(Box::new(KirType::Bf16), AddressSpace::Global),
+            AddressSpace::Global,
+        );
+        let sz = b.add_param("sz", KirType::U32, AddressSpace::Local);
+        b.set_smem_layout(SmemLayout {
+            regions: vec![SmemRegion {
+                name: "tile".into(),
+                bytes: 64,
+                align: 16,
+                elem: MmaOperandTy::Bf16.fragment_ty(),
+            }],
+            dynamic: false,
+        });
+        let e = b.new_block();
+        b.set_block(e);
+        let smem = b.new_typed_var(KirType::Ptr(
+            Box::new(MmaOperandTy::Bf16.fragment_ty()),
+            AddressSpace::Shared,
+        ));
+        b.emit(KirOp::SharedRegion { dst: smem, region: 0 });
+        b.emit(KirOp::CpAsyncZfill { dst: smem, src, bytes: 16, src_size: sz });
+        b.emit(KirOp::CpAsyncZfill { dst: smem, src, bytes: 8, src_size: sz });
+        b.emit(KirOp::CpAsyncCommit);
+        b.emit(KirOp::CpAsyncWait { pending: 0 });
+        b.terminate(KirTerminator::Return);
+        let ir = b.finalize();
+        assert_eq!(ir.verify(), Ok(()));
+        let ptx = String::from_utf8(lower_kir_to_ptx(&ir)).unwrap();
+        assert!(ptx.contains(".target sm_80"), "{ptx}");
+        assert!(ptx.contains("cp.async.cg.shared.global"), "{ptx}");
+        assert!(ptx.contains("cp.async.ca.shared.global"), "{ptx}");
+        assert_no_undefined_registers(&ptx);
+    }
+
+    #[test]
+    fn fp8_pack_e5m2_and_unpack_ops_emit_ptx81_sm89() {
+        let mut b = KirBuilder::new("fp8_pack_unpack_test");
+        let in_f = b.add_param(
+            "in_f",
+            KirType::Ptr(Box::new(KirType::F32), AddressSpace::Global),
+            AddressSpace::Global,
+        );
+        let out_u = b.add_param(
+            "out_u",
+            KirType::Ptr(Box::new(KirType::U32), AddressSpace::Global),
+            AddressSpace::Global,
+        );
+        let out_f = b.add_param(
+            "out_f",
+            KirType::Ptr(Box::new(KirType::F32), AddressSpace::Global),
+            AddressSpace::Global,
+        );
+        let e = b.new_block();
+        b.set_block(e);
+        let mut vals = [0; 4];
+        for (i, slot) in vals.iter_mut().enumerate() {
+            let idx = b.new_typed_var(KirType::U32);
+            b.emit(KirOp::Const(idx, KirConst { ty: KirType::U32, value: ConstValue::U32(i as u32) }));
+            let p = b.new_typed_var(KirType::Ptr(Box::new(KirType::F32), AddressSpace::Global));
+            b.emit(KirOp::PtrOffset(p, in_f, idx));
+            let v = b.new_typed_var(KirType::F32);
+            b.emit(KirOp::Load(v, p, AddressSpace::Global));
+            *slot = v;
+        }
+        let p_e5 = b.new_typed_var(KirType::U32);
+        b.emit(KirOp::PackE5m2x4 { dst: p_e5, vals });
+        b.emit(KirOp::Store(out_u, p_e5, AddressSpace::Global));
+
+        let u4_0 = b.new_typed_var(KirType::F32);
+        let u4_1 = b.new_typed_var(KirType::F32);
+        b.emit(KirOp::UnpackE4m3x2 { dst: [u4_0, u4_1], src: p_e5 });
+        let u5_0 = b.new_typed_var(KirType::F32);
+        let u5_1 = b.new_typed_var(KirType::F32);
+        b.emit(KirOp::UnpackE5m2x2 { dst: [u5_0, u5_1], src: p_e5 });
+        let s0 = b.new_typed_var(KirType::F32);
+        b.emit(KirOp::Add(s0, u4_0, u4_1));
+        let s1 = b.new_typed_var(KirType::F32);
+        b.emit(KirOp::Add(s1, u5_0, u5_1));
+        let sum = b.new_typed_var(KirType::F32);
+        b.emit(KirOp::Add(sum, s0, s1));
+        b.emit(KirOp::Store(out_f, sum, AddressSpace::Global));
+        b.terminate(KirTerminator::Return);
+
+        let ir = b.finalize();
+        assert_eq!(ir.verify(), Ok(()));
+        assert!(ir.required_features.contains(FeatureSet::FP8_CONVERT));
+        let ptx = String::from_utf8(lower_kir_to_ptx(&ir)).unwrap();
+        assert!(ptx.contains(".version 8.1\n.target sm_89"), "{ptx}");
+        assert!(ptx.contains("cvt.rn.satfinite.e5m2x2.f32"), "{ptx}");
+        assert!(ptx.contains("cvt.rn.f16x2.e4m3x2"), "{ptx}");
+        assert!(ptx.contains("cvt.rn.f16x2.e5m2x2"), "{ptx}");
         assert_no_undefined_registers(&ptx);
     }
 
