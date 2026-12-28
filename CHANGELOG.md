@@ -2271,6 +2271,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Loops that bind nothing (2026-12-28). -->
+- **A `for` or `while let` that binds nothing leaves an existing variable of the same name as it was.** It left a tensor name reading a null handle (`invalid tensor handle 0x0`), an int `0`, a string `(null)` and a list a crash. A tensor kept this way is never released, so a loop that rebinds such a name each turn around an empty loop over it now keeps one tensor per turn.
+
 <!-- Comprehension names (2026-12-28). -->
 - **A comprehension variable no longer replaces an outer variable of the same name.** After `[sum(t).item() for t in m]`, an outer `t` read a freed row (`invalid tensor handle`), printed the last element, or, when the types differed, printed a pointer, panicked in the runtime or failed the Cranelift verifier. The name is now the comprehension's own, as in Python.
 

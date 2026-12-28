@@ -402,9 +402,10 @@ impl Compiler<'_> {
         body: &nsl_ast::stmt::Block,
     ) -> Result<(), CodegenError> {
         // Pre-declare the pattern variable before the loop (once per function, not per iteration)
+        let mut carried = Vec::new();
         let bound = match &pattern.kind {
             PatternKind::Ident(sym) => {
-                self.predeclare_pattern(builder, state, pattern);
+                carried = self.predeclare_pattern(builder, state, pattern);
                 Some(*sym)
             }
             PatternKind::Wildcard => None,
@@ -414,6 +415,12 @@ impl Compiler<'_> {
                 ))
             }
         };
+        // Whether the body ran at all.
+        let ran = builder.declare_var(cl_types::I8);
+        if !carried.is_empty() {
+            let no = builder.ins().iconst(cl_types::I8, 0);
+            builder.def_var(ran, no);
+        }
 
         let header_block = builder.create_block();
         let body_block = builder.create_block();
@@ -467,6 +474,11 @@ impl Compiler<'_> {
             self.mark_borrowed_binding(state, sym, &value_ty);
             state.pattern_bound_symbols.insert(sym);
         }
+        if !carried.is_empty() {
+            self.bind_carried(builder, state, &carried);
+            let yes = builder.ins().iconst(cl_types::I8, 1);
+            builder.def_var(ran, yes);
+        }
 
         let context = LoopContext { continue_block: header_block, exit_block, batch_var: None };
         self.compile_loop_body(builder, state, body, context, &predecl_syms)?;
@@ -476,6 +488,10 @@ impl Compiler<'_> {
         builder.seal_block(exit_block);
         state.current_block = Some(exit_block);
         self.free_loop_lets(builder, state, &predecl_syms);
+        if !carried.is_empty() {
+            let ran = builder.use_var(ran);
+            self.hold_unbound(builder, &carried, ran)?;
+        }
         Ok(())
     }
 
@@ -549,8 +565,14 @@ impl Compiler<'_> {
             }
             _ => None,
         };
-        if row.is_none() {
-            self.predeclare_pattern(builder, state, pattern);
+        let carried = if row.is_none() {
+            self.predeclare_pattern(builder, state, pattern)
+        } else {
+            Vec::new()
+        };
+        if !carried.is_empty() {
+            let any = self.iteration_has_next(builder, &iteration);
+            self.hold_unbound(builder, &carried, any)?;
         }
 
         let header_block = builder.create_block();
@@ -593,6 +615,7 @@ impl Compiler<'_> {
             }
             None => self.bind_iteration_element(builder, state, pattern, &iteration, element)?,
         }
+        self.bind_carried(builder, state, &carried);
 
         let context = LoopContext { continue_block: increment_block, exit_block, batch_var: None };
         self.compile_loop_body(builder, state, body, context, &predecl_syms)?;

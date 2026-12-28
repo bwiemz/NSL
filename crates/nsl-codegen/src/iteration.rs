@@ -52,6 +52,15 @@ enum Step {
     Dynamic(Value),
 }
 
+/// A name a loop's pattern binds that already had a value, see
+/// [`Compiler::predeclare_pattern`].
+pub(crate) struct Carried {
+    name: nsl_ast::Symbol,
+    var: Variable,
+    ty: cl_types::Type,
+    owns_tensor: bool,
+}
+
 impl Compiler<'_> {
     pub(crate) fn compile_int(
         &mut self,
@@ -331,23 +340,80 @@ impl Compiler<'_> {
         builder.def_var(it.cursor, next);
     }
 
-    /// Bring the names a loop pattern binds into scope before the loop, as
-    /// zero: the pre-loop passes ask which names already exist, and a name
-    /// read after a loop that never ran reads zero.
+    /// Bring the names a loop pattern binds into scope before the loop: the
+    /// pre-loop passes ask which names already exist. A new name is zero. One
+    /// that already had a value gets a variable that starts with it, so a
+    /// loop that binds nothing leaves it as it was, and is returned.
     pub(crate) fn predeclare_pattern(
         &self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
         pattern: &nsl_ast::pattern::Pattern,
-    ) {
+    ) -> Vec<Carried> {
         let mut names = std::collections::HashSet::new();
         self.collect_pattern_bound_symbols(pattern, &mut names);
+        let mut names: Vec<_> = names.into_iter().collect();
+        names.sort_by_key(|&name| self.resolve_sym(name));
         let placeholder = builder.declare_var(cl_types::I64);
         let zero = builder.ins().iconst(cl_types::I64, 0);
         builder.def_var(placeholder, zero);
+        let mut carried = Vec::new();
         for name in names {
-            state.variables.insert(name, (placeholder, cl_types::I64));
+            let Some(&(before, ty)) = state.variables.get(&name) else {
+                state.variables.insert(name, (placeholder, cl_types::I64));
+                continue;
+            };
+            let value = builder.use_var(before);
+            let var = builder.declare_var(ty);
+            builder.def_var(var, value);
+            state.variables.insert(name, (var, ty));
+            let owns_tensor = state.variable_types.get(&name).is_some_and(Type::is_tensor)
+                && !state.param_symbols.contains(&name)
+                && !state.non_owning_symbols.contains(&name)
+                && !state.borrowed_batch_symbols.contains(&name);
+            carried.push(Carried { name, var, ty, owns_tensor });
         }
+        carried
+    }
+
+    /// The pattern has just been bound: write each carried name's new value
+    /// into the variable that outlives the loop. A value of another machine
+    /// type stays in its own.
+    pub(crate) fn bind_carried(
+        &self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        carried: &[Carried],
+    ) {
+        for name in carried {
+            let Some(&(bound, ty)) = state.variables.get(&name.name) else {
+                continue;
+            };
+            if ty == name.ty {
+                let value = builder.use_var(bound);
+                builder.def_var(name.var, value);
+                state.variables.insert(name.name, (name.var, ty));
+            }
+        }
+    }
+
+    /// Where the loop bound nothing (`bound` is false), a carried name still
+    /// reads the tensor it owned before. It takes a reference for that: the
+    /// name counts as borrowed from here on, while a rebinding compiled
+    /// earlier in an enclosing loop still releases what it used to hold.
+    pub(crate) fn hold_unbound(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        carried: &[Carried],
+        bound: Value,
+    ) -> Result<(), CodegenError> {
+        for name in carried.iter().filter(|name| name.owns_tensor) {
+            let value = builder.use_var(name.var);
+            let none = builder.ins().iconst(cl_types::I64, 0);
+            let held = builder.ins().select(bound, none, value);
+            self.compile_call_by_name(builder, "nsl_tensor_retain", &[held])?;
+        }
+        Ok(())
     }
 
     /// Bind one element to a loop pattern.

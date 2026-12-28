@@ -447,3 +447,96 @@ inside()
         ]
     );
 }
+
+/// A `for` or `while let` that bound nothing left its name reading zero, a
+/// null tensor or a null list, whatever the name held before.
+#[test]
+fn a_loop_that_binds_nothing_leaves_the_name_as_it_was() {
+    let out = lines_of(
+        r#"fn from_param(m: Tensor, l: List<Tensor>) -> Tensor:
+    for m in l:
+        print(m)
+    return m
+
+let m = ones([4])
+let empty: List<Tensor> = []
+for m in empty:
+    print(m)
+print(m)
+let x = 100
+for x in range(0):
+    print(x)
+print(x)
+let s = "hi"
+let no_strs: List<str> = []
+for s in no_strs:
+    print(s)
+print(s)
+let v = [1, 2]
+let no_lists: List<List<int>> = []
+for v in no_lists:
+    print(v)
+print(v)
+let f = 2.5
+let no_floats: List<float> = []
+for f in no_floats:
+    print(f)
+print(f)
+let a = 1
+let b = ones([4]) * 2.0
+let no_pairs: List<(int, Tensor)> = []
+for (a, b) in no_pairs:
+    print(a)
+print(a)
+print(b)
+let n = 5
+while let n = 0:
+    print(n)
+print(n)
+let t = ones([4])
+while let t = 0:
+    print(t)
+print(t)
+print(from_param(ones([4]) * 2.0, empty))
+for x in [1, 2]:
+    let y = x
+print(x)
+for x in range(9):
+    if x == 3:
+        break
+print(x)
+let c = 3
+while let c = c - 1:
+    print(c)
+print(c)
+"#,
+    );
+    assert_eq!(
+        out,
+        [FOURS, "100", "hi", "[1, 2]", "2.5", "1", TWOS, "5", FOURS, TWOS, "2", "3", "2", "1", "1"]
+    );
+}
+
+/// The empty loop runs on the first turn only, and a rebinding compiled before
+/// it releases the tensor the name held then.
+#[test]
+fn a_name_kept_by_an_empty_loop_holds_its_tensor() {
+    let out = lines_of(
+        r#"fn f(l: List<Tensor>) -> int:
+    let m = ones([4])
+    for i in range(3):
+        if i == 1:
+            m = ones([4]) * 2.0
+        if i == 0:
+            for m in l:
+                print(m)
+        let z = ones([4]) * 7.0
+        print(m)
+    return 0
+
+f([])
+"#,
+    );
+    assert_eq!(out.len(), 3, "{out:?}");
+    assert_eq!(out[0], FOURS);
+}
