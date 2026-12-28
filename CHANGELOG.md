@@ -2271,6 +2271,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **A temporary a lambda hands back outlives the `if` arm or lambda body that made it.** `a if c else g(a * 2.0)` with `let g = |v| v` released the arm's temporary as the arm ended, and `let h = |v| g(v * 1.0)` released it before returning it (`invalid tensor handle`). A reference is now taken there too. An `if` value used only for its statement, `print(a if c else g(a * 2.0))`, then keeps that one tensor.
+
 - **A name handed back its own tensor by a lambda keeps it.** With `let g = |v| v` and `z` of unknown type, `z = g(z)` (and `let z = g(z)`) released the old value before storing the result, which was the same tensor (`invalid tensor handle`). The old value is now released only where the result is a different one.
 
 - **A field read in an imported module is held when another module stores into the field.** `let old = m.w` took a reference only where the module reading it, or a function it imports, stored into a field named `w`. When only the program's main file or a sibling module stored into it, the store freed the tensor under `old` (`invalid tensor handle`). Every module is now compiled knowing the field names the whole program assigns to.

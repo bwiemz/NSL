@@ -381,6 +381,42 @@ print(b)
     );
 }
 
+/// An `if` arm and a lambda body release their temporaries as they end, which
+/// may be what their own call just handed back.
+#[test]
+fn a_temporary_handed_back_outlives_its_arm() {
+    let source = r#"
+fn show(t: Tensor):
+    let junk = full([4], 9.0)
+    print(sum(t).item())
+
+fn run(a: Tensor, c: bool):
+    let g = |v| v
+    let h = |v| g(v * 1.0)
+    show(h(a))
+    let y = h(a)
+    show(y)
+    show(a if c else g(a * 2.0))
+    let z = a if c else g(a * 2.0)
+    show(z)
+    show(g(a * 2.0) if c else g(g(a * 3.0)))
+
+let x = full([4], 5.0) * 1.0
+run(x, true)
+run(x, false)
+print(x)
+"#;
+    assert_main_prints(
+        source,
+        "arm",
+        &[
+            "20", "20", "20", "20", "40", //
+            "20", "20", "40", "40", "60", //
+            "tensor([5.0, 5.0, 5.0, 5.0])",
+        ],
+    );
+}
+
 /// Only what is kept takes a reference, and only to an argument: statement
 /// position and what the lambda makes stay as flat as they were.
 #[cfg(target_os = "linux")]

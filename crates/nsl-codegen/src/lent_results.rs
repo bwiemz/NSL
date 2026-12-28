@@ -97,12 +97,23 @@ impl Visitor for Bindings {
     }
 }
 
+/// Where a call's value goes, and so which arguments it may have to hold.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Goes {
+    /// Bound or stored.
+    Kept,
+    /// Returned from a function.
+    Returned,
+    /// Out of an `if` arm or a lambda body, which release their temporaries
+    /// there: only a temporary argument needs a reference.
+    OutOfScope,
+}
+
 /// What the module's calls through function values hand back, by callee.
 #[derive(Default)]
 pub(crate) struct LentCalls {
-    /// Calls of unknown result type whose value is bound, stored or returned
-    /// (`true`).
-    kept: HashMap<NodeId, bool>,
+    /// Calls of unknown result type whose value outlives the arguments.
+    kept: HashMap<NodeId, Goes>,
     /// Calls through a function value that take a value of unknown type
     /// somebody holds, which is what they may hand back.
     lending: HashSet<NodeId>,
@@ -200,27 +211,27 @@ struct Calls<'c, 'a> {
 }
 
 impl Calls<'_, '_> {
-    /// `value` is bound or stored, or returned from a function.
-    fn keep(&mut self, value: &Expr, returned: bool) {
+    /// The value of `value` goes where `goes` says.
+    fn keep(&mut self, value: &Expr, goes: Goes) {
         match &value.kind {
-            ExprKind::Paren(inner) => self.keep(inner, returned),
+            ExprKind::Paren(inner) => self.keep(inner, goes),
             ExprKind::IfExpr { then_expr, else_expr, .. } => {
-                self.keep(then_expr, returned);
-                self.keep(else_expr, returned);
+                self.keep(then_expr, goes);
+                self.keep(else_expr, goes);
             }
             ExprKind::BlockExpr(block) => {
                 if let Some(StmtKind::Expr(last)) = block.stmts.last().map(|s| &s.kind) {
-                    self.keep(last, returned);
+                    self.keep(last, goes);
                 }
             }
             ExprKind::Call { callee, args } => {
                 if self.compiler.node_type(value.id).is_indeterminate() {
-                    self.found.kept.insert(callee.id, returned);
+                    self.note_kept(callee.id, goes);
                 }
                 // What it is given may be what it hands back.
                 if self.through_value(callee) {
                     for arg in args {
-                        self.keep(&arg.value, returned);
+                        self.keep(&arg.value, goes);
                     }
                 }
             }
@@ -230,13 +241,23 @@ impl Calls<'_, '_> {
                     _ => right,
                 };
                 if self.compiler.node_type(value.id).is_indeterminate() {
-                    self.found.kept.insert(callee.id, returned);
+                    self.note_kept(callee.id, goes);
                 }
                 if self.through_value(callee) {
-                    self.keep(left, returned);
+                    self.keep(left, goes);
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Being bound, stored or returned says more than leaving a scope, which
+    /// is seen second.
+    fn note_kept(&mut self, callee: NodeId, goes: Goes) {
+        if goes == Goes::OutOfScope {
+            self.found.kept.entry(callee).or_insert(goes);
+        } else {
+            self.found.kept.insert(callee, goes);
         }
     }
 
@@ -367,7 +388,7 @@ impl Calls<'_, '_> {
         };
         for (arg, kept) in args.iter().zip(kept) {
             if kept {
-                self.keep(&arg.value, false);
+                self.keep(&arg.value, Goes::Kept);
             }
         }
     }
@@ -378,11 +399,11 @@ impl Visitor for Calls<'_, '_> {
         match &stmt.kind {
             StmtKind::VarDecl { pattern, value: Some(value), .. } => {
                 if matches!(pattern.kind, PatternKind::Ident(_)) {
-                    self.keep(value, false);
+                    self.keep(value, Goes::Kept);
                 }
             }
-            StmtKind::Assign { op: AssignOp::Assign, value, .. } => self.keep(value, false),
-            StmtKind::Return(Some(value)) => self.keep(value, true),
+            StmtKind::Assign { op: AssignOp::Assign, value, .. } => self.keep(value, Goes::Kept),
+            StmtKind::Return(Some(value)) => self.keep(value, Goes::Returned),
             _ => {}
         }
         walk_stmt(self, stmt);
@@ -391,12 +412,17 @@ impl Visitor for Calls<'_, '_> {
     fn visit_expr(&mut self, expr: &Expr) {
         match &expr.kind {
             ExprKind::ListLiteral(items) | ExprKind::TupleLiteral(items) => {
-                items.iter().for_each(|item| self.keep(item, false));
+                items.iter().for_each(|item| self.keep(item, Goes::Kept));
             }
             ExprKind::DictLiteral(pairs) => {
-                pairs.iter().for_each(|(_, value)| self.keep(value, false));
+                pairs.iter().for_each(|(_, value)| self.keep(value, Goes::Kept));
             }
-            ExprKind::ListComp { element, .. } => self.keep(element, false),
+            ExprKind::ListComp { element, .. } => self.keep(element, Goes::Kept),
+            ExprKind::IfExpr { then_expr, else_expr, .. } => {
+                self.keep(then_expr, Goes::OutOfScope);
+                self.keep(else_expr, Goes::OutOfScope);
+            }
+            ExprKind::Lambda { body, .. } => self.keep(body, Goes::OutOfScope),
             ExprKind::Call { callee, args } => {
                 let values: Vec<&Expr> = args.iter().map(|a| &a.value).collect();
                 self.call(expr, callee, &values);
@@ -462,7 +488,7 @@ impl Compiler<'_> {
         args: &[(&Expr, Value)],
         result: Value,
     ) -> Result<(), CodegenError> {
-        let Some(&returned) = self.lent_calls.kept.get(&callee.id) else {
+        let Some(&goes) = self.lent_calls.kept.get(&callee.id) else {
             return Ok(());
         };
         if builder.func.dfg.value_type(result) != cl_types::I64 {
@@ -472,10 +498,12 @@ impl Compiler<'_> {
             .iter()
             .filter(|(expr, value)| {
                 builder.func.dfg.value_type(*value) == cl_types::I64
-                    && !(returned && self.stays_behind(state, expr))
+                    && !(goes == Goes::Returned && self.stays_behind(state, expr))
                     // A temporary is released when the statement ends.
                     && (state.cleanup.tensor_temporaries.contains(value)
-                        || (self.node_type(expr.id).is_tensor() && self.is_place(expr)))
+                        || (goes != Goes::OutOfScope
+                            && self.node_type(expr.id).is_tensor()
+                            && self.is_place(expr)))
             })
             .map(|&(_, value)| value)
             .collect();
