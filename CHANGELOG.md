@@ -2271,6 +2271,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Method calls resolve only on the model they belong to (2026-12-28). -->
+- **A function held in a struct field no longer loses its argument to a model method of the same name.**
+  - `h.step(p)` on a struct was judged as the method `step` of whichever model declared one, so the tensor a caller passed on could be released while the function still held it; the program aborted with `invalid tensor handle`.
+  - A member call is now a method call only on an instance of that model (in an imported module, on `self` or one of its sub-models).
+
 <!-- topk with NaN (2026-12-28). -->
 - **Fixed: `topk` returned the wrong elements for a tensor with NaN.** `topk([1, NaN, 2, 4], 2)` gave `[1.0, NaN]`, and some such inputs aborted the program inside the sort. NaN now ranks above every number, as in PyTorch; equal values still come lowest index first, and -0.0 equals 0.0.
 - **Fixed: the function `argmax(x)` aborted on an integer (i32 or u16) operand in the runtime.**
