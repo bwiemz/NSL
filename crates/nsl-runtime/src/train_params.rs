@@ -75,6 +75,9 @@ struct TrainParams {
     /// `--layerwise-accum`: the backward runs at the end of the accumulation
     /// window and reads the parameters as they were.
     windowed: bool,
+    /// One reference on each tensor that passed through a followed field
+    /// since the last sync (see [`TrainParams::keep`]).
+    lent: Vec<i64>,
 }
 
 thread_local! {
@@ -90,17 +93,6 @@ fn read(slot: i64) -> i64 {
     // SAFETY: the address of a tensor field of a live model: codegen computes
     // it from the model the train block holds.
     unsafe { *field(slot) }
-}
-
-/// Put `tensor` in the field, which takes a reference of its own.
-fn lend(slot: i64, tensor: i64) {
-    if slot & SIDE_TABLE != 0 {
-        tensor::nsl_tensor_retain(tensor);
-    } else {
-        tensor::nsl_tensor_slot_hold(field(slot) as i64, tensor, 1);
-    }
-    // SAFETY: as in `read`.
-    unsafe { *field(slot) = tensor };
 }
 
 fn die(message: std::fmt::Arguments<'_>) -> ! {
@@ -242,6 +234,37 @@ impl TrainParams {
         }
     }
 
+    /// Hold `t` until the next sync. Reading a field may take no reference
+    /// (an argument, an element of a list or struct literal, a tied field the
+    /// program never assigns by name), and the next store to the field
+    /// releases what it held. A parameter is held as long as the block runs.
+    fn keep(&mut self, t: i64) {
+        if t != 0 && !self.tensors.contains(&t) {
+            tensor::nsl_tensor_retain(t);
+            self.lent.push(t);
+        }
+    }
+
+    /// Put `tensor` in the field, which takes a reference of its own.
+    fn lend(&mut self, slot: i64, tensor: i64) {
+        self.keep(read(slot));
+        self.keep(tensor);
+        if slot & SIDE_TABLE != 0 {
+            tensor::nsl_tensor_retain(tensor);
+        } else {
+            tensor::nsl_tensor_slot_hold(field(slot) as i64, tensor, 1);
+        }
+        // SAFETY: as in `read`.
+        unsafe { *field(slot) = tensor };
+    }
+
+    /// The code that may have read the fields is over.
+    fn release_lent(&mut self) {
+        for t in self.lent.drain(..) {
+            tensor::nsl_tensor_free(t);
+        }
+    }
+
     /// Follow the paths whose field moved: a sub-model or an element of an
     /// array was swapped or re-pointed (`m.active = m.expert`), which is fine
     /// when the object there holds weights being trained. A new object with
@@ -327,7 +350,7 @@ impl TrainParams {
             }
             if !matches_storage(x, p) {
                 x = copy_like(x, p);
-                lend(slot, x);
+                self.lend(slot, x);
                 tensor::nsl_tensor_free(x);
             }
             NslTensor::from_ptr(x).tape_id = id;
@@ -411,7 +434,7 @@ impl TrainParams {
             }
             for i in paths {
                 if read(self.slots[i]) != p {
-                    lend(self.slots[i], p);
+                    self.lend(self.slots[i], p);
                 }
             }
         }
@@ -461,6 +484,7 @@ impl TrainParams {
         if x == 0 {
             return true;
         }
+        self.keep(x);
         let mut value = x;
         if x != p && self.tensors.contains(&x) {
             // Another parameter's tensor. Between two weights this is a
@@ -488,7 +512,7 @@ impl TrainParams {
             if let Some(id) = id {
                 NslTensor::from_ptr(value).tape_id = id;
             }
-            lend(slot, value);
+            self.lend(slot, value);
             tensor::nsl_tensor_free(value);
         } else if x != p && crate::autodiff::is_tape_open() {
             // Neither data nor another weight: the buffers, and the updated
@@ -531,7 +555,7 @@ impl TrainParams {
                 {
                     value = copy_like(x, p);
                     NslTensor::from_ptr(value).tape_id = id;
-                    lend(slot, value);
+                    self.lend(slot, value);
                     tensor::nsl_tensor_free(value);
                 }
                 crate::autodiff::Stored::Weight { .. } => {}
@@ -547,7 +571,7 @@ impl TrainParams {
                 }
                 let held = read(other);
                 if held != value && !self.rebinds(held, p) {
-                    lend(other, value);
+                    self.lend(other, value);
                 }
             }
         }
@@ -603,6 +627,7 @@ pub extern "C" fn nsl_train_params_new(
         connected: HashSet::new(),
         backwards: 0,
         windowed: windowed != 0,
+        lent: Vec::new(),
     }));
     ACTIVE.with(|a| a.borrow_mut().push(train));
     train as i64
@@ -656,9 +681,12 @@ pub extern "C" fn nsl_train_params_sync(handle: i64, slots: i64, grads: i64, aft
     if by_path {
         train.fold_rebound(grads);
     }
+    train.release_lent();
 }
 
-/// The end of the train block: release the references on the parameters.
+/// The end of the train block: release the references on the parameters. What
+/// is in `lent` here was stored by a callback that is returning, whose result
+/// may still read it, so it is left alive.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_train_params_free(handle: i64) {
     let ptr = handle as *mut TrainParams;

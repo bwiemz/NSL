@@ -241,6 +241,94 @@ train(model = m, epochs = 4):
     );
 }
 
+/// What the runtime puts in a field is its own copy, and reading a field may
+/// take no reference: an argument, an element of a list, struct or dict
+/// literal, the list a `for` walks, or a tied field the program never assigns
+/// by name. The next store to the field must not free it while it is read.
+#[test]
+fn a_field_read_outlasts_the_stores_that_follow_it() {
+    let in_the_step = r#"
+struct Held:
+    t: Tensor
+
+model Net:
+    w: Tensor = ones([3])
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return x * self.w
+
+fn scale(m: Net, by: float):
+    let v = m.w * by
+    m.w = v
+
+fn after(q: Tensor, m: Net) -> Tensor:
+    scale(m, 1.0)
+    let junk = ones([3]) * 7.0
+    return sum(q)
+
+let m = Net()
+let x = arange(1.0, 4.0)
+
+train(model = m, epochs = 3):
+    optimizer: SGD(lr = 0.01)
+    step(batch):
+        m.w = m.w * 0.5
+        let arg = after(m.w, m)
+        let parts = [m.w]
+        let held = Held(t=m.w)
+        let named = {"w": m.w}
+        scale(m, 1.0)
+        let junk = ones([3]) * 7.0
+        let rows = zeros([1])
+        for q in [m.w]:
+            scale(m, 1.0)
+            let more = ones([3]) * 9.0
+            rows = sum(q)
+        let loss = sum(m.forward(x)) + arg + sum(parts[0]) + sum(held.t) + sum(named["w"]) + sum(rows)
+    callbacks:
+        on_step(step, loss):
+            print(loss.item())
+            print(m.w.sum().item())
+"#;
+    prints(
+        &BOTH_AD,
+        in_the_step,
+        &[10.5, 1.29, 4.505, 0.435, 1.5075, 0.0075],
+    );
+
+    // `b` is `a`'s tensor and no statement assigns it: `m.b` is a borrow.
+    let tied = r#"
+model Tied(t: Tensor):
+    a: Tensor = t
+    b: Tensor = t
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return x * self.a + x * self.b
+
+fn scale(m: Tied, by: float):
+    let v = m.a * by
+    m.a = v
+
+let s = ones([3])
+let m = Tied(s)
+let x = arange(1.0, 4.0)
+
+train(model = m, epochs = 3):
+    optimizer: SGD(lr = 0.01)
+    step(batch):
+        let loss = sum(m.forward(x))
+    callbacks:
+        on_step(step, loss):
+            scale(m, 0.5)
+            let q = m.b
+            scale(m, 1.0)
+            let junk = ones([3]) * 7.0
+            print(q.sum().item())
+            print(m.b.sum().item())
+"#;
+    prints(&BOTH_AD, tied, &[1.44, 1.44, 0.66, 0.66, 0.27, 0.27]);
+}
+
 #[test]
 fn tied_weights_stay_tied() {
     let source = r#"
