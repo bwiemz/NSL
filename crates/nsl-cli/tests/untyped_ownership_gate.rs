@@ -72,3 +72,73 @@ show()
         &["100000000", "200000000", "200000000", "200000000", "200000000"],
     );
 }
+
+/// An `if` of unknown type with a borrowed arm and a new one used to release
+/// whichever it yielded.
+#[test]
+fn an_untyped_if_releases_nothing_it_borrows() {
+    let source = r#"
+model M:
+    w: Tensor = zeros([4])
+
+fn show(a, b, c: bool):
+    let z = str(a if c else b * 1.0)
+
+fn bind(a, b, c: bool):
+    let z = a if c else b * 1.0
+    let again = (a if c else b * 1.0)
+
+fn both(a, b, c: bool):
+    let z = a if c else b
+
+fn reassign(a, b, c: bool):
+    let z = b * 1.0
+    z = a if c else b * 1.0
+
+fn put(m: M, a, b, c: bool):
+    m.w = a if c else b * 1.0
+
+let x = full([4], 5.0) * 1.0
+let y = full([4], 6.0) * 1.0
+show(x, y, true)
+show(x, y, false)
+let junk = full([4], 9.0)
+print(x)
+bind(x, y, true)
+bind(x, y, false)
+let junk2 = full([4], 9.0)
+print(x)
+both(x, y, true)
+both(x, y, false)
+let junk3 = full([4], 9.0)
+print(x)
+print(y)
+reassign(x, y, true)
+reassign(x, y, false)
+let junk4 = full([4], 9.0)
+print(x)
+
+let m = M()
+put(m, x, y, true)
+x = full([4], 7.0) * 1.0
+let junk5 = full([4], 9.0)
+print(m.w)
+print(x)
+put(m, x, y, false)
+print(m.w)
+"#;
+    assert_main_prints(
+        source,
+        "if_expr",
+        &[
+            "tensor([5.0, 5.0, 5.0, 5.0])",
+            "tensor([5.0, 5.0, 5.0, 5.0])",
+            "tensor([5.0, 5.0, 5.0, 5.0])",
+            "tensor([6.0, 6.0, 6.0, 6.0])",
+            "tensor([5.0, 5.0, 5.0, 5.0])",
+            "tensor([5.0, 5.0, 5.0, 5.0])",
+            "tensor([7.0, 7.0, 7.0, 7.0])",
+            "tensor([6.0, 6.0, 6.0, 6.0])",
+        ],
+    );
+}

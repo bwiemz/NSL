@@ -140,6 +140,15 @@ impl Compiler<'_> {
     /// Whether `expr` hands out a tensor somebody else owns, with no reference
     /// for the name bound to it.
     pub(crate) fn binding_borrows(&self, state: &FuncState, expr: &nsl_ast::expr::Expr) -> bool {
+        // Recorded where the `if` was compiled, see `compile_if_expr`.
+        let mut bare = expr;
+        while let ExprKind::Paren(inner) = &bare.kind {
+            bare = inner;
+        }
+        if state.borrowed_ifs.contains(&bare.id) {
+            return true;
+        }
+
         if let ExprKind::Ident(source_sym) = &expr.kind
             && (state.param_symbols.contains(source_sym)
                 || state.non_owning_symbols.contains(source_sym)

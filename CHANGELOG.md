@@ -2271,6 +2271,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **An `if` expression of unknown type no longer releases a tensor it only borrowed.** In `a if c else b * 1.0` with untyped `a` and `b`, the value was released whichever arm was taken: `print`, `let`, assignment and a model field store freed the caller's `a` (wrong values, or `invalid tensor handle`). Where one arm is a name, an element or a field, nothing releases the value now, so what the other arm makes leaks: one tensor each time that arm runs. The same holds for a temporary arm beside a call's result, when no name is bound to the value. Typed `if` expressions are unchanged.
+
 - **A large integer of unknown type held by a local no longer segfaults.** A local whose type the checker does not know (an untyped lambda's result, an element of a mixed list or dict) is released by looking for a tensor's mark at the address it holds. An integer of 65536 or more that is a multiple of 8 was read as that address. On Linux and macOS the runtime now asks whether the address can be read before reading it (Windows is unchanged).
 
 - `fp16` values smaller than 6.1e-5 in magnitude (subnormals) were read as half

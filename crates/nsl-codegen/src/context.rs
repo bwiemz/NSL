@@ -269,6 +269,9 @@ pub struct FuncState {
     pub fn_binding_scopes: Vec<Vec<Symbol>>,
     pub param_symbols: HashSet<Symbol>,
     pub non_owning_symbols: HashSet<Symbol>,
+    /// The `if` expressions of unknown type with an arm that borrows: what
+    /// they yield is nobody's to release (see `compile_if_expr`).
+    pub(crate) borrowed_ifs: HashSet<nsl_ast::NodeId>,
     /// Names that take a reference to what they borrow, see
     /// [`crate::branch_bindings`].
     pub(crate) owning_names: HashMap<Symbol, bool>,
@@ -371,6 +374,7 @@ impl FuncState {
             fn_binding_scopes: Vec::new(),
             param_symbols: HashSet::new(),
             non_owning_symbols: HashSet::new(),
+            borrowed_ifs: HashSet::new(),
             owning_names: HashMap::new(),
             returns_tensor: false,
             tuples: Default::default(),
