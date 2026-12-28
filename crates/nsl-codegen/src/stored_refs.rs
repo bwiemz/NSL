@@ -37,7 +37,7 @@
 use std::collections::{HashMap, HashSet};
 
 use nsl_ast::decl::{FnDef, ModelDef, ModelMember};
-use nsl_ast::expr::{Expr, ExprKind, SubscriptKind};
+use nsl_ast::expr::{Arg, Expr, ExprKind, SubscriptKind};
 use nsl_ast::pattern::{Pattern, PatternKind};
 use nsl_ast::stmt::{Stmt, StmtKind};
 use nsl_ast::types::TypeExpr;
@@ -230,7 +230,7 @@ impl StoredRefs {
         }
         refs.reassigned_fields.extend(stores.0.iter().map(|&field| resolve(field)));
         refs.reassigned_fields.extend(stored_elsewhere.iter().cloned());
-        refs.only_read = only_read(stmts, &local, &imported, resolve);
+        refs.only_read = only_read(stmts, &local, &imported, &refs.constructors, resolve);
         for body in &bodies {
             refs.trains |= body.facts.trains;
         }
@@ -725,29 +725,29 @@ fn piped_into(value: &Expr, functions: &mut Vec<Symbol>) {
     }
 }
 
-/// The elements of the list literals that are only read where they are
-/// written: a `for` or a `print` or `len` goes over one, or a function that
-/// only takes elements out of it is given one. Elements read straight from a
-/// field are held by the statement for as long as that takes.
+/// The elements of the containers that lend them to nothing that lasts: a
+/// list literal that a `for`, a `print` or a `len` goes over where it is
+/// written, or that a function which only takes elements out of its list is
+/// given; and a container bound to a name that is never read. Only elements
+/// read straight from a field, which the statement holds for as long as it
+/// runs.
 fn only_read(
     stmts: &[Stmt],
     local: &HashMap<String, &FnDef>,
     imported: &HashMap<String, &FnDef>,
+    constructors: &HashSet<String>,
     resolve: &dyn Fn(Symbol) -> String,
 ) -> HashSet<NodeId> {
-    let mut bound = BoundNames(HashSet::new());
-    stmts.iter().for_each(|stmt| bound.visit_stmt(stmt));
+    let mut names = BoundAndRead::default();
+    stmts.iter().for_each(|stmt| names.visit_stmt(stmt));
     for def in local.values() {
-        def.params.iter().for_each(|param| {
-            bound.0.insert(param.name);
-        });
-        bound.visit_block(&def.body);
+        names.bound.extend(def.params.iter().map(|param| param.name));
+        names.visit_block(&def.body);
     }
     let mut literals = ReadLiterals {
-        local,
-        imported,
-        bound: bound.0,
-        resolve,
+        callees: Callees { local, imported, bound: names.bound, resolve },
+        read: names.read,
+        constructors,
         elements: HashSet::new(),
     };
     stmts.iter().for_each(|stmt| literals.visit_stmt(stmt));
@@ -757,70 +757,159 @@ fn only_read(
     literals.elements
 }
 
-/// Every name a pattern binds.
-struct BoundNames(HashSet<Symbol>);
+/// Every name a pattern binds, and every name an expression mentions.
+#[derive(Default)]
+struct BoundAndRead {
+    bound: HashSet<Symbol>,
+    read: HashSet<Symbol>,
+}
 
-impl Visitor for BoundNames {
+impl Visitor for BoundAndRead {
     fn visit_pattern(&mut self, pattern: &Pattern) {
         if let PatternKind::Ident(name) = pattern.kind {
-            self.0.insert(name);
+            self.bound.insert(name);
         }
         walk_pattern(self, pattern);
     }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        if let ExprKind::Ident(name) = expr.kind {
+            self.read.insert(name);
+        }
+        walk_expr(self, expr);
+    }
 }
 
-struct ReadLiterals<'a> {
+/// The functions a call by name runs.
+struct Callees<'a> {
     local: &'a HashMap<String, &'a FnDef>,
     imported: &'a HashMap<String, &'a FnDef>,
     /// The names that are variables somewhere, which a call may mean instead
     /// of a function.
     bound: HashSet<Symbol>,
     resolve: &'a dyn Fn(Symbol) -> String,
+}
+
+impl<'a> Callees<'a> {
+    fn get(&self, callee: &Expr) -> Option<(String, Option<&'a FnDef>)> {
+        let ExprKind::Ident(callee) = callee.kind else {
+            return None;
+        };
+        if self.bound.contains(&callee) {
+            return None;
+        }
+        let name = (self.resolve)(callee);
+        let def = self.local.get(&name).or_else(|| self.imported.get(&name));
+        let def = def.copied();
+        Some((name, def))
+    }
+
+    /// Whether all the function `name` does with the list it is given as
+    /// `param` is to index it, go over it, or hand it to a builtin that
+    /// copies or to a function that does no more. `seen` breaks recursion.
+    fn takes_elements_only(
+        &self,
+        name: &str,
+        def: &FnDef,
+        param: Symbol,
+        seen: &mut HashSet<(String, Symbol)>,
+    ) -> bool {
+        if !seen.insert((name.to_string(), param)) {
+            return true;
+        }
+        let mut uses = ElementUses {
+            name: param,
+            callees: self,
+            inside: false,
+            only: true,
+            passed: Vec::new(),
+        };
+        uses.visit_block(&def.body);
+        uses.only
+            && uses
+                .passed
+                .iter()
+                .all(|(name, def, param)| self.takes_elements_only(name, def, *param, seen))
+    }
+}
+
+/// The parameter of `def` that `arg`, the argument number `i`, is bound to.
+fn parameter(def: &FnDef, i: usize, arg: &Arg) -> Option<Symbol> {
+    match arg.name {
+        Some(named) => def.params.iter().find(|p| p.name == named),
+        None => def.params.get(i),
+    }
+    .map(|p| p.name)
+}
+
+struct ReadLiterals<'a> {
+    callees: Callees<'a>,
+    read: HashSet<Symbol>,
+    constructors: &'a HashSet<String>,
     elements: HashSet<NodeId>,
 }
 
 impl ReadLiterals<'_> {
-    /// Note the elements of `list` read straight from a field.
-    fn fields_of(&mut self, list: &Expr) {
+    /// Note the values among `items` that are read straight from a field.
+    fn fields<'e>(&mut self, items: impl Iterator<Item = &'e Expr>) {
+        let fields = items.filter(|item| matches!(unparen(item).kind, ExprKind::MemberAccess { .. }));
+        self.elements.extend(fields.map(|item| item.id));
+    }
+
+    fn list(&mut self, list: &Expr) {
         if let ExprKind::ListLiteral(items) = &unparen(list).kind {
-            let fields = items
-                .iter()
-                .filter(|item| matches!(unparen(item).kind, ExprKind::MemberAccess { .. }));
-            self.elements.extend(fields.map(|item| item.id));
+            self.fields(items.iter());
+        }
+    }
+
+    /// A container bound to a name nothing reads.
+    fn unread(&mut self, value: &Expr) {
+        match &unparen(value).kind {
+            ExprKind::ListLiteral(items) => self.fields(items.iter()),
+            ExprKind::DictLiteral(pairs) => self.fields(pairs.iter().map(|(_, value)| value)),
+            ExprKind::Call { callee, args }
+                if self
+                    .callees
+                    .get(callee)
+                    .is_some_and(|(name, _)| self.constructors.contains(&name)) =>
+            {
+                self.fields(args.iter().map(|arg| &arg.value));
+            }
+            _ => {}
         }
     }
 }
 
 impl Visitor for ReadLiterals<'_> {
     fn visit_stmt(&mut self, stmt: &Stmt) {
-        if let StmtKind::For { iterable, .. } = &stmt.kind {
-            self.fields_of(iterable);
+        match &stmt.kind {
+            StmtKind::For { iterable, .. } => self.list(iterable),
+            StmtKind::VarDecl { pattern, value: Some(value), .. }
+                if matches!(pattern.kind, PatternKind::Ident(name) if !self.read.contains(&name)) =>
+            {
+                self.unread(value);
+            }
+            _ => {}
         }
         walk_stmt(self, stmt);
     }
 
     fn visit_expr(&mut self, expr: &Expr) {
         if let ExprKind::Call { callee, args } = &expr.kind
-            && let ExprKind::Ident(callee) = callee.kind
-            && !self.bound.contains(&callee)
+            && let Some((name, def)) = self.callees.get(callee)
         {
-            let name = (self.resolve)(callee);
-            match self.local.get(&name).or_else(|| self.imported.get(&name)) {
+            match def {
                 Some(def) => {
                     for (i, arg) in args.iter().enumerate() {
-                        let param = match arg.name {
-                            Some(named) => def.params.iter().find(|p| p.name == named),
-                            None => def.params.get(i),
-                        };
-                        if param.is_some_and(|p| takes_elements_only(def, p.name, self.resolve)) {
-                            self.fields_of(&arg.value);
+                        if parameter(def, i, arg).is_some_and(|param| {
+                            self.callees.takes_elements_only(&name, def, param, &mut HashSet::new())
+                        }) {
+                            self.list(&arg.value);
                         }
                     }
                 }
                 None if name == "print" || name == "len" => {
-                    for arg in args {
-                        self.fields_of(&arg.value);
-                    }
+                    args.iter().for_each(|arg| self.list(&arg.value));
                 }
                 None => {}
             }
@@ -829,29 +918,23 @@ impl Visitor for ReadLiterals<'_> {
     }
 }
 
-/// Whether all `def` does with the list it is given as `param` is to index
-/// it, go over it, or hand it to a builtin that copies.
-fn takes_elements_only(def: &FnDef, param: Symbol, resolve: &dyn Fn(Symbol) -> String) -> bool {
-    let mut uses = ElementUses { name: param, resolve, inside: false, only: true };
-    uses.visit_block(&def.body);
-    uses.only
-}
-
-struct ElementUses<'a> {
+struct ElementUses<'c, 'a> {
     name: Symbol,
-    resolve: &'a dyn Fn(Symbol) -> String,
+    callees: &'c Callees<'a>,
     /// In a lambda or a nested function, which may be called later.
     inside: bool,
     only: bool,
+    /// The functions the list is handed to, and as which parameter.
+    passed: Vec<(String, &'a FnDef, Symbol)>,
 }
 
-impl ElementUses<'_> {
+impl ElementUses<'_, '_> {
     fn is_param(&self, expr: &Expr) -> bool {
         !self.inside && matches!(unparen(expr).kind, ExprKind::Ident(name) if name == self.name)
     }
 }
 
-impl Visitor for ElementUses<'_> {
+impl Visitor for ElementUses<'_, '_> {
     fn visit_stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
             StmtKind::For { pattern, iterable, body } if self.is_param(iterable) => {
@@ -881,15 +964,22 @@ impl Visitor for ElementUses<'_> {
                 SubscriptKind::Index(index) => self.visit_expr(index),
                 _ => self.only = false,
             },
-            ExprKind::Call { callee, args }
-                if matches!(callee.kind, ExprKind::Ident(callee) if matches!(
-                    (self.resolve)(callee).as_str(),
-                    "len" | "print" | "stack" | "tensor_cat"
-                )) =>
-            {
-                for arg in args {
+            ExprKind::Call { callee, args } => {
+                let Some((name, def)) = self.callees.get(callee) else {
+                    return walk_expr(self, expr);
+                };
+                let copies = matches!(name.as_str(), "len" | "print" | "stack" | "tensor_cat");
+                for (i, arg) in args.iter().enumerate() {
                     if !self.is_param(&arg.value) {
                         self.visit_expr(&arg.value);
+                        continue;
+                    }
+                    match def {
+                        Some(def) => match parameter(def, i, arg) {
+                            Some(param) => self.passed.push((name.clone(), def, param)),
+                            None => self.only = false,
+                        },
+                        None => self.only &= copies,
                     }
                 }
             }

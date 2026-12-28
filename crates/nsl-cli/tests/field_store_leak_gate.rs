@@ -385,8 +385,9 @@ main()
     );
 }
 
-/// A list literal that is only read where it is written lends nothing: the
-/// tensors it was built from are freed by the next store as before.
+/// A list literal that is only read where it is written, or handed down to
+/// functions that only take elements out of it, and a container nothing
+/// reads, lend nothing: the tensors are freed by the next store as before.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_list_that_is_only_read_lets_the_field_free() {
@@ -401,13 +402,23 @@ fn total(ps: List<Tensor>) -> float:
         s = s + p.sum().item()
     return s + ps[0].sum().item() * 0.0 + float(len(ps))
 
+fn through(ps: List<Tensor>, again: int) -> float:
+    if again > 0:
+        return through(ps, again - 1)
+    return total(ps)
+
+struct Box:
+    t: Tensor
+
 fn main():
     let m = M()
     let s = 0.0
     for i in range(300):
         for p in [m.a, m.b]:
             s = s + p.sum().item()
-        s = s + total([m.a, m.b])
+        s = s + through([m.a, m.b], 1)
+        let unread = [m.a]
+        let boxed = Box(t=m.b)
         m.a = m.a * 1.0
         m.b = m.b * 1.0
     print(s)
