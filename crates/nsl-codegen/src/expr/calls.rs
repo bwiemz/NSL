@@ -1035,7 +1035,7 @@ impl Compiler<'_> {
             let list = self.compile_read_only_list(builder, state, &args[0].value)?;
             let dim = self.compile_nested_expr(builder, state, &args[1].value)?;
             let result = self.compile_call_by_name(builder, "nsl_tensor_cat", &[list, dim])?;
-            self.free_shape_literal(builder, &args[0].value, list)?;
+            self.free_read_only_list(builder, state, &args[0].value, list)?;
             return Ok(result);
         }
         // M18a: unsqueeze(tensor, dim) -- free function form
@@ -1064,7 +1064,7 @@ impl Compiler<'_> {
             let dim_val = self.compile_nested_expr(builder, state, &args[1].value)?;
             let result =
                 self.compile_call_by_name(builder, "nsl_tensor_stack", &[list_val, dim_val])?;
-            self.free_shape_literal(builder, &args[0].value, list_val)?;
+            self.free_read_only_list(builder, state, &args[0].value, list_val)?;
             return Ok(result);
         }
         // contiguous(tensor) -> tensor — materialize non-contiguous views
@@ -3488,16 +3488,20 @@ impl Compiler<'_> {
 
     /// Free a list written in place for a call that only reads it, once that
     /// call has returned: a shape, as in `zeros([4, 4])` or
-    /// `x.reshape([2, 8])`, or the tensors given to `stack` and `tensor_cat`.
-    /// The runtime copies what it needs and keeps nothing, so nothing else
-    /// can reach the list; it used to leak on every call.
+    /// `x.reshape([2, 8])`, the numbers given to `tensor`, or the tensors
+    /// given to `stack` and `tensor_cat`. The runtime copies what it needs and
+    /// keeps nothing, so nothing else can reach the list; it used to leak on
+    /// every call. What a list holds is not released here.
     pub(crate) fn free_shape_literal(
         &mut self,
         builder: &mut FunctionBuilder,
         shape: &Expr,
         shape_val: Value,
     ) -> Result<(), CodegenError> {
-        if matches!(shape.kind, ExprKind::ListLiteral(_)) {
+        if matches!(
+            shape.kind,
+            ExprKind::ListLiteral(_) | ExprKind::ListComp { .. }
+        ) {
             self.compile_call_by_name(builder, "nsl_list_free", &[shape_val])?;
         }
         Ok(())

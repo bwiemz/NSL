@@ -664,7 +664,7 @@ impl Compiler<'_> {
         self.open_tuple_slots(builder, state, body);
     }
 
-    fn with_values<R>(&self, ask: impl FnOnce(&Values) -> R) -> R {
+    pub(crate) fn with_values<R>(&self, ask: impl FnOnce(&Values) -> R) -> R {
         ask(&Values {
             node_type: Some(&|id| self.node_type(id).clone()),
             name: &|sym| self.resolve_sym(sym).to_string(),

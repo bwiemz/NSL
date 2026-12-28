@@ -2086,7 +2086,7 @@ impl Compiler<'_> {
             state.flags.in_fuse_bypass = true;
             let compiled_inputs: Vec<Value> = inputs
                 .iter()
-                .map(|inp| self.compile_expr(builder, state, inp))
+                .map(|inp| self.compile_released_operand(builder, state, inp))
                 .collect::<Result<Vec<_>, _>>()?;
             state.flags.in_fuse_bypass = false;
 
@@ -2116,6 +2116,11 @@ impl Compiler<'_> {
 
             // Free the ops list (small allocation, not a tensor)
             self.compile_call_by_name(builder, "nsl_list_free", &[ops_list])?;
+
+            // As after the operators the kernel stands for.
+            if self.node_type(expr.id).is_tensor() {
+                self.own_new_tensor(builder, state, result);
+            }
 
             return Ok(Some(result));
         }

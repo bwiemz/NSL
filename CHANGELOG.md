@@ -2271,6 +2271,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Unowned results: negation, pipes, inline comprehensions, compound element stores. -->
+- **Four per-iteration tensor leaks: results that nothing owned.** Each kept one tensor (or one list of tensors) every time the statement ran; memory now stays flat, outside and inside `grad` blocks.
+  - Unary minus on a tensor anywhere but directly in a `let`, e.g. `exp(-x)`, `(-x).sum()`, `w - (-g)`, `return -x`.
+  - The value of a pipe to a builtin or a named function, e.g. `x |> double` or `x |> relu`. A pipe to a function value (`x |> g` with `g` a lambda) still leaks.
+  - A comprehension written as the argument of `tensor_cat` or `stack`, as in `tensor_cat([self.head(x, h) for h in range(4)], dim=1)`: neither the list nor its elements were freed.
+  - A list of tensors with a compound element store (`ws[0] -= g`) was never freed, nor was any tensor it held.
+
 - A statement inside a block expression (`x + if c: ... else: ...`) no longer frees what the surrounding statement is still using. It stopped compilation with a Cranelift verifier error.
 
 <!-- Gradients the autodiff tape lost (2026-12-25). -->

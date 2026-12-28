@@ -615,6 +615,15 @@ impl Collect<'_> {
             ExprKind::IfExpr { then_expr, else_expr, .. } => {
                 self.owns(then_expr) && self.owns(else_expr)
             }
+            // `x |> f` calls `f`, and as for `f(x)` a closure can hand back
+            // a tensor it did not make.
+            ExprKind::Pipe { right, .. } => {
+                let callee = match &right.kind {
+                    ExprKind::Call { callee, .. } => callee,
+                    _ => right,
+                };
+                matches!(callee.kind, ExprKind::Ident(function) if !self.facts.is_local(function))
+            }
             _ => false,
         }
     }
