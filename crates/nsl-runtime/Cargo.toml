@@ -48,7 +48,7 @@ rand_chacha = "0.10"
 # node stores its operands' shapes, and a `Vec` per shape was one heap
 # allocation per recorded shape on every elementwise op. Already in the build
 # graph via cranelift; no new crate.
-smallvec = "1"
+smallvec = "2"
 cudarc = { version = "0.19.4", default-features = false, features = ["driver", "cublas", "cublaslt", "cuda-version-from-build-system", "dynamic-linking"], optional = true }
 safetensors = { version = "0.8" }
 # 0.4 with the `ureq` backend only: hf-hub 1.0 is an async rewrite with no
