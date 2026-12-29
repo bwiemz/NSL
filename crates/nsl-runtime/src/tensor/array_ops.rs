@@ -374,7 +374,7 @@ fn floored_parts(x: f64, y: f64) -> Option<(f64, f64)> {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_float_floordiv(x: f64, y: f64) -> f64 {
     match floored_parts(x, y) {
-        Some((n, _)) if n == 0.0 => 0.0f64.copysign(x / y),
+        Some((0.0, _)) => 0.0f64.copysign(x / y),
         Some((n, _)) => n,
         None => float_floordiv(x, y),
     }
@@ -384,7 +384,7 @@ pub extern "C" fn nsl_float_floordiv(x: f64, y: f64) -> f64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_float_mod(x: f64, y: f64) -> f64 {
     match floored_parts(x, y) {
-        Some((_, r)) if r == 0.0 => 0.0f64.copysign(y),
+        Some((_, 0.0)) => 0.0f64.copysign(y),
         Some((_, r)) => r,
         None => float_mod(x, y),
     }
