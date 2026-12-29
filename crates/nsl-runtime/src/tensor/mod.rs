@@ -1050,6 +1050,22 @@ pub(crate) fn with_row_major<const N: usize, R>(
     out
 }
 
+/// [`with_row_major`] for a caller that reads through host pointers and may be
+/// handed a device tensor: a serialiser or a check. A device operand is copied
+/// to the host first; a host one costs what it does there.
+pub(crate) fn with_host_row_major<const N: usize, R>(
+    ptrs: [i64; N],
+    f: impl FnOnce([i64; N]) -> R,
+) -> R {
+    let _untaped = autodiff::TapePause::new();
+    let host = ptrs.map(|p| if p == 0 { 0 } else { nsl_tensor_to_device(p, 0) });
+    let out = with_row_major(host, f);
+    for p in host {
+        nsl_tensor_free(p);
+    }
+    out
+}
+
 /// Helper: get the shape of a tensor as a Vec<i64>.
 pub(crate) fn get_shape_vec(tensor: &NslTensor) -> Vec<i64> {
     crate::cpu::get_shape_vec(tensor)

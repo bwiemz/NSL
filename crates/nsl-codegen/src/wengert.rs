@@ -770,6 +770,9 @@ pub enum CompareKind {
     LtEq,
     Eq,
     NotEq,
+    /// Not `LtEq`: greater, or either side a NaN. ReLU's backward passes a
+    /// NaN input its gradient with this.
+    NotLtEq,
 }
 
 /// Linearized forward computation graph.

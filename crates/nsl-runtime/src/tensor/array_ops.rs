@@ -28,10 +28,10 @@ use super::{
 };
 
 /// Integers above this are not all representable in f32.
-const F32_EXACT: i64 = 1 << 24;
+pub(crate) const F32_EXACT: i64 = 1 << 24;
 
 /// Report a user error and abort.
-fn fail(msg: &str) -> ! {
+pub(crate) fn fail(msg: &str) -> ! {
     crate::nsl_log!(ERROR, "nsl", "nsl: {msg}");
     std::process::abort();
 }
@@ -1043,10 +1043,8 @@ pub extern "C" fn nsl_tensor_arg_extreme(
     if n == 0 && outer * inner > 0 {
         fail(&format!("{what} of an empty tensor"));
     }
-    if dtype == DTYPE_F32 && n as i64 > F32_EXACT {
-        fail(&format!(
-            "{what} over {n} elements: an f32 tensor cannot hold indices above 2^24"
-        ));
+    if dtype == DTYPE_F32 {
+        require_f32_indices(what, n);
     }
     let out = alloc(&out_shape, dtype);
     for (i, j) in arg_extremes(&a, outer, n, inner, is_min != 0, Nan::Skipped)
@@ -1056,6 +1054,16 @@ pub extern "C" fn nsl_tensor_arg_extreme(
         set(out, i, j as f64);
     }
     on_device(out, device)
+}
+
+/// Refuse a search over `n` elements whose answer is an f32 tensor, which
+/// would round a position above 2^24 to a neighbouring one.
+pub(crate) fn require_f32_indices(what: &str, n: usize) {
+    if n as i64 > F32_EXACT {
+        fail(&format!(
+            "{what} over {n} elements: an f32 tensor cannot hold indices above 2^24"
+        ));
+    }
 }
 
 // === Construction ===

@@ -1635,21 +1635,22 @@ fn convert_weight_to_f32(
             .map(|&bytes| half::bf16::from_bits(u16::from_le_bytes(bytes)).to_f32())
             .collect()),
         // Integer weights convert to f32 (same semantics as the NSL builtin
-        // safetensors loader — keeps the two loaders' supported sets in sync).
-        safetensors::Dtype::I32 => Ok(data
+        // safetensors loader — keeps the two loaders' supported sets in sync):
+        // one f32 cannot hold is refused, not rounded.
+        safetensors::Dtype::I32 => data
             .as_chunks::<4>()
             .0
             .iter()
             .take(len)
-            .map(|&bytes| i32::from_le_bytes(bytes) as f32)
-            .collect()),
-        safetensors::Dtype::I64 => Ok(data
+            .map(|&bytes| crate::safetensors_io::int_to_f32(i32::from_le_bytes(bytes).into()))
+            .collect(),
+        safetensors::Dtype::I64 => data
             .as_chunks::<8>()
             .0
             .iter()
             .take(len)
-            .map(|&bytes| i64::from_le_bytes(bytes) as f32)
-            .collect()),
+            .map(|&bytes| crate::safetensors_io::int_to_f32(i64::from_le_bytes(bytes)))
+            .collect(),
         other => Err(format!(
             "unsupported dtype {other:?}; supported dtypes: F32, F64, F16, BF16, I32, I64"
         )),
@@ -2801,6 +2802,42 @@ mod tests {
         let err = convert_weight_to_f32(safetensors::Dtype::U8, &[0u8], 1).unwrap_err();
         for supported in ["F32", "F64", "F16", "BF16", "I32", "I64"] {
             assert!(err.contains(supported), "error must list {supported}: {err}");
+        }
+    }
+
+    /// An integer f32 cannot hold fails the load, naming the tensor; it used
+    /// to be rounded to a neighbouring one.
+    #[cfg(feature = "interop")]
+    #[test]
+    fn load_safetensors_weights_refuses_an_integer_f32_cannot_hold() {
+        use std::io::Write;
+
+        let load = |dtype, bytes: &[u8]| {
+            let view = safetensors::tensor::TensorView::new(dtype, vec![1], bytes).unwrap();
+            let map = HashMap::from([("vocab.ids".to_string(), view)]);
+            let serialized = safetensors::tensor::serialize(map, None).unwrap();
+            let mut tmp = tempfile::NamedTempFile::new().unwrap();
+            tmp.write_all(&serialized).unwrap();
+            tmp.flush().unwrap();
+            load_safetensors_weights(tmp.path().to_str().unwrap()).map(|(_, ptrs)| {
+                let value = NslTensor::from_ptr_ref(ptrs[0]).read_scalar_as_f64(0);
+                for ptr in ptrs {
+                    crate::tensor::nsl_tensor_free(ptr);
+                }
+                value
+            })
+        };
+
+        use safetensors::Dtype::{I32, I64};
+        assert_eq!(load(I64, &16_777_216i64.to_le_bytes()), Ok(16_777_216.0));
+        assert_eq!(load(I32, &(-16_777_216i32).to_le_bytes()), Ok(-16_777_216.0));
+        for (dtype, bytes, value) in [
+            (I64, 16_777_217i64.to_le_bytes().to_vec(), "16777217"),
+            (I32, (-16_777_217i32).to_le_bytes().to_vec(), "-16777217"),
+        ] {
+            let err = load(dtype, &bytes).unwrap_err();
+            assert!(err.contains("vocab.ids"), "error must name the tensor: {err}");
+            assert!(err.contains(value), "error must name the value: {err}");
         }
     }
 

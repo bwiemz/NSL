@@ -13,12 +13,12 @@ use crate::cpu::{create_tensor_with_shape_rs, create_tensor_with_shape_rs_dtype,
 use crate::dict::{nsl_dict_new, nsl_dict_set_str};
 use crate::par::{self, Shared};
 use crate::string::nsl_str_from_rust;
-use crate::tensor::array_ops::argmax_positions;
+use crate::tensor::array_ops::{argmax_positions, fail, require_f32_indices, F32_EXACT};
 use crate::tensor::halfprec;
 use crate::tensor::reduction::around_axis;
 use crate::tensor::{
     f32_to_bf16_bits, f32_to_f16_bits, nsl_tensor_free, nsl_tensor_to_device, with_row_major, NslTensor,
-    DTYPE_FP16,
+    DTYPE_F64, DTYPE_FP16,
 };
 use crate::vmath::{vectorised, Vectorised};
 
@@ -51,8 +51,9 @@ fn redirect_gpu_input_to_host(tensor_ptr: i64, op: impl FnOnce(i64) -> i64) -> i
 /// An index output in its operand's dtype: f64 only for an f64 input, f32
 /// for anything else (C5: helpers mint their operand's dtype). The ops build
 /// indices in f64 and convert once here; f32 is exact below 2^24, far above
-/// any vocab. They used to return f64 whatever the input, which an upload to
-/// the input's GPU then narrowed, and which an f64-refusing upload cannot.
+/// any vocab (`argmax` and `topk` refuse an index above it). They used to
+/// return f64 whatever the input, which an upload to the input's GPU then
+/// narrowed, and which an f64-refusing upload cannot.
 fn index_output_in_operand_dtype(f64_ptr: i64, in_dtype: u16) -> i64 {
     if in_dtype == 0 {
         return f64_ptr;
@@ -499,6 +500,18 @@ pub extern "C" fn nsl_tensor_topk(tensor_ptr: i64, k: i64, dim: i64) -> i64 {
         });
     }
 
+    // The indices of a tensor of any dtype but f64 are f32. Only an index
+    // that does not fit is refused: the values of a longer tensor are right.
+    if in_dtype != DTYPE_F64 && dim_size as i64 > F32_EXACT {
+        // SAFETY: the index tensor's `cells` elements, filled just above.
+        let found = unsafe { std::slice::from_raw_parts(idx_data, cells) };
+        if let Some(at) = found.iter().find(|&&at| at > F32_EXACT as f64) {
+            fail(&format!(
+                "topk: the result holds the index {at}: an f32 tensor cannot hold indices above 2^24"
+            ));
+        }
+    }
+
     let indices_ptr = index_output_in_operand_dtype(indices_ptr, in_dtype);
 
     // Hand the results back on the input's device and drop the CPU staging
@@ -542,7 +555,8 @@ pub extern "C" fn nsl_tensor_topk(tensor_ptr: i64, k: i64, dim: i64) -> i64 {
 /// Rough cost of one `multinomial` sample: a draw and a binary search.
 const MULTINOMIAL_NS: usize = 30;
 
-/// Sample from a 1D or 2D probability tensor. Probabilities need not sum to 1.
+/// Sample from a 1D or 2D probability tensor. Probabilities need not sum to 1,
+/// but each must be finite and not negative: logits are refused, not clamped.
 /// Returns a tensor of sampled indices (as f64).
 /// For 1D input of shape [n], returns shape [num_samples].
 /// For 2D input of shape [batch, n], returns shape [batch, num_samples].
@@ -595,17 +609,26 @@ pub extern "C" fn nsl_tensor_multinomial(tensor_ptr: i64, num_samples: i64) -> i
     for b in 0..batch_size {
         let row_offset = b * num_categories;
 
-        // Build CDF with negative clamping
         let mut cdf = Vec::with_capacity(num_categories);
         let mut running = 0.0_f64;
         for i in 0..num_categories {
             let val = read_val(row_offset + i);
-            let clamped = if val < 0.0 { 0.0 } else { val };
-            running += clamped;
+            // -0.0 is not below 0.0.
+            if val < 0.0 || !val.is_finite() {
+                fail(&format!(
+                    "multinomial: weights must be finite and not negative, got {val} at index \
+                     {i} of row {b} (pass probabilities, such as softmax(logits, -1), not logits)"
+                ));
+            }
+            running += val;
             cdf.push(running);
         }
         let total = running;
-        assert!(total > 0.0, "multinomial: sum of probabilities must be > 0");
+        if total <= 0.0 || !total.is_finite() {
+            fail(&format!(
+                "multinomial: sum of probabilities must be > 0 and finite, got {total}"
+            ));
+        }
 
         let out_row_offset = b * num_samples;
         let out = Shared(result_data);
@@ -657,6 +680,10 @@ pub extern "C" fn nsl_tensor_argmax(tensor_ptr: i64, dim: i64) -> i64 {
 
     let d = if dim < 0 { (ndim as i64 + dim) as usize } else { dim as usize };
     assert!(d < ndim, "argmax: dim {} out of range for ndim {}", dim, ndim);
+    // As `x.argmax()` does.
+    if in_dtype != DTYPE_F64 {
+        require_f32_indices("argmax", shape[d] as usize);
+    }
 
     // Output shape: input shape with dim d removed (built in f64; the result
     // takes the input's dtype)
