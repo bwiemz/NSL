@@ -2271,6 +2271,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- CPU maxpool2d and conv2d operand checks (2026-12-28). -->
+- **Fixed: wrong results from CPU `maxpool2d`.**
+  - A window of only `-inf` gave its gradient to the first element of the whole tensor. It now gives it to the window's own first element, as PyTorch does.
+  - A window wholly in the padding (a padding of more than half the kernel) did the same. It now gives no input a gradient.
+  - NaN was ignored. A window holding a NaN is now NaN, and its gradient goes to the last NaN, as in PyTorch.
+- **Fixed: operands that do not fit are refused.** `conv2d` with a weight for another number of channels, or a bias of the wrong length, ran and returned a result. These, a stride below 1, a negative padding, a pooling kernel below 1, a `maxpool2d`/`avgpool2d` of an integer tensor, and a `conv2d`/`maxpool2d` input that is not 4-D now stop the program with a message.
 <!-- Crashes on dicts, batches, tuple dims, sorted, str methods and bare returns (2026-12-28). -->
 - **Programs that segfaulted, dumped a Cranelift verifier error or printed a wrong value now work or say why.**
   - `let (x, y) = batch`, on a data loader's batch in its loop or in a train step, binds the batch's `x` and `y` (`input_ids` and `labels` for a `DataLoader`). Unpacking any other dict, an int, a str or a struct is a compile error. Indexing or unpacking a value of unknown type that is not a list stops with a message. Every list access checks for it: a loop that does nothing but read a list takes about a quarter longer.
@@ -2281,12 +2287,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - `str.split` takes no arguments (split on white space), a separator and `maxsplit`; `str.strip` takes the characters to strip. A wrong number or type of arguments to a str method is a compile error. **Behaviour change:** `s.split("")` stops with a message, as Python does. It gave the characters.
   - **Behaviour change:** a model method that returns a value must declare its return type, as a function must. Without one, a value of unknown type printed as its address.
   - A bare `return` works in a model method with no return type, and is a compile error where a value is declared. Both were verifier errors.
-<!-- CPU maxpool2d and conv2d operand checks (2026-12-28). -->
-- **Fixed: wrong results from CPU `maxpool2d`.**
-  - A window of only `-inf` gave its gradient to the first element of the whole tensor. It now gives it to the window's own first element, as PyTorch does.
-  - A window wholly in the padding (a padding of more than half the kernel) did the same. It now gives no input a gradient.
-  - NaN was ignored. A window holding a NaN is now NaN, and its gradient goes to the last NaN, as in PyTorch.
-- **Fixed: operands that do not fit are refused.** `conv2d` with a weight for another number of channels, or a bias of the wrong length, ran and returned a result. These, a stride below 1, a negative padding, a pooling kernel below 1, a `maxpool2d`/`avgpool2d` of an integer tensor, and a `conv2d`/`maxpool2d` input that is not 4-D now stop the program with a message.
+
 <!-- topk with NaN (2026-12-28). -->
 - **Fixed: `topk` returned the wrong elements for a tensor with NaN.** `topk([1, NaN, 2, 4], 2)` gave `[1.0, NaN]`, and some such inputs aborted the program inside the sort. NaN now ranks above every number, as in PyTorch; equal values still come lowest index first, and -0.0 equals 0.0.
 - **Fixed: the function `argmax(x)` aborted on an integer (i32 or u16) operand in the runtime.**
