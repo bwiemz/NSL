@@ -333,6 +333,69 @@ fn a_file_with_integer_and_bool_buffers_still_binds() {
     assert!(!stdout.contains("Y_BEGIN"), "{stdout}");
 }
 
+/// `-w` does not load quantized tensors, so a parameter the file holds only
+/// that way fails the build. It used to be reported as two stray names, and
+/// the program ran on its initializer.
+#[test]
+fn a_parameter_the_file_holds_only_quantized_is_refused() {
+    for scheme in ["fp8_e4m3", "int8"] {
+        let dir = tempfile::tempdir().unwrap();
+        let write = format!(
+            "from nsl.quant.ops import quantize, save_quantized_safetensors\n\n\
+             let w: Tensor = arange(0.0, 16.0).reshape([4, 4])\n\
+             let d = {{\"w\": quantize(w, \"{scheme}\", \"per_tensor\", 0, 0)}}\n\
+             save_quantized_safetensors(d, \"weights.safetensors\")\n"
+        );
+        let out = run_in(dir.path(), &write, None, &[]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+
+        let weights = dir.path().join("weights.safetensors");
+        let out = run_in(dir.path(), &toy_program(), Some(&weights), &[]);
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        assert!(!out.status.success(), "{scheme}: {stderr}\n{stdout}");
+        assert!(
+            stderr.contains("'w' only as a quantized tensor") && stderr.contains("'w.qweight'"),
+            "{scheme}: {stderr}"
+        );
+        assert!(!stdout.contains("Y_BEGIN"), "{scheme}: {stdout}");
+    }
+}
+
+/// `w.qweight` and `w.scales` are not a quantized `w` when they are the
+/// parameters of a nested model in a field `w`.
+#[test]
+fn a_nested_field_named_qweight_is_not_a_quantized_tensor() {
+    let program = format!(
+        "model Pair:\n    qweight: Tensor = zeros([4, 4])\n    scales: Tensor = zeros([4, 4])\n\n    fn forward(self, x: Tensor) -> Tensor:\n        return x @ self.qweight + x @ self.scales\n\n\
+         model Head:\n    w: Pair = Pair()\n\n    fn forward(self, x: Tensor) -> Tensor:\n        return self.w.forward(x)\n\n\
+         model Toy:\n    w: Tensor = ones([4, 4]) * 2.0\n\n    fn forward(self, x: Tensor) -> Tensor:\n        return x @ self.w\n\n\
+         let h = Head()\nlet t = Toy()\nlet x = arange(1.0, 9.0).reshape([2, 4])\n{}{}",
+        show("Y", "h.forward(x)"),
+        show("W", "t.w")
+    );
+    let (stdout, _) = run_ok(
+        &program,
+        Some(&[("w.qweight", &[4, 4], &V), ("w.scales", &[4, 4], &IDENTITY)]),
+        &[],
+    );
+    let want: Vec<f64> = X_V.iter().zip(&X).map(|(a, b)| a + b).collect();
+    assert_close(&section(&stdout, "Y"), &want, "y");
+    assert_close(&section(&stdout, "W"), &[2.0; 16], "t.w");
+}
+
+/// A file none of whose names is a parameter leaves the program as written,
+/// and says so as a warning.
+#[test]
+fn a_file_that_loads_nothing_is_warned_about() {
+    let (stdout, stderr) = run_ok(&toy_program(), Some(&[("weight", &[4, 4], &V)]), &[]);
+    assert_close(&section(&stdout, "W"), &[2.0; 16], "w");
+    let warning = stderr
+        .lines()
+        .find(|l| l.contains("warning: -w loads nothing"))
+        .unwrap_or_else(|| panic!("{stderr}"));
+    assert!(warning.contains("weight"), "{warning}");
+}
+
 // ── Parameters named by their place in the model ─────────────────────────────
 
 /// Two blocks in an array and a head: x @ blocks[0].w @ blocks[1].w @ head.

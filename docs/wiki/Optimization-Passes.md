@@ -364,7 +364,10 @@ than one parameter could claim (another model has a tensor field `f`, or the
 file also holds a tensor whose name ends in `.f`) is loaded where the shapes
 agree and skipped where they do not. A tensor that no parameter of a model
 the entry module defines or imports could be loaded from is listed in the
-report. Adapter tensors (`@adapter`) are not
+report, as a warning when that is every tensor of the file. A quantized
+tensor is not loaded: a parameter the file holds only that way
+(`w.qweight` and `w.scales`, as `save_quantized_safetensors` writes `w`)
+fails the build. Adapter tensors (`@adapter`) are not
 model fields and are not loaded by `-w`; a base-only file loads into a model
 with adapters, as it does through `model_load`.
 
