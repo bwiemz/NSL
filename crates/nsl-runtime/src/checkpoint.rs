@@ -546,6 +546,10 @@ fn validate_entry_against_handle(
             ));
         }
         let cs_len = e.q_channel_scales_len.unwrap_or(0);
+        // Before the sizes below: a huge length would wrap them.
+        if let Some(msg) = crate::quantize::channel_scales_len_error(&shape, cs_len) {
+            return Err(format!("quantized tensor #{file_idx} '{}' has {msg}", e.name));
+        }
         let expected_bytes = (qt.data_bytes
             + qt.num_scales * std::mem::size_of::<f32>()
             + qt.num_scales
@@ -2507,6 +2511,20 @@ mod layout_tests {
         )
         .expect_err("qint4 file must refuse loading into qint8 handle");
         assert!(err.contains("dtype mismatch"), "{err}");
+
+        // Refusal: a count of AWQ scales that is not one per row, with a byte
+        // size that agrees with it. The last one wraps to no bytes at all.
+        let mut layout = layout;
+        let awq = layout.entries.last_mut().unwrap();
+        assert_eq!(awq.q_channel_scales_len, Some(4));
+        let without_scales = awq.nbytes - 16;
+        for (len, scale_bytes) in [(3, 12), (5, 20), (1usize << (usize::BITS - 2), 0)] {
+            awq.q_channel_scales_len = Some(len);
+            awq.nbytes = without_scales + scale_bytes;
+            let err = validate_entry_against_handle(4, awq, live_awq)
+                .expect_err("a wrong number of AWQ scales must be refused");
+            assert!(err.contains("AWQ channel scales"), "{err}");
+        }
 
         for h in [save_q8, save_q4, save_fp8, save_awq, live_q8, live_q4, live_fp8, live_awq, wrong_q8] {
             nsl_qtensor_release(h);
