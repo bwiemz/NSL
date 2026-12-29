@@ -15,7 +15,7 @@
 //!   2. Builtin lowerings that emit multi-call chains never registered their
 //!      intermediates. The naive `scaled_dot_product_attention` chain stranded
 //!      its scores / scaled / softmax tensors — 3 x [B,H,S,S] per call.
-//!      Fixed by `nsl_tensor_free_transient` (a no-op while the tape records).
+//!      Fixed by releasing each one after its last use in the chain.
 //!
 //!   3. `emit_return_local_sweep` was gated on `ret_ty.is_tensor()`, so any
 //!      function returning a scalar never swept its tensor locals.
@@ -170,8 +170,7 @@ fn naive_sdpa_chain_transients_are_released() {
     assert_eq!(
         lb2, lb6,
         "live_blocks scale with call count — the naive SDPA chain is stranding \
-         its scores/scaled/softmax intermediates again \
-         (nsl_tensor_free_transient regressed)"
+         its scores/scaled/softmax intermediates again"
     );
 }
 
