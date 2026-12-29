@@ -144,7 +144,12 @@ impl PipelineBackend for SharedMemPipeline {
 /// Serialize an NslTensor into a byte buffer.
 /// Format: [ndim: i64][shape: i64 * ndim][dtype: u16][device: u8][data: bytes]
 fn serialize_tensor(tensor_ptr: i64) -> Vec<u8> {
-    let t = NslTensor::from_ptr(tensor_ptr);
+    // The message carries no strides: a view is sent row-major.
+    let row_major = {
+        let _pause = crate::autodiff::TapePause::new();
+        crate::tensor::shape_ops::nsl_tensor_contiguous(tensor_ptr)
+    };
+    let t = NslTensor::from_ptr(row_major);
     let ndim = t.ndim as usize;
     let len = t.len as usize;
     let elem_size = t.element_size();
@@ -178,6 +183,7 @@ fn serialize_tensor(tensor_ptr: i64) -> Vec<u8> {
         );
     }
 
+    crate::tensor::nsl_tensor_free(row_major);
     buf
 }
 
@@ -203,11 +209,7 @@ fn deserialize_tensor(buf: &[u8]) -> i64 {
     let device = buf[offset + 2];
 
     // Use the same element_size logic as NslTensor::element_size()
-    let elem_size = match dtype {
-        0 => 8,  // f64
-        1 => 4,  // f32
-        _ => 4,  // conservative default for custom dtypes
-    };
+    let elem_size = crate::tensor::dtype_element_size(dtype);
     let data_bytes = total_len as usize * elem_size;
     let data_offset = offset + 3;
 

@@ -105,24 +105,27 @@ pub extern "C" fn nsl_assert_close(
 
     // Element-wise closeness check: |a - b| <= atol + rtol * |b|.
     // Read each operand through its own dtype rather than assuming both share
-    // one: the two sides frequently differ (e.g. `zeros`/`full`/`ones` create
-    // f32 CPU tensors, while a `.to(cpu)` transfer upcasts GPU f32 -> CPU f64),
-    // and comparing values must not depend on the dtypes matching. `read_scalar
-    // _as_f64` handles f32/f64/f16/bf16/i32, matching the existing contiguous
-    // flat-index assumption.
-    for i in 0..a.len as usize {
-        let va = a.read_scalar_as_f64(i);
-        let vb = b.read_scalar_as_f64(i);
-        if !is_close(va, vb, rtol, atol) {
-            let diff = (va - vb).abs();
-            let tol = atol + rtol * vb.abs();
-            crate::nsl_log!(ERROR, "assert", 
-                "ASSERTION FAILED: {} (element {} not close: {} vs {}, diff={}, tol={})",
-                msg, i, va, vb, diff, tol
-            );
-            std::process::abort();
+    // one: comparing values must not depend on the dtypes matching.
+    // `read_scalar_as_f64` handles f32/f64/f16/bf16/i32. It reads storage in
+    // order, so both sides are made row-major first: element `i` of a
+    // transposed or expanded view is not the `i`th in its buffer.
+    crate::tensor::with_host_row_major([a_ptr, b_ptr], |[a_rows, b_rows]| {
+        let a = NslTensor::from_ptr_ref(a_rows);
+        let b = NslTensor::from_ptr_ref(b_rows);
+        for i in 0..a.len as usize {
+            let va = a.read_scalar_as_f64(i);
+            let vb = b.read_scalar_as_f64(i);
+            if !is_close(va, vb, rtol, atol) {
+                let diff = (va - vb).abs();
+                let tol = atol + rtol * vb.abs();
+                crate::nsl_log!(ERROR, "assert",
+                    "ASSERTION FAILED: {} (element {} not close: {} vs {}, diff={}, tol={})",
+                    msg, i, va, vb, diff, tol
+                );
+                std::process::abort();
+            }
         }
-    }
+    });
 }
 
 #[unsafe(no_mangle)]

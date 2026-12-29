@@ -22,6 +22,10 @@
 //! A nested model's own constructor has already run, so the enclosing
 //! model's path-named tensor is the one that stays.
 //!
+//! A quantized tensor is not loaded: a parameter the file holds only that
+//! way (`w.qweight` and `w.scales` for `w`) fails the build, rather than
+//! keep its initializer.
+//!
 //! # Which of them a rewrite may depend on
 //!
 //! The rewrites key on `M.f` or `f` at an access `self.f`, which stands for
@@ -32,6 +36,8 @@
 //! is made only where the shapes agree, so it is not known here whether it
 //! happens).
 
+use std::collections::{BTreeMap, HashSet};
+
 use cranelift_codegen::ir::types as cl_types;
 use cranelift_codegen::ir::{InstBuilder, Value};
 use cranelift_frontend::FunctionBuilder;
@@ -40,6 +46,7 @@ use cranelift_module::Module;
 use crate::compiler::Compiler;
 use crate::context::FieldKind;
 use crate::error::CodegenError;
+use crate::weight_aware::StoredTensor;
 
 /// The field a tensor name ends in: `w` for `w`, `Toy.w`, `blocks[0].w` and
 /// `blocks.0.w`.
@@ -185,14 +192,13 @@ impl Compiler<'_> {
                 .and_then(|b| b.stored.get(key)),
             self.features.weight_map.as_ref().and_then(|w| w.get(key)),
         ) {
+            // The hash covers the dtype and the shape as well as the bytes.
             (Some(stored), Some(entry)) => {
-                entry.dtype == stored.dtype
-                    && entry.shape == stored.shape
-                    && crate::weight_aware::tensor_content_hash(
-                        entry.dtype.safetensors_name(),
-                        &entry.shape,
-                        &entry.data,
-                    ) == stored.hash
+                crate::weight_aware::tensor_content_hash(
+                    entry.dtype.safetensors_name(),
+                    &entry.shape,
+                    &entry.data,
+                ) == stored.hash
             }
             _ => false,
         };
@@ -240,6 +246,28 @@ impl Compiler<'_> {
             .collect()
     }
 
+    /// Every name some parameter is looked up by, over every model this
+    /// module defines or imports.
+    fn claimable_weight_names(&self) -> HashSet<String> {
+        self.types
+            .struct_layouts
+            .keys()
+            .flat_map(|model| self.weight_names_under(model))
+            .flat_map(|(_, _, candidates)| candidates)
+            .collect()
+    }
+
+    /// Whether the file holds the parameter name `key` as a quantized
+    /// tensor: `save_quantized_safetensors` writes `key.qweight` and
+    /// `key.scales` for one. A `key.qweight` that a parameter is itself
+    /// looked up by (a field `qweight` of a nested model) is that parameter.
+    fn stored_quantized(&self, stored: &BTreeMap<String, StoredTensor>, key: &str) -> bool {
+        let qweight = format!("{key}.qweight");
+        stored.contains_key(&qweight)
+            && stored.contains_key(&format!("{key}.scales"))
+            && !self.claimable_weight_names().contains(&qweight)
+    }
+
     /// In a model constructor, after the fields are initialised: copy the
     /// file's tensor into each parameter under the new instance that the
     /// file names (see the module documentation for the names). The copy is
@@ -247,7 +275,7 @@ impl Compiler<'_> {
     /// A shape that differs is an error, here when the field's shape is a
     /// literal and at run time otherwise; except for a bare name that more
     /// than one parameter could claim, which is loaded where the shapes
-    /// agree.
+    /// agree. A parameter the file holds only quantized is an error too.
     pub(crate) fn emit_weight_file_loads(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -267,10 +295,24 @@ impl Compiler<'_> {
         };
         for (path, dotted, candidates) in self.weight_names_under(model_name) {
             let own_field = dotted == path && !path.contains('.');
-            let Some((key, stored_shape)) = candidates.iter().find_map(|key| {
-                let shape: Vec<i64> = stored.get(key)?.shape.iter().map(|d| *d as i64).collect();
-                Some((key.clone(), shape))
-            }) else {
+            let mut found = None;
+            for key in &candidates {
+                if let Some(tensor) = stored.get(key) {
+                    let shape: Vec<i64> = tensor.shape.iter().map(|d| *d as i64).collect();
+                    found = Some((key.clone(), shape));
+                    break;
+                }
+                if self.stored_quantized(&stored, key) {
+                    return Err(CodegenError::new(format!(
+                        "-w: the weights file holds '{key}' only as a quantized tensor \
+                         ('{key}.qweight' and '{key}.scales'), which -w cannot load, so \
+                         '{model_name}.{path}' would keep its initial value. Give -w a file \
+                         that holds '{key}' as a float tensor (save_safetensors of \
+                         dequantize(...))."
+                    )));
+                }
+            }
+            let Some((key, stored_shape)) = found else {
                 continue;
             };
             // A bare name is a claim by field name alone; when something
@@ -362,15 +404,11 @@ impl Compiler<'_> {
         };
         // A tensor no model of the program has a parameter for is worth a
         // line: the usual cause is a file whose names do not follow the
-        // model. "Could be claimed" is asked of every model this module
-        // defines or imports, by the names their constructors look up.
-        let claimable: std::collections::HashSet<String> = self
-            .types
-            .struct_layouts
-            .keys()
-            .flat_map(|model| self.weight_names_under(model))
-            .flat_map(|(_, _, candidates)| candidates)
-            .collect();
+        // model. When that is every tensor of the file, `-w` loads nothing
+        // and the line is a warning. "Could be claimed" is asked of every
+        // model this module defines or imports, by the names their
+        // constructors look up.
+        let claimable = self.claimable_weight_names();
         let unclaimed: Vec<&str> = binding
             .stored
             .keys()
@@ -388,14 +426,24 @@ impl Compiler<'_> {
                 0 => String::new(),
                 n => format!(" and {n} more"),
             };
-            nsl_log::nsl_log!(
-                INFO,
-                "nsl",
-                "[nsl] weight-aware: {} of the file's {} tensors match no parameter of a model \
-                 this module defines or imports and are not loaded: {shown}{more}",
-                unclaimed.len(),
-                binding.stored.len()
-            );
+            if unclaimed.len() == binding.stored.len() {
+                nsl_log::nsl_log!(
+                    WARN,
+                    "nsl",
+                    "[nsl] weight-aware: warning: -w loads nothing: no tensor of the file \
+                     matches a parameter of a model this module defines or imports: \
+                     {shown}{more}"
+                );
+            } else {
+                nsl_log::nsl_log!(
+                    INFO,
+                    "nsl",
+                    "[nsl] weight-aware: {} of the file's {} tensors match no parameter of a \
+                     model this module defines or imports and are not loaded: {shown}{more}",
+                    unclaimed.len(),
+                    binding.stored.len()
+                );
+            }
         }
         let path = binding.path.display().to_string();
         let path_id = self.intern_string(&path)?;

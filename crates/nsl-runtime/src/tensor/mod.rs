@@ -14,6 +14,7 @@ pub mod array_ops;
 pub mod int8_blockwise;
 pub(crate) mod extreme;
 pub(crate) mod halfprec;
+pub(crate) mod host_bytes;
 pub(crate) mod strided_copy;
 #[cfg(test)]
 mod alias_tests;
@@ -1047,6 +1048,22 @@ pub(crate) fn with_row_major<const N: usize, R>(
     };
     let out = f(row_major);
     for p in row_major {
+        nsl_tensor_free(p);
+    }
+    out
+}
+
+/// [`with_row_major`] for a caller that reads through host pointers and may be
+/// handed a device tensor: a serialiser or a check. A device operand is copied
+/// to the host first; a host one costs what it does there.
+pub(crate) fn with_host_row_major<const N: usize, R>(
+    ptrs: [i64; N],
+    f: impl FnOnce([i64; N]) -> R,
+) -> R {
+    let _untaped = autodiff::TapePause::new();
+    let host = ptrs.map(|p| if p == 0 { 0 } else { nsl_tensor_to_device(p, 0) });
+    let out = with_row_major(host, f);
+    for p in host {
         nsl_tensor_free(p);
     }
     out

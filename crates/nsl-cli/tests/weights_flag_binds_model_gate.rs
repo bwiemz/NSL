@@ -270,6 +270,20 @@ fn a_tensor_named_by_class_is_loaded_and_a_stray_one_is_reported() {
 
 /// A file whose tensor has another shape than the field is an error that
 /// names both, not a model left at its initializer.
+/// A field that is a view takes the file's values through its strides: here
+/// the initializer is a transpose, whose storage order is not the file's.
+#[test]
+fn a_transposed_field_is_loaded_through_its_strides() {
+    let program = toy_program().replace(
+        "w: Tensor = ones([4, 4]) * 2.0",
+        "w: Tensor = (ones([4, 4]) * 2.0).transpose(0, 1)",
+    );
+    assert!(program.contains(".transpose(0, 1)"), "{program}");
+    let (stdout, _) = run_ok(&program, Some(&[("w", &[4, 4], &V)]), &[]);
+    assert_close(&section(&stdout, "Y"), &X_V, "y");
+    assert_close(&section(&stdout, "W"), &V, "w");
+}
+
 #[test]
 fn a_tensor_of_the_wrong_shape_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -287,6 +301,113 @@ fn a_tensor_of_the_wrong_shape_is_refused() {
         "the program ran: {}",
         text(&out.stdout)
     );
+}
+
+/// A checkpoint's integer and boolean buffers are no parameters of the model:
+/// they are reported and left alone. They used to fail the build. A parameter
+/// the file stores as int64 is refused, not left at its initializer.
+#[test]
+fn a_file_with_integer_and_bool_buffers_still_binds() {
+    use safetensors::tensor::{Dtype, TensorView};
+    let floats = |values: &[f64]| -> Vec<u8> {
+        values.iter().flat_map(|v| (*v as f32).to_le_bytes()).collect()
+    };
+    let ids: Vec<u8> = [0i64, 1, 2, 3].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mask = [1u8, 0, 1, 1];
+    let v = floats(&V);
+    let dir = tempfile::tempdir().unwrap();
+    let weights = dir.path().join("weights.safetensors");
+    let write = |w: (Dtype, Vec<usize>, &[u8])| {
+        let views = [
+            ("w", TensorView::new(w.0, w.1, w.2).unwrap()),
+            ("position_ids", TensorView::new(Dtype::I64, vec![4], &ids).unwrap()),
+            ("mask", TensorView::new(Dtype::BOOL, vec![4], &mask).unwrap()),
+        ];
+        safetensors::serialize_to_file(views, None, &weights).unwrap();
+    };
+
+    write((Dtype::F32, vec![4, 4], &v));
+    let out = run_in(dir.path(), &toy_program(), Some(&weights), &[]);
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert!(out.status.success(), "{stderr}\n{stdout}");
+    assert_close(&section(&stdout, "Y"), &X_V, "y");
+    assert_close(&section(&stdout, "W"), &V, "w");
+    let note = stderr
+        .lines()
+        .find(|l| l.contains("match no"))
+        .unwrap_or_else(|| panic!("{stderr}"));
+    assert!(note.contains("mask") && note.contains("position_ids"), "{note}");
+
+    let w: Vec<u8> = (0..16i64).flat_map(i64::to_le_bytes).collect();
+    write((Dtype::I64, vec![4, 4], &w));
+    let out = run_in(dir.path(), &toy_program(), Some(&weights), &[]);
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert!(!out.status.success(), "{stderr}\n{stdout}");
+    assert!(stderr.contains("'w' is stored as I64"), "{stderr}");
+    assert!(!stdout.contains("Y_BEGIN"), "{stdout}");
+}
+
+/// `-w` does not load quantized tensors, so a parameter the file holds only
+/// that way fails the build. It used to be reported as two stray names, and
+/// the program ran on its initializer.
+#[test]
+fn a_parameter_the_file_holds_only_quantized_is_refused() {
+    for scheme in ["fp8_e4m3", "int8"] {
+        let dir = tempfile::tempdir().unwrap();
+        let write = format!(
+            "from nsl.quant.ops import quantize, save_quantized_safetensors\n\n\
+             let w: Tensor = arange(0.0, 16.0).reshape([4, 4])\n\
+             let d = {{\"w\": quantize(w, \"{scheme}\", \"per_tensor\", 0, 0)}}\n\
+             save_quantized_safetensors(d, \"weights.safetensors\")\n"
+        );
+        let out = run_in(dir.path(), &write, None, &[]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+
+        let weights = dir.path().join("weights.safetensors");
+        let out = run_in(dir.path(), &toy_program(), Some(&weights), &[]);
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        assert!(!out.status.success(), "{scheme}: {stderr}\n{stdout}");
+        assert!(
+            stderr.contains("'w' only as a quantized tensor") && stderr.contains("'w.qweight'"),
+            "{scheme}: {stderr}"
+        );
+        assert!(!stdout.contains("Y_BEGIN"), "{scheme}: {stdout}");
+    }
+}
+
+/// `w.qweight` and `w.scales` are not a quantized `w` when they are the
+/// parameters of a nested model in a field `w`.
+#[test]
+fn a_nested_field_named_qweight_is_not_a_quantized_tensor() {
+    let program = format!(
+        "model Pair:\n    qweight: Tensor = zeros([4, 4])\n    scales: Tensor = zeros([4, 4])\n\n    fn forward(self, x: Tensor) -> Tensor:\n        return x @ self.qweight + x @ self.scales\n\n\
+         model Head:\n    w: Pair = Pair()\n\n    fn forward(self, x: Tensor) -> Tensor:\n        return self.w.forward(x)\n\n\
+         model Toy:\n    w: Tensor = ones([4, 4]) * 2.0\n\n    fn forward(self, x: Tensor) -> Tensor:\n        return x @ self.w\n\n\
+         let h = Head()\nlet t = Toy()\nlet x = arange(1.0, 9.0).reshape([2, 4])\n{}{}",
+        show("Y", "h.forward(x)"),
+        show("W", "t.w")
+    );
+    let (stdout, _) = run_ok(
+        &program,
+        Some(&[("w.qweight", &[4, 4], &V), ("w.scales", &[4, 4], &IDENTITY)]),
+        &[],
+    );
+    let want: Vec<f64> = X_V.iter().zip(&X).map(|(a, b)| a + b).collect();
+    assert_close(&section(&stdout, "Y"), &want, "y");
+    assert_close(&section(&stdout, "W"), &[2.0; 16], "t.w");
+}
+
+/// A file none of whose names is a parameter leaves the program as written,
+/// and says so as a warning.
+#[test]
+fn a_file_that_loads_nothing_is_warned_about() {
+    let (stdout, stderr) = run_ok(&toy_program(), Some(&[("weight", &[4, 4], &V)]), &[]);
+    assert_close(&section(&stdout, "W"), &[2.0; 16], "w");
+    let warning = stderr
+        .lines()
+        .find(|l| l.contains("warning: -w loads nothing"))
+        .unwrap_or_else(|| panic!("{stderr}"));
+    assert!(warning.contains("weight"), "{warning}");
 }
 
 // ── Parameters named by their place in the model ─────────────────────────────
