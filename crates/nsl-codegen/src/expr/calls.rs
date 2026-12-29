@@ -40,6 +40,8 @@ fn tensor_unary_runtime_alias(func_name: &str, arity: usize) -> Option<&'static 
         "log" => Some("nsl_tensor_log"),
         "sqrt" => Some("nsl_tensor_sqrt"),
         "abs" => Some("nsl_tensor_abs"),
+        "sin" => Some("nsl_tensor_sin"),
+        "cos" => Some("nsl_tensor_cos"),
         "gelu" => Some("nsl_tensor_gelu"),
         "silu" => Some("nsl_tensor_silu"),
         _ => None,
@@ -242,6 +244,7 @@ impl Compiler<'_> {
         {
             return self.compile_indirect_call(builder, state, callee, args);
         }
+        self.refuse_hidden_module_binding(state, callee)?;
 
         // M39b: matmul rewrite dispatch — VmapTransformer records (NodeId → target_name)
         // for matmul call sites that need batched semantics.  "batched_matmul" and
@@ -621,19 +624,21 @@ impl Compiler<'_> {
             return self.compile_call_by_name(builder, "nsl_set_training_mode", &[mode_val]);
         }
         // Tensor creation builtins
-        if matches!(func_name.as_str(), "zeros" | "ones" | "rand" | "randn") {
+        if matches!(func_name.as_str(), "zeros" | "ones" | "rand" | "randn" | "empty") {
             if args.len() != 1 {
                 return Err(CodegenError::new(format!(
                     "{func_name}() takes exactly 1 argument (shape list)"
                 )));
             }
             let shape_val = self.compile_nested_expr(builder, state, &args[0].value)?;
+            // `empty`'s values are unspecified, so zeros will do.
+            let fill = if func_name == "empty" { "zeros" } else { func_name.as_str() };
             let result = if self.creation_is_f64(call_expr) {
                 let f64_tag = builder.ins().iconst(cl_types::I64, 0);
-                let rt_name = format!("nsl_tensor_{func_name}_dtype");
+                let rt_name = format!("nsl_tensor_{fill}_dtype");
                 self.compile_call_by_name(builder, &rt_name, &[shape_val, f64_tag])?
             } else {
-                let rt_name = format!("nsl_tensor_{func_name}");
+                let rt_name = format!("nsl_tensor_{fill}");
                 self.compile_call_by_name(builder, &rt_name, &[shape_val])?
             };
             self.free_shape_literal(builder, &args[0].value, shape_val)?;
@@ -702,7 +707,7 @@ impl Compiler<'_> {
         // Skip if there's a user-defined function with the same name (e.g., nsl.math.sign)
         if matches!(
             func_name.as_str(),
-            "exp" | "log" | "sqrt" | "abs" | "sign" | "neg"
+            "exp" | "log" | "sqrt" | "sin" | "cos" | "abs" | "sign" | "neg"
         ) && !self.registry.functions.contains_key(&func_name)
         {
             if args.len() != 1 {
@@ -3905,10 +3910,18 @@ impl Compiler<'_> {
         callee: &Expr,
     ) -> Result<Callee, CodegenError> {
         let Type::Function { params, ret, .. } = self.node_type(callee.id).clone() else {
-            return Err(CodegenError::new(format!(
-                "cannot call expression of type {:?}",
-                self.node_type(callee.id)
-            )));
+            return Err(CodegenError::new(match self.node_type(callee.id) {
+                // Among others, a call the front end did not write out as
+                // `.forward`: see `apply_rewrites` in `nsl-cli`.
+                Type::Model { name, .. } => {
+                    let model = self.resolve_sym(*name);
+                    format!(
+                        "cannot call this expression of model {model}; call `.forward(...)` on an instance \
+                         (it is not written out where the program takes the class {model} as a value)"
+                    )
+                }
+                ty => format!("cannot call expression of type {ty:?}"),
+            }));
         };
         let value = self.compile_expr(builder, state, callee)?;
         let code = builder

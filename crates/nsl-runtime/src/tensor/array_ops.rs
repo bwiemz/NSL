@@ -28,10 +28,10 @@ use super::{
 };
 
 /// Integers above this are not all representable in f32.
-const F32_EXACT: i64 = 1 << 24;
+pub(crate) const F32_EXACT: i64 = 1 << 24;
 
 /// Report a user error and abort.
-fn fail(msg: &str) -> ! {
+pub(crate) fn fail(msg: &str) -> ! {
     crate::nsl_log!(ERROR, "nsl", "nsl: {msg}");
     std::process::abort();
 }
@@ -346,6 +346,56 @@ macro_rules! floored_division {
 }
 floored_division!(f32, fmod32, float_mod32, float_floordiv32);
 floored_division!(f64, std::ops::Rem::rem, float_mod, float_floordiv);
+
+/// Below this the kernels' `(x - fmod) / y` rounds to the exact floor, so
+/// computing the floor directly gives the same answer.
+const EXACT_QUOTIENT: f64 = (1u64 << 50) as f64;
+
+/// The floor `n` of the exact quotient `x / y`, and `x - n * y` rounded once,
+/// where both are cheap: the rounded quotient is never below `n` and at most
+/// one above it, and a fused multiply-add rounds once. None where the quotient
+/// is too large or not a number, or `y` is infinite.
+fn floored_parts(x: f64, y: f64) -> Option<(f64, f64)> {
+    let q = x / y;
+    if !(q.abs() < EXACT_QUOTIENT && y.is_finite()) {
+        return None;
+    }
+    let mut n = q.floor();
+    let mut r = (-n).mul_add(y, x);
+    if r != 0.0 && (r < 0.0) != (y < 0.0) {
+        n -= 1.0;
+        r = (-n).mul_add(y, x);
+    }
+    Some((n, r))
+}
+
+/// Scalar `x // y` on floats: the tensor kernel's answer, without its `fmod`
+/// for the quotients that come up.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_float_floordiv(x: f64, y: f64) -> f64 {
+    match floored_parts(x, y) {
+        Some((0.0, _)) => 0.0f64.copysign(x / y),
+        Some((n, _)) => n,
+        None => float_floordiv(x, y),
+    }
+}
+
+/// Scalar `x % y` on floats, as `nsl_float_floordiv`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_float_mod(x: f64, y: f64) -> f64 {
+    match floored_parts(x, y) {
+        Some((_, 0.0)) => 0.0f64.copysign(y),
+        Some((_, r)) => r,
+        None => float_mod(x, y),
+    }
+}
+
+/// A scalar integer `//`, `%` or `/` (`op` is the tensor operators' code) met
+/// a zero divisor. Reports it, as the tensor kernels do; does not return.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_integer_zero_division(op: i64) {
+    fail(&format!("integer `{}` by zero", op_name(op)));
+}
 
 /// `x % y`, exact and several times faster than `fmodf` for the quotients
 /// that come up. Below 2^24 the f64 quotient of two f32 values never rounds
@@ -991,10 +1041,8 @@ pub extern "C" fn nsl_tensor_arg_extreme(
     if n == 0 && outer * inner > 0 {
         fail(&format!("{what} of an empty tensor"));
     }
-    if dtype == DTYPE_F32 && n as i64 > F32_EXACT {
-        fail(&format!(
-            "{what} over {n} elements: an f32 tensor cannot hold indices above 2^24"
-        ));
+    if dtype == DTYPE_F32 {
+        require_f32_indices(what, n);
     }
     let out = alloc(&out_shape, dtype);
     for (i, j) in arg_extremes(&a, outer, n, inner, is_min != 0, Nan::Skipped)
@@ -1004,6 +1052,16 @@ pub extern "C" fn nsl_tensor_arg_extreme(
         set(out, i, j as f64);
     }
     on_device(out, device)
+}
+
+/// Refuse a search over `n` elements whose answer is an f32 tensor, which
+/// would round a position above 2^24 to a neighbouring one.
+pub(crate) fn require_f32_indices(what: &str, n: usize) {
+    if n as i64 > F32_EXACT {
+        fail(&format!(
+            "{what} over {n} elements: an f32 tensor cannot hold indices above 2^24"
+        ));
+    }
 }
 
 // === Construction ===
@@ -1246,6 +1304,46 @@ mod tests {
         assert!(float_mod(1.0, 0.0).is_nan());
         assert_eq!(float_floordiv(-1.0, 0.0), f64::NEG_INFINITY);
         assert_eq!((int_op(OP_FLOORDIV, -7, 2), int_op(OP_MOD, -7, 2)), (-4, 1));
+    }
+
+    /// The scalar operators skip `fmod` for ordinary quotients; they must
+    /// give the kernels' bits there too, not least where the rounded quotient
+    /// lands on the next integer.
+    #[test]
+    fn scalar_floored_division_matches_the_kernels_bit_for_bit() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut draw = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let special = [0.0, -0.0, 1.0, -1.0, 0.1, -0.1, 3.0, 1e-320, -1e-320, 1e300, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+        let mut pairs: Vec<(f64, f64)> =
+            special.iter().flat_map(|&x| special.iter().map(move |&y| (x, y))).collect();
+        for _ in 0..200_000 {
+            let (a, b) = (draw(), draw());
+            pairs.push((f64::from_bits(a), f64::from_bits(b)));
+            // Moderate magnitudes, and dividends a few ulps from a multiple.
+            let y = ((b % 2000) as f64 - 1000.0) / 7.0;
+            let x = ((a % 2_000_000) as f64 - 1_000_000.0) / 13.0;
+            pairs.push((x, y));
+            let multiple = y * ((a >> 20) as i64 % 1_000_000) as f64;
+            for ulps in -2i64..=2 {
+                pairs.push((f64::from_bits(multiple.to_bits().wrapping_add_signed(ulps)), y));
+            }
+            // Quotients of every size, up to and past the direct path's bound.
+            let large = y * ((a >> (b % 16 + 10)) as f64);
+            for ulps in -2i64..=2 {
+                pairs.push((f64::from_bits(large.to_bits().wrapping_add_signed(ulps)), y));
+            }
+        }
+        let same = |a: f64, b: f64| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
+        for (x, y) in pairs {
+            let (q, r) = (nsl_float_floordiv(x, y), nsl_float_mod(x, y));
+            assert!(same(q, float_floordiv(x, y)), "{x:e} // {y:e}: {q:e}, not {:e}", float_floordiv(x, y));
+            assert!(same(r, float_mod(x, y)), "{x:e} % {y:e}: {r:e}, not {:e}", float_mod(x, y));
+        }
     }
 
     /// A reduction over dims that are not adjacent, or are named out of

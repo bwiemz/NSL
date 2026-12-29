@@ -204,7 +204,7 @@ pub unsafe extern "C" fn nsl_weights_bind(
 }
 
 /// Read element `i` of a stored tensor as f64.
-fn read_element(dtype: &str, bytes: &[u8], i: usize) -> Option<f64> {
+pub(crate) fn read_element(dtype: &str, bytes: &[u8], i: usize) -> Option<f64> {
     Some(match dtype {
         "F32" => f32::from_le_bytes(bytes.get(4 * i..4 * i + 4)?.try_into().ok()?) as f64,
         "F64" => f64::from_le_bytes(bytes.get(8 * i..8 * i + 8)?.try_into().ok()?),
@@ -301,11 +301,6 @@ pub unsafe extern "C" fn nsl_weights_load_field(
         ));
     };
     let field = NslTensor::from_ptr(tensor);
-    if !field.is_contiguous() {
-        refuse(&format!(
-            "'{name}': the model field is a strided view and cannot be loaded into"
-        ));
-    }
     let shape: Vec<i64> = (0..field.ndim as usize)
         .map(|d| unsafe { *field.shape.add(d) })
         .collect();
@@ -320,22 +315,9 @@ pub unsafe extern "C" fn nsl_weights_load_field(
     }
     let data = field_bytes(stored, &bound.bytes, &name, &shape, field.dtype)
         .unwrap_or_else(|e| refuse(&format!("loading '{}': {e}", bound.path)));
-    if field.device > 0 {
-        #[cfg(feature = "cuda")]
-        crate::cuda::inner::memcpy_htod(
-            field.data,
-            data.as_ptr() as *const std::ffi::c_void,
-            data.len(),
-        );
-        #[cfg(not(feature = "cuda"))]
-        refuse(&format!(
-            "'{name}' is on a GPU but this runtime was built without CUDA"
-        ));
-    } else {
-        // SAFETY: the field is contiguous, its shape equals the stored one,
-        // and `data` holds exactly `len` elements of its dtype.
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), field.data as *mut u8, data.len()) };
-    }
+    // Through the field's strides and to its device.
+    crate::tensor::host_bytes::write_packed(field, &data)
+        .unwrap_or_else(|why| refuse(&format!("'{name}': the model field {why}")));
 }
 
 /// A constant the compiler folded from two weights (an f64 host tensor),

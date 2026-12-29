@@ -397,7 +397,7 @@ pub extern "C" fn nsl_tensor_neg(a_ptr: i64) -> i64 {
         if ta.device > 0 {
             #[cfg(feature = "cuda")]
             {
-                let result = crate::cuda::gpu_elementwise_unary(a_ptr, crate::cuda::kernels::neg_f32_ptx(), "nsl_neg_f32\0");
+                let result = crate::cuda::gpu_elementwise_unary(a_ptr, crate::cuda::kernels::neg_f32_ptx(), "nsl_neg_f32\0", nsl_tensor_neg);
                 // Tape record on the GPU arm (see nsl_tensor_add).
                 if autodiff::is_recording() {
                     autodiff::maybe_record(autodiff::TapeOp::Neg { a: a_ptr, out: result });

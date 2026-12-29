@@ -301,26 +301,21 @@ pub extern "C" fn nsl_tokenizer_encode(handle: i64, text_ptr: i64) -> i64 {
 /// Returns a C string pointer (i64). Caller should free with `nsl_string_free`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tokenizer_decode(handle: i64, tensor_ptr: i64) -> i64 {
-    let tensor = NslTensor::from_ptr(tensor_ptr);
+    // The ids in row-major order, whatever the tensor's strides and dtype.
+    let ids: Vec<i64> = crate::tensor::with_host_row_major([tensor_ptr], |[rows]| {
+        let tensor = NslTensor::from_ptr_ref(rows);
+        (0..tensor.len as usize).map(|i| tensor.read_index(i)).collect()
+    });
     match get_tokenizer(handle) {
         TokenizerKind::Byte => {
-            let bytes: Vec<u8> = (0..tensor.len as usize)
-                .map(|i| if tensor.dtype == 1 {
-                    unsafe { (*tensor.data_f32().add(i)) as u8 }
-                } else {
-                    unsafe { (*tensor.data_f64().add(i)) as u8 }
-                })
-                .collect();
+            let bytes: Vec<u8> = ids.iter().map(|&id| id.clamp(0, 255) as u8).collect();
             let s = String::from_utf8_lossy(&bytes);
             alloc_cstring(&s)
         }
         TokenizerKind::HuggingFace(tok) => {
-            let ids: Vec<u32> = (0..tensor.len as usize)
-                .map(|i| if tensor.dtype == 1 {
-                    unsafe { (*tensor.data_f32().add(i)) as u32 }
-                } else {
-                    unsafe { (*tensor.data_f64().add(i)) as u32 }
-                })
+            let ids: Vec<u32> = ids
+                .iter()
+                .map(|&id| id.clamp(0, i64::from(u32::MAX)) as u32)
                 .collect();
             match tok.decode(&ids, true) {
                 Ok(s) => alloc_cstring(&s),

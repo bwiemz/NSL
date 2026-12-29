@@ -50,6 +50,8 @@ fn run_profile_pre_pass(
         diagnostics: Vec::new(),
         type_map: type_map.clone(),
         model_calls: Vec::new(),
+        rewrites: Default::default(),
+        class_values: Default::default(),
         scopes: nsl_semantic::scope::ScopeMap::new(),
         ownership_info: std::collections::HashMap::new(),
         wrga_configs: Vec::new(),
@@ -217,6 +219,11 @@ fn load_and_register_weights_if_needed(
         crate::error::CodegenError::new(format!("failed to load weights: {}", e))
     })?;
     let integrity = crate::weight_aware::WeightIntegrity::new(*wmap.hash());
+    for (name, dtype) in wmap.unread() {
+        nsl_log::nsl_log!(INFO, "nsl",
+            "[nsl] weight-aware: '{name}' is stored as {dtype}, which the compiler does not analyze"
+        );
+    }
 
     // CPDT Part III v2.7 — HF Mixtral auto-pack.
     //

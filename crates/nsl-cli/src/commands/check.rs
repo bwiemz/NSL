@@ -350,7 +350,7 @@ pub(crate) fn dispatch(args: crate::args::CheckArgs) {
                             file.display(),
                         );
                     } else {
-                        let csha_parse = nsl_parser::parse(&csha_tokens, &mut csha_interner);
+                        let mut csha_parse = nsl_parser::parse(&csha_tokens, &mut csha_interner);
                         if csha_parse
                             .diagnostics
                             .iter()
@@ -361,10 +361,11 @@ pub(crate) fn dispatch(args: crate::args::CheckArgs) {
                                 file.display(),
                             );
                         } else {
-                            let csha_analysis = nsl_semantic::analyze_with_imports(
-                                &csha_parse.module,
+                            // Writes out `self.layer(x)` and the other
+                            // short forms, as every compile does.
+                            let csha_analysis = crate::specialize::analyze_module(
+                                &mut csha_parse.module,
                                 &mut csha_interner,
-                                &std::collections::HashMap::new(),
                                 false, // linear_types not needed for the planner-only path
                             );
                             // Forward @csha decorator configs (Sprint 2)

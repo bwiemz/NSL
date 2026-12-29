@@ -140,7 +140,7 @@ pub struct TypeRegistry {
     pub module_consts: HashMap<Symbol, ModuleConst>,
     /// Every name a top-level `let` or `const` binds, so a function that
     /// reads one that is not in `module_consts` is told why it cannot.
-    pub module_bindings: HashSet<Symbol>,
+    pub module_bindings: HashMap<(nsl_errors::FileId, Symbol), nsl_errors::BytePos>,
 }
 
 /// The value of a module-level `const` known at compile time.
@@ -160,7 +160,7 @@ impl TypeRegistry {
             enum_defs: HashMap::new(),
             custom_dtype_ids: HashMap::new(),
             module_consts: HashMap::new(),
-            module_bindings: HashSet::new(),
+            module_bindings: HashMap::new(),
         }
     }
 }

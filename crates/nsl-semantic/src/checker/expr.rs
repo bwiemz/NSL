@@ -116,6 +116,9 @@ impl<'a> TypeChecker<'a> {
                 if let Some((sid, info)) = self.scopes.lookup(self.current_scope, *sym) {
                     let ty = info.ty.clone();
                     self.refuse_retyped_use(sid, *sym, &ty, expr.span);
+                    if self.class_bindings.contains(&(sid, *sym)) {
+                        self.note_class_value(expr.id, *sym, &ty);
+                    }
                     ty
                 } else {
                     let name = self.resolve_name(*sym);
@@ -146,7 +149,16 @@ impl<'a> TypeChecker<'a> {
             ExprKind::UnaryOp { op, operand } => self.check_unary_op(*op, operand, expr.span),
             ExprKind::Call { callee, args } => self.check_call(callee, args, expr.span),
             ExprKind::MemberAccess { object, member } => {
+                let of_a_member = self.member_object;
+                self.member_object = Some(object.id);
                 let ty = self.check_member_access(object, *member, expr.span);
+                self.member_object = of_a_member;
+                // A module exports the models it declares, never instances.
+                if matches!(ty, Type::Model { .. })
+                    && matches!(self.type_map.get(&object.id), Some(Type::Module { .. }))
+                {
+                    self.note_class_value(expr.id, *member, &ty);
+                }
                 if self.callee != Some(expr.id)
                     && self.refuse_read_of_untyped(object, *member, expr.span)
                 {
@@ -215,6 +227,17 @@ impl<'a> TypeChecker<'a> {
                     ty if ty.is_tensor() => self.tensor_subscript(&obj_ty, index, expr.span),
                     _ => Type::Unknown,
                 }
+            }
+            // `x |> sin` is `sin(x)`: the front end writes the call out, so
+            // that a builtin is typed, checked and compiled one way. (Into a
+            // builtin, a pipe was compiled as a call of the runtime function
+            // of that name, whatever the builtin takes and hands back.)
+            ExprKind::Pipe { left, right } if self.builtin_pipe_target(right).is_some() => {
+                let Some((callee, rest)) = self.builtin_pipe_target(right) else { return Type::Error };
+                let mut args = vec![Arg { name: None, value: (**left).clone(), span: left.span }];
+                args.extend_from_slice(rest);
+                self.rewrites.insert(expr.id, crate::Rewrite::PipeCall);
+                self.check_call(callee, &args, expr.span)
             }
             ExprKind::Pipe { left, right } => {
                 let left_ty = self.check_expr(left);

@@ -165,7 +165,11 @@ impl<'a> TypeChecker<'a> {
         if !is_array_builtin(name, false) {
             return None;
         }
-        let of_a_tensor = arg_types.first().is_some_and(Type::is_tensor);
+        // `argmax` and `argmin` take only a tensor, so an operand of unknown
+        // type is one, and `keepdim` and `dim=none` mean what they do there.
+        let of_a_tensor = arg_types.first().is_some_and(|ty| {
+            ty.is_tensor() || (matches!(name, "argmax" | "argmin") && ty.is_indeterminate())
+        });
         let always = is_array_constructor(name)
             || matches!(
                 name,
@@ -291,7 +295,7 @@ impl<'a> TypeChecker<'a> {
                     return Some(Type::Error);
                 }
                 let size = std::slice::from_ref(shape);
-                self.check_shape_list_dims("randint", size);
+                self.check_shape_list_dims("randint", size, shape.value.span);
                 Some(host(self.extract_shape_from_args(size)))
             }
             "randperm" | "eye" => {
@@ -439,6 +443,16 @@ impl<'a> TypeChecker<'a> {
             self.refuse_float_where_int(&format!("the {name} dim"), &arg.value, &types[0]);
         }
         let Some((shape, dtype, device)) = input.as_tensor_parts() else {
+            // `argmax` and `argmin` take only a tensor, so an operand of
+            // unknown type is one and the result is one. Left untyped, it
+            // was printed, compared and converted as the tensor's handle.
+            if input.is_indeterminate() && matches!(name, "argmax" | "argmin") {
+                return Type::Tensor {
+                    shape: Shape::unknown(),
+                    dtype: DType::Unknown,
+                    device: Device::Unknown,
+                };
+            }
             return self.needs_a_tensor(name, input, span);
         };
         let keep = match keepdim {

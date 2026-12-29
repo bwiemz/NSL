@@ -2292,6 +2292,60 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - `d[k]` copies a tensor as before. A value read by name (`d.k`, a `grad` target, a dict with mixed value types) stays alive for good.
   - Still kept, as before: a value taken from a parameter, field or list, a value stored from a name that was first passed to a function of yours, anything stored inside a `grad`, `train` or `distill` block, and everything under `--source-ad` or `--linear-types`.
   - While a `grad` block or train step is open, also in a `@no_grad` function it calls, a release waits until the block ends.
+<!-- nan-relu-sign-and-bad-indices -->
+- **`relu` and `sign` keep a NaN.** Both turned it into 0, so a network that had diverged could go on reporting finite losses. On the CPU, `relu`'s gradient passes a NaN input the incoming gradient, as PyTorch's does, in both AD modes; `abs` and `l1_loss` still give a NaN input no gradient. `sign(NaN)` is NaN as in NumPy (PyTorch gives 0); `nsl.math`'s scalar `sign` agrees. The CUDA kernels are unchanged: `relu` and `sign` still give 0 there, and `relu`'s tape-AD gradient still gives a NaN input none.
+- The `Lion` optimizer, which steps by `sign`, writes a NaN gradient into the weight (on the CPU), as SGD, Adam and AdamW do. It used to leave that weight unchanged for the rest of training without a word: its momentum had become NaN, and `sign(NaN)` was 0.
+- CUDA: a unary op that ran out of GPU memory and fell back to the CPU computed another function there. `relu` and `sign` gave 0 for a NaN, and `sin`, `cos`, `silu` and `gelu` returned their input unchanged. The fallback now runs the CPU op.
+- `multinomial` refuses a negative or non-finite weight instead of reading a negative one as 0: logits passed by mistake gave plausible output.
+- `argmax(x, dim)` over more than 2^24 elements refuses as `x.argmax()` does, and `topk` refuses to return an index above 2^24, instead of rounding it to a neighbouring one (f64 inputs are unaffected).
+
+<!-- views-and-safetensors-data -->
+- **Transposed and expanded tensors are saved, checked and decoded as what they are.** `save_safetensors`, `assert_close` and `tokenizer_decode` read a tensor's storage in order, so on a transposed or stepped view they saved the wrong values, passed an assert on unequal tensors and decoded the wrong text, and on an expanded one they read past the allocation. All three now read the elements in row-major order. `save_safetensors` also writes each tensor in its own dtype: fp16 and bf16 (as F16 and BF16) no longer abort it, and an f64 tensor is written as F64 where it was narrowed to F32. `tokenizer_decode` takes ids of any dtype.
+- The dicts `load_safetensors` and `load_quantized_safetensors` return iterate in name order; the order differed from run to run.
+- `load_safetensors` (the C API loader, `nsl convert` and, for int64, `load_quantized_safetensors` too) refuses an int64 or int32 value that f32 cannot hold exactly, naming the tensor, instead of rounding it. Integers up to 2^24 are unaffected.
+- A build no longer fails over a tensor's dtype in a `load_safetensors("...")` file or a `-w` file. The compiler reads the former when it exists at build time; one int64, uint8, bool or FP8 tensor in either failed the whole build (`unsupported dtype: I64`), while the same program built before the file existed loaded it. It now reads every integer, bool and float dtype of whole bytes, and reports the others (FP4, complex) as not analyzed. `nsl cep` carries integer and bool tensors into its pruned file, and still refuses a dtype it cannot. `nsl build --standalone --weights` packs the file by another route and still takes only F64, F32, F16 and BF16.
+- A `-w` file that holds a parameter only as a quantized tensor (`w.qweight` and `w.scales`, as `save_quantized_safetensors` writes one) fails the build, naming the parameter: `-w` cannot load it, and the program would have run on its initial value. A `-w` file of which no tensor matches any parameter is now reported as a warning that nothing is loaded.
+<!-- Pipes into builtins, and builtin calls on untyped values. -->
+- **Pipes into builtins and a few builtin calls are compile errors where they cannot work, and give the right result where they can.**
+  - `x |> f` into a builtin is the call `f(x)`, and `x |> f(a)` is `f(x, a)`. `t |> sin`, `|> cos` and `|> exp` printed the tensor's handle as a number or failed in the code generator. A tensor field of the model whose method it is still multiplies (`x |> mean`).
+  - A function or method that calls a name the module binds above it (`let cos = |x| x`) is told that the binding is not visible there. The builtin of that name ran instead.
+  - `argmax` and `argmin` of a value of unknown type take `keepdim=` and `dim=none` as for a tensor: `keepdim=true` was ignored, and `dim=none` looked along dim 0 where it looks along the last dim.
+  - `copy_data` into `contiguous(x.T)`, or into an `unsqueeze` of a transposed tensor, is a compile error (the write was lost). `.T` of a one-dimensional tensor is the tensor, so writing through it is accepted.
+  - A `@pure` function that calls a parameter or variable holding a function is rejected, also when it is named like a pure builtin.
+
+<!-- Builtin calls that type-checked and then crashed, failed to compile or did nothing. -->
+- **Builtin calls that passed `nsl check` now run, or are compile errors.**
+  - One int is a shape, as in NumPy and PyTorch: `zeros(n)`, `ones(4)`, `rand(n)`, `randn(n)`, `empty(n)`, `full(n, 1.0)`, `x.reshape(-1)` and `x.expand(n)` read the int as a list's address and crashed. A float, bool, str or other value that is not a shape is a compile error (`full([2], "a")` filled the tensor with the string's address, and `zeros(["a"])` used it as a size). A negative dimension is reported; it panicked inside the runtime.
+  - `sin(x)` and `cos(x)` of a tensor work, with gradients; they failed with `undefined variable 'sin'`. `empty(..)` compiles (its values are zeros).
+  - `round(x, n)` rounds to `n` decimal places (negative `n`: tens, hundreds) as Python does, ties to even on the exact value, and keeps an int an int. It was `undefined variable 'round'`.
+  - A str or container where a number or a tensor is needed (`arange("a")`, `argmax([1.0, 2.0])`, `cumsum(x, "a")`, `floor("a")`) and a wrong argument count (`argmax()`, `manual_seed()`) are compile errors; they ran on garbage, aborted, or panicked the compiler.
+  - `copy_data` into an indexed or sliced tensor or a dict entry (`copy_data(y[1], v)`, `copy_data(d["w"], v)`) is a compile error: each reads as a new tensor, so the write was lost without a word.
+  - `copy_data` from or into a transposed view (`copy_data(w, v.T)`) copies element by element; a release runtime copied the storage in its own order, giving the untransposed values.
+
+<!-- self.layer(x) and self.blocks[i](x) call forward. -->
+- **`self.layer(x)` and `self.blocks[i](x)` run the instance's `forward`.**
+  - Only a bare name did. A model field or array element called directly typed as the model (`expected Tensor, got Linear`), and `m.layer(x)` asked for a method named `layer`. The same now works for a list element, a struct field and a constructor's result (`Scale()(x)`).
+  - The front end writes the call out as `.forward(x)` before anything reads it, so `grad` and `train` blocks, `--source-ad` and the ownership analyses see the explicit form.
+  - Not for a model whose class the program uses as a value anywhere (`[Scale]`, `f(Scale)`, `let C = Scale`; `Scale()` and `Scale.name` do not count): what is called there could be the class, which has no instance, so it stays the compile error it was. Write `.forward(x)` on the instance.
+
+<!-- Scalar // and % match Python; integer divide by zero is reported. -->
+- **Scalar `//` and `%` on floats give Python's values, and an integer divisor of zero is reported.**
+  - They computed `floor(a / b)` and `a - floor(a / b) * b`, which is wrong when the quotient rounds: `1.0 // 0.1` was 10 (Python: 9.0), `1.0 % 0.1` was 0 (0.09999999999999995), `1e17 % 3.0` was 0 (1.0) and `5.0 % inf` was NaN (5.0). Float division by zero gives the same values as before.
+  - `1 // 0`, `1 % 0` and `1 / 0` on ints print ``nsl: integer `//` by zero`` and abort, instead of dying with "Illegal instruction".
+  - `INT_MIN // -1` wraps to `INT_MIN` and `INT_MIN % -1` is 0, as in NumPy and PyTorch. It was a floating point exception.
+<!-- Checkpoints and byte copies of tensor views (2026-12-29). -->
+- **Checkpoints of a model whose field is a view are no longer saved or loaded wrong without an error.** Every checkpoint and weight-file writer and reader now goes by the tensor's shape and strides.
+  - A 1-D expanded field (`m.w = tensor([3.0]).expand([2])`) was saved by `model_save` as its one element followed by whatever lay past it in memory, and loaded back as `[3.0, 0.0]`. The train checkpoint did the same with parameters and moments.
+  - Saving a transposed or expanded field of two or more dimensions stopped with `is not contiguous`. It is now saved in the order of its shape.
+  - `model_load` into a transposed field wrote the file's values in storage order: a saved `[[0, 1], [2, 3]]` loaded as `[[0, 2], [1, 3]]`. A train resume and the embedded weights of a standalone build did the same.
+  - Loading into an expanded field stops with a message, before anything is written, unless the elements that share memory are given the same value.
+  - `-w` loads into a field that is a strided view; it used to refuse.
+  - A blockwise int8 tensor is saved with its scales, which were left out. A file saved without them is refused for its size.
+  - A block-packed `datatype` is saved as its blocks. It was saved as one element size per element, read from past the buffer. Builds before this one refuse the shorter entry.
+  - `model_save` (and `nsl convert` and `nsl cep`) now record in the file's header that its tensors are row-major, and a file without that record, from an earlier build, is read as it was written. A block-packed `datatype` takes its blocks from the longer entry. A 1-D expanded field takes the first element, the only one those builds saved correctly, with a warning when the others differ. The other elements are still junk when such a file is loaded into a field that is not expanded, so load it into the expanded model and save it again. A 1-D strided view (a column of a matrix) was saved as whatever lay next to it, and those values cannot be recovered.
+  - The embedded and sidecar weights of a `--standalone` build are matched to parameters by name and converted to the field's dtype (f64, f32, fp16, bf16). They were handed out in the file's sorted order (fields `z` and `a` got each other's values) and copied as f64 bytes, so an f32 field held junk. A name, shape or dtype that does not fit is now refused. So is a `model_load` of a sub-model (`m.enc`) when the file does not say which tensors are its own, as when its parent has fields of the same names.
+  - The same mistake is fixed where else a tensor's bytes are copied out: `nsl_model_call` results that are views and gradients from `nsl_model_backward` (nslpy reads both as row-major), pipeline stage messages, `@inspect` dumps and statistics, tensor trace statistics (which also read a half-precision tensor past its end), a prompt's token ids held in a 1-D view, and the disaggregated worker's argmax.
+
 <!-- Temporaries of model field initializers released (2026-12-29). -->
 - **A model field's initializer no longer leaks the tensors it makes on the way to the value.** `w: Tensor = randn([n, n]) * 0.02` kept the `randn` for the life of the process, so the standard library's layers held about twice the memory of their weights.
   - An initializer that gives a tensor to a function, constructor or method of yours, or to a function value (`head: Head = Head(ones([n]) * 2.0)`), still keeps its tensors: what is called may hold one without a reference of its own.

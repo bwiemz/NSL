@@ -18,7 +18,7 @@
 use serde::Serialize;
 
 use crate::csha_pipeline::LayerPlan;
-use crate::weight_aware::{WeightEntry, WeightMap};
+use crate::weight_aware::{WeightDType, WeightEntry, WeightMap};
 use crate::wggo_cost::LayerShape;
 
 /// Causal mask strategy (§4.1).
@@ -252,8 +252,9 @@ pub fn decide_sink(embedding: Option<&WeightEntry>, cfg: &PatternConfig) -> Sink
 }
 
 /// Locate the token-embedding tensor in a `WeightMap` using common
-/// naming conventions. Falls back to any 2-D entry whose name contains
-/// `embed`. Returns `None` if nothing matches.
+/// naming conventions. Falls back to any 2-D float entry whose name contains
+/// `embed` (not an index buffer such as `embeddings.position_ids`). Returns
+/// `None` if nothing matches.
 pub fn find_embedding(wm: &WeightMap) -> Option<&WeightEntry> {
     for cand in [
         "embedding.weight",
@@ -267,7 +268,11 @@ pub fn find_embedding(wm: &WeightMap) -> Option<&WeightEntry> {
         }
     }
     for (n, e) in wm.entries() {
-        if n.contains("embed") && e.shape.len() == 2 {
+        use WeightDType as D;
+        if n.contains("embed")
+            && e.shape.len() == 2
+            && matches!(e.dtype, D::F16 | D::BF16 | D::F32 | D::F64)
+        {
             return Some(e);
         }
     }

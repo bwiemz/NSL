@@ -66,6 +66,8 @@ fn expected() -> BTreeMap<&'static str, Expected> {
     m.insert("exp", Ffi("nsl_tensor_exp"));
     m.insert("log", Ffi("nsl_tensor_log"));
     m.insert("sqrt", Ffi("nsl_tensor_sqrt"));
+    m.insert("sin", Ffi("nsl_tensor_sin"));
+    m.insert("cos", Ffi("nsl_tensor_cos"));
     m.insert("abs", Ffi("nsl_tensor_abs"));
     m.insert("sign", Ffi("nsl_tensor_sign"));
     m.insert("neg", Ffi("nsl_tensor_neg"));
@@ -77,6 +79,8 @@ fn expected() -> BTreeMap<&'static str, Expected> {
     m.insert("randn", Ffi("nsl_tensor_randn"));
     m.insert("arange", Ffi("nsl_tensor_arange"));
     m.insert("zeros_like", Ffi("nsl_tensor_zeros_like"));
+    // `empty` is lowered as `zeros`.
+    m.insert("empty", Ffi("nsl_tensor_zeros"));
     // Activations / softmax family
     m.insert("relu", Ffi("nsl_tensor_relu"));
     m.insert("gelu", Ffi("nsl_tensor_gelu"));
