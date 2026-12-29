@@ -162,6 +162,8 @@ macro_rules! for_each_runtime_fn {
             [scalar] nsl_exp(f64) -> f64 = math::nsl_exp;
             [scalar] nsl_sin(f64) -> f64 = math::nsl_sin;
             [scalar] nsl_cos(f64) -> f64 = math::nsl_cos;
+            [scalar] nsl_float_round_digits(f64, i64) -> f64 = math::nsl_float_round_digits;
+            [scalar] nsl_int_round_digits(i64, i64) -> i64 = math::nsl_int_round_digits;
             // Assert & Exit
             [scalar] nsl_assert(i8, i64) -> () = assert::nsl_assert;
             [scalar] nsl_exit(i64) -> () = assert::nsl_exit;
@@ -1457,6 +1459,7 @@ mod tests {
         // 667: the reduction over several dims, `split` with a limit, `strip`
         // of given characters and `sorted` by key.
         // 670: the scalar float `//` and `%` and the integer zero-divisor report.
-        assert_eq!(RUNTIME_ABI.len(), 670);
+        // 672: `round(x, ndigits)` on a float and on an int.
+        assert_eq!(RUNTIME_ABI.len(), 672);
     }
 }

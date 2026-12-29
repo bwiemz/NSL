@@ -533,6 +533,50 @@ impl<'a> TypeChecker<'a> {
         self.model_calls.push(crate::ModelArgCall { callee: callee.id, function, module, args: models });
     }
 
+    /// The type of one element of a list, tuple or dict literal. A model's
+    /// name alone is the class, not an instance, so it keeps no methods: a
+    /// call on such an element is not a call of `forward`.
+    pub(crate) fn check_element(&mut self, element: &Expr) -> Type {
+        let ty = self.check_expr(element);
+        match (ty, &element.kind) {
+            (Type::Model { name, fields, .. }, ExprKind::Ident(sym))
+                if self.model_ctor_params.contains_key(sym) || self.imported_models.contains(sym) =>
+            {
+                Type::Model { name, fields, methods: Vec::new() }
+            }
+            (ty, _) => ty,
+        }
+    }
+
+    /// Whether `callee`, typed as a model, is an instance of it: anything
+    /// but a name that constructs one. A bare name is compiled as the call it
+    /// is, so it is left alone.
+    fn is_instance(&self, callee: &Expr) -> bool {
+        match &callee.kind {
+            ExprKind::Ident(_) => false,
+            // `nn.Linear(..)` constructs.
+            ExprKind::MemberAccess { object, .. } => {
+                !matches!(self.type_map.get(&object.id), Some(Type::Module { .. }))
+            }
+            ExprKind::Paren(inner) => match &inner.kind {
+                ExprKind::Ident(sym) => {
+                    !self.model_ctor_params.contains_key(sym) && !self.imported_models.contains(sym)
+                }
+                _ => self.is_instance(inner),
+            },
+            _ => true,
+        }
+    }
+
+    /// What `forward` of a model with these methods returns. Without a return
+    /// annotation (or a known method) the type is not known.
+    fn forward_return_type(&self, methods: &[(Symbol, Type)]) -> Type {
+        match methods.iter().find(|(method, _)| self.resolve_name(*method) == "forward") {
+            Some((_, Type::Function { ret, .. })) if **ret != Type::Void => ret.as_ref().clone(),
+            _ => Type::Unknown,
+        }
+    }
+
     pub(crate) fn check_call(&mut self, callee: &Expr, args: &[Arg], span: Span) -> Type {
         self.callee = Some(callee.id);
         let callee_ty = self.check_expr(callee);
@@ -698,7 +742,7 @@ impl<'a> TypeChecker<'a> {
                 return Type::List(ret.clone());
             }
 
-            self.refuse_tensor_builtin_numbers(&name, args, &arg_types);
+            self.refuse_wrong_builtin_arguments(&name, args, &arg_types, span);
             if let Some(ty) = self.check_math_builtin(&name, args, &arg_types, span) {
                 return ty;
             }
@@ -716,7 +760,7 @@ impl<'a> TypeChecker<'a> {
             // (C5 step 3), what the runtime makes; an annotation on the
             // declaration can choose f64 (`check_var_decl`).
             if matches!(name.as_str(), "zeros" | "ones" | "rand" | "randn" | "empty") {
-                self.check_shape_list_dims(name.as_str(), args);
+                self.check_shape_list_dims(name.as_str(), args, span);
                 let shape = self.extract_shape_from_args(args);
                 return Type::Tensor {
                     shape,
@@ -725,7 +769,7 @@ impl<'a> TypeChecker<'a> {
                 };
             }
             if name == "full" {
-                self.check_shape_list_dims("full", args);
+                self.check_shape_list_dims("full", args, span);
                 let shape = self.extract_shape_from_args(args);
                 return Type::Tensor {
                     shape,
@@ -788,7 +832,7 @@ impl<'a> TypeChecker<'a> {
                 if let Type::Tensor { dtype, device, .. } = &obj_ty {
                     match method_name.as_str() {
                         "reshape" => {
-                            self.check_shape_list_dims("reshape", args);
+                            self.check_shape_list_dims("reshape", args, span);
                             let target_shape = self.extract_shape_from_args(args);
                             if let Type::Tensor { shape: source_shape, .. } = &obj_ty
                                 && let Some((from, to)) =
@@ -818,7 +862,7 @@ impl<'a> TypeChecker<'a> {
                         // `extract_shape_from_args` degrades to an unknown
                         // shape for non-literal lists.
                         "expand" => {
-                            self.check_shape_list_dims("expand", args);
+                            self.check_shape_list_dims("expand", args, span);
                             let target_shape = self.extract_shape_from_args(args);
                             return Type::Tensor {
                                 shape: target_shape,
@@ -829,6 +873,7 @@ impl<'a> TypeChecker<'a> {
                         "transpose" => {
                             for (arg, ty) in args.iter().zip(&arg_types) {
                                 self.refuse_tensor_where_number("a transpose() dimension", &arg.value, ty);
+                                self.refuse_float_where_int("a transpose() dimension", &arg.value, ty);
                             }
                             if let Type::Tensor { shape, dtype, device } = &obj_ty {
                                 if shape.rank() >= 2 && args.len() >= 2 {
@@ -864,6 +909,16 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
             }
+        }
+
+        // `self.layer(x)`, `blocks[i](x)`: what is called is a model instance,
+        // so this is its `forward`, which the front end writes out.
+        if let Type::Model { methods, .. } = callee_ty.strip_borrow()
+            && !methods.is_empty()
+            && self.is_instance(callee)
+        {
+            self.rewrites.insert(callee.id, crate::Rewrite::CallForward);
+            return self.forward_return_type(methods);
         }
 
         match &callee_ty {
@@ -912,14 +967,9 @@ impl<'a> TypeChecker<'a> {
                 if let ExprKind::Ident(sym) = &callee.kind
                     && !self.model_ctor_params.contains_key(sym)
                     && !self.imported_models.contains(sym)
-                    && let Some((_, Type::Function { ret, .. })) =
-                        methods.iter().find(|(method, _)| self.resolve_name(*method) == "forward")
+                    && methods.iter().any(|(method, _)| self.resolve_name(*method) == "forward")
                 {
-                    // Without a return annotation the type is not known.
-                    return match ret.as_ref() {
-                        Type::Void => Type::Unknown,
-                        ret => ret.clone(),
-                    };
+                    return self.forward_return_type(methods);
                 }
                 // A constructor call passes one argument per model parameter.
                 // A mismatch used to reach code generation and fail
@@ -975,18 +1025,29 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// A shape list's dimensions are integers. A float one (`c / nh`, where
-    /// `/` is true division) was converted to an integer on the way into the
-    /// list, truncating 3.5 to 3 without a word; it is an error that names
-    /// `//`. The list may be written in place or arrive in a variable
+    /// A shape is an int, or a list or tuple of ints: `zeros(4)` is
+    /// `zeros([4])`, as in NumPy and PyTorch. Anything else was read as the
+    /// list's address at run time. A float dimension (`c / nh`, where `/` is
+    /// true division) was converted to an int on the way into the list,
+    /// truncating 3.5 to 3 without a word; it is an error that names `//`.
+    /// The list may be written in place or arrive in a variable
     /// (`let s = [n / 2, 4]`, then `x.reshape(s)`): a list whose elements
     /// the checker types as floats is refused either way.
-    pub(crate) fn check_shape_list_dims(&mut self, func: &str, args: &[Arg]) {
-        let Some(first) = args.first() else {
+    pub(crate) fn check_shape_list_dims(&mut self, func: &str, args: &[Arg], span: Span) {
+        let takes = if func == "full" { 2 } else { 1 };
+        if args.len() != takes {
+            let takes = if func == "full" { "2 arguments (shape, value)" } else { "1 argument (shape list)" };
+            let mut error = Diagnostic::error(format!("{func}() takes exactly {takes}"))
+                .with_label(span, format!("{} given", args.len()));
+            if args.len() > 1 && func != "full" {
+                error = error.with_note(format!("write the dimensions as a list: `{func}([2, 3])`"));
+            }
+            self.diagnostics.push(error);
             return;
-        };
+        }
+        let first = &args[0];
         let what = format!("{func}(): a shape dimension");
-        if let ExprKind::ListLiteral(elems) = &first.value.kind {
+        if let ExprKind::ListLiteral(elems) | ExprKind::TupleLiteral(elems) = &first.value.kind {
             for elem in elems {
                 let ty = self.type_map.get(&elem.id).cloned().unwrap_or(Type::Unknown);
                 self.refuse_tensor_where_number(&what, elem, &ty);
@@ -997,28 +1058,64 @@ impl<'a> TypeChecker<'a> {
                         ))
                         .with_label(elem.span, float_where_int_hint(elem)),
                     );
+                } else {
+                    self.refuse_non_dimension(&what, elem, &ty);
                 }
             }
             return;
         }
         let shape_ty = self.type_map.get(&first.value.id).cloned().unwrap_or(Type::Unknown);
         self.refuse_tensor_where_number(&format!("{func}(): a shape"), &first.value, &shape_ty);
-        if let Type::List(elem) = &shape_ty {
-            self.refuse_tensor_where_number(&what, &first.value, elem);
+        let dims: &[Type] = match shape_ty.strip_borrow() {
+            Type::List(elem) => std::slice::from_ref(elem.as_ref()),
+            Type::Tuple(elems) => elems,
+            ty if is_float_scalar(ty) => {
+                self.diagnostics.push(
+                    Diagnostic::error(format!("{func}(): the shape is a float, not an int"))
+                        .with_label(first.value.span, float_where_int_hint(&first.value)),
+                );
+                return;
+            }
+            ty if dtype_rank(ty).0 == 1 => {
+                self.rewrites.insert(first.value.id, crate::Rewrite::ListOfOne);
+                return;
+            }
+            ty => {
+                if matches!(ty, Type::Bool) || never_a_number(ty) {
+                    let got = self.describe(ty);
+                    self.error(
+                        format!("{func}(): a shape is an int or a list of ints, not a {got}"),
+                        first.value.span,
+                        format!("this is a {got}"),
+                    );
+                }
+                return;
+            }
+        };
+        for dim in dims {
+            self.refuse_tensor_where_number(&what, &first.value, dim);
+            if is_float_scalar(dim) {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "{func}(): the shape is a list of floats, not of ints"
+                    ))
+                    .with_label(
+                        first.value.span,
+                        "a dimension must be an int: `/` is true division; use `//` for integer \
+                         division, or `int(...)`",
+                    ),
+                );
+                return;
+            }
+            self.refuse_non_dimension(&what, &first.value, dim);
         }
-        if let Type::List(elem) = shape_ty
-            && is_float_scalar(&elem)
-        {
-            self.diagnostics.push(
-                Diagnostic::error(format!(
-                    "{func}(): the shape is a list of floats, not of ints"
-                ))
-                .with_label(
-                    first.value.span,
-                    "a dimension must be an int: `/` is true division; use `//` for integer \
-                     division, or `int(...)`",
-                ),
-            );
+    }
+
+    /// Refuse a dimension that is a bool, a str, a container or the like.
+    fn refuse_non_dimension(&mut self, what: &str, expr: &Expr, ty: &Type) {
+        if matches!(ty.strip_borrow(), Type::Bool) || never_a_number(ty) {
+            let got = self.describe(ty);
+            self.error(format!("{what} must be an int, not a {got}"), expr.span, format!("this is a {got}"));
         }
     }
 
@@ -1046,11 +1143,62 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The arguments of a builtin that are plain numbers but whose parameter
-    /// is untyped (the builtin is variadic, or also takes tensors).
-    fn refuse_tensor_builtin_numbers(&mut self, name: &str, args: &[Arg], arg_types: &[Type]) {
+    /// The arguments of a builtin that are plain numbers or tensors but whose
+    /// parameter is untyped (the builtin is variadic, or also takes tensors).
+    /// What is neither was read by the runtime as one of them: garbage, or a
+    /// crash.
+    fn refuse_wrong_builtin_arguments(&mut self, name: &str, args: &[Arg], arg_types: &[Type], span: Span) {
+        // How many arguments these take; the checker knows the others' from
+        // their declared parameters.
+        let takes: Option<std::ops::RangeInclusive<usize>> = match name {
+            "argmax" | "argmin" => Some(1..=2),
+            "manual_seed" => Some(1..=1),
+            "topk" => Some(2..=3),
+            "multinomial" | "lt_scalar" | "copy_data" => Some(2..=2),
+            _ => None,
+        };
+        if let Some(takes) = takes
+            && !takes.contains(&args.len())
+        {
+            let wanted = if takes.start() == takes.end() {
+                takes.start().to_string()
+            } else {
+                format!("{} to {}", takes.start(), takes.end())
+            };
+            self.error(
+                format!("{name}() takes {wanted} arguments, not {}", args.len()),
+                span,
+                "wrong number of arguments",
+            );
+            return;
+        }
+        if name == "copy_data"
+            && let Some(dest) = args.first()
+            && self.is_copy_of_part(&dest.value)
+        {
+            self.diagnostics.push(
+                Diagnostic::error("copy_data() would write into a temporary copy, and the write would be lost")
+                    .with_label(dest.value.span, "a tensor index, `.slice()` and a dict entry read as a new tensor")
+                    .with_note("copy into the tensor itself, write one element with `t[i, j] = v`, or replace a dict entry with `d[\"k\"] = v`"),
+            );
+            return;
+        }
+        let tensors: &[usize] = match name {
+            "argmax" | "argmin" | "cumsum" | "topk" | "multinomial" | "lt_scalar" => &[0],
+            "copy_data" => &[0, 1],
+            "gather" => &[0, 2],
+            _ => &[],
+        };
+        for &i in tensors {
+            if let (Some(arg), Some(ty)) = (args.get(i), arg_types.get(i))
+                && (is_number(ty) || never_a_number(ty))
+            {
+                let got = self.describe(ty);
+                self.error(format!("`{name}` takes a tensor, not a {got}"), arg.value.span, format!("this is a {got}"));
+            }
+        }
         let numbers: std::ops::Range<usize> = match name {
-            "range" | "arange" => 0..args.len(),
+            "range" | "arange" | "linspace" | "eye" | "randperm" => 0..args.len(),
             "manual_seed" => 0..1,
             "full" | "argmax" | "cumsum" | "lt_scalar" | "topk" | "multinomial" | "gather" => 1..2,
             "sum" | "mean" | "reduce_max" | "clamp" => 1..3,
@@ -1068,10 +1216,71 @@ impl<'a> TypeChecker<'a> {
             }
             _ => return,
         };
+        // `dim` of a reduction may be a list of dims.
+        let lists_allowed = matches!(name, "sum" | "mean" | "reduce_max");
+        // `range`'s float bounds have their own report.
         for i in numbers {
             if let (Some(arg), Some(ty)) = (args.get(i), arg_types.get(i)) {
                 self.refuse_tensor_where_number(&format!("this {name}() argument"), &arg.value, ty);
+                if never_a_number(ty) && !lists_allowed {
+                    let got = self.describe(ty);
+                    self.error(
+                        format!("this {name}() argument must be a number, not a {got}"),
+                        arg.value.span,
+                        format!("this is a {got}"),
+                    );
+                }
             }
+        }
+    }
+
+    /// Whether `expr` reads as a new tensor that nothing else holds, so a
+    /// write into it is lost: part of a tensor (`t[0]`, `t[:, 1:3]`,
+    /// `t.slice(..)`), a dict entry, or a view of either. A list's or a model
+    /// array's element is the tensor itself, and `t.T`, `transpose` and
+    /// `reshape` write through, but not a `reshape` of a transposed tensor,
+    /// which has to copy.
+    fn is_copy_of_part(&self, expr: &Expr) -> bool {
+        let tensor = |e: &Expr| self.type_map.get(&e.id).is_some_and(Type::is_tensor);
+        let dict = |e: &Expr| matches!(self.type_map.get(&e.id), Some(Type::Dict(_, _)));
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.is_copy_of_part(inner),
+            // A dict's value is copied where it is known to be a tensor.
+            ExprKind::Subscript { object, .. } => tensor(object) || (dict(object) && tensor(expr)),
+            ExprKind::MemberAccess { object, member } => {
+                (dict(object) && tensor(expr))
+                    || (tensor(object) && self.resolve_name(*member) == "T" && self.is_copy_of_part(object))
+            }
+            ExprKind::Call { callee, args } => match &callee.kind {
+                ExprKind::MemberAccess { object, member } if tensor(object) => {
+                    match self.resolve_name(*member).as_str() {
+                        "slice" | "select" => true,
+                        "reshape" | "contiguous" => self.is_copy_of_part(object) || self.is_transposed(object),
+                        "transpose" | "unsqueeze" | "expand" => self.is_copy_of_part(object),
+                        _ => false,
+                    }
+                }
+                ExprKind::Ident(sym) if self.names_builtin(*sym) => match self.resolve_name(*sym).as_str() {
+                    "tensor_slice" => true,
+                    "unsqueeze" | "contiguous" => args.first().is_some_and(|a| self.is_copy_of_part(&a.value)),
+                    _ => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Whether `expr` is written as a transposed view.
+    fn is_transposed(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.is_transposed(inner),
+            ExprKind::MemberAccess { member, .. } => self.resolve_name(*member) == "T",
+            ExprKind::Call { callee, .. } => matches!(
+                &callee.kind,
+                ExprKind::MemberAccess { member, .. } if self.resolve_name(*member) == "transpose"
+            ),
+            _ => false,
         }
     }
 
@@ -1082,10 +1291,16 @@ impl<'a> TypeChecker<'a> {
     /// argument that is neither, and None where the other rules decide.
     fn check_math_builtin(&mut self, name: &str, args: &[Arg], arg_types: &[Type], span: Span) -> Option<Type> {
         let takes_numbers = match name {
-            "exp" | "log" | "sqrt" | "sin" | "cos" | "abs" | "neg" | "clamp" => true,
+            "exp" | "log" | "sqrt" | "sin" | "cos" | "abs" | "neg" | "clamp" | "floor" | "ceil" | "round" => true,
             "reduce_max" | "gather" => false,
             _ => return None,
         };
+        let most = if name == "round" { 2 } else { 1 };
+        if matches!(name, "floor" | "ceil" | "round") && !(1..=most).contains(&args.len()) {
+            let wanted = if most == 2 { "a number and optionally a count of digits" } else { "one argument" };
+            self.error(format!("{name}() takes {wanted}"), span, "wrong number of arguments");
+            return Some(Type::Error);
+        }
         let subject = arg_types.first()?;
         if name == "clamp" {
             // Arguments are bound by position, so `max=` written before
@@ -1103,10 +1318,7 @@ impl<'a> TypeChecker<'a> {
                 return Some(Type::Error);
             }
         }
-        let number = |t: &Type| {
-            let t = t.strip_borrow();
-            matches!(t, Type::Bool) || dtype_rank(t).0 > 0
-        };
+        let number = is_number;
         // `x: Tensor?` may hold a tensor, which its users are trusted to know.
         let tensor = |t: &Type| {
             t.is_tensor() || matches!(t.strip_borrow(), Type::Optional(inner) if inner.is_tensor())
@@ -1134,6 +1346,20 @@ impl<'a> TypeChecker<'a> {
         let whole = |t: &Type| !matches!(t.strip_borrow(), Type::Float | Type::F32 | Type::F64);
         match name {
             "neg" => Some(subject.strip_borrow().clone()),
+            // Python's `round(x, n)`: an int stays an int.
+            "round" if args.len() == 2 => {
+                let digits = &arg_types[1];
+                if !(digits.is_indeterminate() || is_number(digits) && whole(digits)) {
+                    let got = self.describe(digits);
+                    self.error(
+                        format!("round() takes an int count of digits, not a {got}"),
+                        args[1].value.span,
+                        format!("this is a {got}"),
+                    );
+                    return Some(Type::Error);
+                }
+                Some(if whole(subject) { Type::Int } else { Type::Float })
+            }
             "clamp" => {
                 if args.len() != 3 {
                     self.error("clamp() takes exactly 3 arguments (x, min, max)", span, "wrong number of arguments");
@@ -1538,6 +1764,30 @@ impl<'a> TypeChecker<'a> {
             _ => Type::Unknown,
         }
     }
+}
+
+/// A bool or a number, borrowed or not.
+fn is_number(ty: &Type) -> bool {
+    matches!(ty.strip_borrow(), Type::Bool) || dtype_rank(ty).0 > 0
+}
+
+/// A type none of whose values is a number or a tensor.
+fn never_a_number(ty: &Type) -> bool {
+    matches!(
+        ty.strip_borrow(),
+        Type::Str
+            | Type::Void
+            | Type::NoneType
+            | Type::List(_)
+            | Type::Dict(..)
+            | Type::Tuple(_)
+            | Type::Struct { .. }
+            | Type::Model { .. }
+            | Type::Function { .. }
+            | Type::Module { .. }
+            | Type::FixedModelArray { .. }
+            | Type::QuantizedTensor
+    )
 }
 
 /// The source spelling of a binary operator, for diagnostics.

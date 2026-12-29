@@ -298,6 +298,19 @@ impl Compiler<'_> {
                     _ => self.compile_call_by_name(builder, &format!("nsl_{name}"), &[value])?,
                 }
             }
+            // Python's `round(x, n)`, which keeps an int an int.
+            ("round", [x, n]) if number(&types[0]) && number(&types[1]) => {
+                let value = self.compile_nested_expr(builder, state, &x.value)?;
+                let digits = self.compile_nested_expr(builder, state, &n.value)?;
+                let digits = self.coerce(builder, digits, cl_types::I64);
+                let (ty, runtime) = if is_float_type(&types[0]) {
+                    (cl_types::F64, "nsl_float_round_digits")
+                } else {
+                    (cl_types::I64, "nsl_int_round_digits")
+                };
+                let value = self.coerce(builder, value, ty);
+                self.compile_call_by_name(builder, runtime, &[value, digits])?
+            }
             ("min" | "max", [first, second, rest @ ..]) => {
                 let mut best = self.compile_nested_expr(builder, state, &first.value)?;
                 for arg in std::iter::once(second).chain(rest) {

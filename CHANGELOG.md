@@ -2271,6 +2271,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Builtin calls that type-checked and then crashed, failed to compile or did nothing. -->
+- **Builtin calls that passed `nsl check` now run, or are compile errors.**
+  - One int is a shape, as in NumPy and PyTorch: `zeros(n)`, `ones(4)`, `rand(n)`, `randn(n)`, `empty(n)`, `full(n, 1.0)`, `x.reshape(-1)` and `x.expand(n)` read the int as a list's address and crashed. A float, bool, str or other value that is not a shape is a compile error (`full([2], "a")` filled the tensor with the string's address, and `zeros(["a"])` used it as a size). A negative dimension is reported; it panicked inside the runtime.
+  - `sin(x)` and `cos(x)` of a tensor work, with gradients; they failed with `undefined variable 'sin'`. `empty(..)` compiles (its values are zeros).
+  - `round(x, n)` rounds to `n` decimal places (negative `n`: tens, hundreds) as Python does, ties to even on the exact value, and keeps an int an int. It was `undefined variable 'round'`.
+  - A str or container where a number or a tensor is needed (`arange("a")`, `argmax([1.0, 2.0])`, `cumsum(x, "a")`, `floor("a")`) and a wrong argument count (`argmax()`, `manual_seed()`) are compile errors; they ran on garbage, aborted, or panicked the compiler.
+  - `copy_data` into an indexed or sliced tensor or a dict entry (`copy_data(y[1], v)`, `copy_data(d["w"], v)`) is a compile error: each reads as a new tensor, so the write was lost without a word.
+  - `copy_data` from or into a transposed view (`copy_data(w, v.T)`) copies element by element; a release runtime copied the storage in its own order, giving the untransposed values.
+
+<!-- self.layer(x) and self.blocks[i](x) call forward. -->
+- **`self.layer(x)` and `self.blocks[i](x)` run the instance's `forward`.**
+  - Only a bare name did. A model field or array element called directly typed as the model (`expected Tensor, got Linear`), and `m.layer(x)` asked for a method named `layer`. The same now works for a list element, a struct field and a constructor's result (`Scale()(x)`).
+  - The front end writes the call out as `.forward(x)` before anything reads it, so `grad` and `train` blocks, `--source-ad` and the ownership analyses see the explicit form.
+
 <!-- Scalar // and % match Python; integer divide by zero is reported. -->
 - **Scalar `//` and `%` on floats give Python's values, and an integer divisor of zero is reported.**
   - They computed `floor(a / b)` and `a - floor(a / b) * b`, which is wrong when the quotient rounds: `1.0 // 0.1` was 10 (Python: 9.0), `1.0 % 0.1` was 0 (0.09999999999999995), `1e17 % 3.0` was 0 (1.0) and `5.0 % inf` was NaN (5.0). Float division by zero gives the same values as before.

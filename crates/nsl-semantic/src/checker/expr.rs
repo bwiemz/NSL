@@ -233,13 +233,13 @@ impl<'a> TypeChecker<'a> {
                 if items.is_empty() {
                     Type::List(Box::new(Type::Unknown))
                 } else {
-                    let types: Vec<Type> = items.iter().map(|e| self.check_expr(e)).collect();
+                    let types: Vec<Type> = items.iter().map(|e| self.check_element(e)).collect();
                     let elem_ty = self.common_element(items.iter(), &types, "list elements");
                     Type::List(Box::new(elem_ty))
                 }
             }
             ExprKind::TupleLiteral(items) => {
-                let types: Vec<Type> = items.iter().map(|e| self.check_expr(e)).collect();
+                let types: Vec<Type> = items.iter().map(|e| self.check_element(e)).collect();
                 Type::Tuple(types)
             }
             ExprKind::DictLiteral(entries) => {
@@ -260,7 +260,7 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
                     let values = entries.iter().map(|(_, v)| v);
-                    let types: Vec<Type> = values.clone().map(|v| self.check_expr(v)).collect();
+                    let types: Vec<Type> = values.clone().map(|v| self.check_element(v)).collect();
                     let val_ty = self.common_element(values, &types, "dict values");
                     Type::Dict(Box::new(key_ty), Box::new(val_ty))
                 }

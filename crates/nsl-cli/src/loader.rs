@@ -768,6 +768,13 @@ pub fn load_all_modules(
             let param_names = nsl_semantic::declared_param_names(&asts[i].stmts, interner);
             analyzed.push(Analyzed { analysis, exports, param_names });
         }
+        let mut rewritten = false;
+        for (ast, a) in asts.iter_mut().zip(&analyzed) {
+            rewritten |= crate::unique_names::apply_rewrites(&mut ast.stmts, &a.analysis, interner);
+        }
+        if rewritten {
+            continue;
+        }
         let calls: Vec<_> = analyzed.iter_mut().map(|a| std::mem::take(&mut a.analysis.model_calls)).collect();
         if !specializer.apply(&mut asts, &mut imports, &calls, interner) {
             diagnostics.iter().for_each(|d| source_map.emit_diagnostic(d));

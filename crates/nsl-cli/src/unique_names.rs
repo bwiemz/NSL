@@ -32,6 +32,7 @@ use nsl_ast::types::{DeviceExpr, TypeExpr, TypeExprKind};
 use nsl_ast::{Module, NodeId, Symbol};
 use nsl_errors::Diagnostic;
 use nsl_lexer::Interner;
+use nsl_semantic::Rewrite;
 use nsl_semantic::scope::{ScopeId, ScopeMap};
 
 use crate::loader::ImportInfo;
@@ -363,6 +364,9 @@ struct Renamer {
     retarget: HashMap<NodeId, Symbol>,
     /// Give every node a new id.
     renumber: bool,
+    /// Expressions the checker asked to have written out, with `forward`.
+    rewrites: HashMap<NodeId, Rewrite>,
+    forward: Option<Symbol>,
     /// Every name referred to that no local binding hides, `alias.f` as `f`.
     used: HashSet<Symbol>,
 }
@@ -370,6 +374,24 @@ struct Renamer {
 /// Make the expression at each id of `retarget` name the function given.
 pub(crate) fn retarget_calls(stmts: &mut [Stmt], retarget: HashMap<NodeId, Symbol>) {
     Renamer { retarget, ..Renamer::default() }.block(stmts);
+}
+
+/// Write out what the checker asked for in `analysis` (see
+/// [`nsl_semantic::Rewrite`]). True if anything was written out, in which case
+/// the module is to be checked again. Only then: a request for an expression
+/// this walk does not reach must not check the module for ever.
+pub(crate) fn apply_rewrites(
+    stmts: &mut [Stmt],
+    analysis: &nsl_semantic::AnalysisResult,
+    interner: &mut Interner,
+) -> bool {
+    if analysis.rewrites.is_empty() {
+        return false;
+    }
+    let forward = Some(Symbol(interner.get_or_intern("forward")));
+    let mut walk = Renamer { rewrites: analysis.rewrites.clone(), forward, ..Renamer::default() };
+    walk.block(stmts);
+    walk.rewrites.len() < analysis.rewrites.len()
 }
 
 /// Give a copy of a declaration node ids of its own: the type checker keys
@@ -725,6 +747,7 @@ impl Renamer {
         {
             *name = *function;
         }
+        let asked = self.rewrites.remove(&e.id);
         self.fresh_id(&mut e.id);
         match &mut e.kind {
             ExprKind::Ident(name) => {
@@ -810,6 +833,15 @@ impl Renamer {
             | ExprKind::NoneLiteral
             | ExprKind::SelfRef
             | ExprKind::Error => {}
+        }
+        if let Some(rewrite) = asked {
+            let span = e.span;
+            let inner = std::mem::replace(e, Expr { kind: ExprKind::NoneLiteral, span, id: NodeId::next() });
+            e.kind = match (rewrite, self.forward) {
+                (Rewrite::CallForward, Some(member)) => ExprKind::MemberAccess { object: Box::new(inner), member },
+                (Rewrite::CallForward, None) => inner.kind,
+                (Rewrite::ListOfOne, _) => ExprKind::ListLiteral(vec![inner]),
+            };
         }
     }
 

@@ -110,6 +110,18 @@ pub struct FunctionOwnershipInfo {
     pub shared_params: Vec<Symbol>,
 }
 
+/// A spelling the checker accepts that means a longer one. The front end
+/// writes the longer one in place of the expression it is keyed by, so every
+/// later pass (autodiff, training, ownership analyses) sees one form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rewrite {
+    /// The callee `e` of `self.layer(x)`, `blocks[i](x)` or `Linear(4, 4)(x)`,
+    /// a model instance: `e.forward`.
+    CallForward,
+    /// The shape `e` of `zeros(n)` or `x.reshape(-1)`, one int: `[e]`.
+    ListOfOne,
+}
+
 /// A call that hands a model to a function of the program. Where that function
 /// uses the parameter as a model without declaring its type, `nsl-cli` gives it
 /// a copy for that model class (its `specialize` module).
@@ -130,6 +142,9 @@ pub struct AnalysisResult {
     pub type_map: TypeMap,
     /// The calls that pass a model to a function, for specialization.
     pub model_calls: Vec<ModelArgCall>,
+    /// What the front end is to rewrite before anything reads the program
+    /// further, after which it checks it again. See [`Rewrite`].
+    pub rewrites: HashMap<nsl_ast::NodeId, Rewrite>,
     pub scopes: ScopeMap,
     /// M38a: Per-function ownership metadata (function name → info).
     /// Only populated when linear_types analysis is enabled.
@@ -229,6 +244,7 @@ pub fn analyze_with_import_context(
     let mut diagnostics = checker.diagnostics;
     let type_map = checker.type_map;
     let model_calls = checker.model_calls;
+    let rewrites = checker.rewrites;
     let wrga_configs = checker.wrga_configs;
     let freeze_configs = checker.freeze_configs;
     let adapter_configs = checker.adapter_configs;
@@ -322,6 +338,7 @@ pub fn analyze_with_import_context(
         diagnostics,
         type_map,
         model_calls,
+        rewrites,
         scopes,
         ownership_info,
         wrga_configs,

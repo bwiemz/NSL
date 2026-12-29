@@ -793,6 +793,10 @@ impl NslTensor {
         let mut total: i64 = 1;
         for i in 0..ndim as usize {
             let dim = unsafe { *shape.add(i) };
+            if dim < 0 {
+                crate::nsl_log!(ERROR, "nsl", "nsl: a tensor shape cannot have a negative dimension ({dim})");
+                std::process::abort();
+            }
             total = total.checked_mul(dim).unwrap_or_else(|| {
                 crate::nsl_log!(ERROR, "nsl", "nsl: tensor shape overflow -- dimensions too large");
                 std::process::abort();
@@ -1985,8 +1989,6 @@ pub extern "C" fn nsl_tensor_copy_data(dst_ptr: i64, src_ptr: i64) {
         crate::nsl_log!(WARN, "nsl", "nsl: copy_data null data pointer (dst.data={:?}, src.data={:?})", dst.data, src.data);
         return;
     }
-    debug_assert!(dst.is_contiguous(), "copy_data requires contiguous dst");
-    debug_assert!(src.is_contiguous(), "copy_data requires contiguous src");
     if dst.device == 0 && !dst.has_writable_storage() {
         crate::nsl_log!(ERROR, "nsl", "nsl: copy_data cannot write into borrowed CPU storage");
         std::process::abort();
@@ -2005,7 +2007,8 @@ pub extern "C" fn nsl_tensor_copy_data(dst_ptr: i64, src_ptr: i64) {
     // state with `to_device_like`, which on a same-device (CPU) run returns
     // the SAME tensor with a refcount bump — the copy-back then sees
     // dst.data == src.data, and copy_nonoverlapping would be UB.
-    if dst.data == src.data {
+    let row_major = dst.is_contiguous() && src.is_contiguous();
+    if dst.data == src.data && row_major {
         return;
     }
     let byte_count = (dst.len as usize) * dst.element_size();
@@ -2014,6 +2017,10 @@ pub extern "C" fn nsl_tensor_copy_data(dst_ptr: i64, src_ptr: i64) {
     let dst = NslTensor::from_ptr_ref(dst_ptr);
     let src = NslTensor::from_ptr_ref(src_ptr);
     evict_bf16_cast_image(dst);
+    if !row_major {
+        copy_through_strides(dst, src);
+        return;
+    }
     // Handle device memory: use appropriate copy method
     #[cfg(feature = "cuda")]
     if dst.device > 0 && src.device > 0 {
@@ -2028,6 +2035,43 @@ pub extern "C" fn nsl_tensor_copy_data(dst_ptr: i64, src_ptr: i64) {
     }
     unsafe {
         std::ptr::copy_nonoverlapping(src.data as *const u8, dst.data as *mut u8, byte_count);
+    }
+}
+
+/// [`nsl_tensor_copy_data`] where a side is a view that is not row-major
+/// (`x.T`, a `transpose`): element by element, through each side's strides.
+/// The source is read whole first, as it may share storage with the
+/// destination (`copy_data(x.T, x)`).
+fn copy_through_strides(dst: &NslTensor, src: &NslTensor) {
+    if dst.device > 0 || src.device > 0 {
+        crate::nsl_log!(ERROR, "nsl", "nsl: copy_data of a transposed view is not supported on the GPU; take `.contiguous()` of the source and write into the tensor itself");
+        std::process::abort();
+    }
+    // Byte offsets of a tensor's elements, in row-major order.
+    let offsets = |t: &NslTensor| -> Vec<isize> {
+        let size = t.element_size() as isize;
+        let mut offsets = vec![0_isize];
+        for d in 0..t.ndim as usize {
+            let (len, stride) = unsafe { (*t.shape.add(d), *t.strides.add(d)) };
+            offsets = offsets
+                .iter()
+                .flat_map(|&base| (0..len).map(move |i| base + (i * stride) as isize * size))
+                .collect();
+        }
+        offsets
+    };
+    let repeats = (0..dst.ndim as usize).any(|d| unsafe { *dst.strides.add(d) == 0 && *dst.shape.add(d) > 1 });
+    if repeats {
+        crate::nsl_log!(ERROR, "nsl", "nsl: copy_data cannot write into an expanded view: several of its elements are one value");
+        std::process::abort();
+    }
+    let size = dst.element_size();
+    let mut values = vec![0_u8; src.len as usize * size];
+    for (value, offset) in values.chunks_exact_mut(size).zip(offsets(src)) {
+        unsafe { std::ptr::copy_nonoverlapping((src.data as *const u8).offset(offset), value.as_mut_ptr(), size) };
+    }
+    for (value, offset) in values.chunks_exact(size).zip(offsets(dst)) {
+        unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), (dst.data as *mut u8).offset(offset), size) };
     }
 }
 

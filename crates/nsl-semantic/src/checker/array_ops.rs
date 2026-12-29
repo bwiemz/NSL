@@ -291,7 +291,7 @@ impl<'a> TypeChecker<'a> {
                     return Some(Type::Error);
                 }
                 let size = std::slice::from_ref(shape);
-                self.check_shape_list_dims("randint", size);
+                self.check_shape_list_dims("randint", size, shape.value.span);
                 Some(host(self.extract_shape_from_args(size)))
             }
             "randperm" | "eye" => {
