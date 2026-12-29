@@ -2271,16 +2271,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
-<!-- What else holds a tensor after a call (2026-12-29). -->
-- **More places take a reference to a tensor they keep, so it is no longer read after it is freed.**
-  - `d.key` of a dict of tensors, as `d["key"]` above, given to a function value.
-  - A parameter with no type annotation that a function stores, and a value computed from one (`xs.append(t * 2.0)`, `S(t * 2.0)`).
-  - A closure that captures a name whose type is not known.
-  - An argument of a function declared inside another and named like a builtin (`mean`), of a module's function named like a method of some model (`l.step(..)`), and of a method of an imported model with a decorator.
-  - A parameter with no type annotation that a function puts in a list it then reads is now kept: such a tensor is not freed.
-- Retained lists of one tensor each take the memory they did before (they had 15-23% more), and making and freeing lists takes about the time it did.
-- Compiling `[[x] |> f] |> f ...` no longer takes twice as long for each level, nor a long chain of assignments written in reverse order one pass of the analysis per link.
-
 <!-- A dict read kept by a function value (2026-12-29). -->
 - **A function value that keeps a value read out of a dict no longer reads freed memory.** `d[k]` copies a tensor, and a lambda, nested function or function field that put the copy in a list, dict or struct took no reference to it, so a later read stopped with `invalid tensor handle`.
 
