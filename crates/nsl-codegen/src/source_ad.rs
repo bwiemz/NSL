@@ -1237,6 +1237,20 @@ impl AdjointGenerator {
             AdjointExpr::SiluBackward(y_bar, x) => {
                 self.emit_op(PrimalOp::Passthrough("silu_backward".into()), vec![y_bar, x])
             }
+            AdjointExpr::FakeQuantBackward {
+                y_bar,
+                x,
+                mode,
+                group_size,
+                clip_grad,
+            } => self.emit_op(
+                PrimalOp::FakeQuantBackward {
+                    mode,
+                    group_size,
+                    clip_grad,
+                },
+                vec![y_bar, x],
+            ),
 
             // --- The fused SwiGLU's two adjoints (`fuse_swiglu_forward`) ---
             // The gate's is the op the gate-pair peephole emits for the
@@ -5992,6 +6006,61 @@ impl<'a> WengertExtractor<'a> {
                 {
                     self.refuse(format!("it calls `{func_name}`, a function held in a variable"));
                     return None;
+                }
+
+                // QAT / STE fake_quant(x, dtype, group_size [, clip_grad]) —
+                // extract only the tensor operand `x` and parse mode/group_size/clip_grad
+                // literals directly so string dtype names don't fail tensor extraction.
+                if matches!(
+                    func_name.as_str(),
+                    "fake_quant" | "fake_quant_ste" | "nsl_tensor_fake_quant"
+                ) && args.len() >= 3
+                    && self.own_module_fn(&func_name).is_none()
+                {
+                    let x_var = self.extract_expr(&args[0].value)?;
+                    let mode: i64 = match &args[1].value.kind {
+                        ExprKind::StringLiteral(s) => match s.as_str() {
+                            "int8" => 0,
+                            "int4" => 1,
+                            "ternary158" | "bitnet158" => 2,
+                            "fp8_e4m3" | "fp8" => 3,
+                            "fp4_e2m1" | "fp4" | "nvfp4" => 4,
+                            _ => return None,
+                        },
+                        ExprKind::IntLiteral(v) => *v,
+                        _ => return None,
+                    };
+                    let group_size: i64 = match &args[2].value.kind {
+                        ExprKind::IntLiteral(v) => *v,
+                        ExprKind::UnaryOp {
+                            op: AstUnaryOp::Neg,
+                            operand,
+                        } => match &operand.kind {
+                            ExprKind::IntLiteral(v) => -*v,
+                            _ => return None,
+                        },
+                        _ => return None,
+                    };
+                    let clip_grad: bool = match args.get(3).map(|a| &a.value.kind) {
+                        None => true,
+                        Some(ExprKind::IntLiteral(v)) => *v != 0,
+                        Some(ExprKind::BoolLiteral(b)) => *b,
+                        _ => return None,
+                    };
+                    let result = self.alloc_var();
+                    self.push_op(WengertOp {
+                        id: self.list.ops.len() as u32,
+                        result,
+                        op: PrimalOp::FakeQuant {
+                            mode,
+                            group_size,
+                            clip_grad,
+                        },
+                        inputs: vec![x_var],
+                        saved_for_backward: false,
+                        checkpointed: false,
+                    });
+                    return Some(result);
                 }
 
                 // Extract arguments

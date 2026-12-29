@@ -193,6 +193,15 @@ pub enum AdjointExpr {
     /// under `NSL_DROPOUT_REGEN` (the default) the key the mask is redrawn
     /// from (`source_ad::dropout_regen_enabled`).
     DropoutBackward(VarId, VarId, f64),
+    /// Straight-Through Estimator (STE) backward for `FakeQuant`:
+    /// `(output_bar, input_x, mode, group_size, clip_grad)`.
+    FakeQuantBackward {
+        y_bar: VarId,
+        x: VarId,
+        mode: i64,
+        group_size: i64,
+        clip_grad: bool,
+    },
 
     // Indexing backward
     /// Embedding backward: scatter_add(grad, indices, weight). args: (grad, indices, weight_var)
@@ -630,6 +639,23 @@ pub fn apply_ad_rule(op: &WengertOp, output_bar: VarId) -> Vec<InputAdjoint> {
         }
         // The mask is an RNG draw — no gradient flows through it to x.
         PrimalOp::DropoutMask { .. } => vec![],
+
+        // --- Quantization-Aware Training (STE) ---
+        PrimalOp::FakeQuant {
+            mode,
+            group_size,
+            clip_grad,
+        } => vec![InputAdjoint {
+            input_var: op.inputs[0],
+            expr: AdjointExpr::FakeQuantBackward {
+                y_bar: output_bar,
+                x: op.inputs[0],
+                mode: *mode,
+                group_size: *group_size,
+                clip_grad: *clip_grad,
+            },
+        }],
+        PrimalOp::FakeQuantBackward { .. } => vec![],
 
         // --- Indexing ---
         PrimalOp::Embedding => vec![InputAdjoint {
@@ -1130,6 +1156,7 @@ pub fn saved_for_backward(op: &PrimalOp) -> SavedRequirement {
         | PrimalOp::RMSNorm { .. }
         | PrimalOp::BatchNorm { .. }
         | PrimalOp::Dropout { .. }
+        | PrimalOp::FakeQuant { .. }
         | PrimalOp::Embedding
         | PrimalOp::Gather { .. }
         | PrimalOp::ScatterAdd { .. }
@@ -1312,6 +1339,10 @@ pub fn ad_cert_status(op: &PrimalOp) -> AdCertStatus {
         PrimalOp::DropoutMask { .. } => NotDifferentiable(
             "the RNG mask; the gradient flows through the Dropout that applies it",
         ),
+        PrimalOp::FakeQuant { .. } => Uncertified(
+            "straight-through estimator (STE) subgradient for QAT; finite-difference oracle is zero almost everywhere",
+        ),
+        PrimalOp::FakeQuantBackward { .. } => AdjointOnly("the FakeQuant STE adjoint"),
         PrimalOp::Select => Uncertified("a tensor `if`/`else`; no certificate yet"),
         PrimalOp::Condition(_) => NotDifferentiable("a comparison"),
         PrimalOp::Input(_) | PrimalOp::Param(_) => NotDifferentiable("a leaf"),
@@ -1534,6 +1565,16 @@ fn ad_cert_samples() -> Vec<PrimalOp> {
         },
         PrimalOp::Dropout { p: 0.1 },
         PrimalOp::DropoutMask { p: 0.1 },
+        PrimalOp::FakeQuant {
+            mode: 1,
+            group_size: 32,
+            clip_grad: true,
+        },
+        PrimalOp::FakeQuantBackward {
+            mode: 1,
+            group_size: 32,
+            clip_grad: true,
+        },
         PrimalOp::Select,
         PrimalOp::Condition(CompareKind::Gt),
         PrimalOp::Input(String::new()),

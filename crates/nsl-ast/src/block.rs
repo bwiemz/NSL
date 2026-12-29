@@ -75,6 +75,7 @@ pub struct QuantBlock {
 pub enum QuantDtype {
     Int8,
     Int4,
+    Fp8E4m3,
     Awq4,
     Gptq4,
     Gptq8,

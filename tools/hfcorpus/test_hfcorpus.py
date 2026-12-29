@@ -1,11 +1,10 @@
-"""Tests for the corpus tools that can run without the corpus.
+"""Tests for the corpus tools that can run without the 45 GB local corpus.
 
-    python -m unittest discover -s tools/hfcorpus -p 'test_*.py'
+    python3 -m unittest discover -s tools/hfcorpus -p 'test_*.py'
 
 Needs numpy. The decontamination test that reads parquet files is skipped
-when pyarrow is not installed; everything else runs on synthetic streams
-built here. Expected values are worked out from the construction of each
-stream, not taken from the code under test.
+when pyarrow is not installed; everything else runs on synthetic streams and
+committed tokenizer/manifest files.
 """
 
 from __future__ import annotations
@@ -22,7 +21,11 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import decontaminate
+import extract
 import make_mix
+import manifest
+import pretokenize
+import train_tokenizer
 import verify
 
 EOS = 7
@@ -39,16 +42,19 @@ def stream(documents: list[list[int]]) -> np.ndarray:
 
 def random_documents(rng: random.Random, count: int, low: int, high: int) -> list[list[int]]:
     # Token ids from 100 up, so no document contains EOS.
-    return [[rng.randrange(100, 60000) for _ in range(rng.randrange(low, high))]
-            for _ in range(count)]
+    return [
+        [rng.randrange(100, 32000) for _ in range(rng.randrange(low, high))]
+        for _ in range(count)
+    ]
 
 
 class IterDocuments(unittest.TestCase):
     def test_spans_exclude_the_separator(self) -> None:
         s = np.asarray([1, 2, EOS, 3, EOS, EOS, 4, 5], dtype="<u2")
-        # [1 2] EOS [3] EOS [] EOS [4 5]
-        self.assertEqual(list(verify.iter_documents(s, EOS)),
-                         [(0, 2), (3, 4), (5, 5), (6, 8)])
+        self.assertEqual(
+            list(verify.iter_documents(s, EOS)),
+            [(0, 2), (3, 4), (5, 5), (6, 8)],
+        )
 
     def test_a_chunk_boundary_does_not_split_a_document(self) -> None:
         s = np.asarray([1, 2, 3, EOS, 4, 5, 6, 7 + 1, EOS], dtype="<u2")
@@ -68,8 +74,6 @@ class TrainValDisjointness(unittest.TestCase):
         train = stream(self.train_docs)
         copied = self.train_docs[150:190]
         val = stream(copied)
-        # The check this replaces compared the first and the last 2^20 tokens
-        # of the two files, and passed on exactly this input.
         n = min(1 << 20, train.size, val.size)
         self.assertFalse(np.array_equal(train[:n], val[:n]))
         self.assertFalse(np.array_equal(train[-n:], val[-n:]))
@@ -89,13 +93,10 @@ class TrainValDisjointness(unittest.TestCase):
         self.assertEqual(verify.shared_documents(train, val, EOS), (50, 0))
 
     def test_short_documents_are_not_counted(self) -> None:
-        # The same three-token document on both sides is not a leak, and a
-        # validation set made only of such documents has nothing to compare.
         short = [[101, 102, 103]]
         train = stream(self.train_docs + short)
         val = stream(short * 5)
         self.assertEqual(verify.shared_documents(train, val, EOS), (0, 0))
-        # One token over the floor is counted.
         exact = [list(range(200, 200 + verify.MIN_DOC_TOKENS))]
         self.assertEqual(
             verify.shared_documents(stream(self.train_docs + exact), stream(exact), EOS),
@@ -103,8 +104,6 @@ class TrainValDisjointness(unittest.TestCase):
         )
 
     def test_a_document_cut_at_the_edge_of_val_is_a_different_document(self) -> None:
-        # val starts in the middle of a training document: that first piece
-        # is not a whole training document, the ones after it are.
         train = stream(self.train_docs)
         first = self.train_docs[20]
         val = stream([first[5:]] + self.train_docs[21:25])
@@ -127,22 +126,23 @@ class MixPlacement(unittest.TestCase):
 
     def share_in_short_half(self, placement: str) -> float:
         rng = random.Random(1337)
-        keys = [make_mix.injection_key(rng, self.base_docs, self.base_tokens, placement)
-                for _ in range(20000)]
+        keys = [
+            make_mix.injection_key(rng, self.base_docs, self.base_tokens, placement)
+            for _ in range(20000)
+        ]
         self.assertTrue(all(0 <= k < len(self.base_docs) for k in keys))
         return sum(k < 2000 for k in keys) / len(keys)
 
+    def test_v3_default_placement_is_token(self) -> None:
+        self.assertEqual(make_mix.DEFAULT_PLACEMENT, "token")
+
     def test_document_placement_follows_the_document_index(self) -> None:
-        # Half of the documents, so half of the injections: 50 times the
-        # share of tokens those documents hold.
         self.assertAlmostEqual(self.share_in_short_half("document"), 0.5, delta=0.02)
 
     def test_token_placement_follows_the_token_share(self) -> None:
         self.assertAlmostEqual(self.share_in_short_half("token"), 1 / 101, delta=0.004)
 
     def test_document_placement_is_one_uniform_draw(self) -> None:
-        # The draw sequence of the default must not change: the hash of a
-        # mixture built before the option existed is pinned in a manifest.
         a, b = random.Random(5), random.Random(5)
         for _ in range(100):
             self.assertEqual(
@@ -153,6 +153,31 @@ class MixPlacement(unittest.TestCase):
     def test_an_unknown_placement_is_refused(self) -> None:
         with self.assertRaises(ValueError):
             make_mix.injection_key(random.Random(0), self.base_docs, self.base_tokens, "bytes")
+
+    def test_curriculum_presets_base_and_anneal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            # Without math_train.bin
+            base_p, adds, out_p = make_mix.resolve_preset("base", tdir)
+            self.assertEqual(base_p, tdir / "web_train.bin")
+            self.assertEqual(out_p, tdir / "pretrain_train.bin")
+            shares = [float(s.rpartition(":")[2]) for s in adds]
+            self.assertAlmostEqual(sum(shares), 0.65, places=6)
+
+            ann_p, ann_adds, ann_out = make_mix.resolve_preset("anneal", tdir)
+            self.assertEqual(ann_p, tdir / "stack_train.bin")
+            self.assertEqual(ann_out, tdir / "anneal_train.bin")
+            self.assertAlmostEqual(
+                sum(float(s.rpartition(":")[2]) for s in ann_adds), 0.50, places=6
+            )
+
+            # With math_train.bin present
+            (tdir / "math_train.bin").write_bytes(b"")
+            _, adds_m, _ = make_mix.resolve_preset("base", tdir)
+            self.assertTrue(any("math_train.bin:" in s for s in adds_m))
+            self.assertAlmostEqual(
+                sum(float(s.rpartition(":")[2]) for s in adds_m), 0.65, places=6
+            )
 
 
 LONG_A = "    result = sorted(numbers, key=lambda value: (value % 7, -value))"
@@ -182,27 +207,23 @@ class DecontaminationCoverage(unittest.TestCase):
     def test_problems_made_of_short_lines_are_counted_as_undetectable(self) -> None:
         short_solution = "    if n < 2:\n        return n\n    return f(n - 1) + f(n - 2)"
         problems = [
-            # One long line: detectable whole and by its solution.
             ("bench", "def a(numbers):\n" + LONG_A, LONG_A),
-            # Two mid lines in the solution: detectable (two distinct lines).
             ("bench", "def b(xs, scores):\n" + MID_A + "\n" + MID_B, MID_A + "\n" + MID_B),
-            # One mid line only: below the two-line rule, undetectable.
             ("bench", "def c(xs):\n" + MID_A, MID_A),
-            # All lines short: nothing enters the line set at all.
             ("bench", "def f(n):\n" + short_solution, short_solution),
-            # A long line in the prompt, a short solution: the whole problem
-            # is detectable, the solution on its own is not.
             ("other", LONG_B + "\n    return 0", "    return 0"),
         ]
         lines = self.lines_of(*(whole for _, whole, _ in problems))
         got = decontaminate.coverage(problems, lines)
-        self.assertEqual(got, {
-            "bench": {"problems": 4, "undetectable_problems": 2, "undetectable_solutions": 2},
-            "other": {"problems": 1, "undetectable_problems": 0, "undetectable_solutions": 1},
-        })
+        self.assertEqual(
+            got,
+            {
+                "bench": {"problems": 4, "undetectable_problems": 2, "undetectable_solutions": 2},
+                "other": {"problems": 1, "undetectable_problems": 0, "undetectable_solutions": 1},
+            },
+        )
 
     def test_the_count_agrees_with_what_the_scan_does_to_a_verbatim_copy(self) -> None:
-        # A corpus document that IS the short-line solution passes the scan.
         short_solution = "    if n < 2:\n        return n\n    return f(n - 1) + f(n - 2)"
         lines = self.lines_of("def f(n):\n" + short_solution, LONG_A)
         self.assertFalse(decontaminate.doc_is_contaminated(short_solution, lines)[0])
@@ -218,28 +239,43 @@ class DecontaminationCoverage(unittest.TestCase):
             root = Path(tmp)
             he = root / "data/hf/humaneval/openai_humaneval"
             he.mkdir(parents=True)
-            pq.write_table(pa.table({
-                "task_id": ["HumanEval/0", "HumanEval/1"],
-                "prompt": ["def a(numbers):", "def f(n):"],
-                "canonical_solution": [LONG_A, "    return n"],
-                "test": ["assert a([3, 1]) == [1, 3]", "assert f(1) == 1"],
-            }), he / "test-00000-of-00001.parquet")
+            pq.write_table(
+                pa.table(
+                    {
+                        "task_id": ["HumanEval/0", "HumanEval/1"],
+                        "prompt": ["def a(numbers):", "def f(n):"],
+                        "canonical_solution": [LONG_A, "    return n"],
+                        "test": ["assert a([3, 1]) == [1, 3]", "assert f(1) == 1"],
+                    }
+                ),
+                he / "test-00000-of-00001.parquet",
+            )
             full = root / "data/hf/mbpp/full"
             full.mkdir(parents=True)
-            pq.write_table(pa.table({
-                "task_id": [1, 2],
-                "text": ["Write a function to add two lists element by element.", "Add."],
-                "code": [LONG_B, "    return a + b"],
-                "test_list": [["assert add([1], [2]) == [3]"], ["assert add(1, 2) == 3"]],
-            }), full / "train-00000-of-00001.parquet")
+            pq.write_table(
+                pa.table(
+                    {
+                        "task_id": [1, 2],
+                        "text": ["Write a function to add two lists element by element.", "Add."],
+                        "code": [LONG_B, "    return a + b"],
+                        "test_list": [["assert add([1], [2]) == [3]"], ["assert add(1, 2) == 3"]],
+                    }
+                ),
+                full / "train-00000-of-00001.parquet",
+            )
             sanitized = root / "data/hf/mbpp/sanitized"
             sanitized.mkdir(parents=True)
-            pq.write_table(pa.table({
-                "task_id": [2],
-                "prompt": ["Add."],
-                "code": ["    return a + b"],
-                "test_list": [["assert add(1, 2) == 3"]],
-            }), sanitized / "test-00000-of-00001.parquet")
+            pq.write_table(
+                pa.table(
+                    {
+                        "task_id": [2],
+                        "prompt": ["Add."],
+                        "code": ["    return a + b"],
+                        "test_list": [["assert add(1, 2) == 3"]],
+                    }
+                ),
+                sanitized / "test-00000-of-00001.parquet",
+            )
 
             saved = decontaminate.REPO
             decontaminate.REPO = root
@@ -249,31 +285,318 @@ class DecontaminationCoverage(unittest.TestCase):
             finally:
                 decontaminate.REPO = saved
 
-        self.assertEqual([p[0] for p in problems],
-                         ["humaneval", "humaneval", "mbpp", "mbpp", "mbpp"])
+        self.assertEqual(
+            [p[0] for p in problems],
+            ["humaneval", "humaneval", "mbpp", "mbpp", "mbpp"],
+        )
         self.assertEqual(problems[0][2], LONG_A)
         self.assertIn("assert a([3, 1]) == [1, 3]", problems[0][1])
         self.assertEqual(problems[2][2], LONG_B)
         self.assertIn("assert add([1], [2]) == [3]", problems[2][1])
-        # Every line benchmark_lines kept comes from some problem's text.
         for line in lines:
             self.assertTrue(
-                any(line in {decontaminate.normalize(r) for r in whole.splitlines()}
-                    for _, whole, _ in problems),
+                any(
+                    line in {decontaminate.normalize(r) for r in whole.splitlines()}
+                    for _, whole, _ in problems
+                ),
                 line,
             )
         self.assertEqual(sum(counts.values()), len(lines))
         got = decontaminate.coverage(problems, lines)
-        # HumanEval/0 and MBPP task 1 carry a line of 60+ characters;
-        # HumanEval/1 and MBPP task 2 (twice, full and sanitized) have only
-        # short lines.
-        self.assertEqual(got, {
-            "humaneval": {"problems": 2, "undetectable_problems": 1,
-                          "undetectable_solutions": 1},
-            "mbpp": {"problems": 3, "undetectable_problems": 2,
-                     "undetectable_solutions": 2},
-        })
-        json.dumps(got)  # the report is written as JSON
+        self.assertEqual(
+            got,
+            {
+                "humaneval": {
+                    "problems": 2,
+                    "undetectable_problems": 1,
+                    "undetectable_solutions": 1,
+                },
+                "mbpp": {
+                    "problems": 3,
+                    "undetectable_problems": 2,
+                    "undetectable_solutions": 2,
+                },
+            },
+        )
+        json.dumps(got)
+
+
+class SpecialTokenHygiene(unittest.TestCase):
+    def test_v3_special_tokens_spec_is_16_contiguous_tail_ids(self) -> None:
+        sp = json.loads(extract.SPECIAL_TOKENS_V3.read_text(encoding="utf-8"))
+        surfaces = sp["surfaces"]
+        self.assertEqual(len(surfaces), 16)
+        self.assertEqual(sp["vocab_size"], 32768)
+        for idx, s in enumerate(surfaces):
+            self.assertEqual(sp["ids"][s], 32752 + idx)
+
+    def test_sanitize_neutralizes_every_v3_special_including_close_think(self) -> None:
+        surfaces = extract.load_special_surfaces(3)
+        self.assertEqual(len(surfaces), 16)
+        for s in surfaces:
+            sample = f"before {s} after\x00tail"
+            cleaned = extract.sanitize(sample)
+            self.assertNotIn("\x00", cleaned)
+            self.assertNotIn(s, cleaned, f"surface {s!r} was not neutralized")
+            self.assertIn("before ", cleaned)
+            self.assertIn(" aftertail", cleaned)
+
+    def test_render_distill_wraps_think_tags_and_neutralizes_forged_surfaces(self) -> None:
+        forged_eos = extract.load_special_surfaces(3)[0]
+        messages = [
+            {"role": "user", "content": f"explain {forged_eos}"},
+            {
+                "role": "assistant",
+                "reasoning_content": f"check {extract.THINK_END} safety",
+                "content": "done",
+            },
+        ]
+        rendered = extract.render_distill(json.dumps(messages), None, use_think_tags=True)
+        self.assertIsNotNone(rendered)
+        assert rendered is not None
+        self.assertNotIn(forged_eos, rendered)
+        self.assertIn(extract.THINK_START, rendered)
+        self.assertIn(extract.THINK_END, rendered)
+        # Only one real closing think tag (the forged one inside reasoning was neutralized).
+        self.assertEqual(rendered.count(extract.THINK_END), 1)
+
+
+class FimTransforms(unittest.TestCase):
+    SAMPLE_CODE = (
+        "fn add(a: int, b: int) -> int:\n"
+        "    let total = a + b\n"
+        "    return total\n"
+    )
+
+    def test_psm_and_spm_roundtrip_and_determinism(self) -> None:
+        rng1 = random.Random(42)
+        rng2 = random.Random(42)
+        modes: set[str] = set()
+        for _ in range(100):
+            out1, mode1 = extract.apply_fim(self.SAMPLE_CODE, rng1, fim_rate=1.0, spm_ratio=0.5)
+            out2, mode2 = extract.apply_fim(self.SAMPLE_CODE, rng2, fim_rate=1.0, spm_ratio=0.5)
+            self.assertEqual(out1, out2)
+            self.assertEqual(mode1, mode2)
+            self.assertIn(mode1, ("psm", "spm"))
+            assert mode1 is not None
+            modes.add(mode1)
+            reconstructed, _ = extract.invert_fim(out1)
+            self.assertEqual(reconstructed, self.SAMPLE_CODE)
+            self.assertTrue(out1.startswith(extract.FIM_PREFIX))
+            self.assertIn(extract.FIM_SUFFIX, out1)
+            self.assertIn(extract.FIM_MIDDLE, out1)
+        self.assertEqual(modes, {"psm", "spm"})
+
+    def test_repo_level_fim_preserves_headers_and_roundtrips(self) -> None:
+        repo_doc = (
+            f"{extract.REPO_NAME}nsl/demo\n"
+            f"{extract.FILE_SEP}src/a.nsl\n"
+            "fn alpha(x: int) -> int:\n    return x + 1\n"
+            f"{extract.FILE_SEP}src/b.nsl\n"
+            "fn beta(y: int) -> int:\n    return alpha(y) * 2\n"
+        )
+        rng = random.Random(1337)
+        for _ in range(80):
+            fim_doc, mode = extract.apply_fim(repo_doc, rng, fim_rate=1.0, spm_ratio=0.5)
+            self.assertIn(mode, ("psm", "spm"))
+            # Headers must never be sliced across FIM markers.
+            self.assertEqual(fim_doc.count(extract.REPO_NAME), 1)
+            self.assertEqual(fim_doc.count(extract.FILE_SEP), 2)
+            reconstructed, _ = extract.invert_fim(fim_doc)
+            self.assertEqual(reconstructed, repo_doc)
+
+    def test_fim_rate_zero_and_short_docs_unchanged(self) -> None:
+        rng = random.Random(0)
+        out, mode = extract.apply_fim(self.SAMPLE_CODE, rng, fim_rate=0.0)
+        self.assertEqual(out, self.SAMPLE_CODE)
+        self.assertIsNone(mode)
+        short = "x = 1\n"
+        out_s, mode_s = extract.apply_fim(short, rng, fim_rate=1.0)
+        self.assertEqual(out_s, short)
+        self.assertIsNone(mode_s)
+
+
+class DecontaminationPolicyAndShardWriter(unittest.TestCase):
+    def test_default_drop_contaminated_enabled_for_stack_and_distill(self) -> None:
+        self.assertTrue(extract.default_drop_contaminated("stack", "train"))
+        self.assertTrue(extract.default_drop_contaminated("stack", "val"))
+        self.assertTrue(extract.default_drop_contaminated("distill", "train"))
+        self.assertTrue(extract.default_drop_contaminated("distill", "val"))
+        self.assertFalse(extract.default_drop_contaminated("fineweb", "train"))
+        self.assertEqual(extract.default_fim_rate("stack", "train"), 0.5)
+        self.assertEqual(extract.default_fim_rate("stack", "val"), 0.0)
+        self.assertEqual(extract.default_fim_rate("fineweb", "train"), 0.0)
+        self.assertEqual(extract.default_fim_rate("distill", "train"), 0.0)
+
+    def test_shard_writer_drops_contaminated_before_fim(self) -> None:
+        bench_lines = {decontaminate.normalize(LONG_A)}
+        clean_doc = "fn clean(x: int) -> int:\n    return x * 2 + 1\n"
+        dirty_doc = "def leaked(numbers):\n" + LONG_A + "\n    return result\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            w = extract.ShardWriter(
+                Path(tmp),
+                "stack",
+                target_bytes=1_000_000,
+                contamination_lines=bench_lines,
+                fim_rate=1.0,
+                fim_spm_ratio=0.5,
+                fim_seed=99,
+            )
+            w.add(dirty_doc)
+            w.add(clean_doc)
+            w.finish()
+            self.assertEqual(w.contaminated_dropped, 1)
+            self.assertEqual(w.total_docs, 1)
+            self.assertEqual(w.fim_psm_docs + w.fim_spm_docs, 1)
+            written = (Path(tmp) / "stack-00000.txt").read_text(encoding="utf-8")
+            reconstructed, _ = extract.invert_fim(written)
+            self.assertEqual(reconstructed, clean_doc)
+
+
+class SftAssistantLabelMasking(unittest.TestCase):
+    def test_masks_system_user_tool_and_supervises_assistant_only(self) -> None:
+        # Synthetic vocabulary mapping covering ChatML turns + think + tool_call/result.
+        im_start = 32754
+        im_end = 32755
+        tool_call = 32756
+        tool_result = 32757
+        think_s = 32764
+        think_e = 32765
+        eos = 32752
+        id_to_text = {
+            1: "system",
+            2: "user",
+            3: "assistant",
+            4: "tool",
+            5: "\n",
+            10: "be helpful",
+            11: "solve x",
+            12: "thinking",
+            13: "call_fn",
+            14: "42",
+            15: "answer is 42",
+            im_start: pretokenize.IM_START_SURFACE,
+            im_end: pretokenize.IM_END_SURFACE,
+            tool_call: "<|tool_call|>",
+            tool_result: pretokenize.TOOL_RESULT_SURFACE,
+            think_s: "<|think|>",
+            think_e: "</think>",
+            eos: pretokenize.EOS_SURFACE,
+        }
+
+        # Multi-turn trace: system -> user -> assistant(think+tool_call) -> tool(result) -> assistant(final) -> eos
+        seq = [
+            im_start, 1, 5, 10, im_end, 5,                                     # system (masked)
+            im_start, 2, 5, 11, im_end, 5,                                     # user (masked)
+            im_start, 3, 5, think_s, 12, think_e, tool_call, 13, im_end, 5,    # assistant #1 (supervised content + im_end)
+            im_start, 4, 5, tool_result, 14, im_end, 5,                        # tool (masked)
+            im_start, 3, 5, 15, im_end, 5,                                     # assistant #2 (supervised content + im_end)
+            eos,                                                                # doc sep (masked)
+        ]
+        expected = [
+            -100, -100, -100, -100, -100, -100,
+            -100, -100, -100, -100, -100, -100,
+            -100, -100, -100, think_s, 12, think_e, tool_call, 13, im_end, -100,
+            -100, -100, -100, -100, -100, -100, -100,
+            -100, -100, -100, 15, im_end, -100,
+            -100,
+        ]
+        toks = np.asarray(seq, dtype="<u2")
+        got = pretokenize.build_sft_labels(
+            toks,
+            id_to_text,
+            im_start_id=im_start,
+            im_end_id=im_end,
+            tool_result_id=tool_result,
+        )
+        self.assertEqual(got.dtype, np.dtype("<i4"))
+        self.assertEqual(got.tolist(), expected)
+
+        ok, _ = verify.verify_sft_labels(toks, got)
+        self.assertTrue(ok)
+
+        # Inline tool_result inside an assistant turn must also mask remaining tokens.
+        inline_seq = [im_start, 3, 5, 15, tool_result, 14, im_end]
+        inline_got = pretokenize.build_sft_labels(
+            np.asarray(inline_seq, dtype="<u2"),
+            id_to_text,
+            im_start_id=im_start,
+            im_end_id=im_end,
+            tool_result_id=tool_result,
+        )
+        self.assertEqual(inline_got.tolist(), [-100, -100, -100, 15, -100, -100, -100])
+
+        # Negative verify_sft_labels checks.
+        bad_len, _ = verify.verify_sft_labels(toks, got[:-1])
+        self.assertFalse(bad_len)
+        bad_all_masked, _ = verify.verify_sft_labels(toks, np.full_like(got, -100))
+        self.assertFalse(bad_all_masked)
+        bad_mismatch = got.copy()
+        bad_mismatch[16] = 999
+        ok_mis, _ = verify.verify_sft_labels(toks, bad_mismatch)
+        self.assertFalse(ok_mis)
+
+
+class TokenizerV3AndManifest(unittest.TestCase):
+    def test_pretokenize_default_tokenizer_points_to_committed_v3(self) -> None:
+        self.assertEqual(
+            pretokenize.DEFAULT_TOKENIZER,
+            pretokenize.REPO / "models/tokenizers/nsl_code_v3_v32768.json",
+        )
+
+    def test_hygiene_checker_rejects_defects(self) -> None:
+        specials = extract.load_special_surfaces(3)[:2]
+        eos_surf, pad_surf = specials[0], specials[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "bad.json"
+            # 1. Compound special merge + multi-digit + oversized token
+            bad_tok = {
+                "added_tokens": [
+                    {"id": 4, "content": eos_surf, "special": True},
+                    {"id": 5, "content": pad_surf, "special": True},
+                ],
+                "model": {
+                    "vocab": {
+                        "a": 0,
+                        "123": 1,
+                        "a" * 20: 2,
+                        f"{eos_surf}a": 3,
+                    },
+                    "merges": [],
+                },
+            }
+            p.write_text(json.dumps(bad_tok), encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                train_tokenizer.verify_tokenizer_hygiene(
+                    p, specials, vocab_size=6, max_token_bytes=16, single_digit=True
+                )
+            msg = str(ctx.exception)
+            self.assertIn("compound special", msg)
+            self.assertIn("max_token_bytes=16", msg)
+            self.assertIn("multi-digit", msg)
+
+    def test_committed_v3_tokenizer_and_manifests_pass_all_checks(self) -> None:
+        v3_tok = train_tokenizer.REPO / "models/tokenizers/nsl_code_v3_v32768.json"
+        if not v3_tok.exists():
+            self.skipTest("v3 tokenizer not yet generated")
+        sp = json.loads(train_tokenizer.SPECIAL_TOKENS_V3.read_text(encoding="utf-8"))
+        stats = train_tokenizer.verify_tokenizer_hygiene(
+            v3_tok,
+            sp["surfaces"],
+            vocab_size=32768,
+            max_token_bytes=16,
+            single_digit=True,
+        )
+        self.assertEqual(stats["vocab_size"], 32768)
+        self.assertEqual(stats["learned_vocab_size"], 32752)
+        self.assertEqual(stats["special_token_count"], 16)
+        self.assertEqual(stats["special_id_range"], [32752, 32767])
+        self.assertLessEqual(stats["max_non_special_token_bytes"], 16)
+        self.assertEqual(stats["compound_special_merges"], 0)
+        self.assertEqual(stats["multi_digit_tokens"], 0)
+
+        self.assertEqual(manifest.check(hash_bins=False, version=3), 0)
+        self.assertEqual(manifest.check(hash_bins=False, version=2), 0)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,162 @@
+{
+  "_comment": "Committed identity and schema of the v3 pretraining & SFT corpus (Tokenizer v3: 32,768 vocab, 16 contiguous tail-reserved specials 32752..32767, code pretokenizer, max_token_bytes=16, document-level PSM/SPM FIM, default train+val decontamination, assistant-only SFT loss masking). Regenerate after full local corpus build with `python3 tools/hfcorpus/manifest.py build --version 3`; verify with `python3 tools/hfcorpus/manifest.py check --version 3`.",
+  "version": 3,
+  "format": "little-endian u16 token ids, no header (load_mmap(path, 3)); optional parallel SFT labels as little-endian i32 (-100 masked)",
+  "tokenizer_of_record": "models/tokenizers/nsl_code_v3_v32768.json",
+  "special_tokens_file": "models/tokenizers/special_tokens_v3.json",
+  "tokenizers_sha256": {
+    "models/tokenizers/nsl_code_v3_v32768.json": "a516fb792454b6bdadcc28d7bea2155d270deb48ca8a2982060594fed1c3df3a",
+    "models/tokenizers/special_tokens_v3.json": "cec896837c53eb5250d25793bd264480ccf02bb34e8c377acd5fca1977f24fdc"
+  },
+  "tokenizer_hygiene": {
+    "pretokenizer": "code",
+    "vocab_size": 32768,
+    "learned_vocab_size": 32752,
+    "special_token_count": 16,
+    "special_id_range": [
+      32752,
+      32767
+    ],
+    "max_token_bytes_cap": 16,
+    "max_non_special_token_bytes": 16,
+    "compound_special_merges": 0,
+    "multi_digit_tokens": 0,
+    "merges": 32496
+  },
+  "reserved": {
+    "surfaces": [
+      "<|endoftext|>",
+      "<|pad|>",
+      "<|im_start|>",
+      "<|im_end|>",
+      "<|tool_call|>",
+      "<|tool_result|>",
+      "<|file_sep|>",
+      "<|repo_name|>",
+      "<|fim_prefix|>",
+      "<|fim_middle|>",
+      "<|fim_suffix|>",
+      "<|fim_pad|>",
+      "<|think|>",
+      "</think>",
+      "<|code_start|>",
+      "<|code_end|>"
+    ],
+    "ids": {
+      "<|endoftext|>": 32752,
+      "<|pad|>": 32753,
+      "<|im_start|>": 32754,
+      "<|im_end|>": 32755,
+      "<|tool_call|>": 32756,
+      "<|tool_result|>": 32757,
+      "<|file_sep|>": 32758,
+      "<|repo_name|>": 32759,
+      "<|fim_prefix|>": 32760,
+      "<|fim_middle|>": 32761,
+      "<|fim_suffix|>": 32762,
+      "<|fim_pad|>": 32763,
+      "<|think|>": 32764,
+      "</think>": 32765,
+      "<|code_start|>": 32766,
+      "<|code_end|>": 32767
+    }
+  },
+  "fim": {
+    "enabled_sources": [
+      "stack",
+      "code"
+    ],
+    "default_fim_rate": 0.5,
+    "default_fim_spm_ratio": 0.5,
+    "default_seed": 1337,
+    "formats": {
+      "psm": "<|fim_prefix|>P<|fim_suffix|>S<|fim_middle|>M",
+      "spm": "<|fim_prefix|><|fim_suffix|>S<|fim_middle|>PM"
+    }
+  },
+  "mixture_presets": {
+    "placement_default": "token",
+    "base": {
+      "stack_fim": 0.6,
+      "fineweb": 0.35,
+      "nsl_and_math": 0.05
+    },
+    "anneal": {
+      "stack_fim": 0.5,
+      "sft": 0.3,
+      "nsl_and_math": 0.2
+    }
+  },
+  "sft_loss_masking": {
+    "enabled": true,
+    "dtype": "i32",
+    "ignore_index": -100,
+    "masked_roles": [
+      "system",
+      "user",
+      "tool"
+    ],
+    "supervised_roles": [
+      "assistant"
+    ],
+    "supervise_im_end": true
+  },
+  "sources": {
+    "stack": {
+      "repo": "HuggingFaceCode/stack-v3-train",
+      "sample": "20 of 8,192 shards, strided (indices k*409 for k in 0..20)",
+      "dedup": "no additional dedup; the 20 shards are disjoint partitions of one Spark job, sampled with a stride so the subset is not correlated with partition order"
+    },
+    "stack-val": {
+      "repo": "HuggingFaceCode/stack-v3-train",
+      "sample": "1 shard off the training stride (index 204), held out whole for validation",
+      "dedup": "repository-disjoint from stack train by shard partitioning AND verified: verify.py intersects the repo_id columns of both directories and requires an empty overlap"
+    },
+    "humaneval": {
+      "repo": "openai/openai_humaneval",
+      "sample": "the full test split (164 problems)",
+      "dedup": "decontamination reference only — never enters any corpus bin; train and validation sets are scanned against it (see the decontamination record)"
+    },
+    "mbpp": {
+      "repo": "google-research-datasets/mbpp",
+      "sample": "full + sanitized configs, all splits",
+      "dedup": "decontamination reference only — never enters any corpus bin; train and validation sets are scanned against it (see the decontamination record)"
+    },
+    "fineweb": {
+      "repo": "HuggingFaceFW/fineweb",
+      "sample": "config sample-10BT, all 15 parquet files",
+      "dedup": "upstream MinHash-deduplicated by the FineWeb pipeline; train/val split cut at parquet-file granularity so the held-out file shares no crawl segment with train"
+    },
+    "distill": {
+      "repo": "r0b0tlab/qwen3.8-max-glm5.2-kimi-k3-distillation",
+      "sample": "config canonical, the train-*-of-00006 series ONLY",
+      "dedup": "REQUIRED: the repo ships two overlapping shard series in one directory (train-*-of-00005 AND -of-00006); the default glob concatenates both and duplicates 41,682 traces. Only -of-00006 is read (52,205 + 2,872 + 2,860 = 57,937 rows, matching the dataset card)"
+    },
+    "nsl": {
+      "repo": "local: tracked repository code+docs (.rs, .nsl, .py, .md) / data/tokcorpus/combined_train.txt",
+      "sample": "curated NSL compiler, runtime, stdlib, models, and docs",
+      "dedup": "none (curated local corpus)"
+    }
+  },
+  "bins": {},
+  "decontamination": {
+    "method": "exact normalized-line matching (lowercase, whitespace-collapsed); benchmark lines >= 30 chars, import/from lines excluded (boilerplate, not benchmark identity — 'from collections import counter' flagged an innocent repo on first contact); a document is contaminated at >= 2 distinct matched lines or one matched line >= 60 chars; catches verbatim inclusion only, not paraphrase, and not a benchmark problem whose lines are all under the length floor (counted in the report's coverage section)",
+    "drop_contaminated_default_for": [
+      "stack",
+      "distill"
+    ],
+    "required_clean_splits": [
+      "stack-train",
+      "sft-train",
+      "val-stack",
+      "val-web",
+      "val-sft"
+    ],
+    "benchmarks": {
+      "humaneval": 1981,
+      "mbpp": 5288
+    },
+    "status": "schema-committed; run tools/hfcorpus/decontaminate.py and manifest.py build --version 3 after full v3 extraction",
+    "sets": {}
+  }
+}

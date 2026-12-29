@@ -514,25 +514,22 @@ fn sampling_params(section: Option<&SamplingSection>) -> Result<SamplingParams, 
     })
 }
 
-/// What the `kv_quant` key asks for. The KV pool is FP16 in every layer:
-/// that is the only precision the decode block writes and reads.
+/// Resolve `kv_quant`: returns `(kv_dtype_bytes, advisory)`.
 ///
-/// * absent, `"uniform_fp16"` / `"fp16"`, `"off"`: FP16, which is what
-///   the build does. `Ok(false)`.
-/// * `"auto"`: FP16 as well, plus the advisory per-layer ranking in the
-///   build report, labelled as not applied. `Ok(true)`.
-/// * `"uniform_int8"` / `"int8"`: refused. No kernel stores INT8 keys or
-///   values, so an INT8 pool could only be read, never filled.
-fn kv_quant_advisory(choice: Option<&str>) -> Result<bool, CodegenError> {
+/// - `"fp8_e4m3"` / `"fp8"` / `"int8"` / `"uniform_int8"`: 1 byte/element payload
+///   (post-RoPE per-`(token, kv_head)` quantized KV cache; 2x savings vs FP16).
+/// - `"auto"`: FP16 pool plus advisory per-layer sensitivity ranking (`advisory = true`).
+/// - absent, `"uniform_fp16"`, `"fp16"`, `"off"`: FP16 (`2` bytes/element, `advisory = false`).
+fn resolve_kv_quant(choice: Option<&str>) -> Result<(u32, bool), CodegenError> {
     match choice {
-        Some("uniform_int8") | Some("int8") => Err(CodegenError::new(
-            "CFIE kv_quant: INT8 KV is not supported — no kernel quantizes keys or values \
-             into the cache, so an INT8 pool could never be filled. Use \
-             `kv_quant: \"uniform_fp16\"` (or drop the key)."
-                .to_string(),
-        )),
-        Some("auto") => Ok(true),
-        _ => Ok(false),
+        Some("fp8_e4m3") | Some("fp8") | Some("int8") | Some("uniform_int8") => Ok((1, false)),
+        Some("auto") => Ok((2, true)),
+        None | Some("uniform_fp16") | Some("fp16") | Some("off") | Some("disable")
+        | Some("disabled") => Ok((2, false)),
+        Some(other) => Err(CodegenError::new(format!(
+            "CFIE kv_quant: unsupported value '{other}' (expected \"auto\", \"uniform_fp16\", \
+             \"fp8_e4m3\", \"int8\", \"uniform_int8\", or \"off\")"
+        ))),
     }
 }
 
@@ -662,11 +659,13 @@ pub fn prepare<'a>(
     let max_seq = cfg.max_seq.unwrap_or(4096).max(1) as u32;
     let max_batch = cfg.max_batch.unwrap_or(32).max(1) as u32;
 
+    let (kv_dtype_bytes, kv_quant_advisory) = resolve_kv_quant(cfg.kv_quant.as_deref())?;
+
     let kv_shape = KvShape {
         n_layers: shape.n_layers,
         n_kv_heads: shape.n_kv_heads,
         head_dim: shape.head_dim,
-        dtype_bytes: shape.dtype_bytes,
+        dtype_bytes: kv_dtype_bytes,
     };
     let kv_budget = KvBudget {
         hbm_bytes: (gpu.vram_gb * 1024.0 * 1024.0 * 1024.0) as u64,
@@ -711,7 +710,7 @@ pub fn prepare<'a>(
         gpu_budget,
         max_active_requests: max_batch,
         kv_quant: KvQuantConfig::new(shape.n_layers, shape.n_kv_heads, shape.head_dim),
-        kv_quant_advisory: kv_quant_advisory(cfg.kv_quant.as_deref())?,
+        kv_quant_advisory,
         weights,
         speculative,
     };
@@ -813,25 +812,32 @@ mod tests {
     }
 
     #[test]
-    fn int8_kv_is_refused_and_auto_is_advisory() {
+    fn kv_quant_modes_size_pool_and_auto_is_advisory() {
         let mut cfg = cfg_with(Some("static"));
-        for spelling in ["uniform_int8", "int8"] {
-            cfg.kv_quant = Some(spelling.to_string());
-            let msg = refusal(&cfg);
-            assert!(msg.contains("INT8 KV is not supported"), "{msg}");
-        }
         let gpu = find_gpu("H100").unwrap();
-        for (choice, advisory) in [
-            (None, false),
-            (Some("uniform_fp16"), false),
-            (Some("fp16"), false),
-            (Some("off"), false),
-            (Some("auto"), true),
+        for (choice, want_bytes_per_elem, advisory) in [
+            (None, 2, false),
+            (Some("uniform_fp16"), 2, false),
+            (Some("fp16"), 2, false),
+            (Some("off"), 2, false),
+            (Some("auto"), 2, true),
+            (Some("fp8_e4m3"), 1, false),
+            (Some("fp8"), 1, false),
+            (Some("int8"), 1, false),
+            (Some("uniform_int8"), 1, false),
         ] {
             cfg.kv_quant = choice.map(str::to_string);
             let prepared = prepare(&cfg, CfieMode::Full, gpu, None).unwrap();
+            assert_eq!(prepared.input.kv_shape.dtype_bytes, want_bytes_per_elem, "{choice:?}");
             assert_eq!(prepared.input.kv_quant_advisory, advisory, "{choice:?}");
+            if want_bytes_per_elem == 1 {
+                // Exact 2x KV pool compression vs FP16 (8 KiB/token vs 16 KiB/token).
+                assert_eq!(prepared.input.kv_shape.bytes_per_token(), 8_192);
+            }
         }
+        cfg.kv_quant = Some("bogus".to_string());
+        let msg = refusal(&cfg);
+        assert!(msg.contains("unsupported value 'bogus'"), "{msg}");
     }
 
     fn section(temperature: Option<f64>, top_k: Option<i64>, top_p: Option<f64>) -> SamplingSection {

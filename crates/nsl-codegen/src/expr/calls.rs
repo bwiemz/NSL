@@ -4106,6 +4106,7 @@ impl Compiler<'_> {
             this.compile_call_by_name(builder, "nsl_list_push", &[result, slot])?;
             Ok(())
         })?;
+        self.release_made_list(builder, state, &it)?;
         if temporary {
             self.release_closure(builder, function.value)?;
         }

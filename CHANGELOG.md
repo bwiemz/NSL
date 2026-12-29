@@ -2299,6 +2299,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - They computed `floor(a / b)` and `a - floor(a / b) * b`, which is wrong when the quotient rounds: `1.0 // 0.1` was 10 (Python: 9.0), `1.0 % 0.1` was 0 (0.09999999999999995), `1e17 % 3.0` was 0 (1.0) and `5.0 % inf` was NaN (5.0). Float division by zero gives the same values as before.
   - `1 // 0`, `1 % 0` and `1 / 0` on ints print ``nsl: integer `//` by zero`` and abort, instead of dying with "Illegal instruction".
   - `INT_MIN // -1` wraps to `INT_MIN` and `INT_MIN % -1` is 0, as in NumPy and PyTorch. It was a floating point exception.
+<!-- A list walked and bound again inside the same loop (2026-12-28). -->
+- **A `let` inside a loop over a name no longer frees the list the loop is walking.**
+  - A `let` in a loop body is not scoped at run time, so the next time round `for x in xs` walks the list the body bound last, and binding `xs` again freed it mid-walk: the program aborted with `list index out of bounds` or a misaligned pointer. Such a name is now left alone. A name bound again after its loops is freed as before.
+
+<!-- A list bound to a second name is still freed (2026-12-28). -->
+- **`b = a` of a list of numbers, bools or strings no longer keeps the list until the program exits.**
+  - Binding a list to a second name counted as a use that might keep it, so `prev = cur` in a loop, or `let zs = ys`, freed neither name's lists. The second name now takes a share of the list, and the list is freed when the last name holding it lets go.
+  - Where the second name is itself kept, say stored in a struct, nothing changes. Nor does anything for a list of tensors or of other values.
+  - Loops carrying a list over to the next iteration peaked at 61 MB (300,000 iterations) and 200 MB (a million); both now peak at 13 MB.
+
+<!-- A loop frees the list it made for itself (2026-12-28). -->
+- **A loop over a string, a dict or a list written in place no longer keeps that list until the program exits.**
+  - `for ch in s` lists the characters and `for k in d` the keys, and `for v in [a, b]`, a comprehension, a slice, `split`, `sorted`, `reversed`, `zip`, `enumerate`, `map` and `filter` build a list to walk. None of these were freed. The list is now freed when the loop ends, also for a comprehension and for `min`, `max`, `sum`, `mean`, `map` and `filter`, and when a `return` leaves the loop. A program's own function with the name of one of those builtins keeps its list.
+  - `for ch in s` no longer counts as a use that might keep `s`, so a string built up and then walked is still freed.
+  - A loop running 300,000 times over such lists peaked at 414 MB and now peaks at 13 MB. What the list held is not freed by this: 100,000 walks of a 57-character string went from 235 MB to 179 MB, a million walks of `line.split(" ")` from 566 MB to 383 MB, and a million loops over the keys of a fresh dict from 444 MB to 307 MB.
+
+<!-- A function that returns a name frees what else it owns (2026-12-28). -->
+- **A function that returns its accumulator no longer keeps what it built along the way.**
+  - `return s` counted as a use that might keep the string, so none of the values `s` had held were freed. A function that built a 2000-character string and returned it, called 20 times, peaked at 41 MB; it now peaks at 13 MB.
+  - The same holds for a returned list or dict: the return hands over what the name holds now and frees what every other name owns.
+
+<!-- `s += x` on a str frees the string it replaces (2026-12-28). -->
+- **Building a string with `s += x` no longer keeps every intermediate.**
+  - Each `+=` made a new string and left the one before allocated until the program exited. A function or script that appended 40000 characters one at a time peaked at 813 MB; it now peaks at 13 MB, as `s = s + x` already did.
+  - The string is still left alone where something else may hold it: `let t = s`, `f"{s}"`, `str(s)`, a list or dict it was put in, a closure, a parameter.
 
 <!-- A model passed to an untyped parameter (2026-12-28). -->
 - **`nsl.inference.generate` builds and runs, as does a top-level `fn` of your own that uses an untyped parameter as a model.** It failed with "cannot dispatch '.forward()' on a generic (untyped) value here". A call that passes a model to such a parameter now gets a copy of the function compiled for that model's class (`fn generate(lm, ...)`, one per class). Greedy `generate` gives the tokens of the hand-written `argmax` loop.

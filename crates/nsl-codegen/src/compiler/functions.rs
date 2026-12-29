@@ -1074,7 +1074,7 @@ impl Compiler<'_> {
                         // Add implicit return if body doesn't end with one
                         let current = state.current_block.unwrap_or(entry);
                         if !crate::types::is_block_filled(&builder, current) {
-                            self.free_owned(&mut builder, &state)?;
+                            self.free_owned(&mut builder, &state, None)?;
                             if is_no_grad {
                                 self.compile_call_by_name(&mut builder, "nsl_tape_resume", &[])?;
                             }
@@ -1238,7 +1238,7 @@ impl Compiler<'_> {
                         // Add implicit return if body doesn't end with one.
                         let current = state.current_block.unwrap_or(entry);
                         if !crate::types::is_block_filled(&builder, current) {
-                            self.free_owned(&mut builder, &state)?;
+                            self.free_owned(&mut builder, &state, None)?;
                             if is_no_grad {
                                 self.compile_call_by_name(&mut builder, "nsl_tape_resume", &[])?;
                             }

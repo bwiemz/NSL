@@ -1095,6 +1095,7 @@ fn tc_sdpa_forward(
     d: i64,
     scale_bits: i64,
     causal: bool,
+    seg_ids_dev: u64,
 ) -> Option<i64> {
     use crate::cuda::inner;
     inner::ensure_context();
@@ -1118,6 +1119,7 @@ fn tc_sdpa_forward(
         v: v_t.data as u64,
         o: out_data as u64,
         lse: lse_data as u64,
+        seg_ids: seg_ids_dev,
         batch: b as usize,
         heads: h as usize,
         kv_heads: kv_h as usize,
@@ -1169,6 +1171,7 @@ fn tc_sdpa_backward(
     v_ptr: i64,
     out_ptr: i64,
     logsumexp_ptr: i64,
+    segment_ids_ptr: i64,
     scale: f32,
     b: usize,
     h: usize,
@@ -1216,11 +1219,17 @@ fn tc_sdpa_backward(
     if logsumexp_ptr != 0 && saved_lse.is_none() {
         return None;
     }
-    // The log-sum-exp recompute kernel reads f32 Q and K: a bf16 backward
-    // needs the forward's saved log-sum-exp (the side channel always has it).
-    if io == nsl_kir::kernels::storage::Storage::Bf16 && saved_lse.is_none() {
+    // The log-sum-exp recompute kernel is unpacked f32-only: bf16 or packed
+    // backward needs the forward's saved log-sum-exp (the side channel always
+    // carries it).
+    if (io == nsl_kir::kernels::storage::Storage::Bf16 || segment_ids_ptr != 0) && saved_lse.is_none() {
         return None;
     }
+    let seg_host = if segment_ids_ptr != 0 {
+        Some(segment_ids_host_u16(segment_ids_ptr, b, s)?)
+    } else {
+        None
+    };
     inner::ensure_context();
     let _surface = crate::cuda::caching_allocator::SurfaceGuard::new(
         crate::cuda::caching_allocator::SurfaceTag::AttnWorkspace,
@@ -1245,6 +1254,20 @@ fn tc_sdpa_backward(
     let n_kv = b * kv_h * s * d;
     let n_rows = b * h * s;
     let mut scratch: Vec<*mut c_void> = Vec::new();
+    let seg_dev: u64 = match seg_host {
+        Some(ref host) => {
+            let dev = stage_segment_ids_device(host);
+            if dev.is_null() {
+                for t in temps {
+                    crate::tensor::nsl_tensor_free(t);
+                }
+                return None;
+            }
+            scratch.push(dev);
+            dev as u64
+        }
+        None => 0,
+    };
     let lse_dev: u64 = match saved_lse {
         Some(p) => p as u64,
         None => {
@@ -1316,6 +1339,7 @@ fn tc_sdpa_backward(
         dv: dv as u64,
         dvec: dvec as u64,
         gmax: gmax as u64,
+        seg_ids: seg_dev,
         batch: b,
         heads: h,
         kv_heads: kv_h,
@@ -1457,6 +1481,7 @@ fn tc_sdpa_backward_gqa(
     v_ptr: i64,
     out_ptr: i64,
     logsumexp_ptr: i64,
+    segment_ids_ptr: i64,
     scale: f32,
     b: usize,
     h: usize,
@@ -1473,6 +1498,7 @@ fn tc_sdpa_backward_gqa(
             v_ptr,
             out_ptr,
             logsumexp_ptr,
+            segment_ids_ptr,
             scale,
             b,
             h,
@@ -1492,6 +1518,7 @@ fn tc_sdpa_backward_gqa(
         ve,
         out_ptr,
         logsumexp_ptr,
+        segment_ids_ptr,
         scale,
         b,
         h,
@@ -1692,10 +1719,11 @@ pub extern "C" fn nsl_sdpa_fused_forward(
         if b <= 0 || h <= 0 || s <= 0 || d <= 0 {
             decline!("non-positive dims");
         }
-        // The tensor-core kernels (`attention_tc`): unpacked batches, the
-        // whole batch in one launch, f32 output, any sequence length, and
-        // K/V with fewer heads than Q (grouped-query) read in place.
-        if segment_ids_ptr == 0 && tc_attention_enabled() {
+        // The tensor-core kernels (`attention_tc`): unpacked and packed
+        // batches, the whole batch in one launch, f32 or bf16 output, any
+        // sequence length, and K/V with fewer heads than Q (grouped-query)
+        // read in place.
+        if tc_attention_enabled() {
             let kv_h = unsafe { *k_t.shape.add(1) };
             let kv_matches = |t: &NslTensor| unsafe {
                 *t.shape.add(0) == b && *t.shape.add(1) == kv_h && *t.shape.add(2) == s && *t.shape.add(3) == d
@@ -1706,6 +1734,24 @@ pub extern "C" fn nsl_sdpa_fused_forward(
                 && crate::attention_tc::supports(b as usize, d as usize, h as usize, kv_h as usize, s as usize)
                 && crate::attention_tc::device_supported()
             {
+                let seg_host_opt = if segment_ids_ptr != 0 {
+                    match segment_ids_host_u16(segment_ids_ptr, b as usize, s as usize) {
+                        Some(host) => Some(host),
+                        None => return 0,
+                    }
+                } else {
+                    None
+                };
+                let seg_dev_ptr = if let Some(ref host) = seg_host_opt {
+                    inner::ensure_context();
+                    let dev = stage_segment_ids_device(host);
+                    if dev.is_null() {
+                        return 0;
+                    }
+                    dev
+                } else {
+                    std::ptr::null_mut()
+                };
                 // `NSL_SDPA_GQA_EXPAND=1`: the kernels read K/V expanded to
                 // every query head (the pre-native-GQA computation; the
                 // output is the same bits either way).
@@ -1726,8 +1772,11 @@ pub extern "C" fn nsl_sdpa_fused_forward(
                 let layout = crate::attn_layout::tc_layout(q_t, b, h, launch_kv_h, s, d);
                 let ops = [q_ptr, ke, ve].map(|t| crate::attn_layout::to_layout(t, layout));
                 let list = tc_sdpa_forward(
-                    ops, layout, b, h, launch_kv_h, s, d, scale_bits, causal != 0,
+                    ops, layout, b, h, launch_kv_h, s, d, scale_bits, causal != 0, seg_dev_ptr as u64,
                 );
+                if !seg_dev_ptr.is_null() {
+                    inner::free_managed(seg_dev_ptr);
+                }
                 for t in ops {
                     crate::tensor::nsl_tensor_free(t);
                 }
@@ -5940,18 +5989,17 @@ pub extern "C" fn nsl_flash_attention_backward(
             }
         }
 
-        // The tensor-core kernels (`attention_tc`): unpacked attention at
-        // head_dim 64 / 128, any sequence length, grouped K/V in place. They
-        // need no compiler-provided PTX, so tape-AD programs (which pass
-        // none) reach them too.
+        // The tensor-core kernels (`attention_tc`): unpacked and packed
+        // attention at head_dim 64 / 128, any sequence length, grouped K/V in
+        // place. They need no compiler-provided PTX, so tape-AD programs
+        // (which pass none) reach them too.
         if dout_t.device > 0
-            && segment_ids_ptr == 0
             && (!force_cpu_bwd || det_tc_ok)
             && tc_attention_enabled()
             && crate::attention_tc::supports(b, d, h, kv_h, s)
             && crate::attention_tc::device_supported()
             && let Some(list) = tc_sdpa_backward_gqa(
-                dout_ptr, q_ptr, k_ptr, v_ptr, out_ptr, logsumexp_ptr, scale, b, h, kv_h, s, d, is_causal,
+                dout_ptr, q_ptr, k_ptr, v_ptr, out_ptr, logsumexp_ptr, segment_ids_ptr, scale, b, h, kv_h, s, d, is_causal,
             )
         {
             if deterministic_mode && !opted_out {

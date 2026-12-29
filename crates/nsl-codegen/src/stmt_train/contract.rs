@@ -618,19 +618,18 @@ impl Compiler<'_> {
                      conflicting setting)"
                 )))
             };
-            if !fase_deferred {
+            if !fase_deferred && optimizer_name != "lion" {
                 return refuse(&format!(
-                    "needs the FASE-Deferred plan, where the fused AdamW step owns the \
-                     update (grad_accumulation >= 2 with Adam/AdamW); this block's plan is \
-                     {:?} — {}",
+                    "needs the FASE-Deferred plan (grad_accumulation >= 2 with Adam/AdamW) or \
+                     Lion's fused multi-tensor step; this block's plan is {:?} — {}",
                     fase_plan.mode, fase_plan.rationale
                 ));
             }
             if self.compile_options.diagnostics.training_reference {
-                return refuse("needs the fused AdamW step, which --training-reference disables");
+                return refuse("needs the fused multi-tensor step, which --training-reference disables");
             }
             if std::env::var("NSL_FASE_FUSED_STEP").ok().as_deref() == Some("0") {
-                return refuse("needs the fused AdamW step, which NSL_FASE_FUSED_STEP=0 disables");
+                return refuse("needs the fused multi-tensor step, which NSL_FASE_FUSED_STEP=0 disables");
             }
             if self.compile_options.train.optim_state_offload {
                 return refuse("does not compose with --optim-state-offload yet (the offload staging is f32)");
@@ -691,5 +690,73 @@ impl Compiler<'_> {
             fase_deferred,
             first_moment_bf16,
         })
+    }
+}
+
+/// Eligibility predicate for Lion's fused multi-tensor KIR step
+/// (`nsl_fase_fused_lion_multi_f32{,_mbf16}{,_keepmp}`).
+///
+/// Lion always takes `FaseMode::FullBuffer` (because `sign(β₁·m + (1-β₁)·g)`
+/// requires the full window gradient), so its multi-tensor eligibility checks
+/// the optimizer name plus the absence of incompatible envelopes rather than
+/// `fase_deferred`.
+pub(crate) fn lion_multi_tensor_eligible(
+    optimizer_name: &str,
+    training_reference: bool,
+    fused_step_enabled: bool,
+    multi_step_enabled: bool,
+    optim_state_offload: bool,
+    layerwise_accum: bool,
+    zero_enabled: bool,
+    has_mode_table: bool,
+    has_cpdt_precision: bool,
+) -> bool {
+    optimizer_name == "lion"
+        && !training_reference
+        && fused_step_enabled
+        && multi_step_enabled
+        && !optim_state_offload
+        && !layerwise_accum
+        && !zero_enabled
+        && !has_mode_table
+        && !has_cpdt_precision
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lion_multi_tensor_eligibility_respects_all_envelopes() {
+        assert!(lion_multi_tensor_eligible(
+            "lion", false, true, true, false, false, false, false, false
+        ));
+        assert!(!lion_multi_tensor_eligible(
+            "adamw", false, true, true, false, false, false, false, false
+        ));
+        assert!(!lion_multi_tensor_eligible(
+            "lion", true, true, true, false, false, false, false, false
+        ));
+        assert!(!lion_multi_tensor_eligible(
+            "lion", false, false, true, false, false, false, false, false
+        ));
+        assert!(!lion_multi_tensor_eligible(
+            "lion", false, true, false, false, false, false, false, false
+        ));
+        assert!(!lion_multi_tensor_eligible(
+            "lion", false, true, true, true, false, false, false, false
+        ));
+        assert!(!lion_multi_tensor_eligible(
+            "lion", false, true, true, false, true, false, false, false
+        ));
+        assert!(!lion_multi_tensor_eligible(
+            "lion", false, true, true, false, false, true, false, false
+        ));
+        assert!(!lion_multi_tensor_eligible(
+            "lion", false, true, true, false, false, false, true, false
+        ));
+        assert!(!lion_multi_tensor_eligible(
+            "lion", false, true, true, false, false, false, false, true
+        ));
     }
 }

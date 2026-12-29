@@ -730,6 +730,21 @@ pub enum PrimalOp {
     DropoutMask {
         p: f64,
     },
+    // Quantization-Aware Training (QAT / STE)
+    /// Differentiable fake-quantization (`nsl_tensor_fake_quant`).
+    /// `mode`: 0=Int8, 1=Int4, 2=Ternary158 (BitNet b1.58), 3=Fp8E4m3, 4=Fp4E2m1.
+    FakeQuant {
+        mode: i64,
+        group_size: i64,
+        clip_grad: bool,
+    },
+    /// Straight-Through Estimator (STE) backward for [`PrimalOp::FakeQuant`]
+    /// (`nsl_tensor_fake_quant_backward(dy, x, mode, group_size, clip_grad)`).
+    FakeQuantBackward {
+        mode: i64,
+        group_size: i64,
+        clip_grad: bool,
+    },
     // Control flow
     /// Conditional select: result = inputs[0] (cond) ? inputs[1] (true_val) : inputs[2] (false_val)
     Select,

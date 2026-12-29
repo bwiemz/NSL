@@ -1,0 +1,33 @@
+# models/coder500m/generate.nsl
+# NSL-Coder-500M v3 — KV-Cached GPU Code & FIM Generation
+#
+# Run (from models/coder500m/):
+#   nsl run generate.nsl
+
+from model import NSLCoder
+from nsl.tokenize.tokenizer import load, encode, decode
+from nsl.inference.generate import generate_cached
+
+let m = NSLCoder()
+if file_exists("checkpoints/pretrain_prod_state.nslm"):
+    model_load(m, "checkpoints/pretrain_prod_state.nslm")
+    print("Loaded checkpoints/pretrain_prod_state.nslm")
+else:
+    print("No checkpoint at checkpoints/pretrain_prod_state.nslm — running with random weights (smoke mode).")
+
+m.to(cuda)
+
+let tok = load("../../models/tokenizers/nsl_code_v3_v32768.json")
+let step_fn = |ids: Tensor, kc: Tensor, vc: Tensor, hc: bool| m.forward_cached(ids, kc, vc, hc)
+
+let prompt_code = "fn binary_search(arr: Tensor, target: int) -> int:\n    "
+let prompt_ids = encode(tok, prompt_code).to(cuda)
+let out_ids = generate_cached(step_fn, prompt_ids, 128, 0.2, 40, 0.95, 32752, 1.1)
+print("=== Code Completion ===")
+print(decode(tok, out_ids.to(cpu)))
+
+let fim_prompt = "<|fim_prefix|>fn clamp_positive(x: float) -> float:\n    <|fim_suffix|>\n    return x\n<|fim_middle|>"
+let fim_ids = encode(tok, fim_prompt).to(cuda)
+let fim_out = generate_cached(step_fn, fim_ids, 64, 0.2, 40, 0.95, 32752, 1.1)
+print("=== FIM Completion ===")
+print(decode(tok, fim_out.to(cpu)))

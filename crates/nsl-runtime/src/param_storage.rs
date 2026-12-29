@@ -66,6 +66,7 @@ pub(crate) enum Mode {
     Master,
     MasterTz,
     Split,
+    Sr,
 }
 
 impl Mode {
@@ -74,6 +75,7 @@ impl Mode {
             wire::MASTER => Some(Mode::Master),
             wire::MASTER_TZ => Some(Mode::MasterTz),
             wire::SPLIT => Some(Mode::Split),
+            wire::SR => Some(Mode::Sr),
             _ => None,
         }
     }
@@ -85,6 +87,7 @@ impl Mode {
             Mode::Master => Theta::Bf16Master(Image::Rne),
             Mode::MasterTz => Theta::Bf16Master(Image::HalfTowardTruncation),
             Mode::Split => Theta::Bf16Split,
+            Mode::Sr => Theta::Bf16Sr,
         }
     }
 
@@ -94,6 +97,7 @@ impl Mode {
             Mode::Master => "bf16-master",
             Mode::MasterTz => "bf16-master-tz",
             Mode::Split => "bf16-split",
+            Mode::Sr => "bf16-sr",
         }
     }
 
@@ -104,6 +108,7 @@ impl Mode {
             Mode::Master => 1,
             Mode::MasterTz => 2,
             Mode::Split => 3,
+            Mode::Sr => 4,
         }
     }
 
@@ -115,6 +120,7 @@ impl Mode {
             1 => Some(Mode::Master),
             2 => Some(Mode::MasterTz),
             3 => Some(Mode::Split),
+            4 => Some(Mode::Sr),
             _ => None,
         }
     }
@@ -122,7 +128,7 @@ impl Mode {
     /// The image this mode writes for an f32 master.
     fn image(self, x: f32) -> u16 {
         match self {
-            Mode::Master => half::bf16::from_f32(x).to_bits(),
+            Mode::Master | Mode::Sr => half::bf16::from_f32(x).to_bits(),
             Mode::MasterTz | Mode::Split => split_hi(x.to_bits()),
         }
     }
@@ -135,22 +141,25 @@ pub(crate) struct Stored {
     /// The parameter's bf16 data (its tensor's `data`), to match views of it.
     pub(crate) data: u64,
     /// Master modes: the f32 master, a tensor this module owns that holds
-    /// the parameter's original f32 buffer. 0 for the split.
+    /// the parameter's original f32 buffer. 0 for the split and SR modes.
     master: i64,
     /// Split: the low halves (`len` u16), device or host. 0 otherwise.
     lo: u64,
+    /// SR: disjoint per-parameter 64-bit counter base (`ctr_base .. ctr_base + len`).
+    pub(crate) ctr_base: u64,
     pub(crate) len: usize,
     pub(crate) device: u8,
 }
 
 impl Stored {
     /// What the AdamW kernel reads beside θ: the master's f32 data, or the
-    /// split's low halves.
+    /// split's low halves (0 for `Mode::Sr`).
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // read by the GPU launch only
     pub(crate) fn aux(&self) -> u64 {
         match self.mode {
             Mode::Split => self.lo,
             Mode::Master | Mode::MasterTz => NslTensor::from_ptr_ref(self.master).data as u64,
+            Mode::Sr => 0,
         }
     }
 }
@@ -162,8 +171,20 @@ static STORE: Mutex<Option<HashMap<i64, Stored>>> = Mutex::new(None);
 /// gates' anti-vacuity counts.
 static CONVERTED: AtomicU64 = AtomicU64::new(0);
 static STEPPED: AtomicU64 = AtomicU64::new(0);
+/// Monotonic element-disjoint counter base allocator for `Mode::Sr`.
+static NEXT_SR_CTR: AtomicU64 = AtomicU64::new(0);
+/// Step counter for `Mode::Sr` splitmix64 step keys.
+static SR_STEP: AtomicU64 = AtomicU64::new(0);
 /// The storage `main` declared (`wire::*`), for the banner.
 static DECLARED: AtomicI64 = AtomicI64::new(wire::F32);
+
+/// Advance the `Mode::Sr` step counter and return the splitmix64 step key
+/// (`sr_step_key_mixed(seed, step)`).
+pub(crate) fn next_sr_key() -> u64 {
+    let step = SR_STEP.fetch_add(1, Ordering::Relaxed);
+    let seed = crate::deterministic_ops::get_rng_seed();
+    crate::sr_bf16::sr_step_key_mixed(seed, step)
+}
 
 fn with_store<R>(f: impl FnOnce(&mut HashMap<i64, Stored>) -> R) -> R {
     let mut g = STORE.lock().unwrap_or_else(|p| p.into_inner());
@@ -218,6 +239,9 @@ pub extern "C" fn nsl_set_param_storage(mode: i64) {
     let how = match m {
         Mode::Split => {
             "the f32 master split into the bf16 parameter and a 16-bit remainder in optimizer state"
+        }
+        Mode::Sr => {
+            "stored directly in bf16 with stochastic rounding on every optimizer step (no f32 master)"
         }
         Mode::Master | Mode::MasterTz => "the f32 master kept whole in optimizer state (test mode)",
     };
@@ -359,22 +383,28 @@ fn convert_gpu(t: &mut NslTensor, mode: Mode) -> Stored {
     let _surface = SurfaceGuard::new(SurfaceTag::Weights);
     let _pool = PoolGuard::new(AllocPool::Persistent);
     let hi = inner::alloc_managed(len * 2) as u64;
-    let (master, lo) = match mode {
+    let (master, lo, ctr_base) = match mode {
         Mode::Master => {
             crate::cuda::gpu_cast_raw_f32_to_bf16(old, hi, len);
-            (f32_tensor_like(t, old as *mut c_void, 1), 0)
+            (f32_tensor_like(t, old as *mut c_void, 1), 0, 0)
         }
         Mode::MasterTz => {
             let scratch = inner::alloc_managed(len * 2) as u64;
             crate::cuda::param_store_gpu::gpu_param_split(old, hi, scratch, len);
             inner::free_managed(scratch as *mut c_void);
-            (f32_tensor_like(t, old as *mut c_void, 1), 0)
+            (f32_tensor_like(t, old as *mut c_void, 1), 0, 0)
         }
         Mode::Split => {
             let lo = inner::alloc_managed(len * 2) as u64;
             crate::cuda::param_store_gpu::gpu_param_split(old, hi, lo, len);
             inner::free_managed(old as *mut c_void);
-            (0, lo)
+            (0, lo, 0)
+        }
+        Mode::Sr => {
+            crate::cuda::gpu_cast_raw_f32_to_bf16(old, hi, len);
+            inner::free_managed(old as *mut c_void);
+            let ctr = NEXT_SR_CTR.fetch_add(len as u64, Ordering::Relaxed);
+            (0, 0, ctr)
         }
     };
     t.data = hi as *mut c_void;
@@ -384,6 +414,7 @@ fn convert_gpu(t: &mut NslTensor, mode: Mode) -> Stored {
         data: hi,
         master,
         lo,
+        ctr_base,
         len,
         device: t.device,
     }
@@ -400,12 +431,12 @@ fn convert_cpu(t: &mut NslTensor, mode: Mode) -> Stored {
     let src = unsafe { std::slice::from_raw_parts(old, len) };
     let hi = crate::memory::checked_alloc(len * 2) as *mut u16;
     let his = unsafe { std::slice::from_raw_parts_mut(hi, len) };
-    let (master, lo) = match mode {
+    let (master, lo, ctr_base) = match mode {
         Mode::Master | Mode::MasterTz => {
             for (h, &x) in his.iter_mut().zip(src) {
                 *h = mode.image(x);
             }
-            (f32_tensor_like(t, old as *mut c_void, 1), 0)
+            (f32_tensor_like(t, old as *mut c_void, 1), 0, 0)
         }
         Mode::Split => {
             let lo = crate::memory::checked_alloc(len * 2) as *mut u16;
@@ -415,7 +446,15 @@ fn convert_cpu(t: &mut NslTensor, mode: Mode) -> Stored {
                 *l = split_lo(x.to_bits());
             }
             crate::tensor::free_host_tensor_data(old as *mut c_void, len * 4);
-            (0, lo as u64)
+            (0, lo as u64, 0)
+        }
+        Mode::Sr => {
+            for (h, &x) in his.iter_mut().zip(src) {
+                *h = mode.image(x);
+            }
+            crate::tensor::free_host_tensor_data(old as *mut c_void, len * 4);
+            let ctr = NEXT_SR_CTR.fetch_add(len as u64, Ordering::Relaxed);
+            (0, 0, ctr)
         }
     };
     t.data = hi as *mut c_void;
@@ -425,6 +464,7 @@ fn convert_cpu(t: &mut NslTensor, mode: Mode) -> Stored {
         data: hi as u64,
         master,
         lo,
+        ctr_base,
         len,
         device: 0,
     }
@@ -433,8 +473,9 @@ fn convert_cpu(t: &mut NslTensor, mode: Mode) -> Stored {
 /// The exact f32 value of the stored parameter whose data `t` (a bf16
 /// tensor: the parameter or a view of it) starts at, as a new f32 tensor
 /// with `t`'s shape and strides that the caller frees: the master itself
-/// (not owned: it stays the store's), or the split reassembled into a new
-/// buffer. `None` when `t` is not a stored parameter.
+/// (not owned: it stays the store's), the split reassembled into a new
+/// buffer, or (for `Mode::Sr`) the bf16 values widened to f32. `None` when
+/// `t` is not a stored parameter.
 pub(crate) fn exact_f32(t_ptr: i64) -> Option<i64> {
     let t = NslTensor::from_ptr_ref(t_ptr);
     if t.dtype != DTYPE_BF16 {
@@ -446,7 +487,34 @@ pub(crate) fn exact_f32(t_ptr: i64) -> Option<i64> {
             f32_tensor_like(t, NslTensor::from_ptr_ref(s.master).data, 0)
         }
         Mode::Split => f32_tensor_like(t, joined(&s), 1),
+        Mode::Sr => f32_tensor_like(t, widened_bf16(&s), 1),
     })
+}
+
+/// A new f32 buffer holding the bf16 parameter `s` widened to f32 (used by
+/// `Mode::Sr` on checkpoint save and train-block teardown).
+fn widened_bf16(s: &Stored) -> *mut c_void {
+    if s.device > 0 {
+        #[cfg(feature = "cuda")]
+        {
+            let buf = crate::cuda::inner::alloc_managed(s.len * 4);
+            crate::cuda::gpu_cast_raw_bf16_to_f32(s.data, buf as u64, s.len);
+            return buf;
+        }
+        #[cfg(not(feature = "cuda"))]
+        crate::fatal::cuda_not_compiled();
+    }
+    let buf = crate::memory::checked_alloc(s.len * 4) as *mut f32;
+    let (his, out) = unsafe {
+        (
+            std::slice::from_raw_parts(s.data as *const u16, s.len),
+            std::slice::from_raw_parts_mut(buf, s.len),
+        )
+    };
+    for (o, &h) in out.iter_mut().zip(his) {
+        *o = half::bf16::from_bits(h).to_f32();
+    }
+    buf as *mut c_void
 }
 
 /// A new f32 buffer holding the split parameter `s` reassembled.
@@ -569,15 +637,23 @@ pub(crate) fn step_unbatched(
                 *l = split_lo(xv.to_bits());
             }
         }
+        Mode::Sr => {
+            let key = next_sr_key();
+            for (i, (h, &xv)) in his.iter_mut().zip(x).enumerate() {
+                let dither = crate::sr_bf16::sr_mix64(key, s.ctr_base.wrapping_add(i as u64)) as u16;
+                *h = crate::sr_bf16::sr_bf16_round(xv, dither);
+            }
+        }
     }
     crate::tensor::nsl_tensor_free(f);
     note_stepped(1);
 }
 
-/// Widen every stored parameter of `param_list` back to f32 (the master, or
-/// the split reassembled) and forget it: the train block's teardown, so code
-/// after the block sees the f32 tensors it always did. Returns how many were
-/// widened, and prints the counters line when any were.
+/// Widen every stored parameter of `param_list` back to f32 (the master, the
+/// split reassembled, or widened from bf16 under `Mode::Sr`) and forget it:
+/// the train block's teardown, so code after the block sees the f32 tensors
+/// it always did. Returns how many were widened, and prints the counters line
+/// when any were.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_param_store_f32(param_list: i64) -> i64 {
     let params = NslList::from_ptr(param_list);
@@ -613,6 +689,19 @@ pub extern "C" fn nsl_param_store_f32(param_list: i64) -> i64 {
                 let d = joined(&s);
                 free_halfwords(s.lo, s.len, s.device);
                 d
+            }
+            Mode::Sr => {
+                #[cfg(feature = "cuda")]
+                let _guards = (s.device > 0).then(|| {
+                    use crate::cuda::caching_allocator::{
+                        AllocPool, PoolGuard, SurfaceGuard, SurfaceTag,
+                    };
+                    (
+                        SurfaceGuard::new(SurfaceTag::Weights),
+                        PoolGuard::new(AllocPool::Persistent),
+                    )
+                });
+                widened_bf16(&s)
             }
         };
         free_halfwords(s.data, s.len, s.device);
@@ -1327,5 +1416,58 @@ mod tests {
     #[cfg(feature = "cuda")]
     fn sr_bf16_key() -> u64 {
         crate::sr_bf16::sr_step_key_mixed(42, 7)
+    }
+
+    #[test]
+    fn host_bf16_sr_converts_steps_saves_and_widens_back() {
+        let vals = values();
+        let a = host_f32(&vals, &[6, 8]);
+        let list = nsl_list_new();
+        nsl_list_push(list, a);
+        let idx = nsl_list_new();
+        nsl_list_push(idx, 0);
+
+        assert_eq!(nsl_param_store_bf16(list, idx, wire::SR), 1);
+        assert_eq!(nsl_param_store_bf16(list, idx, wire::SR), 0, "idempotent");
+        let t = NslTensor::from_ptr_ref(a);
+        assert_eq!(t.dtype, DTYPE_BF16);
+        let stored = lookup(a).expect("stored as Mode::Sr");
+        assert_eq!(stored.mode, Mode::Sr);
+        assert_eq!(stored.master, 0, "bf16-sr keeps no f32 master");
+        assert_eq!(stored.lo, 0, "bf16-sr keeps no low-half remainder");
+
+        // Initial image is RNE bf16; exact_f32 and save_view widen it back to f32.
+        let want_img: Vec<u16> = vals.iter().map(|&x| half::bf16::from_f32(x).to_bits()).collect();
+        assert_eq!(halves_of(a), want_img);
+        let want_f32: Vec<u32> = want_img
+            .iter()
+            .map(|&h| half::bf16::from_bits(h).to_f32().to_bits())
+            .collect();
+        let (view, temps) = save_view(list).expect("save_view widens bf16-sr");
+        assert_eq!(bits_of(unsafe { *NslList::from_ptr(view).data }), want_f32);
+        release_save_view(view, temps);
+
+        // Unbatched host SR step runs cleanly and updates bf16 weights via stochastic rounding.
+        let m = host_f32(&vec![0.0; vals.len()], &[6, 8]);
+        let v = host_f32(&vec![0.0; vals.len()], &[6, 8]);
+        let mp = host_f32(&vec![0.1; vals.len()], &[6, 8]);
+        step_unbatched(a, m, v, mp, 1e-2, 0.9, 0.1, 0.999, 0.001, 1e-8, 0.01, 10.0, 1000.0);
+        assert_eq!(NslTensor::from_ptr_ref(a).dtype, DTYPE_BF16);
+        assert_ne!(halves_of(a), want_img, "SR AdamW step must update weights");
+
+        // Teardown widens back to f32 matching the post-step bf16 weights.
+        let post_f32: Vec<u32> = halves_of(a)
+            .iter()
+            .map(|&h| half::bf16::from_bits(h).to_f32().to_bits())
+            .collect();
+        assert_eq!(nsl_param_store_f32(list), 1);
+        assert_eq!(NslTensor::from_ptr_ref(a).dtype, DTYPE_F32);
+        assert_eq!(bits_of(a), post_f32);
+
+        for p in [a, m, v, mp] {
+            crate::tensor::nsl_tensor_free(p);
+        }
+        crate::list::nsl_list_free(list);
+        crate::list::nsl_list_free(idx);
     }
 }

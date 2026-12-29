@@ -29,7 +29,7 @@
 #       `, checkpoint_load = "b2048.ckpt.nslm"`
 #
 # Witness contract (asserted by the harness, greppable by hand):
-#   compile stderr : [lm-head-fusion] inferred: vocab=49152 hidden=2048 ...
+#   compile stderr : [lm-head-fusion] inferred: vocab=32768 hidden=1536 ...
 #                    [csla] fused-ce tape-carry: 1 slots
 #   run stdout     : WITNESS_* blocks below — fused-CE launch counters
 #                    (runtime proof the fused kernels FIRED, not just

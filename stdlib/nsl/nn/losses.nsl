@@ -47,6 +47,28 @@ fn cross_entropy(logits: Tensor, targets: Tensor) -> Tensor:
     let num_valid = clamp(sum(mask), 1.0, 1.0e38)
     return cast_like(sum(masked_nll) / num_valid, nll)
 
+## Unreduced per-token softmax cross-entropy over `logits` `[N, C]` against
+## integer class `targets` `[N]`.
+##
+## Returns a 1-D tensor of shape `[N]` with the same dtype as `logits`.
+## Ignored positions (negative targets, conventionally `-100`) are masked to
+## `0.0` so callers can reduce over arbitrary masks or weight per-token losses.
+fn cross_entropy_per_token(logits: Tensor, targets: Tensor) -> Tensor:
+    let safe_targets = clamp(targets, 0.0, 2147483647.0)
+    let log_probs = log_softmax(logits, 1)
+    let nll = neg(gather(log_probs, 1, safe_targets))
+    let valid_mask = cast_like(clamp(targets + 1.0, 0.0, 1.0), nll)
+    return nll * valid_mask
+
+## Per-token log-probabilities `log P(target_i | context)` for `logits` `[N, C]`
+## and integer `targets` `[N]`.
+##
+## Returns a 1-D tensor of shape `[N]` (`0.0` at negative ignore-index
+## positions). Used by RL policy-gradient algorithms (GRPO / PPO) and per-token
+## KL-divergence penalties against a frozen reference policy.
+fn token_log_probs(logits: Tensor, targets: Tensor) -> Tensor:
+    return neg(cross_entropy_per_token(logits, targets))
+
 ## Binary cross-entropy between probabilities `pred` and targets in
 ## `[0, 1]`. `pred` is clamped away from 0 and 1 before the log, so a
 ## saturated prediction costs a large finite loss rather than infinity.
@@ -82,6 +104,12 @@ fn fused_linear_ce(x: Tensor, W: Tensor, bias: Tensor, targets: Tensor) -> Tenso
     # Transpose W from [V, H] to [H, V] so x @ W_t yields [B*S, V] logits.
     let W_t = W.transpose(0, 1)
     let logits = x @ W_t + bias
+    return cross_entropy(logits, targets)
+
+## Bias-free linear + cross-entropy for weight-tied or biasless LM heads:
+## `cross_entropy(x @ W^T, targets)`.
+fn fused_linear_ce_nobias(x: Tensor, W: Tensor, targets: Tensor) -> Tensor:
+    let logits = x @ W.transpose(0, 1)
     return cross_entropy(logits, targets)
 
 ## Fused KL-CE distillation loss: hard-label CE plus a soft KL term.

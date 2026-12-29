@@ -22,6 +22,16 @@ pub extern "C" fn nsl_safetensors_save(_a: i64, _b: i64, _c: i64) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nsl_save_quantized_safetensors(_a: i64, _b: i64) {
+    interop_panic();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_load_quantized_safetensors(_a: i64, _b: i64) -> i64 {
+    interop_panic();
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nsl_hf_load(_a: i64, _b: i64, _c: i64, _d: i64, _e: i64, _f: i64) -> i64 {
     interop_panic();
 }

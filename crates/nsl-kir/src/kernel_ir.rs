@@ -329,7 +329,7 @@ impl MmaShape {
 
 /// The A/B operand element type of an `Mma` (roadmap A2 step 6). The
 /// accumulator is `F32` in every estate site, so it is not a parameter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MmaOperandTy {
     F16,
     Bf16,
@@ -519,21 +519,33 @@ pub enum KirOp {
     /// without staging through registers. The copy is complete only after
     /// a `CpAsyncWait` that covers the group it is committed into.
     CpAsync { dst: VarId, src: VarId, bytes: u8 },
-    /// Close the current async-copy group (every `CpAsync` since the last
-    /// commit, or since the block began).
+    /// Copy `src_size` bytes (`0..=bytes`, `U32`) from a global address into a
+    /// shared one without staging through registers, hardware zero-filling the
+    /// remaining `bytes - src_size` bytes (`cp.async.{cg|ca}.shared.global
+    /// [dst], [src], bytes, src_size;`, sm_80+). Uses `.cg` (L2-only cache
+    /// bypass) when `bytes == 16`, `.ca` for 4 or 8 bytes.
+    CpAsyncZfill {
+        dst: VarId,
+        src: VarId,
+        bytes: u8,
+        src_size: VarId,
+    },
+    /// Close the current async-copy group (every `CpAsync` / `CpAsyncZfill`
+    /// since the last commit, or since the block began).
     CpAsyncCommit,
     /// Block until at most `pending` committed groups are still in flight
     /// (`pending == 0`: everything has landed).
     CpAsyncWait { pending: u8 },
 
     // Roadmap A2 step 2: tensor-core ops with shape-checked fragment types.
-    // Fragments are `Vec(F16, 2)` (one packed f16x2 per .b32 register) for
-    // the A/B operands and `F32` for the accumulator; the verifier holds
-    // every listed register to that type (FeatureSet::TENSOR_CORES, sm_80).
+    // Fragments are `Vec(F16, 2)` or `Vec(Bf16, 2)` (one packed pair per .b32
+    // register) for the A/B operands and `F32` for the accumulator; the
+    // verifier holds every listed register to that type
+    // (FeatureSet::TENSOR_CORES, sm_80).
     /// Warp-collective load of `dst.len()` 8x8 b16 matrices from shared
     /// memory: `ldmatrix.sync.aligned.m8n8.x{1,2,4}[.trans].shared.b16
     /// {dst}, [addr]`. `addr` is a `Ptr(_, Shared)`; each `dst` is a
-    /// `Vec(F16, 2)`.
+    /// `Vec(F16, 2)` or `Vec(Bf16, 2)`.
     ///
     /// Roadmap A2 step 6: the count is the operand-vector arity, so `x1`
     /// and `x2` are the same op with a shorter `dst` rather than two more
@@ -579,6 +591,32 @@ pub enum KirOp {
     PackE4m3x4 {
         dst: VarId,
         vals: [VarId; 4],
+    },
+    /// Round four `F32` values to IEEE E5M2 (round to nearest even,
+    /// saturating to ±57344; NaN stays NaN) and pack the bytes into the `U32`
+    /// `dst` in memory order (`vals[0]` in the low byte, `vals[3]` in the
+    /// high byte). Two `cvt.rn.satfinite.e5m2x2.f32` into scoped `.b16`
+    /// registers, then `mov.b32 dst, {lo, hi}`. sm_89+ with PTX ISA 8.1
+    /// ([`FeatureSet::FP8_CONVERT`]).
+    PackE5m2x4 {
+        dst: VarId,
+        vals: [VarId; 4],
+    },
+    /// Unpack two OCP E4M3 bytes (low 16 bits of `src: U32`, byte 0 in bits
+    /// `0..8`, byte 1 in bits `8..16`) to two `F32` values via
+    /// `cvt.rn.f16x2.e4m3x2` + `cvt.f32.f16` (exact for all E4M3 values).
+    /// sm_89+ with PTX ISA 8.1 ([`FeatureSet::FP8_CONVERT`]).
+    UnpackE4m3x2 {
+        dst: [VarId; 2],
+        src: VarId,
+    },
+    /// Unpack two IEEE E5M2 bytes (low 16 bits of `src: U32`, byte 0 in bits
+    /// `0..8`, byte 1 in bits `8..16`) to two `F32` values via
+    /// `cvt.rn.f16x2.e5m2x2` + `cvt.f32.f16` (exact for all E5M2 values).
+    /// sm_89+ with PTX ISA 8.1 ([`FeatureSet::FP8_CONVERT`]).
+    UnpackE5m2x2 {
+        dst: [VarId; 2],
+        src: VarId,
     },
 }
 
@@ -797,7 +835,10 @@ impl KirBuilder {
             KirOp::SharedBase(_) | KirOp::SharedRegion { .. } => {
                 self.required_features |= FeatureSet::SHARED_MEMORY
             }
-            KirOp::CpAsync { .. } | KirOp::CpAsyncCommit | KirOp::CpAsyncWait { .. } => {
+            KirOp::CpAsync { .. }
+            | KirOp::CpAsyncZfill { .. }
+            | KirOp::CpAsyncCommit
+            | KirOp::CpAsyncWait { .. } => {
                 self.required_features |= FeatureSet::SHARED_MEMORY | FeatureSet::ASYNC_COPY
             }
             KirOp::LdMatrix { .. } => {
@@ -820,7 +861,10 @@ impl KirBuilder {
                     self.required_features |= FeatureSet::BF16_ARITHMETIC;
                 }
             }
-            KirOp::PackE4m3x4 { .. } => self.required_features |= FeatureSet::FP8_CONVERT,
+            KirOp::PackE4m3x4 { .. }
+            | KirOp::PackE5m2x4 { .. }
+            | KirOp::UnpackE4m3x2 { .. }
+            | KirOp::UnpackE5m2x2 { .. } => self.required_features |= FeatureSet::FP8_CONVERT,
             KirOp::AtomicAdd(_, _, AddressSpace::Global) => {
                 // Float atomics need ATOMIC_FLOAT; integer atomics are universal
                 self.required_features |= FeatureSet::ATOMIC_FLOAT;

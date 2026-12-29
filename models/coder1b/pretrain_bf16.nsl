@@ -1,0 +1,79 @@
+# models/coder1b/pretrain_bf16.nsl
+# NSL-Coder-1B v3 — Portable BF16 Pretraining Recipe (Ampere/Ada/Hopper/Blackwell)
+#
+# Portable across sm_80/sm_89/sm_90/sm_120: BF16 activation storage, BF16-split
+# weights, BF16 AdamW first moment, Warmup-Stable-Decay (WSD), document-packed
+# training (`packing=true`, `pack_separator=32752`), `@fused_lm_ce`, and
+# `@no_grad` dual validation (`stack_val`, `web_val`).
+#
+# For Ada/Hopper (`sm_89`/`sm_90`) FP8 tensor cores, add `gemm_dtype="fp8"` to
+# the `train(...)` header; for Blackwell MXFP8/NVFP4 see `pretrain_prod.nsl`.
+#
+# RUN (from models/coder1b/):
+#   nsl run --source-ad --checkpoint-blocks --checkpoint-selective \
+#           --fuse-rmsnorm-backward --fuse-wgrad-accum pretrain_bf16.nsl
+
+from model import NSLCoder
+from nsl.nn.losses import cross_entropy
+
+@no_grad
+fn eval_val_split(m: NSLCoder, val_tokens: Tensor, max_batches: int) -> float:
+    let val_loader = DataLoader(val_tokens, batch_size=2, seq_len=2048, shuffle=false, drop_last=true)
+    let total = 0.0
+    let count = 0
+    for batch in val_loader:
+        if count >= max_batches:
+            break
+        let logits = m.forward_train(batch.input_ids, false)
+        let ls = logits.shape
+        let loss = cross_entropy(logits.reshape([ls[0] * ls[1], ls[2]]), batch.labels.reshape([ls[0] * ls[1]]))
+        total = total + loss.item()
+        count = count + 1
+    if count == 0:
+        return 0.0
+    return total / float(count)
+
+let m = NSLCoder()
+m.to(cuda)
+
+let train_tokens = load_mmap("../../data/tokens/v3/pretrain_train.bin", 3)
+let loader = DataLoader(
+    train_tokens,
+    batch_size=2,
+    seq_len=2048,
+    shuffle=true,
+    drop_last=true,
+    packing=true,
+    pack_separator=32752
+)
+
+@fused_lm_ce(enabled=true, vocab_size=32768, hidden_size=1536, batch_size=2, seq_len=2048)
+train(
+    model=m,
+    epochs=1,
+    grad_accumulation=8,
+    schedule_unit="optimizer_step",
+    grad_clip=1.0,
+    precision="bf16",
+    param_dtype="bf16-split",
+    checkpoint_save="checkpoints/pretrain_bf16_state.nslm",
+    checkpoint_every=500
+):
+    optimizer: AdamW(lr=0.0002, weight_decay=0.1, beta1=0.9, beta2=0.95, eps=1e-8, no_decay=["vector"], first_moment_dtype="bf16")
+    scheduler: warmup_stable_decay(warmup_steps=2000, total_steps=689573, decay_steps=137914, min_lr=0.00002)
+    step(batch):
+        let logits = m.forward_train_packed(batch.input_ids, batch.segment_ids, batch.position_ids, true)
+        let loss = cross_entropy(logits.reshape([4096, 32768]), batch.labels.reshape([4096]))
+    callbacks:
+        on_step(step, loss):
+            if step % 100 == 0:
+                print(step)
+                print(loss)
+
+let stack_val_tokens = load_mmap("../../data/tokens/v3/stack_val.bin", 3)
+let web_val_tokens = load_mmap("../../data/tokens/v3/web_val.bin", 3)
+print("VAL_LOSS_STACK")
+print(eval_val_split(m, stack_val_tokens, 64))
+print("VAL_LOSS_WEB")
+print(eval_val_split(m, web_val_tokens, 64))
+model_save(m, "checkpoints/pretrain_bf16_final.nslm")

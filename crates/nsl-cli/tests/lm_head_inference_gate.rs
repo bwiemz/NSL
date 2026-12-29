@@ -375,12 +375,16 @@ fn a_pre_transposed_head_declines_and_still_compiles() {
 /// single-file fixture would have passed while every real model declined.
 #[test]
 fn the_shipped_coder50m_pretraining_scripts_infer_a_fused_head() {
-    // PR #463 put an EXPLICIT `@fused_lm_ce` on `pretrain.nsl`, and an
-    // explicit decorator wins over inference by design — so that script must
+    // `pretrain_prod.nsl` and `pretrain_bf16.nsl` carry an EXPLICIT `@fused_lm_ce`,
+    // and an explicit decorator wins over inference by design — so those scripts
     // reach the fused path WITHOUT the `inferred:` marker, while the bare
     // `pretrain_cert.nsl` remains the proof that inference still carries the
     // shipped idiom on its own.
-    for (script, expect_inferred) in [("pretrain.nsl", false), ("pretrain_cert.nsl", true)] {
+    for (script, expect_inferred) in [
+        ("pretrain_prod.nsl", false),
+        ("pretrain_bf16.nsl", false),
+        ("pretrain_cert.nsl", true),
+    ] {
         let dir = workspace_root().join("models").join("coder50m");
         let tmp = TempDir::new().unwrap();
         let out = tmp.path().join("out.o");
@@ -407,7 +411,7 @@ fn the_shipped_coder50m_pretraining_scripts_infer_a_fused_head() {
         );
         if expect_inferred {
             assert!(
-                stderr.contains("vocab=49152 hidden=512"),
+                stderr.contains("vocab=32768 hidden=512"),
                 "models/coder50m/{script} inferred the wrong dims:\n{stderr}"
             );
         } else {
