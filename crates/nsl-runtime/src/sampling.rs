@@ -875,6 +875,9 @@ fn cumsum_on_host(tensor_ptr: i64, dim: i64) -> i64 {
 /// Element-wise `< scalar` comparison. Returns 1.0 where true, 0.0 otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_lt_scalar(tensor_ptr: i64, scalar: f64) -> i64 {
+    if crate::tensor::int_ops::host_int(tensor_ptr) {
+        crate::tensor::int_ops::refuse("lt_scalar", tensor_ptr);
+    }
     let tensor = NslTensor::from_ptr(tensor_ptr);
     if tensor.device != 0 {
         // The CPU f32 arm below compares in f32 against the ROUNDED

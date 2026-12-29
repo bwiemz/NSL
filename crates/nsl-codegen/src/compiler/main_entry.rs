@@ -888,19 +888,22 @@ impl Compiler<'_> {
     }
 
     /// Whether the program's `fn main()` is what runs: it has no statements of
-    /// its own outside its definitions and constants, and none of those calls
-    /// `main`. A program with statements runs them, and a `fn main` of its own
-    /// that nothing refers to would never run, which is refused rather than
-    /// left silent.
+    /// its own outside its definitions, or only constants and `main` is named
+    /// nowhere outside its own definition. A name anywhere else may be a call a
+    /// constant reaches, and `main` must not run twice. A program with
+    /// statements runs them, and a `fn main` of its own that nothing refers to
+    /// would never run, which is refused rather than left silent. A library has
+    /// no program to run.
     pub(crate) fn runs_fn_main(&self, stmts: &[Stmt], top_level: &[Stmt]) -> Result<bool, CodegenError> {
-        if top_level.iter().all(is_binding_only) && !top_level.iter().any(|s| self.refers_to_main(s)) {
-            return Ok(true);
+        if self.compile_options.export.shared_lib {
+            return Ok(false);
         }
         let own_main = |s: &Stmt| matches!(&undecorated(s).kind, StmtKind::FnDef(f) if self.resolve_sym(f.name) == "main");
-        if !self.compile_options.export.shared_lib
-            && stmts.iter().any(own_main)
-            && !stmts.iter().filter(|s| !own_main(s)).any(|s| self.refers_to_main(s))
-        {
+        let named = stmts.iter().filter(|s| !own_main(s)).any(|s| self.refers_to_main(s));
+        if top_level.is_empty() || (!named && top_level.iter().all(is_binding_only)) {
+            return Ok(true);
+        }
+        if !named && stmts.iter().any(own_main) {
             return Err(CodegenError::new(
                 "`fn main` is never called: a program with statements outside its definitions runs \
                  those, not `main`. Call `main()` from them, or move them into `main`",

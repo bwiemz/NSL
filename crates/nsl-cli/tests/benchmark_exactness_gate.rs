@@ -88,6 +88,41 @@ fn a_const_does_not_stop_main() {
 }
 
 #[test]
+fn a_main_a_const_reaches_through_a_function_runs_once() {
+    prints(
+        "fn main():\n    print(\"main ran\")\n\nfn start() -> int:\n    main()\n    return 0\n\nconst RC = start()\n",
+        &["main ran"],
+    );
+    prints(
+        "fn setup() -> int:\n    print(\"setup\")\n    main()\n    return 4\n\n\
+         fn main():\n    print(\"main ran\")\n\nconst N: int = setup()\n",
+        &["setup", "main ran"],
+    );
+}
+
+#[test]
+fn a_library_with_a_const_and_a_main_builds() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("lib.nsl");
+    std::fs::write(
+        &program,
+        "const N = 4\n\nfn main(path: str):\n    print(path)\n\n\
+         @export\nfn add(a: Tensor<[4], f32>, b: Tensor<[4], f32>) -> Tensor<[4], f32>:\n    return a + b\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_nsl"))
+        .args(["build", "--shared-lib"])
+        .arg(&program)
+        .arg("-o")
+        .arg(dir.path().join("lib.shared"))
+        .current_dir(dir.path())
+        .env("NSL_STDLIB_PATH", Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
 fn a_main_that_nothing_calls_is_refused() {
     fails(
         "let x = 1\nfn main():\n    print(2)\n",
@@ -142,6 +177,24 @@ fn integer_batches_do_arithmetic() {
             "tensor([[1.0, 1.0, 1.0, 1.0]])",
         ],
     );
+}
+
+#[test]
+fn sin_and_cos_of_integers_are_f32_and_the_other_float_ops_refuse() {
+    prints(
+        &in_batch(&[
+            "print(sin(x - x), cos(x - x))",
+            "print(tensor_sin(x - x), tensor_cos(x - x))",
+            "print(int(sum(sin(x) == sin(x.to(f32)))), int(sum(cos(x) == cos(x.to(f32)))))",
+        ]),
+        &[
+            "tensor([[0.0, 0.0, 0.0, 0.0]]) tensor([[1.0, 1.0, 1.0, 1.0]])",
+            "tensor([[0.0, 0.0, 0.0, 0.0]]) tensor([[1.0, 1.0, 1.0, 1.0]])",
+            "4 4",
+        ],
+    );
+    fails(&in_batch(&["print(rotate_half(x))"]), "rotate_half: not defined for i32 tensors");
+    fails(&in_batch(&["print(lt_scalar(x, 2.0))"]), "lt_scalar: not defined for i32 tensors");
 }
 
 #[test]

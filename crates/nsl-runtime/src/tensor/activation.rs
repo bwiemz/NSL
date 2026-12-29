@@ -119,7 +119,7 @@ fn map_in_place(
 /// A unary op of an integer tensor: with `keep`, the int32 result (`abs`,
 /// `relu`, `sign`, as PyTorch); without, the float function of the tensor's
 /// values in f32, which `op` computes.
-fn unary_of_int(
+pub(super) fn unary_of_int(
     a: i64,
     name: &str,
     keep: Option<fn(i64) -> i64>,
