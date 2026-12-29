@@ -1,3 +1,4 @@
+use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{types as cl_types, Function, InstBuilder, MemFlagsData, UserFuncName, Value};
 use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -703,6 +704,37 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    /// Release the tensors that `init` made on the way to `val`, the value
+    /// now stored in a field or an element of one, as the end of a `let`
+    /// statement does for its own.
+    ///
+    /// A value with no reference of its own (one handed back by a function
+    /// value or a callee that counted none) can be one of those temporaries.
+    /// Which it is shows only when the program runs: the temporary that equals
+    /// the stored value is not released, and its reference is the field's.
+    fn free_initializer_temporaries(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        init: &nsl_ast::expr::Expr,
+        val: Value,
+    ) -> Result<(), CodegenError> {
+        if builder.func.dfg.value_type(val) == cl_types::I64
+            && !self.hands_over_reference(state, init)
+        {
+            for temp in &mut state.cleanup.tensor_temporaries {
+                if *temp != val {
+                    let stored = builder.ins().icmp(IntCC::Equal, *temp, val);
+                    let zero = builder.ins().iconst(cl_types::I64, 0);
+                    // Releasing 0 does nothing.
+                    *temp = builder.ins().select(stored, zero, *temp);
+                }
+            }
+        }
+        self.free_tensor_temporaries(builder, state, Some(val));
+        Ok(())
+    }
+
     fn compile_model_constructor(
         &mut self,
         md: &nsl_ast::decl::ModelDef,
@@ -800,6 +832,9 @@ impl Compiler<'_> {
                                             ptr,
                                             (field_offset + i * 8) as i32,
                                         );
+                                        self.free_initializer_temporaries(
+                                            &mut builder, &mut state, item, val,
+                                        )?;
                                     }
                                     continue;
                                 }
@@ -821,7 +856,7 @@ impl Compiler<'_> {
                                     let counter = builder.use_var(counter_var);
                                     let limit = builder.ins().iconst(cl_types::I64, arr_size);
                                     let cond = builder.ins().icmp(
-                                        cranelift_codegen::ir::condcodes::IntCC::SignedLessThan,
+                                        IntCC::SignedLessThan,
                                         counter,
                                         limit,
                                     );
@@ -844,6 +879,14 @@ impl Compiler<'_> {
                                     let total_off = builder.ins().iadd(base_off, elem_byte_offset);
                                     let addr = builder.ins().iadd(ptr, total_off);
                                     builder.ins().store(MemFlagsData::trusted(), init_val, addr, 0);
+                                    // Inside the body: what one element's
+                                    // initializer made, before the next.
+                                    self.free_initializer_temporaries(
+                                        &mut builder,
+                                        &mut state,
+                                        &init_expr_clone,
+                                        init_val,
+                                    )?;
 
                                     let next_counter = builder.use_var(counter_var);
                                     let one = builder.ins().iconst(cl_types::I64, 1);
@@ -888,6 +931,9 @@ impl Compiler<'_> {
                                     .store(MemFlagsData::trusted(), val, ptr, *offset as i32);
                                 let field = (ptr, *offset as i64);
                                 self.keep_initializer(&mut builder, &mut state, md, init_expr, field, val)?;
+                                self.free_initializer_temporaries(
+                                    &mut builder, &mut state, init_expr, val,
+                                )?;
                                 self.end_value_holds(&mut builder, &mut state, mark)?;
                             } else {
                                 // Store zero for uninitialized fields
