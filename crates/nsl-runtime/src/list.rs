@@ -1,6 +1,8 @@
 use crate::memory::{checked_alloc, checked_realloc};
 
-const INITIAL_CAP: i64 = 8;
+/// A new list has room for `1 << INITIAL_CAP_BITS` slots, and a push into a
+/// full one doubles that.
+const INITIAL_CAP_BITS: u32 = 3;
 
 /// What a list starts with, so that indexing anything else stops with a
 /// message. No str begins with it (`0xFF` is in no UTF-8 text), and its low
@@ -20,9 +22,11 @@ pub struct NslList {
     magic: u64,
     data: *mut i64,
     pub(crate) len: i64,
-    cap: i64,
-    /// References beyond the first.
-    shares: i64,
+    /// References beyond the first. A count that reaches `u32::MAX` stays
+    /// there, and the list is never freed.
+    shares: u32,
+    /// `data` has room for `1 << cap_bits` slots.
+    cap_bits: u32,
     /// Of the first 64 slots, those holding a tensor this list has a
     /// reference to.
     tensors: u64,
@@ -32,6 +36,10 @@ pub struct NslList {
     /// and may give up.
     owned: Option<Box<Owned>>,
 }
+
+// Every list and tuple a program holds is one of these. One word more would
+// move it to the allocator's next size, 16 bytes more each.
+const _: () = assert!(std::mem::size_of::<NslList>() == 56);
 
 /// One bit per slot.
 #[derive(Default)]
@@ -91,7 +99,11 @@ impl NslList {
     /// The slot at `index`, for a reader as [`NslList::peek_all`].
     #[inline]
     pub(crate) fn peek(&self, index: usize) -> i64 {
-        self.peek_all()[index]
+        assert!(index < self.len as usize);
+        // SAFETY: a list holds `len` slots. No slice of them is made for one
+        // read: with debug assertions on, making one is checked too, which
+        // slowed a loop over an int list by a quarter.
+        unsafe { *self.data.add(index) }
     }
 
     /// The slot at `index`, for any other reader: it may keep the handle, so
@@ -161,11 +173,18 @@ impl NslList {
     /// is for the message when there is none.
     #[inline(always)]
     fn slot(&self, index: i64, what: &str) -> usize {
-        let actual = if index < 0 { index + self.len } else { index };
-        if actual < 0 || actual >= self.len {
+        // No overflow: a negative `index` and a length have opposite signs.
+        let actual = if index < 0 { index.wrapping_add(self.len) } else { index };
+        // One comparison: an `actual` still negative is above every length.
+        if actual as u64 >= self.len as u64 {
             out_of_bounds(what, index, self.len);
         }
         actual as usize
+    }
+
+    /// The bytes `data` has room for.
+    fn data_bytes(&self) -> usize {
+        (1usize << self.cap_bits) * std::mem::size_of::<i64>()
     }
 
     /// `replace_raw` for a store by the program.
@@ -214,10 +233,10 @@ fn not_a_list(ptr: i64) -> ! {
 pub extern "C" fn nsl_list_new() -> i64 {
     let list = Box::new(NslList {
         magic: LIST_MAGIC,
-        data: checked_alloc((INITIAL_CAP as usize) * std::mem::size_of::<i64>()) as *mut i64,
+        data: checked_alloc((1 << INITIAL_CAP_BITS) * std::mem::size_of::<i64>()) as *mut i64,
         len: 0,
-        cap: INITIAL_CAP,
         shares: 0,
+        cap_bits: INITIAL_CAP_BITS,
         tensors: 0,
         tuples: 0,
         owned: None,
@@ -228,10 +247,10 @@ pub extern "C" fn nsl_list_new() -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_list_push(list_ptr: i64, value: i64) {
     let list = NslList::checked(list_ptr);
-    if list.len >= list.cap {
-        let old_size = (list.cap as usize) * std::mem::size_of::<i64>();
-        list.cap *= 2;
-        let new_size = (list.cap as usize) * std::mem::size_of::<i64>();
+    if list.len as usize >= 1 << list.cap_bits {
+        let old_size = list.data_bytes();
+        list.cap_bits += 1;
+        let new_size = list.data_bytes();
         list.data = unsafe { checked_realloc(list.data as *mut u8, old_size, new_size) as *mut i64 };
     }
     unsafe {
@@ -369,8 +388,11 @@ pub extern "C" fn nsl_list_free(list_ptr: i64) {
     if list_ptr == 0 {
         return;
     }
-    if NslList::from_ptr(list_ptr).shares > 0 {
-        NslList::from_ptr(list_ptr).shares -= 1;
+    let shares = NslList::from_ptr(list_ptr).shares;
+    if shares > 0 {
+        if shares < u32::MAX {
+            NslList::from_ptr(list_ptr).shares = shares - 1;
+        }
         return;
     }
     let mut list = unsafe { Box::from_raw(list_ptr as *mut NslList) };
@@ -381,7 +403,7 @@ pub extern "C" fn nsl_list_free(list_ptr: i64) {
             }
         }
     }
-    let size = (list.cap as usize) * std::mem::size_of::<i64>();
+    let size = list.data_bytes();
     unsafe { crate::memory::checked_free(list.data as *mut u8, size); }
     // Box drops here, freeing the NslList struct
 }
@@ -431,7 +453,8 @@ pub extern "C" fn nsl_tuple_mark(tuple_ptr: i64, tensors: i64, tuples: i64) {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tuple_retain(tuple_ptr: i64) {
     if tuple_ptr != 0 {
-        NslList::from_ptr(tuple_ptr).shares += 1;
+        let tuple = NslList::from_ptr(tuple_ptr);
+        tuple.shares = tuple.shares.saturating_add(1);
     }
 }
 
@@ -557,6 +580,30 @@ mod tests {
         assert_eq!(refs(plain), 1);
         give_back(&tensors);
         nsl_tensor_free(plain);
+    }
+
+    #[test]
+    fn a_list_grows_past_its_first_room_and_keeps_its_slots() {
+        let list = nsl_list_new();
+        for i in 0..1000 {
+            nsl_list_push(list, i);
+        }
+        assert_eq!(NslList::from_ptr(list).peek_all(), (0..1000).collect::<Vec<i64>>());
+        assert_eq!((nsl_list_get(list, -1000), nsl_list_get(list, -1)), (0, 999));
+        nsl_list_free(list);
+    }
+
+    #[test]
+    fn a_share_count_that_fills_stays_full_and_keeps_the_list() {
+        let list = nsl_list_new();
+        NslList::from_ptr(list).shares = u32::MAX - 1;
+        nsl_tuple_retain(list);
+        nsl_tuple_retain(list);
+        nsl_tuple_release(list);
+        nsl_list_free(list);
+        assert_eq!(NslList::from_ptr(list).shares, u32::MAX);
+        NslList::from_ptr(list).shares = 0;
+        nsl_list_free(list);
     }
 
     #[test]
