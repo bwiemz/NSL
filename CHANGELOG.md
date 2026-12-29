@@ -2276,7 +2276,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - A 4-layer GPT generating 1,024 tokens with a KV cache peaked at 2090 MB and now peaks at 17 MB, with the same output.
   - A cache grown through a tuple-returning function for 600 steps went from 277 MB to 13 MB, a list element replaced and read back from 231 MB to 13 MB, lists made in a loop from 231 MB to 12 MB, and a list field replaced by its method from 140 MB to 13 MB.
   - This covers `xs.append(v)`, `xs[i] = v`, `xs[i] op= v`, list literals and comprehensions, when `v` is a new tensor or a name that alone holds it. A name taken out of a returned tuple counts when every `return` of the callee puts a new tensor of its own at that position.
-  - Whatever may keep an element gets it for good, as before: a second name that is stored or returned, iteration, slicing, or a function that keeps its argument.
+  - Whatever may keep an element gets it for good, as before: a second name that is stored or returned, iteration, or a function that keeps its argument.
   - The items of a list written as the argument of `stack` or `tensor_cat` no longer count as kept by the function, and a method call is judged by the method of the receiver's model when several models have one of that name, so some temporaries passed as arguments are now freed.
   - Still kept, as before: a list or tuple inside a list (`cache[i] = [k, v]` still peaks at 278 MB), anything stored inside a `grad`, `train` or `distill` block, and everything under `--source-ad` or `--linear-types`.
 
