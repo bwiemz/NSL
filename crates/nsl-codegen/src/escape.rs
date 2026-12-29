@@ -96,6 +96,20 @@
 //! source; see [`Modules`].
 //!
 //! Set `NSL_NO_ESCAPE_ANALYSIS=1` to force the old blanket-refusal behaviour.
+//!
+//! # Two verdicts
+//!
+//! Releasing a tensor a statement made asks one question, and releasing what a
+//! list slot holds another. The first is answered as it always has been
+//! ([`EscapeAnalysis::param_is_captive`]). The second is answered by stricter
+//! rules ([`EscapeAnalysis::param_only_reads`]), which also count a result
+//! that can be the argument itself (`p.to(f32)`, `p.T`) and walk every part of
+//! a body. Those rules find more arguments kept, which for a slot only means
+//! that a tensor is not released, as before. Applied to temporaries they
+//! leaked ones the compiler had always freed.
+//!
+//! What the sections above say of targets, callees, comprehensions and
+//! `stack` lists holds of the stricter rules only.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -309,6 +323,8 @@ impl Modules {
 #[derive(Debug, Clone, Default)]
 pub struct EscapeAnalysis {
     infos: HashMap<String, EscapeInfo>,
+    /// The same by the rules for list slots; see the module documentation.
+    slot_infos: HashMap<String, EscapeInfo>,
     enabled: bool,
 }
 
@@ -323,6 +339,7 @@ impl EscapeAnalysis {
     pub fn disabled() -> Self {
         Self {
             infos: HashMap::new(),
+            slot_infos: HashMap::new(),
             enabled: false,
         }
     }
@@ -338,10 +355,18 @@ impl EscapeAnalysis {
     /// Returns false for every unknown callee, every out-of-range index, and
     /// whenever the analysis is disabled.
     pub fn param_is_captive(&self, callee: &str, arg_idx: usize) -> bool {
-        if !self.enabled {
-            return false;
-        }
-        match self.infos.get(callee) {
+        self.enabled && Self::captive_in(&self.infos, callee, arg_idx)
+    }
+
+    /// True when `callee` is PROVEN to keep nothing of argument `arg_idx`, nor
+    /// to hand that very tensor back, so a list may go on to release a slot it
+    /// lent to the call. Stricter than [`Self::param_is_captive`].
+    pub fn param_only_reads(&self, callee: &str, arg_idx: usize) -> bool {
+        self.enabled && Self::captive_in(&self.slot_infos, callee, arg_idx)
+    }
+
+    fn captive_in(infos: &HashMap<String, EscapeInfo>, callee: &str, arg_idx: usize) -> bool {
+        match infos.get(callee) {
             // A variadic callee has no 1:1 argument-to-parameter mapping, so
             // the index would be meaningless. The walker already refuses these
             // (`arity_ok`); mirror it here so the two cannot disagree.
@@ -416,10 +441,30 @@ impl EscapeAnalysis {
         if std::env::var("NSL_NO_ESCAPE_ANALYSIS").as_deref() == Ok("1") {
             return Self::disabled();
         }
+        Self {
+            infos: Self::judge(defs, modules, receiver, resolve, false),
+            slot_infos: Self::judge(defs, modules, receiver, resolve, true),
+            enabled: true,
+        }
+    }
 
+    /// The facts of every body by one set of rules: those for list slots when
+    /// `strict`.
+    fn judge<R>(
+        defs: &HashMap<String, FnDef>,
+        modules: &Modules,
+        receiver: &dyn Fn(&Expr) -> Receiver,
+        resolve: &R,
+        strict: bool,
+    ) -> HashMap<String, EscapeInfo>
+    where
+        R: Fn(Symbol) -> String,
+    {
         let mut nested = HashMap::new();
-        for (key, def) in defs {
-            builtin_named_fns(key, &def.body, resolve, &mut nested);
+        if strict {
+            for (key, def) in defs {
+                builtin_named_fns(key, &def.body, resolve, &mut nested);
+            }
         }
         let with_nested = if nested.is_empty() {
             Cow::Borrowed(defs)
@@ -470,6 +515,7 @@ impl EscapeAnalysis {
                     escaped: HashSet::new(),
                     reaches_value: HashSet::new(),
                     backwards: false,
+                    strict,
                 };
                 // Intra-body fixpoint. A store can precede the assignment that
                 // taints the stored symbol — the loop-carried
@@ -487,25 +533,29 @@ impl EscapeAnalysis {
                 // which over-approximates escapes — the safe direction.
                 //
                 // It ends because every pass but the last adds to one of
-                // finite sets. Stopping it early reported a parameter at the
-                // far end of a long chain of assignments as not kept.
+                // finite sets. Stopping it early reports a parameter at the
+                // far end of a long chain of assignments as not kept, which
+                // the rules for temporaries still do after nine passes.
                 //
-                // Passes alternate between source order and the reverse: a
-                // pass carries an alias along a whole chain that runs its
-                // way, and only one link of a chain that runs the other, so
-                // a long reversed chain took one pass per link.
+                // Strict passes alternate between source order and the
+                // reverse: a pass carries an alias along a whole chain that
+                // runs its way, and only one link of a chain that runs the
+                // other, so a long reversed chain took one pass per link.
+                let mut passes = 0;
                 loop {
                     let before_aliases: usize =
                         walker.aliases.values().map(|t| t.len()).sum();
                     let before_escaped = walker.escaped.len();
                     let before_reaching = walker.reaches_value.len();
                     walker.walk_block(&def.body);
-                    walker.backwards = !walker.backwards;
+                    walker.backwards = strict && !walker.backwards;
+                    passes += 1;
                     let after_aliases: usize =
                         walker.aliases.values().map(|t| t.len()).sum();
-                    if after_aliases == before_aliases
+                    if (after_aliases == before_aliases
                         && walker.escaped.len() == before_escaped
-                        && walker.reaches_value.len() == before_reaching
+                        && walker.reaches_value.len() == before_reaching)
+                        || (!strict && passes > 8)
                     {
                         break;
                     }
@@ -543,10 +593,7 @@ impl EscapeAnalysis {
             }
         }
 
-        Self {
-            infos,
-            enabled: true,
-        }
+        infos
     }
 }
 
@@ -670,6 +717,8 @@ struct Walker<'a, R: Fn(Symbol) -> String> {
     reaches_value: HashSet<usize>,
     /// Whether this pass takes the statements of a block last first.
     backwards: bool,
+    /// Judge for a list slot rather than for a temporary.
+    strict: bool,
 }
 
 impl<R: Fn(Symbol) -> String> Walker<'_, R> {
@@ -730,7 +779,7 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             StmtKind::Assign { target, value, .. } => {
                 let t = self.taint_of(value);
                 // `xs[f(p)] = v` runs `f` too, and it may keep `p`.
-                if !matches!(target.kind, ExprKind::Ident(_)) {
+                if self.strict && !matches!(target.kind, ExprKind::Ident(_)) {
                     self.visit_reads(target);
                 }
                 match &target.kind {
@@ -819,8 +868,10 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             StmtKind::Expr(e) => self.visit_reads(e),
 
             StmtKind::Decorated { decorators, stmt } => {
-                for arg in decorators.iter().filter_map(|d| d.args.as_ref()).flatten() {
-                    self.visit_reads(&arg.value);
+                if self.strict {
+                    for arg in decorators.iter().filter_map(|d| d.args.as_ref()).flatten() {
+                        self.visit_reads(&arg.value);
+                    }
                 }
                 self.walk_stmt(stmt);
             }
@@ -891,7 +942,11 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
 
             // Reading a field of an aliasing object yields the FIELD's storage,
             // not the object's, so the chain breaks. The object is only read.
-            ExprKind::MemberAccess { object, .. } => {
+            ExprKind::MemberAccess { object, member } => {
+                // `p.T` of a vector is the vector itself.
+                if self.strict && (self.resolve)(*member) == "T" {
+                    return self.taint_of(object);
+                }
                 self.visit_reads(object);
                 Taint::new()
             }
@@ -974,7 +1029,11 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             // A lambda body can outlive the call frame; anything it mentions
             // escapes, wherever in it that is.
             ExprKind::Lambda { body, .. } => {
-                let t = self.taint_of_mentions(body, true);
+                let t = if self.strict {
+                    self.taint_of_mentions(body, true)
+                } else {
+                    self.mentioned_params_expr(body)
+                };
                 self.escape_all(&t);
                 Taint::new()
             }
@@ -999,22 +1058,22 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             ExprKind::BlockExpr(b) => self.block_result_taint(b),
 
             // The list holds its elements, and everything an iterable or the
-            // element names counts as put into it. Each part is walked as
-            // well: a call in one of them may keep what it is given.
+            // element names counts as put into it. Strictly, each part is
+            // walked as well: a call in one of them may keep what it is given.
             ExprKind::ListComp {
                 element,
                 generators,
             } => {
                 for g in generators {
-                    let mut t = self.taint_of(&g.iterable);
-                    t.extend(self.taint_of_mentions(&g.iterable, false));
+                    let t = self.taint_of_comprehended(&g.iterable);
                     self.escape_all(&t);
-                    for condition in &g.conditions {
-                        self.visit_reads(condition);
+                    if self.strict {
+                        for condition in &g.conditions {
+                            self.visit_reads(condition);
+                        }
                     }
                 }
-                let mut t = self.taint_of(element);
-                t.extend(self.taint_of_mentions(element, false));
+                let t = self.taint_of_comprehended(element);
                 self.escape_all(&t);
                 Taint::new()
             }
@@ -1097,6 +1156,14 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             || self.nested_fns.contains(&sym)
     }
 
+    /// Whether a call of the name `sym` is not taken for a call of the builtin.
+    /// For a temporary a function defined in the body does not count.
+    fn hides_builtin(&self, sym: Symbol) -> bool {
+        self.params.contains_key(&sym)
+            || self.bound.contains(&sym)
+            || (self.strict && self.nested_fns.contains(&sym))
+    }
+
     /// Whether `object` is reached from a name nothing in the walked body
     /// binds, such as a module alias.
     fn is_outside_name(&self, object: &Expr) -> bool {
@@ -1109,9 +1176,14 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
         }
     }
 
-    /// The parameter `sym` is, and those it may alias: a parameter that has
-    /// been reassigned (`a = b`) holds another one's value.
+    /// The parameter `sym` is, or those it may alias. Strictly, both: a
+    /// parameter that has been reassigned (`a = b`) holds another one's value.
     fn taint_of_name(&self, sym: Symbol) -> Taint {
+        if !self.strict
+            && let Some(&idx) = self.params.get(&sym)
+        {
+            return Taint::from([idx]);
+        }
         let mut t = self.aliases.get(&sym).cloned().unwrap_or_default();
         t.extend(self.params.get(&sym).copied());
         t
@@ -1154,12 +1226,16 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
     /// The body `object.m(..)` runs, if a method of that name can be the one,
     /// and whether the call may instead be to the function held in a field.
     ///
-    /// Only a model has methods. Where the receiver's model is known the call
-    /// runs that model's method, however many others declare the name: a
-    /// model's name is unique in a program, and the compiled call is picked by
-    /// the same pair. Where the receiver is not typed and no field has the
-    /// name, it is taken for the method only one model declares, unless it may
-    /// be a module, whose function of that name is another one.
+    /// Only a model has methods. Where the receiver is not typed and no field
+    /// has the name, it is taken for the method only one model declares.
+    ///
+    /// Strictly, a known receiver runs its model's method however many others
+    /// declare the name (a model's name is unique in a program, and the
+    /// compiled call is picked by the same pair); an untyped one is not taken
+    /// for another model's method where the name may be a decorated imported
+    /// model's, or where it may be a module, whose function of that name is
+    /// another one. For a temporary a known receiver's method is taken only
+    /// where one model declares the name.
     fn method_call(&self, object: &Expr, m: &str) -> (Option<String>, bool) {
         let mut receiver = (self.receiver)(object);
         // The types of an imported body are not known, but `self` is.
@@ -1171,7 +1247,7 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             receiver = Receiver::Model(model.to_string());
         }
         let unique = || {
-            if self.modules.decorated_methods.contains(m) {
+            if self.strict && self.modules.decorated_methods.contains(m) {
                 return None;
             }
             let suffix = method_key("", m);
@@ -1185,7 +1261,10 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
         match receiver {
             Receiver::Model(model) => {
                 let own = method_key(&model, m);
-                if self.defs.contains_key(&own) {
+                if !self.strict {
+                    let field_call = stored && !self.defs.contains_key(&own);
+                    (unique().filter(|key| *key == own), field_call)
+                } else if self.defs.contains_key(&own) {
                     (Some(own), false)
                 } else {
                     (None, stored)
@@ -1194,7 +1273,7 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             Receiver::Struct => (None, true),
             Receiver::Other => (None, false),
             Receiver::Unknown if stored => (None, true),
-            Receiver::Unknown if self.is_outside_name(object) => (None, false),
+            Receiver::Unknown if self.strict && self.is_outside_name(object) => (None, false),
             Receiver::Unknown => (unique(), false),
         }
     }
@@ -1225,7 +1304,9 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
                 }
                 // `make(p)(x)`, `fs[f(p)](x)`: the callee runs as well.
                 _ => {
-                    self.visit_reads(callee);
+                    if self.strict {
+                        self.visit_reads(callee);
+                    }
                     (None, None, None)
                 }
             };
@@ -1233,7 +1314,9 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
         // A function of this body named like a builtin is the one called.
         let nested = match &callee.kind {
             ExprKind::Ident(sym)
-                if !self.params.contains_key(sym) && !self.bound.contains(sym) =>
+                if self.strict
+                    && !self.params.contains_key(sym)
+                    && !self.bound.contains(sym) =>
             {
                 called.as_deref().and_then(|name| self.builtin_named(name))
             }
@@ -1256,7 +1339,7 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
         if let ExprKind::Ident(sym) = &callee.kind
             && maybe_builtin
             && nested.is_none()
-            && !self.is_value_name(*sym)
+            && !self.hides_builtin(*sym)
             && matches!(called.as_deref(), Some("map" | "filter"))
             && let [function, list] = args
         {
@@ -1277,12 +1360,13 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             && maybe_builtin
             && nested.is_none()
             && !is_retaining
-            && !self.is_value_name(*sym)
+            && !self.hides_builtin(*sym)
             && let Some(effect) = called.as_deref().and_then(builtin_effect)
         {
             // These copy from a list written as their argument, which is
             // freed with the call: its items are only read.
-            let copies = matches!(called.as_deref(), Some("stack" | "tensor_cat"));
+            let copies =
+                self.strict && matches!(called.as_deref(), Some("stack" | "tensor_cat"));
             let mut result = Taint::new();
             for (i, a) in args.iter().enumerate() {
                 if copies
@@ -1360,7 +1444,8 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
 
         // Result taint.
         if let Some(m) = &method_name {
-            if ALIAS_PRESERVING_METHODS.contains(&m.as_str()) {
+            // `.to()` to what the receiver already is hands it back.
+            if ALIAS_PRESERVING_METHODS.contains(&m.as_str()) || (self.strict && m == "to") {
                 return recv_taint;
             }
             // An unknown method on an aliasing receiver: the receiver is only
@@ -1369,6 +1454,28 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             return Taint::new();
         }
         Taint::new()
+    }
+
+    /// What a comprehension's iterable or element puts into its list.
+    fn taint_of_comprehended(&mut self, e: &Expr) -> Taint {
+        if !self.strict {
+            return self.mentioned_params_expr(e);
+        }
+        let mut t = self.taint_of(e);
+        t.extend(self.taint_of_mentions(e, false));
+        t
+    }
+
+    /// The parameters `e` mentions by their own names, in the places the rules
+    /// for temporaries look.
+    fn mentioned_params_expr(&self, e: &Expr) -> Taint {
+        let mut out = Taint::new();
+        collect_expr_idents(e, &mut |sym| {
+            if let Some(&i) = self.params.get(&sym) {
+                out.insert(i);
+            }
+        });
+        out
     }
 
     /// The parameters behind every name `e` mentions, at any depth: what a
@@ -1392,6 +1499,131 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             out.extend(self.taint_of_self());
         }
         out
+    }
+}
+
+fn collect_block_idents(b: &Block, f: &mut impl FnMut(Symbol)) {
+    for s in &b.stmts {
+        collect_stmt_idents(s, f);
+    }
+}
+
+fn collect_stmt_idents(s: &Stmt, f: &mut impl FnMut(Symbol)) {
+    match &s.kind {
+        StmtKind::VarDecl {
+            value: Some(v), ..
+        } => collect_expr_idents(v, f),
+        StmtKind::Assign { target, value, .. } => {
+            collect_expr_idents(target, f);
+            collect_expr_idents(value, f);
+        }
+        StmtKind::Return(Some(e)) | StmtKind::Expr(e) => {
+            collect_expr_idents(e, f)
+        }
+        StmtKind::If {
+            condition,
+            then_block,
+            elif_clauses,
+            else_block,
+        } => {
+            collect_expr_idents(condition, f);
+            collect_block_idents(then_block, f);
+            for (c, b) in elif_clauses {
+                collect_expr_idents(c, f);
+                collect_block_idents(b, f);
+            }
+            if let Some(b) = else_block {
+                collect_block_idents(b, f);
+            }
+        }
+        StmtKind::For { iterable, body, .. } => {
+            collect_expr_idents(iterable, f);
+            collect_block_idents(body, f);
+        }
+        StmtKind::While { condition, body } => {
+            collect_expr_idents(condition, f);
+            collect_block_idents(body, f);
+        }
+        StmtKind::WhileLet { expr, body, .. } => {
+            collect_expr_idents(expr, f);
+            collect_block_idents(body, f);
+        }
+        StmtKind::Match { subject, arms } => {
+            collect_expr_idents(subject, f);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    collect_expr_idents(g, f);
+                }
+                collect_block_idents(&a.body, f);
+            }
+        }
+        StmtKind::Decorated { stmt, .. } => collect_stmt_idents(stmt, f),
+        _ => {}
+    }
+}
+
+fn collect_expr_idents(e: &Expr, f: &mut impl FnMut(Symbol)) {
+    match &e.kind {
+        ExprKind::Ident(sym) => f(*sym),
+        ExprKind::Paren(i) | ExprKind::UnaryOp { operand: i, .. } => {
+            collect_expr_idents(i, f)
+        }
+        ExprKind::MemberAccess { object, .. } => collect_expr_idents(object, f),
+        ExprKind::Subscript { object, .. } => collect_expr_idents(object, f),
+        ExprKind::BinaryOp { left, right, .. } | ExprKind::Pipe { left, right } => {
+            collect_expr_idents(left, f);
+            collect_expr_idents(right, f);
+        }
+        ExprKind::Call { callee, args } => {
+            collect_expr_idents(callee, f);
+            for a in args {
+                collect_expr_idents(&a.value, f);
+            }
+        }
+        ExprKind::ListLiteral(xs) | ExprKind::TupleLiteral(xs) => {
+            for x in xs {
+                collect_expr_idents(x, f);
+            }
+        }
+        ExprKind::DictLiteral(ps) => {
+            for (k, v) in ps {
+                collect_expr_idents(k, f);
+                collect_expr_idents(v, f);
+            }
+        }
+        ExprKind::Lambda { body, .. } => collect_expr_idents(body, f),
+        ExprKind::BlockExpr(b) => collect_block_idents(b, f),
+        ExprKind::IfExpr {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            collect_expr_idents(condition, f);
+            collect_expr_idents(then_expr, f);
+            collect_expr_idents(else_expr, f);
+        }
+        ExprKind::ListComp {
+            element,
+            generators,
+        } => {
+            collect_expr_idents(element, f);
+            for g in generators {
+                collect_expr_idents(&g.iterable, f);
+            }
+        }
+        ExprKind::Range { start, end, .. } => {
+            for x in [start, end].into_iter().flatten() {
+                collect_expr_idents(x, f);
+            }
+        }
+        ExprKind::FString(parts) => {
+            for p in parts {
+                if let nsl_ast::expr::FStringPart::Expr(ex) = p {
+                    collect_expr_idents(ex, f);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1591,7 +1823,7 @@ mod tests {
         let src = "model Reads:\n    fn step(self, x: Tensor) -> Tensor:\n        return x * 2.0\nmodel Keeps:\n    fn step(self, x: Tensor) -> int:\n        self.held = x\n        return 0\nfn go(h, p: Tensor):\n    h.step(p)\nmodel Own:\n    fn step(self, x: Tensor) -> Tensor:\n        return x * 2.0\n    fn run(self, p: Tensor):\n        self.step(p)\n";
         let on = |model: &str| {
             analyze_receiving(src, Receiver::Model(model.to_string()), &[])
-                .param_is_captive("go", 1)
+                .param_only_reads("go", 1)
         };
         assert!(on("Reads"));
         assert!(!on("Keeps"));
@@ -1599,8 +1831,8 @@ mod tests {
         assert!(!on("Another"));
         // Untyped, the name says nothing; `self` is its own model.
         let a = analyze_receiving(src, Receiver::Unknown, &[]);
-        assert!(!a.param_is_captive("go", 1));
-        assert!(a.param_is_captive("Own::run", 0));
+        assert!(!a.param_only_reads("go", 1));
+        assert!(a.param_only_reads("Own::run", 0));
     }
 
     #[test]
@@ -1907,7 +2139,7 @@ mod tests {
             "    return || len([1 for i in range(3) if i < sum(p).item()])\n",
         ] {
             let a = analyze_src(&format!("fn f(p):\n{body}"));
-            assert!(!a.param_is_captive("f", 0), "{body}");
+            assert!(!a.param_only_reads("f", 0), "{body}");
         }
     }
 
@@ -1919,11 +2151,11 @@ mod tests {
             "    let q = p\n    return len([q for i in range(1)])\n",
         ] {
             let a = analyze_src(&format!("{KEEP}fn f(into, p):\n{body}"));
-            assert!(!a.param_is_captive("f", 1), "{body}");
+            assert!(!a.param_only_reads("f", 1), "{body}");
         }
         // A condition that only reads keeps nothing.
         let a = analyze_src("fn f(p):\n    return len([i for i in range(9) if i < sum(p).item()])\n");
-        assert!(a.param_is_captive("f", 0));
+        assert!(a.param_only_reads("f", 0));
     }
 
     #[test]
@@ -1937,15 +2169,15 @@ mod tests {
             let a = analyze_src(&format!(
                 "{KEEP}fn pick(into, p):\n    into.append(p)\n    return len\nfn f(into, p):\n{body}"
             ));
-            assert!(!a.param_is_captive("f", 1), "{body}");
+            assert!(!a.param_only_reads("f", 1), "{body}");
         }
     }
 
     #[test]
     fn a_reassigned_parameter_holds_the_other_one() {
         let a = analyze_src("fn f(into, a, b):\n    a = b\n    into.append(a)\n");
-        assert!(!a.param_is_captive("f", 1));
-        assert!(!a.param_is_captive("f", 2), "b is stored under the name a");
+        assert!(!a.param_only_reads("f", 1));
+        assert!(!a.param_only_reads("f", 2), "b is stored under the name a");
     }
 
     /// What only picks an element out, or filters one, is not put into the
@@ -1959,7 +2191,7 @@ mod tests {
             "    return len([[1 for j in range(2) if j < sum(p).item()] for i in range(1)])\n",
         ] {
             let a = analyze_src(&format!("fn f(table, p):\n{body}"));
-            assert!(a.param_is_captive("f", 1), "{body}");
+            assert!(a.param_only_reads("f", 1), "{body}");
         }
         // A closure there keeps what it names, and a call what it stores.
         for body in [
@@ -1967,7 +2199,7 @@ mod tests {
             "    return len([table[add(table, p)] for i in range(1)])\n",
         ] {
             let a = analyze_src(&format!("{KEEP}fn f(table, p):\n{body}"));
-            assert!(!a.param_is_captive("f", 1), "{body}");
+            assert!(!a.param_only_reads("f", 1), "{body}");
         }
     }
 
@@ -1986,7 +2218,7 @@ mod tests {
         }
         src += "        a1 = p\n";
         let a = analyze_src(&src);
-        assert!(!a.param_is_captive("f", 2));
+        assert!(!a.param_only_reads("f", 2));
     }
 
     /// A chain that runs against the source took one pass per link.
@@ -2006,7 +2238,7 @@ mod tests {
             src += &format!("        a{} = a{i}\n", i + 1);
         }
         let a = analyze_src(&src);
-        assert!(!a.param_is_captive("f", 2));
+        assert!(!a.param_only_reads("f", 2));
     }
 
     #[test]
@@ -2015,7 +2247,7 @@ mod tests {
             let a = analyze_src(&format!(
                 "fn f(into, p):\n    fn {name}(h, x):\n        h.append(x)\n    {name}(into, p)\n"
             ));
-            assert!(!a.param_is_captive("f", 1), "{name}");
+            assert!(!a.param_only_reads("f", 1), "{name}");
         }
     }
 
@@ -2025,12 +2257,12 @@ mod tests {
         let reader = "model R:\n    fn step(self, h, x: Tensor) -> Tensor:\n        return x * 2.0\n";
         let relay = "fn relay(h, p):\n    l.step(h, p)\nfn deep(h, p):\n    l.sub.step(h, p)\n";
         let a = analyze_receiving(&format!("{reader}{relay}"), Receiver::Unknown, &[]);
-        assert!(!a.param_is_captive("relay", 1));
-        assert!(!a.param_is_captive("deep", 1));
+        assert!(!a.param_only_reads("relay", 1));
+        assert!(!a.param_only_reads("deep", 1));
         // A value of the body is still taken for the one method of the name.
         for body in ["    h.step(h, p)\n", "    for m in h:\n        m.step(h, p)\n"] {
             let a = analyze_receiving(&format!("{reader}fn f(h, p):\n{body}"), Receiver::Unknown, &[]);
-            assert!(a.param_is_captive("f", 1), "{body}");
+            assert!(a.param_only_reads("f", 1), "{body}");
         }
     }
 
@@ -2045,6 +2277,43 @@ mod tests {
         }
         let a = analyze_src(&format!("fn f(p):\n    return {body}\n"));
         assert!(!a.param_is_captive("f", 0));
+    }
+
+    /// A temporary is released by the rules it always was; only a list slot
+    /// asks the stricter ones, whose extra findings would leak temporaries.
+    #[test]
+    fn the_stricter_rules_are_for_list_slots_only() {
+        // `y` may alias `p`, and the comprehension names `y`.
+        let a = analyze_src(
+            "fn f(p):\n    let y = p.reshape([2, 2])\n    return len([sum(y[i]) for i in range(2)])\n",
+        );
+        assert!(a.param_is_captive("f", 0));
+        assert!(!a.param_only_reads("f", 0));
+        // A method of the name in an imported decorated model.
+        let src = "fn f(m, p):\n    return m.step(p)\nmodel One:\n    fn step(self, x: Tensor) -> Tensor:\n        return x * 2.0\n";
+        let mut interner = Interner::new();
+        let defs = parse_defs(src, &mut interner);
+        let modules = Modules {
+            decorated_methods: ["step".to_string()].into_iter().collect(),
+            ..Modules::default()
+        };
+        let resolve = |sym: Symbol| {
+            interner.resolve(sym.0).unwrap_or("<unknown>").to_string()
+        };
+        let a = EscapeAnalysis::analyze_in_modules(&defs, &modules, &resolve);
+        assert!(a.param_is_captive("f", 1));
+        assert!(!a.param_only_reads("f", 1));
+    }
+
+    /// `p.to(f32)` of an f32 tensor and `p.T` of a vector are `p`.
+    #[test]
+    fn a_result_that_can_be_the_argument_itself_keeps_its_slot() {
+        for value in ["p.to(f32)", "p.T", "half_to_f32(p)", "cast_like(p, p)"] {
+            let a = analyze_src(&format!("fn f(into, p):\n    into.append({value})\n"));
+            assert!(!a.param_only_reads("f", 1), "{value}");
+            let a = analyze_src(&format!("fn f(p):\n    let q = {value}\n    return q\n"));
+            assert!(!a.param_only_reads("f", 0), "{value}");
+        }
     }
 
     #[test]

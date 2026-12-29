@@ -170,6 +170,9 @@ struct Facts<'a> {
     returns_new_closure: &'a dyn Fn(&str) -> bool,
     /// The function is known not to keep its argument of that number.
     reads_argument: &'a dyn Fn(&str, usize) -> bool,
+    /// The same by the stricter rules a list slot is released on: nor does it
+    /// hand back that very tensor.
+    reads_slot_argument: &'a dyn Fn(&str, usize) -> bool,
     /// A function, or a model method by its `Model::method` key, that is
     /// called as written: what is known of its body holds of the call.
     is_plain_function: &'a dyn Fn(&str) -> bool,
@@ -831,6 +834,7 @@ impl Compiler<'_> {
             is_user_function: &|name| self.registry.functions.contains_key(name),
             returns_new_closure: &|name| self.registry.new_closure_fns.contains(name),
             reads_argument: &|name, i| self.escape.param_is_captive(name, i),
+            reads_slot_argument: &|name, i| self.escape.param_only_reads(name, i),
             is_plain_function: &|name| self.plain_functions.contains(name),
             new_value: &|expr, rests| self.with_values(|values| values.is_new(expr, rests)),
             new_returns: &self.new_returns,

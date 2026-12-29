@@ -607,6 +607,23 @@ impl Walk<'_, '_> {
                     }
                 }
             }
+            // `half_to_f32(x)` and `cast_like(x, like)` hand `x` itself back
+            // where nothing is converted, and a callee or a list may keep that
+            // result with no reference of its own. A slot is not released
+            // after one. (The lists freed with their tensors are found as
+            // before.)
+            ExprKind::Ident(name)
+                if self.slots.is_some()
+                    && self.builtin(*name, &["half_to_f32", "cast_like"]) =>
+            {
+                for (i, arg) in args.iter().enumerate() {
+                    if i == 0 {
+                        self.visit_expr(&arg.value);
+                    } else {
+                        self.operand(&arg.value);
+                    }
+                }
+            }
             ExprKind::Ident(name) => {
                 let text = (self.facts.name)(*name);
                 let reads = builtin_returns_owned_ref(&text)
@@ -642,7 +659,7 @@ impl Walk<'_, '_> {
             && (self.facts.is_plain_function)(key)
             && args.iter().all(|arg| arg.name.is_none());
         for (i, arg) in args.iter().enumerate() {
-            if plain && (self.facts.reads_argument)(key, i) {
+            if plain && (self.facts.reads_slot_argument)(key, i) {
                 self.operand(&arg.value);
             } else {
                 self.visit_expr(&arg.value);

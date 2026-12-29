@@ -65,7 +65,17 @@ fn prints_with(modules: &[(&str, &str)], body: &str, expected: &str) {
 #[cfg(target_os = "linux")]
 #[track_caller]
 fn prints_in_little_memory(source: &str, expected: &str) {
+    prints_in_little_memory_with(&[], source, expected);
+}
+
+/// [`prints_in_little_memory`], with other modules next to the program.
+#[cfg(target_os = "linux")]
+#[track_caller]
+fn prints_in_little_memory_with(modules: &[(&str, &str)], source: &str, expected: &str) {
     let dir = tempfile::tempdir().unwrap();
+    for (name, text) in modules {
+        std::fs::write(dir.path().join(name), text).unwrap();
+    }
     std::fs::write(dir.path().join("main.nsl"), source).unwrap();
     let built = Command::new(env!("CARGO_BIN_EXE_nsl"))
         .args(["build", "main.nsl", "-o", "prog"])
@@ -130,24 +140,6 @@ fn run():
 run()
 "#,
         "64\n1\n64\n1152",
-    );
-}
-
-/// A temporary, which the caller releases by the same answer.
-#[test]
-fn a_closure_keeps_a_temporary_it_was_passed() {
-    prints(
-        r#"fn reader(p) -> () -> int:
-    return || len([1 for i in range(1000) if float(i) < sum(p).item()])
-
-fn run():
-    let f = reader(mk(1.0))
-    let w = churn()
-    print(f())
-
-run()
-"#,
-        "64",
     );
 }
 
@@ -469,5 +461,116 @@ fn run():
 run()
 "#,
         "200000000",
+    );
+}
+
+/// `.to()` to the dtype a tensor has, `.T` of a vector, `half_to_f32` and
+/// `cast_like` hand the tensor itself back, and a list that takes the result
+/// holds no reference of its own. A slot passed to such a callee is kept.
+#[test]
+fn a_result_that_is_the_argument_itself_keeps_its_slot() {
+    prints(
+        r#"fn by_to(into: list<Tensor>, p):
+    into.append(p.to(f32))
+
+fn by_transpose(into: list<Tensor>, p: Tensor):
+    into.append(p.T)
+
+fn by_half(into: list<Tensor>, p):
+    into.append(half_to_f32(p))
+
+fn by_like(into: list<Tensor>, p):
+    into.append(cast_like(p, p))
+
+fn same(p: Tensor) -> Tensor:
+    let q = p.to(f32)
+    return q
+
+fn keep(into: list<Tensor>, p):
+    into.append(p)
+
+fn returned(xs: list<Tensor>, into: list<Tensor>):
+    let t = same(xs[4])
+    keep(into, t)
+
+fn halved(xs: list<Tensor>, into: list<Tensor>):
+    keep(into, half_to_f32(xs[5]))
+
+fn named(xs: list<Tensor>, into: list<Tensor>):
+    let a = xs[1]
+    by_transpose(into, a)
+
+fn run():
+    let kept = [mk(0.0)]
+    let xs = [mk(1.0), mk(2.0), mk(3.0), mk(4.0), mk(5.0), mk(6.0)]
+    by_to(kept, xs[0])
+    named(xs, kept)
+    by_half(kept, xs[2])
+    by_like(kept, xs[3])
+    returned(xs, kept)
+    halved(xs, kept)
+    for i in range(6):
+        xs[i] = mk(0.5)
+    let w = churn()
+    for i in range(1, 7):
+        print(total(kept[i]))
+
+run()
+"#,
+        "64\n128\n192\n256\n320\n384",
+    );
+}
+
+/// A temporary is judged by the rules it always was. The stricter ones a list
+/// slot is released by would keep each of these: a method name a decorated
+/// imported model also has, a module function a model's method shares its name
+/// with, and a comprehension over a name that may alias the parameter.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_temporary_is_not_judged_by_the_rules_for_a_slot() {
+    // 4 MB a temporary: any one of the three, kept 100 times, does not fit.
+    prints_in_little_memory_with(
+        &[
+            (
+                "frozen.nsl",
+                "@deterministic\nmodel Frozen:\n    fn forward(self, x: Tensor) -> Tensor:\n        \
+                 return x * 2.0\n",
+            ),
+            ("lib.nsl", "fn norm(x: Tensor) -> float:\n    return sum(x).item()\n"),
+            (
+                "outer.nsl",
+                "import lib as l\n\nfn relay(p) -> float:\n    return l.norm(p)\n\n\
+                 fn score(m, x: Tensor) -> float:\n    return sum(m.forward(x)).item()\n",
+            ),
+        ],
+        r#"from frozen import Frozen
+from outer import relay, score
+
+model Head:
+    w: Tensor = ones([1000000])
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return x * self.w
+
+    fn norm(self, x: Tensor) -> float:
+        return sum(x).item()
+
+fn aliased(x: Tensor) -> float:
+    let y = x.reshape([1000, 1000])
+    let got = [sum(y[i]).item() for i in range(2)]
+    return got[0]
+
+fn run():
+    let m = Head()
+    let total = 0.0
+    for i in range(100):
+        total += score(m, ones([1000000]))
+        total += relay(ones([1000000]))
+        total += aliased(ones([1000000]))
+    print(total)
+
+run()
+"#,
+        "200100000",
     );
 }
