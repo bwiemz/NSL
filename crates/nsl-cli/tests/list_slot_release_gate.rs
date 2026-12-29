@@ -1074,3 +1074,44 @@ print(gen(m, 800))
         "160000",
     );
 }
+
+/// A name first bound under an `if` or a `match` in a loop takes a reference
+/// each time it runs, and gives it up as one bound by the loop itself does:
+/// the usual first step of a key-value cache.
+#[test]
+#[cfg(target_os = "linux")]
+fn memory_is_flat_for_an_element_named_in_a_branch() {
+    runs_in_150_mb(
+        r#"fn cache(n: int) -> float:
+    let ks: list<Tensor> = []
+    for t in range(n):
+        for l in range(2):
+            if t == 0:
+                ks.append(ones([1, 1000]))
+            else:
+                let past = ks[l]
+                ks[l] = tensor_cat([past, ones([1, 1000])], 1)
+    return sum(ks[0]).item() + sum(ks[1]).item()
+
+fn branches(n: int) -> float:
+    let xs = [ones([200000])]
+    let total = 0.0
+    let i = 0
+    while i < n:
+        if i % 2 == 0:
+            let a = xs[0]
+            total = total + sum(a).item()
+        xs[0] = ones([200000])
+        i = i + 1
+        if i > 1:
+            let b = xs[0]
+            total = total + sum(b).item()
+            continue
+    return total
+
+print(cache(200))
+print(branches(400))
+"#,
+        "400000\n119800000",
+    );
+}
