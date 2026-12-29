@@ -171,6 +171,22 @@ impl Compiler<'_> {
             .map(|md| self.resolve_sym(md.name).to_string())
             .collect();
 
+        // A constructor of an imported struct is this object's own copy; only
+        // the module declaring the struct exports one.
+        let own_structs: std::collections::HashSet<String> = stmts
+            .iter()
+            .filter_map(|s| match &s.kind {
+                StmtKind::StructDef(sd) => Some(sd),
+                StmtKind::Decorated { stmt, .. } => match &stmt.kind {
+                    StmtKind::StructDef(sd) => Some(sd),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .map(|sd| self.resolve_sym(sd.name).to_string())
+            .collect();
+        let model_linkage = if self.compile_options.export.model_symbols { Linkage::Export } else { linkage };
+
         let struct_names: Vec<String> = self
             .types
             .struct_layouts
@@ -188,9 +204,10 @@ impl Compiler<'_> {
                 sig.params.push(AbiParam::new(field.cl_type));
             }
             sig.returns.push(AbiParam::new(pointer_type()));
+            let struct_linkage = if own_structs.contains(&sname) { linkage } else { Linkage::Local };
             let func_id = self
                 .module
-                .declare_function(&format!("__nsl_struct_{sname}"), linkage, &sig)
+                .declare_function(&format!("__nsl_struct_{sname}"), struct_linkage, &sig)
                 .map_err(|e| {
                     CodegenError::new(format!("failed to declare struct ctor '{sname}': {e}"))
                 })?;
@@ -224,7 +241,7 @@ impl Compiler<'_> {
             let ctor_name = format!("__nsl_model_{model_name}");
             let ctor_id = self
                 .module
-                .declare_function(&ctor_name, linkage, &ctor_sig)
+                .declare_function(&ctor_name, model_linkage, &ctor_sig)
                 .map_err(|e| {
                     CodegenError::new(format!("failed to declare model ctor '{model_name}': {e}"))
                 })?;
@@ -280,7 +297,7 @@ impl Compiler<'_> {
 
                     let method_id = self
                         .module
-                        .declare_function(&mangled, linkage, &method_sig)
+                        .declare_function(&mangled, model_linkage, &method_sig)
                         .map_err(|e| {
                             CodegenError::new(format!(
                                 "failed to declare model method '{mangled}': {e}"

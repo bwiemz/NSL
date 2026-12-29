@@ -372,7 +372,7 @@ fn run_build_multi(
                 };
 
                 for stmt in &dep_data.ast.stmts {
-                    if let nsl_ast::stmt::StmtKind::FnDef(fn_def) = &stmt.kind {
+                    if let Some(fn_def) = crate::loader::exported_fn(stmt, &interner) {
                         let raw_name = interner.resolve(fn_def.name.0).unwrap_or("<unknown>").to_string();
                         let mangled_name = crate::mangling::mangle(&dep_data.module_prefix, &raw_name);
                         let sig = temp_compiler.build_fn_signature(fn_def);
@@ -512,7 +512,8 @@ fn run_build_multi(
             entry_options.imported_model.tensor_fields_without_dims =
                 imported_tensor_fields_without_dims;
             entry_options.imported_model.field_values = imported_model_field_values;
-            entry_options.imported_model.functions = graph.imported_functions(&interner);
+            entry_options.imported_model.functions = graph.imported_functions(&interner, &graph.entry);
+            entry_options.export.model_symbols = graph.lends_models(&graph.entry);
             let entry_options = &entry_options;
 
             match nsl_codegen::compile_entry_returning_plan(
@@ -538,129 +539,23 @@ fn run_build_multi(
         } else {
             // Library module: export all functions.
             // If this module has dependencies (imports from other modules), inject their symbols.
-            let mut lib_imported_fns = Vec::new();
-            let mut lib_struct_layouts: HashMap<String, nsl_codegen::context::StructLayout> = HashMap::new();
-            let mut lib_model_names = std::collections::HashSet::new();
-            let mut lib_model_method_bodies: HashMap<String, HashMap<String, nsl_ast::decl::FnDef>> =
-                HashMap::new();
-
-            // Check if this module has any imports
-            let has_imports = mod_data.ast.stmts.iter().any(|s| {
-                matches!(s.kind, nsl_ast::stmt::StmtKind::FromImport(_) | nsl_ast::stmt::StmtKind::Import(_))
-            });
-
-            if has_imports {
-                // Collect symbols from all transitive deps of this module
-                for dep_path in &graph.dep_order {
-                    if dep_path == path || dep_path == &graph.entry {
-                        continue;
-                    }
-                    // Only include deps that are before this module in dep_order
-                    // (i.e., deps of this module, not modules that depend on it)
-                    let dep_idx = graph.dep_order.iter().position(|p| p == dep_path).unwrap_or(usize::MAX);
-                    let cur_idx = graph.dep_order.iter().position(|p| p == path).unwrap_or(usize::MAX);
-                    if dep_idx >= cur_idx {
-                        continue;
-                    }
-
-                    let dep_data = &graph.modules[dep_path];
-                    let mut temp_compiler = match nsl_codegen::compiler::Compiler::new(&interner, &dep_data.type_map, &layout_options) {
-                        Ok(c) => c,
-                        Err(e) => crate::pipeline::exit_on_codegen_error_in(&source_map, &e, dep_path),
-                    };
-
-                    for stmt in &dep_data.ast.stmts {
-                        if let nsl_ast::stmt::StmtKind::FnDef(fn_def) = &stmt.kind {
-                            let raw_name = interner.resolve(fn_def.name.0).unwrap_or("<unknown>").to_string();
-                            let mangled_name = crate::mangling::mangle(&dep_data.module_prefix, &raw_name);
-                            let sig = temp_compiler.build_fn_signature(fn_def);
-                            lib_imported_fns.push((raw_name, mangled_name, sig));
-                        }
-                    }
-
-                    // Inject previously-collected struct layouts from earlier deps
-                    for (name, layout) in &lib_struct_layouts {
-                        temp_compiler.types.struct_layouts.insert(name.clone(), layout.clone());
-                    }
-
-                    if let Err(e) = temp_compiler.collect_structs(&dep_data.ast.stmts) {
-                        crate::pipeline::exit_on_codegen_error(
-                            &source_map,
-                            &e,
-                            Some(&format!("collecting structs from '{}'", dep_path.display())),
-                        );
-                    }
-                    if let Err(e) = temp_compiler.collect_models(&dep_data.ast.stmts) {
-                        crate::pipeline::exit_on_codegen_error(
-                            &source_map,
-                            &e,
-                            Some(&format!("collecting models from '{}'", dep_path.display())),
-                        );
-                    }
-
-                    let model_sigs = temp_compiler.build_model_signatures(&dep_data.ast.stmts);
-                    lib_imported_fns.extend(model_sigs);
-
-                    for stmt in &dep_data.ast.stmts {
-                        // Unwrap `@decorator`-wrapped model defs too — a decorated
-                        // model is still an imported model.
-                        let md = match &stmt.kind {
-                            nsl_ast::stmt::StmtKind::ModelDef(md) => Some(md),
-                            nsl_ast::stmt::StmtKind::Decorated { stmt: inner, .. } => {
-                                match &inner.kind {
-                                    nsl_ast::stmt::StmtKind::ModelDef(md) => Some(md),
-                                    _ => None,
-                                }
-                            }
-                            _ => None,
-                        };
-                        let Some(md) = md else { continue };
-                        let model_name =
-                            interner.resolve(md.name.0).unwrap_or("<unknown>").to_string();
-                        lib_model_names.insert(model_name.clone());
-
-                        // The escape analysis needs an imported callee's BODY to
-                        // prove its parameters captive; without it every argument
-                        // passed into an imported model method stays conservative.
-                        // Read the methods straight off the dependency AST —
-                        // `Compiler::model_method_bodies` is populated by
-                        // `declare_user_functions_with_linkage`, which the dep
-                        // pre-scan above never runs.
-                        let mut methods = HashMap::new();
-                        for member in &md.members {
-                            if let nsl_ast::decl::ModelMember::Method(fn_def, _) = member {
-                                let mname = interner
-                                    .resolve(fn_def.name.0)
-                                    .unwrap_or("<unknown>")
-                                    .to_string();
-                                methods.insert(mname, fn_def.clone());
-                            }
-                        }
-                        if !methods.is_empty() {
-                            lib_model_method_bodies
-                                .entry(model_name)
-                                .or_default()
-                                .extend(methods);
-                        }
-                    }
-
-                    for (name, layout) in std::mem::take(&mut temp_compiler.types.struct_layouts) {
-                        lib_struct_layouts.insert(name, layout);
-                    }
-                }
+            let lib = library_imports(&graph, path, &interner, &source_map, &layout_options);
+            let mut lib_options = imported_options.clone();
+            if !mod_data.model_modules.is_empty() {
+                // Its bodies are read with what the program declares.
+                lib_options.imported_model.functions = graph.imported_functions(&interner, path);
             }
-
             match nsl_codegen::compile_module_with_imports(
                 &mod_data.ast,
                 &interner,
                 &mod_data.type_map,
                 &mod_data.module_prefix,
-                &lib_imported_fns,
-                lib_struct_layouts,
-                lib_model_names,
-                lib_model_method_bodies,
+                &lib.fns,
+                lib.struct_layouts,
+                lib.model_names,
+                lib.model_method_bodies,
                 dump_ir,
-                &imported_options,
+                &lib_options,
             ) {
                 Ok(bytes) => bytes,
                 Err(e) => crate::pipeline::exit_on_codegen_error_in(&source_map, &e, path),
@@ -755,4 +650,128 @@ fn run_build_multi(
             process::exit(1);
         }
     }
+}
+
+/// The symbols and layouts a module the entry imports is compiled against.
+#[derive(Default)]
+pub(super) struct LibraryImports {
+    pub fns: Vec<(String, String, nsl_codegen::Signature)>,
+    pub struct_layouts: HashMap<String, nsl_codegen::context::StructLayout>,
+    pub model_names: std::collections::HashSet<String>,
+    pub model_method_bodies: HashMap<String, HashMap<String, nsl_ast::decl::FnDef>>,
+}
+
+/// What the module at `path` takes from the modules before it, and, where
+/// functions of it were copied for models of other modules, those models.
+pub(super) fn library_imports(
+    graph: &crate::loader::ModuleGraph,
+    path: &PathBuf,
+    interner: &Interner,
+    source_map: &SourceMap,
+    layout_options: &nsl_codegen::CompileOptions,
+) -> LibraryImports {
+    let mod_data = &graph.modules[path];
+    let mut out = LibraryImports::default();
+    let has_imports = mod_data.ast.stmts.iter().any(|s| {
+        matches!(s.kind, nsl_ast::stmt::StmtKind::FromImport(_) | nsl_ast::stmt::StmtKind::Import(_))
+    });
+    let needs_models = !mod_data.model_modules.is_empty();
+    if !has_imports && !needs_models {
+        return out;
+    }
+    let position = |p: &PathBuf| graph.dep_order.iter().position(|q| q == p).unwrap_or(usize::MAX);
+    let current = position(path);
+    // The layouts of every module read so far, this one's included: a later
+    // model may hold one of them.
+    let mut known: HashMap<String, nsl_codegen::context::StructLayout> = HashMap::new();
+
+    for dep_path in &graph.dep_order {
+        let own = dep_path == path;
+        let earlier = position(dep_path) < current && *dep_path != graph.entry;
+        if !earlier && !needs_models {
+            continue;
+        }
+
+        let dep_data = &graph.modules[dep_path];
+        let mut temp_compiler = match nsl_codegen::compiler::Compiler::new(interner, &dep_data.type_map, layout_options) {
+            Ok(c) => c,
+            Err(e) => crate::pipeline::exit_on_codegen_error_in(source_map, &e, dep_path),
+        };
+
+        // Only a module before this one can be called into by name.
+        if earlier {
+            for stmt in &dep_data.ast.stmts {
+                if let Some(fn_def) = crate::loader::exported_fn(stmt, interner) {
+                    let raw_name = interner.resolve(fn_def.name.0).unwrap_or("<unknown>").to_string();
+                    let mangled_name = crate::mangling::mangle(&dep_data.module_prefix, &raw_name);
+                    let sig = temp_compiler.build_fn_signature(fn_def);
+                    out.fns.push((raw_name, mangled_name, sig));
+                }
+            }
+        }
+
+        // Inject previously-collected struct layouts from earlier deps
+        for (name, layout) in &known {
+            temp_compiler.types.struct_layouts.insert(name.clone(), layout.clone());
+        }
+        if let Err(e) = temp_compiler.collect_structs(&dep_data.ast.stmts) {
+            crate::pipeline::exit_on_codegen_error(
+                source_map,
+                &e,
+                Some(&format!("collecting structs from '{}'", dep_path.display())),
+            );
+        }
+        if let Err(e) = temp_compiler.collect_models(&dep_data.ast.stmts) {
+            crate::pipeline::exit_on_codegen_error(
+                source_map,
+                &e,
+                Some(&format!("collecting models from '{}'", dep_path.display())),
+            );
+        }
+        let layouts = std::mem::take(&mut temp_compiler.types.struct_layouts);
+        known.extend(layouts.iter().map(|(name, layout)| (name.clone(), layout.clone())));
+        if own {
+            continue;
+        }
+
+        temp_compiler.types.struct_layouts = layouts.clone();
+        out.fns.extend(temp_compiler.build_model_signatures(&dep_data.ast.stmts));
+
+        for stmt in &dep_data.ast.stmts {
+            // Unwrap `@decorator`-wrapped model defs too — a decorated
+            // model is still an imported model.
+            let md = match &stmt.kind {
+                nsl_ast::stmt::StmtKind::ModelDef(md) => Some(md),
+                nsl_ast::stmt::StmtKind::Decorated { stmt: inner, .. } => match &inner.kind {
+                    nsl_ast::stmt::StmtKind::ModelDef(md) => Some(md),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(md) = md else { continue };
+            let model_name = interner.resolve(md.name.0).unwrap_or("<unknown>").to_string();
+            out.model_names.insert(model_name.clone());
+
+            // The escape analysis needs an imported callee's BODY to
+            // prove its parameters captive; without it every argument
+            // passed into an imported model method stays conservative.
+            // Read the methods straight off the dependency AST —
+            // `Compiler::model_method_bodies` is populated by
+            // `declare_user_functions_with_linkage`, which the dep
+            // pre-scan above never runs.
+            let mut methods = HashMap::new();
+            for member in &md.members {
+                if let nsl_ast::decl::ModelMember::Method(fn_def, _) = member {
+                    let mname = interner.resolve(fn_def.name.0).unwrap_or("<unknown>").to_string();
+                    methods.insert(mname, fn_def.clone());
+                }
+            }
+            if !methods.is_empty() {
+                out.model_method_bodies.entry(model_name).or_default().extend(methods);
+            }
+        }
+
+        out.struct_layouts.extend(layouts);
+    }
+    out
 }

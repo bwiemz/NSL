@@ -11,6 +11,7 @@ mod meta_flags;
 mod pipeline;
 mod mangling;
 mod resolver;
+mod specialize;
 mod standalone;
 mod stdlib_reference;
 mod unique_names;
