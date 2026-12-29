@@ -57,7 +57,7 @@ impl Scan<'_, '_> {
             {
                 true
             }
-            _ => self.compiler.loop_binding_rhs_is_owning(value),
+            _ => self.compiler.loop_binding_rhs_is_owning(None, value),
         };
         if !referenced {
             self.unreferenced.insert(name);

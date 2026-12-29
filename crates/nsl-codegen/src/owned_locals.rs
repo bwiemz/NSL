@@ -91,6 +91,8 @@ struct Plan {
     tensor_list_values: HashSet<NodeId>,
     /// Names whose tensors a dict that takes a reference to them may release.
     dict_values: HashSet<Symbol>,
+    /// What the other lists may release.
+    list_slots: tensor_lists::ListSlots,
 }
 
 /// A function body's slots.
@@ -117,6 +119,22 @@ impl OwnedSlots {
     pub(crate) fn releases_from_dict(&self, name: Symbol) -> bool {
         self.plan.dict_values.contains(&name)
     }
+
+    /// The same for a slot of a list, see [`tensor_lists::list_slots`].
+    pub(crate) fn releases_from_list(&self, name: Symbol) -> bool {
+        self.plan.list_slots.sources.contains(&name)
+    }
+
+    /// Whether the value of the read `id` is done with when its statement
+    /// ends.
+    pub(crate) fn reads_for_the_statement(&self, id: NodeId) -> bool {
+        self.plan.list_slots.transient.contains(&id)
+    }
+
+    /// Whether the name the read `id` is bound to takes a reference.
+    pub(crate) fn reads_for_a_name(&self, id: NodeId) -> bool {
+        self.plan.list_slots.bound.contains(&id)
+    }
 }
 
 /// What the walk asks the compiler.
@@ -128,6 +146,9 @@ struct Facts<'a> {
     returns_new_closure: &'a dyn Fn(&str) -> bool,
     /// The function is known not to keep its argument of that number.
     reads_argument: &'a dyn Fn(&str, usize) -> bool,
+    /// A function, or a model method by its `Model::method` key, that is
+    /// called as written: what is known of its body holds of the call.
+    is_plain_function: &'a dyn Fn(&str) -> bool,
     /// Whether a tensor is new, given that what it adds to the rests holds.
     new_value: &'a dyn Fn(&Expr, &mut Rests) -> bool,
     /// The functions every return of which is a new tensor.
@@ -586,9 +607,10 @@ fn plan(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts, release_tensors:
             assigned.insert(binding.name);
         }
     }
-    let (lists, dict_values) = if release_tensors && !scan.lowered {
+    let (lists, dict_values, list_slots) = if release_tensors && !scan.lowered {
         let lists = tensor_lists::find(body, params, facts);
-        (lists, tensor_lists::given_to_dicts(body, params, facts))
+        let dict_values = tensor_lists::given_to_dicts(body, params, facts);
+        (lists, dict_values, tensor_lists::list_slots(body, params, facts))
     } else {
         Default::default()
     };
@@ -637,6 +659,7 @@ fn plan(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts, release_tensors:
     plan.tensor_lists = lists.names;
     plan.tensor_list_values = lists.values;
     plan.dict_values = dict_values;
+    plan.list_slots = list_slots;
     plan
 }
 
@@ -689,6 +712,7 @@ impl Compiler<'_> {
             is_user_function: &|name| self.registry.functions.contains_key(name),
             returns_new_closure: &|name| self.registry.new_closure_fns.contains(name),
             reads_argument: &|name, i| self.escape.param_is_captive(name, i),
+            is_plain_function: &|name| self.plain_functions.contains(name),
             new_value: &|expr, rests| self.with_values(|values| values.is_new(expr, rests)),
             new_returns: &self.new_returns,
         })

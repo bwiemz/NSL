@@ -56,6 +56,16 @@ impl Holds {
         self.loops.pop();
     }
 
+    /// Whether what is retained now is released, where a statement ends.
+    pub(crate) fn within_statement(&self) -> bool {
+        self.statements > 0
+    }
+
+    /// Release `value`, which already has its reference, with the holds.
+    pub(crate) fn push(&mut self, value: Value) {
+        self.held.push(value);
+    }
+
     /// The mark of the innermost loop's body.
     pub(crate) fn loop_mark(&self) -> usize {
         self.loops.last().copied().unwrap_or(self.held.len())

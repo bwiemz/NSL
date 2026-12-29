@@ -5,8 +5,11 @@ const INITIAL_CAP: i64 = 8;
 /// A list, or a tuple. A tuple is shared by reference count: compiled code
 /// takes a reference for each holder and releases it (`nsl_tuple_retain`,
 /// `nsl_tuple_release`), and the tuple holds its own reference to the tensors
-/// and tuples a literal put in it (`nsl_tuple_mark`). A list takes no further
-/// references and marks nothing.
+/// and tuples a literal put in it (`nsl_tuple_mark`). A list may hold a
+/// reference of its own to a tensor in a slot (`nsl_list_push_owned`,
+/// `nsl_list_set_owned`), which it gives up when the slot is written by another
+/// such store or when the list is freed. A read that may keep the handle
+/// forfeits that reference, so the tensor leaks and is never freed under it.
 #[repr(C)]
 pub struct NslList {
     data: *mut i64,
@@ -19,6 +22,35 @@ pub struct NslList {
     tensors: u64,
     /// Likewise for tuples.
     tuples: u64,
+    /// The slots holding a tensor this list has a reference of its own to,
+    /// and may give up.
+    owned: Option<Box<Owned>>,
+}
+
+/// One bit per slot.
+#[derive(Default)]
+struct Owned(Vec<u64>);
+
+impl Owned {
+    fn set(&mut self, index: usize) {
+        if index / 64 >= self.0.len() {
+            self.0.resize(index / 64 + 1, 0);
+        }
+        self.0[index / 64] |= 1 << (index % 64);
+    }
+
+    fn has(&self, index: usize) -> bool {
+        self.0.get(index / 64).is_some_and(|word| word >> (index % 64) & 1 != 0)
+    }
+
+    /// Clear the bit of `index`, and say whether it was set.
+    fn take(&mut self, index: usize) -> bool {
+        let had = self.has(index);
+        if had {
+            self.0[index / 64] &= !(1 << (index % 64));
+        }
+        had
+    }
 }
 
 impl NslList {
@@ -42,23 +74,66 @@ impl NslList {
         self.peek_all()[index]
     }
 
-    /// The slot at `index`, for any other reader: it may keep the handle.
-    /// A new read starts here until it is shown to keep none.
+    /// The slot at `index`, for any other reader: it may keep the handle, so
+    /// the list's own reference to it, if any, is never given up. A new read
+    /// starts here until it is shown to keep none.
     pub(crate) fn share(&mut self, index: usize) -> i64 {
-        self.peek(index)
+        let value = self.peek(index);
+        self.unmark(index);
+        value
     }
 
     /// Every slot, for a reader as [`NslList::share`].
     pub(crate) fn share_all(&mut self) -> &[i64] {
+        self.owned = None;
         self.peek_all()
     }
 
-    /// Store `value` over the slot at `index`, which is in range. No count is
-    /// given up for what was there.
-    fn replace_raw(&mut self, index: usize, value: i64) {
+    /// Store `value` over the slot at `index`, which is in range. Returns what
+    /// was there if the list had a reference of its own to it, for the caller
+    /// to give up or to leave.
+    fn replace_raw(&mut self, index: usize, value: i64) -> Option<i64> {
+        let old = self.unmark(index).then(|| self.peek(index));
         assert!(index < self.len as usize);
         // SAFETY: a list holds `len` slots.
         unsafe { *self.data.add(index) = value };
+        old
+    }
+
+    fn mark(&mut self, index: usize) {
+        self.owned.get_or_insert_with(Default::default).set(index);
+    }
+
+    fn unmark(&mut self, index: usize) -> bool {
+        self.owned.as_mut().is_some_and(|owned| owned.take(index))
+    }
+
+    fn marked(&self, index: usize) -> bool {
+        self.owned.as_ref().is_some_and(|owned| owned.has(index))
+    }
+
+    /// The slot `index` names, a negative one counting from the end. `what`
+    /// is for the message when there is none.
+    fn slot(&self, index: i64, what: &str) -> usize {
+        let actual = if index < 0 { index + self.len } else { index };
+        if actual < 0 || actual >= self.len {
+            crate::nsl_log!(ERROR, "nsl", "nsl: list index out of bounds{} (index {}, length {})",
+                what, index, self.len
+            );
+            std::process::abort();
+        }
+        actual as usize
+    }
+
+    /// `replace_raw` for a store by the program.
+    fn store(&mut self, index: usize, value: i64) -> Option<i64> {
+        // The reference a tuple literal took on what was there is not given
+        // up: a parameter or a loop name may still be borrowing it.
+        if index < 64 {
+            self.tensors &= !(1 << index);
+            self.tuples &= !(1 << index);
+        }
+        self.replace_raw(index, value)
     }
 }
 
@@ -71,6 +146,7 @@ pub extern "C" fn nsl_list_new() -> i64 {
         shares: 0,
         tensors: 0,
         tuples: 0,
+        owned: None,
     });
     Box::into_raw(list) as i64
 }
@@ -90,18 +166,31 @@ pub extern "C" fn nsl_list_push(list_ptr: i64, value: i64) {
     list.len += 1;
 }
 
+/// [`nsl_list_push`], where the caller hands the list a reference it took for
+/// it to the tensor `value`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_list_push_owned(list_ptr: i64, value: i64) {
+    nsl_list_push(list_ptr, value);
+    let list = NslList::from_ptr(list_ptr);
+    list.mark(list.len as usize - 1);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_list_get(list_ptr: i64, index: i64) -> i64 {
     let list = NslList::from_ptr(list_ptr);
     // Support negative indices: -1 is last element, -2 is second to last, etc.
-    let actual = if index < 0 { index + list.len } else { index };
-    if actual < 0 || actual >= list.len {
-        crate::nsl_log!(ERROR, "nsl", "nsl: list index out of bounds (index {}, length {})",
-            index, list.len
-        );
-        std::process::abort();
-    }
-    list.share(actual as usize)
+    let actual = list.slot(index, "");
+    list.share(actual)
+}
+
+/// `xs[i]`, a tensor, with a reference for the reader, which gives it up when
+/// it is done. The list keeps its own, so it can still give that one up.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_list_get_tensor(list_ptr: i64, index: i64) -> i64 {
+    let list = NslList::from_ptr(list_ptr);
+    let value = list.peek(list.slot(index, ""));
+    crate::tensor::nsl_tensor_retain(value);
+    value
 }
 
 #[unsafe(no_mangle)]
@@ -113,19 +202,23 @@ pub extern "C" fn nsl_list_len(list_ptr: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_list_set(list_ptr: i64, index: i64, value: i64) {
     let list = NslList::from_ptr(list_ptr);
-    let actual = if index < 0 { index + list.len } else { index };
-    if actual < 0 || actual >= list.len {
-        crate::nsl_log!(ERROR, "nsl", "nsl: list index out of bounds in assignment (index {}, length {})",
-            index, list.len
-        );
-        std::process::abort();
-    }
-    list.replace_raw(actual as usize, value);
-    // The reference to what the slot held is not given up: a parameter or a
-    // loop name may still be borrowing it.
-    if actual < 64 {
-        list.tensors &= !(1 << actual);
-        list.tuples &= !(1 << actual);
+    let actual = list.slot(index, " in assignment");
+    // A reference the list had to what was there is left: the new value is not
+    // one it may release, and nothing says the old one is done with.
+    list.store(actual, value);
+}
+
+/// [`nsl_list_set`], where the caller hands the list a reference it took for it
+/// to the tensor `value`. The list gives up the one it had to what was there.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_list_set_owned(list_ptr: i64, index: i64, value: i64) {
+    let list = NslList::from_ptr(list_ptr);
+    let actual = list.slot(index, " in assignment");
+    let old = list.store(actual, value);
+    list.mark(actual);
+    // Last, so that `xs[i] = xs[i]` is sound.
+    if let Some(old) = old {
+        crate::tensor::release_held(old);
     }
 }
 
@@ -154,6 +247,10 @@ pub extern "C" fn nsl_list_slice(list_ptr: i64, lo: i64, hi: i64, step_val: i64)
         if at < 64 && held(list.tuples) {
             nsl_tuple_retain(value);
             NslList::from_ptr(result).tuples |= 1 << at;
+        }
+        if list.marked(i as usize) {
+            crate::tensor::nsl_tensor_retain(value);
+            NslList::from_ptr(result).mark(at as usize);
         }
     };
 
@@ -191,8 +288,8 @@ pub extern "C" fn nsl_list_slice(list_ptr: i64, lo: i64, hi: i64, step_val: i64)
 }
 
 /// Give up one reference to an NslList; the last one frees it and its backing
-/// data buffer. Does NOT free the elements — they are owned by whoever stored
-/// them.
+/// data buffer, and gives up the references of its own it still has to the
+/// tensors in it. Every other element is owned by whoever stored it.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_list_free(list_ptr: i64) {
     if list_ptr == 0 {
@@ -202,7 +299,14 @@ pub extern "C" fn nsl_list_free(list_ptr: i64) {
         NslList::from_ptr(list_ptr).shares -= 1;
         return;
     }
-    let list = unsafe { Box::from_raw(list_ptr as *mut NslList) };
+    let mut list = unsafe { Box::from_raw(list_ptr as *mut NslList) };
+    if let Some(owned) = list.owned.take() {
+        for (i, &value) in list.peek_all().iter().enumerate() {
+            if owned.has(i) {
+                crate::tensor::release_held(value);
+            }
+        }
+    }
     let size = (list.cap as usize) * std::mem::size_of::<i64>();
     unsafe { crate::memory::checked_free(list.data as *mut u8, size); }
     // Box drops here, freeing the NslList struct
@@ -276,4 +380,121 @@ pub extern "C" fn nsl_tuple_release(tuple_ptr: i64) {
         }
     }
     nsl_list_free(tuple_ptr);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tensor::{NslTensor, nsl_tensor_free, nsl_tensor_retain};
+    use std::sync::atomic::Ordering;
+
+    /// A tensor with a reference for the test and `extra` more, for a list to
+    /// be given. Counting what is left says what was released.
+    fn tensor(extra: i64) -> i64 {
+        let tensor = crate::cpu::create_tensor_with_shape_rs(&[4]);
+        for _ in 0..extra {
+            nsl_tensor_retain(tensor);
+        }
+        tensor
+    }
+
+    fn refs(tensor: i64) -> i64 {
+        NslTensor::from_ptr(tensor).refcount.load(Ordering::SeqCst)
+    }
+
+    fn give_back(tensors: &[i64]) {
+        for &tensor in tensors {
+            nsl_tensor_free(tensor);
+        }
+    }
+
+    #[test]
+    fn an_owned_slot_is_released_once_when_replaced_and_when_the_list_is_freed() {
+        let (a, b) = (tensor(1), tensor(2));
+        let list = nsl_list_new();
+        nsl_list_push_owned(list, a);
+        nsl_list_set_owned(list, -1, b);
+        assert_eq!((refs(a), refs(b)), (1, 3));
+        // The same tensor again, with a second reference of the list's.
+        nsl_list_set_owned(list, 0, b);
+        assert_eq!(refs(b), 2);
+        nsl_list_free(list);
+        assert_eq!((refs(a), refs(b)), (1, 1));
+        give_back(&[a, b]);
+    }
+
+    #[test]
+    fn a_read_that_may_keep_the_handle_forfeits_it_and_the_others_do_not() {
+        let (a, b, c) = (tensor(1), tensor(1), tensor(1));
+        let list = nsl_list_new();
+        for t in [a, b, c] {
+            nsl_list_push_owned(list, t);
+        }
+        assert_eq!(nsl_list_get_tensor(list, 0), a);
+        assert_eq!(refs(a), 3);
+        nsl_tensor_free(a);
+        assert_eq!(NslList::from_ptr(list).peek(1), b);
+        assert_eq!(nsl_list_get(list, 2), c);
+        nsl_list_free(list);
+        assert_eq!((refs(a), refs(b), refs(c)), (1, 1, 2));
+        give_back(&[a, b, c, c]);
+    }
+
+    #[test]
+    fn a_reader_of_every_slot_forfeits_them_all() {
+        let (a, b) = (tensor(1), tensor(1));
+        let list = nsl_list_new();
+        nsl_list_push_owned(list, a);
+        nsl_list_push_owned(list, b);
+        assert_eq!(NslList::from_ptr(list).share_all(), [a, b]);
+        nsl_list_free(list);
+        assert_eq!((refs(a), refs(b)), (2, 2));
+        give_back(&[a, a, b, b]);
+    }
+
+    #[test]
+    fn a_plain_store_leaves_both_the_old_value_and_the_new_one() {
+        let (a, b) = (tensor(1), tensor(1));
+        let list = nsl_list_new();
+        nsl_list_push_owned(list, a);
+        nsl_list_set(list, 0, b);
+        assert_eq!((refs(a), refs(b)), (2, 2));
+        nsl_list_free(list);
+        assert_eq!((refs(a), refs(b)), (2, 2));
+        give_back(&[a, a, b, b]);
+    }
+
+    #[test]
+    fn a_slice_takes_references_of_its_own_to_the_owned_slots() {
+        let tensors: Vec<i64> = (0..70).map(|_| tensor(1)).collect();
+        let plain = tensor(0);
+        let list = nsl_list_new();
+        for &t in &tensors {
+            nsl_list_push_owned(list, t);
+        }
+        nsl_list_push(list, plain);
+        let slice = nsl_list_slice(list, 1, i64::MIN, i64::MIN);
+        assert!(tensors[1..].iter().all(|&t| refs(t) == 3));
+        assert_eq!((refs(tensors[0]), refs(plain)), (2, 1));
+        nsl_list_free(list);
+        assert!(tensors[1..].iter().all(|&t| refs(t) == 2));
+        nsl_list_free(slice);
+        assert!(tensors.iter().all(|&t| refs(t) == 1));
+        assert_eq!(refs(plain), 1);
+        give_back(&tensors);
+        nsl_tensor_free(plain);
+    }
+
+    #[test]
+    fn a_shared_list_releases_only_with_its_last_reference() {
+        let a = tensor(1);
+        let list = nsl_list_new();
+        nsl_list_push_owned(list, a);
+        nsl_tuple_retain(list);
+        nsl_list_free(list);
+        assert_eq!(refs(a), 2);
+        nsl_list_free(list);
+        assert_eq!(refs(a), 1);
+        nsl_tensor_free(a);
+    }
 }

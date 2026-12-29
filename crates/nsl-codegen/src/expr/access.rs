@@ -546,7 +546,15 @@ impl Compiler<'_> {
                         };
                         // Untyped, the object may be a tensor as well, or,
                         // with a string key, a dict.
-                        let get = if !obj_type.is_indeterminate() {
+                        // A list may give up the reference it has to a
+                        // tensor, so a read that is done with it, or that a
+                        // name owns, takes one and leaves the list's.
+                        let for_name = self.reads_list_tensor_for_a_name(state, full_expr);
+                        let held = !for_name
+                            && self.reads_list_tensor_for_the_statement(state, full_expr);
+                        let get = if for_name || held {
+                            "nsl_list_get_tensor"
+                        } else if !obj_type.is_indeterminate() {
                             "nsl_list_get"
                         } else if self.node_type(idx_expr.id) == &Type::Str {
                             "nsl_dict_get_str"
@@ -559,6 +567,10 @@ impl Compiler<'_> {
                         // its own: the tuple may give its up first.
                         if self.reads_tuple_tensor(full_expr) {
                             self.compile_call_by_name(builder, "nsl_tensor_retain", &[element])?;
+                        }
+                        if held {
+                            state.holds.push(element);
+                        } else if for_name || self.reads_tuple_tensor(full_expr) {
                             state.cleanup.tensor_temporaries.push(element);
                             self.set_ownership(builder, state, element, Ownership::Owned);
                         }

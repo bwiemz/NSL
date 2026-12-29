@@ -170,9 +170,12 @@ macro_rules! for_each_runtime_fn {
             // List
             [collections] nsl_list_new() -> i64 = list::nsl_list_new;
             [collections] nsl_list_push(i64, i64) -> () = list::nsl_list_push;
+            [collections] nsl_list_push_owned(i64, i64) -> () = list::nsl_list_push_owned;
             [collections] nsl_list_get(i64, i64) -> i64 = list::nsl_list_get;
+            [collections] nsl_list_get_tensor(i64, i64) -> i64 = list::nsl_list_get_tensor;
             [collections] nsl_list_len(i64) -> i64 = list::nsl_list_len;
             [collections] nsl_list_set(i64, i64, i64) -> () = list::nsl_list_set;
+            [collections] nsl_list_set_owned(i64, i64, i64) -> () = list::nsl_list_set_owned;
             [collections] nsl_list_contains(i64, i64, i64) -> i8 = value::nsl_list_contains;
             [collections] nsl_list_free(i64) -> () = list::nsl_list_free;
             // A list of tensors that holds a reference to each element
@@ -1449,6 +1452,7 @@ mod tests {
         // 662: the two rows that own a value of unknown type.
         // 663: the row that keeps a field tensor lent without a reference.
         // 665: the two rows for dict values a dict releases.
-        assert_eq!(RUNTIME_ABI.len(), 665);
+        // 668: the three for list elements a list releases.
+        assert_eq!(RUNTIME_ABI.len(), 668);
     }
 }

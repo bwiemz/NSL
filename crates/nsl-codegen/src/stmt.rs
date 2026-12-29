@@ -373,6 +373,11 @@ impl Compiler<'_> {
                         // See `releasing.rs`.
                         took_reference |=
                             value.as_ref().is_some_and(|v| self.hands_its_own_reference(v));
+                        // `let t = xs[i]` may read the tensor the name already
+                        // has: the reference it had is given up all the same.
+                        took_reference |= value
+                            .as_ref()
+                            .is_some_and(|v| self.reads_list_tensor_for_a_name(state, v));
 
                         // The checker recorded the declared type; `let x: float = 3`
                         // holds a float, whatever the type of its initializer.
@@ -1131,7 +1136,7 @@ impl Compiler<'_> {
         self.owning_lets_in(state, body, &mut syms);
         syms.retain(|s| {
             state.owning_names.get(s) == Some(&true)
-                || self.sym_bindings_all_owning_in_block(body, *s)
+                || self.sym_bindings_all_owning_in_block(state, body, *s)
         });
         let inserted = self.eltls_predeclare_loop_lets(builder, state, &syms);
 

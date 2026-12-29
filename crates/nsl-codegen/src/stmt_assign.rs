@@ -194,7 +194,10 @@ impl Compiler<'_> {
             );
             // So does a tensor read out of a tuple, which takes a
             // reference.
-            if !is_dict && !self.reads_tuple_tensor(expr) {
+            if !is_dict
+                && !self.reads_tuple_tensor(expr)
+                && !self.reads_list_tensor_for_a_name(state, expr)
+            {
                 return true;
             }
         }
@@ -945,25 +948,36 @@ impl Compiler<'_> {
                         } else {
                             ("nsl_list_get", "nsl_list_set")
                         };
-                        let final_val = match op.binary() {
-                            None => new_val,
-                            Some(op) => {
-                                let slot =
-                                    self.compile_call_by_name(builder, get, &[obj_val, idx_val])?;
-                                let old = self.read_slot(builder, slot, &elem_ty);
-                                self.compile_update(builder, state, old, op, new_val, &elem_ty, value)?
-                            }
-                        };
                         // A list freed with its tensors holds a reference
                         // to each, and gives up the one it replaces.
                         let holds = state.owned.holds_tensors(object);
+                        // Another list of tensors may give up the reference it
+                        // has to a slot's, see `list_may_release`.
+                        let releasing_list = !holds
+                            && matches!(obj_type.strip_borrow(), Type::List(e) if e.is_tensor())
+                            && self.containers_release_here(state);
+                        let final_val = match op.binary() {
+                            None => new_val,
+                            Some(op) => {
+                                // Read with a reference of the statement's,
+                                // so that the slot keeps the list's own.
+                                let counted = releasing_list && state.holds.within_statement();
+                                let get = if counted { "nsl_list_get_tensor" } else { get };
+                                let slot =
+                                    self.compile_call_by_name(builder, get, &[obj_val, idx_val])?;
+                                let old = self.read_slot(builder, slot, &elem_ty);
+                                if counted {
+                                    state.holds.push(old);
+                                }
+                                self.compile_update(builder, state, old, op, new_val, &elem_ty, value)?
+                            }
+                        };
                         // Whether a dict may release what it is now given.
                         // An operator's result is new, and the dict takes
                         // this statement's reference to it.
-                        let mut owned = is_dict
-                            && op.binary().is_some()
+                        let mut owned = op.binary().is_some()
                             && elem_ty.is_tensor()
-                            && self.dicts_release_here(state);
+                            && ((is_dict && self.containers_release_here(state)) || releasing_list);
                         if holds && op.binary().is_some() {
                             // The operator's result is new and only this
                             // statement's: the list takes that reference.
@@ -972,15 +986,18 @@ impl Compiler<'_> {
                             self.hand_to_tensor_list(builder, state, value, final_val)?;
                         } else if op.binary().is_none() {
                             let handed = self.hand_to_container(builder, state, value, final_val);
-                            owned = is_dict && self.dict_may_release(state, value, handed);
+                            owned = if is_dict {
+                                self.dict_may_release(state, value, handed)
+                            } else {
+                                releasing_list && self.list_may_release(state, value, handed)
+                            };
                         }
                         let slot = self.element_slot(builder, final_val, &elem_ty);
-                        let set = if holds {
-                            "nsl_list_replace_tensor"
-                        } else if owned {
-                            "nsl_dict_set_owned"
-                        } else {
-                            set
+                        let set = match (holds, owned) {
+                            (true, _) => "nsl_list_replace_tensor",
+                            (false, true) if is_dict => "nsl_dict_set_owned",
+                            (false, true) => "nsl_list_set_owned",
+                            (false, false) => set,
                         };
                         self.compile_call_by_name(builder, set, &[obj_val, idx_val, slot])?;
                         if holds {
@@ -1150,13 +1167,14 @@ impl Compiler<'_> {
     /// (this lowering has no block-level scoping) — has an owning RHS.
     pub(crate) fn sym_bindings_all_owning_in_block(
         &self,
+        state: &FuncState,
         block: &nsl_ast::stmt::Block,
         sym: nsl_ast::Symbol,
     ) -> bool {
         block
             .stmts
             .iter()
-            .all(|s| self.sym_bindings_all_owning_in_stmt(s, sym))
+            .all(|s| self.sym_bindings_all_owning_in_stmt(state, s, sym))
     }
 
     pub(crate) fn pattern_binds_sym(&self, pattern: &nsl_ast::pattern::Pattern, sym: nsl_ast::Symbol) -> bool {
@@ -1167,6 +1185,7 @@ impl Compiler<'_> {
 
     pub(crate) fn sym_bindings_all_owning_in_stmt(
         &self,
+        state: &FuncState,
         stmt: &nsl_ast::stmt::Stmt,
         sym: nsl_ast::Symbol,
     ) -> bool {
@@ -1180,7 +1199,7 @@ impl Compiler<'_> {
                         // free_if_valid, whose magic probe dereferences any
                         // 8-aligned value >= 0x10000.
                         return value.as_ref().is_none_or(|e| {
-                            self.loop_binding_rhs_is_owning(e)
+                            self.loop_binding_rhs_is_owning(Some(state), e)
                                 && matches!(self.node_type(e.id),
                                             ty if ty.is_tensor() || ty.is_indeterminate())
                         });
@@ -1212,7 +1231,7 @@ impl Compiler<'_> {
                 if let ExprKind::Ident(s) = &target.kind
                     && *s == sym
                 {
-                    return self.loop_binding_rhs_is_owning(value)
+                    return self.loop_binding_rhs_is_owning(Some(state), value)
                         && matches!(self.node_type(value.id),
                                     ty if ty.is_tensor() || ty.is_indeterminate());
                 }
@@ -1224,13 +1243,13 @@ impl Compiler<'_> {
                 else_block,
                 ..
             } => {
-                self.sym_bindings_all_owning_in_block(then_block, sym)
+                self.sym_bindings_all_owning_in_block(state, then_block, sym)
                     && elif_clauses
                         .iter()
-                        .all(|(_, b)| self.sym_bindings_all_owning_in_block(b, sym))
+                        .all(|(_, b)| self.sym_bindings_all_owning_in_block(state, b, sym))
                     && else_block
                         .as_ref()
-                        .is_none_or(|b| self.sym_bindings_all_owning_in_block(b, sym))
+                        .is_none_or(|b| self.sym_bindings_all_owning_in_block(state, b, sym))
             }
             // Loop/while-let/match patterns bind borrowed elements (list
             // members via nsl_list_get, match subjects) into the SAME slot
@@ -1238,14 +1257,14 @@ impl Compiler<'_> {
             // binding of `sym`.
             StmtKind::For { pattern, body, .. } | StmtKind::WhileLet { pattern, body, .. } => {
                 !self.pattern_binds_sym(pattern, sym)
-                    && self.sym_bindings_all_owning_in_block(body, sym)
+                    && self.sym_bindings_all_owning_in_block(state, body, sym)
             }
-            StmtKind::While { body, .. } => self.sym_bindings_all_owning_in_block(body, sym),
+            StmtKind::While { body, .. } => self.sym_bindings_all_owning_in_block(state, body, sym),
             StmtKind::Match { arms, .. } => arms.iter().all(|arm| {
                 !self.pattern_binds_sym(&arm.pattern, sym)
-                    && self.sym_bindings_all_owning_in_block(&arm.body, sym)
+                    && self.sym_bindings_all_owning_in_block(state, &arm.body, sym)
             }),
-            StmtKind::Decorated { stmt, .. } => self.sym_bindings_all_owning_in_stmt(stmt, sym),
+            StmtKind::Decorated { stmt, .. } => self.sym_bindings_all_owning_in_stmt(state, stmt, sym),
             // A grad block binds its outputs, each a reference of its own,
             // and whatever its body's statements bind.
             StmtKind::GradBlock(grad) => {
@@ -1259,7 +1278,7 @@ impl Compiler<'_> {
                     },
                     _ => true,
                 };
-                outputs && self.sym_bindings_all_owning_in_block(&grad.body, sym)
+                outputs && self.sym_bindings_all_owning_in_block(state, &grad.body, sym)
             }
             // Opaque block constructs compile their bodies against the SAME
             // FuncState but through their own lowering — this walker cannot
@@ -1282,7 +1301,11 @@ impl Compiler<'_> {
     /// not retain their arm results (unlike if-expressions, which do), so
     /// they are vetoed too. Calls, method calls, and operators produce
     /// fresh results.
-    pub(crate) fn loop_binding_rhs_is_owning(&self, expr: &nsl_ast::expr::Expr) -> bool {
+    pub(crate) fn loop_binding_rhs_is_owning(
+        &self,
+        state: Option<&FuncState>,
+        expr: &nsl_ast::expr::Expr,
+    ) -> bool {
         match &expr.kind {
             ExprKind::Ident(_) => false,
             // `x.T` hands back a view of its own, and `batch.x` on a dict clones
@@ -1295,20 +1318,21 @@ impl Compiler<'_> {
             }
             ExprKind::BlockExpr(_) => false,
             ExprKind::Call { .. } | ExprKind::Pipe { .. } => !self.may_hand_back_unknown(expr),
-            ExprKind::Paren(inner) => self.loop_binding_rhs_is_owning(inner),
+            ExprKind::Paren(inner) => self.loop_binding_rhs_is_owning(state, inner),
             ExprKind::IfExpr {
                 then_expr,
                 else_expr,
                 ..
             } => {
                 self.hands_its_own_reference(expr)
-                    || (self.loop_binding_rhs_is_owning(then_expr)
-                        && self.loop_binding_rhs_is_owning(else_expr))
+                    || (self.loop_binding_rhs_is_owning(state, then_expr)
+                        && self.loop_binding_rhs_is_owning(state, else_expr))
             }
             ExprKind::Subscript { object, .. } => {
                 matches!(self.node_type(object.id), nsl_semantic::types::Type::Dict(_, _))
                     || self.is_tensor_copy_subscript(expr)
                     || self.reads_tuple_tensor(expr)
+                    || state.is_some_and(|s| self.reads_list_tensor_for_a_name(s, expr))
             }
             _ => true,
         }
