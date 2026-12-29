@@ -121,14 +121,14 @@ pub fn classify_builtin_effects(name: &str) -> EffectSet {
 
         // Known pure operations (tensor math, reductions, activations, creation)
         "relu" | "gelu" | "silu" | "sigmoid" | "tanh" | "softmax" | "log_softmax"
-        | "exp" | "log" | "sqrt" | "abs" | "sign" | "clamp" | "tensor_sin" | "tensor_cos" | "rotate_half" | "rope"
+        | "exp" | "log" | "sqrt" | "sin" | "cos" | "abs" | "sign" | "clamp" | "tensor_sin" | "tensor_cos" | "rotate_half" | "rope"
         | "cast_like" | "half_to_f32"
         | "matmul" | "nsl_tensor_matmul" | "nsl_tensor_add" | "nsl_tensor_sub"
         | "nsl_tensor_mul" | "nsl_tensor_div" | "nsl_tensor_neg"
         | "sum" | "mean" | "max" | "min" | "argmax"
         | "nsl_tensor_sum" | "nsl_tensor_mean" | "nsl_tensor_reduce_max"
         | "reshape" | "transpose" | "unsqueeze" | "squeeze" | "cat" | "stack" | "slice" | "contiguous"
-        | "zeros" | "ones" | "full" | "arange"
+        | "zeros" | "ones" | "full" | "arange" | "empty" | "floor" | "ceil" | "round"
         | "nsl_tensor_zeros" | "nsl_tensor_ones" | "nsl_tensor_full"
         | "nsl_tensor_reshape" | "nsl_tensor_transpose" | "nsl_tensor_clone"
         | "cross_entropy" | "mse_loss" | "l1_loss" | "bce_loss"
