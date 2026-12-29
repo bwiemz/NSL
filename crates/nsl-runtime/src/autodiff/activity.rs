@@ -220,7 +220,7 @@ mod tests {
             unary!(Slice, dim: 0, start: 0, input_shape: shape(), dropped: false),
             unary!(Reshape, input_shape: shape()),
             unary!(Dropout, saved_mask: 0, scale: 1.0),
-            unary!(MaxPool2d, saved_argmax: vec![], input_shape: shape()),
+            unary!(MaxPool2d, saved_argmax: vec![], input_shape: shape(), by_plane: false),
             unary!(RotateHalf),
             unary!(Cumsum, dim: 0),
         ];

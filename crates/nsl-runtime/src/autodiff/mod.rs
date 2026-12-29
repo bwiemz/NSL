@@ -106,8 +106,13 @@ pub enum TapeOp {
     Dropout { a: i64, out: i64, saved_mask: i64, scale: f64 },
     Conv2d { input: i64, weight: i64, bias: i64, out: i64, saved_input: i64, saved_weight: i64, stride_h: usize, stride_w: usize, pad_h: usize, pad_w: usize },
     /// Element `i` of `out`, row-major, is `a`'s element `saved_argmax[i]`: max
-    /// pooling, and the values of `topk`.
-    MaxPool2d { a: i64, out: i64, saved_argmax: Vec<usize>, input_shape: TapeShape },
+    /// pooling, and the values of `topk`. `by_plane`: the `saved_argmax` of the
+    /// `n * c` planes of a 4-D input lie in equal runs, each naming only its own
+    /// plane's elements (or none), so the backward may take the planes on
+    /// separate threads. Only the CPU `maxpool2d` promises that: `topk` picks
+    /// across planes over dim 0 or 1, and the GPU kernel writes offset 0 for a
+    /// window of only -inf.
+    MaxPool2d { a: i64, out: i64, saved_argmax: Vec<usize>, input_shape: TapeShape, by_plane: bool },
     RotateHalf { a: i64, out: i64 },
     /// `out = cumsum(a, dim)`, `dim` non-negative. Backward: the running sum
     /// of the gradient taken from the far end of `dim`.

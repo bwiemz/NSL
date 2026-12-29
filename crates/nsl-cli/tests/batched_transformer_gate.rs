@@ -508,6 +508,42 @@ fn embedding_lookup_reads_an_fp16_table_at_its_own_width() {
     assert_eq!(section(&r.stdout, "h"), [6.0, 7.0, 2.0, 3.0, 2.0, 3.0, 0.0, 1.0]);
 }
 
+/// The ids are read where they lie: 16M of them and their rows of one f32 are
+/// 128 MB, and a copy of the ids as i64 would be 128 MB more.
+#[cfg(target_os = "linux")]
+#[test]
+fn embedding_lookup_takes_no_copy_of_its_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("p.nsl"),
+        "let w = full([100, 1], 1.0)\n\
+         let ids = full([16000000], 31.0)\n\
+         print(embedding_lookup(w, ids).sum().item())\n",
+    )
+    .unwrap();
+    let build = Command::new(env!("CARGO_BIN_EXE_nsl"))
+        .args(["build", "-o", "prog", "p.nsl"])
+        .current_dir(dir.path())
+        .env("NSL_STDLIB_PATH", repo_root().join("stdlib"))
+        .output()
+        .expect("spawn nsl build");
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let out = Command::new("sh")
+        .args(["-c", "ulimit -v 200000; exec ./prog"])
+        .current_dir(dir.path())
+        .env("MALLOC_ARENA_MAX", "1")
+        .env("NSL_CPU_THREADS", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && out.stdout == b"16000000\n",
+        "{:?}\n{}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 // ---------------------------------------------------------------------------
 // reshape with one -1
 // ---------------------------------------------------------------------------

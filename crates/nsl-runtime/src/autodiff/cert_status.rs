@@ -559,6 +559,7 @@ fn tape_cert_samples() -> Vec<TapeOp> {
             out: 0,
             saved_argmax: Vec::new(),
             input_shape: s(),
+            by_plane: false,
         },
         TapeOp::RotateHalf { a: 0, out: 0 },
         TapeOp::Cumsum {

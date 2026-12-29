@@ -1077,6 +1077,49 @@ print(net.w)
     );
 }
 
+/// Over any dim of a 4-D tensor, where `topk`'s picks cross the planes that
+/// `maxpool2d`'s backward, which it shares, works through. Over dim 0 and 1 it
+/// aborted or dropped gradients.
+#[test]
+fn topk_over_any_dim_of_a_4d_tensor_carries_the_gradient() {
+    prints(
+        &BOTH_AD,
+        r#"
+let a = tensor([[[[1.0, 2.0], [3.0, 4.0]], [[8.0, 1.0], [0.5, 9.0]], [[2.0, 7.0], [6.0, 5.0]]],
+                [[[4.0, 3.0], [2.0, 1.0]], [[0.0, 5.0], [9.0, 0.5]], [[7.0, 2.0], [1.0, 6.0]]]])
+let (l1, g1) = grad(a):
+    sum(topk(a, 1, 0)["values"].reshape([12]) * arange(1.0, 13.0))
+print(g1)
+let (l2, g2) = grad(a):
+    sum(topk(a, 1, 1)["values"].reshape([8]) * arange(1.0, 9.0))
+print(g2)
+let (l3, g3) = grad(a):
+    sum(topk(a, 1, 2)["values"].reshape([12]) * arange(1.0, 13.0))
+print(g3)
+
+# Four picks in three planes.
+let b = tensor([[[[9.0, 1.0], [1.0, 7.0]], [[2.0, 8.0], [2.0, 1.0]], [[3.0, 3.0], [6.0, 2.0]]]])
+let (l4, g4) = grad(b):
+    sum(topk(b, 1, 1)["values"].reshape([4]) * arange(1.0, 5.0))
+print(g4)
+
+# Fewer picks than planes.
+let c = tensor([[[[1.0]], [[5.0]], [[3.0]], [[2.0]], [[4.0]]], [[[9.0]], [[0.0]], [[7.0]], [[8.0]], [[6.0]]]])
+let (l5, g5) = grad(c):
+    sum(topk(c, 1, 1)["values"].reshape([2]) * arange(1.0, 3.0))
+print(g5)
+"#,
+        "tensor([[[[0.0, 0.0], [3.0, 4.0]], [[5.0, 0.0], [0.0, 8.0]], [[0.0, 10.0], [11.0, 0.0]]], \
+         [[[1.0, 2.0], [0.0, 0.0]], [[0.0, 6.0], [7.0, 0.0]], [[9.0, 0.0], [0.0, 12.0]]]])\n\
+         tensor([[[[0.0, 0.0], [0.0, 0.0]], [[1.0, 0.0], [0.0, 4.0]], [[0.0, 2.0], [3.0, 0.0]]], \
+         [[[0.0, 0.0], [0.0, 0.0]], [[0.0, 6.0], [7.0, 0.0]], [[5.0, 0.0], [0.0, 8.0]]]])\n\
+         tensor([[[[0.0, 0.0], [1.0, 2.0]], [[3.0, 0.0], [0.0, 4.0]], [[0.0, 6.0], [5.0, 0.0]]], \
+         [[[7.0, 8.0], [0.0, 0.0]], [[0.0, 10.0], [9.0, 0.0]], [[11.0, 0.0], [0.0, 12.0]]]])\n\
+         tensor([[[[1.0, 0.0], [0.0, 4.0]], [[0.0, 2.0], [0.0, 0.0]], [[0.0, 0.0], [3.0, 0.0]]]])\n\
+         tensor([[[[0.0]], [[1.0]], [[0.0]], [[0.0]], [[0.0]]], [[[2.0]], [[0.0]], [[0.0]], [[0.0]], [[0.0]]]])",
+    );
+}
+
 // ── @no_grad ────────────────────────────────────────────────────────────
 
 /// `target` is a constant: the gradient is its value, `2 * w`. The methods

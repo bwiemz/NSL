@@ -612,9 +612,9 @@ fn max_one<T: Real>(g: &Window, plane: &[T], rows: Range<usize>, cols: Range<usi
 
 /// `max_one` for `LANES` windows side by side, the first of which starts at
 /// column `left`, none reaching past the input's columns. `plane` has fewer
-/// than `u32::MAX` values.
+/// than `u32::MAX` values. The offsets are `usize::MAX` unless `AT`.
 #[inline(always)]
-fn max_lanes<T: Real>(g: &Window, plane: &[T], rows: Range<usize>, left: usize) -> ([T; LANES], [usize; LANES]) {
+fn max_lanes<T: Real, const AT: bool>(g: &Window, plane: &[T], rows: Range<usize>, left: usize) -> ([T; LANES], [usize; LANES]) {
     let mut max = [T::NEG_INFINITY; LANES];
     // 32 bits, so that the offsets fill no more vectors than the values.
     let mut at = [u32::MAX; LANES];
@@ -641,7 +641,9 @@ fn max_lanes<T: Real>(g: &Window, plane: &[T], rows: Range<usize>, left: usize) 
             for (l, ((max, at), v)) in max.iter_mut().zip(&mut at).zip(v).enumerate() {
                 let take = (v > *max) | v.is_nan();
                 *max = if take { v } else { *max };
-                *at = if take { first + l as u32 * step } else { *at };
+                if AT {
+                    *at = if take { first + l as u32 * step } else { *at };
+                }
             }
         }
     }
@@ -654,45 +656,95 @@ fn max_lanes<T: Real>(g: &Window, plane: &[T], rows: Range<usize>, left: usize) 
     (max, at)
 }
 
-struct MaxRow<'a, T> {
-    g: &'a Window,
-    plane: &'a [T],
-    /// The plane's offset in the input.
-    base: usize,
-    oh: usize,
-    out: &'a mut [T],
-    argmax: Option<&'a mut [usize]>,
+/// One output row of `maxpool2d`: `plane`, which starts at `base` in the
+/// input, pooled by the windows of output row `oh`. `argmax` is written only
+/// if `AT`.
+#[inline(always)]
+fn max_row<T: Real, const AT: bool>(g: &Window, plane: &[T], base: usize, oh: usize, out: &mut [T], argmax: &mut [usize]) {
+    let rows = g.rows(oh);
+    let inner = g.inner_cols();
+    let lanes = inner.len() >= LANES && plane.len() < u32::MAX as usize;
+    if lanes {
+        let mut ow = inner.start;
+        while ow < inner.end {
+            // The last group overlaps the one before it.
+            let first = ow.min(inner.end - LANES);
+            let (max, at) = max_lanes::<T, AT>(g, plane, rows.clone(), first * g.sw - g.pw);
+            out[first..first + LANES].copy_from_slice(&max);
+            if AT {
+                for (a, at) in argmax[first..first + LANES].iter_mut().zip(at) {
+                    *a = if at == usize::MAX { at } else { base + at };
+                }
+            }
+            ow += LANES;
+        }
+    }
+    // The windows that reach into the padding, or all of a short row.
+    let done = if lanes { inner } else { 0..0 };
+    for ow in (0..done.start).chain(done.end..g.wo) {
+        let (max, at) = max_one(g, plane, rows.clone(), g.cols(ow));
+        out[ow] = max;
+        if AT {
+            argmax[ow] = if at == usize::MAX { at } else { base + at };
+        }
+    }
 }
 
-impl<T: Real> Kernel for MaxRow<'_, T> {
-    #[inline(always)]
-    fn run(self) {
-        let MaxRow { g, plane, base, oh, out, mut argmax } = self;
-        let rows = g.rows(oh);
-        let inner = g.inner_cols();
-        let lanes = inner.len() >= LANES && plane.len() < u32::MAX as usize;
-        if lanes {
-            let mut ow = inner.start;
-            while ow < inner.end {
-                // The last group overlaps the one before it.
-                let first = ow.min(inner.end - LANES);
-                let (max, at) = max_lanes(g, plane, rows.clone(), first * g.sw - g.pw);
-                out[first..first + LANES].copy_from_slice(&max);
-                if let Some(argmax) = argmax.as_deref_mut() {
-                    for (a, at) in argmax[first..first + LANES].iter_mut().zip(at) {
-                        *a = if at == usize::MAX { at } else { base + at };
-                    }
-                }
-                ow += LANES;
+/// `max_row` for 2 by 2 windows two apart without padding, the common case:
+/// `top` and `bottom` are the two input rows, which start at `base` in the
+/// input and `w` apart. Every window has all its values, so its first is taken
+/// whatever it is, and then each of the others that `max_one` would take.
+#[inline(always)]
+fn max_pairs<T: Real, const AT: bool>(top: &[T], bottom: &[T], base: usize, w: usize, out: &mut [T], argmax: &mut [usize]) {
+    let pairs = top.as_chunks::<2>().0.iter().zip(bottom.as_chunks::<2>().0);
+    for (ow, (out, (top, bottom))) in out.iter_mut().zip(pairs).enumerate() {
+        let (mut max, mut at) = (top[0], 0);
+        for (v, offset) in [(top[1], 1), (bottom[0], w), (bottom[1], w + 1)] {
+            let take = (v > max) | v.is_nan();
+            max = if take { v } else { max };
+            if AT {
+                at = if take { offset } else { at };
             }
         }
-        // The windows that reach into the padding, or all of a short row.
-        let done = if lanes { inner } else { 0..0 };
-        for ow in (0..done.start).chain(done.end..g.wo) {
-            let (max, at) = max_one(g, plane, rows.clone(), g.cols(ow));
-            out[ow] = max;
-            if let Some(argmax) = argmax.as_deref_mut() {
-                argmax[ow] = if at == usize::MAX { at } else { base + at };
+        *out = max;
+        if AT {
+            argmax[ow] = base + 2 * ow + at;
+        }
+    }
+}
+
+/// The output rows `rows` of `maxpool2d`, counted across the planes.
+struct MaxRows<'a, T, const AT: bool> {
+    g: &'a Window,
+    x: *const T,
+    out: Shared<T>,
+    argmax: Shared<usize>,
+    rows: Range<usize>,
+}
+
+impl<T: Real, const AT: bool> Kernel for MaxRows<'_, T, AT> {
+    #[inline(always)]
+    fn run(self) {
+        let MaxRows { g, x, out, argmax, rows } = self;
+        let pairs = (g.kh, g.kw, g.sh, g.sw, g.ph, g.pw) == (2, 2, 2, 2, 0, 0);
+        for row in rows {
+            let (p, oh) = (row / g.ho, row % g.ho);
+            let base = p * g.h * g.w;
+            // SAFETY: `maxpool2d`'s caller's promise, and each row has one
+            // thread.
+            let (plane, out, argmax): (&[T], &mut [T], &mut [usize]) = unsafe {
+                (
+                    std::slice::from_raw_parts(x.add(base), g.h * g.w),
+                    std::slice::from_raw_parts_mut(out.at(row * g.wo), g.wo),
+                    if AT { std::slice::from_raw_parts_mut(argmax.at(row * g.wo), g.wo) } else { &mut [] },
+                )
+            };
+            if pairs {
+                let top = 2 * oh * g.w;
+                let (top_row, bottom_row) = (&plane[top..][..g.w], &plane[top + g.w..][..g.w]);
+                max_pairs::<T, AT>(top_row, bottom_row, base + top, g.w, out, argmax);
+            } else {
+                max_row::<T, AT>(g, plane, base, oh, out, argmax);
             }
         }
     }
@@ -731,25 +783,17 @@ impl<T: Real + std::ops::Div<Output = T>> Kernel for SumRow<'_, T> {
 /// `x` is `[planes, h, w]`; `out`, and `argmax` if given, are initialised
 /// `[planes, ho, wo]` that nothing else touches.
 pub(crate) unsafe fn maxpool2d<T: Real>(g: &Window, x: *const T, out: *mut T, argmax: *mut usize) {
+    let tracked = !argmax.is_null();
     let (x, out, argmax) = (Shared(x as *mut T), Shared(out), Shared(argmax));
     let ns = g.wo * g.kh * g.kw;
     par::split(g.planes * g.ho, ns, |rows| {
-        for row in rows {
-            let (p, oh) = (row / g.ho, row % g.ho);
-            let base = p * g.h * g.w;
-            // SAFETY: the caller's promise, and each row has one thread.
-            unsafe {
-                let argmax = (!argmax.at(0).is_null())
-                    .then(|| std::slice::from_raw_parts_mut(argmax.at(row * g.wo), g.wo));
-                widest(MaxRow {
-                    g,
-                    plane: std::slice::from_raw_parts(x.at(base), g.h * g.w),
-                    base,
-                    oh,
-                    out: std::slice::from_raw_parts_mut(out.at(row * g.wo), g.wo),
-                    argmax,
-                });
-            }
+        // Bound whole, so that the closure takes the `Shared`, not its pointer.
+        let (x, out, argmax) = (x, out, argmax);
+        let x = x.0 as *const T;
+        if tracked {
+            widest(MaxRows::<T, true> { g, x, out, argmax, rows });
+        } else {
+            widest(MaxRows::<T, false> { g, x, out, argmax, rows });
         }
     });
 }
