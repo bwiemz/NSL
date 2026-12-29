@@ -224,6 +224,19 @@ pub struct Modules {
     /// its arguments, and so may a function reached through `import *` from
     /// a module whose bodies this compile does not have.
     pub declared: HashSet<String>,
+    /// Model name -> field -> the type the field is declared with, to tell
+    /// what `self.field` is in a body whose types are not known.
+    pub model_fields: HashMap<String, HashMap<String, String>>,
+}
+
+/// What the type checker says the receiver of a method call is.
+pub enum Receiver {
+    /// An instance of this model.
+    Model(String),
+    /// Something else: a member of it is a function value or a builtin.
+    NotModel,
+    /// Not typed, as everything in an imported body is.
+    Unknown,
 }
 
 /// The analysis key of free function `name` declared by imported `module`.
@@ -358,13 +371,14 @@ impl EscapeAnalysis {
     where
         R: Fn(Symbol) -> String,
     {
-        Self::analyze_in_modules(defs, &Modules::default(), resolve)
+        Self::analyze_in_modules(defs, &Modules::default(), &|_| Receiver::Unknown, resolve)
     }
 
     /// [`Self::analyze`] over bodies from several modules; see [`Modules`].
     pub fn analyze_in_modules<R>(
         defs: &HashMap<String, FnDef>,
         modules: &Modules,
+        receivers: &dyn Fn(&Expr) -> Receiver,
         resolve: &R,
     ) -> Self
     where
@@ -401,6 +415,7 @@ impl EscapeAnalysis {
                     defs,
                     infos: &infos,
                     modules,
+                    receivers,
                     key: key.as_str(),
                     bound: bound_names(&def.body),
                     nested_fns: nested_fn_names(&def.body),
@@ -548,6 +563,7 @@ struct Walker<'a, R: Fn(Symbol) -> String> {
     defs: &'a HashMap<String, FnDef>,
     infos: &'a HashMap<String, EscapeInfo>,
     modules: &'a Modules,
+    receivers: &'a dyn Fn(&Expr) -> Receiver,
     /// The key of the body being walked.
     key: &'a str,
     /// Every name a pattern in the walked body binds (locals, loop and match
@@ -990,6 +1006,8 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
         // function of that name could be the callee.
         let mut called: Option<String> = None;
         let mut maybe_builtin = false;
+        // The method that shares a member call's name, whatever the receiver.
+        let mut namesake: Option<String> = None;
         let (key, method_name, receiver): (Option<String>, Option<String>, Option<&Expr>) =
             match &callee.kind {
                 ExprKind::Ident(sym) => {
@@ -1001,21 +1019,23 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
                 }
                 ExprKind::MemberAccess { object, member } => {
                     let m = (self.resolve)(*member);
-                    // A method call's key needs the receiver's model type,
-                    // which is a codegen-side fact this AST-only pass does not
-                    // have. Resolve by unique method name across all analysed
-                    // models: unambiguous in practice, and any ambiguity falls
-                    // back to "unknown" (escapes).
+                    // Resolve by unique method name across all analysed
+                    // models: any ambiguity falls back to "unknown" (escapes).
                     let matches: Vec<&String> = self
                         .defs
                         .keys()
                         .filter(|k| k.ends_with(&format!("::{m}")))
                         .collect();
-                    let key = if matches.len() == 1 {
-                        Some(matches[0].clone())
-                    } else {
-                        None
-                    };
+                    if matches.len() == 1 {
+                        namesake = Some(matches[0].clone());
+                    }
+                    // Only an instance of that model calls that method. On a
+                    // struct, say, the member is a function value in a field,
+                    // which may keep what it is given.
+                    let key = namesake.clone().filter(|k| {
+                        self.receiver_model(object)
+                            .is_some_and(|model| method_key(&model, &m) == *k)
+                    });
                     (key, Some(m), Some(object.as_ref()))
                 }
                 _ => (None, None, None),
@@ -1095,11 +1115,17 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             _ => true,
         };
 
+        // A call that may be the namesake still holds what that one would hand
+        // on to a function value, whatever the receiver.
+        let may_be: Option<&EscapeInfo> =
+            known.or_else(|| namesake.as_deref().and_then(|k| self.infos.get(k)));
+        let may_be_offset = may_be.map(|i| i.arg_offset).unwrap_or(0);
+
         for (i, a) in args.iter().enumerate() {
             let mut t = self.taint_of(&a.value);
             let reaches = through_value
-                || known.is_some_and(|info| {
-                    info.param_reaches_value.get(i + offset) == Some(&true)
+                || may_be.is_some_and(|info| {
+                    info.param_reaches_value.get(i + may_be_offset) == Some(&true)
                 });
             if reaches {
                 // A function value keeps what it likes without a reference,
@@ -1141,6 +1167,28 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             return Taint::new();
         }
         Taint::new()
+    }
+
+    /// The model `object` is an instance of, where that is known.
+    fn receiver_model(&self, object: &Expr) -> Option<String> {
+        match (self.receivers)(object) {
+            Receiver::Model(name) => Some(name),
+            Receiver::NotModel => None,
+            // `self` and its sub-models are still known by their declarations.
+            Receiver::Unknown => {
+                let (own, _) = self.key.split_once("::")?;
+                match &object.kind {
+                    ExprKind::SelfRef => Some(own.to_string()),
+                    ExprKind::MemberAccess { object, member }
+                        if matches!(object.kind, ExprKind::SelfRef) =>
+                    {
+                        let fields = self.modules.model_fields.get(own)?;
+                        fields.get(&(self.resolve)(*member)).cloned()
+                    }
+                    _ => None,
+                }
+            }
+        }
     }
 
     /// Syntactic over-approximation: every parameter mentioned anywhere in an
@@ -1334,7 +1382,7 @@ mod tests {
         let resolve = |sym: Symbol| {
             interner.resolve(sym.0).unwrap_or("<unknown>").to_string()
         };
-        EscapeAnalysis::analyze_in_modules(&defs, &modules, &resolve)
+        EscapeAnalysis::analyze_in_modules(&defs, &modules, &|_| Receiver::Unknown, &resolve)
     }
 
     fn parse_defs(src: &str, interner: &mut Interner) -> HashMap<String, FnDef> {
@@ -1628,6 +1676,48 @@ mod tests {
 
     /// S2: `x |> f(a)` lowers to `f(x, a)`. Treating it as a binary op threw
     /// away the piped value's taint and never consulted f's escape facts.
+    /// `src` analysed with every receiver typed as `receiver` answers, and
+    /// `fields` as the model field declarations.
+    fn analyze_receivers(
+        src: &str,
+        fields: &[(&str, &str, &str)],
+        receiver: fn() -> Receiver,
+    ) -> EscapeAnalysis {
+        let mut interner = Interner::new();
+        let defs = parse_defs(src, &mut interner);
+        let mut modules = Modules::default();
+        for (model, field, ty) in fields {
+            let declared = modules.model_fields.entry(model.to_string()).or_default();
+            declared.insert(field.to_string(), ty.to_string());
+        }
+        let resolve = |sym: Symbol| {
+            interner.resolve(sym.0).unwrap_or("<unknown>").to_string()
+        };
+        EscapeAnalysis::analyze_in_modules(&defs, &modules, &|_| receiver(), &resolve)
+    }
+
+    #[test]
+    fn a_member_call_is_a_method_only_on_that_model() {
+        let src = "model M:\n    fn step(self, x: Tensor) -> Tensor:\n        return x * 2.0\nfn go(h, p: Tensor) -> Tensor:\n    return h.step(p)\n";
+        let on = |receiver: fn() -> Receiver| {
+            analyze_receivers(src, &[], receiver).param_is_captive("go", 1)
+        };
+        assert!(on(|| Receiver::Model("M".to_string())));
+        // A struct with a function in a field of that name, or another model.
+        assert!(!on(|| Receiver::NotModel));
+        assert!(!on(|| Receiver::Model("Other".to_string())));
+        assert!(!on(|| Receiver::Unknown));
+    }
+
+    #[test]
+    fn self_and_its_sub_models_are_known_without_types() {
+        let src = "model Inner:\n    fn read(self, x: Tensor) -> Tensor:\n        return x * 2.0\nmodel Outer:\n    fn own(self, x: Tensor) -> Tensor:\n        return x * 2.0\n    fn via_self(self, x: Tensor) -> Tensor:\n        return self.own(x)\n    fn via_sub(self, x: Tensor) -> Tensor:\n        return self.inner.read(x)\n    fn via_other(self, x: Tensor) -> Tensor:\n        return self.hook.read(x)\n";
+        let a = analyze_receivers(src, &[("Outer", "inner", "Inner")], || Receiver::Unknown);
+        assert!(a.param_is_captive("Outer::via_self", 0));
+        assert!(a.param_is_captive("Outer::via_sub", 0));
+        assert!(!a.param_is_captive("Outer::via_other", 0));
+    }
+
     #[test]
     fn pipe_is_treated_as_a_call() {
         let a = analyze_src(

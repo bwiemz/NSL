@@ -159,11 +159,23 @@ impl Compiler<'_> {
             }
         }
 
+        modules.model_fields = self.models.model_field_types.clone();
+
         let interner = self.interner;
         let resolve = |sym: nsl_ast::Symbol| {
             interner.resolve(sym.0).unwrap_or("<unknown>").to_string()
         };
-        self.escape = crate::escape::EscapeAnalysis::analyze_in_modules(&defs, &modules, &resolve);
+        let receivers = |object: &nsl_ast::expr::Expr| {
+            use crate::escape::Receiver;
+            match self.node_type(object.id).strip_borrow() {
+                Type::Model { name, .. } => Receiver::Model(resolve(*name)),
+                Type::Unknown => Receiver::Unknown,
+                _ => Receiver::NotModel,
+            }
+        };
+        self.escape = crate::escape::EscapeAnalysis::analyze_in_modules(
+            &defs, &modules, &receivers, &resolve,
+        );
         // After it: what a loop body keeps of the loop's names asks it.
         let nested = nested_function_names(stmts);
         self.registry.nested_fns = nested
