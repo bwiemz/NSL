@@ -14,18 +14,20 @@ use std::ffi::CString;
 use std::path::{Path, PathBuf};
 
 use nsl_abi::wire::dtype::{
-    DTYPE_BF16, DTYPE_F32, DTYPE_F64, DTYPE_FP8E4M3, DTYPE_FP8E5M2, DTYPE_FP16, DTYPE_I32,
-    DTYPE_INT8, DTYPE_U16_SEGMENT, DTYPE_U16_TOKEN,
+    DTYPE_BF16, DTYPE_CUSTOM_START, DTYPE_F32, DTYPE_F64, DTYPE_FP8E4M3, DTYPE_FP8E5M2,
+    DTYPE_FP16, DTYPE_I32, DTYPE_INT8, DTYPE_U16_SEGMENT, DTYPE_U16_TOKEN,
 };
 use nsl_runtime::checkpoint::{
-    nsl_model_load, nsl_model_save, nsl_train_checkpoint_load, nsl_train_checkpoint_save,
+    nsl_model_load, nsl_model_load_named, nsl_model_save, nsl_train_checkpoint_load,
+    nsl_train_checkpoint_save,
 };
 use nsl_runtime::list::{nsl_list_new, nsl_list_push};
 use nsl_runtime::tensor::int8_blockwise::{
     nsl_tensor_dequant_int8_blockwise, nsl_tensor_quant_int8_blockwise,
 };
 use nsl_runtime::tensor::{
-    nsl_tensor_expand, nsl_tensor_from_static, nsl_tensor_get, nsl_tensor_transpose,
+    nsl_finalize_dtype_registry, nsl_register_custom_dtype, nsl_tensor_expand,
+    nsl_tensor_from_static, nsl_tensor_get, nsl_tensor_transpose,
 };
 use nsl_runtime::weight_provider::nsl_standalone_init_embedded;
 
@@ -121,6 +123,7 @@ fn payload(path: &Path, len: usize) -> Vec<u8> {
     let header = u64::from_le_bytes(file[8..16].try_into().unwrap()) as usize;
     let text = String::from_utf8_lossy(&file[16..16 + header]);
     assert!(text.contains(&format!("\"nbytes\":{len}}}")), "{text}");
+    assert!(text.ends_with(r#","layout":"row-major"}"#), "{text}");
     let data_start = (16 + header).next_multiple_of(64);
     assert_eq!(file.len(), data_start + len, "the file ends with the data");
     file[data_start..].to_vec()
@@ -209,6 +212,91 @@ fn blockwise_int8_keeps_its_scales() {
     assert_eq!(payload(&again, 108), saved);
 }
 
+/// A file as builds before the layout record wrote it: no `layout` in the
+/// header. `entries` are (name, shape, dtype name, bytes).
+fn unmarked_file(path: &Path, entries: &[(&str, &str, &str, Vec<u8>)]) {
+    let mut params = Vec::new();
+    let mut data = Vec::new();
+    for (name, shape, dtype, bytes) in entries {
+        params.push(format!(
+            r#"{{"name":"{name}","shape":{shape},"dtype":"{dtype}","offset":{},"nbytes":{}}}"#,
+            data.len(),
+            bytes.len()
+        ));
+        data.extend_from_slice(bytes);
+    }
+    let header = format!(r#"{{"params":[{}]}}"#, params.join(","));
+    let mut file = b"NSLM".to_vec();
+    file.extend_from_slice(&1u32.to_le_bytes());
+    file.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    file.extend_from_slice(header.as_bytes());
+    file.resize(file.len().next_multiple_of(64), 0);
+    file.extend_from_slice(&data);
+    std::fs::write(path, file).expect("write checkpoint");
+}
+
+/// An earlier build saved a 1-D expanded field as its one element followed by
+/// the memory past it. That file still loads into the field it came from.
+#[test]
+fn an_earlier_build_s_expanded_field_loads_its_one_value() {
+    let dir = scratch("unmarked_expanded");
+    let file = dir.join("old.nslm");
+    let junk = f32_bytes(&[3.0, 0.0, -7.5, 1e9]);
+    unmarked_file(&file, &[("w", "[4]", "f32", junk)]);
+
+    // One element of the field's, then memory that is not.
+    let (one, data) = cpu_tensor(&f32_bytes(&[0.0, 5.0, 5.0, 5.0]), &[1], DTYPE_F32);
+    load(&file, nsl_tensor_expand(one, list_of(&[4])));
+    assert_eq!(bytes_at(data, 16), f32_bytes(&[3.0, 5.0, 5.0, 5.0]));
+}
+
+/// An earlier build saved a block-packed custom dtype as one element size per
+/// element: the blocks, then whatever lay past them.
+#[test]
+fn an_earlier_build_s_block_packed_field_loads_its_blocks() {
+    // Two 4-bit values to a byte: 64 of them in 32 bytes.
+    nsl_register_custom_dtype(
+        i64::from(DTYPE_CUSTOM_START),
+        "nib".as_ptr() as i64,
+        3,
+        4,
+        2,
+        1,
+        0,
+        0,
+    );
+    nsl_finalize_dtype_registry();
+
+    let dir = scratch("unmarked_blocks");
+    let file = dir.join("old.nslm");
+    let blocks = pattern(32, 1, 9);
+    let recorded = [blocks.clone(), pattern(32, 1, 200)].concat();
+    let custom = format!("custom{DTYPE_CUSTOM_START}");
+    unmarked_file(
+        &file,
+        &[
+            ("q", "[64]", &custom, recorded),
+            ("w", "[2]", "f32", f32_bytes(&[1.0, 2.0])),
+        ],
+    );
+
+    let (q, q_data) = cpu_tensor(&[0xEE; 64], &[64], DTYPE_CUSTOM_START);
+    let (w, w_data) = cpu_tensor(&[0; 8], &[2], DTYPE_F32);
+    let p = file.to_str().expect("utf-8 path");
+    nsl_model_load(p.as_ptr() as i64, p.len() as i64, list_of(&[q, w]));
+    assert_eq!(bytes_at(q_data, 32), blocks);
+    assert_eq!(
+        bytes_at(q_data, 64)[32..],
+        [0xEE; 32],
+        "nothing past the blocks"
+    );
+    assert_eq!(bytes_at(w_data, 8), f32_bytes(&[1.0, 2.0]));
+
+    let again = dir.join("again.nslm");
+    save(&again, q);
+    assert_eq!(payload(&again, 32), blocks);
+}
+
 #[test]
 fn a_train_checkpoint_resumes_into_strided_parameters_and_moments() {
     let dir = scratch("train");
@@ -284,46 +372,155 @@ fn a_train_checkpoint_resumes_into_strided_parameters_and_moments() {
     }
 }
 
-/// The weights embedded in a standalone build reach a transposed field in the
-/// order of its shape. The provider is process-wide and every later
-/// `model_load` reads from it, so this runs in a process of its own.
-#[test]
-fn embedded_weights_fill_a_transposed_field() {
+/// The provider is process-wide and every later `model_load` reads from it, so
+/// a test that arms it runs again in a process of its own: `None` in that
+/// child, which then does the work, and the child's outcome in the parent.
+fn in_own_process(test: &str) -> Option<std::process::Output> {
     const CHILD: &str = "NSL_CKPT_VIEWS_EMBEDDED";
-    let values = f32_bytes(&[0.0, 1.0, 2.0, 3.0]);
     if std::env::var_os(CHILD).is_some() {
-        let header =
-            br#"{"params":[{"name":"w","shape":[2,2],"dtype":"f32","offset":0,"nbytes":16}]}"#;
-        let mut blob = b"NSLW".to_vec();
-        blob.extend_from_slice(&1u32.to_le_bytes());
-        blob.extend_from_slice(&(header.len() as u64).to_le_bytes());
-        blob.extend_from_slice(header);
-        blob.resize(blob.len().next_multiple_of(64), 0);
-        blob.extend_from_slice(&values);
-        let blob: &'static [u8] = Box::leak(blob.into_boxed_slice());
-        nsl_standalone_init_embedded(blob.as_ptr() as i64, blob.len() as i64);
-
-        let (storage, data) = cpu_tensor(&[0; 16], &[2, 2], DTYPE_F32);
-        load(
-            Path::new("unused.nslm"),
-            nsl_tensor_transpose(storage, 0, 1),
-        );
-        assert_eq!(bytes_at(data, 16), f32_bytes(&[0.0, 2.0, 1.0, 3.0]));
-        return;
+        return None;
     }
     let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
-        .args([
-            "--exact",
-            "embedded_weights_fill_a_transposed_field",
-            "--nocapture",
-            "--test-threads=1",
-        ])
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
         .env(CHILD, "1")
         .output()
         .expect("spawn the child");
-    assert!(
-        child.status.success(),
-        "{}",
-        String::from_utf8_lossy(&child.stderr)
+    Some(child)
+}
+
+/// Arm the provider the way a standalone build does: every tensor as f64,
+/// `entries` (name, shape, values) in the order given.
+fn embed(entries: &[(&str, &[i64], &[f64])]) {
+    let mut params = Vec::new();
+    let mut data: Vec<u8> = Vec::new();
+    for (name, shape, values) in entries {
+        params.push(format!(
+            r#"{{"name":"{name}","shape":{shape:?},"dtype":"f64","offset":{},"nbytes":{}}}"#,
+            data.len(),
+            values.len() * 8
+        ));
+        data.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+    }
+    let header = format!(r#"{{"params":[{}]}}"#, params.join(","));
+    let mut blob = b"NSLW".to_vec();
+    blob.extend_from_slice(&1u32.to_le_bytes());
+    blob.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    blob.extend_from_slice(header.as_bytes());
+    blob.resize(blob.len().next_multiple_of(64), 0);
+    blob.extend_from_slice(&data);
+    let blob: &'static [u8] = Box::leak(blob.into_boxed_slice());
+    nsl_standalone_init_embedded(blob.as_ptr() as i64, blob.len() as i64);
+}
+
+/// `model_load` as compiled code calls it.
+fn load_named(names: &[&str], tensors: &[i64]) {
+    let p = "unused.nslm";
+    nsl_model_load_named(
+        p.as_ptr() as i64,
+        p.len() as i64,
+        names_of(names),
+        list_of(tensors),
     );
+}
+
+#[test]
+fn embedded_weights_fill_a_transposed_field() {
+    if let Some(child) = in_own_process("embedded_weights_fill_a_transposed_field") {
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+    embed(&[("w", &[2, 2], &[0.0, 1.0, 2.0, 3.0])]);
+    let (storage, data) = cpu_tensor(&[0; 16], &[2, 2], DTYPE_F32);
+    load_named(&["w"], &[nsl_tensor_transpose(storage, 0, 1)]);
+    assert_eq!(bytes_at(data, 16), f32_bytes(&[0.0, 2.0, 1.0, 3.0]));
+}
+
+/// The blob is sorted by name and holds f64. Fields declared `z`, `a` got each
+/// other's values, and an f32 field got the f64 bytes.
+#[test]
+fn embedded_weights_go_to_parameters_by_name_in_their_dtype() {
+    if let Some(child) =
+        in_own_process("embedded_weights_go_to_parameters_by_name_in_their_dtype")
+    {
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+    embed(&[
+        ("a", &[2], &[30.0, 40.0]),
+        ("b", &[2], &[1.5, -2.0]),
+        ("d", &[1], &[0.5]),
+        ("m.blocks.0.w", &[2], &[5.0, 6.0]),
+        ("unused", &[1], &[9.0]),
+        ("z", &[2], &[1.0, 2.0]),
+    ]);
+    let names = ["z", "a", "b", "blocks[0].w", "d", "inv_freq"];
+    let dtypes = [
+        DTYPE_F32, DTYPE_F32, DTYPE_BF16, DTYPE_FP16, DTYPE_F64, DTYPE_F32,
+    ];
+    let shapes: [i64; 6] = [2, 2, 2, 2, 1, 1];
+    let fields: Vec<(i64, *const u8)> = dtypes
+        .iter()
+        .zip(shapes)
+        .map(|(&dtype, n)| cpu_tensor(&[0; 8], &[n], dtype))
+        .collect();
+    let handles: Vec<i64> = fields.iter().map(|&(t, _)| t).collect();
+    load_named(&names, &handles);
+
+    let bytes = |i: usize, len: usize| bytes_at(fields[i].1, len);
+    assert_eq!(bytes(0, 8), f32_bytes(&[1.0, 2.0]), "z");
+    assert_eq!(bytes(1, 8), f32_bytes(&[30.0, 40.0]), "a");
+    // bf16 1.5, -2.0 and fp16 5.0, 6.0.
+    assert_eq!(bytes(2, 4), [0xC0, 0x3F, 0x00, 0xC0], "b");
+    assert_eq!(bytes(3, 4), [0x00, 0x45, 0x00, 0x46], "blocks[0].w");
+    assert_eq!(bytes(4, 8), 0.5f64.to_le_bytes(), "d");
+    assert_eq!(bytes(5, 4), f32_bytes(&[0.0]), "a buffer the blob lacks");
+}
+
+#[test]
+fn embedded_weights_refuse_what_does_not_fit_a_parameter() {
+    const CASE: &str = "NSL_CKPT_VIEWS_REFUSAL";
+    let cases = [
+        ("missing", "no tensor named 'q'"),
+        ("shape", "has shape [2] in the weights but [1, 2] in the model"),
+        ("twice", "matches more than one tensor"),
+        ("dtype", "has dtype int8 in the model"),
+    ];
+    if let Ok(case) = std::env::var(CASE) {
+        embed(&[
+            ("Dec.v", &[1], &[1.0]),
+            ("Enc.v", &[1], &[2.0]),
+            ("w", &[2], &[3.0, 4.0]),
+        ]);
+        let (name, dims, dtype): (&str, &[i64], u16) = match case.as_str() {
+            "missing" => ("q", &[2], DTYPE_F32),
+            "shape" => ("w", &[1, 2], DTYPE_F32),
+            "twice" => ("v", &[1], DTYPE_F32),
+            _ => ("w", &[2], DTYPE_INT8),
+        };
+        load_named(&[name], &[cpu_tensor(&[0; 8], dims, dtype).0]);
+        return;
+    }
+    for (case, message) in cases {
+        let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "embedded_weights_refuse_what_does_not_fit_a_parameter",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CASE, case)
+            .output()
+            .expect("spawn the child");
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(!child.status.success(), "{case} loaded: {stderr}");
+        assert!(stderr.contains(message), "{case}: {stderr}");
+    }
 }

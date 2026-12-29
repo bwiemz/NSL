@@ -204,7 +204,7 @@ pub unsafe extern "C" fn nsl_weights_bind(
 }
 
 /// Read element `i` of a stored tensor as f64.
-fn read_element(dtype: &str, bytes: &[u8], i: usize) -> Option<f64> {
+pub(crate) fn read_element(dtype: &str, bytes: &[u8], i: usize) -> Option<f64> {
     Some(match dtype {
         "F32" => f32::from_le_bytes(bytes.get(4 * i..4 * i + 4)?.try_into().ok()?) as f64,
         "F64" => f64::from_le_bytes(bytes.get(8 * i..8 * i + 8)?.try_into().ok()?),

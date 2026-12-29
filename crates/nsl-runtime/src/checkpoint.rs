@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::list::NslList;
 use crate::tensor::host_bytes::{check_write, packed_bytes, write_packed};
 use crate::tensor::{
@@ -9,6 +11,10 @@ use std::io::Write;
 
 const MAGIC: &[u8; 4] = b"NSLM";
 const VERSION: u32 = 1;
+/// The header's `layout`: every tensor's bytes are its elements in the
+/// row-major order of its shape. Builds that did not record it wrote
+/// `data[0 .. len]` of the buffer instead, which [`entry_values`] reads.
+const ROW_MAJOR_LAYOUT: &str = "row-major";
 
 /// Write helper: aborts on I/O error instead of panicking across extern "C".
 fn write_or_abort(file: &mut std::fs::File, buf: &[u8], context: &str) {
@@ -136,7 +142,10 @@ pub extern "C" fn nsl_model_save(
         ));
         data_offset += nbytes;
     }
-    let header = format!(r#"{{"params":[{}]}}"#, params_json.join(","));
+    let header = format!(
+        r#"{{"params":[{}],"layout":"{ROW_MAJOR_LAYOUT}"}}"#,
+        params_json.join(",")
+    );
     let header_bytes = header.as_bytes();
 
     static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -323,6 +332,8 @@ struct NslmEntry {
 #[derive(serde::Deserialize)]
 struct NslmHeader {
     params: Vec<NslmEntry>,
+    #[serde(default)]
+    layout: Option<String>,
 }
 
 /// A parsed `.nslm` file: its entries, and where the data section starts.
@@ -330,6 +341,8 @@ struct NslmHeader {
 struct NslmLayout {
     entries: Vec<NslmEntry>,
     data_start: usize,
+    /// Whether the header records [`ROW_MAJOR_LAYOUT`].
+    row_major: bool,
 }
 
 /// Parse and structurally validate an `.nslm` file before anything reads its
@@ -360,6 +373,11 @@ fn parse_nslm(data: &[u8]) -> Result<NslmLayout, String> {
         })? as usize;
     let header: NslmHeader = serde_json::from_slice(&data[16..header_end])
         .map_err(|e| format!("the header is not a valid parameter table: {e}"))?;
+    let row_major = match header.layout.as_deref() {
+        None => false,
+        Some(ROW_MAJOR_LAYOUT) => true,
+        Some(other) => return Err(format!("the data is laid out as '{other}', which is not read")),
+    };
     let data_start = header_end + (64 - header_end % 64) % 64;
     let mut next = 0u64;
     for (i, e) in header.params.iter().enumerate() {
@@ -380,13 +398,17 @@ fn parse_nslm(data: &[u8]) -> Result<NslmLayout, String> {
             have.map_or_else(|| "none".to_string(), |h| h.to_string())
         ));
     }
-    Ok(NslmLayout { entries: header.params, data_start })
+    Ok(NslmLayout {
+        entries: header.params,
+        data_start,
+        row_major,
+    })
 }
 
 /// `blocks.0.attn.wq` and `blocks[0].attn.wq` are the same path: the train
 /// block names checkpoint entries with dotted indices, `model_save` with
 /// brackets.
-fn canonical_param_name(name: &str) -> String {
+pub(crate) fn canonical_param_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 4);
     for (i, seg) in name.split('.').enumerate() {
         if i > 0 && !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()) {
@@ -413,7 +435,7 @@ fn param_names_match(file: &str, live: &str) -> bool {
     file == live || file.split_once('.').is_some_and(|(_, rest)| rest == live)
 }
 
-fn live_param_name(names: &NslList, i: usize) -> String {
+pub(crate) fn live_param_name(names: &NslList, i: usize) -> String {
     let ptr = unsafe { *names.data.add(i) };
     if ptr == 0 {
         return "?".into();
@@ -427,7 +449,7 @@ fn list_tensors(list: &NslList) -> impl Iterator<Item = i64> + '_ {
     (0..list.len as usize).map(|i| unsafe { *list.data.add(i) })
 }
 
-fn live_shape(tensor: &NslTensor) -> Vec<i64> {
+pub(crate) fn live_shape(tensor: &NslTensor) -> Vec<i64> {
     (0..tensor.ndim as usize).map(|d| unsafe { *tensor.shape.add(d) }).collect()
 }
 
@@ -436,15 +458,50 @@ fn live_shape(tensor: &NslTensor) -> Vec<i64> {
 /// Training checkpoints (`checkpoint_save`) intentionally omit these derived
 /// buffers, so direct `model_load` of a checkpoint may leave them untouched
 /// while still requiring every trainable parameter to be present and matched.
-fn is_non_trainable_live_name(name: &str) -> bool {
+pub(crate) fn is_non_trainable_live_name(name: &str) -> bool {
     let leaf = name.rsplit('.').next().unwrap_or(name);
     leaf.starts_with('_') || leaf == "inv_freq"
+}
+
+/// The size a file without the layout marker records for a custom dtype: one
+/// element size per element, also where the dtype packs several to a block.
+fn unpacked_byte_size(tensor: &NslTensor) -> Option<u64> {
+    if tensor.dtype < DTYPE_CUSTOM_START {
+        return None;
+    }
+    let recorded = tensor.len as usize * tensor.element_size();
+    (recorded >= tensor.data_byte_size()).then_some(recorded as u64)
+}
+
+/// A 1-D expanded view: every element is the one at `data`.
+fn is_expanded_vector(tensor: &NslTensor) -> bool {
+    tensor.ndim == 1 && tensor.len > 1 && unsafe { *tensor.strides } == 0
+}
+
+/// What to store into `tensor` from the bytes the file holds for it.
+///
+/// A file without the layout marker was written as `data[0 .. len]`, an
+/// element size at a time:
+/// - a block-packed custom dtype got its blocks followed by what lay past
+///   them, so the first `data_byte_size()` bytes are the tensor;
+/// - a 1-D expanded field got its one element followed by what lay past it,
+///   so only the first element is a value.
+fn entry_values<'a>(row_major: bool, tensor: &NslTensor, stored: &'a [u8]) -> Cow<'a, [u8]> {
+    if row_major {
+        return Cow::Borrowed(stored);
+    }
+    if is_expanded_vector(tensor) {
+        return Cow::Owned(stored[..tensor.element_size()].repeat(tensor.len as usize));
+    }
+    // All of it, unless the entry is a block-packed tensor's longer one.
+    Cow::Borrowed(&stored[..tensor.data_byte_size()])
 }
 
 fn validate_entry_against_handle(
     file_idx: usize,
     e: &NslmEntry,
     handle_ptr: i64,
+    row_major: bool,
 ) -> Result<(), String> {
     if crate::quantize::is_qtensor(handle_ptr) {
         let qt = crate::quantize::QuantizedTensor::from_ptr_ref(handle_ptr);
@@ -515,7 +572,8 @@ fn validate_entry_against_handle(
     }
     let shape = live_shape(tensor);
     let bytes = tensor.data_byte_size() as u64;
-    if e.shape != shape || e.nbytes != bytes {
+    let sized = e.nbytes == bytes || (!row_major && unpacked_byte_size(tensor) == Some(e.nbytes));
+    if e.shape != shape || !sized {
         return Err(format!(
             "tensor #{file_idx} '{}' is {:?} ({} bytes) in the file but {shape:?} ({bytes} bytes) \
              in the model",
@@ -554,7 +612,7 @@ fn check_nslm_against_live(
                     ));
                 }
             }
-            validate_entry_against_handle(i, e, handle_ptr)?;
+            validate_entry_against_handle(i, e, handle_ptr, layout.row_major)?;
         }
         return Ok((0..layout.entries.len()).collect());
     }
@@ -595,7 +653,7 @@ fn check_nslm_against_live(
                 ));
             }
             let handle_ptr = unsafe { *tensors.data.add(live_idx) };
-            validate_entry_against_handle(i, e, handle_ptr)?;
+            validate_entry_against_handle(i, e, handle_ptr, layout.row_major)?;
             matched_live[live_idx] = true;
             mapping.push(live_idx);
         }
@@ -664,9 +722,22 @@ fn read_validated_nslm(
         if crate::quantize::is_qtensor(handle_ptr) {
             continue;
         }
+        let tensor = NslTensor::from_ptr_ref(handle_ptr);
         let start = layout.data_start + e.offset as usize;
-        check_write(NslTensor::from_ptr_ref(handle_ptr), &data[start..start + e.nbytes as usize])
+        let stored = &data[start..start + e.nbytes as usize];
+        let values = entry_values(layout.row_major, tensor, stored);
+        check_write(tensor, &values)
             .map_err(|why| format!("'{path}': tensor #{i} '{}' {why}", e.name))?;
+        if is_expanded_vector(tensor) && *values != *stored {
+            crate::nsl_log!(
+                WARN,
+                "nsl",
+                "nsl: checkpoint load: '{path}': tensor #{i} '{}' is an expanded view, and the \
+                 file does not record a row-major layout: builds that wrote such files saved only \
+                 the first element of a 1-D expanded field correctly, so that element is loaded",
+                e.name
+            );
+        }
     }
     Ok((data, layout, mapping))
 }
@@ -760,7 +831,8 @@ fn copy_nslm_into(data: &[u8], layout: &NslmLayout, tensors: &NslList, mapping: 
             continue;
         }
 
-        if let Err(why) = write_packed(NslTensor::from_ptr_ref(handle_ptr), src) {
+        let tensor = NslTensor::from_ptr_ref(handle_ptr);
+        if let Err(why) = write_packed(tensor, &entry_values(layout.row_major, tensor, src)) {
             crate::nsl_log!(ERROR, "nsl", "nsl: checkpoint load: tensor {live_idx} {why}");
             std::process::abort();
         }
@@ -810,7 +882,7 @@ fn model_load_impl(
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_model_load(path_ptr: i64, path_len: i64, param_tensors_ptr: i64) {
     let tensors = NslList::from_ptr(param_tensors_ptr);
-    if crate::weight_provider::try_load_from_provider(tensors) {
+    if crate::weight_provider::try_load_from_provider(tensors, None, tensors.len as usize) {
         return;
     }
     let path = unsafe {
@@ -831,14 +903,16 @@ pub extern "C" fn nsl_model_load_named(
     param_tensors_ptr: i64,
 ) {
     let tensors = NslList::from_ptr(param_tensors_ptr);
-    if crate::weight_provider::try_load_from_provider(tensors) {
+    let names = NslList::from_ptr(param_names_ptr);
+    let count = tensors.len as usize;
+    if crate::weight_provider::try_load_from_provider(tensors, Some(names), count) {
         return;
     }
     let path = unsafe {
         let slice = std::slice::from_raw_parts(path_ptr as *const u8, path_len as usize);
         std::str::from_utf8_unchecked(slice)
     };
-    model_load_impl(path, tensors, Some(NslList::from_ptr(param_names_ptr)), None);
+    model_load_impl(path, tensors, Some(names), None);
 }
 
 /// [`nsl_model_load_named`] for a model that carries adapters. The first
@@ -859,14 +933,15 @@ pub extern "C" fn nsl_model_load_with_adapters(
     let tensors = NslList::from_ptr(param_tensors_ptr);
     let base = (base_count.max(0) as usize).min(tensors.len as usize);
     // Embedded weights are the base model's: hand the provider those only.
-    if crate::weight_provider::try_load_from_provider_prefix(tensors, base) {
+    let names = NslList::from_ptr(param_names_ptr);
+    if crate::weight_provider::try_load_from_provider(tensors, Some(names), base) {
         return;
     }
     let path = unsafe {
         let slice = std::slice::from_raw_parts(path_ptr as *const u8, path_len as usize);
         std::str::from_utf8_unchecked(slice)
     };
-    model_load_impl(path, tensors, Some(NslList::from_ptr(param_names_ptr)), Some(base));
+    model_load_impl(path, tensors, Some(names), Some(base));
 }
 
 // ---------------------------------------------------------------------------
@@ -1085,7 +1160,7 @@ fn sidecar_param_entries(header: &[u8]) -> Result<Vec<NslmEntry>, String> {
 /// null slots (ZeRO placeholders) and non-f32 moments (CPDT precision) are
 /// refused at codegen, so hitting one here means the refusal drifted — abort
 /// loudly rather than serialize garbage.
-fn moment_bytes(tensor_ptr: i64, which: &str, idx: usize) -> std::borrow::Cow<'static, [u8]> {
+fn moment_bytes(tensor_ptr: i64, which: &str, idx: usize) -> Cow<'static, [u8]> {
     if tensor_ptr == 0 {
         crate::nsl_log!(ERROR, "nsl", "nsl: train_checkpoint_save: {which}[{idx}] is a null moment slot \
              (ZeRO placeholder?) — full-state checkpointing does not compose \
@@ -2127,7 +2202,11 @@ mod layout_tests {
         let dir = std::env::temp_dir().join(format!("nsl_ckpt_expanded_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("two.nslm");
-        let h = format!(r#"{{"params":[{},{}]}}"#, entry("a", 0, 4), entry("b", 4, 8));
+        let h = format!(
+            r#"{{"params":[{},{}],"layout":"row-major"}}"#,
+            entry("a", 0, 4),
+            entry("b", 4, 8)
+        );
         let mut file = nslm(&h, 0);
         file.extend([7.0f32, 1.0, 2.0].iter().flat_map(|v| v.to_le_bytes()));
         std::fs::write(&path, &file).unwrap();
