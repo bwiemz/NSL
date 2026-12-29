@@ -236,7 +236,7 @@ pub enum Receiver {
     Model(String),
     /// Something else: a member of it is a function value or a builtin.
     NotModel,
-    /// Not typed, as everything in an imported body is.
+    /// Not typed by any check of the body it is in.
     Unknown,
 }
 

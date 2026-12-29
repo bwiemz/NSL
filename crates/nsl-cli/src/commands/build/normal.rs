@@ -330,6 +330,7 @@ fn run_build_multi(
     let entry_data = &graph.modules[&graph.entry];
     let mut imported_options = crate::pipeline::options_for_imported_module(options, entry_data);
     imported_options.imported_model.functions.stored_fields = graph.stored_fields(&interner);
+    imported_options.imported_model.functions.receivers = graph.member_receivers(&interner);
     let layout_options = crate::pipeline::options_for_imported_module(
         &nsl_codegen::CompileOptions::default(),
         entry_data,

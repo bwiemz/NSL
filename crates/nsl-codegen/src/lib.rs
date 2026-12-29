@@ -1417,6 +1417,12 @@ pub struct ImportedFunctions {
     /// Set for every module: one that reads such a field into a name takes a
     /// reference of its own, wherever the store is written.
     pub stored_fields: std::collections::HashSet<String>,
+    /// What the check of the module a member call is written in says its
+    /// receiver is: the model it is an instance of, or `None` for anything
+    /// else. By the receiver's node, which is unique across modules. That
+    /// module's compile dispatches the call on this, so escape analysis, which
+    /// has no types for another module's bodies, can too. Set for every module.
+    pub receivers: std::collections::HashMap<nsl_ast::NodeId, Option<String>>,
 }
 
 /// A model's `list`, `dict` and tuple fields, each with the type names its

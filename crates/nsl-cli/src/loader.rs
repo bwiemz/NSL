@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use nsl_ast::decl::{FromImportStmt, ImportItems, ImportStmt};
 use nsl_ast::stmt::{Stmt, StmtKind};
-use nsl_ast::visitor::{walk_stmt, Visitor};
+use nsl_ast::visitor::{walk_expr, walk_stmt, Visitor};
 use nsl_ast::{Module, Symbol};
 use nsl_errors::{Diagnostic, Level, SourceMap};
 use nsl_lexer::Interner;
@@ -11,7 +11,7 @@ use nsl_semantic::checker::TypeMap;
 use nsl_semantic::scope::{ScopeId, ScopeMap};
 use nsl_semantic::types::Type;
 
-use nsl_ast::expr::ExprKind;
+use nsl_ast::expr::{Expr, ExprKind};
 
 use crate::resolver;
 
@@ -112,6 +112,51 @@ impl ModuleGraph {
         stored.1
     }
 
+    /// `ImportedFunctions::receivers`: what each module's check says about
+    /// the receivers of the member calls written in it.
+    pub fn member_receivers(
+        &self,
+        interner: &Interner,
+    ) -> HashMap<nsl_ast::NodeId, Option<String>> {
+        struct Receivers<'a> {
+            interner: &'a Interner,
+            types: &'a TypeMap,
+            out: HashMap<nsl_ast::NodeId, Option<String>>,
+        }
+        impl Visitor for Receivers<'_> {
+            fn visit_expr(&mut self, expr: &Expr) {
+                if let ExprKind::Call { callee, .. } = &expr.kind
+                    && let ExprKind::MemberAccess { object, .. } = &callee.kind
+                    && let Some(ty) = self.types.get(&object.id)
+                {
+                    let model = match ty.strip_borrow() {
+                        Type::Unknown | Type::Error => None,
+                        Type::Model { name, .. } => {
+                            Some(self.interner.resolve(name.0).map(str::to_string))
+                        }
+                        _ => Some(None),
+                    };
+                    if let Some(model) = model {
+                        self.out.insert(object.id, model);
+                    }
+                }
+                walk_expr(self, expr);
+            }
+        }
+        let mut out = HashMap::new();
+        for (path, module) in &self.modules {
+            if *path == self.entry {
+                continue;
+            }
+            let mut receivers = Receivers { interner, types: &module.type_map, out };
+            for stmt in &module.ast.stmts {
+                receivers.visit_stmt(stmt);
+            }
+            out = receivers.out;
+        }
+        out
+    }
+
     /// The undecorated free functions and the models of every module but
     /// the entry, for source AD to inline
     /// (`ImportedModelOptions::functions`).
@@ -120,6 +165,7 @@ impl ModuleGraph {
     pub fn imported_functions(&self, interner: &Interner) -> nsl_codegen::ImportedFunctions {
         let mut out = nsl_codegen::ImportedFunctions {
             stored_fields: self.stored_fields(interner),
+            receivers: self.member_receivers(interner),
             ..Default::default()
         };
         for path in &self.dep_order {
