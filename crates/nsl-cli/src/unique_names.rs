@@ -32,7 +32,9 @@ use nsl_ast::types::{DeviceExpr, TypeExpr, TypeExprKind};
 use nsl_ast::{Module, NodeId, Symbol};
 use nsl_errors::Diagnostic;
 use nsl_lexer::Interner;
+use nsl_semantic::Rewrite;
 use nsl_semantic::scope::{ScopeId, ScopeMap};
+use nsl_semantic::types::Type;
 
 use crate::loader::ImportInfo;
 
@@ -363,6 +365,9 @@ struct Renamer {
     retarget: HashMap<NodeId, Symbol>,
     /// Give every node a new id.
     renumber: bool,
+    /// Expressions the checker asked to have written out, with `forward`.
+    rewrites: HashMap<NodeId, Rewrite>,
+    forward: Option<Symbol>,
     /// Every name referred to that no local binding hides, `alias.f` as `f`.
     used: HashSet<Symbol>,
 }
@@ -370,6 +375,50 @@ struct Renamer {
 /// Make the expression at each id of `retarget` name the function given.
 pub(crate) fn retarget_calls(stmts: &mut [Stmt], retarget: HashMap<NodeId, Symbol>) {
     Renamer { retarget, ..Renamer::default() }.block(stmts);
+}
+
+/// Write out what the checker asked for in `analysis` (see
+/// [`nsl_semantic::Rewrite`]). True if anything was written out, in which case
+/// the module is to be checked again. Only then: a request for an expression
+/// this walk does not reach must not check the module for ever.
+///
+/// `class_values` are the models whose class the program takes as a value. A
+/// call through an expression typed as one of them may be a call of the class,
+/// which has no instance to run `forward` on, so it is left as written and
+/// code generation refuses it.
+pub(crate) fn apply_rewrites(
+    stmts: &mut [Stmt],
+    analysis: &nsl_semantic::AnalysisResult,
+    class_values: &HashSet<Symbol>,
+    interner: &mut Interner,
+) -> bool {
+    let may_be_class = |callee: &NodeId| {
+        matches!(analysis.type_map.get(callee).map(Type::strip_borrow),
+            Some(Type::Model { name, .. }) if class_values.contains(name))
+    };
+    let mut rewrites = analysis.rewrites.clone();
+    rewrites.retain(|callee, rewrite| *rewrite != Rewrite::CallForward || !may_be_class(callee));
+    if rewrites.is_empty() {
+        return false;
+    }
+    let asked = rewrites.len();
+    let forward = Some(Symbol(interner.get_or_intern("forward")));
+    let mut walk = Renamer { rewrites, forward, ..Renamer::default() };
+    walk.block(stmts);
+    walk.rewrites.len() < asked
+}
+
+/// The call a pipe stands for (see [`Rewrite::PipeCall`]).
+fn pipe_call(pipe: ExprKind) -> ExprKind {
+    let ExprKind::Pipe { left, right } = pipe else { return pipe };
+    let first = Arg { name: None, span: left.span, value: *left };
+    match right.kind {
+        ExprKind::Call { callee, mut args } => {
+            args.insert(0, first);
+            ExprKind::Call { callee, args }
+        }
+        _ => ExprKind::Call { callee: right, args: vec![first] },
+    }
 }
 
 /// Give a copy of a declaration node ids of its own: the type checker keys
@@ -725,6 +774,7 @@ impl Renamer {
         {
             *name = *function;
         }
+        let asked = self.rewrites.remove(&e.id);
         self.fresh_id(&mut e.id);
         match &mut e.kind {
             ExprKind::Ident(name) => {
@@ -810,6 +860,16 @@ impl Renamer {
             | ExprKind::NoneLiteral
             | ExprKind::SelfRef
             | ExprKind::Error => {}
+        }
+        if let Some(rewrite) = asked {
+            let span = e.span;
+            let inner = std::mem::replace(e, Expr { kind: ExprKind::NoneLiteral, span, id: NodeId::next() });
+            e.kind = match (rewrite, self.forward) {
+                (Rewrite::CallForward, Some(member)) => ExprKind::MemberAccess { object: Box::new(inner), member },
+                (Rewrite::CallForward, None) => inner.kind,
+                (Rewrite::ListOfOne, _) => ExprKind::ListLiteral(vec![inner]),
+                (Rewrite::PipeCall, _) => pipe_call(inner.kind),
+            };
         }
     }
 

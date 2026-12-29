@@ -242,6 +242,7 @@ impl<'a> TypeChecker<'a> {
         } else {
             self.declare_symbol(model_def.name, model_ty, model_def.span, true, false);
         }
+        self.class_bindings.insert((self.current_scope, model_def.name));
     }
 
     /// The initialiser of a `[M; n]` field is either one expression the

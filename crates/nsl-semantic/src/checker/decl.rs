@@ -150,6 +150,7 @@ impl<'a> TypeChecker<'a> {
         // Resolves a pre-declared module function; shadows an outer name (or a
         // builtin) in a block.
         self.declare_symbol(fn_def.name, fn_ty.clone(), fn_def.span, true, false);
+        self.fn_bindings.insert((self.current_scope, fn_def.name));
 
         // Push function scope
         let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Function);
@@ -301,10 +302,13 @@ impl<'a> TypeChecker<'a> {
 
     /// Declare a name an import brought in.
     fn declare_import(&mut self, name: Symbol, ty: Type, span: Span) {
-        if matches!(ty, Type::Model { .. }) {
-            self.imported_models.insert(name);
-        }
+        let is_model = matches!(ty, Type::Model { .. });
         self.declare_symbol(name, ty, span, true, false);
+        self.fn_bindings.insert((self.current_scope, name));
+        if is_model {
+            self.imported_models.insert(name);
+            self.class_bindings.insert((self.current_scope, name));
+        }
     }
 
     pub(crate) fn check_from_import(&mut self, import: &FromImportStmt) {

@@ -45,7 +45,7 @@ pub(crate) fn run_autotune(file: &Path, elements: usize, freeze: Option<&Path>) 
     for diag in &lex_errors {
         source_map.emit_diagnostic(diag);
     }
-    let parse_result = nsl_parser::parse(&tokens, &mut interner);
+    let mut parse_result = nsl_parser::parse(&tokens, &mut interner);
     for diag in &parse_result.diagnostics {
         source_map.emit_diagnostic(diag);
     }
@@ -94,12 +94,7 @@ pub(crate) fn run_autotune(file: &Path, elements: usize, freeze: Option<&Path>) 
         process::exit(1);
     }
 
-    let analysis = nsl_semantic::analyze_with_imports(
-        &parse_result.module,
-        &mut interner,
-        &std::collections::HashMap::new(),
-        false,
-    );
+    let analysis = crate::specialize::analyze_module(&mut parse_result.module, &mut interner, false);
     if analysis.diagnostics.iter().any(|d| d.level == nsl_errors::Level::Error) {
         for diag in &analysis.diagnostics {
             source_map.emit_diagnostic(diag);

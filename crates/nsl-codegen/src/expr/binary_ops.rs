@@ -11,6 +11,7 @@ use nsl_semantic::types::Type;
 use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::error::CodegenError;
+use crate::expr::scalar::constant_int;
 use crate::types::is_float_type;
 
 impl Compiler<'_> {
@@ -215,25 +216,36 @@ impl Compiler<'_> {
         Ok(builder.block_params(merge_block)[0])
     }
 
-    /// Emit a runtime check that the integer divisor is non-zero.
-    /// On x86, `sdiv` / `srem` with divisor=0 causes SIGFPE (hardware fault).
+    /// Emit a runtime check that the integer divisor of `op` is non-zero: a
+    /// zero one is reported, instead of the SIGFPE `sdiv` raises.
     pub(crate) fn compile_divmod_guard(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
         divisor: Value,
+        op: BinOp,
     ) -> Result<(), CodegenError> {
+        if constant_int(builder, divisor).is_some_and(|c| c != 0) {
+            return Ok(());
+        }
         let ok_block = builder.create_block();
-        let trap_block = builder.create_block();
+        let error_block = builder.create_block();
+        builder.set_cold_block(error_block);
 
         let is_zero = builder.ins().icmp_imm_s(IntCC::Equal, divisor, 0);
-        builder.ins().brif(is_zero, trap_block, &[], ok_block, &[]);
+        builder.ins().brif(is_zero, error_block, &[], ok_block, &[]);
 
-        builder.switch_to_block(trap_block);
-        builder.seal_block(trap_block);
-        builder
-            .ins()
-            .trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
+        builder.switch_to_block(error_block);
+        builder.seal_block(error_block);
+        // The tensor operators' codes, which name the operator in the report.
+        let code = match op {
+            BinOp::FloorDiv => 1,
+            BinOp::Mod => 2,
+            _ => 3,
+        };
+        let code = builder.ins().iconst(cl_types::I64, code);
+        self.compile_call_by_name(builder, "nsl_integer_zero_division", &[code])?;
+        builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
 
         builder.switch_to_block(ok_block);
         builder.seal_block(ok_block);

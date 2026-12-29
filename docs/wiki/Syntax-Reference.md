@@ -96,6 +96,12 @@ x[0, 1] = 2.0                                      # writes that element
 Gradients flow through rows and slices. `x[0, 1]` is a plain number, like
 `.item()`, so none flows through it; `x[0][1]` is a tensor.
 
+A row or a slice is a new tensor, not a view (NumPy and PyTorch give views):
+after `let row = x[0]`, writing `row[0] = 1.0` leaves `x` unchanged, and
+`copy_data(x[0], v)` is a compile error, as the write would be lost. A tensor
+read out of a dict is a copy in the same way; `d["w"] = v` replaces the entry.
+`x.T`, `transpose` and `reshape` do write through to `x`.
+
 Full reference: [`spec/02-tensor-type-system.nsl.md`](../../spec/02-tensor-type-system.nsl.md).
 
 ## Pipe operator — `|>`

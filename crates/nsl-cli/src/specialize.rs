@@ -563,6 +563,9 @@ pub(crate) fn analyze_module(
         if analysis.diagnostics.iter().any(|d| d.level == Level::Error) {
             return analysis;
         }
+        if crate::unique_names::apply_rewrites(&mut ast.stmts, &analysis, &analysis.class_values, interner) {
+            continue;
+        }
         let asts = std::slice::from_mut(&mut *ast);
         let calls = [std::mem::take(&mut analysis.model_calls)];
         if !specializer.apply(asts, &mut imports, &calls, interner) {
