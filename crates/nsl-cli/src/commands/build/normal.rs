@@ -409,7 +409,7 @@ fn run_build_multi(
 
                 // Collect model names from dep (so entry module won't generate struct ctors for them)
                 for stmt in &dep_data.ast.stmts {
-                    if let Some(md) = crate::loader::model_def(stmt) {
+                    if let nsl_ast::stmt::StmtKind::ModelDef(md) = &stmt.kind {
                         let model_name = interner.resolve(md.name.0).unwrap_or("<unknown>").to_string();
                         imported_model_names.insert(model_name);
                     }
@@ -444,7 +444,7 @@ fn run_build_multi(
                 // because model_method_bodies is only populated by declare_user_functions
                 // which is not called on temp compilers).
                 for stmt in &dep_data.ast.stmts {
-                    if let Some(md) = crate::loader::model_def(stmt) {
+                    if let nsl_ast::stmt::StmtKind::ModelDef(md) = &stmt.kind {
                         let model_name = interner.resolve(md.name.0).unwrap_or("<unknown>").to_string();
                         let mut body_map = HashMap::new();
                         for member in &md.members {

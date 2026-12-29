@@ -104,6 +104,7 @@ use nsl_ast::expr::{Expr, ExprKind, SubscriptKind};
 use nsl_ast::pattern::Pattern;
 use nsl_ast::stmt::{Block, Stmt, StmtKind};
 use nsl_ast::visitor::{walk_block, walk_expr, walk_stmt, Visitor};
+use nsl_ast::types::{TypeExpr, TypeExprKind};
 use nsl_ast::Symbol;
 
 /// Tensor methods whose result may alias the receiver's storage. A value
@@ -232,6 +233,9 @@ pub struct Modules {
     /// Every field name a struct or model declares: `x.f(..)` may call the
     /// function held in field `f` rather than a method `f`.
     pub fields: HashSet<String>,
+    /// The method names of imported models that have a decorator, whose
+    /// bodies are not analysed.
+    pub decorated_methods: HashSet<String>,
 }
 
 /// What is known of the static type of a method call's receiver.
@@ -441,6 +445,7 @@ impl EscapeAnalysis {
                     key: key.as_str(),
                     bound: bound_names(&def.body),
                     nested_fns: nested_fn_names(&def.body),
+                    untyped_nested: untyped_nested_fns(&def.body, resolve),
                     params: def
                         .params
                         .iter()
@@ -585,6 +590,42 @@ fn nested_fn_names(body: &Block) -> HashSet<Symbol> {
     nested.0
 }
 
+/// The names of the functions defined inside `body` with a parameter whose
+/// type is not written out. What such a function stores may get no reference
+/// where it is stored, as a store of a parameter typed `Tensor` does.
+fn untyped_nested_fns(body: &Block, resolve: &dyn Fn(Symbol) -> String) -> HashSet<Symbol> {
+    struct Untyped<'a> {
+        resolve: &'a dyn Fn(Symbol) -> String,
+        found: HashSet<Symbol>,
+    }
+    impl Visitor for Untyped<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if let StmtKind::FnDef(def) = &stmt.kind {
+                // Not `_`, `Optional<..>` or a name that may stand for either.
+                let written = |ty: &TypeExpr| match &ty.kind {
+                    TypeExprKind::Tensor { .. }
+                    | TypeExprKind::Function { .. }
+                    | TypeExprKind::Tuple(_) => true,
+                    TypeExprKind::Named(name) => {
+                        matches!((self.resolve)(*name).as_str(), "Tensor" | "int" | "float" | "bool" | "str")
+                    }
+                    TypeExprKind::Generic { name, .. } => {
+                        matches!((self.resolve)(*name).as_str(), "list" | "dict")
+                    }
+                    _ => false,
+                };
+                if !def.params.iter().all(|p| p.type_ann.as_ref().is_some_and(written)) {
+                    self.found.insert(def.name);
+                }
+            }
+            walk_stmt(self, stmt);
+        }
+    }
+    let mut untyped = Untyped { resolve, found: HashSet::new() };
+    walk_block(&mut untyped, body);
+    untyped.found
+}
+
 /// Which parameters a value may alias. Empty = aliases nothing (a fresh value).
 type Taint = HashSet<usize>;
 
@@ -602,6 +643,8 @@ struct Walker<'a, R: Fn(Symbol) -> String> {
     bound: HashSet<Symbol>,
     /// Functions defined inside the walked body, which are called as values.
     nested_fns: HashSet<Symbol>,
+    /// Those of `nested_fns` with a parameter of no written type.
+    untyped_nested: HashSet<Symbol>,
     /// Parameter symbol -> declared index.
     params: HashMap<Symbol, usize>,
     /// Local symbol -> the parameters it may alias.
@@ -1020,9 +1063,18 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
         }
     }
 
+    /// Whether a call of `sym`, which is spelled like a builtin, must not be
+    /// judged as that builtin. A function defined in the body whose
+    /// parameters are all typed still is: its stores take their own
+    /// references, and judging it as a value would leak what a caller passed.
+    fn takes_builtin_name(&self, sym: Symbol) -> bool {
+        self.params.contains_key(&sym)
+            || self.bound.contains(&sym)
+            || self.untyped_nested.contains(&sym)
+    }
+
     /// Whether a call of the name `sym` calls a value: a parameter or a
-    /// local of the walked body, or a function defined in it. Such a name is
-    /// not the builtin it may be spelled like.
+    /// local of the walked body, or a function defined in it.
     fn is_value_name(&self, sym: Symbol) -> bool {
         self.params.contains_key(&sym)
             || self.bound.contains(&sym)
@@ -1102,6 +1154,9 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             receiver = Receiver::Model(model.to_string());
         }
         let unique = || {
+            if self.modules.decorated_methods.contains(m) {
+                return None;
+            }
             let suffix = method_key("", m);
             let mut found = self.defs.keys().filter(|k| k.ends_with(&suffix));
             match (found.next(), found.next()) {
@@ -1172,7 +1227,7 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
         // Elements of the list can end up in the result.
         if let ExprKind::Ident(sym) = &callee.kind
             && maybe_builtin
-            && !self.is_value_name(*sym)
+            && !self.takes_builtin_name(*sym)
             && matches!(called.as_deref(), Some("map" | "filter"))
             && let [function, list] = args
         {
@@ -1186,13 +1241,14 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
         // through the call. Without this, `fn l(p): return mean(p)` made `p`
         // escape, and every caller stranded the tensor it passed — one per
         // training step for a loss written that way. The name must not be a
-        // function anywhere in reach (that one is the callee) or a value of
-        // the walked body (a lambda bound to `exp`, or a function defined
-        // there, is called instead of the builtin).
+        // function anywhere in reach (that one is the callee) or a parameter
+        // or local of the walked body (a lambda bound to `exp` is a call to
+        // the lambda, not the builtin), nor a function defined there that
+        // may store what it is given with no reference.
         if let ExprKind::Ident(sym) = &callee.kind
             && maybe_builtin
             && !is_retaining
-            && !self.is_value_name(*sym)
+            && !self.takes_builtin_name(*sym)
             && let Some(effect) = called.as_deref().and_then(builtin_effect)
         {
             // These copy from a list written as their argument, which is

@@ -163,46 +163,48 @@ impl ModuleGraph {
                     let name = interner.resolve(name.0).unwrap_or("<unknown>");
                     out.declared_names.insert(name.to_string());
                 }
-                // A decorated function is not listed: its body is not what
-                // a call of it runs. A decorated model is a model all the
-                // same, and its methods are its own.
-                if let StmtKind::FnDef(fn_def) = &stmt.kind {
-                    let name = interner.resolve(fn_def.name.0).unwrap_or("<unknown>").to_string();
-                    own.insert(name.clone(), fn_def.clone());
-                    let body =
-                        nsl_codegen::ImportedFnBody { module: module.clone(), stdlib, def: fn_def.clone() };
-                    out.by_name.insert(name, body);
-                } else if let Some(model_def) = model_def(stmt) {
-                    let name = interner.resolve(model_def.name.0).unwrap_or("<unknown>").to_string();
-                    out.model_modules.insert(name.clone(), module.clone());
-                    out.container_fields.insert(
-                        name,
-                        nsl_codegen::container_fields(model_def, &|s| {
-                            interner.resolve(s.0).unwrap_or("<unknown>").to_string()
-                        }),
-                    );
+                if let StmtKind::Decorated { stmt: inner, .. } = &stmt.kind
+                    && let StmtKind::ModelDef(model_def) = &inner.kind
+                {
                     for member in &model_def.members {
-                        if let nsl_ast::decl::ModelMember::Method(def, decorators) = member
-                            && decorators.iter().any(|d| {
-                                d.name.len() == 1 && interner.resolve(d.name[0].0) == Some("no_grad")
-                            })
-                        {
-                            out.no_grad_methods.insert(def.span);
+                        if let nsl_ast::decl::ModelMember::Method(def, _) = member {
+                            let name = interner.resolve(def.name.0).unwrap_or("<unknown>");
+                            out.decorated_methods.insert(name.to_string());
                         }
                     }
+                }
+                match &stmt.kind {
+                    StmtKind::FnDef(fn_def) => {
+                        let name = interner.resolve(fn_def.name.0).unwrap_or("<unknown>").to_string();
+                        own.insert(name.clone(), fn_def.clone());
+                        let body =
+                            nsl_codegen::ImportedFnBody { module: module.clone(), stdlib, def: fn_def.clone() };
+                        out.by_name.insert(name, body);
+                    }
+                    StmtKind::ModelDef(model_def) => {
+                        let name = interner.resolve(model_def.name.0).unwrap_or("<unknown>").to_string();
+                        out.model_modules.insert(name.clone(), module.clone());
+                        out.container_fields.insert(
+                            name,
+                            nsl_codegen::container_fields(model_def, &|s| {
+                                interner.resolve(s.0).unwrap_or("<unknown>").to_string()
+                            }),
+                        );
+                        for member in &model_def.members {
+                            if let nsl_ast::decl::ModelMember::Method(def, decorators) = member
+                                && decorators.iter().any(|d| {
+                                    d.name.len() == 1 && interner.resolve(d.name[0].0) == Some("no_grad")
+                                })
+                            {
+                                out.no_grad_methods.insert(def.span);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
         out
-    }
-}
-
-/// The model `stmt` defines, decorated or not.
-pub(crate) fn model_def(stmt: &Stmt) -> Option<&nsl_ast::decl::ModelDef> {
-    match &stmt.kind {
-        StmtKind::ModelDef(def) => Some(def),
-        StmtKind::Decorated { stmt, .. } => model_def(stmt),
-        _ => None,
     }
 }
 

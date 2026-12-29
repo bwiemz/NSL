@@ -363,7 +363,7 @@ fn run_build_shared_multi(
                 imported_fns.extend(model_sigs);
 
                 for stmt in &dep_data.ast.stmts {
-                    if let Some(md) = crate::loader::model_def(stmt) {
+                    if let nsl_ast::stmt::StmtKind::ModelDef(md) = &stmt.kind {
                         let model_name = interner.resolve(md.name.0).unwrap_or("<unknown>").to_string();
                         imported_model_names.insert(model_name);
                     }
@@ -396,7 +396,7 @@ fn run_build_shared_multi(
 
                 // Extract model method bodies directly from AST
                 for stmt in &dep_data.ast.stmts {
-                    if let Some(md) = crate::loader::model_def(stmt) {
+                    if let nsl_ast::stmt::StmtKind::ModelDef(md) = &stmt.kind {
                         let model_name = interner.resolve(md.name.0).unwrap_or("<unknown>").to_string();
                         let mut body_map = HashMap::new();
                         for member in &md.members {

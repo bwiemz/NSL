@@ -156,6 +156,7 @@ impl Compiler<'_> {
         modules.declared.extend(self.registry.functions.keys().cloned());
         modules.declared.extend(self.types.struct_layouts.keys().cloned());
         modules.declared.extend(imported.declared_names.iter().cloned());
+        modules.decorated_methods = imported.decorated_methods.clone();
         modules.fields.extend(
             self.types
                 .struct_layouts

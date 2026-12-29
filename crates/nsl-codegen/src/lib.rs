@@ -1408,6 +1408,10 @@ pub struct ImportedFunctions {
     /// decorated or not, so escape analysis never takes a call to one of
     /// them for the builtin of the same name.
     pub declared_names: std::collections::HashSet<String>,
+    /// The method names of the imported models that have a decorator. Their
+    /// bodies are not listed here, so escape analysis does not take a call of
+    /// such a name on an untyped value for another model's method.
+    pub decorated_methods: std::collections::HashSet<String>,
     /// The imported modules that are the standard library's.
     pub stdlib_modules: std::collections::HashSet<String>,
     /// Where each `@no_grad` method of an imported model is declared. (A
