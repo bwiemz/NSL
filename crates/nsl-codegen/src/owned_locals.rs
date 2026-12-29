@@ -10,7 +10,9 @@
 //! reads the value and cannot keep its address. Any other use (an alias, an
 //! argument to a function, an element of a container, a capture) leaves the
 //! name alone, which leaks as before. A use this walk allows by mistake is a
-//! use after free, so a form it does not know is not allowed.
+//! use after free, so a form it does not know is not allowed. Nor does a
+//! name bound again inside a loop over it own anything: that `let` would free
+//! what the loop is walking.
 //!
 //! `return name` moves a string, list or dict to the caller: that return frees
 //! what every other name owns, and the values `name` held before.
@@ -252,6 +254,8 @@ struct Scan<'a, 'f> {
     captured: HashSet<Symbol>,
     /// Lists and strings a `for` walks.
     iterated: HashSet<Symbol>,
+    /// Those of the loops the walk is inside.
+    walking: Vec<Symbol>,
     /// Names a `return` hands over as they are.
     returned: HashSet<Symbol>,
     /// Every name bound in the body.
@@ -280,6 +284,7 @@ impl<'a, 'f> Scan<'a, 'f> {
             escaped: HashSet::new(),
             captured: HashSet::new(),
             iterated: HashSet::new(),
+            walking: Vec::new(),
             returned: HashSet::new(),
             bound: HashSet::new(),
             aliases: HashSet::new(),
@@ -451,7 +456,10 @@ impl Visitor for Scan<'_, '_> {
                 let mut shares = false;
                 if let PatternKind::Ident(sym) = &pattern.kind {
                     self.bound.insert(*sym);
-                    if self.capturing > 0 {
+                    // A `let` in a loop body is not scoped at run time: the
+                    // loop around this one can walk what it bound last, and
+                    // binding again would free that mid-walk.
+                    if self.capturing > 0 || self.walking.contains(sym) {
                         self.escaped.insert(*sym);
                     }
                     shares = value.as_ref().is_some_and(|v| self.takes_share(stmt.id, v));
@@ -505,7 +513,12 @@ impl Visitor for Scan<'_, '_> {
             StmtKind::For { pattern, iterable, body } => {
                 self.bind(pattern);
                 self.walk_over(iterable);
+                let outside = self.walking.len();
+                if let ExprKind::Ident(sym) = iterable.kind {
+                    self.walking.push(sym);
+                }
                 self.visit_block(body);
+                self.walking.truncate(outside);
             }
             StmtKind::Return(Some(value))
                 if self.capturing == 0 && matches!(unparen(value).kind, ExprKind::Ident(_)) =>

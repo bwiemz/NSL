@@ -2271,6 +2271,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- A list walked and bound again inside the same loop (2026-12-28). -->
+- **A `let` inside a loop over a name no longer frees the list the loop is walking.**
+  - A `let` in a loop body is not scoped at run time, so the next time round `for x in xs` walks the list the body bound last, and binding `xs` again freed it mid-walk: the program aborted with `list index out of bounds` or a misaligned pointer. Such a name is now left alone. A name bound again after its loops is freed as before.
+
 <!-- A list bound to a second name is still freed (2026-12-28). -->
 - **`b = a` of a list of numbers, bools or strings no longer keeps the list until the program exits.**
   - Binding a list to a second name counted as a use that might keep it, so `prev = cur` in a loop, or `let zs = ys`, freed neither name's lists. The second name now takes a share of the list, and the list is freed when the last name holding it lets go.
