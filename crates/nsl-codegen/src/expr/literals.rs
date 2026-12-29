@@ -74,24 +74,26 @@ impl Compiler<'_> {
         let call = builder.ins().call(new_ref, &[]);
         let list_ptr = builder.inst_results(call)[0];
 
+        let push_id = self.registry.runtime_fns["nsl_list_push"].0;
+        let push_ref = self.module.declare_func_in_func(push_id, builder.func);
         for elem in elements {
             let val = self.compile_expr(builder, state, elem)?;
             let slot = self.element_slot(builder, val, &elem_ty);
-            let mut push = "nsl_list_push";
             if takes_tensors {
+                builder.ins().call(push_ref, &[list_ptr, slot]);
                 self.hand_to_tensor_list(builder, state, elem, val)?;
-            } else {
-                // A computed tensor moves into the list: the statement-end
-                // sweep freed it under the list and reads then hit freed
-                // memory. A named one is retained only when the list outlives
-                // the name.
-                let outlives = self.stored_refs.outlives(elem.id);
-                let handed = self.store_in_new_container(builder, state, elem, val, outlives);
-                if self.list_may_release(state, elem, handed) {
-                    push = "nsl_list_push_owned";
-                }
+                continue;
             }
-            self.compile_call_by_name(builder, push, &[list_ptr, slot])?;
+            // A computed tensor moves into the list: the statement-end sweep
+            // freed it under the list and reads then hit freed memory. A
+            // named one is retained only when the list outlives the name.
+            let outlives = self.stored_refs.outlives(elem.id);
+            let handed = self.store_in_new_container(builder, state, elem, val, outlives);
+            if self.list_may_release(state, elem, handed) {
+                self.compile_call_by_name(builder, "nsl_list_push_owned", &[list_ptr, slot])?;
+            } else {
+                builder.ins().call(push_ref, &[list_ptr, slot]);
+            }
         }
         Ok(list_ptr)
     }
