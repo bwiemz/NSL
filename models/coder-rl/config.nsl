@@ -1,0 +1,47 @@
+# models/coder-rl/config.nsl
+# NSL-Coder-RL v3 — Compiler-in-the-Loop SFT + RFT + GRPO Model Constants
+#
+# Fast 25.17M decoder sharing the unified Tokenizer v3 (VOCAB_SIZE = 32768)
+# with coder50m..coder7b so RL runs can target either this fast 25M sandbox or
+# a pretrained coder50m checkpoint with identical prompts and FIM/ChatML tokens.
+
+# ─── Model Architecture ───
+const VOCAB_SIZE = 32768
+const D_MODEL = 384
+const N_LAYERS = 8
+const N_HEADS = 6
+const N_KV_HEADS = 2
+const HEAD_DIM = 64
+const D_FF = 1024
+const MAX_SEQ_LEN = 2048
+const ROPE_THETA = 500000.0
+const DROPOUT = 0.0
+const NORM_EPS = 0.00001
+const TIE_EMBEDDINGS = true
+
+# ─── Tokenizer v3 (models/tokenizers/special_tokens_v3.json) ───
+const TOKENIZER_PATH = "../../models/tokenizers/nsl_code_v3_v32768.json"
+const EOS_TOKEN_ID = 32752
+const PAD_TOKEN_ID = 32753
+const IM_START_ID = 32754
+const IM_END_ID = 32755
+const CODE_START_ID = 32766
+const CODE_END_ID = 32767
+
+# ─── Phase 1: Packed SFT Warm-Start ───
+const SFT_DATA = "../../data/tokens/v3/nsl_train.bin"
+const SFT_BATCH_SIZE = 4
+const SFT_SEQ_LEN = 1024
+const SFT_GRAD_ACCUM = 4
+const SFT_LR = 0.0005
+const SFT_MIN_LR = 0.00005
+const SFT_WARMUP_STEPS = 100
+const SFT_TOTAL_STEPS = 2000
+const SFT_DECAY_STEPS = 400
+
+# ─── Phase 2/3: GRPO Policy Optimization ───
+const GRPO_GROUP_SIZE = 8
+const GRPO_LR = 0.00005
+const GRPO_CLIP_EPS = 0.2
+const GRPO_KL_BETA = 0.04
+const GRPO_GRAD_CLIP = 1.0

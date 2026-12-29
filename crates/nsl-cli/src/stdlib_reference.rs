@@ -506,9 +506,18 @@ fn render_type(t: &nsl_ast::types::TypeExpr, interner: &Interner) -> String {
             sym(interner, *name),
             args.iter().map(|a| render_type(a, interner)).collect::<Vec<_>>().join(", ")
         ),
-        // Tensor types with shape/dtype/device, function types and the rest
-        // are rare in the stdlib; render them structurally rather than
-        // inventing a spelling that might not round-trip through the parser.
+        K::Tuple(elems) => format!(
+            "({})",
+            elems.iter().map(|e| render_type(e, interner)).collect::<Vec<_>>().join(", ")
+        ),
+        K::Function { params, ret } => format!(
+            "({}) -> {}",
+            params.iter().map(|p| render_type(p, interner)).collect::<Vec<_>>().join(", "),
+            render_type(ret, interner)
+        ),
+        // Tensor types with shape/dtype/device and the rest are rare in the
+        // stdlib; render them structurally rather than inventing a spelling
+        // that might not round-trip through the parser.
         other => format!("{other:?}"),
     }
 }

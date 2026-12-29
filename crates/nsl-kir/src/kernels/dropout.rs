@@ -69,6 +69,7 @@
 //!   key check, same poison.
 
 use super::elementwise::{f32_ptr, finish, index_and_bound, load_f32, store_f32, verified_ptx};
+use super::storage::Storage;
 use crate::kernel_ir::{
     AddressSpace, BlockId, CmpOp, ConstValue, KernelIR, KirBuilder, KirConst, KirEdge, KirOp,
     KirTerminator, KirType, VarId,
@@ -82,6 +83,12 @@ pub const DROPOUT_KEY_NAME: &str = "nsl_dropout_key_f32";
 pub const DROPOUT_BWD_NAME: &str = "nsl_dropout_bwd_f32";
 /// The forward's output again, from its input and its key (a recompute).
 pub const DROPOUT_APPLY_NAME: &str = "nsl_dropout_apply_f32";
+/// BF16 forward writing a key (`bf16 -> bf16`, single RNE store).
+pub const DROPOUT_KEY_BF16_NAME: &str = "nsl_dropout_key_bf16";
+/// BF16 backward regenerating the mask from a key (`bf16 -> bf16`, single RNE store).
+pub const DROPOUT_BWD_BF16_NAME: &str = "nsl_dropout_bwd_bf16";
+/// BF16 recompute from input and key (`bf16 -> bf16`, single RNE store).
+pub const DROPOUT_APPLY_BF16_NAME: &str = "nsl_dropout_apply_bf16";
 
 /// The first word of every key: the bytes `DROK` read as a little-endian
 /// u32. Neither a zero-filled buffer (a shape stub) nor an f32 mask (words
@@ -337,18 +344,87 @@ fn index_write_key_and_bound(
     ((i, seed), exit)
 }
 
+fn bf16_ptr() -> KirType {
+    KirType::Ptr(Box::new(KirType::Bf16), AddressSpace::Global)
+}
+
+fn load_st(b: &mut KirBuilder, base: VarId, i: VarId, st: Storage) -> VarId {
+    match st {
+        Storage::F32 => load_f32(b, base, i),
+        Storage::Bf16 => {
+            let addr = b.new_typed_var(bf16_ptr());
+            b.emit(KirOp::PtrOffset(addr, base, i));
+            let h = b.new_typed_var(KirType::Bf16);
+            b.emit(KirOp::Load(h, addr, AddressSpace::Global));
+            let x = b.new_typed_var(KirType::F32);
+            b.emit(KirOp::Cast(x, h, KirType::F32));
+            x
+        }
+    }
+}
+
+fn store_st(b: &mut KirBuilder, base: VarId, i: VarId, val: VarId, st: Storage) {
+    match st {
+        Storage::F32 => store_f32(b, base, i, val),
+        Storage::Bf16 => {
+            let h = b.new_typed_var(KirType::Bf16);
+            b.emit(KirOp::Cast(h, val, KirType::Bf16));
+            let addr = b.new_typed_var(bf16_ptr());
+            b.emit(KirOp::PtrOffset(addr, base, i));
+            b.emit(KirOp::Store(addr, h, AddressSpace::Global));
+        }
+    }
+}
+
+fn ptr_st(st: Storage) -> KirType {
+    match st {
+        Storage::F32 => f32_ptr(),
+        Storage::Bf16 => bf16_ptr(),
+    }
+}
+
+fn storage_tag(st: Storage) -> &'static str {
+    match st {
+        Storage::F32 => "f32",
+        Storage::Bf16 => "bf16",
+    }
+}
+
+fn st_name(stem: &str, inp: Storage, out: Storage) -> String {
+    match (inp, out) {
+        (Storage::F32, Storage::F32) => format!("{stem}_f32"),
+        (Storage::Bf16, Storage::Bf16) => format!("{stem}_bf16"),
+        (a, b) => format!("{stem}_{}_{}", storage_tag(a), storage_tag(b)),
+    }
+}
+
+/// Entry name for [`build_dropout_key_st`].
+pub fn dropout_key_name(inp: Storage, out: Storage) -> String {
+    st_name("nsl_dropout_key", inp, out)
+}
+
+/// Entry name for [`build_dropout_apply_st`].
+pub fn dropout_apply_name(inp: Storage, out: Storage) -> String {
+    st_name("nsl_dropout_apply", inp, out)
+}
+
+/// Entry name for [`build_dropout_bwd_st`].
+pub fn dropout_bwd_name(grad: Storage, dx: Storage) -> String {
+    st_name("nsl_dropout_bwd", grad, dx)
+}
+
 /// One builder for both forwards, so `out` is computed by the same code.
 /// The mask kernel keeps the hand kernel's instruction order exactly.
-fn build_forward(saved: Saved) -> KernelIR {
+fn build_forward(saved: Saved, inp_st: Storage, out_st: Storage) -> KernelIR {
     use AddressSpace::Global;
     let name = match saved {
-        Saved::Mask => DROPOUT_NAME,
-        Saved::Key => DROPOUT_KEY_NAME,
-        Saved::Replay => DROPOUT_APPLY_NAME,
+        Saved::Mask => DROPOUT_NAME.to_string(),
+        Saved::Key => dropout_key_name(inp_st, out_st),
+        Saved::Replay => dropout_apply_name(inp_st, out_st),
     };
-    let mut b = KirBuilder::new(name);
-    let inp = b.add_param("inp", f32_ptr(), Global);
-    let out = b.add_param("out", f32_ptr(), Global);
+    let mut b = KirBuilder::new(&name);
+    let inp = b.add_param("inp", ptr_st(inp_st), Global);
+    let out = b.add_param("out", ptr_st(out_st), Global);
     let sink = match saved {
         Saved::Mask => b.add_param("mask", f32_ptr(), Global),
         Saved::Key | Saved::Replay => b.add_param("key", u32_ptr(), Global),
@@ -384,7 +460,7 @@ fn build_forward(saved: Saved) -> KernelIR {
     };
     let keep = emit_keep(&mut b, seed, i, threshold);
 
-    let x = load_f32(&mut b, inp, i);
+    let x = load_st(&mut b, inp, i, inp_st);
     let zero = f32_const(&mut b, 0.0);
     let factor = b.new_typed_var(KirType::F32);
     b.emit(KirOp::Select(factor, keep, scale, zero));
@@ -396,16 +472,16 @@ fn build_forward(saved: Saved) -> KernelIR {
             let zero = f32_const(&mut b, 0.0);
             let m = b.new_typed_var(KirType::F32);
             b.emit(KirOp::Select(m, keep, one, zero));
-            store_f32(&mut b, out, i, y);
+            store_st(&mut b, out, i, y, out_st);
             store_f32(&mut b, sink, i, m);
         }
-        Saved::Key => store_f32(&mut b, out, i, y),
+        Saved::Key => store_st(&mut b, out, i, y, out_st),
         Saved::Replay => {
             let valid = valid.expect("the replay checks its key");
             let nan = f32_const(&mut b, f32::NAN);
             let r = b.new_typed_var(KirType::F32);
             b.emit(KirOp::Select(r, valid, y, nan));
-            store_f32(&mut b, out, i, r);
+            store_st(&mut b, out, i, r, out_st);
         }
     }
     finish(b, exit)
@@ -469,21 +545,42 @@ fn load_key_and_check(
 /// seed_ptr)`. The draw and the product keep the hand kernel's instruction
 /// order. The counter base is resolved first (see the module docs).
 pub fn build_dropout() -> KernelIR {
-    build_forward(Saved::Mask)
+    build_forward(Saved::Mask, Storage::F32, Storage::F32)
 }
 
 /// Build `nsl_dropout_key_f32(inp, out, key, len, threshold, scale, seed,
 /// seed_ptr)`: `nsl_dropout_f32`'s `out`, and the key instead of the mask.
 /// The key records the base the launch actually used.
 pub fn build_dropout_key() -> KernelIR {
-    build_forward(Saved::Key)
+    build_forward(Saved::Key, Storage::F32, Storage::F32)
+}
+
+/// Storage-parameterized key forward (`inp_st -> out_st`, f32 arithmetic,
+/// single RNE narrowing on bf16 store).
+pub fn build_dropout_key_st(inp_st: Storage, out_st: Storage) -> KernelIR {
+    build_forward(Saved::Key, inp_st, out_st)
+}
+
+/// `nsl_dropout_key_bf16`: BF16 forward writing a key (`bf16 -> bf16`).
+pub fn build_dropout_key_bf16() -> KernelIR {
+    build_dropout_key_st(Storage::Bf16, Storage::Bf16)
 }
 
 /// Build `nsl_dropout_apply_f32(inp, out, key, len, threshold, scale)`: the
 /// key kernel's `out` again, its base read from the key it wrote. A recompute
 /// of the forward's output, bit for bit when `inp` is the forward's input.
 pub fn build_dropout_apply() -> KernelIR {
-    build_forward(Saved::Replay)
+    build_forward(Saved::Replay, Storage::F32, Storage::F32)
+}
+
+/// Storage-parameterized key replay (`inp_st -> out_st`).
+pub fn build_dropout_apply_st(inp_st: Storage, out_st: Storage) -> KernelIR {
+    build_forward(Saved::Replay, inp_st, out_st)
+}
+
+/// `nsl_dropout_apply_bf16`: BF16 replay from input and key (`bf16 -> bf16`).
+pub fn build_dropout_apply_bf16() -> KernelIR {
+    build_dropout_apply_st(Storage::Bf16, Storage::Bf16)
 }
 
 /// Build `nsl_dropout_bwd_f32(grad, dx, key, len, threshold, scale)`: the
@@ -492,10 +589,17 @@ pub fn build_dropout_apply() -> KernelIR {
 /// derives them from `p` as the forward did); the key's copies and its magic
 /// and length only have to agree with them.
 pub fn build_dropout_bwd() -> KernelIR {
+    build_dropout_bwd_st(Storage::F32, Storage::F32)
+}
+
+/// Storage-parameterized key backward (`grad_st -> dx_st`, identical hash and
+/// two `.rn` multiplies in f32, single RNE narrowing on bf16 store).
+pub fn build_dropout_bwd_st(grad_st: Storage, dx_st: Storage) -> KernelIR {
     use AddressSpace::Global;
-    let mut b = KirBuilder::new(DROPOUT_BWD_NAME);
-    let grad = b.add_param("grad", f32_ptr(), Global);
-    let dx = b.add_param("dx", f32_ptr(), Global);
+    let name = dropout_bwd_name(grad_st, dx_st);
+    let mut b = KirBuilder::new(&name);
+    let grad = b.add_param("grad", ptr_st(grad_st), Global);
+    let dx = b.add_param("dx", ptr_st(dx_st), Global);
     let key = b.add_param("key", u32_ptr(), Global);
     let len = b.add_param("len", KirType::U64, Global);
     let threshold = b.add_param("threshold", KirType::U32, Global);
@@ -505,7 +609,7 @@ pub fn build_dropout_bwd() -> KernelIR {
     let (seed, valid) = load_key_and_check(&mut b, key, len, threshold, scale);
     let keep = emit_keep(&mut b, seed, i, threshold);
 
-    let g = load_f32(&mut b, grad, i);
+    let g = load_st(&mut b, grad, i, grad_st);
     let one = f32_const(&mut b, 1.0);
     let zero = f32_const(&mut b, 0.0);
     let m = b.new_typed_var(KirType::F32);
@@ -518,8 +622,13 @@ pub fn build_dropout_bwd() -> KernelIR {
     let nan = f32_const(&mut b, f32::NAN);
     let r = b.new_typed_var(KirType::F32);
     b.emit(KirOp::Select(r, valid, y, nan));
-    store_f32(&mut b, dx, i, r);
+    store_st(&mut b, dx, i, r, dx_st);
     finish(b, exit)
+}
+
+/// `nsl_dropout_bwd_bf16`: BF16 backward regenerating the mask from a key.
+pub fn build_dropout_bwd_bf16() -> KernelIR {
+    build_dropout_bwd_st(Storage::Bf16, Storage::Bf16)
 }
 
 /// [`build_dropout`] lowered to a NUL-terminated PTX module.
@@ -540,6 +649,16 @@ pub fn dropout_key_ptx() -> Vec<u8> {
     verified_ptx(build_dropout_key())
 }
 
+/// [`build_dropout_key_st`] lowered to a NUL-terminated PTX module.
+pub fn dropout_key_st_ptx(inp_st: Storage, out_st: Storage) -> Vec<u8> {
+    verified_ptx(build_dropout_key_st(inp_st, out_st))
+}
+
+/// [`build_dropout_key_bf16`] lowered to a NUL-terminated PTX module.
+pub fn dropout_key_bf16_ptx() -> Vec<u8> {
+    verified_ptx(build_dropout_key_bf16())
+}
+
 /// [`build_dropout_apply`] lowered to a NUL-terminated PTX module.
 ///
 /// # Panics
@@ -549,6 +668,16 @@ pub fn dropout_apply_ptx() -> Vec<u8> {
     verified_ptx(build_dropout_apply())
 }
 
+/// [`build_dropout_apply_st`] lowered to a NUL-terminated PTX module.
+pub fn dropout_apply_st_ptx(inp_st: Storage, out_st: Storage) -> Vec<u8> {
+    verified_ptx(build_dropout_apply_st(inp_st, out_st))
+}
+
+/// [`build_dropout_apply_bf16`] lowered to a NUL-terminated PTX module.
+pub fn dropout_apply_bf16_ptx() -> Vec<u8> {
+    verified_ptx(build_dropout_apply_bf16())
+}
+
 /// [`build_dropout_bwd`] lowered to a NUL-terminated PTX module.
 ///
 /// # Panics
@@ -556,6 +685,16 @@ pub fn dropout_apply_ptx() -> Vec<u8> {
 /// If the built kernel fails verification: a bug in this module.
 pub fn dropout_bwd_ptx() -> Vec<u8> {
     verified_ptx(build_dropout_bwd())
+}
+
+/// [`build_dropout_bwd_st`] lowered to a NUL-terminated PTX module.
+pub fn dropout_bwd_st_ptx(grad_st: Storage, dx_st: Storage) -> Vec<u8> {
+    verified_ptx(build_dropout_bwd_st(grad_st, dx_st))
+}
+
+/// [`build_dropout_bwd_bf16`] lowered to a NUL-terminated PTX module.
+pub fn dropout_bwd_bf16_ptx() -> Vec<u8> {
+    verified_ptx(build_dropout_bwd_bf16())
 }
 
 #[cfg(test)]

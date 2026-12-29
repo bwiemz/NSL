@@ -46,3 +46,45 @@ fn sample_top_p(logits: Tensor, p: float, temperature: float) -> Tensor:
 ## Take the single highest-probability token. Deterministic.
 fn sample_greedy(logits: Tensor) -> Tensor:
     return argmax(logits, -1)
+
+## Apply Keskar et al. (CTRL) repetition penalty to `logits` (`[vocab]` or
+## `[batch, vocab]`) for token ids appearing in `past_tokens` (`[seq]` or
+## `[batch, seq]`). Positive logits for seen tokens are divided by `penalty`;
+## negative logits are multiplied by `penalty`. A `penalty <= 1.0` is a no-op.
+fn apply_repetition_penalty(logits: Tensor, past_tokens: Tensor, penalty: float) -> Tensor:
+    if penalty <= 1.0:
+        return logits
+    let vocab_size = logits.shape[-1]
+    let oh = one_hot(past_tokens, vocab_size)
+    let reduce_dim = oh.ndim - 2
+    let counts = sum(oh, reduce_dim, 0)
+    let seen = cast_like(clamp(counts, 0.0, 1.0), logits)
+    let pos = clamp(logits, 0.0, 1.0e38)
+    let neg_part = clamp(logits, -1.0e38, 0.0)
+    let penalized = pos / penalty + neg_part * penalty
+    return logits * (1.0 - seen) + penalized * seen
+
+## Unified next-token sampler supporting greedy (`temperature <= 0` or
+## `top_k == 1`), combined top-k + top-p nucleus filtering, top-k only,
+## top-p only, or full temperature-scaled sampling. Always returns `[..., 1]`.
+fn sample_token(logits: Tensor, temperature: float, top_k: int, top_p: float) -> Tensor:
+    if temperature <= 0.0 or top_k == 1:
+        return sample_top_k(logits, 1, 1.0)
+    if top_k > 1 and top_p > 0.0 and top_p < 1.0:
+        let scaled = logits / temperature
+        let result = topk(scaled, top_k)
+        let values = result["values"]
+        let indices = result["indices"]
+        let probs = softmax(values, -1)
+        let cumulative = probs.cumsum(-1)
+        let shifted = cumulative - probs
+        let mask = lt_scalar(shifted, top_p)
+        let filtered = probs * mask
+        let sampled = multinomial(filtered, 1)
+        return gather(indices, -1, sampled)
+    if top_k > 1:
+        return sample_top_k(logits, top_k, temperature)
+    if top_p > 0.0 and top_p < 1.0:
+        return sample_top_p(logits, top_p, temperature)
+    let probs = softmax(logits / temperature, -1)
+    return multinomial(probs, 1)

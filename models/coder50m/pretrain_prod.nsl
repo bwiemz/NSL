@@ -1,88 +1,96 @@
 # models/coder50m/pretrain_prod.nsl
-# ============================================================================
-# NSL-Coder-50M — production pretraining (roadmap item 4)
-# ============================================================================
+# NSL-Coder-50M v3 — Blackwell Flagship MXFP8 Pretraining Recipe (sm_100+)
 #
-# The real recipe: no machine-specific paths, no synthetic data, and every
-# number below agrees with models/coder50m/config.nsl — enforced by
-# crates/nsl-cli/tests/pretrain_prod_agreement_gate.rs, which parses BOTH
-# files and refuses drift (the old pretrain.nsl hardcoded a Windows path
-# and a scheduler sized for a corpus this repo has never contained).
+# Production Blackwell recipe: BF16 activation storage, MXFP8 E4M3/UE8M0-32
+# Tensor Core GEMMs, BF16-split parameter storage, BF16 AdamW first moment,
+# Warmup-Stable-Decay (WSD), document-packed training (`packing=true`,
+# `pack_separator=32752`), `@fused_lm_ce`, memory-posture counters, and
+# `@no_grad` dual held-out validation (`stack_val`, `web_val`).
 #
-# Corpus: ../../data/tokens/train_new.bin — the tokenization of
-# data/tokcorpus/combined_train.txt (48.23 MB: this repo's train split,
-# manifest.json, PLUS other_train.txt — 15 unrelated local projects,
-# ~43% of the training bytes), by the SHIPPED two-stage transition=40960
-# tokenizer at vocab 49152 — see
-# models/benchmarks/TOKENIZER_AND_MFU_2026_07_29.md, whose banked row
-# (8,925,916 tokens, 5.403 B/tok) this file matches exactly. 8,925,916
-# u16 tokens, max id 49151. The corpus is local data, not committed; the
-# agreement gate verifies CORPUS_TOKENS against the file when present.
+# Options:
+#   - Blackwell FP4: replace `gemm_dtype="mxfp8"` with `gemm_dtype="nvfp4"`
+#   - Pre-Blackwell GPUs (`sm_80`/`sm_89`/`sm_90`): use `pretrain_bf16.nsl`
+#     (or `gemm_dtype="fp8"` on `sm_89`/`sm_90`).
 #
-# Derivation (config.nsl carries the same numbers):
-#   micro-steps/epoch = floor(8,925,916 / 1024)          = 8716
-#   total micro-steps = 3 epochs x 8716                  = 26148
-#   optimizer steps   = ceil(26148 / accum(8))           = 3269
-#     (26148 % 8 = 4: the run ends inside a window, which is stepped on
-#      the mean of the four micro-batches it holds — the counter is
-#      global, so accumulation windows also straddle epoch boundaries)
-#   warmup            = 163 optimizer steps              (~5.0%)
-#
-# UNITS: the scheduler counts OPTIMIZER steps (schedule_unit below): every
-# micro-batch of an accumulation window runs at one rate. Until 2026-11
-# this file was written in micro-batches (warmup 1300, total 26148), the
-# only unit the compiler then had; 163 and 3269 are those divided by the
-# accumulation. checkpoint_every counts OPTIMIZER steps as well. Dropout is real here: DROPOUT=0.1
-# trains an actual RNG mask and its backward consumes the same mask
-# (source-AD dropout fix, PR #507).
-#
-# RUN (from models/coder50m):
-#   nsl run --source-ad pretrain_prod.nsl
-# Source AD is the production path (fused LCE/SDPA only exist there —
-# a bare tape run materializes the full [batch*seq, vocab] logits
-# surface and is reference-speed, not production-speed). Tape AD
-# supports DataLoader-driven train blocks as of the item-5 campaign;
-# pretrain_prod_agreement_gate pins that BOTH modes build, and
-# tape_dataloader_train_gate runs the composition end to end.
+# RUN (from models/coder50m/):
+#   nsl run --source-ad --checkpoint-blocks --checkpoint-selective \
+#           --fuse-rmsnorm-backward --fuse-wgrad-accum pretrain_prod.nsl
 
 from model import NSLCoder
 from nsl.nn.losses import cross_entropy
 
+@no_grad
+fn eval_val_split(m: NSLCoder, val_tokens: Tensor, max_batches: int) -> float:
+    let val_loader = DataLoader(val_tokens, batch_size=4, seq_len=2048, shuffle=false, drop_last=true)
+    let total = 0.0
+    let count = 0
+    for batch in val_loader:
+        if count >= max_batches:
+            break
+        let logits = m.forward_train(batch.input_ids, false)
+        let ls = logits.shape
+        let loss = cross_entropy(logits.reshape([ls[0] * ls[1], ls[2]]), batch.labels.reshape([ls[0] * ls[1]]))
+        total = total + loss.item()
+        count = count + 1
+    if count == 0:
+        return 0.0
+    return total / float(count)
+
 let m = NSLCoder()
 m.to(cuda)
-print("================================================================")
-print("  NSL-Coder-50M production pretrain")
-print("  49152 vocab | batch=1 seq=1024 accum=8 | 3 epochs = 26148 micro-steps")
-print("================================================================")
 
-let tokens = load_mmap("../../data/tokens/train_new.bin", 3)
-let loader = DataLoader(tokens, batch_size=1, seq_len=1024, shuffle=false, drop_last=true)
+let train_tokens = load_mmap("../../data/tokens/v3/pretrain_train.bin", 3)
+let loader = DataLoader(
+    train_tokens,
+    batch_size=4,
+    seq_len=2048,
+    shuffle=true,
+    drop_last=true,
+    packing=true,
+    pack_separator=32752
+)
 
-print("LOSS_STREAM_BEGIN")
-
-# The fused linear-CE kernel computes the loss straight from the hidden
-# state and the LM-head weight, so the [batch*seq, vocab] logits surface
-# and its gradient are never materialized. The four hints must be INT
-# LITERALS matching model.nsl / the DataLoader; a wrong one is refused at
-# runtime by `nsl_fused_lce_pin_hint_extents`. The reshape below must use
-# the same compile-time dims (a runtime `logits.shape` read keeps the
-# composite chain live and the compiler refuses the fusion).
-@fused_lm_ce(enabled=true, vocab_size=49152, hidden_size=512, batch_size=1, seq_len=1024)
-train(model=m, epochs=3, grad_accumulation=8, schedule_unit="optimizer_step", grad_clip=1.0, checkpoint_save="checkpoints/pretrain_prod_state.nslm", checkpoint_every=500):
-    optimizer: AdamW(lr=0.0003, weight_decay=0.1, beta1=0.9, beta2=0.95, eps=1e-8)
-    scheduler: warmup_cosine(warmup_steps=163, total_steps=3269, min_lr=0.00003)
+@fused_lm_ce(enabled=true, vocab_size=32768, hidden_size=512, batch_size=4, seq_len=2048)
+train(
+    model=m,
+    epochs=1,
+    grad_accumulation=4,
+    schedule_unit="optimizer_step",
+    grad_clip=1.0,
+    precision="bf16",
+    param_dtype="bf16-split",
+    gemm_dtype="mxfp8",
+    checkpoint_save="checkpoints/pretrain_prod_state.nslm",
+    checkpoint_every=500
+):
+    optimizer: AdamW(lr=0.0006, weight_decay=0.1, beta1=0.9, beta2=0.95, eps=1e-8, no_decay=["vector"], first_moment_dtype="bf16")
+    scheduler: warmup_stable_decay(warmup_steps=500, total_steps=30517, decay_steps=6103, min_lr=0.00006)
     step(batch):
-        let logits = m.forward_train(batch.input_ids, true)
-        let flat_logits = logits.reshape([1024, 49152])
-        let flat_labels = batch.labels.reshape([1024])
-        let loss = cross_entropy(flat_logits, flat_labels)
+        let logits = m.forward_train_packed(batch.input_ids, batch.segment_ids, batch.position_ids, true)
+        let loss = cross_entropy(logits.reshape([8192, 32768]), batch.labels.reshape([8192]))
     callbacks:
         on_step(step, loss):
-            if step % 20 == 0:
+            if step % 100 == 0:
                 print(step)
                 print(loss)
 
-print("LOSS_STREAM_END")
+print("PEAK_BYTES")
+print(gpu_peak_bytes())
+print("PEAK_WEIGHTS")
+print(gpu_surface_at_peak_bytes(1))
+print("PEAK_OPTIM_M")
+print(gpu_surface_at_peak_bytes(2))
+print("PEAK_OPTIM_V")
+print(gpu_surface_at_peak_bytes(3))
+print("PEAK_M_PARTIAL")
+print(gpu_surface_at_peak_bytes(4))
+print("PEAK_ACTIVATIONS")
+print(gpu_surface_at_peak_bytes(6))
 
+let stack_val_tokens = load_mmap("../../data/tokens/v3/stack_val.bin", 3)
+let web_val_tokens = load_mmap("../../data/tokens/v3/web_val.bin", 3)
+print("VAL_LOSS_STACK")
+print(eval_val_split(m, stack_val_tokens, 64))
+print("VAL_LOSS_WEB")
+print(eval_val_split(m, web_val_tokens, 64))
 model_save(m, "checkpoints/pretrain_prod_final.nslm")
-print("PRETRAIN_PROD_COMPLETE")

@@ -77,6 +77,27 @@ const RE_CL100K: &str = concat!(
     r"\s+"
 );
 
+/// Code-oriented pattern (v3).
+///
+/// * Single-digit splitting (`\p{N}`) eliminates multi-digit tokens by
+///   construction so numbers, hex literals, and line offsets stay cleanly
+///   compositional.
+/// * Indentation runs (` +` and `\t+`) stay intact inside single chunks so
+///   BPE learns common indent widths (4/8/12/16 spaces, tabs) up to
+///   `max_token_bytes` without severing the last space onto the next word.
+/// * Contractions, letter runs (without swallowing tabs), and code
+///   punctuation with optional trailing line breaks follow cl100k rules.
+const RE_CODE: &str = concat!(
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|",
+    r"[^\r\n\t\p{L}\p{N}]?\p{L}+|",
+    r"\p{N}|",
+    r" ?[^\s\p{L}\p{N}]+[\r\n]*|",
+    r"\s*[\r\n]+|",
+    r" +|",
+    r"\t+|",
+    r"\s+"
+);
+
 /// Whole physical lines: the loosest chunking that still bounds encode cost,
 /// since every merge stays within one line.
 const RE_LINE: &str = r"[^\r\n]*[\r\n]*";
@@ -89,6 +110,9 @@ pub enum PreTokenizerKind {
     Gpt2,
     /// cl100k_base word pattern.
     Cl100k,
+    /// Code-oriented v3 word pattern: single-digit `\p{N}`, preserved ` +`/`\t+`
+    /// indentation runs, and cl100k letter/contraction/punctuation rules.
+    Code,
     /// One chunk per physical line.
     Line,
 }
@@ -98,6 +122,7 @@ impl PreTokenizerKind {
         match name {
             "gpt2" => Some(Self::Gpt2),
             "cl100k" => Some(Self::Cl100k),
+            "code" => Some(Self::Code),
             "line" => Some(Self::Line),
             _ => None,
         }
@@ -107,6 +132,7 @@ impl PreTokenizerKind {
         match self {
             Self::Gpt2 => None,
             Self::Cl100k => Some(RE_CL100K),
+            Self::Code => Some(RE_CODE),
             Self::Line => Some(RE_LINE),
         }
     }
@@ -385,6 +411,76 @@ pub struct TrainedBpe {
     pub two_stage: bool,
 }
 
+/// Deduplicate non-empty special tokens while preserving their declared order.
+fn unique_special_tokens(specials: &[String]) -> Vec<String> {
+    let mut seen = FxHashSet::default();
+    let mut out = Vec::with_capacity(specials.len());
+    for s in specials {
+        if !s.is_empty() && seen.insert(s.as_str()) {
+            out.push(s.clone());
+        }
+    }
+    out
+}
+
+/// Splits raw training text on any declared special-token surface (longest-first,
+/// matching `tokenizers`' `AddedVocabulary` extraction order) and drops the
+/// matched surfaces so BPE can never count or merge across/into special tokens.
+struct SpecialSplitter<'a> {
+    sorted: Vec<&'a str>,
+    lead: [bool; 256],
+}
+
+impl<'a> SpecialSplitter<'a> {
+    fn new(specials: &'a [String]) -> Self {
+        let mut sorted: Vec<&'a str> = specials
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        sorted.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        sorted.dedup();
+        let mut lead = [false; 256];
+        for sp in &sorted {
+            lead[sp.as_bytes()[0] as usize] = true;
+        }
+        Self { sorted, lead }
+    }
+
+    fn split<'b>(&self, text: &'b str) -> Vec<&'b str> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        if self.sorted.is_empty() {
+            return vec![text];
+        }
+        let bytes = text.as_bytes();
+        let mut out = Vec::new();
+        let mut seg_start = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if self.lead[bytes[i] as usize]
+                && let Some(&sp) = self
+                    .sorted
+                    .iter()
+                    .find(|&&sp| bytes[i..].starts_with(sp.as_bytes()))
+            {
+                if i > seg_start {
+                    out.push(&text[seg_start..i]);
+                }
+                i += sp.len();
+                seg_start = i;
+                continue;
+            }
+            i += 1;
+        }
+        if seg_start < bytes.len() {
+            out.push(&text[seg_start..]);
+        }
+        out
+    }
+}
+
 /// Train over an iterator of relaxed chunks — in practice, corpus lines with
 /// their line endings retained, which is exactly what [`PreTokenizerKind::Line`]
 /// produces at encode time.
@@ -394,6 +490,8 @@ where
     S: AsRef<str>,
 {
     let stage1_pre = spec.stage1.pre_tokenizer();
+    let unique_specials = unique_special_tokens(&spec.special_tokens);
+    let splitter = SpecialSplitter::new(&unique_specials);
 
     // Decompose each relaxed chunk into stage-one words. A relaxed chunk is by
     // construction a concatenation of its stage-one words, so stage two can
@@ -404,25 +502,31 @@ where
     let mut chunk_counts: FxHashMap<Vec<u32>, u64> = FxHashMap::default();
 
     for chunk in chunks {
-        // Split on original text, not on `relaxed_pre` output: that already
-        // carries the byte-level mapping, and stage one must not encode twice.
-        for piece in split_relaxed(chunk.as_ref()) {
-            let words = chunk_to_surfaces(&stage1_pre, piece);
-            if words.is_empty() {
-                continue;
+        // Pre-split on special tokens BEFORE line/word pre-tokenization so BPE
+        // never observes special-token surfaces or merges them into regular
+        // vocabulary entries (eliminating dead compound special merges and
+        // ensuring all special tokens land contiguously at tail IDs).
+        for segment in splitter.split(chunk.as_ref()) {
+            // Split on original text, not on `relaxed_pre` output: that already
+            // carries the byte-level mapping, and stage one must not encode twice.
+            for piece in split_relaxed(segment) {
+                let words = chunk_to_surfaces(&stage1_pre, piece);
+                if words.is_empty() {
+                    continue;
+                }
+                let mut ids = Vec::with_capacity(words.len());
+                for word in words {
+                    let id = *word_ids.entry(word.clone()).or_insert_with(|| {
+                        let id = word_surfaces.len() as u32;
+                        word_surfaces.push(word);
+                        word_counts.push(0);
+                        id
+                    });
+                    word_counts[id as usize] += 1;
+                    ids.push(id);
+                }
+                *chunk_counts.entry(ids).or_insert(0) += 1;
             }
-            let mut ids = Vec::with_capacity(words.len());
-            for word in words {
-                let id = *word_ids.entry(word.clone()).or_insert_with(|| {
-                    let id = word_surfaces.len() as u32;
-                    word_surfaces.push(word);
-                    word_counts.push(0);
-                    id
-                });
-                word_counts[id as usize] += 1;
-                ids.push(id);
-            }
-            *chunk_counts.entry(ids).or_insert(0) += 1;
         }
     }
 
@@ -450,11 +554,10 @@ where
         })
         .collect();
 
-    // Special tokens are assigned ids starting at the model's vocabulary size,
-    // so learning a full `vocab_size` merges and then adding them pushes ids to
-    // vocab_size + n — out of range for a [vocab_size, d_model] embedding.
-    // Reserve their slots up front instead.
-    let learned_target = spec.vocab_size.saturating_sub(spec.special_tokens.len());
+    // Special tokens are appended contiguously at tail IDs
+    // `[vocab_size - K .. vocab_size)` after learned BPE tokens, so cap learned
+    // vocab at `vocab_size - K` up front.
+    let learned_target = spec.vocab_size.saturating_sub(unique_specials.len());
     let transition = spec.transition.min(learned_target);
     if transition > learner.vocab.len() {
         learner.run(&mut words, transition);
@@ -565,10 +668,9 @@ pub fn assemble(trained: &TrainedBpe, spec: &TrainSpec) -> Result<Tokenizer, Str
     // never reproduces the input.
     tokenizer.with_decoder(Some(DecoderWrapper::ByteLevel(ByteLevel::default())));
 
-    let added: Vec<AddedToken> = spec
-        .special_tokens
-        .iter()
-        .map(|t| AddedToken::from(t.clone(), true))
+    let added: Vec<AddedToken> = unique_special_tokens(&spec.special_tokens)
+        .into_iter()
+        .map(|t| AddedToken::from(t, true))
         .collect();
     if !added.is_empty() {
         tokenizer.add_special_tokens(&added);
@@ -867,4 +969,176 @@ fn backward(self, g: Tensor) -> Tensor:
             );
         }
     }
+
+    #[test]
+    fn code_pretokenizer_splits_digits_singly_and_preserves_indentation() {
+        use tokenizers::Decoder;
+        assert_eq!(PreTokenizerKind::parse("code"), Some(PreTokenizerKind::Code));
+
+        let pre = PreTokenizerKind::Code.pre_tokenizer();
+        let decoder = ByteLevel::default();
+        let decode_chunks = |s: &str| -> Vec<String> {
+            chunk_to_surfaces(&pre, s)
+                .into_iter()
+                .map(|surf| decoder.decode(vec![surf]).expect("decode"))
+                .collect()
+        };
+
+        // 4-space indent preserved whole, digits split singly.
+        assert_eq!(
+            decode_chunks("    let x = 12345\n"),
+            vec!["    ", "let", " x", " =", " ", "1", "2", "3", "4", "5", "\n"]
+        );
+        // Single and multi-tab indents preserved whole (tabs never swallowed into words).
+        assert_eq!(
+            decode_chunks("\tlet a = 42\n\t\treturn a\n"),
+            vec!["\t", "let", " a", " =", " ", "4", "2", "\n", "\t\t", "return", " a", "\n"]
+        );
+        // Hex / alphanumeric digits never merge with adjacent letters or digits.
+        assert_eq!(
+            decode_chunks("0x1a2b"),
+            vec!["0", "x", "1", "a", "2", "b"]
+        );
+
+        // Training under PreTokenizerKind::Code must yield 0 multi-digit tokens
+        // while still learning multi-space / multi-tab indentation runs.
+        let mut corpus = Vec::new();
+        for _ in 0..80 {
+            corpus.push("    let val = 1234567890\n".to_string());
+            corpus.push("        return val + 98765\n".to_string());
+            corpus.push("\t\tlet y = 42 + 100\n".to_string());
+        }
+        let spec = TrainSpec {
+            vocab_size: 400,
+            transition: 400,
+            max_token_bytes: 16,
+            stage1: PreTokenizerKind::Code,
+            ..TrainSpec::default()
+        };
+        let trained = train_two_stage(corpus, &spec);
+        assert!(!trained.two_stage);
+        let tok = assemble(&trained, &spec).expect("assemble");
+
+        for surface in tok.get_vocab(false).into_keys() {
+            let decoded = decoder.decode(vec![surface.clone()]).expect("decode");
+            let digit_count = decoded.chars().filter(|c| c.is_numeric()).count();
+            assert!(
+                digit_count <= 1,
+                "code pretokenizer learned multi-digit token {decoded:?} ({surface:?})"
+            );
+            assert!(surface.chars().count() <= 16);
+        }
+        let max_spaces = tok
+            .get_vocab(false)
+            .into_keys()
+            .filter(|s| s.chars().all(|c| c == '\u{0120}'))
+            .map(|s| s.chars().count())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_spaces >= 4,
+            "code pretokenizer should learn 4+ space indent token, got max {max_spaces}"
+        );
+    }
+
+    #[test]
+    fn special_tokens_never_merge_and_land_contiguously_at_tail() {
+        use tokenizers::Decoder;
+        let specials: Vec<String> = [
+            "<|endoftext|>",
+            "<|pad|>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|tool_call|>",
+            "<|tool_result|>",
+            "<|file_sep|>",
+            "<|repo_name|>",
+            "<|fim_prefix|>",
+            "<|fim_middle|>",
+            "<|fim_suffix|>",
+            "<|fim_pad|>",
+            "<|think|>",
+            "</think>",
+            "<|code_start|>",
+            "<|code_end|>",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
+        // Corpus heavily laden with literal special tokens adjacent to text & newlines
+        // (the exact failure mode that produced 23 dead glitch tokens in v2).
+        let mut corpus = Vec::new();
+        for i in 0..80 {
+            corpus.push(format!(
+                "<|repo_name|>nsl/core\n<|file_sep|>src/mod_{i}.rs\n\
+                 <|fim_prefix|>    fn compute_{i}(x: i32) -> i32 {{\n\
+                 <|fim_suffix|>    }}\n<|fim_middle|>        return x + {i};\n\
+                 <|im_start|>assistant\n<|think|>step {i} reasoning</think>\n\
+                 <|code_start|>let z = {i} + 100;<|code_end|>\n\
+                 <|tool_call|>{{\"n\":{i}}}<|tool_result|>ok<|im_end|>\n<|endoftext|>\n{SAMPLE}"
+            ));
+        }
+
+        // Choose a vocab size that the corpus fills completely so we verify
+        // exact `[vocab_size - K .. vocab_size)` placement.
+        let vocab_size = 336usize;
+        let k = specials.len();
+        let learned_target = vocab_size - k;
+
+        for (stage1, transition) in [
+            (PreTokenizerKind::Code, vocab_size),
+            (PreTokenizerKind::Cl100k, 290),
+        ] {
+            let spec = TrainSpec {
+                vocab_size,
+                transition,
+                min_frequency: 2,
+                max_token_bytes: 16,
+                stage1,
+                special_tokens: specials.clone(),
+            };
+            let trained = train_two_stage(corpus.iter().map(String::as_str), &spec);
+            assert_eq!(
+                trained.vocab.len(),
+                learned_target,
+                "learned vocab should cap at vocab_size - K"
+            );
+            let tok = assemble(&trained, &spec).expect("assemble");
+            assert_eq!(tok.get_vocab_size(true), vocab_size);
+
+            // 1. All K specials sit contiguously at `[vocab_size - K .. vocab_size)` in order.
+            for (idx, sp) in specials.iter().enumerate() {
+                let expected_id = (learned_target + idx) as u32;
+                assert_eq!(
+                    tok.token_to_id(sp),
+                    Some(expected_id),
+                    "special {sp:?} landed at {:?} instead of tail slot {expected_id}",
+                    tok.token_to_id(sp)
+                );
+            }
+
+            // 2. Zero learned vocab tokens equal or contain any special surface.
+            let decoder = ByteLevel::default();
+            for surface in tok.get_vocab(false).into_keys() {
+                let decoded = decoder.decode(vec![surface.clone()]).expect("decode");
+                for sp in &specials {
+                    assert!(
+                        !decoded.contains(sp.as_str()),
+                        "regular vocab token {decoded:?} ({surface:?}) contains special {sp:?}"
+                    );
+                }
+            }
+
+            // 3. Roundtrip with embedded specials (decode with skip_special_tokens=false).
+            let probe = "<|im_start|>user\n    fn f(x) { return 42; }<|im_end|>\n\
+                         <|think|>plan</think><|fim_prefix|>a<|fim_suffix|>c<|fim_middle|>b";
+            let enc = tok.encode(probe, false).expect("encode");
+            assert!(enc.get_ids().contains(&((learned_target + 2) as u32))); // <|im_start|>
+            assert!(enc.get_ids().contains(&((learned_target + 13) as u32))); // </think>
+            let dec = tok.decode(enc.get_ids(), false).expect("decode");
+            assert_eq!(dec, probe, "roundtrip with specials failed");
+        }
+    }
 }
+

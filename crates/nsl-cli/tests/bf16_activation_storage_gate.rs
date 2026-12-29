@@ -150,12 +150,27 @@ fn a_block_with_a_dropout_tail_is_planned() {
 }
 
 #[test]
+fn bf16_activation_storage_admits_cuda_graphs() {
+    let src = fixture(BF16, false);
+    let r = nsl(&["build", "--source-ad", "--cuda-graphs"], &src, "graphs", false, &[]);
+    assert!(
+        r.ok,
+        "precision=\"bf16\" must admit --cuda-graphs now that StorageGemm/MxGemm and EVICTION_EPOCH are wired:\n{}",
+        r.out
+    );
+    assert!(
+        r.out.contains(PLANNED),
+        "precision=\"bf16\" + --cuda-graphs did not plan both SwiGLU blocks:\n{}",
+        r.out
+    );
+}
+
+#[test]
 fn compositions_this_phase_does_not_support_are_compile_errors() {
     let src = fixture(BF16, false);
-    let cases: [(&[&str], &[(&str, &str)], &str, &str); 9] = [
+    let cases: [(&[&str], &[(&str, &str)], &str, &str); 8] = [
         (&["build"], &[], "requires --source-ad", "no_source_ad"),
         (&["build", "--source-ad", "--matmul-mode", "tf32"], &[], "--matmul-mode tf32 was given", "mm_tf32"),
-        (&["build", "--source-ad", "--cuda-graphs"], &[], "does not compose with --cuda-graphs", "graphs"),
         (&["build", "--source-ad"], &[("NSL_MATMUL_BF16", "0")], "NSL_MATMUL_BF16=0", "env0"),
         (&["build", "--source-ad", "--checkpoint-blocks", "--layerwise-accum"], &[], "does not compose with --layerwise-accum", "layerwise"),
         // --weight-stream requires --layerwise-accum, so the table names

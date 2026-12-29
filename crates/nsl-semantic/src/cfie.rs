@@ -73,6 +73,7 @@ impl KvLayoutChoice {
 pub enum KvQuantChoice {
     Auto,
     UniformFp16,
+    Fp8E4m3,
     UniformInt8,
     Off,
 }
@@ -82,6 +83,7 @@ impl KvQuantChoice {
         match s {
             "auto" => Some(KvQuantChoice::Auto),
             "uniform_fp16" | "fp16" => Some(KvQuantChoice::UniformFp16),
+            "fp8_e4m3" | "fp8" => Some(KvQuantChoice::Fp8E4m3),
             "uniform_int8" | "int8" => Some(KvQuantChoice::UniformInt8),
             "off" | "disable" | "disabled" => Some(KvQuantChoice::Off),
             _ => None,
@@ -236,20 +238,10 @@ pub fn validate_serve_config(
             "kv_quant" => {
                 let parsed = expr_as_name(&entry.value, resolve_sym)
                     .and_then(|s| KvQuantChoice::parse(&s));
-                if parsed == Some(KvQuantChoice::UniformInt8) {
+                if parsed.is_none() {
                     diagnostics.push(
                         Diagnostic::error(
-                            "kv_quant: INT8 KV is not supported — no kernel quantizes keys or \
-                             values into the cache, so an INT8 pool could never be filled; use \
-                             \"uniform_fp16\" or drop the key"
-                                .to_string(),
-                        )
-                        .with_label(entry.value.span, "unsupported kv_quant"),
-                    );
-                } else if parsed.is_none() {
-                    diagnostics.push(
-                        Diagnostic::error(
-                            "kv_quant must be \"auto\", \"uniform_fp16\", \"uniform_int8\", or \"off\""
+                            "kv_quant must be \"auto\", \"uniform_fp16\", \"fp8_e4m3\", \"uniform_int8\", \"int8\", or \"off\""
                                 .to_string(),
                         )
                         .with_label(entry.value.span, "invalid kv_quant"),
@@ -586,7 +578,10 @@ mod tests {
         for (text, want) in [
             ("auto", KvQuantChoice::Auto),
             ("uniform_fp16", KvQuantChoice::UniformFp16),
+            ("fp8_e4m3", KvQuantChoice::Fp8E4m3),
+            ("fp8", KvQuantChoice::Fp8E4m3),
             ("uniform_int8", KvQuantChoice::UniformInt8),
+            ("int8", KvQuantChoice::UniformInt8),
             ("off", KvQuantChoice::Off),
         ] {
             assert_eq!(KvQuantChoice::parse(text), Some(want));

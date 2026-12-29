@@ -1,67 +1,55 @@
-# NSL-Coder-50M
+# NSL-Coder-50M (v3)
 
-A 50M-parameter code language model defined, trained, and served entirely in NSL.
-LLaMA-style architecture: GQA, RoPE, SwiGLU, RMSNorm.
-
-## Quick Start
-
-### 1. Prepare NSL training data
-
-```bash
-cd models/coder50m/data
-python prepare_nsl.py path/to/codeforge.json path/to/tokens.bin
-```
-
-### 2. Pretrain (Stage 1: 10B StarCoder tokens)
-
-```bash
-nsl run models/coder50m/pretrain.nsl --source-ad
-```
-
-`--source-ad` is the production path: it is the only one with flash
-attention and the fused cross-entropy that `pretrain.nsl`'s `@fused_lm_ce`
-decorator asks for. A bare `nsl run` (tape AD) also works — since the
-item-5 campaign it is the reference implementation the AD differential
-compares against — but it materializes the full logits surface and runs at
-reference speed, not production speed. `--pretrain-optimized` is the
-production flag set (`--source-ad --checkpoint-blocks --checkpoint-selective
---fuse-rmsnorm-backward --fuse-wgrad-accum`); the WGGO/CSHA planners are
-separate flags (`--wggo greedy`, `--csha auto`).
-
-Edit the `load_mmap` path at the top of the script to point at the
-`tokens.bin` step 1 produced.
-
-### 3. Finetune (Stage 2: NSL + general code mix)
-
-```bash
-nsl run models/coder50m/finetune.nsl --source-ad
-```
-
-### 4. Generate code interactively
-
-```bash
-nsl run models/coder50m/generate.nsl
-```
+Deep-narrow 50.61M-parameter code language model built on `nsl.nn.decoder.DecoderBlock` and Tokenizer v3 (`VOCAB_SIZE = 32,768`). Designed as the fast consumer-GPU (8 GB+) and end-to-end lifecycle reference model.
 
 ## Architecture
 
-| Parameter | Value |
-|-----------|-------|
-| Parameters | ~48.8M |
-| Vocab | 49,152 (BPE) |
-| Hidden dim | 512 |
-| Layers | 8 |
-| Q heads | 8 |
-| KV heads | 4 (GQA) |
-| FFN dim | 1408 (SwiGLU) |
-| Context | 1024 |
-| Precision | f32 |
+| Parameter | Value | Notes |
+|---|---|---|
+| Total parameters | **50.61M** | 16.78M embed (33.2%) + 33.83M non-embed |
+| Layers (`N_LAYERS`) | `12` | Deep-narrow (up from 8L) |
+| Hidden dim (`D_MODEL`) | `512` | Multiple of 128 (MXFP8/NVFP4 aligned) |
+| Attention heads (`Q : KV`) | `8 : 2` (`4:1` GQA) | `HEAD_DIM = 64` (KIR TC FlashAttention) |
+| QK-Norm | `RMSNorm(64)` | Per-head on Q and K before RoPE |
+| FFN (`SwiGLUFFN`) | `1408` (`2.75×`) | Depth-scaled `w_down` (`1/sqrt(24)`) |
+| Context / RoPE | `4096` / `θ = 500,000` | Single shared model-level `RotaryEmbedding` |
+| Dropout / Head | `0.0` / Tied | BF16 KV cache @ 8K: **50.3 MB** |
+| Tokenizer | `nsl_code_v3_v32768.json` | 32,768 vocab, 16 contiguous specials (`32752..32767`), FIM + ChatML + `<|think|>` |
 
 ## Files
 
-- `config.nsl` -- All hyperparameters
-- `model.nsl` -- LLaMA-style transformer architecture
-- `pretrain.nsl` -- Stage 1 training on StarCoder data
-- `finetune.nsl` -- Stage 2 finetuning on NSL code
-- `generate.nsl` -- Interactive code generation
-- `data/prepare_nsl.py` -- Tokenize NSL source files
+- `config.nsl` — architecture, Tokenizer v3, training, and generation constants.
+- `model.nsl` — `NSLCoder` (`forward`, `forward_train`, `forward_train_packed`, `forward_cached`).
+- `pretrain_bf16.nsl` — portable GPU pretraining (`precision="bf16"`, `param_dtype="bf16-split"`, BF16 first moment, WSD, packed FIM, `@fused_lm_ce`, `@no_grad` dual val). Add `gemm_dtype="fp8"` on `sm_89`/`sm_90`.
+- `pretrain_prod.nsl` — Blackwell `sm_100+` flagship pretraining (`precision="bf16"`, `gemm_dtype="mxfp8"`, `param_dtype="bf16-split"`, BF16 first moment, WSD, packed FIM, `PEAK_*` memory posture). Swap `gemm_dtype="nvfp4"` for FP4 training.
+- `finetune_lora.nsl` — `@freeze` + `@adapter(type=lora, rank=16, alpha=32)` SFT on assistant-masked v3 distillation traces (`sft_train.bin` + `sft_labels.bin`).
+- `generate.nsl` — `@no_grad` KV-cached code + FIM completion (`nsl.inference.generate.generate_cached`).
+- `quantize_export.nsl` — real packed `quant static` (W4A16 INT4 per-group 128 + FP8 E4M3) + packed `.nslm` / `.safetensors` / ONNX opset-21 QDQ export.
+- `serve.nsl` — CFIE serving specification with 2× FP8 E4M3 quantized KV-cache (`kv_quant: "fp8_e4m3"`).
+- Provenance/certification fixtures: `det_train_check.nsl`, `det_forward_check.nsl`, `ad_differential.nsl`, `sr_differential.nsl`, `sr_determinism_check.nsl`, `pretrain_cert.nsl`, `pretrain_srbf16_{cert,continue}.nsl`.
+
+## Full Lifecycle Commands
+
+From `models/coder50m/`:
+
+```bash
+# 1a. Portable BF16 pretraining (Ampere / Ada / Hopper / Blackwell)
+nsl run --source-ad --checkpoint-blocks --checkpoint-selective \
+        --fuse-rmsnorm-backward --fuse-wgrad-accum pretrain_bf16.nsl
+
+# 1b. Blackwell MXFP8 flagship pretraining (sm_100+)
+nsl run --source-ad --checkpoint-blocks --checkpoint-selective \
+        --fuse-rmsnorm-backward --fuse-wgrad-accum pretrain_prod.nsl
+
+# 2. LoRA SFT fine-tuning (loads pretrained checkpoint directly — no nslm_splice.py needed)
+nsl run --source-ad finetune_lora.nsl
+
+# 3. KV-cached generation & FIM completion
+nsl run generate.nsl
+
+# 4. Packed W4A16 / FP8 quantization & safetensors / ONNX QDQ export
+nsl run quantize_export.nsl
+
+# 5. Build CFIE serving binary with FP8 KV-cache
+nsl build serve.nsl
+```

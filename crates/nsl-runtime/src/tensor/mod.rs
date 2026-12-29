@@ -349,7 +349,7 @@ pub(crate) fn dtype_element_size(dtype: u16) -> usize {
         DTYPE_F64 => std::mem::size_of::<f64>(),
         DTYPE_F32 => std::mem::size_of::<f32>(),
         DTYPE_FP16 | DTYPE_BF16 | DTYPE_U16_TOKEN | DTYPE_U16_SEGMENT => std::mem::size_of::<u16>(),
-        DTYPE_INT8 | DTYPE_INT8_BLOCKWISE => std::mem::size_of::<i8>(),
+        DTYPE_INT8 | DTYPE_FP8E4M3 | DTYPE_FP8E5M2 | DTYPE_INT8_BLOCKWISE => std::mem::size_of::<i8>(),
         DTYPE_I32 => std::mem::size_of::<i32>(),  // i32 token IDs
         _ => custom_dtype_element_size(dtype),
     }
@@ -1428,6 +1428,10 @@ pub extern "C" fn nsl_tensor_clone(tensor_ptr: i64) -> i64 {
         crate::nsl_log!(ERROR, "nsl", "nsl: clone called on null tensor");
         std::process::abort();
     }
+    if crate::quantize::is_qtensor(tensor_ptr) {
+        crate::quantize::retain_qtensor(tensor_ptr);
+        return tensor_ptr;
+    }
     // Note: clone always allocates to maintain memory accounting invariants.
     // (FBIP for clone is Phase 2 — requires codegen-level ownership tracking.)
     // Ensure we clone from contiguous data so non-contiguous views are handled correctly
@@ -1481,6 +1485,10 @@ pub extern "C" fn nsl_tensor_clone(tensor_ptr: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_retain(tensor_ptr: i64) {
     if tensor_ptr == 0 { return; }
+    if crate::quantize::is_qtensor(tensor_ptr) {
+        crate::quantize::retain_qtensor(tensor_ptr);
+        return;
+    }
     let tensor = NslTensor::from_ptr(tensor_ptr);
     let prev = tensor.refcount.fetch_add(1, Ordering::SeqCst);
     if tensor_trace_on() {
@@ -1635,6 +1643,10 @@ pub(crate) fn tensor_trace_on() -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_free(tensor_ptr: i64) {
     if tensor_ptr == 0 {
+        return;
+    }
+    if crate::quantize::is_qtensor(tensor_ptr) {
+        crate::quantize::nsl_qtensor_release(tensor_ptr);
         return;
     }
     let (should_free, data_ptr, data_size, shape_ptr, strides_ptr, shape_size, device, owns_data, data_owner, slab_managed) = {
@@ -1819,9 +1831,16 @@ pub extern "C" fn nsl_tensor_free_if_valid(ptr: i64) {
     if ptr == 0 { return; }
     if (ptr as u64) < 0x10000 { return; }
     if !(ptr as usize).is_multiple_of(8) { return; }
-    if guarded_magic(ptr) == Some(TENSOR_MAGIC) {
-        nsl_tensor_free(ptr);
-        NSL_DEBUG_EPILOG_FREE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    match guarded_magic(ptr) {
+        Some(TENSOR_MAGIC) => {
+            nsl_tensor_free(ptr);
+            NSL_DEBUG_EPILOG_FREE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some(crate::quantize::QTENSOR_MAGIC) => {
+            crate::quantize::nsl_qtensor_release(ptr);
+            NSL_DEBUG_EPILOG_FREE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        _ => {}
     }
 }
 
@@ -1831,7 +1850,10 @@ pub extern "C" fn nsl_tensor_free_if_valid(ptr: i64) {
 fn is_live_tensor(ptr: i64) -> bool {
     ptr as u64 >= 0x10000
         && (ptr as usize).is_multiple_of(8)
-        && guarded_magic(ptr) == Some(TENSOR_MAGIC)
+        && matches!(
+            guarded_magic(ptr),
+            Some(TENSOR_MAGIC) | Some(crate::quantize::QTENSOR_MAGIC)
+        )
 }
 
 /// Take a reference to a value of unknown type, if it is a tensor.
@@ -3112,6 +3134,9 @@ pub(crate) fn embedding_output_shape(
 /// `nn.Embedding`).
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_embedding_lookup(weight_ptr: i64, indices_ptr: i64) -> i64 {
+    if crate::quantize::is_qtensor(weight_ptr) {
+        return crate::quantize::qtensor_embedding_lookup(weight_ptr, indices_ptr);
+    }
     let weight = NslTensor::from_ptr(weight_ptr);
     let indices = NslTensor::from_ptr(indices_ptr);
 
@@ -4925,6 +4950,9 @@ pub extern "C" fn nsl_tensor_bias_add(tensor_ptr: i64, bias_ptr: i64) -> i64 {
 /// Transfer a tensor to a different device.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_to_device(tensor_ptr: i64, target_device: i64) -> i64 {
+    if crate::quantize::is_qtensor(tensor_ptr) {
+        return crate::quantize::nsl_qtensor_to_device(tensor_ptr, target_device);
+    }
     let t = NslTensor::from_ptr_ref(tensor_ptr);
     let target = target_device as u8;
 
@@ -5644,7 +5672,18 @@ fn same_tensor_retained(tensor_ptr: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_to_custom_dtype(tensor_ptr: i64, target_dtype_id: i64) -> i64 {
     let target_dtype_id = target_dtype_id as u16;
-    let source_dtype = NslTensor::from_ptr_ref(tensor_ptr).dtype;
+    let src_t = NslTensor::from_ptr_ref(tensor_ptr);
+    if src_t.device != 0 {
+        crate::fatal::die(
+            crate::fatal::Fatal::Unsupported,
+            &format!(
+                "nsl_tensor_to_custom_dtype: custom dtypes are CPU-only (source tensor is on GPU device {}); \
+                 move it to CPU with .to(cpu) first",
+                src_t.device
+            ),
+        );
+    }
+    let source_dtype = src_t.dtype;
     if source_dtype == target_dtype_id {
         return same_tensor_retained(tensor_ptr);
     }

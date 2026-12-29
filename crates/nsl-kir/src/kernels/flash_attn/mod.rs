@@ -83,10 +83,9 @@ pub const F16_MAX: f32 = 65504.0;
 /// once, so the loads are conflict-free for head_dim 64 and 128.
 pub const SMEM_ROW_PAD: u32 = 8;
 
-/// The packed f16 pair type every fragment register and every shared tile
-/// word carries.
-pub(crate) fn h2() -> KirType {
-    MmaOperandTy::F16.fragment_ty()
+/// The packed pair type for `mma_ty` (`Vec(F16, 2)` or `Vec(Bf16, 2)`).
+pub(crate) fn frag_ty(mma_ty: MmaOperandTy) -> KirType {
+    mma_ty.fragment_ty()
 }
 
 pub(crate) fn f32_global() -> KirType {
@@ -104,8 +103,16 @@ pub(crate) fn u32_global() -> KirType {
     KirType::Ptr(Box::new(KirType::U32), AddressSpace::Global)
 }
 
-pub(crate) fn h2_shared() -> KirType {
-    KirType::Ptr(Box::new(h2()), AddressSpace::Shared)
+pub(crate) fn u16_global() -> KirType {
+    KirType::Ptr(Box::new(KirType::U16), AddressSpace::Global)
+}
+
+pub(crate) fn u16_shared() -> KirType {
+    KirType::Ptr(Box::new(KirType::U16), AddressSpace::Shared)
+}
+
+pub(crate) fn frag_shared(mma_ty: MmaOperandTy) -> KirType {
+    KirType::Ptr(Box::new(frag_ty(mma_ty)), AddressSpace::Shared)
 }
 
 pub(crate) fn f32_shared() -> KirType {
@@ -117,11 +124,12 @@ pub(crate) fn f32_shared() -> KirType {
 /// destination.
 pub(crate) struct G {
     pub b: KirBuilder,
+    pub mma_ty: MmaOperandTy,
 }
 
 impl G {
-    pub fn new(name: &str) -> Self {
-        G { b: KirBuilder::new(name) }
+    pub fn with_mma(name: &str, mma_ty: MmaOperandTy) -> Self {
+        G { b: KirBuilder::new(name), mma_ty }
     }
 
     pub fn var(&mut self, ty: KirType) -> VarId {
@@ -352,21 +360,55 @@ impl G {
         self.b.emit(KirOp::Predicated { pred, negate: false, op: Box::new(op) });
     }
 
-    /// `cvt.rn.f16x2.f32`: `lo` in the low half (the fragment's first
+    /// `cvt.rn.{f16x2|bf16x2}.f32`: `lo` in the low half (the fragment's first
     /// column), `hi` in the high half.
     pub fn pack(&mut self, lo: VarId, hi: VarId) -> VarId {
-        let d = self.var(h2());
-        self.b.emit(KirOp::CvtPack { dst: d, hi, lo, ty: MmaOperandTy::F16 });
+        let d = self.var(frag_ty(self.mma_ty));
+        self.b.emit(KirOp::CvtPack { dst: d, hi, lo, ty: self.mma_ty });
         d
     }
 
+    /// Direct 32-bit load of two contiguous bf16 elements at a 4-byte-aligned
+    /// `Ptr(Bf16, Global)` into a `Vec(Bf16, 2)` fragment register (zero
+    /// widening / re-rounding).
+    pub fn load_bf16x2_direct(&mut self, p_bf16: VarId) -> VarId {
+        let pair_ptr_ty = KirType::Ptr(Box::new(frag_ty(MmaOperandTy::Bf16)), AddressSpace::Global);
+        let p = self.bitcast(p_bf16, pair_ptr_ty);
+        self.load(p, AddressSpace::Global)
+    }
+
+    pub fn cp_async_zfill(&mut self, dst: VarId, src: VarId, bytes: u8, src_size: VarId) {
+        self.b.emit(KirOp::CpAsyncZfill { dst, src, bytes, src_size });
+    }
+
+    pub fn cp_async_commit(&mut self) {
+        self.b.emit(KirOp::CpAsyncCommit);
+    }
+
+    pub fn cp_async_wait(&mut self, pending: u8) {
+        self.b.emit(KirOp::CpAsyncWait { pending });
+    }
+
     pub fn ldmatrix_x4(&mut self, addr: VarId, trans: bool) -> [VarId; 4] {
-        let d = [self.var(h2()), self.var(h2()), self.var(h2()), self.var(h2())];
+        let fty = frag_ty(self.mma_ty);
+        let d = [
+            self.var(fty.clone()),
+            self.var(fty.clone()),
+            self.var(fty.clone()),
+            self.var(fty),
+        ];
         self.b.emit(KirOp::LdMatrix { dst: d.to_vec(), addr, trans });
         d
     }
 
-    /// `d = a · b + c` on one m16n8k16 tile, f16 operands, f32 accumulator.
+    pub fn ldmatrix_x2(&mut self, addr: VarId, trans: bool) -> [VarId; 2] {
+        let fty = frag_ty(self.mma_ty);
+        let d = [self.var(fty.clone()), self.var(fty)];
+        self.b.emit(KirOp::LdMatrix { dst: d.to_vec(), addr, trans });
+        d
+    }
+
+    /// `d = a · b + c` on one m16n8k16 tile, `self.mma_ty` operands, f32 accumulator.
     pub fn mma(&mut self, a: [VarId; 4], b: [VarId; 2], c: [VarId; 4]) -> [VarId; 4] {
         let d = [
             self.var(KirType::F32),
@@ -376,7 +418,7 @@ impl G {
         ];
         self.b.emit(KirOp::Mma {
             shape: MmaShape::M16N8K16,
-            a_ty: MmaOperandTy::F16,
+            a_ty: self.mma_ty,
             d: d.to_vec(),
             a: a.to_vec(),
             b: b.to_vec(),
@@ -393,6 +435,15 @@ impl G {
         d
     }
 
+    /// Reduce `val` over all 32 lanes of a warp with `op`.
+    pub fn warp_reduce(&mut self, mut val: VarId, op: fn(VarId, VarId, VarId) -> KirOp) -> VarId {
+        for mask in [16u32, 8, 4, 2, 1] {
+            let other = self.shfl_xor(val, mask);
+            val = self.op2(op, val, other);
+        }
+        val
+    }
+
     /// Reduce `val` over the four lanes of a quad (the lanes that share
     /// an accumulator row) with `op`.
     pub fn quad_reduce(&mut self, val: VarId, op: fn(VarId, VarId, VarId) -> KirOp) -> VarId {
@@ -400,6 +451,11 @@ impl G {
         let v1 = self.op2(op, val, o1);
         let o2 = self.shfl_xor(v1, 2);
         self.op2(op, v1, o2)
+    }
+
+    /// `a ^ b` for integers.
+    pub fn xor(&mut self, a: VarId, b: VarId) -> VarId {
+        self.op2(KirOp::Xor, a, b)
     }
 
     /// The max of a non-empty list (`max.f32` keeps the non-NaN operand).
@@ -417,6 +473,161 @@ impl G {
             acc = self.add(acc, v);
         }
         acc
+    }
+}
+
+/// Load a `u16` segment ID from `base[pos]` as a `U32` (widened via `cvt`
+/// or `ld.u16` -> `U32` since KIR's `U16` lives in `%r` while comparisons
+/// require homogeneous types; casting `U16 -> U32` keeps all segment
+/// arithmetic in `U32`).
+pub(crate) fn load_seg_u32(g: &mut G, seg_base: VarId, pos: VarId, space: AddressSpace) -> VarId {
+    let p = g.ptr(seg_base, pos);
+    let v16 = g.load(p, space);
+    g.cast(v16, KirType::U32)
+}
+
+/// Cooperatively load `tile_len` (32 or 64) `u16` segment IDs starting at
+/// `tile0` from global `seg_base` into shared `seg_s` (`Ptr(U16, Shared)`).
+/// Out-of-bounds positions load `seg_base[seq_m1]`.
+pub(crate) fn stage_seg_tile(
+    g: &mut G,
+    seg_s: VarId,
+    seg_base: VarId,
+    tile0: VarId,
+    seq_m1: VarId,
+    tid: VarId,
+    tile_len: u32,
+) {
+    let tl = g.u32c(tile_len);
+    let in_tile = g.cmp(tid, tl, CmpOp::Lt);
+    let tl_m1 = g.u32c(tile_len - 1);
+    let tid_c = g.min(tid, tl_m1);
+    let pos = g.add(tile0, tid_c);
+    let pos_c = g.min(pos, seq_m1);
+    let gp = g.ptr(seg_base, pos_c);
+    let sv = g.load(gp, AddressSpace::Global);
+    let sp = g.ptr(seg_s, tid_c);
+    g.when(in_tile, KirOp::Store(sp, sv, AddressSpace::Shared));
+}
+
+/// Compute `(tile_seg_min, tile_seg_max)` across the valid entries of a
+/// `tile_len`-entry (`32` or `64`) `u16` tile already staged in `seg_s`
+/// (starting at sequence position `tile0`), broadcast to every lane of the
+/// warp. Uses `0xFFFF_FFFF` / `0` sentinels for out-of-bounds slots so valid
+/// positions strictly determine the range.
+pub(crate) fn warp_tile_seg_minmax(
+    g: &mut G,
+    seg_s: VarId,
+    tile0: VarId,
+    seq: VarId,
+    lane: VarId,
+    tile_len: u32,
+) -> (VarId, VarId) {
+    debug_assert!(matches!(tile_len, 16 | 32 | 64));
+    let max_sent = g.u32c(u32::MAX);
+    let min_sent = g.u32c(0);
+    let mut lo = max_sent;
+    let mut hi = min_sent;
+    if tile_len < 32 {
+        let tl_c = g.u32c(tile_len);
+        let in_t = g.cmp(lane, tl_c, CmpOp::Lt);
+        let tl_m1 = g.u32c(tile_len - 1);
+        let idx = g.min(lane, tl_m1);
+        let pos = g.add(tile0, idx);
+        let in_seq = g.cmp(pos, seq, CmpOp::Lt);
+        let valid = g.and(in_t, in_seq);
+        let sv = load_seg_u32(g, seg_s, idx, AddressSpace::Shared);
+        lo = g.sel(valid, sv, max_sent);
+        hi = g.sel(valid, sv, min_sent);
+    } else {
+        for chunk in 0..(tile_len / 32) {
+            let idx = g.add_u32c(lane, chunk * 32);
+            let pos = g.add(tile0, idx);
+            let valid = g.cmp(pos, seq, CmpOp::Lt);
+            let sv = load_seg_u32(g, seg_s, idx, AddressSpace::Shared);
+            let v_lo = g.sel(valid, sv, max_sent);
+            let v_hi = g.sel(valid, sv, min_sent);
+            lo = g.min(lo, v_lo);
+            hi = g.max(hi, v_hi);
+        }
+    }
+    let tile_min = g.warp_reduce(lo, KirOp::Min);
+    let tile_max = g.warp_reduce(hi, KirOp::Max);
+    (tile_min, tile_max)
+}
+
+/// `CpAsyncTileMap`: cooperative 16-byte direct global→shared tile staging
+/// for `Storage::Bf16` (`8` bf16 elements = `4` packed `bf16x2` words per
+/// thread per chunk).
+pub(crate) struct CpAsyncTileMap {
+    pub chunks: u32,
+    pub row_step: u32,
+    pub t_row: VarId,
+    pub t_col_elems: VarId,
+    pub smem_off_words: VarId,
+}
+
+impl CpAsyncTileMap {
+    pub fn new(g: &mut G, tid: VarId, head_dim: u32, rows: u32, threads: u32, row_words: u32) -> Self {
+        let per_row_8 = head_dim / 8;
+        assert!(per_row_8.is_power_of_two() && threads.is_multiple_of(per_row_8));
+        let chunks = rows * per_row_8 / threads;
+        assert!(
+            chunks >= 1 && (rows * per_row_8).is_multiple_of(threads),
+            "cp.async tile {rows}x{head_dim} on {threads} threads"
+        );
+        let sh = g.u32c(per_row_8.trailing_zeros());
+        let t_row = g.shr(tid, sh);
+        let m = g.u32c(per_row_8 - 1);
+        let tc = g.and(tid, m);
+        let t_col_elems = g.mul_u32c(tc, 8);
+        let t_col_words = g.mul_u32c(tc, 4);
+        let ro = g.mul_u32c(t_row, row_words);
+        let smem_off_words = g.add(ro, t_col_words);
+        CpAsyncTileMap {
+            chunks,
+            row_step: threads / per_row_8,
+            t_row,
+            t_col_elems,
+            smem_off_words,
+        }
+    }
+
+    /// Enqueue `chunks` 16-byte `cp.async.cg` copies from `gmem_base` (BF16)
+    /// into `smem_base` (`Vec(Bf16, 2)` words, stride `row_words`), hardware
+    /// zero-filling any row `>= seq` or when `tile_active` is false.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_async(
+        &self,
+        g: &mut G,
+        smem_base: VarId,
+        gmem_base: VarId,
+        row0: VarId,
+        seq: VarId,
+        seq_m1: VarId,
+        rs: RowStride,
+        row_words: u32,
+        tile_active: Option<VarId>,
+    ) {
+        let sz16 = g.u32c(16);
+        let sz0 = g.u32c(0);
+        let lane_s = g.ptr(smem_base, self.smem_off_words);
+        let r = g.add(row0, self.t_row);
+        for i in 0..self.chunks {
+            let row = g.add_u32c(r, i * self.row_step);
+            let in_seq = g.cmp(row, seq, CmpOp::Lt);
+            let valid = match tile_active {
+                Some(a) => g.and(in_seq, a),
+                None => in_seq,
+            };
+            let src_size = g.sel(valid, sz16, sz0);
+            let rc = g.min(row, seq_m1);
+            let goff = rs.off(g, rc);
+            let goff = g.add(goff, self.t_col_elems);
+            let gp = g.ptr(gmem_base, goff);
+            let sp = g.ptr_c(lane_s, i * self.row_step * row_words);
+            g.cp_async_zfill(sp, gp, 16, src_size);
+        }
     }
 }
 

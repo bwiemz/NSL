@@ -30,6 +30,10 @@ pub mod tensor {
     pub const MAGIC: u32 = 0x4E53_4C54;
     /// The poison written into the magic word when a tensor is freed.
     pub const FREED: u32 = 0x0000_DEAD;
+    /// The live-handle marker at offset 0 of a `QuantizedTensor` ("NSQT").
+    pub const QTENSOR_MAGIC: u32 = 0x4E53_5154;
+    /// The poison written into `QuantizedTensor.magic` on free.
+    pub const QTENSOR_FREED: u32 = 0x0000_BEEF;
 }
 
 /// The `NslTensor.dtype` (u16) tag space. THIS is the single source of
@@ -147,6 +151,9 @@ pub mod param_storage {
     /// `bf16-split`: θ is the f32 master's rounded top half, its low half
     /// is kept in optimizer state.
     pub const SPLIT: i64 = 3;
+    /// `bf16-sr`: θ is stored directly in bf16 and updated with Philox stochastic
+    /// rounding (no f32 master copy).
+    pub const SR: i64 = 4;
 }
 
 /// The argument of `nsl_set_gemm_dtype`: the operand format of the
@@ -159,6 +166,10 @@ pub mod gemm_dtype {
     pub const BF16: i64 = 0;
     /// MXFP8: E4M3 operands with one UE8M0 scale per 32 elements along K.
     pub const MXFP8: i64 = 1;
+    /// FP8: E4M3/E5M2 operands with per-tensor or rowwise f32 scales (Ada/Hopper/Blackwell).
+    pub const FP8: i64 = 2;
+    /// NVFP4: E2M1 operands with UE4M3 scales per 16 elements + f32 tensor scale (Blackwell).
+    pub const NVFP4: i64 = 3;
 }
 
 /// Allocation-surface tags: the wire values of `nsl_gpu_set_alloc_surface`
@@ -411,5 +422,9 @@ mod tests {
         assert_eq!(tensor::DATA_OFFSET, 8);
         assert_eq!(&tensor::MAGIC.to_be_bytes(), b"NSLT");
         assert_ne!(tensor::MAGIC, tensor::FREED);
+        assert_eq!(&tensor::QTENSOR_MAGIC.to_be_bytes(), b"NSQT");
+        assert_ne!(tensor::QTENSOR_MAGIC, tensor::MAGIC);
+        assert_ne!(tensor::QTENSOR_MAGIC, tensor::QTENSOR_FREED);
+        assert_eq!([gemm_dtype::BF16, gemm_dtype::MXFP8, gemm_dtype::FP8, gemm_dtype::NVFP4], [0, 1, 2, 3]);
     }
 }

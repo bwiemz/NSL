@@ -1,131 +1,111 @@
 # models/coder1b/model.nsl
-# NSL-Coder-1B — Full Transformer Architecture (~1.07B params)
+# NSL-Coder-1B v3 — Deep-Narrow QK-Norm GQA Transformer (997.29M ~1.00B parameters)
 #
-# Llama-3.2-1B-ish shape with our 49152-token vocab:
-#   - 16-layer decoder-only transformer
-#   - GQA: 32 Q heads, 8 KV heads (4:1 ratio), head_dim=64
-#   - SwiGLU FFN, d_ff=8192 (4× d_model)
-#   - RMSNorm pre-normalization
-#   - Weight-tied embedding / LM head
-#   - RoPE with theta=500000 (Llama-3 default for long-context readiness)
-#
-# Scaled from coder500m: d_model 1280→2048, n_layers 24→16, d_ff 3520→8192.
+# Architecture: 28-layer deep-narrow decoder using stdlib `DecoderBlock`:
+#   - Grouped Query Attention (24 Q heads, 4 KV heads, 6:1 GQA, head_dim=64)
+#   - Per-head QK-Norm (RMSNorm on Q & K before RoPE)
+#   - Shared model-level RotaryEmbedding (max_seq_len=4096, theta=1000000.0, 8K-ext ready)
+#   - SwiGLU FFN (d_ff=6144, 4.0x) with 1/sqrt(2*N_LAYERS) residual depth scale
+#   - RMSNorm pre-normalization, dropout=0.0, weight-tied embedding/LM head
+#   - Tokenizer v3 (VOCAB_SIZE=32768; 50.33M embed [5.0%], 946.96M non-embed)
 
 from nsl.nn.norms import RMSNorm
-from nsl.nn.gqa import GroupedQueryAttention
+from nsl.nn.rope import RotaryEmbedding
+from nsl.nn.decoder import DecoderBlock
 
-# ─── Architecture constants (inlined from config.nsl) ───
-#
-# These MUST agree with config.nsl. They are duplicated rather than imported
-# because NSL `const`s are not in scope inside model field initializers or
-# array-size positions (`[TransformerBlock; N_LAYERS]` does not parse), so the
-# literals below are the only form the compiler accepts. The duplication is
-# held honest by the drift gate in
-# `crates/nsl-cli/tests/model_config_drift.rs`, which parses config.nsl and
-# model.nsl and fails if any of these disagree.
-const VOCAB_SIZE = 49152
-const D_MODEL = 2048
-const N_LAYERS = 16
-const N_HEADS = 32
-const N_KV_HEADS = 8
+# ─── Architecture constants (pinned against config.nsl by model_config_drift) ───
+const VOCAB_SIZE = 32768
+const D_MODEL = 1536
+const N_LAYERS = 28
+const N_HEADS = 24
+const N_KV_HEADS = 4
 const HEAD_DIM = 64
-const D_FF = 8192
-const MAX_SEQ_LEN = 2048
-const ROPE_THETA = 500000.0
+const D_FF = 6144
+const MAX_SEQ_LEN = 4096
+const ROPE_THETA = 1000000.0
 const DROPOUT = 0.0
 
-# ─── SwiGLU Feedforward ───
-# w_down scaled by 1/sqrt(2*n_layers) for residual stream stability.
-model SwiGLUFFN(d_model: int, d_ff: int, dropout_p: float, n_layers: int):
-    w_gate: Tensor = randn([d_model, d_ff]) * sqrt(full([1], 2.0 / float(d_model + d_ff)))
-    w_up: Tensor = randn([d_model, d_ff]) * sqrt(full([1], 2.0 / float(d_model + d_ff)))
-    # Down projection scaled by 1/sqrt(2*n_layers) for residual stream stability
-    w_down: Tensor = randn([d_ff, d_model]) * sqrt(full([1], 2.0 / float(d_ff + d_model))) * full([1], 1.0 / sqrt(full([1], float(2 * n_layers))).item())
-    _dropout_p: Tensor = full([1], dropout_p)
-
-    fn forward(self, x: Tensor, training: bool) -> Tensor:
-        let gate = silu(x @ self.w_gate)
-        let up = x @ self.w_up
-        let out = (gate * up) @ self.w_down
-        return dropout(out, self._dropout_p.item(), training)
-
-# ─── Pre-norm Transformer Block ───
-# x -> RMSNorm -> GQA -> residual -> RMSNorm -> SwiGLU -> residual
-
-model TransformerBlock(d_model: int, n_heads: int, n_kv_heads: int, head_dim: int, d_ff: int, dropout_p: float, max_seq_len: int, rope_theta: float, n_layers: int):
-    attn_norm: RMSNorm = RMSNorm(d_model)
-    attn: GroupedQueryAttention = GroupedQueryAttention(d_model, n_heads, n_kv_heads, head_dim, dropout_p, max_seq_len, rope_theta, n_layers)
-    ffn_norm: RMSNorm = RMSNorm(d_model)
-    ffn: SwiGLUFFN = SwiGLUFFN(d_model, d_ff, dropout_p, n_layers)
-
-    fn forward(self, x: Tensor, training: bool) -> Tensor:
-        let h = x + self.attn.forward(self.attn_norm.forward(x), training)
-        return h + self.ffn.forward(self.ffn_norm.forward(h), training)
-
-    # Packed variant: attention masking + RoPE positions come from the
-    # DataLoader's segment/position metadata, so documents packed into one
-    # row never attend across their boundaries.
-    fn forward_packed(self, x: Tensor, segment_ids: Tensor, position_ids: Tensor, training: bool) -> Tensor:
-        let h = x + self.attn.forward_packed(self.attn_norm.forward(x), segment_ids, position_ids, training)
-        return h + self.ffn.forward(self.ffn_norm.forward(h), training)
-
-# ─── NSL-Coder-1B ───
-# Full model: Embedding -> 16 × TransformerBlock -> RMSNorm -> LM Head (weight-tied)
-
 model NSLCoder:
-    embed: Tensor = randn([49152, 2048]) * full([1], 0.02)
-    # Positional args mirror the const block above:
-    #   D_MODEL, N_HEADS, N_KV_HEADS, HEAD_DIM, D_FF, DROPOUT,
-    #   MAX_SEQ_LEN, ROPE_THETA, N_LAYERS
-    blocks: [TransformerBlock; 16] = TransformerBlock(2048, 32, 8, 64, 8192, 0.0, 2048, 500000.0, 16)
-    norm: RMSNorm = RMSNorm(2048)
+    embed: Tensor = randn([32768, 1536]) * full([1], 0.02)
+    rope: RotaryEmbedding = RotaryEmbedding(64, 4096, 1000000.0)
+    blocks: [DecoderBlock; 28] = DecoderBlock(1536, 24, 4, 64, 6144, 0.0, 28)
+    norm: RMSNorm = RMSNorm(1536)
 
     fn forward(self, input_ids: Tensor) -> Tensor:
         let s = input_ids.shape
-        let ndim = input_ids.ndim
-        if ndim == 1:
+        if input_ids.ndim == 1:
             let ids_2d = input_ids.reshape([1, s[0]])
-            return self.forward_train(ids_2d, false)
+            return self.forward_train(ids_2d, false).reshape([s[0], 32768])
         return self.forward_train(input_ids, false)
 
-    fn forward_core(self, emb_3d: Tensor, training: bool) -> Tensor:
-        # Differentiable core: blocks → norm → LM head
-        let x = emb_3d
-        for block in self.blocks:
-            x = block.forward(x, training)
-        x = self.norm.forward(x)
-        # Weight-tied LM head: reuse embedding matrix
-        return x @ self.embed.transpose(0, 1)
-
     fn forward_train(self, input_ids: Tensor, training: bool) -> Tensor:
-        let ids_shape = input_ids.shape
-        let batch_size = ids_shape[0]
-        let seq_len = ids_shape[1]
-        let flat_ids = input_ids.reshape([batch_size * seq_len])
-        let emb = embedding_lookup(self.embed, flat_ids)
-        let emb_3d = emb.reshape([batch_size, seq_len, 2048])
-        return self.forward_core(emb_3d, training)
+        let s = input_ids.shape
+        let batch = s[0]
+        let seq_len = s[1]
 
-    # ─── Packed (document-aware) entry points ───
-    #
-    # Same math as forward_core/forward_train except that attention is masked
-    # to each document and RoPE positions RESET at every document boundary.
-    # Drive these from a `DataLoader(..., packing=true, pack_separator=<id>)`
-    # and pass `batch.segment_ids` / `batch.position_ids` straight through:
-    # without them a packed token stream trains with cross-document causal
-    # attention, which is not what a packed corpus means.
-    fn forward_core_packed(self, emb_3d: Tensor, segment_ids: Tensor, position_ids: Tensor, training: bool) -> Tensor:
-        let x = emb_3d
+        let flat_ids = input_ids.reshape([batch * seq_len])
+        let x = embedding_lookup(self.embed, flat_ids).reshape([batch, seq_len, 1536])
+
+        let cos_emb = self.rope.cos_table(seq_len)
+        let sin_emb = self.rope.sin_table(seq_len)
         for block in self.blocks:
-            x = block.forward_packed(x, segment_ids, position_ids, training)
+            x = block.forward(x, cos_emb, sin_emb, training)
+
         x = self.norm.forward(x)
         return x @ self.embed.transpose(0, 1)
 
     fn forward_train_packed(self, input_ids: Tensor, segment_ids: Tensor, position_ids: Tensor, training: bool) -> Tensor:
-        let ids_shape = input_ids.shape
-        let batch_size = ids_shape[0]
-        let seq_len = ids_shape[1]
-        let flat_ids = input_ids.reshape([batch_size * seq_len])
-        let emb = embedding_lookup(self.embed, flat_ids)
-        let emb_3d = emb.reshape([batch_size, seq_len, 2048])
-        return self.forward_core_packed(emb_3d, segment_ids, position_ids, training)
+        let s = input_ids.shape
+        let batch = s[0]
+        let seq_len = s[1]
+
+        let flat_ids = input_ids.reshape([batch * seq_len])
+        let x = embedding_lookup(self.embed, flat_ids).reshape([batch, seq_len, 1536])
+
+        let cos_4d = self.rope.cos_table_positions(position_ids)
+        let sin_4d = self.rope.sin_table_positions(position_ids)
+        for block in self.blocks:
+            x = block.forward_packed(x, cos_4d, sin_4d, segment_ids, training)
+
+        x = self.norm.forward(x)
+        return x @ self.embed.transpose(0, 1)
+
+    fn forward_cached(self, input_ids: Tensor, k_cache: Tensor, v_cache: Tensor, has_cache: bool) -> (Tensor, Tensor, Tensor):
+        let s = input_ids.shape
+        let batch = s[0]
+        let seq_len = s[1]
+        let offset = 0
+        if has_cache:
+            offset = k_cache.shape[3]
+
+        let flat_ids = input_ids.reshape([batch * seq_len])
+        let x = embedding_lookup(self.embed, flat_ids).reshape([batch, seq_len, 1536])
+
+        let cos_emb = self.rope.cos_table_offset(seq_len, offset)
+        let sin_emb = self.rope.sin_table_offset(seq_len, offset)
+
+        let layer_idx = 0
+        let next_k = zeros([1])
+        let next_v = zeros([1])
+        let have_next = false
+        for block in self.blocks:
+            let lk = k_cache
+            let lv = v_cache
+            if has_cache:
+                lk = k_cache.select(0, layer_idx)
+                lv = v_cache.select(0, layer_idx)
+            let (h, k_layer, v_layer) = block.forward_cached(x, cos_emb, sin_emb, lk, lv, has_cache)
+            x = h
+            let ku = k_layer.unsqueeze(0)
+            let vu = v_layer.unsqueeze(0)
+            if have_next:
+                next_k = tensor_cat([next_k, ku], 0)
+                next_v = tensor_cat([next_v, vu], 0)
+            else:
+                next_k = ku
+                next_v = vu
+                have_next = true
+            layer_idx = layer_idx + 1
+
+        x = self.norm.forward(x)
+        return (x @ self.embed.transpose(0, 1), next_k, next_v)

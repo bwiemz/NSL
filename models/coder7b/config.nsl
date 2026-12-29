@@ -1,56 +1,69 @@
 # models/coder7b/config.nsl
-# NSL-Coder-7B Configuration
+# NSL-Coder-7B v3 — Architecture, Tokenizer v3, Pretraining & Inference Constants
 #
-# Scaled from coder500m (~505M) to Llama-3-8B-style shape (~7.2B params).
-# Same GQA / SwiGLU / RoPE architecture — only hyperparams change.
-#
-# Memory budget (f32):
-#   Parameters:        ~28.7 GB
-#   AdamW state (m,v): ~57.4 GB
-#   Gradients (FASE):  ~0.8 GB (one largest param at a time)
-#   Grand total:       ~87 GB — does NOT fit on 16 GB VRAM.
-# Use --profile-memory and nvidia-smi to observe; for execution on <80 GB
-# hardware, apply CPU offload, mixed precision, or shrink the config.
+# Large-scale 7.25B decoder (7,248.03M total params: 134.22M embed [1.9%],
+# 134.22M untied lm_head, 6,979.60M non-embed across 32 layers; 1,073.7 MB
+# BF16 KV cache at 8K context). Every projection dim is a multiple of 128
+# (MXFP8/NVFP4/cuBLASLt aligned) and HEAD_DIM = 128 (KIR TC FlashAttention native).
 
-# Architecture (Llama-3-8B-ish with our 49152 vocab)
-const VOCAB_SIZE = 49152
+# ─── Model Architecture ───
+const VOCAB_SIZE = 32768
 const D_MODEL = 4096
 const N_LAYERS = 32
 const N_HEADS = 32
 const N_KV_HEADS = 8
 const HEAD_DIM = 128
 const D_FF = 14336
-const MAX_SEQ_LEN = 2048
-const ROPE_THETA = 500000.0
+const MAX_SEQ_LEN = 8192
+const ROPE_THETA = 1000000.0
 const DROPOUT = 0.0
+const NORM_EPS = 0.00001
+const TIE_EMBEDDINGS = false
 
-# Pretrain hyperparameters
-const PRETRAIN_LR = 0.0003
-const PRETRAIN_WARMUP = 3000
-const PRETRAIN_TOTAL_STEPS = 150000
-const PRETRAIN_MIN_LR = 0.00003
+# ─── Tokenizer v3 (models/tokenizers/special_tokens_v3.json) ───
+const TOKENIZER_PATH = "../../models/tokenizers/nsl_code_v3_v32768.json"
+const EOS_TOKEN_ID = 32752
+const PAD_TOKEN_ID = 32753
+const IM_START_ID = 32754
+const IM_END_ID = 32755
+const FILE_SEP_ID = 32758
+const REPO_NAME_ID = 32759
+const FIM_PREFIX_ID = 32760
+const FIM_MIDDLE_ID = 32761
+const FIM_SUFFIX_ID = 32762
+
+# ─── Pretraining Corpus & Schedule (v3 FIM mixture, 145B-token ~20 tok/param) ───
+const PRETRAIN_DATA = "../../data/tokens/v3/pretrain_train.bin"
+const PRETRAIN_VAL_STACK = "../../data/tokens/v3/stack_val.bin"
+const PRETRAIN_VAL_WEB = "../../data/tokens/v3/web_val.bin"
 const PRETRAIN_BATCH_SIZE = 1
-const PRETRAIN_GRAD_ACCUM = 8
+const PRETRAIN_SEQ_LEN = 4096
+const PRETRAIN_GRAD_ACCUM = 16
+const PRETRAIN_TOKENS_PER_STEP = 65536
+const PRETRAIN_LR = 0.00015
+const PRETRAIN_MIN_LR = 0.000015
+const PRETRAIN_WARMUP_STEPS = 2000
+const PRETRAIN_TOTAL_STEPS = 2212524
+const PRETRAIN_DECAY_STEPS = 442505
 const PRETRAIN_WEIGHT_DECAY = 0.1
 const PRETRAIN_BETA1 = 0.9
 const PRETRAIN_BETA2 = 0.95
-const PRETRAIN_EPOCHS = 1
 const PRETRAIN_GRAD_CLIP = 1.0
 
-# Inference
-const TOP_K = 40
-const TEMPERATURE = 0.8
-const MAX_GEN_TOKENS = 512
+# ─── LoRA SFT Fine-tuning ───
+const SFT_DATA = "../../data/tokens/v3/sft_train.bin"
+const SFT_LABELS = "../../data/tokens/v3/sft_labels.bin"
+const LORA_RANK = 16
+const LORA_ALPHA = 32
+const SFT_LR = 0.00008
+const SFT_MIN_LR = 0.000008
+const SFT_BATCH_SIZE = 1
+const SFT_SEQ_LEN = 4096
+const SFT_GRAD_ACCUM = 16
 
-# Parameter budget (approximate, f32):
-#   Embedding (tied LM head): 49152 × 4096 =   201.3M
-#   Per TransformerBlock:
-#     GQA Q:                  4096 × 4096 =    16.78M
-#     GQA K:                  4096 × 1024 =     4.19M
-#     GQA V:                  4096 × 1024 =     4.19M
-#     GQA O:                  4096 × 4096 =    16.78M
-#     SwiGLU (gate+up+down):  3 × (4096×14336) = 176.16M
-#     Block total:                          ≈  218.11M
-#   32 blocks:                              ≈   6980M
-#   Final RMSNorm:                          ≈        0
-#   TOTAL:                                  ≈   7181M  (~7.2B)
+# ─── Generation ───
+const GEN_MAX_TOKENS = 256
+const GEN_TEMPERATURE = 0.2
+const GEN_TOP_K = 40
+const GEN_TOP_P = 0.95
+const GEN_REP_PENALTY = 1.1

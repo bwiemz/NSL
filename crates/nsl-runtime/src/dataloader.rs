@@ -28,9 +28,8 @@ use rand::SeedableRng;
 /// strided per-rank shard partition would be neither disjoint nor complete.
 const DEFAULT_DP_SHUFFLE_SEED: u64 = 0x1970_D31A_10AD_5EED;
 
-use crate::cpu::create_tensor_with_shape_rs_dtype;
 use crate::dict::{nsl_dict_free_tensor_values, nsl_dict_new, nsl_dict_set_str};
-use crate::packing::{pack_rows, packed_batch_to_dict};
+use crate::packing::{create_host_batch_tensor, pack_rows, packed_batch_to_dict_pinned};
 use crate::row_loader::RowSource;
 use crate::string::nsl_str_from_rust;
 use crate::tensor::{DTYPE_I32, DTYPE_U16_TOKEN, NslTensor};
@@ -44,7 +43,6 @@ fn supports_flat_value_dtype(dtype: u16) -> bool {
 // Config
 // ---------------------------------------------------------------------------
 
-// Fields are reserved for future use (parallelism, memory-pinning, etc.)
 #[derive(Debug, Clone)]
 struct DataLoaderConfig {
     batch_size: usize,
@@ -52,11 +50,18 @@ struct DataLoaderConfig {
     shuffle: bool,
     num_workers: usize,
     prefetch: usize,
-    // Parsed from the loader config and not yet acted on — see the note above
-    // the struct. Dropping it would silently accept `pin_memory` in a config
-    // file and lose it.
-    #[allow(dead_code)]
+    /// Allocate host batch tensors (`input_ids`, `labels`, `segment_ids`,
+    /// `position_ids`, `doc_starts`, `attention_mask`) in CUDA page-locked
+    /// memory (`cuMemAllocHost_v2`) when CUDA is active.
     pin_memory: bool,
+    /// Optional target device ordinal for async H2D batch pre-staging
+    /// (`0` = host / disabled, `> 0` = GPU ordinal). When `> 0` and CUDA is
+    /// initialized, workers asynchronously copy batches onto the target GPU
+    /// via `cuMemcpyHtoDAsync_v2` on `transfer_stream()` and record a `CUevent`;
+    /// `nsl_dataloader_next_batch` orders the compute stream on that event with
+    /// zero host stall. Falls back cleanly to host tensors when `<= 0` or CUDA
+    /// is inactive.
+    prefetch_device: i32,
     drop_last: bool,
     packing: bool,
     pack_separator: i64,
@@ -110,6 +115,8 @@ impl DataLoaderConfig {
             num_workers: v["num_workers"].as_u64().unwrap_or(1) as usize,
             prefetch: v["prefetch"].as_u64().unwrap_or(2) as usize,
             pin_memory: v["pin_memory"].as_bool().unwrap_or(false),
+            prefetch_device: v["prefetch_device"].as_i64().unwrap_or(0).clamp(0, i32::MAX as i64)
+                as i32,
             drop_last: v["drop_last"].as_bool().unwrap_or(false),
             packing: v["packing"].as_bool().unwrap_or(false),
             pack_separator: v["pack_separator"].as_i64().unwrap_or(0),
@@ -132,6 +139,36 @@ impl DataLoaderConfig {
     }
 }
 
+/// One prepared batch sitting in `DataLoader::reorder_buffer`.
+///
+/// When `prefetch_device > 0` and CUDA is initialized, `dict_ptr` holds
+/// GPU-resident tensors whose asynchronous H2D copies were enqueued on the
+/// worker's `transfer_stream()`, `staging_host_dict` keeps the pinned host
+/// source buffers alive until DMA completes, and `transfer_event` is the
+/// `CUevent` recorded immediately after those copies.
+struct ReadyBatch {
+    /// Batch dict handed to the consumer (`0` = ragged-packed-tail sentinel).
+    dict_ptr: i64,
+    /// Host staging dict owned until `transfer_event` completes (`0` = none).
+    #[cfg(feature = "cuda")]
+    staging_host_dict: i64,
+    /// `CUevent` handle (as `u64`, `0` = none) recorded after async H2D copies.
+    #[cfg(feature = "cuda")]
+    transfer_event: u64,
+}
+
+impl ReadyBatch {
+    fn host(dict_ptr: i64) -> Self {
+        ReadyBatch {
+            dict_ptr,
+            #[cfg(feature = "cuda")]
+            staging_host_dict: 0,
+            #[cfg(feature = "cuda")]
+            transfer_event: 0,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // DataLoader
 // ---------------------------------------------------------------------------
@@ -150,10 +187,15 @@ struct DataLoader {
     config: DataLoaderConfig,
     cursor: Arc<AtomicUsize>,
     stop_flag: Arc<AtomicBool>,
-    reorder_buffer: Arc<Mutex<HashMap<usize, i64>>>,
+    reorder_buffer: Arc<Mutex<HashMap<usize, ReadyBatch>>>,
     expected_batch_id: Arc<AtomicUsize>,
     condvar: Arc<Condvar>,
     worker_handles: Vec<JoinHandle<()>>,
+    /// Consumer-side queue of `(CUevent, staging_host_dict)` pairs for
+    /// delivered GPU-prefetched batches whose pinned host staging dicts must
+    /// remain alive until `cuEventQuery` reports the async H2D transfer done.
+    #[cfg(feature = "cuda")]
+    in_flight_staging: Vec<(u64, i64)>,
     /// `next_batch` has said the epoch is over: whoever was reading it has
     /// finished.
     drained: bool,
@@ -327,6 +369,8 @@ impl DataLoader {
             condvar: Arc::new(Condvar::new()),
             drained: false,
             worker_handles: Vec::new(),
+            #[cfg(feature = "cuda")]
+            in_flight_staging: Vec::new(),
             total_batches,
             global_total_batches,
             rank,
@@ -375,6 +419,8 @@ impl DataLoader {
             condvar: Arc::new(Condvar::new()),
             drained: false,
             worker_handles: Vec::new(),
+            #[cfg(feature = "cuda")]
+            in_flight_staging: Vec::new(),
             total_batches,
             global_total_batches: total_batches,
             rank: 0,
@@ -472,6 +518,8 @@ impl DataLoader {
         let packing = self.config.packing;
         let pack_separator = self.config.pack_separator;
         let emit_attention_mask = self.config.emit_attention_mask;
+        let pin_memory = self.config.pin_memory;
+        let prefetch_device = self.config.prefetch_device;
         let total_batches = self.total_batches;
         let prefetch_limit = self.config.prefetch.max(1);
 
@@ -507,6 +555,9 @@ impl DataLoader {
 
                 let data_ptr = data_usize as *const c_void;
                 let labels_ptr = labels_usize as *const c_void;
+                // Async H2D prefetch requires page-locked host source buffers
+                // for true non-blocking DMA on transfer_stream().
+                let use_pinned = pin_memory || prefetch_device > 0;
 
                 loop {
                     if stop_flag.load(Ordering::Acquire) {
@@ -539,7 +590,7 @@ impl DataLoader {
                         .map(|&window| window * seq_len)
                         .collect();
 
-                    let dict_ptr = if packing {
+                    let host_dict_ptr = if packing {
                         match pack_rows(
                             data_ptr,
                             data_len,
@@ -549,7 +600,7 @@ impl DataLoader {
                             pack_separator,
                             emit_attention_mask,
                         ) {
-                            Some(batch) => packed_batch_to_dict(&batch),
+                            Some(batch) => packed_batch_to_dict_pinned(&batch, use_pinned),
                             // Ragged packed tail: this CLAIMED work_index would
                             // otherwise become a permanent HOLE in the reorder
                             // sequence — the consumer parks on the hole,
@@ -570,13 +621,16 @@ impl DataLoader {
                             data_dtype,
                             labels_dtype,
                             has_labels,
+                            use_pinned,
                         )
                     };
+
+                    let ready = stage_batch_to_device(host_dict_ptr, prefetch_device);
 
                     // Insert into reorder buffer
                     {
                         let mut buf = reorder_buffer.lock().unwrap();
-                        buf.insert(work_index, dict_ptr);
+                        buf.insert(work_index, ready);
                     }
                     // TWO waiter classes share this condvar: the consumer (waiting
                     // for `expected` to appear) and workers (waiting for buffer
@@ -698,6 +752,205 @@ impl DataLoader {
             let _ = handle.join();
         }
     }
+
+    /// Reclaim any previously delivered GPU-prefetch host staging dicts whose
+    /// `cuMemcpyHtoDAsync_v2` transfer event has already completed (non-blocking).
+    #[cfg(feature = "cuda")]
+    fn reap_completed_staging(&mut self) {
+        if self.in_flight_staging.is_empty() {
+            return;
+        }
+        crate::cuda::inner::ensure_context();
+        let mut i = 0;
+        while i < self.in_flight_staging.len() {
+            let (ev, host_dict) = self.in_flight_staging[i];
+            let done = unsafe {
+                cudarc::driver::sys::cuEventQuery(ev as cudarc::driver::sys::CUevent)
+                    == cudarc::driver::sys::CUresult::CUDA_SUCCESS
+            };
+            if done {
+                self.in_flight_staging.swap_remove(i);
+                unsafe {
+                    cudarc::driver::sys::cuEventDestroy_v2(ev as cudarc::driver::sys::CUevent);
+                }
+                if host_dict != 0 {
+                    nsl_dict_free_tensor_values(host_dict);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Synchronize and release every remaining in-flight host staging dict
+    /// (called on epoch reset and DataLoader teardown).
+    fn drain_all_staging(&mut self) {
+        #[cfg(feature = "cuda")]
+        if !self.in_flight_staging.is_empty() {
+            crate::cuda::inner::ensure_context();
+            for (ev, host_dict) in self.in_flight_staging.drain(..) {
+                if ev != 0 {
+                    unsafe {
+                        let _ = cudarc::driver::sys::cuEventSynchronize(
+                            ev as cudarc::driver::sys::CUevent,
+                        );
+                        cudarc::driver::sys::cuEventDestroy_v2(ev as cudarc::driver::sys::CUevent);
+                    }
+                }
+                if host_dict != 0 {
+                    nsl_dict_free_tensor_values(host_dict);
+                }
+            }
+        }
+    }
+
+    /// Order the compute stream after `ready`'s async H2D prefetch event (zero
+    /// host stall!) and park its pinned host staging dict for non-blocking
+    /// reclaim once DMA finishes.
+    fn finish_ready_batch(&mut self, ready: ReadyBatch) -> i64 {
+        #[cfg(feature = "cuda")]
+        {
+            self.reap_completed_staging();
+            if ready.transfer_event != 0 {
+                crate::cuda::inner::ensure_context();
+                let compute_stream = crate::cuda::inner::current_stream();
+                let r = unsafe {
+                    cudarc::driver::sys::cuStreamWaitEvent(
+                        compute_stream,
+                        ready.transfer_event as cudarc::driver::sys::CUevent,
+                        0,
+                    )
+                };
+                assert_eq!(
+                    r,
+                    cudarc::driver::sys::CUresult::CUDA_SUCCESS,
+                    "nsl: DataLoader compute stream wait on prefetch event failed: {r:?}"
+                );
+                self.in_flight_staging
+                    .push((ready.transfer_event, ready.staging_host_dict));
+            }
+        }
+        ready.dict_ptr
+    }
+}
+
+/// Asynchronously pre-stage a host batch dict onto `prefetch_device` (`> 0`)
+/// via `cuMemcpyHtoDAsync_v2` on `cuda::inner::transfer_stream()` and record a
+/// completion `CUevent`. Falls back cleanly to the host dict when
+/// `prefetch_device <= 0`, CUDA is compiled out, or CUDA is not initialized.
+fn stage_batch_to_device(host_dict_ptr: i64, prefetch_device: i32) -> ReadyBatch {
+    if host_dict_ptr == 0 || prefetch_device <= 0 {
+        return ReadyBatch::host(host_dict_ptr);
+    }
+    #[cfg(feature = "cuda")]
+    {
+        if !crate::cuda::inner::context_initialized() {
+            return ReadyBatch::host(host_dict_ptr);
+        }
+        use cudarc::driver::sys::*;
+
+        let target_device = prefetch_device.min(u8::MAX as i32) as u8;
+        crate::cuda::inner::ensure_context();
+        let stream = crate::cuda::inner::transfer_stream();
+        let gpu_dict = nsl_dict_new();
+
+        for (key_cstr, val_ptr) in crate::dict::entries(host_dict_ptr) {
+            if val_ptr == 0 {
+                nsl_dict_set_str(gpu_dict, key_cstr.as_ptr() as i64, 0);
+                continue;
+            }
+            let t = NslTensor::from_ptr_ref(val_ptr);
+            if t.device == 0 && t.is_contiguous() && t.dtype != crate::tensor::DTYPE_F64 {
+                let byte_len = t.data_byte_size();
+                let dev_data = crate::cuda::inner::alloc_managed(byte_len);
+                if byte_len > 0 {
+                    let r = unsafe {
+                        cuMemcpyHtoDAsync_v2(
+                            dev_data as CUdeviceptr,
+                            t.data,
+                            byte_len,
+                            stream,
+                        )
+                    };
+                    assert_eq!(
+                        r,
+                        CUresult::CUDA_SUCCESS,
+                        "nsl: DataLoader async H2D prefetch ({byte_len} bytes) failed: {r:?}"
+                    );
+                }
+                let shape = NslTensor::copy_shape(t.shape, t.ndim);
+                let strides = NslTensor::compute_strides(shape, t.ndim);
+                let gpu_t = Box::new(NslTensor::new(
+                    dev_data,
+                    shape,
+                    strides,
+                    t.ndim,
+                    t.len,
+                    target_device,
+                    t.dtype,
+                    1,
+                    0,
+                ));
+                let gpu_ptr = NslTensor::publish(gpu_t);
+                nsl_dict_set_str(gpu_dict, key_cstr.as_ptr() as i64, gpu_ptr);
+            } else {
+                NslTensor::from_ptr(val_ptr)
+                    .refcount
+                    .fetch_add(1, Ordering::SeqCst);
+                nsl_dict_set_str(gpu_dict, key_cstr.as_ptr() as i64, val_ptr);
+            }
+        }
+
+        let mut ev: CUevent = std::ptr::null_mut();
+        // 0x2 = CU_EVENT_DISABLE_TIMING (cheapest event flavor).
+        let r = unsafe { cuEventCreate(&mut ev, 0x2) };
+        assert_eq!(
+            r,
+            CUresult::CUDA_SUCCESS,
+            "nsl: DataLoader prefetch cuEventCreate failed: {r:?}"
+        );
+        let r = unsafe { cuEventRecord(ev, stream) };
+        assert_eq!(
+            r,
+            CUresult::CUDA_SUCCESS,
+            "nsl: DataLoader prefetch cuEventRecord failed: {r:?}"
+        );
+
+        ReadyBatch {
+            dict_ptr: gpu_dict,
+            staging_host_dict: host_dict_ptr,
+            transfer_event: ev as u64,
+        }
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        ReadyBatch::host(host_dict_ptr)
+    }
+}
+
+/// Free an unconsumed `ReadyBatch` removed during epoch reset or loader teardown,
+/// waiting on any in-flight async H2D transfer before releasing device/host buffers.
+fn free_ready_batch(ready: ReadyBatch) {
+    #[cfg(feature = "cuda")]
+    {
+        if ready.transfer_event != 0 {
+            crate::cuda::inner::ensure_context();
+            unsafe {
+                let _ = cudarc::driver::sys::cuEventSynchronize(
+                    ready.transfer_event as cudarc::driver::sys::CUevent,
+                );
+                cudarc::driver::sys::cuEventDestroy_v2(
+                    ready.transfer_event as cudarc::driver::sys::CUevent,
+                );
+            }
+        }
+        if ready.staging_host_dict != 0 {
+            nsl_dict_free_tensor_values(ready.staging_host_dict);
+        }
+    }
+    if ready.dict_ptr != 0 {
+        nsl_dict_free_tensor_values(ready.dict_ptr);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -779,6 +1032,7 @@ fn build_simple_batch(
     data_dtype: u16,
     labels_dtype: u16,
     has_labels: bool,
+    pin_memory: bool,
 ) -> i64 {
     let batch_size = row_starts.len();
     let total = batch_size * seq_len;
@@ -830,14 +1084,14 @@ fn build_simple_batch(
     let b = batch_size as i64;
     let s = seq_len as i64;
 
-    let ids_ptr = create_tensor_with_shape_rs_dtype(&[b, s], DTYPE_I32);
+    let ids_ptr = create_host_batch_tensor(&[b, s], DTYPE_I32, pin_memory);
     let ids_tensor = NslTensor::from_ptr(ids_ptr);
     let ids_data = ids_tensor.data as *mut i32;
     for (i, &v) in input_ids.iter().enumerate() {
         unsafe { *ids_data.add(i) = v as i32 };
     }
 
-    let lbl_ptr = create_tensor_with_shape_rs_dtype(&[b, s], DTYPE_I32);
+    let lbl_ptr = create_host_batch_tensor(&[b, s], DTYPE_I32, pin_memory);
     let lbl_tensor = NslTensor::from_ptr(lbl_ptr);
     let lbl_data = lbl_tensor.data as *mut i32;
     for (i, &v) in labels_vec.iter().enumerate() {
@@ -921,11 +1175,11 @@ fn next_slot(dl: &mut DataLoader) -> i64 {
     }
 
     // Wait until the expected batch is in the reorder buffer
-    let dict_ptr = {
+    let ready = {
         let mut buf = dl.reorder_buffer.lock().unwrap();
         loop {
-            if let Some(ptr) = buf.remove(&expected) {
-                if ptr == 0 {
+            if let Some(ready) = buf.remove(&expected) {
+                if ready.dict_ptr == 0 {
                     // Ragged-packed-tail sentinel (see the worker's pack_batch
                     // None arm): the slot exists but yields no batch. Skip it,
                     // wake any full-gated producer (the buffer just shrank),
@@ -938,7 +1192,7 @@ fn next_slot(dl: &mut DataLoader) -> i64 {
                     }
                     continue;
                 }
-                break ptr;
+                break ready;
             }
             if dl.stop_flag.load(Ordering::Acquire) {
                 return 0;
@@ -947,8 +1201,9 @@ fn next_slot(dl: &mut DataLoader) -> i64 {
             // inserted the batch between our remove() and this is_finished() check.
             if dl.worker_handles.iter().all(|h| h.is_finished()) {
                 match buf.remove(&expected) {
-                    Some(0) | None => return 0,
-                    Some(ptr) => break ptr,
+                    Some(ready) if ready.dict_ptr == 0 => return 0,
+                    None => return 0,
+                    Some(ready) => break ready,
                 }
             }
             buf = dl.condvar.wait(buf).unwrap();
@@ -957,7 +1212,7 @@ fn next_slot(dl: &mut DataLoader) -> i64 {
 
     dl.expected_batch_id.fetch_add(1, Ordering::Relaxed);
     dl.condvar.notify_all();
-    dict_ptr
+    dl.finish_ready_batch(ready)
 }
 
 /// Start a `for` loop over the loader. The returned number names the loop to
@@ -1036,10 +1291,11 @@ pub extern "C" fn nsl_dataloader_reset(dl_ptr: i64) {
     // Clear any remaining batches in the reorder buffer
     {
         let mut buf = dl.reorder_buffer.lock().unwrap();
-        for (_, dict_ptr) in buf.drain() {
-            nsl_dict_free_tensor_values(dict_ptr);
+        for (_, ready) in buf.drain() {
+            free_ready_batch(ready);
         }
     }
+    dl.drain_all_staging();
 
     // Item 8: a pending checkpoint resume replaces this reset's epoch advance
     // and start slot. Consumed exactly once — later epochs advance normally.
@@ -1161,10 +1417,11 @@ pub extern "C" fn nsl_dataloader_free(dl_ptr: i64) {
     // Free any remaining batches in the reorder buffer
     {
         let mut buf = dl.reorder_buffer.lock().unwrap();
-        for (_, dict_ptr) in buf.drain() {
-            nsl_dict_free_tensor_values(dict_ptr);
+        for (_, ready) in buf.drain() {
+            free_ready_batch(ready);
         }
     }
+    dl.drain_all_staging();
 
     if dl.labels_tensor_ptr != 0 {
         crate::tensor::nsl_tensor_free(dl.labels_tensor_ptr);
@@ -1181,6 +1438,7 @@ pub extern "C" fn nsl_dataloader_free(dl_ptr: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpu::create_tensor_with_shape_rs_dtype;
     use crate::dict::{nsl_dict_free, nsl_dict_len};
     use std::fs;
 
@@ -2050,5 +2308,128 @@ mod tests {
 
         nsl_dataloader_stop(dl_ptr);
         nsl_dataloader_free(dl_ptr);
+    }
+
+    #[test]
+    fn test_config_parses_pin_memory_and_prefetch_device() {
+        let default_json = r#"{"batch_size":2,"seq_len":4}"#;
+        let cfg_default =
+            DataLoaderConfig::from_json(default_json.as_ptr(), default_json.len());
+        assert!(!cfg_default.pin_memory, "pin_memory defaults to false");
+        assert_eq!(cfg_default.prefetch_device, 0, "prefetch_device defaults to 0 (host)");
+
+        let enabled_json = r#"{"batch_size":2,"seq_len":4,"pin_memory":true,"prefetch_device":1}"#;
+        let cfg_enabled =
+            DataLoaderConfig::from_json(enabled_json.as_ptr(), enabled_json.len());
+        assert!(cfg_enabled.pin_memory);
+        assert_eq!(cfg_enabled.prefetch_device, 1);
+
+        let negative_json = r#"{"batch_size":2,"seq_len":4,"prefetch_device":-3}"#;
+        let cfg_neg =
+            DataLoaderConfig::from_json(negative_json.as_ptr(), negative_json.len());
+        assert_eq!(cfg_neg.prefetch_device, 0, "negative prefetch_device clamps to host (0)");
+    }
+
+    #[test]
+    fn test_dataloader_pin_memory_host_fallback() {
+        // Without an initialized CUDA context (or on non-CUDA builds),
+        // pin_memory=true must cleanly fall back to host pageable tensors
+        // for both simple and packed batches.
+        let data: Vec<f64> = vec![10.0, 20.0, 0.0, 30.0, 40.0, 50.0, 0.0, 60.0];
+
+        for packing in [false, true] {
+            let data_tensor = tensor_from_f64_slice(&data);
+            let cfg = format!(
+                r#"{{"batch_size":2,"seq_len":4,"num_workers":2,"packing":{packing},"shuffle":false,"prefetch":2,"pin_memory":true,"prefetch_device":0,"drop_last":true,"pack_separator":0}}"#
+            );
+            let dl_ptr =
+                nsl_dataloader_create(data_tensor, 0, cfg.as_ptr() as i64, cfg.len() as i64);
+            nsl_dataloader_start(dl_ptr);
+
+            let batch = nsl_dataloader_next_batch(dl_ptr);
+            assert!(batch != 0, "expected a batch with pin_memory=true (packing={packing})");
+
+            let get = |name: &str| -> i64 {
+                let k = nsl_str_from_rust(name);
+                let ptr = crate::dict::nsl_dict_get_str(batch, k);
+                crate::string::nsl_string_free(k);
+                ptr
+            };
+
+            let ids = NslTensor::from_ptr(get("input_ids"));
+            let lbl = NslTensor::from_ptr(get("labels"));
+            assert_eq!(ids.device, 0);
+            assert_eq!(lbl.device, 0);
+            assert_eq!(ids.dtype, DTYPE_I32);
+            assert_eq!(lbl.dtype, DTYPE_I32);
+            assert_eq!(unsafe { *(ids.data as *const i32).add(0) }, 10);
+            assert_eq!(unsafe { *(ids.data as *const i32).add(4) }, 40);
+            if packing {
+                let seg = NslTensor::from_ptr(get("segment_ids"));
+                let pos = NslTensor::from_ptr(get("position_ids"));
+                assert_eq!(seg.device, 0);
+                assert_eq!(pos.device, 0);
+                assert_eq!(unsafe { *seg.data_f32().add(3) }, 1.0);
+                assert_eq!(unsafe { *pos.data_f32().add(3) }, 0.0);
+            }
+
+            nsl_dict_free_tensor_values(batch);
+            assert_eq!(nsl_dataloader_next_batch(dl_ptr), 0);
+            nsl_dataloader_stop(dl_ptr);
+            nsl_dataloader_free(dl_ptr);
+        }
+    }
+
+    #[test]
+    fn test_dataloader_prefetch_device_cpu_fallback() {
+        // With prefetch_device > 0 when CUDA is inactive (or compiled out),
+        // staging must fall back cleanly to host tensors across epochs,
+        // resets, and early-stop teardown.
+        let data: Vec<f64> = (1..=24).map(|i| if i % 4 == 0 { 0.0 } else { i as f64 }).collect();
+
+        for packing in [false, true] {
+            let data_tensor = tensor_from_f64_slice(&data);
+            let cfg = format!(
+                r#"{{"batch_size":1,"seq_len":4,"num_workers":2,"packing":{packing},"shuffle":false,"prefetch":3,"pin_memory":true,"prefetch_device":1,"drop_last":true,"pack_separator":0}}"#
+            );
+            let dl_ptr =
+                nsl_dataloader_create(data_tensor, 0, cfg.as_ptr() as i64, cfg.len() as i64);
+            nsl_dataloader_start(dl_ptr);
+
+            // Consume first two batches, then reset mid-epoch to exercise
+            // unconsumed ReadyBatch cleanup in the reorder buffer.
+            let b0 = nsl_dataloader_next_batch(dl_ptr);
+            assert!(b0 != 0);
+            let k_ids = nsl_str_from_rust("input_ids");
+            let t0 = NslTensor::from_ptr(crate::dict::nsl_dict_get_str(b0, k_ids));
+            assert_eq!(t0.device, 0, "CPU fallback must keep tensors host-resident");
+            assert_eq!(unsafe { *(t0.data as *const i32).add(0) }, 1);
+            nsl_dict_free_tensor_values(b0);
+
+            let b1 = nsl_dataloader_next_batch(dl_ptr);
+            assert!(b1 != 0);
+            let t1 = NslTensor::from_ptr(crate::dict::nsl_dict_get_str(b1, k_ids));
+            assert_eq!(t1.device, 0);
+            assert_eq!(unsafe { *(t1.data as *const i32).add(0) }, 5);
+            nsl_dict_free_tensor_values(b1);
+
+            nsl_dataloader_reset(dl_ptr);
+            let mut count = 0usize;
+            loop {
+                let b = nsl_dataloader_next_batch(dl_ptr);
+                if b == 0 {
+                    break;
+                }
+                let t = NslTensor::from_ptr(crate::dict::nsl_dict_get_str(b, k_ids));
+                assert_eq!(t.device, 0);
+                nsl_dict_free_tensor_values(b);
+                count += 1;
+            }
+            assert_eq!(count, 6, "full second epoch after reset must yield all 6 batches");
+
+            crate::string::nsl_string_free(k_ids);
+            nsl_dataloader_stop(dl_ptr);
+            nsl_dataloader_free(dl_ptr);
+        }
     }
 }

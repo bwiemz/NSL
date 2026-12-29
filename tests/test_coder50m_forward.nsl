@@ -1,54 +1,95 @@
 # tests/test_coder50m_forward.nsl
-# Smoke test for the NSL-Coder architecture using tiny dimensions
+# Smoke test for the v3 NSL-Coder architecture (DecoderBlock + QK-Norm + shared RoPE)
+# covering unpacked forward, packed document-isolated forward, and KV-cached forward.
 
 from nsl.nn.norms import RMSNorm
-from nsl.nn.gqa import GroupedQueryAttention
-
-model SwiGLUFFN(d_model: int, d_ff: int, dropout_p: float):
-    w_gate: Tensor = randn([d_model, d_ff])
-    w_up: Tensor = randn([d_model, d_ff])
-    w_down: Tensor = randn([d_ff, d_model])
-    _dropout_p: Tensor = full([1], dropout_p)
-
-    fn forward(self, x: Tensor, training: bool) -> Tensor:
-        let gate = silu(x @ self.w_gate)
-        let up = x @ self.w_up
-        let out = (gate * up) @ self.w_down
-        return dropout(out, self._dropout_p.item(), training)
-
-model TransformerBlock(d_model: int, n_heads: int, n_kv_heads: int, head_dim: int, d_ff: int, dropout_p: float, max_seq_len: int, rope_theta: float, n_layers: int):
-    attn_norm: RMSNorm = RMSNorm(d_model)
-    attn: GroupedQueryAttention = GroupedQueryAttention(d_model, n_heads, n_kv_heads, head_dim, dropout_p, max_seq_len, rope_theta, n_layers)
-    ffn_norm: RMSNorm = RMSNorm(d_model)
-    ffn: SwiGLUFFN = SwiGLUFFN(d_model, d_ff, dropout_p)
-
-    fn forward(self, x: Tensor, training: bool) -> Tensor:
-        let h = x + self.attn.forward(self.attn_norm.forward(x), training)
-        return h + self.ffn.forward(self.ffn_norm.forward(h), training)
+from nsl.nn.rope import RotaryEmbedding
+from nsl.nn.decoder import DecoderBlock
 
 model TinyCoder:
-    embed: Tensor = randn([256, 64])
-    blocks: [TransformerBlock; 2] = TransformerBlock(64, 4, 2, 16, 176, 0.0, 1024, 10000.0, 2)
+    embed: Tensor = randn([256, 64]) * full([1], 0.02)
+    rope: RotaryEmbedding = RotaryEmbedding(16, 128, 500000.0)
+    blocks: [DecoderBlock; 2] = DecoderBlock(64, 4, 2, 16, 176, 0.0, 2)
     norm: RMSNorm = RMSNorm(64)
 
     fn forward(self, input_ids: Tensor) -> Tensor:
-        # embedding_lookup requires 1D indices, returns [seq, d_model]
-        # Reshape to [1, seq, d_model] for batched attention
         let emb = embedding_lookup(self.embed, input_ids)
         let es = emb.shape
         let x = emb.reshape([1, es[0], es[1]])
+        let cos_emb = self.rope.cos_table(es[0])
+        let sin_emb = self.rope.sin_table(es[0])
         for block in self.blocks:
-            x = block.forward(x, false)
+            x = block.forward(x, cos_emb, sin_emb, false)
         x = self.norm.forward(x)
         return x @ self.embed.transpose(0, 1)
 
+    fn forward_packed(self, input_ids: Tensor, segment_ids: Tensor, position_ids: Tensor) -> Tensor:
+        let s = input_ids.shape
+        let x = embedding_lookup(self.embed, input_ids.reshape([s[0] * s[1]])).reshape([s[0], s[1], 64])
+        let cos_4d = self.rope.cos_table_positions(position_ids)
+        let sin_4d = self.rope.sin_table_positions(position_ids)
+        for block in self.blocks:
+            x = block.forward_packed(x, cos_4d, sin_4d, segment_ids, false)
+        x = self.norm.forward(x)
+        return x @ self.embed.transpose(0, 1)
+
+    fn forward_cached(self, input_ids: Tensor, k_cache: Tensor, v_cache: Tensor, has_cache: bool) -> (Tensor, Tensor, Tensor):
+        let s = input_ids.shape
+        let offset = 0
+        if has_cache:
+            offset = k_cache.shape[3]
+        let x = embedding_lookup(self.embed, input_ids.reshape([s[0] * s[1]])).reshape([s[0], s[1], 64])
+        let cos_emb = self.rope.cos_table_offset(s[1], offset)
+        let sin_emb = self.rope.sin_table_offset(s[1], offset)
+        let layer_idx = 0
+        let next_k = zeros([1])
+        let next_v = zeros([1])
+        let have_next = false
+        for block in self.blocks:
+            let lk = k_cache
+            let lv = v_cache
+            if has_cache:
+                lk = k_cache.select(0, layer_idx)
+                lv = v_cache.select(0, layer_idx)
+            let (h, kl, vl) = block.forward_cached(x, cos_emb, sin_emb, lk, lv, has_cache)
+            x = h
+            let ku = kl.unsqueeze(0)
+            let vu = vl.unsqueeze(0)
+            if have_next:
+                next_k = tensor_cat([next_k, ku], 0)
+                next_v = tensor_cat([next_v, vu], 0)
+            else:
+                next_k = ku
+                next_v = vu
+                have_next = true
+            layer_idx = layer_idx + 1
+        x = self.norm.forward(x)
+        return (x @ self.embed.transpose(0, 1), next_k, next_v)
+
+manual_seed(1)
 let m = TinyCoder()
+
+# 1. Unpacked forward
 let tokens = zeros([8])
 let logits = m.forward(tokens)
 let s = logits.shape
 print(s[0])
 print(s[1])
 print(s[2])
-# Expected: 1, 8, 256
+assert(s[0] == 1 and s[1] == 8 and s[2] == 256)
+
+# 2. Packed forward
+let ids2d = tensor([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]])
+let segs = tensor([[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]])
+let poss = tensor([[0.0, 1.0, 2.0, 3.0, 0.0, 1.0, 2.0, 3.0]])
+let packed_logits = m.forward_packed(ids2d, segs, poss)
+assert(packed_logits.shape[0] == 1 and packed_logits.shape[1] == 8 and packed_logits.shape[2] == 256)
+
+# 3. KV-cached prefill + 1-token decode parity
+let dummy = zeros([1])
+let (l_pre, kc, vc) = m.forward_cached(tensor([[0.0, 0.0, 0.0, 0.0]]), dummy, dummy, false)
+let (l_tok, kc2, vc2) = m.forward_cached(tensor([[0.0]]), kc, vc, true)
+assert_close(l_pre, logits.slice(1, 0, 4), 0.0001, 0.0001)
+assert_close(l_tok, logits.slice(1, 4, 5), 0.0001, 0.0001)
 
 print("coder50m_forward: PASS")
