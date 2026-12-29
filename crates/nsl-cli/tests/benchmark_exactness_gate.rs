@@ -101,6 +101,32 @@ fn a_main_a_const_reaches_through_a_function_runs_once() {
 }
 
 #[test]
+fn a_const_does_not_run_an_imported_main() {
+    let dir = tempfile::tempdir().unwrap();
+    let module = |name: &str, source: &str| std::fs::write(dir.path().join(name), source).unwrap();
+    module(
+        "lib.nsl",
+        "fn main():\n    print(\"lib main ran\")\n\nfn helper() -> int:\n    main()\n    return 1\n",
+    );
+    module("deep.nsl", "fn util() -> int:\n    return 1\n\nfn main():\n    print(\"deep main ran\")\n");
+    module("mid.nsl", "from deep import util\n\nfn helper() -> int:\n    return util()\n");
+    module("train.nsl", "fn main(epochs: int):\n    print(epochs)\n\nfn count() -> int:\n    return 1\n");
+    // The library calls its own `main`: that is the only time it runs.
+    prints_in(dir.path(), "from lib import helper\n\nconst X = helper()\n", &["lib main ran"]);
+    // Nothing calls it, directly or two imports away.
+    prints_in(dir.path(), "from lib import helper\n\nconst X = 1\n", &[]);
+    prints_in(dir.path(), "from mid import helper\n\nconst X = helper()\n", &[]);
+    // Its parameters are no concern of the program that imports it.
+    prints_in(dir.path(), "from train import count\n\nconst X = count()\n", &[]);
+    // The program's own `main` still runs, not the imported one.
+    prints_in(
+        dir.path(),
+        "from lib import helper\n\nconst X = 1\n\nfn main():\n    print(\"own main\")\n",
+        &["own main"],
+    );
+}
+
+#[test]
 fn a_library_with_a_const_and_a_main_builds() {
     let dir = tempfile::tempdir().unwrap();
     let program = dir.path().join("lib.nsl");

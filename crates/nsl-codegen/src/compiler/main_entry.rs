@@ -887,10 +887,12 @@ impl Compiler<'_> {
         }
     }
 
-    /// Whether the program's `fn main()` is what runs: it has no statements of
-    /// its own outside its definitions, or only constants and `main` is named
-    /// nowhere outside its own definition. A name anywhere else may be a call a
-    /// constant reaches, and `main` must not run twice. A program with
+    /// Whether `fn main()` is what runs: the program has no statements of its
+    /// own outside its definitions, or only constants beside a `fn main` of its
+    /// own that is named nowhere outside its definition. A name anywhere else
+    /// may be a call a constant reaches, and `main` must not run twice. An
+    /// imported module's `main` is not looked for past a constant: that module
+    /// may have called it already, and nothing here can tell. A program with
     /// statements runs them, and a `fn main` of its own that nothing refers to
     /// would never run, which is refused rather than left silent. A library has
     /// no program to run.
@@ -899,11 +901,12 @@ impl Compiler<'_> {
             return Ok(false);
         }
         let own_main = |s: &Stmt| matches!(&undecorated(s).kind, StmtKind::FnDef(f) if self.resolve_sym(f.name) == "main");
+        let own = stmts.iter().any(own_main);
         let named = stmts.iter().filter(|s| !own_main(s)).any(|s| self.refers_to_main(s));
-        if top_level.is_empty() || (!named && top_level.iter().all(is_binding_only)) {
+        if top_level.is_empty() || (own && !named && top_level.iter().all(is_binding_only)) {
             return Ok(true);
         }
-        if !named && stmts.iter().any(own_main) {
+        if own && !named {
             return Err(CodegenError::new(
                 "`fn main` is never called: a program with statements outside its definitions runs \
                  those, not `main`. Call `main()` from them, or move them into `main`",
