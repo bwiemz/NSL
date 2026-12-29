@@ -214,7 +214,9 @@ impl Compiler<'_> {
         let ty = self.node_type(expr.id);
         let tensor = ty.is_tensor();
         let optional = matches!(ty, Type::Optional(inner) if inner.is_tensor());
-        if self.retain_borrowed_value(builder, expr, val) {
+        if self.retain_borrowed_value(builder, expr, val)
+            || !tensor && self.retain_temporary(builder, state, val)
+        {
             return;
         }
         if !(tensor || optional) || builder.func.dfg.value_type(val) != cl_types::I64 {
@@ -240,7 +242,9 @@ impl Compiler<'_> {
     /// is a tensor. A temporary (`x * 2.0`) is moved into the container, so
     /// the statement's cleanup no longer frees it. Anything a name, a model or
     /// another container also holds is retained: the name may be rebound, or
-    /// go out of scope, while the container is still in use.
+    /// go out of scope, while the container is still in use. A temporary the
+    /// checker does not type as a tensor gets a second reference instead: see
+    /// [`Self::retain_temporary`].
     pub(crate) fn hand_to_container(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -252,7 +256,11 @@ impl Compiler<'_> {
         if self.retain_borrowed_value(builder, expr, val) {
             return;
         }
-        if !self.node_type(expr.id).is_tensor() || builder.func.dfg.value_type(val) != cl_types::I64 {
+        if !self.node_type(expr.id).is_tensor() {
+            self.retain_temporary(builder, state, val);
+            return;
+        }
+        if builder.func.dfg.value_type(val) != cl_types::I64 {
             return;
         }
         let ownership = self.get_ownership(state, val);
@@ -264,6 +272,23 @@ impl Compiler<'_> {
         if matches!(ownership, Ownership::Unknown) {
             self.note_unknown_fallback(state, val);
         }
+    }
+
+    /// The statement releases the tensors it made whatever the checker calls
+    /// them: `t * 2.0` of an unannotated `t`, `clamp` of an
+    /// `Optional<Tensor>`. A container that keeps one takes a reference of its
+    /// own, or it would be left holding a freed tensor. Whether `val` was one.
+    fn retain_temporary(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &FuncState,
+        val: Value,
+    ) -> bool {
+        let temporary = state.cleanup.tensor_temporaries.contains(&val);
+        if temporary {
+            let _ = self.compile_call_by_name(builder, "nsl_tensor_retain", &[val]);
+        }
+        temporary
     }
 
     /// A value of unknown type that a lambda or a nested function was lent,

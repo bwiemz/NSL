@@ -2271,6 +2271,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Untyped computed tensors stored in containers (2026-12-29). -->
+- **A list, dict, tuple, struct or `append` keeps a computed tensor whose type the checker does not know.** `[t * 2.0]` with an unannotated `t`, or `[clamp(o, 0.0, 1.0)]` of an `Optional<Tensor>`, was freed at the end of the statement while the container still held it, and a later read gave another tensor's values or aborted with `invalid tensor handle`.
+  - Where nothing releases what such a container holds, the tensor now stays allocated, as one of a known type does. That also holds for a literal that is only read where it is written (`for x in [t * 2.0, t]`), which used to free it after the loop.
+
 <!-- Temporaries of model field initializers released (2026-12-29). -->
 - **A model field's initializer no longer leaks the tensors it makes on the way to the value.** `w: Tensor = randn([n, n]) * 0.02` kept the `randn` for the life of the process, so the standard library's layers held about twice the memory of their weights.
   - An initializer that gives a tensor to a function, constructor or method of yours, or to a function value (`head: Head = Head(ones([n]) * 2.0)`), still keeps its tensors: what is called may hold one without a reference of its own.
