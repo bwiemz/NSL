@@ -14,16 +14,19 @@ function <model ctor 'Blk'>() -> i64 <callconv> {
     sig7 = (i64) -> i64 <callconv>
     sig8 = (i64) <callconv>
     sig9 = (i64, f64, i8) -> i64 <callconv>
-    sig10 = () -> i64 <callconv>
-    sig11 = (i64, i64) <callconv>
-    sig12 = (i64) -> i64 <callconv>
-    sig13 = (i64) <callconv>
-    sig14 = (i64, f64, i8) -> i64 <callconv>
-    sig15 = () -> i64 <callconv>
-    sig16 = (i64, i64) <callconv>
-    sig17 = (i64) -> i64 <callconv>
-    sig18 = (i64) <callconv>
-    sig19 = (i64, f64, i8) -> i64 <callconv>
+    sig10 = (i64) <callconv>
+    sig11 = () -> i64 <callconv>
+    sig12 = (i64, i64) <callconv>
+    sig13 = (i64) -> i64 <callconv>
+    sig14 = (i64) <callconv>
+    sig15 = (i64, f64, i8) -> i64 <callconv>
+    sig16 = (i64) <callconv>
+    sig17 = () -> i64 <callconv>
+    sig18 = (i64, i64) <callconv>
+    sig19 = (i64) -> i64 <callconv>
+    sig20 = (i64) <callconv>
+    sig21 = (i64, f64, i8) -> i64 <callconv>
+    sig22 = (i64) <callconv>
     fn0 = nsl_alloc sig0
     fn1 = nsl_list_new sig1
     fn2 = nsl_list_push sig2
@@ -34,16 +37,19 @@ function <model ctor 'Blk'>() -> i64 <callconv> {
     fn7 = nsl_tensor_ones sig7
     fn8 = nsl_list_free sig8
     fn9 = nsl_tensor_mul_scalar sig9
-    fn10 = nsl_list_new sig10
-    fn11 = nsl_list_push sig11
-    fn12 = nsl_tensor_ones sig12
-    fn13 = nsl_list_free sig13
-    fn14 = nsl_tensor_mul_scalar sig14
-    fn15 = nsl_list_new sig15
-    fn16 = nsl_list_push sig16
-    fn17 = nsl_tensor_ones sig17
-    fn18 = nsl_list_free sig18
-    fn19 = nsl_tensor_mul_scalar sig19
+    fn10 = nsl_tensor_free sig10
+    fn11 = nsl_list_new sig11
+    fn12 = nsl_list_push sig12
+    fn13 = nsl_tensor_ones sig13
+    fn14 = nsl_list_free sig14
+    fn15 = nsl_tensor_mul_scalar sig15
+    fn16 = nsl_tensor_free sig16
+    fn17 = nsl_list_new sig17
+    fn18 = nsl_list_push sig18
+    fn19 = nsl_tensor_ones sig19
+    fn20 = nsl_list_free sig20
+    fn21 = nsl_tensor_mul_scalar sig21
+    fn22 = nsl_tensor_free sig22
 
 block0:
     v0 = iconst.i64 32
@@ -67,30 +73,36 @@ block0:
     v12 = iconst.i8 0
     v13 = call fn9(v9, v11, v12)  ; v11 = 0x1.47ae147ae147bp-7, v12 = 0
     store notrap aligned v13, v1+8
-    v14 = call fn10()
-    v15 = iconst.i64 32
-    call fn11(v14, v15)  ; v15 = 32
+    call fn10(v9)
+    v14 = iconst.i64 0
+    v15 = call fn11()
     v16 = iconst.i64 32
-    call fn11(v14, v16)  ; v16 = 32
-    v17 = call fn12(v14)
-    call fn13(v14)
-    v18 = iconst.i64 0
-    v19 = f64const 0x1.47ae147ae147bp-6
-    v20 = iconst.i8 0
-    v21 = call fn14(v17, v19, v20)  ; v19 = 0x1.47ae147ae147bp-6, v20 = 0
-    store notrap aligned v21, v1+16
-    v22 = call fn15()
-    v23 = iconst.i64 32
-    call fn16(v22, v23)  ; v23 = 32
-    v24 = iconst.i64 32
-    call fn16(v22, v24)  ; v24 = 32
-    v25 = call fn17(v22)
-    call fn18(v22)
-    v26 = iconst.i64 0
-    v27 = f64const 0x1.eb851eb851eb8p-6
-    v28 = iconst.i8 0
-    v29 = call fn19(v25, v27, v28)  ; v27 = 0x1.eb851eb851eb8p-6, v28 = 0
-    store notrap aligned v29, v1+24
+    call fn12(v15, v16)  ; v16 = 32
+    v17 = iconst.i64 32
+    call fn12(v15, v17)  ; v17 = 32
+    v18 = call fn13(v15)
+    call fn14(v15)
+    v19 = iconst.i64 0
+    v20 = f64const 0x1.47ae147ae147bp-6
+    v21 = iconst.i8 0
+    v22 = call fn15(v18, v20, v21)  ; v20 = 0x1.47ae147ae147bp-6, v21 = 0
+    store notrap aligned v22, v1+16
+    call fn16(v18)
+    v23 = iconst.i64 0
+    v24 = call fn17()
+    v25 = iconst.i64 32
+    call fn18(v24, v25)  ; v25 = 32
+    v26 = iconst.i64 32
+    call fn18(v24, v26)  ; v26 = 32
+    v27 = call fn19(v24)
+    call fn20(v24)
+    v28 = iconst.i64 0
+    v29 = f64const 0x1.eb851eb851eb8p-6
+    v30 = iconst.i8 0
+    v31 = call fn21(v27, v29, v30)  ; v29 = 0x1.eb851eb851eb8p-6, v30 = 0
+    store notrap aligned v31, v1+24
+    call fn22(v27)
+    v32 = iconst.i64 0
     return v1
 }
 

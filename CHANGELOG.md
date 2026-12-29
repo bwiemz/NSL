@@ -2284,6 +2284,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - `load_safetensors` (the C API loader, `nsl convert` and, for int64, `load_quantized_safetensors` too) refuses an int64 or int32 value that f32 cannot hold exactly, naming the tensor, instead of rounding it. Integers up to 2^24 are unaffected.
 - A build no longer fails over a tensor's dtype in a `load_safetensors("...")` file or a `-w` file. The compiler reads the former when it exists at build time; one int64, uint8, bool or FP8 tensor in either failed the whole build (`unsupported dtype: I64`), while the same program built before the file existed loaded it. It now reads every integer, bool and float dtype of whole bytes, and reports the others (FP4, complex) as not analyzed. `nsl cep` carries integer and bool tensors into its pruned file, and still refuses a dtype it cannot. `nsl build --standalone --weights` packs the file by another route and still takes only F64, F32, F16 and BF16.
 - A `-w` file that holds a parameter only as a quantized tensor (`w.qweight` and `w.scales`, as `save_quantized_safetensors` writes one) fails the build, naming the parameter: `-w` cannot load it, and the program would have run on its initial value. A `-w` file of which no tensor matches any parameter is now reported as a warning that nothing is loaded.
+<!-- Temporaries of model field initializers released (2026-12-29). -->
+- **A model field's initializer no longer leaks the tensors it makes on the way to the value.** `w: Tensor = randn([n, n]) * 0.02` kept the `randn` for the life of the process, so the standard library's layers held about twice the memory of their weights.
+  - An initializer that gives a tensor to a function, constructor or method of yours, or to a function value (`head: Head = Head(ones([n]) * 2.0)`), still keeps its tensors: what is called may hold one without a reference of its own.
+  - So does an initializer that builds a list, dict or tuple from computed values the checker does not type as tensors (`[t * 2.0]` with an unannotated `t`).
 <!-- AWQ scale count checked on load (2026-12-29). -->
 - **A quantized model file with the wrong number of AWQ channel scales is refused.** `model_load` and `load_quantized_safetensors` took any number of them. `matmul` then ignored them and `dequantize` applied them to the first rows only, so the model gave wrong numbers without a message. Files NSL wrote are not affected.
 
@@ -4316,6 +4320,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   restored to their pre-700bfaa8 structural assertions now that R7 is retired.
 
 ### Changed
+
+<!-- Attention intermediates released after their last use (2026-12-29). -->
+- **The built-in attention (`scaled_dot_product_attention` and its `_masked` and `_packed` forms) uses much less memory.** It releases each step of its computation after its last use, also while a gradient tape records. It used to keep the score matrices until the tape stopped, four `batch x heads x S x S` tensors per layer in training where the backward reads one, and without a tape until the whole attention was done. Peak memory of a forward and backward through two layers fell from about 1.2 GB to 405 MB, the figure of the same attention written out. Outputs and gradients have the same bits.
 
 <!-- CPU conv2d, pooling and slice-gradient kernels (2026-12-28). -->
 - **CPU `conv2d` and its gradients are over 10x faster, and slice gradients and pooling faster.**
