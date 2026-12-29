@@ -2271,6 +2271,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- CPU maxpool2d and conv2d operand checks (2026-12-28). -->
+- **Fixed: wrong results from CPU `maxpool2d`.**
+  - A window of only `-inf` gave its gradient to the first element of the whole tensor. It now gives it to the window's own first element, as PyTorch does.
+  - A window wholly in the padding (a padding of more than half the kernel) did the same. It now gives no input a gradient.
+  - NaN was ignored. A window holding a NaN is now NaN, and its gradient goes to the last NaN, as in PyTorch.
+- **Fixed: operands that do not fit are refused.** `conv2d` with a weight for another number of channels, or a bias of the wrong length, ran and returned a result. These, a stride below 1, a negative padding, a pooling kernel below 1, a `maxpool2d`/`avgpool2d` of an integer tensor, and a `conv2d`/`maxpool2d` input that is not 4-D now stop the program with a message.
 <!-- topk with NaN (2026-12-28). -->
 - **Fixed: `topk` returned the wrong elements for a tensor with NaN.** `topk([1, NaN, 2, 4], 2)` gave `[1.0, NaN]`, and some such inputs aborted the program inside the sort. NaN now ranks above every number, as in PyTorch; equal values still come lowest index first, and -0.0 equals 0.0.
 - **Fixed: the function `argmax(x)` aborted on an integer (i32 or u16) operand in the runtime.**
@@ -4240,6 +4246,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+<!-- CPU conv2d, pooling and slice-gradient kernels (2026-12-28). -->
+- **CPU `conv2d` and its gradients are over 10x faster, and slice gradients and pooling faster.**
+  - `conv2d` is a matrix product per sample on the threaded matmul (`im2col`), and its backward the two transposed products. It was one scalar loop, on one thread. The rearranged input is built a bounded block of output pixels at a time, so the memory a convolution needs beyond its operands does not grow with the image.
+  - Only the gradients that are wanted are computed, so a first layer no longer pays for its input gradient.
+  - `maxpool2d` compares eight windows at a time, on several threads. A slice's gradient is copied in contiguous runs, where each element cost a division per dimension.
+
+    | ms per call, forward / forward and weight gradient (4-core x86-64 under some load; NSL before used one thread) | before | after, 1 thread | after, 4 threads | PyTorch, 1 thread |
+    |---|---:|---:|---:|---:|
+    | 7x7 stride 2, 8x3x224x224 to 64 channels | 1602 / 5091 | 50 / 104 | 26 / 57 | 36 / 66 |
+    | 3x3, 8x64x56x56 to 64 | 1906 / 5832 | 34 / 64 | 16 / 36 | 16 / 37 |
+    | 1x1, 8x256x28x28 to 256 | 1382 / 4315 | 9.4 / 22 | 5.1 / 12 | 7.2 / 15 |
+    | 3x3, 1x256x14x14 to 256 | 220 / 638 | 2.6 / 6.2 | 1.8 / 4.5 | 2.5 / 5.9 |
+    | 3x3, 256x3x8x8 to 8 | 6.9 / 19 | 0.60 / 1.4 | 0.40 / 1.0 | 0.32 / 0.82 |
+
+  - A CNN training run (two conv layers, batch 64, 20 steps) takes 0.21 s, where it took 8.1 s (0.34 s on one thread; PyTorch on one thread 0.34 s). Its losses are unchanged to 6 decimals.
+  - 100 gradients of a slice of a `[64, 16, 30, 30]` tensor: 1.65 s to 0.25 s. 100 3x3 `maxpool2d` calls: 1.41 s to 0.31 s; 200 2x2 ones: 0.41 s to 0.24 s.
+  - The five-shape benchmark's peak memory is 150 MB (146 MB before; PyTorch 706 MB). One 3x3 convolution of a `[1, 64, 512, 512]` input peaks at 330 MB (323 MB before).
+  - **Rounding changes.** An f32 `conv2d` (and an fp16 or bf16 one, which computes in f32) adds its terms in f32, as PyTorch does; each output value used to be summed in f64 and rounded once. Outputs and gradients can differ in their last digits. f64 results can differ in their last bits too (another order of addition, fused multiply-adds). Results do not depend on the thread count.
+  - **Padding takes part as zeros**, as in PyTorch's reference kernel: an infinite or NaN weight, or output gradient, now gives NaN where a window reaches into the padding. Those terms used to be skipped.
 <!-- CPU topk, max/min/argmax, last-axis sum/mean and cumsum kernels (2026-12-28). -->
 - **CPU `topk`, `max`, `min`, `argmax`, `argmin`, `reduce_max`, `sum`/`mean` over the last axis and `cumsum` are faster.** Results are the same bit for bit, gradients included: float sums add in the same order and round as before. The only changes in results are the `topk` and `argmax` fixes under Fixed.
   - `topk(50)` of 50257 f32 values: 1.8 ms to 22 µs on `randn` data, 110 µs to 11 µs on sorted data.
