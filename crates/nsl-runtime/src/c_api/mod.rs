@@ -11,6 +11,7 @@ use std::os::raw::c_char;
 
 use crate::dlpack::DLManagedTensor;
 use crate::tensor::NslTensor;
+use crate::tensor::strided_copy::{copy_strided, row_major_strides};
 use crate::memory::checked_alloc;
 
 pub mod exports;
@@ -1635,21 +1636,22 @@ fn convert_weight_to_f32(
             .map(|&bytes| half::bf16::from_bits(u16::from_le_bytes(bytes)).to_f32())
             .collect()),
         // Integer weights convert to f32 (same semantics as the NSL builtin
-        // safetensors loader — keeps the two loaders' supported sets in sync).
-        safetensors::Dtype::I32 => Ok(data
+        // safetensors loader — keeps the two loaders' supported sets in sync):
+        // one f32 cannot hold is refused, not rounded.
+        safetensors::Dtype::I32 => data
             .as_chunks::<4>()
             .0
             .iter()
             .take(len)
-            .map(|&bytes| i32::from_le_bytes(bytes) as f32)
-            .collect()),
-        safetensors::Dtype::I64 => Ok(data
+            .map(|&bytes| crate::safetensors_io::int_to_f32(i32::from_le_bytes(bytes).into()))
+            .collect(),
+        safetensors::Dtype::I64 => data
             .as_chunks::<8>()
             .0
             .iter()
             .take(len)
-            .map(|&bytes| i64::from_le_bytes(bytes) as f32)
-            .collect()),
+            .map(|&bytes| crate::safetensors_io::int_to_f32(i64::from_le_bytes(bytes)))
+            .collect(),
         other => Err(format!(
             "unsupported dtype {other:?}; supported dtypes: F32, F64, F16, BF16, I32, I64"
         )),
@@ -1816,6 +1818,25 @@ pub extern "C" fn nsl_tensor_to_desc_ffi(tensor_ptr: i64, desc_ptr: i64) {
     nsl_tensor_to_desc(tensor_ptr, desc);
 }
 
+/// Whether `desc`'s elements lie row-major from `data` on, without gaps. A
+/// dimension of 1 pins nothing: any stride addresses the same single element.
+fn desc_is_packed(desc: &NslTensorDesc) -> bool {
+    if desc.ndim <= 0 || desc.strides.is_null() || desc.shape.is_null() {
+        return true;
+    }
+    let mut expect: i64 = 1;
+    for i in (0..desc.ndim as usize).rev() {
+        // SAFETY: both arrays hold `ndim` entries.
+        let (stride, dim) =
+            unsafe { (std::ptr::read_unaligned(desc.strides.add(i)), std::ptr::read_unaligned(desc.shape.add(i))) };
+        if dim != 1 && stride != expect {
+            return false;
+        }
+        expect = expect.saturating_mul(dim.max(0));
+    }
+    true
+}
+
 /// Runtime helper used by the codegen-emitted packed-array dispatch wrapper.
 ///
 /// The dispatch wrapper passes its own scratch `NslTensorDesc` to the typed
@@ -1938,21 +1959,7 @@ pub extern "C" fn nsl_dispatch_apply_result(src_desc_ptr: i64, dst_desc_ptr: i64
                     ));
                     return -1;
                 }
-                let n = src.ndim as usize;
-                let mut expect: i64 = 1;
-                let mut contiguous = true;
-                for i in (0..n).rev() {
-                    let stride = unsafe { std::ptr::read_unaligned(src.strides.add(i)) };
-                    let dim = unsafe { std::ptr::read_unaligned(src.shape.add(i)) };
-                    // A dim of 1 pins nothing: any stride addresses the same
-                    // single element, so do not treat it as non-contiguous.
-                    if dim != 1 && stride != expect {
-                        contiguous = false;
-                        break;
-                    }
-                    expect = expect.saturating_mul(dim.max(0));
-                }
-                if !contiguous {
+                if !desc_is_packed(src) {
                     set_error(format!(
                         "nsl_dispatch_apply_result: output {slot} is a \
                          non-contiguous view (broadcast/permuted/sliced strides). \
@@ -2061,6 +2068,10 @@ pub extern "C" fn nsl_dispatch_apply_result(src_desc_ptr: i64, dst_desc_ptr: i64
     }
 
     let caller_buf = dst.data;
+    // A view's elements are not `data[0 .. n]`: an expanded one has fewer than
+    // its shape, a transposed one has them in another order.
+    let is_view = !desc_is_packed(src);
+    let mut packed_strides = std::ptr::null_mut();
     if byte_count > 0 {
         if caller_buf.is_null() || src.data.is_null() {
             set_error(
@@ -2069,12 +2080,27 @@ pub extern "C" fn nsl_dispatch_apply_result(src_desc_ptr: i64, dst_desc_ptr: i64
             );
             return -1;
         }
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                src.data as *const u8,
-                caller_buf as *mut u8,
-                byte_count,
-            );
+        if is_view {
+            // SAFETY: a view's desc has `ndim` entries in both arrays.
+            let (shape, strides) = unsafe {
+                (std::slice::from_raw_parts(src.shape, ndim), std::slice::from_raw_parts(src.strides, ndim))
+            };
+            let row_major = row_major_strides(shape);
+            // SAFETY: the impl tensor's strides address its buffer, and the
+            // caller's buffer holds the `n_elem` elements of the shape.
+            unsafe {
+                copy_strided(src.data as *const u8, strides, caller_buf as *mut u8, &row_major, shape, elem_bytes);
+            }
+            // Leaked like the impl tensor whose metadata this path mirrors.
+            packed_strides = Box::leak(row_major.into_boxed_slice()).as_mut_ptr();
+        } else {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.data as *const u8,
+                    caller_buf as *mut u8,
+                    byte_count,
+                );
+            }
         }
     }
 
@@ -2096,7 +2122,8 @@ pub extern "C" fn nsl_dispatch_apply_result(src_desc_ptr: i64, dst_desc_ptr: i64
     // use-after-free. The leak-free paths are `nsl_model_call_into` (deep
     // copy above) and `nsl_model_call_alloc` (ownership transfer).
     dst.shape = src.shape;
-    dst.strides = src.strides;
+    // The strides of what the caller's buffer holds.
+    dst.strides = if packed_strides.is_null() { src.strides } else { packed_strides };
     dst.ndim = src.ndim;
     dst.dtype = src.dtype;
     dst.device_type = src.device_type;
@@ -2524,6 +2551,36 @@ mod tests {
         println!("CHILD-SURVIVED-NULL-DESC");
     }
 
+    /// `nsl_model_call` hands back a buffer its caller reads as row-major, so
+    /// a result that is a view is gathered through its strides: an expanded one
+    /// has fewer elements in memory than its shape, a transposed one has them
+    /// in another order.
+    #[test]
+    fn a_view_result_reaches_the_caller_buffer_row_major() {
+        let apply = |data: &mut [f32], shape: &mut [i64], strides: &mut [i64]| {
+            let n: i64 = shape.iter().product();
+            let mut out = vec![0f32; n as usize];
+            let src = NslTensorDesc {
+                data: data.as_mut_ptr().cast(),
+                shape: shape.as_mut_ptr(),
+                strides: strides.as_mut_ptr(),
+                ndim: shape.len() as i32,
+                dtype: 1,
+                ..Default::default()
+            };
+            let mut dst = NslTensorDesc { data: out.as_mut_ptr().cast(), ..Default::default() };
+            let rc = nsl_dispatch_apply_result(&src as *const _ as i64, &mut dst as *mut _ as i64);
+            assert_eq!(rc, 0);
+            let reported = unsafe { std::slice::from_raw_parts(dst.strides, shape.len()) };
+            (out, reported.to_vec())
+        };
+        assert_eq!(apply(&mut [3.0], &mut [4], &mut [0]), (vec![3.0; 4], vec![1]));
+        assert_eq!(
+            apply(&mut [0.0, 1.0, 2.0, 3.0, 4.0, 5.0], &mut [2, 3], &mut [1, 2]),
+            (vec![0.0, 2.0, 4.0, 1.0, 3.0, 5.0], vec![3, 1])
+        );
+    }
+
     #[test]
     fn nsl_tensor_to_desc_null_ptr_does_not_deref() {
         let exe = std::env::current_exe().expect("test binary path");
@@ -2801,6 +2858,42 @@ mod tests {
         let err = convert_weight_to_f32(safetensors::Dtype::U8, &[0u8], 1).unwrap_err();
         for supported in ["F32", "F64", "F16", "BF16", "I32", "I64"] {
             assert!(err.contains(supported), "error must list {supported}: {err}");
+        }
+    }
+
+    /// An integer f32 cannot hold fails the load, naming the tensor; it used
+    /// to be rounded to a neighbouring one.
+    #[cfg(feature = "interop")]
+    #[test]
+    fn load_safetensors_weights_refuses_an_integer_f32_cannot_hold() {
+        use std::io::Write;
+
+        let load = |dtype, bytes: &[u8]| {
+            let view = safetensors::tensor::TensorView::new(dtype, vec![1], bytes).unwrap();
+            let map = HashMap::from([("vocab.ids".to_string(), view)]);
+            let serialized = safetensors::tensor::serialize(map, None).unwrap();
+            let mut tmp = tempfile::NamedTempFile::new().unwrap();
+            tmp.write_all(&serialized).unwrap();
+            tmp.flush().unwrap();
+            load_safetensors_weights(tmp.path().to_str().unwrap()).map(|(_, ptrs)| {
+                let value = NslTensor::from_ptr_ref(ptrs[0]).read_scalar_as_f64(0);
+                for ptr in ptrs {
+                    crate::tensor::nsl_tensor_free(ptr);
+                }
+                value
+            })
+        };
+
+        use safetensors::Dtype::{I32, I64};
+        assert_eq!(load(I64, &16_777_216i64.to_le_bytes()), Ok(16_777_216.0));
+        assert_eq!(load(I32, &(-16_777_216i32).to_le_bytes()), Ok(-16_777_216.0));
+        for (dtype, bytes, value) in [
+            (I64, 16_777_217i64.to_le_bytes().to_vec(), "16777217"),
+            (I32, (-16_777_217i32).to_le_bytes().to_vec(), "-16777217"),
+        ] {
+            let err = load(dtype, &bytes).unwrap_err();
+            assert!(err.contains("vocab.ids"), "error must name the tensor: {err}");
+            assert!(err.contains(value), "error must name the value: {err}");
         }
     }
 

@@ -1,7 +1,7 @@
 //! Values that were silently wrong or crashed in the PyTorch benchmarks:
 //! division by a number computed as a multiply by the rounded reciprocal, a
 //! `const` that stopped `fn main` from running, arithmetic on integer token
-//! tensors, and `arange` and `argmax` past 2^24.
+//! tensors, `arange` past 2^24, and indices past it, which are refused.
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -247,12 +247,73 @@ fn arange_past_2_to_the_24_is_exact_or_refused() {
     );
 }
 
+/// An integer operand's indices are f32, as a float one's, and one f32 cannot
+/// hold is refused. `argmax` and `topk` of floats are in
+/// `nan_and_bad_index_gate`.
 #[test]
-fn argmax_and_topk_indices_past_2_to_the_24_are_exact() {
+fn indices_past_2_to_the_24_are_refused_not_rounded() {
+    let message = "an f32 tensor cannot hold indices above 2^24";
+    // One row of ids; the ones are at 16777217 and after.
+    let ids = "let loader = DataLoader(tensor_cat([zeros([16777217]), ones([3])], 0), \
+               batch_size=1, seq_len=16777219, shuffle=false)\n\
+               for batch in loader:\n\
+               \x20   let x = batch[\"input_ids\"]\n";
+    fails(&format!("{ids}    print(topk(x, 1, 1)[\"indices\"])\n"), message);
+    fails(&format!("{ids}    print(argmax(x, 1))\n"), message);
+
+    let late = "let x = tensor_cat([zeros([16777217]), ones([1])], 0)\n";
+    fails(&format!("{late}print(multinomial(x, 2))\n"), message);
+    // f64 weights give f64 indices, which hold them.
     prints(
-        "let x = tensor_cat([zeros([16777217]), ones([1])], 0)\n\
-         print(int(argmax(x, 0).item()), int(x.argmax().item()))\n\
-         print(int(topk(x, 1, 0)[\"indices\"].item()))\n",
-        &["16777217 16777217", "16777217"],
+        &format!("{late}print(multinomial(x.to(f64), 2))\n"),
+        &["tensor([16777217.0, 16777217.0])"],
+    );
+    // Every index drawn is exact, so nothing is refused.
+    prints(
+        "let x = tensor_cat([ones([1]), zeros([16777217])], 0)\nprint(multinomial(x, 2))\n",
+        &["tensor([0.0, 0.0])"],
+    );
+}
+
+/// A transposed, sliced or expanded integer tensor holds its elements in
+/// another order than its shape, or fewer of them.
+#[test]
+fn integer_views_are_read_through_their_strides() {
+    prints(
+        "let loader = DataLoader(arange(0, 16), batch_size=2, seq_len=4, shuffle=false)\n\
+         for batch in loader:\n\
+         \x20   let x = batch[\"input_ids\"]\n\
+         \x20   let t = x.transpose(0, 1)\n\
+         \x20   print(t * 2.5)\n\
+         \x20   print(t + t, -t)\n\
+         \x20   print(t / 2)\n\
+         \x20   print(sum(t, 0), mean(t, 1), cumsum(t, 1))\n\
+         \x20   print(clamp(t, 1.0, 5.0), abs(t), t % 3)\n\
+         \x20   print(t.to(f32), t.to(f64))\n\
+         \x20   # Indices are f32: they add to an f32 tensor.\n\
+         \x20   print(argmax(t, 1) + full([4], 0.5), t.argmax(0) + full([2], 0.5))\n\
+         \x20   let best = topk(t, 1, 1)\n\
+         \x20   print(best[\"values\"], best[\"indices\"] + full([4, 1], 0.5))\n\
+         \x20   let e = x.slice(0, 1, 2).expand([2, 4])\n\
+         \x20   print(e + e, sum(e, 0), cumsum(e, 1))\n\
+         \x20   break\n",
+        &[
+            "tensor([[0.0, 10.0], [2.5, 12.5], [5.0, 15.0], [7.5, 17.5]])",
+            "tensor([[0.0, 8.0], [2.0, 10.0], [4.0, 12.0], [6.0, 14.0]]) \
+             tensor([[0.0, -4.0], [-1.0, -5.0], [-2.0, -6.0], [-3.0, -7.0]])",
+            "tensor([[0.0, 2.0], [0.5, 2.5], [1.0, 3.0], [1.5, 3.5]])",
+            "tensor([6.0, 22.0]) tensor([2.0, 3.0, 4.0, 5.0]) \
+             tensor([[0.0, 4.0], [1.0, 6.0], [2.0, 8.0], [3.0, 10.0]])",
+            "tensor([[1.0, 4.0], [1.0, 5.0], [2.0, 5.0], [3.0, 5.0]]) \
+             tensor([[0.0, 4.0], [1.0, 5.0], [2.0, 6.0], [3.0, 7.0]]) \
+             tensor([[0.0, 1.0], [1.0, 2.0], [2.0, 0.0], [0.0, 1.0]])",
+            "tensor([[0.0, 4.0], [1.0, 5.0], [2.0, 6.0], [3.0, 7.0]]) \
+             tensor([[0.0, 4.0], [1.0, 5.0], [2.0, 6.0], [3.0, 7.0]])",
+            "tensor([1.5, 1.5, 1.5, 1.5]) tensor([3.5, 3.5])",
+            "tensor([[4.0], [5.0], [6.0], [7.0]]) tensor([[1.5], [1.5], [1.5], [1.5]])",
+            "tensor([[8.0, 10.0, 12.0, 14.0], [8.0, 10.0, 12.0, 14.0]]) \
+             tensor([8.0, 10.0, 12.0, 14.0]) \
+             tensor([[4.0, 9.0, 15.0, 22.0], [4.0, 9.0, 15.0, 22.0]])",
+        ],
     );
 }

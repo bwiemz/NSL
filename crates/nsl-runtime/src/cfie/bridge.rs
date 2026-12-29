@@ -156,12 +156,19 @@ pub extern "C" fn nsl_cfie_tensor_to_tokens(tensor_ptr: i64, out_ptr: i64, cap: 
     if out_ptr == 0 {
         return -1;
     }
-    let src: Vec<f64> = if t.dtype == 1 {
-        let f = unsafe { std::slice::from_raw_parts(t.data as *const f32, n) };
-        f.iter().map(|&v| v as f64).collect()
-    } else {
-        unsafe { std::slice::from_raw_parts(t.data as *const f64, n) }.to_vec()
-    };
+    // Through the stride: a 1-D view can skip elements or repeat one.
+    // SAFETY: rank 1, so there is one stride, and it addresses the buffer for
+    // every index below `len`.
+    let stride = unsafe { *t.strides } as usize;
+    let src: Vec<f64> = (0..n)
+        .map(|i| unsafe {
+            if t.dtype == 1 {
+                *(t.data as *const f32).add(i * stride) as f64
+            } else {
+                *(t.data as *const f64).add(i * stride)
+            }
+        })
+        .collect();
     // Validate EVERY element (not just the ones that fit in cap) before
     // writing anything: a corrupt encode must refuse, never silently
     // truncate into token 0.  2^63 is the first f64 double boundary

@@ -24,7 +24,6 @@ use crate::tensor::{
     nsl_tensor_rotate_half as tensor_rotate_half,
     nsl_tensor_select as nsl_tensor_select,
     nsl_tensor_shape as tensor_shape,
-    nsl_tensor_sign as tensor_sign,
     nsl_tensor_sin as tensor_sin,
     nsl_tensor_sum_dim as nsl_tensor_sum_dim,
     nsl_tensor_to_device,
@@ -209,7 +208,9 @@ fn backward_map(
     Box::into_raw(t) as i64
 }
 
-/// ReLU backward: grad * (input > 0 ? 1 : 0)
+/// ReLU backward: grad * (input <= 0 ? 0 : 1). A NaN input passes the
+/// gradient, as in PyTorch, so that a diverged value is not dropped from it.
+/// (The GPU kernel drops it.)
 fn relu_backward(grad_ptr: i64, input_ptr: i64) -> i64 {
     let grad = NslTensor::from_ptr(grad_ptr);
     // Mixed-device guard: reconcile the grad onto the saved tensor's device —
@@ -238,8 +239,8 @@ fn relu_backward_host(grad_ptr: i64, input_ptr: i64) -> i64 {
         grad_ptr,
         input_ptr,
         [1, 1],
-        |g, x| if x > 0.0 { g } else { 0.0 },
-        |g, x| if x > 0.0 { g } else { 0.0 },
+        |g, x| if x <= 0.0 { 0.0 } else { g },
+        |g, x| if x <= 0.0 { 0.0 } else { g },
     )
 }
 
@@ -1938,7 +1939,7 @@ pub(crate) fn run_backward_core_strict(
                 // d/da(abs(a)) = sign(a)
                 if let Some(&g) = grad_map.get(out) {
                     let g_in = read_operand(g);
-                    let sign = tensor_sign(*saved_a);
+                    let sign = crate::tensor::activation::abs_slope(*saved_a);
                     let grad_a = tensor_mul(g_in, sign, 0);
                     tensor_free(g_in);
                     tensor_free(sign);
@@ -1955,7 +1956,7 @@ pub(crate) fn run_backward_core_strict(
                 }
             }
             TapeOp::ReLU { a, out, saved_a } => {
-                // d/da(relu(a)) = (a > 0) ? 1 : 0
+                // d/da(relu(a)) = (a <= 0) ? 0 : 1
                 if let Some(&g) = grad_map.get(out) {
                     let grad_a = relu_backward(g, *saved_a);
                     accumulate_grad(&mut grad_map, *a, grad_a);

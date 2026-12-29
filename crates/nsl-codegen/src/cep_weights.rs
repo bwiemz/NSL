@@ -179,6 +179,15 @@ pub fn load_weights(path: &Path) -> Result<CepWeights, String> {
         })
     } else {
         let map = WeightMap::load(path).map_err(|e| e.to_string())?;
+        // CEP writes the pruned file from the map: a tensor that is not in it
+        // would be missing from the output.
+        if let Some((name, dtype)) = map.unread().iter().next() {
+            return Err(format!(
+                "'{}': tensor '{name}' is stored as {dtype}, which CEP cannot carry into \
+                 the pruned file",
+                path.display()
+            ));
+        }
         let mut cw = CepWeights::from_map(map);
         cw.format = WeightFormat::Safetensors;
         Ok(cw)
@@ -203,8 +212,9 @@ fn nslm_dtype(name: &str) -> Option<WeightDType> {
     })
 }
 
-fn nslm_dtype_name(dt: WeightDType) -> &'static str {
-    match dt {
+/// The inverse of [`nslm_dtype`]: `None` for a dtype `.nslm` does not carry.
+fn nslm_dtype_name(dt: WeightDType) -> Option<&'static str> {
+    Some(match dt {
         WeightDType::F32 => "f32",
         WeightDType::F64 => "f64",
         WeightDType::F16 => "fp16",
@@ -213,7 +223,14 @@ fn nslm_dtype_name(dt: WeightDType) -> &'static str {
         WeightDType::I32 => "i32",
         WeightDType::F8E4M3 => "fp8e4m3",
         WeightDType::F8E5M2 => "fp8e5m2",
-    }
+        WeightDType::Bool
+        | WeightDType::U8
+        | WeightDType::I16
+        | WeightDType::U16
+        | WeightDType::U32
+        | WeightDType::I64
+        | WeightDType::U64 => return None,
+    })
 }
 
 #[derive(serde::Deserialize)]
@@ -298,17 +315,25 @@ pub fn nslm_bytes(entries: &[&WeightEntry]) -> std::io::Result<Vec<u8>> {
     let mut offset = 0u64;
     for e in entries {
         let shape: Vec<String> = e.shape.iter().map(|d| d.to_string()).collect();
+        let dtype = nslm_dtype_name(e.dtype).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(".nslm cannot hold '{}' ({})", e.name, e.dtype.safetensors_name()),
+            )
+        })?;
         params.push(format!(
             r#"{{"name":{},"shape":[{}],"dtype":"{}","offset":{},"nbytes":{}}}"#,
             serde_json::to_string(&e.name)?,
             shape.join(", "),
-            nslm_dtype_name(e.dtype),
+            dtype,
             offset,
             e.data.len()
         ));
         offset += e.data.len() as u64;
     }
-    let header = format!(r#"{{"params":[{}]}}"#, params.join(","));
+    // The record `model_load` needs to know these bytes are in row-major order:
+    // without it a file is read as an earlier build's.
+    let header = format!(r#"{{"params":[{}],"layout":"row-major"}}"#, params.join(","));
     let mut bytes = Vec::with_capacity(16 + header.len() + 64 + offset as usize);
     bytes.extend_from_slice(NSLM_MAGIC);
     bytes.extend_from_slice(&NSLM_VERSION.to_le_bytes());
@@ -461,6 +486,37 @@ mod tests {
         assert!(err.contains("twice"), "{err}");
     }
 
+    /// CEP writes its pruned file from the weights it read, so it carries an
+    /// integer buffer through, and refuses a tensor it cannot hold instead of
+    /// writing a file without it.
+    #[test]
+    fn a_safetensors_buffer_is_carried_or_refused_never_dropped() {
+        use safetensors::Dtype;
+        use safetensors::tensor::TensorView;
+        let ids: Vec<u8> = [0i64, 1, 2].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("w.safetensors");
+        let view = TensorView::new(Dtype::I64, vec![3], &ids).unwrap();
+        safetensors::serialize_to_file([("position_ids", view)], None, &path).unwrap();
+
+        let w = load_weights(&path).unwrap();
+        assert_eq!(w.order, ["position_ids"]);
+        let entry = w.map.get("position_ids").unwrap().clone();
+        let out =
+            crate::cep_slice::serialize_safetensors(std::slice::from_ref(&entry)).unwrap();
+        let out = safetensors::SafeTensors::deserialize(&out).unwrap();
+        let tensor = out.tensor("position_ids").unwrap();
+        assert_eq!((tensor.dtype(), tensor.data()), (Dtype::I64, ids.as_slice()));
+        // `.nslm` has no int64.
+        let err = nslm_bytes(&[&entry]).unwrap_err();
+        assert!(err.to_string().contains("position_ids"), "{err}");
+
+        let view = TensorView::new(Dtype::F4, vec![2], &[0xE2]).unwrap();
+        safetensors::serialize_to_file([("packed", view)], None, &path).unwrap();
+        let err = load_weights(&path).unwrap_err();
+        assert!(err.contains("'packed'") && err.contains("F4"), "{err}");
+    }
+
     /// The byte layout is written out by hand here, from the format `model_save`
     /// documents, so the writer is checked against the format and not against
     /// the reader beside it.
@@ -475,7 +531,7 @@ mod tests {
 
         let header = concat!(
             r#"{"params":[{"name":"blocks[0].w","shape":[2, 1],"dtype":"f32","offset":0,"nbytes":8},"#,
-            r#"{"name":"embed","shape":[1],"dtype":"f32","offset":8,"nbytes":4}]}"#
+            r#"{"name":"embed","shape":[1],"dtype":"f32","offset":8,"nbytes":4}],"layout":"row-major"}"#
         );
         let mut want = Vec::new();
         want.extend_from_slice(b"NSLM");

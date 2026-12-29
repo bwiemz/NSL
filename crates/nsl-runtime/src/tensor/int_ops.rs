@@ -14,6 +14,7 @@
 
 use super::{nsl_tensor_contiguous, nsl_tensor_free, NslTensor};
 use super::{DTYPE_F32, DTYPE_F64, DTYPE_I32, DTYPE_U16_TOKEN};
+use crate::autodiff::TapePause;
 use crate::cpu::{create_tensor_with_shape_rs_dtype, BroadcastPlan};
 use crate::fatal::{die, Fatal};
 
@@ -45,6 +46,8 @@ struct Rows(i64);
 
 impl Rows {
     fn new(a: i64) -> Rows {
+        // The copy of a view is private: nothing for the tape.
+        let _untaped = TapePause::new();
         Rows(nsl_tensor_contiguous(a))
     }
 

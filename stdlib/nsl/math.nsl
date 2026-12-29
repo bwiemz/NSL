@@ -22,13 +22,16 @@ fn clamp(x: float, lo: float, hi: float) -> float:
 fn lerp(a: float, b: float, t: float) -> float:
     return a + (b - a) * t
 
-## The sign of `x` as -1.0, 0.0 or 1.0. Exactly 0.0 maps to 0.0.
+## The sign of `x` as -1.0, 0.0 or 1.0. Exactly 0.0 maps to 0.0, and a NaN
+## stays a NaN, as with the tensor `sign`.
 fn sign(x: float) -> float:
     if x > 0.0:
         return 1.0
     if x < 0.0:
         return - 1.0
-    return 0.0
+    if x == 0.0:
+        return 0.0
+    return x
 
 ## The larger of `a` and `b`. Named `max_val` because `max` is a tensor
 ## builtin.

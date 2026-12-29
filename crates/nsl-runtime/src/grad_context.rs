@@ -519,8 +519,16 @@ pub extern "C" fn nsl_model_backward(
             )
         };
         for (i, desc) in out_descs.iter_mut().enumerate() {
-            let g = crate::list::nsl_list_get(grads_list, i as i64);
+            let mut g = crate::list::nsl_list_get(grads_list, i as i64);
             if g != 0 {
+                // A caller may read the buffer as row-major (nslpy does), and a
+                // gradient can be a view: a transpose's is a transpose.
+                if !crate::tensor::NslTensor::from_ptr_ref(g).strides_are_row_major() {
+                    let _pause = crate::autodiff::TapePause::new();
+                    let view = g;
+                    g = crate::tensor::shape_ops::nsl_tensor_contiguous(view);
+                    crate::tensor::nsl_tensor_free(view);
+                }
                 crate::c_api::nsl_tensor_to_desc(g, desc);
             }
         }

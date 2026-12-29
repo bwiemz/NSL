@@ -28,10 +28,10 @@ use super::{
 };
 
 /// Integers above this are not all representable in f32.
-const F32_EXACT: i64 = 1 << 24;
+pub(crate) const F32_EXACT: i64 = 1 << 24;
 
 /// Report a user error and abort.
-fn fail(msg: &str) -> ! {
+pub(crate) fn fail(msg: &str) -> ! {
     crate::nsl_log!(ERROR, "nsl", "nsl: {msg}");
     std::process::abort();
 }
@@ -1035,6 +1035,11 @@ pub extern "C" fn nsl_tensor_arg_extreme(
     let device = NslTensor::from_ptr_ref(a_ptr).device;
     let a = Host::new(a_ptr);
     let shape = a.shape();
+    let dtype = if a.t().dtype == DTYPE_F64 {
+        DTYPE_F64
+    } else {
+        DTYPE_F32
+    };
     let (walk, out_shape) = if has_dim == 0 {
         let out_shape = if keepdim != 0 {
             vec![1; shape.len()]
@@ -1053,12 +1058,9 @@ pub extern "C" fn nsl_tensor_arg_extreme(
     if n == 0 && outer * inner > 0 {
         fail(&format!("{what} of an empty tensor"));
     }
-    // f32 indices, unless the axis is long enough that it would round them.
-    let dtype = if a.t().dtype == DTYPE_F64 || n as i64 > F32_EXACT {
-        DTYPE_F64
-    } else {
-        DTYPE_F32
-    };
+    if dtype == DTYPE_F32 {
+        require_f32_indices(what, n);
+    }
     let out = alloc(&out_shape, dtype);
     for (i, j) in arg_extremes(&a, outer, n, inner, is_min != 0, Nan::Skipped)
         .into_iter()
@@ -1067,6 +1069,16 @@ pub extern "C" fn nsl_tensor_arg_extreme(
         set(out, i, j as f64);
     }
     on_device(out, device)
+}
+
+/// Refuse a search over `n` elements whose answer is an f32 tensor, which
+/// would round a position above 2^24 to a neighbouring one.
+pub(crate) fn require_f32_indices(what: &str, n: usize) {
+    if n as i64 > F32_EXACT {
+        fail(&format!(
+            "{what} over {n} elements: an f32 tensor cannot hold indices above 2^24"
+        ));
+    }
 }
 
 // === Construction ===

@@ -184,9 +184,15 @@ number or another integer tensor, `+ - *` work on the exact values, `neg`,
 `abs`, `sign` and `relu` give i32, `sum` and `cumsum` give f64 and `mean` f32.
 A value or result f32 cannot hold exactly (beyond 2^24), or an i32 overflow,
 stops the program; `softmax`, `log_softmax`, `multinomial`, `rotate_half` and
-`lt_scalar` refuse integers and name `.to(f32)`. Index results (`argmax`, `topk`, `multinomial`) are f32,
-or f64 when the axis is longer than 2^24. `arange` stops rather than round a
-whole value it cannot hold in f32; an f64 annotation gives the exact values.
+`lt_scalar` refuse integers and name `.to(f32)`. `topk` of integers gives f64
+values.
+
+**Index results** (`argmax`, `argmin`, `topk`, `multinomial`) are f64 for an
+f64 operand and f32 for any other, integers included. An index f32 cannot hold
+stops the program rather than round: `argmax` and `argmin` refuse an axis
+longer than 2^24, `topk` and `multinomial` an index above it. `arange` likewise
+stops rather than round a whole value it cannot hold in f32; an f64 annotation
+gives the exact values.
 
 **Strides and contiguity (PR #585).** `compute_strides` produces row-major
 strides; `is_contiguous` compares the stored strides against that expectation

@@ -151,10 +151,10 @@ fn zero_stats() -> TensorStats {
 /// # Safety
 /// `ptr` must point to a valid `NslTensor` on the current device.
 ///
-/// Coverage: CPU tensors of any supported dtype, and device tensors that are
-/// f32 (via the single-pass reduction kernel). Device tensors of any other
-/// dtype get zero stats — the reduction kernel and the strided copy feeding it
-/// are both f32-only. The "GPU tensors get zero stats (deferred to M45b)"
+/// Coverage: CPU f32 and f64 tensors, and device tensors that are f32 (via the
+/// single-pass reduction kernel). Any other tensor gets zero stats — on the
+/// device the reduction kernel and the strided copy feeding it are both
+/// f32-only. The "GPU tensors get zero stats (deferred to M45b)"
 /// this comment used to claim stopped being true when the GPU arm landed.
 unsafe fn compute_stats(ptr: *const NslTensor) -> TensorStats {
     if ptr.is_null() {
@@ -221,6 +221,23 @@ unsafe fn compute_stats(ptr: *const NslTensor) -> TensorStats {
             ndim, dtype, device, _pad: 0, shape,
             min: 0.0, max: 0.0, mean: 0.0, std: 0.0,
         };
+    }
+
+    // The loops below read `data[0 .. len]` as f32 or f64: another element
+    // width would run past the buffer, and a view's elements are elsewhere.
+    if !matches!(dtype, 0 | 1) {
+        return TensorStats {
+            ndim, dtype, device, _pad: 0, shape,
+            min: 0.0, max: 0.0, mean: 0.0, std: 0.0,
+        };
+    }
+    if !t.strides_are_row_major() {
+        let _pause = crate::autodiff::TapePause::new();
+        let row_major = crate::tensor::nsl_tensor_contiguous(ptr as i64);
+        // SAFETY: a live tensor, row-major, so this does not recurse again.
+        let stats = unsafe { compute_stats(row_major as *const NslTensor) };
+        crate::tensor::nsl_tensor_free(row_major);
+        return stats;
     }
 
     // CPU f32 tensors (dtype 1).
