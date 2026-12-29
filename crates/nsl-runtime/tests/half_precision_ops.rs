@@ -1447,6 +1447,9 @@ const EXEMPT: &[(&str, &[&str])] = &[
             "nsl_tensor_swiglu_gate_backward_dt",
             "nsl_tensor_rope_dt",
             "nsl_tensor_rope_backward_dt",
+            "nsl_tensor_dropout_key_dt",
+            "nsl_tensor_dropout_apply_dt",
+            "nsl_tensor_dropout_bwd_dt",
             "nsl_storage_dt_fallback_count",
             "nsl_mx_operand_new",
             "nsl_mx_operand_free",
@@ -1488,6 +1491,11 @@ const EXEMPT: &[(&str, &[&str])] = &[
     (
         "int8 blockwise quantization is f32-only by contract (it refuses f64 too) and has no NSL syntax",
         &["nsl_tensor_quant_int8_blockwise", "nsl_tensor_dequant_int8_blockwise"],
+    ),
+    (
+        "QAT fake-quantization forward/STE-backward operates on f32/f64 weights and activations \
+         (covered by quant_kir_exec_gate and qat_fake_quant_gate)",
+        &["nsl_tensor_fake_quant", "nsl_tensor_fake_quant_backward"],
     ),
     (
         "process settings and bookkeeping, no tensor operand",

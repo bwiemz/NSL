@@ -18,6 +18,7 @@
 from nsl.inference.sampling import sample_top_k, sample_token, apply_repetition_penalty
 
 @no_grad
+## Internal `@no_grad` implementation of `decode_next_token`.
 fn _decode_next_token_ng(logits: Tensor, past_tokens: Tensor, temperature: float, top_k: int, top_p: float, repetition_penalty: float) -> Tensor:
     let last_logits = logits.select(-2, -1)
     let adj_logits = apply_repetition_penalty(last_logits, past_tokens, repetition_penalty)
@@ -30,6 +31,7 @@ fn decode_next_token(logits: Tensor, past_tokens: Tensor, temperature: float, to
     return _decode_next_token_ng(logits, past_tokens, temperature, top_k, top_p, repetition_penalty)
 
 @no_grad
+## Internal `@no_grad` implementation of `append_token`.
 fn _append_token_ng(tokens: Tensor, next_token: Tensor) -> Tensor:
     if tokens.ndim == 2:
         let batch = tokens.shape[0]
@@ -44,6 +46,7 @@ fn append_token(tokens: Tensor, next_token: Tensor) -> Tensor:
     return _append_token_ng(tokens, next_token)
 
 @no_grad
+## Internal `@no_grad` implementation of `generate`.
 fn _generate_ng(forward_fn: (Tensor) -> Tensor, prompt: Tensor, max_tokens: int, temperature: float, top_k: int) -> Tensor:
     let tokens = prompt
     for i in range(max_tokens):
@@ -63,6 +66,7 @@ fn generate(forward_fn: (Tensor) -> Tensor, prompt: Tensor, max_tokens: int, tem
     return _generate_ng(forward_fn, prompt, max_tokens, temperature, top_k)
 
 @no_grad
+## Internal `@no_grad` implementation of `generate_cached`.
 fn _generate_cached_ng(step_fn: (Tensor, Tensor, Tensor, bool) -> (Tensor, Tensor, Tensor), prompt: Tensor, max_tokens: int, temperature: float, top_k: int, top_p: float, eos_id: int, repetition_penalty: float) -> Tensor:
     let was_1d = prompt.ndim == 1
     let tokens = prompt

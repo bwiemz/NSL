@@ -3,6 +3,7 @@
 # NSL Quantization stdlib wrappers
 # String-to-enum mapping before crossing FFI boundary
 
+## Internal helper: map a quantization dtype name (`"int8"`, `"int4"`, `"fp8_e4m3"`, `"awq4"`) to its runtime FFI code.
 fn _dtype_code(dtype: str) -> int:
     if dtype == "int8":
         return 0
@@ -14,6 +15,7 @@ fn _dtype_code(dtype: str) -> int:
         return 3
     return -1
 
+## Internal helper: map a quantization granularity name (`"per_tensor"`, `"per_channel"`, `"per_group"`) to its runtime FFI code.
 fn _gran_code(granularity: str) -> int:
     if granularity == "per_tensor":
         return 0
@@ -72,6 +74,7 @@ fn save_quantized_safetensors(weights_dict: dict<str, QuantizedTensor>, path: st
 fn load_quantized_safetensors(path: str, device: int) -> dict<str, QuantizedTensor>:
     return nsl_load_quantized_safetensors(path, device)
 
+## Internal helper: map a QAT fake-quantization mode name (`"int8"`, `"int4"`, `"ternary158"`, `"fp8_e4m3"`, `"fp4_e2m1"`) to its runtime FFI code.
 fn _fake_quant_mode(dtype: str) -> int:
     if dtype == "int8":
         return 0

@@ -535,28 +535,37 @@ fn gemm_dtype_refusals_are_compile_errors() {
         "NSL_MXFP8_GEMMS=1 is set, but this train block says gemm_dtype=\"bf16\"",
         "the variable against gemm_dtype=\"bf16\"",
     );
-    expect(
-        build(
-            "split",
-            &source(r#", param_dtype="bf16-split", gemm_dtype="mxfp8""#),
-            &[],
+    // param_dtype="bf16-split" composes with MXFP8 (key and env), and
+    // gemm_dtype="fp8" / "nvfp4" are valid low-precision formats under
+    // precision="bf16".
+    for (tag, header, env_vars, fp) in [
+        (
+            "split_mxfp8",
+            r#", param_dtype="bf16-split", gemm_dtype="mxfp8""#,
+            &[][..],
+            ",gemm=mxfp8",
         ),
-        "does not compose with param_dtype=\"bf16-split\", and would save nothing",
-        "the key with bf16-split",
-    );
-    expect(
-        build(
-            "split_env",
-            &source(r#", param_dtype="bf16-split""#),
-            &[("NSL_MXFP8_GEMMS", "1")],
+        (
+            "split_env_mxfp8",
+            r#", param_dtype="bf16-split""#,
+            &[("NSL_MXFP8_GEMMS", "1")][..],
+            ",gemm=mxfp8",
         ),
-        "NSL_MXFP8_GEMMS=1 does not compose with param_dtype=\"bf16-split\"",
-        "the variable with bf16-split",
-    );
+        ("plan_fp8", r#", gemm_dtype="fp8""#, &[][..], ",gemm=fp8"),
+        ("plan_nvfp4", r#", gemm_dtype="nvfp4""#, &[][..], ",gemm=nvfp4"),
+    ] {
+        let built = build(tag, &source(header), env_vars);
+        assert!(built.ok, "{tag} failed:\n{}", built.out);
+        assert_eq!(planned(&built.out), Some(28), "{tag}: {}", built.out);
+        assert!(
+            has(&built.obj, fp),
+            "{tag}: fingerprint missing `{fp}`"
+        );
+    }
     expect(
-        build("bad_value", &source(r#", gemm_dtype="fp8""#), &[]),
-        "train 'gemm_dtype' must be \"bf16\" or \"mxfp8\"",
-        "gemm_dtype=\"fp8\"",
+        build("bad_value", &source(r#", gemm_dtype="int2""#), &[]),
+        "train 'gemm_dtype' must be \"bf16\", \"fp8\", \"mxfp8\", or \"nvfp4\"",
+        "gemm_dtype=\"int2\"",
     );
     // Two train blocks that disagree: the format is recorded per program.
     let one = source(KEY);

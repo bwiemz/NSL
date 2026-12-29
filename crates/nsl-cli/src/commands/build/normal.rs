@@ -372,11 +372,7 @@ fn run_build_multi(
                 };
 
                 for stmt in &dep_data.ast.stmts {
-                    let mut cur = stmt;
-                    while let nsl_ast::stmt::StmtKind::Decorated { stmt: inner, .. } = &cur.kind {
-                        cur = inner;
-                    }
-                    if let nsl_ast::stmt::StmtKind::FnDef(fn_def) = &cur.kind {
+                    if let Some(fn_def) = importable_fn_def(stmt, &interner) {
                         let raw_name = interner.resolve(fn_def.name.0).unwrap_or("<unknown>").to_string();
                         let mangled_name = crate::mangling::mangle(&dep_data.module_prefix, &raw_name);
                         let sig = temp_compiler.build_fn_signature(fn_def);
@@ -574,11 +570,7 @@ fn run_build_multi(
                     };
 
                     for stmt in &dep_data.ast.stmts {
-                        let mut cur = stmt;
-                        while let nsl_ast::stmt::StmtKind::Decorated { stmt: inner, .. } = &cur.kind {
-                            cur = inner;
-                        }
-                        if let nsl_ast::stmt::StmtKind::FnDef(fn_def) = &cur.kind {
+                        if let Some(fn_def) = importable_fn_def(stmt, &interner) {
                             let raw_name = interner.resolve(fn_def.name.0).unwrap_or("<unknown>").to_string();
                             let mangled_name = crate::mangling::mangle(&dep_data.module_prefix, &raw_name);
                             let sig = temp_compiler.build_fn_signature(fn_def);
@@ -762,5 +754,36 @@ fn run_build_multi(
             nsl_log::nsl_log!(ERROR, "cli", "link error: {e}");
             process::exit(1);
         }
+    }
+}
+
+/// Unwrap top-level function decorators (such as `@no_grad`) when collecting
+/// imported dependency signatures, while skipping `@export` functions.
+///
+/// `@export` functions are compiled in their defining object with
+/// `Linkage::Local` (`__nsl_export_impl_*`) plus an unmangled C wrapper
+/// (`declaration.rs`), never a mangled export symbol; declaring a mangled
+/// import for them causes unresolved-external link errors (`LNK2001`) on
+/// Windows COFF `link.exe`.
+fn importable_fn_def<'a>(
+    mut stmt: &'a nsl_ast::stmt::Stmt,
+    interner: &nsl_lexer::Interner,
+) -> Option<&'a nsl_ast::decl::FnDef> {
+    while let nsl_ast::stmt::StmtKind::Decorated {
+        decorators,
+        stmt: inner,
+    } = &stmt.kind
+    {
+        if decorators
+            .iter()
+            .any(|d| d.name.len() == 1 && interner.resolve(d.name[0].0) == Some("export"))
+        {
+            return None;
+        }
+        stmt = inner;
+    }
+    match &stmt.kind {
+        nsl_ast::stmt::StmtKind::FnDef(fn_def) => Some(fn_def),
+        _ => None,
     }
 }

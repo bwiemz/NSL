@@ -218,15 +218,17 @@ fn param_dtype_refusals_are_compile_errors() {
         "requires precision=\"bf16\"",
         "no precision",
     );
-    // The reserved SR spelling and an unknown value.
-    expect(
-        build(r#", param_dtype="bf16-sr""#, &[], &[], "sr"),
-        "reserved and not implemented yet",
-        "bf16-sr",
+    // `bf16-sr` is implemented (stochastic-rounding bf16 weights, no f32 master);
+    // an unknown value is still refused with the three accepted spellings.
+    let sr_ok = build(r#", param_dtype="bf16-sr""#, &[], &[], "sr");
+    assert!(
+        sr_ok.ok && sr_ok.out.contains("parameters stored bf16-sr"),
+        "bf16-sr build failed:\n{}",
+        sr_ok.out
     );
     expect(
         build(r#", param_dtype="bf16""#, &[], &[], "bad"),
-        "must be \"f32\" or \"bf16-split\"",
+        "must be \"f32\", \"bf16-split\", or \"bf16-sr\"",
         "bf16",
     );
     // The test-only master modes without their switch, and with it.
