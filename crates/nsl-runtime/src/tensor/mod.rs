@@ -14,6 +14,7 @@ pub mod array_ops;
 pub mod int8_blockwise;
 pub(crate) mod extreme;
 pub(crate) mod halfprec;
+pub(crate) mod host_bytes;
 pub(crate) mod strided_copy;
 #[cfg(test)]
 mod alias_tests;

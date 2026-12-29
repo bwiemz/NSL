@@ -331,7 +331,9 @@ pub fn nslm_bytes(entries: &[&WeightEntry]) -> std::io::Result<Vec<u8>> {
         ));
         offset += e.data.len() as u64;
     }
-    let header = format!(r#"{{"params":[{}]}}"#, params.join(","));
+    // The record `model_load` needs to know these bytes are in row-major order:
+    // without it a file is read as an earlier build's.
+    let header = format!(r#"{{"params":[{}],"layout":"row-major"}}"#, params.join(","));
     let mut bytes = Vec::with_capacity(16 + header.len() + 64 + offset as usize);
     bytes.extend_from_slice(NSLM_MAGIC);
     bytes.extend_from_slice(&NSLM_VERSION.to_le_bytes());
@@ -529,7 +531,7 @@ mod tests {
 
         let header = concat!(
             r#"{"params":[{"name":"blocks[0].w","shape":[2, 1],"dtype":"f32","offset":0,"nbytes":8},"#,
-            r#"{"name":"embed","shape":[1],"dtype":"f32","offset":8,"nbytes":4}]}"#
+            r#"{"name":"embed","shape":[1],"dtype":"f32","offset":8,"nbytes":4}],"layout":"row-major"}"#
         );
         let mut want = Vec::new();
         want.extend_from_slice(b"NSLM");

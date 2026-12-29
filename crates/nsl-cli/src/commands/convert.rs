@@ -224,7 +224,12 @@ fn convert_safetensors_to_nslm(input_path: &std::path::Path, output_path: &std::
             )
         })
         .collect();
-    let header = format!(r#"{{"params":[{}]}}"#, params_json.join(","));
+    // The record `model_load` needs to know these bytes are in row-major order:
+    // without it a file is read as an earlier build's.
+    let header = format!(
+        r#"{{"params":[{}],"layout":"row-major"}}"#,
+        params_json.join(",")
+    );
     let header_bytes = header.as_bytes();
 
     // Write NSLM file
