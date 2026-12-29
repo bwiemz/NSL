@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use crate::dict::{nsl_dict_keys, nsl_dict_new, nsl_dict_set_str};
 use crate::list::NslList;
 use crate::memory::checked_alloc;
-use crate::tensor::NslTensor;
+use crate::tensor::{NslTensor, DTYPE_BF16, DTYPE_F32, DTYPE_F64, DTYPE_FP16};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helper: allocate a NUL-terminated C string
@@ -20,12 +20,27 @@ pub(crate) fn alloc_c_string(s: &str) -> *mut u8 {
     ptr
 }
 
+/// An integer of a weights file as f32, refused when f32 cannot hold it: every
+/// integer up to 2^24 in magnitude fits, a larger one only if it has few enough
+/// significant bits. Rounding one gave a different id, count or offset.
+pub fn int_to_f32(v: i64) -> Result<f32, String> {
+    let f = v as f32;
+    // i128: `i64::MAX as f32` is 2^63, which saturates back to `i64::MAX`.
+    if f as i128 == i128::from(v) {
+        Ok(f)
+    } else {
+        Err(format!(
+            "the integer {v} cannot be held exactly by an f32 tensor (integers up to 2^24 can)"
+        ))
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Helper: convert safetensors dtype bytes → Vec<f32>
 // ─────────────────────────────────────────────────────────────────────────────
 /// Refuse-loudly: an unsupported dtype returns `Err` naming the dtype and the
 /// supported list instead of silently producing zeros (which corrupted loads).
-pub(crate) fn convert_to_f32(dtype: safetensors::Dtype, data: &[u8]) -> Result<Vec<f32>, String> {
+pub fn convert_to_f32(dtype: safetensors::Dtype, data: &[u8]) -> Result<Vec<f32>, String> {
     match dtype {
         safetensors::Dtype::F32 => {
             // Interpret bytes directly as f32
@@ -67,26 +82,18 @@ pub(crate) fn convert_to_f32(dtype: safetensors::Dtype, data: &[u8]) -> Result<V
             }
             Ok(out)
         }
-        safetensors::Dtype::I32 => {
-            let count = data.len() / 4;
-            let mut out = Vec::with_capacity(count);
-            for i in 0..count {
-                let bytes: [u8; 4] = data[i * 4..(i + 1) * 4].try_into().unwrap();
-                let v = i32::from_le_bytes(bytes);
-                out.push(v as f32);
-            }
-            Ok(out)
-        }
-        safetensors::Dtype::I64 => {
-            let count = data.len() / 8;
-            let mut out = Vec::with_capacity(count);
-            for i in 0..count {
-                let bytes: [u8; 8] = data[i * 8..(i + 1) * 8].try_into().unwrap();
-                let v = i64::from_le_bytes(bytes);
-                out.push(v as f32);
-            }
-            Ok(out)
-        }
+        safetensors::Dtype::I32 => data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&bytes| int_to_f32(i32::from_le_bytes(bytes).into()))
+            .collect(),
+        safetensors::Dtype::I64 => data
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&bytes| int_to_f32(i64::from_le_bytes(bytes)))
+            .collect(),
         other => Err(format!(
             "unsupported dtype {:?}; supported dtypes: F32, F64, F16, BF16, I32, I64",
             other
@@ -188,7 +195,12 @@ pub extern "C" fn nsl_safetensors_load(path_ptr: i64, path_len: i64, device: i64
 
     let dict = nsl_dict_new();
 
-    for (name, view) in tensors.tensors() {
+    // `tensors()` walks a hash map, whose order differs on every run, and a
+    // program sees it: the dict iterates in the order of its insertions.
+    let mut named = tensors.tensors();
+    named.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, view) in named {
         let shape_usize: Vec<usize> = view.shape().to_vec();
         let ndim = shape_usize.len() as i64;
         let len: i64 = if shape_usize.is_empty() {
@@ -226,12 +238,46 @@ pub extern "C" fn nsl_safetensors_load(path_ptr: i64, path_len: i64, device: i64
     dict
 }
 
+/// The elements of the row-major host tensor `t` as a file stores them.
+fn file_bytes(t: &NslTensor) -> (safetensors::Dtype, Vec<u8>) {
+    let len = t.len as usize;
+    match t.dtype {
+        DTYPE_F32 => {
+            // SAFETY: a row-major f32 tensor holds `len` of them.
+            let slice = unsafe { std::slice::from_raw_parts(t.data_f32(), len) };
+            let bytes = slice.iter().flat_map(|v| v.to_le_bytes()).collect();
+            (safetensors::Dtype::F32, bytes)
+        }
+        DTYPE_F64 => {
+            // SAFETY: as above.
+            let slice = unsafe { std::slice::from_raw_parts(t.data_f64(), len) };
+            let bytes = slice.iter().flat_map(|v| (*v as f32).to_le_bytes()).collect();
+            (safetensors::Dtype::F32, bytes)
+        }
+        half @ (DTYPE_FP16 | DTYPE_BF16) => {
+            // SAFETY: as above, two bytes an element.
+            let slice = unsafe { std::slice::from_raw_parts(t.data as *const u16, len) };
+            let bytes = slice.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let dtype = if half == DTYPE_FP16 {
+                safetensors::Dtype::F16
+            } else {
+                safetensors::Dtype::BF16
+            };
+            (dtype, bytes)
+        }
+        other => {
+            crate::nsl_log!(ERROR, "nsl", "[nsl] safetensors_save: unknown dtype {other}");
+            std::process::abort();
+        }
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // FFI: nsl_safetensors_save
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Save an NslDict of name → NslTensor to a .safetensors file.
-/// All tensors are written as F32 regardless of original dtype.
+/// f16 and bf16 tensors are written as they are, f32 and f64 ones as F32.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_safetensors_save(dict_ptr: i64, path_ptr: i64, path_len: i64) {
     use std::collections::HashMap;
@@ -250,7 +296,7 @@ pub extern "C" fn nsl_safetensors_save(dict_ptr: i64, path_ptr: i64, path_len: i
 
     // Build the Vec<(name, TensorView)> that safetensors::serialize_to_file expects.
     // We collect data into owned Vecs first, then pass views.
-    let mut owned: Vec<(String, Vec<u8>, Vec<usize>)> = Vec::new();
+    let mut owned: Vec<(String, safetensors::Dtype, Vec<u8>, Vec<usize>)> = Vec::new();
 
     for i in 0..keys_list.len as usize {
         let key_i64 = unsafe { *keys_list.data.add(i) };
@@ -266,35 +312,17 @@ pub extern "C" fn nsl_safetensors_save(dict_ptr: i64, path_ptr: i64, path_len: i
         let tensor_ptr = crate::dict::nsl_dict_get_str(dict_ptr, key_i64);
         let tensor = NslTensor::from_ptr(tensor_ptr);
 
-        let len = tensor.len as usize;
         let shape: Vec<usize> = (0..tensor.ndim as usize)
             .map(|d| unsafe { *tensor.shape.add(d) as usize })
             .collect();
 
-        // Convert to f32 bytes
-        let f32_bytes: Vec<u8> = match tensor.dtype {
-            1 => {
-                // Already f32
-                let slice =
-                    unsafe { std::slice::from_raw_parts(tensor.data_f32(), len) };
-                slice.iter().flat_map(|v| v.to_le_bytes()).collect()
-            }
-            0 => {
-                // f64 → f32
-                let slice =
-                    unsafe { std::slice::from_raw_parts(tensor.data_f64(), len) };
-                slice
-                    .iter()
-                    .flat_map(|v| (*v as f32).to_le_bytes())
-                    .collect()
-            }
-            other => {
-                crate::nsl_log!(ERROR, "nsl", "[nsl] safetensors_save: unknown dtype {other}");
-                std::process::abort();
-            }
-        };
+        // The file holds row-major data, which a transposed, stepped or
+        // expanded view's buffer is not.
+        let (dtype, bytes) = crate::tensor::with_host_row_major([tensor_ptr], |[rows]| {
+            file_bytes(NslTensor::from_ptr_ref(rows))
+        });
 
-        owned.push((name, f32_bytes, shape));
+        owned.push((name, dtype, bytes, shape));
     }
 
     // Build the metadata HashMap<String, TensorView> for safetensors
@@ -302,9 +330,9 @@ pub extern "C" fn nsl_safetensors_save(dict_ptr: i64, path_ptr: i64, path_len: i
     // We use the low-level serialize + write approach instead.
     let data: HashMap<String, safetensors::tensor::TensorView<'_>> = owned
         .iter()
-        .map(|(name, bytes, shape)| {
+        .map(|(name, dtype, bytes, shape)| {
             let view = safetensors::tensor::TensorView::new(
-                safetensors::Dtype::F32,
+                *dtype,
                 shape.clone(),
                 bytes.as_slice(),
             )
@@ -539,5 +567,22 @@ mod tests {
 
         let i64_out = convert_to_f32(safetensors::Dtype::I64, &7i64.to_le_bytes()).unwrap();
         assert_eq!(i64_out, vec![7.0f32]);
+    }
+
+    // ── test 6 ──────────────────────────────────────────────────────────────
+    #[test]
+    fn an_integer_is_converted_only_when_f32_holds_it() {
+        for v in [0, 1 << 24, -(1 << 24), 1 << 25, (1 << 24) + 2, i64::MIN] {
+            assert_eq!(int_to_f32(v).map(|f| f as i128), Ok(i128::from(v)), "{v}");
+        }
+        for v in [(1 << 24) + 1, -(1 << 24) - 1, (1 << 53) + 1, i64::MAX] {
+            let err = int_to_f32(v).unwrap_err();
+            assert!(err.contains(&v.to_string()), "error must name the value: {err}");
+        }
+        let two: Vec<u8> = [3i64, 16_777_217].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let err = convert_to_f32(safetensors::Dtype::I64, &two).unwrap_err();
+        assert!(err.contains("16777217"), "{err}");
+        let err = convert_to_f32(safetensors::Dtype::I32, &16_777_217i32.to_le_bytes()).unwrap_err();
+        assert!(err.contains("16777217"), "{err}");
     }
 }

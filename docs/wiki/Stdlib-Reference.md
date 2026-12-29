@@ -46,6 +46,11 @@ The conversions themselves (`load_safetensors`, `save_safetensors`,
 `from_hf`, `to_onnx`) are compiler intrinsics callable without importing
 this module; what lives here is the shim-revision marker.
 
+`load_safetensors` reads every tensor as f32 and refuses an integer f32
+cannot hold exactly (integers up to 2^24 fit); its dict iterates in name
+order. `save_safetensors` writes fp16 and bf16 tensors as they are and the
+others as F32.
+
 ### `fn compat_version() -> int`
 
 The compatibility-shim revision. Bumped when the shims below change

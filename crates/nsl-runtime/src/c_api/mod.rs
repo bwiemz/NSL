@@ -1635,21 +1635,22 @@ fn convert_weight_to_f32(
             .map(|&bytes| half::bf16::from_bits(u16::from_le_bytes(bytes)).to_f32())
             .collect()),
         // Integer weights convert to f32 (same semantics as the NSL builtin
-        // safetensors loader — keeps the two loaders' supported sets in sync).
-        safetensors::Dtype::I32 => Ok(data
+        // safetensors loader — keeps the two loaders' supported sets in sync):
+        // one f32 cannot hold is refused, not rounded.
+        safetensors::Dtype::I32 => data
             .as_chunks::<4>()
             .0
             .iter()
             .take(len)
-            .map(|&bytes| i32::from_le_bytes(bytes) as f32)
-            .collect()),
-        safetensors::Dtype::I64 => Ok(data
+            .map(|&bytes| crate::safetensors_io::int_to_f32(i32::from_le_bytes(bytes).into()))
+            .collect(),
+        safetensors::Dtype::I64 => data
             .as_chunks::<8>()
             .0
             .iter()
             .take(len)
-            .map(|&bytes| i64::from_le_bytes(bytes) as f32)
-            .collect()),
+            .map(|&bytes| crate::safetensors_io::int_to_f32(i64::from_le_bytes(bytes)))
+            .collect(),
         other => Err(format!(
             "unsupported dtype {other:?}; supported dtypes: F32, F64, F16, BF16, I32, I64"
         )),

@@ -2271,6 +2271,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- views-and-safetensors-data -->
+- **Transposed and expanded tensors are saved, checked and decoded as what they are.** `save_safetensors`, `assert_close` and `tokenizer_decode` read a tensor's storage in order, so on a transposed or stepped view they saved the wrong values, passed an assert on unequal tensors and decoded the wrong text, and on an expanded one they read past the allocation. All three now read the elements in row-major order. `save_safetensors` also writes fp16 and bf16 tensors (as F16 and BF16) instead of aborting on them, and `tokenizer_decode` takes ids of any dtype.
+- The dict `load_safetensors` returns iterates in name order; the order differed from run to run.
+- `load_safetensors` (the C API loader and `nsl convert` too) refuses an int64 or int32 value that f32 cannot hold exactly, naming the tensor, instead of rounding it. Integers up to 2^24 are unaffected.
+
 <!-- A model passed to an untyped parameter (2026-12-28). -->
 - **`nsl.inference.generate` builds and runs, as does a top-level `fn` of your own that uses an untyped parameter as a model.** It failed with "cannot dispatch '.forward()' on a generic (untyped) value here". A call that passes a model to such a parameter now gets a copy of the function compiled for that model's class (`fn generate(lm, ...)`, one per class). Greedy `generate` gives the tokens of the hand-written `argmax` loop.
   - The copy is made where the function calls the parameter, or a method that the model declares, on it (itself, or through a function it passes it to). A parameter that only calls other methods, such as `v.sum()`, is compiled as before.
