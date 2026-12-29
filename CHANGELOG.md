@@ -2271,9 +2271,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
-<!-- A dict read kept by a function value (2026-12-29). -->
-- **A function value that keeps a value read out of a dict no longer reads freed memory.** `d[k]` copies a tensor, and a lambda, nested function or function field that put the copy in a list, dict or struct took no reference to it, so a later read stopped with `invalid tensor handle`.
-
 <!-- Escape analysis walks every part of a body (2026-12-28). -->
 - **A tensor is no longer freed while the function it was passed to still holds it.** Some parts of a function body were not examined when deciding whether it keeps an argument, so passing it a new tensor, as in `f(kept, mk(1.0))`, freed that tensor at the end of the statement and a later read found freed memory.
   - The parts were a call inside a comprehension condition, inside the index of an assignment target or inside a computed callee (`g(x)(y)`), a parameter assigned another parameter, a closure that names the argument in a comprehension condition or an index, and a value that reaches a store through more than nine reassignments.

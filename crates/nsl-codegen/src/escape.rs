@@ -97,6 +97,7 @@
 //!
 //! Set `NSL_NO_ESCAPE_ANALYSIS=1` to force the old blanket-refusal behaviour.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use nsl_ast::decl::FnDef;
@@ -104,7 +105,6 @@ use nsl_ast::expr::{Expr, ExprKind, SubscriptKind};
 use nsl_ast::pattern::Pattern;
 use nsl_ast::stmt::{Block, Stmt, StmtKind};
 use nsl_ast::visitor::{walk_block, walk_expr, walk_stmt, Visitor};
-use nsl_ast::types::{TypeExpr, TypeExprKind};
 use nsl_ast::Symbol;
 
 /// Tensor methods whose result may alias the receiver's storage. A value
@@ -201,6 +201,7 @@ pub struct EscapeInfo {
 /// flag for `t` — a silent off-by-one that could free an escaping argument.
 fn has_self_param<R: Fn(Symbol) -> String>(key: &str, def: &FnDef, resolve: &R) -> bool {
     key.contains("::")
+        && !key.contains('%')
         && def
             .params
             .first()
@@ -269,6 +270,8 @@ impl Modules {
         from: &str,
         name: &str,
     ) -> (Option<String>, bool) {
+        // A function of a body is written where that body is.
+        let from = from.split('%').next().unwrap_or(from);
         match self.module_of.get(from) {
             // Written in the module being compiled: its own functions are
             // declared last and win, then the imported ones by bare name.
@@ -414,6 +417,18 @@ impl EscapeAnalysis {
             return Self::disabled();
         }
 
+        let mut nested = HashMap::new();
+        for (key, def) in defs {
+            builtin_named_fns(key, &def.body, resolve, &mut nested);
+        }
+        let with_nested = if nested.is_empty() {
+            Cow::Borrowed(defs)
+        } else {
+            nested.extend(defs.iter().map(|(k, f)| (k.clone(), f.clone())));
+            Cow::Owned(nested)
+        };
+        let defs: &HashMap<String, FnDef> = &with_nested;
+
         // Optimistic start: assume nothing escapes, then only ever add.
         let mut infos: HashMap<String, EscapeInfo> = defs
             .iter()
@@ -445,7 +460,6 @@ impl EscapeAnalysis {
                     key: key.as_str(),
                     bound: bound_names(&def.body),
                     nested_fns: nested_fn_names(&def.body),
-                    untyped_nested: untyped_nested_fns(&def.body, resolve),
                     params: def
                         .params
                         .iter()
@@ -590,40 +604,43 @@ fn nested_fn_names(body: &Block) -> HashSet<Symbol> {
     nested.0
 }
 
-/// The names of the functions defined inside `body` with a parameter whose
-/// type is not written out. What such a function stores may get no reference
-/// where it is stored, as a store of a parameter typed `Tensor` does.
-fn untyped_nested_fns(body: &Block, resolve: &dyn Fn(Symbol) -> String) -> HashSet<Symbol> {
-    struct Untyped<'a> {
-        resolve: &'a dyn Fn(Symbol) -> String,
-        found: HashSet<Symbol>,
-    }
-    impl Visitor for Untyped<'_> {
+/// The functions defined in `body` itself, not in a function of it.
+fn direct_fns(body: &Block) -> Vec<FnDef> {
+    struct Direct(Vec<FnDef>);
+    impl Visitor for Direct {
         fn visit_stmt(&mut self, stmt: &Stmt) {
-            if let StmtKind::FnDef(def) = &stmt.kind {
-                // Not `_`, `Optional<..>` or a name that may stand for either.
-                let written = |ty: &TypeExpr| match &ty.kind {
-                    TypeExprKind::Tensor { .. }
-                    | TypeExprKind::Function { .. }
-                    | TypeExprKind::Tuple(_) => true,
-                    TypeExprKind::Named(name) => {
-                        matches!((self.resolve)(*name).as_str(), "Tensor" | "int" | "float" | "bool" | "str")
-                    }
-                    TypeExprKind::Generic { name, .. } => {
-                        matches!((self.resolve)(*name).as_str(), "list" | "dict")
-                    }
-                    _ => false,
-                };
-                if !def.params.iter().all(|p| p.type_ann.as_ref().is_some_and(written)) {
-                    self.found.insert(def.name);
-                }
+            match &stmt.kind {
+                StmtKind::FnDef(def) => self.0.push(def.clone()),
+                _ => walk_stmt(self, stmt),
             }
-            walk_stmt(self, stmt);
         }
     }
-    let mut untyped = Untyped { resolve, found: HashSet::new() };
-    walk_block(&mut untyped, body);
-    untyped.found
+    let mut direct = Direct(Vec::new());
+    walk_block(&mut direct, body);
+    direct.0
+}
+
+/// Add to `out` the functions of `body` that are named like a builtin, keyed
+/// `{key}%{name}`, and theirs. A call of one is judged by its body: judged as
+/// the builtin it would release what the function keeps, and judged as any
+/// other value it would keep what the function only reads. Two of one name
+/// are left out, so a call of either stays a call of a value.
+fn builtin_named_fns(
+    key: &str,
+    body: &Block,
+    resolve: &dyn Fn(Symbol) -> String,
+    out: &mut HashMap<String, FnDef>,
+) {
+    let fns = direct_fns(body);
+    for def in &fns {
+        let name = resolve(def.name);
+        let builtin = builtin_effect(&name).is_some() || matches!(name.as_str(), "map" | "filter");
+        if builtin && fns.iter().filter(|f| f.name == def.name).count() == 1 {
+            let inner = format!("{key}%{name}");
+            builtin_named_fns(&inner, &def.body, resolve, out);
+            out.insert(inner, def.clone());
+        }
+    }
 }
 
 /// Which parameters a value may alias. Empty = aliases nothing (a fresh value).
@@ -643,8 +660,6 @@ struct Walker<'a, R: Fn(Symbol) -> String> {
     bound: HashSet<Symbol>,
     /// Functions defined inside the walked body, which are called as values.
     nested_fns: HashSet<Symbol>,
-    /// Those of `nested_fns` with a parameter of no written type.
-    untyped_nested: HashSet<Symbol>,
     /// Parameter symbol -> declared index.
     params: HashMap<Symbol, usize>,
     /// Local symbol -> the parameters it may alias.
@@ -1063,14 +1078,15 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
         }
     }
 
-    /// Whether a call of `sym`, which is spelled like a builtin, must not be
-    /// judged as that builtin. A function defined in the body whose
-    /// parameters are all typed still is: its stores take their own
-    /// references, and judging it as a value would leak what a caller passed.
-    fn takes_builtin_name(&self, sym: Symbol) -> bool {
-        self.params.contains_key(&sym)
-            || self.bound.contains(&sym)
-            || self.untyped_nested.contains(&sym)
+    /// The key of the function named like a builtin that a call of `name`
+    /// runs: one of the walked body, or that body itself, calling itself.
+    fn builtin_named(&self, name: &str) -> Option<String> {
+        let inner = format!("{}%{name}", self.key);
+        if self.defs.contains_key(&inner) {
+            return Some(inner);
+        }
+        let (_, own) = self.key.rsplit_once('%')?;
+        (own == name).then(|| self.key.to_string())
     }
 
     /// Whether a call of the name `sym` calls a value: a parameter or a
@@ -1149,6 +1165,7 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
         // The types of an imported body are not known, but `self` is.
         if receiver == Receiver::Unknown
             && matches!(object.kind, ExprKind::SelfRef)
+            && !self.key.contains('%')
             && let Some((model, _)) = self.key.split_once("::")
         {
             receiver = Receiver::Model(model.to_string());
@@ -1213,6 +1230,17 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
                 }
             };
 
+        // A function of this body named like a builtin is the one called.
+        let nested = match &callee.kind {
+            ExprKind::Ident(sym)
+                if !self.params.contains_key(sym) && !self.bound.contains(sym) =>
+            {
+                called.as_deref().and_then(|name| self.builtin_named(name))
+            }
+            _ => None,
+        };
+        let key = nested.clone().or(key);
+
         // The receiver is read; if the method is alias-preserving its taint
         // flows to the result.
         let recv_taint = receiver.map(|r| self.taint_of(r)).unwrap_or_default();
@@ -1227,7 +1255,8 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
         // Elements of the list can end up in the result.
         if let ExprKind::Ident(sym) = &callee.kind
             && maybe_builtin
-            && !self.takes_builtin_name(*sym)
+            && nested.is_none()
+            && !self.is_value_name(*sym)
             && matches!(called.as_deref(), Some("map" | "filter"))
             && let [function, list] = args
         {
@@ -1241,14 +1270,14 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
         // through the call. Without this, `fn l(p): return mean(p)` made `p`
         // escape, and every caller stranded the tensor it passed — one per
         // training step for a loss written that way. The name must not be a
-        // function anywhere in reach (that one is the callee) or a parameter
-        // or local of the walked body (a lambda bound to `exp` is a call to
-        // the lambda, not the builtin), nor a function defined there that
-        // may store what it is given with no reference.
+        // function anywhere in reach (that one is the callee) or a value of
+        // the walked body (a lambda bound to `exp`, or a function defined
+        // there, is called instead of the builtin).
         if let ExprKind::Ident(sym) = &callee.kind
             && maybe_builtin
+            && nested.is_none()
             && !is_retaining
-            && !self.takes_builtin_name(*sym)
+            && !self.is_value_name(*sym)
             && let Some(effect) = called.as_deref().and_then(builtin_effect)
         {
             // These copy from a list written as their argument, which is
@@ -1289,7 +1318,7 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
         // A function value: a parameter or local, a function defined in this
         // body, or whatever an expression such as `fs[0]` evaluates to.
         let through_value = match &callee.kind {
-            ExprKind::Ident(sym) => self.is_value_name(*sym),
+            ExprKind::Ident(sym) => nested.is_none() && self.is_value_name(*sym),
             ExprKind::MemberAccess { .. } => field_call,
             _ => true,
         };

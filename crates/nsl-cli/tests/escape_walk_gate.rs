@@ -27,7 +27,16 @@ fn total(t: Tensor) -> float:
 /// Run `body` after the helpers and compare what it prints.
 #[track_caller]
 fn prints(body: &str, expected: &str) {
+    prints_with(&[], body, expected);
+}
+
+/// [`prints`], with other modules next to the program.
+#[track_caller]
+fn prints_with(modules: &[(&str, &str)], body: &str, expected: &str) {
     let dir = tempfile::tempdir().unwrap();
+    for (name, text) in modules {
+        std::fs::write(dir.path().join(name), text).unwrap();
+    }
     let source = format!("{HELPERS}{body}");
     let program = dir.path().join("program.nsl");
     std::fs::write(&program, &source).unwrap();
@@ -50,6 +59,38 @@ fn prints(body: &str, expected: &str) {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(stdout.trim_end(), expected, "program:\n{source}");
+}
+
+/// Build `source` and run it where 200 MB is all the memory there is.
+#[cfg(target_os = "linux")]
+#[track_caller]
+fn prints_in_little_memory(source: &str, expected: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("main.nsl"), source).unwrap();
+    let built = Command::new(env!("CARGO_BIN_EXE_nsl"))
+        .args(["build", "main.nsl", "-o", "prog"])
+        .current_dir(dir.path())
+        .env(
+            "NSL_STDLIB_PATH",
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib"),
+        )
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let out = Command::new("sh")
+        .args(["-c", "ulimit -v 200000; exec ./prog"])
+        .current_dir(dir.path())
+        .env("MALLOC_ARENA_MAX", "1")
+        .env("NSL_CPU_THREADS", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && out.stdout.trim_ascii_end() == expected.as_bytes(),
+        "{:?}\n{}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// A closure takes no reference to an untyped value it captures, however it
@@ -264,30 +305,169 @@ fn run():
 
 run()
 "#;
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("main.nsl"), source).unwrap();
-    let built = Command::new(env!("CARGO_BIN_EXE_nsl"))
-        .args(["build", "main.nsl", "-o", "prog"])
-        .current_dir(dir.path())
-        .env(
-            "NSL_STDLIB_PATH",
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib"),
-        )
-        .output()
-        .unwrap();
-    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
-    let out = Command::new("sh")
-        .args(["-c", "ulimit -v 200000; exec ./prog"])
-        .current_dir(dir.path())
-        .env("MALLOC_ARENA_MAX", "1")
-        .env("NSL_CPU_THREADS", "1")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success() && out.stdout.trim_ascii_end() == b"600",
-        "{:?}\n{}\n{}",
-        out.status,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+    prints_in_little_memory(source, "600");
+}
+
+/// A function defined in another and named like a builtin is the one called,
+/// and is judged by what its body does with what it is given.
+#[test]
+fn a_nested_function_named_like_a_builtin_keeps_its_argument() {
+    prints(
+        r#"fn keep(into: list<Tensor>, p: Tensor):
+    fn mean(h: list<Tensor>, x: Tensor):
+        h.append(x)
+    mean(into, p)
+
+fn keep_alias(into: list<Tensor>, p: Tensor):
+    fn mean(h: list<Tensor>, x):
+        let q = x
+        h.append(q)
+    mean(into, p)
+
+fn keep_looped(into: list<Tensor>, p: Tensor):
+    fn mean(h: list<Tensor>, x):
+        for q in [x]:
+            h.append(q)
+    mean(into, p)
+
+fn store(into: list<Tensor>, x):
+    into.append(x)
+
+fn keep_handed_on(into: list<Tensor>, p: Tensor):
+    fn mean(h: list<Tensor>, x: Tensor):
+        store(h, x)
+    mean(into, p)
+
+fn keep_after_recursing(into: list<Tensor>, p: Tensor):
+    fn mean(h: list<Tensor>, x, n: int):
+        if n > 0:
+            mean(h, x, n - 1)
+        else:
+            store(h, x)
+    mean(into, p, 2)
+
+fn keep_in_a_closure(into: list<() -> float>, p: Tensor):
+    fn mean(x) -> () -> float:
+        return || total(x)
+    into.append(mean(p))
+
+fn run():
+    let held: list<Tensor> = []
+    let calls: list<() -> float> = []
+    let xs = [mk(3.0), mk(3.0), mk(3.0), mk(3.0), mk(3.0), mk(3.0)]
+    let also = xs
+    keep(held, xs[0])
+    keep_alias(held, xs[1])
+    keep_looped(held, xs[2])
+    keep_in_a_closure(calls, xs[3])
+    keep_handed_on(held, xs[4])
+    keep_after_recursing(held, xs[5])
+    for i in range(6):
+        xs[i] = mk(0.5)
+    let w = churn()
+    for t in held:
+        print(total(t))
+    print(calls[0]())
+
+run()
+"#,
+        "192\n192\n192\n192\n192\n192",
+    );
+}
+
+/// `l.step(x)` calls the module function, not the method `step` some model has.
+#[test]
+fn a_module_function_is_not_judged_as_a_method_of_its_name() {
+    prints_with(
+        &[
+            (
+                "lib.nsl",
+                "fn step(into: list<Tensor>, p):\n    into.append(p)\n",
+            ),
+            (
+                "outer.nsl",
+                "import lib as l\n\nfn relay(held: list<Tensor>, p: Tensor):\n    l.step(held, p)\n",
+            ),
+        ],
+        r#"from outer import relay
+
+model Reader:
+    fn step(self, held: list<Tensor>, x: Tensor) -> Tensor:
+        return x * 2.0
+
+fn go(held: list<Tensor>, p: Tensor):
+    relay(held, p)
+
+fn run():
+    let held: list<Tensor> = []
+    let xs = [mk(3.0)]
+    let also = xs
+    go(held, xs[0])
+    xs[0] = mk(0.5)
+    let w = churn()
+    print(total(held[0]))
+
+run()
+"#,
+        "192",
+    );
+}
+
+/// An imported model with a decorator has a method that stores; a call of that
+/// name on an untyped value is not another model's method, which only reads.
+#[test]
+fn a_decorated_imported_model_keeps_what_its_method_stores() {
+    prints_with(
+        &[(
+            "lib.nsl",
+            "@deterministic\nmodel Keeper:\n    fn step(self, held: list<Tensor>, x):\n        \
+             held.append(x)\n\nfn relay(held: list<Tensor>, p: Tensor):\n    \
+             let k = Keeper()\n    k.step(held, p)\n",
+        )],
+        r#"from lib import relay
+
+model Reader:
+    fn step(self, held: list<Tensor>, x: Tensor) -> Tensor:
+        return x * 2.0
+
+fn go(held: list<Tensor>, p: Tensor):
+    relay(held, p)
+
+fn run():
+    let held: list<Tensor> = []
+    let xs = [mk(3.0)]
+    let also = xs
+    go(held, xs[0])
+    xs[0] = mk(0.5)
+    let w = churn()
+    print(total(held[0]))
+
+run()
+"#,
+        "192",
+    );
+}
+
+/// One that only reads what it is given keeps nothing, so a temporary passed
+/// through to it is freed as one passed to the builtin was.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_nested_function_named_like_a_builtin_that_only_reads_keeps_nothing() {
+    // 8 MB a call: 200 of them do not fit in the limit unless each is freed.
+    prints_in_little_memory(
+        r#"fn f(x: Tensor) -> float:
+    fn mean(y: Tensor) -> float:
+        return y.sum().item()
+    return mean(x)
+
+fn run():
+    let total = 0.0
+    for i in range(200):
+        total += f(ones([1000000]))
+    print(total)
+
+run()
+"#,
+        "200000000",
     );
 }
