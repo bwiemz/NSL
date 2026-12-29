@@ -319,7 +319,7 @@ impl Compiler<'_> {
                 // before slab destroy (slab-managed tensors must be freed
                 // while the slab is alive).
                 self.emit_return_local_sweep(&mut builder, &mut state);
-                self.free_owned(&mut builder, &state)?;
+                self.free_owned(&mut builder, &state, None)?;
                 // M36: Destroy GPU memory slab before exit
                 if slab_ptr_var.is_some() {
                     let _ = self.compile_call_by_name(&mut builder, "nsl_gpu_slab_destroy", &[]);
