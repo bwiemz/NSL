@@ -457,7 +457,7 @@ impl Compiler<'_> {
         }
         // Higher-order functions: map(fn, list), filter(fn, list)
         if matches!(func_name.as_str(), "map" | "filter") {
-            return self.compile_higher_order_call(builder, state, &func_name, args);
+            return self.compile_higher_order_call(builder, state, callee.id, &func_name, args);
         }
         // Paged KV cache builtins (M25) -- dispatch nsl_kv_cache_* and nsl_profiler_*
         if matches!(
@@ -3574,7 +3574,15 @@ impl Compiler<'_> {
         arg: &Expr,
         val: Value,
     ) -> Result<(), CodegenError> {
-        if self.stored_refs.keeps(callee, index) {
+        // A function declared inside another calls itself by name, with no
+        // entry of its own for `keeps` to read.
+        let nested = self
+            .registry
+            .functions
+            .get(callee)
+            .and_then(|(code, _)| self.registry.nested_masks.get(code))
+            .is_some_and(|mask| mask & crate::stored_refs::mask_bit(index) != 0);
+        if nested || self.stored_refs.keeps(callee, index) {
             let outlives = self.stored_refs.outlives(arg.id);
             self.store_in_new_container(builder, state, arg, val, outlives);
         } else if self.escape.param_reaches_value(callee, index) {
@@ -3957,14 +3965,8 @@ impl Compiler<'_> {
     ) -> Result<Value, CodegenError> {
         let function = self.compile_callee(builder, state, callee)?;
         let mut values = Vec::with_capacity(args.len());
-        // A function whose result is claimed keeps nothing it is given, so a
-        // cast's result needs no reference for it to keep.
-        let claimed = self.releasing.calls.contains_key(&callee.id);
         for arg in args {
             let value = self.compile_expr(builder, state, &arg.value)?;
-            if !claimed {
-                self.hold_cast_for_function_value(builder, &arg.value, value)?;
-            }
             values.push((&arg.value, value));
         }
         self.finish_indirect_call(builder, state, callee, &function, &values)
@@ -3989,17 +3991,52 @@ impl Compiler<'_> {
         let values: Vec<Value> = args.iter().map(|&(_, value)| value).collect();
         let result = self.call_callee(builder, function, &values);
         self.registry.indirect_callees.insert(callee.id);
+        // A closure made to be called once, as in `make(k)(x)`.
+        let once = self.expr_is_new_closure(state, callee);
         // Before any closure or temporary is released.
         if self.releasing.calls.contains_key(&callee.id) {
+            // A function whose result is claimed keeps nothing it is given.
             self.claim_result(builder, state, callee.id, args, result)?;
         } else {
+            self.hold_kept_arguments(builder, function.value, args)?;
+            // A closure that dies with this call, or one whose result
+            // outlasts the statement, stays for what it captured.
+            if once || self.stored_refs.escaping_call(callee.id) {
+                self.keep_if_captures_held(builder, function.value)?;
+            }
             self.hold_lent_argument(builder, state, callee, args, result)?;
         }
-        // A closure made to be called once, as in `make(k)(x)`.
-        if self.expr_is_new_closure(state, callee) {
+        if once {
             self.release_closure(builder, function.value)?;
         }
         Ok(result)
+    }
+
+    /// After a call through a function value, for the arguments its result
+    /// keeps: one to a temporary, which the statement is about to release,
+    /// and to a value somebody holds where the result may outlast that. What
+    /// a direct call does with `hold_if_kept`.
+    fn hold_kept_arguments(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        function: Value,
+        args: &[(&Expr, Value)],
+    ) -> Result<(), CodegenError> {
+        for (i, &(arg, value)) in args.iter().enumerate() {
+            if self.may_be_tensor(arg)
+                && (!self.is_held_value(arg) || self.stored_refs.escaping_arg(arg.id))
+            {
+                self.hold_if_value_keeps(builder, function, i, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn may_be_tensor(&self, expr: &Expr) -> bool {
+        let ty = self.node_type(expr.id);
+        ty.is_tensor()
+            || ty.is_indeterminate()
+            || matches!(ty, Type::Optional(inner) if inner.is_tensor())
     }
 
     /// Whether calling `callee` goes through a function value in a local,
@@ -4016,6 +4053,7 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
+        callee: nsl_ast::NodeId,
         func_name: &str,
         args: &[nsl_ast::expr::Arg],
     ) -> Result<Value, CodegenError> {
@@ -4025,11 +4063,26 @@ impl Compiler<'_> {
         // A lambda written in the call is released when the loop is done.
         let temporary = self.expr_is_new_closure(state, &function.value);
         let function = self.compile_callee(builder, state, &function.value)?;
+        // The new list may hold the element it was given, where the list it
+        // came from is dropped or this one is kept. A list written in the
+        // call never frees what it holds.
+        let written = matches!(
+            list.value.kind,
+            ExprKind::ListLiteral(_) | ExprKind::ListComp { .. }
+        );
+        let may_hold = !(written || self.is_held_value(&list.value))
+            || self.stored_refs.escaping_arg(list.value.id);
+        if temporary || self.stored_refs.escaping_call(callee) {
+            self.keep_if_captures_held(builder, function.value)?;
+        }
         let it = self.begin_iteration(builder, state, &list.value)?;
         let result = self.compile_call_by_name(builder, "nsl_list_new", &[])?;
         self.for_each(builder, state, &it, |this, builder, state, element, next| {
             let returned = this.call_callee(builder, &function, &[element]);
             let kept = if func_name == "map" {
+                if may_hold {
+                    this.hold_if_value_keeps(builder, function.value, 0, element)?;
+                }
                 returned
             } else {
                 let holds = this.truth(builder, state, returned, &function.ret)?;

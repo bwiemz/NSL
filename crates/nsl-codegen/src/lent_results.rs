@@ -504,10 +504,29 @@ impl Compiler<'_> {
         if builder.func.dfg.value_type(result) != cl_types::I64 {
             return Ok(());
         }
+        // What a lambda was lent has no known type to tell a tensor by.
+        let lent = |compiler: &Self, expr: &Expr| {
+            compiler.node_type(expr.id).is_indeterminate()
+                && compiler.stored_refs.borrowed_element(expr.id)
+        };
+        let unknown: Vec<Value> = args
+            .iter()
+            .filter(|(expr, value)| {
+                builder.func.dfg.value_type(*value) == cl_types::I64 && lent(self, expr)
+            })
+            .map(|&(_, value)| value)
+            .collect();
+        for value in unknown {
+            let same = builder.ins().icmp(IntCC::Equal, result, value);
+            let zero = builder.ins().iconst(cl_types::I64, 0);
+            let held = builder.ins().select(same, result, zero);
+            self.compile_call_by_name(builder, "nsl_value_retain", &[held])?;
+        }
         let held: Vec<Value> = args
             .iter()
             .filter(|(expr, value)| {
                 builder.func.dfg.value_type(*value) == cl_types::I64
+                    && !lent(self, expr)
                     && !(goes == Goes::Returned && self.stays_behind(state, expr))
                     // A temporary is released when the statement ends.
                     && (state.cleanup.tensor_temporaries.contains(value)

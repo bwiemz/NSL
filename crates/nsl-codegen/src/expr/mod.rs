@@ -603,7 +603,6 @@ impl Compiler<'_> {
             ExprKind::Ident(_) if self.is_local_function_value(state, right) => {
                 let left_val = self.compile_expr(builder, state, left)?;
                 let function = self.compile_callee(builder, state, right)?;
-                self.hold_cast_for_function_value(builder, left, left_val)?;
                 self.finish_indirect_call(builder, state, right, &function, &[(left, left_val)])
             }
             ExprKind::Ident(_) => {
