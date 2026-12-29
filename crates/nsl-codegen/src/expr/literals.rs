@@ -306,9 +306,6 @@ impl Compiler<'_> {
         if self.retain_borrowed_value(builder, expr, val) {
             return Handed::Nothing;
         }
-        if self.move_unknown_temporary(builder, state, expr, val) {
-            return Handed::Moved;
-        }
         if !(tensor || optional) || builder.func.dfg.value_type(val) != cl_types::I64 {
             return Handed::Nothing;
         }
@@ -348,9 +345,6 @@ impl Compiler<'_> {
         if self.retain_borrowed_value(builder, expr, val) {
             return Handed::Nothing;
         }
-        if self.move_unknown_temporary(builder, state, expr, val) {
-            return Handed::Moved;
-        }
         if !self.node_type(expr.id).is_tensor() || builder.func.dfg.value_type(val) != cl_types::I64 {
             return Handed::Nothing;
         }
@@ -366,42 +360,20 @@ impl Compiler<'_> {
         Handed::Retained
     }
 
-    /// A value of unknown type that this statement is due to release, as
-    /// `t * 2.0` of an untyped `t` is, going into a container: the
-    /// statement's reference moves in. Whether it was such a value.
-    fn move_unknown_temporary(
-        &mut self,
-        builder: &FunctionBuilder,
-        state: &mut FuncState,
-        expr: &Expr,
-        val: Value,
-    ) -> bool {
-        let moved = self.is_unknown_value(builder, expr, val)
-            && state.cleanup.tensor_temporaries.contains(&val);
-        if moved {
-            self.consume_ownership(state, val);
-        }
-        moved
-    }
-
-    /// Whether the value of `expr` may be a tensor its type does not say is
-    /// one.
-    fn is_unknown_value(&self, builder: &FunctionBuilder, expr: &Expr, val: Value) -> bool {
-        let ty = self.node_type(expr.id);
-        (ty.is_indeterminate() || matches!(ty, Type::Optional(inner) if inner.is_tensor()))
-            && builder.func.dfg.value_type(val) == cl_types::I64
-    }
-
-    /// A value of unknown type that a function was lent, going where only it
-    /// can take a reference: take one if it is a tensor. Whether it was such a
-    /// value.
+    /// A value of unknown type that a lambda or a nested function was lent,
+    /// going where only it can take a reference: take one if it is a tensor.
+    /// Whether it was such a value.
     fn retain_borrowed_value(
         &mut self,
         builder: &mut FunctionBuilder,
         expr: &Expr,
         val: Value,
     ) -> bool {
-        let borrowed = self.is_unknown_value(builder, expr, val)
+        let ty = self.node_type(expr.id);
+        let unknown = ty.is_indeterminate()
+            || matches!(ty, Type::Optional(inner) if inner.is_tensor());
+        let borrowed = unknown
+            && builder.func.dfg.value_type(val) == cl_types::I64
             && self.stored_refs.borrowed_element(expr.id);
         if borrowed {
             let _ = self.compile_call_by_name(builder, "nsl_value_retain", &[val]);
@@ -423,7 +395,6 @@ impl Compiler<'_> {
     ) -> Result<(), CodegenError> {
         use crate::ownership_expr::Ownership;
         if self.retain_borrowed_value(builder, expr, val)
-            || self.move_unknown_temporary(builder, state, expr, val)
             || !self.node_type(expr.id).is_tensor()
             || builder.func.dfg.value_type(val) != cl_types::I64
         {

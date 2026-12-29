@@ -56,10 +56,6 @@ enum Held {
     /// A tuple whose type does not say what is in it: the closure takes a
     /// reference and never gives it up.
     KeptTuple,
-    /// A value of unknown type, which may be a tensor. The closure takes a
-    /// reference where it is one, and holds it in a slot of its own among
-    /// the tensors, that holds 0 where it is not.
-    Unknown,
     Nothing,
 }
 
@@ -70,7 +66,6 @@ fn held(ty: &Type) -> Held {
         ty @ Type::Tuple(_) if settled(ty) => Held::Tuple,
         Type::Tuple(_) => Held::KeptTuple,
         ty if ty.is_tensor() => Held::Tensor,
-        ty if ty.is_indeterminate() => Held::Unknown,
         _ => Held::Nothing,
     }
 }
@@ -513,16 +508,6 @@ impl Compiler<'_> {
             .map_err(|e| {
                 CodegenError::new(format!("failed to declare lambda '{lambda_name}': {e}"))
             })?;
-        let count = |of: Held| captures.iter().filter(|c| c.0 == of).count();
-        let (tensors, unknown) = (count(Held::Tensor), count(Held::Unknown));
-        // The order of the slots: the tensors, one for the reference to each
-        // value of unknown type, then the rest.
-        let slot = |i: usize| if i < tensors { i } else { i + unknown };
-        let mut slots: Vec<(Option<Symbol>, cl_types::Type)> = captures
-            .iter()
-            .map(|&(_, sym, cl_type)| (Some(sym), cl_type))
-            .collect();
-        slots.splice(tensors..tensors, std::iter::repeat_n((None, cl_types::I64), unknown));
         self.registry.pending_lambdas.push(PendingLambda {
             name: lambda_name,
             func_id,
@@ -530,7 +515,7 @@ impl Compiler<'_> {
             params: param_info,
             body: body.clone(),
             returns_value,
-            captures: slots,
+            captures: captures.iter().map(|&(_, sym, cl_type)| (sym, cl_type)).collect(),
         });
 
         let kept = self.stored_refs.value_mask(lambda_id);
@@ -539,7 +524,7 @@ impl Compiler<'_> {
             return Ok(self.static_value(builder, data));
         }
 
-        let size = CAPTURES as i64 + 8 * (captures.len() + unknown) as i64;
+        let size = CAPTURES as i64 + 8 * captures.len() as i64;
         let size = builder.ins().iconst(cl_types::I64, size);
         let closure = self.compile_call_by_name(builder, "nsl_alloc", &[size])?;
         let func_ref = self.module.declare_func_in_func(func_id, builder.func);
@@ -547,10 +532,11 @@ impl Compiler<'_> {
         builder.ins().store(MemFlagsData::trusted(), code, closure, CODE);
         let one = builder.ins().iconst(cl_types::I64, 1);
         builder.ins().store(MemFlagsData::trusted(), one, closure, REFERENCES);
-        let owned = (tensors + unknown) as i64
+        let count = |of: Held| captures.iter().filter(|c| c.0 == of).count() as i64;
+        let owned = count(Held::Tensor)
             | (i64::from(kept) << KEPT_SHIFT)
-            | ((count(Held::Function) as i64) << 32)
-            | ((count(Held::Tuple) as i64) << 48);
+            | (count(Held::Function) << 32)
+            | (count(Held::Tuple) << 48);
         let owned = builder.ins().iconst(cl_types::I64, owned);
         builder.ins().store(MemFlagsData::trusted(), owned, closure, OWNED);
 
@@ -558,19 +544,11 @@ impl Compiler<'_> {
             let (var, _) = state.variables[&sym];
             let value = builder.use_var(var);
             // Stored and loaded with the variable's own type.
-            let offset = CAPTURES + 8 * slot(i) as i32;
+            let offset = CAPTURES + 8 * i as i32;
             builder.ins().store(MemFlagsData::trusted(), value, closure, offset);
             // The closure keeps what it captured alive: the name may be
             // rebound, or go out of scope, while the closure can be called.
             let retain = match held {
-                Held::Unknown => {
-                    let tensor = self.compile_call_by_name(builder, "nsl_value_handle", &[value])?;
-                    let nth = captures[..i].iter().filter(|c| c.0 == Held::Unknown).count();
-                    let offset = CAPTURES + 8 * (tensors + nth) as i32;
-                    builder.ins().store(MemFlagsData::trusted(), tensor, closure, offset);
-                    self.compile_call_by_name(builder, "nsl_value_retain", &[value])?;
-                    continue;
-                }
                 Held::Tensor => "nsl_tensor_retain",
                 Held::Function => "nsl_closure_retain",
                 Held::Tuple | Held::KeptTuple => "nsl_tuple_retain",
@@ -611,7 +589,6 @@ impl Compiler<'_> {
                 .collect();
             let closure = builder.block_params(entry)[lambda.params.len()];
             for (i, &(sym, cl_type)) in lambda.captures.iter().enumerate() {
-                let Some(sym) = sym else { continue };
                 let offset = CAPTURES + 8 * i as i32;
                 let value = builder.ins().load(cl_type, MemFlagsData::trusted(), closure, offset);
                 bound.push((sym, cl_type, value));
