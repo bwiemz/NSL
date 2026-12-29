@@ -748,6 +748,7 @@ pub fn load_all_modules(
                 interner,
                 &import_types,
                 &import_param_names,
+                &specializer.class_params,
                 false,
             );
 
@@ -777,7 +778,17 @@ pub fn load_all_modules(
         }
         let calls: Vec<_> = analyzed.iter_mut().map(|a| std::mem::take(&mut a.analysis.model_calls)).collect();
         if !specializer.apply(&mut asts, &mut imports, &calls, interner) {
+            let mut refused_in = None;
+            for (module, mut diag) in std::mem::take(&mut specializer.refused) {
+                specializer.explain(&mut diag, interner);
+                names.restore(&dep_order[module], &mut diag, interner);
+                diagnostics.push(diag);
+                refused_in.get_or_insert(&dep_order[module]);
+            }
             diagnostics.iter().for_each(|d| source_map.emit_diagnostic(d));
+            if let Some(path) = refused_in {
+                return Err(format!("type errors in '{}'", path.display()));
+            }
             break analyzed;
         }
     };

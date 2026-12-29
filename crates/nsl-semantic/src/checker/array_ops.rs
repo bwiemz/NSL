@@ -443,6 +443,16 @@ impl<'a> TypeChecker<'a> {
             self.refuse_float_where_int(&format!("the {name} dim"), &arg.value, &types[0]);
         }
         let Some((shape, dtype, device)) = input.as_tensor_parts() else {
+            // `argmax` and `argmin` take only a tensor, so an operand of
+            // unknown type is one and the result is one. Left untyped, it
+            // was printed, compared and converted as the tensor's handle.
+            if input.is_indeterminate() && matches!(name, "argmax" | "argmin") {
+                return Type::Tensor {
+                    shape: Shape::unknown(),
+                    dtype: DType::Unknown,
+                    device: Device::Unknown,
+                };
+            }
             return self.needs_a_tensor(name, input, span);
         };
         let keep = match keepdim {

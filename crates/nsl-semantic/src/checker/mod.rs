@@ -46,11 +46,11 @@ pub struct TypeChecker<'a> {
     pub(crate) model_calls: Vec<crate::ModelArgCall>,
     /// See [`crate::Rewrite`].
     pub(crate) rewrites: HashMap<NodeId, crate::Rewrite>,
+    /// The type annotations of parameters that hold a model's class.
+    pub(crate) class_params: HashSet<NodeId>,
     /// The bindings that name a model class (its declaration or an import of
     /// it), so that the name used as a value is known to be the class.
     pub(crate) class_bindings: HashSet<(ScopeId, Symbol)>,
-    /// `(model, method)` for each declared method that takes `self`.
-    pub(crate) self_methods: HashSet<(Symbol, Symbol)>,
     /// The bindings a `fn` or an import declares. A call of any other binding
     /// of the program is a call of a function value, whose effects its name
     /// does not tell.
@@ -147,8 +147,8 @@ impl<'a> TypeChecker<'a> {
             type_map: HashMap::new(),
             model_calls: Vec::new(),
             rewrites: HashMap::new(),
+            class_params: HashSet::new(),
             class_bindings: HashSet::new(),
-            self_methods: HashSet::new(),
             fn_bindings: HashSet::new(),
             effect_checker: crate::effects::EffectChecker::new(),
             current_scope: ScopeId::ROOT,
@@ -312,13 +312,6 @@ impl<'a> TypeChecker<'a> {
         for md in &models {
             let has_default = md.params.iter().any(|p| p.default.is_some());
             self.model_ctor_params.insert(md.name, (md.params.len(), has_default));
-            for member in &md.members {
-                if let ModelMember::Method(method, _) = member
-                    && method.params.iter().any(|p| self.resolve_name(p.name) == "self")
-                {
-                    self.self_methods.insert((md.name, method.name));
-                }
-            }
         }
         if models.is_empty() {
             return;
@@ -404,6 +397,8 @@ impl<'a> TypeChecker<'a> {
             name: model_def.name,
             fields,
             methods,
+            takes_self: self.methods_taking_self(model_def),
+            class: false,
         }
     }
 
@@ -445,12 +440,14 @@ impl<'a> TypeChecker<'a> {
                 if name == "self" {
                     return None;
                 }
-                Some(
-                    p.type_ann
-                        .as_ref()
-                        .map(|t| self.resolve_type(t))
-                        .unwrap_or(Type::Unknown),
-                )
+                Some(match &p.type_ann {
+                    Some(t) if self.class_params.contains(&t.id) => {
+                        let ty = self.resolve_type(t);
+                        self.class_value(ty)
+                    }
+                    Some(t) => self.resolve_type(t),
+                    None => Type::Unknown,
+                })
             })
             .collect();
         let ret = fn_def

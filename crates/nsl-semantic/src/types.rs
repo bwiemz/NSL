@@ -72,6 +72,11 @@ pub enum Type {
         name: Symbol,
         fields: Vec<(Symbol, Type)>,
         methods: Vec<(Symbol, Type)>,
+        /// The methods among them that take `self`, so need an instance.
+        takes_self: Vec<Symbol>,
+        /// The model's class used as a value (`Linear`, not `Linear(4, 4)`),
+        /// where an instance has something the class lacks.
+        class: bool,
     },
 
     /// A module alias (e.g., `import nsl.math as math`).
@@ -251,6 +256,13 @@ pub fn is_assignable(source: &Type, target: &Type) -> bool {
         // Allow &T -> T for read-only contexts (method calls, reads), but the ownership
         // checker will catch actual consumption attempts.
         return is_assignable(source_inner, target);
+    }
+    // A slot that holds the class takes an instance too: only what both have
+    // can be used through it. So a list of `[M, M()]` is a list of the class.
+    if let (Type::Model { name: source, .. }, Type::Model { name: target, class: true, .. }) =
+        (source, target)
+    {
+        return source == target;
     }
     // Widening: any int to any float, and within a family to a wider type.
     let ((sf, sr), (tf, tr)) = (dtype_rank(source), dtype_rank(target));

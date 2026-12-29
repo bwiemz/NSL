@@ -11,6 +11,10 @@
 //! A copy is made only where the function calls the parameter, or a method
 //! the model declares, on it, itself or through a function it passes it to;
 //! and only of a function whose name means nothing else in its module.
+//!
+//! A call that passes a model's class (`f(Linear)`, to call its functions)
+//! always gets a copy, in which the type checker holds the parameter to be
+//! the class, so that no use of it that needs an instance goes through.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -31,14 +35,14 @@ use crate::loader::{decorators_stay_with_the_body, ImportInfo};
 pub(crate) type Imports = Vec<(usize, ImportInfo)>;
 
 /// The module of a function, the function, and the model at each parameter
-/// (by position) a copy of it was made for.
-type CopyKey = (usize, Symbol, Vec<(usize, Symbol)>);
+/// (by position) a copy of it was made for, true where it is the class.
+type CopyKey = (usize, Symbol, Vec<(usize, Symbol, bool)>);
 
 /// A copy made of a function.
 struct Copied {
     name: Symbol,
     function: Symbol,
-    models: Vec<Symbol>,
+    params: Vec<(usize, Symbol, bool)>,
     /// The function's definition.
     span: Span,
 }
@@ -56,6 +60,12 @@ pub(crate) struct Specializer {
     /// whose models its object file refers to.
     pub(crate) model_modules: HashMap<usize, BTreeSet<usize>>,
     copied: Vec<Copied>,
+    /// The type annotations, in the copies, of the parameters that are a
+    /// model's class.
+    pub(crate) class_params: HashSet<NodeId>,
+    /// The calls the last [`Self::apply`] found passing a class that no copy
+    /// can take, by module: errors once no more calls change.
+    pub(crate) refused: Vec<(usize, Diagnostic)>,
 }
 
 /// A top-level function.
@@ -139,6 +149,14 @@ impl ModelUse {
     /// model has to reach.
     fn needs(&self, methods: &[(Symbol, Type)]) -> bool {
         self.called || methods.iter().any(|(name, _)| self.methods.contains(name))
+    }
+
+    /// Whether the function does with the parameter what only an instance of
+    /// a model can do: calls a method that takes `self`.
+    fn needs_instance(&self, takes_self: &[Symbol], interner: &Interner) -> bool {
+        takes_self.iter().any(|method| {
+            self.methods.contains(method) || self.called && interner.resolve(method.0) == Some("forward")
+        })
     }
 }
 
@@ -311,7 +329,7 @@ struct NewCopy {
     module: usize,
     function: Symbol,
     name: Symbol,
-    params: Vec<(usize, Symbol)>,
+    params: Vec<(usize, Symbol, bool)>,
 }
 
 fn from_import(name: Symbol) -> FromImportStmt {
@@ -334,6 +352,7 @@ impl Specializer {
         calls: &[Vec<ModelArgCall>],
         interner: &mut Interner,
     ) -> bool {
+        self.refused.clear();
         if calls.iter().all(Vec::is_empty) {
             return false;
         }
@@ -352,31 +371,47 @@ impl Specializer {
         let mut model_imports = Vec::new();
         for (module, calls) in calls.iter().enumerate() {
             for call in calls {
-                let Some((home, function)) = program.resolve(module, call.module, call.function) else {
+                let target = program.resolve(module, call.module, call.function).filter(|key| {
+                    decorators_stay_with_the_body(program.functions[key].decorators, interner)
+                });
+                let Some((home, function)) = target else {
+                    let refusals = call.args.iter().filter_map(|arg| arg.refusal.clone());
+                    self.refused.extend(refusals.map(|refusal| (module, refusal)));
                     continue;
                 };
                 let found = &program.functions[&(home, function)];
-                if !decorators_stay_with_the_body(found.decorators, interner) {
-                    continue;
+                let mut bound: Vec<(usize, Symbol, bool, &Type)> = Vec::new();
+                for arg in &call.args {
+                    let Type::Model { name, methods, takes_self, .. } = &arg.ty else { continue };
+                    let param = found.def.params.get(arg.position).filter(|p| !p.is_variadic);
+                    let used = model_params.get(&(home, function, arg.position));
+                    let Some(refusal) = &arg.refusal else {
+                        if param.is_some_and(|p| p.type_ann.is_none()) && used.is_some_and(|u| u.needs(methods)) {
+                            bound.push((arg.position, *name, false, &arg.ty));
+                        }
+                        continue;
+                    };
+                    match param.map(|p| &p.type_ann) {
+                        Some(None) if !used.is_some_and(|u| u.needs_instance(takes_self, interner)) => {
+                            bound.push((arg.position, *name, true, &arg.ty));
+                        }
+                        // The function is already the copy for this class.
+                        Some(Some(ann)) if self.class_params.contains(&ann.id) => {}
+                        _ => self.refused.push((module, refusal.clone())),
+                    }
                 }
-                let bound: Vec<(usize, Symbol, &Type)> = call
-                    .args
-                    .iter()
-                    .filter_map(|(i, ty)| {
-                        let Type::Model { name, methods, .. } = ty else { return None };
-                        let untyped = found.def.params.get(*i).is_some_and(|p| p.type_ann.is_none());
-                        let used = model_params.get(&(home, function, *i)).is_some_and(|u| u.needs(methods));
-                        (untyped && used).then_some((*i, *name, ty))
-                    })
-                    .collect();
                 if bound.is_empty() {
                     continue;
                 }
-                let params: Vec<(usize, Symbol)> = bound.iter().map(|(i, m, _)| (*i, *m)).collect();
+                let params: Vec<(usize, Symbol, bool)> =
+                    bound.iter().map(|(i, m, class, _)| (*i, *m, *class)).collect();
                 let name = *self.made.entry((home, function, params.clone())).or_insert_with(|| {
                     let text = |s: Symbol| interner.resolve(s.0).unwrap_or("").to_string();
                     let written = text(function);
-                    let models: Vec<String> = params.iter().map(|(_, m)| text(*m)).collect();
+                    let models: Vec<String> = params
+                        .iter()
+                        .map(|(_, m, class)| format!("{}{}", if *class { "class_" } else { "" }, text(*m)))
+                        .collect();
                     let mut name = format!("{written}__{}", models.join("__"));
                     while interner.get(&name).is_some() {
                         name.push('_');
@@ -386,7 +421,7 @@ impl Specializer {
                     self.copied.push(Copied {
                         name: copy,
                         function,
-                        models: params.iter().map(|(_, m)| *m).collect(),
+                        params: params.clone(),
                         span: found.def.span,
                     });
                     copies.push(NewCopy { module: home, function, name: copy, params });
@@ -396,13 +431,19 @@ impl Specializer {
                 if home != module && call.module.is_none() {
                     fn_imports.push((module, home, name));
                 }
-                for (_, model, ty) in bound {
+                for (_, model, _, ty) in bound {
                     let Some(&declared_in) = declaring.get(&model) else { continue };
                     if declared_in == home {
                         continue;
                     }
                     self.model_modules.entry(home).or_default().insert(declared_in);
-                    if self.model_types.entry(home).or_default().insert(model, ty.clone()).is_none() {
+                    // The name itself is declared as the model, not as what
+                    // this call passed.
+                    let mut ty = ty.clone();
+                    if let Type::Model { class, .. } = &mut ty {
+                        *class = false;
+                    }
+                    if self.model_types.entry(home).or_default().insert(model, ty).is_none() {
                         model_imports.push((home, model));
                     }
                 }
@@ -421,12 +462,25 @@ impl Specializer {
             let mut stmt = stmts[at].clone();
             let def = fn_def_mut(&mut stmt).expect("a function statement");
             def.name = copy.name;
-            for (i, model) in copy.params {
+            // What is the class in the function copied is so in the copy.
+            let mut classes: Vec<usize> = def
+                .params
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.type_ann.as_ref().is_some_and(|t| self.class_params.contains(&t.id)))
+                .map(|(i, _)| i)
+                .collect();
+            for (i, model, class) in copy.params {
                 let param = &mut def.params[i];
                 let kind = TypeExprKind::Named(model);
                 param.type_ann = Some(TypeExpr { kind, span: param.span, id: NodeId::next() });
+                if class {
+                    classes.push(i);
+                }
             }
             crate::unique_names::renumber(&mut stmt);
+            let def = fn_def_mut(&mut stmt).expect("a function statement");
+            self.class_params.extend(classes.iter().filter_map(|&i| def.params[i].type_ann.as_ref()).map(|t| t.id));
             stmts.insert(at + 1, stmt);
         }
         for (ast, retarget) in asts.iter_mut().zip(retargets) {
@@ -465,12 +519,27 @@ impl Specializer {
                 l.span.file_id == copy.span.file_id && l.span.start >= copy.span.start && l.span.end <= copy.span.end
             });
             if inside {
-                let models: Vec<String> = copy.models.iter().map(|m| format!("`{}`", text(m))).collect();
-                diag.notes.push(format!(
-                    "`{}` has a parameter without a type, and was compiled for the model {} that a call passes to it",
-                    text(&copy.function),
-                    models.join(" and ")
-                ));
+                let models: Vec<String> = copy
+                    .params
+                    .iter()
+                    .filter(|(_, _, class)| !class)
+                    .map(|(_, m, _)| format!("`{}`", text(m)))
+                    .collect();
+                if !models.is_empty() {
+                    diag.notes.push(format!(
+                        "`{}` has a parameter without a type, and was compiled for the model {} that a call passes to it",
+                        text(&copy.function),
+                        models.join(" and ")
+                    ));
+                }
+                for (i, model, _) in copy.params.iter().filter(|(_, _, class)| *class) {
+                    diag.notes.push(format!(
+                        "`{}` was compiled for a call whose argument {} is the class {}, not an instance of it",
+                        text(&copy.function),
+                        i + 1,
+                        text(model)
+                    ));
+                }
             }
         }
     }
@@ -558,7 +627,14 @@ pub(crate) fn analyze_module(
     let mut specializer = Specializer::default();
     let mut imports = vec![Imports::new()];
     loop {
-        let mut analysis = nsl_semantic::analyze_with_imports(ast, interner, &HashMap::new(), linear_types);
+        let mut analysis = nsl_semantic::analyze_with_import_context(
+            ast,
+            interner,
+            &HashMap::new(),
+            &nsl_semantic::ImportedParamNames::default(),
+            &specializer.class_params,
+            linear_types,
+        );
         analysis.diagnostics.iter_mut().for_each(|d| specializer.explain(d, interner));
         if analysis.diagnostics.iter().any(|d| d.level == Level::Error) {
             return analysis;
@@ -569,6 +645,10 @@ pub(crate) fn analyze_module(
         let asts = std::slice::from_mut(&mut *ast);
         let calls = [std::mem::take(&mut analysis.model_calls)];
         if !specializer.apply(asts, &mut imports, &calls, interner) {
+            for (_, mut refusal) in std::mem::take(&mut specializer.refused) {
+                specializer.explain(&mut refusal, interner);
+                analysis.diagnostics.push(refusal);
+            }
             specializer.drop_unused(asts, &imports, interner);
             return analysis;
         }

@@ -1292,9 +1292,9 @@ impl<'a> TypeChecker<'a> {
                     .collect();
 
                 // Get the source model's methods
-                let model_methods = match &source_ty {
-                    Type::Model { methods, .. } => methods.clone(),
-                    _ => Vec::new(),
+                let (model_methods, takes_self) = match &source_ty {
+                    Type::Model { methods, takes_self, .. } => (methods.clone(), takes_self.clone()),
+                    _ => (Vec::new(), Vec::new()),
                 };
 
                 // Register output variable with quantized Model type
@@ -1302,6 +1302,8 @@ impl<'a> TypeChecker<'a> {
                     name: quant.name,
                     fields: quantized_fields,
                     methods: model_methods,
+                    takes_self,
+                    class: false,
                 };
                 self.declare_symbol(quant.name, quant_model_ty, quant.span, true, false);
             }

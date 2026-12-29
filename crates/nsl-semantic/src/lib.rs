@@ -32,7 +32,7 @@ pub mod types;
 pub mod vmap;
 pub mod wrga;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nsl_ast::{Module, Symbol};
 use nsl_errors::Diagnostic;
@@ -127,7 +127,9 @@ pub enum Rewrite {
 
 /// A call that hands a model to a function of the program. Where that function
 /// uses the parameter as a model without declaring its type, `nsl-cli` gives it
-/// a copy for that model class (its `specialize` module).
+/// a copy for that model class (its `specialize` module). So it does where the
+/// parameter is handed the class itself, in which copy the parameter is the
+/// class (see [`analyze_with_import_context`]'s `class_params`).
 #[derive(Debug, Clone)]
 pub struct ModelArgCall {
     /// The expression that names the function: `f`, or `alias.f`.
@@ -135,8 +137,17 @@ pub struct ModelArgCall {
     pub function: nsl_ast::Symbol,
     /// The module alias of `alias.f`.
     pub module: Option<nsl_ast::Symbol>,
-    /// The position and type of each model argument.
-    pub args: Vec<(usize, Type)>,
+    /// Each model argument.
+    pub args: Vec<ModelArg>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelArg {
+    pub position: usize,
+    pub ty: Type,
+    /// For a model's class (not an instance), the error to report unless the
+    /// function is given a copy whose parameter is the class.
+    pub refusal: Option<Diagnostic>,
 }
 
 /// Result of semantic analysis.
@@ -215,18 +226,22 @@ pub fn analyze_with_imports(
         interner,
         import_types,
         &ImportedParamNames::default(),
+        &HashSet::new(),
         linear_types,
     )
 }
 
 /// [`analyze_with_imports`], plus the parameter names of the imported
 /// callables, so a named argument to one of them is checked against its
-/// declaration exactly as a call to a function of this module is.
+/// declaration exactly as a call to a function of this module is. A parameter
+/// whose type annotation is in `class_params` holds the named model's class,
+/// not an instance ([`ModelArgCall`]).
 pub fn analyze_with_import_context(
     module: &Module,
     interner: &mut Interner,
     import_types: &ImportTypes,
     import_param_names: &ImportedParamNames,
+    class_params: &HashSet<nsl_ast::NodeId>,
     linear_types: bool,
 ) -> AnalysisResult {
     let mut scopes = ScopeMap::new();
@@ -238,6 +253,7 @@ pub fn analyze_with_import_context(
     let mut checker = TypeChecker::new(interner, &mut scopes);
     checker.set_import_types(import_types);
     checker.set_import_param_names(import_param_names);
+    checker.class_params = class_params.clone();
     checker.check_module(module);
 
     // M51: Effect analysis is now integrated into TypeChecker — propagation

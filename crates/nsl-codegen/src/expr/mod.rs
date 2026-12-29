@@ -632,6 +632,9 @@ impl Compiler<'_> {
         pipe: &Expr,
     ) -> Result<Value, CodegenError> {
         match &right.kind {
+            // A tensor field of the model whose method this is multiplies;
+            // the name is not the module's.
+            ExprKind::Ident(sym) if self.is_tensor_field(self.resolve_sym(*sym)) => {}
             ExprKind::Ident(_) => self.refuse_hidden_module_binding(state, right)?,
             ExprKind::Call { callee, .. } => self.refuse_hidden_module_binding(state, callee)?,
             _ => {}

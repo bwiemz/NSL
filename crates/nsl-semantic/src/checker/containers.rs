@@ -148,7 +148,7 @@ impl TypeChecker<'_> {
     /// `ty` as an error message names it.
     pub(crate) fn describe(&self, ty: &Type) -> String {
         match ty {
-            Type::Model { name, .. } if self.is_class(ty) => format!("class {}", self.resolve_name(*name)),
+            Type::Model { name, class: true, .. } => format!("class {}", self.resolve_name(*name)),
             Type::Struct { name, .. } | Type::Enum { name, .. } | Type::Model { name, .. } => {
                 self.resolve_name(*name)
             }
@@ -623,6 +623,8 @@ impl TypeChecker<'_> {
                 name,
                 fields: Vec::new(),
                 methods: Vec::new(),
+                takes_self: Vec::new(),
+                class: false,
             },
         }
     }
@@ -992,13 +994,10 @@ impl TypeChecker<'_> {
     /// compiled for a tensor.
     pub(crate) fn check_untyped_argument(&mut self, i: usize, arg: &Arg, ty: &Type) {
         if self.is_class(ty) {
-            // The function would be given a copy for instances of the model.
-            let name = self.describe(ty);
-            self.error(
-                format!("argument {} is the {name}, not an instance of it", i + 1),
-                arg.span,
-                "a model's name alone is the class; construct an instance with `(...)`",
-            );
+            // No copy of the function can be made with a parameter that is
+            // the class: it is not one the program can be seen to call.
+            let error = self.class_argument_error(i, arg.span, ty);
+            self.diagnostics.push(error);
             return;
         }
         if !matches!(family(ty), Family::Tensor | Family::Other) {
@@ -1012,6 +1011,13 @@ impl TypeChecker<'_> {
                 format!("annotate the parameter: `x: {}`", self.describe(ty)),
             );
         }
+    }
+
+    /// The error for a model's class passed to a parameter with no type.
+    pub(crate) fn class_argument_error(&self, i: usize, span: Span, ty: &Type) -> Diagnostic {
+        let name = self.describe(ty);
+        Diagnostic::error(format!("argument {} is the {name}, not an instance of it", i + 1))
+            .with_label(span, "a model's name alone is the class; construct an instance with `(...)`")
     }
 
     /// The result of a builtin that reduces numbers, a list or a string to

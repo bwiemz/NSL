@@ -101,6 +101,8 @@ impl Compiler<'_> {
                 name: nsl_ast::Symbol(sym),
                 fields: Vec::new(),
                 methods: Vec::new(),
+                takes_self: Vec::new(),
+                class: false,
             };
         }
 

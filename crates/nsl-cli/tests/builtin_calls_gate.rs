@@ -413,6 +413,33 @@ f(tensor([[1.0, 3.0], [2.0, 0.0]]))
     );
 }
 
+/// Bound to a name, the result is still a tensor: left untyped, `.item()` gave
+/// the float's bits, and `print` and `int` the handle.
+#[test]
+fn argmax_of_an_untyped_value_is_a_tensor() {
+    let out = lines(
+        r#"fn pick(x):
+    let p = argmax(x)
+    let q = argmin(x)
+    print(int(p.item()))
+    print(int(p))
+    print(int(q))
+    print(p)
+    if p == 1:
+        print("one")
+    let ids = []
+    ids.append(int(argmax(x, dim=0).item()))
+    print(ids)
+    print(["a", "b", "c"][int(p)])
+    let r = x |> argmax
+    print(r)
+pick(tensor([0.0, 9.0, -1.0]))
+"#,
+        &[],
+    );
+    assert_eq!(out, ["1", "1", "2", "tensor([1.0])", "one", "[1]", "b", "tensor([1.0])"]);
+}
+
 /// A parameter that holds a function is not the builtin of its name, so a
 /// `@pure` function calling it is not known to be pure.
 #[test]

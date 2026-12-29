@@ -196,10 +196,13 @@ impl<'a> TypeChecker<'a> {
         }
 
         // Build complete self type with all fields and methods
+        let takes_self = self.methods_taking_self(model_def);
         let complete_self_type = Type::Model {
             name: model_def.name,
             fields: fields.clone(),
             methods: methods.clone(),
+            takes_self: takes_self.clone(),
+            class: false,
         };
 
         // Pass 2: Check method bodies with complete self type. The method's
@@ -246,6 +249,8 @@ impl<'a> TypeChecker<'a> {
             name: model_def.name,
             fields,
             methods,
+            takes_self,
+            class: false,
         };
         if let Some(info) = self.scopes.lookup_mut(self.current_scope, model_def.name) {
             info.ty = model_ty;
@@ -253,6 +258,22 @@ impl<'a> TypeChecker<'a> {
             self.declare_symbol(model_def.name, model_ty, model_def.span, true, false);
         }
         self.class_bindings.insert((self.current_scope, model_def.name));
+    }
+
+    /// The methods of `model_def` that declare a `self` parameter.
+    pub(crate) fn methods_taking_self(&self, model_def: &ModelDef) -> Vec<Symbol> {
+        model_def
+            .members
+            .iter()
+            .filter_map(|member| match member {
+                ModelMember::Method(method, _)
+                    if method.params.iter().any(|p| self.resolve_name(p.name) == "self") =>
+                {
+                    Some(method.name)
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// The initialiser of a `[M; n]` field is either one expression the
