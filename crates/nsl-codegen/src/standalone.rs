@@ -235,7 +235,7 @@ impl Compiler<'_> {
 
                 // Stop and free any DataLoaders before implicit main() return
                 self.teardown_dataloaders(&mut builder, &mut state);
-                self.free_owned(&mut builder, &state)?;
+                self.free_owned(&mut builder, &state, None)?;
 
                 let zero = builder.ins().iconst(cl_types::I32, 0);
                 builder.ins().return_(&[zero]);

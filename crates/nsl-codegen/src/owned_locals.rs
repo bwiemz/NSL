@@ -7,10 +7,19 @@
 //! (or an assignment to the name) runs again, and before the function returns.
 //!
 //! The rule is an allowlist. A name owns its values only when every use of it
-//! reads the value and cannot keep its address. Any other use (an alias, a
-//! return, an argument to a function, an element of a container, a capture)
-//! leaves the name alone, which leaks as before. A use this walk allows by
-//! mistake is a use after free, so a form it does not know is not allowed.
+//! reads the value and cannot keep its address. Any other use (an alias, an
+//! argument to a function, an element of a container, a capture) leaves the
+//! name alone, which leaks as before. A use this walk allows by mistake is a
+//! use after free, so a form it does not know is not allowed. Nor does a
+//! name bound again inside a loop over it own anything: that `let` would free
+//! what the loop is walking.
+//!
+//! `return name` moves a string, list or dict to the caller: that return frees
+//! what every other name owns, and the values `name` held before.
+//!
+//! `b = a` of a list of plain values, where `b` gets a slot, is no alias to
+//! fear: `b` takes a share of the list, which its slot gives back, so the use
+//! of `a` is a read.
 //!
 //! A closure is reference counted, so the name only drops its own reference:
 //! one that another closure captured lives on in that closure.
@@ -57,6 +66,12 @@ pub(crate) enum Heap {
 }
 
 impl Heap {
+    /// Whether `return name` hands this to the caller, so that the name's
+    /// other values can still be freed.
+    fn can_move(self) -> bool {
+        matches!(self, Heap::Str | Heap::List | Heap::Dict)
+    }
+
     fn free_fn(self) -> &'static str {
         match self {
             Heap::Str => "nsl_string_free",
@@ -67,6 +82,13 @@ impl Heap {
             Heap::Closure => "nsl_closure_release",
         }
     }
+}
+
+/// Where a name's value is kept to be freed.
+#[derive(Debug, Clone, Copy)]
+struct Slot {
+    name: Symbol,
+    heap: Heap,
 }
 
 /// A `let` or assignment that writes a slot.
@@ -82,13 +104,15 @@ struct Store {
 #[derive(Debug, Default)]
 struct Plan {
     /// One per owning `let` site, in source order.
-    slots: Vec<Heap>,
+    slots: Vec<Slot>,
     /// By statement.
     stores: HashMap<NodeId, Store>,
     /// Names whose lists are freed with their tensors.
     tensor_lists: HashSet<Symbol>,
     /// The list literals and comprehensions those names are bound to.
     tensor_list_values: HashSet<NodeId>,
+    /// The `b = a` statements where `b`'s slot takes a share of `a`'s list.
+    shares: HashSet<NodeId>,
 }
 
 /// A function body's slots.
@@ -228,10 +252,18 @@ struct Scan<'a, 'f> {
     /// expression. A closure holds a reference of its own on a function value
     /// it captures; on nothing else here.
     captured: HashSet<Symbol>,
-    /// Lists a `for` walks.
+    /// Lists and strings a `for` walks.
     iterated: HashSet<Symbol>,
+    /// Those of the loops the walk is inside.
+    walking: Vec<Symbol>,
+    /// Names a `return` hands over as they are.
+    returned: HashSet<Symbol>,
     /// Every name bound in the body.
     bound: HashSet<Symbol>,
+    /// `b = a` statements to take as shares, with `a` only read.
+    aliases: HashSet<NodeId>,
+    /// Those to take as any other use of `a`, since `b` gets no slot.
+    refused: &'a HashSet<NodeId>,
     /// Callees taken for what their name says: a builtin, or a struct.
     named_callees: HashSet<Symbol>,
     /// Inside a lambda, a nested function or a block expression.
@@ -245,14 +277,18 @@ struct Scan<'a, 'f> {
 }
 
 impl<'a, 'f> Scan<'a, 'f> {
-    fn of(body: &[Stmt], facts: &'a Facts<'f>) -> Self {
+    fn of(body: &[Stmt], facts: &'a Facts<'f>, refused: &'a HashSet<NodeId>) -> Self {
         let mut scan = Scan {
             facts,
             bindings: Vec::new(),
             escaped: HashSet::new(),
             captured: HashSet::new(),
             iterated: HashSet::new(),
+            walking: Vec::new(),
+            returned: HashSet::new(),
             bound: HashSet::new(),
+            aliases: HashSet::new(),
+            refused,
             named_callees: HashSet::new(),
             capturing: 0,
             lowered: false,
@@ -266,6 +302,22 @@ impl<'a, 'f> Scan<'a, 'f> {
 }
 
 impl Scan<'_, '_> {
+    /// Whether the statement `stmt`, binding a name to `value`, is taken as a
+    /// share of another name's list. Not of a list that may hold tensors: one
+    /// freed with its tensors releases them however many names share it.
+    fn takes_share(&mut self, stmt: NodeId, value: &Expr) -> bool {
+        let plain = matches!(self.facts.ty(value), Type::List(elem)
+            if matches!(*elem, Type::Int | Type::Float | Type::Bool | Type::Str));
+        let takes = plain
+            && self.capturing == 0
+            && matches!(unparen(value).kind, ExprKind::Ident(_))
+            && !self.refused.contains(&stmt);
+        if takes {
+            self.aliases.insert(stmt);
+        }
+        takes
+    }
+
     /// A use of `expr` that reads it and keeps nothing.
     fn read(&mut self, expr: &Expr) {
         match &expr.kind {
@@ -287,10 +339,12 @@ impl Scan<'_, '_> {
     }
 
     /// The iterable of a `for` or a comprehension. A list's elements are
-    /// copied out one by one.
+    /// copied out one by one, and so are a string's characters.
     fn walk_over(&mut self, iterable: &Expr) {
         match &iterable.kind {
-            ExprKind::Ident(sym) if matches!(self.facts.ty(iterable), Type::List(_)) => {
+            ExprKind::Ident(sym)
+                if matches!(self.facts.ty(iterable), Type::List(_) | Type::Str) =>
+            {
                 self.iterated.insert(*sym);
                 self.read(iterable);
             }
@@ -399,45 +453,79 @@ impl Visitor for Scan<'_, '_> {
                 walk_stmt(self, stmt);
             }
             StmtKind::VarDecl { pattern, value, .. } => {
+                let mut shares = false;
                 if let PatternKind::Ident(sym) = &pattern.kind {
                     self.bound.insert(*sym);
-                    if self.capturing > 0 {
+                    // A `let` in a loop body is not scoped at run time: the
+                    // loop around this one can walk what it bound last, and
+                    // binding again would free that mid-walk.
+                    if self.capturing > 0 || self.walking.contains(sym) {
                         self.escaped.insert(*sym);
                     }
-                    self.bindings.push(Binding {
-                        stmt: stmt.id,
-                        name: *sym,
-                        is_let: true,
-                        heap: value.as_ref().and_then(|v| self.facts.allocates(v)),
-                    });
+                    shares = value.as_ref().is_some_and(|v| self.takes_share(stmt.id, v));
+                    let heap = if shares {
+                        Some(Heap::List)
+                    } else {
+                        value.as_ref().and_then(|v| self.facts.allocates(v))
+                    };
+                    self.bindings.push(Binding { stmt: stmt.id, name: *sym, is_let: true, heap });
                 } else {
                     self.bind(pattern);
                 }
-                if let Some(value) = value {
-                    self.visit_expr(value);
+                match value {
+                    Some(value) if shares => self.read(value),
+                    Some(value) => self.visit_expr(value),
+                    None => {}
                 }
             }
             StmtKind::Assign { target, op, value } => {
+                // `s += x` on a str is `s = s + x`: a new string that holds
+                // a copy of both.
+                let appends = matches!(target.kind, ExprKind::Ident(_))
+                    && *op == AssignOp::AddAssign
+                    && self.capturing == 0
+                    && self.facts.ty(target) == Type::Str;
+                let shares = matches!(target.kind, ExprKind::Ident(_))
+                    && *op == AssignOp::Assign
+                    && self.takes_share(stmt.id, value);
                 if let ExprKind::Ident(sym) = &target.kind {
-                    if *op != AssignOp::Assign || self.capturing > 0 {
+                    if !appends && (*op != AssignOp::Assign || self.capturing > 0) {
                         self.escaped.insert(*sym);
                     }
-                    self.bindings.push(Binding {
-                        stmt: stmt.id,
-                        name: *sym,
-                        is_let: false,
-                        heap: self.facts.allocates(value),
-                    });
+                    let heap = if appends {
+                        Some(Heap::Str)
+                    } else if shares {
+                        Some(Heap::List)
+                    } else {
+                        self.facts.allocates(value)
+                    };
+                    self.bindings.push(Binding { stmt: stmt.id, name: *sym, is_let: false, heap });
                 } else {
                     // `xs[i] = v` and `p.a = v` read the object.
                     self.visit_expr(target);
                 }
-                self.visit_expr(value);
+                if appends || shares {
+                    self.read(value);
+                } else {
+                    self.visit_expr(value);
+                }
             }
             StmtKind::For { pattern, iterable, body } => {
                 self.bind(pattern);
                 self.walk_over(iterable);
+                let outside = self.walking.len();
+                if let ExprKind::Ident(sym) = iterable.kind {
+                    self.walking.push(sym);
+                }
                 self.visit_block(body);
+                self.walking.truncate(outside);
+            }
+            StmtKind::Return(Some(value))
+                if self.capturing == 0 && matches!(unparen(value).kind, ExprKind::Ident(_)) =>
+            {
+                if let ExprKind::Ident(sym) = unparen(value).kind {
+                    self.returned.insert(sym);
+                }
             }
             StmtKind::WhileLet { pattern, .. } => {
                 self.bind(pattern);
@@ -548,7 +636,33 @@ impl Visitor for Scan<'_, '_> {
 
 /// `release_tensors`: whether a list may be freed with its tensors here.
 fn plan(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts, release_tensors: bool) -> Plan {
-    let scan = Scan::of(body, facts);
+    // A share is only given back by `b`'s slot. Where `b` gets none, `a` is
+    // kept by the use after all, which can cost another name its slot, so
+    // plan until every share has a slot.
+    let mut refused = HashSet::new();
+    loop {
+        let scan = Scan::of(body, facts, &refused);
+        let mut plan = slots_for(&scan, body, params, facts, release_tensors);
+        let slot_is_list = |stmt: &NodeId| {
+            plan.stores.get(stmt).is_some_and(|s| plan.slots[s.slot].heap == Heap::List)
+        };
+        let without: Vec<NodeId> =
+            scan.aliases.iter().copied().filter(|s| !slot_is_list(s)).collect();
+        if without.is_empty() {
+            plan.shares = scan.aliases;
+            return plan;
+        }
+        refused.extend(without);
+    }
+}
+
+fn slots_for(
+    scan: &Scan,
+    body: &[Stmt],
+    params: &HashSet<Symbol>,
+    facts: &Facts,
+    release_tensors: bool,
+) -> Plan {
     // A local or parameter called `print`, or after a struct, is not the thing
     // of that name.
     let shadowed = |sym: &Symbol| scan.bound.contains(sym) || params.contains(sym);
@@ -595,6 +709,11 @@ fn plan(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts, release_tensors:
         if heap != Heap::Closure && (scan.lowered || scan.captured.contains(name)) {
             return None;
         }
+        // A returned struct or closure is left alone, as any other use of one
+        // that keeps it is.
+        if scan.returned.contains(name) && !heap.can_move() {
+            return None;
+        }
         // An assignment must write the one slot its name has, and must not
         // free a list that a `for` may still be walking.
         if assigned.contains(name)
@@ -616,7 +735,7 @@ fn plan(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts, release_tensors:
             if !fresh && !assigned.contains(&binding.name) {
                 continue;
             }
-            plan.slots.push(heap);
+            plan.slots.push(Slot { name: binding.name, heap });
             slot_of.insert(binding.name, plan.slots.len() - 1);
             plan.slots.len() - 1
         } else {
@@ -690,7 +809,8 @@ impl Compiler<'_> {
         self.with_facts(|facts| {
             // A `train`, `grad` or `quant` block frees and rewrites in ways the
             // walk does not follow.
-            let scan = Scan::of(&def.body.stmts, facts);
+            let refused = HashSet::new();
+            let scan = Scan::of(&def.body.stmts, facts, &refused);
             if scan.lowered || scan.opaque {
                 return None;
             }
@@ -723,7 +843,14 @@ impl Compiler<'_> {
         let Some(&(var, cl_type)) = state.variables.get(&store.name) else {
             return Ok(());
         };
-        let heap = state.owned.plan.slots[store.slot];
+        // The value is another name's: the slot takes a share of its own,
+        // before what it held goes, which may be the same list. (A tuple is
+        // a list, counted the same way.)
+        if state.owned.plan.shares.contains(&stmt.id) {
+            let value = builder.use_var(var);
+            self.compile_call_by_name(builder, "nsl_tuple_retain", &[value])?;
+        }
+        let heap = state.owned.plan.slots[store.slot].heap;
         let slot = state.owned.vars[store.slot];
         let old = builder.use_var(slot);
         self.compile_call_by_name(builder, heap.free_fn(), &[old])?;
@@ -737,16 +864,25 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// Before a return: free what the slots hold.
+    /// Before a return: free what the slots hold, except what `returned` moves
+    /// to the caller.
     pub(crate) fn free_owned(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &FuncState,
+        returned: Option<&Expr>,
     ) -> Result<(), CodegenError> {
         self.release_tuple_slots(builder, state)?;
-        for (heap, var) in state.owned.plan.slots.iter().zip(&state.owned.vars) {
+        let moved = returned.and_then(|value| match unparen(value).kind {
+            ExprKind::Ident(name) => Some(name),
+            _ => None,
+        });
+        for (slot, var) in state.owned.plan.slots.iter().zip(&state.owned.vars) {
+            if moved == Some(slot.name) && slot.heap.can_move() {
+                continue;
+            }
             let value = builder.use_var(*var);
-            self.compile_call_by_name(builder, heap.free_fn(), &[value])?;
+            self.compile_call_by_name(builder, slot.heap.free_fn(), &[value])?;
         }
         Ok(())
     }

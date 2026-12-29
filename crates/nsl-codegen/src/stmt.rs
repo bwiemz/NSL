@@ -639,7 +639,7 @@ impl Compiler<'_> {
                             self.emit_local_sweep(builder, state, Some(&held), None);
                         }
                     }
-                    self.free_owned(builder, state)?;
+                    self.free_owned(builder, state, Some(e))?;
                     self.cleanup_active_loop_batches(builder, state);
                     // Stop and free any DataLoaders created in this scope
                     self.teardown_dataloaders(builder, state);
@@ -670,7 +670,7 @@ impl Compiler<'_> {
                     if !state.flags.in_dtype_method && !state.flags.in_tape_region {
                         self.emit_return_local_sweep(builder, state);
                     }
-                    self.free_owned(builder, state)?;
+                    self.free_owned(builder, state, None)?;
                     self.cleanup_active_loop_batches(builder, state);
                     // Stop and free any DataLoaders created in this scope
                     self.teardown_dataloaders(builder, state);
@@ -1487,6 +1487,9 @@ impl Compiler<'_> {
     fn free_enclosing_loop_temporaries(&mut self, builder: &mut FunctionBuilder, state: &FuncState) {
         for temp in state.cleanup.tensor_temporaries.clone() {
             let _ = self.compile_call_by_name(builder, "nsl_tensor_free", &[temp]);
+        }
+        for list in state.cleanup.loop_containers.clone() {
+            let _ = self.compile_call_by_name(builder, "nsl_list_free", &[list]);
         }
     }
 
