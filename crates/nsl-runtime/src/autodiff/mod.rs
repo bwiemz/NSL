@@ -162,16 +162,11 @@ pub(crate) struct Tape {
     pub(crate) recording: bool,
     pub(crate) pause_depth: i32,
     pub(crate) next_id: i64,
-    /// Transient frees SKIPPED during recording (`nsl_tensor_free_transient`
-    /// is a lifetime no-op while the tape holds bare pointers), deferred to
-    /// `nsl_tape_stop`. Without this, every skipped transient — one score
-    /// matrix and one softmax per attention layer per forward, per the
-    /// free_transient doc — leaked PERMANENTLY in tape-mode training:
-    /// ~784 MB/micro-batch at Coder-50M, OOM inside 6 micro-batches on a
-    /// 32 GB card. Each entry owns exactly the one refcount decrement the
-    /// skipped call would have performed; the address cannot be reused
-    /// while an entry is pending because the deferral is what keeps the
-    /// allocation alive.
+    /// Releases `nsl_tensor_free_transient` put off because the tape was
+    /// recording, performed by `nsl_tape_stop`. Each entry owns exactly the
+    /// one refcount decrement the call would have performed; the address
+    /// cannot be reused while an entry is pending because the deferral is what
+    /// keeps the allocation alive.
     pub(crate) deferred_transients: Vec<i64>,
     /// Storage written in place during this recording, by the tensor that
     /// owns it (a view's `data_owner`, else the tensor itself), mapped to the

@@ -284,6 +284,7 @@ impl Compiler<'_> {
                     builder.def_var(best, next);
                     Ok(())
                 })?;
+                self.release_made_list(builder, state, &it)?;
                 let best = builder.use_var(best);
                 if number(elem) { self.coerce(builder, best, to) } else { best }
             }
@@ -309,6 +310,7 @@ impl Compiler<'_> {
                     builder.def_var(count, seen);
                     Ok(())
                 })?;
+                self.release_made_list(builder, state, &it)?;
                 let total = builder.use_var(total);
                 if name == "sum" {
                     return Ok(Some(total));

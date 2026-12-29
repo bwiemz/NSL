@@ -189,11 +189,12 @@ refcount on `data_owner`; freeing a view decrements the owner, never frees
 the buffer.
 
 **Lifetime.** Handles are refcounted (`nsl_tensor_retain`,
-`nsl_tensor_free`). `nsl_tensor_free_transient` is the codegen's "this
-intermediate is dead" hint; while the tape is recording it is deferred into
-`Tape::deferred_transients` and released at `nsl_tape_stop`, because tape
-nodes hold bare pointers as gradient-map keys and an address reused mid-step
-would alias two nodes.
+`nsl_tensor_free`). Tape nodes name values by id and hold their own reference
+to whatever their backward reads, so an intermediate that no op saves can be
+released right after its last consumer, also while recording; the built-in
+attention chain does. `nsl_tensor_free_transient` instead puts the release off
+until `nsl_tape_stop` while the tape is recording (`Tape::deferred_transients`);
+the `@flash_attention` launch releases its operand copies that way.
 
 ## Memory
 
@@ -774,8 +775,8 @@ change the gate.
   (`crates/nsl-runtime/tests/backward_does_not_consult_live_tape.rs`,
   `crates/nsl-runtime/tests/run_backward_core_matches_tape_backward.rs`). Tape nodes hold
   identities, not dereferenceable pointers.
-- **Transient frees are deferred while recording** (`Tape::deferred_transients`),
-  so an address cannot be recycled under a live node.
+- **A recording tape owns what it reads.** Each op holds a reference to every
+  tensor its backward reads, so the caller may release its own at once.
 - **Checkpoints are atomic**: `.tmp` + `rename`, and the sidecar's
   `model_sig` refuses a mismatched pair.
 - **Resume refuses drift**: corpus/geometry, seed, arithmetic fingerprint,

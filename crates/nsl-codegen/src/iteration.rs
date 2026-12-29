@@ -5,13 +5,16 @@
 //! runtime list walked by index (a string becomes the list of its
 //! characters, a dict the list of its keys), whose slots are read back as
 //! the element's type, or a tensor, which gives a copy of each row.
+//!
+//! A list made for the loop is freed when it ends, or by a `return` out of
+//! it. Only the list itself: what was read from it may be kept.
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types as cl_types;
 use cranelift_codegen::ir::{Block, InstBuilder, Value};
 use cranelift_frontend::{FunctionBuilder, Variable};
 
-use nsl_ast::expr::{Arg, Expr, ExprKind};
+use nsl_ast::expr::{Arg, Expr, ExprKind, SubscriptKind};
 use nsl_semantic::types::{Shape, Type};
 
 use crate::compiler::Compiler;
@@ -24,6 +27,8 @@ pub(crate) struct Iteration {
     step: Step,
     source: Source,
     elem: Type,
+    /// The list in `source`, when nothing but this iteration can reach it.
+    made: Option<Value>,
 }
 
 /// What the cursor indexes.
@@ -160,6 +165,36 @@ impl Compiler<'_> {
         self.compile_call_by_name(builder, "nsl_range", &[start, stop, step])
     }
 
+    /// Is the list `iterable` gives made here, so that no name or container
+    /// holds it: a literal, a comprehension, a slice, what `str.split` returns,
+    /// or what a builtin returns. A program's own `sorted` may hand back a list
+    /// somebody still holds.
+    fn makes_its_list(&self, state: &FuncState, iterable: &Expr) -> bool {
+        match &iterable.kind {
+            ExprKind::Paren(inner) => self.makes_its_list(state, inner),
+            ExprKind::ListLiteral(_) | ExprKind::ListComp { .. } => true,
+            ExprKind::Subscript { object, index } => {
+                matches!(**index, SubscriptKind::Slice { .. })
+                    && matches!(self.node_type(object.id), Type::List(_))
+            }
+            ExprKind::Call { callee, .. } => match &callee.kind {
+                ExprKind::Ident(sym) => {
+                    let name = self.resolve_sym(*sym);
+                    matches!(name, "sorted" | "reversed" | "zip" | "enumerate" | "map" | "filter")
+                        && !state.variables.contains_key(sym)
+                        && !self.registry.functions.contains_key(name)
+                        && !self.registry.nested_fns.contains(name)
+                        && !self.kernels.kernel_ptx_data.contains_key(name)
+                }
+                ExprKind::MemberAccess { object, member } => {
+                    *self.node_type(object.id) == Type::Str && self.resolve_sym(*member) == "split"
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Evaluate `iterable` and stand before its first element.
     pub(crate) fn begin_iteration(
         &mut self,
@@ -170,7 +205,8 @@ impl Compiler<'_> {
         let cursor = builder.declare_var(cl_types::I64);
         if let Some((start, stop, step)) = self.compile_range_bounds(builder, state, iterable)? {
             builder.def_var(cursor, start);
-            return Ok(Iteration { cursor, stop, step, source: Source::Range, elem: Type::Int });
+            let source = Source::Range;
+            return Ok(Iteration { cursor, stop, step, source, elem: Type::Int, made: None });
         }
         let start = builder.ins().iconst(cl_types::I64, 0);
         builder.def_var(cursor, start);
@@ -187,13 +223,21 @@ impl Compiler<'_> {
                 Self::track_tensor_temporary(state, tensor);
             }
             let stop = self.compile_call_by_name(builder, "nsl_tensor_shape_dim", &[tensor, start])?;
-            return Ok(Iteration { cursor, stop, step, source: Source::Rows(tensor), elem });
+            let source = Source::Rows(tensor);
+            return Ok(Iteration { cursor, stop, step, source, elem, made: None });
         }
         let value = self.compile_expr(builder, state, iterable)?;
         if ty.is_indeterminate() {
             let stop = self.compile_call_by_name(builder, "nsl_value_len", &[value])?;
-            return Ok(Iteration { cursor, stop, step, source: Source::Untyped(value), elem: Type::Unknown });
+            let source = Source::Untyped(value);
+            return Ok(Iteration { cursor, stop, step, source, elem: Type::Unknown, made: None });
         }
+        let made = match ty {
+            // The characters and the keys are listed for this loop.
+            Type::Str | Type::Dict(..) => true,
+            Type::List(_) => self.makes_its_list(state, iterable),
+            _ => false,
+        };
         let (list, elem) = match ty {
             Type::Str => {
                 let whole = self.compile_string_literal(builder, "")?;
@@ -208,7 +252,9 @@ impl Compiler<'_> {
             _ => (value, Type::Unknown),
         };
         let stop = self.compile_call_by_name(builder, "nsl_list_len", &[list])?;
-        Ok(Iteration { cursor, stop, step, source: Source::List(list), elem })
+        let made = made.then_some(list);
+        state.cleanup.loop_containers.extend(made);
+        Ok(Iteration { cursor, stop, step, source: Source::List(list), elem, made })
     }
 
     /// Stand before the first element of `list`, already compiled, whose
@@ -224,7 +270,8 @@ impl Compiler<'_> {
         builder.def_var(cursor, start);
         let stop = self.compile_call_by_name(builder, "nsl_list_len", &[list])?;
         let step = Step::Constant(1);
-        Ok(Iteration { cursor, stop, step, source: Source::List(list), elem })
+        // Its caller made the list or borrowed it, and frees it if it made it.
+        Ok(Iteration { cursor, stop, step, source: Source::List(list), elem, made: None })
     }
 
     /// Let go of what `begin_iteration` took, after the loop's last block.
@@ -237,6 +284,20 @@ impl Compiler<'_> {
         if let Source::Rows(tensor) = it.source {
             state.cleanup.tensor_temporaries.retain(|&v| v != tensor);
             self.compile_call_by_name(builder, "nsl_tensor_free", &[tensor])?;
+        }
+        self.release_made_list(builder, state, it)
+    }
+
+    /// Free the list made for `it`, after the loop's last block.
+    pub(crate) fn release_made_list(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        it: &Iteration,
+    ) -> Result<(), CodegenError> {
+        if let Some(list) = it.made {
+            state.cleanup.loop_containers.retain(|&v| v != list);
+            self.compile_call_by_name(builder, "nsl_list_free", &[list])?;
         }
         Ok(())
     }

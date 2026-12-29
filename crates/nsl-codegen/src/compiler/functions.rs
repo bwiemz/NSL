@@ -1,16 +1,20 @@
+use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{types as cl_types, Function, InstBuilder, MemFlagsData, UserFuncName, Value};
 use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::Module;
 
 use nsl_ast::decl::ModelMember;
-use nsl_ast::expr::ExprKind;
+use nsl_ast::expr::{Expr, ExprKind};
 use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_ast::visitor::{walk_expr, Visitor};
 use nsl_semantic::types::Type;
 
 use super::{Compiler, PendingLambda};
 use crate::context::FuncState;
 use crate::error::CodegenError;
+use crate::expr::builtin_returns_owned_ref;
+use crate::tuple_ownership::unparen;
 use crate::types::pointer_type;
 
 fn model_def_from_stmt(stmt: &Stmt) -> Option<&nsl_ast::decl::ModelDef> {
@@ -742,6 +746,143 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    /// Whether `init` hands a tensor that may be one of its temporaries to a
+    /// user's function, constructor or method, or to a function value. What
+    /// is called can keep it with no reference of its own (`w: Tensor =
+    /// [x][0]`), also inside what it returns, where no test of the stored
+    /// value sees it. Builtins and tensor methods keep none.
+    fn may_keep_a_temporary(&self, state: &FuncState, init: &Expr) -> bool {
+        struct Handed<'a, 'c> {
+            compiler: &'a Compiler<'c>,
+            state: &'a FuncState,
+            found: bool,
+        }
+        impl Handed<'_, '_> {
+            fn builtin(&self, callee: &Expr) -> bool {
+                match &unparen(callee).kind {
+                    ExprKind::Ident(name) => {
+                        let text = self.compiler.resolve_sym(*name);
+                        builtin_returns_owned_ref(text)
+                            && !self.compiler.registry.functions.contains_key(text)
+                            && !self.state.variables.contains_key(name)
+                    }
+                    ExprKind::MemberAccess { object, .. } => {
+                        self.compiler.node_type(object.id).is_tensor()
+                    }
+                    _ => false,
+                }
+            }
+
+            fn hand<'e>(&mut self, callee: &Expr, args: impl Iterator<Item = &'e Expr>) {
+                if self.builtin(callee) {
+                    return;
+                }
+                for arg in args {
+                    // A name is a parameter or a constant, not a temporary.
+                    self.found |= !matches!(unparen(arg).kind, ExprKind::Ident(_))
+                        && !holds_no_tensor(self.compiler.node_type(arg.id));
+                }
+            }
+
+            /// A list, dict or tuple takes a reference to an element only when
+            /// the checker types it as a tensor. Any other computed element
+            /// (`t * 2.0` of an unannotated `t`) may be a temporary that it
+            /// holds with none.
+            fn keep<'e>(&mut self, elements: impl Iterator<Item = &'e Expr>) {
+                for element in elements {
+                    let ty = self.compiler.node_type(element.id);
+                    self.found |= !matches!(
+                        unparen(element).kind,
+                        // A name is no temporary, and a literal's own
+                        // elements are looked at when it is visited.
+                        ExprKind::Ident(_)
+                            | ExprKind::ListLiteral(_)
+                            | ExprKind::TupleLiteral(_)
+                            | ExprKind::DictLiteral(_)
+                    ) && !ty.is_tensor()
+                        && !holds_no_tensor(ty);
+                }
+            }
+        }
+        impl Visitor for Handed<'_, '_> {
+            fn visit_expr(&mut self, expr: &Expr) {
+                match &expr.kind {
+                    ExprKind::Call { callee, args } => {
+                        self.hand(callee, args.iter().map(|arg| &arg.value));
+                    }
+                    // `x |> f(y)` is `f(x, y)`.
+                    ExprKind::Pipe { left, right } => {
+                        let (callee, rest) = match &right.kind {
+                            ExprKind::Call { callee, args } => (callee.as_ref(), args.as_slice()),
+                            _ => (right.as_ref(), &[][..]),
+                        };
+                        let args = std::iter::once(left.as_ref()).chain(rest.iter().map(|a| &a.value));
+                        self.hand(callee, args);
+                    }
+                    // Its statements can do anything.
+                    ExprKind::BlockExpr(_) => self.found = true,
+                    ExprKind::ListLiteral(items) | ExprKind::TupleLiteral(items) => {
+                        self.keep(items.iter());
+                    }
+                    ExprKind::DictLiteral(entries) => {
+                        self.keep(entries.iter().map(|(_, value)| value));
+                    }
+                    ExprKind::ListComp { element, .. } => {
+                        self.keep(std::iter::once(element.as_ref()));
+                    }
+                    _ => {}
+                }
+                walk_expr(self, expr);
+            }
+        }
+        let mut handed = Handed {
+            compiler: self,
+            state,
+            found: false,
+        };
+        handed.visit_expr(init);
+        handed.found
+    }
+
+    /// Release the tensors that `init` made on the way to `val`, the value
+    /// now stored in a field or an element of one, as the end of a `let`
+    /// statement does for its own.
+    ///
+    /// None is released where something `init` calls may have kept one (see
+    /// [`Self::may_keep_a_temporary`]): they stay allocated.
+    ///
+    /// A value with no reference of its own (one handed back by a callee that
+    /// counted none) can be one of those temporaries. Which it is shows only
+    /// when the program runs: the temporary that equals the stored value is
+    /// not released, and its reference is the field's.
+    fn free_initializer_temporaries(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        init: &Expr,
+        val: Value,
+    ) -> Result<(), CodegenError> {
+        if self.may_keep_a_temporary(state, init) {
+            // Forgotten, so that a later field does not release them either.
+            state.cleanup.tensor_temporaries.clear();
+            return Ok(());
+        }
+        if builder.func.dfg.value_type(val) == cl_types::I64
+            && !self.hands_over_reference(state, init)
+        {
+            for temp in &mut state.cleanup.tensor_temporaries {
+                if *temp != val {
+                    let stored = builder.ins().icmp(IntCC::Equal, *temp, val);
+                    let zero = builder.ins().iconst(cl_types::I64, 0);
+                    // Releasing 0 does nothing.
+                    *temp = builder.ins().select(stored, zero, *temp);
+                }
+            }
+        }
+        self.free_tensor_temporaries(builder, state, Some(val));
+        Ok(())
+    }
+
     fn compile_model_constructor(
         &mut self,
         md: &nsl_ast::decl::ModelDef,
@@ -839,6 +980,9 @@ impl Compiler<'_> {
                                             ptr,
                                             (field_offset + i * 8) as i32,
                                         );
+                                        self.free_initializer_temporaries(
+                                            &mut builder, &mut state, item, val,
+                                        )?;
                                     }
                                     continue;
                                 }
@@ -860,7 +1004,7 @@ impl Compiler<'_> {
                                     let counter = builder.use_var(counter_var);
                                     let limit = builder.ins().iconst(cl_types::I64, arr_size);
                                     let cond = builder.ins().icmp(
-                                        cranelift_codegen::ir::condcodes::IntCC::SignedLessThan,
+                                        IntCC::SignedLessThan,
                                         counter,
                                         limit,
                                     );
@@ -883,6 +1027,14 @@ impl Compiler<'_> {
                                     let total_off = builder.ins().iadd(base_off, elem_byte_offset);
                                     let addr = builder.ins().iadd(ptr, total_off);
                                     builder.ins().store(MemFlagsData::trusted(), init_val, addr, 0);
+                                    // Inside the body: what one element's
+                                    // initializer made, before the next.
+                                    self.free_initializer_temporaries(
+                                        &mut builder,
+                                        &mut state,
+                                        &init_expr_clone,
+                                        init_val,
+                                    )?;
 
                                     let next_counter = builder.use_var(counter_var);
                                     let one = builder.ins().iconst(cl_types::I64, 1);
@@ -927,6 +1079,9 @@ impl Compiler<'_> {
                                     .store(MemFlagsData::trusted(), val, ptr, *offset as i32);
                                 let field = (ptr, *offset as i64);
                                 self.keep_initializer(&mut builder, &mut state, md, init_expr, field, val)?;
+                                self.free_initializer_temporaries(
+                                    &mut builder, &mut state, init_expr, val,
+                                )?;
                                 self.end_value_holds(&mut builder, &mut state, mark)?;
                             } else {
                                 // Store zero for uninitialized fields
@@ -1113,7 +1268,7 @@ impl Compiler<'_> {
                         // Add implicit return if body doesn't end with one
                         let current = state.current_block.unwrap_or(entry);
                         if !crate::types::is_block_filled(&builder, current) {
-                            self.free_owned(&mut builder, &state)?;
+                            self.free_owned(&mut builder, &state, None)?;
                             if is_no_grad {
                                 self.compile_call_by_name(&mut builder, "nsl_tape_resume", &[])?;
                             }
@@ -1277,7 +1432,7 @@ impl Compiler<'_> {
                         // Add implicit return if body doesn't end with one.
                         let current = state.current_block.unwrap_or(entry);
                         if !crate::types::is_block_filled(&builder, current) {
-                            self.free_owned(&mut builder, &state)?;
+                            self.free_owned(&mut builder, &state, None)?;
                             if is_no_grad {
                                 self.compile_call_by_name(&mut builder, "nsl_tape_resume", &[])?;
                             }

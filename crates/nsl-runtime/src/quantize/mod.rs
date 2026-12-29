@@ -483,6 +483,17 @@ pub(crate) fn set_channel_scales(qt: &mut QuantizedTensor, inv_scales: &[f32]) {
     qt.channel_scales_len = inv_scales.len();
 }
 
+/// Why a file's `len` AWQ channel scales do not fit a tensor of `shape`, if
+/// they do not: there is one per row of a matrix, or none. Another count would
+/// be read as "no scales" by `matmul` and as scales for the first rows only by
+/// `dequantize`.
+pub(crate) fn channel_scales_len_error(shape: &[i64], len: usize) -> Option<String> {
+    let fits = len == 0 || (shape.len() == 2 && usize::try_from(shape[0]) == Ok(len));
+    (!fits).then(|| {
+        format!("{len} AWQ channel scales for shape {shape:?}; expected one per row of a matrix, or none")
+    })
+}
+
 /// Build a CPU `QuantizedTensor` directly from deserialized raw payload slices
 /// (used by `safetensors_io::nsl_load_quantized_safetensors`).
 #[cfg(feature = "interop")]
@@ -527,6 +538,10 @@ pub(crate) fn from_raw_parts_cpu(
             zp_slice.len(),
             expected_scales
         ));
+    }
+
+    if let Some(msg) = channel_scales_len_error(shape, channel_scales_slice.map_or(0, <[f32]>::len)) {
+        return Err(msg);
     }
 
     let qt_ptr = alloc_qtensor(shape.as_ptr(), ndim, dtype, granularity, gran_axis, group_size);

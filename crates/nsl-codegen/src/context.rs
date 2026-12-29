@@ -73,6 +73,9 @@ pub struct TensorCleanupState {
     /// Cranelift Values of intermediate tensor results that need freeing after the current statement.
     /// Prevents memory leaks from compound expressions like `a + b + c`.
     pub tensor_temporaries: Vec<ir::Value>,
+    /// The lists made for the loops being compiled, which a `return` out of
+    /// them frees; see [`crate::iteration`].
+    pub loop_containers: Vec<ir::Value>,
     /// Cranelift Values of DataLoader pointers that need stop+free at scope exit.
     pub dataloader_vars: Vec<ir::Value>,
     /// The handles in `dataloader_vars` made by `TensorLoader`, whose batches
@@ -132,6 +135,7 @@ impl TensorCleanupState {
     pub fn new() -> Self {
         TensorCleanupState {
             tensor_temporaries: Vec::new(),
+            loop_containers: Vec::new(),
             dataloader_vars: Vec::new(),
             row_loader_vars: std::collections::HashSet::new(),
             temp_scope_stack: Vec::new(),
