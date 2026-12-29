@@ -361,7 +361,7 @@ pub enum PrimalOp {
     /// Conv2d gradient (source AD). `kind` selects grad_input/grad_weight/grad_bias;
     /// inputs are `[grad_output, input, weight]`. Lowers to the matching
     /// `nsl_conv2d_{input,weight,bias}_backward` FFI, which wraps the same
-    /// verified nested-loop `conv2d_backward` the tape path uses.
+    /// `conv2d_backward` the tape path uses.
     Conv2dBackward {
         kind: ConvGradKind,
         stride: usize,
