@@ -2299,6 +2299,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - They computed `floor(a / b)` and `a - floor(a / b) * b`, which is wrong when the quotient rounds: `1.0 // 0.1` was 10 (Python: 9.0), `1.0 % 0.1` was 0 (0.09999999999999995), `1e17 % 3.0` was 0 (1.0) and `5.0 % inf` was NaN (5.0). Float division by zero gives the same values as before.
   - `1 // 0`, `1 % 0` and `1 / 0` on ints print ``nsl: integer `//` by zero`` and abort, instead of dying with "Illegal instruction".
   - `INT_MIN // -1` wraps to `INT_MIN` and `INT_MIN % -1` is 0, as in NumPy and PyTorch. It was a floating point exception.
+<!-- AWQ scale count checked on load (2026-12-29). -->
+- **A quantized model file with the wrong number of AWQ channel scales is refused.** `model_load` and `load_quantized_safetensors` took any number of them. `matmul` then ignored them and `dequantize` applied them to the first rows only, so the model gave wrong numbers without a message. Files NSL wrote are not affected.
 
 <!-- A list walked and bound again inside the same loop (2026-12-28). -->
 - **A `let` inside a loop over a name no longer frees the list the loop is walking.**
