@@ -149,6 +149,10 @@ macro_rules! for_each_runtime_fn {
             // Power
             [scalar] nsl_pow_int(i64, i64) -> i64 = power::nsl_pow_int;
             [scalar] nsl_pow_float(f64, f64) -> f64 = power::nsl_pow_float;
+            // Floored division and remainder
+            [scalar] nsl_float_floordiv(f64, f64) -> f64 = tensor::array_ops::nsl_float_floordiv;
+            [scalar] nsl_float_mod(f64, f64) -> f64 = tensor::array_ops::nsl_float_mod;
+            [scalar] nsl_integer_zero_division(i64) -> () = tensor::array_ops::nsl_integer_zero_division;
             // Type conversions
             [scalar] nsl_str_to_int(i64) -> i64 = string::nsl_str_to_int;
             [scalar] nsl_str_to_float(i64) -> f64 = string::nsl_str_to_float;
@@ -1452,6 +1456,7 @@ mod tests {
         // 663: the row that keeps a field tensor lent without a reference.
         // 667: the reduction over several dims, `split` with a limit, `strip`
         // of given characters and `sorted` by key.
-        assert_eq!(RUNTIME_ABI.len(), 667);
+        // 670: the scalar float `//` and `%` and the integer zero-divisor report.
+        assert_eq!(RUNTIME_ABI.len(), 670);
     }
 }

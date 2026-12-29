@@ -8,7 +8,7 @@
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types as cl_types;
-use cranelift_codegen::ir::{BlockArg, InstBuilder, MemFlagsData, Value};
+use cranelift_codegen::ir::{BlockArg, InstBuilder, InstructionData, MemFlagsData, Opcode, Value, ValueDef};
 use cranelift_frontend::FunctionBuilder;
 
 use nsl_ast::expr::{Arg, Expr};
@@ -21,6 +21,17 @@ use crate::error::CodegenError;
 use crate::types::{is_float_type, is_int_type, nsl_type_to_cl};
 
 type ClType = cranelift_codegen::ir::Type;
+
+/// The value of an integer that is a constant in the code being emitted.
+pub(crate) fn constant_int(builder: &FunctionBuilder, value: Value) -> Option<i64> {
+    let ValueDef::Result(inst, _) = builder.func.dfg.value_def(value) else {
+        return None;
+    };
+    match builder.func.dfg.insts[inst] {
+        InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => Some(imm.bits()),
+        _ => None,
+    }
+}
 
 impl Compiler<'_> {
     /// `val` as a `to`: the implicit conversions of the language (int to
@@ -82,7 +93,7 @@ impl Compiler<'_> {
         let (mut lhs, mut rhs, mut is_float) = self.unify(builder, lhs, rhs);
         if !is_float && matches!(op, BinOp::Div | BinOp::FloorDiv | BinOp::Mod) {
             // A zero divisor stops the program instead of raising SIGFPE.
-            self.compile_divmod_guard(builder, state, rhs)?;
+            self.compile_divmod_guard(builder, state, rhs, op)?;
             if matches!(op, BinOp::Div) && !exact_int_div {
                 lhs = self.coerce(builder, lhs, cl_types::F64);
                 rhs = self.coerce(builder, rhs, cl_types::F64);
@@ -97,35 +108,16 @@ impl Compiler<'_> {
             BinOp::Add => builder.ins().iadd(lhs, rhs),
             BinOp::Sub => builder.ins().isub(lhs, rhs),
             BinOp::Mul => builder.ins().imul(lhs, rhs),
-            BinOp::Div => builder.ins().sdiv(lhs, rhs),
             BinOp::FloorDiv | BinOp::Mod if is_float => {
-                let quotient = builder.ins().fdiv(lhs, rhs);
-                let floored = builder.ins().floor(quotient);
-                if matches!(op, BinOp::FloorDiv) {
-                    floored
-                } else {
-                    let whole = builder.ins().fmul(floored, rhs);
-                    builder.ins().fsub(lhs, whole)
-                }
+                // The tensor kernels' rule, which is Python's: `floor(a / b)`
+                // is wrong when the quotient rounds (`1.0 // 0.1` is 9).
+                let ty = builder.func.dfg.value_type(lhs);
+                let (l, r) = (self.coerce(builder, lhs, cl_types::F64), self.coerce(builder, rhs, cl_types::F64));
+                let name = if matches!(op, BinOp::FloorDiv) { "nsl_float_floordiv" } else { "nsl_float_mod" };
+                let out = self.compile_call_by_name(builder, name, &[l, r])?;
+                self.coerce(builder, out, ty)
             }
-            BinOp::FloorDiv | BinOp::Mod => {
-                // The machine truncates toward zero: adjust when the
-                // remainder is nonzero and the operands' signs differ.
-                let quotient = builder.ins().sdiv(lhs, rhs);
-                let whole = builder.ins().imul(quotient, rhs);
-                let rem = builder.ins().isub(lhs, whole);
-                let inexact = builder.ins().icmp_imm_s(IntCC::NotEqual, rem, 0);
-                let signs = builder.ins().bxor(lhs, rhs);
-                let differ = builder.ins().icmp_imm_s(IntCC::SignedLessThan, signs, 0);
-                let adjust = builder.ins().band(inexact, differ);
-                if matches!(op, BinOp::FloorDiv) {
-                    let lower = builder.ins().iadd_imm_s(quotient, -1);
-                    builder.ins().select(adjust, lower, quotient)
-                } else {
-                    let shifted = builder.ins().iadd(rem, rhs);
-                    builder.ins().select(adjust, shifted, rem)
-                }
-            }
+            BinOp::Div | BinOp::FloorDiv | BinOp::Mod => self.compile_int_division(builder, op, lhs, rhs),
             BinOp::Pow if is_float => {
                 let ty = builder.func.dfg.value_type(lhs);
                 let (l, r) = (self.coerce(builder, lhs, cl_types::F64), self.coerce(builder, rhs, cl_types::F64));
@@ -142,6 +134,51 @@ impl Compiler<'_> {
             BinOp::BitOr if !is_float => builder.ins().bor(lhs, rhs),
             _ => return Err(CodegenError::new(format!("unsupported binary op: {op:?}"))),
         })
+    }
+
+    /// `/` (the exact kind), `//` or `%` on two integers, the divisor known
+    /// not to be zero. `//` and `%` round toward negative infinity.
+    fn compile_int_division(&mut self, builder: &mut FunctionBuilder, op: BinOp, lhs: Value, rhs: Value) -> Value {
+        // `sdiv` faults on `INT_MIN / -1`, so there the divisor is 1 and the
+        // quotient is negated, which wraps to `INT_MIN` as NumPy and PyTorch
+        // do. A constant divisor other than -1 needs none of this.
+        let minus_one = match constant_int(builder, rhs) {
+            Some(c) if c != -1 => None,
+            _ => Some(builder.ins().icmp_imm_s(IntCC::Equal, rhs, -1)),
+        };
+        let divisor = match minus_one {
+            Some(minus_one) => {
+                let ty = builder.func.dfg.value_type(rhs);
+                let one = builder.ins().iconst(ty, 1);
+                builder.ins().select(minus_one, one, rhs)
+            }
+            None => rhs,
+        };
+        let mut quotient = builder.ins().sdiv(lhs, divisor);
+        if !matches!(op, BinOp::Div) {
+            // The machine truncates toward zero: adjust when the remainder is
+            // nonzero and the operands' signs differ. (Dividing by the 1 that
+            // stands for -1 leaves no remainder, so neither is adjusted.)
+            let whole = builder.ins().imul(quotient, divisor);
+            let rem = builder.ins().isub(lhs, whole);
+            let inexact = builder.ins().icmp_imm_s(IntCC::NotEqual, rem, 0);
+            let signs = builder.ins().bxor(lhs, divisor);
+            let differ = builder.ins().icmp_imm_s(IntCC::SignedLessThan, signs, 0);
+            let adjust = builder.ins().band(inexact, differ);
+            if matches!(op, BinOp::Mod) {
+                let shifted = builder.ins().iadd(rem, divisor);
+                return builder.ins().select(adjust, shifted, rem);
+            }
+            let lower = builder.ins().iadd_imm_s(quotient, -1);
+            quotient = builder.ins().select(adjust, lower, quotient);
+        }
+        match minus_one {
+            Some(minus_one) => {
+                let negated = builder.ins().ineg(lhs);
+                builder.ins().select(minus_one, negated, quotient)
+            }
+            None => quotient,
+        }
     }
 
     /// `lhs op rhs` for the six comparisons, by value: strings and containers
