@@ -289,3 +289,54 @@ print(kept[0])
 "#;
     assert_prints(source, "dict read", &[THREE; 8]);
 }
+
+/// `d.k` copies the value of a dict of tensors as `d["k"]` does.
+#[test]
+fn a_dict_member_read_given_to_a_function_value_is_held() {
+    let source = r#"fn wrap(x: Tensor) -> List<Tensor>:
+    return [x]
+
+struct H:
+    step: (Tensor) -> List<Tensor>
+
+struct B:
+    t: Tensor
+
+fn run():
+    let d = {"a": ones([2]) * 3.0}
+    let ds = [{"a": ones([2]) * 3.0}]
+    let f = |x: Tensor| [x]
+    let g = |x: Tensor| {"k": x}
+    let made = |x: Tensor| B(t=x)
+    let h = H(wrap)
+    let fs = [wrap]
+    let named = wrap
+    fn nested(x: Tensor) -> List<Tensor>:
+        return [x]
+    let a = f(d.a)
+    let b = g((d.a))
+    let c = d.a |> f
+    let e = made(d.a)
+    let i = h.step(d.a)
+    let j = nested(d.a)
+    let l = f(d.a.to(f64))
+    let m = named(d.a)
+    let n = fs[0](ds[0].a)
+    let o = [f(d.a) for k in range(2)]
+    d["a"] = ones([2]) * 4.0
+    print(churn())
+    print(a[0])
+    print(b["k"])
+    print(c[0])
+    print(e.t)
+    print(i[0])
+    print(j[0])
+    print(l[0])
+    print(m[0])
+    print(n[0])
+    print(o[1][0])
+
+run()
+"#;
+    assert_prints(source, "dict member read", &[THREE; 10]);
+}

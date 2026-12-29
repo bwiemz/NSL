@@ -3646,13 +3646,23 @@ impl Compiler<'_> {
     }
 
     /// A variable, or a field or element of something that hands out what it
-    /// holds: indexing a tensor makes a new one, and `d[k]` of a dict of
-    /// tensors copies the value, for the statement to release.
+    /// holds: indexing a tensor makes a new one, and `d[k]` or `d.k` of a dict
+    /// of tensors copies the value, for the statement to release.
     fn is_held_value(&self, expr: &Expr) -> bool {
         match &expr.kind {
             ExprKind::Paren(inner) => self.is_held_value(inner),
             ExprKind::Ident(_) => true,
-            ExprKind::MemberAccess { object, .. } => !self.node_type(object.id).is_tensor(),
+            // A struct or model field is held. Any other tensor read by name
+            // is copied out of a dict, see `compile_member_access`.
+            ExprKind::MemberAccess { object, .. } => {
+                let object = self.node_type(object.id);
+                !(object.is_tensor()
+                    || (self.node_type(expr.id).is_tensor()
+                        && !matches!(
+                            object.strip_borrow(),
+                            Type::Struct { .. } | Type::Model { .. }
+                        )))
+            }
             ExprKind::Subscript { object, .. } => {
                 let object = self.node_type(object.id);
                 !(object.is_tensor() || matches!(object, Type::Dict(_, value) if value.is_tensor()))
