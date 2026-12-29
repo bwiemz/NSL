@@ -45,7 +45,9 @@
 //! (`nsl_list_push_owned`, `nsl_list_set_owned`) and give it up when the slot
 //! is written over. A read that may keep the handle forfeits that reference,
 //! in the runtime, so [`list_slots`] names the reads that keep none, and the
-//! names whose tensors such a slot may take.
+//! names whose tensors such a slot may take. One may come out of a tuple, at
+//! a position [`tuple_returns`] finds every `return` of the callee fills with
+//! a new tensor of its own.
 
 use std::collections::{HashMap, HashSet};
 
@@ -186,6 +188,9 @@ struct Walk<'a, 'f> {
     in_dicts: HashSet<Symbol>,
     /// `Some` for the walk of [`list_slots`], which has no candidates.
     slots: Option<Slots>,
+    /// `Some` for the walk of [`tuple_returns`]: what each `return` hands back
+    /// at each position, `None` for one that is not a tuple literal.
+    tuples: Option<Vec<Option<Vec<Returned>>>>,
 }
 
 impl Walk<'_, '_> {
@@ -369,10 +374,89 @@ impl Walk<'_, '_> {
             }
             self.new_value(value)
         });
+        self.hold(name, new);
+    }
+
+    /// `name` holds a new tensor resting on `new`, or something else.
+    fn hold(&mut self, name: Symbol, new: Option<Vec<String>>) {
         let held = self.held.entry(name).or_insert_with(|| Some(HashSet::new()));
         match (held.as_mut(), new) {
             (Some(held), Some(new)) => held.extend(new),
             _ => *held = None,
+        }
+    }
+
+    /// The key of the function or method `value` calls, when `parts` take the
+    /// tensors of the tuple it returns apart: each may then be new.
+    fn tuple_call(&mut self, parts: &[Pattern], value: &Expr) -> Option<String> {
+        if (self.slots.is_none() && self.tuples.is_none())
+            || self.capturing > 0
+            || parts.iter().any(|part| matches!(part.kind, PatternKind::Rest(_)))
+            || !matches!(self.facts.ty(value).strip_borrow(), Type::Tuple(items) if items.len() == parts.len())
+            || !crate::tuple_ownership::settled(&self.facts.ty(value))
+        {
+            return None;
+        }
+        let ExprKind::Call { callee, .. } = &unparen(value).kind else {
+            return None;
+        };
+        let (key, function) = match &unparen(callee).kind {
+            ExprKind::Ident(name) => ((self.facts.name)(*name), Some(*name)),
+            ExprKind::MemberAccess { object, member } => {
+                let Type::Model { name, .. } = self.facts.ty(object).strip_borrow().clone() else {
+                    return None;
+                };
+                let model = (self.facts.name)(name);
+                let method = (self.facts.name)(*member);
+                (crate::escape::method_key(&model, &method), None)
+            }
+            _ => return None,
+        };
+        if !(self.facts.is_plain_function)(&key) {
+            return None;
+        }
+        self.named.extend(function);
+        Some(key)
+    }
+
+    /// `let (a, b) = f()`, where `key` is `f`.
+    fn destructure(&mut self, parts: &[Pattern], value: &Expr, key: &str) {
+        let ty = self.facts.ty(value);
+        let Type::Tuple(items) = ty.strip_borrow() else {
+            return;
+        };
+        for (i, (part, item)) in parts.iter().zip(items).enumerate() {
+            match part.kind {
+                PatternKind::Ident(name) if item.is_tensor() => {
+                    self.bind(name);
+                    *self.lets.entry(name).or_default() += 1;
+                    let needs = HashSet::from([format!("{key}#{i}")]);
+                    self.hold(name, Some(needs.into_iter().collect()));
+                }
+                _ => self.visit_pattern(part),
+            }
+        }
+    }
+
+    /// One item of a returned tuple literal: a name it holds once leaves with
+    /// it as a returned name does.
+    fn returned_item(&mut self, items: &[Expr], item: &Expr) -> Returned {
+        match self.plain_name(item) {
+            Some(name)
+                if items
+                    .iter()
+                    .filter(|other| matches!(unparen(other).kind, ExprKind::Ident(n) if n == name))
+                    .count()
+                    == 1 =>
+            {
+                self.stray.insert(name);
+                Returned::Name(name)
+            }
+            _ => {
+                let new = self.new_value(item);
+                self.visit_expr(item);
+                new.map_or(Returned::Other, Returned::New)
+            }
         }
     }
 
@@ -645,6 +729,16 @@ impl Visitor for Walk<'_, '_> {
                         None => self.refuse(name),
                     }
                 }
+                PatternKind::Tuple(ref parts) => match value
+                    .as_ref()
+                    .and_then(|value| Some((value, self.tuple_call(parts, value)?)))
+                {
+                    Some((value, key)) => {
+                        self.destructure(parts, value, &key);
+                        self.visit_expr(value);
+                    }
+                    None => walk_stmt(self, stmt),
+                },
                 _ => walk_stmt(self, stmt),
             },
             StmtKind::Assign { target, op, value } => self.assign(target, *op, value),
@@ -657,6 +751,24 @@ impl Visitor for Walk<'_, '_> {
                 self.loop_over(iterable, pattern);
                 self.visit_block(body);
                 self.loops.truncate(outside);
+            }
+            StmtKind::Return(value) if self.tuples.is_some() => {
+                let items = value.as_ref().and_then(|value| match &unparen(value).kind {
+                    ExprKind::TupleLiteral(items) => Some(items),
+                    _ => None,
+                });
+                let returned = match items {
+                    Some(items) if self.capturing == 0 => {
+                        Some(items.iter().map(|item| self.returned_item(items, item)).collect())
+                    }
+                    _ => {
+                        walk_stmt(self, stmt);
+                        None
+                    }
+                };
+                if let Some(tuples) = &mut self.tuples {
+                    tuples.push(returned);
+                }
             }
             StmtKind::Return(value) => {
                 // Returning takes a reference for the caller.
@@ -800,6 +912,7 @@ fn walk<'a, 'f>(
     candidates: HashSet<Symbol>,
     dicts_count: bool,
     slots: Option<Slots>,
+    tuples: Option<Vec<Option<Vec<Returned>>>>,
 ) -> Walk<'a, 'f> {
     let mut walk = Walk {
         facts,
@@ -822,6 +935,7 @@ fn walk<'a, 'f>(
         dicts_count,
         in_dicts: HashSet::new(),
         slots,
+        tuples,
     };
     for stmt in body {
         walk.visit_stmt(stmt);
@@ -860,6 +974,17 @@ impl Walk<'_, '_> {
             && !params.contains(&name)
             && !self.shared.contains(&name);
         only.then(|| self.held.get(&name)?.as_ref()).flatten()
+    }
+
+    /// The names put into a candidate list.
+    fn listed_names(&self) -> HashSet<Symbol> {
+        self.stored
+            .iter()
+            .filter_map(|(_, source)| match source {
+                Source::Name(name) => Some(*name),
+                Source::Element(_) => None,
+            })
+            .collect()
     }
 
     /// The candidates that are freed with their tensors.
@@ -959,7 +1084,7 @@ pub(super) fn find(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> Te
     if candidates.is_empty() {
         return TensorLists::default();
     }
-    let mut walk = walk(body, facts, candidates, false, None);
+    let mut walk = walk(body, facts, candidates, false, None, None);
     if walk.shadowed(params) {
         return TensorLists::default();
     }
@@ -977,7 +1102,7 @@ pub(super) fn find(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> Te
 /// to: each is alone in the sense of a list's names, and is neither returned
 /// nor put into a list.
 pub(super) fn given_to_dicts(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> HashSet<Symbol> {
-    let walk = walk(body, facts, candidates(body), true, None);
+    let walk = walk(body, facts, candidates(body), true, None, None);
     if walk.shadowed(params) {
         return HashSet::new();
     }
@@ -1007,7 +1132,7 @@ pub(super) fn given_to_dicts(body: &[Stmt], params: &HashSet<Symbol>, facts: &Fa
 
 /// What the slots of the lists in `body` may release.
 pub(super) fn list_slots(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> ListSlots {
-    let mut walk = walk(body, facts, HashSet::new(), false, Some(Slots::default()));
+    let mut walk = walk(body, facts, HashSet::new(), false, Some(Slots::default()), None);
     let slots = walk.slots.take().unwrap_or_default();
     if walk.shadowed(params) {
         return ListSlots::default();
@@ -1051,18 +1176,11 @@ pub(super) fn returns(def: &FnDef, facts: &Facts) -> Option<Vec<String>> {
     }
     let body = &def.body.stmts;
     let params: HashSet<Symbol> = def.params.iter().map(|param| param.name).collect();
-    let walk = walk(body, facts, candidates(body), false, None);
+    let walk = walk(body, facts, candidates(body), false, None, None);
     if walk.shadowed(&params) {
         return None;
     }
-    let listed: HashSet<Symbol> = walk
-        .stored
-        .iter()
-        .filter_map(|(_, source)| match source {
-            Source::Name(name) => Some(*name),
-            Source::Element(_) => None,
-        })
-        .collect();
+    let listed = walk.listed_names();
     let mut needs = Vec::new();
     let mut named = HashSet::new();
     for returned in &walk.returned {
@@ -1078,4 +1196,38 @@ pub(super) fn returns(def: &FnDef, facts: &Facts) -> Option<Vec<String>> {
         }
     }
     (!walk.returned.is_empty()).then_some(needs)
+}
+
+/// For a body that returns a tuple literal on every path: what each position
+/// rests on to be a new tensor of its own every time, or `None`.
+pub(super) fn tuple_returns(def: &FnDef, facts: &Facts) -> Option<Vec<Option<Vec<String>>>> {
+    if !always_returns(&def.body) {
+        return None;
+    }
+    let body = &def.body.stmts;
+    let params: HashSet<Symbol> = def.params.iter().map(|param| param.name).collect();
+    let mut walk = walk(body, facts, candidates(body), false, None, Some(Vec::new()));
+    if walk.shadowed(&params) {
+        return None;
+    }
+    let returns = walk.tuples.take()?.into_iter().collect::<Option<Vec<_>>>()?;
+    let arity = returns.first()?.len();
+    if returns.iter().any(|items| items.len() != arity) {
+        return None;
+    }
+    let listed = walk.listed_names();
+    let position = |i: usize| {
+        let mut needs = Vec::new();
+        for items in &returns {
+            match &items[i] {
+                Returned::New(functions) => needs.extend_from_slice(functions),
+                Returned::Name(name) if !listed.contains(name) => {
+                    needs.extend(walk.alone(*name, &params)?.iter().cloned());
+                }
+                Returned::Name(_) | Returned::Other => return None,
+            }
+        }
+        Some(needs)
+    };
+    Some((0..arity).map(position).collect())
 }

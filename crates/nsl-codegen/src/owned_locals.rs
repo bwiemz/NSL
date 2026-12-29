@@ -732,6 +732,20 @@ impl Compiler<'_> {
         })
     }
 
+    /// The same for each position of the tuple `def` returns.
+    pub(crate) fn tuple_return_needs(
+        &self,
+        def: &nsl_ast::decl::FnDef,
+    ) -> Option<Vec<Option<Vec<String>>>> {
+        self.with_facts(|facts| {
+            let scan = Scan::of(&def.body.stmts, facts);
+            if scan.lowered || scan.opaque {
+                return None;
+            }
+            tensor_lists::tuple_returns(def, facts)
+        })
+    }
+
     /// Whether the value of `expr` is a tensor the statement made and alone
     /// holds.
     pub(crate) fn is_new_tensor(&self, expr: &Expr) -> bool {

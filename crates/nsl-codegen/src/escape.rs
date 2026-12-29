@@ -39,6 +39,7 @@
 //!   * it is stored into a field or a container element (`self.buf = p`,
 //!     `xs[i] = p`),
 //!   * it is placed in an aggregate literal (`[p]`, `(p, q)`, `{"k": p}`),
+//!     unless that is the list `stack` or `tensor_cat` copies from,
 //!   * it is captured by a lambda,
 //!   * it is yielded,
 //!   * it is passed to a callee that escapes it in turn.
@@ -841,6 +842,11 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
                     span: left.span,
                 });
                 args.extend(rest.iter().cloned());
+                // A piped list is built like any other, which holds what is
+                // put in it: walk it as one.
+                if matches!(left.kind, ExprKind::ListLiteral(_)) {
+                    self.visit_reads(left);
+                }
                 self.taint_of_call(callee, &args)
             }
 
@@ -1019,8 +1025,7 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
                 }
                 ExprKind::MemberAccess { object, member } => {
                     let m = (self.resolve)(*member);
-                    // Resolve by unique method name across all analysed
-                    // models: any ambiguity falls back to "unknown" (escapes).
+                    // The one method of that name, if there is only one.
                     let matches: Vec<&String> = self
                         .defs
                         .keys()
@@ -1029,13 +1034,13 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
                     if matches.len() == 1 {
                         namesake = Some(matches[0].clone());
                     }
-                    // Only an instance of that model calls that method. On a
+                    // Only an instance of a model calls its method. On a
                     // struct, say, the member is a function value in a field,
-                    // which may keep what it is given.
-                    let key = namesake.clone().filter(|k| {
-                        self.receiver_model(object)
-                            .is_some_and(|model| method_key(&model, &m) == *k)
-                    });
+                    // which may keep what it is given: unknown, so escapes.
+                    let key = self
+                        .receiver_model(object)
+                        .map(|model| method_key(&model, &m))
+                        .filter(|k| self.defs.contains_key(k));
                     (key, Some(m), Some(object.as_ref()))
                 }
                 _ => (None, None, None),
@@ -1080,8 +1085,21 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             && !self.bound.contains(sym)
             && let Some(effect) = called.as_deref().and_then(builtin_effect)
         {
+            // These copy from a list written as their argument, which is
+            // freed with the call: its items are only read.
+            let copies = matches!(called.as_deref(), Some("stack" | "tensor_cat"))
+                && !self.nested_fns.contains(sym);
             let mut result = Taint::new();
-            for a in args {
+            for (i, a) in args.iter().enumerate() {
+                if copies
+                    && i == 0
+                    && let ExprKind::ListLiteral(items) = &a.value.kind
+                {
+                    for item in items {
+                        self.visit_reads(item);
+                    }
+                    continue;
+                }
                 let t = self.taint_of(&a.value);
                 if effect == BuiltinEffect::MayReturnArgument {
                     result.extend(t);

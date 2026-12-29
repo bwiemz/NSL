@@ -211,6 +211,9 @@ impl Compiler<'_> {
                 .or_insert(needs);
         }
         let mut bodies = Bodies::new();
+        // The bodies to read the returned tuples of, once it is known which
+        // calls are as written; `None` for a key that two have.
+        let mut tuple_bodies = std::collections::HashMap::new();
         // The bodies that can be read for `handle_returns`; `None` for a key
         // that two have.
         let mut plain_bodies = std::collections::HashMap::new();
@@ -244,6 +247,10 @@ impl Compiler<'_> {
                     if unchanged {
                         as_written.insert(key.clone());
                     }
+                    tuple_bodies
+                        .entry(key.clone())
+                        .and_modify(|seen| *seen = None)
+                        .or_insert(unchanged.then_some(def));
                     plain_bodies
                         .entry(key.clone())
                         .and_modify(|seen| *seen = None)
@@ -258,9 +265,15 @@ impl Compiler<'_> {
                             let needs = if plain { self.new_return_needs(def) } else { None };
                             let method = self.resolve_sym(def.name);
                             let key = crate::escape::method_key(&model, method);
-                            if !decorated && !adapted(&model) && only_no_grad(decorators) {
+                            let unchanged =
+                                !decorated && !adapted(&model) && only_no_grad(decorators);
+                            if unchanged {
                                 as_written.insert(key.clone());
                             }
+                            tuple_bodies
+                                .entry(key.clone())
+                                .and_modify(|seen| *seen = None)
+                                .or_insert(unchanged.then_some(def));
                             plain_bodies
                                 .entry(key.clone())
                                 .and_modify(|seen| *seen = None)
@@ -291,9 +304,17 @@ impl Compiler<'_> {
             let name = self.resolve_sym(name).to_string();
             as_written.remove(&name);
             plain_bodies.remove(&name);
+            tuple_bodies.remove(&name);
             bodies.insert(name, None);
         }
         self.plain_functions = as_written;
+        // The position `i` of the tuple `key` returns is under `key#i`.
+        for (key, def) in tuple_bodies {
+            let positions = def.and_then(|def| self.tuple_return_needs(def));
+            for (i, needs) in positions.into_iter().flatten().enumerate() {
+                add(&mut bodies, format!("{key}#{i}"), needs);
+            }
+        }
         self.new_returns = crate::new_tensors::new_returns(bodies);
         let handles = plain_bodies
             .into_iter()
