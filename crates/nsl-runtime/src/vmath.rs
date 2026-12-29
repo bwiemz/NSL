@@ -219,6 +219,30 @@ pub(crate) unsafe fn run_on(isa: Isa, kernel: impl Vectorised) {
     kernel.run()
 }
 
+// === Reading ahead ===
+
+/// How far ahead of a sequential read [`prefetch`] is asked for. Without it a
+/// sum of more than the caches hold waits for one line after another.
+pub(crate) const PREFETCH_BYTES: usize = 4096;
+
+/// Asks for the cache lines that hold `len` elements from `from`. A hint: it
+/// reads nothing and changes no result, so any address will do, past the end
+/// of a buffer included.
+#[inline(always)]
+pub(crate) fn prefetch<T>(from: *const T, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        let from = from.cast::<i8>();
+        for line in (0..len * size_of::<T>()).step_by(64) {
+            // SAFETY: a prefetch cannot fault, whatever the address.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(from.wrapping_add(line)) };
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (from, len);
+}
+
 // === Element by element ===
 
 /// `dst[i] = op([src[0][i], src[1][i], ..])`
@@ -512,6 +536,117 @@ pub(crate) fn softmax_f32<'d>(x: &[f32], out: &'d mut [MaybeUninit<f32>]) -> &'d
         *v /= sum;
     }
     out
+}
+
+// === softmax across an outer axis ===
+
+/// The most slices [`SoftmaxColumns`] takes side by side, two of the widest
+/// registers, and the fewest it is worth it for, one.
+const COLUMNS: usize = 32;
+const FEWEST_COLUMNS: usize = LANES;
+
+/// [`softmax_f32`] of the slices `slices` along the middle axis of row-major
+/// `[outer, len, inner]`, neighbouring slices side by side: their elements are
+/// copied out as they lie, a row of the block at a time, and each step of the
+/// softmax is then a row operation. Every slice goes through the additions of
+/// [`softmax_f32`] in the same order.
+struct SoftmaxColumns {
+    src: Shared<f32>,
+    dst: Shared<f32>,
+    len: usize,
+    inner: usize,
+    slices: std::ops::Range<usize>,
+}
+
+/// The slices [`SoftmaxColumns`] copies out at once: at most 65536 elements,
+/// as for [`gathered`].
+fn columns(len: usize) -> usize {
+    ((1 << 16) / len).min(COLUMNS)
+}
+
+impl Vectorised for SoftmaxColumns {
+    #[inline(always)]
+    fn run(self) {
+        let SoftmaxColumns { src, dst, len, inner, slices } = self;
+        let most = columns(len);
+        let mut block = vec![0.0_f32; len * most];
+        let (mut slice, end) = (slices.start, slices.end);
+        while slice < end {
+            let (outer, first) = (slice / inner, slice % inner);
+            let width = most.min(inner - first).min(end - slice);
+            let start = outer * len * inner + first;
+            // SAFETY (here and below): `softmax_slices`'s caller vouches for
+            // the buffers, and no other thread has these slices of `dst`.
+            let row = |k: usize| unsafe { std::slice::from_raw_parts(src.at(start + k * inner) as *const f32, width) };
+            let mut max = [f32::NEG_INFINITY; COLUMNS];
+            let max = &mut max[..width];
+            for (k, kept) in block.chunks_exact_mut(width).take(len).enumerate() {
+                for ((kept, m), &v) in kept.iter_mut().zip(max.iter_mut()).zip(row(k)) {
+                    *kept = v;
+                    *m = if v > *m { v } else { *m };
+                }
+            }
+            let mut lanes = [[0.0_f32; COLUMNS]; LANES];
+            for (k, shifted) in block.chunks_exact_mut(width).take(len).enumerate() {
+                let sums = &mut lanes[k % LANES][..width];
+                for ((e, sum), &m) in shifted.iter_mut().zip(sums).zip(max.iter()) {
+                    *e = exp_f32(*e - m);
+                    *sum += *e;
+                }
+            }
+            let mut n = LANES;
+            while n > 1 {
+                n /= 2;
+                let (low, high) = lanes.split_at_mut(n);
+                for (low, high) in low.iter_mut().zip(high.iter()) {
+                    for (a, &b) in low[..width].iter_mut().zip(&high[..width]) {
+                        *a += b;
+                    }
+                }
+            }
+            let sum = &lanes[0][..width];
+            for (k, shifted) in block.chunks_exact(width).take(len).enumerate() {
+                let out = unsafe { std::slice::from_raw_parts_mut(dst.at(start + k * inner).cast::<MaybeUninit<f32>>(), width) };
+                for ((out, &e), &sum) in out.iter_mut().zip(shifted).zip(sum) {
+                    out.write(e / sum);
+                }
+            }
+            // A sum is NaN only if the slice held a NaN, or nothing above
+            // -inf. Which NaN the additions keep depends on how the compiler
+            // ordered their operands, so such a slice is done again exactly as
+            // a contiguous one is.
+            for (j, sum) in sum.iter().enumerate() {
+                if sum.is_nan() {
+                    let x: Vec<f32> = (0..len).map(|k| row(k)[j]).collect();
+                    let mut out = vec![MaybeUninit::uninit(); len];
+                    for (k, &v) in softmax_f32(&x, &mut out).iter().enumerate() {
+                        // SAFETY: as above.
+                        unsafe { *dst.at(start + k * inner + j) = v };
+                    }
+                }
+            }
+            slice += width;
+        }
+    }
+}
+
+/// f32 softmax along the middle axis of row-major `[outer, len, inner]`
+/// buffers, sharing the slices among threads. `ns` is a rough cost of one
+/// element.
+///
+/// # Safety
+/// As for [`apply_to_slices`].
+pub(crate) unsafe fn softmax_slices(src: *const f32, dst: *mut f32, [outer, len, inner]: [usize; 3], ns: usize) {
+    if len == 0 || inner < FEWEST_COLUMNS || columns(len) < FEWEST_COLUMNS {
+        // SAFETY: the caller's contract.
+        return unsafe { apply_to_slices([src], dst, [outer, len, inner], ns, Softmax) };
+    }
+    let (src, dst) = (Shared(src as *mut f32), Shared(dst));
+    par::split(outer * inner, ns.saturating_mul(len), |slices| {
+        if !slices.is_empty() {
+            vectorised(SoftmaxColumns { src, dst, len, inner, slices });
+        }
+    });
 }
 
 /// `log(softmax(x))` of one slice.
@@ -822,6 +957,73 @@ mod tests {
             }
             check(&x, [outer, len, inner], "softmax", Softmax);
             check(&x, [outer, len, inner], "log_softmax", LogSoftmax);
+        }
+    }
+
+    /// Softmax across an outer axis takes neighbouring slices side by side and
+    /// gives, on every instruction set and however the slices are shared, what
+    /// each slice gives on its own.
+    #[test]
+    fn softmax_side_by_side_has_the_bits_of_each_slice_alone() {
+        for [outer, len, inner] in [[1, 1, 16], [2, 5, 17], [3, 17, 40], [2, 300, 33], [1, 2000, 70], [1, 4097, 16], [300, 48, 21]] {
+            let n = outer * len * inner;
+            let mut x: Vec<f32> = (0..n).map(|i| ((i * 7919) % 20011) as f32 / 1000.0 - 10.0).collect();
+            // Columns with one NaN, with two, with a NaN and both infinities,
+            // of -inf only, and with a -0.0.
+            for o in 0..outer {
+                let mut set = |i: usize, k: usize, v: f32| x[(o * len + k % len) * inner + i] = v;
+                set(2, len / 2, f32::from_bits(0x7fc0_0001));
+                set(5, 1, f32::from_bits(0x7fc0_0002));
+                set(5, len / 2, f32::from_bits(0xffc0_0003));
+                set(9, 0, f32::INFINITY);
+                set(9, len / 3, f32::NEG_INFINITY);
+                set(9, len - 1, f32::from_bits(0x7fc0_0004));
+                for k in 0..len {
+                    set(11, k, f32::NEG_INFINITY);
+                }
+                set(13, len - 1, -0.0);
+            }
+            // Which of two NaNs comes out of an addition depends on the order
+            // the compiler gives its operands, which differs between
+            // instruction sets: there only the NaN is asked for.
+            let check = |got: &[f32], isa: Isa| {
+                for o in 0..outer {
+                    for i in 0..inner {
+                        let at = |k: usize| (o * len + k) * inner + i;
+                        let alone: Vec<f32> = (0..len).map(|k| x[at(k)]).collect();
+                        for (k, want) in slice_bits(isa, &alone, Softmax).into_iter().enumerate() {
+                            let got = got[at(k)];
+                            let either = (i == 5 || i == 9) && got.is_nan() && f32::from_bits(want).is_nan();
+                            assert!(got.to_bits() == want || either, "{isa:?}, [{outer}, {len}, {inner}] at {o}, {k}, {i}");
+                        }
+                    }
+                }
+            };
+            let mut out = vec![0.0_f32; n];
+            // SAFETY: both hold `outer * len * inner` elements.
+            unsafe { softmax_slices(x.as_ptr(), out.as_mut_ptr(), [outer, len, inner], 2) };
+            check(&out, Isa::widest());
+            if columns(len) < FEWEST_COLUMNS {
+                continue;
+            }
+            for isa in Isa::supported() {
+                let mut out = vec![0.0_f32; n];
+                // Shares that start in the middle of a row of slices.
+                let mid = outer * inner / 2 + 3;
+                for slices in [0..mid, mid..outer * inner] {
+                    let kernel = SoftmaxColumns {
+                        src: Shared(x.as_ptr() as *mut f32),
+                        dst: Shared(out.as_mut_ptr()),
+                        len,
+                        inner,
+                        slices,
+                    };
+                    // SAFETY: `supported` names only what the CPU has, and the
+                    // buffers hold every slice.
+                    unsafe { run_on(isa, kernel) };
+                }
+                check(&out, isa);
+            }
         }
     }
 

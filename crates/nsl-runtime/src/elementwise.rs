@@ -162,6 +162,54 @@ pub(crate) unsafe fn map_run<T: Copy, U>(a: *const T, out: *mut U, len: usize, o
     }
 }
 
+/// Elements of a row that [`fold_rows`] turns into lanes at once.
+const ROW_TURN: usize = 8;
+
+/// `acc[l] = step(l, acc[l], rows[l][j])` for every `j` in order, the `L` rows
+/// side by side. Each row's steps are a chain, one waiting for the one before;
+/// the rows are turned first, so that one vector operation takes a step of
+/// every chain: read row by row, each element needs a load of its own.
+///
+/// The rows are of one length. What `step` does with two NaNs must not be left
+/// to an operator: the compiler orders the operands of a vector operation as
+/// it likes.
+#[inline(always)]
+pub(crate) fn fold_rows<T: Copy, A: Copy, const L: usize>(
+    rows: [&[T]; L],
+    acc: &mut [A; L],
+    step: impl Fn(usize, A, T) -> A,
+) {
+    // Plain loops: `array::map` may not be inlined, and then it runs without
+    // the instructions the caller's loop is compiled for.
+    let n = rows.first().map_or(0, |row| row.len());
+    let turns = if L > 1 { n / ROW_TURN } else { 0 };
+    if turns > 0 {
+        let mut chunked = [rows[0].as_chunks::<ROW_TURN>().0; L];
+        for (chunked, row) in chunked.iter_mut().zip(&rows) {
+            *chunked = &row.as_chunks::<ROW_TURN>().0[..turns];
+        }
+        for turn in 0..turns {
+            let mut turned = [[rows[0][0]; L]; ROW_TURN];
+            for (l, row) in chunked.iter().enumerate() {
+                let next = &row[turn];
+                for (i, across) in turned.iter_mut().enumerate() {
+                    across[l] = next[i];
+                }
+            }
+            for across in &turned {
+                for (l, (acc, &v)) in acc.iter_mut().zip(across).enumerate() {
+                    *acc = step(l, *acc, v);
+                }
+            }
+        }
+    }
+    for j in turns * ROW_TURN..n {
+        for (l, (acc, row)) in acc.iter_mut().zip(&rows).enumerate() {
+            *acc = step(l, *acc, row[j]);
+        }
+    }
+}
+
 // === Whole buffers ===
 
 struct Zip<T, F> {

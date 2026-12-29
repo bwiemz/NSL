@@ -20,6 +20,8 @@ mod alias_tests;
 #[cfg(test)]
 mod elementwise_tests;
 #[cfg(test)]
+mod kernel_tests;
+#[cfg(test)]
 mod parallel_tests;
 #[cfg(test)]
 mod transcendental_tests;
@@ -3154,6 +3156,62 @@ pub(crate) fn embedding_output_shape(
     (shape, strides, ndim as i64, len)
 }
 
+/// The first `n` elements of an index tensor's storage, as `read_index`
+/// reads them.
+fn index_values(indices: &NslTensor, n: usize) -> Vec<i64> {
+    // SAFETY (below): the caller names no more elements than the tensor holds.
+    macro_rules! values {
+        ($t:ty) => {
+            (0..n).map(|i| unsafe { *(indices.data as *const $t).add(i) } as i64).collect()
+        };
+    }
+    match indices.dtype {
+        DTYPE_F32 => values!(f32),
+        DTYPE_I32 => values!(i32),
+        _ => (0..n).map(|i| indices.read_index(i)).collect(),
+    }
+}
+
+/// Copies row `ids[i]` of `table` to row `i` of `out`, rows of `width` bytes,
+/// sharing the rows among threads.
+///
+/// # Safety
+/// Every id names a row of `table`, `out` has room for `ids.len()` rows, and
+/// the two do not overlap.
+unsafe fn gather_rows(table: *const u8, out: *mut u8, width: usize, ids: &[i64]) {
+    /// Rows of exactly `W` bytes: a copy of a length known here is a load and
+    /// a store or two, not a call.
+    unsafe fn fixed<const W: usize>(table: *const u8, out: *mut u8, ids: &[i64], rows: std::ops::Range<usize>) {
+        for i in rows {
+            // SAFETY: `gather_rows`'s contract.
+            unsafe { out.add(i * W).cast::<[u8; W]>().write(table.add(ids[i] as usize * W).cast::<[u8; W]>().read()) };
+        }
+    }
+    let (table, out) = (Shared(table as *mut u8), Shared(out));
+    // A row costs a cache miss or two and then its bytes.
+    par::split(ids.len(), 5 + width / 16, |rows| {
+        // Bound whole, so that the closure takes the `Shared`, not its pointer.
+        let (table, out) = (table, out);
+        let (table, out) = (table.0 as *const u8, out.0);
+        // SAFETY: `gather_rows`'s contract; `rows` is one thread's.
+        unsafe {
+            match width {
+                4 => fixed::<4>(table, out, ids, rows),
+                8 => fixed::<8>(table, out, ids, rows),
+                16 => fixed::<16>(table, out, ids, rows),
+                32 => fixed::<32>(table, out, ids, rows),
+                64 => fixed::<64>(table, out, ids, rows),
+                128 => fixed::<128>(table, out, ids, rows),
+                _ => {
+                    for i in rows {
+                        std::ptr::copy_nonoverlapping(table.add(ids[i] as usize * width), out.add(i * width), width);
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Rows of the 2D table `weight` picked by `indices`: for indices of shape
 /// `[d0, .., dk]` the result is `[d0, .., dk, embed_dim]` (PyTorch's
 /// `nn.Embedding`).
@@ -3193,16 +3251,16 @@ pub extern "C" fn nsl_tensor_embedding_lookup(weight_ptr: i64, indices_ptr: i64)
     // is a synchronous host-to-device copy per call. Exact float equality, so
     // only the vector the device copy holds qualifies.
     let mut host_iota = false;
+    let mut host_ids = None;
     if indices.device == 0 && weight.ndim == 2 {
         let rows = unsafe { *weight.shape.add(0) };
         let n = indices.len as usize;
-        // `read_index(i)` reads storage linearly: check the indices in their
+        // `index_values` reads storage linearly: read the indices in their
         // logical order, which a strided (or expanded) view's storage is not.
         host_iota = with_row_major([indices_ptr], |[idx_rm]| {
             let indices = NslTensor::from_ptr_ref(idx_rm);
-            let mut iota = indices.dtype == 1;
-            for i in 0..n {
-                let raw_idx = indices.read_index(i);
+            let ids = index_values(indices, n);
+            for (i, &raw_idx) in ids.iter().enumerate() {
                 if raw_idx < 0 || raw_idx >= rows {
                     crate::nsl_log!(ERROR, "nsl", "nsl: embedding_lookup index {} at position {} is out of bounds \
                          for a table with {} rows",
@@ -3210,11 +3268,11 @@ pub extern "C" fn nsl_tensor_embedding_lookup(weight_ptr: i64, indices_ptr: i64)
                     );
                     std::process::abort();
                 }
-                if iota && unsafe { *indices.data_f32().add(i) } != i as f32 {
-                    iota = false;
-                }
             }
-            iota
+            host_ids = Some(ids);
+            // SAFETY: a row-major f32 tensor with `n` elements.
+            indices.dtype == 1
+                && (0..n).all(|i| unsafe { *indices.data_f32().add(i) } == i as f32)
         });
     }
 
@@ -3275,27 +3333,19 @@ pub extern "C" fn nsl_tensor_embedding_lookup(weight_ptr: i64, indices_ptr: i64)
     // record below still names the caller's tensors.
     with_row_major([weight_ptr, indices_ptr], |[w_rm, idx_rm]| {
         let weight = NslTensor::from_ptr_ref(w_rm);
-        let indices = NslTensor::from_ptr_ref(idx_rm);
-        for i in 0..num_ids {
-            // Already validated above for host-resident indices, which is every
-            // index reaching this CPU path. Kept as a defensive re-check because
-            // the copy below is an unchecked raw pointer add.
-            let raw_idx = indices.read_index(i);
-            if raw_idx < 0 || raw_idx >= vocab_size as i64 {
-                crate::nsl_log!(ERROR, "nsl", "nsl: embedding_lookup index {} out of bounds for vocab_size {}",
-                    raw_idx, vocab_size
-                );
-                std::process::abort();
-            }
-            let idx = raw_idx as usize;
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    (weight.data as *const u8).add((idx * embed_dim) * elem_size),
-                    out_data_raw.add(i * embed_dim * elem_size),
-                    embed_dim * elem_size,
-                );
-            }
+        let ids = host_ids.unwrap_or_else(|| index_values(NslTensor::from_ptr_ref(idx_rm), num_ids));
+        // Host indices were checked above, which is every index reaching this
+        // CPU path. Checked again for the others, because the copy below is an
+        // unchecked raw pointer add.
+        if let Some(&raw_idx) = ids.iter().find(|&&raw| raw < 0 || raw >= vocab_size as i64) {
+            crate::nsl_log!(ERROR, "nsl", "nsl: embedding_lookup index {} out of bounds for vocab_size {}",
+                raw_idx, vocab_size
+            );
+            std::process::abort();
         }
+        // SAFETY: the table holds `vocab_size` rows of this many bytes, every
+        // id is below that, and the output has a row for each.
+        unsafe { gather_rows(weight.data as *const u8, out_data_raw, embed_dim * elem_size, &ids) };
     });
 
     // Output data was allocated via checked_alloc (CPU heap), so device must be 0.
@@ -3365,11 +3415,33 @@ struct LayerNormRows<T> {
     eps: f64,
     /// Where each row's mean and inverse deviation go, if they are wanted.
     stats: Option<(*mut f64, *mut f64)>,
+    /// How many of the tensor's rows are in a whole group of four. Only the
+    /// choice between two NaNs reads it, see [`nan_row_sum`].
+    grouped: usize,
 }
 
-/// Rows normalised together. A row's sums are chains of additions, each
-/// waiting for the one before; rows side by side keep the adder busy.
-const LAYERNORM_LANES: usize = 4;
+/// Rows whose statistics are taken together. A row's sums are chains of
+/// additions, each waiting for the one before; rows side by side keep the
+/// adder busy.
+const LAYERNORM_LANES: usize = 8;
+
+/// The sum of a row that holds a NaN, or that adds +inf to -inf: the same
+/// additions as the loop over several rows, with the choice between two NaNs
+/// written out. The output shows that NaN, and its sign and payload must not
+/// depend on how the rows happen to be grouped. The choice follows from the
+/// row's index alone, and is the one the loop over rows in groups of four
+/// gave: in such a group an f32 (or half) row keeps the last NaN, an f64 row
+/// keeps the first, or the last element if it is a NaN and the row's length is
+/// odd; a row left over keeps the first.
+#[cold]
+fn nan_row_sum<T: Real>(row: &[T], grouped: bool) -> f64 {
+    let n = row.len();
+    let single = std::mem::size_of::<T>() == 4;
+    row.iter().enumerate().fold(0.0, |sum, (j, &v)| {
+        let v = v.wide();
+        if grouped && (single || (n % 2 == 1 && j == n - 1)) { v.plus(sum) } else { sum.plus(v) }
+    })
+}
 
 impl<T: Real> LayerNormRows<T> {
     /// Normalises the `L` rows from `first`.
@@ -3380,28 +3452,35 @@ impl<T: Real> LayerNormRows<T> {
     unsafe fn block<const L: usize>(&self, first: usize) {
         let n = self.n;
         // SAFETY (here and below): the caller's contract.
-        let x: [&[T]; L] = std::array::from_fn(|l| unsafe { std::slice::from_raw_parts(self.x.add((first + l) * n), n) });
+        let mut x: [&[T]; L] = [&[]; L];
+        for (l, row) in x.iter_mut().enumerate() {
+            *row = unsafe { std::slice::from_raw_parts(self.x.add((first + l) * n), n) };
+        }
         // Every row's sums add in element order, in f64.
         let mut mean = [0.0_f64; L];
-        for j in 0..n {
-            for l in 0..L {
-                mean[l] += x[l][j].wide();
+        elementwise::fold_rows(x, &mut mean, |_, sum, v| sum + v.wide());
+        for (l, m) in mean.iter_mut().enumerate() {
+            if m.is_nan() {
+                *m = nan_row_sum(x[l], first + l < self.grouped);
             }
-        }
-        for m in &mut mean {
             *m /= n as f64;
         }
         let mut var = [0.0_f64; L];
-        for j in 0..n {
-            for l in 0..L {
-                let diff = x[l][j].wide() - mean[l];
-                var[l] += diff * diff;
-            }
-        }
+        elementwise::fold_rows(x, &mut var, |l, sum, v| {
+            let diff = v.wide() - mean[l];
+            sum + diff * diff
+        });
         let (w, b) = unsafe { (std::slice::from_raw_parts(self.w, n), std::slice::from_raw_parts(self.b, n)) };
         for l in 0..L {
-            let (mean, inv_std) = (mean[l], 1.0 / (var[l] / n as f64 + self.eps).sqrt());
             let row = first + l;
+            let (mean, var) = (mean[l], var[l] / n as f64);
+            // A variance that is NaN although the mean is not comes from an
+            // infinite element. If `eps` is a NaN too, the output shows which
+            // of the two the addition kept: chosen by the row's index, as for
+            // the mean.
+            let var_first = row < self.grouped && (std::mem::size_of::<T>() == 4 || row % 4 < 2);
+            let spread = if var_first { var.plus(self.eps) } else { self.eps.plus(var) };
+            let inv_std = 1.0 / spread.sqrt();
             let out = unsafe {
                 if let Some((means, inv_stds)) = self.stats {
                     *means.add(row) = mean;
@@ -3425,6 +3504,10 @@ impl<T: Real> Kernel for LayerNormRows<T> {
             while row + LAYERNORM_LANES <= self.rows.end {
                 self.block::<LAYERNORM_LANES>(row);
                 row += LAYERNORM_LANES;
+            }
+            if row + 4 <= self.rows.end {
+                self.block::<4>(row);
+                row += 4;
             }
             while row < self.rows.end {
                 self.block::<1>(row);
@@ -3452,12 +3535,107 @@ unsafe fn layernorm_rows<T: Real>(
 ) {
     let (x, w, b, out) = (Shared(x as *mut T), Shared(w as *mut T), Shared(b as *mut T), Shared(out));
     let stats = stats.map(|(m, s)| (Shared(m), Shared(s)));
+    let grouped = num_rows - num_rows % 4;
     // About 1 ns an element: two passes of f64 additions and one over the
     // output.
     par::split(num_rows, n, |rows| {
         let (x, w, b, out) = (x, w, b, out);
         let stats = stats.map(|(m, s)| (m.0, s.0));
-        elementwise::widest(LayerNormRows { x: x.0, w: w.0, b: b.0, out: out.0, rows, n, eps, stats });
+        elementwise::widest(LayerNormRows { x: x.0, w: w.0, b: b.0, out: out.0, rows, n, eps, stats, grouped });
+    });
+}
+
+/// Some rows of a host RMSNorm: each divided by its own root mean square and
+/// scaled.
+struct RmsNormRows<T> {
+    x: *const T,
+    w: *const T,
+    out: *mut T,
+    rows: std::ops::Range<usize>,
+    n: usize,
+    eps: f64,
+    /// Where each row's root mean square goes.
+    rms: *mut f64,
+}
+
+/// The sum of the squares of a row that holds a NaN: the same additions as the
+/// loop over several rows, with the choice between two NaNs written out. The
+/// output shows that NaN. The choice follows from the element's index, and is
+/// the one the loop over a single row gave: in each whole group of four the
+/// last three take over from the NaN before them, any other element does not.
+#[cold]
+fn nan_row_square_sum<T: Real>(row: &[T]) -> f64 {
+    let whole = row.len() - row.len() % 4;
+    row.iter().enumerate().fold(0.0, |sum, (j, &v)| {
+        let square = v.wide() * v.wide();
+        if j < whole && j % 4 != 0 { square.plus(sum) } else { sum.plus(square) }
+    })
+}
+
+impl<T: Real> RmsNormRows<T> {
+    /// Normalises the `L` rows from `first`.
+    ///
+    /// # Safety
+    /// As for `rmsnorm_rows`, and the rows are this thread's.
+    #[inline(always)]
+    unsafe fn block<const L: usize>(&self, first: usize) {
+        let n = self.n;
+        // SAFETY (here and below): the caller's contract.
+        let mut x: [&[T]; L] = [&[]; L];
+        for (l, row) in x.iter_mut().enumerate() {
+            *row = unsafe { std::slice::from_raw_parts(self.x.add((first + l) * n), n) };
+        }
+        let mut sums = [0.0_f64; L];
+        elementwise::fold_rows(x, &mut sums, |_, sum, v| sum + v.wide() * v.wide());
+        let w = unsafe { std::slice::from_raw_parts(self.w, n) };
+        for l in 0..L {
+            let row = first + l;
+            let sum = if sums[l].is_nan() { nan_row_square_sum(x[l]) } else { sums[l] };
+            let rms = (sum / n as f64).plus(self.eps).sqrt();
+            let out = unsafe {
+                *self.rms.add(row) = rms;
+                std::slice::from_raw_parts_mut(self.out.add(row * n).cast::<std::mem::MaybeUninit<T>>(), n)
+            };
+            for ((out, &x), &w) in out.iter_mut().zip(x[l]).zip(w) {
+                out.write(T::narrow((x.wide() / rms).times(w.wide())));
+            }
+        }
+    }
+}
+
+impl<T: Real> Kernel for RmsNormRows<T> {
+    #[inline(always)]
+    fn run(self) {
+        let mut row = self.rows.start;
+        // SAFETY: `rmsnorm_rows`'s contract; `rows` is one thread's.
+        unsafe {
+            while row + LAYERNORM_LANES <= self.rows.end {
+                self.block::<LAYERNORM_LANES>(row);
+                row += LAYERNORM_LANES;
+            }
+            if row + 4 <= self.rows.end {
+                self.block::<4>(row);
+                row += 4;
+            }
+            while row < self.rows.end {
+                self.block::<1>(row);
+                row += 1;
+            }
+        }
+    }
+}
+
+/// RMSNorm of `num_rows` rows of `n` elements, shared among threads by rows.
+///
+/// # Safety
+/// `x` and `out` hold `num_rows * n` elements, `w` holds `n` and `rms` has room
+/// for `num_rows`; `out` and `rms` overlap nothing.
+unsafe fn rmsnorm_rows<T: Real>(x: *const T, w: *const T, out: *mut T, num_rows: usize, n: usize, eps: f64, rms: *mut f64) {
+    let (x, w, out, rms) = (Shared(x as *mut T), Shared(w as *mut T), Shared(out), Shared(rms));
+    // About 1 ns an element: a pass of f64 additions and a division.
+    par::split(num_rows, n, |rows| {
+        let (x, w, out, rms) = (x, w, out, rms);
+        elementwise::widest(RmsNormRows { x: x.0, w: w.0, out: out.0, rows, n, eps, rms: rms.0 });
     });
 }
 
@@ -3718,26 +3896,17 @@ pub extern "C" fn nsl_tensor_rmsnorm(input_ptr: i64, weight_ptr: i64, eps: f64) 
     let rms_strides = NslTensor::compute_strides(rms_shape, 1);
     let rms_data = checked_alloc(num_rows * std::mem::size_of::<f64>()) as *mut f64;
 
-    for row in 0..num_rows {
-        let base = row * n;
-        let mut sum_sq = 0.0_f64;
-        for j in 0..n {
-            let x = if in_dtype == 1 { unsafe { *input.data_f32().add(base + j) as f64 } }
-                    else { unsafe { *input.data_f64().add(base + j) } };
-            sum_sq += x * x;
-        }
-        let rms_val = (sum_sq / n as f64 + eps).sqrt();
-        unsafe { *rms_data.add(row) = rms_val };
-        for j in 0..n {
-            let x = if in_dtype == 1 { unsafe { *input.data_f32().add(base + j) as f64 } }
-                    else { unsafe { *input.data_f64().add(base + j) } };
-            let w = if weight.dtype == 1 { unsafe { *weight.data_f32().add(j) as f64 } }
-                    else { unsafe { *weight.data_f64().add(j) } };
-            let val = x / rms_val * w;
-            if in_dtype == 1 {
-                unsafe { *(out_data_raw as *mut f32).add(base + j) = val as f32 };
+    if num_rows > 0 {
+        // SAFETY: the input is row-major with `num_rows` rows of `n`, the
+        // output and the root mean squares are new and of those sizes, and the
+        // weight holds `n` values of the input's dtype from its first.
+        unsafe {
+            if in_dtype == DTYPE_F32 {
+                let w = weight.data_f32();
+                rmsnorm_rows(input.data_f32(), w, out_data_raw as *mut f32, num_rows, n, eps, rms_data);
             } else {
-                unsafe { *(out_data_raw as *mut f64).add(base + j) = val };
+                let w = weight.data_f64();
+                rmsnorm_rows(input.data_f64(), w, out_data_raw as *mut f64, num_rows, n, eps, rms_data);
             }
         }
     }
