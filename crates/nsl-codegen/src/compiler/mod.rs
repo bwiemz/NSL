@@ -114,8 +114,9 @@ pub struct PendingLambda {
     /// False for a lambda of type `-> void`, whose body is only run.
     pub returns_value: bool,
     /// The outer variables the body reads, in the order the function value
-    /// holds them (see `crate::closure`).
-    pub captures: Vec<(Symbol, cl_types::Type)>,
+    /// holds them (see `crate::closure`), with `None` for a slot the body
+    /// does not read.
+    pub captures: Vec<(Option<Symbol>, cl_types::Type)>,
 }
 
 /// Sub-struct grouping all type-system registration state out of the `Compiler` god-object.
