@@ -24,9 +24,11 @@
 //! would have to be cleared all over, nor kept when freed, and its size does
 //! not count towards what was once in use. It does push kept buffers out.
 //!
-//! While a buffer is kept, the start of it cannot be read or written. Reading a
-//! freed tensor of this size crashed when the buffer was unmapped at once, and
-//! it still does, rather than reading what the buffer holds next.
+//! While a buffer is kept, the whole pages at its start cannot be read or
+//! written. A pass over a freed tensor of this size crashed when the buffer was
+//! unmapped at once, and it still does, rather than reading what the buffer
+//! holds next. Where buffers cannot be closed like that (not unix), a program
+//! keeps none.
 
 use std::alloc::{Layout, alloc, alloc_zeroed, dealloc, realloc};
 use std::cell::Cell;
@@ -54,6 +56,7 @@ const MOST_KEPT: usize = 16;
 /// Bytes at the start of a kept buffer that are closed to reads and writes. A
 /// pass over a freed tensor starts here. Closing all of it would cost as much
 /// again as a tenth of a pass, for each reuse.
+#[cfg(unix)]
 const GUARDED: usize = 1 << 20;
 
 /// Whether `CACHE` is in use: in a program, not in a shared library, whose host
@@ -231,11 +234,11 @@ impl Cache {
     }
 }
 
-/// Starts keeping large buffers, unless `NSL_CPU_CACHE_MB` is 0 or the address
-/// space is limited.
+/// Starts keeping large buffers, unless `NSL_CPU_CACHE_MB` is 0, the address
+/// space is limited, or `set_open` cannot close what is kept (not unix).
 pub(super) fn keep() {
     let limit = limit_of(std::env::var("NSL_CPU_CACHE_MB").ok().as_deref());
-    if limit > 0 && !address_space_is_limited() {
+    if cfg!(unix) && limit > 0 && !address_space_is_limited() {
         lock(&CACHE).limit = limit;
         ON.store(true, Ordering::Relaxed);
     }
@@ -287,7 +290,7 @@ unsafe fn set_open((at, size): Buffer, open: bool) -> bool {
     end <= start || unsafe { libc::mprotect(start as *mut libc::c_void, end - start, access) == 0 }
 }
 
-/// Buffers are only kept where `set_open` can close them.
+/// Nothing to do: `keep` keeps nothing where buffers cannot be closed.
 #[cfg(not(unix))]
 unsafe fn set_open(_: Buffer, _: bool) -> bool {
     true
@@ -735,6 +738,15 @@ mod tests {
         assert_eq!(limit_of(Some("lots")), DEFAULT_LIMIT_MB << 20);
     }
 
+    /// A kept buffer that stays open would give a read of a freed tensor what
+    /// the buffer holds next.
+    #[cfg(not(unix))]
+    #[test]
+    fn a_program_keeps_nothing_where_buffers_cannot_be_closed() {
+        keep();
+        assert!(!ON.load(Ordering::Relaxed));
+    }
+
     /// What `/proc/self/maps` says may be done with the byte at `at`.
     #[cfg(target_os = "linux")]
     fn access(at: usize) -> String {
@@ -798,7 +810,12 @@ mod tests {
             assert_eq!(lock(&cache).kept, []);
             free(&cache, larger, size + 8 * MB);
             let smaller = allocate(&cache, size, false);
-            assert_eq!(*smaller.add(size - 1), 0xEF);
+            // Only glibc resizes a kept buffer. Elsewhere it is released, to
+            // make room for the new one.
+            assert_eq!(lock(&cache).kept, []);
+            if RESIZES_IN_PLACE {
+                assert_eq!(*smaller.add(size - 1), 0xEF);
+            }
             free(&cache, smaller, size);
             let kept = lock(&cache).empty();
             assert_eq!(kept.len(), 1);

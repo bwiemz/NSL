@@ -74,6 +74,8 @@ impl<T: Copy> Operand<T> {
 /// One product as the `narrow` kernels take it: A `[m, k]` whose rows lie
 /// together (`a.cs == 1`), B `[k, n]`, and C with `rsc` elements a row.
 #[derive(Clone, Copy)]
+// Only the x86 kernels read the fields: there is none for other CPUs.
+#[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), allow(dead_code))]
 pub(crate) struct Product<T> {
     m: usize,
     k: usize,

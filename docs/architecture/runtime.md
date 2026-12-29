@@ -225,8 +225,11 @@ thread, and what is left when it ends; those under 64 bytes are not), and what i
 keeps within `NSL_CPU_CACHE_MB` (1024). A zero-filled buffer is neither made
 from a kept one nor kept, and does not count towards that mark: the pages of a
 new one take no memory until written to. Under a limit on the address space
-(`ulimit -v`, `-d`) nothing is kept. The first MiB of a kept buffer is closed
-with `mprotect` while it waits, so a read of a freed tensor still crashes.
+(`ulimit -v`, `-d`) nothing is kept. The whole pages in the first MiB of a kept
+buffer are closed with `mprotect` while it waits, so a pass over a freed tensor
+still crashes; a read of only its first few KiB, in the page it shares with
+glibc's chunk header, does not. Windows builds keep nothing, having no such
+guard there.
 
 **Kernel threads** (`src/par.rs`). On Linux a compiled program (one whose
 `main` ran `nsl_args_init`) keeps a pool of threads from its first large kernel
