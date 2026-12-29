@@ -10,12 +10,14 @@ function <model ctor 'Toy'>() -> i64 <callconv> {
     sig3 = (i64) -> i64 <callconv>
     sig4 = (i64) <callconv>
     sig5 = (i64, f64, i8) -> i64 <callconv>
+    sig6 = (i64) <callconv>
     fn0 = nsl_alloc sig0
     fn1 = nsl_list_new sig1
     fn2 = nsl_list_push sig2
     fn3 = nsl_tensor_ones sig3
     fn4 = nsl_list_free sig4
     fn5 = nsl_tensor_mul_scalar sig5
+    fn6 = nsl_tensor_free sig6
 
 block0:
     v0 = iconst.i64 8
@@ -32,6 +34,8 @@ block0:
     v8 = iconst.i8 0
     v9 = call fn5(v5, v7, v8)  ; v7 = 0x1.999999999999ap-4, v8 = 0
     store notrap aligned v9, v1
+    call fn6(v5)
+    v10 = iconst.i64 0
     return v1
 }
 
