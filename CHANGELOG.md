@@ -2283,7 +2283,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - Whatever may keep an element gets it for good, as before: a second name that is stored or returned, iteration, or a function that keeps its argument.
   - The items of a list written as the argument of `stack` or `tensor_cat` no longer count as kept by the function, and a method call is judged by the method of the receiver's model when several models have one of that name, so some temporaries passed as arguments are now freed.
   - Still kept, as before: a list or tuple inside a list (`cache[i] = [k, v]` still peaks at 278 MB), anything stored inside a `grad`, `train` or `distill` block, and everything under `--source-ad` or `--linear-types`.
-  - Speed and memory: the loops over int lists, dicts and lists of tensors that were measured, a bubble sort of 8,000 ints and 1.2 million tensor reads among them, run within 10% of before or faster. A list or tuple takes the same memory as before.
+  - Speed and memory: the loops over int lists that were measured, a bubble sort among them, and 1.5 million `sum(ts[i])` calls run as fast as before or faster. A name bound to an element of a list of tensors (`let a = ts[i]`) now takes and releases a reference, about 20 ns a read: a loop that does nothing else with `a` takes 0.7 s for 30 million reads against 0.09 s before, and one that also sums it is about 25% slower. A list or tuple takes the same memory as before.
 
 <!-- Dict values are released when replaced or freed with their dict (2026-12-28). -->
 - **A dict releases a tensor when its entry is replaced, and when the dict is freed.** A dict never gave up a value, so a loop that updated one leaked a tensor a step.
