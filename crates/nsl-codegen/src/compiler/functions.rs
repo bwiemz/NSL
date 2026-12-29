@@ -169,7 +169,12 @@ impl Compiler<'_> {
             use crate::escape::Receiver;
             match self.node_type(object.id).strip_borrow() {
                 Type::Model { name, .. } => Receiver::Model(resolve(*name)),
-                Type::Unknown => Receiver::Unknown,
+                // Written in another module: ask that module's check.
+                Type::Unknown => match imported.receivers.get(&object.id) {
+                    Some(Some(model)) => Receiver::Model(model.clone()),
+                    Some(None) => Receiver::NotModel,
+                    None => Receiver::Unknown,
+                },
                 _ => Receiver::NotModel,
             }
         };
