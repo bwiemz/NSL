@@ -121,7 +121,7 @@ fn tape_gradient(x: i64, weight: Option<i64>, op: impl Fn(i64) -> i64) -> i64 {
     nsl_tape_stop();
     let grad = crate::list::NslList::from_ptr(grads);
     assert_eq!(grad.len, 1);
-    let grad = unsafe { *grad.data };
+    let grad = grad.peek(0);
     crate::list::nsl_list_free(grads);
     crate::list::nsl_list_free(params);
     free(&[loss, y]);

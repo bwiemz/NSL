@@ -177,7 +177,7 @@ pub extern "C" fn nsl_bpe_train(
     if special_tokens_list != 0 {
         let list = NslList::from_ptr(special_tokens_list);
         for i in 0..list.len as usize {
-            let tok_ptr = unsafe { *list.data.add(i) };
+            let tok_ptr = list.peek(i);
             let tok_str = unsafe { cstr_to_str(tok_ptr) };
             special_tokens.push(tokenizers::AddedToken::from(tok_str.to_string(), true));
         }
@@ -372,7 +372,7 @@ pub extern "C" fn nsl_tokenizer_encode_batch(
     // Encode each text individually
     let mut all_ids: Vec<Vec<f64>> = Vec::with_capacity(batch_size);
     for i in 0..batch_size {
-        let text_ptr = unsafe { *list.data.add(i) };
+        let text_ptr = list.peek(i);
         let text = unsafe { cstr_to_str(text_ptr) };
 
         let ids: Vec<f64> = match get_tokenizer(handle) {

@@ -474,7 +474,7 @@ pub extern "C" fn nsl_packed_batch_align_device(dict_ptr: i64, param_list_ptr: i
         if params.len == 0 {
             return 0;
         }
-        let first_param = unsafe { *params.data.add(0) };
+        let first_param = params.share(0);
         if first_param == 0 || NslTensor::from_ptr(first_param).device == 0 {
             return 0;
         }

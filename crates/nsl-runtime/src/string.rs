@@ -139,7 +139,7 @@ pub extern "C" fn nsl_str_join(sep: i64, list_ptr: i64) -> i64 {
 
     let mut parts: Vec<String> = Vec::new();
     for i in 0..list.len {
-        let elem_ptr = unsafe { *list.data.add(i as usize) };
+        let elem_ptr = list.peek(i as usize);
         let elem = unsafe { as_cstr(elem_ptr) }.to_str().unwrap_or("");
         parts.push(elem.to_string());
     }

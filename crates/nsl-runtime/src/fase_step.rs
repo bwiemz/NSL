@@ -111,7 +111,7 @@ pub extern "C" fn nsl_fase_sum_sq_list(mp_list: i64) -> f64 {
     if count == 0 {
         return 0.0;
     }
-    let ptrs: Vec<i64> = (0..count).map(|i| unsafe { *mps.data.add(i) }).collect();
+    let ptrs: Vec<i64> = (0..count).map(|i| mps.share(i)).collect();
     #[cfg(feature = "cuda")]
     {
         let uniform_gpu_f32 = ptrs.iter().all(|&p| {
@@ -574,7 +574,7 @@ pub extern "C" fn nsl_fase_fused_adamw_step_multi_idx(
     assert!(idx_list != 0, "fase_fused_step_multi_idx: null idx_list");
     let idxs_l = crate::list::NslList::from_ptr(idx_list);
     let idxs: Vec<i64> = (0..idxs_l.len as usize)
-        .map(|k| unsafe { *idxs_l.data.add(k) })
+        .map(|k| idxs_l.peek(k))
         .collect();
     fase_multi_impl(
         params_list,
@@ -653,7 +653,7 @@ fn fase_multi_impl(
             return wd;
         }
         let ex = crate::list::NslList::from_ptr(wd_exempt_list);
-        let flag = unsafe { *ex.data.add(i) };
+        let flag = ex.peek(i);
         crate::optim_groups::nsl_optim_param_wd(tp, flag, wd_exempt_non_rank2, wd)
     };
 
@@ -683,14 +683,7 @@ fn fase_multi_impl(
     let mut batched_thetas: Vec<u64> = Vec::new();
 
     for i in sel {
-        let (tp, mp_, vp, ap) = unsafe {
-            (
-                *params.data.add(i),
-                *ms.data.add(i),
-                *vs.data.add(i),
-                *mps.data.add(i),
-            )
-        };
+        let (tp, mp_, vp, ap) = (params.share(i), ms.share(i), vs.share(i), mps.share(i));
         assert!(
             tp != 0 && mp_ != 0 && vp != 0 && ap != 0,
             "fase_fused_step_multi: null tensor at param {i} (ZeRO/conditional-v \

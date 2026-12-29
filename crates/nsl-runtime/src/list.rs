@@ -9,7 +9,7 @@ const INITIAL_CAP: i64 = 8;
 /// references and marks nothing.
 #[repr(C)]
 pub struct NslList {
-    pub(crate) data: *mut i64,
+    data: *mut i64,
     pub(crate) len: i64,
     cap: i64,
     /// References beyond the first.
@@ -24,6 +24,41 @@ pub struct NslList {
 impl NslList {
     pub(crate) fn from_ptr(ptr: i64) -> &'static mut NslList {
         unsafe { &mut *(ptr as *mut NslList) }
+    }
+
+    // The slots are read through `peek` or `share` and written through
+    // `replace_raw`, so that a list knows who may still hold a handle it
+    // took out of it.
+
+    /// Every slot, for a reader that is done with what it reads before it
+    /// returns: it stores no handle and hands none on.
+    pub(crate) fn peek_all(&self) -> &[i64] {
+        // SAFETY: a list holds `len` slots.
+        unsafe { std::slice::from_raw_parts(self.data, self.len as usize) }
+    }
+
+    /// The slot at `index`, for a reader as [`NslList::peek_all`].
+    pub(crate) fn peek(&self, index: usize) -> i64 {
+        self.peek_all()[index]
+    }
+
+    /// The slot at `index`, for any other reader: it may keep the handle.
+    /// A new read starts here until it is shown to keep none.
+    pub(crate) fn share(&mut self, index: usize) -> i64 {
+        self.peek(index)
+    }
+
+    /// Every slot, for a reader as [`NslList::share`].
+    pub(crate) fn share_all(&mut self) -> &[i64] {
+        self.peek_all()
+    }
+
+    /// Store `value` over the slot at `index`, which is in range. No count is
+    /// given up for what was there.
+    fn replace_raw(&mut self, index: usize, value: i64) {
+        assert!(index < self.len as usize);
+        // SAFETY: a list holds `len` slots.
+        unsafe { *self.data.add(index) = value };
     }
 }
 
@@ -66,7 +101,7 @@ pub extern "C" fn nsl_list_get(list_ptr: i64, index: i64) -> i64 {
         );
         std::process::abort();
     }
-    unsafe { *list.data.add(actual as usize) }
+    list.share(actual as usize)
 }
 
 #[unsafe(no_mangle)]
@@ -85,9 +120,7 @@ pub extern "C" fn nsl_list_set(list_ptr: i64, index: i64, value: i64) {
         );
         std::process::abort();
     }
-    unsafe {
-        *list.data.add(actual as usize) = value;
-    }
+    list.replace_raw(actual as usize, value);
     // The reference to what the slot held is not given up: a parameter or a
     // loop name may still be borrowing it.
     if actual < 64 {
@@ -110,7 +143,7 @@ pub extern "C" fn nsl_list_slice(list_ptr: i64, lo: i64, hi: i64, step_val: i64)
     let result = nsl_list_new();
     // A copy of a slot the list has a reference for takes one of its own.
     let copy = |i: i64| {
-        let value = unsafe { *list.data.add(i as usize) };
+        let value = list.peek(i as usize);
         let held = |mask: u64| i < 64 && mask >> i & 1 != 0;
         let at = NslList::from_ptr(result).len;
         nsl_list_push(result, value);
@@ -184,8 +217,8 @@ pub extern "C" fn nsl_list_release_tensors(list_ptr: i64) {
         return;
     }
     let list = NslList::from_ptr(list_ptr);
-    for i in 0..list.len as usize {
-        crate::tensor::nsl_tensor_free(unsafe { *list.data.add(i) });
+    for &value in list.share_all() {
+        crate::tensor::nsl_tensor_free(value);
     }
     nsl_list_free(list_ptr);
 }
@@ -199,7 +232,7 @@ pub extern "C" fn nsl_list_replace_tensor(list_ptr: i64, index: i64, value: i64)
         let list = NslList::from_ptr(list_ptr);
         let actual = if index < 0 { index + list.len } else { index };
         // Out of range: `nsl_list_set` below reports it and aborts.
-        (0..list.len).contains(&actual).then(|| unsafe { *list.data.add(actual as usize) })
+        (0..list.len).contains(&actual).then(|| list.peek(actual as usize))
     };
     nsl_list_set(list_ptr, index, value);
     if let Some(old) = old {
@@ -234,7 +267,7 @@ pub extern "C" fn nsl_tuple_release(tuple_ptr: i64) {
     let tuple = NslList::from_ptr(tuple_ptr);
     if tuple.shares == 0 {
         for i in 0..tuple.len.min(64) {
-            let value = unsafe { *tuple.data.add(i as usize) };
+            let value = tuple.peek(i as usize);
             if tuple.tensors >> i & 1 != 0 {
                 crate::tensor::nsl_tensor_free_if_valid(value);
             } else if tuple.tuples >> i & 1 != 0 {

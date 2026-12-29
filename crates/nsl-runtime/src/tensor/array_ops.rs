@@ -872,13 +872,8 @@ pub extern "C" fn nsl_tensor_arg_extreme(
 // === Construction ===
 
 fn list_items(list_ptr: i64) -> &'static [i64] {
-    let list = NslList::from_ptr(list_ptr);
-    if list.len == 0 {
-        &[]
-    } else {
-        // SAFETY: a list holds `len` i64 slots.
-        unsafe { std::slice::from_raw_parts(list.data, list.len as usize) }
-    }
+    // Numbers, or inner lists of numbers, read into the new tensor.
+    NslList::from_ptr(list_ptr).peek_all()
 }
 
 /// How a list's element was stored: 0 float (the f64's bits), 1 int, 2 bool.

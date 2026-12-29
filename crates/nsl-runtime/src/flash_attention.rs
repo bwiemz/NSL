@@ -8000,9 +8000,9 @@ mod tests {
             assert_ne!(list_ptr, 0, "CPU backward must return [dq, dk, dv]");
             let list = crate::list::NslList::from_ptr(list_ptr);
             assert_eq!(list.len, 3);
-            let dq = tensor_values(unsafe { *list.data.add(0) }, total);
-            let dk = tensor_values(unsafe { *list.data.add(1) }, total);
-            let dv = tensor_values(unsafe { *list.data.add(2) }, total);
+            let dq = tensor_values(list.share(0), total);
+            let dk = tensor_values(list.share(1), total);
+            let dv = tensor_values(list.share(2), total);
             (dq, dk, dv)
         };
 
@@ -8130,7 +8130,7 @@ mod tests {
             let expanded = run(&k_exp, &v_exp, &q_shape);
             let gl = crate::list::NslList::from_ptr(grouped);
             let el = crate::list::NslList::from_ptr(expanded);
-            let at = |l: &crate::list::NslList, i: usize| unsafe { *l.data.add(i) };
+            let at = |l: &crate::list::NslList, i: usize| l.peek(i);
             assert_eq!(values(at(gl, 0)), values(at(el, 0)), "dQ, causal={causal}");
             let kv_like = mk(&k, &kv_shape);
             for (i, what) in [(1usize, "dK"), (2, "dV")] {

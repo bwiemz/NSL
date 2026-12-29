@@ -37,9 +37,9 @@ fn text<'a>(slot: i64) -> std::borrow::Cow<'a, str> {
     unsafe { CStr::from_ptr(slot as *const c_char) }.to_string_lossy()
 }
 
+/// The slots of a list that is only compared or printed here.
 fn items<'a>(slot: i64) -> &'a [i64] {
-    let list = NslList::from_ptr(slot);
-    unsafe { std::slice::from_raw_parts(list.data, list.len as usize) }
+    NslList::from_ptr(slot).peek_all()
 }
 
 /// Is `value`, a list or a tensor, a tensor? A tensor starts with its magic
@@ -213,7 +213,8 @@ pub extern "C" fn nsl_list_contains(list: i64, value: i64, ty: i64) -> i8 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_sorted(list: i64, ty: i64) -> i64 {
     let d = desc(ty);
-    let mut sorted = items(list).to_vec();
+    // The copy keeps the handles.
+    let mut sorted = NslList::from_ptr(list).share_all().to_vec();
     sorted.sort_by(|a, b| compare(*a, *b, d));
     let result = nsl_list_new();
     for slot in sorted {

@@ -81,7 +81,7 @@ pub extern "C" fn nsl_model_save(
     let mut params_json = Vec::new();
     let mut data_offset: u64 = 0;
     for i in 0..tensors.len as usize {
-        let tensor_ptr = unsafe { *tensors.data.add(i) };
+        let tensor_ptr = tensors.share(i);
         let tensor = NslTensor::from_ptr(tensor_ptr);
         check_tensor_contiguous(tensor, i);
         let elem_size = tensor.element_size();
@@ -89,7 +89,7 @@ pub extern "C" fn nsl_model_save(
         let shape: Vec<i64> = (0..tensor.ndim as usize)
             .map(|d| unsafe { *tensor.shape.add(d) })
             .collect();
-        let name_ptr = unsafe { *names.data.add(i) };
+        let name_ptr = names.peek(i);
         let name = unsafe {
             std::ffi::CStr::from_ptr(name_ptr as *const std::os::raw::c_char)
         }.to_str().unwrap_or("?");
@@ -147,7 +147,7 @@ pub extern "C" fn nsl_model_save(
     // dtype), so residency is needed for the DATA loop alone.
     let mut materialized: Vec<i64> = Vec::new();
     for i in 0..tensors.len as usize {
-        let tensor_ptr = unsafe { *tensors.data.add(i) };
+        let tensor_ptr = tensors.share(i);
         let tensor = NslTensor::from_ptr(tensor_ptr);
         if tensor.data.is_null()
             && crate::weight_stream::nsl_weight_stream_is_registered(tensor_ptr) != 0
@@ -160,7 +160,7 @@ pub extern "C" fn nsl_model_save(
     // Raw tensor data (little-endian, dtype-aware).
     // GPU tensors are transferred to CPU before reading data.
     for i in 0..tensors.len as usize {
-        let tensor_ptr = unsafe { *tensors.data.add(i) };
+        let tensor_ptr = tensors.share(i);
         let tensor = NslTensor::from_ptr(tensor_ptr);
         let byte_count = (tensor.len as usize) * tensor.element_size();
 
@@ -378,7 +378,7 @@ fn param_names_match(file: &str, live: &str) -> bool {
 }
 
 fn live_param_name(names: &NslList, i: usize) -> String {
-    let ptr = unsafe { *names.data.add(i) };
+    let ptr = names.peek(i);
     if ptr == 0 {
         return "?".into();
     }
@@ -435,7 +435,7 @@ fn check_nslm_against_live(
         return Err(format!("{} names for {live} tensors", n.len));
     }
     for (i, e) in layout.entries.iter().enumerate() {
-        let tensor = NslTensor::from_ptr(unsafe { *tensors.data.add(i) });
+        let tensor = NslTensor::from_ptr(tensors.peek(i));
         if let Some(n) = names {
             let live_name = live_param_name(n, i);
             if !param_names_match(&e.name, &live_name) {
@@ -488,7 +488,7 @@ fn read_validated_nslm(
 /// already ([`read_validated_nslm`]).
 fn copy_nslm_into(data: &[u8], layout: &NslmLayout, tensors: &NslList) {
     for (i, e) in layout.entries.iter().enumerate() {
-        let tensor = NslTensor::from_ptr(unsafe { *tensors.data.add(i) });
+        let tensor = NslTensor::from_ptr(tensors.peek(i));
         let start = layout.data_start + e.offset as usize;
         let src = &data[start..start + e.nbytes as usize];
         if tensor.device > 0 {
@@ -961,7 +961,7 @@ pub extern "C" fn nsl_train_checkpoint_save(
     let mut data_offset: u64 = 0;
     for (prefix, list) in [("m", &m_list), ("v", &v_list)] {
         for i in 0..list.len as usize {
-            let tensor_ptr = unsafe { *list.data.add(i) };
+            let tensor_ptr = list.peek(i);
             if tensor_ptr == 0 {
                 crate::nsl_log!(ERROR, "nsl", "nsl: train_checkpoint_save: {prefix}[{i}] is a null moment \
                      slot — refused composition (see codegen checkpoint rules)"
@@ -973,7 +973,7 @@ pub extern "C" fn nsl_train_checkpoint_save(
             let shape: Vec<i64> = (0..tensor.ndim as usize)
                 .map(|d| unsafe { *tensor.shape.add(d) })
                 .collect();
-            let name_ptr = unsafe { *names.data.add(i) };
+            let name_ptr = names.peek(i);
             let name = unsafe {
                 std::ffi::CStr::from_ptr(name_ptr as *const std::os::raw::c_char)
             }
@@ -1089,7 +1089,7 @@ pub extern "C" fn nsl_train_checkpoint_save(
     let mut buf: Vec<u8> = Vec::new();
     for (which, list) in [("m", &m_list), ("v", &v_list)] {
         for i in 0..list.len as usize {
-            let tensor_ptr = unsafe { *list.data.add(i) };
+            let tensor_ptr = list.peek(i);
             buf.clear();
             read_moment_bytes(tensor_ptr, which, i, &mut buf);
             write_or_abort(&mut file, &buf, "write moment data");
@@ -1560,7 +1560,7 @@ pub extern "C" fn nsl_train_checkpoint_load(
     for (which, list) in [("m", &m_list), ("v", &v_list)] {
         for i in 0..list.len as usize {
             let e = &saved[entry];
-            let tensor_ptr = unsafe { *list.data.add(i) };
+            let tensor_ptr = list.peek(i);
             if tensor_ptr == 0 {
                 crate::nsl_log!(ERROR, "nsl", "nsl: train_checkpoint_load: {which}[{i}] is a null \
                      moment slot — refused composition"
@@ -1643,7 +1643,7 @@ pub extern "C" fn nsl_train_checkpoint_load(
         } else {
             (&v_list, k - m_list.len as usize)
         };
-        let tensor = NslTensor::from_ptr(unsafe { *list.data.add(i) });
+        let tensor = NslTensor::from_ptr(list.peek(i));
         let start = data_start + e.offset as usize;
         let src = &data[start..start + e.nbytes as usize];
         if tensor.device > 0 {

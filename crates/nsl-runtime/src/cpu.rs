@@ -646,7 +646,7 @@ fn fused_op_codes(list_ptr: i64, n: i64) -> Vec<i64> {
         return Vec::new();
     }
     let list = crate::list::NslList::from_ptr(list_ptr);
-    (0..n as usize).map(|i| unsafe { *list.data.add(i) }).collect()
+    (0..n as usize).map(|i| list.peek(i)).collect()
 }
 
 /// Whether a fused CPU loop may read `t`'s buffer directly as a flat array

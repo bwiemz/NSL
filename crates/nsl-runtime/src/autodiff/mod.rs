@@ -904,7 +904,7 @@ pub extern "C" fn nsl_tape_start(param_list: i64) {
 
         let list = NslList::from_ptr(param_list);
         for i in 0..list.len as usize {
-            let tensor_ptr = unsafe { *list.data.add(i) };
+            let tensor_ptr = list.share(i);
             tape.param_set.insert(tensor_ptr);
             // Assign tape_ids to parameters (reuses existing if already set)
             let _id = tape.get_or_assign_id(tensor_ptr);

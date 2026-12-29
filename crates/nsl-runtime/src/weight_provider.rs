@@ -305,7 +305,7 @@ pub fn try_load_from_provider_prefix(tensors: &crate::list::NslList, count: usiz
     let raw = provider.data.as_slice();
 
     for i in 0..count.min(tensors.len as usize) {
-        let tensor_ptr = unsafe { *tensors.data.add(i) };
+        let tensor_ptr = tensors.peek(i);
         let tensor = crate::tensor::NslTensor::from_ptr(tensor_ptr);
         let byte_count = (tensor.len as usize) * tensor.element_size();
 

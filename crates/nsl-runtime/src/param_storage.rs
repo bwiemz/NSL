@@ -253,13 +253,13 @@ pub extern "C" fn nsl_param_store_bf16(param_list: i64, idx_list: i64, mode: i64
     let mut newly = 0usize;
     let mut bytes = 0usize;
     for k in 0..idxs.len as usize {
-        let idx = unsafe { *idxs.data.add(k) };
+        let idx = idxs.peek(k);
         if idx < 0 || idx as usize >= count {
             die(&format!(
                 "nsl_param_store_bf16: parameter index {idx} out of range 0..{count}"
             ));
         }
-        let tp = unsafe { *params.data.add(idx as usize) };
+        let tp = params.share(idx as usize);
         if let Some(s) = lookup(tp) {
             if s.mode != mode {
                 die(&format!(
@@ -291,7 +291,7 @@ pub extern "C" fn nsl_param_store_bf16(param_list: i64, idx_list: i64, mode: i64
             ));
         }
         for j in 0..count {
-            let other = unsafe { *params.data.add(j) };
+            let other = params.share(j);
             if j != idx as usize && (other == tp || NslTensor::from_ptr_ref(other).data == t.data) {
                 die(&format!(
                     "param_dtype=\"{}\": parameters {idx} and {j} of the model share one storage (tied \
@@ -481,7 +481,7 @@ fn joined(s: &Stored) -> *mut c_void {
 pub(crate) fn save_view(list_ptr: i64) -> Option<(i64, Vec<i64>)> {
     let list = NslList::from_ptr(list_ptr);
     let ptrs: Vec<i64> = (0..list.len as usize)
-        .map(|i| unsafe { *list.data.add(i) })
+        .map(|i| list.share(i))
         .collect();
     if !ptrs.iter().any(|&p| p != 0 && lookup(p).is_some()) {
         return None;
@@ -584,7 +584,7 @@ pub extern "C" fn nsl_param_store_f32(param_list: i64) -> i64 {
     let mut widened = 0u64;
     let mut mode = None;
     for i in 0..params.len as usize {
-        let tp = unsafe { *params.data.add(i) };
+        let tp = params.share(i);
         let Some(s) = with_store(|m| m.remove(&tp)) else {
             continue;
         };
@@ -736,9 +736,9 @@ mod tests {
             assert_eq!(bits_of(f), want, "{mode:?}: the exact f32 value");
             crate::tensor::nsl_tensor_free(f);
             let (view, temps) = save_view(list).expect("a stored parameter in the list");
-            assert_eq!(bits_of(unsafe { *NslList::from_ptr(view).data }), want);
+            assert_eq!(bits_of(NslList::from_ptr(view).peek(0)), want);
             assert_eq!(
-                unsafe { *NslList::from_ptr(view).data.add(1) },
+                NslList::from_ptr(view).peek(1),
                 b,
                 "an f32 parameter is saved as itself"
             );

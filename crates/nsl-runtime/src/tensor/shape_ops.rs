@@ -193,7 +193,7 @@ pub extern "C" fn nsl_tensor_reshape(tensor_ptr: i64, new_shape_list: i64) -> i6
 
     // The requested shape, with its one `-1` (if any) resolved.
     let requested: Vec<i64> =
-        (0..new_ndim as usize).map(|i| unsafe { *new_shape_nsl.data.add(i) }).collect();
+        (0..new_ndim as usize).map(|i| new_shape_nsl.peek(i)).collect();
     let new_shape_vec = resolve_reshape_dims(&requested, tensor.len).unwrap_or_else(|why| {
         crate::nsl_log!(ERROR, "nsl", "nsl: {why}");
         std::process::abort();
@@ -495,7 +495,7 @@ pub extern "C" fn nsl_tensor_stack(list_ptr: i64, dim: i64) -> i64 {
 
     // GPU redirect: if any tensor is on GPU, move all to CPU, stack, move result to GPU.
     let source_device = {
-        let first = NslTensor::from_ptr_ref(unsafe { *list.data });
+        let first = NslTensor::from_ptr_ref(list.peek(0));
         first.device
     };
     if source_device > 0 {
@@ -506,7 +506,7 @@ pub extern "C" fn nsl_tensor_stack(list_ptr: i64, dim: i64) -> i64 {
             let _pause = autodiff::TapePause::new();
             // Transfer all inputs to CPU
             let cpu_ptrs: Vec<i64> = (0..num_tensors)
-                .map(|i| super::nsl_tensor_to_device(unsafe { *list.data.add(i) }, 0))
+                .map(|i| super::nsl_tensor_to_device(list.peek(i), 0))
                 .collect();
             // Build a temporary NslList on the stack via the runtime list API
             let tmp_list = crate::list::nsl_list_new();
@@ -528,7 +528,7 @@ pub extern "C" fn nsl_tensor_stack(list_ptr: i64, dim: i64) -> i64 {
         // no refcount bumps — mirrors the CPU record site).
         if was_recording {
             let ptrs: Vec<i64> = (0..num_tensors)
-                .map(|i| unsafe { *list.data.add(i) })
+                .map(|i| list.peek(i))
                 .collect();
             autodiff::maybe_record(autodiff::TapeOp::Stack {
                 inputs: ptrs,
@@ -542,7 +542,7 @@ pub extern "C" fn nsl_tensor_stack(list_ptr: i64, dim: i64) -> i64 {
     // The inputs are read through their own strides, so a view needs no
     // row-major copy first.
     let inputs: Vec<&NslTensor> =
-        (0..num_tensors).map(|i| NslTensor::from_ptr_ref(unsafe { *list.data.add(i) })).collect();
+        (0..num_tensors).map(|i| NslTensor::from_ptr_ref(list.peek(i))).collect();
     let first = inputs[0];
     super::assert_elementwise_byte_copy(first.dtype, "nsl_tensor_stack");
     let in_ndim = first.ndim as usize;
@@ -630,7 +630,7 @@ pub extern "C" fn nsl_tensor_stack(list_ptr: i64, dim: i64) -> i64 {
     if autodiff::is_recording() {
         // No refcount bumps — identity-only (tape_ids after assign_ids)
         let ptrs: Vec<i64> = (0..num_tensors)
-            .map(|i| unsafe { *list.data.add(i) })
+            .map(|i| list.peek(i))
             .collect();
         autodiff::maybe_record(autodiff::TapeOp::Stack {
             inputs: ptrs,
@@ -655,7 +655,7 @@ pub extern "C" fn nsl_tensor_expand(tensor_ptr: i64, shape_list: i64) -> i64 {
 
     let mut target_shape: Vec<i64> = Vec::with_capacity(target_ndim);
     for i in 0..target_ndim {
-        target_shape.push(unsafe { *list.data.add(i) });
+        target_shape.push(list.peek(i));
     }
 
     let src_ndim = tensor.ndim as usize;
@@ -794,9 +794,9 @@ pub extern "C" fn nsl_tensor_cat(tensor_list: i64, dim: i64) -> i64 {
     let num_tensors = list.len as usize;
     assert!(num_tensors > 0, "nsl_tensor_cat: empty tensor list");
     // Every input has the first one's dtype (C5 step 4).
-    let first_dtype = NslTensor::from_ptr_ref(unsafe { *list.data }).dtype;
+    let first_dtype = NslTensor::from_ptr_ref(list.peek(0)).dtype;
     for i in 1..num_tensors {
-        let dt = NslTensor::from_ptr_ref(unsafe { *list.data.add(i) }).dtype;
+        let dt = NslTensor::from_ptr_ref(list.peek(i)).dtype;
         if dt != first_dtype {
             crate::fatal::mixed_dtypes("nsl_tensor_cat", first_dtype, dt);
         }
@@ -804,7 +804,7 @@ pub extern "C" fn nsl_tensor_cat(tensor_list: i64, dim: i64) -> i64 {
 
     // GPU redirect: if any tensor is on GPU, move all to CPU, cat, move result to GPU.
     let source_device = {
-        let first = NslTensor::from_ptr_ref(unsafe { *list.data });
+        let first = NslTensor::from_ptr_ref(list.peek(0));
         first.device
     };
     if source_device > 0 {
@@ -813,7 +813,7 @@ pub extern "C" fn nsl_tensor_cat(tensor_list: i64, dim: i64) -> i64 {
             // Pause the tape across the CPU redirect (see nsl_tensor_stack).
             let _pause = autodiff::TapePause::new();
             let cpu_ptrs: Vec<i64> = (0..num_tensors)
-                .map(|i| super::nsl_tensor_to_device(unsafe { *list.data.add(i) }, 0))
+                .map(|i| super::nsl_tensor_to_device(list.peek(i), 0))
                 .collect();
             let tmp_list = crate::list::nsl_list_new();
             for &cp in &cpu_ptrs {
@@ -832,7 +832,7 @@ pub extern "C" fn nsl_tensor_cat(tensor_list: i64, dim: i64) -> i64 {
         // split sizes read from the originals along the normalized cat dim).
         if was_recording {
             let input_ptrs: Vec<i64> = (0..num_tensors)
-                .map(|i| unsafe { *list.data.add(i) })
+                .map(|i| list.peek(i))
                 .collect();
             let first = NslTensor::from_ptr_ref(input_ptrs[0]);
             let d = if dim < 0 { (first.ndim + dim) as usize } else { dim as usize };
@@ -853,7 +853,7 @@ pub extern "C" fn nsl_tensor_cat(tensor_list: i64, dim: i64) -> i64 {
     // The inputs are read through their own strides, so a view needs no
     // row-major copy first.
     let inputs: Vec<&NslTensor> =
-        (0..num_tensors).map(|i| NslTensor::from_ptr_ref(unsafe { *list.data.add(i) })).collect();
+        (0..num_tensors).map(|i| NslTensor::from_ptr_ref(list.peek(i))).collect();
     let first = inputs[0];
     super::assert_elementwise_byte_copy(first.dtype, "nsl_tensor_cat");
     let ndim = first.ndim as usize;
@@ -931,7 +931,7 @@ pub extern "C" fn nsl_tensor_cat(tensor_list: i64, dim: i64) -> i64 {
     let out_ptr = NslTensor::publish(out);
 
     let input_ptrs: Vec<i64> = (0..num_tensors)
-        .map(|i| unsafe { *list.data.add(i) })
+        .map(|i| list.peek(i))
         .collect();
 
     // No refcount bumps on inputs — identity-only (tape_ids after assign_ids)

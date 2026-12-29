@@ -111,9 +111,8 @@ fn list_items(list: i64) -> &'static [i64] {
     if list.len <= 0 {
         return &[];
     }
-    // SAFETY: a list's data holds `len` values; nothing pushes to these lists
-    // while the slice is read.
-    unsafe { std::slice::from_raw_parts(list.data, list.len as usize) }
+    // Nothing pushes to these lists while the slice is read.
+    list.share_all()
 }
 
 fn shape(t: &NslTensor) -> &[i64] {
