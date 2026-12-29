@@ -1157,27 +1157,29 @@ impl Compiler<'_> {
             let flags0 = builder.ins().iconst(cl_types::I8, 0);
             let scores =
                 self.compile_traced_call(builder, "nsl_tensor_matmul", &[q_val, k_t, flags0])?;
+            // Each intermediate is released after its last use, as in the
+            // plain chain: see the comment there. `mask_val` is the CALLER's
+            // mask argument, so it is not released here.
+            self.release_chain_tensors(builder, &[k_t])?;
             let scaled = self.compile_traced_call(
                 builder,
                 "nsl_tensor_mul_scalar",
                 &[scores, scale_val, flags0],
             )?;
+            self.release_chain_tensors(builder, &[scores])?;
             let masked =
                 self.compile_traced_call(builder, "nsl_tensor_add", &[scaled, mask_val, flags0])?;
+            self.release_chain_tensors(builder, &[scaled])?;
             let dim_neg1 = builder.ins().iconst(cl_types::I64, -1_i64);
             let attn =
                 self.compile_traced_call(builder, "nsl_tensor_softmax", &[masked, dim_neg1])?;
+            self.release_chain_tensors(builder, &[masked])?;
             let out = self.compile_traced_call(
                 builder,
                 "nsl_tensor_matmul",
                 &[attn, v_val, flags0],
             )?;
-            // Same transient release as the plain naive chain — see the
-            // comment there. `mask_val` is the CALLER's mask argument, not a
-            // chain intermediate, so it is deliberately NOT freed here.
-            for t in [k_t, scores, scaled, masked, attn] {
-                let _ = self.compile_call_by_name(builder, "nsl_tensor_free_transient", &[t])?;
-            }
+            self.release_chain_tensors(builder, &[attn])?;
             return Ok(out);
         }
 
@@ -1227,11 +1229,15 @@ impl Compiler<'_> {
             let flags0 = builder.ins().iconst(cl_types::I8, 0);
             let scores =
                 self.compile_traced_call(builder, "nsl_tensor_matmul", &[q_val, k_t, flags0])?;
+            // Each intermediate is released after its last use, as in the
+            // plain chain: see the comment there.
+            self.release_chain_tensors(builder, &[k_t])?;
             let scaled = self.compile_traced_call(
                 builder,
                 "nsl_tensor_mul_scalar",
                 &[scores, scale_val, flags0],
             )?;
+            self.release_chain_tensors(builder, &[scores])?;
             let like_mask = self.compile_call_by_name(
                 builder,
                 "nsl_tensor_cast_like",
@@ -1239,26 +1245,20 @@ impl Compiler<'_> {
             )?;
             let masked =
                 self.compile_traced_call(builder, "nsl_tensor_add", &[scaled, like_mask, flags0])?;
+            // The derived mask is this call site's own allocation, and so is
+            // what `cast_like` returns (a second reference to the mask where
+            // the dtypes agree).
+            self.release_chain_tensors(builder, &[scaled, like_mask, mask_val])?;
             let dim_neg1 = builder.ins().iconst(cl_types::I64, -1_i64);
             let attn =
                 self.compile_traced_call(builder, "nsl_tensor_softmax", &[masked, dim_neg1])?;
+            self.release_chain_tensors(builder, &[masked])?;
             let out = self.compile_traced_call(
                 builder,
                 "nsl_tensor_matmul",
                 &[attn, v_val, flags0],
             )?;
-            self.compile_call_by_name(builder, "nsl_tensor_free", &[like_mask])?;
-            // The derived mask is a fresh runtime allocation owned by this
-            // call site (unlike the old dict-owned tensor). Add backward
-            // never dereferences its inputs (TapeOp::Add stores tape ids +
-            // shapes only), so freeing right after use is safe even while
-            // the tape is recording.
-            self.compile_call_by_name(builder, "nsl_tensor_free", &[mask_val])?;
-            // The rest of the chain got no such treatment — same transient
-            // release as the other two naive chains.
-            for t in [k_t, scores, scaled, masked, attn] {
-                let _ = self.compile_call_by_name(builder, "nsl_tensor_free_transient", &[t])?;
-            }
+            self.release_chain_tensors(builder, &[attn])?;
             return Ok(out);
         }
 
@@ -1433,17 +1433,28 @@ impl Compiler<'_> {
                 "nsl_tensor_transpose",
                 &[k_val, dim_m2, dim_m1],
             )?;
+            // Each intermediate is released right after the last op that
+            // reads it: the chain's tensors are never named in NSL source and
+            // none is reachable from the result. A recording tape keeps a
+            // reference of its own to what its backward reads (both operands
+            // of each matmul, the softmax output) and names everything else by
+            // id, so a release here never frees under it. Holding them until
+            // the tape stopped cost four S x S tensors per layer through the
+            // backward, and without a tape all of them lived until the chain
+            // ended.
+            //
             // ELTLS (FBIP-3): nsl_tensor_matmul takes a flags byte.
             let matmul_flags0 = builder.ins().iconst(cl_types::I8, 0);
             let scores = self.compile_traced_call(builder, "nsl_tensor_matmul", &[q_val, k_t, matmul_flags0])?;
+            // `kv_expanded` is 0 where K and V came with Q's head count, and
+            // releasing 0 does nothing. `k_t` holds the data of the expanded K
+            // until it is released itself.
+            let [k_expanded, v_expanded] = kv_expanded;
+            self.release_chain_tensors(builder, &[k_t, k_expanded])?;
             let scaled =
                 self.compile_traced_call(builder, "nsl_tensor_mul_scalar", &[scores, scale_val, matmul_flags0])?;
+            self.release_chain_tensors(builder, &[scores])?;
 
-            // `causal_mask_val` is hoisted out of the branch so the transient
-            // release below can see it: the freshly built [S,S] causal mask is
-            // itself a chain intermediate, and leaving it out stranded exactly
-            // one mask per call (caught by fn_lifetime_leak_gate).
-            let mut causal_mask_val: Option<[Value; 2]> = None;
             let masked = if causal {
                 let dim_neg2 = builder.ins().iconst(cl_types::I64, -2_i64);
                 let seq_len =
@@ -1451,24 +1462,27 @@ impl Compiler<'_> {
                 let f32_mask =
                     self.compile_call_by_name(builder, "nsl_tensor_causal_mask", &[seq_len])?;
                 // In the scores' dtype: f16 and bf16 scores take no f32 mask.
+                // Where the dtypes agree this is a second reference to
+                // `f32_mask`, so both are released.
                 let mask = self.compile_call_by_name(
                     builder,
                     "nsl_tensor_cast_like",
                     &[f32_mask, scaled],
                 )?;
-                causal_mask_val = Some([f32_mask, mask]);
-                {
-                    // ELTLS (FBIP-3): nsl_tensor_add takes flags=0 here.
-                    let flags_zero = builder.ins().iconst(cl_types::I8, 0);
-                    self.compile_traced_call(builder, "nsl_tensor_add", &[scaled, mask, flags_zero])?
-                }
+                // ELTLS (FBIP-3): nsl_tensor_add takes flags=0 here.
+                let flags_zero = builder.ins().iconst(cl_types::I8, 0);
+                let masked = self.compile_traced_call(builder, "nsl_tensor_add", &[scaled, mask, flags_zero])?;
+                self.release_chain_tensors(builder, &[scaled, f32_mask, mask])?;
+                masked
             } else {
+                // Not masked: `scaled` itself, released once below.
                 scaled
             };
 
             let dim_neg1 = builder.ins().iconst(cl_types::I64, -1_i64);
             let attn_weights =
                 self.compile_traced_call(builder, "nsl_tensor_softmax", &[masked, dim_neg1])?;
+            self.release_chain_tensors(builder, &[masked])?;
             // ELTLS (FBIP-3): nsl_tensor_matmul takes a flags byte.
             let final_matmul_flags0 = builder.ins().iconst(cl_types::I8, 0);
             let attn_out = self.compile_traced_call(
@@ -1476,31 +1490,7 @@ impl Compiler<'_> {
                 "nsl_tensor_matmul",
                 &[attn_weights, v_val, final_matmul_flags0],
             )?;
-
-            // Release the chain's transients. None of these is reachable from
-            // `attn_out`, and none is ever named in NSL source — but nothing
-            // downstream knew that, so every one of them stranded. At
-            // Coder-50M `[2,1024]` that was one 64 MB `scores`, one 64 MB
-            // `scaled` and one 64 MB `attn_weights` PER LAYER PER FORWARD.
-            //
-            // `nsl_tensor_free_transient` is a no-op while the tape is
-            // recording (TapeOp holds bare pointers), so training lifetimes
-            // are untouched; see its doc comment for the full argument.
-            //
-            // `masked` aliases `scaled` in the non-causal case — the emitted
-            // frees are refcount decrements on the same Cranelift Value, so
-            // the dedup below keeps the count honest.
-            let mut transients = vec![k_t, scores, scaled, attn_weights];
-            transients.extend(kv_expanded);
-            if masked != scaled {
-                transients.push(masked);
-            }
-            transients.extend(causal_mask_val.into_iter().flatten());
-            transients.sort();
-            transients.dedup();
-            for t in transients {
-                let _ = self.compile_call_by_name(builder, "nsl_tensor_free_transient", &[t])?;
-            }
+            self.release_chain_tensors(builder, &[attn_weights, v_expanded])?;
             return Ok(attn_out);
         }
 
@@ -4422,6 +4412,21 @@ impl Compiler<'_> {
             self.node_type(call_expr.id).as_tensor_parts(),
             Some((_, nsl_semantic::types::DType::F64, _))
         )
+    }
+
+    /// Drop this lowering's reference to each tensor in `tensors`, in order:
+    /// intermediates of a builtin's op chain that no later op of it reads. A
+    /// recording tape holds its own reference to whatever its backward reads.
+    /// A 0 releases nothing.
+    fn release_chain_tensors(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        tensors: &[Value],
+    ) -> Result<(), CodegenError> {
+        for &t in tensors {
+            self.compile_call_by_name(builder, "nsl_tensor_free", &[t])?;
+        }
+        Ok(())
     }
 
     /// K and V of a `scaled_dot_product_attention` for a path that computes

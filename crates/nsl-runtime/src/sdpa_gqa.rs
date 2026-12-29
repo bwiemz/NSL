@@ -107,8 +107,8 @@ fn reshape(t: i64, dims: &[i64]) -> i64 {
 /// `expand([b, kv, groups, s, d])`, `contiguous()`, `reshape([b, kv * groups,
 /// s, d])` — so it is recorded on a live tape exactly as that chain was, and
 /// works for every device and dtype those ops serve. Returns an owned
-/// contiguous tensor. The intermediates are released as transients (deferred
-/// to the end of a recording tape).
+/// contiguous tensor. The intermediates are released here, also on a recording
+/// tape: none of these ops saves a tensor for its backward.
 pub(crate) fn expand_kv_like_stdlib(kv_ptr: i64, groups: usize) -> i64 {
     let [b, kv, s, d] = dims4(NslTensor::from_ptr_ref(kv_ptr));
     let g = groups as i64;
@@ -119,7 +119,7 @@ pub(crate) fn expand_kv_like_stdlib(kv_ptr: i64, groups: usize) -> i64 {
     let kc = crate::tensor::shape_ops::nsl_tensor_contiguous(ke);
     let out = reshape(kc, &[b, kv * g, s, d]);
     for t in [k5, ke, kc] {
-        crate::tensor::nsl_tensor_free_transient(t);
+        crate::tensor::nsl_tensor_free(t);
     }
     out
 }

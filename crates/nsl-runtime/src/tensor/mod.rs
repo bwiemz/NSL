@@ -1849,43 +1849,24 @@ pub extern "C" fn nsl_value_handle(value: i64) -> i64 {
     if is_live_tensor(value) { value } else { 0 }
 }
 
-/// Release a compiler-emitted *transient*: an intermediate that exists only
-/// for the span of one builtin lowering and is never named in NSL source, so
-/// nothing downstream can observe it.
+/// Release a compiler-emitted *transient* once the tape is done with: at once
+/// when nothing records, else at `nsl_tape_stop`. The `@flash_attention` launch
+/// releases its contiguous and expanded operand copies this way
+/// (`nsl-codegen/src/expr/calls.rs`).
 ///
-/// The motivating case is the naive `scaled_dot_product_attention` chain
-/// (`nsl-codegen/src/expr/calls.rs`), which emits
-/// `transpose -> matmul -> mul_scalar -> (+mask) -> softmax -> matmul` and
-/// hands only the last result back to the expression. Every earlier link was
-/// unreachable-but-live: at Coder-50M `[2,1024]` that stranded one 64 MB
-/// score matrix and one 64 MB softmax per layer per forward.
-///
-/// # Why this is safe
-///
-/// **Tape mode is excluded outright.** `TapeOp` stores bare `i64` pointers and
-/// only the ops with explicit `saved_*` fields take a refcount, so a recording
-/// tape cannot survive its inputs being released (see the SumReduce/MeanReduce
-/// `ones_like(*a)` use-after-free). When `is_recording()` is true this is a
-/// no-op and lifetimes are exactly what they were before.
-///
-/// **Source-AD mode is already covered by construction.** Ordinary expression
-/// temporaries (the `a + b` inside `a + b + c`) are freed at statement end by
-/// `free_tensor_temporaries` on this same path, and source-AD training passes
-/// today — its backward reaches saved tensors through plumbing that retains,
-/// never through forward SSA temporaries. A transient is strictly weaker than
-/// those: it is not even reachable from the expression result.
+/// A transient that no op saves does not need this: a tape names values by id
+/// and holds its own reference to whatever a backward reads, so an
+/// intermediate can be released as soon as its last consumer has run, as the
+/// naive attention chain does with `nsl_tensor_free`. Waiting for the tape
+/// keeps it alive through the whole backward.
 ///
 /// The free itself is the refcount-decrementing `nsl_tensor_free_if_valid`, so
 /// any other holder (a tape lease, an alias) keeps the storage alive.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_free_transient(ptr: i64) {
     if crate::autodiff::is_recording() {
-        // Deferred, not dropped: the tape holds bare pointers so the free
-        // cannot land NOW, but dropping it entirely leaked every recorded
-        // transient permanently — one score matrix + one softmax per
-        // attention layer per forward at Coder-50M (~784 MB/micro-batch,
-        // OOM inside 6 micro-batches). `nsl_tape_stop` performs the
-        // deferred decrement once the backward has consumed the tape.
+        // Deferred, not dropped: `nsl_tape_stop` performs the decrement once
+        // the backward has consumed the tape.
         crate::autodiff::defer_transient_free(ptr);
         return;
     }

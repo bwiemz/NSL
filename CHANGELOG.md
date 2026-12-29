@@ -4275,6 +4275,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+<!-- Attention intermediates released after their last use (2026-12-29). -->
+- **The built-in attention (`scaled_dot_product_attention` and its `_masked` and `_packed` forms) uses much less memory.** It releases each step of its computation after its last use, also while a gradient tape records. It used to keep the score matrices until the tape stopped, four `batch x heads x S x S` tensors per layer in training where the backward reads one, and without a tape until the whole attention was done. Peak memory of a forward and backward through two layers fell from about 1.2 GB to 405 MB, the figure of the same attention written out. Outputs and gradients have the same bits.
+
 <!-- CPU conv2d, pooling and slice-gradient kernels (2026-12-28). -->
 - **CPU `conv2d` and its gradients are over 10x faster, and slice gradients and pooling faster.**
   - `conv2d` is a matrix product per sample on the threaded matmul (`im2col`), and its backward the two transposed products. It was one scalar loop, on one thread. The rearranged input is built a bounded block of output pixels at a time, so the memory a convolution needs beyond its operands does not grow with the image.
