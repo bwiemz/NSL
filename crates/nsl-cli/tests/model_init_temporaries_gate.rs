@@ -118,6 +118,30 @@ print("done")
     );
 }
 
+/// Giving a function or a constructor no tensor keeps nothing alive: what it
+/// returns is released as any temporary is. Twelve 4 MB fields again.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_call_given_no_tensor_releases_its_result() {
+    let fields: String = ('a'..='l')
+        .map(|name| format!("    {name}: Tensor = filled(1048576) * 0.5\n"))
+        .collect();
+    runs_within(
+        80_000,
+        &format!(
+            "fn filled(n: int) -> Tensor:
+    return full([n], 1.0)
+
+model M:
+{fields}
+let m = M()
+print(m.a.sum() + m.l.sum())
+print(\"done\")
+"
+        ),
+    );
+}
+
 /// Field values that are a temporary, a view of one, or one handed on with no
 /// reference of its own (`fv`), read after the memory freed around them has been
 /// used again.
@@ -208,6 +232,134 @@ for h in m.looped:
     let mut expected: Vec<String> = (2..=16).map(twice).collect();
     expected.push("tensor([17.0, 17.0, 17.0, 17.0])".into());
     expected.extend([18, 20, 21, 42, 22, 23, 48, 48].map(twice));
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = nsl(dir.path(), source, &["run"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(stdout.lines().collect::<Vec<_>>(), expected);
+}
+
+/// A callee given a temporary can keep it with no reference of its own, as
+/// `w: Tensor = [x][0]` does, also inside the object or list it returns. No
+/// temporary of such an initializer is released. The fields after it release
+/// their own.
+#[test]
+fn a_temporary_that_a_callee_keeps_survives() {
+    let source = r#"struct Box:
+    t: Tensor
+
+fn first(x: Tensor) -> Tensor:
+    return x
+
+fn wrapped(x: Tensor) -> list<Tensor>:
+    return [x]
+
+fn boxed_part(x: Tensor) -> Box:
+    let parts = [x]
+    return Box(parts[0])
+
+fn boxed_item(x: Tensor) -> Box:
+    return Box([x][0])
+
+fn listed_item(x: Tensor) -> list<Tensor>:
+    return [[x][0]]
+
+fn untyped(x) -> Box:
+    return Box([x][0])
+
+model Item(x: Tensor):
+    w: Tensor = [x][0]
+
+model Second(x: Tensor):
+    w: Tensor = [x, x][1]
+
+model Nested(x: Tensor):
+    w: Tensor = [[x]][0][0]
+
+model Sliced(x: Tensor):
+    w: Tensor = [x][0:1][0]
+
+model Called(x: Tensor):
+    w: Tensor = wrapped(x)[0]
+
+model Listed(x: Tensor):
+    w: list<Tensor> = [[x][0]]
+
+model Boxed(x: Tensor):
+    w: Box = Box([x][0])
+
+model Maker:
+    k: int = 1
+    fn make(self, x: Tensor) -> Box:
+        return Box([x][0])
+
+model Linear(w0: Tensor):
+    w: Tensor = [w0][0]
+    fn forward(self, x: Tensor) -> Tensor:
+        return x @ self.w
+
+model M(maker: Maker):
+    item: Item = Item(ones([2]) * 2.0)
+    second: Second = Second(ones([2]) * 3.0)
+    nested: Nested = Nested(ones([2]) * 4.0)
+    sliced: Sliced = Sliced(ones([2]) * 5.0)
+    called: Called = Called(ones([2]) * 6.0)
+    listed: Listed = Listed(ones([2]) * 7.0)
+    boxed: Boxed = Boxed(ones([2]) * 8.0)
+    in_list: list<Item> = [Item(ones([2]) * 9.0)]
+    looped: [Item; 2] = Item(ones([2]) * 10.0)
+    items: [Item; 2] = [Item(ones([2]) * 11.0), Item(ones([2]) * 12.0)]
+    part: Box = boxed_part(ones([2]) * 13.0)
+    piece: Box = boxed_item(ones([2]) * 14.0)
+    pieces: list<Tensor> = listed_item(ones([2]) * 15.0)
+    loose: Box = untyped(ones([2]) * 16.0)
+    in_lambda: Box = (|v: Tensor| Box([v][0]))(ones([2]) * 17.0)
+    piped: Box = (ones([2]) * 18.0) |> boxed_item
+    through: Box = boxed_item(first(ones([2]) * 19.0))
+    method: Box = maker.make(ones([2]) * 20.0)
+    fc1: Linear = Linear(ones([2, 2]) * 2.0)
+    fc2: Linear = Linear(ones([2, 2]) * 3.0)
+    bias: Tensor = ones([2, 2]) * 50.0
+
+let m = M(Maker())
+let junk = []
+for n in range(80):
+    junk.append(ones([2]) * 99.0)
+    junk.append(ones([2, 2]) * 99.0)
+print(m.item.w)
+print(m.second.w)
+print(m.nested.w)
+print(m.sliced.w)
+print(m.called.w)
+for t in m.listed.w:
+    print(t)
+print(m.boxed.w.t)
+for i in m.in_list:
+    print(i.w)
+for i in m.looped:
+    print(i.w)
+for i in m.items:
+    print(i.w)
+print(m.part.t)
+print(m.piece.t)
+for t in m.pieces:
+    print(t)
+print(m.loose.t)
+print(m.in_lambda.t)
+print(m.piped.t)
+print(m.through.t)
+print(m.method.t)
+print(m.fc1.forward(ones([1, 2])))
+print(m.fc2.forward(ones([1, 2])))
+print(m.bias)
+"#;
+    let twice = |v: u32| format!("tensor([{v}.0, {v}.0])");
+    let mut expected: Vec<String> = (2..=10).map(twice).collect();
+    expected.extend((10..=20).map(twice));
+    expected.push("tensor([[4.0, 4.0]])".into());
+    expected.push("tensor([[6.0, 6.0]])".into());
+    expected.push("tensor([[50.0, 50.0], [50.0, 50.0]])".into());
 
     let dir = tempfile::tempdir().unwrap();
     let out = nsl(dir.path(), source, &["run"]);

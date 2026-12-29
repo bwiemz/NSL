@@ -2273,6 +2273,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 <!-- Temporaries of model field initializers released (2026-12-29). -->
 - **A model field's initializer no longer leaks the tensors it makes on the way to the value.** `w: Tensor = randn([n, n]) * 0.02` kept the `randn` for the life of the process, so the standard library's layers held about twice the memory of their weights.
+  - An initializer that gives a tensor to a function, constructor or method of yours, or to a function value (`head: Head = Head(ones([n]) * 2.0)`), still keeps its tensors: what is called may hold one without a reference of its own.
 
 <!-- A model passed to an untyped parameter (2026-12-28). -->
 - **`nsl.inference.generate` builds and runs, as does a top-level `fn` of your own that uses an untyped parameter as a model.** It failed with "cannot dispatch '.forward()' on a generic (untyped) value here". A call that passes a model to such a parameter now gets a copy of the function compiled for that model's class (`fn generate(lm, ...)`, one per class). Greedy `generate` gives the tokens of the hand-written `argmax` loop.

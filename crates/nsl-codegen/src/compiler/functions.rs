@@ -5,13 +5,16 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::Module;
 
 use nsl_ast::decl::ModelMember;
-use nsl_ast::expr::ExprKind;
+use nsl_ast::expr::{Expr, ExprKind};
 use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_ast::visitor::{walk_expr, Visitor};
 use nsl_semantic::types::Type;
 
 use super::{Compiler, PendingLambda};
 use crate::context::FuncState;
 use crate::error::CodegenError;
+use crate::expr::builtin_returns_owned_ref;
+use crate::tuple_ownership::unparen;
 use crate::types::pointer_type;
 
 fn model_def_from_stmt(stmt: &Stmt) -> Option<&nsl_ast::decl::ModelDef> {
@@ -704,21 +707,98 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    /// Whether `init` hands a tensor that may be one of its temporaries to a
+    /// user's function, constructor or method, or to a function value. What
+    /// is called can keep it with no reference of its own (`w: Tensor =
+    /// [x][0]`), also inside what it returns, where no test of the stored
+    /// value sees it. Builtins and tensor methods keep none.
+    fn may_keep_a_temporary(&self, state: &FuncState, init: &Expr) -> bool {
+        struct Handed<'a, 'c> {
+            compiler: &'a Compiler<'c>,
+            state: &'a FuncState,
+            found: bool,
+        }
+        impl Handed<'_, '_> {
+            fn builtin(&self, callee: &Expr) -> bool {
+                match &unparen(callee).kind {
+                    ExprKind::Ident(name) => {
+                        let text = self.compiler.resolve_sym(*name);
+                        builtin_returns_owned_ref(text)
+                            && !self.compiler.registry.functions.contains_key(text)
+                            && !self.state.variables.contains_key(name)
+                    }
+                    ExprKind::MemberAccess { object, .. } => {
+                        self.compiler.node_type(object.id).is_tensor()
+                    }
+                    _ => false,
+                }
+            }
+
+            fn hand<'e>(&mut self, callee: &Expr, args: impl Iterator<Item = &'e Expr>) {
+                if self.builtin(callee) {
+                    return;
+                }
+                for arg in args {
+                    // A name is a parameter or a constant, not a temporary.
+                    self.found |= !matches!(unparen(arg).kind, ExprKind::Ident(_))
+                        && !holds_no_tensor(self.compiler.node_type(arg.id));
+                }
+            }
+        }
+        impl Visitor for Handed<'_, '_> {
+            fn visit_expr(&mut self, expr: &Expr) {
+                match &expr.kind {
+                    ExprKind::Call { callee, args } => {
+                        self.hand(callee, args.iter().map(|arg| &arg.value));
+                    }
+                    // `x |> f(y)` is `f(x, y)`.
+                    ExprKind::Pipe { left, right } => {
+                        let (callee, rest) = match &right.kind {
+                            ExprKind::Call { callee, args } => (callee.as_ref(), args.as_slice()),
+                            _ => (right.as_ref(), &[][..]),
+                        };
+                        let args = std::iter::once(left.as_ref()).chain(rest.iter().map(|a| &a.value));
+                        self.hand(callee, args);
+                    }
+                    // Its statements can do anything.
+                    ExprKind::BlockExpr(_) => self.found = true,
+                    _ => {}
+                }
+                walk_expr(self, expr);
+            }
+        }
+        let mut handed = Handed {
+            compiler: self,
+            state,
+            found: false,
+        };
+        handed.visit_expr(init);
+        handed.found
+    }
+
     /// Release the tensors that `init` made on the way to `val`, the value
     /// now stored in a field or an element of one, as the end of a `let`
     /// statement does for its own.
     ///
-    /// A value with no reference of its own (one handed back by a function
-    /// value or a callee that counted none) can be one of those temporaries.
-    /// Which it is shows only when the program runs: the temporary that equals
-    /// the stored value is not released, and its reference is the field's.
+    /// None is released where something `init` calls may have kept one (see
+    /// [`Self::may_keep_a_temporary`]): they stay allocated.
+    ///
+    /// A value with no reference of its own (one handed back by a callee that
+    /// counted none) can be one of those temporaries. Which it is shows only
+    /// when the program runs: the temporary that equals the stored value is
+    /// not released, and its reference is the field's.
     fn free_initializer_temporaries(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        init: &nsl_ast::expr::Expr,
+        init: &Expr,
         val: Value,
     ) -> Result<(), CodegenError> {
+        if self.may_keep_a_temporary(state, init) {
+            // Forgotten, so that a later field does not release them either.
+            state.cleanup.tensor_temporaries.clear();
+            return Ok(());
+        }
         if builder.func.dfg.value_type(val) == cl_types::I64
             && !self.hands_over_reference(state, init)
         {
