@@ -4,7 +4,10 @@
 //! that dramatically reduces `cuMemAlloc` syscalls and internal fragmentation.
 //!
 //! Design:
-//! - Two size classes: small (≤1 MB, 512B-aligned) and large (>1 MB, 2MB-aligned)
+//! - Three pool-aware size classes:
+//!   - Small (≤1 MiB): 512 B aligned, 2 MiB segments
+//!   - Persistent (>1 MiB) and medium transient (1 MiB..=32 MiB): 64 KiB aligned, 20 MiB segments
+//!   - Large transient (>32 MiB): 512 KiB aligned, 20 MiB segments
 //! - Segments are large `cuMemAlloc` regions subdivided into Blocks
 //! - Free blocks tracked in BTreeSet for O(log n) best-fit search
 //! - Adjacent free blocks coalesce on free (O(1) linked-list merge)
@@ -170,20 +173,24 @@ pub struct ExternalSummary {
     pub total_count: usize,
 }
 
-/// Small/large pool boundary (1 MB).
+/// Small/medium pool boundary (1 MiB).
 const SMALL_THRESHOLD: usize = 1 << 20;
-/// Alignment for small allocations.
+/// Medium/large transient boundary (32 MiB).
+const MEDIUM_THRESHOLD: usize = 32 << 20;
+/// Alignment for small allocations (≤ 1 MiB).
 const SMALL_ALIGNMENT: usize = 512;
-/// Alignment for large allocations.
-const LARGE_ALIGNMENT: usize = 2 << 20; // 2 MB
+/// Alignment for persistent allocations > 1 MiB and medium transient allocations (1 MiB..=32 MiB).
+const MEDIUM_ALIGNMENT: usize = 64 << 10; // 64 KiB
+/// Alignment for large transient allocations (> 32 MiB).
+const LARGE_ALIGNMENT: usize = 512 << 10; // 512 KiB
 /// Default segment size for small pool growth.
-const SMALL_SEGMENT_SIZE: usize = 2 << 20; // 2 MB
-/// Default segment size for large pool growth.
-const LARGE_SEGMENT_SIZE: usize = 20 << 20; // 20 MB
+const SMALL_SEGMENT_SIZE: usize = 2 << 20; // 2 MiB
+/// Default segment size for medium/large pool growth.
+const LARGE_SEGMENT_SIZE: usize = 20 << 20; // 20 MiB
 /// Minimum remainder size to justify splitting a block (small pool).
 const SMALL_MIN_SPLIT: usize = 512;
-/// Minimum remainder size to justify splitting a block (large pool).
-const LARGE_MIN_SPLIT: usize = 2 << 20; // 2 MB
+/// Minimum remainder size to justify splitting a block (medium/large pool).
+const MEDIUM_MIN_SPLIT: usize = 64 << 10; // 64 KiB
 /// Step-boundary release policy ([`CachingAllocator::drain_if_bloated`]): the
 /// pool may hold this much more than the last window's peak before its idle
 /// transient segments go back to the driver...
@@ -479,15 +486,22 @@ impl<D: DriverAlloc> CachingAllocator<D> {
         }
     }
 
-    /// Round size up to the appropriate alignment.
-    fn round_size(size: usize) -> usize {
+    /// Round size up to the appropriate alignment (3-tier pool-aware):
+    /// - Small (≤ 1 MiB): 512 B alignment.
+    /// - All `AllocPool::Persistent` blocks > 1 MiB, plus medium transient
+    ///   (1 MiB < size ≤ 32 MiB): 64 KiB alignment (`MEDIUM_ALIGNMENT`).
+    /// - Large transient (> 32 MiB): 512 KiB alignment (`LARGE_ALIGNMENT`).
+    fn round_size(size: usize, pool: AllocPool) -> usize {
         if size == 0 { return 0; }
         if size <= SMALL_THRESHOLD {
             // Round up to next multiple of SMALL_ALIGNMENT, minimum SMALL_ALIGNMENT
             let s = size.max(SMALL_ALIGNMENT);
             (s + SMALL_ALIGNMENT - 1) & !(SMALL_ALIGNMENT - 1)
+        } else if pool == AllocPool::Persistent || size <= MEDIUM_THRESHOLD {
+            // Round up to next multiple of MEDIUM_ALIGNMENT (64 KiB)
+            (size + MEDIUM_ALIGNMENT - 1) & !(MEDIUM_ALIGNMENT - 1)
         } else {
-            // Round up to next multiple of LARGE_ALIGNMENT
+            // Large transient (> 32 MiB): round up to next multiple of LARGE_ALIGNMENT (512 KiB)
             (size + LARGE_ALIGNMENT - 1) & !(LARGE_ALIGNMENT - 1)
         }
     }
@@ -506,7 +520,7 @@ impl<D: DriverAlloc> CachingAllocator<D> {
     }
 
     fn min_split_size(small: bool) -> usize {
-        if small { SMALL_MIN_SPLIT } else { LARGE_MIN_SPLIT }
+        if small { SMALL_MIN_SPLIT } else { MEDIUM_MIN_SPLIT }
     }
 
     fn segment_growth_size(small: bool) -> usize {
@@ -518,9 +532,9 @@ impl<D: DriverAlloc> CachingAllocator<D> {
     /// transient allocations in the same segment (prevents fragmentation).
     pub(crate) fn alloc_from_cache(&mut self, size_bytes: usize) -> Option<*mut c_void> {
         if size_bytes == 0 { return None; }
-        let rounded = Self::round_size(size_bytes);
-        let small = Self::is_small(rounded);
         let current_pool = get_alloc_pool();
+        let rounded = Self::round_size(size_bytes, current_pool);
+        let small = Self::is_small(rounded);
         let search_key = FreeBlockKey { size: rounded, ptr: 0 };
 
         // Best-fit: prefer a free block from the same pool.
@@ -588,7 +602,8 @@ impl<D: DriverAlloc> CachingAllocator<D> {
     /// Allocate by growing the cache (new segment from driver). Returns None on driver OOM.
     pub(crate) fn alloc_with_grow(&mut self, size_bytes: usize) -> Option<*mut c_void> {
         if size_bytes == 0 { return None; }
-        let rounded = Self::round_size(size_bytes);
+        let pool = get_alloc_pool();
+        let rounded = Self::round_size(size_bytes, pool);
         let small = Self::is_small(rounded);
         let segment_size = rounded.max(Self::segment_growth_size(small));
 
@@ -601,7 +616,6 @@ impl<D: DriverAlloc> CachingAllocator<D> {
         let base_ptr = self.driver.alloc(segment_size).ok()?;
 
         // Create segment
-        let pool = get_alloc_pool();
         let seg_idx = self.segments.len();
         let block = Box::into_raw(Box::new(Block {
             ptr: base_ptr,
@@ -638,7 +652,6 @@ impl<D: DriverAlloc> CachingAllocator<D> {
 
         // Allocate directly from the new block (avoid alloc_from_cache to
         // prevent double-counting as both a miss and a hit).
-        let rounded = Self::round_size(size_bytes);
         let remainder = segment_size - rounded;
         if remainder >= Self::min_split_size(small) {
             self.split_block(block, rounded);
@@ -649,7 +662,7 @@ impl<D: DriverAlloc> CachingAllocator<D> {
         blk.requested_size = size_bytes;
         blk.context = super::inner::current_oom_context();
         blk.surface = get_alloc_surface();
-        blk.alloc_pool = get_alloc_pool();
+        blk.alloc_pool = pool;
 
         let seg = &mut self.segments[seg_idx];
         seg.allocated_count += 1;
@@ -1826,15 +1839,167 @@ mod tests {
 
     #[test]
     fn test_round_size() {
-        assert_eq!(CachingAllocator::<MockDriver>::round_size(0), 0);
-        assert_eq!(CachingAllocator::<MockDriver>::round_size(1), SMALL_ALIGNMENT);
-        assert_eq!(CachingAllocator::<MockDriver>::round_size(512), 512);
-        assert_eq!(CachingAllocator::<MockDriver>::round_size(513), 1024);
-        // Large
-        let large = SMALL_THRESHOLD + 1;
-        let rounded = CachingAllocator::<MockDriver>::round_size(large);
-        assert_eq!(rounded, LARGE_ALIGNMENT); // 2 MB
-        assert_eq!(rounded % LARGE_ALIGNMENT, 0);
+        for pool in [AllocPool::Transient, AllocPool::Persistent] {
+            assert_eq!(CachingAllocator::<MockDriver>::round_size(0, pool), 0);
+            assert_eq!(
+                CachingAllocator::<MockDriver>::round_size(1, pool),
+                SMALL_ALIGNMENT
+            );
+            assert_eq!(CachingAllocator::<MockDriver>::round_size(512, pool), 512);
+            assert_eq!(CachingAllocator::<MockDriver>::round_size(513, pool), 1024);
+            assert_eq!(
+                CachingAllocator::<MockDriver>::round_size(SMALL_THRESHOLD, pool),
+                SMALL_THRESHOLD
+            );
+            // Medium tier (1 MiB < size <= 32 MiB): 64 KiB alignment in both pools.
+            let just_above_small = SMALL_THRESHOLD + 1;
+            let rounded_med = CachingAllocator::<MockDriver>::round_size(just_above_small, pool);
+            assert_eq!(rounded_med, SMALL_THRESHOLD + MEDIUM_ALIGNMENT);
+            assert_eq!(rounded_med % MEDIUM_ALIGNMENT, 0);
+            assert_eq!(
+                CachingAllocator::<MockDriver>::round_size(MEDIUM_THRESHOLD, pool),
+                MEDIUM_THRESHOLD
+            );
+        }
+
+        // Above 32 MiB: Transient uses 512 KiB alignment; Persistent stays at 64 KiB.
+        let above_medium = MEDIUM_THRESHOLD + 1;
+        let rounded_transient =
+            CachingAllocator::<MockDriver>::round_size(above_medium, AllocPool::Transient);
+        assert_eq!(rounded_transient, MEDIUM_THRESHOLD + LARGE_ALIGNMENT);
+        assert_eq!(rounded_transient % LARGE_ALIGNMENT, 0);
+
+        let rounded_persistent =
+            CachingAllocator::<MockDriver>::round_size(above_medium, AllocPool::Persistent);
+        assert_eq!(rounded_persistent, MEDIUM_THRESHOLD + MEDIUM_ALIGNMENT);
+        assert_eq!(rounded_persistent % MEDIUM_ALIGNMENT, 0);
+    }
+
+    /// Regression (D8 2 MiB rounding waste): realistic ~500M-parameter model
+    /// persistent tensors (weights + AdamW m/v + bf16 cast copies) with
+    /// non-power-of-two matrix shapes must suffer < 2% rounding overhead
+    /// (and < 12 MiB total waste) under 64 KiB persistent alignment.
+    #[test]
+    fn test_persistent_500m_rounding_overhead_under_2_percent() {
+        let _pool_guard = PoolGuard::new(AllocPool::Persistent);
+        let mut a = make_alloc();
+
+        // Realistic ~500M decoder geometry: 24 layers, d_model=1280, kv_dim=320,
+        // d_ff=3456 (SwiGLU gate/up/down), vocab=49152.
+        const LAYERS: usize = 24;
+        const D_MODEL: usize = 1280;
+        const KV_DIM: usize = 320;
+        const D_FF: usize = 3456;
+        const VOCAB: usize = 49152;
+
+        let mut per_layer_elem_counts = Vec::new();
+        per_layer_elem_counts.push(D_MODEL * D_MODEL); // wq: 1,638,400 elems (~6.25 MiB f32 / ~3.125 MiB bf16)
+        per_layer_elem_counts.push(D_MODEL * KV_DIM);  // wk: 409,600 elems (~1.56 MiB f32)
+        per_layer_elem_counts.push(D_MODEL * KV_DIM);  // wv: 409,600 elems (~1.56 MiB f32)
+        per_layer_elem_counts.push(D_MODEL * D_MODEL); // wo: 1,638,400 elems
+        per_layer_elem_counts.push(D_MODEL * D_FF);    // w_gate: 4,423,680 elems (~16.875 MiB f32 / ~8.44 MiB bf16)
+        per_layer_elem_counts.push(D_MODEL * D_FF);    // w_up: 4,423,680 elems
+        per_layer_elem_counts.push(D_FF * D_MODEL);    // w_down: 4,423,680 elems
+        per_layer_elem_counts.push(D_MODEL);           // rmsnorm_1 gamma (small)
+        per_layer_elem_counts.push(D_MODEL);           // rmsnorm_2 gamma (small)
+
+        // Add non-power-of-two oddities (e.g. QK-norm / vocab padded to 50257 / odd FFN).
+        let mut requests: Vec<usize> = Vec::new();
+        // Token embedding + tied/untied LM head (f32 master + AdamW m + AdamW v + bf16 cast)
+        for elems in [VOCAB * D_MODEL, 50257 * D_MODEL] {
+            requests.push(elems * 4); // weight f32
+            requests.push(elems * 4); // m f32
+            requests.push(elems * 4); // v f32
+            requests.push(elems * 2); // bf16 cast image
+        }
+        for _layer in 0..LAYERS {
+            for &elems in &per_layer_elem_counts {
+                // Non-power-of-two byte sizes: add 1024-byte-unaligned counts via
+                // realistic slightly-uneven shapes on FFN/proj tensors too.
+                let f32_bytes = elems * 4;
+                let bf16_bytes = elems * 2;
+                requests.push(f32_bytes); // f32 weight
+                requests.push(f32_bytes); // AdamW m
+                requests.push(f32_bytes); // AdamW v
+                if elems > D_MODEL {
+                    requests.push(bf16_bytes); // persistent bf16 cast image
+                }
+            }
+        }
+        // Extra non-64KiB-multiple persistent shapes (e.g. vocab=32000 * 1536, 1536 * 4096 + bias).
+        for _ in 0..24 {
+            requests.push(1536 * 1536 * 2 + 12_288); // ~4.51 MiB
+            requests.push(1536 * 512 * 4 + 4_096);   // ~3.00 MiB + 4 KiB
+        }
+
+        let mut total_requested = 0usize;
+        let mut old_2mib_waste = 0usize;
+        const OLD_2MIB: usize = 2 << 20;
+
+        let mut ptrs = Vec::with_capacity(requests.len());
+        for &req in &requests {
+            total_requested += req;
+            if req > SMALL_THRESHOLD {
+                let old_rounded = (req + OLD_2MIB - 1) & !(OLD_2MIB - 1);
+                old_2mib_waste += old_rounded - req;
+            }
+            let ptr = a
+                .alloc_from_cache(req)
+                .or_else(|| a.alloc_with_grow(req))
+                .expect("mock persistent alloc");
+            ptrs.push(ptr);
+        }
+
+        // Anti-vacuity: the old 2 MiB tier would have wasted hundreds of MiB on these shapes.
+        assert!(
+            old_2mib_waste > 200 << 20,
+            "test shapes must exercise non-2MiB-aligned persistent tensors (old waste was {} MiB)",
+            old_2mib_waste / (1 << 20)
+        );
+
+        let actual_waste = a.stats.internal_fragmentation_bytes;
+        let overhead_ratio = actual_waste as f64 / total_requested as f64;
+        assert!(
+            overhead_ratio < 0.02,
+            "persistent rounding overhead {:.4}% ({} bytes / {} bytes) exceeds 2% budget",
+            overhead_ratio * 100.0,
+            actual_waste,
+            total_requested,
+        );
+        assert!(
+            actual_waste < 12 << 20,
+            "persistent rounding waste {} bytes exceeds 12 MiB target",
+            actual_waste,
+        );
+
+        for p in ptrs {
+            a.free_block(p);
+        }
+    }
+
+    /// Regression: splitting inside a 20 MiB large-pool segment uses 64 KiB
+    /// (`MEDIUM_MIN_SPLIT`) instead of 2 MiB, so medium allocations reuse
+    /// sub-2MiB remainders cleanly without stranding up to 2 MiB per block.
+    #[test]
+    fn test_medium_min_split_reuses_sub_2mib_remainder() {
+        let _pool_guard = PoolGuard::new(AllocPool::Persistent);
+        let mut a = make_alloc();
+
+        // Carve 18.5 MiB out of a 20 MiB segment -> 1.5 MiB remainder.
+        // With the old LARGE_MIN_SPLIT = 2 MiB, this could NOT split and wasted 1.5 MiB.
+        let req1 = (18 << 20) + (512 << 10); // 18.5 MiB
+        let p1 = a.alloc_with_grow(req1).unwrap();
+        assert_eq!(a.stats.num_splits, 1, "1.5 MiB remainder must split at 64 KiB granularity");
+        assert_eq!(a.stats.internal_fragmentation_bytes, 0);
+
+        // Next 1.5 MiB persistent request must hit the split remainder without growing.
+        let req2 = (1 << 20) + (512 << 10); // 1.5 MiB
+        let p2 = a.alloc_from_cache(req2).expect("1.5 MiB remainder should satisfy cache hit");
+        assert_ne!(p1, p2);
+        assert_eq!(a.driver.alloc_count.load(Ordering::Relaxed), 1);
+
+        a.free_block(p1);
+        a.free_block(p2);
     }
 
     #[test]

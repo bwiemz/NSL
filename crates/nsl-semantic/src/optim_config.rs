@@ -280,6 +280,12 @@ pub enum ResolvedScheduler {
     LinearDecay { total_steps: f64, end_factor: f64 },
     CosineAnneal { t_max: f64, eta_min: f64 },
     WarmupCosine { warmup_steps: f64, total_steps: f64, min_lr: f64 },
+    WarmupStableDecay {
+        warmup_steps: f64,
+        total_steps: f64,
+        decay_steps: f64,
+        min_lr: f64,
+    },
     OneCycle { max_lr: f64, total_steps: f64, pct_start: f64 },
 }
 
@@ -294,13 +300,14 @@ impl ResolvedScheduler {
             ResolvedScheduler::LinearDecay { .. } => "linear_decay",
             ResolvedScheduler::CosineAnneal { .. } => "cosine_anneal",
             ResolvedScheduler::WarmupCosine { .. } => "warmup_cosine",
+            ResolvedScheduler::WarmupStableDecay { .. } => "warmup_stable_decay",
             ResolvedScheduler::OneCycle { .. } => "one_cycle",
         }
     }
 }
 
 const SCHEDULER_NAMES_LABEL: &str = "expected constant_lr, step_lr, exponential_lr, \
-     linear_decay, cosine_anneal, warmup_cosine, or one_cycle";
+     linear_decay, cosine_anneal, warmup_cosine, warmup_stable_decay, or one_cycle";
 
 /// Canonicalize a scheduler name — case-insensitive with both the
 /// snake_case and CamelCase-collapsed spellings accepted, matching the
@@ -313,6 +320,7 @@ fn canonical_scheduler_name(name: &str) -> Option<&'static str> {
         "linear_decay" | "lineardecay" => Some("linear_decay"),
         "cosine_anneal" | "cosineanneal" => Some("cosine_anneal"),
         "warmup_cosine" | "warmupcosine" => Some("warmup_cosine"),
+        "warmup_stable_decay" | "warmupstabledecay" => Some("warmup_stable_decay"),
         "one_cycle" | "onecycle" => Some("one_cycle"),
         _ => None,
     }
@@ -894,6 +902,12 @@ fn scheduler_kwarg_spec(canonical: &str) -> &'static [(&'static str, f64, NumRul
             ("total_steps", 1000.0, NumRule::Positive),
             ("min_lr", 1e-5, NumRule::NonNegative),
         ],
+        "warmup_stable_decay" => &[
+            ("warmup_steps", 100.0, NumRule::NonNegative),
+            ("total_steps", 1000.0, NumRule::Positive),
+            ("decay_steps", 100.0, NumRule::NonNegative),
+            ("min_lr", 1e-5, NumRule::NonNegative),
+        ],
         // max_lr's real default is 10x the optimizer lr — patched by the
         // caller; the sentinel here is never read.
         "one_cycle" => &[
@@ -1055,6 +1069,25 @@ fn resolve_scheduler_expr(
             .expect("spec key present")
     };
 
+    if canonical == "warmup_stable_decay" {
+        let warmup_steps = get("warmup_steps");
+        let total_steps = get("total_steps");
+        let decay_steps = get("decay_steps");
+        if warmup_steps + decay_steps > total_steps {
+            diags.push(
+                Diagnostic::error(format!(
+                    "warmup_stable_decay requires warmup_steps + decay_steps <= total_steps \
+                     (got {warmup_steps} + {decay_steps} > {total_steps})"
+                ))
+                .with_label(
+                    expr.span,
+                    "reduce warmup_steps or decay_steps, or increase total_steps",
+                ),
+            );
+            return None;
+        }
+    }
+
     Some(match canonical {
         "constant_lr" => ResolvedScheduler::ConstantLr,
         "step_lr" => ResolvedScheduler::StepLr {
@@ -1073,6 +1106,12 @@ fn resolve_scheduler_expr(
         "warmup_cosine" => ResolvedScheduler::WarmupCosine {
             warmup_steps: get("warmup_steps"),
             total_steps: get("total_steps"),
+            min_lr: get("min_lr"),
+        },
+        "warmup_stable_decay" => ResolvedScheduler::WarmupStableDecay {
+            warmup_steps: get("warmup_steps"),
+            total_steps: get("total_steps"),
+            decay_steps: get("decay_steps"),
             min_lr: get("min_lr"),
         },
         "one_cycle" => ResolvedScheduler::OneCycle {
@@ -1203,6 +1242,7 @@ mod tests {
             "linear_decay",
             "cosine_anneal",
             "warmup_cosine",
+            "warmup_stable_decay",
             "one_cycle",
         ];
         let (last, init) = names.split_last().unwrap();
@@ -1618,6 +1658,72 @@ mod tests {
         let errs = resolve(&interner, &[TrainSection::Optimizer(call)]).unwrap_err();
         assert!(
             errs.iter().any(|d| d.message.contains("optimizer 'lr' must be")),
+            "got {:?}",
+            errs.iter().map(|d| &d.message).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn warmup_stable_decay_resolves_defaults_and_explicit_kwargs() {
+        let mut interner = nsl_lexer::Interner::new();
+        let lr = mk_kwarg(&mut interner, "lr", mk_expr(ExprKind::FloatLiteral(3e-4)));
+        let opt = mk_call(&mut interner, "AdamW", vec![lr]);
+        let sched = mk_call(&mut interner, "warmup_stable_decay", vec![]);
+        let cfg = resolve(
+            &interner,
+            &[TrainSection::Optimizer(opt), TrainSection::Scheduler(sched)],
+        )
+        .expect("defaults must resolve");
+        assert_eq!(
+            cfg.scheduler,
+            Some(ResolvedScheduler::WarmupStableDecay {
+                warmup_steps: 100.0,
+                total_steps: 1000.0,
+                decay_steps: 100.0,
+                min_lr: 1e-5,
+            })
+        );
+
+        let lr2 = mk_kwarg(&mut interner, "lr", mk_expr(ExprKind::FloatLiteral(3e-4)));
+        let opt2 = mk_call(&mut interner, "AdamW", vec![lr2]);
+        let ws = mk_kwarg(&mut interner, "warmup_steps", mk_expr(ExprKind::IntLiteral(50)));
+        let ts = mk_kwarg(&mut interner, "total_steps", mk_expr(ExprKind::IntLiteral(500)));
+        let ds = mk_kwarg(&mut interner, "decay_steps", mk_expr(ExprKind::IntLiteral(100)));
+        let ml = mk_kwarg(&mut interner, "min_lr", mk_expr(ExprKind::FloatLiteral(0.0)));
+        let sched2 = mk_call(&mut interner, "WarmupStableDecay", vec![ws, ts, ds, ml]);
+        let cfg2 = resolve(
+            &interner,
+            &[TrainSection::Optimizer(opt2), TrainSection::Scheduler(sched2)],
+        )
+        .expect("explicit WSD kwargs must resolve");
+        assert_eq!(
+            cfg2.scheduler,
+            Some(ResolvedScheduler::WarmupStableDecay {
+                warmup_steps: 50.0,
+                total_steps: 500.0,
+                decay_steps: 100.0,
+                min_lr: 0.0,
+            })
+        );
+    }
+
+    #[test]
+    fn warmup_stable_decay_refuses_warmup_plus_decay_exceeding_total() {
+        let mut interner = nsl_lexer::Interner::new();
+        let lr = mk_kwarg(&mut interner, "lr", mk_expr(ExprKind::FloatLiteral(3e-4)));
+        let opt = mk_call(&mut interner, "AdamW", vec![lr]);
+        let ws = mk_kwarg(&mut interner, "warmup_steps", mk_expr(ExprKind::IntLiteral(300)));
+        let ts = mk_kwarg(&mut interner, "total_steps", mk_expr(ExprKind::IntLiteral(500)));
+        let ds = mk_kwarg(&mut interner, "decay_steps", mk_expr(ExprKind::IntLiteral(250)));
+        let sched = mk_call(&mut interner, "warmup_stable_decay", vec![ws, ts, ds]);
+        let errs = resolve(
+            &interner,
+            &[TrainSection::Optimizer(opt), TrainSection::Scheduler(sched)],
+        )
+        .unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|d| d.message.contains("warmup_steps + decay_steps <= total_steps")),
             "got {:?}",
             errs.iter().map(|d| &d.message).collect::<Vec<_>>()
         );

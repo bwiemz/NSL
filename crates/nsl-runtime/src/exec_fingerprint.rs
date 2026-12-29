@@ -107,10 +107,11 @@ const ARITHMETIC_KEYS: &[&str] = &[
     // when not f32, so an f32 build and every older checkpoint agree by both
     // lacking it.
     "pdt",
-    // `gemm_dtype="mxfp8"` (or a build with `NSL_MXFP8_GEMMS=1`): the
-    // projection GEMMs multiply E4M3 operands where a bf16 build multiplies
-    // bf16 ones. Emitted only when MXFP8 (`gemm=mxfp8`), so a bf16 build and
-    // every older checkpoint agree by both lacking it.
+    // `gemm_dtype="fp8"|"mxfp8"|"nvfp4"` (or a build with `NSL_MXFP8_GEMMS=1`):
+    // the projection GEMMs multiply FP8 / MXFP8 / NVFP4 operands where a bf16
+    // build multiplies bf16 ones. Emitted only when non-bf16 (`gemm=fp8`,
+    // `gemm=mxfp8`, `gemm=nvfp4`), so a bf16 build and every older checkpoint
+    // agree by both lacking it.
     "gemm",
 ];
 
@@ -457,5 +458,18 @@ mod tests {
     #[test]
     fn malformed_segments_do_not_manufacture_diffs() {
         assert!(arithmetic_diff("ad=source,garbage", "ad=source,other").is_empty());
+    }
+
+    #[test]
+    fn gemm_dtype_fp8_and_nvfp4_flips_are_arithmetic() {
+        for (saved, live) in [
+            ("ad=source,act=bf16", "ad=source,act=bf16,gemm=fp8"),
+            ("ad=source,act=bf16,gemm=fp8", "ad=source,act=bf16,gemm=mxfp8"),
+            ("ad=source,act=bf16,gemm=mxfp8", "ad=source,act=bf16,gemm=nvfp4"),
+        ] {
+            let d = arithmetic_diff(saved, live);
+            assert_eq!(d.len(), 1, "expected 1 arithmetic diff for {saved} -> {live}");
+            assert_eq!(d[0].key, "gemm");
+        }
     }
 }

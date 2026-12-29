@@ -1,246 +1,96 @@
 # models/coder500m/pretrain_prod.nsl
-# ============================================================================
-# NSL-Coder-500M — production pretraining + held-out validation (item 9)
-# ============================================================================
+# NSL-Coder-500M v3 — Blackwell Flagship MXFP8 Pretraining Recipe (sm_100+)
 #
-# The 50M workflow (item 4 / PR #510), at 500M: no machine-specific paths, no
-# synthetic data, every number agreeing with models/coder500m/config.nsl —
-# enforced by crates/nsl-cli/tests/pretrain_prod_agreement_gate.rs, which now
-# checks every model size from one table (three of them as of item 10). The
-# 500M config previously carried
-# `total_steps=305000` for a corpus this repo has never contained, which is
-# the same fiction item 4 removed from the 50M pair.
+# Production Blackwell recipe: BF16 activation storage, MXFP8 E4M3/UE8M0-32
+# Tensor Core GEMMs, BF16-split parameter storage, BF16 AdamW first moment,
+# Warmup-Stable-Decay (WSD), document-packed training (`packing=true`,
+# `pack_separator=32752`), `@fused_lm_ce`, memory-posture counters, and
+# `@no_grad` dual held-out validation (`stack_val`, `web_val`).
 #
-# Corpus: ../../data/tokens/prod_train_slice.bin — the first 8,388,608 u16
-# tokens of data/tokens/train_new.bin (the shipped two-stage transition=40960
-# tokenization at vocab 49152; see
-# models/benchmarks/TOKENIZER_AND_MFU_2026_07_29.md). The held-out tail,
-# prod_val_slice.bin, is the LAST 524,288 tokens; 13,020 tokens between them
-# are read by neither. Disjointness is automatic (separate files); the gap is
-# there so the held-out set does not begin in the immediate continuation of
-# the last file the model trained on.
-# Both are materialized by models/benchmarks/make_prod_split.py and are local
-# data, not committed.
+# Options:
+#   - Blackwell FP4: replace `gemm_dtype="mxfp8"` with `gemm_dtype="nvfp4"`
+#   - Pre-Blackwell GPUs (`sm_80`/`sm_89`/`sm_90`): use `pretrain_bf16.nsl`
+#     (or `gemm_dtype="fp8"` on `sm_89`/`sm_90`).
 #
-# Derivation (config.nsl carries the same numbers):
-#   micro-steps/epoch = floor(8,388,608 / (1024 * 2))    = 4096
-#   total micro-steps = 1 epoch x 4096                   = 4096
-#   optimizer steps   = 4096 / accum(8)                  = 512
-#   warmup            = 50 optimizer steps               (~9.8%)
-#   checkpoints       = 512 / checkpoint_every(100)      = 5
-#
-# TOKEN BUDGET — stated plainly rather than buried: 8.39M train tokens
-# against ~505M parameters is ~0.017 tokens/param, a factor of ~1,200 below a
-# Chinchilla-ish ~20 tokens/param (item 10 corrected "two orders of magnitude",
-# which understated the gap by more than 10x). This program validates the WORKFLOW at
-# 500M — real corpus, real schedule, real checkpoint/resume, held-out
-# validation — it does NOT produce a well-trained 500M model. Expect VAL_LOSS
-# to sit well above the training loss and to stop improving early; that gap
-# is the measurement, not a failure of the run. Closing it needs a larger
-# corpus, which is roadmap item 15.
-#
-# UNITS (same as the 50M recipe): the scheduler counts OPTIMIZER steps
-# (schedule_unit below): every micro-batch of an accumulation window runs at
-# one rate. Until 2026-11 this file was written in micro-batches (warmup 400,
-# total 4096), the only unit the compiler then had; 50 and 512 are those
-# divided by the accumulation. The unit is stated because the 0.10-lts
-# toolchain, which this directory was pinned to until 2026-11, defaults to
-# micro-batches; a recipe that leaves it to the default reads differently on
-# the two channels.
-# checkpoint_every counts OPTIMIZER steps as well. Dropout is real: DROPOUT=0.1 trains an actual
-# RNG mask and its backward consumes that same mask (PR #507); the recompute
-# below never draws it again (see DROPOUT UNDER RECOMPUTE).
-#
-# RESUME (item 8 / PR #516): `epochs` is the run TOTAL, so an interrupted run
-# is resumed by re-running this file UNCHANGED with checkpoint_load= added —
-# the training epoch, the DataLoader's delivery slot and every RNG stream are
-# restored, and a corpus or `--seed` mismatch refuses rather than silently
-# training a different stream. Resume with the same flag line:
-# --fuse-rmsnorm-backward and --fuse-wgrad-accum are arithmetic keys of the
-# execution fingerprint, so a checkpoint written under this file's previous
-# line (--source-ad --checkpoint-blocks, until 2026-11-22) is refused here.
-#
-# RUN — the split script resolves the repo from its own path, so it works from
-# any cwd; the nsl invocation must be from THIS directory (the corpus paths and
-# `from model import ...` are relative to it):
-#   python models/benchmarks/make_prod_split.py     # once
-#   cd models/coder500m
+# RUN (from models/coder500m/):
 #   nsl run --source-ad --checkpoint-blocks --checkpoint-selective \
 #           --fuse-rmsnorm-backward --fuse-wgrad-accum pretrain_prod.nsl
-#
-# THE LINE IS THE 1B RECIPE'S, since 2026-11-22. It was --source-ad
-# --checkpoint-blocks, which runs at half the speed. Measured on 0.11, this
-# directory's toolchain until 2026-11-29, at this file's step (batch 2 x 1024,
-# accumulation 8, dropout 0.1) over a same-size slice of another corpus with the same
-# tokenizer, 3 interleaved rounds, 40 updates timed after the first 20:
-#   line                              tok/s     alloc peak   driver peak
-#   --source-ad --checkpoint-blocks   11,340    11.28 GiB    12.50 GiB
-#   this line                         22,526    12.88 GiB    14.22 GiB
-# 1.986x paired (1.975-1.989), for 1.60 GiB more allocator peak. 8.26 GiB of
-# each is persistent state (weights 2.07, optim_m, optim_v, m_partial 2.06
-# each). The fusions change the summation order of the weight and RMSNorm-gain
-# gradients, so the losses are not bit-equal to the old line's: over the first
-# 480 micro-steps (the 400 of warmup and 80 more) they differ by at most 0.71%
-# relative (mean 0.03%), while two runs of the old line differ by up to 0.68%
-# and two of this one by up to 0.38% (neither line is bit-reproducible run to
-# run: timed GEMM selection, the atomic embedding backward). Both descend from
-# 11.05 to 7.84 (means of the first and last 8 micro-steps), with no
-# non-finite loss.
-#
-#   --checkpoint-blocks     activation recomputation per block. NO LONGER
-#                           REQUIRED on a 32 GB card: it was in 2026-08, when
-#                           activations were stored f32 (the run died in the
-#                           first backward, "VRAM free: 168.2 MB / 31.39 GB").
-#                           With bf16 activation storage this line without
-#                           either checkpoint flag fits: 19.99 GiB alloc /
-#                           21.16 GiB driver, 1.077x this line's tok/s. It stays
-#                           in the line for those 7.1 GiB.
-#   --checkpoint-selective  modifier of --checkpoint-blocks (clap requires the
-#                           pair). Keeps the matmul-class outputs and replays
-#                           only norms, RoPE and elementwise ops instead of
-#                           every block interior, GEMMs included: activations
-#                           at the peak 4.62 GiB against full recompute's 3.50
-#                           with the same fusions (8.34 GB with f32 storage,
-#                           2026-08).
-#   --fuse-wgrad-accum      each weight gradient's transpose, batched GEMM,
-#                           reduce and FASE accumulate become one cuBLAS call
-#                           writing into m_partial.
-#   --fuse-rmsnorm-backward fused kernels for the RMSNorm input and gain
-#                           gradients instead of their decompositions.
-#                           Neither fusion is bit-equal to what it replaces.
-#
-# DROPOUT UNDER RECOMPUTE. A replayed dropout would draw a different mask and
-# differentiate values the forward never produced. Neither recompute policy
-# replays a draw: on 0.11 CCR force-saves every dropout mask and output
-# (nsl-codegen ccr.rs; on 0.12 and main the unit test
-# dropout_is_not_recomputed_under_the_selective_policy holds the selective
-# policy to it). Checked on 0.11 with the run-to-run nondeterminism pinned
-# (NSL_EMBEDDING_BWD_CPU=1, --no-bf16-lt-tune): 48 micro-steps of this line
-# are bit-identical to the same flags with full block recompute and with no
-# checkpointing at all, a backward that has nothing to recompute. The tape
-# holds 48 dropout draws (24 blocks x attention and MLP outputs, p = 0.1), so
-# the check is not vacuous.
-#
-# PRECISION (2026-11): `precision = "bf16"` in the train header stores
-# activations and their gradients in bf16 (f32 math inside every kernel, one
-# rounding to nearest even on store; weights, optimizer state and the residual
-# stream stay f32) and runs every GEMM on bf16 operands. It requires
-# --source-ad, is part of the execution fingerprint (`act=bf16`), and is a
-# compile error with NSL_MATMUL_BF16=0 or a --matmul-mode other than bf16.
-# Measured at this geometry on the RUN line above (tools/perfcheck,
-# 2026-11-15): 1.167x tok/s over the bf16 GEMM mode alone (20,931 vs 17,937)
-# and a 0.94 GiB lower allocator peak; 22,331 tok/s on the toolchain that
-# shipped it. Its held-out loss at this geometry over 5 seeds x 4,000 updates
-# is no worse than TF32's or the bf16 GEMM mode's:
-# models/benchmarks/BF16_STORAGE_CONVERGENCE_2026_11.md.
-#
-# GEMMS, FIRST MOMENT AND CHANNEL 0.13 (2026-12-01): `gemm_dtype = "mxfp8"` in
-# the train header runs every GEMM that reads a weight matrix (forward, input
-# gradient, fused weight gradient) on E4M3 operands with one UE8M0 scale per
-# 32 elements along K; the LM head and attention stay bf16, and each value
-# several GEMMs read is quantized once. `first_moment_dtype = "bf16"` on AdamW
-# stores the first moment in bf16 (f32 arithmetic inside the fused step).
-# Both passed pre-registered 500M convergence campaigns at this geometry (5
-# seeds x 4,000 updates; MXFP8 against bf16 GEMMs +0.011 nats at 4k, the bf16
-# first moment under MXFP8 -0.002). Both are execution-fingerprint keys
-# (`gemm=mxfp8`, `m1=bf16`: a resume across either is refused); they need
-# channel 0.13 (0.12 refuses `gemm_dtype`) and compute capability 10.0, and
-# the first moment refuses --optim-state-offload. 0.12's
-# `param_dtype = "bf16-split"` is gone: no MXFP8 GEMM reads the bf16 image it
-# keeps, so the pair saves nothing and is refused. Measured with
-# tools/perfcheck at this geometry, the RUN line above and dropout 0.1, 3
-# interleaved rounds, 2026-12-01 (PERF-REL013):
-#   channel, recipe                      tok/s           alloc peak   driver peak
-#   0.12, bf16-split                     29,747-30,124   10.71 GiB    11.78 GiB
-#   0.13, mxfp8 + bf16 m1 (this file)    33,525-36,661   10.75 GiB    11.54 GiB
-# 1.217x tok/s paired (1.127-1.222; per-update medians 1.218x). Round 0's
-# 0.13 run had a few slow updates (within-run CV 0.12); rounds 1-2 ran at CV
-# <= 0.003. Earlier: 0.11 f32 22,474 tok/s, 0.12 f32 29,336 (2026-11-29).
-#
-# Source AD is the production path (fused LCE/SDPA only exist there). The
-# flag line is the 1B recipe's; the 50M recipe is small enough to run bare,
-# which is why its header does not carry one.
 
 from model import NSLCoder
 from nsl.nn.losses import cross_entropy
 
+@no_grad
+fn eval_val_split(m: NSLCoder, val_tokens: Tensor, max_batches: int) -> float:
+    let val_loader = DataLoader(val_tokens, batch_size=2, seq_len=2048, shuffle=false, drop_last=true)
+    let total = 0.0
+    let count = 0
+    for batch in val_loader:
+        if count >= max_batches:
+            break
+        let logits = m.forward_train(batch.input_ids, false)
+        let ls = logits.shape
+        let loss = cross_entropy(logits.reshape([ls[0] * ls[1], ls[2]]), batch.labels.reshape([ls[0] * ls[1]]))
+        total = total + loss.item()
+        count = count + 1
+    if count == 0:
+        return 0.0
+    return total / float(count)
+
 let m = NSLCoder()
 m.to(cuda)
-print("================================================================")
-print("  NSL-Coder-500M production pretrain")
-print("  49152 vocab | batch=2 seq=1024 accum=8 | 1 epoch = 4096 steps")
-print("================================================================")
 
-# SHUFFLE IS ON — on general grounds, NOT on a measured improvement. A
-# concatenated corpus (this repo, then 15 unrelated projects) should not be
-# presented to the optimizer in file order, and item 8 (PR #516) made a seeded
-# shuffle reproducible and resumable, which it was not before: the single-rank
-# path drew its permutation from ENTROPY, so shuffling would have made every
-# run's data order irreproducible and every checkpoint's recorded position
-# meaningless.
-#
-# Shuffling does NOT improve held-out loss here — VAL_LOSS 9.765 (sequential)
-# vs 9.793 (shuffled) at the inherited LR, 0.028 nats apart with the sign
-# against it. What DID matter was the learning rate: see the LR note in
-# config.nsl and EC3 of the validation record. An early draft of that record
-# blamed these curves on corpus ordering; that was a statistic computed
-# mid-run over 5 of 8 regions and it did not survive the completed data.
-let tokens = load_mmap("../../data/tokens/prod_train_slice.bin", 3)
-let loader = DataLoader(tokens, batch_size=2, seq_len=1024, shuffle=true, drop_last=true)
+let train_tokens = load_mmap("../../data/tokens/v3/pretrain_train.bin", 3)
+let loader = DataLoader(
+    train_tokens,
+    batch_size=2,
+    seq_len=2048,
+    shuffle=true,
+    drop_last=true,
+    packing=true,
+    pack_separator=32752
+)
 
-print("LOSS_STREAM_BEGIN")
-
-# The fused linear-CE kernel computes the loss straight from the hidden state
-# and the LM-head weight, so the [batch*seq, vocab] logits surface and its
-# gradient are never materialized — at 500M that surface would be
-# 2*1024*49152*4 B = 384 MiB live, twice. The four hints must be INT LITERALS
-# matching model.nsl / the DataLoader; a wrong one is refused at runtime by
-# `nsl_fused_lce_pin_hint_extents`. The reshape below must use the same
-# compile-time dims (a runtime `logits.shape` read keeps the composite chain
-# live and the compiler refuses the fusion) — this is why the step body here
-# does not use the `let ls = logits.shape` spelling that pretrain_cert.nsl,
-# which has no fusion, is free to use.
-@fused_lm_ce(enabled=true, vocab_size=49152, hidden_size=1280, batch_size=2, seq_len=1024)
-train(model=m, epochs=1, grad_accumulation=8, schedule_unit="optimizer_step", grad_clip=1.0, precision="bf16", gemm_dtype="mxfp8", checkpoint_save="checkpoints/pretrain_prod_state.nslm", checkpoint_every=100):
-    optimizer: AdamW(lr=0.00015, weight_decay=0.1, beta1=0.9, beta2=0.95, eps=1e-8, first_moment_dtype="bf16")
-    scheduler: warmup_cosine(warmup_steps=50, total_steps=512, min_lr=0.00003)
+@fused_lm_ce(enabled=true, vocab_size=32768, hidden_size=1024, batch_size=2, seq_len=2048)
+train(
+    model=m,
+    epochs=1,
+    grad_accumulation=8,
+    schedule_unit="optimizer_step",
+    grad_clip=1.0,
+    precision="bf16",
+    param_dtype="bf16-split",
+    gemm_dtype="mxfp8",
+    checkpoint_save="checkpoints/pretrain_prod_state.nslm",
+    checkpoint_every=500
+):
+    optimizer: AdamW(lr=0.0003, weight_decay=0.1, beta1=0.9, beta2=0.95, eps=1e-8, no_decay=["vector"], first_moment_dtype="bf16")
+    scheduler: warmup_stable_decay(warmup_steps=2000, total_steps=305175, decay_steps=61035, min_lr=0.00003)
     step(batch):
-        let logits = m.forward_train(batch.input_ids, true)
-        let flat_logits = logits.reshape([2048, 49152])
-        let flat_labels = batch.labels.reshape([2048])
-        let loss = cross_entropy(flat_logits, flat_labels)
+        let logits = m.forward_train_packed(batch.input_ids, batch.segment_ids, batch.position_ids, true)
+        let loss = cross_entropy(logits.reshape([4096, 32768]), batch.labels.reshape([4096]))
     callbacks:
         on_step(step, loss):
-            if step % 20 == 0:
+            if step % 100 == 0:
                 print(step)
                 print(loss)
 
-print("LOSS_STREAM_END")
+print("PEAK_BYTES")
+print(gpu_peak_bytes())
+print("PEAK_WEIGHTS")
+print(gpu_surface_at_peak_bytes(1))
+print("PEAK_OPTIM_M")
+print(gpu_surface_at_peak_bytes(2))
+print("PEAK_OPTIM_V")
+print(gpu_surface_at_peak_bytes(3))
+print("PEAK_M_PARTIAL")
+print(gpu_surface_at_peak_bytes(4))
+print("PEAK_ACTIVATIONS")
+print(gpu_surface_at_peak_bytes(6))
 
-# ── held-out validation ─────────────────────────────────────────────────
-# Forward-only (training=false: dropout is identity, so this measures the
-# model rather than a sampled sub-model) over the tail slice the training
-# above never read. This is the "+ validation" half of the roadmap item: a
-# training loss alone cannot tell an under-trained model from a memorizing
-# one, and at 0.017 tokens/param that distinction is the whole question.
-let val_tokens = load_mmap("../../data/tokens/prod_val_slice.bin", 3)
-let val_loader = DataLoader(val_tokens, batch_size=2, seq_len=1024, shuffle=false, drop_last=true)
-
-let val_total = 0.0
-let val_count = 0.0
-for batch in val_loader:
-    let vlogits = m.forward_train(batch.input_ids, false)
-    let vs = vlogits.shape
-    let vflat_logits = vlogits.reshape([vs[0] * vs[1], vs[2]])
-    let vflat_labels = batch.labels.reshape([vs[0] * vs[1]])
-    let vloss = cross_entropy(vflat_logits, vflat_labels)
-    val_total = val_total + vloss.item()
-    val_count = val_count + 1.0
-
-print("VAL_LOSS")
-print(val_total / val_count)
-print("VAL_BATCHES")
-print(val_count)
-
+let stack_val_tokens = load_mmap("../../data/tokens/v3/stack_val.bin", 3)
+let web_val_tokens = load_mmap("../../data/tokens/v3/web_val.bin", 3)
+print("VAL_LOSS_STACK")
+print(eval_val_split(m, stack_val_tokens, 64))
+print("VAL_LOSS_WEB")
+print(eval_val_split(m, web_val_tokens, 64))
 model_save(m, "checkpoints/pretrain_prod_final.nslm")
-print("PRETRAIN_PROD_COMPLETE")

@@ -1103,6 +1103,18 @@ fn record_matmul(a_ptr: i64, b_ptr: i64, result: i64) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_matmul(a_ptr: i64, b_ptr: i64, flags: u8) -> i64 {
+    if crate::quantize::is_qtensor(b_ptr) {
+        return crate::quantize::matmul_mixed_with_flags(a_ptr, b_ptr, flags);
+    }
+    if crate::quantize::is_qtensor(a_ptr) {
+        let deq = crate::quantize::nsl_qtensor_dequantize(a_ptr);
+        let out = nsl_tensor_matmul(deq, b_ptr, flags & !crate::tensor::fbip_flags::RELINQUISH_A);
+        nsl_tensor_free(deq);
+        if crate::tensor::fbip_flags::relinquish_a(flags) {
+            crate::quantize::nsl_qtensor_release(a_ptr);
+        }
+        return out;
+    }
     super::require_same_dtype("nsl_tensor_matmul", a_ptr, b_ptr);
     use crate::tensor::fbip_flags::{relinquish_a, relinquish_b};
     let relinq_a = relinquish_a(flags);

@@ -80,6 +80,12 @@ fn saved(path: &Path, name: &str) -> (Dtype, Vec<usize>, Vec<f64>) {
     let view = file.tensor(name).unwrap();
     let data = view.data();
     let values = match view.dtype() {
+        Dtype::F64 => data
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&b| f64::from_le_bytes(b))
+            .collect(),
         Dtype::F32 => data
             .as_chunks::<4>()
             .0
@@ -157,7 +163,8 @@ fn save_safetensors_writes_a_views_elements_in_row_major_order() {
     assert_eq!(saved(&file, "t"), f32s(&[3, 2], &transposed));
     assert_eq!(saved(&file, "e"), f32s(&[3, 2], &[1.0, 2.0, 1.0, 2.0, 1.0, 2.0]));
     assert_eq!(saved(&file, "c"), f32s(&[2], &[1.0, 4.0]));
-    assert_eq!(saved(&file, "w"), f32s(&[3, 2], &transposed));
+    // An f64 tensor is written as F64.
+    assert_eq!(saved(&file, "w"), (Dtype::F64, vec![3, 2], transposed.to_vec()));
     assert_eq!(saved(&file, "a"), f32s(&[2, 3], &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0]));
 }
 
@@ -343,6 +350,63 @@ fn load_safetensors_refuses_an_integer_f32_cannot_hold() {
         assert!(
             stderr.contains(name) && stderr.contains(value),
             "expected {name} and {value}:\n{stderr}"
+        );
+    }
+}
+
+/// The quantized loader keeps int32 as it is, and reads int64 as f32.
+#[test]
+fn load_quantized_safetensors_refuses_an_integer_f32_cannot_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = build(
+        dir.path(),
+        "from nsl.quant.ops import load_quantized_safetensors\n\
+         let d = load_quantized_safetensors(\"i.safetensors\", 0)\n\
+         for name in d:\n    print(name)\n",
+    );
+    let file = dir.path().join("i.safetensors");
+    let load = |i64s: [i64; 3]| {
+        write_safetensors(
+            &file,
+            &[
+                (
+                    "ids",
+                    Dtype::I64,
+                    vec![3],
+                    i64s.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                ),
+                // Stored natively, so no value of it is out of range.
+                (
+                    "ids32",
+                    Dtype::I32,
+                    vec![1],
+                    16_777_217i32.to_le_bytes().to_vec(),
+                ),
+            ],
+        );
+        Command::new(&binary)
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+    };
+
+    let out = load([16_777_216, 33_554_432, -5]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        printed(&String::from_utf8_lossy(&out.stdout)),
+        ["ids", "ids32"]
+    );
+
+    for (i64s, value) in [
+        ([1, 16_777_217, 2], "16777217"),
+        ([50256, i64::MIN + 1, 2], "-9223372036854775807"),
+    ] {
+        let out = load(i64s);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "loaded {value}: {stderr}");
+        assert!(
+            stderr.contains("'ids'") && stderr.contains(value),
+            "expected 'ids' and {value}:\n{stderr}"
         );
     }
 }

@@ -7,8 +7,7 @@
 ##
 ## `load_safetensors` reads every tensor as f32 and refuses an integer f32
 ## cannot hold exactly (integers up to 2^24 fit); its dict iterates in name
-## order. `save_safetensors` writes fp16 and bf16 tensors as they are and the
-## others as F32.
+## order. `save_safetensors` writes each tensor in its own dtype.
 
 # NeuralScript Interop Module (nsl.compat)
 #

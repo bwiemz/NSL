@@ -85,6 +85,14 @@ impl Compiler<'_> {
             adjoint.ops =
                 crate::source_ad::eliminate_dead_gradients(&adjoint.ops, &adjoint_needed);
         }
+        let shape_elided = elide_identity_shape_ops(&mut adjoint.ops, &adjoint_needed);
+        if shape_elided > 0 {
+            nsl_log::nsl_log!(
+                INFO,
+                "fuse",
+                "[fuse] adjoint identity shape ops elided: {shape_elided}"
+            );
+        }
         // P5 item 20 slice B: fuse SwiGLU gate-gradient pairs
         // (bit-exact — see fuse_swiglu_gate_backward).
         let swiglu_fused = crate::source_ad::fuse_swiglu_gate_backward(&mut adjoint.ops, &adjoint_needed);
@@ -228,5 +236,190 @@ impl Compiler<'_> {
         }
 
         adjoint_needed
+    }
+}
+
+/// Elide 1-input adjoint-only `PrimalOp::Reshape` and `PrimalOp::Broadcast`
+/// identity clones by copy-propagating `remap[op.result] = remap[op.inputs[0]]`.
+///
+/// Both variants lower in `wengert_lower.rs` to `nsl_tensor_clone(inputs[0])`
+/// with no shape transformation (NSL `.reshape` lowers through
+/// `Passthrough("reshape")` and elementwise ops broadcast implicitly). Running
+/// this immediately after `eliminate_dead_gradients` — before CCR splice,
+/// `ccr_adjoint_frees`, and `StoragePlanPass` — drops redundant runtime clones
+/// while letting liveness and arena passes see the true source `VarId`.
+///
+/// Any `op.result` listed in `param_adj_set` is preserved so trainable
+/// parameter-gradient leaves retain their `VarId` identity and independent
+/// tensor ownership (avoiding missing `var_map` entries or UAF).
+///
+/// Note: the `NSL_ELIDE_ADJOINT_CLONES=0` kill-switch hooks in here in Wave 2B
+/// once registered in `nsl-env/src/registry.rs`.
+pub(crate) fn elide_identity_shape_ops(
+    ops: &mut Vec<crate::wengert::WengertOp>,
+    param_adj_set: &HashSet<VarId>,
+) -> usize {
+    crate::wengert::assert_ids_in_space(
+        ops,
+        crate::wengert::IdSpace::Adjoint,
+        "stmt_train::adjoint_tape_opt::elide_identity_shape_ops (argument)",
+    );
+    debug_assert!(
+        !ops.iter()
+            .any(|op| matches!(op.op, crate::wengert::PrimalOp::FreeTensor)),
+        "elide_identity_shape_ops must run before free insertion"
+    );
+
+    let mut remap: std::collections::HashMap<VarId, VarId> = std::collections::HashMap::new();
+    let mut elided = 0usize;
+
+    let old_ops = std::mem::take(ops);
+    ops.reserve(old_ops.len());
+
+    for mut op in old_ops {
+        for inp in &mut op.inputs {
+            if let Some(&mapped) = remap.get(inp) {
+                *inp = mapped;
+            }
+        }
+        match &mut op.op {
+            crate::wengert::PrimalOp::LayerNorm {
+                eps: crate::wengert::NormEps::Var(v),
+            }
+            | crate::wengert::PrimalOp::RMSNorm {
+                eps: crate::wengert::NormEps::Var(v),
+            } => {
+                if let Some(&mapped) = remap.get(v) {
+                    *v = mapped;
+                }
+            }
+            _ => {}
+        }
+
+        let is_identity_shape = matches!(
+            op.op,
+            crate::wengert::PrimalOp::Reshape { .. } | crate::wengert::PrimalOp::Broadcast
+        ) && op.inputs.len() == 1;
+
+        if is_identity_shape
+            && !param_adj_set.contains(&op.result)
+            && op.inputs[0] != op.result
+        {
+            // Inputs were rewritten above, so `op.inputs[0]` already points to
+            // the transitive root for chained identity ops.
+            remap.insert(op.result, op.inputs[0]);
+            elided += 1;
+            continue;
+        }
+
+        ops.push(op);
+    }
+
+    if elided > 0 {
+        crate::wengert::renumber_adjoint_ops(ops);
+    }
+    elided
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wengert::{IdSpace, PrimalOp, WengertOp, adjoint_op_id, assert_ids_in_space};
+
+    fn adj_op(idx: usize, result: VarId, op: PrimalOp, inputs: Vec<VarId>) -> WengertOp {
+        WengertOp {
+            id: adjoint_op_id(idx),
+            result,
+            op,
+            inputs,
+            saved_for_backward: false,
+            checkpointed: false,
+        }
+    }
+
+    #[test]
+    fn elides_single_reshape_and_broadcast_and_rewrites_consumers() {
+        let mut ops = vec![
+            adj_op(0, 10, PrimalOp::Mean { dim: Some(0) }, vec![1]),
+            adj_op(1, 11, PrimalOp::Broadcast, vec![10]),
+            adj_op(2, 12, PrimalOp::Reshape { target_ndim: 2 }, vec![11]),
+            adj_op(3, 13, PrimalOp::Sub, vec![2, 12]),
+            adj_op(4, 14, PrimalOp::Mul, vec![13, 11]),
+        ];
+        let param_adj_set: HashSet<VarId> = [14].into_iter().collect();
+
+        let elided = elide_identity_shape_ops(&mut ops, &param_adj_set);
+
+        assert_eq!(elided, 2, "both Broadcast and Reshape should be elided");
+        assert_eq!(ops.len(), 3);
+        assert_eq!(ops[0].result, 10);
+        assert_eq!(ops[1].result, 13);
+        assert_eq!(ops[1].inputs, vec![2, 10], "Sub consumer reads transitive source 10");
+        assert_eq!(ops[2].result, 14);
+        assert_eq!(ops[2].inputs, vec![13, 10], "Mul consumer reads source 10");
+        assert_ids_in_space(&ops, IdSpace::Adjoint, "elide_identity_shape_ops unit test");
+        assert_eq!(ops[0].id, adjoint_op_id(0));
+        assert_eq!(ops[1].id, adjoint_op_id(1));
+        assert_eq!(ops[2].id, adjoint_op_id(2));
+    }
+
+    #[test]
+    fn elides_long_chain_of_identity_ops_transitively() {
+        let mut ops = vec![
+            adj_op(0, 20, PrimalOp::Broadcast, vec![5]),
+            adj_op(1, 21, PrimalOp::Reshape { target_ndim: 0 }, vec![20]),
+            adj_op(2, 22, PrimalOp::Broadcast, vec![21]),
+            adj_op(3, 23, PrimalOp::Reshape { target_ndim: 3 }, vec![22]),
+            adj_op(4, 24, PrimalOp::Add, vec![23, 6]),
+        ];
+        let param_adj_set: HashSet<VarId> = [24].into_iter().collect();
+
+        let elided = elide_identity_shape_ops(&mut ops, &param_adj_set);
+
+        assert_eq!(elided, 4);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].result, 24);
+        assert_eq!(ops[0].inputs, vec![5, 6], "primal VarId 5 propagated through 4-op chain");
+    }
+
+    #[test]
+    fn preserves_param_adj_set_leaves_while_rewriting_their_inputs() {
+        let mut ops = vec![
+            // Intermediate Broadcast (NOT a param leaf) -> should be elided.
+            adj_op(0, 30, PrimalOp::Broadcast, vec![7]),
+            // Distinct param-gradient leaves -> MUST NOT be elided so each
+            // parameter keeps its own VarId and independent tensor ownership.
+            adj_op(1, 31, PrimalOp::Reshape { target_ndim: 1 }, vec![30]),
+            adj_op(2, 32, PrimalOp::Broadcast, vec![30]),
+            // Consumer reading a preserved leaf still sees leaf 31 (not 7).
+            adj_op(3, 33, PrimalOp::Add, vec![31, 32]),
+        ];
+        let param_adj_set: HashSet<VarId> = [31, 32].into_iter().collect();
+
+        let elided = elide_identity_shape_ops(&mut ops, &param_adj_set);
+
+        assert_eq!(elided, 1, "only non-leaf intermediate 30 should be elided");
+        assert_eq!(ops.len(), 3);
+        assert_eq!(ops[0].result, 31);
+        assert_eq!(ops[0].inputs, vec![7], "preserved leaf 31 has its input rewritten 30 -> 7");
+        assert_eq!(ops[1].result, 32);
+        assert_eq!(ops[1].inputs, vec![7], "preserved leaf 32 has its input rewritten 30 -> 7");
+        assert_eq!(ops[2].result, 33);
+        assert_eq!(ops[2].inputs, vec![31, 32], "preserved leaves keep their identity");
+    }
+
+    #[test]
+    fn does_not_touch_passthrough_reshape_or_non_unary_ops() {
+        let mut ops = vec![
+            adj_op(0, 40, PrimalOp::Passthrough("reshape".to_string()), vec![1, 2]),
+            adj_op(1, 41, PrimalOp::Reshape { target_ndim: 2 }, vec![40, 2]),
+            adj_op(2, 42, PrimalOp::Add, vec![40, 41]),
+        ];
+        let param_adj_set: HashSet<VarId> = [42].into_iter().collect();
+
+        let elided = elide_identity_shape_ops(&mut ops, &param_adj_set);
+
+        assert_eq!(elided, 0, "Passthrough(\"reshape\") and non-1-input ops must not be elided");
+        assert_eq!(ops.len(), 3);
     }
 }

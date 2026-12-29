@@ -1,96 +1,50 @@
 # models/coder-rl/train_sft.nsl
-# ============================================================================
-# NSL-Coder-RL — Phase 1: Supervised Fine-Tuning (Production)
-# ============================================================================
-# Hardware: RTX 5070 Ti (16GB VRAM)
-# Corpus: 172 sequences of 2048 tokens (106K real tokens, Phase A)
-# Estimated time: ~5-15 minutes on GPU
+# NSL-Coder-RL v3 — Phase 1: Packed GPU SFT Warm-Start on NSL & Code Corpora
 #
-# Run with:
-#   cargo run --release --features cuda -- run --source-ad models/coder-rl/train_sft.nsl
+# Run (from models/coder-rl/):
+#   nsl run --source-ad train_sft.nsl
 
 from model import NSLCoderRL
 from nsl.nn.losses import cross_entropy
 
-print("================================================================")
-print("  NSL-Coder-RL — Phase 1: Supervised Fine-Tuning")
-print("  10.1M parameters | 6 layers | D=384 | GQA 6Q/3KV")
-print("  GPU: RTX 5070 Ti | Source AD | No dropout/WD")
-print("================================================================")
-
-# ─── Model ───
 let m = NSLCoderRL()
+if file_exists("checkpoints/sft_init.nslm"):
+    model_load(m, "checkpoints/sft_init.nslm")
+    print("Loaded warm-start weights from checkpoints/sft_init.nslm")
+
 m.to(cuda)
-print("Model created and transferred to GPU")
 
-# ─── Data ───
-# 172 sequences of 2048 tokens from stdlib + examples + models + spec code
-# batch_size=2: 86 steps/epoch, 860 total steps over 10 epochs
-let tokens = load_mmap("models/coder-rl/data/sft_tokens.bin", 3)
-let labels = load_mmap("models/coder-rl/data/sft_labels.bin", 2)
-let loader = DataLoader(tokens, labels=labels, batch_size=2, seq_len=2048, shuffle=true, drop_last=true)
+let tokens = load_mmap("../../data/tokens/v3/nsl_train.bin", 3)
+let loader = DataLoader(
+    tokens,
+    batch_size=4,
+    seq_len=1024,
+    shuffle=true,
+    drop_last=true,
+    packing=true,
+    pack_separator=32752
+)
 
-print("Data loaded: 172 sequences, batch_size=2, 86 steps/epoch")
-print("Starting SFT training (10 epochs, 860 steps)...")
-print("Uniform CE baseline (~ln 4096):")
-print(8.31776616671934)
-
-let ema_loss = 0.0
-let epoch_loss_sum = 0.0
-let epoch_loss_count = 0
-
-# ─── Training ───
-# - AdamW with no weight decay (memorization, not generalization)
-# - Warmup cosine: 40 steps warmup, cosine decay to 3e-5 at step 860
-# - Grad clip at 1.0 to prevent explosion on small corpus
-# - Dropout disabled (training=false) — memorize the tiny corpus
-# - 10 epochs is aggressive for 172 sequences but the model needs to memorize
-#   NSL syntax patterns, not generalize to unseen data (that's Phase B's job)
-
-train(model=m, epochs=10, grad_clip=1.0):
-    optimizer: AdamW(lr=0.0003, weight_decay=0.0, beta1=0.9, beta2=0.95)
-    scheduler: warmup_cosine(warmup_steps=40, total_steps=860, min_lr=0.00003)
+train(
+    model=m,
+    epochs=3,
+    grad_accumulation=4,
+    schedule_unit="optimizer_step",
+    grad_clip=1.0,
+    checkpoint_save="checkpoints/sft_state.nslm",
+    checkpoint_every=250
+):
+    optimizer: AdamW(lr=0.0005, weight_decay=0.1, beta1=0.9, beta2=0.95, eps=1e-8, no_decay=["vector"])
+    scheduler: warmup_stable_decay(warmup_steps=100, total_steps=2000, decay_steps=400, min_lr=0.00005)
     step(batch):
-        let logits = m.forward_train(batch.input_ids, false)
+        let logits = m.forward_train_packed(batch.input_ids, batch.segment_ids, batch.position_ids, true)
         let ls = logits.shape
-        let flat_logits = logits.reshape([ls[0] * ls[1], ls[2]])
-        let flat_labels = batch.labels.reshape([ls[0] * ls[1]])
-        let loss = cross_entropy(flat_logits, flat_labels)
+        let loss = cross_entropy(logits.reshape([ls[0] * ls[1], ls[2]]), batch.labels.reshape([ls[0] * ls[1]]))
     callbacks:
         on_step(step, loss):
-            let loss_val = loss.item()
-            epoch_loss_sum = epoch_loss_sum + loss_val
-            epoch_loss_count = epoch_loss_count + 1
-
-            if epoch_loss_count == 1:
-                ema_loss = loss_val
-            else:
-                ema_loss = ema_loss * 0.95 + loss_val * 0.05
-
-            if step % 10 == 0:
+            if step % 25 == 0:
                 print(step)
-                print(loss_val)
-                print(ema_loss)
-        on_epoch(epoch, loss):
-            let epoch_avg = 0.0
-            if epoch_loss_count > 0:
-                epoch_avg = epoch_loss_sum / float(epoch_loss_count)
+                print(loss)
 
-            print("================================================================")
-            print("Epoch complete:")
-            print(epoch)
-            print("Epoch avg loss:")
-            print(epoch_avg)
-            print("EMA loss:")
-            print(ema_loss)
-            model_save(m, "models/coder-rl/checkpoints/coder_rl_sft.nslm")
-            print("Checkpoint saved")
-
-            epoch_loss_sum = 0.0
-            epoch_loss_count = 0
-
-print("================================================================")
-print("SFT Phase 1 complete!")
-model_save(m, "models/coder-rl/checkpoints/coder_rl_sft_final.nslm")
-print("Final checkpoint: models/coder-rl/checkpoints/coder_rl_sft_final.nslm")
-print("================================================================")
+model_save(m, "checkpoints/sft_final.nslm")
+print("Phase 1 SFT complete -> checkpoints/sft_final.nslm")

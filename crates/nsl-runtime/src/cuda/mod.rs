@@ -36,10 +36,22 @@ pub(crate) mod bf16_cast_cache;
 pub(crate) mod lt_matmul;
 
 #[cfg(feature = "cuda")]
+pub(crate) mod lt_matmul_quant;
+
+#[cfg(feature = "cuda")]
 pub(crate) mod mx_quant;
 
 #[cfg(feature = "cuda")]
 pub(crate) mod mx_route;
+
+#[cfg(feature = "cuda")]
+pub(crate) mod fp8_route;
+
+#[cfg(feature = "cuda")]
+pub(crate) mod nvfp4_route;
+
+#[cfg(feature = "cuda")]
+pub(crate) mod quant_kernels;
 
 #[cfg(feature = "cuda")]
 pub(crate) mod storage_kernels;
@@ -2594,6 +2606,45 @@ pub(crate) mod cublas_inner {
                     ),
                 }
 
+                // Allocate and bind a per-device 32 MiB workspace on `ctx.cublas_workspace`
+                // so Hopper/Blackwell (`sm_90`/`sm_100`/`sm_120`) cuBLAS kernels have room
+                // for split-K and wide-tile Tensor Core paths instead of the legacy ~4 MiB
+                // internal workspace. Degrades cleanly if VRAM is full.
+                const CUBLAS_WORKSPACE_BYTES: usize = 32 << 20;
+                let (ws_ptr, ws_bytes) = *ctx.cublas_workspace.get_or_init(|| {
+                    let ptr = super::lt_matmul::raw_device_alloc(CUBLAS_WORKSPACE_BYTES);
+                    if ptr == 0 {
+                        crate::nsl_log!(
+                            WARN,
+                            "nsl-matmul",
+                            "[nsl-matmul] cuBLAS 32 MiB workspace alloc failed — continuing with internal workspace"
+                        );
+                        (0, 0)
+                    } else {
+                        (ptr, CUBLAS_WORKSPACE_BYTES)
+                    }
+                });
+                if ws_ptr != 0 && ws_bytes > 0 {
+                    // SAFETY: `handle` is live; `ws_ptr` is owned by `ctx.cublas_workspace`
+                    // for the lifetime of `CudaContext`.
+                    let ws_status = unsafe {
+                        cublas_sys::cublasSetWorkspace_v2(
+                            handle,
+                            ws_ptr as *mut std::ffi::c_void,
+                            ws_bytes,
+                        )
+                    };
+                    if ws_status != cublas_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                        crate::nsl_log!(
+                            WARN,
+                            "nsl-matmul",
+                            "[nsl-matmul] cublasSetWorkspace_v2({} MiB) failed: {ws_status:?} \
+                             (handle stays on cuBLAS internal workspace)",
+                            ws_bytes >> 20
+                        );
+                    }
+                }
+
                 CublasHandle(handle)
             })
             .0
@@ -3267,6 +3318,35 @@ pub(crate) mod cublas_inner {
         ) {
             return Ok(());
         }
+        // Prefer cublasLt strided-batched (cached + timed plan selection) over
+        // CUBLAS_GEMM_DFALT when running TF32/BF16 tensor-core modes; fall back
+        // cleanly to cublasGemmStridedBatchedEx if cublasLt declines.
+        if matches!(resolved_math_mode(), CublasMathMode::Tf32 | CublasMathMode::Bf16)
+            && unsafe {
+                super::lt_matmul::matmul_batched_lt(
+                    super::lt_matmul::BatchedLtMode::Tf32,
+                    false,
+                    false,
+                    n as i32,
+                    m as i32,
+                    k as i32,
+                    batch as i32,
+                    alpha,
+                    b_dev as *const std::ffi::c_void,
+                    n as i32,
+                    stride_b as i64,
+                    a_dev as *const std::ffi::c_void,
+                    k as i32,
+                    stride_a as i64,
+                    beta,
+                    c_dev as *mut std::ffi::c_void,
+                    n as i32,
+                    stride_c as i64,
+                )
+            }
+        {
+            return Ok(());
+        }
         let handle = cublas_handle();
         {
             let r = unsafe {
@@ -3495,9 +3575,9 @@ pub(crate) mod cublas_inner {
     /// the muon batch engine's square operands are all symmetric, which is
     /// what makes its mappings transpose-free.
     ///
-    /// Not wired into the cuda-graph pseudo-op stream: the optimizer step
-    /// runs outside captured regions. If a captured region ever reaches
-    /// this, taint it loudly rather than silently diverging the digest.
+    /// Wired into the cuda-graph pseudo-op stream as `GpuOp::BatchedSgemm`,
+    /// so strided-batched GEMMs inside a captured region record and replay
+    /// cleanly without tainting the region.
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn sgemm_strided_batched_raw(
         transa: bool,
@@ -3522,8 +3602,54 @@ pub(crate) mod cublas_inner {
             m <= i32::MAX as i64 && n <= i32::MAX as i64 && k <= i32::MAX as i64
                 && batch <= i32::MAX as i64
         );
-        if super::graph_capture::in_region() {
-            super::graph_capture::taint("batched-sgemm");
+        if !super::graph_capture::on_batched_sgemm(
+            transa,
+            transb,
+            m,
+            n,
+            k,
+            a_dev as usize,
+            lda,
+            stride_a,
+            b_dev as usize,
+            ldb,
+            stride_b,
+            c_dev as usize,
+            ldc,
+            stride_c,
+            batch,
+            tf32,
+        ) {
+            return Ok(());
+        }
+        // Prefer cublasLt strided-batched (cached + timed plan selection) over
+        // CUBLAS_GEMM_DFALT when TF32 is requested; fall back cleanly to
+        // cublasGemmStridedBatchedEx if cublasLt declines.
+        if tf32
+            && unsafe {
+                super::lt_matmul::matmul_batched_lt(
+                    super::lt_matmul::BatchedLtMode::Tf32,
+                    transa,
+                    transb,
+                    m as i32,
+                    n as i32,
+                    k as i32,
+                    batch as i32,
+                    1.0,
+                    a_dev as *const std::ffi::c_void,
+                    lda as i32,
+                    stride_a,
+                    b_dev as *const std::ffi::c_void,
+                    ldb as i32,
+                    stride_b,
+                    0.0,
+                    c_dev as *mut std::ffi::c_void,
+                    ldc as i32,
+                    stride_c,
+                )
+            }
+        {
+            return Ok(());
         }
         let handle = cublas_handle();
         {

@@ -42,7 +42,7 @@ let m = NSLCoder()
 m.to(cuda)
 
 # 16 micro-steps x batch 1 x seq 1024 = 16384 tokens, generated in-file.
-# VOCAB_SIZE is 49152, so arange(1024) is comfortably in range.
+# VOCAB_SIZE is 32768, so arange(1024) is comfortably in range.
 let unit = arange(1024)
 let tokens = unit.reshape([1, 1024]).expand([16, 1024]).contiguous().reshape([16384])
 let loader = DataLoader(tokens, batch_size=1, seq_len=1024, shuffle=false, drop_last=true)

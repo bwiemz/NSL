@@ -148,6 +148,14 @@ pub(crate) fn render_train_config_record(inputs: &TrainConfigRecordInputs<'_>) -
                 RS::WarmupCosine { warmup_steps, total_steps, min_lr } => {
                     vec![*warmup_steps, *total_steps, *min_lr]
                 }
+                RS::WarmupStableDecay {
+                    warmup_steps,
+                    total_steps,
+                    decay_steps,
+                    min_lr,
+                } => {
+                    vec![*warmup_steps, *total_steps, *decay_steps, *min_lr]
+                }
                 RS::OneCycle { max_lr, total_steps, pct_start } => {
                     vec![*max_lr, *total_steps, *pct_start]
                 }
@@ -388,5 +396,33 @@ mod tests {
             );
         }
         assert_eq!(rec.split(',').count(), 18, "{rec}");
+    }
+
+    #[test]
+    fn warmup_stable_decay_record_is_classified_and_pinned() {
+        use nsl_abi::wire::train_config::{MOMENT_KEYS, TRAJECTORY_KEYS};
+        let nd = NoDecayScope { static_roles: vec![], exempt_non_rank2: true };
+        let sched = Some(ResolvedScheduler::WarmupStableDecay {
+            warmup_steps: 200.0,
+            total_steps: 2000.0,
+            decay_steps: 400.0,
+            min_lr: 0.00001,
+        });
+        let mut i = inputs(&nd, &sched);
+        i.schedule_in_optimizer_steps = true;
+        let rec = render_train_config_record(&i);
+        assert!(
+            rec.ends_with(
+                ",no_decay=vector,sched=warmup_stable_decay,sp1=200,sp2=2000,sp3=400,sp4=0.00001,sched_unit=optimizer_step"
+            ),
+            "{rec}"
+        );
+        for kv in rec.split(',') {
+            let key = kv.split('=').next().unwrap();
+            assert!(
+                MOMENT_KEYS.contains(&key) || TRAJECTORY_KEYS.contains(&key),
+                "key `{key}` is rendered but in neither resume class: {rec}"
+            );
+        }
     }
 }

@@ -1,0 +1,212 @@
+## Modern decoder building blocks: SwiGLU FFN, QK-Norm grouped-query attention
+## with shared rotary tables, and a pre-norm decoder block supporting unpacked
+## training, document-packed training, and KV-cached incremental inference.
+
+from nsl.nn.norms import RMSNorm
+
+## SwiGLU gated feed-forward network: `(silu(x @ W_gate) * (x @ W_up)) @ W_down`.
+##
+## `w_gate` and `w_up` use Xavier initialization; `w_down` adds the
+## `1/sqrt(2 * n_layers)` residual-stream depth scale. Configuration scalars
+## live in plain scalar fields rather than 1-element tensors.
+model SwiGLUFFN(d_model: int, d_ff: int, dropout_p: float, n_layers: int):
+    w_gate: Tensor = randn([d_model, d_ff]) * sqrt(full([1], 2.0 / float(d_model + d_ff)))
+    w_up: Tensor = randn([d_model, d_ff]) * sqrt(full([1], 2.0 / float(d_model + d_ff)))
+    w_down: Tensor = randn([d_ff, d_model]) * sqrt(full([1], 2.0 / float(d_ff + d_model))) * full([1], 1.0 / sqrt(full([1], float(2 * n_layers))).item())
+    _dropout_p: float = dropout_p
+
+    fn forward(self, x: Tensor, training: bool) -> Tensor:
+        let gate = silu(x @ self.w_gate)
+        let up = x @ self.w_up
+        let out = (gate * up) @ self.w_down
+        return dropout(out, self._dropout_p, training)
+
+## Grouped-query attention with per-head QK-Norm and external shared RoPE tables.
+##
+## Unlike `nsl.nn.gqa.GroupedQueryAttention`, this layer:
+##   1. Stores configuration dimensions as scalar `int`/`float` fields (zero
+##      1-element config tensors, zero `.item()` host syncs).
+##   2. Applies per-head `RMSNorm(head_dim)` (`q_norm`, `k_norm`) on contiguous
+##      `[batch, seq, heads, head_dim]` views BEFORE `.transpose(1, 2)` and RoPE,
+##      stabilizing BF16/FP8/MXFP8 training at higher learning rates with zero
+##      layout copy overhead.
+##   3. Consumes `(cos_emb, sin_emb)` computed ONCE at the top of the model from
+##      a single shared `RotaryEmbedding`, eliminating per-layer rotary tables.
+##   4. Exposes `forward` (unpacked causal training), `forward_packed`
+##      (document-isolated packed training), and `forward_cached` (KV-cached
+##      prefill and O(T) single-token decode).
+model GQAttention(d_model: int, n_heads: int, n_kv_heads: int, head_dim: int, dropout_p: float, n_layers: int):
+    _d_model: int = d_model
+    _n_heads: int = n_heads
+    _n_kv_heads: int = n_kv_heads
+    _head_dim: int = head_dim
+    _n_rep: int = n_heads // n_kv_heads
+    _dropout_p: float = dropout_p
+
+    wq: Tensor = randn([d_model, n_heads * head_dim]) * sqrt(full([1], 2.0 / float(d_model + n_heads * head_dim)))
+    wk: Tensor = randn([d_model, n_kv_heads * head_dim]) * sqrt(full([1], 2.0 / float(d_model + n_kv_heads * head_dim)))
+    wv: Tensor = randn([d_model, n_kv_heads * head_dim]) * sqrt(full([1], 2.0 / float(d_model + n_kv_heads * head_dim)))
+    wo: Tensor = randn([n_heads * head_dim, d_model]) * sqrt(full([1], 2.0 / float(n_heads * head_dim + d_model))) * full([1], 1.0 / sqrt(full([1], float(2 * n_layers))).item())
+
+    q_norm: RMSNorm = RMSNorm(head_dim)
+    k_norm: RMSNorm = RMSNorm(head_dim)
+
+    ## Dense causal self-attention. `cos_emb` and `sin_emb` have shape
+    ## `[seq_len, head_dim]` (from `RotaryEmbedding.cos_sin(seq_len)`).
+    fn forward(self, x: Tensor, cos_emb: Tensor, sin_emb: Tensor, training: bool) -> Tensor:
+        let s = x.shape
+        let batch = s[0]
+        let seq_len = s[1]
+        let nh = self._n_heads
+        let nkv = self._n_kv_heads
+        let hd = self._head_dim
+
+        let q = x @ self.wq
+        let k = x @ self.wk
+        let v = x @ self.wv
+
+        # Per-head QK-Norm on contiguous [batch, seq, heads, head_dim] before
+        # transposing to the zero-copy [batch, heads, seq, head_dim] head view.
+        let q_norm = self.q_norm.forward(q.reshape([batch, seq_len, nh, hd]))
+        let k_norm = self.k_norm.forward(k.reshape([batch, seq_len, nkv, hd]))
+
+        let q4 = q_norm.transpose(1, 2)
+        let k4 = k_norm.transpose(1, 2)
+        let v4 = v.reshape([batch, seq_len, nkv, hd]).transpose(1, 2)
+
+        let q_rope = rope(q4, cos_emb, sin_emb)
+        let k_rope = rope(k4, cos_emb, sin_emb)
+
+        let scale = 1.0 / sqrt(float(hd))
+        let attn_out = scaled_dot_product_attention(q_rope, k_rope, v4, scale, true)
+
+        let attn_flat = attn_out.transpose(1, 2).reshape([batch, seq_len, nh * hd])
+        let out = attn_flat @ self.wo
+        return dropout(out, self._dropout_p, training)
+
+    ## Document-packed causal self-attention. `cos_4d` and `sin_4d` have shape
+    ## `[batch, 1, seq_len, head_dim]` (from `RotaryEmbedding.cos_sin_positions`)
+    ## and `segment_ids` has shape `[batch, seq_len]`.
+    fn forward_packed(self, x: Tensor, cos_4d: Tensor, sin_4d: Tensor, segment_ids: Tensor, training: bool) -> Tensor:
+        let s = x.shape
+        let batch = s[0]
+        let seq_len = s[1]
+        let nh = self._n_heads
+        let nkv = self._n_kv_heads
+        let hd = self._head_dim
+        let n_rep = self._n_rep
+
+        let q = x @ self.wq
+        let k = x @ self.wk
+        let v = x @ self.wv
+
+        let q_norm = self.q_norm.forward(q.reshape([batch, seq_len, nh, hd]))
+        let k_norm = self.k_norm.forward(k.reshape([batch, seq_len, nkv, hd]))
+
+        let q4 = q_norm.transpose(1, 2)
+        let k4 = k_norm.transpose(1, 2)
+        let v4 = v.reshape([batch, seq_len, nkv, hd]).transpose(1, 2)
+
+        # Per-position rotary rotation in f32 when inputs are fp16/bf16.
+        let q_wide = half_to_f32(q4)
+        let k_wide = half_to_f32(k4)
+        let c_wide = cast_like(cos_4d, q_wide)
+        let s_wide = cast_like(sin_4d, q_wide)
+        let q_rope = cast_like(q_wide * c_wide + rotate_half(q_wide) * s_wide, q4)
+        let k_rope = cast_like(k_wide * c_wide + rotate_half(k_wide) * s_wide, k4)
+
+        let k5 = k_rope.reshape([batch, nkv, 1, seq_len, hd])
+        let k_exp = k5.expand([batch, nkv, n_rep, seq_len, hd]).contiguous().reshape([batch, nh, seq_len, hd])
+        let v5 = v4.reshape([batch, nkv, 1, seq_len, hd])
+        let v_exp = v5.expand([batch, nkv, n_rep, seq_len, hd]).contiguous().reshape([batch, nh, seq_len, hd])
+
+        let scale = 1.0 / sqrt(float(hd))
+        let attn_out = scaled_dot_product_attention_packed(q_rope, k_exp, v_exp, scale, segment_ids)
+
+        let attn_flat = attn_out.transpose(1, 2).reshape([batch, seq_len, nh * hd])
+        let out = attn_flat @ self.wo
+        return dropout(out, self._dropout_p, training)
+
+    ## KV-cached attention for inference (prefill and O(T) incremental decode).
+    ##
+    ## When `has_cache` is `false` (prefill), `k_cache` and `v_cache` are ignored
+    ## and the newly rotated K/V states `[batch, n_kv_heads, seq_len, head_dim]`
+    ## are returned. When `has_cache` is `true`, new K/V tokens are concatenated
+    ## onto `(k_cache, v_cache)` along the sequence axis and attended to in O(T)
+    ## time. `cos_emb`/`sin_emb` come from `RotaryEmbedding.cos_sin_offset(seq_len, offset)`.
+    fn forward_cached(self, x: Tensor, cos_emb: Tensor, sin_emb: Tensor, k_cache: Tensor, v_cache: Tensor, has_cache: bool) -> (Tensor, Tensor, Tensor):
+        let s = x.shape
+        let batch = s[0]
+        let seq_len = s[1]
+        let nh = self._n_heads
+        let nkv = self._n_kv_heads
+        let hd = self._head_dim
+        let n_rep = self._n_rep
+
+        let q = x @ self.wq
+        let k = x @ self.wk
+        let v = x @ self.wv
+
+        let q_norm = self.q_norm.forward(q.reshape([batch, seq_len, nh, hd]))
+        let k_norm = self.k_norm.forward(k.reshape([batch, seq_len, nkv, hd]))
+
+        let q4 = q_norm.transpose(1, 2)
+        let k4 = k_norm.transpose(1, 2)
+        let v4 = v.reshape([batch, seq_len, nkv, hd]).transpose(1, 2)
+
+        let q_rope = rope(q4, cos_emb, sin_emb)
+        let k_rope = rope(k4, cos_emb, sin_emb)
+
+        let scale = 1.0 / sqrt(float(hd))
+        if not has_cache:
+            # Prefill: seq_q == seq_k, use fused causal SDPA directly.
+            let attn_out = scaled_dot_product_attention(q_rope, k_rope, v4, scale, true)
+            let attn_flat = attn_out.transpose(1, 2).reshape([batch, seq_len, nh * hd])
+            return (attn_flat @ self.wo, k_rope, v4)
+
+        let k_all = tensor_cat([k_cache, k_rope], 2)
+        let v_all = tensor_cat([v_cache, v4], 2)
+        let total_len = k_all.shape[2]
+
+        let k_exp = k_all
+        let v_exp = v_all
+        if n_rep > 1:
+            let k5 = k_all.reshape([batch, nkv, 1, total_len, hd])
+            k_exp = k5.expand([batch, nkv, n_rep, total_len, hd]).contiguous().reshape([batch, nh, total_len, hd])
+            let v5 = v_all.reshape([batch, nkv, 1, total_len, hd])
+            v_exp = v5.expand([batch, nkv, n_rep, total_len, hd]).contiguous().reshape([batch, nh, total_len, hd])
+
+        let qk = half_to_f32(q_rope @ k_exp.transpose(-2, -1))
+        let scores = qk * scale
+        if seq_len > 1:
+            let past_len = total_len - seq_len
+            let full_mask = causal_mask(total_len)
+            let step_mask = cast_like(full_mask.slice(0, past_len, total_len), scores)
+            scores = scores + step_mask
+        let attn = softmax(scores, -1)
+        let attn_out = cast_like(attn, v_exp) @ v_exp
+
+        let attn_flat = attn_out.transpose(1, 2).reshape([batch, seq_len, nh * hd])
+        return (attn_flat @ self.wo, k_all, v_all)
+
+## Pre-norm decoder transformer block:
+## `x -> RMSNorm -> GQAttention (QK-Norm + RoPE) -> residual -> RMSNorm -> SwiGLUFFN -> residual`.
+model DecoderBlock(d_model: int, n_heads: int, n_kv_heads: int, head_dim: int, d_ff: int, dropout_p: float, n_layers: int):
+    attn_norm: RMSNorm = RMSNorm(d_model)
+    attn: GQAttention = GQAttention(d_model, n_heads, n_kv_heads, head_dim, dropout_p, n_layers)
+    ffn_norm: RMSNorm = RMSNorm(d_model)
+    ffn: SwiGLUFFN = SwiGLUFFN(d_model, d_ff, dropout_p, n_layers)
+
+    fn forward(self, x: Tensor, cos_emb: Tensor, sin_emb: Tensor, training: bool) -> Tensor:
+        let h = x + self.attn.forward(self.attn_norm.forward(x), cos_emb, sin_emb, training)
+        return h + self.ffn.forward(self.ffn_norm.forward(h), training)
+
+    fn forward_packed(self, x: Tensor, cos_4d: Tensor, sin_4d: Tensor, segment_ids: Tensor, training: bool) -> Tensor:
+        let h = x + self.attn.forward_packed(self.attn_norm.forward(x), cos_4d, sin_4d, segment_ids, training)
+        return h + self.ffn.forward(self.ffn_norm.forward(h), training)
+
+    fn forward_cached(self, x: Tensor, cos_emb: Tensor, sin_emb: Tensor, k_cache: Tensor, v_cache: Tensor, has_cache: bool) -> (Tensor, Tensor, Tensor):
+        let (attn_out, k_all, v_all) = self.attn.forward_cached(self.attn_norm.forward(x), cos_emb, sin_emb, k_cache, v_cache, has_cache)
+        let h = x + attn_out
+        let out = h + self.ffn.forward(self.ffn_norm.forward(h), false)
+        return (out, k_all, v_all)

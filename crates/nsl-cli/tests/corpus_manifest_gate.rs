@@ -195,15 +195,23 @@ fn the_reserved_surface_list_has_exactly_one_copy() {
     }
 }
 
+fn manifest_v3() -> serde_json::Value {
+    let p = repo_root().join("models/datasets/CORPUS_MANIFEST_v3.json");
+    serde_json::from_str(&std::fs::read_to_string(&p).unwrap_or_else(|e| {
+        panic!("v3 corpus manifest missing at {}: {e}", p.display())
+    }))
+    .expect("v3 corpus manifest is not valid JSON")
+}
+
 #[test]
 fn every_committed_tokenizer_file_is_pinned_by_the_manifest() {
-    // The hash check walks the MANIFEST's list; a fourth .json quietly added
-    // to models/tokenizers/ would be pinned by nothing (review finding,
-    // 2026-08-24). The direction is inverted here: every committed file must
-    // be listed.
+    // Every committed .json under models/tokenizers/ must be pinned by either
+    // CORPUS_MANIFEST_v2.json or CORPUS_MANIFEST_v3.json (and hash-verified).
     let root = repo_root();
-    let man = manifest();
-    let pinned = man["tokenizers_sha256"].as_object().unwrap();
+    let man2 = manifest();
+    let man3 = manifest_v3();
+    let pinned2 = man2["tokenizers_sha256"].as_object().unwrap();
+    let pinned3 = man3["tokenizers_sha256"].as_object().unwrap();
     for entry in std::fs::read_dir(root.join("models/tokenizers")).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -211,10 +219,88 @@ fn every_committed_tokenizer_file_is_pinned_by_the_manifest() {
         }
         let rel = format!("models/tokenizers/{}", path.file_name().unwrap().to_str().unwrap());
         assert!(
-            pinned.contains_key(&rel),
-            "{rel} is committed but not pinned by the manifest — run \
-             manifest.py build (and mean it: an unpinned tokenizer is \
-             invisible to every hash check)"
+            pinned2.contains_key(&rel) || pinned3.contains_key(&rel),
+            "{rel} is committed but not pinned by either v2 or v3 corpus manifest — run \
+             manifest.py build"
+        );
+    }
+}
+
+#[test]
+fn v3_manifest_and_tokenizer_hygiene_are_pinned() {
+    let root = repo_root();
+    let man3 = manifest_v3();
+
+    // 1. All v3 tokenizer & special-token JSON hashes match disk exactly.
+    let hashes = man3["tokenizers_sha256"]
+        .as_object()
+        .expect("v3 tokenizers_sha256 object");
+    assert!(hashes.len() >= 2, "expected v3 tokenizer + special_tokens_v3 pinned");
+    for (rel, want) in hashes {
+        let got = sha256_hex(&root.join(rel));
+        assert_eq!(
+            &got,
+            want.as_str().unwrap(),
+            "{rel} SHA256 drifted from CORPUS_MANIFEST_v3.json"
+        );
+    }
+
+    // 2. special_tokens_v3.json agrees with CORPUS_MANIFEST_v3.json and tokenizer added_tokens.
+    let record: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("models/tokenizers/special_tokens_v3.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(man3["reserved"]["ids"], record["ids"]);
+    assert_eq!(man3["reserved"]["surfaces"], record["surfaces"]);
+
+    let tok_rel = man3["tokenizer_of_record"].as_str().unwrap();
+    let tok: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join(tok_rel)).unwrap()).unwrap();
+    let added: std::collections::HashMap<&str, i64> = tok["added_tokens"]
+        .as_array()
+        .expect("v3 tokenizer has added_tokens")
+        .iter()
+        .map(|a| (a["content"].as_str().unwrap(), a["id"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(added.len(), 16, "Tokenizer v3 must reserve exactly 16 specials");
+
+    let surfaces: Vec<&str> = record["surfaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(surfaces.len(), 16);
+    for (i, surface) in surfaces.iter().enumerate() {
+        let expected_id = 32752 + i as i64;
+        assert_eq!(
+            added.get(*surface).copied(),
+            Some(expected_id),
+            "v3 special {surface} must occupy contiguous tail ID {expected_id}"
+        );
+    }
+
+    // 3. Learned BPE vocab hygiene: exact size 32,752 (+16 = 32,768),
+    //    0 compound special merges, 0 multi-digit tokens, max token bytes <= 16.
+    let vocab = tok["model"]["vocab"].as_object().expect("BPE vocab object");
+    assert_eq!(vocab.len(), 32752, "v3 learned BPE vocab must be 32752 (+16 specials = 32768)");
+    for (token, _id) in vocab {
+        for s in &surfaces {
+            assert!(
+                !token.contains(s),
+                "v3 learned vocab contains compound special merge {token:?} containing {s:?}"
+            );
+        }
+        // ByteLevel maps each byte to one Unicode scalar char; check char count <= 16.
+        assert!(
+            token.chars().count() <= 16,
+            "v3 token {token:?} exceeds max_token_bytes=16 ({} bytes)",
+            token.chars().count()
+        );
+        let digits: usize = token.chars().filter(|c| c.is_ascii_digit()).count();
+        assert!(
+            digits <= 1,
+            "v3 code pretokenizer must split digits individually; found multi-digit token {token:?}"
         );
     }
 }

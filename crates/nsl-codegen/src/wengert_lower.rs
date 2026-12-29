@@ -2530,6 +2530,60 @@ fn lower_storage_op(
             let f = if name == "rope" { "nsl_tensor_rope_dt" } else { "nsl_tensor_rope_backward_dt" };
             call(compiler, builder, f, &[inputs[0], inputs[1], inputs[2], dt])
         }
+        PrimalOp::DropoutMask { p } => {
+            if !(*p > 0.0 && *p < 1.0) {
+                return Err(CodegenError::new(format!(
+                    "DropoutMask lowered with p={p} outside (0, 1)"
+                )));
+            }
+            let pv = builder.ins().f64const(*p);
+            let list = call(
+                compiler,
+                builder,
+                "nsl_tensor_dropout_key_dt",
+                &[inputs[0], pv, dt],
+            )?;
+            let idx0 = builder.ins().iconst(cl_types::I64, 0);
+            let out = call(compiler, builder, "nsl_list_get", &[list, idx0])?;
+            let idx1 = builder.ins().iconst(cl_types::I64, 1);
+            let mask = call(compiler, builder, "nsl_list_get", &[list, idx1])?;
+            let _ = call(compiler, builder, "nsl_list_free", &[list])?;
+            compiler.dropout_fwd_out.insert(mask, out);
+            Ok(mask)
+        }
+        PrimalOp::Dropout { p } => {
+            let mask_val = inputs[1];
+            if let Some(out) = compiler.dropout_fwd_out.remove(&mask_val) {
+                return Ok(out);
+            }
+            let clone = crate::wengert::id_space(op.id) == crate::wengert::IdSpace::Adjoint;
+            if clone && crate::source_ad::dropout_regen_enabled() {
+                let pv = builder.ins().f64const(*p);
+                return call(
+                    compiler,
+                    builder,
+                    "nsl_tensor_dropout_apply_dt",
+                    &[inputs[0], mask_val, pv, dt],
+                );
+            }
+            Err(CodegenError::new(
+                "PrimalOp::Dropout (bf16): no cached forward output for this mask",
+            ))
+        }
+        PrimalOp::Passthrough(name)
+            if name.starts_with(crate::source_ad::DROPOUT_BACKWARD_PREFIX) =>
+        {
+            let p = crate::source_ad::dropout_backward_p(name).ok_or_else(|| {
+                CodegenError::new(format!("malformed passthrough `{name}`: no f64 bits"))
+            })?;
+            let pv = builder.ins().f64const(p);
+            call(
+                compiler,
+                builder,
+                "nsl_tensor_dropout_bwd_dt",
+                &[inputs[0], inputs[1], pv, dt],
+            )
+        }
         other => Err(CodegenError::new(format!(
             "internal: the bf16 storage plan sent {other:?} (VarId {}) to the dtype-explicit lowering, \
              which does not cover it",
@@ -4603,12 +4657,31 @@ fn lower_single_op(
                 )));
             }
             let pv = builder.ins().f64const(*p);
-            let launch = if crate::source_ad::dropout_regen_enabled() {
-                "nsl_tensor_dropout_fwd_key"
+            let list = if crate::source_ad::dropout_regen_enabled() {
+                if let Some(&st) = compiler.storage_out.get(&op.result) {
+                    let dt = builder.ins().iconst(cl_types::I64, st.tag());
+                    call(
+                        compiler,
+                        builder,
+                        "nsl_tensor_dropout_key_dt",
+                        &[inputs[0], pv, dt],
+                    )?
+                } else {
+                    call(
+                        compiler,
+                        builder,
+                        "nsl_tensor_dropout_fwd_key",
+                        &[inputs[0], pv],
+                    )?
+                }
             } else {
-                "nsl_tensor_dropout_fwd_mask"
+                call(
+                    compiler,
+                    builder,
+                    "nsl_tensor_dropout_fwd_mask",
+                    &[inputs[0], pv],
+                )?
             };
-            let list = call(compiler, builder, launch, &[inputs[0], pv])?;
             let idx0 = builder.ins().iconst(cl_types::I64, 0);
             let out = call(compiler, builder, "nsl_list_get", &[list, idx0])?;
             let idx1 = builder.ins().iconst(cl_types::I64, 1);
@@ -4628,7 +4701,7 @@ fn lower_single_op(
         // backward (`ccr::plan` lets the Block policy replay a dropout): the
         // launch ran in the forward and its output was freed, so the output
         // is drawn again from the input and the key
-        // (`nsl_tensor_dropout_apply`), bit for bit.
+        // (`nsl_tensor_dropout_apply` or `nsl_tensor_dropout_apply_dt`), bit for bit.
         PrimalOp::Dropout { p } => {
             let mask_val = inputs[1];
             if let Some(out) = compiler.dropout_fwd_out.remove(&mask_val) {
@@ -4639,6 +4712,15 @@ fn lower_single_op(
             let clone = crate::wengert::id_space(op.id) == crate::wengert::IdSpace::Adjoint;
             if clone && crate::source_ad::dropout_regen_enabled() {
                 let pv = builder.ins().f64const(*p);
+                if let Some(&st) = compiler.storage_out.get(&op.result) {
+                    let dt = builder.ins().iconst(cl_types::I64, st.tag());
+                    return call(
+                        compiler,
+                        builder,
+                        "nsl_tensor_dropout_apply_dt",
+                        &[inputs[0], mask_val, pv, dt],
+                    );
+                }
                 return call(
                     compiler,
                     builder,
@@ -4652,6 +4734,38 @@ fn lower_single_op(
                  the apply op in the same function (a pass that separates \
                  or reorders the pair breaks this invariant)",
             ))
+        }
+
+        // === Quantization-Aware Training (STE) ===
+        PrimalOp::FakeQuant {
+            mode,
+            group_size,
+            clip_grad,
+        } => {
+            let mode_v = builder.ins().iconst(cl_types::I64, *mode);
+            let gs_v = builder.ins().iconst(cl_types::I64, *group_size);
+            let clip_v = builder.ins().iconst(cl_types::I64, i64::from(*clip_grad));
+            call(
+                compiler,
+                builder,
+                "nsl_tensor_fake_quant",
+                &[inputs[0], mode_v, gs_v, clip_v],
+            )
+        }
+        PrimalOp::FakeQuantBackward {
+            mode,
+            group_size,
+            clip_grad,
+        } => {
+            let mode_v = builder.ins().iconst(cl_types::I64, *mode);
+            let gs_v = builder.ins().iconst(cl_types::I64, *group_size);
+            let clip_v = builder.ins().iconst(cl_types::I64, i64::from(*clip_grad));
+            call(
+                compiler,
+                builder,
+                "nsl_tensor_fake_quant_backward",
+                &[inputs[0], inputs[1], mode_v, gs_v, clip_v],
+            )
         }
 
         // === Control flow (2 ops) ===
@@ -4951,12 +5065,22 @@ fn lower_single_op(
                         CodegenError::new(format!("malformed passthrough `{name}`: no f64 bits"))
                     })?;
                     let pv = builder.ins().f64const(p);
-                    call(
-                        compiler,
-                        builder,
-                        "nsl_tensor_dropout_bwd",
-                        &[inputs[0], inputs[1], pv],
-                    )
+                    if let Some(&st) = compiler.storage_out.get(&op.result) {
+                        let dt = builder.ins().iconst(cl_types::I64, st.tag());
+                        call(
+                            compiler,
+                            builder,
+                            "nsl_tensor_dropout_bwd_dt",
+                            &[inputs[0], inputs[1], pv, dt],
+                        )
+                    } else {
+                        call(
+                            compiler,
+                            builder,
+                            "nsl_tensor_dropout_bwd",
+                            &[inputs[0], inputs[1], pv],
+                        )
+                    }
                 }
                 _ if name.starts_with(crate::source_ad::GATHER_BACKWARD_PREFIX) => {
                     // inputs = [grad, input, indices]; the FFI resolves a negative dim
@@ -7360,6 +7484,16 @@ mod tests {
             PrimalOp::RoPEInverse { dim: 64 },
             PrimalOp::Dropout { p: 0.1 },
             PrimalOp::DropoutMask { p: 0.1 },
+            PrimalOp::FakeQuant {
+                mode: 1,
+                group_size: 32,
+                clip_grad: true,
+            },
+            PrimalOp::FakeQuantBackward {
+                mode: 1,
+                group_size: 32,
+                clip_grad: true,
+            },
             PrimalOp::Select,
             PrimalOp::Condition(CompareKind::Gt),
             PrimalOp::FusedLinearCe {
@@ -7391,7 +7525,7 @@ mod tests {
         // 58 variants total (including markers) — bumped by the dropout
         // two-op split's DropoutMask on top of PCA Stage C's
         // ScaledDotProductAttentionPacked + FlashAttentionBackwardExtractPacked.
-        assert_eq!(ops.len(), 58);
+        assert_eq!(ops.len(), 60);
     }
 
     #[test]

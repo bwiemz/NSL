@@ -15,23 +15,96 @@
 # its sampled tokens back (and used the reserved keyword `model` as a param
 # name plus a nonexistent `no_grad:` block, so it did not even compile).
 
-from nsl.inference.sampling import sample_top_k
+from nsl.inference.sampling import sample_top_k, sample_token, apply_repetition_penalty
 
 @no_grad
-## Autoregressive generation: extend `prompt` by up to `max_tokens`,
-## sampling each step from `lm`'s logits with `temperature` and `top_k`
-## (`top_k = 1` is greedy decoding).
-##
-## `lm` is any model whose `forward` maps a token tensor to logits.
-fn generate(lm, prompt: Tensor, max_tokens: int, temperature: float, top_k: int) -> Tensor:
+## Internal `@no_grad` implementation of `decode_next_token`.
+fn _decode_next_token_ng(logits: Tensor, past_tokens: Tensor, temperature: float, top_k: int, top_p: float, repetition_penalty: float) -> Tensor:
+    let last_logits = logits.select(-2, -1)
+    let adj_logits = apply_repetition_penalty(last_logits, past_tokens, repetition_penalty)
+    return sample_token(adj_logits, temperature, top_k, top_p)
+
+## Select the next token from the final position of `logits` (`[.., seq, vocab]`),
+## applying repetition penalty against `past_tokens` and sampling with
+## `(temperature, top_k, top_p)`. Returns `[1]` (for 1-D prompts) or `[batch, 1]`.
+fn decode_next_token(logits: Tensor, past_tokens: Tensor, temperature: float, top_k: int, top_p: float, repetition_penalty: float) -> Tensor:
+    return _decode_next_token_ng(logits, past_tokens, temperature, top_k, top_p, repetition_penalty)
+
+@no_grad
+## Internal `@no_grad` implementation of `append_token`.
+fn _append_token_ng(tokens: Tensor, next_token: Tensor) -> Tensor:
+    if tokens.ndim == 2:
+        let batch = tokens.shape[0]
+        let next_2d = next_token.reshape([batch, 1])
+        return tensor_cat([tokens, next_2d], -1)
+    let next_1d = next_token.reshape([1])
+    return tensor_cat([tokens, next_1d], -1)
+
+## Append a sampled `next_token` to `tokens` along the sequence dimension.
+## Works for both 1-D (`[seq]`) and 2-D (`[batch, seq]`) token tensors.
+fn append_token(tokens: Tensor, next_token: Tensor) -> Tensor:
+    return _append_token_ng(tokens, next_token)
+
+@no_grad
+## Internal `@no_grad` implementation of `generate`.
+fn _generate_ng(forward_fn: (Tensor) -> Tensor, prompt: Tensor, max_tokens: int, temperature: float, top_k: int) -> Tensor:
     let tokens = prompt
     for i in range(max_tokens):
-        let logits = lm.forward(tokens)
-        # Logits at the final position: [.., seq, vocab] -> [.., vocab].
+        let logits = forward_fn(tokens)
         let next_logit = logits.select(-2, -1)
         # One sampled id per sequence, without the sequence axis.
         let next_token = sample_top_k(next_logit, top_k, temperature)
-        # Give it that axis back, as one step to append.
-        let parts = [tokens, unsqueeze(next_token, -1)]
-        tokens = tensor_cat(parts, -1)
+        tokens = _append_token_ng(tokens, next_token)
     return tokens
+
+## Autoregressive generation (off the autodiff tape): extend `prompt` by up to
+## `max_tokens`, sampling each step from `forward_fn(tokens)` with `temperature`
+## and `top_k` (`top_k = 1` or `temperature <= 0.0` is greedy decoding).
+##
+## Pass a closure over your concrete model, e.g. `|ids: Tensor| m.forward(ids)`.
+## Works for both 1-D (`[seq]`) and batched 2-D (`[batch, seq]`) prompts.
+fn generate(forward_fn: (Tensor) -> Tensor, prompt: Tensor, max_tokens: int, temperature: float, top_k: int) -> Tensor:
+    return _generate_ng(forward_fn, prompt, max_tokens, temperature, top_k)
+
+@no_grad
+## Internal `@no_grad` implementation of `generate_cached`.
+fn _generate_cached_ng(step_fn: (Tensor, Tensor, Tensor, bool) -> (Tensor, Tensor, Tensor), prompt: Tensor, max_tokens: int, temperature: float, top_k: int, top_p: float, eos_id: int, repetition_penalty: float) -> Tensor:
+    let was_1d = prompt.ndim == 1
+    let tokens = prompt
+    if was_1d:
+        tokens = prompt.reshape([1, prompt.shape[0]])
+    let batch = tokens.shape[0]
+
+    let empty_cache = zeros([1])
+    let (logits, k_cache, v_cache) = step_fn(tokens, empty_cache, empty_cache, false)
+
+    for i in range(max_tokens):
+        let next_tok = _decode_next_token_ng(logits, tokens, temperature, top_k, top_p, repetition_penalty)
+        let next_2d = next_tok.reshape([batch, 1])
+        tokens = tensor_cat([tokens, next_2d], 1)
+
+        if eos_id >= 0 and batch == 1 and int(next_2d.item()) == eos_id:
+            break
+
+        if i + 1 < max_tokens:
+            let (step_logits, next_k, next_v) = step_fn(next_2d, k_cache, v_cache, true)
+            logits = step_logits
+            k_cache = next_k
+            v_cache = next_v
+
+    if was_1d:
+        return tokens.reshape([tokens.shape[1]])
+    return tokens
+
+## KV-cached autoregressive generation (off the autodiff tape) with EOS early
+## stopping, top-k/top-p sampling, and repetition penalty.
+##
+## `step_fn` is a closure `(input_ids, k_cache, v_cache, has_cache) -> (logits, k_cache, v_cache)`
+## over a concrete model implementing `forward_cached`, e.g.
+## `|ids: Tensor, kc: Tensor, vc: Tensor, hc: bool| m.forward_cached(ids, kc, vc, hc)`.
+## Pass `eos_id = -1` to disable EOS stopping, `top_k = 0` to disable top-k,
+## `top_p = 1.0` to disable nucleus filtering, and `repetition_penalty = 1.0`
+## to disable repetition penalty.
+## Works for both 1-D (`[seq]`) and 2-D (`[batch, seq]`) prompts.
+fn generate_cached(step_fn: (Tensor, Tensor, Tensor, bool) -> (Tensor, Tensor, Tensor), prompt: Tensor, max_tokens: int, temperature: float, top_k: int, top_p: float, eos_id: int, repetition_penalty: float) -> Tensor:
+    return _generate_cached_ng(step_fn, prompt, max_tokens, temperature, top_k, top_p, eos_id, repetition_penalty)

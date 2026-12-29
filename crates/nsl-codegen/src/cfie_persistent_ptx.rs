@@ -61,6 +61,7 @@ use std::fmt::Write;
 use crate::backend_ptx::lower_kir_to_ptx;
 use crate::cfie_decode_attention::{
     at, cmp, konst, load, op2, prefix_pass, ptr, publish_output, widen, FlashCtx, HalfReader,
+    KvStorageKind,
 };
 use crate::cfie_spec_sampler_ptx::{sum_of_squares_tree, SquareSum};
 use crate::kernel_ir::{
@@ -474,7 +475,125 @@ fn store_half(b: &mut KirBuilder, pool: VarId, index: VarId, value: VarId) {
 ///
 /// Only thread 0's softmax state is meaningful (see
 /// `cfie_decode_attention::flash_tile`).
+/// Quantize a `[n_kv_heads * head_dim]` f32 vector staged in SMEM `buf` and store
+/// into `kv_base[rec_elem_base ..]` plus per-`(token, kv_head)` f32 scales into
+/// `kv_scales[rec_elem_base / head_dim ..]`.
+fn store_quantized_kv_from_smem(
+    b: &mut KirBuilder,
+    k: &Block,
+    cfg: &DecodeBlockConfig,
+    storage: KvStorageKind,
+    buf_smem: VarId,
+    kv_base: VarId,
+    kv_scales: VarId,
+    rec_elem_base: VarId,
+) {
+    use AddressSpace::{Global, Shared};
+    use KirType::{F32, I32, I8, U32, U64, U8};
+
+    let hd_u32 = konst(b, ConstValue::U32(cfg.head_dim));
+    let hd_u64 = konst(b, ConstValue::U64(cfg.head_dim as u64));
+    let n_kv = konst(b, ConstValue::U32(cfg.n_kv_heads));
+    let max_code = konst(b, ConstValue::F32(storage.max_code()));
+    let eps = konst(b, ConstValue::F32(1e-12));
+    let scale_base = op2(b, U64, KirOp::Div, rec_elem_base, hd_u64);
+
+    // Step 1: thread h (< n_kv_heads) computes exact per-head amax -> scale into `k.red[h]`
+    // and stores scale to global `kv_scales[scale_base + h]`.
+    strided(b, k, n_kv, |b, h| {
+        let head_start = op2(b, U32, KirOp::Mul, h, hd_u32);
+        let scan_head = b.new_block();
+        let scan_body = b.new_block();
+        let scan_done = b.new_block();
+        let d = b.add_block_param(scan_head, U32);
+        let amax = b.add_block_param(scan_head, F32);
+        b.terminate(KirTerminator::Branch(KirEdge::with(scan_head, vec![k.zero, k.f_zero])));
+
+        b.set_block(scan_head);
+        let done = cmp(b, d, hd_u32, CmpOp::Ge);
+        b.terminate(KirTerminator::CondBranch(done, KirEdge::to(scan_done), KirEdge::to(scan_body)));
+
+        b.set_block(scan_body);
+        let idx = op2(b, U32, KirOp::Add, head_start, d);
+        let addr = at(b, F32, Shared, buf_smem, idx);
+        let val = load(b, F32, addr, Shared);
+        let aval = b.new_typed_var(F32);
+        b.emit(KirOp::Abs(aval, val));
+        let next_am = op2(b, F32, KirOp::Max, amax, aval);
+        let next_d = op2(b, U32, KirOp::Add, d, k.one);
+        b.terminate(KirTerminator::Branch(KirEdge::with(scan_head, vec![next_d, next_am])));
+
+        b.set_block(scan_done);
+        let gt_eps = cmp(b, amax, eps, CmpOp::Gt);
+        let sc_div = op2(b, F32, KirOp::Div, amax, max_code);
+        let sc = b.new_typed_var(F32);
+        b.emit(KirOp::Select(sc, gt_eps, sc_div, k.f_one));
+        let inv_sc = op2(b, F32, KirOp::Div, k.f_one, sc);
+
+        let red_slot = at(b, F32, Shared, k.red, h);
+        b.emit(KirOp::Store(red_slot, inv_sc, Shared));
+
+        let h64 = widen(b, h);
+        let sc_idx = op2(b, U64, KirOp::Add, scale_base, h64);
+        let sc_addr = at(b, F32, Global, kv_scales, sc_idx);
+        b.emit(KirOp::Store(sc_addr, sc, Global));
+    });
+    b.emit(KirOp::Barrier);
+
+    // Step 2: every thread quantizes & stores its elements `e = tid, tid+128, ... < n_kv_heads*head_dim`.
+    let kv_rows = konst(b, ConstValue::U32(cfg.n_kv_heads * cfg.head_dim));
+    strided(b, k, kv_rows, |b, e| {
+        let h = op2(b, U32, KirOp::Div, e, hd_u32);
+        let inv_addr = at(b, F32, Shared, k.red, h);
+        let inv_sc = load(b, F32, inv_addr, Shared);
+        let v_addr = at(b, F32, Shared, buf_smem, e);
+        let val = load(b, F32, v_addr, Shared);
+        let scaled = op2(b, F32, KirOp::Mul, val, inv_sc);
+        let e_wide = widen(b, e);
+        let index = op2(b, U64, KirOp::Add, rec_elem_base, e_wide);
+        match storage {
+            KvStorageKind::Fp8E4m3 => {
+                let p = b.new_typed_var(U32);
+                b.emit(KirOp::PackE4m3x4 {
+                    dst: p,
+                    vals: [scaled, k.f_zero, k.f_zero, k.f_zero],
+                });
+                let byte = b.new_typed_var(U8);
+                b.emit(KirOp::Cast(byte, p, U8));
+                let dst = at(b, U8, Global, kv_base, index);
+                b.emit(KirOp::Store(dst, byte, Global));
+            }
+            KvStorageKind::Int8 => {
+                let lo = konst(b, ConstValue::F32(-127.0));
+                let hi = konst(b, ConstValue::F32(127.0));
+                let cl_lo = op2(b, F32, KirOp::Max, scaled, lo);
+                let cl = op2(b, F32, KirOp::Min, cl_lo, hi);
+                let nonneg = cmp(b, cl, k.f_zero, CmpOp::Ge);
+                let hp = konst(b, ConstValue::F32(0.5));
+                let hn = konst(b, ConstValue::F32(-0.5));
+                let bias = b.new_typed_var(F32);
+                b.emit(KirOp::Select(bias, nonneg, hp, hn));
+                let shifted = op2(b, F32, KirOp::Add, cl, bias);
+                let iv = b.new_typed_var(I32);
+                b.emit(KirOp::Cast(iv, shifted, I32));
+                let q = b.new_typed_var(I8);
+                b.emit(KirOp::Cast(q, iv, I8));
+                let dst = at(b, I8, Global, kv_base, index);
+                b.emit(KirOp::Store(dst, q, Global));
+            }
+            KvStorageKind::Fp16 => unreachable!("fp16 uses direct store_half"),
+        }
+    });
+}
+
 pub fn build(cfg: &DecodeBlockConfig) -> KernelIR {
+    build_with_kv(cfg, KvStorageKind::Fp16)
+}
+
+/// Build the persistent decode-block kernel for `storage` (`Fp16`, `Fp8E4m3`, or `Int8`).
+/// `Fp16` emits the exact legacy 15-param PTX; quantized variants append `kv_scales`
+/// (16th param) and quantize post-RoPE K and V with per-`(token, kv_head)` scales.
+pub fn build_with_kv(cfg: &DecodeBlockConfig, storage: KvStorageKind) -> KernelIR {
     use AddressSpace::{Global, Shared};
     use KirType::{F16, F32, U32, U64};
 
@@ -483,9 +602,13 @@ pub fn build(cfg: &DecodeBlockConfig) -> KernelIR {
     let nhd = cfg.n_heads * hd;
     let kv_rows = cfg.n_kv_heads * hd;
     let strides = kv_strides(cfg);
+    let kname = match storage {
+        KvStorageKind::Fp16 => KERNEL_NAME,
+        KvStorageKind::Fp8E4m3 => "nsl_cfie_decode_block_fp8_e4m3",
+        KvStorageKind::Int8 => "nsl_cfie_decode_block_int8",
+    };
 
-    let mut b = KirBuilder::new(KERNEL_NAME);
-    // The params, in FFI order (the launcher marshals them positionally).
+    let mut b = KirBuilder::new(kname);
     let x_in = b.add_param("x_in_ptr", ptr(F32, Global), Global);
     let x_out = b.add_param("x_out_ptr", ptr(F32, Global), Global);
     let wq = b.add_param("wq_ptr", ptr(F16, Global), Global);
@@ -497,10 +620,15 @@ pub fn build(cfg: &DecodeBlockConfig) -> KernelIR {
     let w_down = b.add_param("w_down_ptr", ptr(F16, Global), Global);
     let norm1_w = b.add_param("norm1_w_ptr", ptr(F32, Global), Global);
     let norm2_w = b.add_param("norm2_w_ptr", ptr(F32, Global), Global);
-    let kv_base = b.add_param("kv_base", ptr(F16, Global), Global);
+    let kv_base = b.add_param("kv_base", ptr(storage.kir_elem_type(), Global), Global);
     let layer_idx = b.add_param("layer_idx", U32, Global);
     let slot_idx = b.add_param("slot_idx", U32, Global);
     let pos = b.add_param("pos", U32, Global);
+    let kv_scales = if storage == KvStorageKind::Fp16 {
+        None
+    } else {
+        Some(b.add_param("kv_scales", ptr(F32, Global), Global))
+    };
 
     b.set_smem_layout(smem_layout(cfg));
     b.set_workgroup_size([BLOCK_DIM, 1, 1]);
@@ -539,14 +667,14 @@ pub fn build(cfg: &DecodeBlockConfig) -> KernelIR {
     let rescale = region(&mut b, R_RSC);
     let l_smem = region(&mut b, R_LL);
 
-    // seq_len after the KV append below.
     let seq_len = op2(&mut b, U32, KirOp::Add, pos, one);
-    // K/V planes of this layer, and this slot's token range.
-    let (k_half, v_half) = HalfReader::uniform_f16(&mut b, kv_base, layer_idx, strides.kv_half_stride);
+    let (k_half, v_half) = match kv_scales {
+        None => HalfReader::uniform_f16(&mut b, kv_base, layer_idx, strides.kv_half_stride),
+        Some(scales) => HalfReader::quantized(&mut b, storage, kv_base, scales, layer_idx, strides.kv_half_stride, hd),
+    };
     let per_slot = konst(&mut b, ConstValue::U32(cfg.per_slot_max_tokens));
     let slot_base = op2(&mut b, U32, KirOp::Mul, slot_idx, per_slot);
     let token_stride = konst(&mut b, ConstValue::U64(strides.token_stride));
-    // The append target: token record (layer, slot, pos).
     let rec = op2(&mut b, U32, KirOp::Add, slot_base, pos);
     let rec_wide = widen(&mut b, rec);
     let rec_row = op2(&mut b, U64, KirOp::Mul, rec_wide, token_stride);
@@ -573,28 +701,52 @@ pub fn build(cfg: &DecodeBlockConfig) -> KernelIR {
         b.emit(KirOp::Store(b_addr, second, Shared));
     });
 
-    // ── phase 3b: K = rope(Wk @ xn), appended to the pool (f16) ────
-    rope_pairs(&mut b, &k, cfg, kv_rows / 2, wk, |b, e0, e1, first, second| {
-        let e0_wide = widen(b, e0);
-        let index0 = op2(b, U64, KirOp::Add, k_rec, e0_wide);
-        store_half(b, kv_base, index0, first);
-        let e1_wide = widen(b, e1);
-        let index1 = op2(b, U64, KirOp::Add, k_rec, e1_wide);
-        store_half(b, kv_base, index1, second);
-    });
+    // ── phase 3b & 3c: post-RoPE K and V append to pool ─────────────
+    match kv_scales {
+        None => {
+            rope_pairs(&mut b, &k, cfg, kv_rows / 2, wk, |b, e0, e1, first, second| {
+                let e0_wide = widen(b, e0);
+                let index0 = op2(b, U64, KirOp::Add, k_rec, e0_wide);
+                store_half(b, kv_base, index0, first);
+                let e1_wide = widen(b, e1);
+                let index1 = op2(b, U64, KirOp::Add, k_rec, e1_wide);
+                store_half(b, kv_base, index1, second);
+            });
+            let v_end = konst(&mut b, ConstValue::U32(kv_rows));
+            strided(&mut b, &k, v_end, |b, e| {
+                let row = op2(b, U32, KirOp::Mul, e, k.d);
+                let start = widen(b, row);
+                let dot = dot_rows(b, &k, k.xn, k.d, &[Row { weights: wv, start }], false)[0];
+                let e_wide = widen(b, e);
+                let index = op2(b, U64, KirOp::Add, v_rec, e_wide);
+                store_half(b, kv_base, index, dot);
+            });
+        }
+        Some(scales) => {
+            // Post-RoPE K -> SMEM `k.ao`, then quantize per-(token, kv_head) into pool + scales
+            rope_pairs(&mut b, &k, cfg, kv_rows / 2, wk, |b, e0, e1, first, second| {
+                let a0 = at(b, F32, Shared, k.ao, e0);
+                b.emit(KirOp::Store(a0, first, Shared));
+                let a1 = at(b, F32, Shared, k.ao, e1);
+                b.emit(KirOp::Store(a1, second, Shared));
+            });
+            b.emit(KirOp::Barrier);
+            store_quantized_kv_from_smem(&mut b, &k, cfg, storage, k.ao, kv_base, scales, k_rec);
+            b.emit(KirOp::Barrier);
 
-    // ── phase 3c: V = Wv @ xn, appended to the pool (f16) ───────────
-    let v_end = konst(&mut b, ConstValue::U32(kv_rows));
-    strided(&mut b, &k, v_end, |b, e| {
-        let row = op2(b, U32, KirOp::Mul, e, k.d);
-        let start = widen(b, row);
-        let dot = dot_rows(b, &k, k.xn, k.d, &[Row { weights: wv, start }], false)[0];
-        let e_wide = widen(b, e);
-        let index = op2(b, U64, KirOp::Add, v_rec, e_wide);
-        store_half(b, kv_base, index, dot);
-    });
-    // Publishes q and orders the pool stores before the attention reads
-    // (bar.sync has membar.cta effect).
+            // V -> SMEM `k.ao`, then quantize per-(token, kv_head) into pool + scales
+            let v_end = konst(&mut b, ConstValue::U32(kv_rows));
+            strided(&mut b, &k, v_end, |b, e| {
+                let row = op2(b, U32, KirOp::Mul, e, k.d);
+                let start = widen(b, row);
+                let dot = dot_rows(b, &k, k.xn, k.d, &[Row { weights: wv, start }], false)[0];
+                let dst = at(b, F32, Shared, k.ao, e);
+                b.emit(KirOp::Store(dst, dot, Shared));
+            });
+            b.emit(KirOp::Barrier);
+            store_quantized_kv_from_smem(&mut b, &k, cfg, storage, k.ao, kv_base, scales, v_rec);
+        }
+    }
     b.emit(KirOp::Barrier);
 
     // ── phase 4: flash-decode attention, Q heads sequential ─────────
@@ -811,9 +963,15 @@ fn header_comment(cfg: &DecodeBlockConfig) -> String {
 /// first), and if the built kernel otherwise fails KIR verification — a
 /// bug in this module, not a condition a caller can provoke.
 pub fn emit(cfg: &DecodeBlockConfig) -> (String, DecodeBlockMeta) {
-    let ir = build(cfg);
+    emit_with_kv(cfg, KvStorageKind::Fp16)
+}
+
+/// Emit the persistent decode-block kernel for `storage` (`Fp16`, `Fp8E4m3`, or `Int8`).
+pub fn emit_with_kv(cfg: &DecodeBlockConfig, storage: KvStorageKind) -> (String, DecodeBlockMeta) {
+    let ir = build_with_kv(cfg, storage);
+    let kname = ir.name.clone();
     if let Err(errors) = crate::kir_verify::verify(&ir) {
-        panic!("{KERNEL_NAME} failed KIR verification: {errors:?}");
+        panic!("{kname} failed KIR verification: {errors:?}");
     }
     let smem_bytes = ir
         .smem_layout
@@ -826,7 +984,7 @@ pub fn emit(cfg: &DecodeBlockConfig) -> (String, DecodeBlockMeta) {
     let mut p = header_comment(cfg);
     p.push_str(module);
     let meta = DecodeBlockMeta {
-        kernel_name: KERNEL_NAME.to_string(),
+        kernel_name: kname,
         smem_bytes,
         block_dim: BLOCK_DIM,
     };

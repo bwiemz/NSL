@@ -64,30 +64,45 @@ pub extern "C" fn nsl_set_activation_storage(dtype: i64) {
     }
 }
 
-/// `main` declared MXFP8 projection GEMMs (`gemm_dtype="mxfp8"`).
-static MXFP8_DECLARED: AtomicBool = AtomicBool::new(false);
+/// Declared projection-GEMM operand format (`nsl_abi::wire::gemm_dtype`).
+static DECLARED_GEMM_DTYPE: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(nsl_abi::wire::gemm_dtype::BF16);
 
 /// Declare the program's projection-GEMM operand format
 /// (`nsl_abi::wire::gemm_dtype`). Compiled `main` calls it, beside the
-/// matmul configuration, only for a program whose train blocks run their
-/// projection GEMMs in MXFP8. From then on a device that cannot run MXFP8
-/// stops the run at the first such GEMM: the program's execution fingerprint
-/// records MXFP8, and declining to bf16 would train other arithmetic under
-/// that record. (A shape outside the MXFP8 contract still declines, per
-/// GEMM, and is counted.)
+/// matmul configuration, for any program whose train blocks run their
+/// projection GEMMs in FP8, MXFP8, or NVFP4.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_set_gemm_dtype(code: i64) {
     use nsl_abi::wire::gemm_dtype as wire;
     match code {
-        wire::BF16 => MXFP8_DECLARED.store(false, Ordering::Relaxed),
+        wire::BF16 => DECLARED_GEMM_DTYPE.store(wire::BF16, Ordering::Relaxed),
         wire::MXFP8 => {
-            MXFP8_DECLARED.store(true, Ordering::Relaxed);
+            DECLARED_GEMM_DTYPE.store(wire::MXFP8, Ordering::Relaxed);
             crate::nsl_log!(
                 INFO,
                 "nsl-matmul",
                 "[nsl-matmul] projection GEMMs: MXFP8 (train gemm_dtype=\"mxfp8\": every GEMM that reads a \
                  weight matrix, forward, input and weight gradient, multiplies E4M3 operands with a UE8M0 \
                  scale per 32 elements along K and accumulates f32; the LM head and attention stay bf16)"
+            );
+        }
+        wire::FP8 => {
+            DECLARED_GEMM_DTYPE.store(wire::FP8, Ordering::Relaxed);
+            crate::nsl_log!(
+                INFO,
+                "nsl-matmul",
+                "[nsl-matmul] projection GEMMs: FP8 (train gemm_dtype=\"fp8\": Ada/Hopper/Blackwell E4M3/E5M2 \
+                 operands with per-tensor or rowwise f32 scales and f32 accumulation)"
+            );
+        }
+        wire::NVFP4 => {
+            DECLARED_GEMM_DTYPE.store(wire::NVFP4, Ordering::Relaxed);
+            crate::nsl_log!(
+                INFO,
+                "nsl-matmul",
+                "[nsl-matmul] projection GEMMs: NVFP4 (train gemm_dtype=\"nvfp4\": Blackwell E2M1 operands with \
+                 block-16 UE4M3 scales + f32 tensor scale and f32 accumulation)"
             );
         }
         _ => crate::fatal::die(
@@ -97,11 +112,16 @@ pub extern "C" fn nsl_set_gemm_dtype(code: i64) {
     }
 }
 
-/// Whether `main` declared MXFP8 projection GEMMs (read by the device
-/// route, `cuda::mx_route`).
+/// The declared GEMM operand format (`wire::gemm_dtype::{BF16, MXFP8, FP8, NVFP4}`).
+#[cfg(feature = "cuda")]
+pub(crate) fn declared_gemm_dtype() -> i64 {
+    DECLARED_GEMM_DTYPE.load(Ordering::Relaxed)
+}
+
+/// Whether `main` declared MXFP8 projection GEMMs (read by `cuda::mx_route`).
 #[cfg(feature = "cuda")]
 pub(crate) fn mxfp8_declared() -> bool {
-    MXFP8_DECLARED.load(Ordering::Relaxed)
+    declared_gemm_dtype() == nsl_abi::wire::gemm_dtype::MXFP8
 }
 
 pub(crate) fn refuse_tape(op: &str) {
@@ -719,4 +739,144 @@ pub extern "C" fn nsl_tensor_reduce_to_shape_dt(g: i64, like: i64, out_dtype: i6
     let r = crate::tensor::ad_ops::nsl_tensor_reduce_to_shape(w, like);
     crate::tensor::nsl_tensor_free(w);
     narrowed(r, tag)
+}
+
+/// Storage-generic key dropout forward (`inp` f32/bf16, result stored as
+/// `out_dtype`, returning `NslList [out, key]`). On GPU, claims the same RNG
+/// dropout counter as `nsl_tensor_dropout_fwd_key` (with CUDA-graph indirect
+/// `seed_ptr` when capturing) and launches `nsl_dropout_key_{f32,bf16,...}`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_tensor_dropout_key_dt(inp: i64, p: f64, out_dtype: i64) -> i64 {
+    const NAME: &str = "nsl_tensor_dropout_key_dt";
+    refuse_tape(NAME);
+    if !(p > 0.0 && p < 1.0) {
+        crate::fatal::die(
+            crate::fatal::Fatal::Unsupported,
+            &format!("{NAME}: p={p} outside (0, 1)"),
+        );
+    }
+    let tag = out_tag(NAME, out_dtype);
+    let _ti = check_operand(NAME, inp);
+    #[cfg(feature = "cuda")]
+    if fast_path(&[_ti]) {
+        let len = _ti.len as u64;
+        let raw_seed = crate::rng_state::gpu_dropout_next_seed(len);
+        let (seed, seed_ptr) = if crate::cuda::graph_capture::in_region() {
+            let word = crate::cuda::inner::alloc_managed(8);
+            let bytes = raw_seed.to_le_bytes();
+            crate::cuda::inner::memcpy_htod(word, bytes.as_ptr().cast(), bytes.len());
+            (0u64, word as u64)
+        } else {
+            (raw_seed, 0u64)
+        };
+        let (out, key) =
+            crate::cuda::storage_kernels::dropout_key(inp, p, seed, seed_ptr, storage(tag));
+        let list = crate::list::nsl_list_new();
+        crate::list::nsl_list_push(list, out);
+        crate::list::nsl_list_push(list, key);
+        return list;
+    }
+    announce_fallback(NAME);
+    let w = widened(inp);
+    let list = crate::tensor::nsl_tensor_dropout_fwd_key(w, p);
+    crate::tensor::nsl_tensor_free(w);
+    let out_f32 = crate::list::nsl_list_get(list, 0);
+    let key = crate::list::nsl_list_get(list, 1);
+    crate::list::nsl_list_free(list);
+    let out = narrowed(out_f32, tag);
+    let res = crate::list::nsl_list_new();
+    crate::list::nsl_list_push(res, out);
+    crate::list::nsl_list_push(res, key);
+    res
+}
+
+/// Storage-generic key dropout replay (`x`, `key`, `p`, `out_dtype`) -> `out`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_tensor_dropout_apply_dt(
+    inp: i64,
+    key: i64,
+    p: f64,
+    out_dtype: i64,
+) -> i64 {
+    const NAME: &str = "nsl_tensor_dropout_apply_dt";
+    refuse_tape(NAME);
+    if !(p > 0.0 && p < 1.0) {
+        crate::fatal::die(
+            crate::fatal::Fatal::Unsupported,
+            &format!("{NAME}: p={p} outside (0, 1)"),
+        );
+    }
+    let tag = out_tag(NAME, out_dtype);
+    let _ti = check_operand(NAME, inp);
+    #[cfg(feature = "cuda")]
+    if fast_path(&[_ti]) && NslTensor::from_ptr_ref(key).device == _ti.device {
+        return crate::cuda::storage_kernels::dropout_apply(inp, key, p, storage(tag));
+    }
+    announce_fallback(NAME);
+    let w = widened(inp);
+    let r = crate::tensor::nsl_tensor_dropout_apply(w, key, p);
+    crate::tensor::nsl_tensor_free(w);
+    narrowed(r, tag)
+}
+
+/// Storage-generic key dropout backward (`grad`, `key`, `p`, `out_dtype`) -> `dx`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_tensor_dropout_bwd_dt(
+    grad: i64,
+    key: i64,
+    p: f64,
+    out_dtype: i64,
+) -> i64 {
+    const NAME: &str = "nsl_tensor_dropout_bwd_dt";
+    refuse_tape(NAME);
+    if !(p > 0.0 && p < 1.0) {
+        crate::fatal::die(
+            crate::fatal::Fatal::Unsupported,
+            &format!("{NAME}: p={p} outside (0, 1)"),
+        );
+    }
+    let tag = out_tag(NAME, out_dtype);
+    let _tg = check_operand(NAME, grad);
+    #[cfg(feature = "cuda")]
+    if fast_path(&[_tg]) && NslTensor::from_ptr_ref(key).device == _tg.device {
+        return crate::cuda::storage_kernels::dropout_bwd(grad, key, p, storage(tag));
+    }
+    announce_fallback(NAME);
+    let w = widened(grad);
+    let r = crate::tensor::nsl_tensor_dropout_bwd(w, key, p);
+    crate::tensor::nsl_tensor_free(w);
+    narrowed(r, tag)
+}
+
+#[cfg(test)]
+mod dropout_dt_host_tests {
+    use super::*;
+
+    #[test]
+    fn host_bf16_dropout_key_apply_and_bwd_round_trip() {
+        let f32_t = crate::cpu::create_tensor_with_shape_rs_dtype(&[16], 1);
+        let t = NslTensor::from_ptr(f32_t);
+        for i in 0..16 {
+            unsafe { *(t.data as *mut f32).add(i) = (i as f32 + 1.0) * 0.25 };
+        }
+        let bf16_in = crate::tensor::precision_cast::convert_untaped(f32_t, DTYPE_BF16);
+        let list = nsl_tensor_dropout_key_dt(bf16_in, 0.25, i64::from(DTYPE_BF16));
+        let out = crate::list::nsl_list_get(list, 0);
+        let key = crate::list::nsl_list_get(list, 1);
+        crate::list::nsl_list_free(list);
+        assert_eq!(NslTensor::from_ptr_ref(out).dtype, DTYPE_BF16);
+
+        let replay = nsl_tensor_dropout_apply_dt(bf16_in, key, 0.25, i64::from(DTYPE_BF16));
+        assert_eq!(NslTensor::from_ptr_ref(replay).dtype, DTYPE_BF16);
+        let out_b = unsafe { std::slice::from_raw_parts(NslTensor::from_ptr_ref(out).data as *const u16, 16) };
+        let rep_b = unsafe { std::slice::from_raw_parts(NslTensor::from_ptr_ref(replay).data as *const u16, 16) };
+        assert_eq!(out_b, rep_b, "bf16 dropout replay must match forward bit-for-bit");
+
+        let dx = nsl_tensor_dropout_bwd_dt(bf16_in, key, 0.25, i64::from(DTYPE_BF16));
+        assert_eq!(NslTensor::from_ptr_ref(dx).dtype, DTYPE_BF16);
+
+        for ptr in [f32_t, bf16_in, out, key, replay, dx] {
+            crate::tensor::nsl_tensor_free(ptr);
+        }
+    }
 }

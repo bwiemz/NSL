@@ -22,12 +22,31 @@ fn coder_rl_is_recognized() {
     let (module, interner) = parse(&workspace_root().join("models/coder-rl/model.nsl"));
     let resolve = |s: nsl_ast::Symbol| interner.resolve(s.0).unwrap_or("").to_string();
     let spec = nsl_codegen::cep_extract::extract_model_spec(&module, &resolve)
-        .expect("coder-rl is the canonical GQA model");
+        .expect("coder-rl is the canonical v3 DecoderBlock GQA model");
     assert_eq!(spec.d_model, 384);
-    assert_eq!(spec.n_layers, 6);
-    assert_eq!(spec.n_heads, vec![6; 6]);
-    assert_eq!(spec.n_kv_heads, vec![3; 6]);
-    assert_eq!(spec.vocab, 4096);
+    assert_eq!(spec.n_layers, 8);
+    assert_eq!(spec.n_heads, vec![6; 8]);
+    assert_eq!(spec.n_kv_heads, vec![2; 8]);
+    assert_eq!(spec.head_dim, vec![64; 8]);
+    assert_eq!(spec.d_ff, vec![1024; 8]);
+    assert_eq!(spec.vocab, 32768);
+    assert!(spec.tied_lm_head);
+}
+
+#[test]
+fn coder7b_untied_decoder_block_is_recognized() {
+    let (module, interner) = parse(&workspace_root().join("models/coder7b/model.nsl"));
+    let resolve = |s: nsl_ast::Symbol| interner.resolve(s.0).unwrap_or("").to_string();
+    let spec = nsl_codegen::cep_extract::extract_model_spec(&module, &resolve)
+        .expect("coder7b DecoderBlock model must be recognized");
+    assert_eq!(spec.d_model, 4096);
+    assert_eq!(spec.n_layers, 32);
+    assert_eq!(spec.n_heads, vec![32; 32]);
+    assert_eq!(spec.n_kv_heads, vec![8; 32]);
+    assert_eq!(spec.head_dim, vec![128; 32]);
+    assert_eq!(spec.d_ff, vec![14336; 32]);
+    assert_eq!(spec.vocab, 32768);
+    assert!(!spec.tied_lm_head);
 }
 
 #[test]

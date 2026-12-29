@@ -210,6 +210,10 @@ fn read_element(dtype: &str, bytes: &[u8], i: usize) -> Option<f64> {
         "F64" => f64::from_le_bytes(bytes.get(8 * i..8 * i + 8)?.try_into().ok()?),
         "F16" => half::f16::from_le_bytes(bytes.get(2 * i..2 * i + 2)?.try_into().ok()?).to_f64(),
         "BF16" => half::bf16::from_le_bytes(bytes.get(2 * i..2 * i + 2)?.try_into().ok()?).to_f64(),
+        "F8_E4M3" => crate::quantize::e4m3_to_f32(*bytes.get(i)?) as f64,
+        "F8_E5M2" => crate::quantize::e5m2_to_f32(*bytes.get(i)?) as f64,
+        "I8" => (*bytes.get(i)? as i8) as f64,
+        "U8" => *bytes.get(i)? as f64,
         _ => return None,
     })
 }

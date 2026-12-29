@@ -9,20 +9,12 @@ through the PyTorch twin.
     tools/refcheck/grad_check.py --size 50m --tokens corpus.bin \\
         --nsl target/release/nsl -- --source-ad --checkpoint-blocks
 
-Everything after `--` is passed to `nsl run`, so each flag combination a recipe
-uses can be checked as it is run. Exit status 1 when a parameter's relative
-error exceeds `--tol`.
-
-bf16 activation storage (`--precision bf16` writes `precision="bf16"` into the
-train header) is held to PyTorch autocast, not to f32: with `--autocast bf16`
-the twin also runs under `torch.autocast(bf16)` and, for each of `--batches`
-batches, three per-tensor errors are recorded: (a) autocast vs f32, (b) NSL vs
-f32, (c) NSL vs autocast. The exit status is then the criterion fixed before
-any run (design 6.2): for every batch, NSL's median and worst error in (b) are
-no larger than the largest corresponding value of (a) over the batches.
-
-    tools/refcheck/grad_check.py --size 50m --tokens corpus.bin --nsl nsl \\
-        --precision bf16 --autocast bf16 --batches 4 -- --source-ad
+Supports both unpacked and packed (`--packing --pack-separator 32752`) batches,
+bf16 activation storage (`--precision bf16 --autocast bf16`), and quantized GEMM
+modes (`--gemm-dtype mxfp8` / `fp8` / `bf16`). Everything after `--` is passed
+to `nsl run`, so each flag combination a recipe uses can be checked as it is run.
+Exit status 1 when a parameter's relative error exceeds `--tol` (or fails the bf16
+criterion under `--autocast bf16`).
 """
 
 from __future__ import annotations
@@ -35,14 +27,16 @@ import numpy as np
 import torch
 
 from ref import (
+    DEFAULT_EOS_ID,
     SIZES,
-    TRAIN_PROGRAM,
     RefModel,
     Spread,
     autocast,
     batch_from_stream,
     bf16_criterion,
+    build_train_program,
     grad_of,
+    packed_batch_from_stream,
     read_nslm,
     relative_errors,
     run_nsl,
@@ -57,13 +51,23 @@ def reference_grads(
     batch: int,
     seq: int,
     mode: str | None,
+    *,
+    packing: bool = False,
+    pack_separator: int = DEFAULT_EOS_ID,
 ) -> tuple[float, dict[str, np.ndarray]]:
     """The twin's loss and per-parameter gradient (f64) on batch 0 of `tokens`,
-    from `init`, optionally under autocast."""
+    from `init`, optionally under autocast and/or document packing."""
     model = RefModel(cfg, init)
     model.train()
     with autocast(mode):
-        loss = model.loss(*batch_from_stream(tokens, 0, batch, seq))
+        if packing:
+            ids, labels, seg_ids, pos_ids = packed_batch_from_stream(
+                tokens, 0, batch, seq, eos_id=pack_separator
+            )
+            loss = model.loss(ids, labels, segment_ids=seg_ids, position_ids=pos_ids)
+        else:
+            ids, labels = batch_from_stream(tokens, 0, batch, seq)
+            loss = model.loss(ids, labels)
     loss.backward()
     grads = {name: grad_of(p) for name, p in model.named().items()}
     value = loss.item()
@@ -100,6 +104,23 @@ def main() -> int:
         help="the NSL train header's precision= (bf16: activation storage)",
     )
     ap.add_argument(
+        "--gemm-dtype",
+        choices=["bf16", "fp8", "mxfp8"],
+        default=None,
+        help="optional NSL train header gemm_dtype= (requires --precision bf16)",
+    )
+    ap.add_argument(
+        "--packing",
+        action="store_true",
+        help="use packed DataLoader + forward_train_packed (segment_ids + position_ids)",
+    )
+    ap.add_argument(
+        "--pack-separator",
+        type=int,
+        default=DEFAULT_EOS_ID,
+        help=f"document separator token ID for --packing (default: {DEFAULT_EOS_ID})",
+    )
+    ap.add_argument(
         "--autocast",
         choices=["bf16"],
         help="also run the twin under torch.autocast and apply the bf16 criterion",
@@ -126,18 +147,18 @@ def main() -> int:
         raise SystemExit(
             f"{a.tokens}: need {a.batches * n} tokens, found {len(stream)}"
         )
-    train_args = ', precision="bf16"' if a.precision == "bf16" else ""
-    program = TRAIN_PROGRAM.format(
-        load="",
-        save_init='model_save(m, "init.nslm")\n',
+    train_args = (
+        (', precision="bf16"' if a.precision == "bf16" else "")
+        + (f', gemm_dtype="{a.gemm_dtype}"' if a.gemm_dtype else "")
+    )
+    program = build_train_program(
+        cfg,
         batch=a.batch,
         seq=seq,
-        rows=a.batch * seq,
-        vocab=cfg.vocab,
-        d_model=cfg.d_model,
-        train_args=train_args,
         optimizer="SGD(lr=1.0)",
-        scheduler="",
+        train_args=train_args,
+        packing=a.packing,
+        pack_separator=a.pack_separator,
     )
 
     failed = False
@@ -150,7 +171,16 @@ def main() -> int:
             read_nslm(a.workdir / "init.nslm"),
             read_nslm(a.workdir / "after.nslm"),
         )
-        loss, g_ref = reference_grads(cfg, init, tokens, a.batch, seq, None)
+        loss, g_ref = reference_grads(
+            cfg,
+            init,
+            tokens,
+            a.batch,
+            seq,
+            None,
+            packing=a.packing,
+            pack_separator=a.pack_separator,
+        )
         g_nsl = {
             name: init[name].astype(np.float64) - after[name].astype(np.float64)
             for name in g_ref
@@ -178,7 +208,16 @@ def main() -> int:
         b = Spread.of(rel_b)
         spreads["b"].append(b)
         if a.autocast:
-            loss_ac, g_ac = reference_grads(cfg, init, tokens, a.batch, seq, a.autocast)
+            loss_ac, g_ac = reference_grads(
+                cfg,
+                init,
+                tokens,
+                a.batch,
+                seq,
+                a.autocast,
+                packing=a.packing,
+                pack_separator=a.pack_separator,
+            )
             spreads["a"].append(Spread.of(relative_errors(g_ac, g_ref)))
             spreads["c"].append(Spread.of(relative_errors(g_nsl, g_ac)))
             print(f"batch {i}: torch autocast loss {loss_ac:.6f}")

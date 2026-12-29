@@ -230,12 +230,13 @@ fn parse_quant_dtype(p: &mut Parser) -> Option<QuantDtype> {
     let dtype = match p.word() {
         "int4" => QuantDtype::Int4,
         "int8" => QuantDtype::Int8,
+        "fp8_e4m3" => QuantDtype::Fp8E4m3,
         "awq4" => QuantDtype::Awq4,
         "gptq4" => QuantDtype::Gptq4,
         "gptq8" => QuantDtype::Gptq8,
         found => {
             let message = format!(
-                "expected quant dtype (int4, int8, awq4, gptq4, gptq8), found '{found}'"
+                "expected quant dtype (int4, int8, fp8_e4m3, awq4, gptq4, gptq8), found '{found}'"
             );
             p.error(message, p.current_span(), "expected quant dtype");
             p.advance();

@@ -1,0 +1,97 @@
+# models/coder7b/pretrain_prod.nsl
+# NSL-Coder-7B v3 — Blackwell Flagship MXFP8 + BF16-SR Pretraining Recipe (sm_100+)
+#
+# Production Blackwell 7.25B recipe: BF16 activation storage, MXFP8 E4M3/UE8M0-32
+# Tensor Core GEMMs, BF16 stochastic-rounding weights (`param_dtype="bf16-sr"`),
+# BF16 AdamW first moment, Warmup-Stable-Decay (WSD), document-packed training
+# (`packing=true`, `pack_separator=32752`), `@fused_lm_ce` over untied
+# `@param_role("head") lm_head`, memory-posture counters, and `@no_grad` dual
+# held-out validation (`stack_val`, `web_val`).
+#
+# Options:
+#   - Blackwell FP4: replace `gemm_dtype="mxfp8"` with `gemm_dtype="nvfp4"`
+#   - Pre-Blackwell GPUs (`sm_80`/`sm_89`/`sm_90`): use `pretrain_bf16.nsl`
+#     (or `gemm_dtype="fp8"` on `sm_89`/`sm_90`).
+#
+# RUN (from models/coder7b/):
+#   nsl run --source-ad --checkpoint-blocks --checkpoint-selective \
+#           --fuse-rmsnorm-backward --fuse-wgrad-accum pretrain_prod.nsl
+
+from model import NSLCoder
+from nsl.nn.losses import cross_entropy
+
+@no_grad
+fn eval_val_split(m: NSLCoder, val_tokens: Tensor, max_batches: int) -> float:
+    let val_loader = DataLoader(val_tokens, batch_size=1, seq_len=4096, shuffle=false, drop_last=true)
+    let total = 0.0
+    let count = 0
+    for batch in val_loader:
+        if count >= max_batches:
+            break
+        let logits = m.forward_train(batch.input_ids, false)
+        let ls = logits.shape
+        let loss = cross_entropy(logits.reshape([ls[0] * ls[1], ls[2]]), batch.labels.reshape([ls[0] * ls[1]]))
+        total = total + loss.item()
+        count = count + 1
+    if count == 0:
+        return 0.0
+    return total / float(count)
+
+let m = NSLCoder()
+m.to(cuda)
+
+let train_tokens = load_mmap("../../data/tokens/v3/pretrain_train.bin", 3)
+let loader = DataLoader(
+    train_tokens,
+    batch_size=1,
+    seq_len=4096,
+    shuffle=true,
+    drop_last=true,
+    packing=true,
+    pack_separator=32752
+)
+
+@fused_lm_ce(enabled=true, vocab_size=32768, hidden_size=4096, batch_size=1, seq_len=4096)
+train(
+    model=m,
+    epochs=1,
+    grad_accumulation=16,
+    schedule_unit="optimizer_step",
+    grad_clip=1.0,
+    precision="bf16",
+    param_dtype="bf16-sr",
+    gemm_dtype="mxfp8",
+    checkpoint_save="checkpoints/pretrain_prod_state.nslm",
+    checkpoint_every=250
+):
+    optimizer: AdamW(lr=0.00015, weight_decay=0.1, beta1=0.9, beta2=0.95, eps=1e-8, no_decay=["vector"], first_moment_dtype="bf16")
+    scheduler: warmup_stable_decay(warmup_steps=2000, total_steps=2212524, decay_steps=442505, min_lr=0.000015)
+    step(batch):
+        let logits = m.forward_train_packed(batch.input_ids, batch.segment_ids, batch.position_ids, true)
+        let loss = cross_entropy(logits.reshape([4096, 32768]), batch.labels.reshape([4096]))
+    callbacks:
+        on_step(step, loss):
+            if step % 50 == 0:
+                print(step)
+                print(loss)
+
+print("PEAK_BYTES")
+print(gpu_peak_bytes())
+print("PEAK_WEIGHTS")
+print(gpu_surface_at_peak_bytes(1))
+print("PEAK_OPTIM_M")
+print(gpu_surface_at_peak_bytes(2))
+print("PEAK_OPTIM_V")
+print(gpu_surface_at_peak_bytes(3))
+print("PEAK_M_PARTIAL")
+print(gpu_surface_at_peak_bytes(4))
+print("PEAK_ACTIVATIONS")
+print(gpu_surface_at_peak_bytes(6))
+
+let stack_val_tokens = load_mmap("../../data/tokens/v3/stack_val.bin", 3)
+let web_val_tokens = load_mmap("../../data/tokens/v3/web_val.bin", 3)
+print("VAL_LOSS_STACK")
+print(eval_val_split(m, stack_val_tokens, 32))
+print("VAL_LOSS_WEB")
+print(eval_val_split(m, web_val_tokens, 32))
+model_save(m, "checkpoints/pretrain_prod_final.nslm")

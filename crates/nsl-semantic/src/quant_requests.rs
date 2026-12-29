@@ -30,29 +30,32 @@ use nsl_ast::expr::ExprKind;
 use nsl_ast::Symbol;
 use nsl_errors::Diagnostic;
 
-/// Why a `quant` block's `calibration:` section is refused.
-pub const QUANT_CALIBRATION_REFUSAL: &str = "a quant block's `calibration:` section is not implemented: its \
-     `data` and `samples` were never read, and the block quantizes from the weights' own statistics \
-     whatever the section says. Remove the section";
+/// Why `default: gptq4 | gptq8` is refused in a quant block.
+pub const QUANT_DTYPE_REFUSAL: &str = "quant blocks implement `int8`, `int4`, `fp8_e4m3`, and `awq4`: \
+     the runtime quantizer has no GPTQ Hessian Cholesky path yet. Use `default: int4`, `int8`, \
+     `fp8_e4m3`, or `awq4`";
 
-/// Why `default: awq4 | gptq4 | gptq8` is refused in a quant block.
-pub const QUANT_DTYPE_REFUSAL: &str = "quant blocks implement only `int8` and `int4`: the runtime quantizer \
-     has no AWQ or GPTQ path, and a program using this dtype aborted when the block ran. Use \
-     `default: int4` (or `int8`)";
-
-/// Refuse the `quant` block requests the toolchain never honoured.
+/// Refuse the `quant` block requests the toolchain does not implement.
 pub fn check_quant_block_requests(quant: &QuantBlock, diagnostics: &mut Vec<Diagnostic>) {
-    if quant.calibration.is_some() {
+    if let Some(calib) = &quant.calibration
+        && calib.samples < 0
+    {
         diagnostics.push(
-            Diagnostic::error("quant block `calibration:` is not implemented".to_string())
-                .with_label(quant.span, QUANT_CALIBRATION_REFUSAL),
+            Diagnostic::error(format!(
+                "quant block `calibration.samples` must be non-negative (got {})",
+                calib.samples
+            ))
+            .with_label(quant.span, "expected samples >= 0"),
         );
     }
     let unsupported = match quant.default_dtype {
-        Some(QuantDtype::Awq4) => Some("awq4"),
         Some(QuantDtype::Gptq4) => Some("gptq4"),
         Some(QuantDtype::Gptq8) => Some("gptq8"),
-        Some(QuantDtype::Int8) | Some(QuantDtype::Int4) | None => None,
+        Some(QuantDtype::Int8)
+        | Some(QuantDtype::Int4)
+        | Some(QuantDtype::Fp8E4m3)
+        | Some(QuantDtype::Awq4)
+        | None => None,
     };
     if let Some(name) = unsupported {
         diagnostics.push(
@@ -62,23 +65,19 @@ pub fn check_quant_block_requests(quant: &QuantBlock, diagnostics: &mut Vec<Diag
     }
 }
 
-/// What to write instead of `@quantize`: the two things that do work.
+/// What to write instead of `@quantize`: the things that do work.
 const QUANTIZE_ALTERNATIVES: &str = "Remove the decorator. To quantize weights, use a `quant` block \
-     (`default: int4` or `default: int8`); for FP8 matmuls, use `@fp8_compute`";
+     (`default: int4`, `int8`, `fp8_e4m3`, or `awq4` with optional `calibration:`); for FP8 matmuls, \
+     use `@fp8_compute`";
 
 /// Why `@quantize(dtype = "awq4")` (and bare `@quantize`, which meant the
 /// same) is refused.
 ///
 /// The decorator read as "quantize this model with AWQ" and changed no
-/// weight. It selected the model's linear projections for an
-/// activation-statistics pass (and had retention copies compiled into the
-/// model's forward for it) whose output, per-channel activation maxima in a
-/// sidecar file, no quantizer read. A warning on a decorator that does
-/// nothing is the same defect as a report that claims an effect the program
-/// does not have, so the pass is deleted and the spelling refuses. `awq4`
-/// stays reserved: it is refused here and as a `quant` block default.
-pub const QUANTIZE_AWQ_REFUSAL: &str = "AWQ calibration is not implemented: this decorator selected the model \
-     for an activation-statistics pass whose output no quantizer read, so it had no effect on the model";
+/// weight. Use `quant static q from m:` with `default: awq4` and an optional
+/// `calibration:` section instead.
+pub const QUANTIZE_AWQ_REFUSAL: &str = "AWQ calibration is not implemented on `@quantize`: use a \
+     `quant static` block with `default: awq4` (and optional `calibration:`) instead";
 
 /// Refuse `@quantize(...)` on a model. No dtype of it is implemented:
 /// nothing in the compiler reads the decorator, so every form is an error
@@ -139,46 +138,36 @@ mod tests {
     }
 
     #[test]
-    fn int_quant_blocks_still_check_clean() {
-        for dtype in ["int4", "int8"] {
+    fn supported_quant_blocks_check_clean() {
+        for dtype in ["int4", "int8", "fp8_e4m3", "awq4"] {
             let e = errors(&quant(&format!("    default: {dtype}")));
             assert!(e.is_empty(), "{dtype}: {e:?}");
         }
     }
 
     #[test]
-    fn awq_and_gptq_quant_dtypes_are_refused() {
-        for dtype in ["awq4", "gptq4", "gptq8"] {
+    fn gptq_quant_dtypes_are_refused() {
+        for dtype in ["gptq4", "gptq8"] {
             let e = errors(&quant(&format!("    default: {dtype}")));
             assert_eq!(e.len(), 1, "{dtype}: {e:?}");
             assert!(e[0].contains(&format!("`default: {dtype}` is not implemented")), "{e:?}");
-            assert!(e[0].contains("aborted") && e[0].contains("default: int4"), "{e:?}");
+            assert!(e[0].contains("default: int4"), "{e:?}");
         }
     }
 
     #[test]
-    fn a_calibration_section_is_refused() {
+    fn calibration_section_checks_clean_and_rejects_negative_samples() {
         let src = format!(
-            "{MODEL}let m = Tiny()\nlet calib = zeros([8, 4])\nquant static q from m:\n    default: int4\n    calibration:\n        data: calib\n        samples: 16\n"
+            "{MODEL}let m = Tiny()\nlet calib = zeros([8, 4])\nquant static q from m:\n    default: awq4, per_group(4)\n    calibration:\n        data: calib\n        samples: 16\n"
         );
         let e = errors(&src);
-        assert_eq!(e.len(), 1, "{e:?}");
-        assert!(e[0].contains("`calibration:` is not implemented"), "{e:?}");
-        assert!(e[0].contains("never read") && e[0].contains("Remove the section"), "{e:?}");
+        assert!(e.is_empty(), "valid calibration should check clean: {e:?}");
     }
 
     fn decorated(args: &str) -> String {
         format!("@quantize{args}\n{MODEL}")
     }
 
-    /// Every form of the decorator is one error. `awq4` and the bare form
-    /// (which meant awq4) say AWQ calibration is not implemented; any other
-    /// dtype says that dtype is not implemented; both point at the `quant`
-    /// block, which does quantize, and at `@fp8_compute`.
-    ///
-    /// This replaces the tests of the deleted AWQ calibration hook and its
-    /// pipeline: the decorator used to be accepted (later with a warning)
-    /// and to drive a calibration pass whose output nothing read.
     #[test]
     fn quantize_is_refused_in_every_form() {
         for (args, want) in [
@@ -194,12 +183,9 @@ mod tests {
             assert_eq!(e.len(), 1, "{args}: {e:?}");
             assert!(e[0].contains(want), "{args}: {e:?}");
         }
-        // The undecorated model is clean, so the error is the decorator's.
         assert!(errors(MODEL).is_empty());
     }
 
-    /// The refusal names alternatives that exist: a `quant` block with
-    /// int4 or int8, which the next assertion shows checks clean.
     #[test]
     fn the_refusal_points_at_a_quant_block_that_checks() {
         let mut interner = nsl_lexer::Interner::new();

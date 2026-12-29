@@ -697,6 +697,87 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
             ret: Box::new(tensor_ret.clone()),
         },
     );
+    // nsl_qtensor_to_device(qtensor, device) -> QuantizedTensor
+    def(
+        "nsl_qtensor_to_device",
+        Type::Function {
+            params: vec![Type::QuantizedTensor, Type::Int],
+            ret: Box::new(Type::QuantizedTensor),
+        },
+    );
+    // nsl_qtensor_memory_bytes(qtensor) -> Int
+    def(
+        "nsl_qtensor_memory_bytes",
+        Type::Function {
+            params: vec![Type::QuantizedTensor],
+            ret: Box::new(Type::Int),
+        },
+    );
+    // nsl_qtensor_calibrate_awq(weight, calib_data, dtype, granularity, axis, group_size, samples) -> QuantizedTensor
+    def(
+        "nsl_qtensor_calibrate_awq",
+        Type::Function {
+            params: vec![
+                Type::Unknown,
+                Type::Unknown,
+                Type::Int,
+                Type::Int,
+                Type::Int,
+                Type::Int,
+                Type::Int,
+            ],
+            ret: Box::new(Type::QuantizedTensor),
+        },
+    );
+    // nsl_qtensor_quantize_mse(tensor, dtype, granularity, axis, group_size) -> QuantizedTensor
+    def(
+        "nsl_qtensor_quantize_mse",
+        Type::Function {
+            params: vec![Type::Unknown, Type::Int, Type::Int, Type::Int, Type::Int],
+            ret: Box::new(Type::QuantizedTensor),
+        },
+    );
+    // nsl_save_quantized_safetensors(dict, path) -> void
+    def(
+        "nsl_save_quantized_safetensors",
+        Type::Function {
+            params: vec![Type::Unknown, Type::Str],
+            ret: Box::new(Type::Void),
+        },
+    );
+    // nsl_load_quantized_safetensors(path, device) -> dict<str, QuantizedTensor>
+    def(
+        "nsl_load_quantized_safetensors",
+        Type::Function {
+            params: vec![Type::Str, Type::Int],
+            ret: Box::new(Type::Dict(Box::new(Type::Str), Box::new(Type::QuantizedTensor))),
+        },
+    );
+    // QAT / STE fake quantization (Slice Q3-B)
+    // nsl_tensor_fake_quant(x, mode, group_size, clip_grad) -> Tensor
+    def(
+        "nsl_tensor_fake_quant",
+        Type::Function {
+            params: vec![Type::Unknown, Type::Int, Type::Int, Type::Int],
+            ret: Box::new(tensor_ret.clone()),
+        },
+    );
+    // nsl_tensor_fake_quant_backward(dy, x, mode, group_size, clip_grad) -> Tensor
+    def(
+        "nsl_tensor_fake_quant_backward",
+        Type::Function {
+            params: vec![Type::Unknown, Type::Unknown, Type::Int, Type::Int, Type::Int],
+            ret: Box::new(tensor_ret.clone()),
+        },
+    );
+    // fake_quant(x, dtype_str, group_size) -> Tensor (Source-AD STE intrinsic)
+    def(
+        "fake_quant",
+        Type::Function {
+            params: vec![Type::Unknown, Type::Str, Type::Int],
+            ret: Box::new(tensor_ret.clone()),
+        },
+    );
 
     // Math functions (always return Float — coerce int args at codegen level)
     for name in &["sqrt", "log", "exp", "sin", "cos", "floor"] {

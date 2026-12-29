@@ -26,34 +26,36 @@ fn read(rel: &str) -> String {
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", p.display()))
 }
 
-/// (a) The four codegen emission sites route through the ONE helper, and
+/// (a) The five codegen emission sites route through the ONE helper, and
 /// the raw predicate spelling exists only inside it.
 ///
 /// The fourth site is item C's ZeRO-3 deferred moment fill
 /// (`emit_deferred_moment_fill`): under `--zero-stage 3` the moment lists
 /// are filled at the window register belt instead of at train setup, so the
-/// v-allocation route gate has to be re-emitted there. It is a SECOND
-/// v-allocation site, not a new kind of decision — which is exactly why it
-/// must call the helper rather than re-derive the De Morgan inverse.
+/// v-allocation route gate has to be re-emitted there.
+///
+/// The fifth site is the `--muon-batch-ns` multi-tensor AdamW-arm collector
+/// in `stmt_train/optimizer_step.rs`, which gathers the exact complement of
+/// `nsl_muon_step_batch` into `nsl_fase_fused_adamw_step_multi_idx`.
 #[test]
 fn codegen_sites_share_the_one_predicate() {
     let stmt = read("src/stmt.rs");
     // Section 4 of the train block (the resident-momentum and v-allocation
     // sites) lives in `stmt_train/optimizer_state.rs` and the optimizer
-    // step (the batch-skip site) in `stmt_train/optimizer_step.rs` since
-    // roadmap A1; the helper and the zero3 deferred site stay in `stmt.rs`.
-    // Count across all three.
+    // step (the AdamW-arm multi-tensor collector + batch-skip fallback) in
+    // `stmt_train/optimizer_step.rs` since roadmap A1; the helper and the
+    // zero3 deferred site stay in `stmt.rs`. Count across all three.
     let optimizer_state = read("src/stmt_train/optimizer_state.rs");
     let optimizer_step = read("src/stmt_train/optimizer_step.rs");
     let calls = stmt.matches("self.emit_muon_route_predicate(").count()
         + optimizer_state.matches("self.emit_muon_route_predicate(").count()
         + optimizer_step.matches("self.emit_muon_route_predicate(").count();
     assert_eq!(
-        calls, 4,
-        "expected exactly 4 emission sites calling emit_muon_route_predicate \
-         (batch-skip, resident-momentum, v-allocation, zero3 deferred \
-         v-allocation) across stmt.rs, stmt_train/optimizer_state.rs and \
-         stmt_train/optimizer_step.rs; \
+        calls, 5,
+        "expected exactly 5 emission sites calling emit_muon_route_predicate \
+         (adamw-arm multi-tensor collector, batch-skip, resident-momentum, \
+         v-allocation, zero3 deferred v-allocation) across stmt.rs, \
+         stmt_train/optimizer_state.rs and stmt_train/optimizer_step.rs; \
          found {calls}. A new site must call the helper — and update this \
          count consciously — not hand-spell the predicate"
     );
