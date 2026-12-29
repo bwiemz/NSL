@@ -484,6 +484,88 @@ fn embedded_weights_go_to_parameters_by_name_in_their_dtype() {
     assert_eq!(bytes(5, 4), f32_bytes(&[0.0]), "a buffer the blob lacks");
 }
 
+/// `model_load(m.enc, ..)` names `enc`'s own fields, and the parent has a `w`
+/// too. The blob's `w` was taken for `enc.w`.
+#[test]
+fn embedded_weights_of_a_sub_model_are_not_taken_from_its_parent() {
+    if let Some(child) =
+        in_own_process("embedded_weights_of_a_sub_model_are_not_taken_from_its_parent")
+    {
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+    embed(&[
+        ("enc.v", &[2], &[3.0, 4.0]),
+        ("enc.w", &[2], &[1.0, 2.0]),
+        ("w", &[2], &[999.0, 999.0]),
+    ]);
+    let (w, w_data) = cpu_tensor(&[0; 8], &[2], DTYPE_F32);
+    let (v, v_data) = cpu_tensor(&[0; 8], &[2], DTYPE_F32);
+    load_named(&["w", "v"], &[w, v]);
+    assert_eq!(bytes_at(w_data, 8), f32_bytes(&[1.0, 2.0]), "w");
+    assert_eq!(bytes_at(v_data, 8), f32_bytes(&[3.0, 4.0]), "v");
+}
+
+/// Where more than one path of the blob has all of a model's parameters, or
+/// only a path a load does not read, the names do not say which are meant.
+/// Every one of these loads took the parent's `w`.
+#[test]
+fn embedded_weights_refuse_a_sub_model_they_cannot_place() {
+    const CASE: &str = "NSL_CKPT_VIEWS_REFUSAL";
+    let cases: [(&str, [&str; 4], &str); 4] = [
+        (
+            "child",
+            ["enc.v", "enc.w", "v", "w"],
+            "matches more than one tensor in the weights (w, enc.w)",
+        ),
+        (
+            "grandchild",
+            ["mid.enc.v", "mid.enc.w", "v", "w"],
+            "matches more than one tensor in the weights (w, mid.enc.w)",
+        ),
+        (
+            "element",
+            ["blocks.1.v", "blocks.1.w", "v", "w"],
+            "matches more than one tensor in the weights (w, blocks[1].w)",
+        ),
+        (
+            "element only",
+            ["blocks.1.v", "blocks.1.w", "head.v", "w"],
+            "only under 'blocks[1].'",
+        ),
+    ];
+    if let Ok(case) = std::env::var(CASE) {
+        let (_, names, _) = cases.iter().find(|c| c.0 == case).expect("a case");
+        let entries: Vec<(&str, &[i64], &[f64])> = names
+            .iter()
+            .map(|&name| (name, &[2i64][..], &[1.0, 2.0][..]))
+            .collect();
+        embed(&entries);
+        let fields = [0, 1].map(|_| cpu_tensor(&[0; 16], &[2], DTYPE_F64).0);
+        load_named(&["w", "v"], &fields);
+        return;
+    }
+    for (case, _, message) in cases {
+        let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "embedded_weights_refuse_a_sub_model_they_cannot_place",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CASE, case)
+            .output()
+            .expect("spawn the child");
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(!child.status.success(), "{case} loaded: {stderr}");
+        assert!(stderr.contains(message), "{case}: {stderr}");
+    }
+}
+
 #[test]
 fn embedded_weights_refuse_what_does_not_fit_a_parameter() {
     const CASE: &str = "NSL_CKPT_VIEWS_REFUSAL";

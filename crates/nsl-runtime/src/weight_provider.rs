@@ -371,10 +371,16 @@ fn load_entries(
     Ok(())
 }
 
-/// The entry each parameter in `live` is loaded from: the one of its own name,
-/// or failing that the one that names it under a single prefix (`Model.w`,
-/// `m.w`) and is not itself the name of a parameter. `None` for a
+/// The entry each parameter in `live` is loaded from; `None` for a
 /// non-trainable parameter the blob does not hold.
+///
+/// `live` names the fields of the model `model_load` was given. That may be a
+/// sub-model, whose `w` the blob calls `enc.w` while the blob's `w` is its
+/// parent's. So a path of the blob that has every trainable parameter under it
+/// says where this model's weights are: it is used if it is the only such path
+/// and at most one segment long (`w`, `m.w`), and the load is refused
+/// otherwise. Where no path has them all (`model.w` beside `head.b`), each
+/// parameter takes the entry of its own name, or of its name under one segment.
 fn entries_by_name<'a>(
     stored: &[&'a TensorMeta],
     live: &[String],
@@ -384,10 +390,62 @@ fn entries_by_name<'a>(
         .map(|&m| (canonical_param_name(&m.name), m))
         .collect();
     let live: Vec<String> = live.iter().map(|n| canonical_param_name(n)).collect();
+    // Whether `file` is `name` under `root`, which is empty or ends in '.'. A
+    // prefixed entry that is itself a parameter's name is that parameter's.
+    let is_under = |file: &String, root: &str, name: &str| {
+        file.strip_prefix(root) == Some(name) && (root.is_empty() || !live.contains(file))
+    };
+    let ambiguous = |name: &str, entries: &[&str]| {
+        format!(
+            "parameter '{name}' matches more than one tensor in the weights ({})",
+            entries[..entries.len().min(8)].join(", ")
+        )
+    };
+
+    let trainable: Vec<&String> = live
+        .iter()
+        .filter(|n| !is_non_trainable_live_name(n))
+        .collect();
+    let mut root = None;
+    if let Some(&first) = trainable.first() {
+        let mut roots: Vec<&str> = files
+            .iter()
+            .filter_map(|(file, _)| file.strip_suffix(first.as_str()))
+            .filter(|root| root.is_empty() || root.ends_with('.'))
+            .collect();
+        roots.sort_unstable();
+        roots.dedup();
+        roots.retain(|root| {
+            trainable
+                .iter()
+                .all(|name| files.iter().any(|(file, _)| is_under(file, root, name)))
+        });
+        root = match roots[..] {
+            [] => None,
+            [one] if one.is_empty() || (one.matches('.').count() == 1 && !one.contains('[')) => {
+                Some(one)
+            }
+            [deeper] => {
+                return Err(format!(
+                    "the weights built into this program have this model's parameters only \
+                     under '{deeper}', and a load reads a name or that name under one segment"
+                ));
+            }
+            _ => {
+                let named: Vec<String> = roots.iter().map(|r| format!("{r}{first}")).collect();
+                let named: Vec<&str> = named.iter().map(String::as_str).collect();
+                return Err(ambiguous(first, &named));
+            }
+        };
+    }
+
     live.iter()
         .map(|name| {
-            let mut hits: Vec<_> = files.iter().filter(|(file, _)| file == name).collect();
-            if hits.is_empty() {
+            let mut hits: Vec<_> = files
+                .iter()
+                .filter(|(file, _)| is_under(file, root.unwrap_or(""), name))
+                .collect();
+            if hits.is_empty() && root.is_none() {
                 hits = files
                     .iter()
                     .filter(|(file, _)| {
@@ -410,12 +468,9 @@ fn entries_by_name<'a>(
                         .collect::<Vec<_>>()
                         .join(", ")
                 )),
-                _ => Err(format!(
-                    "parameter '{name}' matches more than one tensor in the weights ({})",
-                    hits.iter()
-                        .map(|(file, _)| file.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                _ => Err(ambiguous(
+                    name,
+                    &hits.iter().map(|(file, _)| file.as_str()).collect::<Vec<_>>(),
                 )),
             }
         })
