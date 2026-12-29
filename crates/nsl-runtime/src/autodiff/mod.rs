@@ -72,6 +72,9 @@ pub enum TapeOp {
     /// converted back to `a`'s dtype.
     Cast { a: i64, out: i64, src_dtype: u16 },
     MulScalar { a: i64, scalar: f64, out: i64 },
+    /// `out = a / scalar`. The gradient is `out`'s divided by `scalar`, not
+    /// multiplied by its rounded reciprocal.
+    DivScalar { a: i64, scalar: f64, out: i64 },
     AddScalar { a: i64, out: i64 },
     Transpose { a: i64, out: i64, dim0: i64, dim1: i64 },
     SumReduce { a: i64, out: i64, dim: i64, keepdim: bool, input_shape: TapeShape },
@@ -288,6 +291,7 @@ impl TapeOp {
             TapeOp::Neg { .. } => "Neg",
             TapeOp::Cast { .. } => "Cast",
             TapeOp::MulScalar { .. } => "MulScalar",
+            TapeOp::DivScalar { .. } => "DivScalar",
             TapeOp::AddScalar { .. } => "AddScalar",
             TapeOp::Transpose { .. } => "Transpose",
             TapeOp::SumReduce { .. } => "SumReduce",
@@ -339,6 +343,7 @@ impl TapeOp {
                 *a = tape.get_or_assign_id(*a); *b = tape.get_or_assign_id(*b); *out = tape.get_or_assign_id(*out);
             }
             TapeOp::Neg { a, out } | TapeOp::Cast { a, out, .. } | TapeOp::MulScalar { a, out, .. } | TapeOp::AddScalar { a, out }
+            | TapeOp::DivScalar { a, out, .. }
             | TapeOp::Transpose { a, out, .. } | TapeOp::SumReduce { a, out, .. }
             | TapeOp::MeanReduce { a, out, .. } | TapeOp::ReduceMax { a, out, .. }
             | TapeOp::Gather { a, out, .. } | TapeOp::Exp { a, out, .. } | TapeOp::Log { a, out, .. }
@@ -392,6 +397,7 @@ impl TapeOp {
             TapeOp::Add { out, .. } | TapeOp::Sub { out, .. } | TapeOp::Mul { out, .. }
             | TapeOp::Div { out, .. } | TapeOp::MatMul { out, .. } | TapeOp::Fp8MatMul { out, .. }
             | TapeOp::Neg { out, .. } | TapeOp::Cast { out, .. } | TapeOp::MulScalar { out, .. }
+            | TapeOp::DivScalar { out, .. }
             | TapeOp::AddScalar { out, .. } | TapeOp::Transpose { out, .. }
             | TapeOp::SumReduce { out, .. } | TapeOp::MeanReduce { out, .. }
             | TapeOp::ReduceMax { out, .. } | TapeOp::Gather { out, .. } | TapeOp::Exp { out, .. }
@@ -432,6 +438,7 @@ impl TapeOp {
                 }
             }
             TapeOp::Neg { a, .. } | TapeOp::Cast { a, .. } | TapeOp::MulScalar { a, .. }
+            | TapeOp::DivScalar { a, .. }
             | TapeOp::AddScalar { a, .. } | TapeOp::Transpose { a, .. }
             | TapeOp::SumReduce { a, .. } | TapeOp::MeanReduce { a, .. }
             | TapeOp::ReduceMax { a, .. } | TapeOp::Gather { a, .. } | TapeOp::Exp { a, .. }
@@ -657,6 +664,7 @@ fn tape_op_trace(op: &TapeOp) -> String {
         }
         TapeOp::SiLU { a, out, saved_a } => format!("SiLU a={a} out={out} saved_a={saved_a:#x}"),
         TapeOp::MulScalar { a, out, scalar } => format!("MulScalar a={a} out={out} s={scalar}"),
+        TapeOp::DivScalar { a, out, scalar } => format!("DivScalar a={a} out={out} s={scalar}"),
         TapeOp::AddScalar { a, out } => format!("AddScalar a={a} out={out}"),
         TapeOp::Neg { a, out } => format!("Neg a={a} out={out}"),
         TapeOp::Cast { a, out, src_dtype } => format!("Cast a={a} out={out} src_dtype={src_dtype}"),
@@ -985,6 +993,7 @@ macro_rules! saved_refs {
             | TapeOp::Neg { .. }
             | TapeOp::Cast { .. }
             | TapeOp::MulScalar { .. }
+            | TapeOp::DivScalar { .. }
             | TapeOp::AddScalar { .. }
             | TapeOp::Transpose { .. }
             | TapeOp::SumReduce { .. }
@@ -1075,6 +1084,7 @@ fn widen_saved_refs(op: &mut TapeOp) {
         | TapeOp::Neg { .. }
         | TapeOp::Cast { .. }
         | TapeOp::MulScalar { .. }
+        | TapeOp::DivScalar { .. }
         | TapeOp::AddScalar { .. }
         | TapeOp::Transpose { .. }
         | TapeOp::SumReduce { .. }

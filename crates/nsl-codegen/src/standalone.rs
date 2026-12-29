@@ -117,7 +117,9 @@ impl Compiler<'_> {
             .cloned()
             .collect();
 
-        if top_level.is_empty() {
+        let runs_main_fn = self.runs_fn_main(stmts, &top_level)?
+            && self.registry.functions.contains_key("main");
+        if top_level.is_empty() && !runs_main_fn {
             return Ok(());
         }
 
@@ -223,6 +225,9 @@ impl Compiler<'_> {
             self.open_owned_slots(&mut builder, &mut state, &top_level);
             for stmt in &top_level {
                 self.compile_stmt(&mut builder, &mut state, stmt)?;
+            }
+            if runs_main_fn {
+                self.run_fn_main(&mut builder)?;
             }
 
             // 6. Teardown: finish arg parser, dataloaders, and return 0

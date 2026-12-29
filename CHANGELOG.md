@@ -2271,6 +2271,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Exactness and leaks the PyTorch benchmarks found (2026-12-29). -->
+- **Division by a number, `fn main`, reads of call results, integer batches and indices past 2^24.**
+  - `tensor / number` is IEEE division, as in NumPy and PyTorch. It multiplied by the rounded reciprocal, so `full([1], 49.0) / 49.0` was not 1. A power-of-two divisor still multiplies (same bits).
+  - A top-level `const` no longer stops `fn main` from running. A `fn main` that nothing calls in a program with other top-level statements is now a compile error (it was silently skipped), and so is one with parameters in a program with no statements.
+  - `f(x).shape`, `.ndim`, `.T` and `f(x)[i, j]` free the call's result. Each leaked the whole tensor every time.
+  - Arithmetic on i32 `DataLoader` batches and u16 `load_mmap` tokens works where it aborted: `* / + - abs relu clamp sum mean cumsum topk` and the float functions, with the dtype rules in `docs/architecture/runtime.md`. A result that cannot be exact is an error.
+  - `arange` stops instead of returning rounded values past 2^24; an f64 annotation gives them exactly. `argmax`, `topk` and `multinomial` indices are f64 on an axis longer than 2^24 (they were off by one or more, or aborted).
+
 <!-- Pipes into builtins, and builtin calls on untyped values. -->
 - **Pipes into builtins and a few builtin calls are compile errors where they cannot work, and give the right result where they can.**
   - `x |> f` into a builtin is the call `f(x)`, and `x |> f(a)` is `f(x, a)`. `t |> sin`, `|> cos` and `|> exp` printed the tensor's handle as a number or failed in the code generator. A tensor field of the model whose method it is still multiplies (`x |> mean`).

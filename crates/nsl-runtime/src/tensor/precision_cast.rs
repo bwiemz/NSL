@@ -1830,6 +1830,11 @@ pub extern "C" fn nsl_tensor_to_dtype(src_ptr: i64, target_dtype: i64) -> i64 {
         super::nsl_tensor_retain(src_ptr);
         return src_ptr;
     }
+    // Token ids: the way to use them in float arithmetic. Not recorded, since
+    // an integer has no gradient.
+    if super::int_ops::host_int(src_ptr) {
+        return super::int_ops::cast(src_ptr, target);
+    }
     if !is_convertible_float(t.dtype) {
         crate::fatal::unsupported_dtype("nsl_tensor_to_dtype (source)", t.dtype);
     }

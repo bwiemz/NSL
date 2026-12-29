@@ -197,6 +197,7 @@ mod tests {
             unary!(Neg),
             unary!(Cast, src_dtype: 0),
             unary!(MulScalar, scalar: 2.0),
+            unary!(DivScalar, scalar: 2.0),
             unary!(AddScalar),
             unary!(Transpose, dim0: 0, dim1: 1),
             unary!(SumReduce, dim: 0, keepdim: false, input_shape: shape()),

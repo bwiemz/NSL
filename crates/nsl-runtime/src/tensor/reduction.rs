@@ -401,6 +401,8 @@ pub(crate) fn sum_tensor(tensor_ptr: i64, term: impl Fn(f64) -> f64 + Copy + Syn
     if tensor.len == 0 {
         // Without asking for the data: `data_f64` refuses any other dtype.
         0.0
+    } else if super::int_ops::is_int(tensor.dtype) {
+        super::int_ops::values(tensor_ptr).into_iter().map(term).sum()
     } else if tensor.dtype == 1 {
         // SAFETY: a row-major f32 tensor's data.
         sum_all(unsafe { elements(tensor.data_f32(), tensor) }, term)
@@ -522,6 +524,9 @@ pub extern "C" fn nsl_tensor_sum_dim(tensor_ptr: i64, dim: i64, keepdim: i64) ->
             }
         }
     }
+    if super::int_ops::host_int(tensor_ptr) {
+        return super::int_ops::reduce(tensor_ptr, dim, keepdim != 0, false);
+    }
     let t_c = nsl_tensor_contiguous(tensor_ptr);
     let tensor = NslTensor::from_ptr(t_c);
     let input_shape = autodiff::tape_shape(tensor);
@@ -626,6 +631,9 @@ pub extern "C" fn nsl_tensor_mean_dim(tensor_ptr: i64, dim: i64, keepdim: i64) -
                 return gpu_result;
             }
         }
+    }
+    if super::int_ops::host_int(tensor_ptr) {
+        return super::int_ops::reduce(tensor_ptr, dim, keepdim != 0, true);
     }
     let t_c = nsl_tensor_contiguous(tensor_ptr);
     let tensor = NslTensor::from_ptr(t_c);
@@ -1079,6 +1087,9 @@ pub extern "C" fn nsl_tensor_gather(tensor_ptr: i64, dim: i64, indices_ptr: i64)
 /// Softmax along a dimension.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_softmax(tensor_ptr: i64, dim: i64) -> i64 {
+    if super::int_ops::host_int(tensor_ptr) {
+        super::int_ops::refuse("softmax", tensor_ptr);
+    }
     // GPU dispatch: native GPU softmax kernel (last dim) or CPU-redirect (other dims)
     {
         let tensor = NslTensor::from_ptr(tensor_ptr);

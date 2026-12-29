@@ -14,6 +14,7 @@ use crate::dict::{nsl_dict_new, nsl_dict_set_str};
 use crate::par::{self, Shared};
 use crate::string::nsl_str_from_rust;
 use crate::tensor::array_ops::argmax_positions;
+use crate::tensor::int_ops;
 use crate::tensor::halfprec;
 use crate::tensor::reduction::around_axis;
 use crate::tensor::{
@@ -48,13 +49,14 @@ fn redirect_gpu_input_to_host(tensor_ptr: i64, op: impl FnOnce(i64) -> i64) -> i
     dev_out
 }
 
-/// An index output in its operand's dtype: f64 only for an f64 input, f32
-/// for anything else (C5: helpers mint their operand's dtype). The ops build
-/// indices in f64 and convert once here; f32 is exact below 2^24, far above
-/// any vocab. They used to return f64 whatever the input, which an upload to
-/// the input's GPU then narrowed, and which an f64-refusing upload cannot.
-fn index_output_in_operand_dtype(f64_ptr: i64, in_dtype: u16) -> i64 {
-    if in_dtype == 0 {
+/// An index output in its operand's dtype: f64 for an f64 input, f32 for
+/// anything else (C5: helpers mint their operand's dtype). The ops build
+/// indices in f64 and convert once here. They used to return f64 whatever the
+/// input, which an upload to the input's GPU then narrowed, and which an
+/// f64-refusing upload cannot. An axis of more than 2^24 `positions` keeps
+/// f64 whatever the input: f32 would round its higher indices to others.
+fn index_output_in_operand_dtype(f64_ptr: i64, in_dtype: u16, positions: usize) -> i64 {
+    if in_dtype == 0 || positions > 1 << 24 {
         return f64_ptr;
     }
     let out = crate::tensor::precision_cast::convert_untaped(f64_ptr, 1);
@@ -451,6 +453,14 @@ fn topk_on_host(
 /// replaced by `k`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_topk(tensor_ptr: i64, k: i64, dim: i64) -> i64 {
+    // Token ids are ranked as f64, which holds each exactly.
+    if int_ops::host_int(tensor_ptr) {
+        let _untaped = autodiff::TapePause::new();
+        let wide = int_ops::widened(tensor_ptr);
+        let out = nsl_tensor_topk(wide, k, dim);
+        nsl_tensor_free(wide);
+        return out;
+    }
     // Host-side implementation: stage GPU inputs on the CPU and upload both
     // result tensors before the dict is built. The dict wraps two tensors,
     // so this keeps the staging inline instead of re-entering through
@@ -499,7 +509,7 @@ pub extern "C" fn nsl_tensor_topk(tensor_ptr: i64, k: i64, dim: i64) -> i64 {
         });
     }
 
-    let indices_ptr = index_output_in_operand_dtype(indices_ptr, in_dtype);
+    let indices_ptr = index_output_in_operand_dtype(indices_ptr, in_dtype, dim_size);
 
     // Hand the results back on the input's device and drop the CPU staging
     // copies — the dict must hold the device-resident tensors.
@@ -548,6 +558,9 @@ const MULTINOMIAL_NS: usize = 30;
 /// For 2D input of shape [batch, n], returns shape [batch, num_samples].
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_multinomial(tensor_ptr: i64, num_samples: i64) -> i64 {
+    if int_ops::host_int(tensor_ptr) {
+        int_ops::refuse("multinomial", tensor_ptr);
+    }
     let tensor = NslTensor::from_ptr(tensor_ptr);
     if tensor.device != 0 {
         return redirect_gpu_input_to_host(tensor_ptr, |cpu| {
@@ -634,7 +647,7 @@ pub extern "C" fn nsl_tensor_multinomial(tensor_ptr: i64, num_samples: i64) -> i
         });
     }
 
-    index_output_in_operand_dtype(result_ptr, in_dtype)
+    index_output_in_operand_dtype(result_ptr, in_dtype, num_categories)
 }
 
 // ---------------------------------------------------------------------------
@@ -677,7 +690,7 @@ pub extern "C" fn nsl_tensor_argmax(tensor_ptr: i64, dim: i64) -> i64 {
         unsafe { *result_data.add(i) = at as f64 };
     }
 
-    index_output_in_operand_dtype(result_ptr, in_dtype)
+    index_output_in_operand_dtype(result_ptr, in_dtype, shape[d] as usize)
 }
 
 // ---------------------------------------------------------------------------
@@ -687,6 +700,9 @@ pub extern "C" fn nsl_tensor_argmax(tensor_ptr: i64, dim: i64) -> i64 {
 /// Cumulative sum along dimension `dim`. Output same shape as input.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_cumsum(tensor_ptr: i64, dim: i64) -> i64 {
+    if int_ops::host_int(tensor_ptr) {
+        return int_ops::cumsum(tensor_ptr, dim);
+    }
     let tensor = NslTensor::from_ptr_ref(tensor_ptr);
     let out = if tensor.device != 0 {
         redirect_gpu_input_to_host(tensor_ptr, |cpu| cumsum_on_host(cpu, dim))

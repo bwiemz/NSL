@@ -27,7 +27,9 @@ print(twice(|x| x * 2, 5), add(a = 1, b = 2))   # 20 3
 ```
 
 Parameters without an annotation are tensors. A program with no statements
-outside its definitions runs its `fn main()`.
+outside its definitions and `const` declarations runs its `fn main()`. With
+other statements, those are the program, and a `fn main` that nothing calls is
+a compile error.
 
 ## Numbers, strings and containers
 

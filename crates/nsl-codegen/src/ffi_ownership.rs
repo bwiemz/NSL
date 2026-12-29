@@ -43,6 +43,7 @@ fn build_table() -> HashMap<&'static str, FfiOwnershipKind> {
     m.insert("nsl_tensor_matmul", OwnedNewResult);
     m.insert("nsl_tensor_add_scalar", OwnedNewResult);
     m.insert("nsl_tensor_mul_scalar", OwnedNewResult);
+    m.insert("nsl_tensor_div_scalar", OwnedNewResult);
     m.insert("nsl_fp8_matmul_training", OwnedNewResult);
     // Unary ops
     m.insert("nsl_tensor_neg", OwnedNewResult);

@@ -1159,12 +1159,24 @@ impl Compiler<'_> {
         expr: &Expr,
     ) -> Result<Value, CodegenError> {
         let value = self.compile_expr(builder, state, expr)?;
+        self.track_nested_result(builder, state, expr, value);
+        Ok(value)
+    }
+
+    /// Mark `value`, the result of compiling `expr`, as this statement's to
+    /// free if it is a tensor the statement owns, for a use that only reads it.
+    pub(crate) fn track_nested_result(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        expr: &Expr,
+        value: Value,
+    ) {
         if self.is_field_tensor_pipe(state, expr) {
             self.own_new_tensor(builder, state, value);
         } else {
             self.track_owned_tensor_expr_result(builder, state, expr, value);
         }
-        Ok(value)
     }
 
     /// Whether `expr` is `x |> w`, `w` being a tensor field of the model
@@ -1284,7 +1296,7 @@ impl Compiler<'_> {
             "nsl_tensor_add" | "nsl_tensor_add_scalar" => 0,
             "nsl_tensor_sub" => 1,
             "nsl_tensor_mul" | "nsl_tensor_mul_scalar" => 2,
-            "nsl_tensor_div" => 3,
+            "nsl_tensor_div" | "nsl_tensor_div_scalar" => 3,
             "nsl_tensor_matmul" => 4,
             "nsl_tensor_relu" => 5,
             "nsl_tensor_sigmoid" => 6,

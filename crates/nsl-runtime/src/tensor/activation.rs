@@ -8,6 +8,7 @@ use crate::autodiff;
 use crate::memory::checked_alloc;
 use crate::vmath;
 
+use super::int_ops;
 use super::halfprec;
 use super::{
     bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits, nsl_tensor_contiguous,
@@ -115,6 +116,27 @@ fn map_in_place(
 
 // === Unary ops ===
 
+/// A unary op of an integer tensor: with `keep`, the int32 result (`abs`,
+/// `relu`, `sign`, as PyTorch); without, the float function of the tensor's
+/// values in f32, which `op` computes.
+fn unary_of_int(
+    a: i64,
+    name: &str,
+    keep: Option<fn(i64) -> i64>,
+    op: extern "C" fn(i64) -> i64,
+) -> i64 {
+    let name = name.trim_start_matches("nsl_tensor_").trim_end_matches("_act");
+    if let Some(f) = keep {
+        return int_ops::map_int(a, name, f);
+    }
+    // An integer has no gradient, and the tape would keep the copy alive.
+    let _untaped = autodiff::TapePause::new();
+    let wide = int_ops::to_float(a, super::DTYPE_F32, name);
+    let out = op(wide);
+    nsl_tensor_free(wide);
+    out
+}
+
 /// What the tape keeps alive for an op's backward pass.
 enum Saves {
     Input,
@@ -144,9 +166,12 @@ fn record_unary(a: i64, out: i64, tape: Option<TapeEntry>) {
 /// model's weights with their absolute values.
 macro_rules! unary_op {
     ($name:ident, $inplace:ident, $ptx:ident, $kernel:literal, $ns:expr, $f32:expr, $f64:expr,
-     tape: $tape:expr $(, trace: $trace:ident)?) => {
+     int: $int:expr, tape: $tape:expr $(, trace: $trace:ident)?) => {
         #[unsafe(no_mangle)]
         pub extern "C" fn $name(a: i64) -> i64 {
+            if int_ops::host_int(a) {
+                return unary_of_int(a, stringify!($name), $int, $name);
+            }
             if NslTensor::from_ptr_ref(a).device > 0 {
                 #[cfg(feature = "cuda")]
                 {
@@ -179,6 +204,9 @@ macro_rules! unary_op {
                 #[cfg(not(feature = "cuda"))]
                 crate::fatal::cuda_not_compiled();
             } else {
+                if int_ops::is_int(t.dtype) {
+                    int_ops::refuse(stringify!($inplace).trim_start_matches("nsl_tensor_"), a);
+                }
                 map_in_place(t, $ns, $f32, $f64);
             }
             super::fbip_record_reuse();
@@ -190,52 +218,62 @@ macro_rules! unary_op {
 unary_op!(
     nsl_tensor_exp, nsl_tensor_exp_inplace, exp_f32_ptx, "nsl_exp_f32\0", EXP,
     vmath::exp_f32, vmath::exp_f64,
+    int: None,
     tape: Some((Saves::Output, |a, out| autodiff::TapeOp::Exp { a, out, saved_out: out })), trace: Exp
 );
 unary_op!(
     nsl_tensor_log, nsl_tensor_log_inplace, log_f32_ptx, "nsl_log_f32\0", LIBM,
     f32::ln, f64::ln,
+    int: None,
     tape: Some((Saves::Input, |a, out| autodiff::TapeOp::Log { a, out, saved_a: a })), trace: Log
 );
 unary_op!(
     nsl_tensor_sqrt, nsl_tensor_sqrt_inplace, sqrt_f32_ptx, "nsl_sqrt_f32\0", CHEAP,
     f32::sqrt, f64::sqrt,
+    int: None,
     tape: Some((Saves::Output, |a, out| autodiff::TapeOp::Sqrt { a, out, saved_out: out })), trace: Sqrt
 );
 unary_op!(
     nsl_tensor_abs, nsl_tensor_abs_inplace, abs_f32_ptx, "nsl_abs_f32\0", CHEAP,
     f32::abs, f64::abs,
+    int: Some(i64::abs),
     tape: Some((Saves::Input, |a, out| autodiff::TapeOp::Abs { a, out, saved_a: a }))
 );
 // Not differentiable, so nothing is recorded.
 unary_op!(
     nsl_tensor_sign, nsl_tensor_sign_inplace, sign_f32_ptx, "nsl_sign_f32\0", CHEAP,
     |x: f32| if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }, |x: f64| if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 },
+    int: Some(i64::signum),
     tape: None
 );
 unary_op!(
     nsl_tensor_relu, nsl_tensor_relu_inplace, relu_f32_ptx, "nsl_relu_f32\0", CHEAP,
     |x: f32| if x > 0.0 { x } else { 0.0 }, |x: f64| if x > 0.0 { x } else { 0.0 },
+    int: Some(|x| x.max(0)),
     tape: Some((Saves::Input, |a, out| autodiff::TapeOp::ReLU { a, out, saved_a: a })), trace: Relu
 );
 unary_op!(
     nsl_tensor_gelu, nsl_tensor_gelu_inplace, gelu_f32_ptx, "nsl_gelu_f32\0", TANH,
     gelu_f32, gelu_f64,
+    int: None,
     tape: Some((Saves::Input, |a, out| autodiff::TapeOp::GELU { a, out, saved_a: a }))
 );
 unary_op!(
     nsl_tensor_silu, nsl_tensor_silu_inplace, silu_f32_ptx, "nsl_silu_f32\0", EXP,
     |x: f32| x * vmath::sigmoid_f32(x), |x: f64| x * (1.0 / (1.0 + (-x).exp())),
+    int: None,
     tape: Some((Saves::Input, |a, out| autodiff::TapeOp::SiLU { a, out, saved_a: a }))
 );
 unary_op!(
     nsl_tensor_sigmoid, nsl_tensor_sigmoid_inplace, sigmoid_f32_ptx, "nsl_sigmoid_f32\0", EXP,
     vmath::sigmoid_f32, |x: f64| 1.0 / (1.0 + (-x).exp()),
+    int: None,
     tape: Some((Saves::Output, |a, out| autodiff::TapeOp::Sigmoid { a, out, saved_out: out })), trace: Sigmoid
 );
 unary_op!(
     nsl_tensor_tanh_act, nsl_tensor_tanh_inplace, tanh_f32_ptx, "nsl_tanh_f32\0", TANH,
     vmath::tanh_f32, f64::tanh,
+    int: None,
     tape: Some((Saves::Output, |a, out| autodiff::TapeOp::Tanh { a, out, saved_out: out })), trace: Tanh
 );
 unary_op!(@inplace nsl_tensor_neg_inplace, neg_f32_ptx, "nsl_neg_f32\0", CHEAP, |x: f32| -x, |x: f64| -x);
@@ -276,17 +314,9 @@ pub extern "C" fn nsl_tensor_clamp(tensor_ptr: i64, min_val: f64, max_val: f64) 
     let t = NslTensor::from_ptr_ref(tensor_ptr);
     let (lo, hi) = (min_val as f32, max_val as f32);
     super::fbip_record_alloc();
-    let out = if t.dtype == super::DTYPE_I32 {
+    let out = if int_ops::is_int(t.dtype) {
         // Integers become f32 (token-id masking in cross_entropy).
-        let row = nsl_tensor_contiguous(tensor_ptr);
-        let r = NslTensor::from_ptr_ref(row);
-        let out = crate::cpu::create_tensor_with_shape_rs_dtype(&crate::cpu::get_shape_vec(r), super::DTYPE_F32);
-        let (src, dst) = (r.data as *const i32, NslTensor::from_ptr_ref(out).data_f32());
-        for i in 0..r.len as usize {
-            unsafe { *dst.add(i) = (*src.add(i) as f32).clamp(lo, hi) };
-        }
-        nsl_tensor_free(row);
-        out
+        int_ops::map_f32(tensor_ptr, "clamp", false, |v| v.clamp(min_val, max_val))
     } else {
         map_new([tensor_ptr], CHEAP, move |[x]| x.clamp(lo, hi), move |[x]| x.clamp(min_val, max_val))
     };

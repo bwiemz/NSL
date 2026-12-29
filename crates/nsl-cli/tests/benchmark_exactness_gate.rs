@@ -1,0 +1,205 @@
+//! Values that were silently wrong or crashed in the PyTorch benchmarks:
+//! division by a number computed as a multiply by the rounded reciprocal, a
+//! `const` that stopped `fn main` from running, arithmetic on integer token
+//! tensors, and `arange` and `argmax` past 2^24.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn run(dir: &Path, source: &str) -> Output {
+    let program = dir.join("program.nsl");
+    std::fs::write(&program, source).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_nsl"))
+        .arg("run")
+        .arg(&program)
+        .current_dir(dir)
+        .env("NSL_STDLIB_PATH", Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib"))
+        .output()
+        .unwrap()
+}
+
+#[track_caller]
+fn prints_in(dir: &Path, source: &str, expected: &[&str]) {
+    let out = run(dir, source);
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}\n{stdout}");
+    assert_eq!(stdout.lines().collect::<Vec<_>>(), expected, "{stderr}");
+}
+
+#[track_caller]
+fn prints(source: &str, expected: &[&str]) {
+    prints_in(tempfile::tempdir().unwrap().path(), source, expected);
+}
+
+/// `source` must stop, with `message` on stderr.
+#[track_caller]
+fn fails_in(dir: &Path, source: &str, message: &str) {
+    let out = run(dir, source);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "ran:\n{source}\n{}", String::from_utf8_lossy(&out.stdout));
+    assert!(stderr.contains(message), "expected `{message}` for:\n{source}\ngot:\n{stderr}");
+}
+
+#[track_caller]
+fn fails(source: &str, message: &str) {
+    fails_in(tempfile::tempdir().unwrap().path(), source, message);
+}
+
+#[test]
+fn dividing_by_a_number_is_ieee_division() {
+    // 49 * (1 / 49) is 0.99999994 in f32.
+    prints(
+        "let x = full([1], 49.0)\n\
+         print(x / 49.0, x / 7.0)\n\
+         let y = arange(0, 100000) / 1009.0\n\
+         print(int(sum(y == arange(0, 100000) / full([100000], 1009.0))))\n\
+         print(int(sum((arange(0, 100000) / 4.0) == arange(0, 100000) * 0.25)))\n\
+         let z: Tensor<[1], f64> = full([1], 49.0)\n\
+         print(z / 49.0)\n\
+         let w = full([2], 6.0)\n\
+         w /= 3.0\n\
+         print(w)\n",
+        &[
+            "tensor([1.0]) tensor([7.0])",
+            "100000",
+            "100000",
+            "tensor([1.0])",
+            "tensor([2.0, 2.0])",
+        ],
+    );
+}
+
+#[test]
+fn the_gradient_of_a_division_by_a_number_divides() {
+    prints(
+        "let w = full([2], 3.0)\n\
+         let (loss, g) = grad(w):\n    sum(w / 49.0)\n\
+         print(g)\n\
+         print(g == full([2], 1.0) / full([2], 49.0))\n",
+        &["tensor([0.020408163, 0.020408163])", "tensor([1.0, 1.0])"],
+    );
+}
+
+#[test]
+fn a_const_does_not_stop_main() {
+    prints("const N = 3\n\nfn main():\n    print(N + 1)\n", &["4"]);
+    prints("const N = 3\nfn main():\n    print(N)\nmain()\n", &["3"]);
+}
+
+#[test]
+fn a_main_that_nothing_calls_is_refused() {
+    fails(
+        "let x = 1\nfn main():\n    print(2)\n",
+        "`fn main` is never called",
+    );
+    fails(
+        "print(1)\nfn main():\n    print(2)\n",
+        "`fn main` is never called",
+    );
+}
+
+/// A batch of one row: ids 0 to 3, labels 1 to 3 and -100, the ignored index
+/// at the end of the stream's window.
+const BATCH: &str = "let loader = DataLoader(arange(0, 8), batch_size=1, seq_len=4, shuffle=false)\n\
+     for batch in loader:\n\
+     \x20   let x = batch[\"input_ids\"]\n\
+     \x20   let y = batch[\"labels\"]\n";
+
+fn in_batch(lines: &[&str]) -> String {
+    let mut source = BATCH.to_string();
+    for line in lines {
+        source += "    ";
+        source += line;
+        source += "\n";
+    }
+    source + "    break\n"
+}
+
+#[test]
+fn integer_batches_do_arithmetic() {
+    prints(
+        &in_batch(&[
+            "print(x * 2, x * 2.5)",
+            "print(x / 2, 2 * x, 1 - x)",
+            "print(-x, abs(x - y), relu(x - y))",
+            "print(x + y, x * y, x - y)",
+            "print(x / y)",
+            "print(sum(x), mean(x), sum(x, 1), mean(x, 1))",
+            "print(cumsum(x, 1))",
+            "print(x.to(f32) * 0.5)",
+            "print(exp(x - x))",
+        ]),
+        &[
+            "tensor([[0.0, 2.0, 4.0, 6.0]]) tensor([[0.0, 2.5, 5.0, 7.5]])",
+            "tensor([[0.0, 0.5, 1.0, 1.5]]) tensor([[0.0, 2.0, 4.0, 6.0]]) tensor([[1.0, 0.0, -1.0, -2.0]])",
+            "tensor([[0.0, -1.0, -2.0, -3.0]]) tensor([[1.0, 1.0, 1.0, 103.0]]) tensor([[0.0, 0.0, 0.0, 103.0]])",
+            "tensor([[1.0, 3.0, 5.0, -97.0]]) tensor([[0.0, 2.0, 6.0, -300.0]]) tensor([[-1.0, -1.0, -1.0, 103.0]])",
+            "tensor([[0.0, 0.5, 0.6666667, -0.03]])",
+            "6.0 1.5 tensor([6.0]) tensor([1.5])",
+            "tensor([[0.0, 1.0, 3.0, 6.0]])",
+            "tensor([[0.0, 0.5, 1.0, 1.5]])",
+            "tensor([[1.0, 1.0, 1.0, 1.0]])",
+        ],
+    );
+}
+
+#[test]
+fn a_u16_token_file_does_arithmetic() {
+    let dir = tempfile::tempdir().unwrap();
+    let ids: Vec<u8> = [1u16, 2, 3, 65535].iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(dir.path().join("ids.bin"), ids).unwrap();
+    prints_in(
+        dir.path(),
+        "let d = load_mmap(\"ids.bin\", 3)\n\
+         print(int(sum(d)), mean(d))\n\
+         print(d * 2)\n\
+         print(d + d)\n",
+        &[
+            "65541 16385.25",
+            "tensor([2.0, 4.0, 6.0, 131070.0])",
+            "tensor([2.0, 4.0, 6.0, 131070.0])",
+        ],
+    );
+    fails_in(
+        dir.path(),
+        "let d = load_mmap(\"ids.bin\", 3)\nprint(d * d)\n",
+        "int32 result overflows",
+    );
+}
+
+#[test]
+fn integers_f32_cannot_hold_are_refused_not_rounded() {
+    let ids = "let t: Tensor<[8], f64> = arange(16777216, 16777224)\n\
+         let loader = DataLoader(t, batch_size=1, seq_len=4, shuffle=false)\n\
+         for batch in loader:\n\
+         \x20   print(batch[\"input_ids\"] * 1)\n\
+         \x20   break\n";
+    fails(ids, "cannot be held exactly in f32");
+    fails(
+        &in_batch(&["print(softmax(x, 1))"]),
+        "not defined for i32 tensors",
+    );
+}
+
+#[test]
+fn arange_past_2_to_the_24_is_exact_or_refused() {
+    fails("print(arange(0, 16777220))\n", "f32 cannot hold 16777217 exactly");
+    prints(
+        "let t: Tensor<[16777220], f64> = arange(0, 16777220)\n\
+         print(t[16777217])\n\
+         let e = arange(0, 33554432, 2)\n\
+         print(int(e[16777215]))\n",
+        &["16777217.0", "33554430"],
+    );
+}
+
+#[test]
+fn argmax_and_topk_indices_past_2_to_the_24_are_exact() {
+    prints(
+        "let x = tensor_cat([zeros([16777217]), ones([1])], 0)\n\
+         print(int(argmax(x, 0).item()), int(x.argmax().item()))\n\
+         print(int(topk(x, 1, 0)[\"indices\"].item()))\n",
+        &["16777217 16777217", "16777217"],
+    );
+}

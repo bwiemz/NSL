@@ -177,6 +177,17 @@ among all four; the GPU converts f32 ↔ fp16/bf16 and refuses f64. The
 contract and the steps that built it are
 `docs/superpowers/specs/2026-09-26-dtype-semantics-design.md` (roadmap C5).
 
+**Arithmetic on integer tensors** (`tensor/int_ops.rs`, CPU). Token batches
+are i32 and `load_mmap` tokens are u16. With a fractional number, a division,
+or a float function (`exp`, `sigmoid`, ...) the result is f32; with a whole
+number or another integer tensor, `+ - *` work on the exact values, `neg`,
+`abs`, `sign` and `relu` give i32, `sum` and `cumsum` give f64 and `mean` f32.
+A value or result f32 cannot hold exactly (beyond 2^24), or an i32 overflow,
+stops the program; `softmax`, `log_softmax` and `multinomial` refuse integers
+and name `.to(f32)`. Index results (`argmax`, `topk`, `multinomial`) are f32,
+or f64 when the axis is longer than 2^24. `arange` stops rather than round a
+whole value it cannot hold in f32; an f64 annotation gives the exact values.
+
 **Strides and contiguity (PR #585).** `compute_strides` produces row-major
 strides; `is_contiguous` compares the stored strides against that expectation
 for every rank ≥ 1 (rank 0 is trivially contiguous). Until #585 rank 1 was

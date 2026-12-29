@@ -290,13 +290,39 @@ pub extern "C" fn nsl_tensor_randn(shape_list: i64) -> i64 {
     ptr
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_tensor_arange(start: f64, stop: f64, step: f64) -> i64 {
+/// The number of elements of `arange(start, stop, step)`.
+fn arange_len(start: f64, stop: f64, step: f64) -> i64 {
     if step == 0.0 {
         crate::nsl_log!(ERROR, "nsl", "nsl: tensor arange step cannot be zero");
         std::process::abort();
     }
-    let len = ((stop - start) / step).ceil().max(0.0) as i64;
+    ((stop - start) / step).ceil().max(0.0) as i64
+}
+
+/// Refuse a range of integers that f32 cannot hold: beyond 2^24 it has only
+/// every second one, so `arange(0, 2e7)[16777217]` read 16777216. A range with
+/// a fraction rounds, as any float does.
+fn check_arange_exact(start: f64, step: f64, len: i64) {
+    let exact = f64::from(1u32 << 24);
+    let last = start + (len - 1) as f64 * step;
+    if len == 0 || start.fract() != 0.0 || step.fract() != 0.0 || start.abs().max(last.abs()) <= exact {
+        return;
+    }
+    if let Some(v) = (0..len).map(|i| start + i as f64 * step).find(|&v| f64::from(v as f32) != v) {
+        crate::fatal::die(
+            crate::fatal::Fatal::UnsupportedDtype,
+            &format!(
+                "arange: f32 cannot hold {v} exactly, so values above 2^24 would be rounded; \
+                 declare the result f64: `let x: Tensor<[n], f64> = arange(..)`"
+            ),
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_tensor_arange(start: f64, stop: f64, step: f64) -> i64 {
+    let len = arange_len(start, stop, step);
+    check_arange_exact(start, step, len);
 
     // Create 1D tensor
     let ndim: i64 = 1;
@@ -403,13 +429,11 @@ pub extern "C" fn nsl_tensor_arange_dtype(start: f64, stop: f64, step: f64, dtyp
     if !creation_dtype(dtype, "nsl_tensor_arange_dtype") {
         return nsl_tensor_arange(start, stop, step);
     }
-    // f64: convert the f32 arange's 1-D layout, but compute every element in f64.
-    let f32_ptr = nsl_tensor_arange(start, stop, step);
-    let len = NslTensor::from_ptr_ref(f32_ptr).len as usize;
-    let out = crate::tensor::precision_cast::convert_untaped(f32_ptr, 0);
-    crate::tensor::nsl_tensor_free(f32_ptr);
+    let len = arange_len(start, stop, step);
+    let out = crate::cpu::create_tensor_with_shape_rs_dtype(&[len], 0);
     let t = NslTensor::from_ptr(out);
-    for i in 0..len {
+    for i in 0..len as usize {
+        // SAFETY: the new tensor's `len` elements.
         unsafe { *t.data_f64().add(i) = start + (i as f64) * step };
     }
     constant(out)
