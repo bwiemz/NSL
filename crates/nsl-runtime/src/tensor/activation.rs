@@ -150,7 +150,8 @@ macro_rules! unary_op {
             if NslTensor::from_ptr_ref(a).device > 0 {
                 #[cfg(feature = "cuda")]
                 {
-                    let out = crate::cuda::gpu_elementwise_unary(a, crate::cuda::kernels::$ptx(), $kernel);
+                    let kernel = crate::cuda::kernels::$ptx();
+                    let out = crate::cuda::gpu_elementwise_unary(a, kernel, $kernel, $name);
                     record_unary(a, out, $tape);
                     return out;
                 }
