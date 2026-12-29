@@ -110,10 +110,26 @@ pub struct FunctionOwnershipInfo {
     pub shared_params: Vec<Symbol>,
 }
 
+/// A call that hands a model to a function of the program. Where that function
+/// uses the parameter as a model without declaring its type, `nsl-cli` gives it
+/// a copy for that model class (its `specialize` module).
+#[derive(Debug, Clone)]
+pub struct ModelArgCall {
+    /// The expression that names the function: `f`, or `alias.f`.
+    pub callee: nsl_ast::NodeId,
+    pub function: nsl_ast::Symbol,
+    /// The module alias of `alias.f`.
+    pub module: Option<nsl_ast::Symbol>,
+    /// The position and type of each model argument.
+    pub args: Vec<(usize, Type)>,
+}
+
 /// Result of semantic analysis.
 pub struct AnalysisResult {
     pub diagnostics: Vec<Diagnostic>,
     pub type_map: TypeMap,
+    /// The calls that pass a model to a function, for specialization.
+    pub model_calls: Vec<ModelArgCall>,
     pub scopes: ScopeMap,
     /// M38a: Per-function ownership metadata (function name → info).
     /// Only populated when linear_types analysis is enabled.
@@ -212,6 +228,7 @@ pub fn analyze_with_import_context(
     // Extract results from type checker, releasing its borrows on interner/scopes
     let mut diagnostics = checker.diagnostics;
     let type_map = checker.type_map;
+    let model_calls = checker.model_calls;
     let wrga_configs = checker.wrga_configs;
     let freeze_configs = checker.freeze_configs;
     let adapter_configs = checker.adapter_configs;
@@ -304,6 +321,7 @@ pub fn analyze_with_import_context(
     AnalysisResult {
         diagnostics,
         type_map,
+        model_calls,
         scopes,
         ownership_info,
         wrga_configs,

@@ -105,6 +105,7 @@ pub fn run_pre_pass_only(
         let synth_analysis = nsl_semantic::AnalysisResult {
             diagnostics: Vec::new(),
             type_map: type_map.clone(),
+            model_calls: Vec::new(),
             scopes: nsl_semantic::scope::ScopeMap::new(),
             ownership_info: std::collections::HashMap::new(),
             wrga_configs: Vec::new(),

@@ -180,6 +180,7 @@ fn build_table() -> HashMap<&'static str, FfiOwnershipKind> {
     m.insert("nsl_tensor_elementwise_number", OwnedNewResult);
     m.insert("nsl_tensor_rounding", OwnedNewResult);
     m.insert("nsl_tensor_extreme", OwnedNewResult);
+    m.insert("nsl_tensor_reduce_dims", OwnedNewResult);
     m.insert("nsl_tensor_arg_extreme", OwnedNewResult);
     m.insert("nsl_tensor_from_values", OwnedNewResult);
     m.insert("nsl_tensor_from_list", OwnedNewResult);

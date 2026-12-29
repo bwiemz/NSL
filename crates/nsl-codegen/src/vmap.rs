@@ -184,9 +184,11 @@ pub fn classify_matmul_rewrite(
 // ---------------------------------------------------------------------------
 
 use nsl_ast::decl::FnDef;
-use nsl_ast::expr::{Expr, ExprKind, SubscriptKind};
+use nsl_ast::expr::{Arg, Expr, ExprKind, SubscriptKind};
+use nsl_ast::operator::UnaryOp;
 use nsl_ast::pattern::PatternKind;
 use nsl_ast::stmt::{Block, Stmt, StmtKind};
+use nsl_ast::visitor::{walk_expr, Visitor};
 use nsl_ast::{NodeId, Span};
 use nsl_lexer::Interner;
 
@@ -211,6 +213,11 @@ pub struct VmapTransformer<'a> {
     /// Accumulated matmul rewrites (NodeId of Call expr → target callee name).
     /// Stored here because we cannot intern new symbols with `&Interner`.
     matmul_rewrites: Vec<(NodeId, String)>,
+    /// Calls whose list or tuple of dims was moved to the batched tensor's
+    /// axes.
+    shifted: HashSet<NodeId>,
+    /// Whether an expression is a list or a tuple, where types are known.
+    pub listed: Option<&'a dyn Fn(&Expr) -> bool>,
 }
 
 impl<'a> VmapTransformer<'a> {
@@ -220,6 +227,8 @@ impl<'a> VmapTransformer<'a> {
             config,
             tracker: BatchTracker::new(),
             matmul_rewrites: Vec::new(),
+            shifted: HashSet::new(),
+            listed: None,
         }
     }
 
@@ -242,6 +251,7 @@ impl<'a> VmapTransformer<'a> {
         // Step 2: Clone and transform the body
         let mut batched_body = fn_def.body.clone();
         self.transform_block(&mut batched_body)?;
+        self.refuse_unshifted_dims(&batched_body)?;
 
         // Step 3: Build batched function name (as String — interning happens
         // later in the compiler when registering the function, since we only
@@ -521,6 +531,25 @@ impl<'a> VmapTransformer<'a> {
                     || arg.name.is_none(); // positional second arg is dim
 
                 if is_dim_arg {
+                    // `sum(x, (0, 1), ..)` names several of the example's dims.
+                    // Dims that are not written out cannot be moved, and are
+                    // refused below.
+                    if let ExprKind::TupleLiteral(dims) | ExprKind::ListLiteral(dims) =
+                        &mut arg.value.kind
+                    {
+                        if dims.iter().all(is_written_dim) {
+                            for dim in dims {
+                                if let ExprKind::IntLiteral(d) = &dim.kind
+                                    && *d >= 0
+                                {
+                                    let shifted = shift_dim(*d, self.config.batch_dim, 2);
+                                    dim.kind = ExprKind::IntLiteral(shifted);
+                                }
+                            }
+                            self.shifted.insert(expr.id);
+                        }
+                        break;
+                    }
                     if let ExprKind::IntLiteral(d) = &arg.value.kind {
                         // For negative dims, we need the original tensor rank to
                         // convert correctly. Since type info is not available at
@@ -538,6 +567,46 @@ impl<'a> VmapTransformer<'a> {
             }
         }
         Ok(())
+    }
+
+    /// A reduction over several dims that were not moved to the batched
+    /// tensor's axes would reduce the batch with them: a method, dims held in
+    /// a variable, or an argument not known to be mapped.
+    fn refuse_unshifted_dims(&self, body: &Block) -> Result<(), VmapError> {
+        let mut search = UnshiftedDims { transformer: self, found: None };
+        search.visit_block(body);
+        match search.found {
+            None => Ok(()),
+            Some(span) => Err(VmapError::UnsupportedOp {
+                op: "a reduction over several dims (only the form `sum(x, (0, 1))` is batched, \
+                     with `x` mapped and the dims written as numbers)"
+                    .into(),
+                span,
+            }),
+        }
+    }
+
+    /// Whether `call`, with these parts, is such a reduction.
+    fn reduces_listed_dims(&self, callee: &Expr, args: &[Arg]) -> bool {
+        let (name, method) = match &callee.kind {
+            ExprKind::Ident(name) => (name, false),
+            ExprKind::MemberAccess { member, .. } => (member, true),
+            _ => return false,
+        };
+        let name = self.interner.resolve(name.0).unwrap_or("");
+        if !matches!(name, "sum" | "mean" | "max" | "min" | "reduce_max") {
+            return false;
+        }
+        // The dim is the first argument of a method and the second of a call.
+        let first = usize::from(!method);
+        let dim = args
+            .iter()
+            .find(|a| a.name.is_some_and(|n| self.interner.resolve(n.0) == Some("dim")))
+            .or_else(|| args.get(first).filter(|a| a.name.is_none()));
+        dim.is_some_and(|a| {
+            matches!(a.value.kind, ExprKind::TupleLiteral(_) | ExprKind::ListLiteral(_))
+                || self.listed.is_some_and(|listed| listed(&a.value))
+        })
     }
 
     /// Rewrite a transpose call by shifting both dim arguments.
@@ -562,6 +631,34 @@ impl<'a> VmapTransformer<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// `0` or `-1`, as written.
+fn is_written_dim(dim: &Expr) -> bool {
+    match &dim.kind {
+        ExprKind::IntLiteral(_) => true,
+        ExprKind::UnaryOp { op: UnaryOp::Neg, operand } => {
+            matches!(operand.kind, ExprKind::IntLiteral(_))
+        }
+        _ => false,
+    }
+}
+
+struct UnshiftedDims<'t, 'a> {
+    transformer: &'t VmapTransformer<'a>,
+    found: Option<Span>,
+}
+
+impl Visitor for UnshiftedDims<'_, '_> {
+    fn visit_expr(&mut self, expr: &Expr) {
+        if let ExprKind::Call { callee, args } = &expr.kind
+            && !self.transformer.shifted.contains(&expr.id)
+            && self.transformer.reduces_listed_dims(callee, args)
+        {
+            self.found.get_or_insert(expr.span);
+        }
+        walk_expr(self, expr);
     }
 }
 

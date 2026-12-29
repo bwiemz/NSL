@@ -209,6 +209,8 @@ macro_rules! for_each_runtime_fn {
             [collections] nsl_str_lower(i64) -> i64 = string::nsl_str_lower;
             [collections] nsl_str_strip(i64) -> i64 = string::nsl_str_strip;
             [collections] nsl_str_split(i64, i64) -> i64 = string::nsl_str_split;
+            [collections] nsl_str_split_max(i64, i64, i64) -> i64 = string::nsl_str_split_max;
+            [collections] nsl_str_strip_chars(i64, i64) -> i64 = string::nsl_str_strip_chars;
             [collections] nsl_str_join(i64, i64) -> i64 = string::nsl_str_join;
             [collections] nsl_str_replace(i64, i64, i64) -> i64 = string::nsl_str_replace;
             [collections] nsl_str_find(i64, i64) -> i64 = string::nsl_str_find;
@@ -222,6 +224,7 @@ macro_rules! for_each_runtime_fn {
             [collections] nsl_enumerate(i64) -> i64 = hof::nsl_enumerate;
             [collections] nsl_zip(i64, i64) -> i64 = hof::nsl_zip;
             [collections] nsl_sorted(i64, i64) -> i64 = value::nsl_sorted;
+            [collections] nsl_sorted_by(i64, i64, i64, i64) -> i64 = value::nsl_sorted_by;
             [collections] nsl_value_to_str(i64, i64) -> i64 = value::nsl_value_to_str;
             // Subscripts and loops over a value of unknown type
             [collections] nsl_value_get(i64, i64) -> i64 = value::nsl_value_get;
@@ -384,6 +387,7 @@ macro_rules! for_each_runtime_fn {
             [tensor] nsl_tensor_elementwise_number(i64, f64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_elementwise_number;
             [tensor] nsl_tensor_rounding(i64, i64) -> i64 = tensor::array_ops::nsl_tensor_rounding;
             [tensor] nsl_tensor_resolve_dim(i64, i64) -> i64 = tensor::array_ops::nsl_tensor_resolve_dim;
+            [tensor] nsl_tensor_reduce_dims(i64, i64, i64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_reduce_dims;
             [tensor] nsl_tensor_matrix_t(i64) -> i64 = tensor::array_ops::nsl_tensor_matrix_t;
             [tensor] nsl_tensor_extreme(i64, i64, i64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_extreme;
             [tensor] nsl_tensor_arg_extreme(i64, i64, i64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_arg_extreme;
@@ -1461,9 +1465,12 @@ mod tests {
         // 660: the train step's idle-tape check.
         // 662: the two rows that own a value of unknown type.
         // 663: the row that keeps a field tensor lent without a reference.
-        // 669: packed QuantizedTensor GPU/memory/AWQ/MSE + quantized safetensors I/O rows.
-        // 671: QAT STE fake_quant forward & backward rows.
-        // 675: storage-generic dropout_{key,bwd,apply}_dt + fused multi-tensor Lion step.
-        assert_eq!(RUNTIME_ABI.len(), 675);
+        // Both lines of work add rows:
+        // 667: the reduction over several dims, `split` with a limit, `strip`
+        // of given characters and `sorted` by key.
+        // 671: packed QuantizedTensor GPU/memory/AWQ/MSE + quantized safetensors I/O rows.
+        // 675: QAT STE fake_quant forward & backward rows.
+        // 679: storage-generic dropout_{key,bwd,apply}_dt + fused multi-tensor Lion step.
+        assert_eq!(RUNTIME_ABI.len(), 679);
     }
 }

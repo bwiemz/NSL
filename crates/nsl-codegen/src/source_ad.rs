@@ -1585,7 +1585,7 @@ impl AdjointGenerator {
 
             // --- Conv/Pool backward ---
             // Conv2d gradients delegate to the runtime `nsl_conv2d_*_backward`
-            // FFIs, which wrap the same verified nested-loop `conv2d_backward`
+            // FFIs, which wrap the same `conv2d_backward` kernels
             // the tape path uses — so source-AD conv gradients are byte-identical
             // to the tape gradients. `kind` selects input/weight/bias; inputs are
             // [grad_output, input, weight]. (This replaced an earlier
@@ -6066,11 +6066,7 @@ impl<'a> WengertExtractor<'a> {
                 // Extract arguments
                 let mut input_vars = Vec::new();
                 for arg in args {
-                    if let Some(var) = self.extract_expr(&arg.value) {
-                        input_vars.push(var);
-                    } else {
-                        return None;
-                    }
+                    input_vars.push(self.extract_expr(&arg.value)?);
                 }
 
                 // A function the module this call is written in declares is
@@ -7934,11 +7930,8 @@ impl<'a> WengertExtractor<'a> {
                 continue;
             }
             if arg_idx < call_args.len() {
-                if let Some(var) = self.extract_expr(&call_args[arg_idx].value) {
-                    result.push((param.name, param_name, var));
-                } else {
-                    return None;
-                }
+                let var = self.extract_expr(&call_args[arg_idx].value)?;
+                result.push((param.name, param_name, var));
                 arg_idx += 1;
             }
         }
@@ -9058,7 +9051,7 @@ mod tests {
     /// op (reifying `grad` to the conv output shape) feeding a
     /// `PrimalOp::Conv2dBackward` op carrying the same kind/stride/padding —
     /// which in turn calls the runtime `nsl_conv2d_{input,weight,bias}_backward`
-    /// FFI wrapping the verified `conv2d_backward` shared with the tape path.
+    /// FFI, which wraps the `conv2d_backward` shared with the tape path.
     /// (Previously both arms refused loudly because the old transpose+matmul
     /// lowering was wrong for 4D convolution.)
     #[test]

@@ -202,6 +202,66 @@ fn reductions_take_dim_and_keepdim() {
     );
 }
 
+/// `topk` ranks NaN above every number, as PyTorch does, and takes equal
+/// values (both zeros are one) from the lowest index. `max` passes a NaN on,
+/// and so does `reduce_max(x, dim)`; the `argmax`es and `reduce_max` with a
+/// `keepdim` pass it over. All but `topk` did the same before its kernels
+/// were rewritten.
+#[test]
+fn nans_ties_and_signed_zeros() {
+    let setup = "let x = tensor([1.0, 0.0, 2.0, 4.0]) / tensor([1.0, 0.0, 1.0, 1.0])\n\
+                 let z = tensor([0.0, 0.0, 0.0]) / tensor([-1.0, 1.0, -1.0])\n\
+                 let a = topk(x, 2, 0)\n\
+                 let b = topk(tensor([2.0, 5.0, 3.0, 5.0, 5.0]), 3, -1)\n\
+                 let c = topk(z, 3, 0)";
+    prints(
+        &["run"],
+        setup,
+        &[
+            ("print(a[\"values\"])", "tensor([NaN, 4.0])"),
+            ("print(a[\"indices\"])", "tensor([1.0, 3.0])"),
+            ("print(b[\"indices\"])", "tensor([1.0, 3.0, 4.0])"),
+            ("print(c[\"values\"])", "tensor([-0.0, 0.0, -0.0])"),
+            ("print(c[\"indices\"])", "tensor([0.0, 1.0, 2.0])"),
+            ("print(x.max(), x.min())", "NaN NaN"),
+            ("print(x.argmax(), x.argmin())", "3.0 0.0"),
+            ("print(argmax(x))", "tensor([3.0])"),
+            ("print(reduce_max(x, 0))", "NaN"),
+            ("print(reduce_max(x, 0, false))", "4.0"),
+            ("print(z.max(), z.min(), z.argmax())", "-0.0 -0.0 0.0"),
+            ("print(z.cumsum(0))", "tensor([0.0, 0.0, 0.0])"),
+        ],
+    );
+}
+
+/// Lanes along the last axis are summed several at a time, and a running sum
+/// walks the tensor in memory order along either axis.
+#[test]
+fn sums_over_the_last_axis_and_running_sums() {
+    prints(
+        &["run"],
+        "let m = arange(0.0, 72.0).reshape([8, 9])",
+        &[
+            (
+                "print(m.sum(1))",
+                "tensor([36.0, 117.0, 198.0, 279.0, 360.0, 441.0, 522.0, 603.0])",
+            ),
+            (
+                "print(m.mean(-1))",
+                "tensor([4.0, 13.0, 22.0, 31.0, 40.0, 49.0, 58.0, 67.0])",
+            ),
+            (
+                "print(m.cumsum(0).max(0))",
+                "tensor([252.0, 260.0, 268.0, 276.0, 284.0, 292.0, 300.0, 308.0, 316.0])",
+            ),
+            (
+                "print(m.cumsum(-1).max(1))",
+                "tensor([36.0, 117.0, 198.0, 279.0, 360.0, 441.0, 522.0, 603.0])",
+            ),
+        ],
+    );
+}
+
 #[test]
 fn tensors_are_built_from_numbers_lists_and_templates() {
     prints(

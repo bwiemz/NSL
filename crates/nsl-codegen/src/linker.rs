@@ -25,7 +25,7 @@ fn wants_cuda_runtime() -> bool {
 /// A symbol that exists ONLY in cuda-featured runtime archives. Used to
 /// verify a candidate archive actually matches this binary's features —
 /// the fingerprint scan can transiently fail mid-rebuild (concurrent
-/// workspace builds rewrite .fingerprint entries), and the mtime-newest
+/// workspace builds rewrite fingerprint files), and the mtime-newest
 /// fallback then happily links a CPU-only runtime into a CUDA program,
 /// which surfaces later as a runtime "CUDA support not compiled" abort in
 /// the trained program rather than a link-time error.
@@ -113,10 +113,10 @@ fn runtime_dep_filenames(target_os: &str, target_env: &str, hash: &str) -> Vec<S
     }
 }
 
-fn runtime_candidate_paths(deps_dir: &Path, hash: &str) -> Vec<PathBuf> {
+fn runtime_candidate_paths(out_dir: &Path, hash: &str) -> Vec<PathBuf> {
     runtime_dep_filenames(current_target_os(), current_target_env(), hash)
         .into_iter()
-        .map(|name| deps_dir.join(name))
+        .map(|name| out_dir.join(name))
         .collect()
 }
 
@@ -165,25 +165,20 @@ fn fingerprint_matches_current_rustflags(path: &Path) -> Option<bool> {
 
 fn find_feature_matched_runtime_lib(compile_time_path: &Path) -> Option<PathBuf> {
     let profile_dir = compile_time_path.parent()?;
-    let fingerprints_dir = profile_dir.join(".fingerprint");
-    let deps_dir = profile_dir.join("deps");
-    if !fingerprints_dir.is_dir() || !deps_dir.is_dir() {
-        return None;
-    }
+    // Cargo keeps each build unit of a package in its own directory,
+    // `<profile>/build/<package>/<hash>/`, with the unit's fingerprint in
+    // `fingerprint/` and its outputs in `out/`.
+    let units_dir = profile_dir.join("build").join("nsl-runtime");
 
     let wants_cuda = wants_cuda_runtime();
     let mut exact_matches = Vec::new();
     let mut fallback_matches = Vec::new();
 
-    let entries = fs::read_dir(&fingerprints_dir).ok()?;
+    let entries = fs::read_dir(&units_dir).ok()?;
     for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let file_name = file_name.to_string_lossy();
-        let Some(hash) = file_name.strip_prefix("nsl-runtime-") else {
-            continue;
-        };
-
-        let fingerprint_path = entry.path().join("lib-nsl_runtime.json");
+        let hash = entry.file_name();
+        let hash = hash.to_string_lossy();
+        let fingerprint_path = entry.path().join("fingerprint").join("lib-nsl_runtime.json");
         let Some(has_cuda) = fingerprint_has_cuda(&fingerprint_path) else {
             continue;
         };
@@ -193,7 +188,7 @@ fn find_feature_matched_runtime_lib(compile_time_path: &Path) -> Option<PathBuf>
         let rustflags_match =
             fingerprint_matches_current_rustflags(&fingerprint_path).unwrap_or(false);
 
-        for candidate in runtime_candidate_paths(&deps_dir, hash) {
+        for candidate in runtime_candidate_paths(&entry.path().join("out"), &hash) {
             if candidate.exists() {
                 let entry = (runtime_candidate_mtime(&candidate), candidate);
                 if rustflags_match {
@@ -1065,18 +1060,21 @@ mod tests {
         }
     }
 
-    fn deps_runtime_name(hash: &str) -> String {
+    fn unit_runtime_name(hash: &str) -> String {
         runtime_dep_filenames(current_target_os(), current_target_env(), hash)
             .into_iter()
             .next()
             .unwrap()
     }
 
+    fn unit_dir(profile_dir: &Path, hash: &str, part: &str) -> PathBuf {
+        let dir = profile_dir.join("build").join("nsl-runtime").join(hash).join(part);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     fn write_fingerprint(profile_dir: &Path, hash: &str, features: &str, rustflags: &str) {
-        let fingerprint_dir = profile_dir
-            .join(".fingerprint")
-            .join(format!("nsl-runtime-{hash}"));
-        fs::create_dir_all(&fingerprint_dir).unwrap();
+        let fingerprint_dir = unit_dir(profile_dir, hash, "fingerprint");
         let escaped_features = features.replace('"', "\\\"");
         let rustflags_json = if rustflags.is_empty() {
             "[]".to_string()
@@ -1096,10 +1094,9 @@ mod tests {
     }
 
     #[test]
-    fn selects_feature_matched_runtime_from_deps() {
+    fn selects_feature_matched_runtime_from_build_units() {
         let temp_dir = tempdir().unwrap();
         let profile_dir = temp_dir.path();
-        fs::create_dir_all(profile_dir.join("deps")).unwrap();
 
         let cpu_hash = "cpu123";
         let cuda_hash = "cuda123";
@@ -1111,8 +1108,8 @@ mod tests {
             RUNTIME_RUSTFLAGS,
         );
 
-        let cpu_lib = profile_dir.join("deps").join(deps_runtime_name(cpu_hash));
-        let cuda_lib = profile_dir.join("deps").join(deps_runtime_name(cuda_hash));
+        let cpu_lib = unit_dir(profile_dir, cpu_hash, "out").join(unit_runtime_name(cpu_hash));
+        let cuda_lib = unit_dir(profile_dir, cuda_hash, "out").join(unit_runtime_name(cuda_hash));
         fs::write(&cpu_lib, b"cpu").unwrap();
         // The archive-content probe requires the marker symbol in a
         // cuda-featured archive — fake it in the fixture body.
@@ -1138,7 +1135,6 @@ mod tests {
     fn returns_none_when_no_feature_match_exists() {
         let temp_dir = tempdir().unwrap();
         let profile_dir = temp_dir.path();
-        fs::create_dir_all(profile_dir.join("deps")).unwrap();
 
         let mismatched_hash = "mismatch123";
         let mismatched_features = if cfg!(feature = "cuda") {
@@ -1154,9 +1150,8 @@ mod tests {
             RUNTIME_RUSTFLAGS,
         );
         fs::write(
-            profile_dir
-                .join("deps")
-                .join(deps_runtime_name(mismatched_hash)),
+            unit_dir(profile_dir, mismatched_hash, "out")
+                .join(unit_runtime_name(mismatched_hash)),
             b"mismatch",
         )
         .unwrap();
@@ -1213,7 +1208,6 @@ mod tests {
     fn prefers_exact_rustflags_match_over_newer_fallback() {
         let temp_dir = tempdir().unwrap();
         let profile_dir = temp_dir.path();
-        fs::create_dir_all(profile_dir.join("deps")).unwrap();
 
         let exact_hash = "exact123";
         let fallback_hash = "fallback123";
@@ -1226,10 +1220,10 @@ mod tests {
         write_fingerprint(profile_dir, fallback_hash, features, "-Ctarget-cpu=native");
         write_fingerprint(profile_dir, exact_hash, features, RUNTIME_RUSTFLAGS);
 
-        let fallback_lib = profile_dir
-            .join("deps")
-            .join(deps_runtime_name(fallback_hash));
-        let exact_lib = profile_dir.join("deps").join(deps_runtime_name(exact_hash));
+        let fallback_lib = unit_dir(profile_dir, fallback_hash, "out")
+            .join(unit_runtime_name(fallback_hash));
+        let exact_lib =
+            unit_dir(profile_dir, exact_hash, "out").join(unit_runtime_name(exact_hash));
         // Under cfg(cuda) the content probe must accept both fixtures so the
         // rustflags preference (not the probe) decides.
         fs::write(

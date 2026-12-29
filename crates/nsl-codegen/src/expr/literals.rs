@@ -214,6 +214,9 @@ impl Compiler<'_> {
         let ty = self.node_type(expr.id);
         let tensor = ty.is_tensor();
         let optional = matches!(ty, Type::Optional(inner) if inner.is_tensor());
+        if self.retain_borrowed_value(builder, expr, val) {
+            return;
+        }
         if !(tensor || optional) || builder.func.dfg.value_type(val) != cl_types::I64 {
             return;
         }
@@ -246,6 +249,9 @@ impl Compiler<'_> {
         val: Value,
     ) {
         use crate::ownership_expr::Ownership;
+        if self.retain_borrowed_value(builder, expr, val) {
+            return;
+        }
         if !self.node_type(expr.id).is_tensor() || builder.func.dfg.value_type(val) != cl_types::I64 {
             return;
         }
@@ -258,6 +264,27 @@ impl Compiler<'_> {
         if matches!(ownership, Ownership::Unknown) {
             self.note_unknown_fallback(state, val);
         }
+    }
+
+    /// A value of unknown type that a lambda or a nested function was lent,
+    /// going where only it can take a reference: take one if it is a tensor.
+    /// Whether it was such a value.
+    fn retain_borrowed_value(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        expr: &Expr,
+        val: Value,
+    ) -> bool {
+        let ty = self.node_type(expr.id);
+        let unknown = ty.is_indeterminate()
+            || matches!(ty, Type::Optional(inner) if inner.is_tensor());
+        let borrowed = unknown
+            && builder.func.dfg.value_type(val) == cl_types::I64
+            && self.stored_refs.borrowed_element(expr.id);
+        if borrowed {
+            let _ = self.compile_call_by_name(builder, "nsl_value_retain", &[val]);
+        }
+        borrowed
     }
 
     /// Give a list that is freed with its tensors its reference to `val`, the
@@ -273,7 +300,10 @@ impl Compiler<'_> {
         val: Value,
     ) -> Result<(), CodegenError> {
         use crate::ownership_expr::Ownership;
-        if !self.node_type(expr.id).is_tensor() || builder.func.dfg.value_type(val) != cl_types::I64 {
+        if self.retain_borrowed_value(builder, expr, val)
+            || !self.node_type(expr.id).is_tensor()
+            || builder.func.dfg.value_type(val) != cl_types::I64
+        {
             return Ok(());
         }
         if self.is_new_tensor(expr)

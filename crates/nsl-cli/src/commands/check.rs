@@ -71,9 +71,9 @@ pub(crate) fn run_check(file: &PathBuf, dump_tokens: bool, dump_ast: bool, dump_
     }
 
     // Semantic analysis (with ownership checking when --linear-types is active)
-    let analysis = nsl_semantic::analyze_with_imports(
-        &parse_result.module, &mut interner, &std::collections::HashMap::new(), linear_types,
-    );
+    // The clone takes the copies of functions that are passed a model.
+    let mut module = parse_result.module.clone();
+    let analysis = crate::specialize::analyze_module(&mut module, &mut interner, linear_types);
 
     for diag in &analysis.diagnostics {
         source_map.emit_diagnostic(diag);

@@ -43,7 +43,7 @@ fn map_new<const N: usize>(
     f32_op: impl Fn([f32; N]) -> f32 + Sync + Copy,
     f64_op: impl Fn([f64; N]) -> f64 + Sync + Copy,
 ) -> i64 {
-    let rows = operands.map(|p| nsl_tensor_contiguous(p));
+    let rows = operands.map(nsl_tensor_contiguous);
     let like = NslTensor::from_ptr_ref(rows[N - 1]);
     let len = like.len as usize;
     let data = if like.dtype == super::DTYPE_F32 {

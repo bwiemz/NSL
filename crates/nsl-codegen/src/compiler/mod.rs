@@ -172,6 +172,8 @@ pub struct FunctionRegistry {
     pub pending_lambdas: Vec<PendingLambda>,
     /// The static function value of each named function used as one.
     pub function_values: HashMap<FuncId, DataId>,
+    /// The mask of each function declared inside another, by its code.
+    pub nested_masks: HashMap<FuncId, u16>,
     /// Functions whose every `return` is a lambda literal, so that the caller
     /// holds the only reference to what it gets.
     pub new_closure_fns: HashSet<String>,
@@ -194,6 +196,7 @@ impl FunctionRegistry {
             runtime_fns: HashMap::new(),
             pending_lambdas: Vec::new(),
             function_values: HashMap::new(),
+            nested_masks: HashMap::new(),
             new_closure_fns: HashSet::new(),
             nested_fns: HashSet::new(),
             indirect_callees: HashSet::new(),

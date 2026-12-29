@@ -2092,10 +2092,9 @@ fn norm_backward_groups(
         };
         let (sfx, fixed) = if let Some(s) = name.strip_prefix("rmsnorm_dx_backward_add:") {
             (s, 4)
-        } else if let Some(s) = name.strip_prefix("rmsnorm_dx_backward:") {
-            (s, 3)
         } else {
-            return None;
+            let s = name.strip_prefix("rmsnorm_dx_backward:")?;
+            (s, 3)
         };
         let var = sfx == "var";
         if op.inputs.len() != fixed + usize::from(var) {
@@ -3194,7 +3193,7 @@ fn lower_single_op(
             padding,
         } => {
             // inputs = [grad_output, input, weight]. Delegate to the runtime FFI
-            // returning the selected gradient (wraps the verified conv2d_backward).
+            // returning the selected gradient (wraps the tape's conv2d_backward).
             let fname = match kind {
                 ConvGradKind::Input => "nsl_conv2d_input_backward",
                 ConvGradKind::Weight => "nsl_conv2d_weight_backward",

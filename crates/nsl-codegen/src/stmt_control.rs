@@ -793,7 +793,8 @@ impl Compiler<'_> {
             PatternKind::Ident(sym) => *sym,
             _ => {
                 return Err(CodegenError::new(
-                    "only ident patterns supported in DataLoader for-loops",
+                    "a data loader's loop binds one name: write `for batch in loader:` and take \
+                     it apart inside, with `let (x, y) = batch`",
                 ))
             }
         };

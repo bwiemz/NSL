@@ -52,6 +52,7 @@ fn _generate_ng(forward_fn: (Tensor) -> Tensor, prompt: Tensor, max_tokens: int,
     for i in range(max_tokens):
         let logits = forward_fn(tokens)
         let next_logit = logits.select(-2, -1)
+        # One sampled id per sequence, without the sequence axis.
         let next_token = sample_top_k(next_logit, top_k, temperature)
         tokens = _append_token_ng(tokens, next_token)
     return tokens

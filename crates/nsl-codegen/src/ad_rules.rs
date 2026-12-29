@@ -227,7 +227,7 @@ pub enum AdjointExpr {
     // Convolution/pooling backward
     /// Conv2d gradient: `(kind, grad_output, input, weight, stride, padding)`.
     /// Lowers to `PrimalOp::Conv2dBackward`, delegating to the runtime FFI that
-    /// wraps the verified nested-loop `conv2d_backward` (shared with tape AD).
+    /// wraps the `conv2d_backward` shared with tape AD.
     Conv2dBackward(ConvGradKind, VarId, VarId, VarId, usize, usize),
     /// MaxPool backward: grad * (input == max_value). args: (grad, argmax_indices)
     MaxPoolBackward(VarId, VarId),
