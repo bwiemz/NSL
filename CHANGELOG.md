@@ -2271,12 +2271,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
-<!-- Function values and the tensors they keep (2026-12-28). -->
-- **A function called through a value no longer hands back freed tensors.**
-  - `let f = |x: Tensor| [x]` followed by `f(t * 1.0)` returned a list holding a tensor the call had already freed: the program stopped with `invalid tensor handle`, or read whatever had taken its place. The same went for a lambda that built a dict or a struct or returned something it had captured (including a closure made for one call, or rebound afterwards), a function declared inside another function, a named function passed around as a value, a function value called in a model's field initializer, and `map` with a function that keeps its argument.
-  - Each function value now records which parameters its result holds, and a call through it takes a reference under the rule a direct call follows: for a temporary, and for a named value only where the result may outlast the name. A loop that calls through a value keeps no more memory than one that calls directly.
-  - A call of a struct's function field (`h.step(x)`) is no longer analysed as a call of a model method that happens to have the same name.
-  - `x.to(f64) |> f` through a function value no longer leaks the converted tensor on every call.
 <!-- CPU maxpool2d and conv2d operand checks (2026-12-28). -->
 - **Fixed: wrong results from CPU `maxpool2d`.**
   - A window of only `-inf` gave its gradient to the first element of the whole tensor. It now gives it to the window's own first element, as PyTorch does.
@@ -2342,6 +2336,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   `return` expression: binding the result to a name, or any statement after the
   call, made the build panic with `block is not filled`. A launch also no longer
   leaks the list and tensors it builds for the softmax normalisers.
+
+<!-- Function values and the tensors they keep (2026-12-28). -->
+- **A function called through a value no longer hands back freed tensors.**
+  - `let f = |x: Tensor| [x]` followed by `f(t * 1.0)` returned a list holding a tensor the call had already freed: the program stopped with `invalid tensor handle`, or read whatever had taken its place. The same went for a lambda that built a dict or a struct or returned something it had captured (including a closure made for one call, or rebound afterwards), a function declared inside another function, a named function passed around as a value, a function value called in a model's field initializer, and `map` with a function that keeps its argument.
+  - Each function value now records which parameters its result holds, and a call through it takes a reference under the rule a direct call follows: for a temporary, and for a named value only where the result may outlast the name. A loop that calls through a value keeps no more memory than one that calls directly.
+  - A call of a struct's function field (`h.step(x)`) is no longer analysed as a call of a model method that happens to have the same name.
+  - `x.to(f64) |> f` through a function value no longer leaks the converted tensor on every call.
 
 <!-- Loop names over lists, and bindings on paths not taken (2026-12-28). -->
 - **A `for` loop's name no longer reads a freed tensor after the loop.** With `for b in [a * 2.0, a]:` followed by `a = ...`, reading `b` read freed memory (a wrong value, or `invalid tensor handle`); so did a list bound to a name, a zipped, enumerated or chained one, and one a function built around `a`. Where the loop's name is read after the loop, or the body may keep it without a reference of its own, and what the list holds may be released from then on, the list now takes its own reference. Assigning or returning a tensor takes one, and a function proven to keep nothing of its argument needs none. That reference is never given back, so such a list keeps those tensors each time it is made.
