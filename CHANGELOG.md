@@ -2271,26 +2271,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
-<!-- Escape analysis walks every part of a body (2026-12-28). -->
-- **A tensor is no longer freed while the function it was passed to still holds it.** Some parts of a function body were not examined when deciding whether it keeps an argument, so passing it a new tensor, as in `f(kept, mk(1.0))`, freed that tensor at the end of the statement and a later read found freed memory.
-  - The parts were a call inside a comprehension condition, inside the index of an assignment target or inside a computed callee (`g(x)(y)`), a parameter assigned another parameter, a closure that names the argument in a comprehension condition or an index, and a value that reaches a store through more than nine reassignments.
-
 <!-- List elements are released when replaced or freed with their list (2026-12-28). -->
 - **A list releases a tensor when its slot is written over, and when the list is freed.** A list never gave up an element, so a key-value cache kept in a list leaked every entry it replaced.
   - A 4-layer GPT generating 1,024 tokens with a KV cache peaked at 2090 MB and now peaks at 16 MB, with the same output.
   - A cache grown through a tuple-returning function for 600 steps went from 277 MB to 13 MB, a list element replaced and read back from 231 MB to 13 MB, lists made in a loop from 231 MB to 13 MB, and a list field replaced by its method from 140 MB to 13 MB.
   - This covers `xs.append(v)`, `xs[i] = v`, `xs[i] op= v`, list literals and comprehensions, when `v` is a new tensor or a name that alone holds it. A name taken out of a returned tuple counts when every `return` of the callee puts a new tensor of its own at that position.
-  - Whatever may keep an element gets it for good, as before: a second name that is stored or returned, iteration, or a function that keeps its argument.
-  - The items of a list written as the argument of `stack` or `tensor_cat` no longer count as kept by the function, and a method call is judged by the method of the receiver's model when several models have one of that name, so some temporaries passed as arguments are now freed.
-  - Still kept, as before: a list or tuple inside a list (`cache[i] = [k, v]` still peaks at 278 MB), anything stored inside a `grad`, `train` or `distill` block, and everything under `--source-ad` or `--linear-types`.
-  - Speed and memory: the loops over int lists that were measured, a bubble sort among them, and 1.5 million `sum(ts[i])` calls run as fast as before or faster. A name bound to an element of a list of tensors (`let a = ts[i]`) now takes and releases a reference, about 20 ns a read: a loop that does nothing else with `a` takes 0.7 s for 30 million reads against 0.09 s before, and one that also sums it is about 25% slower. A list or tuple takes the same memory as before.
+  - Whatever may keep an element gets it for good, as before: a second name that is stored or returned, iteration, or a function that keeps its argument or may hand that very tensor back (`p.to(f32)`, `p.T`, `half_to_f32(p)`, `cast_like(p, q)`).
+  - Temporaries are freed where they were before: the stricter check of what a function keeps applies to list elements only.
+  - Still kept, as before:
+    - a list or tuple inside a list (`cache[i] = [k, v]` still peaks at 278 MB);
+    - an element, or a name stored in a slot, that is also used as `k.T` or sliced (`ks[l][0:1, :]`), so a KV cache that multiplies by `k.T` needs `k.transpose(0, 1)` to be released;
+    - a cache whose new entries come back in a tuple from a function that also passes them to a helper or uses them as `k.T` (a 4-layer, 512-step one still peaks at 1033 MB);
+    - anything stored inside a `grad`, `train` or `distill` block, and everything under `--source-ad` or `--linear-types`.
+  - Speed and memory: the loops over int lists that were measured, a bubble sort among them, run as fast as before. An element of a list of tensors read in place (`sum(ts[i])`, `ts[i].sum()`) now holds a reference for the statement: on tiny tensors such a loop is up to 17% slower (1.5 million reads, 0.19 s against 0.16 s). A name bound to an element of a list of tensors (`let a = ts[i]`) now takes and releases a reference, about 20 ns a read: a loop that does nothing else with `a` takes 0.7 s for 30 million reads against 0.09 s before, and one that also sums it is about 25% slower. A list or tuple takes the same memory as before.
 
 <!-- Dict values are released when replaced or freed with their dict (2026-12-28). -->
 - **A dict releases a tensor when its entry is replaced, and when the dict is freed.** A dict never gave up a value, so a loop that updated one leaked a tensor a step.
   - A key-value cache grown with `tensor_cat` for 600 steps peaked at 415 MB and now peaks at 13 MB; one of 1,000 steps went from 384 MB to 13 MB.
   - This covers `d[k] = v`, `d[k] op= v` and dict literals, when `v` is a new tensor (an operation, a slice, a function that returns a new one) or a name that nothing else holds.
   - `d[k]` copies a tensor as before. A value read by name (`d.k`, a `grad` target, a dict with mixed value types) stays alive for good.
-  - Still kept, as before: a value taken from a parameter, field or list, anything stored inside a `grad`, `train` or `distill` block, and everything under `--source-ad` or `--linear-types`.
+  - Still kept, as before: a value taken from a parameter, field or list, a value stored from a name that was first passed to a function of yours, anything stored inside a `grad`, `train` or `distill` block, and everything under `--source-ad` or `--linear-types`.
   - While a `grad` block or train step is open, also in a `@no_grad` function it calls, a release waits until the block ends.
 <!-- Temporaries of model field initializers released (2026-12-29). -->
 - **A model field's initializer no longer leaks the tensors it makes on the way to the value.** `w: Tensor = randn([n, n]) * 0.02` kept the `randn` for the life of the process, so the standard library's layers held about twice the memory of their weights.
