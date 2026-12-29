@@ -289,6 +289,50 @@ fn a_tensor_of_the_wrong_shape_is_refused() {
     );
 }
 
+/// A checkpoint's integer and boolean buffers are no parameters of the model:
+/// they are reported and left alone. They used to fail the build. A parameter
+/// the file stores as int64 is refused, not left at its initializer.
+#[test]
+fn a_file_with_integer_and_bool_buffers_still_binds() {
+    use safetensors::tensor::{Dtype, TensorView};
+    let floats = |values: &[f64]| -> Vec<u8> {
+        values.iter().flat_map(|v| (*v as f32).to_le_bytes()).collect()
+    };
+    let ids: Vec<u8> = [0i64, 1, 2, 3].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mask = [1u8, 0, 1, 1];
+    let v = floats(&V);
+    let dir = tempfile::tempdir().unwrap();
+    let weights = dir.path().join("weights.safetensors");
+    let write = |w: (Dtype, Vec<usize>, &[u8])| {
+        let views = [
+            ("w", TensorView::new(w.0, w.1, w.2).unwrap()),
+            ("position_ids", TensorView::new(Dtype::I64, vec![4], &ids).unwrap()),
+            ("mask", TensorView::new(Dtype::BOOL, vec![4], &mask).unwrap()),
+        ];
+        safetensors::serialize_to_file(views, None, &weights).unwrap();
+    };
+
+    write((Dtype::F32, vec![4, 4], &v));
+    let out = run_in(dir.path(), &toy_program(), Some(&weights), &[]);
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert!(out.status.success(), "{stderr}\n{stdout}");
+    assert_close(&section(&stdout, "Y"), &X_V, "y");
+    assert_close(&section(&stdout, "W"), &V, "w");
+    let note = stderr
+        .lines()
+        .find(|l| l.contains("match no"))
+        .unwrap_or_else(|| panic!("{stderr}"));
+    assert!(note.contains("mask") && note.contains("position_ids"), "{note}");
+
+    let w: Vec<u8> = (0..16i64).flat_map(i64::to_le_bytes).collect();
+    write((Dtype::I64, vec![4, 4], &w));
+    let out = run_in(dir.path(), &toy_program(), Some(&weights), &[]);
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert!(!out.status.success(), "{stderr}\n{stdout}");
+    assert!(stderr.contains("'w' is stored as I64"), "{stderr}");
+    assert!(!stdout.contains("Y_BEGIN"), "{stdout}");
+}
+
 // ── Parameters named by their place in the model ─────────────────────────────
 
 /// Two blocks in an array and a head: x @ blocks[0].w @ blocks[1].w @ head.

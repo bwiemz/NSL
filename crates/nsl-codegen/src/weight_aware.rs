@@ -45,7 +45,10 @@ impl Default for WeightAwareConfig {
 // WeightDType
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Supported weight data types in safetensors files.
+/// The safetensors dtypes the compiler decodes: those of whole-byte elements
+/// with a real value. A file may hold others (and integer or boolean buffers
+/// that are no weights); that is never a reason to refuse the file, which the
+/// program may only be loading with `load_safetensors`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WeightDType {
     F16,
@@ -54,17 +57,52 @@ pub enum WeightDType {
     F64,
     F8E4M3,
     F8E5M2,
+    Bool,
     I8,
+    U8,
+    I16,
+    U16,
     I32,
+    U32,
+    I64,
+    U64,
 }
 
 impl WeightDType {
+    /// `None` for a dtype the compiler does not decode: sub-byte (F4, F6),
+    /// complex, and the other FP8 encodings.
+    pub fn from_safetensors(dtype: safetensors::Dtype) -> Option<Self> {
+        use safetensors::Dtype as ST;
+        Some(match dtype {
+            ST::F16 => WeightDType::F16,
+            ST::BF16 => WeightDType::BF16,
+            ST::F32 => WeightDType::F32,
+            ST::F64 => WeightDType::F64,
+            ST::F8_E4M3 => WeightDType::F8E4M3,
+            ST::F8_E5M2 => WeightDType::F8E5M2,
+            ST::BOOL => WeightDType::Bool,
+            ST::I8 => WeightDType::I8,
+            ST::U8 => WeightDType::U8,
+            ST::I16 => WeightDType::I16,
+            ST::U16 => WeightDType::U16,
+            ST::I32 => WeightDType::I32,
+            ST::U32 => WeightDType::U32,
+            ST::I64 => WeightDType::I64,
+            ST::U64 => WeightDType::U64,
+            _ => return None,
+        })
+    }
+
     pub fn byte_width(&self) -> usize {
         match self {
-            WeightDType::F8E4M3 | WeightDType::F8E5M2 | WeightDType::I8 => 1,
-            WeightDType::F16 | WeightDType::BF16 => 2,
-            WeightDType::F32 | WeightDType::I32 => 4,
-            WeightDType::F64 => 8,
+            WeightDType::F8E4M3
+            | WeightDType::F8E5M2
+            | WeightDType::Bool
+            | WeightDType::I8
+            | WeightDType::U8 => 1,
+            WeightDType::F16 | WeightDType::BF16 | WeightDType::I16 | WeightDType::U16 => 2,
+            WeightDType::F32 | WeightDType::I32 | WeightDType::U32 => 4,
+            WeightDType::F64 | WeightDType::I64 | WeightDType::U64 => 8,
         }
     }
 
@@ -76,7 +114,14 @@ impl WeightDType {
             WeightDType::BF16 => half::bf16::from_le_bytes(bytes[..2].try_into().unwrap()).to_f64(),
             WeightDType::F64 => f64::from_le_bytes(bytes[..8].try_into().unwrap()),
             WeightDType::I8 => bytes[0] as i8 as f64,
+            WeightDType::Bool | WeightDType::U8 => f64::from(bytes[0]),
+            WeightDType::I16 => i16::from_le_bytes(bytes[..2].try_into().unwrap()) as f64,
+            WeightDType::U16 => u16::from_le_bytes(bytes[..2].try_into().unwrap()) as f64,
             WeightDType::I32 => i32::from_le_bytes(bytes[..4].try_into().unwrap()) as f64,
+            WeightDType::U32 => u32::from_le_bytes(bytes[..4].try_into().unwrap()) as f64,
+            // Above 2^53 these round, which only the analysis sees.
+            WeightDType::I64 => i64::from_le_bytes(bytes[..8].try_into().unwrap()) as f64,
+            WeightDType::U64 => u64::from_le_bytes(bytes[..8].try_into().unwrap()) as f64,
             WeightDType::F8E4M3 => decode_fp8(bytes[0], 4, 3),
             WeightDType::F8E5M2 => decode_fp8(bytes[0], 5, 2),
         }
@@ -91,8 +136,15 @@ impl WeightDType {
             WeightDType::F64 => "F64",
             WeightDType::F8E4M3 => "F8_E4M3",
             WeightDType::F8E5M2 => "F8_E5M2",
+            WeightDType::Bool => "BOOL",
             WeightDType::I8 => "I8",
+            WeightDType::U8 => "U8",
+            WeightDType::I16 => "I16",
+            WeightDType::U16 => "U16",
             WeightDType::I32 => "I32",
+            WeightDType::U32 => "U32",
+            WeightDType::I64 => "I64",
+            WeightDType::U64 => "U64",
         }
     }
 }
@@ -139,7 +191,6 @@ pub enum WeightLoadError {
     IoError(String, std::io::Error),
     InvalidFormat(String),
     InvalidHeader(String),
-    UnsupportedDType(String),
 }
 
 impl std::fmt::Display for WeightLoadError {
@@ -148,7 +199,6 @@ impl std::fmt::Display for WeightLoadError {
             WeightLoadError::IoError(path, e) => write!(f, "cannot read '{}': {}", path, e),
             WeightLoadError::InvalidFormat(msg) => write!(f, "invalid safetensors format: {}", msg),
             WeightLoadError::InvalidHeader(msg) => write!(f, "invalid safetensors header: {}", msg),
-            WeightLoadError::UnsupportedDType(dt) => write!(f, "unsupported dtype: {}", dt),
         }
     }
 }
@@ -428,13 +478,16 @@ pub struct WeightMap {
     source_path: String,
     /// Total bytes of raw tensor data loaded
     total_bytes: u64,
+    /// The file's tensors of a dtype the compiler does not decode: they are
+    /// not in `entries`.
+    unread: BTreeMap<String, safetensors::Dtype>,
 }
 
 /// One tensor of a weights file, as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredTensor {
     pub shape: Vec<usize>,
-    pub dtype: WeightDType,
+    pub dtype: safetensors::Dtype,
     /// [`tensor_content_hash`] of the stored bytes.
     pub hash: [u8; 32],
 }
@@ -466,18 +519,12 @@ pub fn read_stored_tensors(path: &Path) -> Result<BTreeMap<String, StoredTensor>
         .map_err(|e| WeightLoadError::InvalidFormat(e.to_string()))?;
     let mut stored = BTreeMap::new();
     for (name, view) in tensors.tensors() {
-        use safetensors::Dtype as ST;
-        let dtype = match view.dtype() {
-            ST::F16 => WeightDType::F16,
-            ST::BF16 => WeightDType::BF16,
-            ST::F32 => WeightDType::F32,
-            ST::F64 => WeightDType::F64,
-            ST::I8 => WeightDType::I8,
-            ST::I32 => WeightDType::I32,
-            other => return Err(WeightLoadError::UnsupportedDType(format!("{:?}", other))),
-        };
+        // Every tensor, of any dtype: a parameter named like one the program
+        // cannot load must be refused by it, not left at its initializer.
+        let dtype = view.dtype();
         let shape: Vec<usize> = view.shape().to_vec();
-        let hash = tensor_content_hash(dtype.safetensors_name(), &shape, view.data());
+        // `Display` spells the dtype as the header does.
+        let hash = tensor_content_hash(&dtype.to_string(), &shape, view.data());
         stored.insert(name.clone(), StoredTensor { shape, dtype, hash });
     }
     Ok(stored)
@@ -506,19 +553,12 @@ impl WeightMap {
 
         let mut entries = HashMap::new();
         let mut total_bytes = 0u64;
+        let mut unread = BTreeMap::new();
 
         for (name, view) in tensors.tensors() {
-            // CRITICAL FIX: match directly on safetensors::Dtype variants
-            // instead of format!("{:?}") + from_safetensors_str
-            use safetensors::Dtype as ST;
-            let dtype = match view.dtype() {
-                ST::F16 => WeightDType::F16,
-                ST::BF16 => WeightDType::BF16,
-                ST::F32 => WeightDType::F32,
-                ST::F64 => WeightDType::F64,
-                ST::I8 => WeightDType::I8,
-                ST::I32 => WeightDType::I32,
-                other => return Err(WeightLoadError::UnsupportedDType(format!("{:?}", other))),
+            let Some(dtype) = WeightDType::from_safetensors(view.dtype()) else {
+                unread.insert(name.clone(), view.dtype());
+                continue;
             };
 
             let shape: Vec<usize> = view.shape().to_vec();
@@ -549,7 +589,14 @@ impl WeightMap {
             file_hash,
             source_path: path.display().to_string(),
             total_bytes,
+            unread,
         })
+    }
+
+    /// The tensors of the file [`Self::load`] left out, by name, because the
+    /// compiler does not decode their dtype.
+    pub fn unread(&self) -> &BTreeMap<String, safetensors::Dtype> {
+        &self.unread
     }
 
     /// Retrieve a weight tensor by parameter name (immutable).
@@ -594,6 +641,7 @@ impl WeightMap {
             file_hash: [0u8; 32],
             source_path: String::new(),
             total_bytes: 0,
+            unread: BTreeMap::new(),
         }
     }
 
@@ -634,6 +682,7 @@ impl WeightMap {
             file_hash: [0u8; 32],
             source_path: "<cep-sliced>".to_string(),
             total_bytes,
+            unread: BTreeMap::new(),
         }
     }
 
@@ -664,6 +713,7 @@ impl Default for WeightMap {
             file_hash: [0u8; 32],
             source_path: String::new(),
             total_bytes: 0,
+            unread: BTreeMap::new(),
         }
     }
 }
@@ -856,13 +906,18 @@ pub fn write_f64_as_dtype(val: f64, dtype: WeightDType, buf: &mut [u8]) {
         WeightDType::F64 => {
             buf[..8].copy_from_slice(&val.to_le_bytes());
         }
-        WeightDType::I8 => {
-            buf[0] = val.round().clamp(-128.0, 127.0) as i8 as u8;
+        WeightDType::Bool => {
+            buf[0] = u8::from(val != 0.0);
         }
-        WeightDType::I32 => {
-            let bytes = (val.round() as i32).to_le_bytes();
-            buf[..4].copy_from_slice(&bytes);
-        }
+        // Float-to-integer `as` saturates at the type's range.
+        WeightDType::I8 => buf[0] = val.round() as i8 as u8,
+        WeightDType::U8 => buf[0] = val.round() as u8,
+        WeightDType::I16 => buf[..2].copy_from_slice(&(val.round() as i16).to_le_bytes()),
+        WeightDType::U16 => buf[..2].copy_from_slice(&(val.round() as u16).to_le_bytes()),
+        WeightDType::I32 => buf[..4].copy_from_slice(&(val.round() as i32).to_le_bytes()),
+        WeightDType::U32 => buf[..4].copy_from_slice(&(val.round() as u32).to_le_bytes()),
+        WeightDType::I64 => buf[..8].copy_from_slice(&(val.round() as i64).to_le_bytes()),
+        WeightDType::U64 => buf[..8].copy_from_slice(&(val.round() as u64).to_le_bytes()),
         WeightDType::F8E4M3 | WeightDType::F8E5M2 => {
             // FP8: clamp and scale back
             buf[0] = (val * 127.0).round().clamp(0.0, 255.0) as u8;
@@ -1281,6 +1336,9 @@ pub fn print_weight_analysis_report(weight_map: &WeightMap, config: &WeightAware
         // Put data back for completeness
         *data = temp_entry.data;
     }
+    for (name, dtype) in weight_map.unread() {
+        nsl_log::nsl_log!(INFO, "weight-aware", "    {}: not analyzed (dtype: {})", name, dtype);
+    }
 
     nsl_log::nsl_log!(INFO, "weight-aware", "");
     nsl_log::nsl_log!(INFO, "weight-aware", "  Summary:");
@@ -1464,9 +1522,91 @@ mod tests {
         let table = read_stored_tensors(tmp.as_ref()).unwrap();
         assert_eq!(table.len(), 1);
         let stored = &table["w"];
-        assert_eq!((stored.shape.as_slice(), stored.dtype), (&[2usize, 2][..], WeightDType::F32));
+        assert_eq!(
+            (stored.shape.as_slice(), stored.dtype),
+            (&[2usize, 2][..], safetensors::Dtype::F32)
+        );
         let data: Vec<u8> = [1.0f32, 0.0, 0.0, 1.0].iter().flat_map(|v| v.to_le_bytes()).collect();
         assert_eq!(stored.hash, tensor_content_hash("F32", &[2, 2], &data));
+    }
+
+    /// A file is read whatever dtypes it holds: every dtype of whole-byte
+    /// real values is decoded, the others are listed as not analyzed, and
+    /// `-w` records all of them under the dtype as the header spells it. One
+    /// int64 `position_ids` used to fail the whole build.
+    #[test]
+    fn no_dtype_makes_a_file_unreadable() {
+        use safetensors::Dtype as ST;
+        fn le<const N: usize>(values: [[u8; N]; 2]) -> Vec<u8> {
+            values.concat()
+        }
+        // Two elements of each dtype, and their values where it is decoded.
+        let cases: Vec<(ST, Vec<u8>, Option<[f64; 2]>)> = vec![
+            (ST::BOOL, vec![0, 1], Some([0.0, 1.0])),
+            (ST::U8, vec![0, 200], Some([0.0, 200.0])),
+            (ST::I8, vec![0xFE, 5], Some([-2.0, 5.0])),
+            (ST::I16, le([(-300i16).to_le_bytes(), 7i16.to_le_bytes()]), Some([-300.0, 7.0])),
+            (ST::U16, le([60000u16.to_le_bytes(), 1u16.to_le_bytes()]), Some([60000.0, 1.0])),
+            (ST::I32, le([(-3i32).to_le_bytes(), 70000i32.to_le_bytes()]), Some([-3.0, 70000.0])),
+            (ST::U32, le([3_000_000_000u32.to_le_bytes(), 1u32.to_le_bytes()]), Some([3e9, 1.0])),
+            (ST::I64, le([(-5i64).to_le_bytes(), 16_777_217i64.to_le_bytes()]), Some([-5.0, 16_777_217.0])),
+            (ST::U64, le([1u64.to_le_bytes(), (1u64 << 40).to_le_bytes()]), Some([1.0, 1_099_511_627_776.0])),
+            (ST::F16, le([half::f16::ONE.to_le_bytes(), half::f16::NEG_ONE.to_le_bytes()]), Some([1.0, -1.0])),
+            (ST::BF16, le([half::bf16::ONE.to_le_bytes(), half::bf16::NEG_ONE.to_le_bytes()]), Some([1.0, -1.0])),
+            (ST::F32, le([1.5f32.to_le_bytes(), (-2.0f32).to_le_bytes()]), Some([1.5, -2.0])),
+            (ST::F64, le([0.25f64.to_le_bytes(), 4.0f64.to_le_bytes()]), Some([0.25, 4.0])),
+            (ST::F8_E4M3, vec![0x38, 0xC4], Some([1.0, -3.0])),
+            (ST::F8_E5M2, vec![0x3C, 0xC0], Some([1.0, -2.0])),
+            (ST::F4, vec![0xE2], None),
+            (ST::C64, vec![0; 16], None),
+        ];
+        let views: Vec<(String, safetensors::tensor::TensorView<'_>)> = cases
+            .iter()
+            .map(|(dtype, bytes, _)| {
+                let view = safetensors::tensor::TensorView::new(*dtype, vec![2], bytes).unwrap();
+                (dtype.to_string(), view)
+            })
+            .collect();
+        let file = safetensors::serialize(views, None).unwrap();
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), &file).unwrap();
+
+        let header_len = u64::from_le_bytes(file[..8].try_into().unwrap()) as usize;
+        let header: serde_json::Value = serde_json::from_slice(&file[8..8 + header_len]).unwrap();
+        let map = WeightMap::load(tmp.path()).unwrap();
+        let stored = read_stored_tensors(tmp.path()).unwrap();
+        assert_eq!(stored.len(), cases.len());
+
+        for (dtype, bytes, values) in &cases {
+            let name = dtype.to_string();
+            // What the runtime hashes is the header's own spelling.
+            let spelled = header[&name]["dtype"].as_str().unwrap();
+            assert_eq!(stored[&name].dtype, *dtype, "{name}");
+            assert_eq!(stored[&name].hash, tensor_content_hash(spelled, &[2], bytes), "{name}");
+
+            let Some(values) = values else {
+                assert!(map.get(&name).is_none(), "{name}");
+                assert_eq!(map.unread().get(&name), Some(dtype));
+                continue;
+            };
+            let entry = map.get(&name).unwrap_or_else(|| panic!("{name} was not read"));
+            assert_eq!(entry.data, *bytes, "{name}");
+            assert_eq!(entry.dtype.safetensors_name(), spelled);
+            let width = entry.dtype.byte_width();
+            let decoded: Vec<f64> =
+                entry.data.chunks(width).map(|b| entry.dtype.to_f64(b)).collect();
+            assert_eq!(decoded, values, "{name}");
+            // The writer is the decoder's inverse. (Not for FP8, whose
+            // writer does not encode the format.)
+            if !matches!(dtype, ST::F8_E4M3 | ST::F8_E5M2) {
+                let mut written = vec![0u8; bytes.len()];
+                for (value, out) in values.iter().zip(written.chunks_mut(width)) {
+                    write_f64_as_dtype(*value, entry.dtype, out);
+                }
+                assert_eq!(written, *bytes, "{name}");
+            }
+        }
+        assert_eq!(map.unread().len(), 2);
     }
 
     /// 8-bit floats decode as floats. The values are worked out from the

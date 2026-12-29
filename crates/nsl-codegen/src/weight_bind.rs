@@ -185,14 +185,13 @@ impl Compiler<'_> {
                 .and_then(|b| b.stored.get(key)),
             self.features.weight_map.as_ref().and_then(|w| w.get(key)),
         ) {
+            // The hash covers the dtype and the shape as well as the bytes.
             (Some(stored), Some(entry)) => {
-                entry.dtype == stored.dtype
-                    && entry.shape == stored.shape
-                    && crate::weight_aware::tensor_content_hash(
-                        entry.dtype.safetensors_name(),
-                        &entry.shape,
-                        &entry.data,
-                    ) == stored.hash
+                crate::weight_aware::tensor_content_hash(
+                    entry.dtype.safetensors_name(),
+                    &entry.shape,
+                    &entry.data,
+                ) == stored.hash
             }
             _ => false,
         };

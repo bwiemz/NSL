@@ -8,6 +8,9 @@
 //!   every run.
 //! * An int64 (or int32) value that f32 cannot hold was rounded without a word,
 //!   by `load_safetensors` and by `nsl convert`.
+//! * A `load_safetensors` file that existed at build time failed the build if
+//!   any tensor in it was int64 (or F8, or F4, ...), though the program reads
+//!   all of those.
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -352,6 +355,43 @@ fn load_safetensors_refuses_an_integer_f32_cannot_hold() {
             "expected {name} and {value}:\n{stderr}"
         );
     }
+}
+
+/// The compiler reads a `load_safetensors` file that exists when it builds.
+/// It must take any file the program can.
+#[test]
+fn a_file_present_at_build_time_may_hold_any_dtype_the_program_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    write_safetensors(
+        &dir.path().join("m.safetensors"),
+        &[
+            (
+                "position_ids",
+                Dtype::I64,
+                vec![3],
+                [0i64, 1, 2].iter().flat_map(|v| v.to_le_bytes()).collect(),
+            ),
+            ("e4", Dtype::F8_E4M3, vec![2], vec![0x38, 0xC4]),
+            ("e5", Dtype::F8_E5M2, vec![2], vec![0x3C, 0xC0]),
+            ("fp4", Dtype::F4, vec![2], vec![0xE2]),
+            ("u", Dtype::U8, vec![2], vec![0, 200]),
+        ],
+    );
+    let out = run(
+        dir.path(),
+        "let d = load_safetensors(\"m.safetensors\")\n\
+         for name in d:\n    print(d[name])\n",
+    );
+    assert_eq!(
+        out,
+        [
+            "tensor([1.0, -3.0])",
+            "tensor([1.0, -2.0])",
+            "tensor([1.0, -4.0])",
+            "tensor([0.0, 1.0, 2.0])",
+            "tensor([0.0, 200.0])",
+        ]
+    );
 }
 
 /// The quantized loader keeps int32 as it is, and reads int64 as f32.

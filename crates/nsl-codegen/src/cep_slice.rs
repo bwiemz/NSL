@@ -260,8 +260,15 @@ pub(crate) fn to_safetensors_dtype(dt: WeightDType) -> safetensors::Dtype {
         WeightDType::F64 => safetensors::Dtype::F64,
         WeightDType::F8E4M3 => safetensors::Dtype::F8_E4M3,
         WeightDType::F8E5M2 => safetensors::Dtype::F8_E5M2,
+        WeightDType::Bool => safetensors::Dtype::BOOL,
         WeightDType::I8 => safetensors::Dtype::I8,
+        WeightDType::U8 => safetensors::Dtype::U8,
+        WeightDType::I16 => safetensors::Dtype::I16,
+        WeightDType::U16 => safetensors::Dtype::U16,
         WeightDType::I32 => safetensors::Dtype::I32,
+        WeightDType::U32 => safetensors::Dtype::U32,
+        WeightDType::I64 => safetensors::Dtype::I64,
+        WeightDType::U64 => safetensors::Dtype::U64,
     }
 }
 
