@@ -536,6 +536,8 @@ pub extern "C" fn nsl_tensor_topk(tensor_ptr: i64, k: i64, dim: i64) -> i64 {
             out: values_ptr,
             saved_argmax: picked,
             input_shape: autodiff::tape_shape(NslTensor::from_ptr(tensor_ptr)),
+            // Over dim 0 or 1 the picks cross planes.
+            by_plane: false,
         });
     }
 

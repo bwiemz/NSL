@@ -4367,6 +4367,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 <!-- CPU matmul with few columns (2026-12-29). -->
 - **A matrix times a column vector, or times a matrix of 2 or 4 columns, is several times faster on the CPU.** The packing kernel fills tiles up to 16 columns wide, so for one column it mostly computed columns that do not exist: `A @ x` with `x` of shape `[n, 1]` was several times slower than the same product written as a row. Such a product, when `A` has 32 or more columns, now works on the rows of `A` side by side, with AVX-512 or AVX2, and a transposed `A` times a column is computed as the row product it is. A loop of `tanh(A @ x + u)` runs about 4 to 5 times faster at both 256 and 4096. Results have the same bits as before.
+<!-- Faster CPU norms, pooling, sums, softmax and embedding rows (2026-12-29). -->
+- **Several CPU kernels are faster, with the same results.** This covers `rmsnorm`, `layernorm`, `softmax` over a dim other than the last, `sum` and `mean`, 2x2 `maxpool2d` and its gradient, and `embedding_lookup`.
+  - `rmsnorm` runs several rows side by side on several threads; it was one scalar loop.
+  - Outputs and gradients have the same bits as before, with one exception. On a CPU without AVX-512, `layernorm` of rows that hold NaNs can give a NaN of another sign or payload: its AVX2 and AVX-512 code kept different ones, and every CPU now gets the AVX-512 choice.
+  - Peak memory is unchanged, and so is the output at any thread count.
+
+    | one thread (4-core x86-64 with AVX-512 under load; minima of interleaved runs) | before | after | PyTorch |
+    |---|---:|---:|---:|
+    | `rmsnorm` `[1024, 1024]`, 300 calls | 0.79 s | 0.35 s | 0.44 s |
+    | `layernorm` `[1024, 1024]`, 300 calls | 0.44 s | 0.37 s | 0.15 s |
+    | `softmax` over dim 1 of `[64, 256, 128]`, 300 calls | 2.04 s | 1.07 s | 0.87 s |
+    | `sum` over dim 0 / 1 / 2 | 0.30 / 0.28 / 0.24 s | 0.14 / 0.16 / 0.13 s | 0.22 / 0.20 / 0.12 s |
+    | `sum` of a whole tensor | 1.31 s | 0.70 s | 0.62 s |
+    | `maxpool2d(x, 2, 2, 2, 0)`, `[64, 16, 28, 28]` | 2.25 ms | 0.31 ms | 0.66 ms (channels last) |
+    | the same, forward and backward | 3.94 ms | 2.02 ms | 3.51 ms |
+    | `embedding_lookup`, 16384 rows of width 4 | 116 us | 77 us | 63 us |
+
+  - On four threads, `rmsnorm` takes 0.10 s where it took 0.69 s, and the three `sum`s 0.04-0.06 s where they took 0.13-0.17 s.
 
 <!-- Attention intermediates released after their last use (2026-12-29). -->
 - **The built-in attention (`scaled_dot_product_attention` and its `_masked` and `_packed` forms) uses much less memory.** It releases each step of its computation after its last use, also while a gradient tape records. It used to keep the score matrices until the tape stopped, four `batch x heads x S x S` tensors per layer in training where the backward reads one, and without a tape until the whole attention was done. Peak memory of a forward and backward through two layers fell from about 1.2 GB to 405 MB, the figure of the same attention written out. Outputs and gradients have the same bits.
