@@ -153,6 +153,9 @@ fn build_table() -> HashMap<&'static str, FfiOwnershipKind> {
     m.insert("nsl_tensor_dropout_fwd_key", NotATensor);
     m.insert("nsl_tensor_dropout_bwd", OwnedNewResult);
     m.insert("nsl_tensor_dropout_apply", OwnedNewResult);
+    m.insert("nsl_tensor_dropout_key_dt", NotATensor);
+    m.insert("nsl_tensor_dropout_bwd_dt", OwnedNewResult);
+    m.insert("nsl_tensor_dropout_apply_dt", OwnedNewResult);
     m.insert("nsl_tensor_layernorm", OwnedNewResult);
     m.insert("nsl_tensor_bias_add", OwnedNewResult);
     m.insert("nsl_tensor_embedding_lookup", OwnedNewResult);
@@ -177,6 +180,7 @@ fn build_table() -> HashMap<&'static str, FfiOwnershipKind> {
     m.insert("nsl_tensor_elementwise_number", OwnedNewResult);
     m.insert("nsl_tensor_rounding", OwnedNewResult);
     m.insert("nsl_tensor_extreme", OwnedNewResult);
+    m.insert("nsl_tensor_reduce_dims", OwnedNewResult);
     m.insert("nsl_tensor_arg_extreme", OwnedNewResult);
     m.insert("nsl_tensor_from_values", OwnedNewResult);
     m.insert("nsl_tensor_from_list", OwnedNewResult);

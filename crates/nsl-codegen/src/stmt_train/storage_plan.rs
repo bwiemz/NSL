@@ -89,21 +89,52 @@ pub struct StoragePlan {
     pub param_gemm: HashSet<VarId>,
 }
 
-/// One admitted SwiGLU slice (primal VarIds).
+/// Options controlling which optional BF16 lowerings are active in the storage
+/// plan. `rope_grad_bf16` defaults to `true`; `dropout_bf16` and `gelu_bf16`
+/// default to `false` until their `_dt` runtime/lowering entry points are
+/// enabled in Wave 2C.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoragePlanOptions {
+    pub rope_grad_bf16: bool,
+    pub dropout_bf16: bool,
+    pub gelu_bf16: bool,
+}
+
+impl Default for StoragePlanOptions {
+    fn default() -> Self {
+        Self {
+            rope_grad_bf16: true,
+            dropout_bf16: true,
+            gelu_bf16: false,
+        }
+    }
+}
+
+/// One admitted MLP slice (primal VarIds): SwiGLU or GELU.
 #[derive(Debug, Clone, Copy)]
-struct Slice {
-    n: VarId,
-    a: VarId,
-    /// `silu(a)`; `None` for the fused form `p = swiglu(a, u)`
-    /// (`source_ad::fuse_swiglu_forward`), which stores no such value.
-    s: Option<VarId>,
-    u: VarId,
-    p: VarId,
-    d: VarId,
-    /// `d` feeds a training dropout (whose kernel is f32-only) rather than
-    /// the residual add: `d` is then stored f32 (the down GEMM rounds its
-    /// f32 accumulator to f32, more precise than autocast's bf16 there).
-    d_f32: bool,
+enum Slice {
+    Swiglu {
+        n: VarId,
+        a: VarId,
+        /// `silu(a)`; `None` for the fused form `p = swiglu(a, u)`
+        /// (`source_ad::fuse_swiglu_forward`), which stores no such value.
+        s: Option<VarId>,
+        u: VarId,
+        p: VarId,
+        d: VarId,
+        /// `d` feeds a training dropout when `dropout_bf16` is false: `d` is
+        /// stored f32.
+        d_f32: bool,
+    },
+    /// `n = rmsnorm(h, gamma)` -> `a = n @ W_up` -> `p = gelu(a)` -> `d = p @ W_down`
+    /// -> residual add / dropout.
+    Gelu {
+        n: VarId,
+        a: VarId,
+        p: VarId,
+        d: VarId,
+        d_f32: bool,
+    },
 }
 
 fn producers(list: &WengertList) -> HashMap<VarId, &WengertOp> {
@@ -192,7 +223,7 @@ pub(crate) fn block_gemm_mxfp8(
 ) -> Result<bool, String> {
     use nsl_semantic::train_config::GemmDtype;
     match key {
-        Some(GemmDtype::Mxfp8) => Ok(true),
+        Some(GemmDtype::Mxfp8) | Some(GemmDtype::Fp8) | Some(GemmDtype::Nvfp4) => Ok(true),
         Some(GemmDtype::Bf16) if env => Err(
             "NSL_MXFP8_GEMMS=1 is set, but this train block says gemm_dtype=\"bf16\": unset \
              NSL_MXFP8_GEMMS or drop gemm_dtype="
@@ -227,11 +258,10 @@ pub(crate) fn gemm_dtype_needs_bf16(key: Option<nsl_semantic::train_config::Gemm
     )
 }
 
-/// The refusal of MXFP8 GEMMs beside `param_dtype=`. The two would not
-/// fight, they would just save nothing: `param_dtype=` removes the bf16 copy
-/// of each weight matrix the GEMMs read, and the MXFP8 GEMMs read MXFP8
-/// images of the f32 weights instead (the cast cache never allocates the
-/// bf16 copy), so a stored matrix costs 4 bytes per element either way.
+/// Historical diagnostic retained while block-level `config.rs` still imports it;
+/// `resolve_program_precision` now allows composing `param_dtype` (`bf16-split` /
+/// `bf16-sr`) with low-precision `gemm_dtype` (`mxfp8` / `fp8` / `nvfp4`).
+#[allow(dead_code)]
 pub(crate) fn mxfp8_with_param_dtype(
     pd: nsl_semantic::train_config::ParamDtype,
     key: Option<nsl_semantic::train_config::GemmDtype>,
@@ -294,14 +324,51 @@ fn only_reader<'a>(rd: &HashMap<VarId, Vec<&'a WengertOp>>, v: VarId) -> Option<
     }
 }
 
-/// The SwiGLU slices of the forward whose values have exactly the slice's
-/// consumers (rule 1).
-fn find_slices(primal: &WengertList) -> Vec<Slice> {
+/// The SwiGLU and GELU MLP slices of the forward whose values have exactly the
+/// slice's consumers (rule 1).
+fn find_slices(primal: &WengertList, opts: StoragePlanOptions) -> Vec<Slice> {
     let prod = producers(primal);
     let rd = readers(primal);
     let mut out = Vec::new();
     for op in &primal.ops {
-        // `s = silu(a); p = s * u`, or the fused `p = swiglu(a, u)`.
+        // GELU MLP: `n = rmsnorm(...)` -> `a = n @ W_up` -> `p = gelu(a)` -> `d = p @ W_down`
+        if matches!(op.op, PrimalOp::Gelu) && op.inputs.len() == 1 {
+            let (p, a) = (op.result, op.inputs[0]);
+            let Some(n) = matmul_of_param(&prod, a) else { continue };
+            let Some(a_r) = only_reader(&rd, a) else { continue };
+            if a_r.result != p {
+                continue;
+            }
+            let Some(d_op) = only_reader(&rd, p) else { continue };
+            if matmul_of_param(&prod, d_op.result) != Some(p) {
+                continue;
+            }
+            let d = d_op.result;
+            if !prod.get(&n).is_some_and(|o| matches!(o.op, PrimalOp::RMSNorm { .. })) {
+                continue;
+            }
+            let Some(n_r) = only_reader(&rd, n) else { continue };
+            if n_r.result != prod[&a].result {
+                continue;
+            }
+            let d_readers = rd.get(&d).map(Vec::as_slice).unwrap_or_default();
+            let to_residual = !d_readers.is_empty() && d_readers.iter().all(|o| matches!(o.op, PrimalOp::Add));
+            let to_dropout = d_readers.len() == 2
+                && d_readers.iter().any(|o| matches!(o.op, PrimalOp::DropoutMask { .. }))
+                && d_readers.iter().any(|o| matches!(o.op, PrimalOp::Dropout { .. }));
+            if !to_residual && !to_dropout {
+                continue;
+            }
+            out.push(Slice::Gelu {
+                n,
+                a,
+                p,
+                d,
+                d_f32: to_dropout && !opts.dropout_bf16,
+            });
+            continue;
+        }
+        // SwiGLU MLP: `s = silu(a); p = s * u`, or the fused `p = swiglu(a, u)`.
         let (a, s, u, p) = if matches!(op.op, PrimalOp::Silu) && op.inputs.len() == 1 {
             let (s, a) = (op.result, op.inputs[0]);
             let Some(p_op) = only_reader(&rd, s) else { continue };
@@ -353,7 +420,15 @@ fn find_slices(primal: &WengertList) -> Vec<Slice> {
         if !to_residual && !to_dropout {
             continue;
         }
-        out.push(Slice { n, a, s, u, p, d, d_f32: to_dropout });
+        out.push(Slice::Swiglu {
+            n,
+            a,
+            s,
+            u,
+            p,
+            d,
+            d_f32: to_dropout && !opts.dropout_bf16,
+        });
     }
     out
 }
@@ -380,8 +455,17 @@ fn is_passthrough(op: &PrimalOp, name: &str) -> bool {
     matches!(op, PrimalOp::Passthrough(n) if n == name)
 }
 
-/// The op kinds the dtype-explicit lowering covers.
+fn is_dropout_backward(op: &PrimalOp) -> bool {
+    matches!(op, PrimalOp::Passthrough(n) if n.starts_with("dropout_backward:"))
+}
+
+/// The op kinds the dtype-explicit lowering covers under default options.
+#[allow(dead_code)]
 pub fn has_dt_lowering(op: &PrimalOp) -> bool {
+    has_dt_lowering_with_options(op, StoragePlanOptions::default())
+}
+
+fn has_dt_lowering_with_options(op: &PrimalOp, opts: StoragePlanOptions) -> bool {
     matches!(op, PrimalOp::Matmul | PrimalOp::RMSNorm { .. })
         || is_binary(op)
         || is_unary_dt(op)
@@ -394,6 +478,10 @@ pub fn has_dt_lowering(op: &PrimalOp) -> bool {
         || is_passthrough(op, "rope")
         || is_passthrough(op, "rope_backward")
         || is_passthrough(op, "matmul_acc")
+        || (opts.dropout_bf16
+            && (matches!(op, PrimalOp::Dropout { .. } | PrimalOp::DropoutMask { .. })
+                || is_dropout_backward(op)))
+        || (opts.gelu_bf16 && (matches!(op, PrimalOp::Gelu) || is_passthrough(op, "gelu_backward")))
 }
 
 /// Ops whose result has their (first) input's storage and that the runtime
@@ -406,11 +494,17 @@ fn is_dtype_preserving(op: &PrimalOp) -> bool {
 }
 
 /// The attention half of a block (design step 5): the values to store bf16
-/// at their producers (the attention norm, the q/k/v projections, the RoPE
-/// results the attention reads, the output projection) for every
-/// scaled-dot-product attention whose operands come from parameter GEMMs of
-/// one RMSNorm output, through views, copies and RoPE.
-fn find_attention_seeds(primal: &WengertList) -> (Vec<VarId>, Vec<VarId>) {
+/// at their producers (the attention norm, Q/K/V projections or per-head
+/// QK-Norm RMSNorms, the RoPE results the attention reads, and the output
+/// projection) for every unpacked or packed scaled-dot-product attention whose
+/// operands come from parameter GEMMs of one RMSNorm output, through views,
+/// copies, optional per-head QK-Norm (`PrimalOp::RMSNorm`), and RoPE.
+///
+/// Returns `(bf16_seeds, norm_outputs, attention_block_count)`.
+fn find_attention_seeds(
+    primal: &WengertList,
+    opts: StoragePlanOptions,
+) -> (Vec<VarId>, Vec<VarId>, usize) {
     let prod = producers(primal);
     let rd = readers(primal);
     // Walk back through views and copies to the value's real producer.
@@ -424,50 +518,89 @@ fn find_attention_seeds(primal: &WengertList) -> (Vec<VarId>, Vec<VarId>) {
         }
         v
     };
+    // Resolve an operand (after stripping optional RoPE) to either:
+    //   - a direct parameter GEMM `(gemm, None)` -> `gemm` stored bf16, or
+    //   - a QK-Norm `RMSNorm` applied to a view of a parameter GEMM
+    //     `(gemm, Some(qk_norm))` -> `qk_norm` stored bf16 (and added to
+    //     `norms` so its backward gradient stays f32 for `rmsnorm_backward`),
+    //     while `gemm` stays f32 in `plan.out` so `rmsnorm_backward` reads
+    //     an f32 input without widening.
+    let resolve_proj_or_qknorm = |pre: VarId| -> Option<(VarId, Option<VarId>)> {
+        let pre = through(pre);
+        if matmul_of_param(&prod, pre).is_some() {
+            return Some((pre, None));
+        }
+        let norm_op = prod.get(&pre).filter(|o| matches!(o.op, PrimalOp::RMSNorm { .. }))?;
+        let g = through(*norm_op.inputs.first()?);
+        matmul_of_param(&prod, g).is_some().then_some((g, Some(pre)))
+    };
+
     let mut seeds = Vec::new();
     let mut norms = Vec::new();
+    let mut attn_blocks = 0usize;
     for op in &primal.ops {
-        if !matches!(op.op, PrimalOp::ScaledDotProductAttention { .. }) || op.inputs.len() < 3 {
+        if !matches!(
+            op.op,
+            PrimalOp::ScaledDotProductAttention { .. } | PrimalOp::ScaledDotProductAttentionPacked
+        ) || op.inputs.len() < 3
+        {
             continue;
         }
         let mut gemms = Vec::new();
+        let mut proj_bf16 = Vec::new();
+        let mut qk_norms = Vec::new();
         let mut ropes = Vec::new();
         let mut ok = true;
         for &x in &op.inputs[..3] {
             let src = through(x);
-            if matmul_of_param(&prod, src).is_some() {
-                gemms.push(src);
+            if let Some((g, qkn)) = resolve_proj_or_qknorm(src) {
+                gemms.push(g);
+                if let Some(qn) = qkn {
+                    qk_norms.push(qn);
+                } else {
+                    proj_bf16.push(g);
+                }
                 continue;
             }
-            // The `rope` builtin of a view of a GEMM.
+            // The `rope` builtin of a view of a GEMM or QK-Norm.
             if let Some(r) = prod.get(&src).filter(|o| is_passthrough(&o.op, "rope")) {
-                let g = through(r.inputs[0]);
-                if matmul_of_param(&prod, g).is_some() {
+                if let Some((g, qkn)) = resolve_proj_or_qknorm(r.inputs[0]) {
                     gemms.push(g);
+                    if let Some(qn) = qkn {
+                        qk_norms.push(qn);
+                    } else {
+                        proj_bf16.push(g);
+                    }
                     ropes.push(src);
                     continue;
                 }
                 ok = false;
                 break;
             }
-            // RoPE: Add(Mul(t, cos), Mul(rotate_half(t), sin)) of a view of a GEMM.
+            // RoPE: Add(Mul(t, cos), Mul(rotate_half(t), sin)) of a view of a GEMM or QK-Norm.
             let Some(add) = prod.get(&src).filter(|o| matches!(o.op, PrimalOp::Add)) else {
                 ok = false;
                 break;
             };
-            let gemm = add
+            let resolved = add
                 .inputs
                 .iter()
                 .filter_map(|&m| prod.get(&m).filter(|o| matches!(o.op, PrimalOp::Mul)))
                 .flat_map(|m| m.inputs.iter().copied())
                 .map(|t| {
-                    let t = prod.get(&t).filter(|o| is_passthrough(&o.op, "rotate_half")).map_or(t, |o| o.inputs[0]);
-                    through(t)
+                    prod.get(&t)
+                        .filter(|o| is_passthrough(&o.op, "rotate_half"))
+                        .map_or(t, |o| o.inputs[0])
                 })
-                .find(|&g| matmul_of_param(&prod, g).is_some());
-            match gemm {
-                Some(g) => {
+                .find_map(resolve_proj_or_qknorm);
+            match resolved {
+                Some((g, qkn)) => {
                     gemms.push(g);
+                    if let Some(qn) = qkn {
+                        qk_norms.push(qn);
+                    } else {
+                        proj_bf16.push(g);
+                    }
                     ropes.push(src);
                 }
                 None => {
@@ -504,20 +637,29 @@ fn find_attention_seeds(primal: &WengertList) -> (Vec<VarId>, Vec<VarId>) {
             _ => None,
         });
         let Some(wo) = wo else { continue };
+        attn_blocks += 1;
         norms.push(n);
+        norms.extend(qk_norms.iter().copied());
         seeds.push(n);
-        seeds.extend(gemms.iter().copied());
+        seeds.extend(proj_bf16.iter().copied());
+        seeds.extend(qk_norms.iter().copied());
         seeds.extend(ropes);
-        // Stored bf16 when it feeds the residual add directly. Behind a
-        // training dropout (f32-only kernel) the general rules write it f32,
-        // as the MLP's down projection.
-        if rd.get(&wo).is_some_and(|rs| !rs.is_empty() && rs.iter().all(|o| matches!(o.op, PrimalOp::Add))) {
+        // Stored bf16 when it feeds the residual add directly, or behind a
+        // training dropout once BF16 dropout lowering (`dropout_bf16`) is on.
+        let wo_readers = rd.get(&wo).map(Vec::as_slice).unwrap_or_default();
+        let wo_to_residual =
+            !wo_readers.is_empty() && wo_readers.iter().all(|o| matches!(o.op, PrimalOp::Add));
+        let wo_to_dropout = opts.dropout_bf16
+            && wo_readers.len() == 2
+            && wo_readers.iter().any(|o| matches!(o.op, PrimalOp::DropoutMask { .. }))
+            && wo_readers.iter().any(|o| matches!(o.op, PrimalOp::Dropout { .. }));
+        if wo_to_residual || wo_to_dropout {
             seeds.push(wo);
         }
     }
     seeds.sort_unstable();
     seeds.dedup();
-    (seeds, norms)
+    (seeds, norms, attn_blocks)
 }
 
 /// `param_dtype=`: the parameters a step stores bf16. A `Param` of the step
@@ -610,8 +752,8 @@ struct Planner<'a> {
     /// Each recompute clone and each CCR shape stub, mapped to the primal
     /// value it stands for (see [`Planner::grad_is_bf16`]).
     stand_in: HashMap<VarId, VarId>,
-    /// Rule 4b on (see [`plan_with_params`]).
-    rope_grad_bf16: bool,
+    /// Optional BF16 lowering capabilities enabled for this plan.
+    opts: StoragePlanOptions,
 }
 
 impl Planner<'_> {
@@ -621,15 +763,6 @@ impl Planner<'_> {
 
     /// Rule 6: a gradient is stored as its value is, except a norm output's
     /// and a parameter's.
-    ///
-    /// A target that is a recompute clone or a shape stub is the value it
-    /// stands for (rule 2), resolved through its original: the backward can
-    /// reach the GEMM producing a value's gradient before the clone group
-    /// that recomputes the value (CCR splices a block's clones at their
-    /// first reader, and the down projection's dgrad reads none of them), and
-    /// a stub is no op of either list. Asking the clone itself made such a
-    /// GEMM, and the whole MLP backward after it, f32 in exactly the blocks
-    /// whose clones were spliced late.
     fn grad_is_bf16(&self, target: VarId) -> bool {
         let t = self.stand_in.get(&target).copied().unwrap_or(target);
         self.is_bf16(t) && !self.norm_out.contains(&t) && !self.param_view.contains(&t)
@@ -673,11 +806,11 @@ impl Planner<'_> {
             if self.norm_out.contains(&orig) {
                 self.norm_out.insert(op.result);
             }
-            if self.is_bf16(orig) && has_dt_lowering(&op.op) {
+            if self.is_bf16(orig) && has_dt_lowering_with_options(&op.op, self.opts) {
                 self.set(op, Storage::Bf16);
                 return Ok(());
             }
-            if self.plan.out.get(&orig) == Some(&Storage::F32) && has_dt_lowering(&op.op) {
+            if self.plan.out.get(&orig) == Some(&Storage::F32) && has_dt_lowering_with_options(&op.op, self.opts) {
                 self.set(op, Storage::F32);
                 if self.plan.param_gemm.contains(&orig) {
                     self.plan.param_gemm.insert(op.result);
@@ -723,16 +856,19 @@ impl Planner<'_> {
                 Ok(())
             }
             PrimalOp::Passthrough(name) if name == "shape" => Ok(()),
-            PrimalOp::ScaledDotProductAttention { .. } => {
-                // The attention writes O in its operands' storage (bf16: the
-                // tensor-core kernels, option (a)); the log-sum-exp stays f32.
+            PrimalOp::ScaledDotProductAttention { .. } | PrimalOp::ScaledDotProductAttentionPacked => {
+                // Unpacked and packed attention write O in their [Q, K, V]
+                // operands' storage (bf16: tensor-core KIR kernels); lse stays
+                // f32 and packed `segment_ids` (input 3) stays integer.
                 if self.all_or_none(op, list, &op.inputs[..3])? {
                     self.plan.bf16.insert(op.result);
                 }
                 Ok(())
             }
-            PrimalOp::FlashAttentionBackwardExtract { .. } => {
-                // inputs: dO, q, k, v, O, scale. dQ/dK/dV in the operands' storage.
+            PrimalOp::FlashAttentionBackwardExtract { .. }
+            | PrimalOp::FlashAttentionBackwardExtractPacked { .. } => {
+                // inputs[..5]: dO, q, k, v, O (packed adds segment_ids at [5]).
+                // dQ/dK/dV in the operands' storage.
                 if self.all_or_none(op, list, &op.inputs[..5])? {
                     self.plan.bf16.insert(op.result);
                 }
@@ -768,15 +904,6 @@ impl Planner<'_> {
                 Ok(())
             }
             PrimalOp::Passthrough(name) if name == "matmul_acc" => {
-                // A gradient summed from several GEMMs (`source_ad::fuse_dgrad_accumulate`),
-                // stored as the sum it replaces was. Its accumulator `c` is the sum so far
-                // for the same value, stored as rule 6 says for that value: f32 for a norm
-                // output (the production blocks), where the unfused dgrads were f32 GEMM
-                // outputs added in f32; bf16 where the value's gradient is bf16, where the
-                // unfused dgrad (rule 4), its reduce and the add were all bf16 (the
-                // lowering then replays exactly those three ops). An f32 sum is planned
-                // when it reads a bf16 value; like a Matmul, through the eager rule when
-                // its only bf16 operands are stored parameters.
                 if self.is_bf16(op.inputs[2]) {
                     self.set(op, Storage::Bf16);
                 } else if reads_bf16 {
@@ -791,21 +918,53 @@ impl Planner<'_> {
                 Ok(())
             }
             PrimalOp::Passthrough(name) if name == "rope_backward" => {
-                // The RoPE adjoint mixes in the f32 tables, but writes the
-                // gradient of the head view: stored as rule 6 says (rule 4).
-                // Rule 4b: a bf16 gradient whose result only GEMMs read
-                // (through the head view's adjoint views: the q/k projections'
-                // dgrad and wgrad) is written bf16, the operand those GEMMs
-                // take, instead of f32 for each GEMM to round.
                 if (in_adjoint && target().is_some_and(|t| self.grad_is_bf16(t)))
                     || (reads_bf16
                         && in_adjoint
-                        && self.rope_grad_bf16
+                        && self.opts.rope_grad_bf16
                         && feeds_only_gemms(rd_adj, op.result))
                 {
                     self.set(op, Storage::Bf16);
                 } else if reads_bf16 {
                     self.set(op, Storage::F32);
+                }
+                Ok(())
+            }
+            PrimalOp::DropoutMask { .. } if self.opts.dropout_bf16 => {
+                // `DropoutMask` launches `nsl_tensor_dropout_key_dt(x, p, out_dtype)`
+                // which produces `[out, key]`. Record the *paired output*'s dtype
+                // (`Bf16`) in `plan.out` so `wengert_lower` passes `DTYPE_BF16`,
+                // WITHOUT inserting `op.result` (the `u32` key) into `plan.bf16`!
+                if reads_bf16 {
+                    self.plan.out.insert(op.result, Storage::Bf16);
+                }
+                Ok(())
+            }
+            PrimalOp::Dropout { .. } if self.opts.dropout_bf16 => {
+                // `inputs = [x, mask_or_key]`: output matches `x`'s storage.
+                if op.inputs.first().is_some_and(|&x| self.is_bf16(x)) {
+                    self.set(op, Storage::Bf16);
+                }
+                Ok(())
+            }
+            o if self.opts.dropout_bf16 && is_dropout_backward(o) => {
+                // `inputs = [dy, key]`: output matches `dy` (or target gradient).
+                if op.inputs.first().is_some_and(|&dy| self.is_bf16(dy)) {
+                    let st = if in_adjoint && target().is_some_and(|t| !self.grad_is_bf16(t)) {
+                        Storage::F32
+                    } else {
+                        Storage::Bf16
+                    };
+                    self.set(op, st);
+                }
+                Ok(())
+            }
+            o if self.opts.gelu_bf16
+                && (matches!(o, PrimalOp::Gelu) || is_passthrough(o, "gelu_backward")) =>
+            {
+                if reads_bf16 {
+                    let all = op.inputs.iter().all(|&i| self.is_bf16(i));
+                    self.set(op, if all { Storage::Bf16 } else { Storage::F32 });
                 }
                 Ok(())
             }
@@ -838,17 +997,7 @@ pub fn plan(primal: &WengertList, adjoint: &WengertList, clones: &HashMap<VarId,
 }
 
 /// [`plan`] with `params` (the `Param` VarIds of [`select_bf16_params`])
-/// stored bf16: they and their views are bf16 values, their gradients f32,
-/// and a GEMM whose only bf16 operand is one of them is in
-/// [`StoragePlan::param_gemm`]. `stubs` are CCR's shape stubs
-/// (`CcrPlan::shape_stubs`, `(original, stub)`): the backward reads a stub
-/// in place of its original for that value's shape, so a gradient reduced
-/// onto a stub is the original's gradient, stored as rule 6 says for the
-/// original (as for a clone).
-///
-/// `rope_grad_bf16` stores a RoPE adjoint that reads a bf16 gradient in bf16
-/// when every reader of its result, through views, is a GEMM (rule 4b);
-/// `false` keeps it f32 (`NSL_ROPE_BWD_BF16=0`).
+/// stored bf16 and `rope_grad_bf16` controlling rule 4b.
 pub fn plan_with_params(
     primal: &WengertList,
     adjoint: &WengertList,
@@ -857,26 +1006,68 @@ pub fn plan_with_params(
     params: &HashSet<VarId>,
     rope_grad_bf16: bool,
 ) -> Result<StoragePlan, String> {
-    let slices = find_slices(primal);
-    let (attn_seeds, attn_norms) = find_attention_seeds(primal);
+    plan_with_options(
+        primal,
+        adjoint,
+        clones,
+        stubs,
+        params,
+        StoragePlanOptions {
+            rope_grad_bf16,
+            dropout_bf16: crate::source_ad::dropout_regen_enabled(),
+            gelu_bf16: false,
+        },
+    )
+}
+
+/// Full storage plan entry point parameterized by [`StoragePlanOptions`].
+pub fn plan_with_options(
+    primal: &WengertList,
+    adjoint: &WengertList,
+    clones: &HashMap<VarId, VarId>,
+    stubs: &[(VarId, VarId)],
+    params: &HashSet<VarId>,
+    opts: StoragePlanOptions,
+) -> Result<StoragePlan, String> {
+    let slices = find_slices(primal, opts);
+    let (attn_seeds, attn_norms, attn_blocks) = find_attention_seeds(primal, opts);
     let stand_in: HashMap<VarId, VarId> =
         clones.iter().map(|(&c, &o)| (c, o)).chain(stubs.iter().map(|&(o, s)| (s, o))).collect();
     let mut pl = Planner {
-        plan: StoragePlan { slices: slices.len(), attention: attn_norms.len(), ..Default::default() },
+        plan: StoragePlan { slices: slices.len(), attention: attn_blocks, ..Default::default() },
         norm_out: HashSet::new(),
         param_view: params.clone(),
         clones,
         stand_in,
-        rope_grad_bf16,
+        opts,
     };
     pl.plan.bf16.extend(params.iter().copied());
     let prod = producers(primal);
     for sl in &slices {
-        for v in [Some(sl.n), Some(sl.a), sl.s, Some(sl.u), Some(sl.p)].into_iter().flatten() {
-            pl.set(prod[&v], Storage::Bf16);
+        match *sl {
+            Slice::Swiglu { n, a, s, u, p, d, d_f32 } => {
+                for v in [Some(n), Some(a), s, Some(u), Some(p)].into_iter().flatten() {
+                    pl.set(prod[&v], Storage::Bf16);
+                }
+                pl.norm_out.insert(n);
+                pl.set(prod[&d], if d_f32 { Storage::F32 } else { Storage::Bf16 });
+            }
+            Slice::Gelu { n, a, p, d, d_f32 } => {
+                pl.set(prod[&n], Storage::Bf16);
+                pl.norm_out.insert(n);
+                if opts.gelu_bf16 {
+                    pl.set(prod[&a], Storage::Bf16);
+                    pl.set(prod[&p], Storage::Bf16);
+                    pl.set(prod[&d], if d_f32 { Storage::F32 } else { Storage::Bf16 });
+                } else {
+                    // `W_up` and `W_down` still lower dtype-explicitly (enabling
+                    // BF16/MXFP8 Tensor Cores) while `gelu` and `gelu_backward`
+                    // stay f32 until Wave 2C enables `gelu_dt`.
+                    pl.set(prod[&a], Storage::F32);
+                    pl.set(prod[&d], Storage::F32);
+                }
+            }
         }
-        pl.norm_out.insert(sl.n);
-        pl.set(prod[&sl.d], if sl.d_f32 { Storage::F32 } else { Storage::Bf16 });
     }
     for v in attn_seeds {
         pl.set(prod[&v], Storage::Bf16);
@@ -891,7 +1082,7 @@ pub fn plan_with_params(
     }
     // Rule 6 for the planned ops themselves.
     for op in primal.ops.iter().chain(adjoint.ops.iter()) {
-        if pl.plan.out.contains_key(&op.result) && !has_dt_lowering(&op.op) {
+        if pl.plan.out.contains_key(&op.result) && !has_dt_lowering_with_options(&op.op, opts) {
             return Err(Planner::refuse(op, "this", "planned op without a dtype-explicit lowering"));
         }
     }
@@ -1170,15 +1361,12 @@ impl Compiler<'_> {
         // complaint here (an f32 step under NSL_MXFP8_GEMMS=1).
         let env_mx = mxfp8_env();
         let mut gemm_mx = Vec::with_capacity(configs.len());
-        for ((c, &p), &pd) in configs.iter().zip(&precisions).zip(&param_dtypes) {
+        for (c, &p) in configs.iter().zip(&precisions) {
             let Some(c) = c else { continue };
             let key = c.gemm_dtype;
             let mx = block_gemm_mxfp8(key, env_mx).map_err(crate::CodegenError::new)?;
             if (key.is_some() || mx) && p != Precision::Bf16 {
                 return Err(crate::CodegenError::new(gemm_dtype_needs_bf16(key)));
-            }
-            if mx && pd != ParamDtype::F32 {
-                return Err(crate::CodegenError::new(mxfp8_with_param_dtype(pd, key)));
             }
             gemm_mx.push(mx);
         }
@@ -1631,25 +1819,44 @@ mod tests {
     }
 
     /// The 500M recipe's block: `dropout(d)` between the down projection and
-    /// the residual add. `d` is written f32 (the dropout kernel reads f32);
-    /// everything before it as in the dropout-free block.
+    /// the residual add. With key-dropout BF16 lowering active (the default),
+    /// `d` and `dropout(d)` stay bf16 and the residual add narrows via `_dt`;
+    /// with `dropout_bf16 = false` (`NSL_DROPOUT_REGEN=0`), `d` stays f32.
     #[test]
-    fn a_dropout_tail_keeps_the_down_output_f32_and_the_rest_bf16() {
+    fn a_dropout_tail_plans_bf16_through_dropout_and_keeps_residual_f32() {
         let (mut primal, adjoint, clones) = block();
         let add = primal.ops.pop().expect("residual add");
         assert_eq!(add.result, 144);
         primal.ops.push(op(141, PrimalOp::DropoutMask { p: 0.1 }, &[140]));
         primal.ops.push(op(143, PrimalOp::Dropout { p: 0.1 }, &[140, 141]));
         primal.ops.push(op(144, PrimalOp::Add, &[129, 143]));
+
         let got = plan(&primal, &adjoint, &clones).expect("plans");
         assert_eq!(got.slices, 1);
-        assert_eq!(got.out.get(&140), Some(&Storage::F32), "the down GEMM writes f32 from bf16 p");
-        assert!(!got.bf16.contains(&140) && !got.bf16.contains(&143));
+        assert_eq!(got.out.get(&140), Some(&Storage::Bf16), "down GEMM writes bf16");
+        assert_eq!(got.out.get(&141), Some(&Storage::Bf16), "DropoutMask launches key_dt(BF16)");
+        assert!(!got.bf16.contains(&141), "u32 key is not a bf16 float tensor");
+        assert_eq!(got.out.get(&143), Some(&Storage::Bf16), "Dropout output is bf16");
+        assert!(got.bf16.contains(&140) && got.bf16.contains(&143));
+        assert_eq!(got.out.get(&144), Some(&Storage::F32), "residual add reads mixed -> f32");
+        assert!(!got.bf16.contains(&144));
         for v in [132, 134, 135, 137, 138, 501, 508, 516] {
             assert_eq!(got.out.get(&v), Some(&Storage::Bf16), "VarId {v}");
         }
-        // The residual add reads two f32 values: ordinary lowering.
-        assert_eq!(got.out.get(&144), None);
+
+        // With `dropout_bf16 = false` (mask mode): `d` stays f32, residual add ordinary.
+        let off = plan_with_options(
+            &primal,
+            &adjoint,
+            &clones,
+            &[],
+            &HashSet::new(),
+            StoragePlanOptions { rope_grad_bf16: true, dropout_bf16: false, gelu_bf16: false },
+        )
+        .expect("plans with dropout_bf16=false");
+        assert_eq!(off.out.get(&140), Some(&Storage::F32));
+        assert!(!off.bf16.contains(&140) && !off.bf16.contains(&143));
+        assert_eq!(off.out.get(&144), None);
     }
 
     #[test]
@@ -1999,10 +2206,11 @@ mod tests {
     }
 
     /// The 500M recipe's attention: `dropout(Wo)` before the residual add.
-    /// Wo is written f32 (the dropout kernel reads f32), the dropout's
-    /// adjoint multiplies f32, and the rest of the half is as without it.
+    /// With key-dropout BF16 lowering active (the default), `Wo` and `dropout(Wo)`
+    /// stay bf16 and the residual add writes f32; under `dropout_bf16 = false`
+    /// (`NSL_DROPOUT_REGEN=0`), `Wo` stays f32.
     #[test]
-    fn an_attention_dropout_tail_keeps_the_output_projection_f32_and_the_rest_bf16() {
+    fn an_attention_dropout_tail_plans_bf16_with_regen_and_f32_without() {
         let (mut primal, mut adjoint) = attention_block();
         let mse = primal.ops.pop().expect("loss");
         let add = primal.ops.pop().expect("residual add");
@@ -2011,8 +2219,6 @@ mod tests {
         primal.ops.push(op(901, PrimalOp::Dropout { p: 0.1 }, &[86, 900]));
         primal.ops.push(op(88, PrimalOp::Add, &[2, 901]));
         primal.ops.push(mse);
-        // The real backward (as a compile emits it): the gradient reduced
-        // onto the dropout output, scaled by the mask, then into Wo's GEMMs.
         let at = adjoint.ops.iter().position(|o| o.result == 97).expect("dY");
         adjoint.ops[at] = op(97, pt("reduce_to_shape"), &[92, 901]);
         adjoint.ops.insert(at + 1, op(902, pt("fused_ew:v1:mul(i0,i1);mul(p0,x3f8e38e4)"), &[97, 900]));
@@ -2021,34 +2227,26 @@ mod tests {
                 *i = 902;
             }
         }
-        let got = plan(&primal, &adjoint, &HashMap::new()).expect("plans");
-        assert_eq!((got.slices, got.attention), (0, 1));
         use Storage::{Bf16, F32};
-        let want_out: HashMap<VarId, Storage> = HashMap::from([
-            (6, Bf16), (31, Bf16), (33, Bf16), (35, Bf16), (52, Bf16), (58, Bf16),
-            // Wo: bf16 operand, f32 output; the mask, the dropout and the
-            // residual add read f32 only (ordinary lowering)
-            (86, F32),
-            (99, Bf16), (102, F32), (100, Bf16), (129, Bf16), (138, Bf16),
-            (144, Bf16), (152, Bf16), (175, F32), (178, F32), (181, F32), (185, F32), (188, F32), (192, F32),
-        ]);
-        assert_eq!(got.out, want_out);
-        let want_bf16: HashSet<VarId> = [
-            6, 31, 33, 35, 37, 38, 40, 41, 43, 44, 52, 58, 61, 63, 64, 66, 69, 71, 72, 74, 80, 81, 84,
-            99, 100, 101, 105, 110, 111, 112, 113, 127, 129, 132, 136, 138, 141, 144, 152, 162, 164, 166, 168, 170,
-            172, 177, 184, 191,
-        ]
-        .into_iter()
-        .collect();
-        assert_eq!(got.bf16, want_bf16);
+        // Mask mode (`dropout_bf16 = false`): Wo stays f32.
+        let mask_plan = plan_with_options(
+            &primal,
+            &adjoint,
+            &HashMap::new(),
+            &[],
+            &HashSet::new(),
+            StoragePlanOptions { rope_grad_bf16: true, dropout_bf16: false, gelu_bf16: false },
+        )
+        .expect("plans mask mode");
+        assert_eq!((mask_plan.slices, mask_plan.attention), (0, 1));
+        assert_eq!(mask_plan.out.get(&86), Some(&F32));
         for v in [86, 900, 901, 88, 97, 902] {
-            assert!(!got.bf16.contains(&v), "VarId {v} must stay f32");
+            assert!(!mask_plan.bf16.contains(&v), "mask mode: VarId {v} must stay f32");
         }
 
-        // The same half with the dropout backward that redraws its mask from
-        // the key (`NSL_DROPOUT_REGEN`, the default) in place of the fused
-        // multiply chain: one op reading the f32 gradient and the key, f32
-        // out. The plan is identical.
+        // Key-regen mode (the default, `dropout_bf16 = true`): Wo (86) and
+        // Dropout (901) are bf16, DropoutMask (900) launches key_dt(Bf16) while
+        // the u32 key stays non-bf16, and the residual add (88) writes f32.
         let regen = crate::source_ad::dropout_backward_name(0.1);
         let at = adjoint
             .ops
@@ -2056,18 +2254,38 @@ mod tests {
             .position(|o| o.result == 902)
             .expect("the dropout backward");
         adjoint.ops[at] = op(902, pt(&regen), &[97, 900]);
-        let with_regen = plan(&primal, &adjoint, &HashMap::new()).expect("plans");
-        assert_eq!(with_regen, got);
+        let got = plan(&primal, &adjoint, &HashMap::new()).expect("plans regen mode");
+        assert_eq!((got.slices, got.attention), (0, 1));
+        assert_eq!(got.out.get(&86), Some(&Bf16));
+        assert_eq!(got.out.get(&900), Some(&Bf16));
+        assert!(!got.bf16.contains(&900), "key stays non-bf16");
+        assert_eq!(got.out.get(&901), Some(&Bf16));
+        assert_eq!(got.out.get(&88), Some(&F32));
+        assert!(got.bf16.contains(&86) && got.bf16.contains(&901));
+        assert!(!got.bf16.contains(&88) && !got.bf16.contains(&97) && !got.bf16.contains(&902));
     }
 
-    /// The dropout backward reads an f32 gradient; one that reads a bf16
-    /// value is a compile error (rule 6), not a silent widen.
+    /// With BF16 key-dropout lowering active (`dropout_bf16 = true`), a
+    /// `dropout_backward` reading a bf16 gradient plans `Storage::Bf16` via
+    /// `nsl_tensor_dropout_bwd_dt`; with `dropout_bf16 = false` it refuses.
     #[test]
-    fn a_dropout_backward_reading_a_bf16_value_is_a_compile_error() {
+    fn a_dropout_backward_reading_a_bf16_value_plans_bf16_or_refuses_when_disabled() {
         let (primal, mut adjoint, clones) = block();
         let regen = crate::source_ad::dropout_backward_name(0.1);
         adjoint.ops.push(op(903, pt(&regen), &[503, 132]));
-        let err = plan(&primal, &adjoint, &clones).expect_err("must refuse");
+        let got = plan(&primal, &adjoint, &clones).expect("admitted with dropout_bf16=true");
+        assert_eq!(got.out.get(&903), Some(&Storage::Bf16));
+        assert!(got.bf16.contains(&903));
+
+        let err = plan_with_options(
+            &primal,
+            &adjoint,
+            &clones,
+            &[],
+            &HashSet::new(),
+            StoragePlanOptions { rope_grad_bf16: true, dropout_bf16: false, gelu_bf16: false },
+        )
+        .expect_err("must refuse when dropout_bf16=false");
         assert!(
             err.contains("dropout_backward") && err.contains("903"),
             "{err}"

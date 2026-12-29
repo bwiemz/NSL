@@ -16,6 +16,7 @@ use std::ffi::{c_void, CString};
 use std::sync::{Mutex, OnceLock};
 
 use cudarc::driver::sys::CUresult;
+use nsl_kir::kernel_ir::MmaOperandTy;
 use nsl_kir::kernels::flash_attn::bwd::{self as kbwd, BwdConfig};
 use nsl_kir::kernels::flash_attn::fwd::FwdConfig;
 
@@ -32,7 +33,7 @@ struct Built {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Which {
     Fwd(FwdConfig),
-    Pre(u32, nsl_kir::kernels::storage::Storage, bool),
+    Pre(u32, nsl_kir::kernels::storage::Storage, bool, MmaOperandTy),
     Dq(BwdConfig),
     Dkdv(BwdConfig),
 }
@@ -44,8 +45,8 @@ fn built(which: Which) -> &'static Built {
     guard.entry(which).or_insert_with(|| {
         let (ptx, name) = match which {
             Which::Fwd(c) => (nsl_kir::kernels::flash_attn::fwd::ptx(c), c.kernel_name()),
-            Which::Pre(hd, io, bshd) => {
-                let c = BwdConfig::pre_only(hd).with_io(io).with_bshd(bshd);
+            Which::Pre(hd, io, bshd, mma_ty) => {
+                let c = BwdConfig::pre_only(hd).with_io(io).with_bshd(bshd).with_mma_ty(mma_ty);
                 (kbwd::pre_ptx(c), c.pre_kernel_name())
             }
             Which::Dq(c) => (kbwd::dq_ptx(c), c.dq_kernel_name()),
@@ -72,8 +73,8 @@ fn launch(which: Which, grid: [u32; 3], threads: u32, args: &[*mut c_void], smem
 const MAX_GRID_Y: u64 = 65_535;
 
 /// The compute capability these kernels need: `ldmatrix`, `mma.sync
-/// m16n8k16` with f16 operands and the f16x2 packing `cvt.rn.f16x2.f32` are
-/// sm_80 instructions, and the PTX is printed for `.target sm_80`.
+/// m16n8k16` with f16/bf16 operands and `cp.async` are sm_80 instructions,
+/// and the PTX is printed for `.target sm_80`.
 pub(crate) const MIN_SM: u32 = 80;
 
 /// Whether the current device can run these kernels (compute capability
@@ -116,7 +117,8 @@ pub(crate) fn supports_bshd(batch: usize, head_dim: usize, heads: usize, kv_head
 
 /// Device pointers and shape of one attention problem. `q`/`o` are
 /// `[batch, heads, seq, head_dim]`, `k`/`v` `[batch, kv_heads, seq,
-/// head_dim]`, `lse` `[batch, heads, seq]`, all f32 and contiguous.
+/// head_dim]`, `lse` `[batch, heads, seq]` (f32). When `seg_ids != 0`, it
+/// points to a `[batch, seq]` `u16` device buffer for packed-sequence masking.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FwdLaunch {
     pub q: u64,
@@ -124,6 +126,7 @@ pub(crate) struct FwdLaunch {
     pub v: u64,
     pub o: u64,
     pub lse: u64,
+    pub seg_ids: u64,
     pub batch: usize,
     pub heads: usize,
     pub kv_heads: usize,
@@ -145,20 +148,31 @@ pub(crate) fn forward(a: &FwdLaunch) -> CUresult {
 
 /// Whether causal launches use the heaviest-first grid order
 /// ([`FwdConfig::lpt`], [`BwdConfig::lpt`]). `NSL_TC_ATTN_LPT=0` restores the
-/// tile-major order (the same per-CTA work and results, dispatched in a
-/// different order); read once.
+/// tile-major order; read once.
 fn lpt_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("NSL_TC_ATTN_LPT").ok().as_deref() != Some("0"))
 }
 
-/// Whether the backward kernels keep their default register bounds
-/// ([`BwdConfig::default_min_ctas`]: 3 CTAs per SM at head_dim 64).
-/// `NSL_TC_ATTN_MIN_CTAS=0` lets ptxas choose (the same results, the previous
-/// register allocation); read once.
+/// Whether the backward kernels keep their default register bounds.
+/// `NSL_TC_ATTN_MIN_CTAS=0` lets ptxas choose; read once.
 fn min_ctas_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("NSL_TC_ATTN_MIN_CTAS").ok().as_deref() != Some("0"))
+}
+
+/// Whether bf16-I/O tensor-core attention kernels execute native BF16 MMA
+/// (`NSL_TC_ATTN_BF16_MMA=0` restores the legacy f16 MMA + dO-prescale path).
+fn bf16_mma_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NSL_TC_ATTN_BF16_MMA").ok().as_deref() != Some("0"))
+}
+
+/// Whether native BF16 MMA tensor-core attention kernels double-buffer SMEM
+/// tiles with `cp.async.cg` (`NSL_TC_ATTN_CPASYNC=0` falls back to TileMap).
+fn cpasync_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NSL_TC_ATTN_CPASYNC").ok().as_deref() != Some("0"))
 }
 
 /// The heaviest-first grid puts the tile count in `gridDim.y`.
@@ -168,6 +182,7 @@ fn lpt_fits(tiles: u32) -> bool {
 
 /// [`forward`] with Q, K, V and O stored as `io` (bf16: option (a) of bf16
 /// activation storage; the log-sum-exp stays f32).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn forward_io(a: &FwdLaunch, io: nsl_kir::kernels::storage::Storage) -> CUresult {
     forward_io_layout(a, io, false)
 }
@@ -175,24 +190,36 @@ pub(crate) fn forward_io(a: &FwdLaunch, io: nsl_kir::kernels::storage::Storage) 
 /// [`forward_io`] with every operand in the `[batch, seq, heads, head_dim]`
 /// layout when `bshd` ([`supports_bshd`] must hold).
 pub(crate) fn forward_io_layout(a: &FwdLaunch, io: nsl_kir::kernels::storage::Storage, bshd: bool) -> CUresult {
-    let cfg = FwdConfig::new(a.head_dim as u32, a.causal).with_io(io).with_bshd(bshd);
+    let mma_ty = if io == nsl_kir::kernels::storage::Storage::Bf16 && bf16_mma_enabled() {
+        MmaOperandTy::Bf16
+    } else {
+        MmaOperandTy::F16
+    };
+    let cfg = FwdConfig::new(a.head_dim as u32, a.causal)
+        .with_io(io)
+        .with_bshd(bshd)
+        .with_mma_ty(mma_ty)
+        .with_pipelined(cpasync_enabled())
+        .with_packed(a.seg_ids != 0);
     let lpt = lpt_enabled() && lpt_fits((a.seq as u32).div_ceil(cfg.block_m()));
     forward_with(cfg.with_lpt(lpt), a)
 }
 
-/// [`forward`] with an explicit tiling (`cfg` must match `a`'s head_dim and
-/// causality).
+/// [`forward`] with an explicit tiling (`cfg` must match `a`'s head_dim,
+/// causality, and packed mode).
 pub(crate) fn forward_with(cfg: FwdConfig, a: &FwdLaunch) -> CUresult {
     debug_assert!(supports(a.batch, a.head_dim, a.heads, a.kv_heads, a.seq));
     debug_assert!(!cfg.bshd || supports_bshd(a.batch, a.head_dim, a.heads, a.kv_heads, a.seq));
     debug_assert!(cfg.head_dim as usize == a.head_dim && cfg.causal == a.causal);
+    debug_assert!(!cfg.packed || a.seg_ids != 0);
     let grid = cfg.grid(a.batch as u32, a.heads as u32, a.seq as u32);
     let (mut q, mut k, mut v, mut o, mut lse) = (a.q, a.k, a.v, a.o, a.lse);
     let mut seq = a.seq as u32;
     let mut heads = a.heads as u32;
     let mut kv_heads = a.kv_heads as u32;
     let mut scale = a.scale;
-    let args: [*mut c_void; 9] = [
+    let mut seg_ids = a.seg_ids;
+    let mut args: Vec<*mut c_void> = vec![
         &mut q as *mut _ as *mut c_void,
         &mut k as *mut _ as *mut c_void,
         &mut v as *mut _ as *mut c_void,
@@ -203,14 +230,18 @@ pub(crate) fn forward_with(cfg: FwdConfig, a: &FwdLaunch) -> CUresult {
         &mut kv_heads as *mut _ as *mut c_void,
         &mut scale as *mut _ as *mut c_void,
     ];
-    launch(Which::Fwd(cfg), grid, cfg.threads(), &args, 0)
+    if cfg.packed {
+        args.push(&mut seg_ids as *mut _ as *mut c_void);
+    }
+    launch(Which::Fwd(cfg), grid, cfg.threads(), &args, cfg.smem_bytes())
 }
 
 /// Device pointers and shape of one attention backward. Shapes as in
 /// [`FwdLaunch`]; `o` and `lse` are the forward's outputs, `dout` the
 /// output gradient (`o`'s shape); `dq` (`q`'s shape) and `dk`/`dv` (`k`'s
 /// shape) are written in full. `dvec` (`[batch, heads, seq]` f32) and `gmax`
-/// (`[batch, heads]` u32) are scratch the caller provides.
+/// (`[batch, heads]` u32, unused under BF16 MMA) are scratch the caller
+/// provides. When `seg_ids != 0`, it points to `[batch, seq]` `u16` segment IDs.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BwdLaunch {
     pub q: u64,
@@ -224,6 +255,7 @@ pub(crate) struct BwdLaunch {
     pub dv: u64,
     pub dvec: u64,
     pub gmax: u64,
+    pub seg_ids: u64,
     pub batch: usize,
     pub heads: usize,
     pub kv_heads: usize,
@@ -233,9 +265,9 @@ pub(crate) struct BwdLaunch {
     pub causal: bool,
 }
 
-/// Launch the backward: the D / max|dO| pre-pass, then the dQ kernel and
-/// the dK/dV kernel, in stream order. Returns the first failing launch's
-/// status.
+/// Launch the backward: the D (and max|dO| under F16 MMA) pre-pass, then the
+/// dQ kernel and the dK/dV kernel, in stream order. Returns the first failing
+/// launch's status.
 // The f32 entry points the kernel gates below call; production dispatch
 // goes through the `_io` forms, which name the operand storage.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -244,6 +276,7 @@ pub(crate) fn backward(a: &BwdLaunch) -> CUresult {
 }
 
 /// [`backward`] with Q, K, V, O, dO, dQ, dK and dV stored as `io`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn backward_io(a: &BwdLaunch, io: nsl_kir::kernels::storage::Storage) -> CUresult {
     backward_io_layout(a, io, false)
 }
@@ -260,10 +293,21 @@ pub(crate) fn backward_io_layout(a: &BwdLaunch, io: nsl_kir::kernels::storage::S
 }
 
 /// The backward variant [`backward_io_layout`] launches before the grid order
-/// is chosen: the default tilings and register bounds, or (`min_ctas` off,
-/// `NSL_TC_ATTN_MIN_CTAS=0`) no register bounds.
+/// is chosen: native BF16 MMA + `cp.async` pipelining for `Storage::Bf16`
+/// (unless disabled by kill-switches), packed mode when `a.seg_ids != 0`, and
+/// the default register bounds unless `min_ctas` is off.
 fn backward_config(a: &BwdLaunch, io: nsl_kir::kernels::storage::Storage, bshd: bool, min_ctas: bool) -> BwdConfig {
-    let cfg = BwdConfig::new(a.head_dim as u32, a.causal).with_io(io).with_bshd(bshd);
+    let mma_ty = if io == nsl_kir::kernels::storage::Storage::Bf16 && bf16_mma_enabled() {
+        MmaOperandTy::Bf16
+    } else {
+        MmaOperandTy::F16
+    };
+    let cfg = BwdConfig::new(a.head_dim as u32, a.causal)
+        .with_io(io)
+        .with_bshd(bshd)
+        .with_mma_ty(mma_ty)
+        .with_pipelined(cpasync_enabled())
+        .with_packed(a.seg_ids != 0);
     if min_ctas { cfg } else { cfg.with_dq_min_ctas(0).with_dkdv_min_ctas(0) }
 }
 
@@ -274,10 +318,13 @@ pub(crate) fn backward_with(cfg: BwdConfig, a: &BwdLaunch, run: [bool; 3]) -> CU
     debug_assert!(supports(a.batch, a.head_dim, a.heads, a.kv_heads, a.seq));
     debug_assert!(!cfg.bshd || supports_bshd(a.batch, a.head_dim, a.heads, a.kv_heads, a.seq));
     debug_assert!(cfg.head_dim as usize == a.head_dim && cfg.causal == a.causal);
+    debug_assert!(!cfg.packed || a.seg_ids != 0);
     let rows = (a.batch * a.heads * a.seq) as u32;
+    let use_gmax = cfg.mma_ty == MmaOperandTy::F16;
 
     let (mut q, mut k, mut v, mut o, mut lse, mut dout) = (a.q, a.k, a.v, a.o, a.lse, a.dout);
-    let (mut dq, mut dk, mut dv, mut dvec, mut gmax) = (a.dq, a.dk, a.dv, a.dvec, a.gmax);
+    let (mut dq, mut dk, mut dv, mut dvec, mut gmax, mut seg_ids) =
+        (a.dq, a.dk, a.dv, a.dvec, a.gmax, a.seg_ids);
     let mut rows_arg = rows;
     let mut seq = a.seq as u32;
     let mut heads = a.heads as u32;
@@ -287,54 +334,75 @@ pub(crate) fn backward_with(cfg: BwdConfig, a: &BwdLaunch, run: [bool; 3]) -> CU
     let u = |x: &mut u32| x as *mut u32 as *mut c_void;
 
     if run[0] {
-        // gmax holds a running maximum: it must start at zero.
-        inner::memset_d8(a.gmax as *mut c_void, a.batch * a.heads * 4);
         let mut heads_arg = a.heads as u32;
-        let mut pre_args = vec![p(&mut dout), p(&mut o), p(&mut dvec), p(&mut gmax), u(&mut rows_arg), u(&mut seq)];
+        let mut pre_args = vec![p(&mut dout), p(&mut o), p(&mut dvec)];
+        if use_gmax {
+            // gmax holds a running maximum: it must start at zero.
+            inner::memset_d8(a.gmax as *mut c_void, a.batch * a.heads * 4);
+            pre_args.push(p(&mut gmax));
+        }
+        pre_args.push(u(&mut rows_arg));
+        pre_args.push(u(&mut seq));
         if cfg.bshd {
             pre_args.push(u(&mut heads_arg));
         }
-        let rc = launch(Which::Pre(cfg.head_dim, cfg.io, cfg.bshd), cfg.pre_grid(rows), cfg.pre_threads(), &pre_args, 0);
+        let rc = launch(
+            Which::Pre(cfg.head_dim, cfg.io, cfg.bshd, cfg.mma_ty),
+            cfg.pre_grid(rows),
+            cfg.pre_threads(),
+            &pre_args,
+            0,
+        );
         if rc != CUresult::CUDA_SUCCESS {
             return rc;
         }
     }
-    let dq_args = [
-        p(&mut q),
-        p(&mut k),
-        p(&mut v),
-        p(&mut dout),
-        p(&mut lse),
-        p(&mut dvec),
-        p(&mut dq),
-        u(&mut seq),
-        u(&mut heads),
-        u(&mut kv_heads),
-        &mut scale as *mut f32 as *mut c_void,
-    ];
     if run[1] {
+        let mut dq_args = vec![
+            p(&mut q),
+            p(&mut k),
+            p(&mut v),
+            p(&mut dout),
+            p(&mut lse),
+            p(&mut dvec),
+            p(&mut dq),
+            u(&mut seq),
+            u(&mut heads),
+            u(&mut kv_heads),
+            &mut scale as *mut f32 as *mut c_void,
+        ];
+        if cfg.packed {
+            dq_args.push(p(&mut seg_ids));
+        }
         let grid = cfg.dq_grid(a.batch as u32, a.heads as u32, a.seq as u32);
-        let rc = launch(Which::Dq(cfg), grid, cfg.dq_threads(), &dq_args, 0);
+        let rc = launch(Which::Dq(cfg), grid, cfg.dq_threads(), &dq_args, cfg.dq_smem_bytes());
         if rc != CUresult::CUDA_SUCCESS {
             return rc;
         }
     }
-    let dkdv_args = [
-        p(&mut q),
-        p(&mut k),
-        p(&mut v),
-        p(&mut dout),
-        p(&mut lse),
-        p(&mut dvec),
-        p(&mut gmax),
-        p(&mut dk),
-        p(&mut dv),
-        u(&mut seq),
-        u(&mut heads),
-        u(&mut kv_heads),
-        &mut scale as *mut f32 as *mut c_void,
-    ];
     if run[2] {
+        let mut dkdv_args = vec![
+            p(&mut q),
+            p(&mut k),
+            p(&mut v),
+            p(&mut dout),
+            p(&mut lse),
+            p(&mut dvec),
+        ];
+        if use_gmax {
+            dkdv_args.push(p(&mut gmax));
+        }
+        dkdv_args.extend([
+            p(&mut dk),
+            p(&mut dv),
+            u(&mut seq),
+            u(&mut heads),
+            u(&mut kv_heads),
+            &mut scale as *mut f32 as *mut c_void,
+        ]);
+        if cfg.packed {
+            dkdv_args.push(p(&mut seg_ids));
+        }
         let grid = cfg.dkdv_grid(a.batch as u32, a.kv_heads as u32, a.seq as u32);
         return launch(Which::Dkdv(cfg), grid, cfg.dkdv_threads(), &dkdv_args, cfg.dkdv_smem_bytes());
     }
@@ -479,6 +547,7 @@ pub(crate) mod tests {
             v: vd as u64,
             o: od as u64,
             lse: ld as u64,
+            seg_ids: 0,
             batch: sh.b,
             heads: sh.h,
             kv_heads: sh.kvh,
@@ -530,15 +599,20 @@ pub(crate) mod tests {
     #[test]
     fn the_min_ctas_switch_drops_both_register_bounds() {
         use nsl_kir::kernels::storage::Storage;
-        for (head_dim, bound) in [(64, 3), (128, 0)] {
+        for (io, head_dim, bound) in [
+            (Storage::F32, 64, 3),
+            (Storage::F32, 128, 0),
+            (Storage::Bf16, 64, 3),
+            (Storage::Bf16, 128, if bf16_mma_enabled() { 2 } else { 0 }),
+        ] {
             let a = BwdLaunch {
-                q: 0, k: 0, v: 0, o: 0, lse: 0, dout: 0, dq: 0, dk: 0, dv: 0, dvec: 0, gmax: 0,
+                q: 0, k: 0, v: 0, o: 0, lse: 0, dout: 0, dq: 0, dk: 0, dv: 0, dvec: 0, gmax: 0, seg_ids: 0,
                 batch: 2, heads: 8, kv_heads: 2, seq: 256, head_dim, scale: 0.125, causal: true,
             };
             for bshd in [false, true] {
-                let on = backward_config(&a, Storage::Bf16, bshd, true);
+                let on = backward_config(&a, io, bshd, true);
                 assert_eq!((on.dq_min_ctas, on.dkdv_min_ctas), (bound, bound));
-                let off = backward_config(&a, Storage::Bf16, bshd, false);
+                let off = backward_config(&a, io, bshd, false);
                 assert_eq!((off.dq_min_ctas, off.dkdv_min_ctas), (0, 0));
                 assert_eq!(off, on.with_dq_min_ctas(0).with_dkdv_min_ctas(0), "only the bounds differ");
             }
@@ -663,6 +737,7 @@ pub(crate) mod tests {
             v: vd as u64,
             o: od as u64,
             lse: ld as u64,
+            seg_ids: 0,
             batch: sh.b,
             heads: sh.h,
             kv_heads: sh.kvh,
@@ -687,6 +762,7 @@ pub(crate) mod tests {
             dv: dvd as u64,
             dvec: dvec as u64,
             gmax: gmax as u64,
+            seg_ids: 0,
             batch: sh.b,
             heads: sh.h,
             kv_heads: sh.kvh,
@@ -820,19 +896,21 @@ pub(crate) mod tests {
             let dout = round(rng.vec(n_q, amp));
             let scale = 1.0 / (sh.d as f32).sqrt();
             let fl = |q: u64, k: u64, v: u64, o: u64, lse: u64| FwdLaunch {
-                q, k, v, o, lse,
+                q, k, v, o, lse, seg_ids: 0,
                 batch: sh.b, heads: sh.h, kv_heads: sh.kvh, seq: sh.s, head_dim: sh.d, scale, causal: sh.causal,
             };
-            // f32 I/O on the bf16 values.
+            // f32 I/O on the bf16 values (f16 MMA).
             let (q32, k32, v32) = (upload(&q), upload(&k), upload(&v));
             let (o32, l32) = (poisoned(n_q), poisoned(n_l));
-            assert_eq!(forward_io(&fl(q32 as u64, k32 as u64, v32 as u64, o32 as u64, l32 as u64), Storage::F32), CUresult::CUDA_SUCCESS);
-            // bf16 I/O.
+            let fcfg_f32 = FwdConfig::new(sh.d as u32, sh.causal).with_io(Storage::F32);
+            let fcfg_bf16 = FwdConfig::new(sh.d as u32, sh.causal).with_io(Storage::Bf16);
+            assert_eq!(forward_with(fcfg_f32, &fl(q32 as u64, k32 as u64, v32 as u64, o32 as u64, l32 as u64)), CUresult::CUDA_SUCCESS);
+            // bf16 I/O (f16 MMA, matching f32 kernel's MMA arithmetic).
             let (q16, k16, v16) = (upload_bf16(&q), upload_bf16(&k), upload_bf16(&v));
             let o16 = inner::alloc_managed(n_q * 2);
             inner::memset_d8_value(o16, 0xFF, n_q * 2);
             let l16 = poisoned(n_l);
-            assert_eq!(forward_io(&fl(q16 as u64, k16 as u64, v16 as u64, o16 as u64, l16 as u64), Storage::Bf16), CUresult::CUDA_SUCCESS);
+            assert_eq!(forward_with(fcfg_bf16, &fl(q16 as u64, k16 as u64, v16 as u64, o16 as u64, l16 as u64)), CUresult::CUDA_SUCCESS);
             assert_eq!(unsafe { cudarc::driver::sys::cuCtxSynchronize() }, CUresult::CUDA_SUCCESS);
             let o_f32 = download(o32, n_q);
             let o_b16 = download_bits(o16, n_q);
@@ -852,11 +930,12 @@ pub(crate) mod tests {
                     inner::memset_d8_value(p, 0xFF, n * w);
                 }
                 let (dvec, gmax) = (poisoned(n_l), poisoned(sh.b * sh.h));
-                let rc = backward_io(&BwdLaunch {
+                let bcfg = BwdConfig::new(sh.d as u32, sh.causal).with_io(io);
+                let rc = backward_with(bcfg, &BwdLaunch {
                     q: qp, k: kp, v: vp, o: op, lse, dout: dop,
-                    dq: dq as u64, dk: dk as u64, dv: dv as u64, dvec: dvec as u64, gmax: gmax as u64,
+                    dq: dq as u64, dk: dk as u64, dv: dv as u64, dvec: dvec as u64, gmax: gmax as u64, seg_ids: 0,
                     batch: sh.b, heads: sh.h, kv_heads: sh.kvh, seq: sh.s, head_dim: sh.d, scale, causal: sh.causal,
-                }, io);
+                }, [true, true, true]);
                 assert_eq!(rc, CUresult::CUDA_SUCCESS, "{sh:?} {io:?} backward");
                 assert_eq!(unsafe { cudarc::driver::sys::cuCtxSynchronize() }, CUresult::CUDA_SUCCESS);
                 let get = |p: *mut c_void, n: usize| {
@@ -922,7 +1001,7 @@ pub(crate) mod tests {
         let rc = forward_with(
             fcfg,
             &FwdLaunch {
-                q: qd as u64, k: kd as u64, v: vd as u64, o: od as u64, lse: ld as u64,
+                q: qd as u64, k: kd as u64, v: vd as u64, o: od as u64, lse: ld as u64, seg_ids: 0,
                 batch: sh.b, heads: sh.h, kv_heads: sh.kvh, seq: sh.s, head_dim: sh.d, scale, causal: sh.causal,
             },
         );
@@ -931,7 +1010,7 @@ pub(crate) mod tests {
             bcfg,
             &BwdLaunch {
                 q: qd as u64, k: kd as u64, v: vd as u64, o: od as u64, lse: ld as u64, dout: dod as u64,
-                dq: dqd as u64, dk: dkd as u64, dv: dvd as u64, dvec: dvec as u64, gmax: gmax as u64,
+                dq: dqd as u64, dk: dkd as u64, dv: dvd as u64, dvec: dvec as u64, gmax: gmax as u64, seg_ids: 0,
                 batch: sh.b, heads: sh.h, kv_heads: sh.kvh, seq: sh.s, head_dim: sh.d, scale, causal: sh.causal,
             },
             [true, true, true],
@@ -1540,6 +1619,7 @@ pub(crate) mod tests {
                 v: vd as u64,
                 o: od as u64,
                 lse: ld as u64,
+                seg_ids: 0,
                 batch: sh.b,
                 heads: sh.h,
                 kv_heads: sh.kvh,
@@ -1560,6 +1640,7 @@ pub(crate) mod tests {
                 dv: dvd as u64,
                 dvec: dvec as u64,
                 gmax: gmax as u64,
+                seg_ids: 0,
                 batch: sh.b,
                 heads: sh.h,
                 kv_heads: sh.kvh,
@@ -1681,12 +1762,12 @@ pub(crate) mod tests {
                 let f = FwdConfig::new(sh.d as u32, sh.causal).with_io(io).with_lpt(true).with_bshd(bshd);
                 let b = BwdConfig::new(sh.d as u32, sh.causal).with_io(io).with_lpt(true).with_bshd(bshd);
                 let fl = FwdLaunch {
-                    q: qd as u64, k: kd as u64, v: vd as u64, o: od as u64, lse: ld as u64,
+                    q: qd as u64, k: kd as u64, v: vd as u64, o: od as u64, lse: ld as u64, seg_ids: 0,
                     batch: sh.b, heads: sh.h, kv_heads: sh.kvh, seq: sh.s, head_dim: sh.d, scale: 0.125, causal: sh.causal,
                 };
                 let bl = BwdLaunch {
                     q: qd as u64, k: kd as u64, v: vd as u64, o: od as u64, lse: ld as u64, dout: dod as u64,
-                    dq: dqd as u64, dk: dkd as u64, dv: dvd as u64, dvec: dvec as u64, gmax: gmax as u64,
+                    dq: dqd as u64, dk: dkd as u64, dv: dvd as u64, dvec: dvec as u64, gmax: gmax as u64, seg_ids: 0,
                     batch: sh.b, heads: sh.h, kv_heads: sh.kvh, seq: sh.s, head_dim: sh.d, scale: 0.125, causal: sh.causal,
                 };
                 assert_eq!(forward_with(f, &fl), CUresult::CUDA_SUCCESS);

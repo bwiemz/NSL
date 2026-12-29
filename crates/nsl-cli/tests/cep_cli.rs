@@ -381,8 +381,9 @@ fn cep_profile_prints_the_estimate_and_what_it_assumes() {
         .stdout(predicate::str::contains("us/token over 2048 tokens)"));
 }
 
-/// The shipped 50M model ties its output head to the embedding: 48,767,488
-/// parameters, not the 73.9M that counting the head again gives.
+/// The shipped v3 50M model ties its output head to the embedding: 50,606,592
+/// parameters (12L, d=512, V=32768, S=4096), not the ~67.4M that counting the
+/// head again gives.
 #[test]
 fn cep_profile_counts_a_tied_head_once() {
     let mut cmd = nsl();
@@ -393,10 +394,10 @@ fn cep_profile_counts_a_tied_head_once() {
         .arg("H100-SXM");
     cmd.assert()
         .success()
-        .stdout(predicate::str::contains("Params: 48.8M (48767488)"))
-        .stdout(predicate::str::contains("batch 1 x 1024 tokens"))
+        .stdout(predicate::str::contains("Params: 50.6M (50606592)"))
+        .stdout(predicate::str::contains("batch 1 x 4096 tokens"))
         .stdout(predicate::str::contains(
-            "Kernel launches per forward (fusion template): 66",
+            "Kernel launches per forward (fusion template): 98",
         ));
 }
 

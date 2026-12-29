@@ -351,6 +351,9 @@ impl Compiler<'_> {
                 items.get(actual_index).cloned()
             }
             Type::List(elem_ty) => Some((**elem_ty).clone()),
+            // A data loader's batch (see `compile_batch_unpack`): each name
+            // takes a tensor of its own.
+            Type::Dict(_, value) if value.is_tensor() => Some((**value).clone()),
             _ => None,
         }
     }
@@ -414,6 +417,12 @@ impl Compiler<'_> {
         container_ty: Option<&Type>,
         owning: bool,
     ) -> Result<(), CodegenError> {
+        if matches!(container_ty.map(Type::strip_borrow), Some(Type::Dict(..))) {
+            return Err(CodegenError::new(
+                "a dict cannot be unpacked: read its entries by key, as in `d[\"name\"]`. Only the \
+                 batch a data loader's loop or a train step is given unpacks into its two fields",
+            ));
+        }
         let get_id = self.registry.runtime_fns["nsl_list_get"].0;
         let get_ref = self.module.declare_func_in_func(get_id, builder.func);
         let rest_positions: Vec<usize> = patterns

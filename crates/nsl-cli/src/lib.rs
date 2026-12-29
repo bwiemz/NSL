@@ -22,6 +22,7 @@ pub mod wggo_explain;
 pub mod loader;
 pub mod mangling;
 pub mod resolver;
+mod specialize;
 mod unique_names;
 
 // `nsl fmt`'s text normalizer, exposed so tests/fmt_roundtrip.rs can run it

@@ -1,0 +1,40 @@
+# models/coder1b/serve.nsl
+# NSL-Coder-1B v3 — CFIE Serving Spec with FP8 E4M3 Quantized KV-Cache
+#
+# Compile-time serving planner targeting NSL-Coder-1B v3 (28L, 4 KV heads,
+# head_dim=64, d_model=1536, d_ff=6144, vocab=32768, 4K context) with 2x
+# post-RoPE FP8 E4M3 KV-cache compression (`kv_quant: "fp8_e4m3"`).
+#
+# Build (from models/coder1b/):
+#   nsl build serve.nsl
+
+serve Coder1BServer:
+    max_batch: 32
+    max_seq: 4096
+    kv_layout: "static"
+    kv_quant: "fp8_e4m3"
+    target_gpu: "h100"
+
+    n_layers: 28
+    n_kv_heads: 4
+    head_dim: 64
+    d_model: 1536
+    d_ff: 6144
+    vocab_size: 32768
+
+    weights: "checkpoints/coder1b.safetensors"
+    tokenizer: "../../models/tokenizers/nsl_code_v3_v32768.json"
+    prompt: "model LinearLayer(d_in: int, d_out: int):\n    "
+    max_new_tokens: 128
+    eos_token_id: 32752
+
+    sampling:
+        temperature: 0.2
+        top_k: 40
+        top_p: 0.95
+        fused: true
+
+    @endpoint
+    fn complete(prompt: str) -> str:
+        let count = generate("Coder1BServer", prompt, 0)
+        print(count)

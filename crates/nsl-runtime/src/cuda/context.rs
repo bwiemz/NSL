@@ -167,6 +167,12 @@ pub(crate) struct CudaContext {
     /// Never freed — captured graph nodes may reference it for the life of the
     /// process, exactly as before.
     pub(crate) lt_workspace: OnceLock<(u64, usize)>,
+    /// Per-device cuBLAS workspace (`(device ptr, bytes)`, `(0, 0)` on alloc
+    /// failure) bound once to `self.cublas` via `cublasSetWorkspace_v2`.
+    /// Supplies a 32 MiB workspace for Hopper/Blackwell (`sm_90`/`sm_100`/`sm_120`)
+    /// split-K and wide-tile Tensor Core paths instead of cuBLAS's small legacy
+    /// default; released on `CudaContext` drop when initialized.
+    pub(crate) cublas_workspace: OnceLock<(u64, usize)>,
     /// Was `lt_matmul`'s `PLANS`, reached through [`CudaContext::with_cache`]
     /// so the plan type stays declared in `lt_matmul`.
     caches: Mutex<HashMap<TypeId, Box<dyn Any + Send>>>,
@@ -937,12 +943,28 @@ unsafe fn init_device(slot: usize) -> CudaContext {
             cublas: OnceLock::new(),
             cublaslt: OnceLock::new(),
             lt_workspace: OnceLock::new(),
+            cublas_workspace: OnceLock::new(),
             caches: Mutex::new(HashMap::new()),
             arena: Region::new(),
             slab: Region::new(),
             // Pure: no driver call, so building it inside this lazy init
             // cannot re-enter `device()`.
             allocator: Mutex::new(super::caching_allocator::CachingAllocator::new()),
+        }
+    }
+}
+
+impl Drop for CudaContext {
+    fn drop(&mut self) {
+        if let Some(&(ptr, _)) = self.cublas_workspace.get()
+            && ptr != 0
+        {
+            self.activate();
+            // SAFETY: `ptr` was allocated via `cuMemAlloc_v2` exclusively for
+            // this context's `cublas_workspace` and is released once on drop.
+            unsafe {
+                let _ = cuMemFree_v2(ptr as CUdeviceptr);
+            }
         }
     }
 }

@@ -23,7 +23,7 @@ from model import NSLCoder
 from nsl.nn.losses import cross_entropy
 
 print("NSL-Coder-500M FASE pretraining demo")
-print("Config: d_model=1280, n_layers=24, ~505M params, f32")
+print("Config: d_model=1024, n_layers=32, ~495M params, f32")
 
 let m = NSLCoder()
 m.to(cuda)

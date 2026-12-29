@@ -157,10 +157,13 @@ fn by_filter() -> float:
 
 fn by_sorted() -> float:
     let xs = fresh(9.75)
-    let ys = sorted(xs)
+    let ys = sorted(xs, key=total)
+    let ones = [full([1], 9.0), full([1], 8.0)]
+    let zs = sorted(ones)
     xs[0] = full([64], 7.0)
+    ones[1] = full([1], 7.0)
     let w = churn()
-    return total(ys[0])
+    return total(ys[0]) + total(zs[0])
 
 fn by_return(xs: list<Tensor>) -> Tensor:
     return xs[0]
@@ -402,7 +405,7 @@ print(printed())
 512
 576
 608
-688
+632
 640
 704
 768

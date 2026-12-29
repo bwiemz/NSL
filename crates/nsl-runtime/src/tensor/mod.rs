@@ -230,6 +230,9 @@ pub(crate) fn is_tracing() -> bool {
 #[repr(C)]
 pub struct NslTensor {
     pub(crate) magic: u32,          // MUST be first — 0x4E534C54 ("NSLT") when live, 0x0000DEAD after free
+    /// [`TENSOR_GUARD`], in what would be padding, so that a str that begins
+    /// with the magic's bytes is not taken for a tensor (a dict key).
+    pub(crate) guard: u32,
     pub(crate) data: *mut c_void,   // Opaque: CPU f64 or GPU f32
     pub(crate) shape: *mut i64,
     pub(crate) strides: *mut i64,
@@ -255,6 +258,9 @@ pub struct NslTensor {
     /// Decouples tensor identity from memory address for safe intermediate cleanup.
     pub(crate) tape_id: i64,
 }
+
+/// The word after the magic number: bytes that no UTF-8 text holds.
+pub(crate) const TENSOR_GUARD: u32 = u32::MAX;
 
 pub const NSL_TENSOR_DATA_OFFSET: usize = std::mem::offset_of!(NslTensor, data);
 // The ABI declares this offset as a number (`nsl_abi::wire::tensor::DATA_OFFSET`)
@@ -343,7 +349,7 @@ pub(crate) fn dtype_element_size(dtype: u16) -> usize {
         DTYPE_F64 => std::mem::size_of::<f64>(),
         DTYPE_F32 => std::mem::size_of::<f32>(),
         DTYPE_FP16 | DTYPE_BF16 | DTYPE_U16_TOKEN | DTYPE_U16_SEGMENT => std::mem::size_of::<u16>(),
-        DTYPE_INT8 | DTYPE_INT8_BLOCKWISE => std::mem::size_of::<i8>(),
+        DTYPE_INT8 | DTYPE_FP8E4M3 | DTYPE_FP8E5M2 | DTYPE_INT8_BLOCKWISE => std::mem::size_of::<i8>(),
         DTYPE_I32 => std::mem::size_of::<i32>(),  // i32 token IDs
         _ => custom_dtype_element_size(dtype),
     }
@@ -530,6 +536,7 @@ impl NslTensor {
     ) -> Self {
         Self {
             magic: TENSOR_MAGIC,
+            guard: TENSOR_GUARD,
             data,
             shape,
             strides,
@@ -1421,6 +1428,10 @@ pub extern "C" fn nsl_tensor_clone(tensor_ptr: i64) -> i64 {
         crate::nsl_log!(ERROR, "nsl", "nsl: clone called on null tensor");
         std::process::abort();
     }
+    if crate::quantize::is_qtensor(tensor_ptr) {
+        crate::quantize::retain_qtensor(tensor_ptr);
+        return tensor_ptr;
+    }
     // Note: clone always allocates to maintain memory accounting invariants.
     // (FBIP for clone is Phase 2 — requires codegen-level ownership tracking.)
     // Ensure we clone from contiguous data so non-contiguous views are handled correctly
@@ -1474,6 +1485,10 @@ pub extern "C" fn nsl_tensor_clone(tensor_ptr: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_retain(tensor_ptr: i64) {
     if tensor_ptr == 0 { return; }
+    if crate::quantize::is_qtensor(tensor_ptr) {
+        crate::quantize::retain_qtensor(tensor_ptr);
+        return;
+    }
     let tensor = NslTensor::from_ptr(tensor_ptr);
     let prev = tensor.refcount.fetch_add(1, Ordering::SeqCst);
     if tensor_trace_on() {
@@ -1648,6 +1663,10 @@ pub(crate) fn tensor_trace_on() -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_free(tensor_ptr: i64) {
     if tensor_ptr == 0 {
+        return;
+    }
+    if crate::quantize::is_qtensor(tensor_ptr) {
+        crate::quantize::nsl_qtensor_release(tensor_ptr);
         return;
     }
     let (should_free, data_ptr, data_size, shape_ptr, strides_ptr, shape_size, device, owns_data, data_owner, slab_managed) = {
@@ -1832,9 +1851,16 @@ pub extern "C" fn nsl_tensor_free_if_valid(ptr: i64) {
     if ptr == 0 { return; }
     if (ptr as u64) < 0x10000 { return; }
     if !(ptr as usize).is_multiple_of(8) { return; }
-    if guarded_magic(ptr) == Some(TENSOR_MAGIC) {
-        nsl_tensor_free(ptr);
-        NSL_DEBUG_EPILOG_FREE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    match guarded_magic(ptr) {
+        Some(TENSOR_MAGIC) => {
+            nsl_tensor_free(ptr);
+            NSL_DEBUG_EPILOG_FREE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some(crate::quantize::QTENSOR_MAGIC) => {
+            crate::quantize::nsl_qtensor_release(ptr);
+            NSL_DEBUG_EPILOG_FREE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        _ => {}
     }
 }
 
@@ -1844,7 +1870,10 @@ pub extern "C" fn nsl_tensor_free_if_valid(ptr: i64) {
 fn is_live_tensor(ptr: i64) -> bool {
     ptr as u64 >= 0x10000
         && (ptr as usize).is_multiple_of(8)
-        && guarded_magic(ptr) == Some(TENSOR_MAGIC)
+        && matches!(
+            guarded_magic(ptr),
+            Some(TENSOR_MAGIC) | Some(crate::quantize::QTENSOR_MAGIC)
+        )
 }
 
 /// Take a reference to a value of unknown type, if it is a tensor.
@@ -3125,6 +3154,9 @@ pub(crate) fn embedding_output_shape(
 /// `nn.Embedding`).
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_embedding_lookup(weight_ptr: i64, indices_ptr: i64) -> i64 {
+    if crate::quantize::is_qtensor(weight_ptr) {
+        return crate::quantize::qtensor_embedding_lookup(weight_ptr, indices_ptr);
+    }
     let weight = NslTensor::from_ptr(weight_ptr);
     let indices = NslTensor::from_ptr(indices_ptr);
 
@@ -4553,6 +4585,55 @@ pub extern "C" fn nsl_tensor_dropout_bwd(grad_ptr: i64, key_ptr: i64, p: f64) ->
 
 // === Conv2d ===
 
+/// The four dimensions of an operand of `op` that has to be 4-D.
+fn shape_4d(op: &str, what: &str, t: &NslTensor) -> [usize; 4] {
+    if t.ndim != 4 {
+        crate::nsl_log!(ERROR, "nsl", "nsl: {op} needs a 4-D {what} (got a {}-D one)", t.ndim);
+        std::process::abort();
+    }
+    // SAFETY: the header holds four dimensions.
+    std::array::from_fn(|d| unsafe { *t.shape.add(d) } as usize)
+}
+
+/// Refuses the strides and paddings no kernel has a meaning for.
+fn require_window(op: &str, strides: [i64; 2], pads: [i64; 2]) {
+    if strides.iter().any(|&s| s <= 0) || pads.iter().any(|&p| p < 0) {
+        crate::nsl_log!(ERROR, "nsl", "nsl: {op} needs a stride of at least 1 and a padding of at least 0 \
+             (got stride {strides:?}, padding {pads:?})");
+        std::process::abort();
+    }
+}
+
+/// The geometry of a conv2d, or the end of the program when the operands do not
+/// fit it: the kernels would read past them.
+fn conv_geometry(
+    input: &NslTensor, weight: &NslTensor, bias_ptr: i64, stride: [i64; 2], pad: [i64; 2],
+) -> crate::conv::Conv {
+    let op = "conv2d";
+    require_window(op, stride, pad);
+    let [n, ci, h, w] = shape_4d(op, "input", input);
+    let [co, weight_ci, kh, kw] = shape_4d(op, "weight", weight);
+    if weight_ci != ci {
+        crate::nsl_log!(ERROR, "nsl", "nsl: conv2d input has {ci} channels but the weight takes {weight_ci}");
+        std::process::abort();
+    }
+    if bias_ptr != 0 {
+        let len = NslTensor::from_ptr_ref(bias_ptr).len;
+        if len != co as i64 {
+            crate::nsl_log!(ERROR, "nsl", "nsl: conv2d bias has {len} elements but the weight gives {co} channels");
+            std::process::abort();
+        }
+    }
+    let [sh, sw] = stride.map(|s| s as usize);
+    let [ph, pw] = pad.map(|p| p as usize);
+    let (Some(ho), Some(wo)) = (crate::conv::output_size(h, kh, sh, ph), crate::conv::output_size(w, kw, sw, pw))
+    else {
+        crate::nsl_log!(ERROR, "nsl", "nsl: conv2d kernel larger than padded input");
+        std::process::abort();
+    };
+    crate::conv::Conv { n, ci, h, w, co, kh, kw, sh, sw, ph, pw, ho, wo }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_conv2d(
     input_ptr: i64, weight_ptr: i64, bias_ptr: i64,
@@ -4563,6 +4644,9 @@ pub extern "C" fn nsl_tensor_conv2d(
         require_same_dtype("nsl_tensor_conv2d", input_ptr, bias_ptr);
     }
     let input = NslTensor::from_ptr(input_ptr);
+    let g = conv_geometry(
+        input, NslTensor::from_ptr(weight_ptr), bias_ptr, [stride_h, stride_w], [pad_h, pad_w],
+    );
 
     // GPU dispatch: native conv2d kernel
     if input.device > 0 {
@@ -4578,12 +4662,10 @@ pub extern "C" fn nsl_tensor_conv2d(
             if autodiff::is_recording() {
                 NslTensor::from_ptr(input_ptr).refcount.fetch_add(1, Ordering::SeqCst);
                 NslTensor::from_ptr(weight_ptr).refcount.fetch_add(1, Ordering::SeqCst);
-                let sh = stride_h as usize; let sw = stride_w as usize;
-                let ph = pad_h as usize; let pw = pad_w as usize;
                 autodiff::maybe_record(autodiff::TapeOp::Conv2d {
                     input: input_ptr, weight: weight_ptr, bias: bias_ptr, out: result,
                     saved_input: input_ptr, saved_weight: weight_ptr,
-                    stride_h: sh, stride_w: sw, pad_h: ph, pad_w: pw,
+                    stride_h: g.sh, stride_w: g.sw, pad_h: g.ph, pad_w: g.pw,
                 });
             }
             return result;
@@ -4596,99 +4678,42 @@ pub extern "C" fn nsl_tensor_conv2d(
     // tensors.
     let ([x_ptr, w_ptr, b_ptr], half) =
         halfprec::Widened::new([input_ptr, weight_ptr, bias_ptr]);
-    let input = NslTensor::from_ptr(x_ptr);
-    let weight = NslTensor::from_ptr(w_ptr);
-
-    let n = unsafe { *input.shape.add(0) } as usize;
-    let c_in = unsafe { *input.shape.add(1) } as usize;
-    let h = unsafe { *input.shape.add(2) } as usize;
-    let w = unsafe { *input.shape.add(3) } as usize;
-    let c_out = unsafe { *weight.shape.add(0) } as usize;
-    let kh = unsafe { *weight.shape.add(2) } as usize;
-    let kw = unsafe { *weight.shape.add(3) } as usize;
-    let sh = stride_h as usize;
-    let sw = stride_w as usize;
-    let ph = pad_h as usize;
-    let pw = pad_w as usize;
-
-    if h + 2 * ph < kh || w + 2 * pw < kw {
-        crate::nsl_log!(ERROR, "nsl", "nsl: conv2d kernel larger than padded input");
-        std::process::abort();
-    }
-    let h_out = (h + 2 * ph - kh) / sh + 1;
-    let w_out = (w + 2 * pw - kw) / sw + 1;
-
-    let in_dtype = input.dtype;
-    let out_dtype: u16 = match in_dtype {
-        0 | 1 => in_dtype,
+    let dtype = NslTensor::from_ptr(x_ptr).dtype;
+    let elem_size = match dtype {
+        DTYPE_F32 => std::mem::size_of::<f32>(),
+        DTYPE_F64 => std::mem::size_of::<f64>(),
         other => crate::fatal::unsupported_dtype("nsl_tensor_conv2d", other),
     };
 
-    let out_len = n * c_out * h_out * w_out;
+    let out_len = g.n * g.co * g.ho * g.wo;
     let out_shape = checked_alloc(4 * std::mem::size_of::<i64>()) as *mut i64;
     unsafe {
-        *out_shape.add(0) = n as i64;
-        *out_shape.add(1) = c_out as i64;
-        *out_shape.add(2) = h_out as i64;
-        *out_shape.add(3) = w_out as i64;
+        *out_shape.add(0) = g.n as i64;
+        *out_shape.add(1) = g.co as i64;
+        *out_shape.add(2) = g.ho as i64;
+        *out_shape.add(3) = g.wo as i64;
     }
     let out_strides = NslTensor::compute_strides(out_shape, 4);
+    // The kernel writes every element before anything reads one.
+    let out_data_raw = checked_alloc(out_len * elem_size);
 
-    let elem_size = if out_dtype == 1 { std::mem::size_of::<f32>() } else { std::mem::size_of::<f64>() };
-    let out_data_raw = checked_alloc_zeroed(out_len * elem_size);
-
-    // The loop nest indexes the input and weight as row-major NCHW / OIHW
-    // buffers (and the bias linearly): a transposed input or weight is a
-    // strided view, so read row-major ones. Both AD modes run this forward;
-    // the tape record below names the caller's tensors.
+    // The kernel reads row-major NCHW / OIHW buffers (and the bias linearly):
+    // a transposed input or weight is a strided view, so read row-major ones.
+    // Both AD modes run this forward; the tape record below names the caller's
+    // tensors.
     with_row_major([x_ptr, w_ptr, b_ptr], |[x_rm, w_rm, b_rm]| {
-        let input = NslTensor::from_ptr_ref(x_rm);
-        let weight = NslTensor::from_ptr_ref(w_rm);
-        let read_input = |idx: usize| -> f64 {
-            if in_dtype == 1 { unsafe { *input.data_f32().add(idx) as f64 } }
-            else { unsafe { *input.data_f64().add(idx) } }
-        };
-        let read_weight = |idx: usize| -> f64 {
-            if weight.dtype == 1 { unsafe { *weight.data_f32().add(idx) as f64 } }
-            else { unsafe { *weight.data_f64().add(idx) } }
-        };
-
-        // Resolved once, not once per output pixel: the handle cannot change
-        // inside the loop nest, and `from_ptr` is a real check now rather than
-        // the release no-op a `debug_assert!` compiled to.
-        let bias_ref = if b_rm != 0 { Some(NslTensor::from_ptr_ref(b_rm)) } else { None };
-
-        for ni in 0..n {
-            for co in 0..c_out {
-                for oh in 0..h_out {
-                    for ow in 0..w_out {
-                        let mut val = 0.0_f64;
-                        for ci in 0..c_in {
-                            for ky in 0..kh {
-                                for kx in 0..kw {
-                                    let ih = oh * sh + ky;
-                                    let iw = ow * sw + kx;
-                                    if ih >= ph && iw >= pw && ih - ph < h && iw - pw < w {
-                                        let input_idx = ni * (c_in * h * w) + ci * (h * w) + (ih - ph) * w + (iw - pw);
-                                        let weight_idx = co * (c_in * kh * kw) + ci * (kh * kw) + ky * kw + kx;
-                                        val += read_input(input_idx) * read_weight(weight_idx);
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(bias) = bias_ref {
-                            let bv = if bias.dtype == 1 { unsafe { *bias.data_f32().add(co) as f64 } }
-                                     else { unsafe { *bias.data_f64().add(co) } };
-                            val += bv;
-                        }
-                        let out_idx = ni * (c_out * h_out * w_out) + co * (h_out * w_out) + oh * w_out + ow;
-                        if out_dtype == 1 {
-                            unsafe { *(out_data_raw as *mut f32).add(out_idx) = val as f32 };
-                        } else {
-                            unsafe { *(out_data_raw as *mut f64).add(out_idx) = val };
-                        }
-                    }
-                }
+        let data = |p: i64| if p == 0 { std::ptr::null() } else { NslTensor::from_ptr_ref(p).data };
+        // SAFETY: row-major host tensors of the geometry's shapes and dtype,
+        // and `out_data_raw` has room for the result.
+        unsafe {
+            if dtype == DTYPE_F32 {
+                crate::conv::conv2d::<f32>(
+                    &g, data(x_rm).cast(), data(w_rm).cast(), data(b_rm).cast(), out_data_raw.cast(),
+                );
+            } else {
+                crate::conv::conv2d::<f64>(
+                    &g, data(x_rm).cast(), data(w_rm).cast(), data(b_rm).cast(), out_data_raw.cast(),
+                );
             }
         }
     });
@@ -4700,7 +4725,7 @@ pub extern "C" fn nsl_tensor_conv2d(
         4,
         out_len as i64,
         0,
-        out_dtype,
+        dtype,
         1,
         0,
     ));
@@ -4712,7 +4737,7 @@ pub extern "C" fn nsl_tensor_conv2d(
         autodiff::maybe_record(autodiff::TapeOp::Conv2d {
             input: input_ptr, weight: weight_ptr, bias: bias_ptr, out: result_ptr,
             saved_input: input_ptr, saved_weight: weight_ptr,
-            stride_h: sh, stride_w: sw, pad_h: ph, pad_w: pw,
+            stride_h: g.sh, stride_w: g.sw, pad_h: g.ph, pad_w: g.pw,
         });
     }
 
@@ -4725,7 +4750,17 @@ pub extern "C" fn nsl_tensor_conv2d(
 pub extern "C" fn nsl_tensor_maxpool2d(
     input_ptr: i64, kernel_h: i64, kernel_w: i64, stride: i64, padding: i64,
 ) -> i64 {
+    require_window("maxpool2d", [stride, stride], [padding, padding]);
+    if kernel_h <= 0 || kernel_w <= 0 {
+        crate::nsl_log!(ERROR, "nsl", "nsl: maxpool2d needs a kernel of at least 1 by 1 (got {kernel_h} by {kernel_w})");
+        std::process::abort();
+    }
     let input = NslTensor::from_ptr(input_ptr);
+    let [n, c, h, w] = shape_4d("maxpool2d", "input", input);
+    let kh = kernel_h as usize;
+    let kw = kernel_w as usize;
+    let s = stride as usize;
+    let pad = padding as usize;
 
     // GPU dispatch: native maxpool2d kernel
     if input.device > 0 {
@@ -4739,14 +4774,10 @@ pub extern "C" fn nsl_tensor_maxpool2d(
             // Record tape op with argmax indices
             if autodiff::is_recording() {
                 NslTensor::from_ptr(input_ptr).refcount.fetch_add(1, Ordering::SeqCst);
-                let n = unsafe { *input.shape.add(0) };
-                let c = unsafe { *input.shape.add(1) };
-                let h = unsafe { *input.shape.add(2) };
-                let w = unsafe { *input.shape.add(3) };
                 let saved_argmax: Vec<usize> = argmax_vec.iter().map(|&x| x as usize).collect();
                 autodiff::maybe_record(autodiff::TapeOp::MaxPool2d {
                     a: input_ptr, out: result, saved_argmax,
-                    input_shape: autodiff::TapeShape::from([n, c, h, w]),
+                    input_shape: autodiff::TapeShape::from([n as i64, c as i64, h as i64, w as i64]),
                 });
             }
             return result;
@@ -4758,24 +4789,21 @@ pub extern "C" fn nsl_tensor_maxpool2d(
     // f16 and bf16 compute in f32; the tape record below names the caller's
     // tensor.
     let ([x_ptr], half) = halfprec::Widened::new([input_ptr]);
-    let input = NslTensor::from_ptr(x_ptr);
+    let in_dtype = NslTensor::from_ptr(x_ptr).dtype;
+    let elem_size = match in_dtype {
+        DTYPE_F32 => std::mem::size_of::<f32>(),
+        DTYPE_F64 => std::mem::size_of::<f64>(),
+        other => crate::fatal::unsupported_dtype("nsl_tensor_maxpool2d", other),
+    };
 
-    let n = unsafe { *input.shape.add(0) } as usize;
-    let c = unsafe { *input.shape.add(1) } as usize;
-    let h = unsafe { *input.shape.add(2) } as usize;
-    let w = unsafe { *input.shape.add(3) } as usize;
-    let kh = kernel_h as usize;
-    let kw = kernel_w as usize;
-    let s = stride as usize;
-    let pad = padding as usize;
-
-    if h + 2 * pad < kh || w + 2 * pad < kw {
+    let (Some(h_out), Some(w_out)) = (crate::conv::output_size(h, kh, s, pad), crate::conv::output_size(w, kw, s, pad))
+    else {
         crate::nsl_log!(ERROR, "nsl", "nsl: maxpool2d kernel larger than padded input");
         std::process::abort();
-    }
-    let h_out = (h + 2 * pad - kh) / s + 1;
-    let w_out = (w + 2 * pad - kw) / s + 1;
-    let in_dtype = input.dtype;
+    };
+    let window = crate::conv::Window {
+        planes: n * c, h, w, kh, kw, sh: s, sw: s, ph: pad, pw: pad, ho: h_out, wo: w_out,
+    };
 
     let out_len = n * c * h_out * w_out;
     let out_shape = checked_alloc(4 * std::mem::size_of::<i64>()) as *mut i64;
@@ -4784,49 +4812,25 @@ pub extern "C" fn nsl_tensor_maxpool2d(
         *out_shape.add(2) = h_out as i64; *out_shape.add(3) = w_out as i64;
     }
     let out_strides = NslTensor::compute_strides(out_shape, 4);
-    let elem_size = if in_dtype == 1 { std::mem::size_of::<f32>() } else { std::mem::size_of::<f64>() };
-    let out_data_raw = checked_alloc(out_len * elem_size);
+    let out_data_raw = checked_alloc_zeroed(out_len * elem_size);
 
-    let mut argmax_indices: Vec<usize> = vec![0; out_len];
+    // Only a backward reads the argmax, and only a recorded call has one.
+    let mut argmax_indices: Vec<usize> = vec![0; if autodiff::is_recording() { out_len } else { 0 }];
+    let argmax = if argmax_indices.is_empty() { std::ptr::null_mut() } else { argmax_indices.as_mut_ptr() };
 
-    // The loop nest pools the input as a row-major NCHW buffer and saves each
-    // window's argmax as a row-major (logical) input offset, which the
-    // backward scatters into a fresh row-major gradient: read a row-major
-    // view of a strided input, or both the output and the argmax slots are
-    // in storage order.
+    // The kernel pools a row-major NCHW buffer and saves each window's argmax
+    // as a row-major (logical) input offset, which the backward scatters into
+    // a fresh row-major gradient: read a row-major view of a strided input, or
+    // both the output and the argmax slots are in storage order.
     with_row_major([x_ptr], |[x_rm]| {
-        let input = NslTensor::from_ptr_ref(x_rm);
-        let read_input = |idx: usize| -> f64 {
-            if in_dtype == 1 { unsafe { *input.data_f32().add(idx) as f64 } }
-            else { unsafe { *input.data_f64().add(idx) } }
-        };
-
-        for ni in 0..n {
-            for ci in 0..c {
-                for oh in 0..h_out {
-                    for ow in 0..w_out {
-                        let mut max_val = f64::NEG_INFINITY;
-                        let mut max_idx: usize = 0;
-                        for ky in 0..kh {
-                            for kx in 0..kw {
-                                let ih = oh * s + ky;
-                                let iw = ow * s + kx;
-                                if ih >= pad && iw >= pad && ih - pad < h && iw - pad < w {
-                                    let input_idx = ni * (c * h * w) + ci * (h * w) + (ih - pad) * w + (iw - pad);
-                                    let val = read_input(input_idx);
-                                    if val > max_val { max_val = val; max_idx = input_idx; }
-                                }
-                            }
-                        }
-                        let out_idx = ni * (c * h_out * w_out) + ci * (h_out * w_out) + oh * w_out + ow;
-                        if in_dtype == 1 {
-                            unsafe { *(out_data_raw as *mut f32).add(out_idx) = max_val as f32 };
-                        } else {
-                            unsafe { *(out_data_raw as *mut f64).add(out_idx) = max_val };
-                        }
-                        argmax_indices[out_idx] = max_idx;
-                    }
-                }
+        let data = NslTensor::from_ptr_ref(x_rm).data;
+        // SAFETY: a row-major host `[n * c, h, w]`; the output and `argmax`
+        // hold one element a window.
+        unsafe {
+            if in_dtype == DTYPE_F32 {
+                crate::conv::maxpool2d::<f32>(&window, data.cast(), out_data_raw.cast(), argmax);
+            } else {
+                crate::conv::maxpool2d::<f64>(&window, data.cast(), out_data_raw.cast(), argmax);
             }
         }
     });
@@ -4966,6 +4970,9 @@ pub extern "C" fn nsl_tensor_bias_add(tensor_ptr: i64, bias_ptr: i64) -> i64 {
 /// Transfer a tensor to a different device.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_to_device(tensor_ptr: i64, target_device: i64) -> i64 {
+    if crate::quantize::is_qtensor(tensor_ptr) {
+        return crate::quantize::nsl_qtensor_to_device(tensor_ptr, target_device);
+    }
     let t = NslTensor::from_ptr_ref(tensor_ptr);
     let target = target_device as u8;
 
@@ -5686,7 +5693,18 @@ fn same_tensor_retained(tensor_ptr: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_to_custom_dtype(tensor_ptr: i64, target_dtype_id: i64) -> i64 {
     let target_dtype_id = target_dtype_id as u16;
-    let source_dtype = NslTensor::from_ptr_ref(tensor_ptr).dtype;
+    let src_t = NslTensor::from_ptr_ref(tensor_ptr);
+    if src_t.device != 0 {
+        crate::fatal::die(
+            crate::fatal::Fatal::Unsupported,
+            &format!(
+                "nsl_tensor_to_custom_dtype: custom dtypes are CPU-only (source tensor is on GPU device {}); \
+                 move it to CPU with .to(cpu) first",
+                src_t.device
+            ),
+        );
+    }
+    let source_dtype = src_t.dtype;
     if source_dtype == target_dtype_id {
         return same_tensor_retained(tensor_ptr);
     }

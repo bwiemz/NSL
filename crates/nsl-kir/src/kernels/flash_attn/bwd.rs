@@ -41,12 +41,14 @@
 
 use super::fwd::{acc_to_a_frags, load_a_frags, mma_b_rows, mma_b_trans, Lane, TileMap};
 use super::{
-    f32_global, f32_shared, grad_scale_from_max_bits, h2, h2_shared, io_global, u32_global, RowStride, G,
-    F16_MAX, LOG2_E, SMEM_ROW_PAD,
+    f32_global, f32_shared, frag_shared, frag_ty, grad_scale_from_max_bits, io_global,
+    load_seg_u32, stage_seg_tile, u16_global, u16_shared, u32_global, warp_tile_seg_minmax,
+    CpAsyncTileMap, RowStride, G, F16_MAX, LOG2_E, SMEM_ROW_PAD,
 };
 use crate::kernels::storage::Storage;
 use crate::kernel_ir::{
-    AddressSpace, CmpOp, KernelIR, KirEdge, KirOp, KirTerminator, KirType, SmemLayout, SmemRegion, VarId,
+    AddressSpace, CmpOp, KernelIR, KirEdge, KirOp, KirTerminator, KirType, MmaOperandTy,
+    SmemLayout, SmemRegion, VarId, SMEM_STATIC_BUDGET,
 };
 
 /// One backward variant: the problem (`head_dim`, `causal`) and the
@@ -76,6 +78,17 @@ pub struct BwdConfig {
     pub dq_min_ctas: u32,
     /// `.minnctapersm` of the dK/dV kernel (0: ptxas chooses).
     pub dkdv_min_ctas: u32,
+    /// Tensor-core MMA operand type: `F16` (historical f32/f16 path with
+    /// dynamic `dO` prescaling & `gmax` atomic max) or native `Bf16` (full
+    /// f32 exponent range: atomic-free pre-pass, no prescaling, no `dS` clamp,
+    /// and 4-warp / 2-CTA-per-SM low-register tiling at `head_dim = 128`).
+    pub mma_ty: MmaOperandTy,
+    /// Double-buffered `cp.async.cg` SMEM pipelining (active when
+    /// `io == Storage::Bf16 && mma_ty == MmaOperandTy::Bf16`).
+    pub pipelined: bool,
+    /// Packed-sequence masking via a trailing `[batch, seq]` `u16`
+    /// `segment_ids` parameter, with native warp-level tile-skip.
+    pub packed: bool,
 }
 
 /// Warps per CTA of the pre-pass, and rows each warp reduces.
@@ -107,33 +120,39 @@ impl BwdConfig {
             bshd: false,
             dq_min_ctas: Self::default_min_ctas(head_dim),
             dkdv_min_ctas: Self::default_min_ctas(head_dim),
+            mma_ty: MmaOperandTy::F16,
+            pipelined: false,
+            packed: false,
         }
     }
 
-    /// The register bound the dQ and dK/dV kernels get by default: 3 CTAs
-    /// per SM at head_dim 64, none at 128.
-    ///
-    /// Left to itself ptxas gives the head_dim-64 dQ kernel 168 registers in
-    /// the contiguous layout but 176 in the `[b, s, h, d]` one (its row
-    /// strides are run-time values), and the dK/dV kernel 213 (allocated as
-    /// 216) in both. At 128 threads a CTA then takes 22,528 or 27,648 of an
-    /// SM's 65,536 registers, so 2 CTAs fit instead of 3 (3 x 168 x 128 =
-    /// 64,512). Bounded to 3, dQ fits in 168 registers
-    /// with a 20-byte spill and dK/dV in 168 with none. Measured on an RTX
-    /// PRO 4500 (sm_120) at Coder-1B's shape (batch 2, 32 heads, 8 KV heads,
-    /// seq 2048, causal, bf16): `[b, s, h, d]` dQ 0.48 -> 0.42 ms, dK/dV
-    /// 0.60 -> 0.57 ms in either layout; unchanged at the 500M shape. At
-    /// head_dim 128 both kernels use about 254 registers at 256 threads, and
-    /// a bound of 2 CTAs spills over 1 KB per thread.
-    /// `tc_backward_layout_times` in nsl-runtime's `attention_tc.rs` times it.
+    /// The register bound the dQ and dK/dV kernels get by default for the
+    /// historical F16 MMA tiling: 3 CTAs per SM at head_dim 64, none at 128.
     pub fn default_min_ctas(head_dim: u32) -> u32 {
         if head_dim > 64 { 0 } else { 3 }
+    }
+
+    /// Default CTA-per-SM bound for `(head_dim, mma_ty)`: 3 at hd=64, 2 at
+    /// hd=128 under native BF16 MMA (4 warps = 128 threads, low-register
+    /// streamed ldmatrix + zero prescale), 0 at hd=128 under F16 MMA.
+    pub fn default_min_ctas_for(head_dim: u32, mma_ty: MmaOperandTy) -> u32 {
+        if head_dim <= 64 {
+            3
+        } else if mma_ty == MmaOperandTy::Bf16 {
+            2
+        } else {
+            0
+        }
     }
 
     /// `_m<n>` when the dQ or dK/dV bound `n` is not the default, so a
     /// non-default kernel is told apart in traces.
     fn min_ctas_suffix(&self, n: u32) -> String {
-        if n == Self::default_min_ctas(self.head_dim) { String::new() } else { format!("_m{n}") }
+        if n == Self::default_min_ctas_for(self.head_dim, self.mma_ty) {
+            String::new()
+        } else {
+            format!("_m{n}")
+        }
     }
 
     pub fn supported(head_dim: u32) -> bool {
@@ -146,7 +165,8 @@ impl BwdConfig {
 
     /// This variant with its activations and their gradients stored as `io`.
     pub fn with_io(self, io: Storage) -> BwdConfig {
-        BwdConfig { io, ..self }
+        let pipelined = self.pipelined && io == Storage::Bf16 && self.mma_ty == MmaOperandTy::Bf16;
+        BwdConfig { io, pipelined, ..self }
     }
 
     /// This variant with the heaviest-first grid order (a no-op without
@@ -166,10 +186,51 @@ impl BwdConfig {
         BwdConfig { dq_min_ctas: n, ..self }
     }
 
-    /// This variant with the dK/dV kernel's registers bounded so that `n`
-    /// CTAs fit on an SM (0: unbounded).
+    /// This variant with the dK/dV kernel's registers bounded so that `n` CTAs
+    /// fit on an SM (0: unbounded).
     pub fn with_dkdv_min_ctas(self, n: u32) -> BwdConfig {
         BwdConfig { dkdv_min_ctas: n, ..self }
+    }
+
+    /// This variant with MMA operand type `mma_ty`. At `head_dim = 128`,
+    /// native `Bf16` MMA uses the low-register 4-warp (128-thread) tiling
+    /// (`dQ`: 4×32 with SMEM-staged Q/dO, `dK/dV`: 4×16 with streamed ldmatrix)
+    /// bounded to 2 CTAs/SM so registers stay `<= 168` with 0 spills.
+    pub fn with_mma_ty(self, mma_ty: MmaOperandTy) -> BwdConfig {
+        let pipelined = self.pipelined && self.io == Storage::Bf16 && mma_ty == MmaOperandTy::Bf16;
+        if self.head_dim > 64 && mma_ty == MmaOperandTy::Bf16 {
+            BwdConfig {
+                dq_warps: 4,
+                dq_block_n: 16,
+                dkdv_warps: 4,
+                dkdv_block_q: 16,
+                dq_min_ctas: Self::default_min_ctas_for(self.head_dim, mma_ty),
+                dkdv_min_ctas: Self::default_min_ctas_for(self.head_dim, mma_ty),
+                mma_ty,
+                pipelined,
+                ..self
+            }
+        } else {
+            BwdConfig {
+                dq_min_ctas: Self::default_min_ctas_for(self.head_dim, mma_ty),
+                dkdv_min_ctas: Self::default_min_ctas_for(self.head_dim, mma_ty),
+                mma_ty,
+                pipelined,
+                ..self
+            }
+        }
+    }
+
+    /// This variant with double-buffered `cp.async` SMEM pipelining (active
+    /// only when `io == Storage::Bf16 && mma_ty == MmaOperandTy::Bf16`).
+    pub fn with_pipelined(self, on: bool) -> BwdConfig {
+        let pipelined = on && self.io == Storage::Bf16 && self.mma_ty == MmaOperandTy::Bf16;
+        BwdConfig { pipelined, ..self }
+    }
+
+    /// This variant with packed-sequence `segment_ids` masking and tile-skip.
+    pub fn with_packed(self, on: bool) -> BwdConfig {
+        BwdConfig { packed: on, ..self }
     }
 
     fn io_suffix(&self) -> &'static str {
@@ -184,6 +245,18 @@ impl BwdConfig {
         if self.bshd { "_bshd" } else { "" }
     }
 
+    fn mma_suffix(&self) -> &'static str {
+        if self.mma_ty == MmaOperandTy::Bf16 { "_bf16mma" } else { "" }
+    }
+
+    fn pipe_suffix(&self) -> &'static str {
+        if self.pipelined { "_cpasync" } else { "" }
+    }
+
+    fn packed_suffix(&self) -> &'static str {
+        if self.packed { "_packed" } else { "" }
+    }
+
     /// The same problem with the pre-pass's (tiling-independent) identity.
     pub fn pre_only(head_dim: u32) -> BwdConfig {
         BwdConfig::new(head_dim, false)
@@ -196,7 +269,13 @@ impl BwdConfig {
     // ── pre-pass ──
 
     pub fn pre_kernel_name(&self) -> String {
-        format!("nsl_flash_tc_bwd_pre_d{}{}{}", self.head_dim, self.io_suffix(), self.bshd_suffix())
+        format!(
+            "nsl_flash_tc_bwd_pre_d{}{}{}{}",
+            self.head_dim,
+            self.io_suffix(),
+            self.bshd_suffix(),
+            self.mma_suffix(),
+        )
     }
 
     pub fn pre_threads(&self) -> u32 {
@@ -208,9 +287,8 @@ impl BwdConfig {
         [rows.div_ceil(PRE_WARPS * PRE_ROWS_PER_WARP), 1, 1]
     }
 
-    /// `dout, out` f32, `dvec` f32 `[rows]`, `gmax` u32 `[batch · heads]`
-    /// (zeroed by the caller), `rows`, `seq` u32; the `bshd` variant takes
-    /// `heads` (u32) last.
+    /// F16 MMA: `dout, out, dvec, gmax, rows, seq` (+ `heads` if `bshd`).
+    /// BF16 MMA omits `gmax` (atomic-free): `dout, out, dvec, rows, seq` (+ `heads` if `bshd`).
     pub fn pre_param_names() -> [&'static str; 6] {
         ["dout", "out", "dvec", "gmax", "rows", "seq"]
     }
@@ -219,13 +297,16 @@ impl BwdConfig {
 
     pub fn dq_kernel_name(&self) -> String {
         format!(
-            "nsl_flash_tc_bwd_dq_{}_w{}_n{}{}{}{}{}",
+            "nsl_flash_tc_bwd_dq_{}_w{}_n{}{}{}{}{}{}{}{}",
             self.tag(),
             self.dq_warps,
             self.dq_block_n,
             self.io_suffix(),
             self.lpt_suffix(),
             self.bshd_suffix(),
+            self.mma_suffix(),
+            self.pipe_suffix(),
+            self.packed_suffix(),
             self.min_ctas_suffix(self.dq_min_ctas)
         )
     }
@@ -246,8 +327,18 @@ impl BwdConfig {
         super::grid_order(self.lpt, seq.div_ceil(self.dq_block_m()), batch * heads)
     }
 
-    /// `q, k, v, dout, lse, dvec, dq` f32 device pointers, `seq, heads,
-    /// kv_heads` u32, `scale` f32.
+    /// Dynamic shared-memory bytes required by the dQ launch (0 when static).
+    pub fn dq_smem_bytes(&self) -> u32 {
+        let layout = dq_layout(self);
+        if layout.dynamic {
+            layout.total_bytes().expect("dQ layout fits u32")
+        } else {
+            0
+        }
+    }
+
+    /// `q, k, v, dout, lse, dvec, dq` device pointers, `seq, heads, kv_heads`
+    /// u32, `scale` f32 (+ `seg_ids` u16 device pointer when `packed`).
     pub fn dq_param_names() -> [&'static str; 11] {
         ["q", "k", "v", "dout", "lse", "dvec", "dq", "seq", "heads", "kv_heads", "scale"]
     }
@@ -256,13 +347,16 @@ impl BwdConfig {
 
     pub fn dkdv_kernel_name(&self) -> String {
         format!(
-            "nsl_flash_tc_bwd_dkdv_{}_w{}_q{}{}{}{}{}",
+            "nsl_flash_tc_bwd_dkdv_{}_w{}_q{}{}{}{}{}{}{}{}",
             self.tag(),
             self.dkdv_warps,
             self.dkdv_block_q,
             self.io_suffix(),
             self.lpt_suffix(),
             self.bshd_suffix(),
+            self.mma_suffix(),
+            self.pipe_suffix(),
+            self.packed_suffix(),
             self.min_ctas_suffix(self.dkdv_min_ctas)
         )
     }
@@ -289,11 +383,41 @@ impl BwdConfig {
         dkdv_layout(self).total_bytes().expect("the layout fits u32")
     }
 
-    /// `q, k, v, dout, lse, dvec` f32, `gmax` u32, `dk, dv` f32 device
-    /// pointers, `seq, heads, kv_heads` u32, `scale` f32.
+    /// F16 MMA: `q, k, v, dout, lse, dvec, gmax, dk, dv, seq, heads, kv_heads, scale`
+    /// (+ `seg_ids` when `packed`). BF16 MMA omits `gmax`.
     pub fn dkdv_param_names() -> [&'static str; 13] {
         ["q", "k", "v", "dout", "lse", "dvec", "gmax", "dk", "dv", "seq", "heads", "kv_heads", "scale"]
     }
+}
+
+fn dq_uses_smem_qdo(cfg: &BwdConfig) -> bool {
+    cfg.head_dim > 64 && cfg.mma_ty == MmaOperandTy::Bf16
+}
+
+fn dq_layout(cfg: &BwdConfig) -> SmemLayout {
+    let stages = if cfg.pipelined { 2 } else { 1 };
+    let kv_tile_bytes = cfg.dq_block_n() * cfg.row_words() * 4;
+    let fty = frag_ty(cfg.mma_ty);
+    let mut regions = vec![
+        SmemRegion { name: "k".into(), bytes: stages * kv_tile_bytes, align: 16, elem: fty.clone() },
+        SmemRegion { name: "v".into(), bytes: stages * kv_tile_bytes, align: 16, elem: fty.clone() },
+    ];
+    if cfg.packed {
+        regions.push(SmemRegion {
+            name: "kv_seg".into(),
+            bytes: cfg.dq_block_n() * 2,
+            align: 16,
+            elem: KirType::U16,
+        });
+    }
+    if dq_uses_smem_qdo(cfg) {
+        let q_tile_bytes = cfg.dq_block_m() * cfg.row_words() * 4;
+        regions.push(SmemRegion { name: "q".into(), bytes: q_tile_bytes, align: 16, elem: fty.clone() });
+        regions.push(SmemRegion { name: "do".into(), bytes: q_tile_bytes, align: 16, elem: fty });
+    }
+    let tmp = SmemLayout { regions, dynamic: false };
+    let dynamic = tmp.total_bytes().is_none_or(|b| b > SMEM_STATIC_BUDGET);
+    SmemLayout { dynamic, ..tmp }
 }
 
 // ─────────────────────────────── pre-pass ───────────────────────────────
@@ -304,11 +428,12 @@ pub fn build_pre(cfg: BwdConfig) -> KernelIR {
     let hd = cfg.head_dim;
     let per_lane = hd / 32; // 2 or 4 consecutive elements
     let names = BwdConfig::pre_param_names();
-    let mut g = G::new(&cfg.pre_kernel_name());
+    let need_gmax = cfg.mma_ty == MmaOperandTy::F16;
+    let mut g = G::with_mma(&cfg.pre_kernel_name(), cfg.mma_ty);
     let dout = g.b.add_param(names[0], io_global(cfg.io), AddressSpace::Global);
     let out = g.b.add_param(names[1], io_global(cfg.io), AddressSpace::Global);
     let dvec = g.b.add_param(names[2], f32_global(), AddressSpace::Global);
-    let gmax = g.b.add_param(names[3], u32_global(), AddressSpace::Global);
+    let gmax = need_gmax.then(|| g.b.add_param(names[3], u32_global(), AddressSpace::Global));
     let rows = g.b.add_param(names[4], U32, AddressSpace::Local);
     let seq = g.b.add_param(names[5], U32, AddressSpace::Local);
     let heads = cfg.bshd.then(|| g.b.add_param("heads", U32, AddressSpace::Local));
@@ -365,25 +490,31 @@ pub fn build_pre(cfg: BwdConfig) -> KernelIR {
         let dv = g.load_vec_f32(pd, per_lane as usize, AddressSpace::Global);
         let ov = g.load_vec_f32(po, per_lane as usize, AddressSpace::Global);
         let mut dot = g.mul(dv[0], ov[0]);
-        let mut amax = g.abs(dv[0]);
+        let mut amax = need_gmax.then(|| g.abs(dv[0]));
         for e in 1..per_lane as usize {
             dot = g.fma(dv[e], ov[e], dot);
-            let a = g.abs(dv[e]);
-            amax = g.max(amax, a);
+            if let Some(ref mut am) = amax {
+                let a = g.abs(dv[e]);
+                *am = g.max(*am, a);
+            }
         }
         for m in [16u32, 8, 4, 2, 1] {
             let o = g.shfl_xor(dot, m);
             dot = g.add(dot, o);
-            let a = g.shfl_xor(amax, m);
-            amax = g.max(amax, a);
+            if let Some(ref mut am) = amax {
+                let a = g.shfl_xor(*am, m);
+                *am = g.max(*am, a);
+            }
         }
         let w = g.and(valid, lane0);
         let pdv = g.ptr(dvec, rc);
         g.when(w, KirOp::Store(pdv, dot, AddressSpace::Global));
-        let head = g.div(rc, seq);
-        let bits = g.bitcast(amax, U32);
-        let pg = g.ptr(gmax, head);
-        g.when(w, KirOp::AtomicMax(pg, bits, AddressSpace::Global));
+        if let (Some(gmax_ptr), Some(am)) = (gmax, amax) {
+            let head = g.div(rc, seq);
+            let bits = g.bitcast(am, U32);
+            let pg = g.ptr(gmax_ptr, head);
+            g.when(w, KirOp::AtomicMax(pg, bits, AddressSpace::Global));
+        }
     }
     g.b.terminate(KirTerminator::Return);
     g.b.finalize()
@@ -402,8 +533,9 @@ pub fn build_dq(cfg: BwdConfig) -> KernelIR {
     let n_dn = (hd / 8) as usize;
     let n_sn = (bn / 8) as usize;
     let names = BwdConfig::dq_param_names();
+    let use_prescale = cfg.mma_ty == MmaOperandTy::F16;
 
-    let mut g = G::new(&cfg.dq_kernel_name());
+    let mut g = G::with_mma(&cfg.dq_kernel_name(), cfg.mma_ty);
     let q = g.b.add_param(names[0], io_global(cfg.io), AddressSpace::Global);
     let k = g.b.add_param(names[1], io_global(cfg.io), AddressSpace::Global);
     let v = g.b.add_param(names[2], io_global(cfg.io), AddressSpace::Global);
@@ -415,24 +547,36 @@ pub fn build_dq(cfg: BwdConfig) -> KernelIR {
     let heads = g.b.add_param(names[8], U32, AddressSpace::Local);
     let kv_heads = g.b.add_param(names[9], U32, AddressSpace::Local);
     let scale = g.b.add_param(names[10], F32, AddressSpace::Local);
+    let seg_ids = cfg.packed.then(|| g.b.add_param("seg_ids", u16_global(), AddressSpace::Global));
 
-    let tile_bytes = bn * rw * 4;
-    g.b.set_smem_layout(SmemLayout {
-        regions: vec![
-            SmemRegion { name: "k".into(), bytes: tile_bytes, align: 16, elem: h2() },
-            SmemRegion { name: "v".into(), bytes: tile_bytes, align: 16, elem: h2() },
-        ],
-        dynamic: false,
-    });
+    g.b.set_smem_layout(dq_layout(&cfg));
     g.b.set_workgroup_size([cfg.dq_threads(), 1, 1]);
     g.b.set_launch_bounds(cfg.dq_threads(), (cfg.dq_min_ctas > 0).then_some(cfg.dq_min_ctas));
+    if hd > 64 && cfg.mma_ty == MmaOperandTy::Bf16 && cfg.dq_min_ctas >= 2 {
+        g.b.set_max_registers(168);
+    }
 
     let entry = g.b.new_block();
     g.b.set_block(entry);
-    let k_s = g.var(h2_shared());
+    let smem_qdo = dq_uses_smem_qdo(&cfg);
+    let fsh = frag_shared(cfg.mma_ty);
+    let k_s = g.var(fsh.clone());
     g.b.emit(KirOp::SharedRegion { dst: k_s, region: 0 });
-    let v_s = g.var(h2_shared());
+    let v_s = g.var(fsh.clone());
     g.b.emit(KirOp::SharedRegion { dst: v_s, region: 1 });
+    let kv_seg_s = cfg.packed.then(|| {
+        let d = g.var(u16_shared());
+        g.b.emit(KirOp::SharedRegion { dst: d, region: 2 });
+        d
+    });
+    let qdo_smem = smem_qdo.then(|| {
+        let base_reg = if cfg.packed { 3 } else { 2 };
+        let q_s = g.var(fsh.clone());
+        g.b.emit(KirOp::SharedRegion { dst: q_s, region: base_reg });
+        let do_s = g.var(fsh);
+        g.b.emit(KirOp::SharedRegion { dst: do_s, region: base_reg + 1 });
+        (q_s, do_s)
+    });
     let tid = g.var(U32);
     g.b.emit(KirOp::ThreadId(tid, 0));
     let ln = Lane::new(&mut g, tid);
@@ -493,45 +637,93 @@ pub fn build_dq(cfg: BwdConfig) -> KernelIR {
     let rows = [r_lo, r_hi];
     let rows_c = [r_lo_c, r_hi_c];
 
+    let packed_q = seg_ids.map(|sptr| {
+        let b64 = g.cast(b_idx, U64);
+        let boff = g.mul(b64, seq64);
+        let sbase = g.ptr(sptr, boff);
+        let q_seg_lo = load_seg_u32(&mut g, sbase, r_lo_c, AddressSpace::Global);
+        let q_seg_hi = load_seg_u32(&mut g, sbase, r_hi_c, AddressSpace::Global);
+        let max_sent = g.u32c(u32::MAX);
+        let min_sent = g.u32c(0);
+        let lo_v = g.cmp(r_lo, seq, CmpOp::Lt);
+        let hi_v = g.cmp(r_hi, seq, CmpOp::Lt);
+        let lo_min = g.sel(lo_v, q_seg_lo, max_sent);
+        let hi_min = g.sel(hi_v, q_seg_hi, max_sent);
+        let lo_max = g.sel(lo_v, q_seg_lo, min_sent);
+        let hi_max = g.sel(hi_v, q_seg_hi, min_sent);
+        let wmin = g.min(lo_min, hi_min);
+        let wmax = g.max(lo_max, hi_max);
+        let wmin = g.warp_reduce(wmin, KirOp::Min);
+        let wmax = g.warp_reduce(wmax, KirOp::Max);
+        (sbase, [q_seg_lo, q_seg_hi], wmin, wmax)
+    });
+
     let l2e = g.f32c(LOG2_E);
     let sl2 = g.mul(scale, l2e);
-    let qa = load_a_frags(&mut g, q_base, r_lo_c, r_hi_c, ln.lc, hd, q_rs, None);
-
-    // dO rows: raw values, then the per-row prescale, then fragments.
-    let (doa, gs, ginv) = {
-        let raw = load_raw_rows(&mut g, do_base, r_lo_c, r_hi_c, ln.lc, hd, q_rs);
-        let mut gs = [0; 2];
-        let mut ginv = [0; 2];
-        for half in 0..2 {
-            let vals: Vec<VarId> = raw
-                .iter()
-                .flat_map(|t| [t[half], t[half + 2]])
-                .flat_map(|(x, y)| [x, y])
-                .collect();
-            let abs: Vec<VarId> = vals.iter().map(|&x| g.abs(x)).collect();
-            let m = g.max_all(&abs);
-            let m = g.quad_reduce(m, KirOp::Max);
-            let bits = g.bitcast(m, U32);
-            let (s, i) = grad_scale_from_max_bits(&mut g, bits);
-            gs[half] = s;
-            ginv[half] = i;
+    let (qa, doa, gs_opt, ginv_opt, qdo_a_smem) = if let Some((q_s, do_s)) = qdo_smem {
+        // Stage Q and dO once into SMEM so hd=128 frees 64 A-fragment regs.
+        if cfg.pipelined {
+            let atm_q = CpAsyncTileMap::new(&mut g, tid, hd, bm, cfg.dq_threads(), rw);
+            atm_q.stage_async(&mut g, q_s, q_base, q0, seq, seq_m1, q_rs, rw, None);
+            atm_q.stage_async(&mut g, do_s, do_base, q0, seq, seq_m1, q_rs, rw, None);
+            g.cp_async_commit();
+            g.cp_async_wait(0);
+        } else {
+            let tm_q = TileMap::new(&mut g, tid, hd, bm, cfg.dq_threads());
+            let qv = tm_q.load(&mut g, q_base, q0, seq, seq_m1, q_rs, None);
+            tm_q.store(&mut g, q_s, &qv, rw);
+            let dov = tm_q.load(&mut g, do_base, q0, seq, seq_m1, q_rs, None);
+            tm_q.store(&mut g, do_s, &dov, rw);
         }
-        let frags: Vec<[VarId; 4]> = raw
-            .iter()
-            .map(|t| {
-                let mut f = [0; 4];
-                for (r, &(x0, x1)) in t.iter().enumerate() {
-                    let s = gs[r % 2];
-                    let a = g.mul(x0, s);
-                    let b = g.mul(x1, s);
-                    f[r] = g.pack(a, b);
-                }
-                f
-            })
-            .collect();
-        (frags, gs, ginv)
+        let r2 = ln.ldm_rows2_off(&mut g, rw);
+        let wr = g.mul_u32c(ln.warp, 16 * rw);
+        let a_off = g.add(r2, wr);
+        let q_a = g.ptr(q_s, a_off);
+        let do_a = g.ptr(do_s, a_off);
+        (Vec::new(), Vec::new(), None, None, Some((q_a, do_a)))
+    } else {
+        let qa = load_a_frags(&mut g, q_base, r_lo_c, r_hi_c, ln.lc, hd, q_rs, None);
+        // dO rows: under F16 MMA compute per-row power-of-two prescale; under
+        // native BF16 MMA load directly with no prescaling.
+        let (doa, gs_opt, ginv_opt) = if use_prescale {
+            let raw = load_raw_rows(&mut g, do_base, r_lo_c, r_hi_c, ln.lc, hd, q_rs);
+            let mut gs = [0; 2];
+            let mut ginv = [0; 2];
+            for half in 0..2 {
+                let vals: Vec<VarId> = raw
+                    .iter()
+                    .flat_map(|t| [t[half], t[half + 2]])
+                    .flat_map(|(x, y)| [x, y])
+                    .collect();
+                let abs: Vec<VarId> = vals.iter().map(|&x| g.abs(x)).collect();
+                let m = g.max_all(&abs);
+                let m = g.quad_reduce(m, KirOp::Max);
+                let bits = g.bitcast(m, U32);
+                let (s, i) = grad_scale_from_max_bits(&mut g, bits);
+                gs[half] = s;
+                ginv[half] = i;
+            }
+            let frags: Vec<[VarId; 4]> = raw
+                .iter()
+                .map(|t| {
+                    let mut f = [0; 4];
+                    for (r, &(x0, x1)) in t.iter().enumerate() {
+                        let s = gs[r % 2];
+                        let a = g.mul(x0, s);
+                        let b = g.mul(x1, s);
+                        f[r] = g.pack(a, b);
+                    }
+                    f
+                })
+                .collect();
+            (frags, Some(gs), Some(ginv))
+        } else {
+            let frags = load_a_frags(&mut g, do_base, r_lo_c, r_hi_c, ln.lc, hd, q_rs, None);
+            (frags, None, None)
+        };
+        (qa, doa, gs_opt, ginv_opt, None)
     };
-    // Per row: lse·log2 e and gs·D.
+    // Per row: -lse·log2 e and D (scaled by gs under F16 MMA).
     let mut neg_lse2 = [0; 2];
     let mut dsc = [0; 2];
     for half in 0..2 {
@@ -541,7 +733,10 @@ pub fn build_dq(cfg: BwdConfig) -> KernelIR {
         neg_lse2[half] = g.neg(l2);
         let pd = g.ptr(dvec_base, rows_c[half]);
         let dv = g.load(pd, AddressSpace::Global);
-        dsc[half] = g.mul(dv, gs[half]);
+        dsc[half] = match gs_opt {
+            Some(gs) => g.mul(dv, gs[half]),
+            None => dv,
+        };
     }
 
     let kv_end = if cfg.causal {
@@ -557,7 +752,7 @@ pub fn build_dq(cfg: BwdConfig) -> KernelIR {
     };
     let n_kv_m1 = g.sub(n_kv, one);
 
-    let tm = TileMap::new(&mut g, tid, hd, bn, cfg.dq_threads());
+    let tm = (!cfg.pipelined).then(|| TileMap::new(&mut g, tid, hd, bn, cfg.dq_threads()));
     let cols4 = ln.ldm_cols4_off(&mut g, rw);
     let rows2 = ln.ldm_rows2_off(&mut g, rw);
     let k_rows = g.ptr(k_s, cols4);
@@ -567,120 +762,208 @@ pub fn build_dq(cfg: BwdConfig) -> KernelIR {
     let neg_inf = g.f32c(f32::NEG_INFINITY);
     let zero_f = g.f32c(0.0);
     let warp_last_row = g.add_u32c(wrow0, 15);
-
     let zero_u = g.u32c(0);
-    let pf_k0 = tm.load(&mut g, k_base, zero_u, seq, seq_m1, kv_rs, None);
-    let pf_v0 = tm.load(&mut g, v_base, zero_u, seq, seq_m1, kv_rs, None);
 
-    let header = g.b.new_block();
-    let body = g.b.new_block();
-    let exit = g.b.new_block();
-    let j = g.b.add_block_param(header, U32);
-    let dq_acc: Vec<[VarId; 4]> = (0..n_dn)
-        .map(|_| {
-            [
-                g.b.add_block_param(header, F32),
-                g.b.add_block_param(header, F32),
-                g.b.add_block_param(header, F32),
-                g.b.add_block_param(header, F32),
-            ]
-        })
-        .collect();
-    let pf_k: Vec<VarId> = (0..pf_k0.len()).map(|_| g.b.add_block_param(header, F32)).collect();
-    let pf_v: Vec<VarId> = (0..pf_v0.len()).map(|_| g.b.add_block_param(header, F32)).collect();
-    let mut init = vec![zero_u];
-    init.extend(std::iter::repeat_n(zero_f, n_dn * 4));
-    init.extend(&pf_k0);
-    init.extend(&pf_v0);
-    g.b.terminate(KirTerminator::Branch(KirEdge::with(header, init)));
+    let dq_acc = if cfg.pipelined {
+        // ── Double-buffered cp.async path ──
+        let atm = CpAsyncTileMap::new(&mut g, tid, hd, bn, cfg.dq_threads(), rw);
+        let stage_words = bn * rw;
+        let has0 = g.cmp(zero_u, n_kv, CmpOp::Lt);
+        atm.stage_async(&mut g, k_s, k_base, zero_u, seq, seq_m1, kv_rs, rw, Some(has0));
+        atm.stage_async(&mut g, v_s, v_base, zero_u, seq, seq_m1, kv_rs, rw, Some(has0));
+        g.cp_async_commit();
 
-    g.b.set_block(header);
-    let done = g.cmp(j, n_kv, CmpOp::Ge);
-    g.b.terminate(KirTerminator::CondBranch(done, KirEdge::to(exit), KirEdge::to(body)));
-
-    g.b.set_block(body);
-    g.b.emit(KirOp::Barrier);
-    tm.store(&mut g, k_s, &pf_k, rw);
-    tm.store(&mut g, v_s, &pf_v, rw);
-    g.b.emit(KirOp::Barrier);
-    let j1 = g.add(j, one);
-    let jn = g.min(j1, n_kv_m1);
-    let kvn = g.mul_u32c(jn, bn);
-    let nk = tm.load(&mut g, k_base, kvn, seq, seq_m1, kv_rs, None);
-    let nv = tm.load(&mut g, v_base, kvn, seq, seq_m1, kv_rs, None);
-    let kv0 = g.mul_u32c(j, bn);
-    let flat: Vec<VarId> = dq_acc.iter().flatten().copied().collect();
-    let next_args = |acc: &[VarId]| -> Vec<VarId> {
-        let mut a = vec![j1];
-        a.extend_from_slice(acc);
-        a.extend(&nk);
-        a.extend(&nv);
-        a
-    };
-    let kv_last = g.add_u32c(kv0, bn - 1);
-    let kv_end_tile = g.add_u32c(kv0, bn);
-    let tail = g.cmp(kv_end_tile, seq, CmpOp::Gt);
-    let needs_mask = if cfg.causal {
-        let diag = g.cmp(kv_last, wrow0, CmpOp::Gt);
-        g.or(diag, tail)
-    } else {
-        tail
-    };
-    let masked_blk = g.b.new_block();
-    let plain_blk = g.b.new_block();
-    if cfg.causal {
-        let skip = g.cmp(kv0, warp_last_row, CmpOp::Gt);
-        let check = g.b.new_block();
-        g.b.terminate(KirTerminator::CondBranch(skip, KirEdge::with(header, next_args(&flat)), KirEdge::to(check)));
-        g.b.set_block(check);
-    }
-    g.b.terminate(KirTerminator::CondBranch(needs_mask, KirEdge::to(masked_blk), KirEdge::to(plain_blk)));
-
-    for (blk, masked) in [(masked_blk, true), (plain_blk, false)] {
-        g.b.set_block(blk);
-        let z = zero_f;
-        // S = Q·Kᵀ, masked.
-        let mut s: Vec<[VarId; 4]> = vec![[z, z, z, z]; n_sn];
-        mma_b_rows(&mut g, &mut s, &qa, k_rows, rw);
-        if masked {
-            mask_scores(&mut g, &mut s, kv0, key_lane, rows, seq, cfg.causal, neg_inf);
-        }
-        // P = 2^(S·sl2 - lse·log2 e).
-        for acc in s.iter_mut() {
-            for (idx, slot) in acc.iter_mut().enumerate() {
-                let arg = g.fma(*slot, sl2, neg_lse2[idx / 2]);
-                *slot = g.exp2(arg);
-            }
-        }
-        // dP = dO·Vᵀ (scaled by gs per row).
-        let mut dp: Vec<[VarId; 4]> = vec![[z, z, z, z]; n_sn];
-        mma_b_rows(&mut g, &mut dp, &doa, v_rows, rw);
-        // dS = P ∘ (dP - gs·D), clamped to f16's range.
-        let ds: Vec<[VarId; 4]> = s
-            .iter()
-            .zip(&dp)
-            .map(|(p, d)| {
-                let mut out = [0; 4];
-                for idx in 0..4 {
-                    let t = g.sub(d[idx], dsc[idx / 2]);
-                    let x = g.mul(p[idx], t);
-                    out[idx] = clamp_f16(&mut g, x);
-                }
-                out
+        let header = g.b.new_block();
+        let body = g.b.new_block();
+        let exit = g.b.new_block();
+        let j = g.b.add_block_param(header, U32);
+        let buf = g.b.add_block_param(header, U32);
+        let dq_acc: Vec<[VarId; 4]> = (0..n_dn)
+            .map(|_| {
+                [
+                    g.b.add_block_param(header, F32),
+                    g.b.add_block_param(header, F32),
+                    g.b.add_block_param(header, F32),
+                    g.b.add_block_param(header, F32),
+                ]
             })
             .collect();
-        let dsa = acc_to_a_frags(&mut g, &ds);
-        let mut acc = dq_acc.clone();
-        mma_b_trans(&mut g, &mut acc, &dsa, k_trans, rw);
-        let flat_new: Vec<VarId> = acc.into_iter().flatten().collect();
-        g.b.terminate(KirTerminator::Branch(KirEdge::with(header, next_args(&flat_new))));
-    }
+        let mut init = vec![zero_u, zero_u];
+        init.extend(std::iter::repeat_n(zero_f, n_dn * 4));
+        g.b.terminate(KirTerminator::Branch(KirEdge::with(header, init)));
 
-    // dQ = scale · (1/gs) · acc
-    g.b.set_block(exit);
+        g.b.set_block(header);
+        let done = g.cmp(j, n_kv, CmpOp::Ge);
+        g.b.terminate(KirTerminator::CondBranch(done, KirEdge::to(exit), KirEdge::to(body)));
+
+        g.b.set_block(body);
+        g.b.emit(KirOp::Barrier);
+        let j1 = g.add(j, one);
+        let has_next = g.cmp(j1, n_kv, CmpOp::Lt);
+        let buf_next = g.xor(buf, one);
+        let next_off = g.mul_u32c(buf_next, stage_words);
+        let k_next = g.ptr(k_s, next_off);
+        let v_next = g.ptr(v_s, next_off);
+        let jn = g.min(j1, n_kv_m1);
+        let kvn = g.mul_u32c(jn, bn);
+        atm.stage_async(&mut g, k_next, k_base, kvn, seq, seq_m1, kv_rs, rw, Some(has_next));
+        atm.stage_async(&mut g, v_next, v_base, kvn, seq, seq_m1, kv_rs, rw, Some(has_next));
+        g.cp_async_commit();
+        g.cp_async_wait(1);
+        let kv0 = g.mul_u32c(j, bn);
+        if let (Some(seg_s), Some((sbase, _, _, _))) = (kv_seg_s, packed_q) {
+            stage_seg_tile(&mut g, seg_s, sbase, kv0, seq_m1, tid, bn);
+        }
+        g.b.emit(KirOp::Barrier);
+
+        let cur_off = g.mul_u32c(buf, stage_words);
+        let k_rows_cur = g.ptr(k_rows, cur_off);
+        let k_trans_cur = g.ptr(k_trans, cur_off);
+        let v_rows_cur = g.ptr(v_rows, cur_off);
+        let flat: Vec<VarId> = dq_acc.iter().flatten().copied().collect();
+        let next_args = |acc: &[VarId]| -> Vec<VarId> {
+            let mut a = vec![j1, buf_next];
+            a.extend_from_slice(acc);
+            a
+        };
+
+        emit_dq_tile_dispatch(
+            &mut g,
+            cfg,
+            &qa,
+            &doa,
+            qdo_a_smem,
+            &dq_acc,
+            neg_lse2,
+            dsc,
+            k_rows_cur,
+            k_trans_cur,
+            v_rows_cur,
+            rw,
+            n_sn,
+            sl2,
+            kv0,
+            key_lane,
+            rows,
+            wrow0,
+            warp_last_row,
+            seq,
+            neg_inf,
+            zero_f,
+            use_prescale,
+            ln.lane,
+            kv_seg_s,
+            packed_q.map(|(_, qs, wmin, wmax)| (qs, wmin, wmax)),
+            header,
+            &flat,
+            &next_args,
+        );
+
+        g.b.set_block(exit);
+        g.cp_async_wait(0);
+        dq_acc
+    } else {
+        // ── Register-prefetched TileMap path (golden-pinned for f32/f16) ──
+        let tm = tm.expect("TileMap built when !pipelined");
+        let pf_k0 = tm.load(&mut g, k_base, zero_u, seq, seq_m1, kv_rs, None);
+        let pf_v0 = tm.load(&mut g, v_base, zero_u, seq, seq_m1, kv_rs, None);
+
+        let header = g.b.new_block();
+        let body = g.b.new_block();
+        let exit = g.b.new_block();
+        let j = g.b.add_block_param(header, U32);
+        let dq_acc: Vec<[VarId; 4]> = (0..n_dn)
+            .map(|_| {
+                [
+                    g.b.add_block_param(header, F32),
+                    g.b.add_block_param(header, F32),
+                    g.b.add_block_param(header, F32),
+                    g.b.add_block_param(header, F32),
+                ]
+            })
+            .collect();
+        let pf_k: Vec<VarId> = (0..pf_k0.len()).map(|_| g.b.add_block_param(header, F32)).collect();
+        let pf_v: Vec<VarId> = (0..pf_v0.len()).map(|_| g.b.add_block_param(header, F32)).collect();
+        let mut init = vec![zero_u];
+        init.extend(std::iter::repeat_n(zero_f, n_dn * 4));
+        init.extend(&pf_k0);
+        init.extend(&pf_v0);
+        g.b.terminate(KirTerminator::Branch(KirEdge::with(header, init)));
+
+        g.b.set_block(header);
+        let done = g.cmp(j, n_kv, CmpOp::Ge);
+        g.b.terminate(KirTerminator::CondBranch(done, KirEdge::to(exit), KirEdge::to(body)));
+
+        g.b.set_block(body);
+        g.b.emit(KirOp::Barrier);
+        tm.store(&mut g, k_s, &pf_k, rw);
+        tm.store(&mut g, v_s, &pf_v, rw);
+        let packed_kv0 = if let (Some(seg_s), Some((sbase, _, _, _))) = (kv_seg_s, packed_q) {
+            let k0 = g.mul_u32c(j, bn);
+            stage_seg_tile(&mut g, seg_s, sbase, k0, seq_m1, tid, bn);
+            Some(k0)
+        } else {
+            None
+        };
+        g.b.emit(KirOp::Barrier);
+        let j1 = g.add(j, one);
+        let jn = g.min(j1, n_kv_m1);
+        let kvn = g.mul_u32c(jn, bn);
+        let nk = tm.load(&mut g, k_base, kvn, seq, seq_m1, kv_rs, None);
+        let nv = tm.load(&mut g, v_base, kvn, seq, seq_m1, kv_rs, None);
+        let kv0 = packed_kv0.unwrap_or_else(|| g.mul_u32c(j, bn));
+        let flat: Vec<VarId> = dq_acc.iter().flatten().copied().collect();
+        let next_args = |acc: &[VarId]| -> Vec<VarId> {
+            let mut a = vec![j1];
+            a.extend_from_slice(acc);
+            a.extend(&nk);
+            a.extend(&nv);
+            a
+        };
+
+        emit_dq_tile_dispatch(
+            &mut g,
+            cfg,
+            &qa,
+            &doa,
+            qdo_a_smem,
+            &dq_acc,
+            neg_lse2,
+            dsc,
+            k_rows,
+            k_trans,
+            v_rows,
+            rw,
+            n_sn,
+            sl2,
+            kv0,
+            key_lane,
+            rows,
+            wrow0,
+            warp_last_row,
+            seq,
+            neg_inf,
+            zero_f,
+            use_prescale,
+            ln.lane,
+            kv_seg_s,
+            packed_q.map(|(_, qs, wmin, wmax)| (qs, wmin, wmax)),
+            header,
+            &flat,
+            &next_args,
+        );
+
+        g.b.set_block(exit);
+        dq_acc
+    };
+
+    // dQ = scale · (1/gs) · acc  (or scale · acc under BF16 MMA)
     let c2 = g.mul_u32c(ln.lc, 2);
     for half in 0..2 {
-        let f = g.mul(scale, ginv[half]);
+        let f = match ginv_opt {
+            Some(ginv) => g.mul(scale, ginv[half]),
+            None => scale,
+        };
         let valid = g.cmp(rows[half], seq, CmpOp::Lt);
         let roff = q_rs.off(&mut g, rows[half]);
         let roff = g.add(roff, c2);
@@ -695,6 +978,165 @@ pub fn build_dq(cfg: BwdConfig) -> KernelIR {
     }
     g.b.terminate(KirTerminator::Return);
     g.b.finalize()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_dq_tile_dispatch(
+    g: &mut G,
+    cfg: BwdConfig,
+    qa: &[[VarId; 4]],
+    doa: &[[VarId; 4]],
+    qdo_a_smem: Option<(VarId, VarId)>,
+    dq_acc: &[[VarId; 4]],
+    neg_lse2: [VarId; 2],
+    dsc: [VarId; 2],
+    k_rows: VarId,
+    k_trans: VarId,
+    v_rows: VarId,
+    rw: u32,
+    n_sn: usize,
+    sl2: VarId,
+    kv0: VarId,
+    key_lane: VarId,
+    rows: [VarId; 2],
+    wrow0: VarId,
+    warp_last_row: VarId,
+    seq: VarId,
+    neg_inf: VarId,
+    zero_f: VarId,
+    clamp_ds: bool,
+    lane: VarId,
+    kv_seg_s: Option<VarId>,
+    packed_q: Option<([VarId; 2], VarId, VarId)>,
+    header: u32,
+    flat: &[VarId],
+    next_args: &dyn Fn(&[VarId]) -> Vec<VarId>,
+) {
+    let hd = cfg.head_dim;
+    let bn = cfg.dq_block_n();
+    let kv_last = g.add_u32c(kv0, bn - 1);
+    let kv_end_tile = g.add_u32c(kv0, bn);
+    let tail = g.cmp(kv_end_tile, seq, CmpOp::Gt);
+    let mut needs_mask = if cfg.causal {
+        let diag = g.cmp(kv_last, wrow0, CmpOp::Gt);
+        g.or(diag, tail)
+    } else {
+        tail
+    };
+    let masked_blk = g.b.new_block();
+    let plain_blk = g.b.new_block();
+    let mut skip_opt = if cfg.causal {
+        Some(g.cmp(kv0, warp_last_row, CmpOp::Gt))
+    } else {
+        None
+    };
+
+    if let (Some(seg_s), Some((_, wq_min, wq_max))) = (kv_seg_s, packed_q) {
+        let (kv_min, kv_max) = warp_tile_seg_minmax(g, seg_s, kv0, seq, lane, bn);
+        let below = g.cmp(kv_max, wq_min, CmpOp::Lt);
+        let above = g.cmp(kv_min, wq_max, CmpOp::Gt);
+        let seg_disjoint = g.or(below, above);
+        skip_opt = Some(match skip_opt {
+            Some(cskip) => g.or(cskip, seg_disjoint),
+            None => seg_disjoint,
+        });
+        let kv_uniform = g.cmp(kv_min, kv_max, CmpOp::Eq);
+        let q_uniform = g.cmp(wq_min, wq_max, CmpOp::Eq);
+        let same_id = g.cmp(kv_min, wq_min, CmpOp::Eq);
+        let u2 = g.and(kv_uniform, q_uniform);
+        let all_same = g.and(u2, same_id);
+        let seg_diff = g.var(KirType::Bool);
+        g.b.emit(KirOp::Not(seg_diff, all_same));
+        needs_mask = g.or(needs_mask, seg_diff);
+    }
+
+    if let Some(skip) = skip_opt {
+        let check = g.b.new_block();
+        g.b.terminate(KirTerminator::CondBranch(skip, KirEdge::with(header, next_args(flat)), KirEdge::to(check)));
+        g.b.set_block(check);
+    }
+    g.b.terminate(KirTerminator::CondBranch(needs_mask, KirEdge::to(masked_blk), KirEdge::to(plain_blk)));
+
+    for (blk, masked) in [(masked_blk, true), (plain_blk, false)] {
+        g.b.set_block(blk);
+        let z = zero_f;
+        // S = Q·Kᵀ, masked.
+        let mut s: Vec<[VarId; 4]> = vec![[z, z, z, z]; n_sn];
+        if let Some((q_a, _)) = qdo_a_smem {
+            mma_b_rows_smem_a(g, &mut s, q_a, k_rows, hd, rw);
+        } else {
+            mma_b_rows(g, &mut s, qa, k_rows, rw);
+        }
+        if masked {
+            mask_scores(
+                g,
+                &mut s,
+                kv0,
+                key_lane,
+                rows,
+                seq,
+                cfg.causal,
+                neg_inf,
+                kv_seg_s,
+                packed_q.map(|(qs, _, _)| qs),
+            );
+        }
+        // P = 2^(S·sl2 - lse·log2 e).
+        for acc in s.iter_mut() {
+            for (idx, slot) in acc.iter_mut().enumerate() {
+                let arg = g.fma(*slot, sl2, neg_lse2[idx / 2]);
+                *slot = g.exp2(arg);
+            }
+        }
+        // dP = dO·Vᵀ (scaled by gs per row under F16 MMA).
+        let mut dp: Vec<[VarId; 4]> = vec![[z, z, z, z]; n_sn];
+        if let Some((_, do_a)) = qdo_a_smem {
+            mma_b_rows_smem_a(g, &mut dp, do_a, v_rows, hd, rw);
+        } else {
+            mma_b_rows(g, &mut dp, doa, v_rows, rw);
+        }
+        // dS = P ∘ (dP - D), clamped to f16's range under F16 MMA.
+        let dsa = if clamp_ds {
+            let ds: Vec<[VarId; 4]> = s
+                .iter()
+                .zip(&dp)
+                .map(|(p, d)| {
+                    let mut out = [0; 4];
+                    for idx in 0..4 {
+                        let t = g.sub(d[idx], dsc[idx / 2]);
+                        let x = g.mul(p[idx], t);
+                        out[idx] = clamp_f16(g, x);
+                    }
+                    out
+                })
+                .collect();
+            acc_to_a_frags(g, &ds)
+        } else {
+            // Stream pair packing to minimize live register footprint.
+            (0..n_sn / 2)
+                .map(|u| {
+                    let mut pair = [[0; 4]; 2];
+                    for (k, row) in pair.iter_mut().enumerate() {
+                        let n = 2 * u + k;
+                        for idx in 0..4 {
+                            let t = g.sub(dp[n][idx], dsc[idx / 2]);
+                            row[idx] = g.mul(s[n][idx], t);
+                        }
+                    }
+                    [
+                        g.pack(pair[0][0], pair[0][1]),
+                        g.pack(pair[0][2], pair[0][3]),
+                        g.pack(pair[1][0], pair[1][1]),
+                        g.pack(pair[1][2], pair[1][3]),
+                    ]
+                })
+                .collect()
+        };
+        let mut acc = dq_acc.to_vec();
+        mma_b_trans(g, &mut acc, &dsa, k_trans, rw);
+        let flat_new: Vec<VarId> = acc.into_iter().flatten().collect();
+        g.b.terminate(KirTerminator::Branch(KirEdge::with(header, next_args(&flat_new))));
+    }
 }
 
 /// The raw f32 values a lane holds of rows `lo`/`hi` (`rs` apart) in m16k16
@@ -741,7 +1183,7 @@ fn clamp_f16(g: &mut G, x: VarId) -> VarId {
 
 /// Score-shaped masking for a tile whose keys start at `kv0`: a lane's
 /// element `(row, kv0 + 8n + key_lane + e)` becomes `-inf` when the key is
-/// at or past `seq`, or (causal) after the row.
+/// at or past `seq`, (causal) after the row, or (packed) in a different segment.
 #[allow(clippy::too_many_arguments)]
 fn mask_scores(
     g: &mut G,
@@ -752,22 +1194,54 @@ fn mask_scores(
     seq: VarId,
     causal: bool,
     neg_inf: VarId,
+    kv_seg_s: Option<VarId>,
+    q_segs: Option<[VarId; 2]>,
 ) {
     let key0 = g.add(kv0, key_lane);
     for (n, acc) in s.iter_mut().enumerate() {
         for e in 0..2u32 {
             let key = g.add_u32c(key0, n as u32 * 8 + e);
             let oob = g.cmp(key, seq, CmpOp::Ge);
+            let k_seg = kv_seg_s.map(|seg_s| {
+                let local_k = g.add_u32c(key_lane, n as u32 * 8 + e);
+                load_seg_u32(g, seg_s, local_k, AddressSpace::Shared)
+            });
             for (half, &row) in rows.iter().enumerate() {
                 let idx = half * 2 + e as usize;
-                let dead = if causal {
+                let mut dead = if causal {
                     let future = g.cmp(key, row, CmpOp::Gt);
                     g.or(future, oob)
                 } else {
                     oob
                 };
+                if let (Some(ks), Some(qs)) = (k_seg, q_segs) {
+                    let diff = g.cmp(qs[half], ks, CmpOp::Ne);
+                    dead = g.or(dead, diff);
+                }
                 acc[idx] = g.sel(dead, neg_inf, acc[idx]);
             }
+        }
+    }
+}
+
+/// Streamed `acc[n] += A · Bᵀ` where `A` lives in shared memory at `a_base`
+/// (`rows2_off + 16*warp*rw`): streams 1 k-step at a time (4 A-frag regs +
+/// 2 B-frag regs via `ldmatrix.x2` = 6 regs total vs 32+4 preloaded), keeping
+/// `head_dim = 128` backward at `<= 168` registers with 0 spill bytes.
+fn mma_b_rows_smem_a(
+    g: &mut G,
+    acc: &mut [[VarId; 4]],
+    a_base: VarId,
+    b_base: VarId,
+    head_dim: u32,
+    row_words: u32,
+) {
+    for t in 0..head_dim / 16 {
+        let a = g_ldm_a(g, a_base, t * 8);
+        for (n, slot) in acc.iter_mut().enumerate() {
+            let addr = g.ptr_c(b_base, n as u32 * 8 * row_words + t * 8);
+            let b = g.ldmatrix_x2(addr, false);
+            *slot = g.mma(a, b, *slot);
         }
     }
 }
@@ -778,17 +1252,25 @@ fn dkdv_layout(cfg: &BwdConfig) -> SmemLayout {
     let rw = cfg.row_words();
     let bn = cfg.dkdv_block_n();
     let bq = cfg.dkdv_block_q();
-    SmemLayout {
-        regions: vec![
-            SmemRegion { name: "k".into(), bytes: bn * rw * 4, align: 16, elem: h2() },
-            SmemRegion { name: "v".into(), bytes: bn * rw * 4, align: 16, elem: h2() },
-            SmemRegion { name: "q".into(), bytes: bq * rw * 4, align: 16, elem: h2() },
-            SmemRegion { name: "do".into(), bytes: bq * rw * 4, align: 16, elem: h2() },
-            SmemRegion { name: "neg_lse2".into(), bytes: bq * 4, align: 16, elem: KirType::F32 },
-            SmemRegion { name: "dsc".into(), bytes: bq * 4, align: 16, elem: KirType::F32 },
-        ],
-        dynamic: true,
+    let stages = if cfg.pipelined { 2 } else { 1 };
+    let fty = frag_ty(cfg.mma_ty);
+    let mut regions = vec![
+        SmemRegion { name: "k".into(), bytes: bn * rw * 4, align: 16, elem: fty.clone() },
+        SmemRegion { name: "v".into(), bytes: bn * rw * 4, align: 16, elem: fty.clone() },
+        SmemRegion { name: "q".into(), bytes: stages * bq * rw * 4, align: 16, elem: fty.clone() },
+        SmemRegion { name: "do".into(), bytes: stages * bq * rw * 4, align: 16, elem: fty },
+        SmemRegion { name: "neg_lse2".into(), bytes: bq * 4, align: 16, elem: KirType::F32 },
+        SmemRegion { name: "dsc".into(), bytes: bq * 4, align: 16, elem: KirType::F32 },
+    ];
+    if cfg.packed {
+        regions.push(SmemRegion {
+            name: "q_seg".into(),
+            bytes: bq * 2,
+            align: 16,
+            elem: KirType::U16,
+        });
     }
+    SmemLayout { regions, dynamic: true }
 }
 
 /// Build one dK/dV variant.
@@ -803,25 +1285,30 @@ pub fn build_dkdv(cfg: BwdConfig) -> KernelIR {
     let n_qn = (bq / 8) as usize;
     let threads = cfg.dkdv_threads();
     let names = BwdConfig::dkdv_param_names();
+    let use_prescale = cfg.mma_ty == MmaOperandTy::F16;
 
-    let mut g = G::new(&cfg.dkdv_kernel_name());
+    let mut g = G::with_mma(&cfg.dkdv_kernel_name(), cfg.mma_ty);
     let q = g.b.add_param(names[0], io_global(cfg.io), AddressSpace::Global);
     let k = g.b.add_param(names[1], io_global(cfg.io), AddressSpace::Global);
     let v = g.b.add_param(names[2], io_global(cfg.io), AddressSpace::Global);
     let dout = g.b.add_param(names[3], io_global(cfg.io), AddressSpace::Global);
     let lse = g.b.add_param(names[4], f32_global(), AddressSpace::Global);
     let dvec = g.b.add_param(names[5], f32_global(), AddressSpace::Global);
-    let gmax = g.b.add_param(names[6], u32_global(), AddressSpace::Global);
+    let gmax = use_prescale.then(|| g.b.add_param(names[6], u32_global(), AddressSpace::Global));
     let dk = g.b.add_param(names[7], io_global(cfg.io), AddressSpace::Global);
     let dv = g.b.add_param(names[8], io_global(cfg.io), AddressSpace::Global);
     let seq = g.b.add_param(names[9], U32, AddressSpace::Local);
     let heads = g.b.add_param(names[10], U32, AddressSpace::Local);
     let kv_heads = g.b.add_param(names[11], U32, AddressSpace::Local);
     let scale = g.b.add_param(names[12], F32, AddressSpace::Local);
+    let seg_ids = cfg.packed.then(|| g.b.add_param("seg_ids", u16_global(), AddressSpace::Global));
 
     g.b.set_smem_layout(dkdv_layout(&cfg));
     g.b.set_workgroup_size([threads, 1, 1]);
     g.b.set_launch_bounds(threads, (cfg.dkdv_min_ctas > 0).then_some(cfg.dkdv_min_ctas));
+    if hd > 64 && cfg.mma_ty == MmaOperandTy::Bf16 && cfg.dkdv_min_ctas >= 2 {
+        g.b.set_max_registers(168);
+    }
 
     let entry = g.b.new_block();
     g.b.set_block(entry);
@@ -830,12 +1317,14 @@ pub fn build_dkdv(cfg: BwdConfig) -> KernelIR {
         g.b.emit(KirOp::SharedRegion { dst: d, region: i });
         d
     };
-    let k_s = reg(&mut g, 0, h2_shared());
-    let v_s = reg(&mut g, 1, h2_shared());
-    let q_s = reg(&mut g, 2, h2_shared());
-    let do_s = reg(&mut g, 3, h2_shared());
+    let fsh = frag_shared(cfg.mma_ty);
+    let k_s = reg(&mut g, 0, fsh.clone());
+    let v_s = reg(&mut g, 1, fsh.clone());
+    let q_s = reg(&mut g, 2, fsh.clone());
+    let do_s = reg(&mut g, 3, fsh);
     let lse_s = reg(&mut g, 4, f32_shared());
     let dsc_s = reg(&mut g, 5, f32_shared());
+    let q_seg_s = cfg.packed.then(|| reg(&mut g, 6, u16_shared()));
 
     let tid = g.var(U32);
     g.b.emit(KirOp::ThreadId(tid, 0));
@@ -874,12 +1363,12 @@ pub fn build_dkdv(cfg: BwdConfig) -> KernelIR {
     let q_rs = q_lay.map_or(RowStride::Const(hd), |l| l.2);
     let k_base = g.ptr(k, kv_off);
     let v_base = g.ptr(v, kv_off);
-    let dk_base = g.ptr(dk, kv_off);
-    let dv_base = g.ptr(dv, kv_off);
+    let defer_out_bases = cfg.mma_ty == MmaOperandTy::Bf16;
+    let out_bases = (!defer_out_bases).then(|| (g.ptr(dk, kv_off), g.ptr(dv, kv_off)));
     let seq_m1 = g.sub(seq, one);
 
-    // The group's prescale: the largest |dO| over its query heads.
-    let (gs, ginv) = {
+    // The group's prescale: the largest |dO| over its query heads (F16 MMA only).
+    let (gs_opt, ginv_opt) = if let Some(gmax_ptr) = gmax {
         let head_loop = g.b.new_block();
         let head_body = g.b.new_block();
         let head_done = g.b.new_block();
@@ -892,17 +1381,26 @@ pub fn build_dkdv(cfg: BwdConfig) -> KernelIR {
         g.b.terminate(KirTerminator::CondBranch(fin, KirEdge::to(head_done), KirEdge::to(head_body)));
         g.b.set_block(head_body);
         let hi = g.add(bh_first, i);
-        let p = g.ptr(gmax, hi);
+        let p = g.ptr(gmax_ptr, hi);
         let w = g.load(p, AddressSpace::Global);
         let m = g.max(acc, w);
         let i1 = g.add(i, one);
         g.b.terminate(KirTerminator::Branch(KirEdge::with(head_loop, vec![i1, m])));
         g.b.set_block(head_done);
-        grad_scale_from_max_bits(&mut g, acc)
+        let (gs, ginv) = grad_scale_from_max_bits(&mut g, acc);
+        (Some(gs), Some(ginv))
+    } else {
+        (None, None)
     };
 
     // Stage this CTA's K and V tiles once.
-    {
+    if cfg.pipelined {
+        let atm_kv = CpAsyncTileMap::new(&mut g, tid, hd, bn, threads, rw);
+        atm_kv.stage_async(&mut g, k_s, k_base, k0, seq, seq_m1, kv_rs, rw, None);
+        atm_kv.stage_async(&mut g, v_s, v_base, k0, seq, seq_m1, kv_rs, rw, None);
+        g.cp_async_commit();
+        g.cp_async_wait(0);
+    } else {
         let tm_kv = TileMap::new(&mut g, tid, hd, bn, threads);
         let kv_vals = tm_kv.load(&mut g, k_base, k0, seq, seq_m1, kv_rs, None);
         tm_kv.store(&mut g, k_s, &kv_vals, rw);
@@ -936,6 +1434,30 @@ pub fn build_dkdv(cfg: BwdConfig) -> KernelIR {
     let key_hi = g.add_u32c(key_lo, 8);
     let wk_last = g.add_u32c(wk0, 15);
 
+    // Packed segment IDs for this warp's 16 keys.
+    let packed_k = seg_ids.map(|sptr| {
+        let b64 = g.cast(b_idx, U64);
+        let boff = g.mul(b64, seq64);
+        let sbase = g.ptr(sptr, boff);
+        let k_lo_c = g.min(key_lo, seq_m1);
+        let k_hi_c = g.min(key_hi, seq_m1);
+        let k_seg_lo = load_seg_u32(&mut g, sbase, k_lo_c, AddressSpace::Global);
+        let k_seg_hi = load_seg_u32(&mut g, sbase, k_hi_c, AddressSpace::Global);
+        let max_sent = g.u32c(u32::MAX);
+        let min_sent = g.u32c(0);
+        let lo_v = g.cmp(key_lo, seq, CmpOp::Lt);
+        let hi_v = g.cmp(key_hi, seq, CmpOp::Lt);
+        let lo_min = g.sel(lo_v, k_seg_lo, max_sent);
+        let hi_min = g.sel(hi_v, k_seg_hi, max_sent);
+        let lo_max = g.sel(lo_v, k_seg_lo, min_sent);
+        let hi_max = g.sel(hi_v, k_seg_hi, min_sent);
+        let wmin = g.min(lo_min, hi_min);
+        let wmax = g.max(lo_max, hi_max);
+        let wmin = g.warp_reduce(wmin, KirOp::Min);
+        let wmax = g.warp_reduce(wmax, KirOp::Max);
+        (sbase, [k_seg_lo, k_seg_hi], wmin, wmax)
+    });
+
     // Query tiles: causal starts at the tile holding key k0.
     let n_qt = {
         let s = g.add_u32c(seq, bq - 1);
@@ -952,7 +1474,7 @@ pub fn build_dkdv(cfg: BwdConfig) -> KernelIR {
     let total = g.mul(nq, group);
     let total_m1 = g.sub(total, one);
 
-    let tm = TileMap::new(&mut g, tid, hd, bq, threads);
+    let tm = (!cfg.pipelined).then(|| TileMap::new(&mut g, tid, hd, bq, threads));
     let neg_inf = g.f32c(f32::NEG_INFINITY);
     let zero_f = g.f32c(0.0);
     let zero_u = g.u32c(0);
@@ -961,8 +1483,7 @@ pub fn build_dkdv(cfg: BwdConfig) -> KernelIR {
     let bq_m1 = g.u32c(bq - 1);
     let tid_c = g.min(tid, bq_m1);
 
-    // Loads for flat iteration `it`: (Q tile, gs·dO tile, lse, D).
-    let load_tile = |g: &mut G, it: VarId| -> (Vec<VarId>, Vec<VarId>, VarId, VarId, VarId) {
+    let it_addrs = |g: &mut G, it: VarId| -> (VarId, VarId, VarId, VarId) {
         let gi = g.div(it, nq);
         let r = g.rem(it, nq);
         let qt = g.add(qt_start, r);
@@ -982,9 +1503,10 @@ pub fn build_dkdv(cfg: BwdConfig) -> KernelIR {
         };
         let qb = g.ptr(q, off);
         let db = g.ptr(dout, off);
-        let qv = tm.load(g, qb, q0, seq, seq_m1, q_rs, None);
-        let dov = tm.load(g, db, q0, seq, seq_m1, q_rs, Some(gs));
-        // lse and D of row q0 + tid (threads below bq).
+        (qb, db, bhq64, q0)
+    };
+
+    let load_lse_d = |g: &mut G, bhq64: VarId, q0: VarId| -> (VarId, VarId) {
         let row = g.add(q0, tid_c);
         let valid = g.cmp(row, seq, CmpOp::Lt);
         let rc = g.min(row, seq_m1);
@@ -997,160 +1519,318 @@ pub fn build_dkdv(cfg: BwdConfig) -> KernelIR {
         let lv = g.sel(valid, lv, zero_f);
         let pd = g.ptr(dvec, ro);
         let dvv = g.load(pd, AddressSpace::Global);
-        let dvv = g.mul(dvv, gs);
+        let dvv = match gs_opt {
+            Some(gs) => g.mul(dvv, gs),
+            None => dvv,
+        };
         let dvv = g.sel(valid, dvv, zero_f);
-        (qv, dov, lv, dvv, q0)
+        (lv, dvv)
     };
 
-    let (pq0, pdo0, plse0, pd0, _) = load_tile(&mut g, zero_u);
+    let accs = if cfg.pipelined {
+        // ── Double-buffered cp.async Q/dO path (zero TileMap staging regs!) ──
+        let stage_words = bq * rw;
+        {
+            let atm0 = CpAsyncTileMap::new(&mut g, tid, hd, bq, threads, rw);
+            let has0 = g.cmp(zero_u, total, CmpOp::Lt);
+            let (qb0, db0, _, q0_0) = it_addrs(&mut g, zero_u);
+            atm0.stage_async(&mut g, q_s, qb0, q0_0, seq, seq_m1, q_rs, rw, Some(has0));
+            atm0.stage_async(&mut g, do_s, db0, q0_0, seq, seq_m1, q_rs, rw, Some(has0));
+            g.cp_async_commit();
+        }
 
-    let header = g.b.new_block();
-    let body = g.b.new_block();
-    let exit = g.b.new_block();
-    let it = g.b.add_block_param(header, U32);
-    let mut accs: Vec<[VarId; 4]> = Vec::new(); // dK n-tiles then dV n-tiles
-    for _ in 0..2 * n_dn {
-        accs.push([
-            g.b.add_block_param(header, F32),
-            g.b.add_block_param(header, F32),
-            g.b.add_block_param(header, F32),
-            g.b.add_block_param(header, F32),
-        ]);
-    }
-    let pq: Vec<VarId> = (0..pq0.len()).map(|_| g.b.add_block_param(header, F32)).collect();
-    let pdo: Vec<VarId> = (0..pdo0.len()).map(|_| g.b.add_block_param(header, F32)).collect();
-    let plse = g.b.add_block_param(header, F32);
-    let pd = g.b.add_block_param(header, F32);
-    let mut init = vec![zero_u];
-    init.extend(std::iter::repeat_n(zero_f, 2 * n_dn * 4));
-    init.extend(&pq0);
-    init.extend(&pdo0);
-    init.extend([plse0, pd0]);
-    g.b.terminate(KirTerminator::Branch(KirEdge::with(header, init)));
+        let header = g.b.new_block();
+        let body = g.b.new_block();
+        let exit = g.b.new_block();
+        let it = g.b.add_block_param(header, U32);
+        let buf = g.b.add_block_param(header, U32);
+        let mut accs: Vec<[VarId; 4]> = Vec::new();
+        for _ in 0..2 * n_dn {
+            accs.push([
+                g.b.add_block_param(header, F32),
+                g.b.add_block_param(header, F32),
+                g.b.add_block_param(header, F32),
+                g.b.add_block_param(header, F32),
+            ]);
+        }
+        let mut init = vec![zero_u, zero_u];
+        init.extend(std::iter::repeat_n(zero_f, 2 * n_dn * 4));
+        g.b.terminate(KirTerminator::Branch(KirEdge::with(header, init)));
 
-    g.b.set_block(header);
-    let done = g.cmp(it, total, CmpOp::Ge);
-    g.b.terminate(KirTerminator::CondBranch(done, KirEdge::to(exit), KirEdge::to(body)));
+        g.b.set_block(header);
+        let done = g.cmp(it, total, CmpOp::Ge);
+        g.b.terminate(KirTerminator::CondBranch(done, KirEdge::to(exit), KirEdge::to(body)));
 
-    g.b.set_block(body);
-    g.b.emit(KirOp::Barrier);
-    tm.store(&mut g, q_s, &pq, rw);
-    tm.store(&mut g, do_s, &pdo, rw);
-    let pls = g.ptr(lse_s, tid_c);
-    g.when(t_small, KirOp::Store(pls, plse, AddressSpace::Shared));
-    let pds = g.ptr(dsc_s, tid_c);
-    g.when(t_small, KirOp::Store(pds, pd, AddressSpace::Shared));
-    g.b.emit(KirOp::Barrier);
-    let it1 = g.add(it, one);
-    let itn = g.min(it1, total_m1);
-    let (nq_v, ndo_v, nl, nd, _) = load_tile(&mut g, itn);
-    // This iteration's first query row.
-    let q0 = {
+        g.b.set_block(body);
+        g.b.emit(KirOp::Barrier);
+        let it1 = g.add(it, one);
+        let has_next = g.cmp(it1, total, CmpOp::Lt);
+        let buf_next = g.xor(buf, one);
+        {
+            let atm = CpAsyncTileMap::new(&mut g, tid, hd, bq, threads, rw);
+            let next_off = g.mul_u32c(buf_next, stage_words);
+            let q_next = g.ptr(q_s, next_off);
+            let do_next = g.ptr(do_s, next_off);
+            let itn = g.min(it1, total_m1);
+            let (qbn, dbn, _, q0_n) = it_addrs(&mut g, itn);
+            atm.stage_async(&mut g, q_next, qbn, q0_n, seq, seq_m1, q_rs, rw, Some(has_next));
+            atm.stage_async(&mut g, do_next, dbn, q0_n, seq, seq_m1, q_rs, rw, Some(has_next));
+        }
+        g.cp_async_commit();
+        g.cp_async_wait(1);
+
+        // Stage lse, D (and q_seg if packed) for current iteration `it`.
+        let gi = g.div(it, nq);
         let r = g.rem(it, nq);
         let qt = g.add(qt_start, r);
-        g.mul_u32c(qt, bq)
-    };
-    let flat: Vec<VarId> = accs.iter().flatten().copied().collect();
-    let next_args = |acc: &[VarId]| -> Vec<VarId> {
-        let mut a = vec![it1];
-        a.extend_from_slice(acc);
-        a.extend(&nq_v);
-        a.extend(&ndo_v);
-        a.extend([nl, nd]);
-        a
-    };
-    let masked_blk = if cfg.causal { g.b.new_block() } else { 0 };
-    let plain_blk = g.b.new_block();
-    if cfg.causal {
-        // Every query of the tile is before every key of this warp.
-        let q_last = g.add_u32c(q0, bq - 1);
-        let skip = g.cmp(q_last, wk0, CmpOp::Lt);
-        let check = g.b.new_block();
-        g.b.terminate(KirTerminator::CondBranch(skip, KirEdge::with(header, next_args(&flat)), KirEdge::to(check)));
-        g.b.set_block(check);
-        let needs_mask = g.cmp(q0, wk_last, CmpOp::Lt);
-        g.b.terminate(KirTerminator::CondBranch(needs_mask, KirEdge::to(masked_blk), KirEdge::to(plain_blk)));
+        let q0 = g.mul_u32c(qt, bq);
+        let bhq = g.add(bh_first, gi);
+        let bhq64 = g.cast(bhq, U64);
+        {
+            let bq_loc = g.u32c(bq);
+            let t_sm = g.cmp(tid, bq_loc, CmpOp::Lt);
+            let bq_m1_loc = g.u32c(bq - 1);
+            let tc = g.min(tid, bq_m1_loc);
+            let row = g.add(q0, tc);
+            let valid = g.cmp(row, seq, CmpOp::Lt);
+            let rc = g.min(row, seq_m1);
+            let roff64 = g.mul(bhq64, seq64);
+            let rc64 = g.cast(rc, U64);
+            let ro = g.add(roff64, rc64);
+            let pl = g.ptr(lse, ro);
+            let lv = g.load(pl, AddressSpace::Global);
+            let nl2e = g.f32c(-LOG2_E);
+            let lv = g.mul(lv, nl2e);
+            let lv = g.sel(valid, lv, zero_f);
+            let pd = g.ptr(dvec, ro);
+            let dvv = g.load(pd, AddressSpace::Global);
+            let dvv = match gs_opt {
+                Some(gs) => g.mul(dvv, gs),
+                None => dvv,
+            };
+            let dvv = g.sel(valid, dvv, zero_f);
+            let pls = g.ptr(lse_s, tc);
+            g.when(t_sm, KirOp::Store(pls, lv, AddressSpace::Shared));
+            let pds = g.ptr(dsc_s, tc);
+            g.when(t_sm, KirOp::Store(pds, dvv, AddressSpace::Shared));
+        }
+        if let (Some(seg_s), Some((sbase, _, _, _))) = (q_seg_s, packed_k) {
+            stage_seg_tile(&mut g, seg_s, sbase, q0, seq_m1, tid, bq);
+        }
+        g.b.emit(KirOp::Barrier);
+
+        let cur_off = g.mul_u32c(buf, stage_words);
+        let flat: Vec<VarId> = accs.iter().flatten().copied().collect();
+        let next_args = |acc: &[VarId]| -> Vec<VarId> {
+            let mut a = vec![it1, buf_next];
+            a.extend_from_slice(acc);
+            a
+        };
+
+        emit_dkdv_tile_dispatch(
+            &mut g,
+            cfg,
+            &accs,
+            tid,
+            k_a,
+            v_a,
+            q_rows,
+            q_trans,
+            do_rows,
+            do_trans,
+            Some(cur_off),
+            lse_lane,
+            dsc_lane,
+            rw,
+            n_dn,
+            n_qn,
+            sl2,
+            q0,
+            c2,
+            [key_lo, key_hi],
+            wk0,
+            wk_last,
+            seq,
+            neg_inf,
+            zero_f,
+            use_prescale,
+            ln.lane,
+            q_seg_s,
+            packed_k.map(|(_, ks, wmin, wmax)| (ks, wmin, wmax)),
+            header,
+            &flat,
+            &next_args,
+        );
+
+        g.b.set_block(exit);
+        g.cp_async_wait(0);
+        accs
     } else {
-        // Rows and keys past `seq` were zero-filled: their terms vanish.
-        g.b.terminate(KirTerminator::Branch(KirEdge::to(plain_blk)));
-    }
+        // ── Register-prefetched TileMap path (golden-pinned for f32/f16) ──
+        let tm = tm.expect("TileMap built when !pipelined");
+        let load_tile = |g: &mut G, it: VarId| -> (Vec<VarId>, Vec<VarId>, VarId, VarId, VarId) {
+            let (qb, db, bhq64, q0) = it_addrs(g, it);
+            let qv = tm.load(g, qb, q0, seq, seq_m1, q_rs, None);
+            let dov = tm.load(g, db, q0, seq, seq_m1, q_rs, gs_opt);
+            let (lv, dvv) = load_lse_d(g, bhq64, q0);
+            (qv, dov, lv, dvv, q0)
+        };
 
-    let paths: &[(_, bool)] =
-        if cfg.causal { &[(masked_blk, true), (plain_blk, false)] } else { &[(plain_blk, false)] };
-    for &(blk, masked) in paths {
-        g.b.set_block(blk);
-        let z = zero_f;
-        let ka: Vec<[VarId; 4]> = (0..hd / 16).map(|t| g_ldm_a(&mut g, k_a, t * 8)).collect();
-        // Sᵀ = K·Qᵀ: rows are this warp's keys, columns the tile's queries.
-        let mut st: Vec<[VarId; 4]> = vec![[z, z, z, z]; n_qn];
-        mma_b_rows(&mut g, &mut st, &ka, q_rows, rw);
-        if masked {
-            let qcol0 = g.add(q0, c2);
-            for (n, acc) in st.iter_mut().enumerate() {
-                for e in 0..2u32 {
-                    let qcol = g.add_u32c(qcol0, n as u32 * 8 + e);
-                    for (half, &key) in [key_lo, key_hi].iter().enumerate() {
-                        let idx = half * 2 + e as usize;
-                        let future = g.cmp(key, qcol, CmpOp::Gt);
-                        acc[idx] = g.sel(future, neg_inf, acc[idx]);
-                    }
-                }
-            }
-        }
-        // Pᵀ = 2^(Sᵀ·sl2 - lse·log2 e[column]) (the tile holds -lse·log2 e).
-        let mut cols_l = Vec::with_capacity(n_qn);
-        let mut cols_d = Vec::with_capacity(n_qn);
-        for n in 0..n_qn {
-            let pl = g.ptr_c(lse_lane, n as u32 * 8);
-            cols_l.push(g.load_vec(pl, 2, AddressSpace::Shared));
-            let pd = g.ptr_c(dsc_lane, n as u32 * 8);
-            cols_d.push(g.load_vec(pd, 2, AddressSpace::Shared));
-        }
-        for (n, acc) in st.iter_mut().enumerate() {
-            for (idx, slot) in acc.iter_mut().enumerate() {
-                let arg = g.fma(*slot, sl2, cols_l[n][idx % 2]);
-                *slot = g.exp2(arg);
-            }
-        }
-        let (dk_acc, dv_acc) = accs.split_at(n_dn);
-        let mut dk_acc = dk_acc.to_vec();
-        let mut dv_acc = dv_acc.to_vec();
-        // dV += Pᵀ·(gs·dO)
-        let pa = acc_to_a_frags(&mut g, &st);
-        mma_b_trans(&mut g, &mut dv_acc, &pa, do_trans, rw);
-        // dPᵀ = V·(gs·dO)ᵀ
-        let va: Vec<[VarId; 4]> = (0..hd / 16).map(|t| g_ldm_a(&mut g, v_a, t * 8)).collect();
-        let mut dpt: Vec<[VarId; 4]> = vec![[z, z, z, z]; n_qn];
-        mma_b_rows(&mut g, &mut dpt, &va, do_rows, rw);
-        // dSᵀ = Pᵀ ∘ (dPᵀ - gs·D[column])
-        let ds: Vec<[VarId; 4]> = st
-            .iter()
-            .zip(&dpt)
-            .enumerate()
-            .map(|(n, (p, d))| {
-                let mut out = [0; 4];
-                for idx in 0..4 {
-                    let t = g.sub(d[idx], cols_d[n][idx % 2]);
-                    let x = g.mul(p[idx], t);
-                    out[idx] = clamp_f16(&mut g, x);
-                }
-                out
-            })
-            .collect();
-        // dK += dSᵀ·Q
-        let dsa = acc_to_a_frags(&mut g, &ds);
-        mma_b_trans(&mut g, &mut dk_acc, &dsa, q_trans, rw);
-        let flat_new: Vec<VarId> = dk_acc.iter().chain(dv_acc.iter()).flatten().copied().collect();
-        g.b.terminate(KirTerminator::Branch(KirEdge::with(header, next_args(&flat_new))));
-    }
+        let (pq0, pdo0, plse0, pd0, _) = load_tile(&mut g, zero_u);
 
-    // dK = scale/gs · acc, dV = 1/gs · acc, rows (keys) below seq.
-    g.b.set_block(exit);
-    let fk = g.mul(scale, ginv);
-    for (half, &key) in [key_lo, key_hi].iter().enumerate() {
+        let header = g.b.new_block();
+        let body = g.b.new_block();
+        let exit = g.b.new_block();
+        let it = g.b.add_block_param(header, U32);
+        let mut accs: Vec<[VarId; 4]> = Vec::new(); // dK n-tiles then dV n-tiles
+        for _ in 0..2 * n_dn {
+            accs.push([
+                g.b.add_block_param(header, F32),
+                g.b.add_block_param(header, F32),
+                g.b.add_block_param(header, F32),
+                g.b.add_block_param(header, F32),
+            ]);
+        }
+        let pq: Vec<VarId> = (0..pq0.len()).map(|_| g.b.add_block_param(header, F32)).collect();
+        let pdo: Vec<VarId> = (0..pdo0.len()).map(|_| g.b.add_block_param(header, F32)).collect();
+        let plse = g.b.add_block_param(header, F32);
+        let pd = g.b.add_block_param(header, F32);
+        let mut init = vec![zero_u];
+        init.extend(std::iter::repeat_n(zero_f, 2 * n_dn * 4));
+        init.extend(&pq0);
+        init.extend(&pdo0);
+        init.extend([plse0, pd0]);
+        g.b.terminate(KirTerminator::Branch(KirEdge::with(header, init)));
+
+        g.b.set_block(header);
+        let done = g.cmp(it, total, CmpOp::Ge);
+        g.b.terminate(KirTerminator::CondBranch(done, KirEdge::to(exit), KirEdge::to(body)));
+
+        g.b.set_block(body);
+        g.b.emit(KirOp::Barrier);
+        tm.store(&mut g, q_s, &pq, rw);
+        tm.store(&mut g, do_s, &pdo, rw);
+        let pls = g.ptr(lse_s, tid_c);
+        g.when(t_small, KirOp::Store(pls, plse, AddressSpace::Shared));
+        let pds = g.ptr(dsc_s, tid_c);
+        g.when(t_small, KirOp::Store(pds, pd, AddressSpace::Shared));
+        let packed_q0 = if let (Some(seg_s), Some((sbase, _, _, _))) = (q_seg_s, packed_k) {
+            let r = g.rem(it, nq);
+            let qt = g.add(qt_start, r);
+            let q0 = g.mul_u32c(qt, bq);
+            stage_seg_tile(&mut g, seg_s, sbase, q0, seq_m1, tid, bq);
+            Some(q0)
+        } else {
+            None
+        };
+        g.b.emit(KirOp::Barrier);
+        let it1 = g.add(it, one);
+        let itn = g.min(it1, total_m1);
+        let (nq_v, ndo_v, nl, nd, _) = load_tile(&mut g, itn);
+        // This iteration's first query row.
+        let q0 = packed_q0.unwrap_or_else(|| {
+            let r = g.rem(it, nq);
+            let qt = g.add(qt_start, r);
+            g.mul_u32c(qt, bq)
+        });
+        let flat: Vec<VarId> = accs.iter().flatten().copied().collect();
+        let next_args = |acc: &[VarId]| -> Vec<VarId> {
+            let mut a = vec![it1];
+            a.extend_from_slice(acc);
+            a.extend(&nq_v);
+            a.extend(&ndo_v);
+            a.extend([nl, nd]);
+            a
+        };
+
+        emit_dkdv_tile_dispatch(
+            &mut g,
+            cfg,
+            &accs,
+            tid,
+            k_a,
+            v_a,
+            q_rows,
+            q_trans,
+            do_rows,
+            do_trans,
+            None,
+            lse_lane,
+            dsc_lane,
+            rw,
+            n_dn,
+            n_qn,
+            sl2,
+            q0,
+            c2,
+            [key_lo, key_hi],
+            wk0,
+            wk_last,
+            seq,
+            neg_inf,
+            zero_f,
+            use_prescale,
+            ln.lane,
+            q_seg_s,
+            packed_k.map(|(_, ks, wmin, wmax)| (ks, wmin, wmax)),
+            header,
+            &flat,
+            &next_args,
+        );
+
+        g.b.set_block(exit);
+        accs
+    };
+
+    // dK = scale/gs · acc, dV = 1/gs · acc (or scale · acc / acc under BF16 MMA).
+    let (dk_base, dv_base) = match out_bases {
+        Some(bases) => bases,
+        None => {
+            let exit_kv_off = if cfg.head_dim > 64 {
+                let (_, bkv_x) = super::tile_and_row(&mut g, cfg.lpt);
+                let seq64_x = g.cast(seq, U64);
+                if cfg.bshd {
+                    let bi_x = g.div(bkv_x, kv_heads);
+                    let kvh_x = g.rem(bkv_x, kv_heads);
+                    super::bshd_head(&mut g, bi_x, kvh_x, kv_heads, seq64_x, hd).0
+                } else {
+                    let bkv64_x = g.cast(bkv_x, U64);
+                    let hd64_x = g.u64c(hd as u64);
+                    let he_x = g.mul(seq64_x, hd64_x);
+                    g.mul(bkv64_x, he_x)
+                }
+            } else {
+                kv_off
+            };
+            (g.ptr(dk, exit_kv_off), g.ptr(dv, exit_kv_off))
+        }
+    };
+    let (exit_keys, exit_c2, exit_kv_rs) = if cfg.mma_ty == MmaOperandTy::Bf16 && cfg.head_dim > 64 {
+        let lnx = Lane::new(&mut g, tid);
+        let (kt_x, _) = super::tile_and_row(&mut g, cfg.lpt);
+        let k0_x = g.mul_u32c(kt_x, bn);
+        let w16_x = g.mul_u32c(lnx.warp, 16);
+        let wk0_x = g.add(k0_x, w16_x);
+        let klo = g.add(wk0_x, lnx.lr);
+        let khi = g.add_u32c(klo, 8);
+        let c2x = g.mul_u32c(lnx.lc, 2);
+        let rs_x = if cfg.bshd {
+            RowStride::Var(g.mul_u32c(kv_heads, hd))
+        } else {
+            RowStride::Const(hd)
+        };
+        ([klo, khi], c2x, rs_x)
+    } else {
+        ([key_lo, key_hi], c2, kv_rs)
+    };
+    let fk = match ginv_opt {
+        Some(ginv) => g.mul(scale, ginv),
+        None => scale,
+    };
+    for (half, &key) in exit_keys.iter().enumerate() {
         let valid = g.cmp(key, seq, CmpOp::Lt);
-        let roff = kv_rs.off(&mut g, key);
-        let roff = g.add(roff, c2);
+        let roff = exit_kv_rs.off(&mut g, key);
+        let roff = g.add(roff, exit_c2);
         let pk = g.ptr(dk_base, roff);
         let pv = g.ptr(dv_base, roff);
         for n in 0..n_dn {
@@ -1161,8 +1841,10 @@ pub fn build_dkdv(cfg: BwdConfig) -> KernelIR {
             let vals = g.narrow_to(p, vec![x0, x1]);
             g.when(valid, KirOp::StoreVec { ptr: p, vals, space: AddressSpace::Global });
             let b = accs[n_dn + n];
-            let y0 = g.mul(b[half * 2], ginv);
-            let y1 = g.mul(b[half * 2 + 1], ginv);
+            let (y0, y1) = match ginv_opt {
+                Some(ginv) => (g.mul(b[half * 2], ginv), g.mul(b[half * 2 + 1], ginv)),
+                None => (b[half * 2], b[half * 2 + 1]),
+            };
             let p = g.ptr_c(pv, n as u32 * 8);
             let vals = g.narrow_to(p, vec![y0, y1]);
             g.when(valid, KirOp::StoreVec { ptr: p, vals, space: AddressSpace::Global });
@@ -1170,6 +1852,455 @@ pub fn build_dkdv(cfg: BwdConfig) -> KernelIR {
     }
     g.b.terminate(KirTerminator::Return);
     g.b.finalize()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_dkdv_tile_dispatch(
+    g: &mut G,
+    cfg: BwdConfig,
+    accs: &[[VarId; 4]],
+    tid: VarId,
+    k_a: VarId,
+    v_a: VarId,
+    q_rows: VarId,
+    q_trans: VarId,
+    do_rows: VarId,
+    do_trans: VarId,
+    stage_off: Option<VarId>,
+    lse_lane: VarId,
+    dsc_lane: VarId,
+    rw: u32,
+    n_dn: usize,
+    n_qn: usize,
+    sl2: VarId,
+    q0: VarId,
+    c2: VarId,
+    keys: [VarId; 2],
+    wk0: VarId,
+    wk_last: VarId,
+    seq: VarId,
+    neg_inf: VarId,
+    zero_f: VarId,
+    clamp_ds: bool,
+    lane: VarId,
+    q_seg_s: Option<VarId>,
+    packed_k: Option<([VarId; 2], VarId, VarId)>,
+    header: u32,
+    flat: &[VarId],
+    next_args: &dyn Fn(&[VarId]) -> Vec<VarId>,
+) {
+    let hd = cfg.head_dim;
+    let bq = cfg.dkdv_block_q();
+    let stream_a = cfg.mma_ty == MmaOperandTy::Bf16;
+    let remat_smem = stream_a && cfg.head_dim > 64;
+    let has_mask_path = cfg.causal || cfg.packed;
+    let (masked_blk, plain_blk) = if !remat_smem {
+        let mb = if has_mask_path { g.b.new_block() } else { 0 };
+        let pb = g.b.new_block();
+        (mb, pb)
+    } else {
+        (0, 0)
+    };
+
+    // Emit the optional tile-skip check and compute `needs_mask` (if any).
+    let needs_mask_opt = if has_mask_path {
+        let wk0_use = if remat_smem {
+            let (kt_l, _) = super::tile_and_row(g, cfg.lpt);
+            let k0_l = g.mul_u32c(kt_l, cfg.dkdv_block_n());
+            let sh5 = g.u32c(5);
+            let w_l = g.shr(tid, sh5);
+            let w16_l = g.mul_u32c(w_l, 16);
+            g.add(k0_l, w16_l)
+        } else {
+            wk0
+        };
+        let mut skip_opt = if cfg.causal {
+            let q_last = g.add_u32c(q0, bq - 1);
+            Some(g.cmp(q_last, wk0_use, CmpOp::Lt))
+        } else {
+            None
+        };
+        let packed_minmax = if let (Some(seg_s), Some((_, wk_min, wk_max))) = (q_seg_s, packed_k) {
+            let (q_min, q_max) = warp_tile_seg_minmax(g, seg_s, q0, seq, lane, bq);
+            let below = g.cmp(q_max, wk_min, CmpOp::Lt);
+            let above = g.cmp(q_min, wk_max, CmpOp::Gt);
+            let seg_disjoint = g.or(below, above);
+            skip_opt = Some(match skip_opt {
+                Some(cs) => g.or(cs, seg_disjoint),
+                None => seg_disjoint,
+            });
+            Some((q_min, q_max, wk_min, wk_max))
+        } else {
+            None
+        };
+        if let Some(skip) = skip_opt {
+            let check = g.b.new_block();
+            g.b.terminate(KirTerminator::CondBranch(skip, KirEdge::with(header, next_args(flat)), KirEdge::to(check)));
+            g.b.set_block(check);
+        }
+        let mut nm_opt = if cfg.causal {
+            let wkl = if remat_smem { g.add_u32c(wk0_use, 15) } else { wk_last };
+            Some(g.cmp(q0, wkl, CmpOp::Lt))
+        } else {
+            None
+        };
+        if let Some((q_min, q_max, wk_min, wk_max)) = packed_minmax {
+            let q_uniform = g.cmp(q_min, q_max, CmpOp::Eq);
+            let k_uniform = g.cmp(wk_min, wk_max, CmpOp::Eq);
+            let same_id = g.cmp(q_min, wk_min, CmpOp::Eq);
+            let u2 = g.and(q_uniform, k_uniform);
+            let all_same = g.and(u2, same_id);
+            let seg_diff = g.var(KirType::Bool);
+            g.b.emit(KirOp::Not(seg_diff, all_same));
+            let q_end = g.add_u32c(q0, bq);
+            let tail = g.cmp(q_end, seq, CmpOp::Gt);
+            let pack_mask = g.or(seg_diff, tail);
+            nm_opt = Some(match nm_opt {
+                Some(cm) => g.or(cm, pack_mask),
+                None => pack_mask,
+            });
+        }
+        Some(nm_opt.expect("has_mask_path implies a mask predicate"))
+    } else {
+        None
+    };
+
+    let fsh = frag_shared(cfg.mma_ty);
+    let reg_at = |g: &mut G, idx: u32, ty: KirType| {
+        let d = g.var(ty);
+        g.b.emit(KirOp::SharedRegion { dst: d, region: idx });
+        d
+    };
+    let at_stage = |g: &mut G, base: VarId| match stage_off {
+        Some(off) => g.ptr(base, off),
+        None => base,
+    };
+
+    if remat_smem {
+        // Single-tail path for hd=128 BF16 MMA: compute S^T once, branch around
+        // the lightweight score mask only, then merge into one straight-line
+        // P^T -> dV -> dP^T -> dS^T -> dK tail where causal/packed state is dead.
+        let z = g.f32c(0.0);
+        let mut st: Vec<[VarId; 4]> = vec![[z, z, z, z]; n_qn];
+        {
+            let lnb = Lane::new(g, tid);
+            let r2 = lnb.ldm_rows2_off(g, rw);
+            let wr = g.mul_u32c(lnb.warp, 16 * rw);
+            let a_off = g.add(r2, wr);
+            let ks_loc = reg_at(g, 0, fsh.clone());
+            let ka_loc = g.ptr(ks_loc, a_off);
+            let c4 = lnb.ldm_cols4_off(g, rw);
+            let off_q = match stage_off {
+                Some(so) => g.add(c4, so),
+                None => c4,
+            };
+            let qs_loc = reg_at(g, 2, fsh.clone());
+            let qr_loc = g.ptr(qs_loc, off_q);
+            mma_b_rows_smem_a(g, &mut st, ka_loc, qr_loc, hd, rw);
+        }
+        let mut st = if let Some(needs_mask) = needs_mask_opt {
+            let mask_blk = g.b.new_block();
+            let merge_blk = g.b.new_block();
+            let merged_st: Vec<[VarId; 4]> = (0..n_qn)
+                .map(|_| {
+                    [
+                        g.b.add_block_param(merge_blk, KirType::F32),
+                        g.b.add_block_param(merge_blk, KirType::F32),
+                        g.b.add_block_param(merge_blk, KirType::F32),
+                        g.b.add_block_param(merge_blk, KirType::F32),
+                    ]
+                })
+                .collect();
+            let plain_st: Vec<VarId> = st.iter().flatten().copied().collect();
+            g.b.terminate(KirTerminator::CondBranch(
+                needs_mask,
+                KirEdge::to(mask_blk),
+                KirEdge::with(merge_blk, plain_st),
+            ));
+
+            g.b.set_block(mask_blk);
+            let neg_inf_loc = g.f32c(f32::NEG_INFINITY);
+            let lnm = Lane::new(g, tid);
+            let c2_loc = g.mul_u32c(lnm.lc, 2);
+            let (kt_m, _) = super::tile_and_row(g, cfg.lpt);
+            let k0_m = g.mul_u32c(kt_m, cfg.dkdv_block_n());
+            let w16_m = g.mul_u32c(lnm.warp, 16);
+            let wk0_m = g.add(k0_m, w16_m);
+            let klo = g.add(wk0_m, lnm.lr);
+            let khi = g.add_u32c(klo, 8);
+            let m_keys = [klo, khi];
+            let qcol0 = g.add(q0, c2_loc);
+            for (n, acc) in st.iter_mut().enumerate() {
+                for e in 0..2u32 {
+                    let qcol = g.add_u32c(qcol0, n as u32 * 8 + e);
+                    let q_oob = q_seg_s.map(|_| g.cmp(qcol, seq, CmpOp::Ge));
+                    let q_seg = q_seg_s.map(|seg_s| {
+                        let local_q = g.add_u32c(c2_loc, n as u32 * 8 + e);
+                        load_seg_u32(g, seg_s, local_q, AddressSpace::Shared)
+                    });
+                    for (half, &key) in m_keys.iter().enumerate() {
+                        let idx = half * 2 + e as usize;
+                        let mut dead = if cfg.causal {
+                            Some(g.cmp(key, qcol, CmpOp::Gt))
+                        } else {
+                            None
+                        };
+                        if let Some(oob) = q_oob {
+                            dead = Some(match dead {
+                                Some(d) => g.or(d, oob),
+                                None => oob,
+                            });
+                        }
+                        if let (Some(qs), Some((k_segs, _, _))) = (q_seg, packed_k) {
+                            let diff = g.cmp(k_segs[half], qs, CmpOp::Ne);
+                            dead = Some(match dead {
+                                Some(d) => g.or(d, diff),
+                                None => diff,
+                            });
+                        }
+                        if let Some(d) = dead {
+                            acc[idx] = g.sel(d, neg_inf_loc, acc[idx]);
+                        }
+                    }
+                }
+            }
+            let masked_st: Vec<VarId> = st.iter().flatten().copied().collect();
+            g.b.terminate(KirTerminator::Branch(KirEdge::with(merge_blk, masked_st)));
+            g.b.set_block(merge_blk);
+            merged_st
+        } else {
+            st
+        };
+
+        // Pᵀ = 2^(Sᵀ·sl2 - lse·log2 e[column])
+        let m3 = g.u32c(3);
+        let lc_loc = g.and(tid, m3);
+        let c2_loc = g.mul_u32c(lc_loc, 2);
+        let ls_loc = reg_at(g, 4, f32_shared());
+        let lse_cur = g.ptr(ls_loc, c2_loc);
+        for (n, acc) in st.iter_mut().enumerate() {
+            let pl = g.ptr_c(lse_cur, n as u32 * 8);
+            let cl = g.load_vec(pl, 2, AddressSpace::Shared);
+            for (idx, slot) in acc.iter_mut().enumerate() {
+                let arg = g.fma(*slot, sl2, cl[idx % 2]);
+                *slot = g.exp2(arg);
+            }
+        }
+        let (dk_acc, dv_acc) = accs.split_at(n_dn);
+        let mut dk_acc = dk_acc.to_vec();
+        let mut dv_acc = dv_acc.to_vec();
+        // dV += Pᵀ·dO
+        let pa = acc_to_a_frags(g, &st);
+        let do_trans_cur = {
+            let lnb = Lane::new(g, tid);
+            let r2 = lnb.ldm_rows2_off(g, rw);
+            let off = match stage_off {
+                Some(so) => g.add(r2, so),
+                None => r2,
+            };
+            let dos_loc = reg_at(g, 3, fsh.clone());
+            g.ptr(dos_loc, off)
+        };
+        mma_b_trans(g, &mut dv_acc, &pa, do_trans_cur, rw);
+        // dPᵀ = V·dOᵀ
+        let z2 = g.f32c(0.0);
+        let mut dpt: Vec<[VarId; 4]> = vec![[z2, z2, z2, z2]; n_qn];
+        {
+            let lnb = Lane::new(g, tid);
+            let r2 = lnb.ldm_rows2_off(g, rw);
+            let wr = g.mul_u32c(lnb.warp, 16 * rw);
+            let a_off = g.add(r2, wr);
+            let vs_loc = reg_at(g, 1, fsh.clone());
+            let va_loc = g.ptr(vs_loc, a_off);
+            let c4 = lnb.ldm_cols4_off(g, rw);
+            let off_do = match stage_off {
+                Some(so) => g.add(c4, so),
+                None => c4,
+            };
+            let dos_loc = reg_at(g, 3, fsh.clone());
+            let dor_loc = g.ptr(dos_loc, off_do);
+            mma_b_rows_smem_a(g, &mut dpt, va_loc, dor_loc, hd, rw);
+        }
+        // dSᵀ = Pᵀ ∘ (dPᵀ - D[column])
+        let dsc_cur = {
+            let m3d = g.u32c(3);
+            let lc_d = g.and(tid, m3d);
+            let c2_d = g.mul_u32c(lc_d, 2);
+            let ds_loc = reg_at(g, 5, f32_shared());
+            g.ptr(ds_loc, c2_d)
+        };
+        let dsa: Vec<[VarId; 4]> = (0..n_qn / 2)
+            .map(|u| {
+                let mut pair = [[0; 4]; 2];
+                for (k, row) in pair.iter_mut().enumerate() {
+                    let n = 2 * u + k;
+                    let pd = g.ptr_c(dsc_cur, n as u32 * 8);
+                    let cd = g.load_vec(pd, 2, AddressSpace::Shared);
+                    for idx in 0..4 {
+                        let t = g.sub(dpt[n][idx], cd[idx % 2]);
+                        row[idx] = g.mul(st[n][idx], t);
+                    }
+                }
+                [
+                    g.pack(pair[0][0], pair[0][1]),
+                    g.pack(pair[0][2], pair[0][3]),
+                    g.pack(pair[1][0], pair[1][1]),
+                    g.pack(pair[1][2], pair[1][3]),
+                ]
+            })
+            .collect();
+        // dK += dSᵀ·Q
+        let q_trans_cur = {
+            let lnb = Lane::new(g, tid);
+            let r2 = lnb.ldm_rows2_off(g, rw);
+            let off = match stage_off {
+                Some(so) => g.add(r2, so),
+                None => r2,
+            };
+            let qs_loc = reg_at(g, 2, fsh);
+            g.ptr(qs_loc, off)
+        };
+        mma_b_trans(g, &mut dk_acc, &dsa, q_trans_cur, rw);
+        let flat_new: Vec<VarId> = dk_acc.iter().chain(dv_acc.iter()).flatten().copied().collect();
+        g.b.terminate(KirTerminator::Branch(KirEdge::with(header, next_args(&flat_new))));
+        return;
+    }
+
+    // Standard two-arm path (hd=64 and F16 MMA golden path).
+    if let Some(needs_mask) = needs_mask_opt {
+        g.b.terminate(KirTerminator::CondBranch(needs_mask, KirEdge::to(masked_blk), KirEdge::to(plain_blk)));
+    } else {
+        g.b.terminate(KirTerminator::Branch(KirEdge::to(plain_blk)));
+    }
+    let paths: &[(_, bool)] =
+        if has_mask_path { &[(masked_blk, true), (plain_blk, false)] } else { &[(plain_blk, false)] };
+    for &(blk, masked) in paths {
+        g.b.set_block(blk);
+        let z = zero_f;
+        // Sᵀ = K·Qᵀ: rows are this warp's keys, columns the tile's queries.
+        let mut st: Vec<[VarId; 4]> = vec![[z, z, z, z]; n_qn];
+        let q_rows_cur = at_stage(g, q_rows);
+        if stream_a {
+            mma_b_rows_smem_a(g, &mut st, k_a, q_rows_cur, hd, rw);
+        } else {
+            let ka: Vec<[VarId; 4]> = (0..hd / 16).map(|t| g_ldm_a(g, k_a, t * 8)).collect();
+            mma_b_rows(g, &mut st, &ka, q_rows_cur, rw);
+        }
+        if masked {
+            let qcol0 = g.add(q0, c2);
+            for (n, acc) in st.iter_mut().enumerate() {
+                for e in 0..2u32 {
+                    let qcol = g.add_u32c(qcol0, n as u32 * 8 + e);
+                    let q_oob = q_seg_s.map(|_| g.cmp(qcol, seq, CmpOp::Ge));
+                    let q_seg = q_seg_s.map(|seg_s| {
+                        let local_q = g.add_u32c(c2, n as u32 * 8 + e);
+                        load_seg_u32(g, seg_s, local_q, AddressSpace::Shared)
+                    });
+                    for (half, &key) in keys.iter().enumerate() {
+                        let idx = half * 2 + e as usize;
+                        let mut dead = if cfg.causal {
+                            Some(g.cmp(key, qcol, CmpOp::Gt))
+                        } else {
+                            None
+                        };
+                        if let Some(oob) = q_oob {
+                            dead = Some(match dead {
+                                Some(d) => g.or(d, oob),
+                                None => oob,
+                            });
+                        }
+                        if let (Some(qs), Some((k_segs, _, _))) = (q_seg, packed_k) {
+                            let diff = g.cmp(k_segs[half], qs, CmpOp::Ne);
+                            dead = Some(match dead {
+                                Some(d) => g.or(d, diff),
+                                None => diff,
+                            });
+                        }
+                        if let Some(d) = dead {
+                            acc[idx] = g.sel(d, neg_inf, acc[idx]);
+                        }
+                    }
+                }
+            }
+        }
+        // Pᵀ = 2^(Sᵀ·sl2 - lse·log2 e[column]) (the tile holds -lse·log2 e).
+        let mut cols_l = Vec::with_capacity(n_qn);
+        let mut cols_d_early = Vec::with_capacity(if stream_a { 0 } else { n_qn });
+        for n in 0..n_qn {
+            let pl = g.ptr_c(lse_lane, n as u32 * 8);
+            cols_l.push(g.load_vec(pl, 2, AddressSpace::Shared));
+            if !stream_a {
+                let pd = g.ptr_c(dsc_lane, n as u32 * 8);
+                cols_d_early.push(g.load_vec(pd, 2, AddressSpace::Shared));
+            }
+        }
+        for (n, acc) in st.iter_mut().enumerate() {
+            for (idx, slot) in acc.iter_mut().enumerate() {
+                let arg = g.fma(*slot, sl2, cols_l[n][idx % 2]);
+                *slot = g.exp2(arg);
+            }
+        }
+        let (dk_acc, dv_acc) = accs.split_at(n_dn);
+        let mut dk_acc = dk_acc.to_vec();
+        let mut dv_acc = dv_acc.to_vec();
+        // dV += Pᵀ·dO (scaled by gs under F16 MMA)
+        let pa = acc_to_a_frags(g, &st);
+        let do_trans_cur = at_stage(g, do_trans);
+        mma_b_trans(g, &mut dv_acc, &pa, do_trans_cur, rw);
+        // dPᵀ = V·dOᵀ
+        let mut dpt: Vec<[VarId; 4]> = vec![[z, z, z, z]; n_qn];
+        let do_rows_cur = at_stage(g, do_rows);
+        if stream_a {
+            mma_b_rows_smem_a(g, &mut dpt, v_a, do_rows_cur, hd, rw);
+        } else {
+            let va: Vec<[VarId; 4]> = (0..hd / 16).map(|t| g_ldm_a(g, v_a, t * 8)).collect();
+            mma_b_rows(g, &mut dpt, &va, do_rows_cur, rw);
+        }
+        // dSᵀ = Pᵀ ∘ (dPᵀ - D[column])
+        let dsa = if clamp_ds {
+            let ds: Vec<[VarId; 4]> = st
+                .iter()
+                .zip(&dpt)
+                .enumerate()
+                .map(|(n, (p, d))| {
+                    let mut out = [0; 4];
+                    for idx in 0..4 {
+                        let t = g.sub(d[idx], cols_d_early[n][idx % 2]);
+                        let x = g.mul(p[idx], t);
+                        out[idx] = clamp_f16(g, x);
+                    }
+                    out
+                })
+                .collect();
+            acc_to_a_frags(g, &ds)
+        } else {
+            (0..n_qn / 2)
+                .map(|u| {
+                    let mut pair = [[0; 4]; 2];
+                    for (k, row) in pair.iter_mut().enumerate() {
+                        let n = 2 * u + k;
+                        let pd = g.ptr_c(dsc_lane, n as u32 * 8);
+                        let cd = g.load_vec(pd, 2, AddressSpace::Shared);
+                        for idx in 0..4 {
+                            let t = g.sub(dpt[n][idx], cd[idx % 2]);
+                            row[idx] = g.mul(st[n][idx], t);
+                        }
+                    }
+                    [
+                        g.pack(pair[0][0], pair[0][1]),
+                        g.pack(pair[0][2], pair[0][3]),
+                        g.pack(pair[1][0], pair[1][1]),
+                        g.pack(pair[1][2], pair[1][3]),
+                    ]
+                })
+                .collect()
+        };
+        // dK += dSᵀ·Q
+        let q_trans_cur = at_stage(g, q_trans);
+        mma_b_trans(g, &mut dk_acc, &dsa, q_trans_cur, rw);
+        let flat_new: Vec<VarId> = dk_acc.iter().chain(dv_acc.iter()).flatten().copied().collect();
+        g.b.terminate(KirTerminator::Branch(KirEdge::with(header, next_args(&flat_new))));
+    }
 }
 
 /// An m16k16 A fragment from a row-major shared tile: one non-transposed

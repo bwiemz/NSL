@@ -11,8 +11,9 @@
 //!
 //! Issued through cublasLt (`lt_matmul::matmul_bf16`, timed per shape and
 //! output type) with `cublasGemmEx` as the fallback, which computes the same
-//! product. Not cuda-graph aware: `precision="bf16"` refuses `--cuda-graphs`
-//! at compile time, and these entry points refuse a capture at run time.
+//! product. CUDA-graph aware: records `GpuOp::StorageGemm` with the resolved
+//! 16-bit operand pointers and suppresses duplicate recording of internal
+//! `GemmEx` fallback sub-ops while still capturing them on the compute stream.
 
 use std::ffi::c_void;
 
@@ -108,13 +109,12 @@ pub(crate) unsafe fn gemm16_into(
     ldc: u64,
     c_bf16: bool,
 ) {
-    if super::graph_capture::enabled() {
-        crate::fatal::die(
-            crate::fatal::Fatal::Unsupported,
-            "a bf16-storage GEMM ran under --cuda-graphs; precision=\"bf16\" does not compose with \
-             CUDA graph capture",
-        );
+    if !super::graph_capture::on_storage_gemm(
+        transa, transb, m, n, k, alpha, a16, lda, b16, ldb, beta, c_in, c, ldc, c_bf16,
+    ) {
+        return;
     }
+    let _suppress_sub_ops = super::graph_capture::suppress_nested_ops();
     super::inner::ensure_context();
     let handle = super::cublas_inner::cublas_handle();
     // SAFETY: the process's live cuBLAS handle and current stream.

@@ -473,8 +473,11 @@ impl Compiler<'_> {
                                 "tuple/list destructuring requires a value",
                             ));
                         };
-                        let tuple_val =
-                            self.compile_destructuring_let(builder, state, sub_patterns, expr)?;
+                        let tuple_val = if self.expr_is_borrowed_batch_handle(state, expr) {
+                            self.compile_batch_unpack(builder, state, sub_patterns, expr)?
+                        } else {
+                            self.compile_destructuring_let(builder, state, sub_patterns, expr)?
+                        };
                         // Review F2 on 67b9ba13: destructuring arms had no
                         // statement-end drain — a sub-expression temp (the
                         // inner `t * 2.0` of a tuple element `t * 2.0 + 1.0`;
@@ -681,7 +684,22 @@ impl Compiler<'_> {
                         self.compile_call_by_name(builder, "nsl_tape_resume", &[])?;
                     }
                     self.emit_hold_releases(builder, state, 0)?;
-                    builder.ins().return_(&[]);
+                    // A method with no declared return type still has a
+                    // result in its signature: zero, as at its end.
+                    let result = builder.func.signature.returns.first().map(|ret| ret.value_type);
+                    match result {
+                        None => builder.ins().return_(&[]),
+                        Some(ty) => {
+                            let zero = if ty == cl_types::F64 {
+                                builder.ins().f64const(0.0)
+                            } else if ty == cl_types::F32 {
+                                builder.ins().f32const(0.0)
+                            } else {
+                                builder.ins().iconst(ty, 0)
+                            };
+                            builder.ins().return_(&[zero])
+                        }
+                    };
                 }
             }
 
@@ -761,6 +779,9 @@ impl Compiler<'_> {
                 self.registry
                     .functions
                     .insert(base_name.clone(), (func_id, sig.clone()));
+
+                let kept = self.stored_refs.value_mask(stmt.id);
+                self.registry.nested_masks.insert(func_id, kept);
 
                 // Compile the nested function body. While it compiles, the
                 // name is this function, not a top-level one that returns

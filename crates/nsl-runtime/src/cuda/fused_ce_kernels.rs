@@ -1076,6 +1076,17 @@ pub(crate) fn gemm_forward_grad(
 }
 
 #[cfg(feature = "cuda")]
+fn lce_mxfp8_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NSL_LCE_MXFP8").ok().as_deref() == Some("1"))
+}
+
+#[cfg(feature = "cuda")]
+fn lce_mx_scale_bytes(outer: usize, k: usize) -> usize {
+    nsl_kir::kernels::mx_quant::scale_bytes(outer, k)
+}
+
+#[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn row_chunked(
     head: &RowHead,
@@ -1092,14 +1103,96 @@ fn row_chunked(
 ) -> u32 {
     use crate::cuda::inner;
     use crate::cuda::storage_gemm::gemm16;
-    let r_chunk = row_chunk(rows, v);
+
+    let use_mx = lce_mxfp8_enabled()
+        && super::mx_quant::supported()
+        && v > 0
+        && h > 0
+        && v.is_multiple_of(32)
+        && h.is_multiple_of(32)
+        && rows >= 32
+        && i32::try_from(v).is_ok()
+        && i32::try_from(h).is_ok();
+
+    let r_chunk_raw = row_chunk(rows, v);
+    let r_chunk = if use_mx && r_chunk_raw >= 32 {
+        (r_chunk_raw / 32) * 32
+    } else {
+        r_chunk_raw
+    };
     let logits = inner::alloc_managed((r_chunk * v * 2) as usize) as u64;
+
+    // Under NSL_LCE_MXFP8=1 on Blackwell (sm >= 100), dual-quantize W [v, h]
+    // once for the whole step: W_rows [v, h] for logits = x @ W^T, and
+    // W_cols_t [h, v] for dx = dlogits @ W.
+    struct MxW {
+        cols_d: u64,
+        cols_s: u64,
+        rows_d: u64,
+        rows_s: u64,
+    }
+    let mx_w = if use_mx {
+        let (vu, hu) = (v as usize, h as usize);
+        let cols_d = inner::alloc_managed(vu * hu) as u64;
+        let cols_s = inner::alloc_managed(lce_mx_scale_bytes(hu, vu)) as u64;
+        let rows_d = inner::alloc_managed(vu * hu) as u64;
+        let rows_s = inner::alloc_managed(lce_mx_scale_bytes(vu, hu)) as u64;
+        super::mx_quant::quant_both(
+            head.w16, true, vu, hu, cols_d, cols_s, rows_d, rows_s,
+        );
+        Some(MxW { cols_d, cols_s, rows_d, rows_s })
+    } else {
+        None
+    };
+
     let mut r0 = 0u64;
     let mut rc = 0u32;
     while r0 < rows {
         let r = r_chunk.min(rows - r0);
         let x16r = head.x16 + r0 * h * 2;
-        logits_gemm(head, logits, r0, r, v, h);
+        let chunk_mx = mx_w.as_ref().filter(|_| r >= 32 && r.is_multiple_of(32));
+
+        // Optional per-chunk MXFP8 dual-quantization of x_chunk [r, h].
+        let mut mx_x: Option<(u64, u64, u64, u64)> = None;
+        let mut fwd_done = false;
+        if let Some(w_mx) = chunk_mx {
+            let (ru, hu) = (r as usize, h as usize);
+            let xc_d = inner::alloc_managed(ru * hu) as u64;
+            let xc_s = inner::alloc_managed(lce_mx_scale_bytes(hu, ru)) as u64;
+            let xr_d = inner::alloc_managed(ru * hu) as u64;
+            let xr_s = inner::alloc_managed(lce_mx_scale_bytes(ru, hu)) as u64;
+            super::mx_quant::quant_both(x16r, true, ru, hu, xc_d, xc_s, xr_d, xr_s);
+            // logits[r, v] = x[r, h] @ W[v, h]^T (c_bf16 = true)
+            let ok = unsafe {
+                super::lt_matmul::matmul_mxfp8(
+                    v as i32,
+                    r as i32,
+                    h as i32,
+                    1.0,
+                    w_mx.rows_d as *const c_void,
+                    w_mx.rows_s as *const c_void,
+                    xr_d as *const c_void,
+                    xr_s as *const c_void,
+                    0.0,
+                    logits as *const c_void,
+                    logits as *mut c_void,
+                    v as i32,
+                    true,
+                )
+            };
+            if ok {
+                fwd_done = true;
+                mx_x = Some((xc_d, xc_s, xr_d, xr_s));
+            } else {
+                for p in [xc_d, xc_s, xr_d, xr_s] {
+                    inner::free_managed(p as *mut c_void);
+                }
+            }
+        }
+        if !fwd_done {
+            logits_gemm(head, logits, r0, r, v, h);
+        }
+
         let mut a_logits = logits;
         let mut a_tgt = targets_dev + r0 * 8;
         let mut a_loss = loss_out_dev + r0 * 4;
@@ -1123,6 +1216,11 @@ fn row_chunked(
             0,
         ) as u32;
         if rc != 0 {
+            if let Some((xc_d, xc_s, xr_d, xr_s)) = mx_x {
+                for p in [xc_d, xc_s, xr_d, xr_s] {
+                    inner::free_managed(p as *mut c_void);
+                }
+            }
             crate::nsl_log!(
                 WARN,
                 "fused-lce-gemm",
@@ -1130,11 +1228,62 @@ fn row_chunked(
             );
             break;
         }
-        // SAFETY (the two GEMMs): column-major views of row-major buffers
-        // sized by the shapes above, as `gemm_backward`'s bf16 head maps them.
-        //
-        // dx[r0.., :] = dlogits @ W16   [r, h]
-        if dx_dev != 0 {
+
+        let dw_beta = if dw_fresh && r0 == 0 { 0.0 } else { 1.0 };
+        let mut dx_done = dx_dev == 0;
+        let mut dw_done = false;
+        if let (Some(w_mx), Some((xc_d, xc_s, xr_d, xr_s))) = (chunk_mx, mx_x) {
+            let (ru, vu) = (r as usize, v as usize);
+            let dlc_d = inner::alloc_managed(ru * vu) as u64;
+            let dlc_s = inner::alloc_managed(lce_mx_scale_bytes(vu, ru)) as u64;
+            let dlr_d = inner::alloc_managed(ru * vu) as u64;
+            let dlr_s = inner::alloc_managed(lce_mx_scale_bytes(ru, vu)) as u64;
+            super::mx_quant::quant_both(logits, true, ru, vu, dlc_d, dlc_s, dlr_d, dlr_s);
+            if !dx_done {
+                // dx[r, h] = dlogits[r, v] @ (W^T[h, v])^T (f32 out)
+                let dx_r = dx_dev + r0 * h * 4;
+                dx_done = unsafe {
+                    super::lt_matmul::matmul_mxfp8(
+                        h as i32,
+                        r as i32,
+                        v as i32,
+                        1.0,
+                        w_mx.cols_d as *const c_void,
+                        w_mx.cols_s as *const c_void,
+                        dlr_d as *const c_void,
+                        dlr_s as *const c_void,
+                        0.0,
+                        dx_r as *const c_void,
+                        dx_r as *mut c_void,
+                        h as i32,
+                        false,
+                    )
+                };
+            }
+            // dW[v, h] = dw_alpha * dlogits^T[v, r] @ (x^T[h, r])^T + dw_beta * dW (f32 out)
+            dw_done = unsafe {
+                super::lt_matmul::matmul_mxfp8(
+                    h as i32,
+                    v as i32,
+                    r as i32,
+                    dw_alpha,
+                    xc_d as *const c_void,
+                    xc_s as *const c_void,
+                    dlc_d as *const c_void,
+                    dlc_s as *const c_void,
+                    dw_beta,
+                    dw_dev as *const c_void,
+                    dw_dev as *mut c_void,
+                    h as i32,
+                    false,
+                )
+            };
+            for p in [dlc_d, dlc_s, dlr_d, dlr_s, xc_d, xc_s, xr_d, xr_s] {
+                inner::free_managed(p as *mut c_void);
+            }
+        }
+        // Clean BF16 fallback for tail chunks (r % 32 != 0) or if MXFP8 declined.
+        if !dx_done {
             unsafe {
                 gemm16(
                     false,
@@ -1154,15 +1303,19 @@ fn row_chunked(
                 )
             };
         }
-        // dW += dw_alpha · dlogits^T @ x16[r0.., :]   [v, h]; the first chunk
-        // overwrites a fresh accumulator (every chunk's GEMM covers all of dW).
-        let dw_beta = if dw_fresh && r0 == 0 { 0.0 } else { 1.0 };
-        unsafe {
-            gemm16(
-                false, true, h, v, r, dw_alpha, x16r, h, logits, v, dw_beta, dw_dev, h, false,
-            )
-        };
+        if !dw_done {
+            unsafe {
+                gemm16(
+                    false, true, h, v, r, dw_alpha, x16r, h, logits, v, dw_beta, dw_dev, h, false,
+                )
+            };
+        }
         r0 += r;
+    }
+    if let Some(w_mx) = mx_w {
+        for p in [w_mx.cols_d, w_mx.cols_s, w_mx.rows_d, w_mx.rows_s] {
+            inner::free_managed(p as *mut c_void);
+        }
     }
     inner::free_managed(logits as *mut c_void);
     rc

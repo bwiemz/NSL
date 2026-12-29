@@ -214,6 +214,8 @@ macro_rules! for_each_runtime_fn {
             [collections] nsl_str_lower(i64) -> i64 = string::nsl_str_lower;
             [collections] nsl_str_strip(i64) -> i64 = string::nsl_str_strip;
             [collections] nsl_str_split(i64, i64) -> i64 = string::nsl_str_split;
+            [collections] nsl_str_split_max(i64, i64, i64) -> i64 = string::nsl_str_split_max;
+            [collections] nsl_str_strip_chars(i64, i64) -> i64 = string::nsl_str_strip_chars;
             [collections] nsl_str_join(i64, i64) -> i64 = string::nsl_str_join;
             [collections] nsl_str_replace(i64, i64, i64) -> i64 = string::nsl_str_replace;
             [collections] nsl_str_find(i64, i64) -> i64 = string::nsl_str_find;
@@ -227,6 +229,7 @@ macro_rules! for_each_runtime_fn {
             [collections] nsl_enumerate(i64) -> i64 = hof::nsl_enumerate;
             [collections] nsl_zip(i64, i64) -> i64 = hof::nsl_zip;
             [collections] nsl_sorted(i64, i64) -> i64 = value::nsl_sorted;
+            [collections] nsl_sorted_by(i64, i64, i64, i64) -> i64 = value::nsl_sorted_by;
             [collections] nsl_value_to_str(i64, i64) -> i64 = value::nsl_value_to_str;
             // Subscripts and loops over a value of unknown type
             [collections] nsl_value_get(i64, i64) -> i64 = value::nsl_value_get;
@@ -389,6 +392,7 @@ macro_rules! for_each_runtime_fn {
             [tensor] nsl_tensor_elementwise_number(i64, f64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_elementwise_number;
             [tensor] nsl_tensor_rounding(i64, i64) -> i64 = tensor::array_ops::nsl_tensor_rounding;
             [tensor] nsl_tensor_resolve_dim(i64, i64) -> i64 = tensor::array_ops::nsl_tensor_resolve_dim;
+            [tensor] nsl_tensor_reduce_dims(i64, i64, i64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_reduce_dims;
             [tensor] nsl_tensor_matrix_t(i64) -> i64 = tensor::array_ops::nsl_tensor_matrix_t;
             [tensor] nsl_tensor_extreme(i64, i64, i64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_extreme;
             [tensor] nsl_tensor_arg_extreme(i64, i64, i64, i64, i64) -> i64 = tensor::array_ops::nsl_tensor_arg_extreme;
@@ -514,6 +518,10 @@ macro_rules! for_each_runtime_fn {
             [abi_tensor] nsl_tensor_dropout_bwd(i64, i64, f64) -> i64 = tensor::nsl_tensor_dropout_bwd;
             // Its replay: (x, key, p) -> the forward's output again (a CCR recompute).
             [abi_tensor] nsl_tensor_dropout_apply(i64, i64, f64) -> i64 = tensor::nsl_tensor_dropout_apply;
+            // Storage-generic (f32/bf16) key dropout forward, backward, and replay.
+            [abi_tensor] nsl_tensor_dropout_key_dt(i64, f64, i64) -> i64 = storage_dt::nsl_tensor_dropout_key_dt;
+            [abi_tensor] nsl_tensor_dropout_bwd_dt(i64, i64, f64, i64) -> i64 = storage_dt::nsl_tensor_dropout_bwd_dt;
+            [abi_tensor] nsl_tensor_dropout_apply_dt(i64, i64, f64, i64) -> i64 = storage_dt::nsl_tensor_dropout_apply_dt;
             [abi_tensor] nsl_tensor_conv2d(i64, i64, i64, i64, i64, i64, i64) -> i64 = tensor::nsl_tensor_conv2d;
             // Source-AD conv2d backward FFIs: (grad, input, weight, sh, sw, ph, pw) -> grad.
             [abi_tensor] nsl_conv2d_input_backward(i64, i64, i64, i64, i64, i64, i64) -> i64 = autodiff::backward::nsl_conv2d_input_backward;
@@ -956,6 +964,9 @@ macro_rules! for_each_runtime_fn {
             // The same step leaving the accumulators in place for `accum_fresh` to
             // mark: the next window's first writes overwrite them. Same arguments.
             [optimizer] nsl_fase_fused_adamw_step_multi_keep_mp(i64, i64, i64, i64, f64, f64, f64, f64, f64, f64, f64, f64, f64, i64, i64, f64) -> () = fase_step::nsl_fase_fused_adamw_step_multi_keep_mp;
+            // Fused multi-tensor Lion optimizer step (f32 or bf16 first moment,
+            // per-bucket no_decay, optional clip mp_scale and mp zeroing).
+            [optimizer] nsl_fase_fused_lion_step_multi(i64, i64, i64, f64, f64, f64, f64, i64, i64, f64, i64) -> () = fase_step::nsl_fase_fused_lion_step_multi;
             // Accumulators that are logically zero (`accum_fresh`): mark a list
             // after the keep-mp step, zero what is still fresh before the buffers
             // are read as gradients, drop the marks before they are freed.
@@ -1243,6 +1254,12 @@ macro_rules! for_each_runtime_fn {
             [quantization] nsl_qtensor_release(i64) -> () = quantize::nsl_qtensor_release;
             [quantization] nsl_qtensor_dtype(i64) -> i64 = quantize::nsl_qtensor_dtype;
             [quantization] nsl_qtensor_shape(i64) -> i64 = quantize::nsl_qtensor_shape;
+            [quantization] nsl_qtensor_to_device(i64, i64) -> i64 = quantize::nsl_qtensor_to_device;
+            [quantization] nsl_qtensor_memory_bytes(i64) -> i64 = quantize::nsl_qtensor_memory_bytes;
+            [quantization] nsl_qtensor_calibrate_awq(i64, i64, i64, i64, i64, i64, i64) -> i64 = quantize::nsl_qtensor_calibrate_awq;
+            [quantization] nsl_qtensor_quantize_mse(i64, i64, i64, i64, i64) -> i64 = quantize::nsl_qtensor_quantize_mse;
+            [quantization] nsl_tensor_fake_quant(i64, i64, i64, i64) -> i64 = quantize::nsl_tensor_fake_quant;
+            [quantization] nsl_tensor_fake_quant_backward(i64, i64, i64, i64, i64) -> i64 = quantize::nsl_tensor_fake_quant_backward;
             // Custom dtype registry (M23)
             [quantization] nsl_register_custom_dtype(i64, i64, i64, i64, i64, i64, i64, i64) -> () = tensor::nsl_register_custom_dtype;
             [quantization] nsl_finalize_dtype_registry() -> () = tensor::nsl_finalize_dtype_registry;
@@ -1377,6 +1394,8 @@ macro_rules! for_each_runtime_fn {
             // Safetensors I/O (M18b)
             [interop] nsl_safetensors_load(i64, i64, i64) -> i64 = safetensors_io::nsl_safetensors_load [interop];
             [interop] nsl_safetensors_save(i64, i64, i64) -> () = safetensors_io::nsl_safetensors_save [interop];
+            [interop] nsl_save_quantized_safetensors(i64, i64) -> () = safetensors_io::nsl_save_quantized_safetensors [interop];
+            [interop] nsl_load_quantized_safetensors(i64, i64) -> i64 = safetensors_io::nsl_load_quantized_safetensors [interop];
             // HuggingFace Hub download + weight loading (M18b)
             [interop] nsl_hf_load(i64, i64, i64, i64, i64, i64) -> i64 = huggingface::nsl_hf_load [interop];
             // Trace infrastructure for ONNX export (M18b Task 7)
@@ -1451,8 +1470,14 @@ mod tests {
         // 660: the train step's idle-tape check.
         // 662: the two rows that own a value of unknown type.
         // 663: the row that keeps a field tensor lent without a reference.
-        // 665: the two rows for dict values a dict releases.
-        // 668: the three for list elements a list releases.
-        assert_eq!(RUNTIME_ABI.len(), 668);
+        // Both lines of work add rows:
+        // 667: the reduction over several dims, `split` with a limit, `strip`
+        // of given characters and `sorted` by key.
+        // 671: packed QuantizedTensor GPU/memory/AWQ/MSE + quantized safetensors I/O rows.
+        // 675: QAT STE fake_quant forward & backward rows.
+        // 679: storage-generic dropout_{key,bwd,apply}_dt + fused multi-tensor Lion step.
+        // 681: the two rows for dict values a dict releases.
+        // 684: the three for list elements a list releases.
+        assert_eq!(RUNTIME_ABI.len(), 684);
     }
 }

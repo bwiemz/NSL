@@ -56,8 +56,8 @@ fn add_adamw_scalars(b: &mut KirBuilder) -> AdamwScalars {
 }
 
 /// How a kernel stores the first moment `m`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FirstMoment {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FirstMoment {
     /// f32, as the update computes it.
     F32,
     /// bf16, `m'` rounded to nearest even on store (`cvt.rn.bf16.f32`). The
@@ -1053,6 +1053,151 @@ pub fn build_param_join() -> KernelIR {
 /// If the built kernel fails verification: a bug in this module.
 pub fn param_join_ptx() -> Vec<u8> {
     verified_ptx(build_param_join())
+}
+
+/// Base entry name for the fused multi-tensor Lion optimizer step.
+pub const FASE_LION_MULTI_NAME: &str = "nsl_fase_fused_lion_multi_f32";
+
+/// Entry name for a multi-tensor Lion kernel:
+/// `nsl_fase_fused_lion_multi_f32{,_mbf16}{,_keepmp}`.
+pub fn lion_multi_kernel_name(first_moment: FirstMoment, tail: MpTail) -> String {
+    let base = match first_moment {
+        FirstMoment::F32 => FASE_LION_MULTI_NAME,
+        FirstMoment::Bf16 => "nsl_fase_fused_lion_multi_f32_mbf16",
+    };
+    match tail {
+        MpTail::Zero => base.to_string(),
+        MpTail::Keep => format!("{base}_keepmp"),
+    }
+}
+
+/// Build the fused multi-tensor Lion optimizer step over [`build_fase_adamw_multi`]'s
+/// flat grid (`bptab`/`bbtab`).
+///
+/// Matches `stdlib/nsl/optim/lion.nsl` op-for-op with explicit `.rn` rounding
+/// (no `fma`), optional clip pre-scale `mp_scale`, per-bucket decoupled decay
+/// (`has_wd`), f32 or bf16 first moment `m`, and `MpTail::{Zero, Keep}`:
+///
+/// ```text
+/// g    = (mp_scale == 1.0) ? mp[e] : rn(mp[e] · mp_scale)
+/// c    = rn(rn(m · β₁) + rn(g · (1 - β₁)))
+/// u    = (c > 0) ? 1.0 : ((c < 0) ? -1.0 : 0.0)
+/// step = rn(u · (-lr))
+/// θ'   = (has_wd == 0) ? rn(θ + step) : rn(rn(θ · wd_decay) + step)   -> θ
+/// m'   = rn(rn(m · β₂) + rn(g · (1 - β₂)))                            -> m (f32 or bf16 RNE)
+/// if tail == Zero: mp[e] = 0.0
+/// ```
+///
+/// Signature: `(ttab, mtab, mptab, ntab, b1, omb1, b2, omb2, neg_lr, wd_decay,
+/// has_wd, bptab, bbtab, mp_scale)`.
+pub fn build_fase_lion_multi(first_moment: FirstMoment, tail: MpTail) -> KernelIR {
+    use AddressSpace::Global;
+    let name = lion_multi_kernel_name(first_moment, tail);
+    let mut b = KirBuilder::new(&name);
+    let table =
+        |elem: KirType| KirType::Ptr(Box::new(KirType::Ptr(Box::new(elem), Global)), Global);
+    let u32_ptr = || KirType::Ptr(Box::new(KirType::U32), Global);
+    let ttab = b.add_param("ttab", table(KirType::F32), Global);
+    let mtab = b.add_param(
+        "mtab",
+        KirType::Ptr(Box::new(m_ptr(first_moment)), Global),
+        Global,
+    );
+    let mptab = b.add_param("mptab", table(KirType::F32), Global);
+    let ntab = b.add_param("ntab", u32_ptr(), Global);
+    let b1 = b.add_param("b1", KirType::F32, Global);
+    let omb1 = b.add_param("omb1", KirType::F32, Global);
+    let b2 = b.add_param("b2", KirType::F32, Global);
+    let omb2 = b.add_param("omb2", KirType::F32, Global);
+    let neg_lr = b.add_param("neg_lr", KirType::F32, Global);
+    let wd_decay = b.add_param("wd_decay", KirType::F32, Global);
+    let has_wd = b.add_param("has_wd", KirType::U32, Global);
+    let bptab = b.add_param("bptab", u32_ptr(), Global);
+    let bbtab = b.add_param("bbtab", u32_ptr(), Global);
+    let mp_scale = b.add_param("mp_scale", KirType::F32, Global);
+
+    let MultiHeader { param, e32, body, exit } = multi_header(&mut b, bptab, bbtab, ntab);
+
+    b.set_block(body);
+    let theta = table_load(&mut b, ttab, param, f32_ptr());
+    let m = table_load(&mut b, mtab, param, m_ptr(first_moment));
+    let mp = table_load(&mut b, mptab, param, f32_ptr());
+    let i = widen_u64(&mut b, e32);
+    let th = load_f32(&mut b, theta, i);
+    let mi = load_m(&mut b, m, i, first_moment);
+    let g_raw = load_f32(&mut b, mp, i);
+
+    // Phase-B clip pre-scale, skipped at exactly 1.0.
+    let scale = b.new_block();
+    let scaled = b.new_block();
+    let g = b.add_block_param(scaled, KirType::F32);
+    let one = b.new_typed_var(KirType::F32);
+    b.emit(KirOp::Const(one, KirConst { ty: KirType::F32, value: ConstValue::F32(1.0) }));
+    let unscaled = b.new_typed_var(KirType::Bool);
+    b.emit(KirOp::Cmp(unscaled, mp_scale, one, CmpOp::Eq));
+    b.terminate(KirTerminator::CondBranch(unscaled, KirEdge::with(scaled, vec![g_raw]), KirEdge::to(scale)));
+    b.set_block(scale);
+    let g_scaled = f32_op2(&mut b, KirOp::MulRn, g_raw, mp_scale);
+    b.terminate(KirTerminator::Branch(KirEdge::with(scaled, vec![g_scaled])));
+
+    b.set_block(scaled);
+    // c = rn(rn(m * b1) + rn(g * omb1))
+    let c_m = f32_op2(&mut b, KirOp::MulRn, mi, b1);
+    let c_g = f32_op2(&mut b, KirOp::MulRn, g, omb1);
+    let c = f32_op2(&mut b, KirOp::AddRn, c_m, c_g);
+
+    // u = sign(c): +1 if c > 0, -1 if c < 0, 0 otherwise
+    let fzero = b.new_typed_var(KirType::F32);
+    b.emit(KirOp::Const(fzero, KirConst { ty: KirType::F32, value: ConstValue::F32(0.0) }));
+    let neg_one = b.new_typed_var(KirType::F32);
+    b.emit(KirOp::Const(neg_one, KirConst { ty: KirType::F32, value: ConstValue::F32(-1.0) }));
+    let is_pos = b.new_typed_var(KirType::Bool);
+    b.emit(KirOp::Cmp(is_pos, c, fzero, CmpOp::Gt));
+    let is_neg = b.new_typed_var(KirType::Bool);
+    b.emit(KirOp::Cmp(is_neg, c, fzero, CmpOp::Lt));
+    let u_neg = b.new_typed_var(KirType::F32);
+    b.emit(KirOp::Select(u_neg, is_neg, neg_one, fzero));
+    let u = b.new_typed_var(KirType::F32);
+    b.emit(KirOp::Select(u, is_pos, one, u_neg));
+
+    // step = rn(u * (-lr))
+    let step = f32_op2(&mut b, KirOp::MulRn, u, neg_lr);
+
+    let wd_blk = b.new_block();
+    let join = b.new_block();
+    let th_base = b.add_block_param(join, KirType::F32);
+    let uzero = b.new_typed_var(KirType::U32);
+    b.emit(KirOp::Const(uzero, KirConst { ty: KirType::U32, value: ConstValue::U32(0) }));
+    let no_wd = b.new_typed_var(KirType::Bool);
+    b.emit(KirOp::Cmp(no_wd, has_wd, uzero, CmpOp::Eq));
+    b.terminate(KirTerminator::CondBranch(no_wd, KirEdge::with(join, vec![th]), KirEdge::to(wd_blk)));
+
+    b.set_block(wd_blk);
+    let th_decayed = f32_op2(&mut b, KirOp::MulRn, th, wd_decay);
+    b.terminate(KirTerminator::Branch(KirEdge::with(join, vec![th_decayed])));
+
+    b.set_block(join);
+    let th_next = f32_op2(&mut b, KirOp::AddRn, th_base, step);
+    store_f32(&mut b, theta, i, th_next);
+
+    // m' = rn(rn(m * b2) + rn(g * omb2))
+    let m_decay = f32_op2(&mut b, KirOp::MulRn, mi, b2);
+    let m_new = f32_op2(&mut b, KirOp::MulRn, g, omb2);
+    let m_next = f32_op2(&mut b, KirOp::AddRn, m_decay, m_new);
+    match first_moment {
+        FirstMoment::F32 => store_f32(&mut b, m, i, m_next),
+        FirstMoment::Bf16 => store_bf16_rn(&mut b, m, i, m_next),
+    }
+
+    if tail == MpTail::Zero {
+        store_f32(&mut b, mp, i, fzero);
+    }
+    finish(b, exit)
+}
+
+/// [`build_fase_lion_multi`], lowered to a NUL-terminated PTX module.
+pub fn fase_lion_multi_ptx(first_moment: FirstMoment, tail: MpTail) -> Vec<u8> {
+    verified_ptx(build_fase_lion_multi(first_moment, tail))
 }
 
 #[cfg(test)]

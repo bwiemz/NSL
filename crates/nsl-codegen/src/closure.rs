@@ -39,6 +39,9 @@ use crate::types::{is_block_filled, nsl_type_to_cl, pointer_type};
 
 /// Byte offsets in a function value.
 pub(crate) const CODE: i32 = 0;
+/// Where in the `owned` word the mask of the parameters the result holds
+/// starts; see [`Compiler::hold_if_value_keeps`].
+const KEPT_SHIFT: u32 = 16;
 const REFERENCES: i32 = 8;
 const OWNED: i32 = 16;
 const CAPTURES: i32 = 24;
@@ -306,8 +309,9 @@ impl Compiler<'_> {
         let data = match self.registry.function_values.get(&target) {
             Some(&data) => data,
             None => {
+                let kept = self.function_mask(target);
                 let thunk = self.define_thunk(target)?;
-                let data = self.define_static_value(thunk)?;
+                let data = self.define_static_value(thunk, kept)?;
                 self.registry.function_values.insert(target, data);
                 data
             }
@@ -315,20 +319,87 @@ impl Compiler<'_> {
         Ok(self.static_value(builder, data))
     }
 
+    /// The parameters of a named function that its result holds without a
+    /// reference of its own: those a direct caller takes one for.
+    fn function_mask(&self, target: FuncId) -> u16 {
+        if let Some(&kept) = self.registry.nested_masks.get(&target) {
+            return kept;
+        }
+        let names: Vec<&str> = self
+            .registry
+            .functions
+            .iter()
+            .filter(|(_, (id, _))| *id == target)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        let params = self.module.declarations().get_function_decl(target).signature.params.len();
+        (0..params)
+            .filter(|&i| names.iter().any(|name| self.stored_refs.keeps(name, i)))
+            .fold(0, |kept, i| kept | crate::stored_refs::mask_bit(i))
+    }
+
+    /// Where the result of the function value `function` holds something it
+    /// captured and is kept, keep the function value too: it has the only
+    /// reference that would go with it.
+    pub(crate) fn keep_if_captures_held(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        function: Value,
+    ) -> Result<(), CodegenError> {
+        let owned = builder
+            .ins()
+            .load(cl_types::I64, MemFlagsData::trusted(), function, OWNED);
+        let bit = i64::from(crate::stored_refs::CAPTURES_HELD) << KEPT_SHIFT;
+        let bit = builder.ins().iconst(cl_types::I64, bit);
+        let held = builder.ins().band(owned, bit);
+        let zero = builder.ins().iconst(cl_types::I64, 0);
+        let kept = builder.ins().select(held, function, zero);
+        self.compile_call_by_name(builder, "nsl_closure_retain", &[kept])?;
+        Ok(())
+    }
+
+    /// Before the statement releases its temporaries: where the result of the
+    /// function value `function` holds its argument number `index` without a
+    /// reference of its own, take one to `value` if it is a tensor.
+    pub(crate) fn hold_if_value_keeps(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        function: Value,
+        index: usize,
+        value: Value,
+    ) -> Result<(), CodegenError> {
+        if builder.func.dfg.value_type(value) != cl_types::I64 {
+            return Ok(());
+        }
+        let owned = builder
+            .ins()
+            .load(cl_types::I64, MemFlagsData::trusted(), function, OWNED);
+        let bit = i64::from(crate::stored_refs::mask_bit(index)) << KEPT_SHIFT;
+        let bit = builder.ins().iconst(cl_types::I64, bit);
+        let kept = builder.ins().band(owned, bit);
+        let zero = builder.ins().iconst(cl_types::I64, 0);
+        let held = builder.ins().select(kept, value, zero);
+        self.compile_call_by_name(builder, "nsl_value_retain", &[held])?;
+        Ok(())
+    }
+
     fn static_value(&mut self, builder: &mut FunctionBuilder, data: DataId) -> Value {
         let global = self.module.declare_data_in_func(data, builder.func);
         builder.ins().symbol_value(pointer_type(), global)
     }
 
-    /// `{ code, 0, 0 }`: a value that is never counted or freed.
-    fn define_static_value(&mut self, code: FuncId) -> Result<DataId, CodegenError> {
+    /// `{ code, 0, kept }`: a value that is never counted or freed.
+    fn define_static_value(&mut self, code: FuncId, kept: u16) -> Result<DataId, CodegenError> {
         let name = format!("__nsl_fn_value_{}", self.next_func_index());
         let data = self
             .module
             .declare_data(&name, Linkage::Local, false, false)
             .map_err(|e| CodegenError::new(format!("failed to declare '{name}': {e}")))?;
         let mut description = DataDescription::new();
-        description.define(vec![0; CAPTURES as usize].into_boxed_slice());
+        let mut bytes = vec![0; CAPTURES as usize];
+        let owned = u64::from(kept) << KEPT_SHIFT;
+        bytes[OWNED as usize..CAPTURES as usize].copy_from_slice(&owned.to_le_bytes());
+        description.define(bytes.into_boxed_slice());
         description.set_align(8);
         let code = self.module.declare_func_in_data(code, &mut description);
         description.write_function_addr(CODE as u32, code);
@@ -447,8 +518,9 @@ impl Compiler<'_> {
             captures: captures.iter().map(|&(_, sym, cl_type)| (sym, cl_type)).collect(),
         });
 
+        let kept = self.stored_refs.value_mask(lambda_id);
         if captures.is_empty() {
-            let data = self.define_static_value(func_id)?;
+            let data = self.define_static_value(func_id, kept)?;
             return Ok(self.static_value(builder, data));
         }
 
@@ -462,6 +534,7 @@ impl Compiler<'_> {
         builder.ins().store(MemFlagsData::trusted(), one, closure, REFERENCES);
         let count = |of: Held| captures.iter().filter(|c| c.0 == of).count() as i64;
         let owned = count(Held::Tensor)
+            | (i64::from(kept) << KEPT_SHIFT)
             | (count(Held::Function) << 32)
             | (count(Held::Tuple) << 48);
         let owned = builder.ins().iconst(cl_types::I64, owned);

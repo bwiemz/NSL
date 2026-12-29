@@ -231,6 +231,8 @@ pub(crate) enum Op {
     CvtU16 { d: usize, a: Src },
     /// `cvt.rn.f32.u32`: round to nearest.
     CvtF32U32 { d: usize, a: Src },
+    /// `cvt.rn.f32.s32`: signed 32-bit int to f32, round to nearest.
+    CvtF32S32 { d: usize, a: Src },
     /// `cvt.rn.f32.u64`: round to nearest.
     CvtF32U64 { d: usize, a: Src },
     /// `cvt.rzi.u64.f32`: toward zero, saturating to `[0, 2^64)`, NaN to 0
@@ -287,8 +289,13 @@ pub(crate) enum Op {
     LdV4 { space: Space, d: [usize; 4], addr: Addr },
     /// `st.<space>.v4.f32 [addr], {v0, v1, v2, v3}`.
     StV4 { space: Space, addr: Addr, v: [Src; 4] },
+    /// Generic 2- or 4-lane vector load/store (`v2.b16`, `v2.f32`, `v4.b16`, `v4.b32`, ...).
+    LdVec { space: Space, elem_bytes: usize, d: Vec<usize>, addr: Addr },
+    StVec { space: Space, elem_bytes: usize, addr: Addr, v: Vec<Src> },
     /// `red.<space>.add.f32`: `*addr += v` in f32, as one step of the thread.
     RedAddF32 { space: Space, addr: Addr, v: Src },
+    /// `red.<space>.max.u32`: `*addr = max(*addr, v)`.
+    RedMaxU32 { space: Space, addr: Addr, v: Src },
     /// `atom.<space>.add.f32 d, [addr], v`: `red`, and `d` = the old value.
     AtomAddF32 { space: Space, d: usize, addr: Addr, v: Src },
     /// `atom.<space>.max.u32 d, [addr], v`: `*addr = max(*addr, v)` unsigned,
@@ -296,14 +303,29 @@ pub(crate) enum Op {
     AtomMaxU32 { space: Space, d: usize, addr: Addr, v: Src },
     /// `mad.lo.<ty> d, a, b, c`: `a * b + c`, the low bits, at the width.
     MadLo { w: W, d: usize, a: Src, b: Src, c: Src },
+    /// `not.pred` / `not.b32` / `not.b64`.
+    Not { d: usize, a: Src, pred: bool, w: W },
     /// `mov.b32 d, {lo, hi}`: two 16-bit registers packed, `lo` in bits 0-15.
     Pack16x2 { d: usize, lo: Src, hi: Src },
-    /// `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`: warp-synchronous,
-    /// resolved by `run_cta` once every lane of the warp waits at it.
-    Mma { d: [usize; 4], a: [Src; 4], b: [Src; 2], c: [Src; 4] },
+    /// `mov.b32 {lo, hi}, src`: unpack 32-bit word into two 16-bit registers.
+    Unpack16x2 { lo: usize, hi: usize, src: Src },
+    /// `cvt.rn.{f16x2|bf16x2}.f32 d, hi, lo`: packs `lo` in bits 0..16 and `hi` in bits 16..32.
+    CvtPack { d: usize, hi: Src, lo: Src, is_bf16: bool },
+    /// `cvt.rn.satfinite.{e4m3x2|e5m2x2}.f32 d, hi, lo` -> 16-bit packed pair.
+    CvtFp8x2FromF32 { d: usize, hi: Src, lo: Src, is_e5m2: bool },
+    /// `cvt.rn.f16x2.{e4m3x2|e5m2x2} d, s` -> 32-bit packed f16x2.
+    CvtF16x2FromFp8x2 { d: usize, s: Src, is_e5m2: bool },
+    /// `ldmatrix.sync.aligned.m8n8.x{1,2,4}[.trans].shared.b16 {d..}, [addr]`.
+    LdMatrix { d: Vec<usize>, addr: Addr, trans: bool },
+    /// `cp.async.{ca|cg}.shared.global [dst], [src], bytes[, src_size]`.
+    CpAsync { dst: Addr, src: Addr, bytes: usize, src_size: Option<Src> },
+    /// `mma.sync.aligned.m16n8k16.row.col.f32.{f16.f16|bf16.bf16}.f32`: warp-synchronous.
+    Mma { is_bf16: bool, d: [usize; 4], a: [Src; 4], b: [Src; 2], c: [Src; 4] },
     /// `shfl.sync.bfly.b32 d, a, b, c, members`: warp-synchronous, resolved
     /// by `run_cta` once every lane of the warp waits at it.
     ShflBfly { d: usize, a: Src, b: Src, c: Src, members: Src },
+    /// `cp.async.commit_group` / `cp.async.wait_group N` (synchronous in interpreter).
+    Nop,
     Bra { target: usize },
     Bar,
     Ret,
@@ -341,17 +363,34 @@ pub(crate) struct Parser {
 
 impl Parser {
     fn reg(&mut self, name: &str) -> usize {
+        if let Some(&i) = self.regs.get(name) {
+            return i;
+        }
         assert!(
             name.starts_with('%') && name.len() > 1,
             "`{name}` is not a register"
         );
-        if let Some(&i) = self.regs.get(name) {
-            return i;
-        }
         let i = self.reg_names.len();
         self.regs.insert(name.to_string(), i);
         self.reg_names.push(name.to_string());
         i
+    }
+
+    fn declare_local_regs(&mut self, decl: &str) {
+        // `.reg .b16 lo, hi` -> register each comma-separated name.
+        if let Some(rest) = decl.strip_prefix(".reg ") {
+            let mut parts = rest.split_whitespace();
+            let _ty = parts.next();
+            let tail: String = parts.collect::<Vec<_>>().join(" ");
+            for raw in tail.split(',') {
+                let name = raw.trim();
+                if !name.is_empty() && !self.regs.contains_key(name) {
+                    let i = self.reg_names.len();
+                    self.regs.insert(name.to_string(), i);
+                    self.reg_names.push(name.to_string());
+                }
+            }
+        }
     }
 
     fn src(&mut self, tok: &str) -> Src {
@@ -368,6 +407,9 @@ impl Parser {
             "%ntid.x" => return Src::Special(Special::NtidX),
             "%ntid.y" => return Src::Special(Special::NtidY),
             _ => {}
+        }
+        if let Some(&r) = self.regs.get(tok) {
+            return Src::Reg(r);
         }
         if tok.starts_with('%') {
             assert!(!tok.contains('.'), "special register `{tok}` is not modelled");
@@ -534,7 +576,7 @@ pub(crate) fn parse(ptx: &str) -> Program {
             }
         } else if line.is_empty() || line.starts_with('.') || matches!(line, "{" | "}" | ")" | "(" | ") {") {
             continue;
-        } else if !line.ends_with(';') && !line.ends_with(':') {
+        } else if !line.ends_with(';') && !line.ends_with(':') && !(line.starts_with('{') && line.ends_with('}')) {
             carry.push_str(line);
             continue;
         }
@@ -553,9 +595,20 @@ pub(crate) fn parse(ptx: &str) -> Program {
             }
             _ => line,
         };
-        let body = line.strip_suffix(';').unwrap_or_else(|| panic!("`{line}` is not a statement"));
+        let body = line
+            .strip_prefix('{')
+            .unwrap_or(line)
+            .trim()
+            .strip_suffix('}')
+            .unwrap_or(line.strip_prefix('{').unwrap_or(line).trim())
+            .trim();
+        let body = body.strip_suffix(';').unwrap_or_else(|| panic!("`{line}` is not a statement"));
         // Several statements may share a line (`mov …; add …; st …;`).
-        for body in body.split(';').map(str::trim) {
+        for body in body.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            if body.starts_with('.') {
+                p.declare_local_regs(body);
+                continue;
+            }
             let (guard, body) = match body.strip_prefix('@') {
                 Some(rest) => {
                     let (pred, tail) = rest.split_once(' ').expect("a guarded instruction");
@@ -608,12 +661,19 @@ pub(crate) fn parse(ptx: &str) -> Program {
                 assert_eq!(group.len(), 2, "`{text}`: two 16-bit halves");
                 Op::Pack16x2 { d: p.dst(ops[0]), lo: p.src(group[0]), hi: p.src(group[1]) }
             }
+            ["mov", "b32"] if ops.first() == Some(&"{}") => {
+                want(2);
+                assert_eq!(group.len(), 2, "`{text}`: two 16-bit destinations");
+                Op::Unpack16x2 { lo: p.dst(group[0]), hi: p.dst(group[1]), src: p.src(ops[1]) }
+            }
             ["mad", "lo", ty @ ("u32" | "u64")] => {
                 want(4);
                 let w = if *ty == "u32" { W::U32 } else { W::U64 };
                 Op::MadLo { w, d: p.dst(ops[0]), a: p.src(ops[1]), b: p.src(ops[2]), c: p.src(ops[3]) }
             }
-            ["mma", "sync", "aligned", "m16n8k16", "row", "col", "f32", "f16", "f16", "f32"] => {
+            ["mma", "sync", "aligned", "m16n8k16", "row", "col", "f32", ab_ty @ ("f16" | "bf16"), ab_ty2, "f32"]
+                if ab_ty == ab_ty2 =>
+            {
                 want(4);
                 assert!(
                     ops.iter().all(|o| *o == "{}")
@@ -625,7 +685,44 @@ pub(crate) fn parse(ptx: &str) -> Program {
                 let a = four(&mut p, &groups[1]);
                 let b = [p.src(groups[2][0]), p.src(groups[2][1])];
                 let c = four(&mut p, &groups[3]);
-                Op::Mma { d, a, b, c }
+                Op::Mma { is_bf16: *ab_ty == "bf16", d, a, b, c }
+            }
+            ["ldmatrix", "sync", "aligned", "m8n8", x @ ("x1" | "x2" | "x4"), "shared", "b16"] => {
+                want(2);
+                let n = match *x { "x1" => 1, "x2" => 2, _ => 4 };
+                assert!(ops[0] == "{}" && group.len() == n, "`{text}`: {n} destinations");
+                let d = group.iter().map(|s| p.dst(s)).collect();
+                Op::LdMatrix { d, addr: p.addr(ops[1]), trans: false }
+            }
+            ["ldmatrix", "sync", "aligned", "m8n8", x @ ("x1" | "x2" | "x4"), "trans", "shared", "b16"] => {
+                want(2);
+                let n = match *x { "x1" => 1, "x2" => 2, _ => 4 };
+                assert!(ops[0] == "{}" && group.len() == n, "`{text}`: {n} destinations");
+                let d = group.iter().map(|s| p.dst(s)).collect();
+                Op::LdMatrix { d, addr: p.addr(ops[1]), trans: true }
+            }
+            ["cp", "async", "ca" | "cg", "shared", "global"] => {
+                assert!(ops.len() == 3 || ops.len() == 4, "`{text}` takes 3 or 4 operands");
+                let bytes = ops[2].parse::<usize>().expect("cp.async bytes");
+                let src_size = ops.get(3).map(|s| p.src(s));
+                Op::CpAsync { dst: p.addr(ops[0]), src: p.addr(ops[1]), bytes, src_size }
+            }
+            ["cp", "async", "commit_group"] | ["cp", "async", "wait_group"] => Op::Nop,
+            ["cvt", "rn", ty @ ("f16x2" | "bf16x2"), "f32"] => {
+                want(3);
+                Op::CvtPack { d: p.dst(ops[0]), hi: p.src(ops[1]), lo: p.src(ops[2]), is_bf16: *ty == "bf16x2" }
+            }
+            ["cvt", "rn", "satfinite", ty @ ("e4m3x2" | "e5m2x2"), "f32"] => {
+                want(3);
+                Op::CvtFp8x2FromF32 { d: p.dst(ops[0]), hi: p.src(ops[1]), lo: p.src(ops[2]), is_e5m2: *ty == "e5m2x2" }
+            }
+            ["cvt", "rn", "f16x2", ty @ ("e4m3x2" | "e5m2x2")] => {
+                want(2);
+                Op::CvtF16x2FromFp8x2 { d: p.dst(ops[0]), s: p.src(ops[1]), is_e5m2: *ty == "e5m2x2" }
+            }
+            ["not", ty @ ("pred" | "b32" | "b64")] => {
+                want(2);
+                Op::Not { d: p.dst(ops[0]), a: p.src(ops[1]), pred: *ty == "pred", w: if *ty == "b64" { W::U64 } else { W::U32 } }
             }
             ["mov", ty] => {
                 want(2);
@@ -681,9 +778,17 @@ pub(crate) fn parse(ptx: &str) -> Program {
                 want(2);
                 Op::CvtF32S16 { d: p.dst(ops[0]), a: p.src(ops[1]) }
             }
-            ["cvt", "u32", "u8"] => {
+            ["cvt", "u32", "u8"] | ["cvt", "u8", "u32" | "s32"] => {
                 want(2);
                 Op::CvtU32U8 { d: p.dst(ops[0]), a: p.src(ops[1]) }
+            }
+            ["cvt", "s8", "u32" | "s32"] => {
+                want(2);
+                Op::CvtU32S8 { d: p.dst(ops[0]), a: p.src(ops[1]) }
+            }
+            ["cvt", "rn", "f32", "s32"] => {
+                want(2);
+                Op::CvtF32S32 { d: p.dst(ops[0]), a: p.src(ops[1]) }
             }
             // u32 -> 64 bits zero-extends whatever the destination's sign.
             ["cvt", "u64" | "s64", "u32"] => {
@@ -875,10 +980,11 @@ pub(crate) fn parse(ptx: &str) -> Program {
                 let space = if *space == "global" { Space::Global } else { Space::Shared };
                 Op::LdS8 { space, d: p.dst(ops[0]), addr: p.addr(ops[1]) }
             }
-            ["st", space @ ("global" | "shared"), ty @ ("f32" | "u32" | "b32" | "b16" | "u16" | "f64" | "u64" | "b64" | "s64")] => {
+            ["st", space @ ("global" | "shared"), ty @ ("u8" | "s8" | "f32" | "u32" | "b32" | "b16" | "u16" | "f64" | "u64" | "b64" | "s64")] => {
                 want(2);
                 let space = if *space == "global" { Space::Global } else { Space::Shared };
                 let bytes = match *ty {
+                    "u8" | "s8" => 1,
                     "b16" | "u16" => 2,
                     "f64" | "u64" | "b64" | "s64" => 8,
                     _ => 4,
@@ -899,10 +1005,33 @@ pub(crate) fn parse(ptx: &str) -> Program {
                 let v = [p.src(group[0]), p.src(group[1]), p.src(group[2]), p.src(group[3])];
                 Op::StV4 { space, addr: p.addr(ops[0]), v }
             }
+            ["ld", space @ ("global" | "shared"), vw @ ("v2" | "v4"), ty @ ("b16" | "u16" | "f32" | "b32" | "u32")] => {
+                want(2);
+                let n = if *vw == "v2" { 2 } else { 4 };
+                assert!(ops[0] == "{}" && group.len() == n, "`{text}`: {n} destinations");
+                let space = if *space == "global" { Space::Global } else { Space::Shared };
+                let elem_bytes = if matches!(*ty, "b16" | "u16") { 2 } else { 4 };
+                let d = group.iter().map(|s| p.dst(s)).collect();
+                Op::LdVec { space, elem_bytes, d, addr: p.addr(ops[1]) }
+            }
+            ["st", space @ ("global" | "shared"), vw @ ("v2" | "v4"), ty @ ("b16" | "u16" | "f32" | "b32" | "u32")] => {
+                want(2);
+                let n = if *vw == "v2" { 2 } else { 4 };
+                assert!(ops[1] == "{}" && group.len() == n, "`{text}`: {n} sources");
+                let space = if *space == "global" { Space::Global } else { Space::Shared };
+                let elem_bytes = if matches!(*ty, "b16" | "u16") { 2 } else { 4 };
+                let v = group.iter().map(|s| p.src(s)).collect();
+                Op::StVec { space, elem_bytes, addr: p.addr(ops[0]), v }
+            }
             ["red", space @ ("global" | "shared"), "add", "f32"] => {
                 want(2);
                 let space = if *space == "global" { Space::Global } else { Space::Shared };
                 Op::RedAddF32 { space, addr: p.addr(ops[0]), v: p.src(ops[1]) }
+            }
+            ["red", space @ ("global" | "shared"), "max", "u32"] => {
+                want(2);
+                let space = if *space == "global" { Space::Global } else { Space::Shared };
+                Op::RedMaxU32 { space, addr: p.addr(ops[0]), v: p.src(ops[1]) }
             }
             ["atom", space @ ("global" | "shared"), "add", "f32"] => {
                 want(3);
@@ -992,17 +1121,28 @@ pub(crate) enum State {
     AtShfl { at: usize },
     /// Waiting at the `mma.sync` at instruction `at` for the rest of its warp.
     AtMma { at: usize },
+    /// Waiting at the `ldmatrix.sync` at instruction `at` for the rest of its warp.
+    AtLdMatrix { at: usize },
     Exited,
 }
 
-/// A lane's fragments of a pending `mma.sync` m16n8k16: the packed f16
+/// A lane's fragments of a pending `mma.sync` m16n8k16: the packed f16/bf16
 /// pairs of A and B, the f32 bits of C, and D's registers.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct MmaPending {
+    pub(crate) is_bf16: bool,
     pub(crate) d: [usize; 4],
     pub(crate) a: [u32; 4],
     pub(crate) b: [u32; 2],
     pub(crate) c: [u32; 4],
+}
+
+/// A lane's half of a pending `ldmatrix.sync.aligned.m8n8.x{1,2,4}[.trans].shared.b16`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LdMatrixPending {
+    pub(crate) d: Vec<usize>,
+    pub(crate) addr: u64,
+    pub(crate) trans: bool,
 }
 
 /// A lane's half of a pending `shfl.sync.bfly`.
@@ -1027,6 +1167,7 @@ pub(crate) struct Thread {
     pub(crate) state: State,
     pub(crate) shfl: ShflPending,
     pub(crate) mma: MmaPending,
+    pub(crate) ldmatrix: LdMatrixPending,
 }
 
 pub(crate) struct Launch<'a> {
@@ -1243,6 +1384,10 @@ pub(crate) fn run_until_blocked(t: &mut Thread, launch: &mut Launch, tid: u32) {
                 let v = rd(t, launch, *a) as u16 as i16 as f32;
                 write(t, *d, fb(v));
             }
+            Op::CvtF32S32 { d, a } => {
+                let v = rd(t, launch, *a) as u32 as i32 as f32;
+                write(t, *d, fb(v));
+            }
             Op::CvtU32U8 { d, a } => {
                 let v = rd(t, launch, *a) as u8 as u64;
                 write(t, *d, v);
@@ -1422,6 +1567,36 @@ pub(crate) fn run_until_blocked(t: &mut Thread, launch: &mut Launch, tid: u32) {
                     mem[4 * k..4 * k + 4].copy_from_slice(&(*val as u32).to_le_bytes());
                 }
             }
+            Op::LdVec { space, elem_bytes, d, addr } => {
+                let at = rd(t, launch, addr.base).wrapping_add(addr.offset);
+                let total = *elem_bytes * d.len();
+                let mem = match space {
+                    Space::Global => launch.global(at, total),
+                    Space::Shared => launch.shared(at, total),
+                };
+                let mut lanes = Vec::with_capacity(d.len());
+                for chunk in mem.chunks(*elem_bytes) {
+                    let mut buf = [0u8; 8];
+                    buf[..*elem_bytes].copy_from_slice(chunk);
+                    lanes.push(u64::from_le_bytes(buf));
+                }
+                for (k, &dk) in d.iter().enumerate() {
+                    write(t, dk, lanes[k]);
+                }
+            }
+            Op::StVec { space, elem_bytes, addr, v } => {
+                let at = rd(t, launch, addr.base).wrapping_add(addr.offset);
+                let vals: Vec<u64> = v.iter().map(|&s| rd(t, launch, s)).collect();
+                let total = *elem_bytes * vals.len();
+                let mem = match space {
+                    Space::Global => launch.global(at, total),
+                    Space::Shared => launch.shared(at, total),
+                };
+                for (k, val) in vals.iter().enumerate() {
+                    let b = val.to_le_bytes();
+                    mem[*elem_bytes * k..*elem_bytes * (k + 1)].copy_from_slice(&b[..*elem_bytes]);
+                }
+            }
             Op::RedAddF32 { space, addr, v } => {
                 let at = rd(t, launch, addr.base).wrapping_add(addr.offset);
                 let add = f(rd(t, launch, *v));
@@ -1431,6 +1606,16 @@ pub(crate) fn run_until_blocked(t: &mut Thread, launch: &mut Launch, tid: u32) {
                 };
                 let old = f32::from_le_bytes([mem[0], mem[1], mem[2], mem[3]]);
                 mem.copy_from_slice(&(old + add).to_le_bytes());
+            }
+            Op::RedMaxU32 { space, addr, v } => {
+                let at = rd(t, launch, addr.base).wrapping_add(addr.offset);
+                let new = rd(t, launch, *v) as u32;
+                let mem = match space {
+                    Space::Global => launch.global(at, 4),
+                    Space::Shared => launch.shared(at, 4),
+                };
+                let old = u32::from_le_bytes([mem[0], mem[1], mem[2], mem[3]]);
+                mem.copy_from_slice(&old.max(new).to_le_bytes());
             }
             Op::AtomAddF32 { space, d, addr, v } => {
                 let at = rd(t, launch, addr.base).wrapping_add(addr.offset);
@@ -1462,12 +1647,79 @@ pub(crate) fn run_until_blocked(t: &mut Thread, launch: &mut Launch, tid: u32) {
                 };
                 write(t, *d, v);
             }
+            Op::Not { d, a, pred, w } => {
+                let a = rd(t, launch, *a);
+                let v = if *pred {
+                    u64::from(a == 0)
+                } else if *w == W::U32 {
+                    (!(a as u32)) as u64
+                } else {
+                    !a
+                };
+                write(t, *d, v);
+            }
             Op::Pack16x2 { d, lo, hi } => {
                 let (lo, hi) = (rd(t, launch, *lo) & 0xFFFF, rd(t, launch, *hi) & 0xFFFF);
                 write(t, *d, lo | (hi << 16));
             }
-            Op::Mma { d, a, b, c } => {
+            Op::Unpack16x2 { lo, hi, src } => {
+                let v = rd(t, launch, *src) as u32;
+                write(t, *lo, (v & 0xFFFF) as u64);
+                write(t, *hi, ((v >> 16) & 0xFFFF) as u64);
+            }
+            Op::CvtPack { d, hi, lo, is_bf16 } => {
+                let (hi_f, lo_f) = (f(rd(t, launch, *hi)), f(rd(t, launch, *lo)));
+                let (lo_b, hi_b) = if *is_bf16 {
+                    (bf16::from_f32(lo_f).to_bits() as u32, bf16::from_f32(hi_f).to_bits() as u32)
+                } else {
+                    (f16::from_f32(lo_f).to_bits() as u32, f16::from_f32(hi_f).to_bits() as u32)
+                };
+                write(t, *d, (lo_b | (hi_b << 16)) as u64);
+            }
+            Op::CvtFp8x2FromF32 { d, hi, lo, is_e5m2 } => {
+                let (hi_f, lo_f) = (f(rd(t, launch, *hi)), f(rd(t, launch, *lo)));
+                let (lo_b, hi_b) = if *is_e5m2 {
+                    (f32_to_e5m2_satfinite(lo_f) as u64, f32_to_e5m2_satfinite(hi_f) as u64)
+                } else {
+                    (f32_to_e4m3_satfinite(lo_f) as u64, f32_to_e4m3_satfinite(hi_f) as u64)
+                };
+                write(t, *d, lo_b | (hi_b << 8));
+            }
+            Op::CvtF16x2FromFp8x2 { d, s, is_e5m2 } => {
+                let bits = rd(t, launch, *s) as u16;
+                let lo_u8 = (bits & 0xFF) as u8;
+                let hi_u8 = (bits >> 8) as u8;
+                let (lo_f, hi_f) = if *is_e5m2 {
+                    (e5m2_to_f32(lo_u8), e5m2_to_f32(hi_u8))
+                } else {
+                    (e4m3_to_f32(lo_u8), e4m3_to_f32(hi_u8))
+                };
+                let lo_h = f16::from_f32(lo_f).to_bits() as u32;
+                let hi_h = f16::from_f32(hi_f).to_bits() as u32;
+                write(t, *d, (lo_h | (hi_h << 16)) as u64);
+            }
+            Op::CpAsync { dst, src, bytes, src_size } => {
+                let dst_at = rd(t, launch, dst.base).wrapping_add(dst.offset);
+                let src_at = rd(t, launch, src.base).wrapping_add(src.offset);
+                let copy_len = match src_size {
+                    Some(sz) => (rd(t, launch, *sz) as usize).min(*bytes),
+                    None => *bytes,
+                };
+                let mut tmp = vec![0u8; *bytes];
+                if copy_len > 0 {
+                    tmp[..copy_len].copy_from_slice(launch.global(src_at, copy_len));
+                }
+                launch.shared(dst_at, *bytes).copy_from_slice(&tmp);
+            }
+            Op::LdMatrix { d, addr, trans } => {
+                let at = rd(t, launch, addr.base).wrapping_add(addr.offset);
+                t.ldmatrix = LdMatrixPending { d: d.clone(), addr: at, trans: *trans };
+                t.state = State::AtLdMatrix { at: t.pc - 1 };
+                return;
+            }
+            Op::Mma { is_bf16, d, a, b, c } => {
                 t.mma = MmaPending {
+                    is_bf16: *is_bf16,
                     d: *d,
                     a: a.map(|s| rd(t, launch, s) as u32),
                     b: b.map(|s| rd(t, launch, s) as u32),
@@ -1476,6 +1728,7 @@ pub(crate) fn run_until_blocked(t: &mut Thread, launch: &mut Launch, tid: u32) {
                 t.state = State::AtMma { at: t.pc - 1 };
                 return;
             }
+            Op::Nop => {}
             Op::Bra { target } => t.pc = *target,
             Op::ShflBfly { d, a, b, c, members } => {
                 t.shfl = ShflPending {
@@ -1498,6 +1751,78 @@ pub(crate) fn run_until_blocked(t: &mut Thread, launch: &mut Launch, tid: u32) {
             }
         }
     }
+}
+
+fn e4m3_to_f32(b: u8) -> f32 {
+    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = (b >> 3) & 0xF;
+    let mant = b & 0x7;
+    if exp == 0xF && mant == 0x7 {
+        return f32::NAN;
+    }
+    if exp == 0 {
+        sign * (mant as f32) * 2.0f32.powi(-9)
+    } else {
+        sign * (1.0 + (mant as f32) / 8.0) * 2.0f32.powi(exp as i32 - 7)
+    }
+}
+
+fn e5m2_to_f32(b: u8) -> f32 {
+    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = (b >> 2) & 0x1F;
+    let mant = b & 0x3;
+    if exp == 0x1F {
+        return if mant == 0 { sign * f32::INFINITY } else { f32::NAN };
+    }
+    if exp == 0 {
+        sign * (mant as f32) * 2.0f32.powi(-16)
+    } else {
+        sign * (1.0 + (mant as f32) / 4.0) * 2.0f32.powi(exp as i32 - 15)
+    }
+}
+
+fn f32_to_e4m3_satfinite(x: f32) -> u8 {
+    if x.is_nan() {
+        return 0x7F;
+    }
+    let sign = if x.is_sign_negative() { 0x80u8 } else { 0 };
+    let ax = x.abs().min(448.0);
+    if ax == 0.0 {
+        return sign;
+    }
+    let mut best = 0u8;
+    let mut best_err = f32::INFINITY;
+    for mag in 0u8..=0x7Eu8 {
+        let v = e4m3_to_f32(mag);
+        let err = (ax - v).abs();
+        if err < best_err || (err == best_err && (mag & 1) == 0) {
+            best_err = err;
+            best = mag;
+        }
+    }
+    sign | best
+}
+
+fn f32_to_e5m2_satfinite(x: f32) -> u8 {
+    if x.is_nan() {
+        return 0x7F;
+    }
+    let sign = if x.is_sign_negative() { 0x80u8 } else { 0 };
+    let ax = x.abs().min(57344.0);
+    if ax == 0.0 {
+        return sign;
+    }
+    let mut best = 0u8;
+    let mut best_err = f32::INFINITY;
+    for mag in 0u8..=0x7Bu8 {
+        let v = e5m2_to_f32(mag);
+        let err = (ax - v).abs();
+        if err < best_err || (err == best_err && (mag & 1) == 0) {
+            best_err = err;
+            best = mag;
+        }
+    }
+    sign | best
 }
 
 /// Complete every warp whose lanes all wait at the same `shfl.sync.bfly`.
@@ -1535,12 +1860,68 @@ fn resolve_shuffles(threads: &mut [Thread], ctaid: u32) -> bool {
     released
 }
 
+/// Complete every warp whose lanes all wait at the same `ldmatrix.sync`.
+fn resolve_ldmatrix(threads: &mut [Thread], shared: &[u8], ctaid: u32) -> bool {
+    let mut released = false;
+    for (w, warp) in threads.chunks_mut(32).enumerate() {
+        let Some(at) = warp.iter().find_map(|t| match t.state {
+            State::AtLdMatrix { at } => Some(at),
+            _ => None,
+        }) else {
+            continue;
+        };
+        assert!(
+            warp.len() == 32 && warp.iter().all(|t| t.state == State::AtLdMatrix { at }),
+            "CTA {ctaid} warp {w}: an ldmatrix.sync at instruction {at} that not every lane of a full warp reached"
+        );
+        let n_mats = warp[0].ldmatrix.d.len();
+        let trans = warp[0].ldmatrix.trans;
+        // Read `n_mats` 8x8 matrices of u16 from shared memory using lane `8*m + r`'s row address.
+        let mut mats = vec![[[0u16; 8]; 8]; n_mats];
+        for m in 0..n_mats {
+            for r in 0..8 {
+                let addr = warp[m * 8 + r].ldmatrix.addr;
+                let end = SHARED_BASE + shared.len() as u64;
+                assert!(
+                    addr >= SHARED_BASE && addr + 16 <= end,
+                    "CTA {ctaid} warp {w}: ldmatrix shared read at {addr:#x} outside [{SHARED_BASE:#x}, {end:#x})"
+                );
+                let off = (addr - SHARED_BASE) as usize;
+                for c in 0..8 {
+                    mats[m][r][c] = u16::from_le_bytes([shared[off + 2 * c], shared[off + 2 * c + 1]]);
+                }
+            }
+        }
+        for (lane, t) in warp.iter_mut().enumerate() {
+            let (g, t2) = (lane / 4, (lane % 4) * 2);
+            for m in 0..n_mats {
+                let (lo, hi) = if trans {
+                    (mats[m][t2][g] as u32, mats[m][t2 + 1][g] as u32)
+                } else {
+                    (mats[m][g][t2] as u32, mats[m][g][t2 + 1] as u32)
+                };
+                let dst = t.ldmatrix.d[m];
+                t.regs[dst] = (lo | (hi << 16)) as u64;
+                t.written[dst] = true;
+            }
+            t.state = State::Running;
+        }
+        released = true;
+    }
+    released
+}
+
 /// Complete every warp whose lanes all wait at the same `mma.sync`
-/// m16n8k16 (see the module docs for the fragment layout and rounding).
-/// Returns whether any warp was released; a partial or divergent warp is a
-/// hard error, as for the shuffle.
+/// m16n8k16 (f16 or bf16 operands, f32 accumulator).
 fn resolve_mmas(threads: &mut [Thread], ctaid: u32) -> bool {
-    let half = |bits: u32, hi: bool| f16::from_bits(if hi { (bits >> 16) as u16 } else { bits as u16 }).to_f64();
+    let unpack = |bits: u32, hi: bool, is_bf16: bool| -> f64 {
+        let h = if hi { (bits >> 16) as u16 } else { bits as u16 };
+        if is_bf16 {
+            bf16::from_bits(h).to_f64()
+        } else {
+            f16::from_bits(h).to_f64()
+        }
+    };
     let mut released = false;
     for (w, warp) in threads.chunks_mut(32).enumerate() {
         let Some(at) = warp.iter().find_map(|t| match t.state {
@@ -1553,6 +1934,7 @@ fn resolve_mmas(threads: &mut [Thread], ctaid: u32) -> bool {
             warp.len() == 32 && warp.iter().all(|t| t.state == State::AtMma { at }),
             "CTA {ctaid} warp {w}: an mma.sync at instruction {at} that not every lane of a full warp reached"
         );
+        let is_bf16 = warp[0].mma.is_bf16;
         // Gather A [16x16], B [16x8] (k x n) and C [16x8] from the lanes.
         let mut a = [[0f64; 16]; 16];
         let mut b = [[0f64; 8]; 16];
@@ -1561,12 +1943,12 @@ fn resolve_mmas(threads: &mut [Thread], ctaid: u32) -> bool {
             let (g, t2) = (lane / 4, (lane % 4) * 2);
             let m = &t.mma;
             for (reg, (row, col)) in [(g, t2), (g + 8, t2), (g, t2 + 8), (g + 8, t2 + 8)].into_iter().enumerate() {
-                a[row][col] = half(m.a[reg], false);
-                a[row][col + 1] = half(m.a[reg], true);
+                a[row][col] = unpack(m.a[reg], false, is_bf16);
+                a[row][col + 1] = unpack(m.a[reg], true, is_bf16);
             }
             for (reg, k) in [t2, t2 + 8].into_iter().enumerate() {
-                b[k][g] = half(m.b[reg], false);
-                b[k + 1][g] = half(m.b[reg], true);
+                b[k][g] = unpack(m.b[reg], false, is_bf16);
+                b[k + 1][g] = unpack(m.b[reg], true, is_bf16);
             }
             for (reg, (row, col)) in [(g, t2), (g, t2 + 1), (g + 8, t2), (g + 8, t2 + 1)].into_iter().enumerate() {
                 c[row][col] = f32::from_bits(m.c[reg]) as f64;
@@ -1612,6 +1994,7 @@ pub(crate) fn run_cta_2d(launch: &mut Launch, ntid_y: u32, order: Order) {
             state: State::Running,
             shfl: ShflPending::default(),
             mma: MmaPending::default(),
+            ldmatrix: LdMatrixPending::default(),
         })
         .collect();
     let warps = (n as usize).div_ceil(32);
@@ -1629,9 +2012,12 @@ pub(crate) fn run_cta_2d(launch: &mut Launch, ntid_y: u32, order: Order) {
                     run_until_blocked(t, launch, tid);
                 }
             }
-            // Non-short-circuiting: a pass may leave one warp at a shuffle
-            // and another at an mma.
-            if resolve_shuffles(&mut threads, launch.ctaid) | resolve_mmas(&mut threads, launch.ctaid) {
+            // Non-short-circuiting: a pass may leave one warp at a shuffle,
+            // another at an ldmatrix, and another at an mma.
+            if resolve_shuffles(&mut threads, launch.ctaid)
+                | resolve_ldmatrix(&mut threads, &launch.shared, launch.ctaid)
+                | resolve_mmas(&mut threads, launch.ctaid)
+            {
                 continue;
             }
         } else {
@@ -1647,7 +2033,10 @@ pub(crate) fn run_cta_2d(launch: &mut Launch, ntid_y: u32, order: Order) {
                     // Only this warp can be waiting at a warp-synchronous
                     // instruction: every other one is at a barrier, exited,
                     // or has not run since the last barrier.
-                    if !(resolve_shuffles(&mut threads, launch.ctaid) | resolve_mmas(&mut threads, launch.ctaid)) {
+                    if !(resolve_shuffles(&mut threads, launch.ctaid)
+                        | resolve_ldmatrix(&mut threads, &launch.shared, launch.ctaid)
+                        | resolve_mmas(&mut threads, launch.ctaid))
+                    {
                         break;
                     }
                 }

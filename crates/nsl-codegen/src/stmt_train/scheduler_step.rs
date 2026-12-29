@@ -129,6 +129,12 @@ impl Compiler<'_> {
                     total_steps,
                     min_lr,
                 } => vec![*warmup_steps, *total_steps, *min_lr],
+                ResolvedScheduler::WarmupStableDecay {
+                    warmup_steps,
+                    total_steps,
+                    decay_steps,
+                    min_lr,
+                } => vec![*warmup_steps, *total_steps, *decay_steps, *min_lr],
                 ResolvedScheduler::OneCycle {
                     max_lr,
                     total_steps,

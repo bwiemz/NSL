@@ -67,6 +67,131 @@ fn tf32_enabled() -> bool {
     *TF32.get_or_init(|| std::env::var("NSL_MUON_BATCH_TF32").ok().as_deref() != Some("0"))
 }
 
+/// Opt-in BF16 Newton-Schulz workspace + Tensor Core GEMMs
+/// (`NSL_MUON_BATCH_BF16=1`): halves workspace VRAM and runs the 3 batched
+/// NS GEMMs in `CUDA_R_16BF` with `CUBLAS_COMPUTE_32F` accumulation while
+/// keeping momentum `m`, grad `g`, param `p`, and Frobenius norms in f32.
+fn bf16_enabled() -> bool {
+    static BF16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BF16.get_or_init(|| std::env::var("NSL_MUON_BATCH_BF16").ok().as_deref() == Some("1"))
+}
+
+fn muon_batch_bf16_ptx(op: nsl_kir::kernels::muon_batch::MuonBatchBf16Op) -> (&'static str, &'static [u8]) {
+    use nsl_kir::kernels::muon_batch::{ptx_bf16, MuonBatchBf16Op};
+    use std::sync::OnceLock;
+    static CACHE: [OnceLock<(&'static str, &'static [u8])>; 3] = [const { OnceLock::new() }; 3];
+    let idx = match op {
+        MuonBatchBf16Op::Pack => 0,
+        MuonBatchBf16Op::Poly => 1,
+        MuonBatchBf16Op::Update => 2,
+    };
+    *CACHE[idx].get_or_init(|| {
+        let ptx = String::from_utf8(ptx_bf16(op)).expect("muon_batch bf16 PTX is ASCII");
+        let name = format!("{}\0", op.kernel_name());
+        (
+            Box::leak(ptx.into_boxed_str()),
+            Box::leak(name.into_boxed_str()).as_bytes(),
+        )
+    })
+}
+
+/// Column-major strided-batched BF16 GEMM (`CUDA_R_16BF` A/B/C, `CUBLAS_COMPUTE_32F`
+/// accumulate, `alpha = 1`, `beta = 0`) for BF16 Newton-Schulz iterations.
+#[allow(clippy::too_many_arguments)]
+unsafe fn bgemm_strided_batched_raw(
+    transa: bool,
+    transb: bool,
+    m: i64,
+    n: i64,
+    k: i64,
+    a: u64,
+    lda: i64,
+    stride_a: i64,
+    b: u64,
+    ldb: i64,
+    stride_b: i64,
+    c: u64,
+    ldc: i64,
+    stride_c: i64,
+    batch_count: i64,
+) -> Result<(), cudarc::cublas::result::CublasError> {
+    use cudarc::cublas::sys as cublas_sys;
+    let alpha = 1.0f32;
+    let beta = 0.0f32;
+    if let (Ok(m32), Ok(n32), Ok(k32), Ok(lda32), Ok(ldb32), Ok(ldc32), Ok(b32)) = (
+        i32::try_from(m),
+        i32::try_from(n),
+        i32::try_from(k),
+        i32::try_from(lda),
+        i32::try_from(ldb),
+        i32::try_from(ldc),
+        i32::try_from(batch_count),
+    ) && unsafe {
+        crate::cuda::lt_matmul::matmul_batched_lt(
+            crate::cuda::lt_matmul::BatchedLtMode::Bf16 { c_bf16: true },
+            transa,
+            transb,
+            m32,
+            n32,
+            k32,
+            b32,
+            alpha,
+            a as *const std::ffi::c_void,
+            lda32,
+            stride_a,
+            b as *const std::ffi::c_void,
+            ldb32,
+            stride_b,
+            beta,
+            c as *mut std::ffi::c_void,
+            ldc32,
+            stride_c,
+        )
+    } {
+        return Ok(());
+    }
+    let handle = crate::cuda::cublas_inner::cublas_handle();
+    let op = |t: bool| {
+        if t {
+            cublas_sys::cublasOperation_t::CUBLAS_OP_T
+        } else {
+            cublas_sys::cublasOperation_t::CUBLAS_OP_N
+        }
+    };
+    let bf16t = cublas_sys::cudaDataType_t::CUDA_R_16BF;
+    let status = unsafe {
+        cublas_sys::cublasGemmStridedBatchedEx(
+            handle,
+            op(transa),
+            op(transb),
+            m as i32,
+            n as i32,
+            k as i32,
+            &alpha as *const f32 as *const std::ffi::c_void,
+            a as *const std::ffi::c_void,
+            bf16t,
+            lda as i32,
+            stride_a,
+            b as *const std::ffi::c_void,
+            bf16t,
+            ldb as i32,
+            stride_b,
+            &beta as *const f32 as *const std::ffi::c_void,
+            c as *mut std::ffi::c_void,
+            bf16t,
+            ldc as i32,
+            stride_c,
+            batch_count as i32,
+            cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            cublas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+        )
+    };
+    if status != cublas_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+        return Err(cudarc::cublas::result::CublasError(status));
+    }
+    Ok(())
+}
+
 fn budget_bytes() -> usize {
     static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -85,9 +210,9 @@ fn budget_bytes() -> usize {
 struct GroupWs {
     /// Capacity in matrices.
     cap_k: usize,
+    /// Whether `y, y2, a, aa` are stored as bf16 (`NSL_MUON_BATCH_BF16=1`).
+    bf16: bool,
     /// Oriented dims: rp = min(r,c), cp = max(r,c).
-    // Recorded when the batch is planned; the fused kernel reads the padded
-    // extents off the shapes instead.
     #[allow(dead_code)]
     rp: usize,
     #[allow(dead_code)]
@@ -98,7 +223,7 @@ struct GroupWs {
     /// [cap_k, rp, rp] Gram + Gram² workspaces.
     a: u64,
     aa: u64,
-    /// [cap_k] per-matrix Frobenius sum-squares.
+    /// [cap_k] per-matrix Frobenius sum-squares (always f32).
     norms: u64,
     /// Device pointer tables: m, g, p (cap_k u64 entries each).
     tab_m: u64,
@@ -110,11 +235,18 @@ struct GroupWs {
 
 impl GroupWs {
     fn bytes_per_matrix(rp: usize, cp: usize) -> usize {
+        let elem_bytes = if bf16_enabled() { 2 } else { 4 };
         // y + y2 + a + aa + norms entry (+ 3 table entries + staging, noise).
-        (2 * rp * cp + 2 * rp * rp) * 4 + 4 + 4 * 8
+        (2 * rp * cp + 2 * rp * rp) * elem_bytes + 4 + 4 * 8
     }
 
     fn alloc(rp: usize, cp: usize, cap_k: usize) -> GroupWs {
+        let bf16 = bf16_enabled();
+        let elem_bytes = if bf16 { 2 } else { 4 };
+        let w = |elems: usize| -> u64 {
+            crate::cuda::inner::set_oom_context("muon_batch_workspace");
+            crate::cuda::inner::alloc_managed(elems * elem_bytes) as u64
+        };
         let f = |elems: usize| -> u64 {
             crate::cuda::inner::set_oom_context("muon_batch_workspace");
             crate::cuda::inner::alloc_managed(elems * 4) as u64
@@ -133,12 +265,13 @@ impl GroupWs {
         };
         GroupWs {
             cap_k,
+            bf16,
             rp,
             cp,
-            y: f(cap_k * rp * cp),
-            y2: f(cap_k * rp * cp),
-            a: f(cap_k * rp * rp),
-            aa: f(cap_k * rp * rp),
+            y: w(cap_k * rp * cp),
+            y2: w(cap_k * rp * cp),
+            a: w(cap_k * rp * rp),
+            aa: w(cap_k * rp * rp),
             norms: f(cap_k),
             tab_m: tab(cap_k),
             tab_g: tab(cap_k),
@@ -147,12 +280,7 @@ impl GroupWs {
         }
     }
 
-    /// Release the workspace. The buffers came from `alloc_managed` (the
-    /// caching allocator, which hands out split-block INTERIOR pointers), so
-    /// they must go back through `free_managed` — raw `cuMemFree` on an
-    /// interior pointer aborts, and on a segment base it double-frees the
-    /// allocator's tracking (review finding H1). The caller must ensure no
-    /// in-flight device work references the buffers (stream sync).
+    /// Release the workspace.
     fn free(self) {
         for p in [self.y, self.y2, self.a, self.aa, self.norms, self.tab_m, self.tab_g, self.tab_p]
         {
@@ -194,6 +322,7 @@ fn run_chunk(
         muon_batch_mom_f32_ptx, muon_batch_pack_f32_ptx, muon_batch_poly_f32_ptx,
         muon_batch_sumsq_f32_ptx, muon_batch_update_f32_ptx,
     };
+    use nsl_kir::kernels::muon_batch::MuonBatchBf16Op;
 
     let n = (r * c) as i64;
     let tall = r > c;
@@ -255,7 +384,7 @@ fn run_chunk(
         );
     }
 
-    // K3: pack normalized update into the wide-layout workspace.
+    // K3: pack normalized update into the wide-layout workspace (f32 or bf16).
     {
         let _p = scope(Region::NormalizeScale);
         let mut a0 = ws.tab_m;
@@ -280,14 +409,19 @@ fn run_chunk(
             &mut a8 as *mut _ as *mut std::ffi::c_void,
             &mut a9 as *mut _ as *mut std::ffi::c_void,
         ];
-        launch(
-            muon_batch_pack_f32_ptx(),
-            b"nsl_muon_batch_pack_f32\0",
-            grid_n,
-            blk,
-            &args,
-            0,
-        );
+        if ws.bf16 {
+            let (ptx, name) = muon_batch_bf16_ptx(MuonBatchBf16Op::Pack);
+            launch(ptx, name, grid_n, blk, &args, 0);
+        } else {
+            launch(
+                muon_batch_pack_f32_ptx(),
+                b"nsl_muon_batch_pack_f32\0",
+                grid_n,
+                blk,
+                &args,
+                0,
+            );
+        }
     }
 
     // NS iterations on the wide iterate Y [k, rp, cp].
@@ -298,50 +432,67 @@ fn run_chunk(
         // A = Y Yᵀ (row-major) == colmajor gemm(T, N): symmetric result.
         {
             let _p = scope(Region::GramGemm);
-            let res = unsafe {
-                crate::cuda::cublas_inner::sgemm_strided_batched_raw(
-                    true,
-                    false,
-                    rp,
-                    rp,
-                    cp,
-                    y_cur as *const f32,
-                    cp,
-                    rp * cp,
-                    y_cur as *const f32,
-                    cp,
-                    rp * cp,
-                    ws.a as *mut f32,
-                    rp,
-                    r2,
-                    k,
-                    tf32_enabled(),
-                )
+            let res = if ws.bf16 {
+                unsafe {
+                    bgemm_strided_batched_raw(
+                        true, false, rp, rp, cp, y_cur, cp, rp * cp, y_cur, cp, rp * cp, ws.a, rp,
+                        r2, k,
+                    )
+                }
+            } else {
+                unsafe {
+                    crate::cuda::cublas_inner::sgemm_strided_batched_raw(
+                        true,
+                        false,
+                        rp,
+                        rp,
+                        cp,
+                        y_cur as *const f32,
+                        cp,
+                        rp * cp,
+                        y_cur as *const f32,
+                        cp,
+                        rp * cp,
+                        ws.a as *mut f32,
+                        rp,
+                        r2,
+                        k,
+                        tf32_enabled(),
+                    )
+                }
             };
             res.expect("muon_batch gram gemm failed");
         }
         // AA = A A (both symmetric, mapping cancels).
         {
             let _p = scope(Region::GramSqGemm);
-            let res = unsafe {
-                crate::cuda::cublas_inner::sgemm_strided_batched_raw(
-                    false,
-                    false,
-                    rp,
-                    rp,
-                    rp,
-                    ws.a as *const f32,
-                    rp,
-                    r2,
-                    ws.a as *const f32,
-                    rp,
-                    r2,
-                    ws.aa as *mut f32,
-                    rp,
-                    r2,
-                    k,
-                    tf32_enabled(),
-                )
+            let res = if ws.bf16 {
+                unsafe {
+                    bgemm_strided_batched_raw(
+                        false, false, rp, rp, rp, ws.a, rp, r2, ws.a, rp, r2, ws.aa, rp, r2, k,
+                    )
+                }
+            } else {
+                unsafe {
+                    crate::cuda::cublas_inner::sgemm_strided_batched_raw(
+                        false,
+                        false,
+                        rp,
+                        rp,
+                        rp,
+                        ws.a as *const f32,
+                        rp,
+                        r2,
+                        ws.a as *const f32,
+                        rp,
+                        r2,
+                        ws.aa as *mut f32,
+                        rp,
+                        r2,
+                        k,
+                        tf32_enabled(),
+                    )
+                }
             };
             res.expect("muon_batch gram-square gemm failed");
         }
@@ -364,35 +515,49 @@ fn run_chunk(
                 &mut a5 as *mut _ as *mut std::ffi::c_void,
                 &mut a6 as *mut _ as *mut std::ffi::c_void,
             ];
-            launch(
-                muon_batch_poly_f32_ptx(),
-                b"nsl_muon_batch_poly_f32\0",
-                [(r2 + BLOCK - 1) / BLOCK, k, 1],
-                blk,
-                &args,
-                0,
-            );
+            if ws.bf16 {
+                let (ptx, name) = muon_batch_bf16_ptx(MuonBatchBf16Op::Poly);
+                launch(ptx, name, [(r2 + BLOCK - 1) / BLOCK, k, 1], blk, &args, 0);
+            } else {
+                launch(
+                    muon_batch_poly_f32_ptx(),
+                    b"nsl_muon_batch_poly_f32\0",
+                    [(r2 + BLOCK - 1) / BLOCK, k, 1],
+                    blk,
+                    &args,
+                    0,
+                );
+            }
             // Row-major Y' = B'·Y maps to colmajor gemm(N,N) with A := Y
             // (colmajor [cp,rp]), B := B' (symmetric — swap cancels).
-            let res = unsafe {
-                crate::cuda::cublas_inner::sgemm_strided_batched_raw(
-                    false,
-                    false,
-                    cp,
-                    rp,
-                    rp,
-                    y_cur as *const f32,
-                    cp,
-                    rp * cp,
-                    ws.a as *const f32,
-                    rp,
-                    r2,
-                    y_nxt as *mut f32,
-                    cp,
-                    rp * cp,
-                    k,
-                    tf32_enabled(),
-                )
+            let res = if ws.bf16 {
+                unsafe {
+                    bgemm_strided_batched_raw(
+                        false, false, cp, rp, rp, y_cur, cp, rp * cp, ws.a, rp, r2, y_nxt, cp,
+                        rp * cp, k,
+                    )
+                }
+            } else {
+                unsafe {
+                    crate::cuda::cublas_inner::sgemm_strided_batched_raw(
+                        false,
+                        false,
+                        cp,
+                        rp,
+                        rp,
+                        y_cur as *const f32,
+                        cp,
+                        rp * cp,
+                        ws.a as *const f32,
+                        rp,
+                        r2,
+                        y_nxt as *mut f32,
+                        cp,
+                        rp * cp,
+                        k,
+                        tf32_enabled(),
+                    )
+                }
             };
             res.expect("muon_batch poly gemm failed");
         }
@@ -426,14 +591,19 @@ fn run_chunk(
             &mut a5 as *mut _ as *mut std::ffi::c_void,
             &mut a6 as *mut _ as *mut std::ffi::c_void,
         ];
-        launch(
-            muon_batch_update_f32_ptx(),
-            b"nsl_muon_batch_update_f32\0",
-            grid_n,
-            blk,
-            &args,
-            0,
-        );
+        if ws.bf16 {
+            let (ptx, name) = muon_batch_bf16_ptx(MuonBatchBf16Op::Update);
+            launch(ptx, name, grid_n, blk, &args, 0);
+        } else {
+            launch(
+                muon_batch_update_f32_ptx(),
+                b"nsl_muon_batch_update_f32\0",
+                grid_n,
+                blk,
+                &args,
+                0,
+            );
+        }
     }
 }
 
@@ -504,6 +674,12 @@ pub extern "C" fn nsl_muon_step_batch(
         if r == 0 || c == 0 {
             crate::nsl_log!(ERROR, "nsl", "nsl: muon_batch: empty rank-2 param #{i} has no orthogonal factor");
             std::process::abort();
+        }
+        // Invalidate cached BF16 / MXFP8 / FP8 / NVFP4 weight images for every
+        // stepped Muon weight matrix so Muon composes cleanly with
+        // precision="bf16" and gemm_dtype="mxfp8"|"fp8"|"nvfp4".
+        if p.device > 0 && p.owns_data != 0 && p.dtype == 1 && p.is_contiguous() {
+            crate::cuda::bf16_cast_cache::note_param_stepped(p.data as u64, p.len as usize);
         }
         let key = (r, c);
         let entry = groups.entry(key).or_insert_with(|| {
@@ -580,6 +756,66 @@ pub extern "C" fn nsl_muon_step_batch(
             }
         });
     }
+}
+
+/// Multi-tensor AdamW step for Muon's non-orthogonalized arm (`route != 0 ||
+/// param.ndim != 2`: 1D norms, biases, embeddings, LM head). Collects the
+/// exact complement of [`nsl_muon_step_batch`]'s filter and dispatches ONE
+/// fused multi-tensor AdamW launch via `nsl_fase_fused_adamw_step_multi_idx`.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn muon_adamw_arm_step(
+    params_list: i64,
+    m_list: i64,
+    v_list: i64,
+    grads_list: i64,
+    routes_list: i64,
+    adamw_lr: f64,
+    beta1: f64,
+    beta2: f64,
+    eps: f64,
+    wd: f64,
+    bc1_inv: f64,
+    bc2_inv: f64,
+    wd_exempt_list: i64,
+    wd_exempt_non_rank2: i64,
+) -> usize {
+    let params = NslList::from_ptr(params_list);
+    let routes = NslList::from_ptr(routes_list);
+    let count = params.len as usize;
+    assert_eq!(routes.len as usize, count, "muon_adamw_arm: routes len mismatch");
+    let idx_list = crate::list::nsl_list_new();
+    let mut n_arm = 0usize;
+    for i in 0..count {
+        let route = routes.peek(i);
+        let p = NslTensor::from_ptr_ref(params.peek(i));
+        if route != 0 || p.ndim != 2 {
+            crate::list::nsl_list_push(idx_list, i as i64);
+            n_arm += 1;
+        }
+    }
+    if n_arm > 0 {
+        crate::fase_step::nsl_fase_fused_adamw_step_multi_idx(
+            params_list,
+            m_list,
+            v_list,
+            grads_list,
+            idx_list,
+            adamw_lr,
+            beta1,
+            1.0 - beta1,
+            beta2,
+            1.0 - beta2,
+            eps,
+            wd,
+            bc1_inv,
+            bc2_inv,
+            wd_exempt_list,
+            wd_exempt_non_rank2,
+            1.0,
+        );
+    }
+    crate::list::nsl_list_free(idx_list);
+    n_arm
 }
 
 /// Stage m/g/p tables at distinct offsets of one pinned block sized for
@@ -884,6 +1120,63 @@ mod tests {
         assert!(per > 45_000_000 && per < 55_000_000, "per-matrix ws {per}");
         let chunk = (256usize * 1024 * 1024 / per).clamp(1, 48);
         assert!(chunk >= 4 && chunk < 48, "chunk {chunk}");
+    }
+
+    #[test]
+    fn muon_adamw_arm_routes_complement_of_muon_batch() {
+        let mk_f32 = |shape: &[i64], fill: f32| -> i64 {
+            let p = crate::cpu::create_tensor_with_shape_rs_dtype(shape, 1);
+            let t = NslTensor::from_ptr(p);
+            for i in 0..t.len as usize {
+                unsafe { *(t.data as *mut f32).add(i) = fill };
+            }
+            p
+        };
+        let first_f32 = |p: i64| -> f32 {
+            let t = NslTensor::from_ptr_ref(p);
+            unsafe { *(t.data as *const f32) }
+        };
+        // 0: rank-2 Muon weight (route=0) -> MUST be skipped by AdamW arm
+        // 1: rank-1 norm weight (route=0, ndim=1) -> MUST be stepped by AdamW arm
+        // 2: rank-2 embedding (route=1) -> MUST be stepped by AdamW arm
+        let p0 = mk_f32(&[4, 4], 2.0);
+        let p1 = mk_f32(&[4], 2.0);
+        let p2 = mk_f32(&[4, 4], 2.0);
+        let (m0, m1, m2) = (mk_f32(&[4, 4], 0.0), mk_f32(&[4], 0.0), mk_f32(&[4, 4], 0.0));
+        let (v0, v1, v2) = (mk_f32(&[4, 4], 0.0), mk_f32(&[4], 0.0), mk_f32(&[4, 4], 0.0));
+        let (g0, g1, g2) = (mk_f32(&[4, 4], 0.5), mk_f32(&[4], 0.5), mk_f32(&[4, 4], 0.5));
+
+        let plist = crate::list::nsl_list_new();
+        let mlist = crate::list::nsl_list_new();
+        let vlist = crate::list::nsl_list_new();
+        let glist = crate::list::nsl_list_new();
+        let rlist = crate::list::nsl_list_new();
+        for &(p, m, v, g, r) in &[
+            (p0, m0, v0, g0, 0i64),
+            (p1, m1, v1, g1, 0i64),
+            (p2, m2, v2, g2, 1i64),
+        ] {
+            crate::list::nsl_list_push(plist, p);
+            crate::list::nsl_list_push(mlist, m);
+            crate::list::nsl_list_push(vlist, v);
+            crate::list::nsl_list_push(glist, g);
+            crate::list::nsl_list_push(rlist, r);
+        }
+
+        let stepped = muon_adamw_arm_step(
+            plist, mlist, vlist, glist, rlist, 1e-2, 0.9, 0.999, 1e-8, 0.01, 10.0, 1000.0, 0, 1,
+        );
+        assert_eq!(stepped, 2, "must step rank-1 norm and route-1 embedding only");
+        assert_eq!(first_f32(p0), 2.0, "rank-2 route=0 Muon param must be untouched");
+        assert!(first_f32(p1) < 2.0, "rank-1 norm param must be updated");
+        assert!(first_f32(p2) < 2.0, "route=1 embedding param must be updated");
+
+        for t in [p0, p1, p2, m0, m1, m2, v0, v1, v2, g0, g1, g2] {
+            crate::tensor::nsl_tensor_free(t);
+        }
+        for l in [plist, mlist, vlist, glist, rlist] {
+            crate::list::nsl_list_free(l);
+        }
     }
 }
 

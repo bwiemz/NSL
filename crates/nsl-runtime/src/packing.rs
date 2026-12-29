@@ -299,6 +299,53 @@ pub fn build_segment_ids_and_doc_starts(doc_lengths: &[u32]) -> (Vec<u16>, Vec<i
     (segment_ids, doc_starts)
 }
 
+/// Allocate a host batch tensor (`device == 0`), using CUDA page-locked
+/// (`cuMemAllocHost_v2`) memory when `pin_memory == true` and a CUDA context
+/// is already initialized. Falls back cleanly to normal pageable host memory
+/// when CUDA is inactive, compiled out, or `try_alloc_pinned` declines.
+///
+/// Pinned allocations are tracked in `PINNED_HOST_SET` and released via
+/// `cuMemFreeHost` by `tensor::free_host_tensor_data` (`is_pinned` branch)
+/// when `nsl_tensor_free` / `nsl_dict_free_tensor_values` tears down the batch.
+pub(crate) fn create_host_batch_tensor(shape: &[i64], dtype: u16, pin_memory: bool) -> i64 {
+    #[cfg(feature = "cuda")]
+    if pin_memory && crate::cuda::inner::context_initialized() {
+        let ndim = shape.len() as i64;
+        let mut total: i64 = 1;
+        for &s in shape {
+            total *= s;
+        }
+        let elem_size = match dtype {
+            1 => std::mem::size_of::<f32>(),
+            DTYPE_I32 => std::mem::size_of::<i32>(),
+            crate::tensor::DTYPE_FP16 | crate::tensor::DTYPE_BF16 => std::mem::size_of::<u16>(),
+            _ => std::mem::size_of::<f64>(),
+        };
+        let byte_len = (total as usize) * elem_size;
+        if byte_len > 0
+            && let Some(pinned_ptr) = crate::cuda::inner::try_alloc_pinned(byte_len)
+        {
+            // SAFETY: `pinned_ptr` is a freshly allocated `byte_len`-byte host
+            // buffer registered in `PINNED_HOST_SET`.
+            unsafe { std::ptr::write_bytes(pinned_ptr as *mut u8, 0, byte_len) };
+            let shape_ptr =
+                crate::memory::checked_alloc(std::mem::size_of_val(shape)) as *mut i64;
+            for (i, &s) in shape.iter().enumerate() {
+                unsafe { *shape_ptr.add(i) = s };
+            }
+            let strides = NslTensor::compute_strides(shape_ptr, ndim);
+            let tensor = Box::new(NslTensor::new(
+                pinned_ptr, shape_ptr, strides, ndim, total, 0, dtype, 1, 0,
+            ));
+            return NslTensor::publish(tensor);
+        }
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = pin_memory;
+
+    create_tensor_with_shape_rs_dtype(shape, dtype)
+}
+
 /// Convert a `PackedBatch` into an NslDict with keys:
 /// - `"input_ids"`: tensor of shape `[B, S]`
 /// - `"labels"`: tensor of shape `[B, S]`
@@ -311,6 +358,14 @@ pub fn build_segment_ids_and_doc_starts(doc_lengths: &[u32]) -> (Vec<u16>, Vec<i
 /// (non-packed) batches omit it — the model's GQA layer generates
 /// causal_mask(seq_len) internally.
 pub fn packed_batch_to_dict(batch: &PackedBatch) -> i64 {
+    packed_batch_to_dict_pinned(batch, false)
+}
+
+/// Convert a `PackedBatch` into an `NslDict`, optionally allocating the host
+/// batch tensors (`input_ids`, `labels`, `segment_ids`, `position_ids`,
+/// `doc_starts`, and optional `attention_mask`) in CUDA pinned host memory
+/// when `pin_memory` is true and CUDA is initialized.
+pub(crate) fn packed_batch_to_dict_pinned(batch: &PackedBatch, pin_memory: bool) -> i64 {
     let b = batch.batch_size as i64;
     let s = batch.seq_len as i64;
 
@@ -321,7 +376,7 @@ pub fn packed_batch_to_dict(batch: &PackedBatch) -> i64 {
     // path shipped f32 ids until item 15 closed the last float token-ID
     // surface in the training path (f32 was lossless — ids < 2^24 — but a
     // float carrier for ids is exactly what that item retires).
-    let ids_ptr = create_tensor_with_shape_rs_dtype(&[b, s], DTYPE_I32);
+    let ids_ptr = create_host_batch_tensor(&[b, s], DTYPE_I32, pin_memory);
     let ids_tensor = NslTensor::from_ptr(ids_ptr);
     let ids_data = ids_tensor.data as *mut i32;
     for (i, &v) in batch.input_ids.iter().enumerate() {
@@ -329,7 +384,7 @@ pub fn packed_batch_to_dict(batch: &PackedBatch) -> i64 {
     }
 
     // labels [B, S] — DTYPE_I32 like input_ids; -100 sentinels included.
-    let lbl_ptr = create_tensor_with_shape_rs_dtype(&[b, s], DTYPE_I32);
+    let lbl_ptr = create_host_batch_tensor(&[b, s], DTYPE_I32, pin_memory);
     let lbl_tensor = NslTensor::from_ptr(lbl_ptr);
     let lbl_data = lbl_tensor.data as *mut i32;
     for (i, &v) in batch.labels.iter().enumerate() {
@@ -340,7 +395,7 @@ pub fn packed_batch_to_dict(batch: &PackedBatch) -> i64 {
     let mask_ptr = if batch.mask.is_empty() {
         0
     } else {
-        let mask_ptr = create_tensor_with_shape_rs_dtype(&[b, s, s], 1);
+        let mask_ptr = create_host_batch_tensor(&[b, s, s], 1, pin_memory);
         let mask_tensor = NslTensor::from_ptr(mask_ptr);
         let mask_data = mask_tensor.data_f32();
         for (i, &v) in batch.mask.iter().enumerate() {
@@ -361,7 +416,7 @@ pub fn packed_batch_to_dict(batch: &PackedBatch) -> i64 {
     // (max=65535 < 2^24), so current storage is lossless but wastes
     // 2x bytes per position.
     let _ = DTYPE_U16_SEGMENT; // imported for future use; see TODO above
-    let seg_ptr = create_tensor_with_shape_rs_dtype(&[b, s], 1);
+    let seg_ptr = create_host_batch_tensor(&[b, s], 1, pin_memory);
     let seg_tensor = NslTensor::from_ptr(seg_ptr);
     let seg_data = seg_tensor.data_f32();
     for (i, &v) in batch.segment_ids.iter().enumerate() {
@@ -380,7 +435,7 @@ pub fn packed_batch_to_dict(batch: &PackedBatch) -> i64 {
     // TODO(PCA Tier A, post-Task-7b): promote to true i32 storage once the
     // tensor helper supports narrow integer dtypes; sibling to the
     // segment_ids TODO above (both unblock together).
-    let ds_ptr = create_tensor_with_shape_rs_dtype(&[b, (MAX_NUM_DOCS + 1) as i64], 1);
+    let ds_ptr = create_host_batch_tensor(&[b, (MAX_NUM_DOCS + 1) as i64], 1, pin_memory);
     let ds_tensor = NslTensor::from_ptr(ds_ptr);
     let ds_data = ds_tensor.data_f32();
     for (i, &v) in batch.doc_starts.iter().enumerate() {
@@ -390,7 +445,7 @@ pub fn packed_batch_to_dict(batch: &PackedBatch) -> i64 {
     // position_ids [B, S] — per-document RoPE positions (sibling to
     // segment_ids; same f32-backing rationale: row-local positions are
     // bounded by seq_len << 2^24, so the f32 round-trip is lossless).
-    let pos_ptr = create_tensor_with_shape_rs_dtype(&[b, s], 1);
+    let pos_ptr = create_host_batch_tensor(&[b, s], 1, pin_memory);
     let pos_tensor = NslTensor::from_ptr(pos_ptr);
     let pos_data = pos_tensor.data_f32();
     for (i, &v) in batch.position_ids.iter().enumerate() {
@@ -1471,5 +1526,50 @@ mod tests {
             assert_eq!(*ds_data.add(1 * 257 + 1), 5.0);
             assert_eq!(*ds_data.add(1 * 257 + 2), -1.0);
         }
+    }
+
+    #[test]
+    fn test_packed_batch_to_dict_pinned_host_fallback() {
+        let stream: Vec<f64> = vec![10.0, 20.0, 0.0, 30.0, 40.0, 50.0, 0.0, 60.0];
+        let mut cursor: usize = 0;
+        let batch = pack_batch(
+            stream.as_ptr() as *const c_void,
+            stream.len(),
+            0,
+            &mut cursor,
+            2,
+            4,
+            0,
+            false,
+        )
+        .expect("should produce a batch");
+
+        let dict = packed_batch_to_dict_pinned(&batch, true);
+        assert_eq!(nsl_dict_len(dict), 5);
+
+        let get = |name: &str| -> i64 {
+            let k = nsl_str_from_rust(name);
+            let t = crate::dict::nsl_dict_get_str(dict, k);
+            crate::string::nsl_string_free(k);
+            t
+        };
+
+        let ids = NslTensor::from_ptr(get("input_ids"));
+        let labels = NslTensor::from_ptr(get("labels"));
+        let segs = NslTensor::from_ptr(get("segment_ids"));
+        let pos = NslTensor::from_ptr(get("position_ids"));
+        assert_eq!(ids.device, 0);
+        assert_eq!(labels.device, 0);
+        assert_eq!(segs.device, 0);
+        assert_eq!(pos.device, 0);
+        assert_eq!(ids.dtype, DTYPE_I32);
+        assert_eq!(labels.dtype, DTYPE_I32);
+        assert_eq!(unsafe { *(ids.data as *const i32).add(0) }, 10);
+        assert_eq!(unsafe { *(ids.data as *const i32).add(3) }, 30);
+        assert_eq!(unsafe { *(labels.data as *const i32).add(2) }, -100);
+        assert_eq!(unsafe { *segs.data_f32().add(3) }, 1.0);
+        assert_eq!(unsafe { *pos.data_f32().add(3) }, 0.0);
+
+        crate::dict::nsl_dict_free_tensor_values(dict);
     }
 }

@@ -47,19 +47,14 @@ pub(crate) fn frontend_with_source_map(
     }
 
     // Parse
-    let parse_result = nsl_parser::parse(&tokens, &mut interner);
+    let mut parse_result = nsl_parser::parse(&tokens, &mut interner);
 
     for diag in &parse_result.diagnostics {
         source_map.emit_diagnostic(diag);
     }
 
     // Semantic analysis — thread linear_types so the M38a ownership walker runs.
-    let analysis = nsl_semantic::analyze_with_imports(
-        &parse_result.module,
-        &mut interner,
-        &std::collections::HashMap::new(),
-        linear_types,
-    );
+    let analysis = crate::specialize::analyze_module(&mut parse_result.module, &mut interner, linear_types);
 
     for diag in &analysis.diagnostics {
         source_map.emit_diagnostic(diag);

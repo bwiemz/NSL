@@ -115,6 +115,7 @@ unsafe extern "C" {
     fn nsl_tensor_elementwise_number(a: i64, s: f64, op: i64, reversed: i64) -> i64;
     fn nsl_tensor_rounding(t: i64, mode: i64) -> i64;
     fn nsl_tensor_extreme(a: i64, dim: i64, has_dim: i64, keepdim: i64, is_min: i64) -> i64;
+    fn nsl_tensor_reduce_dims(a: i64, dims: i64, keepdim: i64, kind: i64, deterministic: i64) -> i64;
     fn nsl_tensor_arg_extreme(a: i64, dim: i64, has_dim: i64, keepdim: i64, is_min: i64) -> i64;
     fn nsl_tensor_argmax(t: i64, dim: i64) -> i64;
     fn nsl_tensor_topk(t: i64, k: i64, dim: i64) -> i64;
@@ -568,6 +569,9 @@ fn cases() -> Vec<Case> {
                 T(nsl_tensor_extreme(c.a(), 1, 1, 0, 1)),
                 T(nsl_tensor_extreme(c.a(), 0, 1, 1, 0)),
             ]),
+            case!("reduce_dims", [nsl_tensor_reduce_dims], |c| (0..4)
+                .map(|kind| T(nsl_tensor_reduce_dims(c.a(), list(&[1, 0]), 0, kind, 0)))
+                .collect()),
             case!("arg_extreme", [nsl_tensor_arg_extreme], |c| vec![
                 Index(nsl_tensor_arg_extreme(c.a(), 0, 0, 0, 0)),
                 Index(nsl_tensor_arg_extreme(c.a(), 1, 1, 0, 1)),
@@ -1012,6 +1016,8 @@ fn grad_cases() -> Vec<GradCase> {
             grad_case!("reduce_max", one_a, |c, p| nsl_tensor_reduce_max(p[0], 1, 0)),
             grad_case!("extreme", one_a, |c, p| nsl_tensor_extreme(p[0], 0, 1, 0, 1)),
             grad_case!("extreme_all", one_a, |c, p| nsl_tensor_extreme(p[0], 0, 0, 0, 0)),
+            grad_case!("reduce_dims_mean", one_a, |c, p| nsl_tensor_reduce_dims(p[0], list(&[1, 0]), 1, 1, 0)),
+            grad_case!("reduce_dims_max", one_a, |c, p| nsl_tensor_reduce_dims(p[0], list(&[0]), 0, 2, 0)),
             grad_case!("softmax1", one_a, |c, p| nsl_tensor_softmax(p[0], 1)),
             grad_case!("softmax0", one_a, |c, p| nsl_tensor_softmax(p[0], 0)),
             grad_case!("logsoftmax1", one_a, |c, p| nsl_tensor_logsoftmax(p[0], 1)),
@@ -1447,6 +1453,9 @@ const EXEMPT: &[(&str, &[&str])] = &[
             "nsl_tensor_swiglu_gate_backward_dt",
             "nsl_tensor_rope_dt",
             "nsl_tensor_rope_backward_dt",
+            "nsl_tensor_dropout_key_dt",
+            "nsl_tensor_dropout_apply_dt",
+            "nsl_tensor_dropout_bwd_dt",
             "nsl_storage_dt_fallback_count",
             "nsl_mx_operand_new",
             "nsl_mx_operand_free",
@@ -1488,6 +1497,11 @@ const EXEMPT: &[(&str, &[&str])] = &[
     (
         "int8 blockwise quantization is f32-only by contract (it refuses f64 too) and has no NSL syntax",
         &["nsl_tensor_quant_int8_blockwise", "nsl_tensor_dequant_int8_blockwise"],
+    ),
+    (
+        "QAT fake-quantization forward/STE-backward operates on f32/f64 weights and activations \
+         (covered by quant_kir_exec_gate and qat_fake_quant_gate)",
+        &["nsl_tensor_fake_quant", "nsl_tensor_fake_quant_backward"],
     ),
     (
         "process settings and bookkeeping, no tensor operand",

@@ -1,3 +1,4 @@
+use super::containers::{sequence_element, tensor_with_dims};
 use super::*;
 
 impl<'a> TypeChecker<'a> {
@@ -501,14 +502,49 @@ impl<'a> TypeChecker<'a> {
             .is_none_or(|(_, info)| info.is_builtin)
     }
 
+    /// Note a call of a module-level or imported function with a model among
+    /// its arguments ([`crate::ModelArgCall`]).
+    pub(crate) fn record_model_arguments(&mut self, callee: &Expr, arg_types: &[Type]) {
+        let models: Vec<(usize, Type)> = arg_types
+            .iter()
+            .map(Type::strip_borrow)
+            .enumerate()
+            .filter(|(_, ty)| matches!(ty, Type::Model { .. }))
+            .map(|(i, ty)| (i, ty.clone()))
+            .collect();
+        if models.is_empty() {
+            return;
+        }
+        let (function, module) = match &callee.kind {
+            ExprKind::Ident(sym) => match self.scopes.lookup(self.current_scope, *sym) {
+                Some((ScopeId::ROOT, info)) if !info.is_builtin && matches!(info.ty, Type::Function { .. }) => {
+                    (*sym, None)
+                }
+                _ => return,
+            },
+            ExprKind::MemberAccess { object, member } => match &object.kind {
+                ExprKind::Ident(alias) if matches!(self.type_map.get(&object.id), Some(Type::Module { .. })) => {
+                    (*member, Some(*alias))
+                }
+                _ => return,
+            },
+            _ => return,
+        };
+        self.model_calls.push(crate::ModelArgCall { callee: callee.id, function, module, args: models });
+    }
+
     pub(crate) fn check_call(&mut self, callee: &Expr, args: &[Arg], span: Span) -> Type {
         self.callee = Some(callee.id);
         let callee_ty = self.check_expr(callee);
 
-        let arg_types: Vec<Type> = if matches!(callee.kind, ExprKind::Ident(sym) if self.names_builtin(sym)
-            && matches!(self.resolve_name(sym).as_str(), "map" | "filter"))
-        {
+        let builtin = match callee.kind {
+            ExprKind::Ident(sym) if self.names_builtin(sym) => self.resolve_name(sym),
+            _ => String::new(),
+        };
+        let arg_types: Vec<Type> = if matches!(builtin.as_str(), "map" | "filter") {
             self.check_map_arguments(args, span)
+        } else if builtin == "sorted" {
+            self.check_sorted_arguments(args, span)
         } else {
             let wanted: &[Type] = match &callee_ty {
                 Type::Function { params, .. } => params,
@@ -518,6 +554,14 @@ impl<'a> TypeChecker<'a> {
         };
         self.check_named_argument_order(callee, args);
         self.check_kl_ce_literals(callee, args);
+        self.record_model_arguments(callee, &arg_types);
+
+        if let ExprKind::MemberAccess { object, member } = &callee.kind
+            && self.type_map.get(&object.id).is_some_and(|t| *t.strip_borrow() == Type::Str)
+        {
+            let method = self.resolve_name(*member);
+            self.check_str_method(&method, args, &arg_types, span);
+        }
 
         if let (ExprKind::MemberAccess { object, member }, [arg]) = (&callee.kind, args)
             && let Some(Type::List(elem)) = self.type_map.get(&object.id).cloned()
@@ -601,6 +645,9 @@ impl<'a> TypeChecker<'a> {
             {
                 return ty;
             }
+            if matches!(name.as_str(), "enumerate" | "zip" | "reversed") {
+                self.check_sequence_arguments(&name, args, &arg_types, span);
+            }
             if name == "enumerate"
                 && let Some(Type::List(elem_ty)) = arg_types.first()
             {
@@ -618,10 +665,32 @@ impl<'a> TypeChecker<'a> {
                 return Type::List(Box::new(Type::Tuple(vec![a, b])));
             }
 
-            if matches!(name.as_str(), "sorted" | "reversed" | "filter")
+            if matches!(name.as_str(), "reversed" | "filter")
                 && let Some(list @ Type::List(_)) = arg_types.last()
             {
                 return list.clone();
+            }
+            // `sorted` names its list first.
+            if name == "sorted"
+                && let Some(elem) = arg_types.first().and_then(sequence_element)
+            {
+                return Type::List(Box::new(elem));
+            }
+            // `filter` over a tensor's rows, a str's characters or a dict's
+            // keys makes a list of them.
+            if name == "filter"
+                && let Some(over) = arg_types.last()
+            {
+                match over.strip_borrow() {
+                    t if t.is_tensor() => {
+                        let row = tensor_with_dims(t, |dims| {
+                            dims.remove(0);
+                        });
+                        return Type::List(Box::new(row));
+                    }
+                    Type::Str | Type::Dict(..) => return Type::List(Box::new(Type::Str)),
+                    _ => {}
+                }
             }
             if name == "map"
                 && let Some(Type::Function { ret, .. }) = arg_types.first()

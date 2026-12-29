@@ -43,7 +43,7 @@ All complete and shipped in v0.1.0.
 | M15-M16 | Data pipeline, tokenization | Production | DataLoader, BPE tokenizer |
 | M17 | GPU/CUDA + kernel keyword | Production | 15 PTX kernels, cudarc 0.19 |
 | M18 | Interop (ONNX, SafeTensors, HuggingFace) | Production | SafeTensors I/O, ONNX export, HF model loading |
-| M21-M22 | INT4/INT8 quantization | Functional | `quant` block: per-tensor/channel/group round-to-nearest into a dequantized f32 copy of the model (no packed inference). `awq4`/`gptq4`/`gptq8` blocks are refused |
+| M21-M22 | INT4/INT8/FP8/AWQ quantization | Production | `quant static` stores real packed `QuantizedTensor`s (`int8`, `int4`, `fp8_e4m3`, `awq4` + `calibration:` & MSE clipping) on CPU/GPU with tiled CPU matmul, packed embedding gather, `.nslm` & quantized `.safetensors` I/O, DLPack v1.0 FP8, and ONNX opset-21 QDQ export. `gptq4`/`gptq8` remain refused |
 
 ### Production Inference (M23-M31) — MOSTLY SHIPPED
 Core inference milestones shipped in v0.2.0, with later auditing showing M30-M31 remain more functional/partial than fully productionized.
@@ -52,7 +52,7 @@ Core inference milestones shipped in v0.2.0, with later auditing showing M30-M31
 |-----------|---------|--------|-------|
 | M23 | Custom datatypes | Production | `datatype` block, block-aware packing |
 | M24 | Standalone export | Production | Zero-dependency binary, weight embedding |
-| M25 | PagedAttention | Production | Paged KV-cache, CoW, memory watermark |
+| M25 | PagedAttention | Production | Paged KV-cache (`F32`/`FP16`/`BF16`/`FP8 E4M3`/`INT8` with per-token-head scale pools), CoW, memory watermark |
 | M26 | @autotune + elementwise fusion | Production | Fused PTX kernels, kernel profiling |
 | M27 | FlashAttention-2/3 | Production | Tiled attention, paged KV, RoPE/GQA fusion, plus Hopper-specific wgmma/TMA scaffolding that is present but still partially placeholder |
 | M28 | Dynamic shapes | Production | Symbolic dims, stride-based codegen |
@@ -67,7 +67,7 @@ Core inference milestones shipped in v0.2.0, with later auditing showing M30-M31
 | M32 | Mixture of Experts | Functional | @moe decorator, router, dispatch, aux loss, expert parallel FFI (all-to-all stub) |
 | M33 | Speculative Decoding | Functional | DraftModelRunner (524 LOC), Lookahead n-gram decoding, rejection sampling (greedy + stochastic), tree attention masks; EAGLE-2/Medusa tree-method plumbing remains partial |
 | M34 | Ring Attention | Not implemented | `@context_parallel` is accepted and warns that nothing is distributed; the single-process ring simulation had no caller and was removed |
-| M35 | FP8 compute | Partial | FP8 E4M3/E5M2 (`@fp8_compute`, H100 MMA PTX) is reachable from NSL. The 4-bit weight routines (GPTQ, and a round-to-nearest packer named AWQ) were library code no NSL program reached and were removed. `@quantize` is refused in every form: its one accepted dtype, `awq4`, drove a calibration pass whose output nothing read, and that pass is deleted |
+| M35 | FP8 / MXFP8 / NVFP4 compute | Functional | Production Blackwell MXFP8 (`gemm_dtype="mxfp8"`, KIR `mx_quant` + cuBLASLt `VEC32_UE8M0`), plus `gemm_dtype="fp8"` (`sm_89+` cuBLASLt `SCALAR_32F`/`OUTER_VEC_32F`) and `gemm_dtype="nvfp4"` (`sm_100+` cuBLASLt `VEC16_UE4M3`) infrastructure. `@quantize` stays refused in favor of `quant static` blocks with `awq4`/`int4`/`int8`/`fp8_e4m3` + `calibration:` |
 
 ### Compiler Analysis (M36-M40) — FUNCTIONAL TO PRODUCTION
 
@@ -141,7 +141,7 @@ This list includes both production-ready features and higher-value functional su
 5. **Models**: model keyword, parameter management, serialization (.nslm)
 6. **Training**: train block, 6 optimizers, 7 schedulers, loss functions, gradient checkpointing, **resumable training state** (`.optim` sidecar v2, item 8 2026-08-19: θ + AdamW moments + step counter + training/loader epoch + loader delivery slot + corpus fingerprint + RNG streams — a resumed run continues the data order and the dropout masks, and refuses a corpus/geometry mismatch)
 7. **GPU**: 15+ PTX kernels, .to(cuda), kernel keyword, FlashAttention-3 scaffolding with Hopper-specific wgmma/TMA work still partially placeholder
-8. **Quantization**: INT4/8 `quant` blocks (round-to-nearest, dequantized copy), FP8 E4M3/E5M2 (H100 MMA). AWQ-named and GPTQ 4-bit routines exist in the runtime and are not reachable from NSL source
+8. **Quantization**: Real packed `quant static` blocks (`int4`, `int8`, `fp8_e4m3`, `awq4` with `calibration:` and MSE clipping), production Blackwell MXFP8 (`gemm_dtype="mxfp8"`), Ada/Hopper/Blackwell FP8 & Blackwell NVFP4 cuBLASLt dispatchers (`gemm_dtype="fp8"|"nvfp4"`), FP8/INT8 paged KV-cache pools, `.nslm` & quantized `.safetensors` persistence, DLPack v1.0 FP8, and ONNX opset-21 QDQ export (`gptq4`/`gptq8` remain refused)
 9. **Inference serving**: PagedAttention (CoW), continuous batching, chunked prefill, speculative decoding core with Lookahead plus partial EAGLE-2/Medusa tree-method scaffolding
 10. **Disaggregated inference**: Prefill/decode worker separation, NVLink/TCP KV transfer, RDMA backend scaffold with TCP fallback, auto-detection
 11. **Optimization**: Fusion analysis/pattern detection (elementwise + epilogue + reduction), multi-level cache cost model, memory planning

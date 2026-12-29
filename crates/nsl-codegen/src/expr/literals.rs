@@ -301,6 +301,11 @@ impl Compiler<'_> {
         let ty = self.node_type(expr.id);
         let tensor = ty.is_tensor();
         let optional = matches!(ty, Type::Optional(inner) if inner.is_tensor());
+        // The reference taken for a borrowed value is not one the container
+        // may give up.
+        if self.retain_borrowed_value(builder, expr, val) {
+            return Handed::Nothing;
+        }
         if !(tensor || optional) || builder.func.dfg.value_type(val) != cl_types::I64 {
             return Handed::Nothing;
         }
@@ -335,6 +340,11 @@ impl Compiler<'_> {
         val: Value,
     ) -> Handed {
         use crate::ownership_expr::Ownership;
+        // The reference taken for a borrowed value is not one the container
+        // may give up.
+        if self.retain_borrowed_value(builder, expr, val) {
+            return Handed::Nothing;
+        }
         if !self.node_type(expr.id).is_tensor() || builder.func.dfg.value_type(val) != cl_types::I64 {
             return Handed::Nothing;
         }
@@ -350,6 +360,27 @@ impl Compiler<'_> {
         Handed::Retained
     }
 
+    /// A value of unknown type that a lambda or a nested function was lent,
+    /// going where only it can take a reference: take one if it is a tensor.
+    /// Whether it was such a value.
+    fn retain_borrowed_value(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        expr: &Expr,
+        val: Value,
+    ) -> bool {
+        let ty = self.node_type(expr.id);
+        let unknown = ty.is_indeterminate()
+            || matches!(ty, Type::Optional(inner) if inner.is_tensor());
+        let borrowed = unknown
+            && builder.func.dfg.value_type(val) == cl_types::I64
+            && self.stored_refs.borrowed_element(expr.id);
+        if borrowed {
+            let _ = self.compile_call_by_name(builder, "nsl_value_retain", &[val]);
+        }
+        borrowed
+    }
+
     /// Give a list that is freed with its tensors its reference to `val`, the
     /// value of `expr`, stored in it. Only a new tensor this statement holds is
     /// moved in. Everything else is retained: a name may still be registered as
@@ -363,7 +394,10 @@ impl Compiler<'_> {
         val: Value,
     ) -> Result<(), CodegenError> {
         use crate::ownership_expr::Ownership;
-        if !self.node_type(expr.id).is_tensor() || builder.func.dfg.value_type(val) != cl_types::I64 {
+        if self.retain_borrowed_value(builder, expr, val)
+            || !self.node_type(expr.id).is_tensor()
+            || builder.func.dfg.value_type(val) != cl_types::I64
+        {
             return Ok(());
         }
         if self.is_new_tensor(expr)

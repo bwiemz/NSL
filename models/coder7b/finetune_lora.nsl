@@ -1,0 +1,53 @@
+# models/coder7b/finetune_lora.nsl
+# NSL-Coder-7B v3 — LoRA Parameter-Efficient SFT Fine-Tuning
+#
+# Run (from models/coder7b/):
+#   nsl run --source-ad --checkpoint-blocks --checkpoint-selective --fuse-rmsnorm-backward finetune_lora.nsl
+
+from model import NSLCoder
+from nsl.nn.losses import cross_entropy
+
+@freeze
+@adapter(type=lora, target=["GQAttention.wq", "GQAttention.wk", "GQAttention.wv", "GQAttention.wo", "SwiGLUFFN.w_gate", "SwiGLUFFN.w_up", "SwiGLUFFN.w_down"], rank=16, alpha=32)
+let m = NSLCoder()
+
+if file_exists("checkpoints/pretrain_prod_state.nslm"):
+    model_load(m, "checkpoints/pretrain_prod_state.nslm")
+    print("Loaded pretrained base weights for LoRA SFT.")
+
+m.to(cuda)
+
+let sft_tokens = load_mmap("../../data/tokens/v3/sft_train.bin", 3)
+let sft_labels = load_mmap("../../data/tokens/v3/sft_labels.bin", 2)
+let loader = DataLoader(
+    sft_tokens,
+    labels=sft_labels,
+    batch_size=1,
+    seq_len=4096,
+    shuffle=true,
+    drop_last=true
+)
+
+train(
+    model=m,
+    epochs=2,
+    grad_accumulation=16,
+    schedule_unit="optimizer_step",
+    grad_clip=1.0,
+    checkpoint_save="checkpoints/lora_sft_state.nslm",
+    checkpoint_every=100
+):
+    optimizer: AdamW(lr=0.00008, weight_decay=0.01, beta1=0.9, beta2=0.95, eps=1e-8, no_decay=["vector"])
+    scheduler: warmup_stable_decay(warmup_steps=50, total_steps=1000, decay_steps=200, min_lr=0.000008)
+    step(batch):
+        let logits = m.forward_train(batch.input_ids, true)
+        let ls = logits.shape
+        let loss = cross_entropy(logits.reshape([ls[0] * ls[1], ls[2]]), batch.labels.reshape([ls[0] * ls[1]]))
+    callbacks:
+        on_step(step, loss):
+            if step % 20 == 0:
+                print(step)
+                print(loss)
+
+model_save(m, "checkpoints/lora_sft_final.nslm")
+print("LoRA SFT complete -> checkpoints/lora_sft_final.nslm")

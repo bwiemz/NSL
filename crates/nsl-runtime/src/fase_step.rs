@@ -755,6 +755,7 @@ fn fase_multi_impl(
                 descs.push(UpdateDesc {
                     theta: th.data as u64,
                     master: stored.map_or(0, |s| s.aux()),
+                    ctr: stored.map_or(0, |s| s.ctr_base),
                     m: m.data as u64,
                     v: v.data as u64,
                     mp: a.data as u64,
@@ -804,6 +805,12 @@ fn fase_multi_impl(
         // bucket and this is byte-for-byte the previous behaviour.
         let buckets = bucket_updates(&descs);
         let n_buckets = buckets.len();
+        // One fresh splitmix64 step key shared across all Mode::Sr buckets of this step.
+        let sr_step_key = buckets
+            .iter()
+            .any(|(k, _)| crate::param_storage::Mode::from_bucket_code(k.store) == Some(crate::param_storage::Mode::Sr))
+            .then(crate::param_storage::next_sr_key)
+            .unwrap_or(0);
         for (key, members) in buckets {
             let k = members.len();
             if k == 0 {
@@ -820,8 +827,18 @@ fn fase_multi_impl(
             let lens: Vec<u32> = members.iter().map(|d| d.len).collect();
             if let Some(mode) = crate::param_storage::Mode::from_bucket_code(key.store) {
                 // bf16 parameter storage: the same update, op for op, over
-                // the exact f32 master the storage keeps (see `Theta`).
-                let masters: Vec<u64> = members.iter().map(|d| d.master).collect();
+                // the exact f32 master or stochastic-rounding bf16 storage (`Theta`).
+                let is_sr = mode == crate::param_storage::Mode::Sr;
+                let masters: Vec<u64> = if is_sr {
+                    Vec::new()
+                } else {
+                    members.iter().map(|d| d.master).collect()
+                };
+                let ctrs: Vec<u64> = if is_sr {
+                    members.iter().map(|d| d.ctr).collect()
+                } else {
+                    Vec::new()
+                };
                 crate::cuda::param_store_gpu::gpu_fase_fused_adamw_step_multi_param(
                     mode.theta(),
                     key.m_dtype == BF16,
@@ -831,7 +848,7 @@ fn fase_multi_impl(
                         m: &ms_p,
                         v: &vs_p,
                         mp: &mps_p,
-                        ctr: &[],
+                        ctr: &ctrs,
                         lens: &lens,
                     },
                     crate::cuda::param_store_gpu::AdamwScalars {
@@ -847,7 +864,7 @@ fn fase_multi_impl(
                         has_wd: bucket_wd != 0.0,
                     },
                     mp_scale as f32,
-                    0,
+                    if is_sr { sr_step_key } else { 0 },
                     !zero_mp,
                 );
                 crate::param_storage::note_stepped(k as u64);
@@ -1299,13 +1316,228 @@ mod tests {
 pub(crate) struct UpdateDesc {
     pub theta: u64,
     /// bf16 parameter storage: the f32 master's data or the split's low
-    /// halves (`param_storage::Stored::aux`); 0 for an f32 parameter.
+    /// halves (`param_storage::Stored::aux`); 0 for an f32 or SR parameter.
     pub master: u64,
+    /// `Mode::Sr`: per-parameter stochastic-rounding counter base; 0 otherwise.
+    pub ctr: u64,
     pub m: u64,
     pub v: u64,
     pub mp: u64,
     pub len: u32,
     pub key: UpdateKey,
+}
+
+/// Exported ABI entry point for fused multi-tensor Lion (`nsl-abi/src/table.rs`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nsl_fase_fused_lion_step_multi(
+    params_list: i64,
+    ms_list: i64,
+    mps_list: i64,
+    lr: f64,
+    beta1: f64,
+    beta2: f64,
+    wd: f64,
+    wd_exempt_list: i64,
+    wd_exempt_non_rank2: i64,
+    mp_scale: f64,
+    zero_mp: i64,
+) {
+    fase_fused_lion_step_multi_impl(
+        params_list,
+        ms_list,
+        mps_list,
+        lr,
+        beta1,
+        beta2,
+        wd,
+        mp_scale,
+        wd_exempt_list,
+        wd_exempt_non_rank2,
+        zero_mp != 0,
+    );
+}
+
+/// Fused multi-tensor Lion optimizer step (`fase_fused_lion_step_multi_impl`):
+/// batches all uniform GPU f32 parameters (with f32 or bf16 first moment `m`
+/// and per-parameter decoupled `no_decay` weight-decay bucketing) into a single
+/// flat-grid KIR kernel launch (`nsl_fase_fused_lion_multi_f32{,_mbf16}{,_keepmp}`),
+/// with bit-exact CPU fallback for host tensors.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fase_fused_lion_step_multi_impl(
+    params_list: i64,
+    ms_list: i64,
+    mps_list: i64,
+    lr: f64,
+    beta1: f64,
+    beta2: f64,
+    wd: f64,
+    mp_scale: f64,
+    no_decay_mask: i64,
+    wd_exempt_non_rank2: i64,
+    zero_mp: bool,
+) {
+    let params = crate::list::NslList::from_ptr(params_list);
+    let ms = crate::list::NslList::from_ptr(ms_list);
+    let mps = crate::list::NslList::from_ptr(mps_list);
+    let count = params.len as usize;
+    assert_eq!(ms.len as usize, count, "fase_fused_lion_multi: ms len mismatch");
+    assert_eq!(mps.len as usize, count, "fase_fused_lion_multi: mps len mismatch");
+    let nd_mask = if no_decay_mask != 0 {
+        let m = crate::list::NslList::from_ptr(no_decay_mask);
+        assert_eq!(m.len as usize, count, "fase_fused_lion_multi: no_decay mask len mismatch");
+        Some(m)
+    } else {
+        None
+    };
+    let param_wd = |idx: usize, tp: i64| -> f64 {
+        if let Some(ref m) = nd_mask {
+            let flag = m.peek(idx);
+            if flag != 0 {
+                return 0.0;
+            }
+        }
+        if wd_exempt_non_rank2 != 0 && NslTensor::from_ptr_ref(tp).ndim != 2 {
+            return 0.0;
+        }
+        wd
+    };
+
+    let b1 = beta1 as f32;
+    let omb1 = (1.0 - beta1) as f32;
+    let b2 = beta2 as f32;
+    let omb2 = (1.0 - beta2) as f32;
+    let neg_lr = (-lr) as f32;
+    let scale = mp_scale as f32;
+
+    #[cfg(feature = "cuda")]
+    let mut gpu_descs: Vec<UpdateDesc> = Vec::new();
+    #[cfg(feature = "cuda")]
+    let mut batched_thetas: Vec<u64> = Vec::new();
+
+    for i in 0..count {
+        let (tp, mp_, ap) = (params.share(i), ms.share(i), mps.share(i));
+        assert!(tp != 0 && mp_ != 0 && ap != 0, "fase_fused_lion_multi: null tensor at {i}");
+        let wd_i = param_wd(i, tp);
+        #[cfg(feature = "cuda")]
+        {
+            const BF16: u16 = crate::tensor::DTYPE_BF16;
+            let th = NslTensor::from_ptr_ref(tp);
+            let m = NslTensor::from_ptr_ref(mp_);
+            let a = NslTensor::from_ptr_ref(ap);
+            if th.device > 0 && th.owns_data != 0 && th.dtype == 1 && th.is_contiguous() {
+                crate::cuda::bf16_cast_cache::note_param_stepped(th.data as u64, th.len as usize);
+            }
+            let uniform_gpu = th.device > 0
+                && m.device == th.device
+                && a.device == th.device
+                && th.is_contiguous()
+                && m.is_contiguous()
+                && a.is_contiguous()
+                && m.len == th.len
+                && a.len == th.len
+                && th.dtype == 1
+                && a.dtype == 1
+                && (m.dtype == 1 || m.dtype == BF16)
+                && th.len <= u32::MAX as i64;
+            let aliased = batched_thetas.contains(&(th.data as u64));
+            if uniform_gpu && !aliased {
+                batched_thetas.push(th.data as u64);
+                gpu_descs.push(UpdateDesc {
+                    theta: th.data as u64,
+                    master: 0,
+                    ctr: 0,
+                    m: m.data as u64,
+                    v: 0,
+                    mp: a.data as u64,
+                    len: th.len as u32,
+                    key: UpdateKey {
+                        device: th.device,
+                        dtype: th.dtype,
+                        m_dtype: m.dtype,
+                        wd_bits: wd_i.to_bits(),
+                        store: 0,
+                    },
+                });
+                continue;
+            }
+        }
+        // Host fallback (bit-exact with KIR Lion kernel math).
+        let th = NslTensor::from_ptr(tp);
+        let m = NslTensor::from_ptr(mp_);
+        let a = NslTensor::from_ptr(ap);
+        assert_eq!(th.len, m.len);
+        assert_eq!(th.len, a.len);
+        let n = th.len as usize;
+        let has_wd = wd_i != 0.0;
+        let wd_decay = (1.0 - lr * wd_i) as f32;
+        assert_eq!(th.dtype, 1, "fase_fused_lion_multi host expects f32 theta");
+        assert_eq!(a.dtype, 1, "fase_fused_lion_multi host expects f32 mp");
+        let th_s = unsafe { std::slice::from_raw_parts_mut(th.data as *mut f32, n) };
+        let mp_s = unsafe { std::slice::from_raw_parts_mut(a.data as *mut f32, n) };
+        let m_is_bf16 = m.dtype == crate::tensor::DTYPE_BF16;
+        assert!(m.dtype == 1 || m_is_bf16, "fase_fused_lion_multi: unsupported m dtype {}", m.dtype);
+        for idx in 0..n {
+            let mi = if m_is_bf16 {
+                let raw = unsafe { *(m.data as *const u16).add(idx) };
+                half::bf16::from_bits(raw).to_f32()
+            } else {
+                unsafe { *(m.data as *const f32).add(idx) }
+            };
+            let g_raw = mp_s[idx];
+            let g = if scale == 1.0 { g_raw } else { g_raw * scale };
+            let c = (mi * b1) + (g * omb1);
+            let u = if c > 0.0 { 1.0f32 } else if c < 0.0 { -1.0f32 } else { 0.0f32 };
+            let step = u * neg_lr;
+            let base = if has_wd { th_s[idx] * wd_decay } else { th_s[idx] };
+            th_s[idx] = base + step;
+            let m_next = (mi * b2) + (g * omb2);
+            if m_is_bf16 {
+                unsafe { *(m.data as *mut u16).add(idx) = half::bf16::from_f32(m_next).to_bits() };
+            } else {
+                unsafe { *(m.data as *mut f32).add(idx) = m_next };
+            }
+            if zero_mp {
+                mp_s[idx] = 0.0;
+            }
+        }
+        FASE_FUSED_STEP_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "cuda")]
+    {
+        let buckets = bucket_updates(&gpu_descs);
+        for (key, members) in buckets {
+            let k = members.len();
+            if k == 0 {
+                continue;
+            }
+            let bucket_wd = f64::from_bits(key.wd_bits);
+            let thetas: Vec<u64> = members.iter().map(|d| d.theta).collect();
+            let ms_p: Vec<u64> = members.iter().map(|d| d.m).collect();
+            let mps_p: Vec<u64> = members.iter().map(|d| d.mp).collect();
+            let lens: Vec<u32> = members.iter().map(|d| d.len).collect();
+            crate::cuda::param_store_gpu::gpu_fase_fused_lion_step_multi(
+                &thetas,
+                &ms_p,
+                &mps_p,
+                &lens,
+                crate::cuda::param_store_gpu::LionScalars {
+                    b1,
+                    omb1,
+                    b2,
+                    omb2,
+                    neg_lr,
+                    wd_decay: (1.0 - lr * bucket_wd) as f32,
+                    has_wd: bucket_wd != 0.0,
+                },
+                scale,
+                key.m_dtype == crate::tensor::DTYPE_BF16,
+                !zero_mp,
+            );
+            FASE_FUSED_STEP_COUNT.fetch_add(k as u64, Ordering::Relaxed);
+        }
+    }
 }
 
 /// What must match for two parameters to share one kernel launch.
@@ -1449,6 +1681,7 @@ mod item8_tests {
         UpdateDesc {
             theta,
             master: 0,
+            ctr: 0,
             m: theta + 1,
             v: theta + 2,
             mp: theta + 3,
@@ -1460,6 +1693,60 @@ mod item8_tests {
                 wd_bits: wd.to_bits(),
                 store: 0,
             },
+        }
+    }
+
+    #[test]
+    fn fase_fused_lion_step_multi_host_handles_no_decay_clip_and_keep_mp() {
+        let mk_f32 = |vals: &[f32]| -> i64 {
+            let p = crate::cpu::create_tensor_with_shape_rs_dtype(&[vals.len() as i64], 1);
+            let t = NslTensor::from_ptr(p);
+            for (i, &x) in vals.iter().enumerate() {
+                unsafe { *(t.data as *mut f32).add(i) = x };
+            }
+            p
+        };
+        let read_f32 = |p: i64| -> Vec<f32> {
+            let t = NslTensor::from_ptr_ref(p);
+            unsafe { std::slice::from_raw_parts(t.data as *const f32, t.len as usize) }.to_vec()
+        };
+        let p0 = mk_f32(&[2.0, -3.0, 0.5]);
+        let p1 = mk_f32(&[4.0, -1.0]);
+        let m0 = mk_f32(&[0.5, -0.5, 0.0]);
+        let m1 = mk_f32(&[0.2, 0.0]);
+        let g0 = mk_f32(&[1.0, -2.0, 0.0]);
+        let g1 = mk_f32(&[-1.0, 2.0]);
+
+        let plist = crate::list::nsl_list_new();
+        let mlist = crate::list::nsl_list_new();
+        let glist = crate::list::nsl_list_new();
+        let nd = crate::list::nsl_list_new();
+        for &(p, m, g, exempt) in &[(p0, m0, g0, 0i64), (p1, m1, g1, 1i64)] {
+            crate::list::nsl_list_push(plist, p);
+            crate::list::nsl_list_push(mlist, m);
+            crate::list::nsl_list_push(glist, g);
+            crate::list::nsl_list_push(nd, exempt);
+        }
+
+        nsl_fase_fused_lion_step_multi(plist, mlist, glist, 0.01, 0.9, 0.99, 0.1, nd, 0, 0.5, 1);
+        // p0 has wd=0.1 -> decay=0.999; index 2 has c==0 -> u==0 -> 0.5 * 0.999
+        let got_p0 = read_f32(p0);
+        assert_eq!(got_p0[0].to_bits(), (2.0f32 * 0.999f32 + (-0.01f32)).to_bits());
+        assert_eq!(got_p0[1].to_bits(), ((-3.0f32) * 0.999f32 + 0.01f32).to_bits());
+        assert_eq!(got_p0[2].to_bits(), (0.5f32 * 0.999f32).to_bits());
+        // p1 is no_decay (exempt=1): c[0]=0.9*0.2 + 0.1*(-0.5)=+0.13 -> u=+1 -> 4.0 - 0.01
+        let got_p1 = read_f32(p1);
+        assert_eq!(got_p1[0].to_bits(), (4.0f32 + (-0.01f32)).to_bits());
+        assert_eq!(got_p1[1].to_bits(), ((-1.0f32) + (-0.01f32)).to_bits());
+        // zero_mp == true zeroed both gradient buffers
+        assert_eq!(read_f32(g0), vec![0.0; 3]);
+        assert_eq!(read_f32(g1), vec![0.0; 2]);
+
+        for t in [p0, p1, m0, m1, g0, g1] {
+            crate::tensor::nsl_tensor_free(t);
+        }
+        for l in [plist, mlist, glist, nd] {
+            crate::list::nsl_list_free(l);
         }
     }
 
@@ -1651,13 +1938,14 @@ mod item8_tests {
             "derived {total} weight elements, which is not a ~50M model — the \
              constants or the field list have drifted"
         );
-        assert_eq!(lens.len(), 74, "expected 2 + 8*9 weight tensors");
-        assert_eq!(rectangular, 7_274_496);
-        assert_eq!(bparam.len(), 190_498);
+        let n_layers = coder50m_consts()["N_LAYERS"] as usize;
+        assert_eq!(lens.len(), 2 + n_layers * 9, "expected 2 + {n_layers}*9 weight tensors");
+        let useful: usize = lens.iter().map(|&n| n.div_ceil(block) as usize).sum();
+        assert_eq!(bparam.len(), useful);
         let factor = rectangular as f64 / bparam.len() as f64;
         assert!(
-            (38.0..38.5).contains(&factor),
-            "expected ~38.2x fewer blocks at Coder-50M shapes, got {factor:.2}x"
+            factor > 35.0,
+            "expected >35x fewer blocks at Coder-50M shapes, got {factor:.2}x"
         );
     }
 

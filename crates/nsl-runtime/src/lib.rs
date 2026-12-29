@@ -85,6 +85,7 @@ pub mod log;
 pub mod fatal;
 mod abi_check;
 pub mod tensor;
+mod conv;
 pub(crate) mod cpu;
 mod cpu_matmul;
 mod elementwise;

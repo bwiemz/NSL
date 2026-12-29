@@ -44,10 +44,21 @@ pub(crate) fn checkpoint_dtype_name(dtype: u16) -> String {
     name.to_string()
 }
 
+fn qtensor_checkpoint_dtype_name(dtype: i64) -> &'static str {
+    match dtype {
+        crate::quantize::DTYPE_INT8 => "qint8",
+        crate::quantize::DTYPE_INT4 => "qint4",
+        crate::quantize::DTYPE_FP8_E4M3 => "qfp8_e4m3",
+        crate::quantize::DTYPE_AWQ4 => "qawq4",
+        _ => "qtensor",
+    }
+}
+
 /// Save model parameters to .nslm binary format.
+/// Supports both `NslTensor` and packed `QuantizedTensor` fields.
 /// path_ptr/path_len: string pointer and length for file path
 /// param_names_ptr: NslList of string pointers
-/// param_tensors_ptr: NslList of tensor pointers
+/// param_tensors_ptr: NslList of tensor/qtensor pointers
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_model_save(
     path_ptr: i64,
@@ -82,6 +93,36 @@ pub extern "C" fn nsl_model_save(
     let mut data_offset: u64 = 0;
     for i in 0..tensors.len as usize {
         let tensor_ptr = tensors.share(i);
+        let name_ptr = names.peek(i);
+        let name = unsafe {
+            std::ffi::CStr::from_ptr(name_ptr as *const std::os::raw::c_char)
+        }.to_str().unwrap_or("?");
+
+        if crate::quantize::is_qtensor(tensor_ptr) {
+            let qt = crate::quantize::QuantizedTensor::from_ptr_ref(tensor_ptr);
+            let nbytes = qt.packed_memory_bytes() as u64;
+            let shape: Vec<i64> = (0..qt.ndim as usize)
+                .map(|d| unsafe { *qt.shape.add(d) })
+                .collect();
+            let dtype_str = qtensor_checkpoint_dtype_name(qt.dtype);
+            params_json.push(format!(
+                r#"{{"name":"{}","shape":{:?},"dtype":"{}","offset":{},"nbytes":{},"q_granularity":{},"q_axis":{},"q_group_size":{},"q_num_scales":{},"q_data_bytes":{},"q_channel_scales_len":{}}}"#,
+                name,
+                shape,
+                dtype_str,
+                data_offset,
+                nbytes,
+                qt.granularity,
+                qt.gran_axis,
+                qt.group_size,
+                qt.num_scales,
+                qt.data_bytes,
+                qt.channel_scales_len,
+            ));
+            data_offset += nbytes;
+            continue;
+        }
+
         let tensor = NslTensor::from_ptr(tensor_ptr);
         check_tensor_contiguous(tensor, i);
         let elem_size = tensor.element_size();
@@ -89,10 +130,6 @@ pub extern "C" fn nsl_model_save(
         let shape: Vec<i64> = (0..tensor.ndim as usize)
             .map(|d| unsafe { *tensor.shape.add(d) })
             .collect();
-        let name_ptr = names.peek(i);
-        let name = unsafe {
-            std::ffi::CStr::from_ptr(name_ptr as *const std::os::raw::c_char)
-        }.to_str().unwrap_or("?");
         let dtype_str = checkpoint_dtype_name(tensor.dtype);
         params_json.push(format!(
             r#"{{"name":"{}","shape":{:?},"dtype":"{}","offset":{},"nbytes":{}}}"#,
@@ -103,13 +140,6 @@ pub extern "C" fn nsl_model_save(
     let header = format!(r#"{{"params":[{}]}}"#, params_json.join(","));
     let header_bytes = header.as_bytes();
 
-    // Written to a temporary and committed by rename, so an interrupted save
-    // leaves the previous file intact: `File::create` on the final path used
-    // to truncate it before the first byte was written (external review
-    // 2026-10-06). The temporary is unique to this process and call: two
-    // processes saving the same path (a test running one fixture twice in
-    // parallel) would otherwise share it, and one's rename would take the
-    // other's file away mid-commit. A crash leaves the temporary behind.
     static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = format!("{path}.tmp.{}.{seq}", std::process::id());
@@ -135,19 +165,12 @@ pub extern "C" fn nsl_model_save(
     let pad_buf = [0u8; 64];
     write_or_abort(&mut file, &pad_buf[..padding], "write padding");
 
-    // Item 12: a mid-loop `model_save` under `--weight-stream` sees streamed
-    // params EVICTED — `t.data == null` while `t.device` stays set, so the
-    // GPU staging branch below would `nsl_tensor_to_device` a null source and
-    // crash loudly (#395's documented hazard). Materialize each
-    // evicted-but-registered param from its pinned host mirror for the
-    // duration of the serialization read, then restore the evicted state.
-    // This makes `model_save` safe wherever it is called — a callback, mid
-    // training loop, or teardown — without the caller forcing residency
-    // first. The header loop above only reads intact metadata (shape / len /
-    // dtype), so residency is needed for the DATA loop alone.
     let mut materialized: Vec<i64> = Vec::new();
     for i in 0..tensors.len as usize {
         let tensor_ptr = tensors.share(i);
+        if crate::quantize::is_qtensor(tensor_ptr) {
+            continue;
+        }
         let tensor = NslTensor::from_ptr(tensor_ptr);
         if tensor.data.is_null()
             && crate::weight_stream::nsl_weight_stream_is_registered(tensor_ptr) != 0
@@ -157,23 +180,48 @@ pub extern "C" fn nsl_model_save(
         }
     }
 
-    // Raw tensor data (little-endian, dtype-aware).
-    // GPU tensors are transferred to CPU before reading data.
+    // Raw tensor / quantized tensor data (little-endian, dtype-aware).
+    // GPU tensors and GPU quantized tensors are staged to host before writing.
     for i in 0..tensors.len as usize {
         let tensor_ptr = tensors.share(i);
+        if crate::quantize::is_qtensor(tensor_ptr) {
+            let qt_orig = crate::quantize::QuantizedTensor::from_ptr_ref(tensor_ptr);
+            let (host_qt, owned) = if qt_orig.device > 0 {
+                (crate::quantize::nsl_qtensor_to_device(tensor_ptr, 0), true)
+            } else {
+                (tensor_ptr, false)
+            };
+            let qt = crate::quantize::QuantizedTensor::from_ptr_ref(host_qt);
+            let data_slice = unsafe { std::slice::from_raw_parts(qt.data, qt.data_bytes) };
+            let scale_slice = unsafe {
+                std::slice::from_raw_parts(
+                    qt.scale as *const u8,
+                    qt.num_scales * std::mem::size_of::<f32>(),
+                )
+            };
+            let zp_slice = unsafe { std::slice::from_raw_parts(qt.zero_point, qt.num_scales) };
+            write_or_abort(&mut file, data_slice, "write qtensor packed data");
+            write_or_abort(&mut file, scale_slice, "write qtensor scales");
+            write_or_abort(&mut file, zp_slice, "write qtensor zero points");
+            if !qt.channel_scales.is_null() && qt.channel_scales_len > 0 {
+                let cs_slice = unsafe {
+                    std::slice::from_raw_parts(
+                        qt.channel_scales as *const u8,
+                        qt.channel_scales_len * std::mem::size_of::<f32>(),
+                    )
+                };
+                write_or_abort(&mut file, cs_slice, "write qtensor AWQ channel scales");
+            }
+            if owned {
+                crate::quantize::nsl_qtensor_release(host_qt);
+            }
+            continue;
+        }
+
         let tensor = NslTensor::from_ptr(tensor_ptr);
         let byte_count = (tensor.len as usize) * tensor.element_size();
 
         if tensor.device > 0 {
-            // GPU tensor: copy to CPU staging buffer before writing.
-            //
-            // The header above was built from the GPU tensor, so the staged
-            // bytes must carry the same tag. The download preserves it (C5
-            // step 2a). Before that it widened f32 to f64, and this loop had to
-            // narrow the staging buffer back: writing it raw once serialized
-            // interleaved f64 halves as "f32" data (the roadmap-4.3
-            // FASE-parity gate saw |max| ~ 3.7e19 in freshly-initialized
-            // weights). The mismatch arm stays as a guard, not a fallback.
             let cpu_ptr = crate::tensor::nsl_tensor_to_device(tensor_ptr, 0);
             let cpu_tensor = NslTensor::from_ptr(cpu_ptr);
             if cpu_tensor.dtype == tensor.dtype {
@@ -197,10 +245,6 @@ pub extern "C" fn nsl_model_save(
         }
     }
 
-    // Restore the streamed (evicted) state for every param materialized
-    // above — read-only, so no writeback (model_save never mutates θ). If we
-    // materialized nothing (no streaming, or all params already resident)
-    // this is an empty loop.
     for &ptr in &materialized {
         crate::weight_stream::nsl_weight_stream_evict(ptr, 0);
     }
@@ -282,6 +326,18 @@ struct NslmEntry {
     dtype: String,
     offset: u64,
     nbytes: u64,
+    #[serde(default)]
+    q_granularity: Option<i64>,
+    #[serde(default)]
+    q_axis: Option<i64>,
+    #[serde(default)]
+    q_group_size: Option<i64>,
+    #[serde(default)]
+    q_num_scales: Option<usize>,
+    #[serde(default)]
+    q_data_bytes: Option<usize>,
+    #[serde(default)]
+    q_channel_scales_len: Option<usize>,
 }
 
 #[derive(serde::Deserialize)]
@@ -391,82 +447,219 @@ fn live_shape(tensor: &NslTensor) -> Vec<i64> {
     (0..tensor.ndim as usize).map(|d| unsafe { *tensor.shape.add(d) }).collect()
 }
 
-/// Check every entry against the live parameter at its position — count,
-/// name (when the caller has names), dtype, shape and byte size — so a
-/// refused load leaves the model untouched. The copy is positional; this is
-/// what makes a reordered, resized or transposed parameter a refusal instead
-/// of bytes read from the wrong place.
-///
-/// `base_count` is how many of the live tensors are the model's own
-/// parameters; the rest, at the end of the list, are the tensors of its
-/// adapters. A file that holds exactly the base parameters (a checkpoint
-/// saved before the adapters were added) is accepted, and loads those; a
-/// file with every tensor loads them all. `None` means the model has no
-/// adapters and the counts must agree.
+/// Non-trainable config/buffer leaf names matching `nsl-codegen`'s
+/// `is_trainable_param_leaf_name` (`_`-prefixed fields and `inv_freq`).
+/// Training checkpoints (`checkpoint_save`) intentionally omit these derived
+/// buffers, so direct `model_load` of a checkpoint may leave them untouched
+/// while still requiring every trainable parameter to be present and matched.
+fn is_non_trainable_live_name(name: &str) -> bool {
+    let leaf = name.rsplit('.').next().unwrap_or(name);
+    leaf.starts_with('_') || leaf == "inv_freq"
+}
+
+fn validate_entry_against_handle(
+    file_idx: usize,
+    e: &NslmEntry,
+    handle_ptr: i64,
+) -> Result<(), String> {
+    if crate::quantize::is_qtensor(handle_ptr) {
+        let qt = crate::quantize::QuantizedTensor::from_ptr_ref(handle_ptr);
+        let live_dtype = qtensor_checkpoint_dtype_name(qt.dtype);
+        if e.dtype != live_dtype {
+            return Err(format!(
+                "dtype mismatch for quantized tensor #{file_idx}: file has {}, model expects {live_dtype} \
+                 (entry '{}')",
+                e.dtype, e.name
+            ));
+        }
+        let shape: Vec<i64> = (0..qt.ndim as usize)
+            .map(|d| unsafe { *qt.shape.add(d) })
+            .collect();
+        if e.shape != shape {
+            return Err(format!(
+                "quantized tensor #{file_idx} '{}' has shape {:?} in file but {shape:?} in model",
+                e.name, e.shape
+            ));
+        }
+        if e.q_granularity != Some(qt.granularity)
+            || e.q_axis != Some(qt.gran_axis)
+            || e.q_group_size != Some(qt.group_size)
+            || e.q_num_scales != Some(qt.num_scales)
+            || e.q_data_bytes != Some(qt.data_bytes)
+        {
+            return Err(format!(
+                "quantized metadata mismatch for tensor #{file_idx} '{}': file has \
+                 (gran={:?}, axis={:?}, gs={:?}, scales={:?}, data_bytes={:?}), model expects \
+                 (gran={}, axis={}, gs={}, scales={}, data_bytes={})",
+                e.name,
+                e.q_granularity,
+                e.q_axis,
+                e.q_group_size,
+                e.q_num_scales,
+                e.q_data_bytes,
+                qt.granularity,
+                qt.gran_axis,
+                qt.group_size,
+                qt.num_scales,
+                qt.data_bytes,
+            ));
+        }
+        let cs_len = e.q_channel_scales_len.unwrap_or(0);
+        let expected_bytes = (qt.data_bytes
+            + qt.num_scales * std::mem::size_of::<f32>()
+            + qt.num_scales
+            + cs_len * std::mem::size_of::<f32>()) as u64;
+        if e.nbytes != expected_bytes {
+            return Err(format!(
+                "quantized tensor #{file_idx} '{}' has {} bytes in file, expected {expected_bytes}",
+                e.name, e.nbytes
+            ));
+        }
+        return Ok(());
+    }
+
+    let tensor = NslTensor::from_ptr(handle_ptr);
+    let live_dtype = checkpoint_dtype_name(tensor.dtype);
+    if e.dtype != live_dtype {
+        return Err(format!(
+            "dtype mismatch for tensor #{file_idx}: file has {}, model expects {live_dtype} \
+             (entry '{}') -- a raw byte copy would corrupt it. Convert the model's \
+             parameters with `.to(dtype)` or re-save the checkpoint from a model with \
+             the same dtypes.",
+            e.dtype, e.name
+        ));
+    }
+    let shape = live_shape(tensor);
+    let bytes = (tensor.len as u64) * (tensor.element_size() as u64);
+    if e.shape != shape || e.nbytes != bytes {
+        return Err(format!(
+            "tensor #{file_idx} '{}' is {:?} ({} bytes) in the file but {shape:?} ({bytes} bytes) \
+             in the model",
+            e.name, e.shape, e.nbytes
+        ));
+    }
+    Ok(())
+}
+
+/// Check every entry against the live parameters — count, name (when the caller
+/// has names), dtype, shape and byte size — and return the destination live
+/// index for each file entry so a refused load leaves the model untouched.
 fn check_nslm_against_live(
     layout: &NslmLayout,
     tensors: &NslList,
     names: Option<&NslList>,
     base_count: Option<usize>,
-) -> Result<(), String> {
+) -> Result<Vec<usize>, String> {
     let live = tensors.len as usize;
-    let base_only = base_count.is_some_and(|b| b < live && layout.entries.len() == b);
-    if layout.entries.len() != live && !base_only {
-        return Err(match base_count {
-            Some(b) if b < live => format!(
-                "the file has {} tensors; the model has {b} parameters and {} adapter tensors, \
-                 so a file for it holds {b} (a checkpoint of the base model) or {live} (one \
-                 saved with its adapters)",
-                layout.entries.len(),
-                live - b
-            ),
-            _ => format!(
-                "the file has {} tensors and the model has {live}. A train-block checkpoint \
-                 holds only the trained parameters; tools/nslm_splice.py merges one into a \
-                 full model file by name. A file saved from a model with adapters also holds \
-                 the adapter tensors, and loads only into a model with the same adapters.",
-                layout.entries.len()
-            ),
-        });
-    }
     if let Some(n) = names
         && n.len as usize != live
     {
         return Err(format!("{} names for {live} tensors", n.len));
     }
-    for (i, e) in layout.entries.iter().enumerate() {
-        let tensor = NslTensor::from_ptr(tensors.peek(i));
-        if let Some(n) = names {
-            let live_name = live_param_name(n, i);
-            if !param_names_match(&e.name, &live_name) {
+    let base_only = base_count.is_some_and(|b| b < live && layout.entries.len() == b);
+    if layout.entries.len() == live || base_only {
+        for (i, e) in layout.entries.iter().enumerate() {
+            let handle_ptr = tensors.peek(i);
+            if let Some(n) = names {
+                let live_name = live_param_name(n, i);
+                if !param_names_match(&e.name, &live_name) {
+                    return Err(format!(
+                        "tensor #{i} is '{}' in the file but '{live_name}' in the model -- the \
+                         parameters were added, removed or reordered since the save",
+                        e.name
+                    ));
+                }
+            }
+            validate_entry_against_handle(i, e, handle_ptr)?;
+        }
+        return Ok((0..layout.entries.len()).collect());
+    }
+
+    // Named subset load: match each checkpoint entry to its live tensor by name
+    // and require every unmatched live tensor to be non-trainable or an adapter.
+    if let Some(n) = names
+        && layout.entries.len() < live
+    {
+        let live_names: Vec<String> = (0..live).map(|i| live_param_name(n, i)).collect();
+        let mut matched_live = vec![false; live];
+        let mut mapping = Vec::with_capacity(layout.entries.len());
+
+        for (i, e) in layout.entries.iter().enumerate() {
+            let mut hits = live_names
+                .iter()
+                .enumerate()
+                .filter(|(_, ln)| param_names_match(&e.name, ln))
+                .map(|(j, _)| j);
+            let Some(live_idx) = hits.next() else {
                 return Err(format!(
-                    "tensor #{i} is '{}' in the file but '{live_name}' in the model -- the \
-                     parameters were added, removed or reordered since the save",
+                    "the file has {} tensors and the model has {live}; checkpoint entry #{i} \
+                     '{}' matches no tensor in the model",
+                    layout.entries.len(),
+                    e.name
+                ));
+            };
+            if hits.next().is_some() {
+                return Err(format!(
+                    "checkpoint entry #{i} '{}' matches multiple live tensors ambiguously",
                     e.name
                 ));
             }
+            if matched_live[live_idx] {
+                return Err(format!(
+                    "duplicate checkpoint entry #{i} '{}' targeting live tensor '{}'",
+                    e.name, live_names[live_idx]
+                ));
+            }
+            let handle_ptr = tensors.peek(live_idx);
+            validate_entry_against_handle(i, e, handle_ptr)?;
+            matched_live[live_idx] = true;
+            mapping.push(live_idx);
         }
-        let live_dtype = checkpoint_dtype_name(tensor.dtype);
-        if e.dtype != live_dtype {
+
+        let missing_trainable: Vec<&str> = live_names
+            .iter()
+            .enumerate()
+            .filter(|&(j, ln)| {
+                !matched_live[j]
+                    && base_count.is_none_or(|b| j < b)
+                    && !is_non_trainable_live_name(ln)
+            })
+            .map(|(_, ln)| ln.as_str())
+            .collect();
+        if !missing_trainable.is_empty() {
+            let preview = missing_trainable
+                .iter()
+                .take(4)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ");
             return Err(format!(
-                "dtype mismatch for tensor #{i}: file has {}, model expects {live_dtype} \
-                 (entry '{}') -- a raw byte copy would corrupt it. Convert the model's \
-                 parameters with `.to(dtype)` or re-save the checkpoint from a model with \
-                 the same dtypes.",
-                e.dtype, e.name
+                "the file has {} tensors and the model has {live}, leaving {} trainable \
+                 parameter(s) unmatched ({preview}{})",
+                layout.entries.len(),
+                missing_trainable.len(),
+                if missing_trainable.len() > 4 { ", ..." } else { "" }
             ));
         }
-        let shape = live_shape(tensor);
-        let bytes = (tensor.len as u64) * (tensor.element_size() as u64);
-        if e.shape != shape || e.nbytes != bytes {
-            return Err(format!(
-                "tensor #{i} '{}' is {:?} ({} bytes) in the file but {shape:?} ({bytes} bytes) \
-                 in the model",
-                e.name, e.shape, e.nbytes
-            ));
-        }
+
+        return Ok(mapping);
     }
-    Ok(())
+
+    Err(match base_count {
+        Some(b) if b < live => format!(
+            "the file has {} tensors; the model has {b} parameters and {} adapter tensors, \
+             so a file for it holds {b} (a checkpoint of the base model), the trained base \
+             parameters by name, or {live} (one saved with its adapters)",
+            layout.entries.len(),
+            live - b
+        ),
+        _ => format!(
+            "the file has {} tensors and the model has {live}. A file saved from a model with \
+             adapters holds the adapter tensors too, and loads only into a model with the same \
+             adapters.",
+            layout.entries.len()
+        ),
+    })
 }
 
 /// Read and fully validate `path` for loading into `tensors`. Nothing is
@@ -476,21 +669,104 @@ fn read_validated_nslm(
     tensors: &NslList,
     names: Option<&NslList>,
     base_count: Option<usize>,
-) -> Result<(Vec<u8>, NslmLayout), String> {
+) -> Result<(Vec<u8>, NslmLayout, Vec<usize>), String> {
     let data = std::fs::read(path).map_err(|e| format!("cannot read file '{path}': {e}"))?;
     let layout = parse_nslm(&data).map_err(|e| format!("'{path}': {e}"))?;
-    check_nslm_against_live(&layout, tensors, names, base_count)
+    let mapping = check_nslm_against_live(&layout, tensors, names, base_count)
         .map_err(|e| format!("'{path}': {e}"))?;
-    Ok((data, layout))
+    Ok((data, layout, mapping))
 }
 
-/// Copy a validated file's tensors into the model. Every check has run
-/// already ([`read_validated_nslm`]).
-fn copy_nslm_into(data: &[u8], layout: &NslmLayout, tensors: &NslList) {
+/// Copy a validated file's tensors (and packed `QuantizedTensor`s) into the model.
+/// Every check has run already ([`read_validated_nslm`]).
+fn copy_nslm_into(data: &[u8], layout: &NslmLayout, tensors: &NslList, mapping: &[usize]) {
     for (i, e) in layout.entries.iter().enumerate() {
-        let tensor = NslTensor::from_ptr(tensors.peek(i));
+        let live_idx = mapping[i];
+        let handle_ptr = tensors.peek(live_idx);
         let start = layout.data_start + e.offset as usize;
         let src = &data[start..start + e.nbytes as usize];
+
+        if crate::quantize::is_qtensor(handle_ptr) {
+            let qt = crate::quantize::QuantizedTensor::from_ptr(handle_ptr);
+            let data_end = qt.data_bytes;
+            let scale_bytes = qt.num_scales * std::mem::size_of::<f32>();
+            let scale_end = data_end + scale_bytes;
+            let zp_end = scale_end + qt.num_scales;
+            let cs_len = e.q_channel_scales_len.unwrap_or(0);
+            let cs_bytes = cs_len * std::mem::size_of::<f32>();
+
+            let q_data = &src[..data_end];
+            let q_scales = &src[data_end..scale_end];
+            let q_zp = &src[scale_end..zp_end];
+            let q_cs = &src[zp_end..zp_end + cs_bytes];
+
+            if qt.device > 0 {
+                #[cfg(feature = "cuda")]
+                {
+                    crate::cuda::inner::memcpy_htod(
+                        qt.data as *mut std::ffi::c_void,
+                        q_data.as_ptr() as *const std::ffi::c_void,
+                        q_data.len(),
+                    );
+                    crate::cuda::inner::memcpy_htod(
+                        qt.scale as *mut std::ffi::c_void,
+                        q_scales.as_ptr() as *const std::ffi::c_void,
+                        q_scales.len(),
+                    );
+                    crate::cuda::inner::memcpy_htod(
+                        qt.zero_point as *mut std::ffi::c_void,
+                        q_zp.as_ptr() as *const std::ffi::c_void,
+                        q_zp.len(),
+                    );
+                    if !qt.channel_scales.is_null() && qt.channel_scales_len > 0 {
+                        crate::cuda::inner::free_managed(qt.channel_scales as *mut std::ffi::c_void);
+                        qt.channel_scales = std::ptr::null_mut();
+                        qt.channel_scales_len = 0;
+                    }
+                    if cs_len > 0 {
+                        let d_cs = crate::cuda::inner::alloc_managed(cs_bytes) as *mut f32;
+                        crate::cuda::inner::memcpy_htod(
+                            d_cs as *mut std::ffi::c_void,
+                            q_cs.as_ptr() as *const std::ffi::c_void,
+                            cs_bytes,
+                        );
+                        qt.channel_scales = d_cs;
+                        qt.channel_scales_len = cs_len;
+                    }
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    crate::nsl_log!(ERROR, "nsl", "nsl: checkpoint load: qtensor {live_idx} is on GPU but CUDA not compiled");
+                    std::process::abort();
+                }
+            } else {
+                unsafe {
+                    if !q_data.is_empty() {
+                        std::ptr::copy_nonoverlapping(q_data.as_ptr(), qt.data, q_data.len());
+                    }
+                    if !q_scales.is_empty() {
+                        std::ptr::copy_nonoverlapping(
+                            q_scales.as_ptr(),
+                            qt.scale as *mut u8,
+                            q_scales.len(),
+                        );
+                    }
+                    if !q_zp.is_empty() {
+                        std::ptr::copy_nonoverlapping(q_zp.as_ptr(), qt.zero_point, q_zp.len());
+                    }
+                }
+                let cs_f32: Vec<f32> = q_cs
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect();
+                crate::quantize::set_channel_scales(qt, &cs_f32);
+            }
+            continue;
+        }
+
+        let tensor = NslTensor::from_ptr(handle_ptr);
         if tensor.device > 0 {
             #[cfg(feature = "cuda")]
             {
@@ -502,12 +778,10 @@ fn copy_nslm_into(data: &[u8], layout: &NslmLayout, tensors: &NslList) {
             }
             #[cfg(not(feature = "cuda"))]
             {
-                crate::nsl_log!(ERROR, "nsl", "nsl: checkpoint load: tensor {i} is on GPU but CUDA not compiled");
+                crate::nsl_log!(ERROR, "nsl", "nsl: checkpoint load: tensor {live_idx} is on GPU but CUDA not compiled");
                 std::process::abort();
             }
         } else {
-            // `model_save` writes the tensors' bytes as they are in memory,
-            // so the copy back is byte for byte.
             unsafe {
                 std::ptr::copy_nonoverlapping(src.as_ptr(), tensor.data as *mut u8, src.len());
             }
@@ -522,17 +796,27 @@ fn model_load_impl(
     base_count: Option<usize>,
 ) {
     match read_validated_nslm(path, tensors, names, base_count) {
-        Ok((data, layout)) => {
+        Ok((data, layout, mapping)) => {
             if layout.entries.len() < tensors.len as usize {
-                crate::nsl_log!(
-                    INFO,
-                    "nsl",
-                    "nsl: model_load: '{path}' holds the base model only; the {} adapter \
-                     tensors keep their initial values",
-                    tensors.len as usize - layout.entries.len()
-                );
+                let untouched = tensors.len as usize - layout.entries.len();
+                if base_count.is_some_and(|b| b < tensors.len as usize && layout.entries.len() == b) {
+                    crate::nsl_log!(
+                        INFO,
+                        "nsl",
+                        "nsl: model_load: '{path}' holds the base model only; the {untouched} adapter \
+                         tensors keep their initial values"
+                    );
+                } else {
+                    crate::nsl_log!(
+                        INFO,
+                        "nsl",
+                        "nsl: model_load: '{path}' loaded {} parameters by name; {untouched} \
+                         non-trainable/adapter tensors keep their initial values",
+                        layout.entries.len()
+                    );
+                }
             }
-            copy_nslm_into(&data, &layout, tensors)
+            copy_nslm_into(&data, &layout, tensors, &mapping)
         }
         Err(e) => {
             crate::nsl_log!(ERROR, "nsl", "nsl: model_load: {e}");
@@ -1176,8 +1460,8 @@ pub extern "C" fn nsl_train_checkpoint_load(
     recover_interrupted_commit(path, &optim_path);
     let param_tensors = NslList::from_ptr(param_tensors_ptr);
     let param_names = NslList::from_ptr(param_names_ptr);
-    let (model_data, model_layout) = read_validated_nslm(path, param_tensors, Some(param_names), None)
-        .unwrap_or_else(|e| {
+    let (model_data, model_layout, model_mapping) =
+        read_validated_nslm(path, param_tensors, Some(param_names), None).unwrap_or_else(|e| {
             crate::nsl_log!(ERROR, "nsl", "nsl: train_checkpoint_load: {e}");
             std::process::abort();
         });
@@ -1636,7 +1920,7 @@ pub extern "C" fn nsl_train_checkpoint_load(
     }
 
     // All checks passed — NOW mutate: θ first, then moments.
-    copy_nslm_into(&model_data, &model_layout, param_tensors);
+    copy_nslm_into(&model_data, &model_layout, param_tensors, &model_mapping);
     for (k, e) in saved.iter().enumerate() {
         let (list, i) = if k < m_list.len as usize {
             (&m_list, k)
@@ -1921,5 +2205,275 @@ mod layout_tests {
         let e = sidecar_param_entries(h.as_bytes()).unwrap();
         assert_eq!(e.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["m:w", "v:w"]);
         assert!(sidecar_param_entries(br#"{"step_count":3}"#).is_err());
+    }
+
+    #[test]
+    fn named_subset_load_accepts_trainable_checkpoint_and_skips_derived_buffers_and_adapters() {
+        use std::ffi::CString;
+        use crate::list::{nsl_list_free, nsl_list_new, nsl_list_push};
+        use crate::tensor::creation::nsl_tensor_full;
+        use crate::tensor::nsl_tensor_free;
+
+        fn mk_tensor_1d(len: i64, val: f64) -> i64 {
+            let s = nsl_list_new();
+            nsl_list_push(s, len);
+            let t = nsl_tensor_full(s, val);
+            nsl_list_free(s);
+            t
+        }
+
+        fn mk_names(items: &[&str]) -> (Vec<CString>, i64) {
+            let cstrs: Vec<CString> = items.iter().map(|s| CString::new(*s).unwrap()).collect();
+            let list = nsl_list_new();
+            for c in &cstrs {
+                nsl_list_push(list, c.as_ptr() as i64);
+            }
+            (cstrs, list)
+        }
+
+        fn read_f32_or_f64_first(ptr: i64) -> f64 {
+            let t = NslTensor::from_ptr(ptr);
+            unsafe {
+                if t.dtype == crate::tensor::DTYPE_F32 {
+                    *(t.data as *const f32) as f64
+                } else {
+                    *(t.data as *const f64)
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "nsl_ckpt_subset_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ckpt_path = dir.join("train_ckpt.nslm");
+        let ckpt_str = ckpt_path.to_str().unwrap();
+
+        // Save a train-block checkpoint containing ONLY the two trainable params,
+        // using the `m.blocks.0.w` dotted naming scheme `checkpoint_save` writes.
+        let ckpt_embed = mk_tensor_1d(4, 3.5);
+        let ckpt_w = mk_tensor_1d(4, -2.25);
+        let (_ckpt_cstrs, ckpt_names) = mk_names(&["m.embed", "m.blocks.0.attn.wq"]);
+        let ckpt_tensors = nsl_list_new();
+        nsl_list_push(ckpt_tensors, ckpt_embed);
+        nsl_list_push(ckpt_tensors, ckpt_w);
+        nsl_model_save(
+            ckpt_str.as_ptr() as i64,
+            ckpt_str.len() as i64,
+            ckpt_names,
+            ckpt_tensors,
+        );
+
+        // Build a live model carrying trainable params + derived non-trainable
+        // buffers (`_cos_table`, `inv_freq`) + trailing adapter tensor (`lora_A`).
+        let live_embed = mk_tensor_1d(4, 0.0);
+        let live_cos = mk_tensor_1d(4, 99.0);
+        let live_inv = mk_tensor_1d(4, 77.0);
+        let live_wq = mk_tensor_1d(4, 0.0);
+        let live_lora = mk_tensor_1d(4, 55.0);
+        let (_live_cstrs, live_names) = mk_names(&[
+            "embed",
+            "rope._cos_table",
+            "rope.inv_freq",
+            "blocks[0].attn.wq",
+            "lora_A_wq",
+        ]);
+        let live_tensors = nsl_list_new();
+        for t in [live_embed, live_cos, live_inv, live_wq, live_lora] {
+            nsl_list_push(live_tensors, t);
+        }
+
+        // 1. Without `base_count`, `lora_A_wq` looks like a missing trainable param -> REFUSED.
+        let err = read_validated_nslm(
+            ckpt_str,
+            NslList::from_ptr(live_tensors),
+            Some(NslList::from_ptr(live_names)),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("trainable parameter(s) unmatched") && err.contains("lora_A_wq"),
+            "expected missing trainable refusal, got: {err}"
+        );
+
+        // 2. With `base_count = Some(4)`, the 4th index is an adapter and the two
+        //    other unmatched tensors are `_cos_table` and `inv_freq` -> ACCEPTED!
+        let (data, layout, mapping) = read_validated_nslm(
+            ckpt_str,
+            NslList::from_ptr(live_tensors),
+            Some(NslList::from_ptr(live_names)),
+            Some(4),
+        )
+        .expect("named subset load of checkpoint into adapted model must succeed");
+        assert_eq!(mapping, vec![0, 3]);
+        copy_nslm_into(&data, &layout, NslList::from_ptr(live_tensors), &mapping);
+        assert_eq!(read_f32_or_f64_first(live_embed), 3.5);
+        assert_eq!(read_f32_or_f64_first(live_wq), -2.25);
+        // Derived buffers & adapters untouched:
+        assert_eq!(read_f32_or_f64_first(live_cos), 99.0);
+        assert_eq!(read_f32_or_f64_first(live_inv), 77.0);
+        assert_eq!(read_f32_or_f64_first(live_lora), 55.0);
+
+        // 3. Model without adapters (`base_count = None`) whose only unmatched
+        //    tensors are `_cos_table` and `inv_freq` -> ACCEPTED!
+        let (_base_cstrs, base_names) = mk_names(&[
+            "embed",
+            "rope._cos_table",
+            "rope.inv_freq",
+            "blocks[0].attn.wq",
+        ]);
+        let base_tensors = nsl_list_new();
+        for t in [live_embed, live_cos, live_inv, live_wq] {
+            nsl_list_push(base_tensors, t);
+        }
+        let (_, _, base_map) = read_validated_nslm(
+            ckpt_str,
+            NslList::from_ptr(base_tensors),
+            Some(NslList::from_ptr(base_names)),
+            None,
+        )
+        .expect("named subset load skipping only _-prefixed and inv_freq must succeed");
+        assert_eq!(base_map, vec![0, 3]);
+
+        // Cleanup
+        for t in [ckpt_embed, ckpt_w, live_embed, live_cos, live_inv, live_wq, live_lora] {
+            nsl_tensor_free(t);
+        }
+        for l in [ckpt_names, ckpt_tensors, live_names, live_tensors, base_names, base_tensors] {
+            nsl_list_free(l);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn quantized_model_save_load_roundtrip_and_refusals() {
+        use crate::list::{nsl_list_free, nsl_list_new, nsl_list_push};
+        use crate::quantize::{
+            DTYPE_AWQ4, DTYPE_FP8_E4M3, DTYPE_INT4, DTYPE_INT8, GRAN_PER_CHANNEL, GRAN_PER_GROUP,
+            GRAN_PER_TENSOR, logical_values_f64, nsl_qtensor_calibrate_awq, nsl_qtensor_dequantize,
+            nsl_qtensor_quantize, nsl_qtensor_release,
+        };
+        use crate::tensor::nsl_tensor_free;
+        use std::ffi::CString;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nsl_ckpt_qtensor_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let ckpt = dir.join("quant_model.nslm");
+        let ckpt_str = ckpt.to_str().unwrap();
+
+        let make_f32_vals = |shape: &[i64], vals: &[f32]| -> i64 {
+            let p = crate::cpu::create_tensor_with_shape_rs_dtype(shape, DTYPE_F32);
+            let t = NslTensor::from_ptr(p);
+            for (i, &v) in vals.iter().enumerate() {
+                unsafe { *t.data_f32().add(i) = v };
+            }
+            p
+        };
+
+        let mk_names = |labels: &[&str]| -> (Vec<CString>, i64) {
+            let cstrs: Vec<CString> = labels.iter().map(|s| CString::new(*s).unwrap()).collect();
+            let list = nsl_list_new();
+            for c in &cstrs {
+                nsl_list_push(list, c.as_ptr() as i64);
+            }
+            (cstrs, list)
+        };
+
+        let w_vals: Vec<f32> = (0..32).map(|i| (i as f32 - 16.0) * 0.12).collect();
+        let x_vals: Vec<f32> = (0..32)
+            .map(|i| if i % 4 == 0 { 30.0 } else { 0.4 } * ((i as f32) * 0.25).sin())
+            .collect();
+        let src_w = make_f32_vals(&[4, 8], &w_vals);
+        let src_x = make_f32_vals(&[8, 4], &x_vals);
+        let zeros_w = make_f32_vals(&[4, 8], &[0.0; 32]);
+
+        let save_norm = make_f32_vals(&[4], &[1.25, -0.5, 2.0, 0.75]);
+        let save_q8 = nsl_qtensor_quantize(src_w, DTYPE_INT8, GRAN_PER_CHANNEL, 0, 0);
+        let save_q4 = nsl_qtensor_quantize(src_w, DTYPE_INT4, GRAN_PER_GROUP, 0, 2);
+        let save_fp8 = nsl_qtensor_quantize(src_w, DTYPE_FP8_E4M3, GRAN_PER_TENSOR, 0, 0);
+        let save_awq = nsl_qtensor_calibrate_awq(src_w, src_x, DTYPE_AWQ4, GRAN_PER_TENSOR, 0, 0, 8);
+
+        let (_save_c, save_names) = mk_names(&["norm", "w_i8", "w_i4", "w_fp8", "w_awq"]);
+        let save_list = nsl_list_new();
+        for h in [save_norm, save_q8, save_q4, save_fp8, save_awq] {
+            nsl_list_push(save_list, h);
+        }
+        nsl_model_save(
+            ckpt_str.as_ptr() as i64,
+            ckpt_str.len() as i64,
+            save_names,
+            save_list,
+        );
+
+        // Fresh destination model with zeroed quantized weights of matching geometry
+        let live_norm = make_f32_vals(&[4], &[0.0; 4]);
+        let live_q8 = nsl_qtensor_quantize(zeros_w, DTYPE_INT8, GRAN_PER_CHANNEL, 0, 0);
+        let live_q4 = nsl_qtensor_quantize(zeros_w, DTYPE_INT4, GRAN_PER_GROUP, 0, 2);
+        let live_fp8 = nsl_qtensor_quantize(zeros_w, DTYPE_FP8_E4M3, GRAN_PER_TENSOR, 0, 0);
+        let live_awq = nsl_qtensor_quantize(zeros_w, DTYPE_AWQ4, GRAN_PER_TENSOR, 0, 0);
+
+        let (_live_c, live_names) = mk_names(&["norm", "w_i8", "w_i4", "w_fp8", "w_awq"]);
+        let live_list = nsl_list_new();
+        for h in [live_norm, live_q8, live_q4, live_fp8, live_awq] {
+            nsl_list_push(live_list, h);
+        }
+
+        let (data, layout, mapping) = read_validated_nslm(
+            ckpt_str,
+            NslList::from_ptr(live_list),
+            Some(NslList::from_ptr(live_names)),
+            None,
+        )
+        .expect("quantized checkpoint load must validate cleanly");
+        copy_nslm_into(&data, &layout, NslList::from_ptr(live_list), &mapping);
+
+        assert_eq!(logical_values_f64(live_norm), vec![1.25, -0.5, 2.0, 0.75]);
+        for (saved, loaded, label) in [
+            (save_q8, live_q8, "qint8"),
+            (save_q4, live_q4, "qint4"),
+            (save_fp8, live_fp8, "qfp8_e4m3"),
+            (save_awq, live_awq, "qawq4"),
+        ] {
+            let ds = nsl_qtensor_dequantize(saved);
+            let dl = nsl_qtensor_dequantize(loaded);
+            assert_eq!(
+                logical_values_f64(ds),
+                logical_values_f64(dl),
+                "{label}: dequantized values must match bit-exact after checkpoint save/load"
+            );
+            nsl_tensor_free(ds);
+            nsl_tensor_free(dl);
+        }
+
+        // Refusal: mismatched quant dtype (file has qint4, live expects qint8)
+        let wrong_q8 = nsl_qtensor_quantize(zeros_w, DTYPE_INT8, GRAN_PER_GROUP, 0, 2);
+        let wrong_list = nsl_list_new();
+        for h in [live_norm, live_q8, wrong_q8, live_fp8, live_awq] {
+            nsl_list_push(wrong_list, h);
+        }
+        let err = read_validated_nslm(
+            ckpt_str,
+            NslList::from_ptr(wrong_list),
+            Some(NslList::from_ptr(live_names)),
+            None,
+        )
+        .expect_err("qint4 file must refuse loading into qint8 handle");
+        assert!(err.contains("dtype mismatch"), "{err}");
+
+        for h in [save_q8, save_q4, save_fp8, save_awq, live_q8, live_q4, live_fp8, live_awq, wrong_q8] {
+            nsl_qtensor_release(h);
+        }
+        for t in [src_w, src_x, zeros_w, save_norm, live_norm] {
+            nsl_tensor_free(t);
+        }
+        for l in [save_names, save_list, live_names, live_list, wrong_list] {
+            nsl_list_free(l);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

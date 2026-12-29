@@ -2,6 +2,11 @@ use crate::memory::{checked_alloc, checked_realloc};
 
 const INITIAL_CAP: i64 = 8;
 
+/// What a list starts with, so that indexing anything else stops with a
+/// message. No str begins with it (`0xFF` is in no UTF-8 text), and its low
+/// half is not a tensor's magic number.
+pub(crate) const LIST_MAGIC: u64 = u64::from_le_bytes(*b"\xffNSLIST\xff");
+
 /// A list, or a tuple. A tuple is shared by reference count: compiled code
 /// takes a reference for each holder and releases it (`nsl_tuple_retain`,
 /// `nsl_tuple_release`), and the tuple holds its own reference to the tensors
@@ -12,6 +17,7 @@ const INITIAL_CAP: i64 = 8;
 /// forfeits that reference, so the tensor leaks and is never freed under it.
 #[repr(C)]
 pub struct NslList {
+    magic: u64,
     data: *mut i64,
     pub(crate) len: i64,
     cap: i64,
@@ -59,6 +65,15 @@ impl Owned {
 impl NslList {
     pub(crate) fn from_ptr(ptr: i64) -> &'static mut NslList {
         unsafe { &mut *(ptr as *mut NslList) }
+    }
+
+    /// `ptr` as a list, for what compiled code calls on a value it may not
+    /// have known the type of: anything else stops with a message.
+    pub(crate) fn checked(ptr: i64) -> &'static mut NslList {
+        if crate::value::magic_of(ptr) != Some(LIST_MAGIC) {
+            not_a_list(ptr);
+        }
+        NslList::from_ptr(ptr)
     }
 
     // The slots are read through `peek` or `share` and written through
@@ -177,9 +192,28 @@ fn out_of_bounds(what: &str, index: i64, len: i64) -> ! {
     std::process::abort();
 }
 
+#[cold]
+fn not_a_list(ptr: i64) -> ! {
+    let what = match crate::value::magic_of(ptr) {
+        Some(magic) if magic == crate::dict::DICT_MAGIC => {
+            "a dict, which has no positions; read its entries by key, as in `d[\"name\"]`"
+        }
+        Some(magic) if magic as u32 == crate::tensor::TENSOR_MAGIC => "a tensor, not a list",
+        _ => "not a list",
+    };
+    crate::fatal::die(
+        crate::fatal::Fatal::Unsupported,
+        &format!(
+            "nsl: cannot index, unpack or take the length of this value: it is {what}. The \
+             compiler did not know its type; annotate the parameter it comes from"
+        ),
+    );
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_list_new() -> i64 {
     let list = Box::new(NslList {
+        magic: LIST_MAGIC,
         data: checked_alloc((INITIAL_CAP as usize) * std::mem::size_of::<i64>()) as *mut i64,
         len: 0,
         cap: INITIAL_CAP,
@@ -193,7 +227,7 @@ pub extern "C" fn nsl_list_new() -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_list_push(list_ptr: i64, value: i64) {
-    let list = NslList::from_ptr(list_ptr);
+    let list = NslList::checked(list_ptr);
     if list.len >= list.cap {
         let old_size = (list.cap as usize) * std::mem::size_of::<i64>();
         list.cap *= 2;
@@ -217,7 +251,7 @@ pub extern "C" fn nsl_list_push_owned(list_ptr: i64, value: i64) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_list_get(list_ptr: i64, index: i64) -> i64 {
-    let list = NslList::from_ptr(list_ptr);
+    let list = NslList::checked(list_ptr);
     // Support negative indices: -1 is last element, -2 is second to last, etc.
     let actual = list.slot(index, "");
     list.share(actual)
@@ -227,7 +261,7 @@ pub extern "C" fn nsl_list_get(list_ptr: i64, index: i64) -> i64 {
 /// it is done. The list keeps its own, so it can still give that one up.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_list_get_tensor(list_ptr: i64, index: i64) -> i64 {
-    let list = NslList::from_ptr(list_ptr);
+    let list = NslList::checked(list_ptr);
     let value = list.peek(list.slot(index, ""));
     crate::tensor::nsl_tensor_retain(value);
     value
@@ -235,13 +269,13 @@ pub extern "C" fn nsl_list_get_tensor(list_ptr: i64, index: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_list_len(list_ptr: i64) -> i64 {
-    let list = NslList::from_ptr(list_ptr);
+    let list = NslList::checked(list_ptr);
     list.len
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_list_set(list_ptr: i64, index: i64, value: i64) {
-    let list = NslList::from_ptr(list_ptr);
+    let list = NslList::checked(list_ptr);
     let actual = list.slot(index, " in assignment");
     // A reference the list had to what was there is left: the new value is not
     // one it may release, and nothing says the old one is done with.
@@ -252,7 +286,7 @@ pub extern "C" fn nsl_list_set(list_ptr: i64, index: i64, value: i64) {
 /// to the tensor `value`. The list gives up the one it had to what was there.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_list_set_owned(list_ptr: i64, index: i64, value: i64) {
-    let list = NslList::from_ptr(list_ptr);
+    let list = NslList::checked(list_ptr);
     let actual = list.slot(index, " in assignment");
     let old = list.store(actual, value);
     list.mark(actual);
@@ -264,7 +298,7 @@ pub extern "C" fn nsl_list_set_owned(list_ptr: i64, index: i64, value: i64) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_list_slice(list_ptr: i64, lo: i64, hi: i64, step_val: i64) -> i64 {
-    let list = NslList::from_ptr(list_ptr);
+    let list = NslList::checked(list_ptr);
     let len = list.len;
     let step = if step_val == i64::MIN { 1 } else { step_val };
 

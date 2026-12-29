@@ -9,6 +9,7 @@ use nsl_ast::stmt::StmtKind;
 use nsl_ast::expr::{Expr, ExprKind};
 use nsl_semantic::types::Type;
 
+use super::array_ops::is_none_literal;
 use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::error::CodegenError;
@@ -456,7 +457,7 @@ impl Compiler<'_> {
         }
         // Higher-order functions: map(fn, list), filter(fn, list)
         if matches!(func_name.as_str(), "map" | "filter") {
-            return self.compile_higher_order_call(builder, state, &func_name, args);
+            return self.compile_higher_order_call(builder, state, callee.id, &func_name, args);
         }
         // Paged KV cache builtins (M25) -- dispatch nsl_kv_cache_* and nsl_profiler_*
         if matches!(
@@ -491,16 +492,15 @@ impl Compiler<'_> {
             func_name.as_str(),
             "enumerate" | "zip" | "sorted" | "reversed"
         ) {
+            for arg in args {
+                self.refuse_loader_value(state, &arg.value, &format!("given to `{func_name}`"))?;
+            }
+            if func_name == "sorted" {
+                return self.compile_sorted(builder, state, args);
+            }
             let mut arg_vals = Vec::new();
             for arg in args {
                 arg_vals.push(self.compile_expr(builder, state, &arg.value)?);
-            }
-            if func_name == "sorted" {
-                let elem = match args.first().map(|a| self.node_type(a.value.id)) {
-                    Some(Type::List(elem)) => elem.as_ref().clone(),
-                    _ => Type::Unknown,
-                };
-                arg_vals.push(self.compile_type_descriptor(builder, &elem)?);
             }
             let rt_name = format!("nsl_{func_name}");
             return self.compile_call_by_name(builder, &rt_name, &arg_vals);
@@ -854,8 +854,30 @@ impl Compiler<'_> {
                 ));
             }
             let t = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let listed = self.listed_dims(state, Some(&args[1].value));
             let dim = self.compile_nested_expr(builder, state, &args[1].value)?;
             let keepdim = self.compile_nested_expr(builder, state, &args[2].value)?;
+            if let Some(written) = listed {
+                return self.compile_reduction_over(
+                    builder,
+                    &func_name,
+                    t,
+                    (written, dim),
+                    Some(keepdim),
+                );
+            }
+            // `dim=none` is no dim at all, not dim 0.
+            if is_none_literal(&args[1].value) {
+                return self.compile_reduction(
+                    builder,
+                    &func_name,
+                    false,
+                    t,
+                    None,
+                    None,
+                    Some(keepdim),
+                );
+            }
             return self.compile_call_by_name(builder, "nsl_tensor_reduce_max", &[t, dim, keepdim]);
         }
         if func_name == "gather" {
@@ -1492,8 +1514,29 @@ impl Compiler<'_> {
                 return self.compile_traced_call(builder, &rt_name, &[val]);
             } else if args.len() == 3 {
                 let t = self.compile_nested_expr(builder, state, &args[0].value)?;
+                let listed = self.listed_dims(state, Some(&args[1].value));
                 let dim = self.compile_nested_expr(builder, state, &args[1].value)?;
                 let keepdim = self.compile_nested_expr(builder, state, &args[2].value)?;
+                if let Some(written) = listed {
+                    return self.compile_reduction_over(
+                        builder,
+                        &func_name,
+                        t,
+                        (written, dim),
+                        Some(keepdim),
+                    );
+                }
+                if is_none_literal(&args[1].value) {
+                    return self.compile_reduction(
+                        builder,
+                        &func_name,
+                        false,
+                        t,
+                        None,
+                        None,
+                        Some(keepdim),
+                    );
+                }
                 // To the user `-1` is the LAST dim, as for reduce_max and
                 // softmax (and source AD's lowering); to nsl_tensor_sum_dim
                 // and mean_dim it is the GLOBAL-reduction sentinel, so
@@ -3531,7 +3574,15 @@ impl Compiler<'_> {
         arg: &Expr,
         val: Value,
     ) -> Result<(), CodegenError> {
-        if self.stored_refs.keeps(callee, index) {
+        // A function declared inside another calls itself by name, with no
+        // entry of its own for `keeps` to read.
+        let nested = self
+            .registry
+            .functions
+            .get(callee)
+            .and_then(|(code, _)| self.registry.nested_masks.get(code))
+            .is_some_and(|mask| mask & crate::stored_refs::mask_bit(index) != 0);
+        if nested || self.stored_refs.keeps(callee, index) {
             let outlives = self.stored_refs.outlives(arg.id);
             self.store_in_new_container(builder, state, arg, val, outlives);
         } else if self.escape.param_reaches_value(callee, index) {
@@ -3914,14 +3965,8 @@ impl Compiler<'_> {
     ) -> Result<Value, CodegenError> {
         let function = self.compile_callee(builder, state, callee)?;
         let mut values = Vec::with_capacity(args.len());
-        // A function whose result is claimed keeps nothing it is given, so a
-        // cast's result needs no reference for it to keep.
-        let claimed = self.releasing.calls.contains_key(&callee.id);
         for arg in args {
             let value = self.compile_expr(builder, state, &arg.value)?;
-            if !claimed {
-                self.hold_cast_for_function_value(builder, &arg.value, value)?;
-            }
             values.push((&arg.value, value));
         }
         self.finish_indirect_call(builder, state, callee, &function, &values)
@@ -3946,17 +3991,52 @@ impl Compiler<'_> {
         let values: Vec<Value> = args.iter().map(|&(_, value)| value).collect();
         let result = self.call_callee(builder, function, &values);
         self.registry.indirect_callees.insert(callee.id);
+        // A closure made to be called once, as in `make(k)(x)`.
+        let once = self.expr_is_new_closure(state, callee);
         // Before any closure or temporary is released.
         if self.releasing.calls.contains_key(&callee.id) {
+            // A function whose result is claimed keeps nothing it is given.
             self.claim_result(builder, state, callee.id, args, result)?;
         } else {
+            self.hold_kept_arguments(builder, function.value, args)?;
+            // A closure that dies with this call, or one whose result
+            // outlasts the statement, stays for what it captured.
+            if once || self.stored_refs.escaping_call(callee.id) {
+                self.keep_if_captures_held(builder, function.value)?;
+            }
             self.hold_lent_argument(builder, state, callee, args, result)?;
         }
-        // A closure made to be called once, as in `make(k)(x)`.
-        if self.expr_is_new_closure(state, callee) {
+        if once {
             self.release_closure(builder, function.value)?;
         }
         Ok(result)
+    }
+
+    /// After a call through a function value, for the arguments its result
+    /// keeps: one to a temporary, which the statement is about to release,
+    /// and to a value somebody holds where the result may outlast that. What
+    /// a direct call does with `hold_if_kept`.
+    fn hold_kept_arguments(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        function: Value,
+        args: &[(&Expr, Value)],
+    ) -> Result<(), CodegenError> {
+        for (i, &(arg, value)) in args.iter().enumerate() {
+            if self.may_be_tensor(arg)
+                && (!self.is_held_value(arg) || self.stored_refs.escaping_arg(arg.id))
+            {
+                self.hold_if_value_keeps(builder, function, i, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn may_be_tensor(&self, expr: &Expr) -> bool {
+        let ty = self.node_type(expr.id);
+        ty.is_tensor()
+            || ty.is_indeterminate()
+            || matches!(ty, Type::Optional(inner) if inner.is_tensor())
     }
 
     /// Whether calling `callee` goes through a function value in a local,
@@ -3973,6 +4053,7 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
+        callee: nsl_ast::NodeId,
         func_name: &str,
         args: &[nsl_ast::expr::Arg],
     ) -> Result<Value, CodegenError> {
@@ -3982,11 +4063,26 @@ impl Compiler<'_> {
         // A lambda written in the call is released when the loop is done.
         let temporary = self.expr_is_new_closure(state, &function.value);
         let function = self.compile_callee(builder, state, &function.value)?;
+        // The new list may hold the element it was given, where the list it
+        // came from is dropped or this one is kept. A list written in the
+        // call never frees what it holds.
+        let written = matches!(
+            list.value.kind,
+            ExprKind::ListLiteral(_) | ExprKind::ListComp { .. }
+        );
+        let may_hold = !(written || self.is_held_value(&list.value))
+            || self.stored_refs.escaping_arg(list.value.id);
+        if temporary || self.stored_refs.escaping_call(callee) {
+            self.keep_if_captures_held(builder, function.value)?;
+        }
         let it = self.begin_iteration(builder, state, &list.value)?;
         let result = self.compile_call_by_name(builder, "nsl_list_new", &[])?;
         self.for_each(builder, state, &it, |this, builder, state, element, next| {
             let returned = this.call_callee(builder, &function, &[element]);
             let kept = if func_name == "map" {
+                if may_hold {
+                    this.hold_if_value_keeps(builder, function.value, 0, element)?;
+                }
                 returned
             } else {
                 let holds = this.truth(builder, state, returned, &function.ret)?;
@@ -4005,6 +4101,80 @@ impl Compiler<'_> {
             this.compile_call_by_name(builder, "nsl_list_push", &[result, slot])?;
             Ok(())
         })?;
+        if temporary {
+            self.release_closure(builder, function.value)?;
+        }
+        Ok(result)
+    }
+
+    /// `sorted(xs, key=f, reverse=b)`. `f` is called once with each element,
+    /// in the list's order, and the elements are ordered by what it returned.
+    pub(crate) fn compile_sorted(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        args: &[nsl_ast::expr::Arg],
+    ) -> Result<Value, CodegenError> {
+        let usage = || CodegenError::new("`sorted` takes one list, then `key=` and `reverse=`");
+        let first = args.first().filter(|a| a.name.is_none()).ok_or_else(usage)?;
+        let elem = match self.node_type(first.value.id).strip_borrow() {
+            Type::List(elem) => elem.as_ref().clone(),
+            Type::Tuple(items) => items.first().cloned().unwrap_or(Type::Unknown),
+            _ => Type::Unknown,
+        };
+        // Each argument in the order written.
+        let list = self.compile_expr(builder, state, &first.value)?;
+        let mut key = None;
+        let mut reverse = None;
+        for arg in &args[1..] {
+            match arg.name.map(|name| self.resolve_sym(name).to_string()).as_deref() {
+                Some("key") => {
+                    // A lambda written in the call is released after it.
+                    let temporary = self.expr_is_new_closure(state, &arg.value);
+                    key = Some((self.compile_callee(builder, state, &arg.value)?, temporary));
+                }
+                Some("reverse") => {
+                    let value = self.compile_expr(builder, state, &arg.value)?;
+                    reverse = Some(self.coerce(builder, value, cl_types::I64));
+                }
+                _ => return Err(usage()),
+            }
+        }
+        let Some((function, temporary)) = key else {
+            let desc = self.compile_type_descriptor(builder, &elem)?;
+            return match reverse {
+                None => self.compile_call_by_name(builder, "nsl_sorted", &[list, desc]),
+                Some(reverse) => {
+                    let none = self.int_const(builder, 0);
+                    self.compile_call_by_name(
+                        builder,
+                        "nsl_sorted_by",
+                        &[list, none, desc, reverse],
+                    )
+                }
+            };
+        };
+        let keys = self.compile_call_by_name(builder, "nsl_list_new", &[])?;
+        let it = self.list_iteration(builder, list, elem)?;
+        self.for_each(builder, state, &it, |this, builder, _, element, _| {
+            let key = this.call_callee(builder, &function, &[element]);
+            let slot = this.to_slot(builder, key);
+            this.compile_call_by_name(builder, "nsl_list_push", &[keys, slot])?;
+            Ok(())
+        })?;
+        let desc = self.compile_type_descriptor(builder, &function.ret)?;
+        let reverse = reverse.unwrap_or_else(|| self.int_const(builder, 0));
+        let result =
+            self.compile_call_by_name(builder, "nsl_sorted_by", &[list, keys, desc, reverse])?;
+        // A key that is a tuple came with a reference to it.
+        if matches!(function.ret, Type::Tuple(_)) {
+            let made = self.list_iteration(builder, keys, function.ret.clone())?;
+            self.for_each(builder, state, &made, |this, builder, _, key, _| {
+                this.compile_call_by_name(builder, "nsl_tuple_release", &[key])?;
+                Ok(())
+            })?;
+        }
+        self.compile_call_by_name(builder, "nsl_list_free", &[keys])?;
         if temporary {
             self.release_closure(builder, function.value)?;
         }

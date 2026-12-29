@@ -39,14 +39,28 @@ fn text<'a>(slot: i64) -> std::borrow::Cow<'a, str> {
 
 /// The slots of a list that is only compared or printed here.
 fn items<'a>(slot: i64) -> &'a [i64] {
-    NslList::from_ptr(slot).peek_all()
+    NslList::checked(slot).peek_all()
+}
+
+/// Whether `value` is in the range of a user-space address: small ints and the
+/// bits of floats are not.
+pub(crate) fn is_address(value: i64) -> bool {
+    (0x1_0000..0x0000_8000_0000_0000).contains(&(value as u64))
+}
+
+/// The first word of what `value` points at, or `None` where it cannot be a
+/// pointer to one of the runtime's objects, which are aligned to 8.
+pub(crate) fn magic_of(value: i64) -> Option<u64> {
+    let at = value as u64;
+    (is_address(value) && at.is_multiple_of(8))
+        // SAFETY: an aligned address of a heap object, at least 8 bytes long.
+        .then(|| unsafe { *(value as *const u64) })
 }
 
 /// Is `value`, a list or a tensor, a tensor? A tensor starts with its magic
-/// number. A list starts with the address of its slots, and an address that
-/// is a multiple of 8 cannot end in that number.
+/// number, and a list with a different one.
 fn is_tensor(value: i64) -> bool {
-    const { assert!(!TENSOR_MAGIC.is_multiple_of(8)) };
+    const { assert!(crate::list::LIST_MAGIC as u32 != TENSOR_MAGIC) };
     value != 0 && unsafe { *(value as *const u32) } == TENSOR_MAGIC
 }
 
@@ -113,6 +127,18 @@ fn float(slot: i64) -> f64 {
     f64::from_bits(slot as u64)
 }
 
+/// The number a tensor to be ordered holds.
+fn only_number(tensor: i64) -> f64 {
+    if crate::tensor::NslTensor::from_ptr(tensor).len != 1 {
+        crate::fatal::die(
+            crate::fatal::Fatal::Unsupported,
+            "nsl: cannot order tensors of more than one element: give `sorted` a `key` that \
+             returns a number",
+        );
+    }
+    crate::tensor::nsl_tensor_item(tensor)
+}
+
 fn equal(a: i64, b: i64, d: Desc) -> bool {
     match d[0] {
         b'f' => float(a) == float(b),
@@ -143,6 +169,11 @@ fn compare(a: i64, b: i64, d: Desc) -> Ordering {
                 .map(|((x, y), e)| compare(*x, *y, e))
                 .find(|o| o.is_ne())
                 .unwrap_or(xs.len().cmp(&ys.len()))
+        }
+        // By the one number each holds, as in Python.
+        b't' => {
+            let (x, y) = (only_number(a), only_number(b));
+            x.partial_cmp(&y).unwrap_or_else(|| x.total_cmp(&y))
         }
         _ => a.cmp(&b),
     }
@@ -212,13 +243,28 @@ pub extern "C" fn nsl_list_contains(list: i64, value: i64, ty: i64) -> i8 {
 /// A sorted copy of a list: `ty` describes the element.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_sorted(list: i64, ty: i64) -> i64 {
+    nsl_sorted_by(list, 0, ty, 0)
+}
+
+/// `sorted(list, key=.., reverse=..)`: the elements of `list` ordered by
+/// `keys`, which holds their keys in the same order (0 to order the elements
+/// by themselves) and which `ty` describes. Equal keys keep their order, also
+/// when `reverse`, as in Python.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_sorted_by(list: i64, keys: i64, ty: i64, reverse: i64) -> i64 {
     let d = desc(ty);
     // The copy keeps the handles.
-    let mut sorted = NslList::from_ptr(list).share_all().to_vec();
-    sorted.sort_by(|a, b| compare(*a, *b, d));
+    let values: &[i64] = NslList::checked(list).share_all();
+    let keys = if keys == 0 { values } else { items(keys) };
+    assert_eq!(keys.len(), values.len(), "one key for each element");
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    order.sort_by(|&i, &j| {
+        let by_key = compare(keys[i], keys[j], d);
+        if reverse == 0 { by_key } else { by_key.reverse() }
+    });
     let result = nsl_list_new();
-    for slot in sorted {
-        nsl_list_push(result, slot);
+    for i in order {
+        nsl_list_push(result, values[i]);
     }
     result
 }
@@ -270,6 +316,28 @@ mod tests {
         assert!(eq(list(&[s("ab")]), list(&[s("ab")]), "[s"));
         assert!(!eq(list(&[1, 2]), list(&[1, 2, 3]), "[i"));
         assert!(eq(list(&[1, s("a")]), list(&[1, s("a")]), "(is)"));
+    }
+
+    /// `sorted(.., key=, reverse=)`: by the keys, equal keys in their first
+    /// order both ways, as Python's.
+    #[test]
+    fn sorts_by_key_and_keeps_equals_in_order() {
+        let values = list(&[10, 11, 12, 13]);
+        let keys = list(&[2, 1, 2, 1]);
+        let by = |reverse| show(nsl_sorted_by(values, keys, s("i"), reverse), "[i");
+        assert_eq!(by(0), "[11, 13, 10, 12]");
+        assert_eq!(by(1), "[10, 12, 11, 13]");
+        let floats = list(&[f(1.5), f(-2.0), f(-0.5)]);
+        let out = nsl_sorted_by(floats, 0, s("f"), 1);
+        assert_eq!(show(out, "[f"), "[1.5, -0.5, -2]");
+    }
+
+    #[test]
+    fn small_ints_and_float_bits_are_not_read_as_objects() {
+        for value in [0, 1, 8, 4096, -8, f(1.5), f(-1.5)] {
+            assert_eq!(magic_of(value), None, "{value:#x}");
+        }
+        assert_eq!(magic_of(list(&[])), Some(crate::list::LIST_MAGIC));
     }
 
     #[test]
