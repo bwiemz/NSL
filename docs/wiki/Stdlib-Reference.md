@@ -147,7 +147,8 @@ Linear interpolation: `a` at `t = 0`, `b` at `t = 1`. `t` outside
 
 ### `fn sign(x: float) -> float`
 
-The sign of `x` as -1.0, 0.0 or 1.0. Exactly 0.0 maps to 0.0.
+The sign of `x` as -1.0, 0.0 or 1.0. Exactly 0.0 maps to 0.0, and a NaN
+stays a NaN, as with the tensor `sign`.
 
 ### `fn max_val(a: float, b: float) -> float`
 

@@ -4682,6 +4682,7 @@ fn lower_single_op(
                     CompareKind::LtEq => 3,
                     CompareKind::Eq => 4,
                     CompareKind::NotEq => 5,
+                    CompareKind::NotLtEq => 6,
                 },
             );
             let ty = |i: usize| var_types.get(&op.inputs[i]).copied().unwrap_or(WengertType::Tensor);
@@ -7252,6 +7253,7 @@ mod tests {
             (CompareKind::LtEq, 3),
             (CompareKind::Eq, 4),
             (CompareKind::NotEq, 5),
+            (CompareKind::NotLtEq, 6),
         ];
         for (kind, expected) in mappings {
             let val = match &kind {
@@ -7261,6 +7263,7 @@ mod tests {
                 CompareKind::LtEq => 3,
                 CompareKind::Eq => 4,
                 CompareKind::NotEq => 5,
+                CompareKind::NotLtEq => 6,
             };
             assert_eq!(
                 val, expected,

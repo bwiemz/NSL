@@ -59,7 +59,8 @@ fn release_cpu_input(contig_ptr: i64, cpu_ptr: i64) {
 /// Elementwise comparison returning a 0.0/1.0 tensor with the same shape as `a`.
 ///
 /// `cmp_kind`:
-///   0 = Gt, 1 = GtEq, 2 = Lt, 3 = LtEq, 4 = Eq, 5 = NotEq
+///   0 = Gt, 1 = GtEq, 2 = Lt, 3 = LtEq, 4 = Eq, 5 = NotEq,
+///   6 = not LtEq (greater, or either side a NaN)
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_compare(a_ptr: i64, b_ptr: i64, cmp_kind: i64) -> i64 {
     super::require_same_dtype("nsl_tensor_compare", a_ptr, b_ptr);
@@ -123,6 +124,7 @@ fn compare_f32(av: f32, bv: f32, cmp_kind: i64) -> bool {
         3 => av <= bv,
         4 => (av - bv).abs() < 1e-7_f32,
         5 => (av - bv).abs() >= 1e-7_f32,
+        6 => av > bv || av.is_nan() || bv.is_nan(),
         _ => false,
     }
 }
@@ -136,6 +138,7 @@ fn compare_f64(av: f64, bv: f64, cmp_kind: i64) -> bool {
         3 => av <= bv,
         4 => (av - bv).abs() < 1e-12_f64,
         5 => (av - bv).abs() >= 1e-12_f64,
+        6 => av > bv || av.is_nan() || bv.is_nan(),
         _ => false,
     }
 }
@@ -1219,7 +1222,7 @@ pub extern "C" fn nsl_l1_backward(
     }
     let go_scalar = scalar_grad_output(grad_output_ptr, "nsl_l1_backward");
     let factor = go_scalar / n as f64;
-    let sign = super::activation::nsl_tensor_sign(diff);
+    let sign = super::activation::abs_slope(diff);
     nsl_tensor_free(diff);
     super::arithmetic::nsl_tensor_mul_scalar(sign, factor, super::fbip_flags::RELINQUISH_A)
 }

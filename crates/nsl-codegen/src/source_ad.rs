@@ -1143,10 +1143,12 @@ impl AdjointGenerator {
                 self.emit_op(PrimalOp::Mul, vec![y_bar, cos_x])
             }
 
-            // --- ReLU backward: grad * (x > 0), NOT grad * x ---
+            // --- ReLU backward: grad * (x <= 0 ? 0 : 1), NOT grad * x ---
+            // So a NaN input passes the gradient, as the tape's and PyTorch's
+            // do: a diverged value is not dropped from it.
             AdjointExpr::ReluBackward(y_bar, x) => {
                 let zero = self.emit_constant(0.0);
-                let cond = self.emit_op(PrimalOp::Condition(CompareKind::Gt), vec![x, zero]);
+                let cond = self.emit_op(PrimalOp::Condition(CompareKind::NotLtEq), vec![x, zero]);
                 self.emit_op(PrimalOp::Select, vec![cond, y_bar, zero])
             }
 

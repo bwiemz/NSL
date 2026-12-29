@@ -2271,6 +2271,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- nan-relu-sign-and-bad-indices -->
+- **`relu` and `sign` keep a NaN.** Both turned it into 0, so a network that had diverged could go on reporting finite losses. `relu`'s gradient passes a NaN input the incoming gradient, as PyTorch's does, in both AD modes; `abs` and `l1_loss` still give a NaN input no gradient. `sign(NaN)` is NaN as in NumPy (PyTorch gives 0); `nsl.math`'s scalar `sign` agrees. The CUDA kernels of `relu` and `sign` are unchanged and still give 0.
+- `multinomial` refuses a negative or non-finite weight instead of reading a negative one as 0: logits passed by mistake gave plausible output.
+- `argmax(x, dim)` over more than 2^24 elements refuses as `x.argmax()` does, and `topk` refuses to return an index above 2^24, instead of rounding it to a neighbouring one (f64 inputs are unaffected).
+
 <!-- views-and-safetensors-data -->
 - **Transposed and expanded tensors are saved, checked and decoded as what they are.** `save_safetensors`, `assert_close` and `tokenizer_decode` read a tensor's storage in order, so on a transposed or stepped view they saved the wrong values, passed an assert on unequal tensors and decoded the wrong text, and on an expanded one they read past the allocation. All three now read the elements in row-major order. `save_safetensors` also writes fp16 and bf16 tensors (as F16 and BF16) instead of aborting on them, and `tokenizer_decode` takes ids of any dtype.
 - The dict `load_safetensors` returns iterates in name order; the order differed from run to run.

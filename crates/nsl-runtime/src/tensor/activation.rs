@@ -207,15 +207,20 @@ unary_op!(
     f32::abs, f64::abs,
     tape: Some((Saves::Input, |a, out| autodiff::TapeOp::Abs { a, out, saved_a: a }))
 );
-// Not differentiable, so nothing is recorded.
+// Not differentiable, so nothing is recorded. A NaN is neither positive,
+// negative nor zero and stays itself, as in NumPy (the GPU kernel gives 0).
 unary_op!(
     nsl_tensor_sign, nsl_tensor_sign_inplace, sign_f32_ptx, "nsl_sign_f32\0", CHEAP,
-    |x: f32| if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }, |x: f64| if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 },
+    |x: f32| if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else if x == 0.0 { 0.0 } else { x },
+    |x: f64| if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else if x == 0.0 { 0.0 } else { x },
     tape: None
 );
+// `x <= 0.0` is false for a NaN, which so stays itself: a network that has
+// diverged must not look healthy behind a ReLU. (The GPU kernel is a
+// `max.f32`, which gives 0.)
 unary_op!(
     nsl_tensor_relu, nsl_tensor_relu_inplace, relu_f32_ptx, "nsl_relu_f32\0", CHEAP,
-    |x: f32| if x > 0.0 { x } else { 0.0 }, |x: f64| if x > 0.0 { x } else { 0.0 },
+    |x: f32| if x <= 0.0 { 0.0 } else { x }, |x: f64| if x <= 0.0 { 0.0 } else { x },
     tape: Some((Saves::Input, |a, out| autodiff::TapeOp::ReLU { a, out, saved_a: a })), trace: Relu
 );
 unary_op!(
@@ -239,6 +244,24 @@ unary_op!(
     tape: Some((Saves::Output, |a, out| autodiff::TapeOp::Tanh { a, out, saved_out: out })), trace: Tanh
 );
 unary_op!(@inplace nsl_tensor_neg_inplace, neg_f32_ptx, "nsl_neg_f32\0", CHEAP, |x: f32| -x, |x: f64| -x);
+
+/// The derivative of `abs` at each element of `a`, which the L1 loss takes
+/// too: `sign`, except that a NaN has slope 0, as PyTorch's `sgn` and
+/// source AD have it. A NaN here is often masked out afterwards
+/// (`where(.., abs(x))`), and must not turn that zero gradient into a NaN.
+pub(crate) fn abs_slope(a: i64) -> i64 {
+    if NslTensor::from_ptr_ref(a).device > 0 {
+        // The kernel gives 0 for a NaN.
+        return nsl_tensor_sign(a);
+    }
+    super::fbip_record_alloc();
+    map_new(
+        [a],
+        CHEAP,
+        |[x]| if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 },
+        |[x]| if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 },
+    )
+}
 
 /// The tanh approximation of GELU, the form every device computes.
 #[inline(always)]

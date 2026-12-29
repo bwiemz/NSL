@@ -96,6 +96,12 @@ x[0, 1] = 2.0                                      # writes that element
 Gradients flow through rows and slices. `x[0, 1]` is a plain number, like
 `.item()`, so none flows through it; `x[0][1]` is a tensor.
 
+A NaN stays a NaN through `relu` and `sign` (on the CPU; the CUDA kernels of
+these two give 0), and `topk` ranks it above every number. `argmax` and
+`argmin` pass over it, unlike NumPy's, which answer with its position.
+`multinomial(weights, n)` takes finite weights that are not negative: give it
+`softmax(logits, -1)`, not logits.
+
 Full reference: [`spec/02-tensor-type-system.nsl.md`](../../spec/02-tensor-type-system.nsl.md).
 
 ## Pipe operator — `|>`

@@ -549,7 +549,7 @@ macro_rules! fused_scalar {
                     FUSED_OP_MUL => each(acc, rhs, |x, r| x * r),
                     FUSED_OP_SUB => each(acc, rhs, |x, r| x - r),
                     FUSED_OP_DIV => each(acc, rhs, |x, r| x / r),
-                    FUSED_OP_RELU => each(acc, rhs, |x, _| if x > 0.0 { x } else { 0.0 }),
+                    FUSED_OP_RELU => each(acc, rhs, |x, _| if x <= 0.0 { 0.0 } else { x }),
                     FUSED_OP_SIGMOID => each(acc, rhs, |x, _| $sigmoid(x)),
                     FUSED_OP_TANH => each(acc, rhs, |x, _| $tanh(x)),
                     FUSED_OP_NEG => each(acc, rhs, |x, _| -x),
