@@ -25,10 +25,11 @@
 //! not count towards what was once in use. It does push kept buffers out.
 //!
 //! While a buffer is kept, the whole pages at its start cannot be read or
-//! written. A pass over a freed tensor of this size crashed when the buffer was
-//! unmapped at once, and it still does, rather than reading what the buffer
-//! holds next. Where buffers cannot be closed like that (not unix), a program
-//! keeps none.
+//! written, and what comes before them is filled with ones. A pass over a freed
+//! tensor of this size crashed when the buffer was unmapped at once, and it
+//! still does, rather than reading what the buffer holds next; a read of its
+//! first elements alone gives NaN. Where buffers cannot be closed like that
+//! (not unix), a program keeps none.
 
 use std::alloc::{Layout, alloc, alloc_zeroed, dealloc, realloc};
 use std::cell::Cell;
@@ -275,7 +276,9 @@ pub(super) fn for_size(size: usize) -> Option<&'static Mutex<Cache>> {
 }
 
 /// Closes the whole pages among the first `GUARDED` bytes of a buffer to reads
-/// and writes, or opens them again. Returns whether it did.
+/// and writes, or opens them again. Returns whether it did. On closing, what
+/// comes before the first of them, a page shared with the allocator's header,
+/// is filled with ones, which a float reads as NaN.
 ///
 /// # Safety
 /// The buffer is an allocation that nothing uses while it is closed.
@@ -285,6 +288,10 @@ unsafe fn set_open((at, size): Buffer, open: bool) -> bool {
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
     let start = at.next_multiple_of(page);
     let end = (at + size.min(GUARDED)) / page * page;
+    if !open {
+        // SAFETY: bytes of the caller's allocation, which nothing uses.
+        unsafe { std::ptr::write_bytes(at as *mut u8, 0xFF, (start - at).min(size)) };
+    }
     let access = if open { libc::PROT_READ | libc::PROT_WRITE } else { libc::PROT_NONE };
     // SAFETY: whole pages inside the caller's allocation.
     end <= start || unsafe { libc::mprotect(start as *mut libc::c_void, end - start, access) == 0 }
@@ -762,7 +769,8 @@ mod tests {
             .expect("a mapped address")
     }
 
-    /// A read of a freed tensor still crashes while its buffer waits.
+    /// A read of a freed tensor still crashes, or gives NaN, while its buffer
+    /// waits.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_start_of_a_kept_buffer_is_closed_until_it_is_used_again() {
@@ -772,8 +780,14 @@ mod tests {
             let first = allocate(&cache, LARGE, false);
             let start = (first as usize).next_multiple_of(64 << 10);
             let past = first as usize + 2 * GUARDED;
+            let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            std::ptr::write_bytes(first, 1, LARGE);
             free(&cache, first, LARGE);
             assert_eq!((access(start), access(past)), ("---".to_string(), "rw-".to_string()));
+            // What comes before the first whole page is open, and filled.
+            if first as usize % page != 0 {
+                assert_eq!(*first, 0xFF);
+            }
             let again = allocate(&cache, LARGE, false);
             assert_eq!(again, first);
             assert_eq!(access(start), "rw-");

@@ -227,9 +227,10 @@ from a kept one nor kept, and does not count towards that mark: the pages of a
 new one take no memory until written to. Under a limit on the address space
 (`ulimit -v`, `-d`) nothing is kept. The whole pages in the first MiB of a kept
 buffer are closed with `mprotect` while it waits, so a pass over a freed tensor
-still crashes; a read of only its first few KiB, in the page it shares with
-glibc's chunk header, does not. Windows builds keep nothing, having no such
-guard there.
+still crashes. Its first few KiB, in the page it shares with glibc's chunk
+header, cannot be closed; they are filled with ones, so a read of those alone
+gives NaN (-1 from int32) until the buffer is reused. Windows builds keep
+nothing, having no such guard there.
 
 **Kernel threads** (`src/par.rs`). On Linux a compiled program (one whose
 `main` ran `nsl_args_init`) keeps a pool of threads from its first large kernel
