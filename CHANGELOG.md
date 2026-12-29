@@ -4377,7 +4377,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
     | `sum` of a whole tensor | 1.31 s | 0.70 s | 0.62 s |
     | `maxpool2d(x, 2, 2, 2, 0)`, `[64, 16, 28, 28]` | 2.25 ms | 0.31 ms | 0.66 ms (channels last) |
     | the same, forward and backward | 3.94 ms | 2.02 ms | 3.51 ms |
-    | `embedding_lookup`, 16384 rows of width 4 | 104 us | 50 us | 48 us |
+    | `embedding_lookup`, 16384 rows of width 4 | 116 us | 77 us | 63 us |
 
   - On four threads, `rmsnorm` takes 0.10 s where it took 0.69 s, and the three `sum`s 0.04-0.06 s where they took 0.13-0.17 s.
 
