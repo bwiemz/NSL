@@ -385,3 +385,61 @@ fn f32_pooling_matches_the_definition() {
 fn f64_pooling_matches_the_definition() {
     check_pooling::<f64>();
 }
+
+/// The bytes of a slice of plain floats.
+fn bytes<T>(v: &[T]) -> &[u8] {
+    // SAFETY: f32 and f64 have no padding.
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
+}
+
+/// The 2 by 2 windows two apart have their own loop: its maxima, to the bit,
+/// and offsets are those of one window at a time.
+fn check_pairs<T: Real>() {
+    // Both zeros, both infinities and NaNs that can be told apart.
+    let specials = [0x0000_0000_u32, 0x8000_0000, 0x3f80_0000, 0x7f80_0000, 0xff80_0000, 0x7fc0_0001, 0xffc0_0002];
+    for (planes, h, w) in [(1, 2, 2), (3, 3, 3), (2, 4, 17), (3, 7, 33), (2, 9, 64), (300, 20, 21)] {
+        let g = window(planes, [h, w], [2, 2], [2, 2], [0, 0]).unwrap();
+        let x: Vec<f64> = fractions(planes * h * w, (planes * w) as u64)
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| match (i * 7 + i / 11) % 13 {
+                // Every special value, the NaNs more often.
+                k @ 0..7 => f64::from(f32::from_bits(specials[k])),
+                k @ 7..9 => f64::from(f32::from_bits(specials[k - 2])),
+                _ => v,
+            })
+            .collect();
+        let x = narrow::<T>(&x);
+        let len = g.planes * g.ho * g.wo;
+        let (mut out, mut alone, mut at) = (vec![T::ZERO; len], vec![T::ZERO; len], vec![0; len]);
+        // SAFETY: every buffer has the window's size.
+        unsafe {
+            maxpool2d(&g, x.as_ptr(), out.as_mut_ptr(), at.as_mut_ptr());
+            maxpool2d(&g, x.as_ptr(), alone.as_mut_ptr(), std::ptr::null_mut());
+        }
+        let (mut want, mut offsets) = (Vec::new(), Vec::new());
+        for p in 0..planes {
+            for oh in 0..g.ho {
+                for ow in 0..g.wo {
+                    let plane = &x[p * h * w..][..h * w];
+                    let (max, at) = max_one(&g, plane, g.rows(oh), g.cols(ow));
+                    want.push(max);
+                    offsets.push(p * h * w + at);
+                }
+            }
+        }
+        assert!(bytes(&out) == bytes(&want), "maxima of {g:?}");
+        assert!(bytes(&alone) == bytes(&want), "maxima without offsets of {g:?}");
+        assert_eq!(at, offsets, "offsets of {g:?}");
+    }
+}
+
+#[test]
+fn f32_pooling_of_pairs_has_the_bits_of_one_window_at_a_time() {
+    check_pairs::<f32>();
+}
+
+#[test]
+fn f64_pooling_of_pairs_has_the_bits_of_one_window_at_a_time() {
+    check_pairs::<f64>();
+}

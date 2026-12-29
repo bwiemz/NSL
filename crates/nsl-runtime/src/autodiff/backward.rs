@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
 
+use crate::elementwise::Float;
 use crate::list::NslList;
+use crate::par::{self, Shared};
 use crate::tensor::halfprec;
 use crate::tensor::strided_copy::{copy_strided, layout, row_major_strides};
 use crate::tensor::activation::{
@@ -1274,7 +1276,7 @@ pub extern "C" fn nsl_conv2d_bias_backward(
 }
 
 /// MaxPool2d backward: scatter gradient to argmax positions
-fn maxpool2d_backward(grad_ptr: i64, input_shape: &[i64], argmax: &[usize]) -> i64 {
+fn maxpool2d_backward(grad_ptr: i64, input_shape: &[i64], argmax: &[usize], by_plane: bool) -> i64 {
     // Read only by the cuda device-dispatch below.
     #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
     let grad = NslTensor::from_ptr(grad_ptr);
@@ -1283,7 +1285,7 @@ fn maxpool2d_backward(grad_ptr: i64, input_shape: &[i64], argmax: &[usize]) -> i
     #[cfg(feature = "cuda")]
     if grad.device > 0 {
         let grad_cpu = nsl_tensor_to_device(grad_ptr, 0);
-        let result_cpu = maxpool2d_backward(grad_cpu, input_shape, argmax);
+        let result_cpu = maxpool2d_backward(grad_cpu, input_shape, argmax, by_plane);
         let result_gpu = nsl_tensor_to_device(result_cpu, grad.device as i64);
         tensor_free(grad_cpu);
         tensor_free(result_cpu);
@@ -1291,30 +1293,54 @@ fn maxpool2d_backward(grad_ptr: i64, input_shape: &[i64], argmax: &[usize]) -> i
     }
     // `argmax` is indexed by the output's LOGICAL (row-major) position; the
     // host loop reads gradient element i linearly against it.
-    crate::tensor::with_row_major([grad_ptr], |[g]| maxpool2d_backward_host(g, input_shape, argmax))
+    crate::tensor::with_row_major([grad_ptr], |[g]| maxpool2d_backward_host(g, input_shape, argmax, by_plane))
 }
 
 /// `maxpool2d_backward`'s host loop; the gradient row-major
 /// (`with_row_major`).
-fn maxpool2d_backward_host(grad_ptr: i64, input_shape: &[i64], argmax: &[usize]) -> i64 {
+fn maxpool2d_backward_host(grad_ptr: i64, input_shape: &[i64], argmax: &[usize], by_plane: bool) -> i64 {
     let grad = NslTensor::from_ptr(grad_ptr);
     let grad_dtype = grad.dtype;
     let out_ptr = create_tensor_with_shape_dtype(input_shape, 0.0, grad_dtype);
     let out = NslTensor::from_ptr(out_ptr);
 
-    let grad_len = grad.len as usize;
-    // A window that lies wholly in the padding came from no input element
-    // (`usize::MAX`): its gradient goes nowhere.
-    let inputs = argmax.iter().copied().enumerate().take(grad_len).filter(|&(_, idx)| idx != usize::MAX);
-    if grad_dtype == 1 {
-        for (i, idx) in inputs {
-            let g_val = unsafe { *grad.data_f32().add(i) };
-            unsafe { *out.data_f32().add(idx) += g_val };
-        }
-    } else {
-        for (i, idx) in inputs {
-            let g_val = unsafe { *grad.data_f64().add(i) };
-            unsafe { *out.data_f64().add(idx) += g_val };
+    let grad_len = (grad.len as usize).min(argmax.len());
+    // With `by_plane` (see the tape record) planes can be shared among threads,
+    // and each element still gets its gradients in the order of the output.
+    // Without it the whole input is one plane.
+    let (planes, area) = match input_shape {
+        [n, c, h, w] if by_plane => ((n * c) as usize, (h * w) as usize),
+        _ => (1, out.len as usize),
+    };
+    let per_plane = argmax.len().checked_div(planes).unwrap_or(0);
+    macro_rules! scatter {
+        ($g:expr, $out:expr) => {{
+            let (g, out) = (Shared($g), Shared($out));
+            par::split(planes, per_plane.saturating_mul(2), |range| {
+                for p in range {
+                    // SAFETY: the plane's elements of the gradient of the
+                    // input, which no other thread has.
+                    let slots = unsafe { std::slice::from_raw_parts_mut(out.at(p * area), area) };
+                    for i in p * per_plane..((p + 1) * per_plane).min(grad_len) {
+                        // A window that lies wholly in the padding came from
+                        // no input element (`usize::MAX`): its gradient goes
+                        // nowhere.
+                        if argmax[i] != usize::MAX {
+                            let slot = &mut slots[argmax[i] - p * area];
+                            // SAFETY: `i` is below the gradient's length.
+                            *slot = unsafe { *g.at(i) }.plus(*slot);
+                        }
+                    }
+                }
+            });
+        }};
+    }
+    // An empty gradient leaves the zeros, whatever its data pointer is.
+    if grad_len > 0 && per_plane > 0 {
+        if grad_dtype == 1 {
+            scatter!(grad.data_f32(), out.data_f32());
+        } else {
+            scatter!(grad.data_f64(), out.data_f64());
         }
     }
 
@@ -2175,9 +2201,9 @@ pub(crate) fn run_backward_core_strict(
                     accumulate_side(&mut grad_map, *bias, grad_bias);
                 }
             }
-            TapeOp::MaxPool2d { a, out, saved_argmax, input_shape } => {
+            TapeOp::MaxPool2d { a, out, saved_argmax, input_shape, by_plane } => {
                 if let Some(&g) = grad_map.get(out) {
-                    let grad_a = maxpool2d_backward(g, input_shape, saved_argmax);
+                    let grad_a = maxpool2d_backward(g, input_shape, saved_argmax, *by_plane);
                     accumulate_grad(&mut grad_map, *a, grad_a);
                 }
             }
@@ -2720,6 +2746,52 @@ mod tests {
                         tensor_free(t);
                     }
                 }
+            }
+        }
+    }
+
+    /// Planes are shared among threads; every element gets its gradients in the
+    /// order of the output, and of two NaNs keeps the later.
+    #[test]
+    fn maxpool2d_backward_has_the_bits_of_the_plain_loop() {
+        for (planes, side, out_side) in [(1, 3, 2), (6, 5, 4), (512, 20, 16)] {
+            let (area, per) = (side * side, out_side * out_side);
+            let argmax: Vec<usize> = (0..planes * per)
+                .map(|i| if i % 11 == 5 { usize::MAX } else { (i / per) * area + (i * 7) % (area / 2 + 1) })
+                .collect();
+            let shape = [planes as i64, 1, side as i64, side as i64];
+            for dtype in [0, 1] {
+                let g = crate::cpu::create_tensor_with_shape_rs_dtype(&[planes as i64, 1, out_side as i64, out_side as i64], dtype);
+                let t = NslTensor::from_ptr_ref(g);
+                let values: Vec<f64> = (0..planes * per)
+                    .map(|i| match i % 13 {
+                        4 => f64::from_bits(0x7ff8_2000_0000_0000),
+                        9 => f64::from_bits(0xfff8_4000_0000_0000),
+                        _ => f64::from((i as f32).sin()),
+                    })
+                    .collect();
+                for (i, &v) in values.iter().enumerate() {
+                    t.write_scalar_from_f64(i, v);
+                }
+                let mut want = vec![0.0_f64; planes * area];
+                for (&at, &v) in argmax.iter().zip(&values) {
+                    if at != usize::MAX {
+                        let sum = want[at];
+                        want[at] = if v.is_nan() {
+                            v
+                        } else if dtype == 1 {
+                            f64::from(sum as f32 + v as f32)
+                        } else {
+                            sum + v
+                        };
+                    }
+                }
+                let out = maxpool2d_backward_host(g, &shape, &argmax, true);
+                let t = NslTensor::from_ptr_ref(out);
+                let got: Vec<u64> = (0..t.len as usize).map(|i| t.read_scalar_as_f64(i).to_bits()).collect();
+                assert!(got.iter().copied().eq(want.iter().map(|v| v.to_bits())), "{planes} planes, dtype {dtype}");
+                tensor_free(out);
+                tensor_free(g);
             }
         }
     }

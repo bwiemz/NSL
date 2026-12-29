@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use crate::autodiff;
 use crate::memory::checked_alloc;
 use crate::par::{self, Shared};
-use crate::vmath::{vectorised, vectorised_to_avx2, Vectorised};
+use crate::vmath::{prefetch, vectorised, vectorised_to_avx2, Vectorised, PREFETCH_BYTES};
 
 use super::creation::create_scalar_tensor_dtype;
 use super::extreme::{self, Element, Nan};
@@ -109,10 +109,17 @@ impl<T: Copy + Into<f64>> Vectorised for WholeLanes<'_, T> {
         for (lane, row) in lanes.iter_mut().zip(&rows) {
             *lane = &row.as_chunks::<TURN>().0[..turns];
         }
+        // Short lanes: each is asked for a whole block ahead, where the
+        // hardware has not started on it. A long lane it follows itself.
+        let lane_bytes = std::mem::size_of_val(rows[0]);
+        let ahead = (lane_bytes <= PREFETCH_BYTES).then_some(ROW_BLOCK * lane_bytes + 1024);
         for turn in 0..turns {
             let mut turned = [[rows[0][0]; ROW_BLOCK]; TURN];
             for (j, lane) in lanes.iter().enumerate() {
                 let next = &lane[turn];
+                if let Some(ahead) = ahead {
+                    prefetch(next.as_ptr().wrapping_byte_add(ahead), TURN);
+                }
                 for (i, across) in turned.iter_mut().enumerate() {
                     across[j] = next[i];
                 }
@@ -126,6 +133,35 @@ impl<T: Copy + Into<f64>> Vectorised for WholeLanes<'_, T> {
         for i in turns * TURN..n {
             for (sum, row) in sums.iter_mut().zip(&rows) {
                 *sum += row[i].into();
+            }
+        }
+    }
+}
+
+/// Adds `n` rows of `sums.len()` elements onto `sums`, one row after another:
+/// row `k` is the `x[base + k * step..]`.
+struct ColumnSums<'a, T> {
+    x: &'a [T],
+    base: usize,
+    step: usize,
+    n: usize,
+    sums: &'a mut [f64],
+}
+
+impl<T: Copy + Into<f64>> Vectorised for ColumnSums<'_, T> {
+    #[inline(always)]
+    fn run(self) {
+        let ColumnSums { x, base, step, n, sums } = self;
+        let cols = sums.len();
+        // The same columns of the row this many rows on are asked for, about
+        // `PREFETCH_BYTES` of reading ahead: the rows of one column may be far
+        // apart.
+        let ahead = (PREFETCH_BYTES / (cols * size_of::<T>()).max(1)).max(1) * step;
+        for k in 0..n {
+            let row = &x[base + k * step..][..cols];
+            prefetch(row.as_ptr().wrapping_add(ahead), cols);
+            for (sum, &v) in sums.iter_mut().zip(row) {
+                *sum += v.into();
             }
         }
     }
@@ -154,6 +190,10 @@ fn sum_lanes<T: Copy + Sync + Into<f64>>(
                 let rows = std::array::from_fn(|j| &x[block.base + j * block.lane_step..][..n]);
                 vectorised_to_avx2(WholeLanes { rows, sums });
             }
+            _ if block.lane_step == 1 => {
+                vectorised(ColumnSums { x, base: block.base, step: block.k_step, n, sums: acc });
+            }
+            // Fewer whole lanes than a block of them.
             _ => {
                 for k in 0..n {
                     block.at_k(x, k, |j, v| acc[j] += v.into());
@@ -305,6 +345,7 @@ fn sum_block<T: Copy + Into<f64>>(x: &[T], term: impl Fn(f64) -> f64) -> f64 {
     let mut lanes = [0.0f64; SUM_LANES];
     let (chunks, tail) = x.as_chunks::<SUM_LANES>();
     for chunk in chunks {
+        prefetch(chunk.as_ptr().wrapping_byte_add(PREFETCH_BYTES), SUM_LANES);
         for (sum, &v) in lanes.iter_mut().zip(chunk) {
             *sum += term(v.into());
         }
@@ -1152,20 +1193,18 @@ pub extern "C" fn nsl_tensor_softmax(tensor_ptr: i64, dim: i64) -> i64 {
     }
     let extents = crate::vmath::axis_extents(&crate::cpu::get_shape_vec(a), d as usize);
 
-    macro_rules! softmax_host {
-        ($t:ty, $src:expr, $ns:expr) => {{
-            let src = [$src as *const $t];
-            let dst = checked_alloc((len as usize) * std::mem::size_of::<$t>()) as *mut $t;
-            // SAFETY: the extents are those of the row-major `a_c`, and `dst`
-            // is new.
-            unsafe { crate::vmath::apply_to_slices(src, dst, extents, $ns, crate::vmath::Softmax) };
-            dst as *mut c_void
-        }};
-    }
     let data = if a.dtype == 1 {
-        softmax_host!(f32, a.data_f32(), 2)
+        let dst = checked_alloc((len as usize) * std::mem::size_of::<f32>()) as *mut f32;
+        // SAFETY: the extents are those of the row-major `a_c`, and `dst` is
+        // new.
+        unsafe { crate::vmath::softmax_slices(a.data_f32(), dst, extents, 2) };
+        dst as *mut c_void
     } else {
-        softmax_host!(f64, a.data_f64(), 10)
+        let src = [a.data_f64() as *const f64];
+        let dst = checked_alloc((len as usize) * std::mem::size_of::<f64>()) as *mut f64;
+        // SAFETY: as above.
+        unsafe { crate::vmath::apply_to_slices(src, dst, extents, 10, crate::vmath::Softmax) };
+        dst as *mut c_void
     };
 
     let result = Box::new(NslTensor::new(
@@ -1591,6 +1630,8 @@ mod lane_tests {
             // Whole lanes a block at a time, turned, with and without a rest.
             &[16, 8],
             &[9, 16],
+            // Turned lanes too long to be asked for ahead.
+            &[16, 1300],
             &[25, 43],
             &[8, 7],
             // Nothing to reduce, or nothing to write.
