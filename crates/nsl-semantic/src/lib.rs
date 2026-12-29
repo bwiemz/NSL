@@ -116,7 +116,8 @@ pub struct FunctionOwnershipInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rewrite {
     /// The callee `e` of `self.layer(x)`, `blocks[i](x)` or `Linear(4, 4)(x)`,
-    /// a model instance: `e.forward`.
+    /// typed as a model: `e.forward`. Left as written where `e` may be the
+    /// model's class and not an instance ([`AnalysisResult::class_values`]).
     CallForward,
     /// The shape `e` of `zeros(n)` or `x.reshape(-1)`, one int: `[e]`.
     ListOfOne,
@@ -127,9 +128,7 @@ pub enum Rewrite {
 
 /// A call that hands a model to a function of the program. Where that function
 /// uses the parameter as a model without declaring its type, `nsl-cli` gives it
-/// a copy for that model class (its `specialize` module). So it does where the
-/// parameter is handed the class itself, in which copy the parameter is the
-/// class (see [`analyze_with_import_context`]'s `class_params`).
+/// a copy for that model class (its `specialize` module).
 #[derive(Debug, Clone)]
 pub struct ModelArgCall {
     /// The expression that names the function: `f`, or `alias.f`.
@@ -137,17 +136,8 @@ pub struct ModelArgCall {
     pub function: nsl_ast::Symbol,
     /// The module alias of `alias.f`.
     pub module: Option<nsl_ast::Symbol>,
-    /// Each model argument.
-    pub args: Vec<ModelArg>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ModelArg {
-    pub position: usize,
-    pub ty: Type,
-    /// For a model's class (not an instance), the error to report unless the
-    /// function is given a copy whose parameter is the class.
-    pub refusal: Option<Diagnostic>,
+    /// The position and type of each model argument.
+    pub args: Vec<(usize, Type)>,
 }
 
 /// Result of semantic analysis.
@@ -159,6 +149,11 @@ pub struct AnalysisResult {
     /// What the front end is to rewrite before anything reads the program
     /// further, after which it checks it again. See [`Rewrite`].
     pub rewrites: HashMap<nsl_ast::NodeId, Rewrite>,
+    /// The models whose class this module takes as a value (`[Linear]`,
+    /// `f(Linear)`), rather than constructing it or reading a member of it.
+    /// The checker's types do not tell such a value from an instance, so
+    /// [`Rewrite::CallForward`] is not carried out for these models.
+    pub class_values: HashSet<nsl_ast::Symbol>,
     pub scopes: ScopeMap,
     /// M38a: Per-function ownership metadata (function name → info).
     /// Only populated when linear_types analysis is enabled.
@@ -226,22 +221,18 @@ pub fn analyze_with_imports(
         interner,
         import_types,
         &ImportedParamNames::default(),
-        &HashSet::new(),
         linear_types,
     )
 }
 
 /// [`analyze_with_imports`], plus the parameter names of the imported
 /// callables, so a named argument to one of them is checked against its
-/// declaration exactly as a call to a function of this module is. A parameter
-/// whose type annotation is in `class_params` holds the named model's class,
-/// not an instance ([`ModelArgCall`]).
+/// declaration exactly as a call to a function of this module is.
 pub fn analyze_with_import_context(
     module: &Module,
     interner: &mut Interner,
     import_types: &ImportTypes,
     import_param_names: &ImportedParamNames,
-    class_params: &HashSet<nsl_ast::NodeId>,
     linear_types: bool,
 ) -> AnalysisResult {
     let mut scopes = ScopeMap::new();
@@ -253,7 +244,6 @@ pub fn analyze_with_import_context(
     let mut checker = TypeChecker::new(interner, &mut scopes);
     checker.set_import_types(import_types);
     checker.set_import_param_names(import_param_names);
-    checker.class_params = class_params.clone();
     checker.check_module(module);
 
     // M51: Effect analysis is now integrated into TypeChecker — propagation
@@ -264,6 +254,7 @@ pub fn analyze_with_import_context(
     let type_map = checker.type_map;
     let model_calls = checker.model_calls;
     let rewrites = checker.rewrites;
+    let class_values = checker.class_values;
     let wrga_configs = checker.wrga_configs;
     let freeze_configs = checker.freeze_configs;
     let adapter_configs = checker.adapter_configs;
@@ -358,6 +349,7 @@ pub fn analyze_with_import_context(
         type_map,
         model_calls,
         rewrites,
+        class_values,
         scopes,
         ownership_info,
         wrga_configs,

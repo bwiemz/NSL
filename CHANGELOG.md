@@ -2271,10 +2271,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
-<!-- Model classes as values, pipes into builtins, and builtin calls on untyped values. -->
-- **Model classes, pipes into builtins and a few builtin calls are compile errors where they cannot work, and give the right result where they can.**
-  - A model's name used as a value is the class, not an instance. Calling it through a variable, list, dict or field, reading a field of it, or passing or storing it where an instance goes is a compile error; some of these ran the constructor's machine code as the model and aborted or segfaulted. Lists and dicts of classes, and a class's methods without `self` (`forward` included), work as before. A method that takes `self` is now refused on the class of an imported model too; it ran the constructor's code as the model.
-  - A model with no field and no method that takes `self`, a namespace for its functions, goes wherever an instance does. A class passed to a parameter with no type still calls its methods without `self`: the function is compiled for it with that parameter as the class. A list or dict of a class and its instances is typed as holding the class.
+<!-- Pipes into builtins, and builtin calls on untyped values. -->
+- **Pipes into builtins and a few builtin calls are compile errors where they cannot work, and give the right result where they can.**
   - `x |> f` into a builtin is the call `f(x)`, and `x |> f(a)` is `f(x, a)`. `t |> sin`, `|> cos` and `|> exp` printed the tensor's handle as a number or failed in the code generator. A tensor field of the model whose method it is still multiplies (`x |> mean`).
   - A function or method that calls a name the module binds above it (`let cos = |x| x`) is told that the binding is not visible there. The builtin of that name ran instead.
   - `argmax` and `argmin` of a value of unknown type take `keepdim=` and `dim=none` as for a tensor: `keepdim=true` was ignored, and `dim=none` looked along dim 0 where it looks along the last dim.
@@ -2294,12 +2292,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **`self.layer(x)` and `self.blocks[i](x)` run the instance's `forward`.**
   - Only a bare name did. A model field or array element called directly typed as the model (`expected Tensor, got Linear`), and `m.layer(x)` asked for a method named `layer`. The same now works for a list element, a struct field and a constructor's result (`Scale()(x)`).
   - The front end writes the call out as `.forward(x)` before anything reads it, so `grad` and `train` blocks, `--source-ad` and the ownership analyses see the explicit form.
+  - Not for a model whose class the program uses as a value anywhere (`[Scale]`, `f(Scale)`, `let C = Scale`; `Scale()` and `Scale.name` do not count): what is called there could be the class, which has no instance, so it stays the compile error it was. Write `.forward(x)` on the instance.
 
 <!-- Scalar // and % match Python; integer divide by zero is reported. -->
 - **Scalar `//` and `%` on floats give Python's values, and an integer divisor of zero is reported.**
   - They computed `floor(a / b)` and `a - floor(a / b) * b`, which is wrong when the quotient rounds: `1.0 // 0.1` was 10 (Python: 9.0), `1.0 % 0.1` was 0 (0.09999999999999995), `1e17 % 3.0` was 0 (1.0) and `5.0 % inf` was NaN (5.0). Float division by zero gives the same values as before.
   - `1 // 0`, `1 % 0` and `1 / 0` on ints print ``nsl: integer `//` by zero`` and abort, instead of dying with "Illegal instruction".
   - `INT_MIN // -1` wraps to `INT_MIN` and `INT_MIN % -1` is 0, as in NumPy and PyTorch. It was a floating point exception.
+
 <!-- A list walked and bound again inside the same loop (2026-12-28). -->
 - **A `let` inside a loop over a name no longer frees the list the loop is walking.**
   - A `let` in a loop body is not scoped at run time, so the next time round `for x in xs` walks the list the body bound last, and binding `xs` again freed it mid-walk: the program aborted with `list index out of bounds` or a misaligned pointer. Such a name is now left alone. A name bound again after its loops is freed as before.

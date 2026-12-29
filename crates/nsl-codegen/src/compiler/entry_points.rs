@@ -51,6 +51,7 @@ fn run_profile_pre_pass(
         type_map: type_map.clone(),
         model_calls: Vec::new(),
         rewrites: Default::default(),
+        class_values: Default::default(),
         scopes: nsl_semantic::scope::ScopeMap::new(),
         ownership_info: std::collections::HashMap::new(),
         wrga_configs: Vec::new(),

@@ -3920,10 +3920,18 @@ impl Compiler<'_> {
         callee: &Expr,
     ) -> Result<Callee, CodegenError> {
         let Type::Function { params, ret, .. } = self.node_type(callee.id).clone() else {
-            return Err(CodegenError::new(format!(
-                "cannot call expression of type {:?}",
-                self.node_type(callee.id)
-            )));
+            return Err(CodegenError::new(match self.node_type(callee.id) {
+                // Among others, a call the front end did not write out as
+                // `.forward`: see `apply_rewrites` in `nsl-cli`.
+                Type::Model { name, .. } => {
+                    let model = self.resolve_sym(*name);
+                    format!(
+                        "cannot call this expression of model {model}; call `.forward(...)` on an instance \
+                         (it is not written out where the program takes the class {model} as a value)"
+                    )
+                }
+                ty => format!("cannot call expression of type {ty:?}"),
+            }));
         };
         let value = self.compile_expr(builder, state, callee)?;
         let code = builder

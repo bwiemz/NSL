@@ -34,6 +34,7 @@ use nsl_errors::Diagnostic;
 use nsl_lexer::Interner;
 use nsl_semantic::Rewrite;
 use nsl_semantic::scope::{ScopeId, ScopeMap};
+use nsl_semantic::types::Type;
 
 use crate::loader::ImportInfo;
 
@@ -380,18 +381,31 @@ pub(crate) fn retarget_calls(stmts: &mut [Stmt], retarget: HashMap<NodeId, Symbo
 /// [`nsl_semantic::Rewrite`]). True if anything was written out, in which case
 /// the module is to be checked again. Only then: a request for an expression
 /// this walk does not reach must not check the module for ever.
+///
+/// `class_values` are the models whose class the program takes as a value. A
+/// call through an expression typed as one of them may be a call of the class,
+/// which has no instance to run `forward` on, so it is left as written and
+/// code generation refuses it.
 pub(crate) fn apply_rewrites(
     stmts: &mut [Stmt],
     analysis: &nsl_semantic::AnalysisResult,
+    class_values: &HashSet<Symbol>,
     interner: &mut Interner,
 ) -> bool {
-    if analysis.rewrites.is_empty() {
+    let may_be_class = |callee: &NodeId| {
+        matches!(analysis.type_map.get(callee).map(Type::strip_borrow),
+            Some(Type::Model { name, .. }) if class_values.contains(name))
+    };
+    let mut rewrites = analysis.rewrites.clone();
+    rewrites.retain(|callee, rewrite| *rewrite != Rewrite::CallForward || !may_be_class(callee));
+    if rewrites.is_empty() {
         return false;
     }
+    let asked = rewrites.len();
     let forward = Some(Symbol(interner.get_or_intern("forward")));
-    let mut walk = Renamer { rewrites: analysis.rewrites.clone(), forward, ..Renamer::default() };
+    let mut walk = Renamer { rewrites, forward, ..Renamer::default() };
     walk.block(stmts);
-    walk.rewrites.len() < analysis.rewrites.len()
+    walk.rewrites.len() < asked
 }
 
 /// The call a pipe stands for (see [`Rewrite::PipeCall`]).

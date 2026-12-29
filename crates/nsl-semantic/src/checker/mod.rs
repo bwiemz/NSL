@@ -46,11 +46,14 @@ pub struct TypeChecker<'a> {
     pub(crate) model_calls: Vec<crate::ModelArgCall>,
     /// See [`crate::Rewrite`].
     pub(crate) rewrites: HashMap<NodeId, crate::Rewrite>,
-    /// The type annotations of parameters that hold a model's class.
-    pub(crate) class_params: HashSet<NodeId>,
     /// The bindings that name a model class (its declaration or an import of
     /// it), so that the name used as a value is known to be the class.
     pub(crate) class_bindings: HashSet<(ScopeId, Symbol)>,
+    /// See [`crate::AnalysisResult::class_values`].
+    pub(crate) class_values: HashSet<Symbol>,
+    /// The object of the member access being checked: `M` of `M.f`, which
+    /// takes a member of the class and not the class.
+    member_object: Option<NodeId>,
     /// The bindings a `fn` or an import declares. A call of any other binding
     /// of the program is a call of a function value, whose effects its name
     /// does not tell.
@@ -147,8 +150,9 @@ impl<'a> TypeChecker<'a> {
             type_map: HashMap::new(),
             model_calls: Vec::new(),
             rewrites: HashMap::new(),
-            class_params: HashSet::new(),
             class_bindings: HashSet::new(),
+            class_values: HashSet::new(),
+            member_object: None,
             fn_bindings: HashSet::new(),
             effect_checker: crate::effects::EffectChecker::new(),
             current_scope: ScopeId::ROOT,
@@ -397,8 +401,6 @@ impl<'a> TypeChecker<'a> {
             name: model_def.name,
             fields,
             methods,
-            takes_self: self.methods_taking_self(model_def),
-            class: false,
         }
     }
 
@@ -440,14 +442,12 @@ impl<'a> TypeChecker<'a> {
                 if name == "self" {
                     return None;
                 }
-                Some(match &p.type_ann {
-                    Some(t) if self.class_params.contains(&t.id) => {
-                        let ty = self.resolve_type(t);
-                        self.class_value(ty)
-                    }
-                    Some(t) => self.resolve_type(t),
-                    None => Type::Unknown,
-                })
+                Some(
+                    p.type_ann
+                        .as_ref()
+                        .map(|t| self.resolve_type(t))
+                        .unwrap_or(Type::Unknown),
+                )
             })
             .collect();
         let ret = fn_def

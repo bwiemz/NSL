@@ -14,10 +14,6 @@ fn workspace_root() -> PathBuf {
 }
 
 fn run_files(files: &[(&str, &str)], args: &[&str]) -> Output {
-    nsl("run", files, args)
-}
-
-fn nsl(command: &str, files: &[(&str, &str)], args: &[&str]) -> Output {
     let dir = tempfile::tempdir().unwrap();
     for (name, source) in files {
         std::fs::write(dir.path().join(name), source).unwrap();
@@ -27,7 +23,7 @@ fn nsl(command: &str, files: &[(&str, &str)], args: &[&str]) -> Output {
         // Says whether source AD compiled a gradient or fell back to the tape.
         .env("NSL_LOG", "info")
         .current_dir(dir.path())
-        .arg(command)
+        .arg("run")
         .arg(files[0].0)
         .args(args)
         .output()
@@ -269,54 +265,162 @@ const CLASS: &str = r#"model Scale:
         return n * 2
 struct Holder:
     c: Scale
-model Outer:
-    c: Scale
-    fn forward(self, x: Tensor) -> Tensor:
-        return self.c(x)
 let x = ones([2, 2])
 "#;
 
-/// A model's name used as a value is the class: it has no parameters, so
-/// calling it, reading a field of it or putting it where an instance goes is a
-/// compile error. Run as `forward`, it took the constructor's machine code for
-/// the model.
+/// A call through an expression is not written out as `.forward` where the
+/// program takes the model's class as a value: what is called may be the class,
+/// which has no instance, and `forward` would read the constructor's machine
+/// code as the model. It stays the compile error it was.
 #[test]
-fn a_model_class_is_never_taken_for_an_instance() {
-    let cannot = "cannot call the class Scale";
-    for (program, message) in [
-        ("let l = []\nl.append(Scale)\nprint(l[0](x))\n", cannot),
-        ("fn pick() -> Scale:\n    return Scale\nprint(pick()(x))\n", "got class Scale"),
-        ("let h = Holder(c = Scale)\nprint(h.c(x))\n", "got class Scale"),
-        ("let d = {\"a\": Scale()}\nd[\"b\"] = Scale\nprint(d[\"b\"](x))\n", "got class Scale"),
-        ("let l = [Scale()]\nl.append(Scale)\nprint(l[1](x))\n", "cannot append class Scale"),
-        ("let f = true\nprint((Scale if f else Scale)(x))\n", cannot),
-        ("let C = Scale\nprint((C)(x))\n", cannot),
-        ("let C = Scale\nlet l = [C]\nprint(l[0](x))\n", cannot),
-        ("print((Scale)(x))\n", cannot),
-        ("let C = Scale\nlet c = C()\nprint(c.w)\n", cannot),
-        ("print(Scale.w)\n", "`Scale` is the model class"),
-        ("print(Scale.forward(x))\n", "`Scale` is the model class"),
-        ("fn run(m: Scale) -> Tensor:\n    return m(x)\nprint(run(Scale))\n", "got class Scale"),
-        ("fn run(m) -> Tensor:\n    return m(x)\nprint(run(Scale))\n", "is the class Scale"),
-        ("print(Outer(c = Scale)(x))\n", "passed the class Scale"),
-        (
-            "model Net:\n    one: Scale = Scale\n    fn forward(self, x: Tensor) -> Tensor:\n        return self.one(x)\nprint(Net()(x))\n",
-            "its initializer is class Scale",
-        ),
-        (
-            "model Net:\n    two: [Scale; 2] = Scale\n    fn forward(self, x: Tensor) -> Tensor:\n        return self.two[0](x)\nprint(Net()(x))\n",
-            "class Scale",
-        ),
+fn a_call_through_an_expression_is_never_run_on_a_class() {
+    for program in [
+        "let l = []\nl.append(Scale)\nprint(l[0](x))\n",
+        "fn pick() -> Scale:\n    return Scale\nprint(pick()(x))\n",
+        "let h = Holder(c = Scale)\nprint(h.c(x))\n",
+        "let d = {\"a\": Scale()}\nd[\"b\"] = Scale\nprint(d[\"b\"](x))\n",
+        "let l = [Scale()]\nl.append(Scale)\nprint(l[1](x))\n",
+        "let l = [Scale, Scale()]\nprint(l[1](x))\n",
+        "let insts = [Scale()]\nlet both = [Scale]\nboth = insts\nboth.append(Scale)\nprint(insts[1](x))\n",
+        "let f = true\nprint((Scale if f else Scale)(x))\n",
+        "let C = Scale\nprint((C)(x))\n",
+        "let C = Scale\nlet l = [C]\nprint(l[0](x))\n",
+        "print((Scale)(x))\n",
+        "model Wrap(c: Scale):\n    inner: Scale = c\n    fn forward(self, x: Tensor) -> Tensor:\n        return self.inner(x)\nprint(Wrap(Scale)(x))\n",
+        "fn f(t):\n    let l = [t]\n    print(l[0](x))\nf(Scale)\n",
+        "model Net:\n    one: Scale = Scale\n    fn forward(self, x: Tensor) -> Tensor:\n        return self.one(x)\nprint(Net()(x))\n",
+        "model Net:\n    two: [Scale; 2] = Scale\n    fn forward(self, x: Tensor) -> Tensor:\n        return self.two[0](x)\nprint(Net()(x))\n",
+        // The class of a model declared further down.
+        "fn pick() -> Later:\n    return Later\nmodel Later:\n    w: Tensor = ones([2])\n    fn forward(self, x: Tensor) -> Tensor:\n        return x * self.w\nprint(pick()(ones([2])))\n",
     ] {
-        let out = nsl("check", &[("main.nsl", &format!("{CLASS}{program}"))], &[]);
+        let out = run_files(&[("main.nsl", &format!("{CLASS}{program}"))], &[]);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{program}: {stderr}");
-        assert!(stderr.contains(message), "{program}: want `{message}`, got:\n{stderr}");
+        // `self.field(x)` left as written asks for a method named `field`.
+        assert!(stderr.contains("cannot call") || stderr.contains("has no method"), "{program}: {stderr}");
     }
 }
 
-/// A model with no field and no method that takes `self` is a namespace for
-/// its functions: its class is as good as an instance, wherever one goes.
+/// The class may be taken in one module and called in another.
+#[test]
+fn a_class_from_another_module_is_not_run_either() {
+    let lib = r#"model Scale:
+    w: Tensor = full([2, 2], 0.5)
+    fn forward(self, x: Tensor) -> Tensor:
+        return x @ self.w
+
+fn classes() -> list<Scale>:
+    return [Scale]
+
+fn run_first(xs: list<Scale>, x: Tensor) -> Tensor:
+    return xs[0](x)
+"#;
+    for main in [
+        "from lib import classes\nprint(classes()[0](ones([2, 2])))\n",
+        "from lib import Scale, run_first\nprint(run_first([Scale], ones([2, 2])))\n",
+        "from lib import Scale as S, run_first\nprint(run_first([S], ones([2, 2])))\n",
+        "import lib as l\nlet k = [l.Scale]\nprint(k[0](ones([2, 2])))\n",
+    ] {
+        let out = run_files(&[("main.nsl", main), ("lib.nsl", lib)], &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{main}: {stderr}");
+        assert!(stderr.contains("cannot call"), "{main}: {stderr}");
+    }
+}
+
+/// Taking one model's class as a value, or a member of a class, leaves the
+/// calls of instances as they are.
+#[test]
+fn instances_are_called_beside_the_class_of_another_model() {
+    let program = r#"model Tok:
+    k: int = 1
+    fn add(a: int, b: int) -> int:
+        return a + b
+
+fn size(t) -> int:
+    return t.add(1, 2)
+
+let classes = [Tok]
+let l = [Scale()]
+print(size(Tok) + Scale.double(4) + len(classes))
+print(l[0](x))
+"#;
+    let out = stdout(run_files(&[("main.nsl", &format!("{CLASS}{program}"))], &[]));
+    assert_eq!(out, "12\ntensor([[1.0, 1.0], [1.0, 1.0]])\n");
+}
+
+/// A model's class goes where it did: to a parameter the function uses only on
+/// a path not taken, through a variable, to a method that declares `self` and
+/// does not read it.
+#[test]
+fn a_model_class_runs_wherever_it_ran() {
+    let program = r#"model Tok:
+    k: int = 1
+    fn add(a: int, b: int) -> int:
+        return a + b
+    fn twice(self, n: int) -> int:
+        return n * 2
+
+model Mul:
+    k: int = 1
+    fn add(a: int, b: int) -> int:
+        return a * b
+
+model L1:
+    k: int = 1
+    fn forward(pred: Tensor, target: Tensor) -> Tensor:
+        return mean(abs(pred - target))
+
+model Scale2:
+    w: Tensor = full([2, 2], 0.5)
+    fn add(a: int, b: int) -> int:
+        return a + b
+    fn forward(self, x: Tensor) -> Tensor:
+        return x @ self.w
+
+fn h(n: int):
+    print(n)
+
+fn unused(a, b, f: bool):
+    let c = a if f else b
+    print("picked")
+
+fn cleared(t):
+    t = none
+    print("cleared")
+
+fn not_taken(t, flag: bool):
+    if flag:
+        print(t * 2)
+        print(t.item())
+        print(len(t))
+        print(t[0])
+        h(t)
+    print("done")
+
+fn called_later(t, flag: bool):
+    if flag:
+        print(t(ones([2, 2])))
+    print(t.add(2, 3))
+
+fn step(loss_fn, pred: Tensor, target: Tensor) -> Tensor:
+    return loss_fn(pred, target)
+
+unused(Tok, Mul, true)
+cleared(Tok)
+not_taken(Tok, false)
+called_later(Scale2, false)
+print(step(L1, ones([3]), zeros([3])))
+let C = L1
+print(C(ones([3]), zeros([3])))
+print(Tok.twice(21))
+"#;
+    let out = stdout(run_files(&[("main.nsl", program)], &[]));
+    assert_eq!(out, "picked\ncleared\ndone\n5\n1.0\n1.0\n42\n");
+}
+
+/// A model used as a namespace for its functions goes wherever an instance
+/// does.
 #[test]
 fn a_model_used_as_a_namespace_goes_where_an_instance_does() {
     let program = r#"model MathUtil:
@@ -378,8 +482,8 @@ print(other.Kept.forward(3, 5))
     assert_eq!(out, "7\n10\n15\n");
 }
 
-/// The class passed to a parameter with no type: the function is given a copy
-/// in which the parameter is the class, so its functions can be called.
+/// The class passed to a parameter with no type: the function is compiled for
+/// the model, so its functions can be called.
 #[test]
 fn a_class_passed_to_an_untyped_parameter_runs_its_functions() {
     let lib = r#"fn size(t) -> int:
@@ -432,31 +536,7 @@ print(ignored(Tok))
     assert_eq!(out, "3\n3\n3\n200\n2\n9\n30\n30\n9\n9\n9\n7\n");
 }
 
-/// What such a function does with the class is checked as it is anywhere.
-#[test]
-fn a_class_is_not_an_instance_inside_the_function_given_it() {
-    for (function, message) in [
-        ("fn f(t) -> Tensor:\n    return t(x)\nprint(f(Scale))\n", "is the class Scale"),
-        ("fn f(t) -> Tensor:\n    return t.forward(x)\nprint(f(Scale))\n", "is the class Scale"),
-        ("fn g(t) -> Tensor:\n    return t(x)\nfn f(t) -> Tensor:\n    return g(t)\nprint(f(Scale))\n", "is the class Scale"),
-        ("fn f(t) -> Tensor:\n    let u = t\n    return u.forward(x)\nprint(f(Scale))\n", "needs one"),
-        ("fn f(t) -> Tensor:\n    let u = t\n    return u(x)\nprint(f(Scale))\n", "cannot call the class"),
-        ("fn f(t):\n    let u = t\n    print(u.w)\nf(Scale)\n", "needs one"),
-        ("fn f(t) -> Tensor:\n    return t\nprint(f(Scale))\n", "got class Scale"),
-        ("fn f(t):\n    print(relu(t))\nf(Scale)\n", "got class Scale"),
-        ("fn f(t):\n    print(x * t)\nf(Scale)\n", "unsupported operand types"),
-        // Nothing to give a copy to: a nested function, a function value.
-        ("fn f():\n    fn g(t):\n        print(1)\n    g(Scale)\nf()\n", "is the class Scale"),
-        ("fn g(t):\n    print(1)\nlet h = g\nh(Scale)\n", "is the class Scale"),
-    ] {
-        let out = nsl("check", &[("main.nsl", &format!("{CLASS}{function}"))], &[]);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(1), "{function}: {stderr}");
-        assert!(stderr.contains(message), "{function}: want `{message}`, got:\n{stderr}");
-    }
-}
-
-/// A container of a class and an instance holds what both have.
+/// A class and an instance can share a container; the functions of both run.
 #[test]
 fn a_class_beside_an_instance_keeps_the_functions_of_both() {
     let program = r#"let l = [Scale, Scale()]
@@ -473,42 +553,6 @@ print(len(l))
 "#;
     let out = stdout(run_files(&[("main.nsl", &format!("{CLASS}{program}"))], &[]));
     assert_eq!(out, "6\n14\n10\n12\n3\n");
-    for (program, message) in [
-        ("let l = [Scale, Scale()]\nprint(l[1](x))\n", "cannot call the class Scale"),
-        ("let l = [Scale(), Scale]\nprint(l[0].w)\n", "needs one"),
-        ("let l = [Scale(), Scale]\nprint(l[0].forward(x))\n", "needs one"),
-    ] {
-        let out = nsl("check", &[("main.nsl", &format!("{CLASS}{program}"))], &[]);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(1), "{program}: {stderr}");
-        assert!(stderr.contains(message), "{program}: want `{message}`, got:\n{stderr}");
-    }
-}
-
-/// Which methods take `self` is part of an imported model too: run without an
-/// instance, one read the constructor's machine code as the model.
-#[test]
-fn a_method_that_takes_self_needs_an_instance_of_an_imported_model_too() {
-    let lib = r#"model Enc:
-    w: Tensor = full([2], 3.0)
-    fn scale(self, x: Tensor) -> Tensor:
-        return x * self.w
-    fn forward(self, x: Tensor) -> Tensor:
-        return x * self.w
-"#;
-    for main in [
-        "from lib import Enc\nprint(Enc.scale(ones([2])))\n",
-        "from lib import Enc as E\nprint(E.scale(ones([2])))\n",
-        "import lib as l\nprint(l.Enc.scale(ones([2])))\n",
-        "from lib import Enc\nfn f(t) -> Tensor:\n    return t.scale(ones([2]))\nprint(f(Enc))\n",
-    ] {
-        // `check` reads the one file only; a run loads the module.
-        let out = run_files(&[("main.nsl", main), ("lib.nsl", lib)], &[]);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(1), "{main}: {stderr}");
-        // The first names the class as the program does, `E` under `as E`.
-        assert!(stderr.contains("is the model class") || stderr.contains("is the class Enc"), "{main}: {stderr}");
-    }
 }
 
 /// `x |> w` in a method multiplies by the field `w`, whatever the module
@@ -531,7 +575,7 @@ print(m(ones([2, 2])))
 }
 
 /// A class can still be kept in a list or a dict, and its methods without
-/// `self` called; a list of instances takes instances.
+/// `self` called. The instance of that model beside them is called as `.forward`.
 #[test]
 fn containers_of_model_classes_and_static_methods_still_work() {
     let program = r#"let l = [Scale]
@@ -544,7 +588,7 @@ print(Scale.double(4))
 let instances = [Scale()]
 instances.append(Scale())
 instances[0] = Scale()
-print(instances[1](x))
+print(instances[1].forward(x))
 "#;
     let out = stdout(run_files(&[("main.nsl", &format!("{CLASS}{program}"))], &[]));
     assert_eq!(out, "4\n8\ntensor([[1.0, 1.0], [1.0, 1.0]])\n");

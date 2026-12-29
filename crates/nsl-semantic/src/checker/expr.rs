@@ -116,11 +116,10 @@ impl<'a> TypeChecker<'a> {
                 if let Some((sid, info)) = self.scopes.lookup(self.current_scope, *sym) {
                     let ty = info.ty.clone();
                     self.refuse_retyped_use(sid, *sym, &ty, expr.span);
-                    if self.callee != Some(expr.id) && self.class_bindings.contains(&(sid, *sym)) {
-                        self.class_value(ty)
-                    } else {
-                        ty
+                    if self.class_bindings.contains(&(sid, *sym)) {
+                        self.note_class_value(expr.id, *sym, &ty);
                     }
+                    ty
                 } else {
                     let name = self.resolve_name(*sym);
                     let mut error = Diagnostic::error(format!("undefined variable `{name}`"))
@@ -150,12 +149,15 @@ impl<'a> TypeChecker<'a> {
             ExprKind::UnaryOp { op, operand } => self.check_unary_op(*op, operand, expr.span),
             ExprKind::Call { callee, args } => self.check_call(callee, args, expr.span),
             ExprKind::MemberAccess { object, member } => {
-                let mut ty = self.check_member_access(object, *member, expr.span);
+                let of_a_member = self.member_object;
+                self.member_object = Some(object.id);
+                let ty = self.check_member_access(object, *member, expr.span);
+                self.member_object = of_a_member;
                 // A module exports the models it declares, never instances.
-                if self.callee != Some(expr.id)
+                if matches!(ty, Type::Model { .. })
                     && matches!(self.type_map.get(&object.id), Some(Type::Module { .. }))
                 {
-                    ty = self.class_value(ty);
+                    self.note_class_value(expr.id, *member, &ty);
                 }
                 if self.callee != Some(expr.id)
                     && self.refuse_read_of_untyped(object, *member, expr.span)
@@ -240,7 +242,7 @@ impl<'a> TypeChecker<'a> {
             ExprKind::Pipe { left, right } => {
                 let left_ty = self.check_expr(left);
                 let right_ty = self.check_expr(right);
-                self.record_model_arguments(right, &[(&left_ty, left.span)]);
+                self.record_model_arguments(right, std::slice::from_ref(&left_ty));
                 match &right_ty {
                     Type::Function { ret, .. } => *ret.clone(),
                     _ => {
@@ -390,16 +392,16 @@ impl<'a> TypeChecker<'a> {
                     self.diagnostics.push(
                         Diagnostic::error(format!(
                             "if-expression branch type mismatch: then branch has type {}, else branch has type {}",
-                            self.describe(&then_ty),
-                            self.describe(&else_ty)
+                            display_type(&then_ty),
+                            display_type(&else_ty)
                         ))
                         .with_label(
                             then_expr.span,
-                            format!("then branch is {}", self.describe(&then_ty)),
+                            format!("then branch is {}", display_type(&then_ty)),
                         )
                         .with_label(
                             else_expr.span,
-                            format!("else branch is {}", self.describe(&else_ty)),
+                            format!("else branch is {}", display_type(&else_ty)),
                         ),
                     );
                     Type::Unknown

@@ -25,11 +25,11 @@ impl<'a> TypeChecker<'a> {
                     self.diagnostics.push(
                         Diagnostic::error(format!(
                             "type mismatch: annotation is {}, but value has type {}",
-                            self.describe(ann), self.describe(val)
+                            display_type(ann), display_type(val)
                         ))
                         .with_label(
                             value.unwrap().span,
-                            format!("expected {}", self.describe(ann)),
+                            format!("expected {}", display_type(ann)),
                         ),
                     );
                 }

@@ -520,80 +520,49 @@ impl<'a> TypeChecker<'a> {
             .is_none_or(|(_, info)| info.is_builtin)
     }
 
+    /// Note that `expr`, naming the class of a model, takes the class as a
+    /// value, unless it is called (a constructor) or a member is taken of it
+    /// ([`crate::AnalysisResult::class_values`]).
+    pub(crate) fn note_class_value(&mut self, expr: NodeId, name: Symbol, ty: &Type) {
+        if self.callee == Some(expr) || self.member_object == Some(expr) {
+            return;
+        }
+        // The type is not yet known where the model is declared further down.
+        self.class_values.insert(name);
+        if let Type::Model { name, .. } = ty {
+            self.class_values.insert(*name);
+        }
+    }
+
     /// Note a call of a module-level or imported function with a model among
-    /// its arguments ([`crate::ModelArgCall`]). Returns the positions of the
-    /// classes among them that are left to the copy made for them.
-    pub(crate) fn record_model_arguments(&mut self, callee: &Expr, args: &[(&Type, Span)]) -> Vec<usize> {
+    /// its arguments ([`crate::ModelArgCall`]).
+    pub(crate) fn record_model_arguments(&mut self, callee: &Expr, arg_types: &[Type]) {
+        let models: Vec<(usize, Type)> = arg_types
+            .iter()
+            .map(Type::strip_borrow)
+            .enumerate()
+            .filter(|(_, ty)| matches!(ty, Type::Model { .. }))
+            .map(|(i, ty)| (i, ty.clone()))
+            .collect();
+        if models.is_empty() {
+            return;
+        }
         let (function, module) = match &callee.kind {
             ExprKind::Ident(sym) => match self.scopes.lookup(self.current_scope, *sym) {
                 Some((ScopeId::ROOT, info)) if !info.is_builtin && matches!(info.ty, Type::Function { .. }) => {
                     (*sym, None)
                 }
-                _ => return Vec::new(),
+                _ => return,
             },
             ExprKind::MemberAccess { object, member } => match &object.kind {
                 ExprKind::Ident(alias) if matches!(self.type_map.get(&object.id), Some(Type::Module { .. })) => {
                     (*member, Some(*alias))
                 }
-                _ => return Vec::new(),
+                _ => return,
             },
-            _ => return Vec::new(),
+            _ => return,
         };
-        let params = match self.type_map.get(&callee.id) {
-            Some(Type::Function { params, .. }) => params.clone(),
-            _ => Vec::new(),
-        };
-        let mut models = Vec::new();
-        let mut classes = Vec::new();
-        for (position, (ty, span)) in args.iter().enumerate() {
-            let ty = ty.strip_borrow();
-            if !matches!(ty, Type::Model { .. }) {
-                continue;
-            }
-            let refusal = if !self.is_class(ty) {
-                None
-            } else if matches!(params.get(position), Some(Type::Unknown)) {
-                classes.push(position);
-                Some(self.class_argument_error(position, *span, ty))
-            } else {
-                // A parameter with a type: checked as any argument is.
-                continue;
-            };
-            models.push(crate::ModelArg { position, ty: ty.clone(), refusal });
-        }
-        if !models.is_empty() {
-            self.model_calls.push(crate::ModelArgCall { callee: callee.id, function, module, args: models });
-        }
-        classes
-    }
-
-    /// The type of a model class used as a value. It shares `Type::Model`
-    /// with instances (a class may be kept in a list, and its methods that
-    /// take no `self` called), and is marked so that nothing takes it for
-    /// one: it cannot be called, read from, or stored where an instance goes.
-    ///
-    /// A model with no field and no method that takes `self` is left unmarked:
-    /// no use of an instance of it reads the instance, so the class serves as
-    /// one (a model used as a namespace for its functions).
-    pub(crate) fn class_value(&self, mut ty: Type) -> Type {
-        if let Type::Model { fields, takes_self, class, .. } = &mut ty {
-            *class = !fields.is_empty() || !takes_self.is_empty();
-        }
-        ty
-    }
-
-    /// Whether `ty` is [`Self::class_value`]'s.
-    pub(crate) fn is_class(&self, ty: &Type) -> bool {
-        matches!(ty.strip_borrow(), Type::Model { class: true, .. })
-    }
-
-    /// Whether `ty` is a model class or a container of one.
-    pub(crate) fn holds_class(&self, ty: &Type) -> bool {
-        match ty.strip_borrow() {
-            Type::List(elem) | Type::Dict(_, elem) => self.holds_class(elem),
-            Type::Tuple(elems) => elems.iter().any(|elem| self.holds_class(elem)),
-            ty => self.is_class(ty),
-        }
+        self.model_calls.push(crate::ModelArgCall { callee: callee.id, function, module, args: models });
     }
 
     /// Whether a call of `callee`, typed as a model instance, is to be written
@@ -639,8 +608,7 @@ impl<'a> TypeChecker<'a> {
         };
         self.check_named_argument_order(callee, args);
         self.check_kl_ce_literals(callee, args);
-        let passed: Vec<(&Type, Span)> = arg_types.iter().zip(args).map(|(ty, arg)| (ty, arg.span)).collect();
-        let classes_for_copies = self.record_model_arguments(callee, &passed);
+        self.record_model_arguments(callee, &arg_types);
 
         if let ExprKind::MemberAccess { object, member } = &callee.kind
             && self.type_map.get(&object.id).is_some_and(|t| *t.strip_borrow() == Type::Str)
@@ -961,19 +929,6 @@ impl<'a> TypeChecker<'a> {
             }
         }
 
-        // A class kept in a variable or a container. Calling it was compiled
-        // as `forward` on an instance that does not exist.
-        if self.is_class(&callee_ty) {
-            let Type::Model { name, .. } = callee_ty.strip_borrow() else { return Type::Error };
-            let name = self.resolve_name(*name);
-            self.error(
-                format!("cannot call the class {name}: it is not an instance, and is constructed only by its name"),
-                span,
-                format!("construct an instance with `{name}(...)` and call that"),
-            );
-            return Type::Error;
-        }
-
         // `self.layer(x)`, `blocks[i](x)`: what is called is a model instance,
         // so this is its `forward`, which the front end writes out.
         if let Type::Model { methods, .. } = callee_ty.strip_borrow()
@@ -1015,7 +970,7 @@ impl<'a> TypeChecker<'a> {
                     arg_types.iter().zip(params.iter()).enumerate()
                 {
                     self.check_argument(i, &args[i], arg_ty, param_ty);
-                    if own && matches!(param_ty, Type::Unknown) && !classes_for_copies.contains(&i) {
+                    if own && matches!(param_ty, Type::Unknown) {
                         self.check_untyped_argument(i, &args[i], arg_ty);
                     }
                 }
@@ -1023,18 +978,6 @@ impl<'a> TypeChecker<'a> {
                 *ret.clone()
             }
             Type::Model { name, methods, .. } => {
-                // A constructor's and `forward`'s parameters are not checked
-                // here, so a class would reach an instance's place unseen.
-                for (arg, ty) in args.iter().zip(&arg_types) {
-                    if self.holds_class(ty) {
-                        let got = self.describe(ty);
-                        self.error(
-                            format!("a model cannot be passed the {got}"),
-                            arg.span,
-                            "a model's name alone is the class; construct an instance with `(...)`",
-                        );
-                    }
-                }
                 // `m(x)` on a model instance runs its `forward`, and is what
                 // that returns. (Typed as the model, the result of
                 // `float(m(x))` was the tensor's address.)
@@ -1684,22 +1627,7 @@ impl<'a> TypeChecker<'a> {
                     Type::Error
                 }
             },
-            Type::Model { name, fields, methods, takes_self, class } => {
-                // A class has no fields, and only its methods without `self`
-                // can run without an instance. Anything else read the
-                // constructor's machine code as the model.
-                if *class
-                    && (takes_self.contains(&member)
-                        || !methods.iter().any(|(method, _)| *method == member))
-                {
-                    let (model, member) = (self.resolve_name(*name), self.resolve_name(member));
-                    self.error(
-                        format!("`{model}` is the model class, not an instance: `.{member}` needs one"),
-                        span,
-                        format!("construct it with `{model}(...)`"),
-                    );
-                    return Type::Error;
-                }
+            Type::Model { fields, methods, .. } => {
                 if let Some((_, field_ty)) = fields.iter().find(|(name, _)| *name == member) {
                     return field_ty.clone();
                 }

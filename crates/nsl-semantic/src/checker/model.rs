@@ -46,16 +46,6 @@ impl<'a> TypeChecker<'a> {
                         self.check_field_init_dtype(*name, &ty, &init_ty, init_expr.span);
                         if let Type::FixedModelArray { element_model, size } = ty {
                             self.check_model_array_init(element_model, size, init_expr);
-                        } else if self.holds_class(&init_ty) && !is_assignable(&init_ty, &ty) {
-                            // `layer: Linear = Linear`, the `()` forgotten: the
-                            // field's calls would have no instance to run on.
-                            let field = self.resolve_name(*name);
-                            let (want, got) = (self.describe(&ty), self.describe(&init_ty));
-                            self.error(
-                                format!("field `{field}` is {want}, but its initializer is {got}"),
-                                init_expr.span,
-                                "a model's name alone is the class; construct an instance with `(...)`",
-                            );
                         }
                     }
                     for deco in decorators {
@@ -196,13 +186,10 @@ impl<'a> TypeChecker<'a> {
         }
 
         // Build complete self type with all fields and methods
-        let takes_self = self.methods_taking_self(model_def);
         let complete_self_type = Type::Model {
             name: model_def.name,
             fields: fields.clone(),
             methods: methods.clone(),
-            takes_self: takes_self.clone(),
-            class: false,
         };
 
         // Pass 2: Check method bodies with complete self type. The method's
@@ -249,8 +236,6 @@ impl<'a> TypeChecker<'a> {
             name: model_def.name,
             fields,
             methods,
-            takes_self,
-            class: false,
         };
         if let Some(info) = self.scopes.lookup_mut(self.current_scope, model_def.name) {
             info.ty = model_ty;
@@ -258,22 +243,6 @@ impl<'a> TypeChecker<'a> {
             self.declare_symbol(model_def.name, model_ty, model_def.span, true, false);
         }
         self.class_bindings.insert((self.current_scope, model_def.name));
-    }
-
-    /// The methods of `model_def` that declare a `self` parameter.
-    pub(crate) fn methods_taking_self(&self, model_def: &ModelDef) -> Vec<Symbol> {
-        model_def
-            .members
-            .iter()
-            .filter_map(|member| match member {
-                ModelMember::Method(method, _)
-                    if method.params.iter().any(|p| self.resolve_name(p.name) == "self") =>
-                {
-                    Some(method.name)
-                }
-                _ => None,
-            })
-            .collect()
     }
 
     /// The initialiser of a `[M; n]` field is either one expression the
@@ -304,12 +273,11 @@ impl<'a> TypeChecker<'a> {
         for element in elements {
             let element_ty = self.type_map.get(&element.id).cloned().unwrap_or(Type::Unknown);
             let fits = match &element_ty {
-                Type::Model { name, .. } => *name == element_model && !self.is_class(&element_ty),
+                Type::Model { name, .. } => *name == element_model,
                 other => other.is_indeterminate(),
             };
             if !fits {
                 let found = match &element_ty {
-                    Type::Model { .. } if self.is_class(&element_ty) => format!("the {}", self.describe(&element_ty)),
                     Type::Model { name, .. } => format!("a `{}`", self.resolve_name(*name)),
                     other => display_type(other),
                 };

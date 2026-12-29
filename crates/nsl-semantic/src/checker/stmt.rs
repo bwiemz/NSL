@@ -166,7 +166,7 @@ impl<'a> TypeChecker<'a> {
                         self.diagnostics.push(
                             Diagnostic::error(format!(
                                 "return type mismatch: expected {}, got {}",
-                                self.describe(expected), self.describe(&ty)
+                                display_type(expected), display_type(&ty)
                             ))
                             .with_label(expr.span, "wrong type"),
                         );
@@ -248,7 +248,7 @@ impl<'a> TypeChecker<'a> {
                         self.diagnostics.push(
                             Diagnostic::error(format!(
                                 "type mismatch in assignment: expected {}, got {}",
-                                self.describe(&target_ty), self.describe(&value_ty)
+                                display_type(&target_ty), display_type(&value_ty)
                             ))
                             .with_label(value.span, "wrong type"),
                         );
@@ -1292,9 +1292,9 @@ impl<'a> TypeChecker<'a> {
                     .collect();
 
                 // Get the source model's methods
-                let (model_methods, takes_self) = match &source_ty {
-                    Type::Model { methods, takes_self, .. } => (methods.clone(), takes_self.clone()),
-                    _ => (Vec::new(), Vec::new()),
+                let model_methods = match &source_ty {
+                    Type::Model { methods, .. } => methods.clone(),
+                    _ => Vec::new(),
                 };
 
                 // Register output variable with quantized Model type
@@ -1302,8 +1302,6 @@ impl<'a> TypeChecker<'a> {
                     name: quant.name,
                     fields: quantized_fields,
                     methods: model_methods,
-                    takes_self,
-                    class: false,
                 };
                 self.declare_symbol(quant.name, quant_model_ty, quant.span, true, false);
             }

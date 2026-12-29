@@ -748,7 +748,6 @@ pub fn load_all_modules(
                 interner,
                 &import_types,
                 &import_param_names,
-                &specializer.class_params,
                 false,
             );
 
@@ -769,26 +768,19 @@ pub fn load_all_modules(
             let param_names = nsl_semantic::declared_param_names(&asts[i].stmts, interner);
             analyzed.push(Analyzed { analysis, exports, param_names });
         }
+        // A class taken as a value in one module can be called in another.
+        let class_values: HashSet<Symbol> =
+            analyzed.iter().flat_map(|a| a.analysis.class_values.iter().copied()).collect();
         let mut rewritten = false;
         for (ast, a) in asts.iter_mut().zip(&analyzed) {
-            rewritten |= crate::unique_names::apply_rewrites(&mut ast.stmts, &a.analysis, interner);
+            rewritten |= crate::unique_names::apply_rewrites(&mut ast.stmts, &a.analysis, &class_values, interner);
         }
         if rewritten {
             continue;
         }
         let calls: Vec<_> = analyzed.iter_mut().map(|a| std::mem::take(&mut a.analysis.model_calls)).collect();
         if !specializer.apply(&mut asts, &mut imports, &calls, interner) {
-            let mut refused_in = None;
-            for (module, mut diag) in std::mem::take(&mut specializer.refused) {
-                specializer.explain(&mut diag, interner);
-                names.restore(&dep_order[module], &mut diag, interner);
-                diagnostics.push(diag);
-                refused_in.get_or_insert(&dep_order[module]);
-            }
             diagnostics.iter().for_each(|d| source_map.emit_diagnostic(d));
-            if let Some(path) = refused_in {
-                return Err(format!("type errors in '{}'", path.display()));
-            }
             break analyzed;
         }
     };
