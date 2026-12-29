@@ -72,7 +72,7 @@ mod x86 {
 
     /// Columns of C computed in one pass over A: the widest of the passes a
     /// product is made of.
-    const MOST_COLUMNS: usize = 8;
+    const MOST_COLUMNS: usize = 4;
 
     /// From this many bytes of A on, its rows are asked for ahead of their use: the
     /// hardware does not see the pattern of many short reads from many rows.
@@ -311,9 +311,6 @@ mod x86 {
                 let done = if left >= MOST_COLUMNS {
                     pass::<V, MOST_COLUMNS>(p, j, far);
                     MOST_COLUMNS
-                } else if left >= 4 {
-                    pass::<V, 4>(p, j, far);
-                    4
                 } else if left >= 2 {
                     pass::<V, 2>(p, j, far);
                     2

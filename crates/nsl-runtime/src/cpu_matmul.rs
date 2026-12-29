@@ -7,7 +7,7 @@
 //! layer) they would mostly compute rows that do not exist. The `thin` loops
 //! here do those. Likewise the tiles are up to 16 columns wide, so a product
 //! of only a few columns (a matrix times a column vector) goes to the `narrow`
-//! kernels, which work on the rows of A side by side.
+//! kernels, which work on the rows of A side by side, when `k` is not small.
 //!
 //! All round alike: an element of C is the sum, over blocks of 256 values of
 //! `k`, of that block's products added in the order of `k`, each fused into its
@@ -37,10 +37,14 @@ const TILE: usize = 16;
 const MACS_PER_NS: usize = 32;
 const NARROW_MACS_PER_NS: usize = 8;
 
-/// Most columns of C, and fewest rows of A, for which `narrow` beats the other
-/// paths when A's rows lie together.
-const NARROW_COLUMNS: usize = 12;
+/// Most columns of C, and fewest rows of A and values of `k`, for which
+/// `narrow` beats the other paths when A's rows lie together. It reads A once
+/// for 4, 2 or 1 columns; other counts take it several times over and can lose.
+/// For a small `k`, what it does for each element of C costs more than the
+/// products.
+const NARROW_COLUMNS: usize = 4;
 const NARROW_ROWS: usize = 3;
+const NARROW_TERMS: usize = 32;
 
 /// When A is a transposed view and C one column, the fewest rows for which the
 /// `thin` loops beat the other paths, taking C for a row.
@@ -299,7 +303,8 @@ impl<'a, T: Element> Plan<'a, T> {
             }
         }
         // `narrow` reads A along its rows.
-        let narrow = m >= NARROW_ROWS && n <= NARROW_COLUMNS && a.cs == 1;
+        let one_pass = n <= NARROW_COLUMNS && n.is_power_of_two();
+        let narrow = m >= NARROW_ROWS && one_pass && k >= NARROW_TERMS && a.cs == 1;
         let path = match T::narrow_kernel().filter(|_| narrow) {
             Some(kernel) => Path::Narrow(kernel),
             None if n == 1 && a.rs == 1 && m >= TRANSPOSED_ROWS => Path::Transposed,
@@ -1047,7 +1052,7 @@ mod tests {
     }
 
     /// The `narrow` kernels work on 16, 8 or 4 rows at a time, on 4 or 2 values
-    /// of `k` within blocks of 256, and on 8, 4, 2 or 1 columns.
+    /// of `k` within blocks of 256, and on 4, 2 or 1 columns.
     fn narrow_kernels_agree<T: Element>(
         kernels: Vec<(&'static str, narrow::Kernel<T>)>,
         of: fn(f64) -> T,
@@ -1100,7 +1105,7 @@ mod tests {
     /// took before there were `narrow` kernels, NaN signs and payloads too,
     /// which differ between those paths.
     fn special_values_keep_their_bits<T: Element>(of: fn(f64) -> T, bits: fn(u32) -> T, to: fn(T) -> f64) {
-        for (m, k, n) in [(3, 600, 1), (4, 5, 2), (8, 600, 1), (9, 600, 1), (33, 259, 3), (100, 40, 12), (300, 600, 1)] {
+        for (m, k, n) in [(3, 600, 1), (4, 33, 2), (8, 600, 1), (9, 600, 1), (33, 259, 2), (100, 40, 4), (300, 600, 1)] {
             for seed in 0..8 {
                 // Some rows meet several NaNs, some none.
                 let a = special(m * k, seed, 211, of, bits);
@@ -1153,8 +1158,8 @@ mod tests {
         let by_columns = |rows: usize| Operand { data: data.as_ptr(), rs: 1, cs: rows as isize };
         let stepped = Operand { data: data.as_ptr(), rs: 200, cs: 2 };
         let mut c = [0.0f32; 1];
-        let mut path = |a: Operand<f32>, m: usize, n: usize| {
-            match Plan::new(a, by_rows(n), c.as_mut_ptr(), &[], 1, m, 100, n).path {
+        let mut path = |a: Operand<f32>, m: usize, k: usize, n: usize| {
+            match Plan::new(a, by_rows(n), c.as_mut_ptr(), &[], 1, m, k, n).path {
                 Path::Packed => "packed",
                 Path::Thin => "thin",
                 Path::Narrow(_) => "narrow",
@@ -1162,15 +1167,24 @@ mod tests {
             }
         };
         let narrow = if f32::narrow_kernel().is_some() { "narrow" } else { "packed" };
-        assert_eq!(path(by_rows(100), 100, 1), narrow);
-        assert_eq!(path(by_rows(100), 100, NARROW_COLUMNS), narrow);
-        assert_eq!(path(by_rows(100), 100, NARROW_COLUMNS + 1), "packed");
-        assert_eq!(path(by_rows(100), 100, 1000), "packed");
-        assert_eq!(path(by_rows(100), 1, 1000), "thin");
-        assert_eq!(path(by_rows(100), 1, 1), "thin");
-        assert_eq!(path(by_columns(100), 100, 1), "transposed");
-        assert_eq!(path(by_columns(100), 100, 2), "packed");
-        assert_eq!(path(stepped, 100, 1), "packed");
+        assert_eq!(path(by_rows(100), 100, 100, 1), narrow);
+        assert_eq!(path(by_rows(100), 100, 100, 2), narrow);
+        assert_eq!(path(by_rows(100), 100, 100, NARROW_COLUMNS), narrow);
+        assert_eq!(path(by_rows(100), 100, 100, 3), "packed");
+        assert_eq!(path(by_rows(NARROW_TERMS), 100, NARROW_TERMS, 1), narrow);
+        assert_eq!(path(by_rows(100), 100, 100, NARROW_COLUMNS + 1), "packed");
+        assert_eq!(path(by_rows(100), 100, 100, 1000), "packed");
+        // Few values of `k`: the paths these products had before.
+        for k in [4, 16, NARROW_TERMS - 1] {
+            assert_eq!(path(by_rows(k), 100, k, 1), "packed", "k = {k}");
+            assert_eq!(path(by_rows(k), 100, k, 4), "packed", "k = {k}");
+        }
+        assert_eq!(path(by_rows(100), 1, 100, 1000), "thin");
+        assert_eq!(path(by_rows(100), 1, 100, 1), "thin");
+        assert_eq!(path(by_columns(100), 100, 100, 1), "transposed");
+        assert_eq!(path(by_columns(100), 100, 4, 1), "transposed");
+        assert_eq!(path(by_columns(100), 100, 100, 2), "packed");
+        assert_eq!(path(stepped, 100, 100, 1), "packed");
     }
 
     /// The column `matmul_into` writes may lie apart, and a transposed A has
