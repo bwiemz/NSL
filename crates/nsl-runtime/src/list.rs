@@ -34,34 +34,94 @@ pub struct NslList {
     tuples: u64,
     /// The slots holding a tensor this list has a reference of its own to,
     /// and may give up.
-    owned: Option<Box<Owned>>,
+    owned: Owned,
 }
 
 // Every list and tuple a program holds is one of these. One word more would
 // move it to the allocator's next size, 16 bytes more each.
 const _: () = assert!(std::mem::size_of::<NslList>() == 56);
 
-/// One bit per slot.
-#[derive(Default)]
-struct Owned(Vec<u64>);
+/// One bit per slot, in one word. 0 where no bit is set. A word with its low
+/// bit set holds those of the first [`INLINE_SLOTS`] above it, so that a list
+/// of a few tensors allocates nothing for them. Any other is a `Box<Vec<u64>>`
+/// with the bits of every slot, freed by [`Owned::clear`]: not by a `Drop`,
+/// which would cost every list that is freed a second look at the word.
+struct Owned(u64);
+
+const INLINE_SLOTS: usize = 63;
 
 impl Owned {
-    fn set(&mut self, index: usize) {
-        if index / 64 >= self.0.len() {
-            self.0.resize(index / 64 + 1, 0);
+    const NONE: Owned = Owned(0);
+
+    #[inline]
+    fn is_none(&self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    fn inline(&self) -> bool {
+        self.0 & 1 != 0
+    }
+
+    /// The words of a boxed set.
+    fn words(&self) -> Option<&Vec<u64>> {
+        if self.is_none() || self.inline() {
+            return None;
         }
-        self.0[index / 64] |= 1 << (index % 64);
+        // SAFETY: any other word than those is the box `set` made.
+        Some(unsafe { &*(self.0 as *const Vec<u64>) })
+    }
+
+    fn words_mut(&mut self) -> Option<&mut Vec<u64>> {
+        if self.is_none() || self.inline() {
+            return None;
+        }
+        // SAFETY: as in `words`, and `self` is borrowed for as long.
+        Some(unsafe { &mut *(self.0 as *mut Vec<u64>) })
+    }
+
+    /// Forget every bit.
+    fn clear(&mut self) {
+        if !(self.is_none() || self.inline()) {
+            // SAFETY: the box `set` made, which only this word names.
+            drop(unsafe { Box::from_raw(self.0 as *mut Vec<u64>) });
+        }
+        self.0 = 0;
+    }
+
+    fn set(&mut self, index: usize) {
+        if self.is_none() || self.inline() {
+            if index < INLINE_SLOTS {
+                self.0 |= 1 | 2 << index;
+                return;
+            }
+            self.0 = Box::into_raw(Box::new(vec![self.0 >> 1])) as u64;
+        }
+        let words = self.words_mut().expect("boxed just above");
+        if index / 64 >= words.len() {
+            words.resize(index / 64 + 1, 0);
+        }
+        words[index / 64] |= 1 << (index % 64);
     }
 
     fn has(&self, index: usize) -> bool {
-        self.0.get(index / 64).is_some_and(|word| word >> (index % 64) & 1 != 0)
+        if self.inline() {
+            return index < INLINE_SLOTS && self.0 >> (index + 1) & 1 != 0;
+        }
+        let word = self.words().and_then(|words| words.get(index / 64));
+        word.is_some_and(|word| word >> (index % 64) & 1 != 0)
     }
 
     /// Clear the bit of `index`, and say whether it was set.
     fn take(&mut self, index: usize) -> bool {
         let had = self.has(index);
-        if had {
-            self.0[index / 64] &= !(1 << (index % 64));
+        if had && self.inline() {
+            self.0 &= !(2 << index);
+            if self.0 == 1 {
+                self.0 = 0;
+            }
+        } else if had && let Some(words) = self.words_mut() {
+            words[index / 64] &= !(1 << (index % 64));
         }
         had
     }
@@ -111,7 +171,7 @@ impl NslList {
     /// starts here until it is shown to keep none.
     #[inline]
     pub(crate) fn share(&mut self, index: usize) -> i64 {
-        if self.owned.is_some() {
+        if !self.owned.is_none() {
             return self.share_marked(index);
         }
         self.peek(index)
@@ -127,7 +187,9 @@ impl NslList {
 
     /// Every slot, for a reader as [`NslList::share`].
     pub(crate) fn share_all(&mut self) -> &[i64] {
-        self.owned = None;
+        if !self.owned.is_none() {
+            self.owned.clear();
+        }
         self.peek_all()
     }
 
@@ -136,7 +198,7 @@ impl NslList {
     /// to give up or to leave.
     #[inline]
     fn replace_raw(&mut self, index: usize, value: i64) -> Option<i64> {
-        if self.owned.is_some() {
+        if !self.owned.is_none() {
             return self.replace_marked(index, value);
         }
         assert!(index < self.len as usize);
@@ -157,16 +219,16 @@ impl NslList {
     }
 
     fn mark(&mut self, index: usize) {
-        self.owned.get_or_insert_with(Default::default).set(index);
+        self.owned.set(index);
     }
 
     #[inline]
     fn unmark(&mut self, index: usize) -> bool {
-        self.owned.as_mut().is_some_and(|owned| owned.take(index))
+        self.owned.take(index)
     }
 
     fn marked(&self, index: usize) -> bool {
-        self.owned.as_ref().is_some_and(|owned| owned.has(index))
+        self.owned.has(index)
     }
 
     /// The slot `index` names, a negative one counting from the end. `what`
@@ -239,7 +301,7 @@ pub extern "C" fn nsl_list_new() -> i64 {
         cap_bits: INITIAL_CAP_BITS,
         tensors: 0,
         tuples: 0,
-        owned: None,
+        owned: Owned::NONE,
     });
     Box::into_raw(list) as i64
 }
@@ -396,16 +458,24 @@ pub extern "C" fn nsl_list_free(list_ptr: i64) {
         return;
     }
     let mut list = unsafe { Box::from_raw(list_ptr as *mut NslList) };
-    if let Some(owned) = list.owned.take() {
-        for (i, &value) in list.peek_all().iter().enumerate() {
-            if owned.has(i) {
-                crate::tensor::release_held(value);
-            }
-        }
+    if !list.owned.is_none() {
+        release_owned(&mut list);
     }
     let size = list.data_bytes();
     unsafe { crate::memory::checked_free(list.data as *mut u8, size); }
     // Box drops here, freeing the NslList struct
+}
+
+/// Give up the references of its own a list that is being freed has.
+#[cold]
+#[inline(never)]
+fn release_owned(list: &mut NslList) {
+    for (i, &value) in list.peek_all().iter().enumerate() {
+        if list.marked(i) {
+            crate::tensor::release_held(value);
+        }
+    }
+    list.owned.clear();
 }
 
 /// Free a list of tensors that holds its own reference to every element:
@@ -580,6 +650,29 @@ mod tests {
         assert_eq!(refs(plain), 1);
         give_back(&tensors);
         nsl_tensor_free(plain);
+    }
+
+    #[test]
+    fn owned_slots_past_the_first_word_keep_those_before() {
+        // In the word itself, then in a box, then back to none.
+        let mut owned = Owned::NONE;
+        for index in [0, 62] {
+            owned.set(index);
+        }
+        assert!(owned.inline() && owned.has(0) && owned.has(62) && !owned.has(63));
+        owned.set(63);
+        owned.set(200);
+        assert!(!owned.inline() && !owned.is_none());
+        for index in [0, 62, 63, 200] {
+            assert!(owned.take(index), "{index}");
+            assert!(!owned.take(index), "{index}");
+        }
+        assert!(!owned.has(1) && !owned.has(1000));
+        owned.clear();
+        assert!(owned.is_none() && !owned.has(200));
+        let mut inline = Owned::NONE;
+        inline.set(5);
+        assert!(inline.take(5) && inline.is_none());
     }
 
     #[test]
