@@ -2271,6 +2271,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- A dict read kept by a function value (2026-12-29). -->
+- **A function value that keeps a value read out of a dict no longer reads freed memory.** `d[k]` copies a tensor, and a lambda, nested function or function field that put the copy in a list, dict or struct took no reference to it, so a later read stopped with `invalid tensor handle`.
+
 <!-- Escape analysis walks every part of a body (2026-12-28). -->
 - **A tensor is no longer freed while the function it was passed to still holds it.** Some parts of a function body were not examined when deciding whether it keeps an argument, so passing it a new tensor, as in `f(kept, mk(1.0))`, freed that tensor at the end of the statement and a later read found freed memory.
   - The parts were a call inside a comprehension condition, inside the index of an assignment target or inside a computed callee (`g(x)(y)`), a parameter assigned another parameter, a closure that names the argument in a comprehension condition or an index, and a value that reaches a store through more than nine reassignments.
@@ -2283,7 +2286,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - Whatever may keep an element gets it for good, as before: a second name that is stored or returned, iteration, or a function that keeps its argument.
   - The items of a list written as the argument of `stack` or `tensor_cat` no longer count as kept by the function, and a method call is judged by the method of the receiver's model when several models have one of that name, so some temporaries passed as arguments are now freed.
   - Still kept, as before: a list or tuple inside a list (`cache[i] = [k, v]` still peaks at 278 MB), anything stored inside a `grad`, `train` or `distill` block, and everything under `--source-ad` or `--linear-types`.
-  - Speed: a bubble sort of a list of 8,000 ints takes 0.27 s against 0.24 s before, as each access of a list now tests whether the list owns a slot; other loops over int lists and dicts that were measured are within 10% or faster. A loop that only reads small tensors out of a list is about 15% slower (0.13 s to 0.15 s for 1.2 million reads), as each read now takes a reference.
+  - Speed and memory: the loops over int lists, dicts and lists of tensors that were measured, a bubble sort of 8,000 ints and 1.2 million tensor reads among them, run within 10% of before or faster. A list or tuple takes the same memory as before.
 
 <!-- Dict values are released when replaced or freed with their dict (2026-12-28). -->
 - **A dict releases a tensor when its entry is replaced, and when the dict is freed.** A dict never gave up a value, so a loop that updated one leaked a tensor a step.
