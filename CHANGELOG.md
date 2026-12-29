@@ -2271,6 +2271,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- A list bound to a second name is still freed (2026-12-28). -->
+- **`b = a` of a list of numbers, bools or strings no longer keeps the list until the program exits.**
+  - Binding a list to a second name counted as a use that might keep it, so `prev = cur` in a loop, or `let zs = ys`, freed neither name's lists. The second name now takes a share of the list, and the list is freed when the last name holding it lets go.
+  - Where the second name is itself kept, say stored in a struct, nothing changes. Nor does anything for a list of tensors or of other values.
+  - Loops carrying a list over to the next iteration peaked at 61 MB (300,000 iterations) and 200 MB (a million); both now peak at 13 MB.
+
 <!-- A loop frees the list it made for itself (2026-12-28). -->
 - **A loop over a string, a dict or a list written in place no longer keeps that list until the program exits.**
   - `for ch in s` lists the characters and `for k in d` the keys, and `for v in [a, b]`, a comprehension, a slice, `split`, `sorted`, `reversed`, `zip`, `enumerate`, `map` and `filter` build a list to walk. None of these were freed. The list is now freed when the loop ends, also for a comprehension and for `min`, `max`, `sum`, `mean`, `map` and `filter`, and when a `return` leaves the loop. A program's own function with the name of one of those builtins keeps its list.
