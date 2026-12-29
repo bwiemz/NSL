@@ -1118,9 +1118,14 @@ fn what_is_reached_through_a_local_keeps_its_own_reference() {
         "let xs = []\n    xs.append(p)\n    keep(into, xs[0])",
         "let xs = []\n    xs.append(p)\n    let a = xs[0]\n    keep(into, a)",
         "fn g(into: list<Tensor>, q):\n        let l = [q]\n        into.append(l[0])\n    g(into, p)",
+        "let xs = []\n    xs.append(p)\n    let n = keep_first(into, xs)",
     ];
     let mut source = String::from(KEPT);
     source.push_str("\nfn keep(into: list<Tensor>, t):\n    let d = {\"k\": t}\n    into.append(d[\"k\"])\n");
+    source.push_str(
+        "\nfn keep_first(into: list<Tensor>, xs: list<Tensor>) -> int:\n    \
+         into.append(xs[0])\n    return 1\n",
+    );
     for (i, body) in forms.iter().enumerate() {
         source.push_str(&format!(
             "\nfn f{i}(into: list<Tensor>, p):\n    {body}\n\n\
@@ -1128,7 +1133,7 @@ fn what_is_reached_through_a_local_keeps_its_own_reference() {
              let w = churn()\n    print(total(a[-1]))\n\nrun{i}()\n"
         ));
     }
-    assert_prints(&[("main.nsl", &source)], "reached", &["192"; 19]);
+    assert_prints(&[("main.nsl", &source)], "reached", &["192"; 20]);
 }
 
 /// A function of the program that has the name of a builtin which copies what
@@ -1173,6 +1178,7 @@ fn a_container_that_dies_with_the_call_takes_no_reference() {
         "let xs = []\n    xs.append(p)\n    let n = 0.0\n    for x in xs:\n        n = n + total(x)\n    return n",
         "let xs = []\n    xs.append(p)\n    let a = xs[0]\n    show(a)\n    return xs.len() * 1.0",
         "let out = []\n    for (a, b) in zip([p], [p]):\n        out.append(a)\n    return total(out[0])",
+        "let xs = []\n    xs.append(p)\n    return first(xs)",
     ];
     for (i, body) in bodies.iter().enumerate() {
         let source = format!(
@@ -1181,6 +1187,9 @@ fn a_container_that_dies_with_the_call_takes_no_reference() {
 
 fn show(t: Tensor):
     let n = total(t)
+
+fn first(ts: list<Tensor>) -> float:
+    return total(ts[0])
 
 fn g(p) -> float:
     {body}
