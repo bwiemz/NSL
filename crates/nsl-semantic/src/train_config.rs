@@ -76,6 +76,7 @@ pub enum Precision {
 pub enum ParamDtype {
     F32,
     Bf16Split,
+    Bf16Sr,
     Bf16Master,
     Bf16MasterTz,
 }
@@ -86,6 +87,7 @@ impl ParamDtype {
         match self {
             ParamDtype::F32 => "f32",
             ParamDtype::Bf16Split => "bf16-split",
+            ParamDtype::Bf16Sr => "bf16-sr",
             ParamDtype::Bf16Master => "bf16-master",
             ParamDtype::Bf16MasterTz => "bf16-master-tz",
         }
@@ -111,7 +113,9 @@ impl ParamDtype {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GemmDtype {
     Bf16,
+    Fp8,
     Mxfp8,
+    Nvfp4,
 }
 
 impl GemmDtype {
@@ -119,7 +123,9 @@ impl GemmDtype {
     pub fn as_str(self) -> &'static str {
         match self {
             GemmDtype::Bf16 => "bf16",
+            GemmDtype::Fp8 => "fp8",
             GemmDtype::Mxfp8 => "mxfp8",
+            GemmDtype::Nvfp4 => "nvfp4",
         }
     }
 }
@@ -449,33 +455,28 @@ pub fn resolve_train_config(
             "param_dtype" => match &arg.value.kind {
                 ExprKind::StringLiteral(s) if s == "f32" => param_dtype = Some(ParamDtype::F32),
                 ExprKind::StringLiteral(s) if s == "bf16-split" => param_dtype = Some(ParamDtype::Bf16Split),
+                ExprKind::StringLiteral(s) if s == "bf16-sr" => param_dtype = Some(ParamDtype::Bf16Sr),
                 ExprKind::StringLiteral(s) if s == "bf16-master" => param_dtype = Some(ParamDtype::Bf16Master),
                 ExprKind::StringLiteral(s) if s == "bf16-master-tz" => param_dtype = Some(ParamDtype::Bf16MasterTz),
-                ExprKind::StringLiteral(s) if s == "bf16-sr" => diags.push(
-                    Diagnostic::error(
-                        "train 'param_dtype' \"bf16-sr\" (bf16 parameters with stochastic rounding and no \
-                         f32 master) is reserved and not implemented yet: use \"bf16-split\", which stores \
-                         the matrices bf16 and keeps the f32 master's low half in optimizer state",
-                    )
-                    .with_label(arg.span, "reserved; expected \"f32\" or \"bf16-split\""),
-                ),
                 _ => diags.push(
                     Diagnostic::error(
-                        "train 'param_dtype' must be \"f32\" or \"bf16-split\" (a string literal): how the \
+                        "train 'param_dtype' must be \"f32\", \"bf16-split\", or \"bf16-sr\" (a string literal): how the \
                          train step stores the weight matrices its GEMMs read",
                     )
-                    .with_label(arg.span, "expected \"f32\" or \"bf16-split\""),
+                    .with_label(arg.span, "expected \"f32\", \"bf16-split\", or \"bf16-sr\""),
                 ),
             },
             "gemm_dtype" => match &arg.value.kind {
                 ExprKind::StringLiteral(s) if s == "bf16" => gemm_dtype = Some(GemmDtype::Bf16),
+                ExprKind::StringLiteral(s) if s == "fp8" => gemm_dtype = Some(GemmDtype::Fp8),
                 ExprKind::StringLiteral(s) if s == "mxfp8" => gemm_dtype = Some(GemmDtype::Mxfp8),
+                ExprKind::StringLiteral(s) if s == "nvfp4" => gemm_dtype = Some(GemmDtype::Nvfp4),
                 _ => diags.push(
                     Diagnostic::error(
-                        "train 'gemm_dtype' must be \"bf16\" or \"mxfp8\" (a string literal): the operand \
-                         format of the GEMMs that read a weight matrix, under precision=\"bf16\"",
+                        "train 'gemm_dtype' must be \"bf16\", \"fp8\", \"mxfp8\", or \"nvfp4\" (a string literal): \
+                         the operand format of the GEMMs that read a weight matrix, under precision=\"bf16\"",
                     )
-                    .with_label(arg.span, "expected \"bf16\" or \"mxfp8\""),
+                    .with_label(arg.span, "expected \"bf16\", \"fp8\", \"mxfp8\", or \"nvfp4\""),
                 ),
             },
             other => diags.push(
@@ -589,6 +590,18 @@ mod tests {
                 "EXPECTED_KEYS_LABEL is missing '{key}=' — the unknown-key \
                  diagnostic would list a stale set"
             );
+        }
+    }
+
+    #[test]
+    fn gemm_dtype_accepts_bf16_fp8_mxfp8_and_nvfp4() {
+        for (lit, want) in [
+            ("bf16", GemmDtype::Bf16),
+            ("fp8", GemmDtype::Fp8),
+            ("mxfp8", GemmDtype::Mxfp8),
+            ("nvfp4", GemmDtype::Nvfp4),
+        ] {
+            assert_eq!(want.as_str(), lit);
         }
     }
 }

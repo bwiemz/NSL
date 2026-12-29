@@ -124,10 +124,55 @@ pub fn kv_strides(cfg: &DecodeAttentionConfig) -> KvStrides {
     }
 }
 
-/// The configuration contract. Panics name the violated condition; every
-/// caller either checks the same conditions first (`serve.rs`) or is a
-/// test.
-fn check(cfg: &DecodeAttentionConfig) {
+/// KV-cache element precision for CFIE decode attention and persistent decode block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvStorageKind {
+    #[default]
+    Fp16,
+    Fp8E4m3,
+    Int8,
+}
+
+impl KvStorageKind {
+    pub const ALL: [KvStorageKind; 3] = [
+        KvStorageKind::Fp16,
+        KvStorageKind::Fp8E4m3,
+        KvStorageKind::Int8,
+    ];
+
+    pub const fn element_bytes(self) -> u32 {
+        match self {
+            KvStorageKind::Fp16 => 2,
+            KvStorageKind::Fp8E4m3 | KvStorageKind::Int8 => 1,
+        }
+    }
+
+    pub const fn tag(self) -> &'static str {
+        match self {
+            KvStorageKind::Fp16 => "f16",
+            KvStorageKind::Fp8E4m3 => "fp8_e4m3",
+            KvStorageKind::Int8 => "int8",
+        }
+    }
+
+    pub const fn kir_elem_type(self) -> KirType {
+        match self {
+            KvStorageKind::Fp16 => KirType::F16,
+            KvStorageKind::Fp8E4m3 => KirType::U8,
+            KvStorageKind::Int8 => KirType::I8,
+        }
+    }
+
+    pub const fn max_code(self) -> f32 {
+        match self {
+            KvStorageKind::Fp16 => 65504.0,
+            KvStorageKind::Fp8E4m3 => 448.0,
+            KvStorageKind::Int8 => 127.0,
+        }
+    }
+}
+
+fn check_with_kv(cfg: &DecodeAttentionConfig, storage: KvStorageKind) {
     assert!(cfg.n_layers >= 1, "n_layers must be >= 1");
     assert!(
         cfg.n_heads >= 1 && cfg.n_kv_heads >= 1,
@@ -144,15 +189,17 @@ fn check(cfg: &DecodeAttentionConfig) {
         BLOCK_DIM
     );
     assert_eq!(
-        cfg.kv_dtype_bytes, 2,
-        "v1 reads the KV pool as f16 only: kv_dtype_bytes must be 2"
+        cfg.kv_dtype_bytes,
+        storage.element_bytes(),
+        "kv_dtype_bytes ({}) must match {} ({})",
+        cfg.kv_dtype_bytes,
+        storage.tag(),
+        storage.element_bytes()
     );
     assert!(
         cfg.per_slot_max_tokens >= 1 && cfg.max_slots >= 1,
         "per_slot_max_tokens and max_slots must be >= 1"
     );
-    // The kernel's global token index is a u32 register (addressing is
-    // 64-bit, but the token count itself must not wrap).
     let max_tokens = cfg.max_slots as u64 * cfg.per_slot_max_tokens as u64;
     assert!(
         max_tokens <= u32::MAX as u64,
@@ -250,6 +297,12 @@ pub(crate) struct HalfReader {
     base: VarId,
     /// Element index of the half inside `base`.
     plane: VarId,
+    /// Element precision (Fp16 keeps the legacy 4-instruction path bit-exact).
+    storage: KvStorageKind,
+    /// Optional per-`(layer, half, token, kv_head)` f32 scale buffer for FP8/INT8.
+    scale_base: Option<VarId>,
+    /// `head_dim` divisor for mapping global element index -> scale index.
+    head_dim_u64: u64,
 }
 
 impl HalfReader {
@@ -268,18 +321,105 @@ impl HalfReader {
         let kv_half = konst(b, ConstValue::U64(kv_half_stride));
         let v_plane = op2(b, KirType::U64, KirOp::Add, k_plane, kv_half);
         (
-            HalfReader { base: kv_base, plane: k_plane },
-            HalfReader { base: kv_base, plane: v_plane },
+            HalfReader {
+                base: kv_base,
+                plane: k_plane,
+                storage: KvStorageKind::Fp16,
+                scale_base: None,
+                head_dim_u64: 0,
+            },
+            HalfReader {
+                base: kv_base,
+                plane: v_plane,
+                storage: KvStorageKind::Fp16,
+                scale_base: None,
+                head_dim_u64: 0,
+            },
         )
     }
 
-    /// The f16 element at index `index` (relative to `base`), as f32.
+    /// Quantized (FP8 E4M3 or INT8) K and V halves with per-`(token, kv_head)`
+    /// f32 scales stored in `kv_scales` (`[n_layers][2][max_tokens][n_kv_heads]`).
+    pub(crate) fn quantized(
+        b: &mut KirBuilder,
+        storage: KvStorageKind,
+        kv_base: VarId,
+        kv_scales: VarId,
+        layer_idx: VarId,
+        kv_half_stride: u64,
+        head_dim: u32,
+    ) -> (HalfReader, HalfReader) {
+        let layer = widen(b, layer_idx);
+        let layer_stride = konst(b, ConstValue::U64(2 * kv_half_stride));
+        let k_plane = op2(b, KirType::U64, KirOp::Mul, layer, layer_stride);
+        let kv_half = konst(b, ConstValue::U64(kv_half_stride));
+        let v_plane = op2(b, KirType::U64, KirOp::Add, k_plane, kv_half);
+        (
+            HalfReader {
+                base: kv_base,
+                plane: k_plane,
+                storage,
+                scale_base: Some(kv_scales),
+                head_dim_u64: head_dim as u64,
+            },
+            HalfReader {
+                base: kv_base,
+                plane: v_plane,
+                storage,
+                scale_base: Some(kv_scales),
+                head_dim_u64: head_dim as u64,
+            },
+        )
+    }
+
+    /// Load and dequantize the element at `index` (relative to `base`) as `f32`.
     fn load(&self, b: &mut KirBuilder, index: VarId) -> VarId {
-        let addr = at(b, KirType::F16, AddressSpace::Global, self.base, index);
-        let raw = load(b, KirType::F16, addr, AddressSpace::Global);
-        let wide = b.new_typed_var(KirType::F32);
-        b.emit(KirOp::Cast(wide, raw, KirType::F32));
-        wide
+        match self.storage {
+            KvStorageKind::Fp16 => {
+                let addr = at(b, KirType::F16, AddressSpace::Global, self.base, index);
+                let raw = load(b, KirType::F16, addr, AddressSpace::Global);
+                let wide = b.new_typed_var(KirType::F32);
+                b.emit(KirOp::Cast(wide, raw, KirType::F32));
+                wide
+            }
+            KvStorageKind::Fp8E4m3 => {
+                let addr = at(b, KirType::U8, AddressSpace::Global, self.base, index);
+                let raw = load(b, KirType::U8, addr, AddressSpace::Global);
+                let u = b.new_typed_var(KirType::U32);
+                b.emit(KirOp::Cast(u, raw, KirType::U32));
+                let d0 = b.new_typed_var(KirType::F32);
+                let d1 = b.new_typed_var(KirType::F32);
+                b.emit(KirOp::UnpackE4m3x2 { dst: [d0, d1], src: u });
+                let hd_c = konst(b, ConstValue::U64(self.head_dim_u64));
+                let sc_idx = op2(b, KirType::U64, KirOp::Div, index, hd_c);
+                let sc_addr = at(
+                    b,
+                    KirType::F32,
+                    AddressSpace::Global,
+                    self.scale_base.expect("kv_scales"),
+                    sc_idx,
+                );
+                let sc = load(b, KirType::F32, sc_addr, AddressSpace::Global);
+                op2(b, KirType::F32, KirOp::Mul, d0, sc)
+            }
+            KvStorageKind::Int8 => {
+                let addr = at(b, KirType::I8, AddressSpace::Global, self.base, index);
+                let raw = load(b, KirType::I8, addr, AddressSpace::Global);
+                let val = b.new_typed_var(KirType::F32);
+                b.emit(KirOp::Cast(val, raw, KirType::F32));
+                let hd_c = konst(b, ConstValue::U64(self.head_dim_u64));
+                let sc_idx = op2(b, KirType::U64, KirOp::Div, index, hd_c);
+                let sc_addr = at(
+                    b,
+                    KirType::F32,
+                    AddressSpace::Global,
+                    self.scale_base.expect("kv_scales"),
+                    sc_idx,
+                );
+                let sc = load(b, KirType::F32, sc_addr, AddressSpace::Global);
+                op2(b, KirType::F32, KirOp::Mul, val, sc)
+            }
+        }
     }
 
     /// `row` shifted into this half's plane.
@@ -288,12 +428,6 @@ impl HalfReader {
     }
 }
 
-/// What the flash-decode builder needs: the entry name and the geometry.
-/// The pool is `[n_layers][2][max_tokens][n_kv_heads][head_dim]`, f16
-/// throughout; the layer is the runtime `layer_idx` param. (A second
-/// layout, with int8 halves dequantized by a launch-time scale, served
-/// per-layer INT8 read kernels that nothing wrote KV for; it was removed
-/// with them.)
 #[derive(Debug, Clone)]
 pub(crate) struct FlashDecode<'a> {
     pub name: &'a str,
@@ -304,65 +438,37 @@ pub(crate) struct FlashDecode<'a> {
     pub max_slots: u32,
 }
 
-/// Build the direct-indexing decode-attention kernel as KIR.
-///
-/// The CFG, with each block's parameters (every other value is defined
-/// once and reaches its uses by dominance):
-///
-/// ```text
-/// entry                    strides, kv_head, region pointers; tid < head_dim ?
-/// q_load                   q_smem[tid] = q[head*head_dim + tid]
-/// q_done                   bar; -> tile_head(0, 0.0, -inf, 0.0)
-/// tile_head(tile, acc, m, l)          tile >= seq_len ? loop_end : tile_body
-/// tile_body                tcnt = min(seq_len - tile, TILE); tok < seq_len ?
-///   score                  K row of token tok      -> dot_head(0, 0.0)
-///   dot_head(d, dot)       d >= head_dim ? dot_done : dot_body
-///   dot_body               dot = fma(k[d], q_smem[d], dot)  -> dot_head
-///   dot_done               scores[tid] = dot * 1/sqrt(head_dim)
-/// score_done               bar; tid != 0 ? softmax_done(m, l) : max_head(0, m)
-///   max_head(j, tm)        j >= tcnt ? max_done : max_body
-///   max_body               tm = max(tm, scores[j])      -> max_head
-///   max_done               rs = exp(m - tm)             -> p_head(0, l * rs)
-///   p_head(j, lsum)        j >= tcnt ? p_done : p_body
-///   p_body                 scores[j] = exp(scores[j] - tm); lsum += it
-///   p_done                 rescale = rs                 -> softmax_done(tm, lsum)
-/// softmax_done(m', l')     bar; tid >= head_dim ? acc_tail(acc) : acc_start
-///   acc_start              acc *= rescale; V row        -> acc_head(0, acc)
-///   acc_head(j, a)         j >= tcnt ? acc_tail(a) : acc_body
-///   acc_body               a = fma(scores[j], v[j][tid], a)  -> acc_head
-/// acc_tail(acc')           bar; -> tile_head(tile + TILE, acc', m', l')
-/// loop_end                 tid != 0 ? l_pub : l_store
-///   l_store                l_smem = l
-/// l_pub                    bar; tid >= head_dim ? exit : out_load
-///   out_load               lf = l_smem; lf > 0 ? out_div : store_out(0.0)
-///   out_div                -> store_out(acc / lf)
-///   store_out(o)           out[head*head_dim + tid] = o
-/// exit                     ret
-/// ```
-///
-/// Only thread 0's `m`/`l` are meaningful — the other threads carry their
-/// initial values through `softmax_done`, as the hand kernel's untouched
-/// registers did — and only thread 0's `l` is published.
 pub fn build(cfg: &DecodeAttentionConfig) -> KernelIR {
-    check(cfg);
-    build_flash_decode(&FlashDecode {
-        name: KERNEL_NAME,
-        n_heads: cfg.n_heads,
-        n_kv_heads: cfg.n_kv_heads,
-        head_dim: cfg.head_dim,
-        per_slot_max_tokens: cfg.per_slot_max_tokens,
-        max_slots: cfg.max_slots,
-    })
+    build_with_kv(cfg, KvStorageKind::Fp16)
 }
 
-/// The flash-decode kernel [`build`] documents. It takes `(q_ptr,
-/// kv_base, out_ptr, layer_idx, slot_idx, seq_len)` and indexes the pool
-/// in f16 elements, the layer's K plane at `layer_idx * layer_stride` and
-/// V a half-stride later. The caller has checked the geometry.
-pub(crate) fn build_flash_decode(spec: &FlashDecode<'_>) -> KernelIR {
+/// Build the direct-indexing decode-attention kernel for `storage`
+/// (`Fp16`, `Fp8E4m3`, or `Int8`). `Fp16` emits the exact legacy 6-param
+/// signature; quantized variants append `kv_scales` (7th param).
+pub fn build_with_kv(cfg: &DecodeAttentionConfig, storage: KvStorageKind) -> KernelIR {
+    check_with_kv(cfg, storage);
+    let name = match storage {
+        KvStorageKind::Fp16 => KERNEL_NAME,
+        KvStorageKind::Fp8E4m3 => "nsl_cfie_decode_attn_fp8_e4m3",
+        KvStorageKind::Int8 => "nsl_cfie_decode_attn_int8",
+    };
+    build_flash_decode_with_kv(
+        &FlashDecode {
+            name,
+            n_heads: cfg.n_heads,
+            n_kv_heads: cfg.n_kv_heads,
+            head_dim: cfg.head_dim,
+            per_slot_max_tokens: cfg.per_slot_max_tokens,
+            max_slots: cfg.max_slots,
+        },
+        storage,
+    )
+}
+
+pub(crate) fn build_flash_decode_with_kv(spec: &FlashDecode<'_>, storage: KvStorageKind) -> KernelIR {
     use KirType::U32;
 
-    let (mut b, e) = begin_flash_decode(spec);
+    let (mut b, e) = begin_flash_decode_with_kv(spec, storage);
     let row = op2(&mut b, U32, KirOp::Mul, e.head, e.ctx.head_dim);
     load_q_row(&mut b, &e.ctx, e.q_ptr, row);
     let (acc, _m, l) = prefix_pass(&mut b, &e.ctx, e.seq_len);
@@ -424,7 +530,10 @@ pub(crate) struct TileSpan {
 /// Start a flash-decode kernel: the params in FFI order, the shared
 /// layout, and the entry block's strides, `kv_head`, and region pointers.
 /// Returns with the entry block current and unterminated.
-pub(crate) fn begin_flash_decode(spec: &FlashDecode<'_>) -> (KirBuilder, FlashEntry) {
+pub(crate) fn begin_flash_decode_with_kv(
+    spec: &FlashDecode<'_>,
+    storage: KvStorageKind,
+) -> (KirBuilder, FlashEntry) {
     use AddressSpace::{Global, Shared};
     use KirType::{F32, U32};
 
@@ -432,14 +541,17 @@ pub(crate) fn begin_flash_decode(spec: &FlashDecode<'_>) -> (KirBuilder, FlashEn
     let hd = spec.head_dim;
     let mut b = KirBuilder::new(spec.name);
 
-    // The direct params, in FFI order (the launcher marshals them
-    // positionally).
     let q_ptr = b.add_param("q_ptr", ptr(F32, Global), Global);
-    let kv_base = b.add_param("kv_base", ptr(KirType::F16, Global), Global);
+    let kv_base = b.add_param("kv_base", ptr(storage.kir_elem_type(), Global), Global);
     let out_ptr = b.add_param("out_ptr", ptr(F32, Global), Global);
     let layer_idx = b.add_param("layer_idx", U32, Global);
     let slot_idx = b.add_param("slot_idx", U32, Global);
     let seq_len = b.add_param("seq_len", U32, Global);
+    let kv_scales = if storage == KvStorageKind::Fp16 {
+        None
+    } else {
+        Some(b.add_param("kv_scales", ptr(F32, Global), Global))
+    };
 
     b.set_smem_layout(smem_layout(hd));
     b.set_workgroup_size([BLOCK_DIM, 1, 1]);
@@ -455,13 +567,14 @@ pub(crate) fn begin_flash_decode(spec: &FlashDecode<'_>) -> (KirBuilder, FlashEn
     let head_dim = konst(&mut b, ConstValue::U32(hd));
     let token_stride = konst(&mut b, ConstValue::U64(token_stride_elems));
 
-    // GQA: kv_head = q_head / group (baked divisor).
     let group = konst(&mut b, ConstValue::U32(spec.n_heads / spec.n_kv_heads));
     let kv_head = op2(&mut b, U32, KirOp::Div, head, group);
 
-    // K plane of this layer, and V = K + kv_half_stride (elements).
     let kv_half_stride = spec.max_slots as u64 * spec.per_slot_max_tokens as u64 * token_stride_elems;
-    let (k_half, v_half) = HalfReader::uniform_f16(&mut b, kv_base, layer_idx, kv_half_stride);
+    let (k_half, v_half) = match kv_scales {
+        None => HalfReader::uniform_f16(&mut b, kv_base, layer_idx, kv_half_stride),
+        Some(scales) => HalfReader::quantized(&mut b, storage, kv_base, scales, layer_idx, kv_half_stride, hd),
+    };
 
     // The slot's first global token.
     let per_slot = konst(&mut b, ConstValue::U32(spec.per_slot_max_tokens));
@@ -858,9 +971,16 @@ fn header_comment(cfg: &DecodeAttentionConfig, s: &KvStrides) -> String {
 /// and if the built kernel fails KIR verification — a bug in this module,
 /// not a condition a caller can provoke.
 pub fn emit(cfg: &DecodeAttentionConfig) -> (String, DecodeAttentionMeta) {
-    let ir = build(cfg);
+    emit_with_kv(cfg, KvStorageKind::Fp16)
+}
+
+/// Emit the direct-indexing decode-attention kernel for `storage`
+/// (`Fp16`, `Fp8E4m3`, or `Int8`).
+pub fn emit_with_kv(cfg: &DecodeAttentionConfig, storage: KvStorageKind) -> (String, DecodeAttentionMeta) {
+    let ir = build_with_kv(cfg, storage);
+    let kname = ir.name.clone();
     if let Err(errors) = crate::kir_verify::verify(&ir) {
-        panic!("{KERNEL_NAME} failed KIR verification: {errors:?}");
+        panic!("{kname} failed KIR verification: {errors:?}");
     }
     let smem_bytes = ir
         .smem_layout
@@ -874,7 +994,7 @@ pub fn emit(cfg: &DecodeAttentionConfig) -> (String, DecodeAttentionMeta) {
     p.push_str(module);
 
     let meta = DecodeAttentionMeta {
-        kernel_name: KERNEL_NAME.to_string(),
+        kernel_name: kname,
         smem_bytes,
         block_dim: BLOCK_DIM,
         grid_dim_is_n_heads: true,

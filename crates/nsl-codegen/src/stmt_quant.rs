@@ -19,12 +19,18 @@ use crate::stmt::glob_match;
 use cranelift_codegen::ir::Value;
 
 /// The runtime quantizer's arguments, as constants of the function being
-/// built: the same four values go to every tensor field of a quant block.
+/// built: the same values go to every tensor field of a quant block.
 struct QuantCodes {
     dtype: Value,
     granularity: Value,
     axis: Value,
     group_size: Value,
+    /// Calibration activation tensor pointer (or 0 if no `calibration:` section).
+    calib_data: Option<Value>,
+    /// Max calibration samples (0 = use all rows).
+    calib_samples: Value,
+    /// True when AWQ/calibration path (`nsl_qtensor_calibrate_awq`) should be used.
+    use_awq_calib: bool,
 }
 
 impl Compiler<'_> {
@@ -85,16 +91,18 @@ impl Compiler<'_> {
             })?;
 
         // 3. Compute dtype/granularity integer codes for the runtime call.
-        //    The checker refuses awq4/gptq4/gptq8 (`quant_requests.rs`); a
+        //    The checker refuses gptq4/gptq8 (`quant_requests.rs`); a
         //    caller that skipped the checker gets the same answer here
         //    instead of a dtype code the runtime quantizer aborts on.
         let dtype_code: i64 = match quant.default_dtype {
-            Some(QuantDtype::Int4) => 1,
             Some(QuantDtype::Int8) | None => 0,
-            Some(QuantDtype::Awq4) | Some(QuantDtype::Gptq4) | Some(QuantDtype::Gptq8) => {
+            Some(QuantDtype::Int4) => 1,
+            Some(QuantDtype::Fp8E4m3) => 2,
+            Some(QuantDtype::Awq4) => 3,
+            Some(QuantDtype::Gptq4) | Some(QuantDtype::Gptq8) => {
                 return Err(CodegenError::new(
-                    "quant blocks implement only `int8` and `int4`: `awq4`, `gptq4` and `gptq8` \
-                     are not implemented"
+                    "quant blocks implement `int8`, `int4`, `fp8_e4m3`, and `awq4`: \
+                     `gptq4` and `gptq8` are not implemented"
                         .to_string(),
                 ));
             }
@@ -105,11 +113,27 @@ impl Compiler<'_> {
             Some(QuantGranularity::PerTensor) | None => (0, 0, 0),
         };
 
+        let (calib_data, calib_samples_int) = if let Some(calib) = &quant.calibration {
+            let (cvar, _) = state.variables.get(&calib.data).ok_or_else(|| {
+                CodegenError::new(format!(
+                    "undefined calibration data variable '{}' in quant block",
+                    self.resolve_sym(calib.data)
+                ))
+            })?;
+            (Some(builder.use_var(*cvar)), calib.samples)
+        } else {
+            (None, 0)
+        };
+        let use_awq_calib = calib_data.is_some() || matches!(quant.default_dtype, Some(QuantDtype::Awq4));
+
         let codes = QuantCodes {
             dtype: builder.ins().iconst(cl_types::I64, dtype_code),
             granularity: builder.ins().iconst(cl_types::I64, gran_code),
             axis: builder.ins().iconst(cl_types::I64, axis_val),
             group_size: builder.ins().iconst(cl_types::I64, gs_val),
+            calib_data,
+            calib_samples: builder.ins().iconst(cl_types::I64, calib_samples_int),
+            use_awq_calib,
         };
 
         // 4. Build the quantized copy, descending into sub-models.
@@ -148,20 +172,19 @@ impl Compiler<'_> {
     }
 
     /// Emit a copy of the model at `src_ptr` (of type `model_name`) in which
-    /// every tensor field has been quantized and dequantized, and return the
-    /// pointer to the copy.
+    /// every non-excluded tensor field is stored as a packed `QuantizedTensor`
+    /// on the source tensor's device, and return the pointer to the copy.
     ///
-    /// The walk follows the layout's field kinds. It used to treat every
-    /// field as a tensor: a sub-model's pointer went to the quantizer as a
-    /// tensor handle ("invalid tensor handle"), and an `int` field did too.
-    ///
-    /// - A tensor or buffer field is quantized, unless an `exclude:` glob
-    ///   matches its dotted path from the block's source model (`w`,
-    ///   `inner.w`, `blocks.0.w`) or its own name; then it is cloned. The
-    ///   result is moved back to the device the source tensor is on.
+    /// - A tensor or buffer field is quantized into a packed `QuantizedTensor`
+    ///   (matching `checker/stmt.rs`'s `Type::QuantizedTensor` typing), unless an
+    ///   `exclude:` glob matches its dotted path from the block's source model
+    ///   (`w`, `inner.w`, `blocks.0.w`) or its own name; then it is cloned as-is.
+    ///   The packed `QuantizedTensor` is moved onto the device the source tensor
+    ///   lives on via `nsl_tensor_to_device_like`.
     /// - A sub-model field is copied by recursion, and each element of a
     ///   `[Model; N]` field likewise. The sub-model's methods are compiled
-    ///   against its own type, so they run on the copy unchanged.
+    ///   against its own type, and `nsl_tensor_matmul`/`embedding_lookup` dispatch
+    ///   on `QTENSOR_MAGIC` in O(1) so they run directly on the packed weights.
     /// - Every other slot (an `int`, a `str`, the adapter side-table) is
     ///   copied as it is.
     /// - A nested field that is neither (a struct, a list of models) is a
@@ -227,22 +250,36 @@ impl Compiler<'_> {
                         // Copy as-is via clone (bumps refcount internally)
                         self.compile_call_by_name(builder, "nsl_tensor_clone", &[src_val])?
                     } else {
-                        // Quantize then immediately dequantize: the copy holds
-                        // a regular tensor carrying the quantization error,
-                        // which the model's own methods consume directly.
-                        let qt = self.compile_call_by_name(
-                            builder,
-                            "nsl_qtensor_quantize",
-                            &[src_val, codes.dtype, codes.granularity, codes.axis, codes.group_size],
-                        )?;
-                        let deq = self.compile_call_by_name(builder, "nsl_qtensor_dequantize", &[qt])?;
-                        self.compile_call_by_name(builder, "nsl_qtensor_release", &[qt])?;
-                        // The quantizer works on the host. Put the result
-                        // where the source lives, or a model moved to a GPU
-                        // would get a host weight beside device activations.
+                        // Keep the packed QuantizedTensor in the model field (no
+                        // immediate dequantize back to f32) and place it on the
+                        // source tensor's device.
+                        let qt = if codes.use_awq_calib {
+                            let calib_ptr = codes
+                                .calib_data
+                                .unwrap_or_else(|| builder.ins().iconst(cl_types::I64, 0));
+                            self.compile_call_by_name(
+                                builder,
+                                "nsl_qtensor_calibrate_awq",
+                                &[
+                                    src_val,
+                                    calib_ptr,
+                                    codes.dtype,
+                                    codes.granularity,
+                                    codes.axis,
+                                    codes.group_size,
+                                    codes.calib_samples,
+                                ],
+                            )?
+                        } else {
+                            self.compile_call_by_name(
+                                builder,
+                                "nsl_qtensor_quantize",
+                                &[src_val, codes.dtype, codes.granularity, codes.axis, codes.group_size],
+                            )?
+                        };
                         let placed =
-                            self.compile_call_by_name(builder, "nsl_tensor_to_device_like", &[deq, src_val])?;
-                        self.compile_call_by_name(builder, "nsl_tensor_free", &[deq])?;
+                            self.compile_call_by_name(builder, "nsl_tensor_to_device_like", &[qt, src_val])?;
+                        self.compile_call_by_name(builder, "nsl_qtensor_release", &[qt])?;
                         placed
                     };
                     builder.ins().store(flags, out, new_ptr, field.offset as i32);

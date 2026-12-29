@@ -391,8 +391,8 @@ fn standard_route_applies_the_schedule() {
     });
 }
 
-/// Route (a), Lion arm: Lion plans FullBuffer regardless of accumulation,
-/// so even with accum=2 the stdlib per-param loop runs — a second, distinct
+/// Route (a), Lion arm (unfused FullBuffer): with `NSL_FASE_MULTI_STEP=0`,
+/// even with accum=2 the stdlib per-param loop runs — a second, distinct
 /// entry into route (a) whose update (sign * lr) is maximally lr-sensitive.
 #[test]
 fn lion_fullbuffer_route_applies_the_schedule() {
@@ -401,8 +401,27 @@ fn lion_fullbuffer_route_applies_the_schedule() {
         train_cfg: "epochs = 1, grad_accumulation = 2, schedule_unit = \"micro_batch\"",
         optimizer: "Lion(lr = 0.01)",
         extra_flags: &[],
-        env: &[("NSL_FASE_FUSED_COUNTER", "1")],
+        env: &[
+            ("NSL_FASE_FUSED_COUNTER", "1"),
+            ("NSL_FASE_MULTI_STEP", "0"),
+        ],
         stderr_witness: Some("optimizer fused-step launches: 0"),
+        stderr_absent: None,
+    });
+}
+
+/// Fused multi-tensor Lion route (`nsl_fase_fused_lion_step_multi`): default
+/// accumulated Lion dispatches one fused multi-tensor launch per optimizer
+/// step and must apply the scheduled learning rate on every step.
+#[test]
+fn lion_fused_multi_route_applies_the_schedule() {
+    assert_route_freeze_differential(&Route {
+        tag: "lion_fused_multi",
+        train_cfg: "epochs = 1, grad_accumulation = 2, schedule_unit = \"micro_batch\"",
+        optimizer: "Lion(lr = 0.01)",
+        extra_flags: &[],
+        env: &[("NSL_FASE_FUSED_COUNTER", "1")],
+        stderr_witness: Some("optimizer fused-step launches: 4"),
         stderr_absent: None,
     });
 }

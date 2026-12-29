@@ -12,27 +12,24 @@ seeded: a mixture that appended the code corpus after the web corpus would give
 the model no code at all until the end of the epoch, and one that cut at token
 offsets would splice unrelated documents into single windows.
 
-The minority corpus is repeated as needed to reach its target share. Repetition
-is reported, not hidden: `data/tokcorpus/combined_train.txt` is ~9M tokens
-against ~10B of web, so any code share above ~0.1% means seeing the code corpus
-more than once, and a high share means seeing it many times.
+Where the added documents go is `--placement`. In v3 the default is `token`,
+which spreads added documents uniformly over the base corpus's TOKEN positions
+so the local mixture share is invariant to base document length. Pass
+`--placement document` to reproduce legacy v2 mixtures built over document
+indices.
 
-Where the added documents go is `--placement`. The default, `document`, spreads
-them uniformly over the base corpus's DOCUMENT INDEX: between any two
-neighbouring base documents an injection is equally likely. The share of added
-tokens in a stretch of the output therefore depends on how long the base
-documents there are: a region of short base documents gets more added
-documents per base token than a region of long ones. `token` spreads them
-uniformly over the base corpus's TOKEN positions instead, which makes the
-local share the same everywhere. `document` stays the default because the
-committed corpus manifest pins the hash of a mixture built that way; the
-mixture's own manifest records which was used.
+Curriculum presets (`--preset`):
+  base    60% Stack-FIM / 35% FineWeb / 5% NSL+math (token-uniform placement)
+  anneal  50% Stack-FIM / 30% SFT / 20% NSL+math (high-quality cooldown stage)
 
 Usage (from the repo root):
-    tools/hfcorpus/.venv/bin/python tools/hfcorpus/make_mix.py \
-        --base data/tokens/mix/web_train.bin \
-        --add data/tokens/mix/code_train.bin:0.03 \
-        --out data/tokens/mix/pretrain_train.bin
+    python3 tools/hfcorpus/make_mix.py --preset base --tokens-dir data/tokens/v3
+    python3 tools/hfcorpus/make_mix.py --preset anneal --tokens-dir data/tokens/v3
+    python3 tools/hfcorpus/make_mix.py \
+        --base data/tokens/v3/web_train.bin \
+        --add data/tokens/v3/stack_train.bin:0.60 \
+        --add data/tokens/v3/nsl_train.bin:0.05 \
+        --out data/tokens/v3/pretrain_train.bin
 """
 
 from __future__ import annotations
@@ -46,36 +43,87 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
+DEFAULT_PLACEMENT = "token"
+PLACEMENTS = ("document", "token")
 
+# Curriculum mixture presets for v3 pretraining & WSD cooldown annealing.
+PRESETS: dict[str, dict] = {
+    "base": {
+        "description": "60% Stack-FIM / 35% FineWeb / 5% NSL+math",
+        "base": "web_train.bin",
+        "base_share": 0.35,
+        "adds": [
+            ("stack_train.bin", 0.60),
+            ("nsl_train.bin", 0.05),
+        ],
+        "adds_with_math": [
+            ("stack_train.bin", 0.60),
+            ("nsl_train.bin", 0.025),
+            ("math_train.bin", 0.025),
+        ],
+        "default_out": "pretrain_train.bin",
+    },
+    "anneal": {
+        "description": "50% Stack-FIM / 30% SFT / 20% NSL+math high-quality cooldown",
+        "base": "stack_train.bin",
+        "base_share": 0.50,
+        "adds": [
+            ("sft_train.bin", 0.30),
+            ("nsl_train.bin", 0.20),
+        ],
+        "adds_with_math": [
+            ("sft_train.bin", 0.30),
+            ("nsl_train.bin", 0.15),
+            ("math_train.bin", 0.05),
+        ],
+        "default_out": "anneal_train.bin",
+    },
+}
+
+
+def resolve_preset(name: str, tokens_dir: Path) -> tuple[Path, list[str], Path]:
+    """Resolve a named curriculum preset into `(base_path, add_specs, out_path)`."""
+    if name not in PRESETS:
+        raise ValueError(f"unknown preset {name!r}; expected one of {sorted(PRESETS)}")
+    spec = PRESETS[name]
+    base_path = tokens_dir / spec["base"]
+    has_math = (tokens_dir / "math_train.bin").exists()
+    pairs = spec["adds_with_math"] if has_math else spec["adds"]
+    add_specs = [f"{tokens_dir / fname}:{share}" for fname, share in pairs]
+    out_path = tokens_dir / spec["default_out"]
+    return base_path, add_specs, out_path
 
 
 def rel(path: Path) -> str:
-    """Repo-relative when the path is inside the repo, absolute otherwise.
-
-    Manifests are written for paths the caller chose, which may sit outside the
-    checkout (a scratch directory, another disk). `relative_to` raises there, so
-    recording provenance would crash after the corpus was already written.
-    """
+    """Repo-relative when the path is inside the repo, absolute otherwise."""
     try:
         return str(path.relative_to(REPO))
     except ValueError:
         return str(path)
-def load_specials() -> dict[str, int]:
-    """Reserved ids, preferring the copy committed beside the tokenizer.
 
-    `data/` is gitignored, so a fresh clone has the tokenizer but not the
-    training scratch directory; falling back to it keeps an existing local run
-    working without making the committed tokenizer unusable on its own.
-    """
-    for path in (REPO / "models/tokenizers/special_tokens.json",
-                 REPO / "data/tokenizer/special_tokens.json"):
+
+def load_specials(version: int = 3) -> dict[str, int]:
+    """Reserved ids, preferring the committed copy for the requested version."""
+    candidates = (
+        [
+            REPO / "models/tokenizers/special_tokens_v3.json",
+            REPO / "data/tokenizer/special_tokens_v3.json",
+            REPO / "models/tokenizers/special_tokens.json",
+        ]
+        if version >= 3
+        else [
+            REPO / "models/tokenizers/special_tokens.json",
+            REPO / "data/tokenizer/special_tokens.json",
+        ]
+    )
+    for path in candidates:
         if path.exists():
             return json.loads(path.read_text())["ids"]
-    raise SystemExit("no special_tokens.json — run train_tokenizer.py first")
+    raise SystemExit("no special_tokens JSON found — run train_tokenizer.py first")
 
 
 def document_offsets(tokens: np.ndarray, eos: int) -> np.ndarray:
-    """Start index of each document, given a stream with a trailing eos per doc.
+    """Start/end indices `[start, end)` of each document, given a trailing eos per doc.
 
     Scanned in blocks: `tokens == eos` over a 10B-token stream would materialize
     a 10 GB boolean mask before flatnonzero ever saw it.
@@ -92,12 +140,6 @@ def document_offsets(tokens: np.ndarray, eos: int) -> np.ndarray:
             "no end-of-document id in this stream — it was encoded without "
             "--doc-sep-token, so documents cannot be located"
         )
-    # Documents are [start, eos] spans, so tokens past the FINAL eos belong to
-    # no document and would be silently dropped from the mixture. The shipped
-    # streams all end in eos (verified: the mix's base count equals
-    # web_train.bin's exactly), so this refusal is currently vacuous — it
-    # exists for the input that breaks the assumption, which is precisely when
-    # a silent truncation would otherwise be unfindable.
     if ends[-1] != tokens.size - 1:
         raise SystemExit(
             f"stream does not end with the end-of-document id: "
@@ -110,19 +152,20 @@ def document_offsets(tokens: np.ndarray, eos: int) -> np.ndarray:
     return np.stack([starts, ends + 1], axis=1)
 
 
-PLACEMENTS = ("document", "token")
-
-
-def injection_key(rng: random.Random, base_docs: np.ndarray, base_tokens: int,
-                  placement: str) -> float:
+def injection_key(
+    rng: random.Random,
+    base_docs: np.ndarray,
+    base_tokens: int,
+    placement: str,
+) -> float:
     """Where one injected document sorts among the base documents.
 
     Base document `i` has key `float(i)`; an injected document with a key in
     `[i, i + 1)` is emitted after it (and before base document `i + 1`).
 
     `document`: uniform over the document index, one `rng.uniform` draw. This
-    is the placement every mixture built before the option existed has, and
-    the draw sequence is unchanged, so a seed reproduces its old output.
+    is the placement legacy v2 mixtures used, and the draw sequence is
+    unchanged so a seed reproduces its old output.
 
     `token`: a uniform token position of the base stream, mapped to the base
     document that holds it. A base document of 1000 tokens is then ten times
@@ -133,7 +176,6 @@ def injection_key(rng: random.Random, base_docs: np.ndarray, base_tokens: int,
         return rng.uniform(0, len(base_docs))
     if placement == "token":
         position = rng.uniform(0, base_tokens)
-        # The last base document whose start is <= position.
         index = int(np.searchsorted(base_docs[:, 0], position, side="right")) - 1
         index = min(max(index, 0), len(base_docs) - 1)
         start, end = base_docs[index]
@@ -143,31 +185,84 @@ def injection_key(rng: random.Random, base_docs: np.ndarray, base_tokens: int,
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--base", type=Path, required=True)
-    ap.add_argument("--add", action="append", default=[],
-                    help="PATH:SHARE, e.g. data/tokens/mix/code_train.bin:0.03")
-    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument(
+        "--preset",
+        choices=sorted(PRESETS),
+        default=None,
+        help="curriculum preset: 'base' (60%% Stack-FIM / 35%% FineWeb / 5%% NSL+math) "
+        "or 'anneal' (50%% Stack-FIM / 30%% SFT / 20%% NSL+math)",
+    )
+    ap.add_argument(
+        "--tokens-dir",
+        type=Path,
+        default=REPO / "data/tokens/v3",
+        help="directory of per-source .bin files used by --preset (default: data/tokens/v3)",
+    )
+    ap.add_argument("--base", type=Path, default=None)
+    ap.add_argument(
+        "--add",
+        action="append",
+        default=[],
+        help="PATH:SHARE, e.g. data/tokens/v3/stack_train.bin:0.60",
+    )
+    ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--seed", type=int, default=1337)
-    ap.add_argument("--placement", choices=PLACEMENTS, default="document",
-                    help="spread added documents uniformly over the base "
-                         "corpus's document index (default; the local share "
-                         "of added tokens then varies with base document "
-                         "length) or over its token positions")
+    ap.add_argument(
+        "--placement",
+        choices=PLACEMENTS,
+        default=DEFAULT_PLACEMENT,
+        help="spread added documents uniformly over the base corpus's token "
+        "positions (default in v3) or document index (legacy v2)",
+    )
+    ap.add_argument(
+        "--tokenizer-version",
+        type=int,
+        choices=[2, 3],
+        default=3,
+        help="special-token version for locating <|endoftext|> (default: 3)",
+    )
+    ap.add_argument(
+        "--eos-id",
+        type=int,
+        default=None,
+        help="explicit end-of-document token id (overrides special_tokens lookup)",
+    )
     args = ap.parse_args()
 
-    eos = load_specials()["<|endoftext|>"]
-    base_path = args.base if args.base.is_absolute() else REPO / args.base
-    out = args.out if args.out.is_absolute() else REPO / args.out
+    if args.preset is not None:
+        tdir = args.tokens_dir if args.tokens_dir.is_absolute() else REPO / args.tokens_dir
+        preset_base, preset_adds, preset_out = resolve_preset(args.preset, tdir)
+        base_path = (
+            (args.base if args.base.is_absolute() else REPO / args.base)
+            if args.base is not None
+            else preset_base
+        )
+        add_specs = args.add if args.add else preset_adds
+        out = (
+            (args.out if args.out.is_absolute() else REPO / args.out)
+            if args.out is not None
+            else preset_out
+        )
+    else:
+        if args.base is None or args.out is None:
+            raise SystemExit("pass --preset {base,anneal} or both --base and --out")
+        base_path = args.base if args.base.is_absolute() else REPO / args.base
+        add_specs = args.add
+        out = args.out if args.out.is_absolute() else REPO / args.out
+
+    eos = (
+        args.eos_id
+        if args.eos_id is not None
+        else load_specials(args.tokenizer_version)["<|endoftext|>"]
+    )
 
     base = np.memmap(base_path, dtype="<u2", mode="r")
     base_docs = document_offsets(base, eos)
     print(f"[mix] base {base_path.name}: {base.size:,} tokens, {len(base_docs):,} docs", flush=True)
 
-    # Each addition's share is of the FINAL total, so the base share is
-    # 1 - sum(shares) and the base is never itself repeated.
     adds = []
     total_share = 0.0
-    for spec in args.add:
+    for spec in add_specs:
         path_str, sep, share_str = spec.rpartition(":")
         if not sep or not path_str:
             raise SystemExit(f"--add wants PATH:SHARE, got {spec!r}")
@@ -183,7 +278,10 @@ def main() -> int:
         arr = np.memmap(p, dtype="<u2", mode="r")
         docs = document_offsets(arr, eos)
         adds.append({"path": p, "tokens": arr, "docs": docs, "share": share})
-        print(f"[mix] add  {p.name}: {arr.size:,} tokens, {len(docs):,} docs, target {share:.1%}", flush=True)
+        print(
+            f"[mix] add  {p.name}: {arr.size:,} tokens, {len(docs):,} docs, target {share:.1%}",
+            flush=True,
+        )
 
     if total_share >= 1.0:
         raise SystemExit(f"added shares sum to {total_share:.3f}; must be < 1.0")
@@ -204,9 +302,6 @@ def main() -> int:
 
     rng = random.Random(args.seed)
 
-    # Build the emission order: base documents in order, with the additions'
-    # documents spliced in at seeded random positions. Keeping the base in order
-    # preserves FineWeb's own dedup locality; only the injections are random.
     schedule: list[tuple[int, int]] = [(-1, i) for i in range(len(base_docs))]
     for ai, a in enumerate(adds):
         emitted = 0
@@ -221,16 +316,14 @@ def main() -> int:
             schedule.append((ai, p))
         print(f"[mix] {a['path'].name}: {len(picks):,} document emissions", flush=True)
 
-    # Shuffle only the injected entries into the base sequence, preserving base
-    # order: sort by a key that is the base index for base docs and a random
-    # position for injections (see `injection_key` for what "position" is).
     keyed = []
     for src, idx in schedule:
         if src == -1:
             keyed.append((float(idx), src, idx))
         else:
-            keyed.append((injection_key(rng, base_docs, int(base.size), args.placement),
-                          src, idx))
+            keyed.append(
+                (injection_key(rng, base_docs, int(base.size), args.placement), src, idx)
+            )
     keyed.sort(key=lambda t: t[0])
 
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -270,6 +363,7 @@ def main() -> int:
 
     manifest = {
         "output": rel(out),
+        "preset": args.preset,
         "seed": args.seed,
         "placement": args.placement,
         "eos_id": int(eos),
@@ -279,13 +373,13 @@ def main() -> int:
             k: {"tokens": int(v), "share": round(v / written, 5)}
             for k, v in counts.items()
         },
-        "repetition": {
-            a["key"]: round(a["epochs"], 3) for a in adds
-        },
+        "repetition": {a["key"]: round(a["epochs"], 3) for a in adds},
     }
     out.with_suffix(".manifest.json").write_text(json.dumps(manifest, indent=2))
-    print(f"\n[mix] {written:,} tokens -> {out} ({out.stat().st_size / 1e9:.2f} GB), "
-          f"added documents placed uniformly by base {args.placement}")
+    print(
+        f"\n[mix] {written:,} tokens -> {out} ({out.stat().st_size / 1e9:.2f} GB), "
+        f"added documents placed uniformly by base {args.placement}"
+    )
     for k, v in counts.items():
         print(f"       {k:<24} {v:>14,}  {v / written:6.2%}")
     return 0

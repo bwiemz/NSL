@@ -226,8 +226,310 @@ fn stage_for_host_read(tensor_ptr: i64, ctx: &str) -> (i64, bool) {
 /// Cast a tensor to FP8 with given scale. If scale=0.0, auto-compute.
 /// Returns a new tensor pointer with FP8-quantized-then-dequantized values,
 /// on the same device as the input.
+#[cfg(feature = "cuda")]
+mod gpu_fp8 {
+    use std::collections::HashMap;
+    use std::ffi::{CString, c_void};
+
+    use cudarc::driver::sys as cu;
+    use nsl_kir::kernels::fp8_quant::{
+        self, FP8_THREADS, Fp8Format, absmax_kernel_name, fake_round_kernel_name,
+        quant_cols_t_kernel_name, quant_rows_kernel_name,
+    };
+    use nsl_kir::kernels::storage::Storage;
+
+    use crate::cuda::lt_matmul_quant::{Fp8OperandTy, Fp8ScaleMode, matmul_fp8};
+    use crate::tensor::{DTYPE_F32, NslTensor};
+
+    struct LoadedKernel {
+        _module: cu::CUmodule,
+        func: cu::CUfunction,
+    }
+    // SAFETY: CUDA module & function handles are thread-safe within their device context.
+    unsafe impl Send for LoadedKernel {}
+
+    #[derive(Default)]
+    struct Fp8KirCache(HashMap<&'static str, LoadedKernel>);
+
+    fn get_or_load(name: &'static str, ptx_src: impl FnOnce() -> String) -> Option<cu::CUfunction> {
+        crate::cuda::context::current().with_cache(|cache: &mut Fp8KirCache| {
+            if let Some(k) = cache.0.get(name) {
+                return Some(k.func);
+            }
+            let ptx = ptx_src();
+            let c_ptx = CString::new(ptx).ok()?;
+            let c_name = CString::new(name).ok()?;
+            let mut module: cu::CUmodule = std::ptr::null_mut();
+            let mut func: cu::CUfunction = std::ptr::null_mut();
+            unsafe {
+                if cu::cuModuleLoadData(&mut module, c_ptx.as_ptr() as *const c_void)
+                    != cu::cudaError_enum::CUDA_SUCCESS
+                {
+                    return None;
+                }
+                if cu::cuModuleGetFunction(&mut func, module, c_name.as_ptr())
+                    != cu::cudaError_enum::CUDA_SUCCESS
+                {
+                    let _ = cu::cuModuleUnload(module);
+                    return None;
+                }
+            }
+            cache.0.insert(name, LoadedKernel { _module: module, func });
+            Some(func)
+        })
+    }
+
+    fn launch_1d(func: cu::CUfunction, grid_x: u32, block_x: u32, args: &mut [*mut c_void]) -> bool {
+        let stream = crate::cuda::inner::current_stream() as cu::CUstream;
+        let st = unsafe {
+            cu::cuLaunchKernel(
+                func,
+                grid_x.max(1),
+                1,
+                1,
+                block_x,
+                1,
+                1,
+                0,
+                stream,
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        st == cu::cudaError_enum::CUDA_SUCCESS
+    }
+
+    fn device_absmax_f32(d_src: *const c_void, n: u32) -> Option<f32> {
+        let func = get_or_load(absmax_kernel_name(Storage::F32), || {
+            fp8_quant::emit_absmax_ptx(Storage::F32)
+        })?;
+        let d_out = crate::cuda::inner::alloc_managed(4);
+        let zero: u32 = 0;
+        crate::cuda::inner::memcpy_htod(d_out, &zero as *const u32 as *const c_void, 4);
+        let mut src_arg = d_src as u64;
+        let mut n_arg = n;
+        let mut out_arg = d_out as u64;
+        let mut args = [
+            &mut src_arg as *mut u64 as *mut c_void,
+            &mut n_arg as *mut u32 as *mut c_void,
+            &mut out_arg as *mut u64 as *mut c_void,
+        ];
+        let grid = n.div_ceil(FP8_THREADS).min(1024);
+        let ok = launch_1d(func, grid, FP8_THREADS, &mut args);
+        let mut bits: u32 = 0;
+        if ok {
+            crate::cuda::inner::memcpy_dtoh(&mut bits as *mut u32 as *mut c_void, d_out, 4);
+        }
+        crate::cuda::inner::free_managed(d_out);
+        if ok { Some(f32::from_bits(bits)) } else { None }
+    }
+
+    /// On-device zero-D2H FP8 fake quantization for contiguous GPU f32 tensors on sm_89+.
+    pub(super) fn try_gpu_fp8_cast(
+        tensor_ptr: i64,
+        target_dtype: i64,
+        scale: f64,
+    ) -> Option<i64> {
+        let t = NslTensor::from_ptr_ref(tensor_ptr);
+        if t.device == 0 || t.dtype != DTYPE_F32 || !t.is_contiguous() {
+            return None;
+        }
+        if crate::cuda::context::current().sm_version() < 89 {
+            return None;
+        }
+        let fmt = if target_dtype == super::FP8_FORMAT_E5M2 {
+            Fp8Format::E5m2
+        } else {
+            Fp8Format::E4m3
+        };
+        let n = u32::try_from(t.len).ok()?;
+        let actual_scale: f32 = if scale == 0.0 {
+            let amax = device_absmax_f32(t.data, n)?;
+            if amax == 0.0 { 1.0 } else { amax / fmt.max_finite() }
+        } else {
+            scale as f32
+        };
+        let inv_scale: f32 = if actual_scale > 0.0 { 1.0 / actual_scale } else { 1.0 };
+
+        let func = get_or_load(fake_round_kernel_name(fmt), || fp8_quant::emit_fake_round_ptx(fmt))?;
+        let nbytes = (t.len as usize).max(1) * std::mem::size_of::<f32>();
+        let d_out = crate::cuda::inner::alloc_managed(nbytes);
+        let mut src_arg = t.data as u64;
+        let mut out_arg = d_out as u64;
+        let mut inv_arg = inv_scale;
+        let mut sc_arg = actual_scale;
+        let mut n_arg = n;
+        let mut args = [
+            &mut src_arg as *mut u64 as *mut c_void,
+            &mut out_arg as *mut u64 as *mut c_void,
+            &mut inv_arg as *mut f32 as *mut c_void,
+            &mut sc_arg as *mut f32 as *mut c_void,
+            &mut n_arg as *mut u32 as *mut c_void,
+        ];
+        let grid = n.div_ceil(4).div_ceil(FP8_THREADS);
+        if !launch_1d(func, grid, FP8_THREADS, &mut args) {
+            crate::cuda::inner::free_managed(d_out);
+            return None;
+        }
+
+        let shape = NslTensor::copy_shape(t.shape, t.ndim);
+        let strides = NslTensor::compute_strides(shape, t.ndim);
+        let out_ptr = NslTensor::publish(Box::new(NslTensor::new(
+            d_out, shape, strides, t.ndim, t.len, t.device, DTYPE_F32, 1, 0,
+        )));
+        super::set_fp8_scale(out_ptr, actual_scale);
+        Some(out_ptr)
+    }
+
+    /// On-device FP8 E4M3×E4M3 GEMM via KIR quantizers + cuBLASLt `matmul_fp8` on sm_89+.
+    /// Row-major `C[M, N] = A[M, K] @ B[K, N]` == col-major `C^T[N, M] = (B^T)^T @ A^T`.
+    pub(super) fn try_gpu_fp8_matmul(a_ptr: i64, b_ptr: i64) -> Option<i64> {
+        let a = NslTensor::from_ptr_ref(a_ptr);
+        let b = NslTensor::from_ptr_ref(b_ptr);
+        if a.device == 0
+            || a.device != b.device
+            || a.dtype != DTYPE_F32
+            || b.dtype != DTYPE_F32
+            || a.ndim != 2
+            || b.ndim != 2
+            || !a.is_contiguous()
+            || !b.is_contiguous()
+        {
+            return None;
+        }
+        if crate::cuda::context::current().sm_version() < 89 {
+            return None;
+        }
+        let m = unsafe { *a.shape.add(0) } as usize;
+        let k = unsafe { *a.shape.add(1) } as usize;
+        let k_b = unsafe { *b.shape.add(0) } as usize;
+        let n = unsafe { *b.shape.add(1) } as usize;
+        if k != k_b
+            || m == 0
+            || n == 0
+            || k == 0
+            || !k.is_multiple_of(16)
+            || !m.is_multiple_of(16)
+            || !n.is_multiple_of(16)
+        {
+            return None;
+        }
+
+        let mut sa = super::get_fp8_scale(a_ptr);
+        if sa <= 0.0 || (sa - 1.0).abs() < 1e-12 {
+            let amax_a = device_absmax_f32(a.data, (m * k) as u32)?;
+            sa = if amax_a > 0.0 { amax_a / super::FP8E4M3_MAX } else { 1.0 };
+        }
+        let mut sb = super::get_fp8_scale(b_ptr);
+        if sb <= 0.0 || (sb - 1.0).abs() < 1e-12 {
+            let amax_b = device_absmax_f32(b.data, (k * n) as u32)?;
+            sb = if amax_b > 0.0 { amax_b / super::FP8E4M3_MAX } else { 1.0 };
+        }
+
+        let q_rows_fn = get_or_load(quant_rows_kernel_name(Fp8Format::E4m3, Storage::F32), || {
+            fp8_quant::emit_quant_rows_ptx(Fp8Format::E4m3, Storage::F32)
+        })?;
+        let q_cols_fn = get_or_load(quant_cols_t_kernel_name(Fp8Format::E4m3, Storage::F32), || {
+            fp8_quant::emit_quant_cols_t_ptx(Fp8Format::E4m3, Storage::F32)
+        })?;
+
+        let d_qa = crate::cuda::inner::alloc_managed(m * k);
+        let d_qb_t = crate::cuda::inner::alloc_managed(n * k);
+        let d_sa = crate::cuda::inner::alloc_managed(4);
+        let d_sb = crate::cuda::inner::alloc_managed(4);
+        crate::cuda::inner::memcpy_htod(d_sa, &sa as *const f32 as *const c_void, 4);
+        crate::cuda::inner::memcpy_htod(d_sb, &sb as *const f32 as *const c_void, 4);
+
+        let mut a_arg = a.data as u64;
+        let mut qa_arg = d_qa as u64;
+        let mut sa_arg = d_sa as u64;
+        let mut m_u = m as u32;
+        let mut k_u = k as u32;
+        let mut rw0: u32 = 0;
+        let mut a_args = [
+            &mut a_arg as *mut u64 as *mut c_void,
+            &mut qa_arg as *mut u64 as *mut c_void,
+            &mut sa_arg as *mut u64 as *mut c_void,
+            &mut m_u as *mut u32 as *mut c_void,
+            &mut k_u as *mut u32 as *mut c_void,
+            &mut rw0 as *mut u32 as *mut c_void,
+        ];
+        let qa_ok = launch_1d(q_rows_fn, ((m * k) as u32 / 4).div_ceil(FP8_THREADS), FP8_THREADS, &mut a_args);
+
+        let mut b_arg = b.data as u64;
+        let mut qb_arg = d_qb_t as u64;
+        let mut sb_arg = d_sb as u64;
+        let mut kb_u = k as u32;
+        let mut n_u = n as u32;
+        let mut rw1: u32 = 0;
+        let mut b_args = [
+            &mut b_arg as *mut u64 as *mut c_void,
+            &mut qb_arg as *mut u64 as *mut c_void,
+            &mut sb_arg as *mut u64 as *mut c_void,
+            &mut kb_u as *mut u32 as *mut c_void,
+            &mut n_u as *mut u32 as *mut c_void,
+            &mut rw1 as *mut u32 as *mut c_void,
+        ];
+        let qb_ok = qa_ok
+            && launch_1d(q_cols_fn, ((n * k) as u32 / 4).div_ceil(FP8_THREADS), FP8_THREADS, &mut b_args);
+
+        let d_out = crate::cuda::inner::alloc_managed(m * n * std::mem::size_of::<f32>());
+        // Row-major C[M, N] = A[M, K] @ B[K, N] -> col-major [N, M] = (B_t[N, K])^T @ A[M, K]
+        let lt_ok = qb_ok
+            && unsafe {
+                matmul_fp8(
+                    n as i32,
+                    m as i32,
+                    k as i32,
+                    Fp8OperandTy::E4m3,
+                    Fp8OperandTy::E4m3,
+                    Fp8ScaleMode::PerTensor,
+                    1.0,
+                    d_qb_t as *const c_void,
+                    d_sb as *const c_void,
+                    d_qa as *const c_void,
+                    d_sa as *const c_void,
+                    0.0,
+                    d_out as *const c_void,
+                    d_out,
+                    n as i32,
+                    false,
+                )
+            };
+
+        crate::cuda::inner::free_managed(d_qa);
+        crate::cuda::inner::free_managed(d_qb_t);
+        crate::cuda::inner::free_managed(d_sa);
+        crate::cuda::inner::free_managed(d_sb);
+
+        if !lt_ok {
+            crate::cuda::inner::free_managed(d_out);
+            return None;
+        }
+        let shape_arr = [m as i64, n as i64];
+        let shape = NslTensor::copy_shape(shape_arr.as_ptr(), 2);
+        let strides = NslTensor::compute_strides(shape, 2);
+        Some(NslTensor::publish(Box::new(NslTensor::new(
+            d_out,
+            shape,
+            strides,
+            2,
+            (m * n) as i64,
+            a.device,
+            DTYPE_F32,
+            1,
+            0,
+        ))))
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_fp8_cast(tensor_ptr: i64, target_dtype: i64, scale: f64) -> i64 {
+    #[cfg(feature = "cuda")]
+    if let Some(gpu_out) = gpu_fp8::try_gpu_fp8_cast(tensor_ptr, target_dtype, scale) {
+        return gpu_out;
+    }
+
     let orig_device = NslTensor::from_ptr_ref(tensor_ptr).device;
     let (src_ptr, staged) = stage_for_host_read(tensor_ptr, "nsl_fp8_cast");
     let t = NslTensor::from_ptr_ref(src_ptr);
@@ -260,9 +562,6 @@ pub extern "C" fn nsl_fp8_cast(tensor_ptr: i64, target_dtype: i64, scale: f64) -
     let shape = NslTensor::copy_shape(t.shape, t.ndim);
     let strides = NslTensor::compute_strides(shape, t.ndim);
 
-    // Built on host (device 0); moved to the input's device below. The old
-    // code stamped `t.device` directly onto this host allocation, producing
-    // a GPU-labeled tensor whose data pointer was a CPU heap pointer.
     let out = Box::new(NslTensor::new(
         result_data as *mut c_void,
         shape,
@@ -288,15 +587,11 @@ pub extern "C" fn nsl_fp8_cast(tensor_ptr: i64, target_dtype: i64, scale: f64) -
 }
 
 // ---------------------------------------------------------------------------
-// FFI: FP8 matmul (CPU fallback)
+// FFI: FP8 matmul (GPU cuBLASLt sm_89+ with clean fallback)
 // ---------------------------------------------------------------------------
 
-/// FP8 matmul for training: performs the matmul and records TapeOp::Fp8MatMul
-/// with scale factors so backward can use E5M2 GPU dispatch.
-///
-/// Called by codegen when @fp8_compute is used inside a grad() scope.
-/// Auto-retrieves scales from FP8_SCALES table and computes K from tensor shape.
-/// Same 2-arg signature as nsl_tensor_matmul for easy codegen swap.
+/// FP8 matmul for training: dispatches to GPU FP8 E4M3 via `lt_matmul_quant::matmul_fp8`
+/// on sm_89+ (or falls back to `nsl_tensor_matmul`), and records `TapeOp::Fp8MatMul`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_fp8_matmul_training(
     a_ptr: i64,
@@ -313,36 +608,31 @@ pub extern "C" fn nsl_fp8_matmul_training(
 
     let is_recording = autodiff::is_recording();
 
-    // If recording, temporarily pause to prevent nsl_tensor_matmul from
-    // recording a TapeOp::MatMul (we'll record Fp8MatMul instead).
     if is_recording {
         autodiff::TAPE.with(|t| t.borrow_mut().pause_depth += 1);
     }
 
-    // Do NOT forward the relinquish flags into nsl_tensor_matmul: we still
-    // need to read shapes/refcounts from a_ptr/b_ptr for tape recording
-    // below. We free A/B ourselves at the end.
+    #[cfg(feature = "cuda")]
+    let result = gpu_fp8::try_gpu_fp8_matmul(a_ptr, b_ptr)
+        .unwrap_or_else(|| crate::tensor::nsl_tensor_matmul(a_ptr, b_ptr, 0));
+    #[cfg(not(feature = "cuda"))]
     let result = crate::tensor::nsl_tensor_matmul(a_ptr, b_ptr, 0);
 
     if is_recording {
-        // Resume recording
         autodiff::TAPE.with(|t| t.borrow_mut().pause_depth -= 1);
 
         let a_t = NslTensor::from_ptr(a_ptr);
         let b_t = NslTensor::from_ptr(b_ptr);
 
-        // Auto-retrieve scales from the FP8 scale table
         let scale_a = get_fp8_scale(a_ptr);
         let scale_b = get_fp8_scale(b_ptr);
 
-        // Compute K dimension from tensor shape: A is [..., M, K]
         let k_dim = if a_t.ndim >= 2 {
             unsafe { *a_t.shape.add(a_t.ndim as usize - 1) }
         } else {
             a_t.len
         };
 
-        // Bump refcounts on saved tensors
         a_t.refcount.fetch_add(1, Ordering::SeqCst);
         b_t.refcount.fetch_add(1, Ordering::SeqCst);
 
@@ -361,9 +651,6 @@ pub extern "C" fn nsl_fp8_matmul_training(
         });
     }
 
-    // FBIP-3: fp8 matmul has no in-place path; the flag only enables eager
-    // freeing of A and B after the matmul (and after tape recording has
-    // consumed their metadata).
     if relinq_a { crate::tensor::nsl_tensor_free(a_ptr); }
     if relinq_b { crate::tensor::nsl_tensor_free(b_ptr); }
     result
@@ -374,9 +661,6 @@ pub extern "C" fn nsl_fp8_matmul_training(
 // ---------------------------------------------------------------------------
 
 /// Quantize a tensor to E5M2 format for backward pass.
-/// Input: f32/f64 tensor pointer, per-tensor scale.
-/// Output: new f32 tensor with E5M2-quantized-then-dequantized values (simulating precision loss).
-/// If scale is 0.0, auto-computes scale from data.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_fp8_quantize_e5m2(tensor_ptr: i64, scale: f64) -> i64 {
     nsl_fp8_cast(tensor_ptr, FP8_FORMAT_E5M2, scale)

@@ -440,7 +440,11 @@ fn a_requested_paged_layout_is_honoured() {
 #[test]
 fn requests_nothing_honours_do_not_compile() {
     for (config, sections, needle) in [
-        (format!("{STATIC}        kv_quant: \"uniform_int8\"\n"), SAMPLING.to_string(), "INT8 KV is not supported"),
+        (
+            format!("{STATIC}        kv_quant: \"int2\"\n"),
+            SAMPLING.to_string(),
+            "kv_quant must be \"auto\", \"uniform_fp16\", \"fp8_e4m3\", \"uniform_int8\", \"int8\", or \"off\"",
+        ),
         (
             STATIC.to_string(),
             format!("{SAMPLING}\n        grammar:\n            schema: \"s.json\"\n            tokenizer: \"v.txt\"\n"),
@@ -464,6 +468,41 @@ fn requests_nothing_honours_do_not_compile() {
     ] {
         let err = error_of(&serve_src(&config, &sections, NO_GENERATE));
         assert!(err.contains(needle), "expected `{needle}` in: {err}");
+    }
+}
+
+/// Quantized KV precision (`"fp8_e4m3"` and `"uniform_int8"`) compiles cleanly,
+/// halves `bytes_per_block`, and doubles static-layout token capacity vs FP16.
+#[test]
+fn quantized_kv_fp8_and_int8_double_static_token_capacity() {
+    let fp16 = plan_of(&serve_src(
+        &format!("{STATIC}        kv_quant: \"uniform_fp16\"\n"),
+        SAMPLING,
+        NO_GENERATE,
+    ));
+    let fp16_direct = fp16.kv.direct.as_ref().unwrap();
+    for q in ["fp8_e4m3", "uniform_int8"] {
+        let plan = plan_of(&serve_src(
+            &format!("{STATIC}        kv_quant: \"{q}\"\n"),
+            SAMPLING,
+            NO_GENERATE,
+        ));
+        assert!(plan.kv.uses_direct_indexing(), "{q} should keep static direct indexing");
+        let q_direct = plan.kv.direct.as_ref().unwrap();
+        assert_eq!(
+            q_direct.bytes_per_block * 2,
+            fp16_direct.bytes_per_block,
+            "{q} bytes_per_block ({}) should be half of fp16 ({})",
+            q_direct.bytes_per_block,
+            fp16_direct.bytes_per_block
+        );
+        assert_eq!(
+            q_direct.max_tokens,
+            fp16_direct.max_tokens * 2,
+            "{q} max_tokens ({}) should be double fp16 ({})",
+            q_direct.max_tokens,
+            fp16_direct.max_tokens
+        );
     }
 }
 

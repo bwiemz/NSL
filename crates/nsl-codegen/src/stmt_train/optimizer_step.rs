@@ -882,6 +882,13 @@ impl Compiler<'_> {
             // at parse time above.
             let muon_batch_active =
                 self.compile_options.muon.batch_ns && optimizer_name == "muon";
+            let muon_adamw_multi = muon_batch_active
+                && !self.compile_options.diagnostics.training_reference
+                && std::env::var("NSL_FASE_FUSED_STEP").ok().as_deref() != Some("0")
+                && std::env::var("NSL_FASE_MULTI_STEP").ok().as_deref() != Some("0")
+                && !zero_enabled
+                && !self.compile_options.train.optim_state_offload
+                && num_state_buffers >= 2;
             if muon_batch_active {
                 let route_list = muon_route_list.ok_or_else(|| {
                     CodegenError::new(
@@ -909,8 +916,149 @@ impl Compiler<'_> {
                         ns_c,
                     ],
                 )?;
+
+                // Muon's AdamW arm (1D norms, biases, embeddings, LM head):
+                // collect the exact complement of `nsl_muon_step_batch`'s
+                // predicate into `idx_list` and launch ONE fused multi-tensor
+                // AdamW step via `nsl_fase_fused_adamw_step_multi_idx` instead
+                // of looping per-parameter through stdlib `muon_step`.
+                if muon_adamw_multi {
+                    let idx_list = self.compile_call_by_name(builder, "nsl_list_new", &[])?;
+                    let ci_var = builder.declare_var(cl_types::I64);
+                    let zero_c = builder.ins().iconst(cl_types::I64, 0);
+                    builder.def_var(ci_var, zero_c);
+                    let c_hdr = builder.create_block();
+                    let c_body = builder.create_block();
+                    let c_push = builder.create_block();
+                    let c_next_blk = builder.create_block();
+                    let c_exit = builder.create_block();
+                    builder.ins().jump(c_hdr, &[]);
+                    builder.switch_to_block(c_hdr);
+                    let ci = builder.use_var(ci_var);
+                    let cond = builder.ins().icmp(IntCC::SignedLessThan, ci, num_params_val);
+                    builder.ins().brif(cond, c_body, &[], c_exit, &[]);
+                    builder.switch_to_block(c_body);
+                    builder.seal_block(c_body);
+                    let pv = self.compile_call_by_name(builder, "nsl_list_get", &[param_list, ci])?;
+                    let is_muon = self.emit_muon_route_predicate(builder, route_list, ci, pv)?;
+                    builder.ins().brif(is_muon, c_next_blk, &[], c_push, &[]);
+                    builder.switch_to_block(c_push);
+                    builder.seal_block(c_push);
+                    self.compile_call_by_name(builder, "nsl_list_push", &[idx_list, ci])?;
+                    builder.ins().jump(c_next_blk, &[]);
+                    builder.switch_to_block(c_next_blk);
+                    builder.seal_block(c_next_blk);
+                    let ci_next = builder.ins().iadd_imm_s(ci, 1);
+                    builder.def_var(ci_var, ci_next);
+                    builder.ins().jump(c_hdr, &[]);
+                    builder.seal_block(c_hdr);
+                    builder.switch_to_block(c_exit);
+                    builder.seal_block(c_exit);
+                    state.current_block = Some(c_exit);
+
+                    let sc = builder.use_var(step_count_var);
+                    let sc_plus_one = builder.ins().iadd_imm_s(sc, 1);
+                    let opt_step = if grad_accumulation_steps > 1 {
+                        let n = builder.ins().iconst(cl_types::I64, grad_accumulation_steps);
+                        builder.ins().sdiv(sc_plus_one, n)
+                    } else {
+                        sc_plus_one
+                    };
+                    let bc1_inv = self.compile_call_by_name(
+                        builder,
+                        "nsl_bias_correction_inv",
+                        &[beta1_const, opt_step],
+                    )?;
+                    let bc2_inv = self.compile_call_by_name(
+                        builder,
+                        "nsl_bias_correction_inv",
+                        &[beta2_const, opt_step],
+                    )?;
+                    let ratio = adamw_lr_value.map(|a| a / lr_value).unwrap_or(1.0);
+                    let ratio_c = builder.ins().f64const(ratio);
+                    let adamw_lr = builder.ins().fmul(lr, ratio_c);
+                    let omb1_c = builder.ins().f64const(1.0 - beta1_value);
+                    let omb2_c = builder.ins().f64const(1.0 - beta2_value);
+                    let exempt_list_v = decay_exempt_list
+                        .unwrap_or_else(|| builder.ins().iconst(cl_types::I64, 0));
+                    let exempt_nr2_v = builder.ins().iconst(
+                        cl_types::I64,
+                        i64::from(no_decay_scope.exempt_non_rank2),
+                    );
+                    let one_scale = builder.ins().f64const(1.0);
+                    self.compile_call_by_name(
+                        builder,
+                        "nsl_fase_fused_adamw_step_multi_idx",
+                        &[
+                            param_list,
+                            state_list_1,
+                            state_list_2,
+                            opt_grads,
+                            idx_list,
+                            adamw_lr,
+                            beta1_const,
+                            omb1_c,
+                            beta2_const,
+                            omb2_c,
+                            eps_const,
+                            weight_decay_const,
+                            bc1_inv,
+                            bc2_inv,
+                            exempt_list_v,
+                            exempt_nr2_v,
+                            one_scale,
+                        ],
+                    )?;
+                    self.compile_call_by_name(builder, "nsl_list_free", &[idx_list])?;
+                }
             }
 
+            // Fused multi-tensor Lion (`nsl_fase_fused_lion_step_multi`):
+            // fires for accumulated Lion (`accum_list.is_some()`) or
+            // `first_moment_dtype="bf16"`, collapsing the entire per-param
+            // stdlib Lion loop into ONE flat-grid GPU KIR launch with
+            // per-bucket `no_decay` weight decay.
+            let lion_multi_active = crate::stmt_train::contract::lion_multi_tensor_eligible(
+                optimizer_name.as_str(),
+                self.compile_options.diagnostics.training_reference,
+                std::env::var("NSL_FASE_FUSED_STEP").ok().as_deref() != Some("0"),
+                std::env::var("NSL_FASE_MULTI_STEP").ok().as_deref() != Some("0"),
+                self.compile_options.train.optim_state_offload,
+                self.compile_options.train.layerwise_accum,
+                zero_enabled,
+                mode_table_base.is_some(),
+                cpdt_precision_dtypes.is_some(),
+            ) && (accum_list.is_some() || self.features.first_moment_bf16);
+            if lion_multi_active {
+                let exempt_list_v = decay_exempt_list
+                    .unwrap_or_else(|| builder.ins().iconst(cl_types::I64, 0));
+                let exempt_nr2_v = builder.ins().iconst(
+                    cl_types::I64,
+                    i64::from(no_decay_scope.exempt_non_rank2),
+                );
+                let one_scale = builder.ins().f64const(1.0);
+                // Keep opt_grads intact for 7g cleanup (which zeroes accum or frees grads).
+                let zero_mp_c = builder.ins().iconst(cl_types::I64, 0);
+                self.compile_call_by_name(
+                    builder,
+                    "nsl_fase_fused_lion_step_multi",
+                    &[
+                        param_list,
+                        state_list_1,
+                        opt_grads,
+                        lr,
+                        beta1_const,
+                        beta2_const,
+                        weight_decay_const,
+                        exempt_list_v,
+                        exempt_nr2_v,
+                        one_scale,
+                        zero_mp_c,
+                    ],
+                )?;
+            }
+
+            if !muon_adamw_multi && !lion_multi_active {
             // Bias-correction step for Adam / SOAP / Muon's AdamW route:
             // the number of OPTIMIZER steps taken, `(step_count + 1) / N`.
             // `step_count` counts micro-batches, and passing it through made
@@ -1075,6 +1223,7 @@ impl Compiler<'_> {
             builder.switch_to_block(opt_exit);
             builder.seal_block(opt_exit);
             state.current_block = Some(opt_exit);
+            }
 
             // Offload P0.2: one drain per optimizer step (transfer-stream
             // sync + deferred frees of the staged tensors).

@@ -83,11 +83,11 @@ fn parse_consts(src: &str) -> BTreeMap<String, f64> {
     out
 }
 
-/// Extract `blocks: [<Type>; N] = <Type>(a, b, c, ...)` -> (N, args).
+/// Extract `blocks: [<Type>; N] = <Type>(a, b, c, ...)` -> (type_name, N, args).
 ///
 /// Returns `None` when the file has no such declaration, which the coverage
 /// test turns into a failure rather than a silent skip.
-fn parse_block_decl(src: &str) -> Option<(i64, Vec<f64>)> {
+fn parse_block_decl(src: &str) -> Option<(String, i64, Vec<f64>)> {
     let line = src
         .lines()
         .map(str::trim)
@@ -95,7 +95,7 @@ fn parse_block_decl(src: &str) -> Option<(i64, Vec<f64>)> {
 
     let (decl, ctor) = line.split_once('=')?;
 
-    // "blocks: [TransformerBlock; 16]" -> 16
+    // "blocks: [DecoderBlock; 12]" -> 12
     let count: i64 = decl
         .rsplit_once(';')?
         .1
@@ -105,17 +105,35 @@ fn parse_block_decl(src: &str) -> Option<(i64, Vec<f64>)> {
         .parse()
         .ok()?;
 
-    // "TransformerBlock(2048, 32, 8, 64, 8192, 0.0, 2048, 500000.0, 16)"
-    let args_str = ctor.trim().split_once('(')?.1.rsplit_once(')')?.0;
+    // "DecoderBlock(512, 8, 2, 64, 1408, 0.0, 12)"
+    let (ctor_name, rest) = ctor.trim().split_once('(')?;
+    let args_str = rest.rsplit_once(')')?.0;
     if args_str.trim().is_empty() {
-        return Some((count, Vec::new()));
+        return Some((ctor_name.trim().to_string(), count, Vec::new()));
     }
     let args = args_str
         .split(',')
         .map(|a| a.trim().parse::<f64>().ok())
         .collect::<Option<Vec<_>>>()?;
 
-    Some((count, args))
+    Some((ctor_name.trim().to_string(), count, args))
+}
+
+/// Extract model-level `rope: RotaryEmbedding = RotaryEmbedding(HD, S, theta)`.
+fn parse_rope_decl(src: &str) -> Option<Vec<f64>> {
+    let line = src
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("rope:") && l.contains("RotaryEmbedding("))?;
+    let args_str = line
+        .split_once("RotaryEmbedding(")?
+        .1
+        .rsplit_once(')')?
+        .0;
+    args_str
+        .split(',')
+        .map(|a| a.trim().parse::<f64>().ok())
+        .collect()
 }
 
 fn read(path: &PathBuf) -> String {
@@ -132,8 +150,7 @@ fn config_and_model_constants_agree() {
         let dir = root.join("models").join(model);
         let config_path = dir.join("config.nsl");
         if !config_path.exists() {
-            // Several models (coder-rl, the muon benchmarks) carry their
-            // constants only in model.nsl. Nothing to cross-check.
+            // Benchmark models carry their constants only in model.nsl.
             continue;
         }
         let config = parse_consts(&read(&config_path));
@@ -152,21 +169,32 @@ fn config_and_model_constants_agree() {
     }
 
     assert!(
-        checked >= 30,
-        "expected to cross-check at least 30 constants, only saw {checked} — \
-         did the const blocks or the parser shape change?"
+        checked >= 45,
+        "expected to cross-check at least 45 constants across all 5 coder models, only saw {checked}"
     );
 }
 
-/// The literals passed to the block constructor must match the `const` block
-/// in the same file. This is the check that would have caught the dead
-/// `ROPE_THETA`.
+/// The literals passed to the block (and shared RoPE) constructor must match
+/// the `const` block in the same file.
 #[test]
 fn block_constructor_literals_match_constants() {
     let root = repo_root();
 
-    // Positional contract of `TransformerBlock(...)` across every model here.
-    let expected_order = [
+    // v3 stdlib `DecoderBlock(D_MODEL, N_HEADS, N_KV_HEADS, HEAD_DIM, D_FF, DROPOUT, N_LAYERS)`
+    // paired with model-level `rope: RotaryEmbedding(HEAD_DIM, MAX_SEQ_LEN, ROPE_THETA)`.
+    let decoder_order = [
+        "D_MODEL",
+        "N_HEADS",
+        "N_KV_HEADS",
+        "HEAD_DIM",
+        "D_FF",
+        "DROPOUT",
+        "N_LAYERS",
+    ];
+    let rope_order = ["HEAD_DIM", "MAX_SEQ_LEN", "ROPE_THETA"];
+
+    // Legacy `TransformerBlock(...)` kept by benchmarks/muon{50m,500m}.
+    let legacy_order = [
         "D_MODEL",
         "N_HEADS",
         "N_KV_HEADS",
@@ -182,7 +210,7 @@ fn block_constructor_literals_match_constants() {
         let path = root.join("models").join(model).join("model.nsl");
         let src = read(&path);
         let consts = parse_consts(&src);
-        let (count, args) = parse_block_decl(&src)
+        let (ctor_name, count, args) = parse_block_decl(&src)
             .unwrap_or_else(|| panic!("{model}: no parsable `blocks: [T; N] = T(...)` declaration"));
 
         let n_layers = *consts
@@ -193,11 +221,16 @@ fn block_constructor_literals_match_constants() {
             "{model}: block array size {count} != N_LAYERS {n_layers}"
         );
 
+        let expected_order: &[&str] = match ctor_name.as_str() {
+            "DecoderBlock" => &decoder_order,
+            "TransformerBlock" => &legacy_order,
+            other => panic!("{model}: unrecognized block constructor `{other}`"),
+        };
+
         assert_eq!(
             args.len(),
             expected_order.len(),
-            "{model}: TransformerBlock takes {} literals, gate expects {} \
-             ({expected_order:?}) — update the gate together with the signature",
+            "{model}: {ctor_name} takes {} literals, gate expects {} ({expected_order:?})",
             args.len(),
             expected_order.len()
         );
@@ -208,14 +241,36 @@ fn block_constructor_literals_match_constants() {
                 .unwrap_or_else(|| panic!("{model}: model.nsl declares no {key}"));
             assert_eq!(
                 args[i], want,
-                "{model}: TransformerBlock arg {i} ({key}) is {} but {key} = {want}",
+                "{model}: {ctor_name} arg {i} ({key}) is {} but {key} = {want}",
                 args[i]
             );
+        }
+
+        if ctor_name == "DecoderBlock" {
+            let rope_args = parse_rope_decl(&src).unwrap_or_else(|| {
+                panic!("{model}: DecoderBlock model must declare model-level `rope: RotaryEmbedding(...)`")
+            });
+            assert_eq!(
+                rope_args.len(),
+                rope_order.len(),
+                "{model}: RotaryEmbedding expects 3 args ({rope_order:?}), got {}",
+                rope_args.len()
+            );
+            for (i, key) in rope_order.iter().enumerate() {
+                let want = *consts
+                    .get(*key)
+                    .unwrap_or_else(|| panic!("{model}: model.nsl declares no {key}"));
+                assert_eq!(
+                    rope_args[i], want,
+                    "{model}: RotaryEmbedding arg {i} ({key}) is {} but {key} = {want}",
+                    rope_args[i]
+                );
+            }
         }
     }
 }
 
-/// The embedding literal must match `VOCAB_SIZE` x `D_MODEL`.
+/// The embedding (and optional untied lm_head) literal must match `VOCAB_SIZE` x `D_MODEL`.
 #[test]
 fn embedding_literal_matches_constants() {
     let root = repo_root();
@@ -251,11 +306,29 @@ fn embedding_literal_matches_constants() {
             "{model}: embed cols {} != D_MODEL {}",
             dims[1], consts["D_MODEL"]
         );
+
+        // If an untied `lm_head:` is declared (e.g. coder7b), pin its dims too.
+        if let Some(hl) = src
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("lm_head:") && l.contains("randn(["))
+        {
+            let hdims: Vec<f64> = hl
+                .split_once("randn([")
+                .and_then(|(_, r)| r.split_once("])"))
+                .map(|(d, _)| d)
+                .unwrap_or_else(|| panic!("{model}: cannot parse lm_head shape from `{hl}`"))
+                .split(',')
+                .map(|d| d.trim().parse::<f64>().expect("lm_head dim must be a literal"))
+                .collect();
+            assert_eq!(hdims, vec![consts["VOCAB_SIZE"], consts["D_MODEL"]], "{model}: lm_head shape mismatch");
+        }
     }
 }
 
-/// Anti-vacuity: every `models/*/model.nsl` that imports the stdlib GQA must
-/// appear in `COVERED_MODELS`, so a new model cannot quietly escape the gate.
+/// Anti-vacuity: every `models/*/model.nsl` that imports stdlib `DecoderBlock`
+/// or `GroupedQueryAttention` must appear in `COVERED_MODELS`, so a new model
+/// cannot quietly escape the gate.
 #[test]
 fn every_model_is_actually_covered() {
     let root = repo_root();
@@ -268,16 +341,15 @@ fn every_model_is_actually_covered() {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                // Campaign scratch: srbf16_campaign.py copies each scale's
-                // model.nsl into every per-arm workdir under srbf16_logs/
-                // (gitignored), which is replication, not a new model.
                 if path.file_name().and_then(|n| n.to_str()) == Some("srbf16_logs") {
                     continue;
                 }
                 walk(&path, root, found);
             } else if path.file_name().and_then(|n| n.to_str()) == Some("model.nsl") {
                 let src = std::fs::read_to_string(&path).unwrap_or_default();
-                if src.contains("from nsl.nn.gqa import GroupedQueryAttention") {
+                if src.contains("from nsl.nn.gqa import GroupedQueryAttention")
+                    || src.contains("from nsl.nn.decoder import DecoderBlock")
+                {
                     let rel = path
                         .parent()
                         .unwrap()
@@ -298,20 +370,12 @@ fn every_model_is_actually_covered() {
 
     assert_eq!(
         found, covered,
-        "models/ contains stdlib-GQA models that this drift gate does not check \
+        "models/ contains stdlib decoder/GQA models that this drift gate does not check \
          (or COVERED_MODELS lists one that no longer exists)"
     );
 }
 
 // ─── @fused_lm_ce shape hints ───────────────────────────────────────────────
-//
-// Same defect class this file exists for, one level out. The decorator's four
-// hints are hand-written INT LITERALS — the compiler derives none of them from
-// the model — so a training script restates `VOCAB_SIZE` and `D_MODEL` a
-// fourth time, and its `batch_size`/`seq_len` a second time after the
-// DataLoader. There IS a runtime guard (`nsl_fused_lce_pin_hint_extents`), but
-// it needs a GPU and a full run to fire; a change to `D_MODEL` would otherwise
-// leave every decorated script stale with nothing catching it in CI.
 
 /// Parse `key=value` pairs out of a `@fused_lm_ce(...)` decorator line.
 fn parse_decorator_hints(line: &str) -> BTreeMap<String, f64> {
@@ -333,10 +397,30 @@ fn parse_decorator_hints(line: &str) -> BTreeMap<String, f64> {
     out
 }
 
-/// `DataLoader(..., batch_size=N, seq_len=M, ...)` -> (N, M).
+/// Extract the training `DataLoader(...)` (single-line or multi-line, the last
+/// DataLoader constructed before `train(`) -> `(batch_size, seq_len)`.
 fn parse_loader_shape(src: &str) -> Option<(f64, f64)> {
-    let line = src.lines().find(|l| l.contains("DataLoader("))?;
-    let hints = parse_decorator_hints(&line.replace("DataLoader(", "@fused_lm_ce("));
+    let before_train = src.split("\ntrain(").next().unwrap_or(src);
+    let start = before_train.rfind("DataLoader(")?;
+    let rest = &before_train[start + "DataLoader(".len()..];
+    let mut depth = 1usize;
+    let mut end = None;
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let body = &rest[..end?];
+    let flat = format!("@fused_lm_ce({})", body.replace('\n', " "));
+    let hints = parse_decorator_hints(&flat);
     Some((*hints.get("batch_size")?, *hints.get("seq_len")?))
 }
 
@@ -376,9 +460,7 @@ fn fused_lm_ce_hints_match_the_model_and_the_loader() {
                     assert_eq!(
                         h, c,
                         "{where_}: @fused_lm_ce {hint} = {h} but model.nsl says \
-                         {konst} = {c}. The fused kernel strides the head from \
-                         the decorator literal, so this reads out of bounds at \
-                         runtime."
+                         {konst} = {c}."
                     );
                     checked += 1;
                 }
@@ -392,16 +474,12 @@ fn fused_lm_ce_hints_match_the_model_and_the_loader() {
                     if let Some(h) = hints.get(hint) {
                         assert_eq!(
                             *h, want,
-                            "{where_}: @fused_lm_ce {hint} = {h} but the {which} \
-                             is {want}. The backward allocates dx as \
-                             [batch_size, seq_len, hidden_size] from the hints."
+                            "{where_}: @fused_lm_ce {hint} = {h} but the {which} is {want}."
                         );
                         checked += 1;
                     }
                 }
 
-                // The loss flatten must use the same dims. A stale row count
-                // here is what silently defeats the fusion.
                 if let (Some(v), Some(h)) = (hints.get("vocab_size"), hints.get("hidden_size")) {
                     let _ = h;
                     let needle = format!(", {}])", *v as i64);
@@ -414,8 +492,7 @@ fn fused_lm_ce_hints_match_the_model_and_the_loader() {
                         assert_eq!(
                             rows,
                             lb * ls,
-                            "{where_}: logits flatten is [{rows}, {v}] but \
-                             batch_size * seq_len = {}. Line: `{}`",
+                            "{where_}: logits flatten is [{rows}, {v}] but batch_size * seq_len = {}. Line: `{}`",
                             lb * ls,
                             l.trim()
                         );
@@ -426,12 +503,8 @@ fn fused_lm_ce_hints_match_the_model_and_the_loader() {
         }
     }
 
-    // Anti-vacuity: this whole test is `if let`s over a directory scan, so a
-    // parser that stopped matching -- or a decorator that was removed -- would
-    // check nothing and pass. models/coder50m/pretrain.nsl carries one.
     assert!(
-        checked >= 5,
-        "expected to cross-check at least 5 @fused_lm_ce hints, saw {checked} \
-         — did the decorator move, or did the parser stop matching?"
+        checked >= 32,
+        "expected to cross-check at least 32 @fused_lm_ce hints across v3 pretrain recipes, saw {checked}"
     );
 }

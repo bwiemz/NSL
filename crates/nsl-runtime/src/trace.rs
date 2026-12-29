@@ -58,12 +58,30 @@ pub enum OpType {
     Log,
     Sqrt,
     Identity,
+    QuantizeLinear,
+    DequantizeLinear,
 }
 
 #[derive(Debug, Clone)]
 pub enum AttrValue {
     Int(i64),
     Ints(Vec<i64>),
+}
+
+/// Snapshot of a `QuantizedTensor` captured during `to_onnx` tracing so
+/// `onnx.rs` can emit an ONNX opset-21 QDQ (`DequantizeLinear` -> `MatMul`)
+/// subgraph without retaining raw pointers to transient quantized buffers.
+#[derive(Debug, Clone)]
+pub struct QdqWeightSnapshot {
+    pub shape: Vec<i64>,
+    pub dtype: i64,
+    pub granularity: i64,
+    pub gran_axis: i64,
+    pub group_size: i64,
+    pub data: Vec<u8>,
+    pub scales: Vec<f32>,
+    pub zero_points: Vec<u8>,
+    pub channel_scales: Option<Vec<f32>>,
 }
 
 #[derive(Debug, Clone)]
@@ -88,14 +106,24 @@ pub struct TraceGraph {
     pub ptr_to_node: HashMap<i64, usize>,
     /// Tensors the program created from values it states (`zeros`, a scalar).
     pub constants: HashSet<i64>,
+    /// Synthetic negative handle ID -> captured quantized weight snapshot for QDQ ONNX export.
+    pub qdq_weights: HashMap<i64, QdqWeightSnapshot>,
+    next_synth_id: i64,
     /// The references held, given back when the graph is dropped.
     kept: Vec<i64>,
 }
 
 impl TraceGraph {
     fn keep(&mut self, ptr: i64) {
-        nsl_tensor_retain(ptr);
-        self.kept.push(ptr);
+        if ptr > 0 {
+            nsl_tensor_retain(ptr);
+            self.kept.push(ptr);
+        }
+    }
+
+    fn alloc_synth_id(&mut self) -> i64 {
+        self.next_synth_id -= 1;
+        self.next_synth_id
     }
 }
 
@@ -185,6 +213,73 @@ pub fn record_scalar(op_type: OpType, input: i64, scalar: f64, out: i64) {
     let scalar = crate::tensor::ad_ops::nsl_tensor_scalar(scalar, dtype);
     record(op_type, &[input, scalar], out, vec![]);
     nsl_tensor_free(scalar);
+}
+
+/// Record a quantized matmul `x @ qw -> out` as an ONNX QDQ subgraph
+/// (`DequantizeLinear(qw) -> MatMul(x, w_deq) -> out`).
+pub fn record_qdq_matmul(x_ptr: i64, qw_ptr: i64, out_ptr: i64) {
+    if !is_tracing() {
+        return;
+    }
+    let qt_orig = crate::quantize::QuantizedTensor::from_ptr_ref(qw_ptr);
+    let (host_qt, owned) = if qt_orig.device != 0 {
+        (crate::quantize::nsl_qtensor_to_device(qw_ptr, 0), true)
+    } else {
+        (qw_ptr, false)
+    };
+    let qt = crate::quantize::QuantizedTensor::from_ptr_ref(host_qt);
+    let shape = qt.shape_slice().to_vec();
+    let data = unsafe { std::slice::from_raw_parts(qt.data, qt.data_bytes) }.to_vec();
+    let scales = unsafe { std::slice::from_raw_parts(qt.scale, qt.num_scales) }.to_vec();
+    let zero_points = unsafe { std::slice::from_raw_parts(qt.zero_point, qt.num_scales) }.to_vec();
+    let channel_scales = if !qt.channel_scales.is_null() && qt.channel_scales_len > 0 {
+        Some(unsafe { std::slice::from_raw_parts(qt.channel_scales, qt.channel_scales_len) }.to_vec())
+    } else {
+        None
+    };
+    let snapshot = QdqWeightSnapshot {
+        shape: shape.clone(),
+        dtype: qt.dtype,
+        granularity: qt.granularity,
+        gran_axis: qt.gran_axis,
+        group_size: qt.group_size,
+        data,
+        scales,
+        zero_points,
+        channel_scales,
+    };
+    if owned {
+        crate::quantize::nsl_qtensor_release(host_qt);
+    }
+
+    let out_shape = shape_of(NslTensor::from_ptr_ref(out_ptr));
+    with_graph(|graph| {
+        graph.keep(x_ptr);
+        graph.keep(out_ptr);
+        let q_id = graph.alloc_synth_id();
+        let deq_id = graph.alloc_synth_id();
+        graph.qdq_weights.insert(q_id, snapshot);
+
+        let deq_node_idx = graph.ops.len();
+        graph.ptr_to_node.insert(deq_id, deq_node_idx);
+        graph.ops.push(TraceOp {
+            op_type: OpType::DequantizeLinear,
+            input_ptrs: vec![q_id],
+            output_ptr: deq_id,
+            output_shape: shape,
+            attributes: vec![],
+        });
+
+        let mm_node_idx = graph.ops.len();
+        graph.ptr_to_node.insert(out_ptr, mm_node_idx);
+        graph.ops.push(TraceOp {
+            op_type: OpType::MatMul,
+            input_ptrs: vec![x_ptr, deq_id],
+            output_ptr: out_ptr,
+            output_shape: out_shape,
+            attributes: vec![],
+        });
+    });
 }
 
 /// Note that `ptr` holds values the program states, which can be written into

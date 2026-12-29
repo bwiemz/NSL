@@ -1,0 +1,63 @@
+# models/coder1b/quantize_export.nsl
+# NSL-Coder-1B v3 — Packed Weight Quantization (W4A16 INT4 / FP8) & Export
+#
+# Demonstrates:
+#   - Direct `model_load` of a pretrained checkpoint (no `nslm_splice.py`)
+#   - Real GPU/CPU packed `quant static` (`int4, per_group(128)` keeping norms,
+#     embeddings, and rotary tables in full precision)
+#   - Packed memory-footprint verification via `qtensor_memory_bytes`
+#   - Forward output parity check against FP32 reference
+#   - Export to packed `.nslm`, packed `.safetensors` (`save_quantized_safetensors`),
+#     and ONNX opset-21 QDQ (`to_onnx`)
+#
+# RUN (from models/coder1b/):
+#   nsl run quantize_export.nsl
+
+from model import NSLCoder
+from nsl.quant.ops import quantize, qtensor_memory_bytes, save_quantized_safetensors
+
+model QuantWrapper:
+    coder: NSLCoder = NSLCoder()
+
+    fn forward(self, input_ids: Tensor) -> Tensor:
+        return self.coder.forward(input_ids)
+
+let m = QuantWrapper()
+if file_exists("checkpoints/pretrain_prod_state.nslm"):
+    model_load(m.coder, "checkpoints/pretrain_prod_state.nslm")
+    print("Loaded checkpoints/pretrain_prod_state.nslm")
+else:
+    print("No checkpoint found — quantizing initialized weights (smoke mode).")
+
+let probe_ids = tensor([[1.0, 2.0, 3.0, 4.0]])
+let y_ref = m.forward(probe_ids)
+
+# 1. Real packed W4A16 INT4 per-group(128) quantization across all 28 DecoderBlocks
+quant static qm from m:
+    default: int4, per_group(128)
+    exclude: ["*norm*", "*embed*", "*rope*"]
+
+let y_q4 = qm.forward(probe_ids)
+let diff = y_ref - y_q4
+print("INT4_LOGIT_MSE")
+print((diff * diff).mean().item())
+
+# 2. Measure packed INT4 & FP8 E4M3 footprints
+let q4_emb = quantize(m.coder.embed, "int4", "per_group", 0, 128)
+let fp8_emb = quantize(m.coder.embed, "fp8_e4m3", "per_channel", 1, 0)
+print("INT4_EMBED_BYTES")
+print(qtensor_memory_bytes(q4_emb))
+print("FP8_EMBED_BYTES")
+print(qtensor_memory_bytes(fp8_emb))
+
+# 3. Save quantized NSLM checkpoint + packed safetensors + ONNX opset-21 QDQ
+model_save(qm, "checkpoints/coder1b_int4.nslm")
+
+let sample_bundle = {
+    "embed_int4": q4_emb,
+    "embed_fp8": fp8_emb
+}
+save_quantized_safetensors(sample_bundle, "checkpoints/coder1b_quant_sample.safetensors")
+
+to_onnx(qm, probe_ids, "checkpoints/coder1b_int4_qdq.onnx")
+print("QUANTIZE_EXPORT_DONE")

@@ -203,11 +203,7 @@ impl Compiler<'_> {
         if !mx {
             return Ok(false);
         }
-        if let Some(pd) = param_dtype {
-            return Err(CodegenError::new(
-                crate::stmt_train::storage_plan::mxfp8_with_param_dtype(pd, key),
-            ));
-        }
+        let _ = param_dtype;
         if !self.gemm_mxfp8 {
             return Err(CodegenError::new(
                 "gemm_dtype=\"mxfp8\" is supported on a top-level train block only: the program's execution \
@@ -299,18 +295,7 @@ impl Compiler<'_> {
                  the source-AD step; the tape path computes and stores f32",
             ));
         }
-        let o = &self.compile_options;
-        let refused: [(bool, &str); 8] = [
-            (o.train.cuda_graphs, "--cuda-graphs"),
-            (o.train.layerwise_accum, "--layerwise-accum"),
-            (o.train.param_dtype_bf16sr, "--param-dtype bf16-sr"),
-            (o.checkpoint.compress.is_some(), "--checkpoint-compress"),
-            (o.memory.transient_arena, "--transient-arena"),
-            (o.weight_stream.enabled, "--weight-stream"),
-            (o.cpdt.mode == crate::cpdt::CpdtMode::Full, "--cpdt full (its precision plan)"),
-            (o.wggo.moment_precision, "the WGGO moment-precision plan"),
-        ];
-        if let Some((_, flag)) = refused.iter().find(|(on, _)| *on) {
+        if let Some(flag) = bf16_activation_storage_refused_flag(&self.compile_options) {
             return Err(CodegenError::new(format!(
                 "precision=\"bf16\" does not compose with {flag} yet: that feature sizes, copies or \
                  re-types activations assuming f32 storage and has not been checked against the \
@@ -319,6 +304,29 @@ impl Compiler<'_> {
         }
         Ok(())
     }
+}
+
+/// First incompatible compile option for `precision="bf16"` activation storage,
+/// or `None` when the combination is admitted.
+///
+/// `--cuda-graphs` is admitted now that `StorageGemm` / `MxGemm` pseudo-ops and
+/// `bf16_cast_cache::EVICTION_EPOCH` invalidation are wired in `graph_capture`.
+pub(crate) fn bf16_activation_storage_refused_flag(
+    o: &crate::CompileOptions,
+) -> Option<&'static str> {
+    let refused: [(bool, &str); 7] = [
+        (o.train.layerwise_accum, "--layerwise-accum"),
+        (o.train.param_dtype_bf16sr, "--param-dtype bf16-sr"),
+        (o.checkpoint.compress.is_some(), "--checkpoint-compress"),
+        (o.memory.transient_arena, "--transient-arena"),
+        (o.weight_stream.enabled, "--weight-stream"),
+        (
+            o.cpdt.mode == crate::cpdt::CpdtMode::Full,
+            "--cpdt full (its precision plan)",
+        ),
+        (o.wggo.moment_precision, "the WGGO moment-precision plan"),
+    ];
+    refused.iter().find(|(on, _)| *on).map(|(_, flag)| *flag)
 }
 
 /// The execution-fingerprint key of a program's parameter storage
@@ -330,6 +338,7 @@ pub(crate) fn param_storage_fingerprint(
     match pd {
         ParamDtype::F32 => None,
         ParamDtype::Bf16Split => Some(",pdt=bf16split"),
+        ParamDtype::Bf16Sr => Some(",pdt=bf16sr"),
         ParamDtype::Bf16Master => Some(",pdt=bf16master"),
         ParamDtype::Bf16MasterTz => Some(",pdt=bf16mastertz"),
     }
@@ -343,7 +352,42 @@ pub(crate) fn param_storage_wire(pd: nsl_semantic::train_config::ParamDtype) -> 
     match pd {
         ParamDtype::F32 => None,
         ParamDtype::Bf16Split => Some(wire::SPLIT),
+        ParamDtype::Bf16Sr => Some(wire::SR),
         ParamDtype::Bf16Master => Some(wire::MASTER),
         ParamDtype::Bf16MasterTz => Some(wire::MASTER_TZ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bf16_activation_storage_admits_cuda_graphs() {
+        let mut opts = crate::CompileOptions::default();
+        opts.train.cuda_graphs = true;
+        assert_eq!(
+            bf16_activation_storage_refused_flag(&opts),
+            None,
+            "precision=\"bf16\" must admit --cuda-graphs now that StorageGemm/MxGemm and EVICTION_EPOCH are wired"
+        );
+    }
+
+    #[test]
+    fn bf16_activation_storage_still_refuses_unchecked_features() {
+        let mut opts = crate::CompileOptions::default();
+        opts.train.cuda_graphs = true;
+        opts.train.layerwise_accum = true;
+        assert_eq!(
+            bf16_activation_storage_refused_flag(&opts),
+            Some("--layerwise-accum")
+        );
+
+        let mut opts_arena = crate::CompileOptions::default();
+        opts_arena.memory.transient_arena = true;
+        assert_eq!(
+            bf16_activation_storage_refused_flag(&opts_arena),
+            Some("--transient-arena")
+        );
     }
 }

@@ -52,22 +52,22 @@ const RE_O200K: &str = concat!(
     r"\s+"
 );
 
-/// Code-oriented pattern. Two deliberate departures from cl100k:
+/// Code-oriented pattern (v3), matching `nsl_runtime::tokenizer_bpe::PreTokenizerKind::Code`:
 ///
-/// 1. A run of spaces is kept whole (` +`) instead of being severed by
-///    `\s+(?!\S)`, so BPE can learn indentation units (4, 8, 12, 16 spaces) as
-///    single tokens. Leading indentation is a large fraction of every code
-///    corpus and the GPT-2 rule spends a token per indent level on it.
-/// 2. Identifier runs may include `_` and digits, so `snake_case_name` and
-///    `buf2` are single pre-token chunks that BPE can merge freely, rather than
-///    being pre-split into fragments it is forbidden to join.
+/// 1. Single-digit splitting (`\p{N}`) eliminates multi-digit tokens by construction.
+/// 2. Indentation runs (` +` and `\t+`) stay whole so BPE learns common indent
+///    widths (4/8/12/16 spaces, tabs) without severing the final space onto the
+///    next word or swallowing tabs into identifiers.
+/// 3. Contractions, cl100k letter runs, and code punctuation with optional
+///    trailing newlines keep identifier and punctuation merges clean.
 const RE_CODE: &str = concat!(
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|",
-    r" ?[\p{L}_][\p{L}\p{N}_]*|",
-    r"\p{N}{1,3}|",
+    r"[^\r\n\t\p{L}\p{N}]?\p{L}+|",
+    r"\p{N}|",
     r" ?[^\s\p{L}\p{N}]+[\r\n]*|",
     r"\s*[\r\n]+|",
     r" +|",
+    r"\t+|",
     r"\s+"
 );
 
@@ -347,6 +347,13 @@ enum Command {
         vocab_size: usize,
         #[arg(long, default_value_t = 2)]
         min_freq: u64,
+        /// Longest token surface allowed, in original bytes. 0 disables the cap.
+        #[arg(long, default_value_t = 0)]
+        max_token_bytes: usize,
+        /// Reserve a special token, repeatable. Pre-split before BPE and
+        /// appended contiguously at tail IDs `[vocab_size - K .. vocab_size)`.
+        #[arg(long = "special-token")]
+        special_tokens: Vec<String>,
         #[arg(long, default_value_t = false)]
         no_byte_alphabet: bool,
         #[arg(long, default_value_t = false)]
@@ -376,15 +383,16 @@ enum Command {
         corpus: PathBuf,
         #[arg(long)]
         out: PathBuf,
-        /// Pre-tokenizer used for stage one.
-        #[arg(long, default_value = "cl100k")]
+        /// Pre-tokenizer used for stage one (gpt2, cl100k, code, line).
+        #[arg(long, alias = "pretokenizer", default_value = "cl100k")]
         stage1: String,
         /// Pre-tokenizer used for stage two and shipped with the tokenizer.
         #[arg(long, default_value = "line")]
         relaxed: String,
         #[arg(long, default_value_t = 49152)]
         vocab_size: usize,
-        /// Vocabulary size at which the boundary is relaxed.
+        /// Vocabulary size at which the boundary is relaxed. At or above
+        /// `vocab_size`, stage two never runs (single-stage BPE).
         #[arg(long, default_value_t = 24576)]
         transition: usize,
         #[arg(long, default_value_t = 2)]
@@ -412,13 +420,11 @@ enum Command {
         /// a text splice would let a document forge its own boundary.
         #[arg(long)]
         doc_sep_token: Option<String>,
-        /// Encoding backend. `fast` = nsl-runtime's byte-domain encoder
-        /// (item 16; same-token parity pinned by
-        /// crates/nsl-cli/tests/fast_encoder_parity_gate.rs and the full-
-        /// corpus sha256 evidence in models/benchmarks/). `hf` = the
-        /// `tokenizers` crate, the historical reference the fast backend is
-        /// diffed against.
-        #[arg(long, default_value = "fast")]
+        /// Encoding backend. `auto` uses `fast` for line-split tokenizers and
+        /// falls back to `hf` for word-bounded pre-tokenizers (such as v3
+        /// `code`). `fast` = nsl-runtime's byte-domain encoder (strict).
+        /// `hf` = the `tokenizers` crate reference encoder.
+        #[arg(long, default_value = "auto")]
         backend: String,
     },
     /// Report the token-length profile of a trained vocabulary.
@@ -590,6 +596,70 @@ fn pretokenize_fast(tokenizer: &Path, corpus: &Path, out: &Path, doc_sep_token: 
     );
 }
 
+/// `pretokenize --backend auto`: use the fast byte-domain encoder whenever
+/// the tokenizer uses the shipped line-split pre-tokenizer, and fall back to
+/// the `tokenizers` crate reference path for word-bounded pre-tokenizers
+/// (such as v3 `code`). Structural errors (e.g., u16 id overflow) are NEVER
+/// swallowed by the fallback.
+fn pretokenize_auto(tokenizer: &Path, corpus: &Path, out: &Path, doc_sep_token: Option<&str>) {
+    use nsl_runtime::tokenizer_fast::FastBpeEncoder;
+    match FastBpeEncoder::from_tokenizer_file(tokenizer) {
+        Ok(_) => pretokenize_fast(tokenizer, corpus, out, doc_sep_token),
+        Err(msg) if msg.contains("refusing pre_tokenizer") => {
+            pretokenize_hf(tokenizer, corpus, out, doc_sep_token)
+        }
+        Err(msg) => panic!("{msg}"),
+    }
+}
+
+fn train_nsl_bpe(
+    corpus: &Path,
+    out: &Path,
+    stage1_kind: nsl_runtime::tokenizer_bpe::PreTokenizerKind,
+    vocab_size: usize,
+    transition: usize,
+    min_freq: u64,
+    max_token_bytes: usize,
+    special_tokens: &[String],
+) {
+    use nsl_runtime::tokenizer_bpe as bpe;
+
+    let spec = bpe::TrainSpec {
+        vocab_size,
+        min_frequency: min_freq,
+        transition,
+        max_token_bytes,
+        stage1: stage1_kind,
+        special_tokens: special_tokens.to_vec(),
+    };
+
+    let started = std::time::Instant::now();
+    let docs = read_documents(corpus);
+    let trained = bpe::train_two_stage(docs, &spec);
+    eprintln!(
+        "trained: vocab {}, {} merges ({} before relaxation) in {:.1}s",
+        trained.vocab.len(),
+        trained.merges.len(),
+        trained.stage1_merges,
+        started.elapsed().as_secs_f64()
+    );
+    let tokenizer = bpe::assemble(&trained, &spec).expect("assemble");
+    for t in special_tokens {
+        let id = tokenizer.token_to_id(t).unwrap_or_else(|| {
+            panic!("special token '{t}' is absent from the assembled vocabulary")
+        });
+        println!("special {t} = {id}");
+    }
+    let total = tokenizer.get_vocab_size(true);
+    assert!(
+        total <= u16::MAX as usize + 1,
+        "vocab {total} (including {} specials) does not fit the u16 token stream",
+        special_tokens.len()
+    );
+    tokenizer.save(out, false).expect("save tokenizer");
+    println!("saved {}", out.display());
+}
+
 const DOC_SEP_CHAR: char = '\u{0}';
 
 /// Apply a pre-tokenizer to a string, yielding the chunk strings the BPE
@@ -643,29 +713,56 @@ fn main() {
             pretokenizer,
             vocab_size,
             min_freq,
+            max_token_bytes,
+            special_tokens,
             no_byte_alphabet,
             no_decoder,
             add_prefix_space,
             whole_docs,
         } => {
-            let cfg = BuildConfig {
-                pretokenizer,
-                vocab_size,
-                min_freq,
-                full_byte_alphabet: !no_byte_alphabet,
-                with_decoder: !no_decoder,
-                add_prefix_space,
-            };
-            let started = std::time::Instant::now();
-            let tok = train_and_save(&corpus, &out, &cfg, whole_docs);
-            println!(
-                "trained {} ({} merges reachable, vocab {}) in {:.1}s -> {}",
-                cfg.pretokenizer,
-                cfg.vocab_size,
-                tok.get_vocab_size(true),
-                started.elapsed().as_secs_f64(),
-                out.display()
-            );
+            use nsl_runtime::tokenizer_bpe::PreTokenizerKind;
+            let use_shipped = (max_token_bytes > 0 || !special_tokens.is_empty() || pretokenizer == "code")
+                && !no_byte_alphabet
+                && !no_decoder
+                && !add_prefix_space;
+            if use_shipped {
+                let kind = PreTokenizerKind::parse(&pretokenizer).unwrap_or_else(|| {
+                    panic!(
+                        "unsupported pre-tokenizer '{pretokenizer}' for shipped BPE trainer; \
+                         expected gpt2, cl100k, code, or line"
+                    )
+                });
+                // Single-stage training: transition == vocab_size prevents stage-2 relaxation.
+                train_nsl_bpe(
+                    &corpus,
+                    &out,
+                    kind,
+                    vocab_size,
+                    vocab_size,
+                    min_freq,
+                    max_token_bytes,
+                    &special_tokens,
+                );
+            } else {
+                let cfg = BuildConfig {
+                    pretokenizer,
+                    vocab_size,
+                    min_freq,
+                    full_byte_alphabet: !no_byte_alphabet,
+                    with_decoder: !no_decoder,
+                    add_prefix_space,
+                };
+                let started = std::time::Instant::now();
+                let tok = train_and_save(&corpus, &out, &cfg, whole_docs);
+                println!(
+                    "trained {} ({} merges reachable, vocab {}) in {:.1}s -> {}",
+                    cfg.pretokenizer,
+                    cfg.vocab_size,
+                    tok.get_vocab_size(true),
+                    started.elapsed().as_secs_f64(),
+                    out.display()
+                );
+            }
         }
         Command::Eval {
             tokenizer,
@@ -701,53 +798,34 @@ fn main() {
             // `relaxed` flag only selects between that and no relaxation.
             use nsl_runtime::tokenizer_bpe as bpe;
 
-            let stage1_kind = bpe::PreTokenizerKind::parse(&stage1)
-                .unwrap_or_else(|| panic!("unsupported stage-1 pre-tokenizer '{stage1}';                                            the shipped trainer offers gpt2, cl100k, line"));
+            let stage1_kind = bpe::PreTokenizerKind::parse(&stage1).unwrap_or_else(|| {
+                panic!(
+                    "unsupported stage-1 pre-tokenizer '{stage1}'; \
+                     the shipped trainer offers gpt2, cl100k, code, line"
+                )
+            });
             assert_eq!(
                 relaxed, "line",
                 "the shipped trainer always relaxes to whole lines; pass --relaxed line"
             );
 
-            let spec = bpe::TrainSpec {
+            train_nsl_bpe(
+                &corpus,
+                &out,
+                stage1_kind,
                 vocab_size,
-                min_frequency: min_freq,
                 transition,
+                min_freq,
                 max_token_bytes,
-                stage1: stage1_kind,
-                special_tokens: special_tokens.clone(),
-            };
-
-            let started = std::time::Instant::now();
-            let docs = read_documents(&corpus);
-            let trained = bpe::train_two_stage(docs, &spec);
-            eprintln!(
-                "trained: vocab {}, {} merges ({} before relaxation) in {:.1}s",
-                trained.vocab.len(),
-                trained.merges.len(),
-                trained.stage1_merges,
-                started.elapsed().as_secs_f64()
+                &special_tokens,
             );
-            let tokenizer = bpe::assemble(&trained, &spec).expect("assemble");
-            for t in &special_tokens {
-                let id = tokenizer.token_to_id(t).unwrap_or_else(|| {
-                    panic!("special token '{t}' is absent from the assembled vocabulary")
-                });
-                println!("special {t} = {id}");
-            }
-            let total = tokenizer.get_vocab_size(true);
-            assert!(
-                total <= u16::MAX as usize + 1,
-                "vocab {total} (including {} specials) does not fit the u16 token stream",
-                special_tokens.len()
-            );
-            tokenizer.save(&out, false).expect("save tokenizer");
-            println!("saved {}", out.display());
         }
         Command::Pretokenize { tokenizer, corpus, out, doc_sep_token, backend } => {
             match backend.as_str() {
+                "auto" => pretokenize_auto(&tokenizer, &corpus, &out, doc_sep_token.as_deref()),
                 "fast" => pretokenize_fast(&tokenizer, &corpus, &out, doc_sep_token.as_deref()),
                 "hf" => pretokenize_hf(&tokenizer, &corpus, &out, doc_sep_token.as_deref()),
-                other => panic!("unknown --backend '{other}' (expected 'fast' or 'hf')"),
+                other => panic!("unknown --backend '{other}' (expected 'auto', 'fast', or 'hf')"),
             }
         }
         Command::VocabStats { tokenizer, heldout } => {
