@@ -965,12 +965,7 @@ impl Compiler<'_> {
                             self.consume_ownership(state, final_val);
                         } else if holds {
                             self.hand_to_tensor_list(builder, state, value, final_val)?;
-                        } else if op.binary().is_none()
-                            // An untyped temporary (`t * 2.0`) moves in: the
-                            // tail below does not free what is stored.
-                            && (self.node_type(value.id).is_tensor()
-                                || !state.cleanup.tensor_temporaries.contains(&final_val))
-                        {
+                        } else if op.binary().is_none() {
                             self.hand_to_container(builder, state, value, final_val);
                         }
                         let slot = self.element_slot(builder, final_val, &elem_ty);

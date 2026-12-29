@@ -744,6 +744,26 @@ impl Compiler<'_> {
                         && !holds_no_tensor(self.compiler.node_type(arg.id));
                 }
             }
+
+            /// A list, dict or tuple takes a reference to an element only when
+            /// the checker types it as a tensor. Any other computed element
+            /// (`t * 2.0` of an unannotated `t`) may be a temporary that it
+            /// holds with none.
+            fn keep<'e>(&mut self, elements: impl Iterator<Item = &'e Expr>) {
+                for element in elements {
+                    let ty = self.compiler.node_type(element.id);
+                    self.found |= !matches!(
+                        unparen(element).kind,
+                        // A name is no temporary, and a literal's own
+                        // elements are looked at when it is visited.
+                        ExprKind::Ident(_)
+                            | ExprKind::ListLiteral(_)
+                            | ExprKind::TupleLiteral(_)
+                            | ExprKind::DictLiteral(_)
+                    ) && !ty.is_tensor()
+                        && !holds_no_tensor(ty);
+                }
+            }
         }
         impl Visitor for Handed<'_, '_> {
             fn visit_expr(&mut self, expr: &Expr) {
@@ -762,6 +782,15 @@ impl Compiler<'_> {
                     }
                     // Its statements can do anything.
                     ExprKind::BlockExpr(_) => self.found = true,
+                    ExprKind::ListLiteral(items) | ExprKind::TupleLiteral(items) => {
+                        self.keep(items.iter());
+                    }
+                    ExprKind::DictLiteral(entries) => {
+                        self.keep(entries.iter().map(|(_, value)| value));
+                    }
+                    ExprKind::ListComp { element, .. } => {
+                        self.keep(std::iter::once(element.as_ref()));
+                    }
                     _ => {}
                 }
                 walk_expr(self, expr);

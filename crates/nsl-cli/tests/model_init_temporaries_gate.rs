@@ -367,3 +367,62 @@ print(m.bias)
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert_eq!(stdout.lines().collect::<Vec<_>>(), expected);
 }
+
+/// A list, dict or tuple takes no reference to an element that the checker does
+/// not type as a tensor, so an initializer that builds one releases nothing.
+#[test]
+fn untyped_elements_of_a_field_survive() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = nsl(
+        dir.path(),
+        r#"model M(t, o: Optional<Tensor>):
+    listed: list<Tensor> = [t * 2.0, t + 2.0]
+    mapped: dict<str, Tensor> = {"a": t * 4.0}
+    paired: (Tensor, int) = (t * 5.0, 1)
+    methods: list<Tensor> = [t.to(f64), t.sum()]
+    negated: list<Tensor> = [neg(o) * 7.0, -t]
+    clamped: dict<str, Tensor> = {"k": clamp(o, 0.0, 10.0) + 8.0}
+    nested: list<list<Tensor>> = [[t * 9.0]]
+
+let m = M(ones([4]), ones([4]))
+let junk = [full([4], 99.0) for i in range(80)]
+let more = [full([1], 99.0) for i in range(80)]
+print(m.listed[0])
+print(m.listed[1])
+print(m.mapped["a"])
+print(m.paired[0])
+print(m.methods[0])
+print(m.methods[1])
+print(m.negated[0])
+print(m.negated[1])
+print(m.clamped["k"])
+print(m.nested[0][0])
+"#,
+        &["run"],
+    );
+    assert!(
+        out.status.success(),
+        "{:?}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let four = |v: i32| format!("tensor([{v}.0, {v}.0, {v}.0, {v}.0])");
+    let expected = [
+        four(2),
+        four(3),
+        four(4),
+        four(5),
+        four(1),
+        "4.0".into(),
+        four(-7),
+        four(-1),
+        four(9),
+        four(9),
+    ];
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
