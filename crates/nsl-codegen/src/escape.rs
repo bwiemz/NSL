@@ -450,6 +450,7 @@ impl EscapeAnalysis {
                     aliases: HashMap::new(),
                     escaped: HashSet::new(),
                     reaches_value: HashSet::new(),
+                    backwards: false,
                 };
                 // Intra-body fixpoint. A store can precede the assignment that
                 // taints the stored symbol — the loop-carried
@@ -469,12 +470,18 @@ impl EscapeAnalysis {
                 // It ends because every pass but the last adds to one of
                 // finite sets. Stopping it early reported a parameter at the
                 // far end of a long chain of assignments as not kept.
+                //
+                // Passes alternate between source order and the reverse: a
+                // pass carries an alias along a whole chain that runs its
+                // way, and only one link of a chain that runs the other, so
+                // a long reversed chain took one pass per link.
                 loop {
                     let before_aliases: usize =
                         walker.aliases.values().map(|t| t.len()).sum();
                     let before_escaped = walker.escaped.len();
                     let before_reaching = walker.reaches_value.len();
                     walker.walk_block(&def.body);
+                    walker.backwards = !walker.backwards;
                     let after_aliases: usize =
                         walker.aliases.values().map(|t| t.len()).sum();
                     if after_aliases == before_aliases
@@ -603,6 +610,8 @@ struct Walker<'a, R: Fn(Symbol) -> String> {
     escaped: HashSet<usize>,
     /// Parameter indices passed on to a function value.
     reaches_value: HashSet<usize>,
+    /// Whether this pass takes the statements of a block last first.
+    backwards: bool,
 }
 
 impl<R: Fn(Symbol) -> String> Walker<'_, R> {
@@ -636,8 +645,10 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
     }
 
     fn walk_block(&mut self, b: &Block) {
-        for s in &b.stmts {
-            self.walk_stmt(s);
+        if self.backwards {
+            b.stmts.iter().rev().for_each(|s| self.walk_stmt(s));
+        } else {
+            b.stmts.iter().for_each(|s| self.walk_stmt(s));
         }
     }
 
@@ -857,18 +868,28 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
                     // `x |> f` — the RHS is the callee itself.
                     _ => (right.as_ref(), &[]),
                 };
+                // A piped list is built like any other, which holds what is
+                // put in it: walk it as one, here and only here. Walking it
+                // again as an argument doubled the work at each level of
+                // `[[x] |> f] |> f`. A list aliases no parameter, so what
+                // stands for it as the argument need not either.
+                let piped = if matches!(left.kind, ExprKind::ListLiteral(_)) {
+                    self.visit_reads(left);
+                    Expr {
+                        kind: ExprKind::NoneLiteral,
+                        span: left.span,
+                        id: left.id,
+                    }
+                } else {
+                    (**left).clone()
+                };
                 let mut args: Vec<nsl_ast::expr::Arg> = Vec::with_capacity(rest.len() + 1);
                 args.push(nsl_ast::expr::Arg {
                     name: None,
-                    value: (**left).clone(),
+                    value: piped,
                     span: left.span,
                 });
                 args.extend(rest.iter().cloned());
-                // A piped list is built like any other, which holds what is
-                // put in it: walk it as one.
-                if matches!(left.kind, ExprKind::ListLiteral(_)) {
-                    self.visit_reads(left);
-                }
                 self.taint_of_call(callee, &args)
             }
 
@@ -999,6 +1020,27 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
         }
     }
 
+    /// Whether a call of the name `sym` calls a value: a parameter or a
+    /// local of the walked body, or a function defined in it. Such a name is
+    /// not the builtin it may be spelled like.
+    fn is_value_name(&self, sym: Symbol) -> bool {
+        self.params.contains_key(&sym)
+            || self.bound.contains(&sym)
+            || self.nested_fns.contains(&sym)
+    }
+
+    /// Whether `object` is reached from a name nothing in the walked body
+    /// binds, such as a module alias.
+    fn is_outside_name(&self, object: &Expr) -> bool {
+        match &object.kind {
+            ExprKind::Ident(sym) => !self.is_value_name(*sym),
+            ExprKind::Paren(inner) | ExprKind::MemberAccess { object: inner, .. } => {
+                self.is_outside_name(inner)
+            }
+            _ => false,
+        }
+    }
+
     /// The parameter `sym` is, and those it may alias: a parameter that has
     /// been reassigned (`a = b`) holds another one's value.
     fn taint_of_name(&self, sym: Symbol) -> Taint {
@@ -1048,7 +1090,8 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
     /// runs that model's method, however many others declare the name: a
     /// model's name is unique in a program, and the compiled call is picked by
     /// the same pair. Where the receiver is not typed and no field has the
-    /// name, it is taken for the method only one model declares.
+    /// name, it is taken for the method only one model declares, unless it may
+    /// be a module, whose function of that name is another one.
     fn method_call(&self, object: &Expr, m: &str) -> (Option<String>, bool) {
         let mut receiver = (self.receiver)(object);
         // The types of an imported body are not known, but `self` is.
@@ -1079,6 +1122,7 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             Receiver::Struct => (None, true),
             Receiver::Other => (None, false),
             Receiver::Unknown if stored => (None, true),
+            Receiver::Unknown if self.is_outside_name(object) => (None, false),
             Receiver::Unknown => (unique(), false),
         }
     }
@@ -1128,8 +1172,7 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
         // Elements of the list can end up in the result.
         if let ExprKind::Ident(sym) = &callee.kind
             && maybe_builtin
-            && !self.params.contains_key(sym)
-            && !self.bound.contains(sym)
+            && !self.is_value_name(*sym)
             && matches!(called.as_deref(), Some("map" | "filter"))
             && let [function, list] = args
         {
@@ -1143,20 +1186,18 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
         // through the call. Without this, `fn l(p): return mean(p)` made `p`
         // escape, and every caller stranded the tensor it passed — one per
         // training step for a loss written that way. The name must not be a
-        // function anywhere in reach (that one is the callee) or a parameter
-        // or local of the walked body (a lambda bound to `exp` is a call to
-        // the lambda, not the builtin).
+        // function anywhere in reach (that one is the callee) or a value of
+        // the walked body (a lambda bound to `exp`, or a function defined
+        // there, is called instead of the builtin).
         if let ExprKind::Ident(sym) = &callee.kind
             && maybe_builtin
             && !is_retaining
-            && !self.params.contains_key(sym)
-            && !self.bound.contains(sym)
+            && !self.is_value_name(*sym)
             && let Some(effect) = called.as_deref().and_then(builtin_effect)
         {
             // These copy from a list written as their argument, which is
             // freed with the call: its items are only read.
-            let copies = matches!(called.as_deref(), Some("stack" | "tensor_cat"))
-                && !self.nested_fns.contains(sym);
+            let copies = matches!(called.as_deref(), Some("stack" | "tensor_cat"));
             let mut result = Taint::new();
             for (i, a) in args.iter().enumerate() {
                 if copies
@@ -1192,11 +1233,7 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
         // A function value: a parameter or local, a function defined in this
         // body, or whatever an expression such as `fs[0]` evaluates to.
         let through_value = match &callee.kind {
-            ExprKind::Ident(sym) => {
-                self.params.contains_key(sym)
-                    || self.bound.contains(sym)
-                    || self.nested_fns.contains(sym)
-            }
+            ExprKind::Ident(sym) => self.is_value_name(*sym),
             ExprKind::MemberAccess { .. } => field_call,
             _ => true,
         };
@@ -1865,6 +1902,64 @@ mod tests {
         src += "        a1 = p\n";
         let a = analyze_src(&src);
         assert!(!a.param_is_captive("f", 2));
+    }
+
+    /// A chain that runs against the source took one pass per link.
+    #[test]
+    fn a_long_reversed_chain_of_assignments_is_followed_to_its_end() {
+        let n = 3000;
+        let mut src = "fn f(into, z, p):\n".to_string();
+        for i in 1..=n {
+            src += &format!("    let a{i} = z\n");
+        }
+        src += &format!("    for i in range(30):\n        into.append(a{n})\n");
+        for i in (2..=n).rev() {
+            src += &format!("        a{i} = a{}\n", i - 1);
+        }
+        src += "        a1 = p\n";
+        for i in (1..n).rev() {
+            src += &format!("        a{} = a{i}\n", i + 1);
+        }
+        let a = analyze_src(&src);
+        assert!(!a.param_is_captive("f", 2));
+    }
+
+    #[test]
+    fn a_nested_function_named_like_a_builtin_is_not_that_builtin() {
+        for name in ["mean", "map", "len", "print", "stack"] {
+            let a = analyze_src(&format!(
+                "fn f(into, p):\n    fn {name}(h, x):\n        h.append(x)\n    {name}(into, p)\n"
+            ));
+            assert!(!a.param_is_captive("f", 1), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_module_function_is_not_the_method_of_its_name() {
+        // `lib.step` keeps its argument; the model's `step` only reads.
+        let reader = "model R:\n    fn step(self, h, x: Tensor) -> Tensor:\n        return x * 2.0\n";
+        let relay = "fn relay(h, p):\n    l.step(h, p)\nfn deep(h, p):\n    l.sub.step(h, p)\n";
+        let a = analyze_receiving(&format!("{reader}{relay}"), Receiver::Unknown, &[]);
+        assert!(!a.param_is_captive("relay", 1));
+        assert!(!a.param_is_captive("deep", 1));
+        // A value of the body is still taken for the one method of the name.
+        for body in ["    h.step(h, p)\n", "    for m in h:\n        m.step(h, p)\n"] {
+            let a = analyze_receiving(&format!("{reader}fn f(h, p):\n{body}"), Receiver::Unknown, &[]);
+            assert!(a.param_is_captive("f", 1), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_piped_list_holds_what_is_put_in_it_and_is_walked_once() {
+        let a = analyze_src("fn f(p):\n    return [p] |> len\n");
+        assert!(!a.param_is_captive("f", 0));
+        // Walking each list twice took 2^40 walks.
+        let mut body = "p".to_string();
+        for _ in 0..40 {
+            body = format!("[{body}] |> g");
+        }
+        let a = analyze_src(&format!("fn f(p):\n    return {body}\n"));
+        assert!(!a.param_is_captive("f", 0));
     }
 
     #[test]
