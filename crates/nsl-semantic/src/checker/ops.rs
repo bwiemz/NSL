@@ -1,6 +1,10 @@
 use super::containers::{sequence_element, tensor_with_dims};
 use super::*;
 
+/// A method entry, under a name no program can write, that marks a model type
+/// as the class itself rather than an instance.
+const CLASS_MARKER: &str = "<class>";
+
 impl<'a> TypeChecker<'a> {
     pub(crate) fn check_binary_op(&mut self, left: &Expr, op: BinOp, right: &Expr, span: Span) -> Type {
         let lty = self.check_expr(left);
@@ -534,15 +538,17 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The type of one element of a list, tuple or dict literal. A model's
-    /// name alone is the class, not an instance, so it keeps no methods: a
+    /// name alone is the class, not an instance, and its type is marked so: a
     /// call on such an element is not a call of `forward`.
     pub(crate) fn check_element(&mut self, element: &Expr) -> Type {
         let ty = self.check_expr(element);
         match (ty, &element.kind) {
-            (Type::Model { name, fields, .. }, ExprKind::Ident(sym))
+            (Type::Model { name, fields, mut methods }, ExprKind::Ident(sym))
                 if self.model_ctor_params.contains_key(sym) || self.imported_models.contains(sym) =>
             {
-                Type::Model { name, fields, methods: Vec::new() }
+                let marker = Symbol(self.interner.get_or_intern_static(CLASS_MARKER));
+                methods.push((marker, Type::Void));
+                Type::Model { name, fields, methods }
             }
             (ty, _) => ty,
         }
@@ -914,7 +920,7 @@ impl<'a> TypeChecker<'a> {
         // `self.layer(x)`, `blocks[i](x)`: what is called is a model instance,
         // so this is its `forward`, which the front end writes out.
         if let Type::Model { methods, .. } = callee_ty.strip_borrow()
-            && !methods.is_empty()
+            && !methods.iter().any(|(method, _)| self.resolve_name(*method) == CLASS_MARKER)
             && self.is_instance(callee)
         {
             self.rewrites.insert(callee.id, crate::Rewrite::CallForward);
