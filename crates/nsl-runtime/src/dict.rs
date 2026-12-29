@@ -40,29 +40,34 @@ mod entry {
             Entry { tagged: hash | tag(owned), key, value }
         }
 
+        #[inline]
         pub(super) fn hash(&self) -> u64 {
             self.tagged & !OWNED
         }
 
         /// The value, to look at: the dict keeps its reference, so nothing of
         /// it may be kept past the dict's next change.
+        #[inline]
         pub(super) fn peek(&self) -> i64 {
             self.value
         }
 
         /// The value, to keep: the dict will not release it.
+        #[inline]
         pub(super) fn share(&mut self) -> i64 {
             self.tagged &= !OWNED;
             self.value
         }
 
         /// The value, when the dict has a reference to it to give up.
+        #[inline]
         pub(super) fn held(&self) -> Option<i64> {
             (self.tagged & OWNED != 0).then_some(self.value)
         }
 
         /// Store `value`, and give back the reference the dict had to what it
         /// replaces, for the caller to release.
+        #[inline]
         pub(super) fn replace(&mut self, value: i64, owned: bool) -> Option<i64> {
             let old = self.held();
             self.tagged = self.hash() | tag(owned);
@@ -96,6 +101,9 @@ impl NslDict {
         unsafe { &mut *(ptr as *mut NslDict) }
     }
 
+    // The lookup and the store are inlined into the entry points: a program
+    // runs them for every `d[k]`.
+    #[inline]
     fn find(&self, hash: u64, key: &[u8]) -> Option<usize> {
         let mask = self.slots.len().checked_sub(1)?;
         let mut at = hash as usize & mask;
@@ -111,6 +119,7 @@ impl NslDict {
 
     /// Store `value` under `key`, and give back the reference the dict had to
     /// what it replaces.
+    #[inline]
     fn set(&mut self, key: &CStr, value: i64, owned: bool) -> Option<i64> {
         let hash = hash(key.to_bytes());
         if let Some(i) = self.find(hash, key.to_bytes()) {
@@ -138,6 +147,7 @@ impl NslDict {
         self.slots[at] = i as u32 + 1;
     }
 
+    #[inline]
     fn position(&self, key: &CStr) -> Option<usize> {
         self.find(hash(key.to_bytes()), key.to_bytes())
     }
@@ -181,42 +191,53 @@ pub extern "C" fn nsl_dict_set_owned(dict_ptr: i64, key: i64, value: i64) {
     }
 }
 
-/// The dict at `dict_ptr` and where `key` is in it, for a read by name.
-fn read_by_name(dict_ptr: i64, key: i64) -> (&'static mut NslDict, usize) {
+/// The entry under `key` in the dict at `dict_ptr`, for a read by name.
+#[inline(always)]
+fn read_by_name(dict_ptr: i64, key: i64) -> &'static mut Entry {
     let key = unsafe { as_cstr(key) };
     // The compiler reads by name what it cannot type, so this may be a
     // tensor or a struct.
     if dict_ptr == 0 || dict_ptr % 8 != 0 || unsafe { *(dict_ptr as *const u64) } != DICT_MAGIC {
-        crate::fatal::die(
-            crate::fatal::Fatal::Unsupported,
-            &format!(
-                "nsl: cannot read `{}` of this value: it is not a dict. The compiler did not \
-                 know its type; annotate the parameter it comes from",
-                key.to_string_lossy()
-            ),
-        );
+        not_a_dict(key);
     }
     let dict = NslDict::from_ptr(dict_ptr);
     let Some(i) = dict.position(key) else {
-        crate::nsl_log!(ERROR, "nsl", "nsl: key not found in dict: '{}'", key.to_str().unwrap_or("?"));
-        std::process::abort();
+        no_such_key(key);
     };
-    (dict, i)
+    &mut dict.entries[i]
+}
+
+#[cold]
+#[inline(never)]
+fn not_a_dict(key: &CStr) -> ! {
+    crate::fatal::die(
+        crate::fatal::Fatal::Unsupported,
+        &format!(
+            "nsl: cannot read `{}` of this value: it is not a dict. The compiler did not \
+             know its type; annotate the parameter it comes from",
+            key.to_string_lossy()
+        ),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn no_such_key(key: &CStr) -> ! {
+    crate::nsl_log!(ERROR, "nsl", "nsl: key not found in dict: '{}'", key.to_str().unwrap_or("?"));
+    std::process::abort();
 }
 
 /// The value under `key`, which the dict will no longer release.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dict_get_str(dict_ptr: i64, key: i64) -> i64 {
-    let (dict, i) = read_by_name(dict_ptr, key);
-    dict.entries[i].share()
+    read_by_name(dict_ptr, key).share()
 }
 
 /// The value under `key` for compiled code that copies or computes with it at
 /// once and keeps nothing of it, so the dict keeps its reference.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dict_peek_str(dict_ptr: i64, key: i64) -> i64 {
-    let (dict, i) = read_by_name(dict_ptr, key);
-    dict.entries[i].peek()
+    read_by_name(dict_ptr, key).peek()
 }
 
 #[unsafe(no_mangle)]

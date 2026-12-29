@@ -53,6 +53,9 @@ impl Owned {
     }
 }
 
+// The accessors run for every read and write of every list, so they are inlined
+// into their callers, and what only a list that owns something does is kept out
+// of line.
 impl NslList {
     pub(crate) fn from_ptr(ptr: i64) -> &'static mut NslList {
         unsafe { &mut *(ptr as *mut NslList) }
@@ -64,12 +67,14 @@ impl NslList {
 
     /// Every slot, for a reader that is done with what it reads before it
     /// returns: it stores no handle and hands none on.
+    #[inline]
     pub(crate) fn peek_all(&self) -> &[i64] {
         // SAFETY: a list holds `len` slots.
         unsafe { std::slice::from_raw_parts(self.data, self.len as usize) }
     }
 
     /// The slot at `index`, for a reader as [`NslList::peek_all`].
+    #[inline]
     pub(crate) fn peek(&self, index: usize) -> i64 {
         self.peek_all()[index]
     }
@@ -77,10 +82,20 @@ impl NslList {
     /// The slot at `index`, for any other reader: it may keep the handle, so
     /// the list's own reference to it, if any, is never given up. A new read
     /// starts here until it is shown to keep none.
+    #[inline]
     pub(crate) fn share(&mut self, index: usize) -> i64 {
-        let value = self.peek(index);
+        if self.owned.is_some() {
+            return self.share_marked(index);
+        }
+        self.peek(index)
+    }
+
+    /// [`NslList::share`] in a list that owns something.
+    #[cold]
+    #[inline(never)]
+    fn share_marked(&mut self, index: usize) -> i64 {
         self.unmark(index);
-        value
+        self.peek(index)
     }
 
     /// Every slot, for a reader as [`NslList::share`].
@@ -92,7 +107,21 @@ impl NslList {
     /// Store `value` over the slot at `index`, which is in range. Returns what
     /// was there if the list had a reference of its own to it, for the caller
     /// to give up or to leave.
+    #[inline]
     fn replace_raw(&mut self, index: usize, value: i64) -> Option<i64> {
+        if self.owned.is_some() {
+            return self.replace_marked(index, value);
+        }
+        assert!(index < self.len as usize);
+        // SAFETY: a list holds `len` slots.
+        unsafe { *self.data.add(index) = value };
+        None
+    }
+
+    /// [`NslList::replace_raw`] in a list that owns something.
+    #[cold]
+    #[inline(never)]
+    fn replace_marked(&mut self, index: usize, value: i64) -> Option<i64> {
         let old = self.unmark(index).then(|| self.peek(index));
         assert!(index < self.len as usize);
         // SAFETY: a list holds `len` slots.
@@ -104,6 +133,7 @@ impl NslList {
         self.owned.get_or_insert_with(Default::default).set(index);
     }
 
+    #[inline]
     fn unmark(&mut self, index: usize) -> bool {
         self.owned.as_mut().is_some_and(|owned| owned.take(index))
     }
@@ -114,18 +144,17 @@ impl NslList {
 
     /// The slot `index` names, a negative one counting from the end. `what`
     /// is for the message when there is none.
+    #[inline(always)]
     fn slot(&self, index: i64, what: &str) -> usize {
         let actual = if index < 0 { index + self.len } else { index };
         if actual < 0 || actual >= self.len {
-            crate::nsl_log!(ERROR, "nsl", "nsl: list index out of bounds{} (index {}, length {})",
-                what, index, self.len
-            );
-            std::process::abort();
+            out_of_bounds(what, index, self.len);
         }
         actual as usize
     }
 
     /// `replace_raw` for a store by the program.
+    #[inline]
     fn store(&mut self, index: usize, value: i64) -> Option<i64> {
         // The reference a tuple literal took on what was there is not given
         // up: a parameter or a loop name may still be borrowing it.
@@ -135,6 +164,17 @@ impl NslList {
         }
         self.replace_raw(index, value)
     }
+}
+
+/// Kept out of line, so that the message does not stop
+/// [`NslList::slot`] being inlined.
+#[cold]
+#[inline(never)]
+fn out_of_bounds(what: &str, index: i64, len: i64) -> ! {
+    crate::nsl_log!(ERROR, "nsl", "nsl: list index out of bounds{} (index {}, length {})",
+        what, index, len
+    );
+    std::process::abort();
 }
 
 #[unsafe(no_mangle)]
