@@ -536,48 +536,41 @@ fn slice_backward(grad_ptr: i64, input_shape: &[i64], dim: usize, start: usize) 
         tensor_free(result_cpu);
         return result_gpu;
     }
-    // The host loop splits a flat index by the gradient's strides as if they
-    // were row-major ones, and reads its storage at that flat index.
-    crate::tensor::with_row_major([grad_ptr], |[g]| slice_backward_host(g, input_shape, dim, start))
+    slice_backward_host(grad_ptr, input_shape, dim, start)
 }
 
-/// `slice_backward`'s host loop; the gradient row-major (`with_row_major`).
+/// `slice_backward` on the host: the zeros, with the gradient's box copied into
+/// its place among them. A pure copy, so any strides will do.
 fn slice_backward_host(grad_ptr: i64, input_shape: &[i64], dim: usize, start: usize) -> i64 {
     let grad = NslTensor::from_ptr(grad_ptr);
-    let ndim = input_shape.len();
-
-    let grad_dtype = grad.dtype;
-    // Create zero output with original input_shape, matching grad dtype
-    let out_ptr = create_tensor_with_shape_dtype(input_shape, 0.0, grad_dtype);
-    let out = NslTensor::from_ptr(out_ptr);
-
-    let out_strides: Vec<usize> = (0..ndim)
-        .map(|i| unsafe { *out.strides.add(i) } as usize)
-        .collect();
-    let grad_strides: Vec<usize> = (0..ndim)
-        .map(|i| unsafe { *grad.strides.add(i) } as usize)
-        .collect();
-
-    let grad_total = grad.len as usize;
-    for flat in 0..grad_total {
-        let mut remaining = flat;
-        let mut out_offset: usize = 0;
-        for axis in 0..ndim {
-            let idx = remaining / grad_strides[axis];
-            remaining %= grad_strides[axis];
-            if axis == dim {
-                out_offset += (idx + start) * out_strides[axis];
-            } else {
-                out_offset += idx * out_strides[axis];
-            }
-        }
-        if grad_dtype == 1 {
-            unsafe { *out.data_f32().add(out_offset) = *grad.data_f32().add(flat) };
-        } else {
-            unsafe { *out.data_f64().add(out_offset) = *grad.data_f64().add(flat) };
-        }
+    let (shape, strides) = crate::tensor::strided_copy::layout(grad);
+    let fits = shape.len() == input_shape.len()
+        && dim < shape.len()
+        && (0..shape.len()).all(|d| {
+            if d == dim { start as i64 + shape[d] <= input_shape[d] } else { shape[d] == input_shape[d] }
+        });
+    if !fits {
+        crate::nsl_log!(ERROR, "nsl", "nsl: slice backward: a gradient of shape {shape:?} does not fit dimension \
+             {dim} of an input of shape {input_shape:?} from position {start}");
+        std::process::abort();
     }
-
+    // Create zero output with original input_shape, matching grad dtype
+    let out_ptr = create_tensor_with_shape_dtype(input_shape, 0.0, grad.dtype);
+    let out = NslTensor::from_ptr(out_ptr);
+    let out_strides = crate::tensor::strided_copy::row_major_strides(input_shape);
+    let size = grad.element_size();
+    // SAFETY: the box `shape` at `start` along `dim` lies inside the output, the
+    // gradient's strides address its own elements, and the output is new.
+    unsafe {
+        crate::tensor::strided_copy::copy_strided(
+            grad.data as *const u8,
+            strides,
+            (out.data as *mut u8).add(start * out_strides[dim] as usize * size),
+            &out_strides,
+            shape,
+            size,
+        );
+    }
     out_ptr
 }
 
@@ -935,7 +928,12 @@ fn dropout_backward_host(grad_ptr: i64, mask_ptr: i64, scale: f64) -> i64 {
     Box::into_raw(t) as i64
 }
 
-/// Conv2d backward: returns (grad_input, grad_weight, grad_bias)
+/// Which gradients of a conv2d are wanted: input, weight, bias.
+type ConvWanted = [bool; 3];
+
+/// Conv2d backward: the gradients of the input, the weight and the bias, each
+/// only if wanted.
+#[allow(clippy::too_many_arguments)]
 fn conv2d_backward(
     grad_ptr: i64,
     input_ptr: i64,
@@ -944,7 +942,8 @@ fn conv2d_backward(
     stride_w: usize,
     pad_h: usize,
     pad_w: usize,
-) -> (i64, i64, i64) {
+    wanted: ConvWanted,
+) -> [Option<i64>; 3] {
     // Read only by the cuda device-dispatch below.
     #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
     let grad = NslTensor::from_ptr(grad_ptr);
@@ -956,27 +955,29 @@ fn conv2d_backward(
         let grad_cpu = nsl_tensor_to_device(grad_ptr, 0);
         let input_cpu = nsl_tensor_to_device(input_ptr, 0);
         let weight_cpu = nsl_tensor_to_device(weight_ptr, 0);
-        let (dx_cpu, dw_cpu, db_cpu) = conv2d_backward(grad_cpu, input_cpu, weight_cpu, stride_h, stride_w, pad_h, pad_w);
-        let dx_gpu = nsl_tensor_to_device(dx_cpu, device as i64);
-        let dw_gpu = nsl_tensor_to_device(dw_cpu, device as i64);
-        let db_gpu = nsl_tensor_to_device(db_cpu, device as i64);
+        let on_cpu = conv2d_backward(grad_cpu, input_cpu, weight_cpu, stride_h, stride_w, pad_h, pad_w, wanted);
+        let on_gpu = on_cpu.map(|g| {
+            g.map(|g| {
+                let up = nsl_tensor_to_device(g, device as i64);
+                tensor_free(g);
+                up
+            })
+        });
         tensor_free(grad_cpu);
         tensor_free(input_cpu);
         tensor_free(weight_cpu);
-        tensor_free(dx_cpu);
-        tensor_free(dw_cpu);
-        tensor_free(db_cpu);
-        return (dx_gpu, dw_gpu, db_gpu);
+        return on_gpu;
     }
-    // The host loop indexes dy, the input and the weight as row-major NCHW /
-    // OIHW buffers: make them so. Both AD modes run this (the source-AD
+    // The kernel indexes dy, the input and the weight as row-major NCHW / OIHW
+    // buffers: make them so. Both AD modes run this (the source-AD
     // `nsl_conv2d_*_backward` FFIs wrap it).
     crate::tensor::with_row_major([grad_ptr, input_ptr, weight_ptr], |[g, x, w]| {
-        conv2d_backward_host(g, x, w, stride_h, stride_w, pad_h, pad_w)
+        conv2d_backward_host(g, x, w, stride_h, stride_w, pad_h, pad_w, wanted)
     })
 }
 
-/// `conv2d_backward`'s host loop; every operand row-major (`with_row_major`).
+/// `conv2d_backward` on the host; every operand row-major (`with_row_major`).
+#[allow(clippy::too_many_arguments)]
 fn conv2d_backward_host(
     grad_ptr: i64,
     input_ptr: i64,
@@ -985,113 +986,84 @@ fn conv2d_backward_host(
     stride_w: usize,
     pad_h: usize,
     pad_w: usize,
-) -> (i64, i64, i64) {
-    let grad = NslTensor::from_ptr(grad_ptr);
+    wanted: ConvWanted,
+) -> [Option<i64>; 3] {
     let input = NslTensor::from_ptr(input_ptr);
     let weight = NslTensor::from_ptr(weight_ptr);
+    let dtype = input.dtype;
+    if weight.dtype != dtype {
+        crate::fatal::mixed_dtypes("conv2d backward", dtype, weight.dtype);
+    }
+    if dtype != crate::tensor::DTYPE_F32 && dtype != crate::tensor::DTYPE_F64 {
+        crate::fatal::unsupported_dtype("conv2d backward", dtype);
+    }
+    // The gradient comes in the output's dtype, which is the input's unless a
+    // later op gave it another.
+    let converted = (NslTensor::from_ptr(grad_ptr).dtype != dtype).then(|| {
+        let _untaped = super::TapePause::new();
+        crate::tensor::precision_cast::convert_untaped(grad_ptr, dtype)
+    });
+    let grad = NslTensor::from_ptr(converted.unwrap_or(grad_ptr));
 
-    let n = unsafe { *input.shape.add(0) } as usize;
-    let c_in = unsafe { *input.shape.add(1) } as usize;
-    let h = unsafe { *input.shape.add(2) } as usize;
-    let w = unsafe { *input.shape.add(3) } as usize;
-
-    let c_out = unsafe { *weight.shape.add(0) } as usize;
-    let kh = unsafe { *weight.shape.add(2) } as usize;
-    let kw = unsafe { *weight.shape.add(3) } as usize;
-
-    let h_out = unsafe { *grad.shape.add(2) } as usize;
-    let w_out = unsafe { *grad.shape.add(3) } as usize;
-
-    let in_dtype = input.dtype;
-    let grad_dtype = grad.dtype;
-    // Output grads match their respective source dtypes
-    let dx_dtype = in_dtype;
-    let dw_dtype = weight.dtype;
-
-    let read_grad = |i: usize| -> f64 {
-        if grad_dtype == 1 { unsafe { *grad.data_f32().add(i) as f64 } } else { unsafe { *grad.data_f64().add(i) } }
+    let shape = |t: &NslTensor| -> [usize; 4] { std::array::from_fn(|d| unsafe { *t.shape.add(d) } as usize) };
+    let [n, ci, h, w] = shape(input);
+    let [co, _, kh, kw] = shape(weight);
+    let ho = crate::conv::output_size(h, kh, stride_h, pad_h);
+    let wo = crate::conv::output_size(w, kw, stride_w, pad_w);
+    let (Some(ho), Some(wo)) = (ho.filter(|&ho| grad.len as usize == n * co * ho * wo.unwrap_or(0)), wo) else {
+        crate::nsl_log!(ERROR, "nsl", "nsl: conv2d backward received a gradient with {} elements, which is not \
+             the size of the conv output", grad.len);
+        std::process::abort();
     };
-    let read_input = |i: usize| -> f64 {
-        if in_dtype == 1 { unsafe { *input.data_f32().add(i) as f64 } } else { unsafe { *input.data_f64().add(i) } }
-    };
-    let read_weight = |i: usize| -> f64 {
-        if weight.dtype == 1 { unsafe { *weight.data_f32().add(i) as f64 } } else { unsafe { *weight.data_f64().add(i) } }
-    };
-
-    // Allocate grad_input [N, C_in, H, W]
-    let dx_ptr = create_tensor_with_shape_dtype(&[n as i64, c_in as i64, h as i64, w as i64], 0.0, dx_dtype);
-    let dx = NslTensor::from_ptr(dx_ptr);
-
-    // Allocate grad_weight [C_out, C_in, kH, kW]
-    let dw_ptr = create_tensor_with_shape_dtype(&[c_out as i64, c_in as i64, kh as i64, kw as i64], 0.0, dw_dtype);
-    let dw = NslTensor::from_ptr(dw_ptr);
-
-    // Allocate grad_bias [C_out] — matches weight dtype
-    let db_ptr = create_tensor_with_shape_dtype(&[c_out as i64], 0.0, dw_dtype);
-    let db = NslTensor::from_ptr(db_ptr);
-
-    let add_dx = |i: usize, val: f64| {
-        if dx_dtype == 1 { unsafe { *dx.data_f32().add(i) = (*dx.data_f32().add(i) as f64 + val) as f32 } }
-        else { unsafe { *dx.data_f64().add(i) += val } }
-    };
-    let add_dw = |i: usize, val: f64| {
-        if dw_dtype == 1 { unsafe { *dw.data_f32().add(i) = (*dw.data_f32().add(i) as f64 + val) as f32 } }
-        else { unsafe { *dw.data_f64().add(i) += val } }
-    };
-    let add_db = |i: usize, val: f64| {
-        if dw_dtype == 1 { unsafe { *db.data_f32().add(i) = (*db.data_f32().add(i) as f64 + val) as f32 } }
-        else { unsafe { *db.data_f64().add(i) += val } }
+    let g = crate::conv::Conv {
+        n, ci, h, w, co, kh, kw, sh: stride_h, sw: stride_w, ph: pad_h, pw: pad_w, ho, wo,
     };
 
-    for ni in 0..n {
-        for co in 0..c_out {
-            for oh in 0..h_out {
-                for ow in 0..w_out {
-                    let g_idx = ni * (c_out * h_out * w_out) + co * (h_out * w_out) + oh * w_out + ow;
-                    let g_val = read_grad(g_idx);
-
-                    add_db(co, g_val);
-
-                    for ci in 0..c_in {
-                        for ky in 0..kh {
-                            for kx in 0..kw {
-                                let ih = oh * stride_h + ky;
-                                let iw = ow * stride_w + kx;
-                                if ih >= pad_h && iw >= pad_w && ih - pad_h < h && iw - pad_w < w {
-                                    let real_ih = ih - pad_h;
-                                    let real_iw = iw - pad_w;
-                                    let input_idx = ni * (c_in * h * w) + ci * (h * w) + real_ih * w + real_iw;
-                                    let weight_idx = co * (c_in * kh * kw) + ci * (kh * kw) + ky * kw + kx;
-
-                                    add_dw(weight_idx, g_val * read_input(input_idx));
-                                    add_dx(input_idx, g_val * read_weight(weight_idx));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+    // grad_input [N, C_in, H, W], grad_weight [C_out, C_in, kH, kW] and
+    // grad_bias [C_out], which matches the weight's dtype.
+    let zeros = |want: bool, shape: &[usize]| {
+        want.then(|| {
+            let shape: Vec<i64> = shape.iter().map(|&d| d as i64).collect();
+            create_tensor_with_shape_dtype(&shape, 0.0, dtype)
+        })
+    };
+    let out = [
+        zeros(wanted[0], &[n, ci, h, w]),
+        zeros(wanted[1], &[co, ci, kh, kw]),
+        zeros(wanted[2], &[co]),
+    ];
+    let [dx, dw, db] = out.map(|t| t.map_or(std::ptr::null_mut(), |t| NslTensor::from_ptr(t).data));
+    // SAFETY: row-major host tensors of the geometry's shapes and one dtype,
+    // and each gradient given is new and zeroed.
+    unsafe {
+        if dtype == crate::tensor::DTYPE_F32 {
+            crate::conv::conv2d_backward::<f32>(
+                &g, grad.data.cast(), input.data.cast(), weight.data.cast(), dx.cast(), dw.cast(), db.cast(),
+            );
+        } else {
+            crate::conv::conv2d_backward::<f64>(
+                &g, grad.data.cast(), input.data.cast(), weight.data.cast(), dx.cast(), dw.cast(), db.cast(),
+            );
         }
     }
-
-    (dx_ptr, dw_ptr, db_ptr)
+    if let Some(converted) = converted {
+        tensor_free(converted);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
 // Source-AD conv2d backward FFIs
 // ---------------------------------------------------------------------------
 // These wrap the tape-AD `conv2d_backward` so the source-AD (Wengert) compiler
-// can lower Conv2d gradients to the SAME verified nested-loop math — the result
-// is byte-identical to the tape path, which is what makes enabling Conv2d
-// extraction in source AD a safe no-regression change.
+// can lower Conv2d gradients to the SAME kernel — the result is byte-identical
+// to the tape path, which is what makes enabling Conv2d extraction in source AD
+// a safe no-regression change.
 //
-// Each FFI returns exactly one of (grad_input, grad_weight, grad_bias) and frees
-// the other two, so each is a single-output op matching the Wengert list's
-// one-output-per-node model. Computing all three inside every call is redundant
-// across the three FFIs; a fused variant returning all three at once would avoid
-// that, but conv-in-source-AD is not a hot path and reusing the proven kernel
-// verbatim was prioritised over micro-optimising the backward. Args mirror
-// `conv2d_backward`: (grad_output, input, weight, stride_h, stride_w, pad_h, pad_w).
+// Each FFI returns exactly one of (grad_input, grad_weight, grad_bias), and asks
+// the kernel for that one only, so each is a single-output op matching the
+// Wengert list's one-output-per-node model. Args mirror `conv2d_backward`:
+// (grad_output, input, weight, stride_h, stride_w, pad_h, pad_w).
 
 /// Materialize `grad` to the conv2d output shape `[N, C_out, H_out, W_out]` that
 /// `conv2d_backward` indexes into.
@@ -1223,7 +1195,9 @@ pub extern "C" fn nsl_materialize_conv_output_grad(
     result
 }
 
-/// Run `conv2d_backward` with the gradient materialized to the conv output shape.
+/// Run `conv2d_backward` for one of its gradients (0 input, 1 weight, 2 bias),
+/// with the output gradient materialized to the conv output shape.
+#[allow(clippy::too_many_arguments)]
 fn conv2d_backward_source_ad(
     grad_ptr: i64,
     input_ptr: i64,
@@ -1232,7 +1206,8 @@ fn conv2d_backward_source_ad(
     stride_w: i64,
     pad_h: i64,
     pad_w: i64,
-) -> (i64, i64, i64) {
+    which: usize,
+) -> i64 {
     let (sh, sw, ph, pw) = (
         stride_h as usize,
         stride_w as usize,
@@ -1240,13 +1215,14 @@ fn conv2d_backward_source_ad(
         pad_w as usize,
     );
     let grad = materialize_conv_output_grad(grad_ptr, input_ptr, weight_ptr, sh, sw, ph, pw);
+    let wanted: ConvWanted = std::array::from_fn(|i| i == which);
+    let one = |out: [Option<i64>; 3]| out[which].expect("the gradient asked for");
     let result = if halfprec::all_half([grad, input_ptr, weight_ptr]).is_some() {
-        // f16 and bf16 compute in f32; each gradient is rounded once.
+        // f16 and bf16 compute in f32; the gradient is rounded once.
         let ([g, x, w], wide) = halfprec::Widened::new([grad, input_ptr, weight_ptr]);
-        let (dx, dw, db) = conv2d_backward(g, x, w, sh, sw, ph, pw);
-        (wide.narrow(dx), wide.narrow(dw), wide.narrow(db))
+        wide.narrow(one(conv2d_backward(g, x, w, sh, sw, ph, pw, wanted)))
     } else {
-        conv2d_backward(grad, input_ptr, weight_ptr, sh, sw, ph, pw)
+        one(conv2d_backward(grad, input_ptr, weight_ptr, sh, sw, ph, pw, wanted))
     };
     if grad != grad_ptr {
         tensor_free(grad);
@@ -1265,11 +1241,7 @@ pub extern "C" fn nsl_conv2d_input_backward(
     pad_h: i64,
     pad_w: i64,
 ) -> i64 {
-    let (dx, dw, db) =
-        conv2d_backward_source_ad(grad_ptr, input_ptr, weight_ptr, stride_h, stride_w, pad_h, pad_w);
-    tensor_free(dw);
-    tensor_free(db);
-    dx
+    conv2d_backward_source_ad(grad_ptr, input_ptr, weight_ptr, stride_h, stride_w, pad_h, pad_w, 0)
 }
 
 /// Conv2d weight gradient (shape == weight). See module note above.
@@ -1283,11 +1255,7 @@ pub extern "C" fn nsl_conv2d_weight_backward(
     pad_h: i64,
     pad_w: i64,
 ) -> i64 {
-    let (dx, dw, db) =
-        conv2d_backward_source_ad(grad_ptr, input_ptr, weight_ptr, stride_h, stride_w, pad_h, pad_w);
-    tensor_free(dx);
-    tensor_free(db);
-    dw
+    conv2d_backward_source_ad(grad_ptr, input_ptr, weight_ptr, stride_h, stride_w, pad_h, pad_w, 1)
 }
 
 /// Conv2d bias gradient (shape == [C_out]). See module note above.
@@ -1301,11 +1269,7 @@ pub extern "C" fn nsl_conv2d_bias_backward(
     pad_h: i64,
     pad_w: i64,
 ) -> i64 {
-    let (dx, dw, db) =
-        conv2d_backward_source_ad(grad_ptr, input_ptr, weight_ptr, stride_h, stride_w, pad_h, pad_w);
-    tensor_free(dx);
-    tensor_free(dw);
-    db
+    conv2d_backward_source_ad(grad_ptr, input_ptr, weight_ptr, stride_h, stride_w, pad_h, pad_w, 2)
 }
 
 /// MaxPool2d backward: scatter gradient to argmax positions
@@ -1338,13 +1302,16 @@ fn maxpool2d_backward_host(grad_ptr: i64, input_shape: &[i64], argmax: &[usize])
     let out = NslTensor::from_ptr(out_ptr);
 
     let grad_len = grad.len as usize;
+    // A window that lies wholly in the padding came from no input element
+    // (`usize::MAX`): its gradient goes nowhere.
+    let inputs = argmax.iter().copied().enumerate().take(grad_len).filter(|&(_, idx)| idx != usize::MAX);
     if grad_dtype == 1 {
-        for (i, &idx) in argmax.iter().enumerate().take(grad_len) {
+        for (i, idx) in inputs {
             let g_val = unsafe { *grad.data_f32().add(i) };
             unsafe { *out.data_f32().add(idx) += g_val };
         }
     } else {
-        for (i, &idx) in argmax.iter().enumerate().take(grad_len) {
+        for (i, idx) in inputs {
             let g_val = unsafe { *grad.data_f64().add(i) };
             unsafe { *out.data_f64().add(idx) += g_val };
         }
@@ -2192,18 +2159,19 @@ pub(crate) fn run_backward_core_strict(
             }
             TapeOp::Conv2d { input, weight, bias, out, saved_input, saved_weight, stride_h, stride_w, pad_h, pad_w } => {
                 if let Some(&g) = grad_map.get(out) {
-                    let (grad_input, grad_weight, grad_bias) = conv2d_backward(
-                        g, *saved_input, *saved_weight, *stride_h, *stride_w, *pad_h, *pad_w,
+                    // Nothing wants id 0, the bias of a conv without one.
+                    let wanted = [*input, *weight, *bias].map(|id| plan.wants(id));
+                    let [grad_input, grad_weight, grad_bias] = conv2d_backward(
+                        g, *saved_input, *saved_weight, *stride_h, *stride_w, *pad_h, *pad_w, wanted,
                     );
                     // Eagerly free saved tensors
                     tensor_free(*saved_input);
                     tensor_free(*saved_weight);
                     *saved_input = 0;
                     *saved_weight = 0;
-                    accumulate_wanted(&mut grad_map, &plan, *input, grad_input);
-                    accumulate_wanted(&mut grad_map, &plan, *weight, grad_weight);
-                    // Freed when there is no bias: nothing wants id 0.
-                    accumulate_wanted(&mut grad_map, &plan, *bias, grad_bias);
+                    accumulate_side(&mut grad_map, *input, grad_input);
+                    accumulate_side(&mut grad_map, *weight, grad_weight);
+                    accumulate_side(&mut grad_map, *bias, grad_bias);
                 }
             }
             TapeOp::MaxPool2d { a, out, saved_argmax, input_shape } => {
