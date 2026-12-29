@@ -457,7 +457,9 @@ impl Uses<'_> {
                 } else {
                     self.visit_expr(object);
                 }
-                self.args(args, new);
+                // `object` may be a module or a model, whose method of a
+                // tensor method's name returns what it pleases.
+                self.args(args, false);
             }
             ExprKind::Ident(function) if !self.facts.is_local(*function) => {
                 let name = (self.resolve)(*function);
