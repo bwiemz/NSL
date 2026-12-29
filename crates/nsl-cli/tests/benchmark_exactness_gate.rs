@@ -255,6 +255,9 @@ fn integers_f32_cannot_hold_are_refused_not_rounded() {
          \x20   print(batch[\"input_ids\"] * 1)\n\
          \x20   break\n";
     fails(ids, "cannot be held exactly in f32");
+    // A whole number past 2^24 is still integer arithmetic.
+    fails(&in_batch(&["print(x + 16777217)"]), "cannot be held exactly in f32");
+    fails(&in_batch(&["print(x * 16777217)"]), "cannot be held exactly in f32");
     fails(
         &in_batch(&["print(softmax(x, 1))"]),
         "not defined for i32 tensors",

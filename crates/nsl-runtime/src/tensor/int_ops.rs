@@ -186,8 +186,8 @@ pub(crate) fn cast(a: i64, target: u16) -> i64 {
 }
 
 /// `tensor <op> number` as f32, `f` being the op in f64. With `whole` (a
-/// small whole number added, subtracted or multiplied by) the integer result
-/// has to be one f32 holds, as the operands do; otherwise it rounds, as any
+/// whole number added, subtracted or multiplied by) the integer result has
+/// to be one f32 holds, as the operands do; otherwise it rounds, as any
 /// float result does.
 pub(crate) fn map_f32(a: i64, what: &str, whole: bool, f: impl Fn(f64) -> f64) -> i64 {
     let a = Rows::new(a);
@@ -207,8 +207,8 @@ pub(crate) fn map_f32(a: i64, what: &str, whole: bool, f: impl Fn(f64) -> f64) -
 
 /// Whether adding, subtracting or multiplying by `s` is meant as integer
 /// arithmetic, so that its result must not round.
-pub(crate) fn is_small_whole(s: f64) -> bool {
-    s.fract() == 0.0 && s.abs() <= (1u32 << 24) as f64
+pub(crate) fn is_whole(s: f64) -> bool {
+    s.fract() == 0.0
 }
 
 /// `f` of each element, as int32.

@@ -507,7 +507,7 @@ pub extern "C" fn nsl_tensor_add_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
     }
     // Token ids with a number give f32 (label arithmetic in cross_entropy).
     if int_ops::host_int(a_ptr) {
-        let whole = int_ops::is_small_whole(s);
+        let whole = int_ops::is_whole(s);
         let result = int_ops::map_f32(a_ptr, "tensor + number", whole, move |v| v + s);
         #[cfg(feature = "interop")]
         crate::trace::record_scalar(crate::trace::OpType::Add, a_ptr, s, result);
@@ -586,7 +586,7 @@ pub extern "C" fn nsl_tensor_mul_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
         }
     }
     if int_ops::host_int(a_ptr) {
-        let whole = int_ops::is_small_whole(s);
+        let whole = int_ops::is_whole(s);
         let result = int_ops::map_f32(a_ptr, "tensor * number", whole, move |v| v * s);
         #[cfg(feature = "interop")]
         crate::trace::record_scalar(crate::trace::OpType::Mul, a_ptr, s, result);
