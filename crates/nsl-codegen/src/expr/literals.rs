@@ -303,11 +303,11 @@ impl Compiler<'_> {
         let optional = matches!(ty, Type::Optional(inner) if inner.is_tensor());
         // The reference taken for a borrowed value is not one the container
         // may give up.
-        if self.move_unknown_temporary(builder, state, expr, val) {
-            return Handed::Moved;
-        }
         if self.retain_borrowed_value(builder, expr, val) {
             return Handed::Nothing;
+        }
+        if self.move_unknown_temporary(builder, state, expr, val) {
+            return Handed::Moved;
         }
         if !(tensor || optional) || builder.func.dfg.value_type(val) != cl_types::I64 {
             return Handed::Nothing;
@@ -343,13 +343,13 @@ impl Compiler<'_> {
         val: Value,
     ) -> Handed {
         use crate::ownership_expr::Ownership;
-        if self.move_unknown_temporary(builder, state, expr, val) {
-            return Handed::Moved;
-        }
         // The reference taken for a borrowed value is not one the container
         // may give up.
         if self.retain_borrowed_value(builder, expr, val) {
             return Handed::Nothing;
+        }
+        if self.move_unknown_temporary(builder, state, expr, val) {
+            return Handed::Moved;
         }
         if !self.node_type(expr.id).is_tensor() || builder.func.dfg.value_type(val) != cl_types::I64 {
             return Handed::Nothing;
@@ -422,8 +422,8 @@ impl Compiler<'_> {
         val: Value,
     ) -> Result<(), CodegenError> {
         use crate::ownership_expr::Ownership;
-        if self.move_unknown_temporary(builder, state, expr, val)
-            || self.retain_borrowed_value(builder, expr, val)
+        if self.retain_borrowed_value(builder, expr, val)
+            || self.move_unknown_temporary(builder, state, expr, val)
             || !self.node_type(expr.id).is_tensor()
             || builder.func.dfg.value_type(val) != cl_types::I64
         {

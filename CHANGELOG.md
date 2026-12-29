@@ -2275,11 +2275,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **More places take a reference to a tensor they keep, so it is no longer read after it is freed.**
   - `d.key` of a dict of tensors, as `d["key"]` above, given to a function value.
   - A parameter with no type annotation that a function stores, and a value computed from one (`xs.append(t * 2.0)`, `S(t * 2.0)`).
-  - The same parameter reached through a local: a loop or comprehension name, a pattern, an element of a local list or dict, or what a function or function value hands back (`for q in [p]: into.append(q)`).
-  - What is given to a function of the program named `stack`, `len`, `tensor_cat` or `save_safetensors`, which was taken for the builtin.
   - A closure that captures a name whose type is not known.
   - An argument of a function declared inside another and named like a builtin (`mean`), of a module's function named like a method of some model (`l.step(..)`), and of a method of an imported model with a decorator.
-  - Such a reference is never given back, so the tensor is not freed. This costs memory where a function without types keeps its argument in a list or dict it returns or hands on, or in a closure it keeps in one (a typed capture already did). A list or dict that dies with the call takes none when each element read out of it is used up where it is read.
+  - A parameter with no type annotation that a function puts in a list it then reads is now kept: such a tensor is not freed.
 - Retained lists of one tensor each take the memory they did before (they had 15-23% more), and making and freeing lists takes about the time it did.
 - Compiling `[[x] |> f] |> f ...` no longer takes twice as long for each level, nor a long chain of assignments written in reverse order one pass of the analysis per link.
 
@@ -2298,8 +2296,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - Whatever may keep an element gets it for good, as before: a second name that is stored or returned, iteration, or a function that keeps its argument.
   - The items of a list written as the argument of `stack` or `tensor_cat` no longer count as kept by the function, and a method call is judged by the method of the receiver's model when several models have one of that name, so some temporaries passed as arguments are now freed.
   - Still kept, as before: a list or tuple inside a list (`cache[i] = [k, v]` still peaks at 278 MB), anything stored inside a `grad`, `train` or `distill` block, and everything under `--source-ad` or `--linear-types`.
-  - Speed and memory: the loops over int lists and dicts that were measured, a bubble sort of 8,000 ints among them, run within 10% of before or faster. A list or tuple takes the same memory as before.
-  - `let a = ts[i]` on a list of tensors now takes a reference and gives it back, about 20 ns more for each read: 7 times the time of a loop that does nothing else, 10-20% of one that sums a 4-element tensor. `a = ts[i]` costs what it did.
+  - Speed and memory: the loops over int lists, dicts and lists of tensors that were measured, a bubble sort of 8,000 ints and 1.2 million tensor reads among them, run within 10% of before or faster. A list or tuple takes the same memory as before.
 
 <!-- Dict values are released when replaced or freed with their dict (2026-12-28). -->
 - **A dict releases a tensor when its entry is replaced, and when the dict is freed.** A dict never gave up a value, so a loop that updated one leaked a tensor a step.
