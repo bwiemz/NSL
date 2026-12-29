@@ -63,24 +63,65 @@ print(read_file("/proc/self/status"))
     assert!(peak < 150, "peak {peak} MiB");
 }
 
-/// Four buffers of 64 MB, freed, and then 320 MB in tensors of 400 KB: what was
-/// kept of the four makes room for them. Left kept, the peak passed 550 MB.
-#[test]
-fn tensors_too_small_to_keep_push_kept_buffers_out() {
-    let status = run(
-        r#"fn prepare() -> float:
+/// Runs `before`, makes and frees four buffers of 64 MB, and then holds the
+/// tensors of `held`, an NSL list. Returns what the program printed.
+fn after_large_buffers(before: &str, held: &str) -> String {
+    let source = format!(
+        r#"{before}
+fn prepare() -> float:
     let a = arange(0.0, 16000000.0, 1.0)
     let b = a + 1.0
     let c = a * 2.0
     let d = b + c
     return sum(d).item() + sum(a).item()
 print(prepare())
-let xs = [arange(0.0, 100000.0, 1.0) + float(i) for i in range(800)]
+let xs = {held}
 print(len(xs))
 print(read_file("/proc/self/status"))
-"#,
-        "",
+"#
     );
+    run(&source, "")
+}
+
+/// 320 MB in tensors of 400 KB.
+const TENSORS_OF_400_KB: &str = "[arange(0.0, 100000.0, 1.0) + float(i) for i in range(800)]";
+
+/// Four buffers of 64 MB, freed, and then 320 MB in tensors of 400 KB: what was
+/// kept of the four makes room for them. Left kept, the peak passed 550 MB.
+#[test]
+fn tensors_too_small_to_keep_push_kept_buffers_out() {
+    let status = after_large_buffers("", TENSORS_OF_400_KB);
+    let peak = mib(&status, "VmHWM:");
+    assert!(peak < 430, "peak {peak} MiB");
+}
+
+/// The same with 320 MB in tensors of 1000 bytes. While buffers under 1 KiB
+/// were not counted, the peak passed 500 MB.
+#[test]
+fn tensors_under_a_kilobyte_push_kept_buffers_out() {
+    let status = after_large_buffers("", "[arange(0.0, 250.0, 1.0) + float(i) for i in range(320000)]");
+    let peak = mib(&status, "VmHWM:");
+    assert!(peak < 430, "peak {peak} MiB");
+}
+
+/// A DataLoader starts a new worker thread every epoch, which makes batches
+/// that the main thread frees: here just under a MiB an epoch, less than a
+/// thread passes on while it runs. Lost when each worker ended, it took the sum
+/// of small buffers below zero, so that the tensors after the loop no longer
+/// pushed kept buffers out and the peak passed 500 MB.
+#[test]
+fn what_an_ended_thread_allocated_is_still_counted() {
+    let status = after_large_buffers(
+        r#"let data = arange(0.0, 114689.0, 1.0)
+let loader = DataLoader(data, batch_size = 32, seq_len = 512)
+let batches = 0
+for epoch in range(300):
+    for batch in loader:
+        batches = batches + 1
+print(batches)"#,
+        TENSORS_OF_400_KB,
+    );
+    assert!(status.starts_with("2100\n"), "{status}");
     let peak = mib(&status, "VmHWM:");
     assert!(peak < 430, "peak {peak} MiB");
 }

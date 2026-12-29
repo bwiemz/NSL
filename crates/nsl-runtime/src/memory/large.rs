@@ -12,8 +12,10 @@
 //! What is kept does not raise the most memory that tensor buffers take: kept
 //! and in use together stay within what was once in use at the same time, the
 //! oldest kept buffer going first. Buffers under 1 MiB push kept ones out too:
-//! they are not counted one by one but a MiB at a time (`count_small`), and
-//! those under 1 KiB (a tensor's shape and strides) not at all. What is
+//! they are not recorded one by one but summed, each thread passing its part on
+//! a MiB at a time and what is left when it ends (`count_small`). Those under
+//! 64 bytes (a tensor's shape and strides) are not counted at all, nor is what
+//! the runtime allocates by other means, such as a tensor's header. What is
 //! kept also stays within `NSL_CPU_CACHE_MB`, and under a limit on the address
 //! space nothing is kept.
 //!
@@ -35,9 +37,9 @@ const LARGE: usize = 32 << 20;
 /// Smallest buffer the cache records by address. Smaller ones are only summed.
 const COUNTED: usize = 1 << 20;
 
-/// Smallest buffer summed. Every tensor op makes a few below it, which hold too
-/// little to be worth the time.
-const SUMMED: usize = 1 << 10;
+/// Smallest buffer summed. Every tensor op makes a few below it, its result's
+/// shape and strides, which hold too little to be worth the time.
+const SUMMED: usize = 64;
 
 /// Most MiB kept unless `NSL_CPU_CACHE_MB` says otherwise.
 const DEFAULT_LIMIT_MB: usize = 1024;
@@ -58,10 +60,19 @@ const RESIZES_IN_PLACE: bool = cfg!(all(target_os = "linux", target_env = "gnu")
 /// threads have said.
 static SMALL: AtomicIsize = AtomicIsize::new(0);
 
+/// What a thread has allocated, less what it has freed, in such buffers and not
+/// yet added to `SMALL`. It is added when the thread ends too: a DataLoader
+/// starts new threads every epoch, and what each held back would add up.
+struct Unsaid(Cell<isize>);
+
+impl Drop for Unsaid {
+    fn drop(&mut self) {
+        tell(self.0.get());
+    }
+}
+
 thread_local! {
-    /// What this thread has allocated, less what it has freed, in such buffers
-    /// and not yet added to `SMALL`.
-    static UNSAID: Cell<isize> = const { Cell::new(0) };
+    static UNSAID: Unsaid = const { Unsaid(Cell::new(0)) };
 }
 
 /// An address and the size of its layout.
@@ -292,12 +303,14 @@ pub(super) fn count_small(bytes: isize) {
     if bytes.unsigned_abs() < SUMMED || !ON.load(Ordering::Relaxed) {
         return;
     }
-    let unsaid = UNSAID.get() + bytes;
-    if unsaid.unsigned_abs() < COUNTED {
-        UNSAID.set(unsaid);
-    } else {
-        UNSAID.set(0);
-        tell(unsaid);
+    let due = UNSAID.try_with(|Unsaid(unsaid)| {
+        unsaid.set(unsaid.get() + bytes);
+        if unsaid.get().unsigned_abs() < COUNTED { 0 } else { unsaid.replace(0) }
+    });
+    // An ending thread may free a buffer after it has handed its part on.
+    let due = due.unwrap_or(bytes);
+    if due != 0 {
+        tell(due);
     }
 }
 
