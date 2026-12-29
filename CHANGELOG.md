@@ -2271,6 +2271,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Checkpoints and byte copies of tensor views (2026-12-29). -->
+- **Checkpoints of a model whose field is a view are no longer saved or loaded wrong without an error.** Every checkpoint and weight-file writer and reader now goes by the tensor's shape and strides.
+  - A 1-D expanded field (`m.w = tensor([3.0]).expand([2])`) was saved by `model_save` as its one element followed by whatever lay past it in memory, and loaded back as `[3.0, 0.0]`. The train checkpoint did the same with parameters and moments.
+  - Saving a transposed or expanded field of two or more dimensions stopped with `is not contiguous`. It is now saved in the order of its shape.
+  - `model_load` into a transposed field wrote the file's values in storage order: a saved `[[0, 1], [2, 3]]` loaded as `[[0, 2], [1, 3]]`. A train resume and the embedded weights of a standalone build did the same.
+  - Loading into an expanded field stops with a message, before anything is written, unless the elements that share memory are given the same value.
+  - `-w` loads into a field that is a strided view; it used to refuse.
+  - A blockwise int8 tensor is saved with its scales, which were left out. A file saved without them is refused for its size.
+  - The same mistake is fixed where else a tensor's bytes are copied out: `nsl_model_call` results that are views and gradients from `nsl_model_backward` (nslpy reads both as row-major), pipeline stage messages, `@inspect` dumps and statistics, tensor trace statistics (which also read a half-precision tensor past its end), a prompt's token ids held in a 1-D view, and the disaggregated worker's argmax.
+
 <!-- A list walked and bound again inside the same loop (2026-12-28). -->
 - **A `let` inside a loop over a name no longer frees the list the loop is walking.**
   - A `let` in a loop body is not scoped at run time, so the next time round `for x in xs` walks the list the body bound last, and binding `xs` again freed it mid-walk: the program aborted with `list index out of bounds` or a misaligned pointer. Such a name is now left alone. A name bound again after its loops is freed as before.

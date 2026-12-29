@@ -30,7 +30,7 @@
 
 use std::ffi::c_void;
 
-use crate::memory::checked_alloc;
+use crate::memory::{checked_alloc, checked_alloc_zeroed};
 
 use super::{NslTensor, DTYPE_F32, DTYPE_INT8_BLOCKWISE};
 
@@ -135,7 +135,8 @@ pub extern "C" fn nsl_tensor_quant_int8_blockwise(
 
     // Allocate the destination data buffer (values + padding + scales).
     let bytes = int8_blockwise_byte_size(n);
-    let dst_data = checked_alloc(bytes);
+    // Zeroed: a checkpoint writes the whole buffer, padding included.
+    let dst_data = checked_alloc_zeroed(bytes);
     let int8_ptr = dst_data as *mut i8;
     let scales_ptr = unsafe {
         dst_data.add(int8_blockwise_scales_offset(n)) as *mut f32

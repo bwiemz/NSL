@@ -307,7 +307,7 @@ pub fn try_load_from_provider_prefix(tensors: &crate::list::NslList, count: usiz
     for i in 0..count.min(tensors.len as usize) {
         let tensor_ptr = unsafe { *tensors.data.add(i) };
         let tensor = crate::tensor::NslTensor::from_ptr(tensor_ptr);
-        let byte_count = (tensor.len as usize) * tensor.element_size();
+        let byte_count = tensor.data_byte_size();
 
         // Look up by index order
         let meta = provider.ordered_names.get(i).and_then(|n| provider.index.get(n));
@@ -336,12 +336,11 @@ pub fn try_load_from_provider_prefix(tensors: &crate::list::NslList, count: usiz
             std::process::abort();
         }
 
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                raw[src_offset..].as_ptr(),
-                tensor.data as *mut u8,
-                byte_count,
-            );
+        // Through the field's strides: it can be a transposed view.
+        let src = &raw[src_offset..src_offset + byte_count];
+        if let Err(why) = crate::tensor::host_bytes::write_packed(tensor, src) {
+            crate::nsl_log!(ERROR, "nsl", "nsl: weight_provider: tensor '{}' {why}", meta.name);
+            std::process::abort();
         }
     }
 

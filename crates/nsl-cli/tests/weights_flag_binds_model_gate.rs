@@ -270,6 +270,20 @@ fn a_tensor_named_by_class_is_loaded_and_a_stray_one_is_reported() {
 
 /// A file whose tensor has another shape than the field is an error that
 /// names both, not a model left at its initializer.
+/// A field that is a view takes the file's values through its strides: here
+/// the initializer is a transpose, whose storage order is not the file's.
+#[test]
+fn a_transposed_field_is_loaded_through_its_strides() {
+    let program = toy_program().replace(
+        "w: Tensor = ones([4, 4]) * 2.0",
+        "w: Tensor = (ones([4, 4]) * 2.0).transpose(0, 1)",
+    );
+    assert!(program.contains(".transpose(0, 1)"), "{program}");
+    let (stdout, _) = run_ok(&program, Some(&[("w", &[4, 4], &V)]), &[]);
+    assert_close(&section(&stdout, "Y"), &X_V, "y");
+    assert_close(&section(&stdout, "W"), &V, "w");
+}
+
 #[test]
 fn a_tensor_of_the_wrong_shape_is_refused() {
     let dir = tempfile::tempdir().unwrap();
