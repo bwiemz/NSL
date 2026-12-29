@@ -2271,18 +2271,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
-<!-- Checkpoints and byte copies of tensor views (2026-12-29). -->
-- **Checkpoints of a model whose field is a view are no longer saved or loaded wrong without an error.** Every checkpoint and weight-file writer and reader now goes by the tensor's shape and strides.
-  - A 1-D expanded field (`m.w = tensor([3.0]).expand([2])`) was saved by `model_save` as its one element followed by whatever lay past it in memory, and loaded back as `[3.0, 0.0]`. The train checkpoint did the same with parameters and moments.
-  - Saving a transposed or expanded field of two or more dimensions stopped with `is not contiguous`. It is now saved in the order of its shape.
-  - `model_load` into a transposed field wrote the file's values in storage order: a saved `[[0, 1], [2, 3]]` loaded as `[[0, 2], [1, 3]]`. A train resume and the embedded weights of a standalone build did the same.
-  - Loading into an expanded field stops with a message, before anything is written, unless the elements that share memory are given the same value.
-  - `-w` loads into a field that is a strided view; it used to refuse.
-  - A blockwise int8 tensor is saved with its scales, which were left out. A file saved without them is refused for its size.
-  - A block-packed `datatype` is saved as its blocks. It was saved as one element size per element, read from past the buffer. Builds before this one refuse the shorter entry.
-  - `model_save` (and `nsl convert` and `nsl cep`) now record in the file's header that its tensors are row-major, and a file without that record, from an earlier build, is read as it was written. A block-packed `datatype` takes its blocks from the longer entry. A 1-D expanded field takes the first element, the only one those builds saved correctly, with a warning when the others differ. The other elements are still junk when such a file is loaded into a field that is not expanded, so load it into the expanded model and save it again. A 1-D strided view (a column of a matrix) was saved as whatever lay next to it, and those values cannot be recovered.
-  - The embedded and sidecar weights of a `--standalone` build are matched to parameters by name and converted to the field's dtype (f64, f32, fp16, bf16). They were handed out in the file's sorted order (fields `z` and `a` got each other's values) and copied as f64 bytes, so an f32 field held junk. A name, shape or dtype that does not fit is now refused. So is a `model_load` of a sub-model (`m.enc`) when the file does not say which tensors are its own, as when its parent has fields of the same names.
-  - The same mistake is fixed where else a tensor's bytes are copied out: `nsl_model_call` results that are views and gradients from `nsl_model_backward` (nslpy reads both as row-major), pipeline stage messages, `@inspect` dumps and statistics, tensor trace statistics (which also read a half-precision tensor past its end), a prompt's token ids held in a 1-D view, and the disaggregated worker's argmax.
 <!-- Pipes into builtins, and builtin calls on untyped values. -->
 - **Pipes into builtins and a few builtin calls are compile errors where they cannot work, and give the right result where they can.**
   - `x |> f` into a builtin is the call `f(x)`, and `x |> f(a)` is `f(x, a)`. `t |> sin`, `|> cos` and `|> exp` printed the tensor's handle as a number or failed in the code generator. A tensor field of the model whose method it is still multiplies (`x |> mean`).
@@ -2311,6 +2299,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - They computed `floor(a / b)` and `a - floor(a / b) * b`, which is wrong when the quotient rounds: `1.0 // 0.1` was 10 (Python: 9.0), `1.0 % 0.1` was 0 (0.09999999999999995), `1e17 % 3.0` was 0 (1.0) and `5.0 % inf` was NaN (5.0). Float division by zero gives the same values as before.
   - `1 // 0`, `1 % 0` and `1 / 0` on ints print ``nsl: integer `//` by zero`` and abort, instead of dying with "Illegal instruction".
   - `INT_MIN // -1` wraps to `INT_MIN` and `INT_MIN % -1` is 0, as in NumPy and PyTorch. It was a floating point exception.
+<!-- Checkpoints and byte copies of tensor views (2026-12-29). -->
+- **Checkpoints of a model whose field is a view are no longer saved or loaded wrong without an error.** Every checkpoint and weight-file writer and reader now goes by the tensor's shape and strides.
+  - A 1-D expanded field (`m.w = tensor([3.0]).expand([2])`) was saved by `model_save` as its one element followed by whatever lay past it in memory, and loaded back as `[3.0, 0.0]`. The train checkpoint did the same with parameters and moments.
+  - Saving a transposed or expanded field of two or more dimensions stopped with `is not contiguous`. It is now saved in the order of its shape.
+  - `model_load` into a transposed field wrote the file's values in storage order: a saved `[[0, 1], [2, 3]]` loaded as `[[0, 2], [1, 3]]`. A train resume and the embedded weights of a standalone build did the same.
+  - Loading into an expanded field stops with a message, before anything is written, unless the elements that share memory are given the same value.
+  - `-w` loads into a field that is a strided view; it used to refuse.
+  - A blockwise int8 tensor is saved with its scales, which were left out. A file saved without them is refused for its size.
+  - A block-packed `datatype` is saved as its blocks. It was saved as one element size per element, read from past the buffer. Builds before this one refuse the shorter entry.
+  - `model_save` (and `nsl convert` and `nsl cep`) now record in the file's header that its tensors are row-major, and a file without that record, from an earlier build, is read as it was written. A block-packed `datatype` takes its blocks from the longer entry. A 1-D expanded field takes the first element, the only one those builds saved correctly, with a warning when the others differ. The other elements are still junk when such a file is loaded into a field that is not expanded, so load it into the expanded model and save it again. A 1-D strided view (a column of a matrix) was saved as whatever lay next to it, and those values cannot be recovered.
+  - The embedded and sidecar weights of a `--standalone` build are matched to parameters by name and converted to the field's dtype (f64, f32, fp16, bf16). They were handed out in the file's sorted order (fields `z` and `a` got each other's values) and copied as f64 bytes, so an f32 field held junk. A name, shape or dtype that does not fit is now refused. So is a `model_load` of a sub-model (`m.enc`) when the file does not say which tensors are its own, as when its parent has fields of the same names.
+  - The same mistake is fixed where else a tensor's bytes are copied out: `nsl_model_call` results that are views and gradients from `nsl_model_backward` (nslpy reads both as row-major), pipeline stage messages, `@inspect` dumps and statistics, tensor trace statistics (which also read a half-precision tensor past its end), a prompt's token ids held in a 1-D view, and the disaggregated worker's argmax.
+
 <!-- Temporaries of model field initializers released (2026-12-29). -->
 - **A model field's initializer no longer leaks the tensors it makes on the way to the value.** `w: Tensor = randn([n, n]) * 0.02` kept the `randn` for the life of the process, so the standard library's layers held about twice the memory of their weights.
   - An initializer that gives a tensor to a function, constructor or method of yours, or to a function value (`head: Head = Head(ones([n]) * 2.0)`), still keeps its tensors: what is called may hold one without a reference of its own.
