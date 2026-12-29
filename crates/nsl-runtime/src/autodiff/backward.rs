@@ -1275,7 +1275,7 @@ pub extern "C" fn nsl_conv2d_bias_backward(
 }
 
 /// MaxPool2d backward: scatter gradient to argmax positions
-fn maxpool2d_backward(grad_ptr: i64, input_shape: &[i64], argmax: &[usize]) -> i64 {
+fn maxpool2d_backward(grad_ptr: i64, input_shape: &[i64], argmax: &[usize], by_plane: bool) -> i64 {
     // Read only by the cuda device-dispatch below.
     #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
     let grad = NslTensor::from_ptr(grad_ptr);
@@ -1284,7 +1284,7 @@ fn maxpool2d_backward(grad_ptr: i64, input_shape: &[i64], argmax: &[usize]) -> i
     #[cfg(feature = "cuda")]
     if grad.device > 0 {
         let grad_cpu = nsl_tensor_to_device(grad_ptr, 0);
-        let result_cpu = maxpool2d_backward(grad_cpu, input_shape, argmax);
+        let result_cpu = maxpool2d_backward(grad_cpu, input_shape, argmax, by_plane);
         let result_gpu = nsl_tensor_to_device(result_cpu, grad.device as i64);
         tensor_free(grad_cpu);
         tensor_free(result_cpu);
@@ -1292,23 +1292,23 @@ fn maxpool2d_backward(grad_ptr: i64, input_shape: &[i64], argmax: &[usize]) -> i
     }
     // `argmax` is indexed by the output's LOGICAL (row-major) position; the
     // host loop reads gradient element i linearly against it.
-    crate::tensor::with_row_major([grad_ptr], |[g]| maxpool2d_backward_host(g, input_shape, argmax))
+    crate::tensor::with_row_major([grad_ptr], |[g]| maxpool2d_backward_host(g, input_shape, argmax, by_plane))
 }
 
 /// `maxpool2d_backward`'s host loop; the gradient row-major
 /// (`with_row_major`).
-fn maxpool2d_backward_host(grad_ptr: i64, input_shape: &[i64], argmax: &[usize]) -> i64 {
+fn maxpool2d_backward_host(grad_ptr: i64, input_shape: &[i64], argmax: &[usize], by_plane: bool) -> i64 {
     let grad = NslTensor::from_ptr(grad_ptr);
     let grad_dtype = grad.dtype;
     let out_ptr = create_tensor_with_shape_dtype(input_shape, 0.0, grad_dtype);
     let out = NslTensor::from_ptr(out_ptr);
 
     let grad_len = (grad.len as usize).min(argmax.len());
-    // The windows of a plane hold only its own elements, so planes can be
-    // shared among threads, and each element still gets its gradients in the
-    // order of the output.
+    // With `by_plane` (see the tape record) planes can be shared among threads,
+    // and each element still gets its gradients in the order of the output.
+    // Without it the whole input is one plane.
     let (planes, area) = match input_shape {
-        [n, c, h, w] => ((n * c) as usize, (h * w) as usize),
+        [n, c, h, w] if by_plane => ((n * c) as usize, (h * w) as usize),
         _ => (1, out.len as usize),
     };
     let per_plane = argmax.len().checked_div(planes).unwrap_or(0);
@@ -2200,9 +2200,9 @@ pub(crate) fn run_backward_core_strict(
                     accumulate_side(&mut grad_map, *bias, grad_bias);
                 }
             }
-            TapeOp::MaxPool2d { a, out, saved_argmax, input_shape } => {
+            TapeOp::MaxPool2d { a, out, saved_argmax, input_shape, by_plane } => {
                 if let Some(&g) = grad_map.get(out) {
-                    let grad_a = maxpool2d_backward(g, input_shape, saved_argmax);
+                    let grad_a = maxpool2d_backward(g, input_shape, saved_argmax, *by_plane);
                     accumulate_grad(&mut grad_map, *a, grad_a);
                 }
             }
@@ -2785,7 +2785,7 @@ mod tests {
                         };
                     }
                 }
-                let out = maxpool2d_backward_host(g, &shape, &argmax);
+                let out = maxpool2d_backward_host(g, &shape, &argmax, true);
                 let t = NslTensor::from_ptr_ref(out);
                 let got: Vec<u64> = (0..t.len as usize).map(|i| t.read_scalar_as_f64(i).to_bits()).collect();
                 assert!(got.iter().copied().eq(want.iter().map(|v| v.to_bits())), "{planes} planes, dtype {dtype}");

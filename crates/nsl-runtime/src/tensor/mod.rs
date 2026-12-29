@@ -3156,55 +3156,65 @@ pub(crate) fn embedding_output_shape(
     (shape, strides, ndim as i64, len)
 }
 
-/// The first `n` elements of an index tensor's storage, as `read_index`
-/// reads them.
-fn index_values(indices: &NslTensor, n: usize) -> Vec<i64> {
-    // SAFETY (below): the caller names no more elements than the tensor holds.
-    macro_rules! values {
-        ($t:ty) => {
-            (0..n).map(|i| unsafe { *(indices.data as *const $t).add(i) } as i64).collect()
-        };
-    }
-    match indices.dtype {
-        DTYPE_F32 => values!(f32),
-        DTYPE_I32 => values!(i32),
-        _ => (0..n).map(|i| indices.read_index(i)).collect(),
-    }
+/// The end of the program for an id that names no row of the table.
+#[cold]
+fn bad_row_id(raw: i64, rows: usize) -> ! {
+    crate::nsl_log!(ERROR, "nsl", "nsl: embedding_lookup index {} out of bounds for vocab_size {}", raw, rows);
+    std::process::abort();
 }
 
-/// Copies row `ids[i]` of `table` to row `i` of `out`, rows of `width` bytes,
-/// sharing the rows among threads.
+/// Copies row `id(i)` of `table` to row `i` of `out`, for every `i` below `n`,
+/// sharing the rows among threads. The table has `rows` rows of `width` bytes;
+/// an id that names none of them ends the program. `id` reads the index tensor
+/// where it lies: a copy of the ids as i64 would be twice the size of f32 ids.
 ///
 /// # Safety
-/// Every id names a row of `table`, `out` has room for `ids.len()` rows, and
-/// the two do not overlap.
-unsafe fn gather_rows(table: *const u8, out: *mut u8, width: usize, ids: &[i64]) {
+/// `table` holds `rows` rows, `out` has room for `n`, the two do not overlap,
+/// and any thread may call `id` with an `i` below `n`.
+unsafe fn gather_rows(
+    table: *const u8,
+    out: *mut u8,
+    width: usize,
+    rows: usize,
+    n: usize,
+    id: impl Fn(usize) -> i64 + Sync,
+) {
     /// Rows of exactly `W` bytes: a copy of a length known here is a load and
     /// a store or two, not a call.
-    unsafe fn fixed<const W: usize>(table: *const u8, out: *mut u8, ids: &[i64], rows: std::ops::Range<usize>) {
-        for i in rows {
+    unsafe fn fixed<const W: usize>(table: *const u8, out: *mut u8, row: &impl Fn(usize) -> usize, share: std::ops::Range<usize>) {
+        for i in share {
             // SAFETY: `gather_rows`'s contract.
-            unsafe { out.add(i * W).cast::<[u8; W]>().write(table.add(ids[i] as usize * W).cast::<[u8; W]>().read()) };
+            unsafe { out.add(i * W).cast::<[u8; W]>().write(table.add(row(i) * W).cast::<[u8; W]>().read()) };
         }
     }
+    // The caller checked host-resident ids, which is every id reaching the CPU
+    // path. Checked again for any other, because the copy below is an unchecked
+    // raw pointer add.
+    let row = |i: usize| {
+        let raw = id(i);
+        if raw < 0 || raw >= rows as i64 {
+            bad_row_id(raw, rows);
+        }
+        raw as usize
+    };
     let (table, out) = (Shared(table as *mut u8), Shared(out));
     // A row costs a cache miss or two and then its bytes.
-    par::split(ids.len(), 5 + width / 16, |rows| {
+    par::split(n, 5 + width / 16, |share| {
         // Bound whole, so that the closure takes the `Shared`, not its pointer.
         let (table, out) = (table, out);
         let (table, out) = (table.0 as *const u8, out.0);
-        // SAFETY: `gather_rows`'s contract; `rows` is one thread's.
+        // SAFETY: `gather_rows`'s contract; `share` is one thread's.
         unsafe {
             match width {
-                4 => fixed::<4>(table, out, ids, rows),
-                8 => fixed::<8>(table, out, ids, rows),
-                16 => fixed::<16>(table, out, ids, rows),
-                32 => fixed::<32>(table, out, ids, rows),
-                64 => fixed::<64>(table, out, ids, rows),
-                128 => fixed::<128>(table, out, ids, rows),
+                4 => fixed::<4>(table, out, &row, share),
+                8 => fixed::<8>(table, out, &row, share),
+                16 => fixed::<16>(table, out, &row, share),
+                32 => fixed::<32>(table, out, &row, share),
+                64 => fixed::<64>(table, out, &row, share),
+                128 => fixed::<128>(table, out, &row, share),
                 _ => {
-                    for i in rows {
-                        std::ptr::copy_nonoverlapping(table.add(ids[i] as usize * width), out.add(i * width), width);
+                    for i in share {
+                        std::ptr::copy_nonoverlapping(table.add(row(i) * width), out.add(i * width), width);
                     }
                 }
             }
@@ -3251,16 +3261,16 @@ pub extern "C" fn nsl_tensor_embedding_lookup(weight_ptr: i64, indices_ptr: i64)
     // is a synchronous host-to-device copy per call. Exact float equality, so
     // only the vector the device copy holds qualifies.
     let mut host_iota = false;
-    let mut host_ids = None;
     if indices.device == 0 && weight.ndim == 2 {
         let rows = unsafe { *weight.shape.add(0) };
         let n = indices.len as usize;
-        // `index_values` reads storage linearly: read the indices in their
+        // `read_index(i)` reads storage linearly: check the indices in their
         // logical order, which a strided (or expanded) view's storage is not.
         host_iota = with_row_major([indices_ptr], |[idx_rm]| {
             let indices = NslTensor::from_ptr_ref(idx_rm);
-            let ids = index_values(indices, n);
-            for (i, &raw_idx) in ids.iter().enumerate() {
+            let mut iota = indices.dtype == 1;
+            for i in 0..n {
+                let raw_idx = indices.read_index(i);
                 if raw_idx < 0 || raw_idx >= rows {
                     crate::nsl_log!(ERROR, "nsl", "nsl: embedding_lookup index {} at position {} is out of bounds \
                          for a table with {} rows",
@@ -3268,11 +3278,11 @@ pub extern "C" fn nsl_tensor_embedding_lookup(weight_ptr: i64, indices_ptr: i64)
                     );
                     std::process::abort();
                 }
+                if iota && unsafe { *indices.data_f32().add(i) } != i as f32 {
+                    iota = false;
+                }
             }
-            host_ids = Some(ids);
-            // SAFETY: a row-major f32 tensor with `n` elements.
-            indices.dtype == 1
-                && (0..n).all(|i| unsafe { *indices.data_f32().add(i) } == i as f32)
+            iota
         });
     }
 
@@ -3333,19 +3343,28 @@ pub extern "C" fn nsl_tensor_embedding_lookup(weight_ptr: i64, indices_ptr: i64)
     // record below still names the caller's tensors.
     with_row_major([weight_ptr, indices_ptr], |[w_rm, idx_rm]| {
         let weight = NslTensor::from_ptr_ref(w_rm);
-        let ids = host_ids.unwrap_or_else(|| index_values(NslTensor::from_ptr_ref(idx_rm), num_ids));
-        // Host indices were checked above, which is every index reaching this
-        // CPU path. Checked again for the others, because the copy below is an
-        // unchecked raw pointer add.
-        if let Some(&raw_idx) = ids.iter().find(|&&raw| raw < 0 || raw >= vocab_size as i64) {
-            crate::nsl_log!(ERROR, "nsl", "nsl: embedding_lookup index {} out of bounds for vocab_size {}",
-                raw_idx, vocab_size
-            );
-            std::process::abort();
+        let indices = NslTensor::from_ptr_ref(idx_rm);
+        let (table, width) = (weight.data as *const u8, embed_dim * elem_size);
+        // SAFETY (both arms' `gather_rows`): the table holds `vocab_size` rows
+        // of this many bytes, the output has a row for each of the `num_ids`
+        // ids, and the index tensor is row-major with that many elements.
+        macro_rules! gather {
+            ($id:expr) => {{
+                let id = $id;
+                unsafe { gather_rows(table, out_data_raw, width, vocab_size, num_ids, id) }
+            }};
         }
-        // SAFETY: the table holds `vocab_size` rows of this many bytes, every
-        // id is below that, and the output has a row for each.
-        unsafe { gather_rows(weight.data as *const u8, out_data_raw, embed_dim * elem_size, &ids) };
+        match indices.dtype {
+            DTYPE_F32 => {
+                let ids = Shared(indices.data as *mut f32);
+                gather!(|i| unsafe { *ids.at(i) } as i64);
+            }
+            DTYPE_I32 => {
+                let ids = Shared(indices.data as *mut i32);
+                gather!(|i| i64::from(unsafe { *ids.at(i) }));
+            }
+            _ => gather!(|i| NslTensor::from_ptr_ref(idx_rm).read_index(i)),
+        }
     });
 
     // Output data was allocated via checked_alloc (CPU heap), so device must be 0.
@@ -3430,9 +3449,10 @@ const LAYERNORM_LANES: usize = 8;
 /// written out. The output shows that NaN, and its sign and payload must not
 /// depend on how the rows happen to be grouped. The choice follows from the
 /// row's index alone, and is the one the loop over rows in groups of four
-/// gave: in such a group an f32 (or half) row keeps the last NaN, an f64 row
-/// keeps the first, or the last element if it is a NaN and the row's length is
-/// odd; a row left over keeps the first.
+/// gave when compiled for AVX-512 (its AVX2 copy kept other NaNs; every CPU
+/// now gets this choice): in such a group an f32 (or half) row keeps the last
+/// NaN, an f64 row keeps the first, or the last element if it is a NaN and the
+/// row's length is odd; a row left over keeps the first.
 #[cold]
 fn nan_row_sum<T: Real>(row: &[T], grouped: bool) -> f64 {
     let n = row.len();
@@ -4952,6 +4972,7 @@ pub extern "C" fn nsl_tensor_maxpool2d(
                 autodiff::maybe_record(autodiff::TapeOp::MaxPool2d {
                     a: input_ptr, out: result, saved_argmax,
                     input_shape: autodiff::TapeShape::from([n as i64, c as i64, h as i64, w as i64]),
+                    by_plane: false,
                 });
             }
             return result;
@@ -5030,6 +5051,8 @@ pub extern "C" fn nsl_tensor_maxpool2d(
         autodiff::maybe_record(autodiff::TapeOp::MaxPool2d {
             a: input_ptr, out: result_ptr, saved_argmax: argmax_indices,
             input_shape: autodiff::TapeShape::from([n as i64, c as i64, h as i64, w as i64]),
+            // `conv::maxpool2d` keeps each window's argmax in its plane.
+            by_plane: true,
         });
     }
 

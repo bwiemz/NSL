@@ -4337,8 +4337,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 ### Changed
 
 <!-- Faster CPU norms, pooling, sums, softmax and embedding rows (2026-12-29). -->
-- **Several CPU kernels are faster, with the same results to the bit.** This covers `rmsnorm`, `layernorm`, `softmax` over a dim other than the last, `sum` and `mean`, 2x2 `maxpool2d` and its gradient, and `embedding_lookup`.
+- **Several CPU kernels are faster, with the same results.** This covers `rmsnorm`, `layernorm`, `softmax` over a dim other than the last, `sum` and `mean`, 2x2 `maxpool2d` and its gradient, and `embedding_lookup`.
   - `rmsnorm` runs several rows side by side on several threads; it was one scalar loop.
+  - Outputs and gradients have the same bits as before, with one exception. On a CPU without AVX-512, `layernorm` of rows that hold NaNs can give a NaN of another sign or payload: its AVX2 and AVX-512 code kept different ones, and every CPU now gets the AVX-512 choice.
   - Peak memory is unchanged, and so is the output at any thread count.
 
     | one thread (4-core x86-64 with AVX-512 under load; minima of interleaved runs) | before | after | PyTorch |
