@@ -2521,7 +2521,7 @@ mod layout_tests {
         for (len, scale_bytes) in [(3, 12), (5, 20), (1usize << (usize::BITS - 2), 0)] {
             awq.q_channel_scales_len = Some(len);
             awq.nbytes = without_scales + scale_bytes;
-            let err = validate_entry_against_handle(4, awq, live_awq)
+            let err = validate_entry_against_handle(4, awq, live_awq, layout.row_major)
                 .expect_err("a wrong number of AWQ scales must be refused");
             assert!(err.contains("AWQ channel scales"), "{err}");
         }
