@@ -32,7 +32,7 @@ pub mod types;
 pub mod vmap;
 pub mod wrga;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nsl_ast::{Module, Symbol};
 use nsl_errors::Diagnostic;
@@ -110,6 +110,22 @@ pub struct FunctionOwnershipInfo {
     pub shared_params: Vec<Symbol>,
 }
 
+/// A spelling the checker accepts that means a longer one. The front end
+/// writes the longer one in place of the expression it is keyed by, so every
+/// later pass (autodiff, training, ownership analyses) sees one form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rewrite {
+    /// The callee `e` of `self.layer(x)`, `blocks[i](x)` or `Linear(4, 4)(x)`,
+    /// typed as a model: `e.forward`. Left as written where `e` may be the
+    /// model's class and not an instance ([`AnalysisResult::class_values`]).
+    CallForward,
+    /// The shape `e` of `zeros(n)` or `x.reshape(-1)`, one int: `[e]`.
+    ListOfOne,
+    /// The pipe `e` into a builtin, `x |> sin` or `x |> clamp(0.0, 1.0)`:
+    /// the call it stands for, `sin(x)` or `clamp(x, 0.0, 1.0)`.
+    PipeCall,
+}
+
 /// A call that hands a model to a function of the program. Where that function
 /// uses the parameter as a model without declaring its type, `nsl-cli` gives it
 /// a copy for that model class (its `specialize` module).
@@ -130,6 +146,14 @@ pub struct AnalysisResult {
     pub type_map: TypeMap,
     /// The calls that pass a model to a function, for specialization.
     pub model_calls: Vec<ModelArgCall>,
+    /// What the front end is to rewrite before anything reads the program
+    /// further, after which it checks it again. See [`Rewrite`].
+    pub rewrites: HashMap<nsl_ast::NodeId, Rewrite>,
+    /// The models whose class this module takes as a value (`[Linear]`,
+    /// `f(Linear)`), rather than constructing it or reading a member of it.
+    /// The checker's types do not tell such a value from an instance, so
+    /// [`Rewrite::CallForward`] is not carried out for these models.
+    pub class_values: HashSet<nsl_ast::Symbol>,
     pub scopes: ScopeMap,
     /// M38a: Per-function ownership metadata (function name → info).
     /// Only populated when linear_types analysis is enabled.
@@ -229,6 +253,8 @@ pub fn analyze_with_import_context(
     let mut diagnostics = checker.diagnostics;
     let type_map = checker.type_map;
     let model_calls = checker.model_calls;
+    let rewrites = checker.rewrites;
+    let class_values = checker.class_values;
     let wrga_configs = checker.wrga_configs;
     let freeze_configs = checker.freeze_configs;
     let adapter_configs = checker.adapter_configs;
@@ -322,6 +348,8 @@ pub fn analyze_with_import_context(
         diagnostics,
         type_map,
         model_calls,
+        rewrites,
+        class_values,
         scopes,
         ownership_info,
         wrga_configs,

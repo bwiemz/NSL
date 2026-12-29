@@ -166,9 +166,11 @@ impl Compiler<'_> {
         if !is_array_builtin(name, false) {
             return Ok(None);
         }
-        let of_a_tensor = args
-            .first()
-            .is_some_and(|a| self.node_type(a.value.id).is_tensor());
+        // As in the checker (`check_array_builtin`).
+        let of_a_tensor = args.first().is_some_and(|a| {
+            let ty = self.node_type(a.value.id);
+            ty.is_tensor() || (matches!(name, "argmax" | "argmin") && ty.is_indeterminate())
+        });
         let always = is_array_constructor(name)
             || matches!(
                 name,

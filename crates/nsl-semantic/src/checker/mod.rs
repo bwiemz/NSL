@@ -44,6 +44,20 @@ pub struct TypeChecker<'a> {
     pub type_map: TypeMap,
     /// See [`crate::ModelArgCall`].
     pub(crate) model_calls: Vec<crate::ModelArgCall>,
+    /// See [`crate::Rewrite`].
+    pub(crate) rewrites: HashMap<NodeId, crate::Rewrite>,
+    /// The bindings that name a model class (its declaration or an import of
+    /// it), so that the name used as a value is known to be the class.
+    pub(crate) class_bindings: HashSet<(ScopeId, Symbol)>,
+    /// See [`crate::AnalysisResult::class_values`].
+    pub(crate) class_values: HashSet<Symbol>,
+    /// The object of the member access being checked: `M` of `M.f`, which
+    /// takes a member of the class and not the class.
+    member_object: Option<NodeId>,
+    /// The bindings a `fn` or an import declares. A call of any other binding
+    /// of the program is a call of a function value, whose effects its name
+    /// does not tell.
+    pub(crate) fn_bindings: HashSet<(ScopeId, Symbol)>,
     pub effect_checker: crate::effects::EffectChecker,
     current_scope: ScopeId,
     current_return_type: Option<Type>,
@@ -135,6 +149,11 @@ impl<'a> TypeChecker<'a> {
             diagnostics: Vec::new(),
             type_map: HashMap::new(),
             model_calls: Vec::new(),
+            rewrites: HashMap::new(),
+            class_bindings: HashSet::new(),
+            class_values: HashSet::new(),
+            member_object: None,
+            fn_bindings: HashSet::new(),
             effect_checker: crate::effects::EffectChecker::new(),
             current_scope: ScopeId::ROOT,
             current_return_type: None,
@@ -215,10 +234,12 @@ impl<'a> TypeChecker<'a> {
                     let ty = self.build_fn_type(fn_def);
                     self.diagnostics.truncate(before);
                     self.declare_symbol(fn_def.name, ty, stmt.span, true, false);
+                    self.fn_bindings.insert((self.current_scope, fn_def.name));
                 }
                 StmtKind::ModelDef(model_def) => {
                     // Declare model name as Unknown initially, refined during check
                     self.declare_symbol(model_def.name, Type::Unknown, stmt.span, true, false);
+                    self.class_bindings.insert((self.current_scope, model_def.name));
                 }
                 StmtKind::StructDef(struct_def) => {
                     self.declare_symbol(struct_def.name, Type::Unknown, stmt.span, true, false);
@@ -493,6 +514,8 @@ impl<'a> TypeChecker<'a> {
         };
         self.retyped_by_loop.remove(&(self.current_scope, name));
         self.untyped_params.remove(&(self.current_scope, name));
+        self.class_bindings.remove(&(self.current_scope, name));
+        self.fn_bindings.remove(&(self.current_scope, name));
         if self.scopes.declare(self.current_scope, name, info.clone()).is_err() {
             // NSL allows rebinding (Python-like semantics), so update the existing binding
             if let Some(existing) = self.scopes.lookup_mut(self.current_scope, name) {

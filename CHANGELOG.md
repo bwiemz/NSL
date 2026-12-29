@@ -2284,6 +2284,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - `load_safetensors` (the C API loader, `nsl convert` and, for int64, `load_quantized_safetensors` too) refuses an int64 or int32 value that f32 cannot hold exactly, naming the tensor, instead of rounding it. Integers up to 2^24 are unaffected.
 - A build no longer fails over a tensor's dtype in a `load_safetensors("...")` file or a `-w` file. The compiler reads the former when it exists at build time; one int64, uint8, bool or FP8 tensor in either failed the whole build (`unsupported dtype: I64`), while the same program built before the file existed loaded it. It now reads every integer, bool and float dtype of whole bytes, and reports the others (FP4, complex) as not analyzed. `nsl cep` carries integer and bool tensors into its pruned file, and still refuses a dtype it cannot. `nsl build --standalone --weights` packs the file by another route and still takes only F64, F32, F16 and BF16.
 - A `-w` file that holds a parameter only as a quantized tensor (`w.qweight` and `w.scales`, as `save_quantized_safetensors` writes one) fails the build, naming the parameter: `-w` cannot load it, and the program would have run on its initial value. A `-w` file of which no tensor matches any parameter is now reported as a warning that nothing is loaded.
+<!-- Pipes into builtins, and builtin calls on untyped values. -->
+- **Pipes into builtins and a few builtin calls are compile errors where they cannot work, and give the right result where they can.**
+  - `x |> f` into a builtin is the call `f(x)`, and `x |> f(a)` is `f(x, a)`. `t |> sin`, `|> cos` and `|> exp` printed the tensor's handle as a number or failed in the code generator. A tensor field of the model whose method it is still multiplies (`x |> mean`).
+  - A function or method that calls a name the module binds above it (`let cos = |x| x`) is told that the binding is not visible there. The builtin of that name ran instead.
+  - `argmax` and `argmin` of a value of unknown type take `keepdim=` and `dim=none` as for a tensor: `keepdim=true` was ignored, and `dim=none` looked along dim 0 where it looks along the last dim.
+  - `copy_data` into `contiguous(x.T)`, or into an `unsqueeze` of a transposed tensor, is a compile error (the write was lost). `.T` of a one-dimensional tensor is the tensor, so writing through it is accepted.
+  - A `@pure` function that calls a parameter or variable holding a function is rejected, also when it is named like a pure builtin.
+
+<!-- Builtin calls that type-checked and then crashed, failed to compile or did nothing. -->
+- **Builtin calls that passed `nsl check` now run, or are compile errors.**
+  - One int is a shape, as in NumPy and PyTorch: `zeros(n)`, `ones(4)`, `rand(n)`, `randn(n)`, `empty(n)`, `full(n, 1.0)`, `x.reshape(-1)` and `x.expand(n)` read the int as a list's address and crashed. A float, bool, str or other value that is not a shape is a compile error (`full([2], "a")` filled the tensor with the string's address, and `zeros(["a"])` used it as a size). A negative dimension is reported; it panicked inside the runtime.
+  - `sin(x)` and `cos(x)` of a tensor work, with gradients; they failed with `undefined variable 'sin'`. `empty(..)` compiles (its values are zeros).
+  - `round(x, n)` rounds to `n` decimal places (negative `n`: tens, hundreds) as Python does, ties to even on the exact value, and keeps an int an int. It was `undefined variable 'round'`.
+  - A str or container where a number or a tensor is needed (`arange("a")`, `argmax([1.0, 2.0])`, `cumsum(x, "a")`, `floor("a")`) and a wrong argument count (`argmax()`, `manual_seed()`) are compile errors; they ran on garbage, aborted, or panicked the compiler.
+  - `copy_data` into an indexed or sliced tensor or a dict entry (`copy_data(y[1], v)`, `copy_data(d["w"], v)`) is a compile error: each reads as a new tensor, so the write was lost without a word.
+  - `copy_data` from or into a transposed view (`copy_data(w, v.T)`) copies element by element; a release runtime copied the storage in its own order, giving the untransposed values.
+
+<!-- self.layer(x) and self.blocks[i](x) call forward. -->
+- **`self.layer(x)` and `self.blocks[i](x)` run the instance's `forward`.**
+  - Only a bare name did. A model field or array element called directly typed as the model (`expected Tensor, got Linear`), and `m.layer(x)` asked for a method named `layer`. The same now works for a list element, a struct field and a constructor's result (`Scale()(x)`).
+  - The front end writes the call out as `.forward(x)` before anything reads it, so `grad` and `train` blocks, `--source-ad` and the ownership analyses see the explicit form.
+  - Not for a model whose class the program uses as a value anywhere (`[Scale]`, `f(Scale)`, `let C = Scale`; `Scale()` and `Scale.name` do not count): what is called there could be the class, which has no instance, so it stays the compile error it was. Write `.forward(x)` on the instance.
+
+<!-- Scalar // and % match Python; integer divide by zero is reported. -->
+- **Scalar `//` and `%` on floats give Python's values, and an integer divisor of zero is reported.**
+  - They computed `floor(a / b)` and `a - floor(a / b) * b`, which is wrong when the quotient rounds: `1.0 // 0.1` was 10 (Python: 9.0), `1.0 % 0.1` was 0 (0.09999999999999995), `1e17 % 3.0` was 0 (1.0) and `5.0 % inf` was NaN (5.0). Float division by zero gives the same values as before.
+  - `1 // 0`, `1 % 0` and `1 / 0` on ints print ``nsl: integer `//` by zero`` and abort, instead of dying with "Illegal instruction".
+  - `INT_MIN // -1` wraps to `INT_MIN` and `INT_MIN % -1` is 0, as in NumPy and PyTorch. It was a floating point exception.
 <!-- Temporaries of model field initializers released (2026-12-29). -->
 - **A model field's initializer no longer leaks the tensors it makes on the way to the value.** `w: Tensor = randn([n, n]) * 0.02` kept the `randn` for the life of the process, so the standard library's layers held about twice the memory of their weights.
   - An initializer that gives a tensor to a function, constructor or method of yours, or to a function value (`head: Head = Head(ones([n]) * 2.0)`), still keeps its tensors: what is called may hold one without a reference of its own.

@@ -102,6 +102,12 @@ these two give 0), and `topk` ranks it above every number. `argmax` and
 `multinomial(weights, n)` takes finite weights that are not negative: give it
 `softmax(logits, -1)`, not logits.
 
+A row or a slice is a new tensor, not a view (NumPy and PyTorch give views):
+after `let row = x[0]`, writing `row[0] = 1.0` leaves `x` unchanged, and
+`copy_data(x[0], v)` is a compile error, as the write would be lost. A tensor
+read out of a dict is a copy in the same way; `d["w"] = v` replaces the entry.
+`x.T`, `transpose` and `reshape` do write through to `x`.
+
 Full reference: [`spec/02-tensor-type-system.nsl.md`](../../spec/02-tensor-type-system.nsl.md).
 
 ## Pipe operator — `|>`

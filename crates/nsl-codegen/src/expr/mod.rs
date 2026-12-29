@@ -42,6 +42,9 @@ pub(crate) fn builtin_returns_owned_ref(name: &str) -> bool {
         "exp"
             | "log"
             | "sqrt"
+            | "sin"
+            | "cos"
+            | "empty"
             | "abs"
             | "sign"
             | "neg"
@@ -307,6 +310,16 @@ pub(crate) fn tensor_method_returns_owned_ref(method: &str) -> Option<bool> {
     Some(owned)
 }
 
+/// The error for a module-level binding named inside a function or method.
+fn unseen_module_binding(name: &str) -> CodegenError {
+    CodegenError::new(format!(
+        "'{name}' is bound at the module's top level, which a function or a \
+         model method does not see: only a module `const` whose value is a \
+         literal (int, float, bool or string, or arithmetic on them) is \
+         visible there. Pass '{name}' as an argument."
+    ))
+}
+
 impl Compiler<'_> {
     /// The value of a module `const` at a use site, in the machine type the
     /// checker gave the name there (`const PI: f32 = ...` is an f32).
@@ -467,13 +480,8 @@ impl Compiler<'_> {
                     } else if let Some(&(func_id, _)) = self.registry.functions.get(&name) {
                         // A function used as a value: `map(f, xs)`.
                         self.function_reference(builder, expr, func_id)
-                    } else if self.types.module_bindings.contains(sym) {
-                        Err(CodegenError::new(format!(
-                            "'{name}' is bound at the module's top level, which a function or a \
-                             model method does not see: only a module `const` whose value is a \
-                             literal (int, float, bool or string, or arithmetic on them) is \
-                             visible there. Pass '{name}' as an argument."
-                        )))
+                    } else if self.types.module_bindings.contains_key(&(expr.span.file_id, *sym)) {
+                        Err(unseen_module_binding(&name))
                     } else {
                         Err(CodegenError::new(format!("undefined variable '{name}'")))
                     }
@@ -587,6 +595,33 @@ impl Compiler<'_> {
         }
     }
 
+    /// A call, in a function or method, of a name the module binds above it:
+    /// the checker resolved it to that binding, which is not visible here.
+    /// Dispatching by name ran the builtin of that name instead
+    /// (`let cos = |x| x`, then `cos(t)` in a function).
+    pub(crate) fn refuse_hidden_module_binding(
+        &self,
+        state: &FuncState,
+        callee: &Expr,
+    ) -> Result<(), CodegenError> {
+        let ExprKind::Ident(sym) = &callee.kind else {
+            return Ok(());
+        };
+        let name = self.resolve_sym(*sym);
+        let bound_above = self
+            .types
+            .module_bindings
+            .get(&(callee.span.file_id, *sym))
+            .is_some_and(|at| *at < callee.span.start);
+        if bound_above
+            && !state.variables.contains_key(sym)
+            && !self.registry.functions.contains_key(name)
+        {
+            return Err(unseen_module_binding(name));
+        }
+        Ok(())
+    }
+
     /// `left |> right`: `right` called with `left` as its first argument.
     fn compile_pipe(
         &mut self,
@@ -596,6 +631,14 @@ impl Compiler<'_> {
         right: &Expr,
         pipe: &Expr,
     ) -> Result<Value, CodegenError> {
+        match &right.kind {
+            // A tensor field of the model whose method this is multiplies;
+            // the name is not the module's.
+            ExprKind::Ident(sym) if self.is_tensor_field(self.resolve_sym(*sym)) => {}
+            ExprKind::Ident(_) => self.refuse_hidden_module_binding(state, right)?,
+            ExprKind::Call { callee, .. } => self.refuse_hidden_module_binding(state, callee)?,
+            _ => {}
+        }
         match &right.kind {
             // `x |> f` where `f` holds a function. It may hand back what it
             // was given with no reference of its own, so the result is left
