@@ -1951,12 +1951,11 @@ fn train_valid_full_header_produces_no_config_errors() {
     );
 }
 
-/// `param_dtype=`: "f32" and "bf16-split" are accepted, "bf16-sr" is the
-/// reserved spelling of a later step (refused, saying so), anything else is
-/// refused with the accepted values.
+/// `param_dtype=`: "f32", "bf16-split", and "bf16-sr" are accepted; anything
+/// else is refused with the accepted values.
 #[test]
-fn train_param_dtype_accepts_split_and_refuses_the_reserved_sr_spelling() {
-    for ok in ["f32", "bf16-split"] {
+fn train_param_dtype_accepts_split_and_sr_and_refuses_unknown() {
+    for ok in ["f32", "bf16-split", "bf16-sr"] {
         let errs = train_config_errors(&format!(
             r#"train(model = m, precision = "bf16", param_dtype = "{ok}"):"#
         ));
@@ -1965,17 +1964,10 @@ fn train_param_dtype_accepts_split_and_refuses_the_reserved_sr_spelling() {
             "{ok}: {errs:?}"
         );
     }
-    let sr =
-        train_config_errors(r#"train(model = m, precision = "bf16", param_dtype = "bf16-sr"):"#);
-    assert!(
-        sr.iter()
-            .any(|m| m.contains("'param_dtype' \"bf16-sr\"") && m.contains("reserved")),
-        "{sr:?}"
-    );
     let bad = train_config_errors(r#"train(model = m, param_dtype = "bf16"):"#);
     assert!(
         bad.iter()
-            .any(|m| m.contains("train 'param_dtype' must be \"f32\" or \"bf16-split\"")),
+            .any(|m| m.contains("train 'param_dtype' must be \"f32\", \"bf16-split\", or \"bf16-sr\"")),
         "{bad:?}"
     );
 }
@@ -1985,8 +1977,8 @@ fn train_param_dtype_accepts_split_and_refuses_the_reserved_sr_spelling() {
 /// the accepted values. That the key needs `precision="bf16"` is a codegen
 /// rule (the program-level resolution), not a header rule.
 #[test]
-fn train_gemm_dtype_accepts_bf16_and_mxfp8_only() {
-    for ok in ["bf16", "mxfp8"] {
+fn train_gemm_dtype_accepts_bf16_fp8_mxfp8_and_nvfp4_only() {
+    for ok in ["bf16", "fp8", "mxfp8", "nvfp4"] {
         let errs = train_config_errors(&format!(
             r#"train(model = m, precision = "bf16", gemm_dtype = "{ok}"):"#
         ));
@@ -1995,13 +1987,14 @@ fn train_gemm_dtype_accepts_bf16_and_mxfp8_only() {
             "{ok}: {errs:?}"
         );
     }
-    for bad in [r#""fp8""#, r#""e4m3""#, r#""MXFP8""#, "8"] {
+    for bad in [r#""fp16""#, r#""e4m3""#, r#""MXFP8""#, "8"] {
         let errs = train_config_errors(&format!(
             r#"train(model = m, precision = "bf16", gemm_dtype = {bad}):"#
         ));
         assert!(
-            errs.iter()
-                .any(|m| m.contains("train 'gemm_dtype' must be \"bf16\" or \"mxfp8\"")),
+            errs.iter().any(|m| m.contains(
+                "train 'gemm_dtype' must be \"bf16\", \"fp8\", \"mxfp8\", or \"nvfp4\""
+            )),
             "{bad}: {errs:?}"
         );
     }

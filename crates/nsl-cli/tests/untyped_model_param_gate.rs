@@ -1,9 +1,10 @@
 //! A function that uses an untyped parameter as a model compiles for the model
 //! a call passes to it.
 //!
-//! `nsl.inference.generate.generate(lm, ...)` calls `lm.forward(tokens)`, and
-//! no program that used it built: "cannot dispatch '.forward()' on a generic
-//! (untyped) value here".
+//! `nsl.inference.generate.generate(lm, ...)` once called `lm.forward(tokens)`,
+//! and no program that used it built: "cannot dispatch '.forward()' on a generic
+//! (untyped) value here". `generate` now takes a `(Tensor) -> Tensor` function,
+//! so its tests pass a closure; the rest of this file covers untyped parameters.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -74,12 +75,12 @@ fn stdlib_generate_gives_the_tokens_of_a_greedy_loop() {
 
 {BIGRAM}
 let m = Bigram()
-print(generate(m, full([2], 3.0), 10, 1.0, 1))
-print(generate(m, full([2], 3.0), 10, 0.0, 5))
+print(generate(|ids: Tensor| m.forward(ids), full([2], 3.0), 10, 1.0, 1))
+print(generate(|ids: Tensor| m.forward(ids), full([2], 3.0), 10, 0.0, 5))
 print(greedy(m, full([2], 3.0), 10))
 let batch = tensor_cat([full([1, 3], 3.0), full([1, 3], 5.0)], 0)
-print(generate(m, batch, 6, 1.0, 1))
-print(generate(m, full([1, 3], 5.0), 6, 1.0, 1))
+print(generate(|ids: Tensor| m.forward(ids), batch, 6, 1.0, 1))
+print(generate(|ids: Tensor| m.forward(ids), full([1, 3], 5.0), 6, 1.0, 1))
 print(greedy(m, full([3], 3.0), 6))
 print(greedy(m, full([3], 5.0), 6))
 "
@@ -131,12 +132,12 @@ fn greedy(m: LM, prompt: Tensor, n: int) -> Tensor:
 manual_seed(3)
 let m = LM()
 let prompt = arange(1.0, 4.0)
-print(generate(m, prompt, 24, 1.0, 1))
+print(generate(|ids: Tensor| m.forward(ids), prompt, 24, 1.0, 1))
 print(greedy(m, prompt, 24))
 manual_seed(5)
-print(generate(m, prompt, 12, 1.5, 6))
+print(generate(|ids: Tensor| m.forward(ids), prompt, 12, 1.5, 6))
 manual_seed(5)
-print(generate(m, prompt, 12, 1.5, 6))
+print(generate(|ids: Tensor| m.forward(ids), prompt, 12, 1.5, 6))
 ";
     let out = run(&[("lm.nsl", lm), ("main.nsl", main)]);
     assert_eq!(out.len(), 4, "{out:?}");

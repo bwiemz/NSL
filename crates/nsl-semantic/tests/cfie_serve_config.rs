@@ -240,14 +240,19 @@ fn a_grammar_section_is_refused() {
 }
 
 #[test]
-fn int8_kv_is_refused() {
-    for spelling in ["uniform_int8", "int8"] {
+fn kv_quant_modes_are_accepted() {
+    for spelling in [
+        "fp8_e4m3",
+        "fp8",
+        "uniform_int8",
+        "int8",
+        "uniform_fp16",
+        "fp16",
+        "off",
+        "auto",
+    ] {
         let src = VALID_CFIE_SERVE.replace("kv_quant: \"auto\"", &format!("kv_quant: \"{spelling}\""));
-        expect_error(&analyze_errs(&src), "INT8 KV is not supported");
-    }
-    for spelling in ["uniform_fp16", "fp16", "off", "auto"] {
-        let src = VALID_CFIE_SERVE.replace("kv_quant: \"auto\"", &format!("kv_quant: \"{spelling}\""));
-        assert!(analyze_errs(&src).is_empty(), "{spelling}");
+        assert!(analyze_errs(&src).is_empty(), "{spelling}: {:?}", analyze_errs(&src));
     }
 }
 

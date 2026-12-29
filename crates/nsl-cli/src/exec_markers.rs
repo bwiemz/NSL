@@ -810,6 +810,11 @@ pub const NEGATIVE_NEEDLES: &[NegativeNeedle] = &[
         parts: &[("[pass-trace]", "crates/nsl-codegen/src/pass_trace.rs")],
     },
     NegativeNeedle {
+        test: "crates/nsl-cli/tests/fused_ew_prod_recipe_gate.rs",
+        asserts: "v3 coder500m DROPOUT=0.0 elides every dropout so no [dropout] key witness fires",
+        parts: &[("[dropout]", "crates/nsl-codegen/src/stmt_train/plan_ccr.rs")],
+    },
+    NegativeNeedle {
         test: "crates/nsl-cli/tests/pass_bus_gate.rs",
         asserts: "the bus report stayed silent without NSL_PASS_TRACE=1",
         // Same shape as the pass-trace needle above: the test asserts no

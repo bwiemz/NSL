@@ -104,6 +104,13 @@ mod imp {
         ENABLED.load(Ordering::Relaxed)
     }
 
+    /// Read the authoritative operand-cache eviction epoch from
+    /// `bf16_cast_cache::EVICTION_EPOCH` (bumped ONLY on actual buffer
+    /// eviction/free, never on in-place `note_param_stepped` invalidation).
+    pub fn eviction_epoch() -> u64 {
+        crate::cuda::bf16_cast_cache::EVICTION_EPOCH.load(Ordering::Acquire)
+    }
+
     fn log_on() -> bool {
         LOGGING.load(Ordering::Relaxed)
     }
@@ -275,6 +282,66 @@ mod imp {
             src: usize,
             len: usize,
         },
+        /// Raw column-major strided-batched SGEMM (`sgemm_strided_batched_raw`),
+        /// replacing the unconditional `"batched-sgemm"` taint.
+        BatchedSgemm {
+            transa: bool,
+            transb: bool,
+            m: i64,
+            n: i64,
+            k: i64,
+            a: usize,
+            lda: i64,
+            stride_a: i64,
+            b: usize,
+            ldb: i64,
+            stride_b: i64,
+            c: usize,
+            ldc: i64,
+            stride_c: i64,
+            batch: i64,
+            tf32: bool,
+        },
+        /// BF16-storage GEMM (`storage_gemm::gemm16_into`), recording the
+        /// resolved 16-bit operand pointers (`a16`, `b16`), accumulator/output
+        /// pointers (`c_in`, `c`), dimensions, `alpha`/`beta` bit patterns,
+        /// and output storage dtype (`c_bf16`).
+        StorageGemm {
+            transa: bool,
+            transb: bool,
+            m: u64,
+            n: u64,
+            k: u64,
+            alpha_bits: u32,
+            a16: u64,
+            lda: u64,
+            b16: u64,
+            ldb: u64,
+            beta_bits: u32,
+            c_in: u64,
+            c: u64,
+            ldc: u64,
+            c_bf16: bool,
+        },
+        /// MXFP8 block-scaled GEMM (`lt_matmul::matmul_mxfp8`), recording the
+        /// resolved E4M3 data pointers (`a`, `b`), UE8M0 scale pointers
+        /// (`a_scales`, `b_scales`), accumulator/output pointers (`c`, `d`),
+        /// dimensions, `alpha`/`beta` bit patterns, and output dtype (`c_bf16`).
+        MxGemm {
+            m: i32,
+            n: i32,
+            k: i32,
+            alpha_bits: u32,
+            a: u64,
+            a_scales: u64,
+            b: u64,
+            b_scales: u64,
+            beta_bits: u32,
+            c: u64,
+            d: u64,
+            ldc: i32,
+            c_bf16: bool,
+        },
     }
 
     impl PartialEq for GpuOp {
@@ -320,6 +387,54 @@ mod imp {
                     GpuOp::DtoD { dst, src, len },
                     GpuOp::DtoD { dst: d2, src: s2, len: l2 },
                 ) => dst == d2 && src == s2 && len == l2,
+                (
+                    GpuOp::BatchedSgemm {
+                        transa, transb, m, n, k,
+                        a, lda, stride_a, b, ldb, stride_b, c, ldc, stride_c,
+                        batch, tf32,
+                    },
+                    GpuOp::BatchedSgemm {
+                        transa: ta2, transb: tb2, m: m2, n: n2, k: k2,
+                        a: a2, lda: lda2, stride_a: sa2,
+                        b: b2, ldb: ldb2, stride_b: sb2,
+                        c: c2, ldc: ldc2, stride_c: sc2,
+                        batch: bt2, tf32: tf2,
+                    },
+                ) => transa == ta2 && transb == tb2 && m == m2 && n == n2 && k == k2
+                    && a == a2 && lda == lda2 && stride_a == sa2
+                    && b == b2 && ldb == ldb2 && stride_b == sb2
+                    && c == c2 && ldc == ldc2 && stride_c == sc2
+                    && batch == bt2 && tf32 == tf2,
+                (
+                    GpuOp::StorageGemm {
+                        transa, transb, m, n, k,
+                        alpha_bits, a16, lda, b16, ldb,
+                        beta_bits, c_in, c, ldc, c_bf16,
+                    },
+                    GpuOp::StorageGemm {
+                        transa: ta2, transb: tb2, m: m2, n: n2, k: k2,
+                        alpha_bits: al2, a16: a2, lda: lda2, b16: b2, ldb: ldb2,
+                        beta_bits: be2, c_in: ci2, c: c2, ldc: ldc2, c_bf16: cb2,
+                    },
+                ) => transa == ta2 && transb == tb2 && m == m2 && n == n2 && k == k2
+                    && alpha_bits == al2 && a16 == a2 && lda == lda2
+                    && b16 == b2 && ldb == ldb2
+                    && beta_bits == be2 && c_in == ci2 && c == c2 && ldc == ldc2
+                    && c_bf16 == cb2,
+                (
+                    GpuOp::MxGemm {
+                        m, n, k, alpha_bits, a, a_scales, b, b_scales,
+                        beta_bits, c, d, ldc, c_bf16,
+                    },
+                    GpuOp::MxGemm {
+                        m: m2, n: n2, k: k2, alpha_bits: al2,
+                        a: a2, a_scales: as2, b: b2, b_scales: bs2,
+                        beta_bits: be2, c: c2, d: d2, ldc: ldc2, c_bf16: cb2,
+                    },
+                ) => m == m2 && n == n2 && k == k2 && alpha_bits == al2
+                    && a == a2 && a_scales == as2 && b == b2 && b_scales == bs2
+                    && beta_bits == be2 && c == c2 && d == d2 && ldc == ldc2
+                    && c_bf16 == cb2,
                 _ => false,
             }
         }
@@ -344,8 +459,37 @@ mod imp {
             /// dropping the seq (freeing pinned staging), while a previous
             /// launch of this graph may still be reading them (review H1/H2).
             launch_event: usize,
+            /// `EVICTION_EPOCH` snapshot when this graph was captured. If the
+            /// global epoch advances before replay, a cached operand buffer
+            /// baked into `exec` may have been freed, so the graph is dropped
+            /// and the region re-records cleanly.
+            eviction_epoch: u64,
         },
         Eager,
+    }
+
+    impl RegionState {
+        /// Fresh `Record` state after an eviction-epoch invalidation: resets
+        /// digest/streak/rounds without burning a capture-failure attempt.
+        fn re_record(attempts: u32) -> Self {
+            RegionState::Record {
+                prev_digest: None,
+                streak: 0,
+                attempts,
+                rounds: 0,
+                prev_seq: None,
+            }
+        }
+
+        /// True if this region state is still valid under `current_epoch`.
+        /// Non-captured states are always valid; a `Captured` state requires
+        /// its captured `eviction_epoch` to equal `current_epoch`.
+        fn is_valid_for_epoch(&self, current_epoch: u64) -> bool {
+            match self {
+                RegionState::Captured { eviction_epoch, .. } => *eviction_epoch == current_epoch,
+                _ => true,
+            }
+        }
     }
 
     enum Mode {
@@ -369,6 +513,9 @@ mod imp {
         exec: usize,
         /// The exec's launch-fence event while Skipping (0 otherwise).
         launch_event: usize,
+        /// `EVICTION_EPOCH` snapshot taken at `region_begin` (for Capturing /
+        /// Skipping validation).
+        eviction_epoch: u64,
         /// Record-state bookkeeping carried through the pass.
         prev_digest: Option<u64>,
         streak: u32,
@@ -405,6 +552,54 @@ mod imp {
         occurrence: RefCell<HashMap<i64, u64>>,
         /// Depth of ignored nested begins (should not happen; belt).
         nested_skip: Cell<u32>,
+        /// Depth of composite-op recording suppression (e.g. `StorageGemm`'s
+        /// `GemmEx` fallback issuing a DtoD copy or bf16 cast after
+        /// `on_storage_gemm` already recorded the composite op). Sub-ops still
+        /// execute on the compute stream (capturing their nodes into the graph)
+        /// without pushing duplicate entries into `active.seq`.
+        suppress_depth: Cell<u32>,
+    }
+
+    impl CaptureState {
+        /// True ONLY while an active region is in `Mode::Capturing` (NOT during
+        /// eager `Mode::Recording`, `Mode::Skipping`, `Mode::EagerRest`, or idle).
+        pub(crate) fn is_capturing(&self) -> bool {
+            matches!(
+                self.active.borrow().as_ref().map(|act| &act.mode),
+                Some(Mode::Capturing)
+            )
+        }
+    }
+
+    /// RAII guard returned by [`suppress_nested_ops`]. While active, nested
+    /// primitive hooks (`on_kernel`, `on_dtod`, `on_memset`) execute on the
+    /// compute stream without recording duplicate `GpuOp` entries into
+    /// `active.seq`.
+    pub(crate) struct SuppressGuard {
+        active: bool,
+    }
+
+    impl Drop for SuppressGuard {
+        fn drop(&mut self) {
+            if self.active {
+                capture(|c| c.suppress_depth.set(c.suppress_depth.get().saturating_sub(1)));
+            }
+        }
+    }
+
+    /// Suppress nested `GpuOp` recording for internal sub-ops of a composite
+    /// pseudo-op (such as `StorageGemm`'s `cublasGemmEx` fallback). Zero-cost
+    /// when CUDA graph capture is disabled.
+    pub(crate) fn suppress_nested_ops() -> SuppressGuard {
+        if !enabled() {
+            return SuppressGuard { active: false };
+        }
+        capture(|c| c.suppress_depth.set(c.suppress_depth.get() + 1));
+        SuppressGuard { active: true }
+    }
+
+    fn is_suppressed() -> bool {
+        enabled() && capture(|c| c.suppress_depth.get() > 0)
     }
 
     #[cfg(test)]
@@ -550,6 +745,48 @@ mod imp {
                     eat(&(*src as u64).to_le_bytes());
                     eat(&(*len as u64).to_le_bytes());
                 }
+                GpuOp::BatchedSgemm {
+                    transa, transb, m, n, k,
+                    a, lda, stride_a, b, ldb, stride_b, c, ldc, stride_c,
+                    batch, tf32,
+                } => {
+                    eat(&[6, u8::from(*transa), u8::from(*transb), u8::from(*tf32)]);
+                    for v in [
+                        *m as u64, *n as u64, *k as u64,
+                        *a as u64, *lda as u64, *stride_a as u64,
+                        *b as u64, *ldb as u64, *stride_b as u64,
+                        *c as u64, *ldc as u64, *stride_c as u64,
+                        *batch as u64,
+                    ] {
+                        eat(&v.to_le_bytes());
+                    }
+                }
+                GpuOp::StorageGemm {
+                    transa, transb, m, n, k,
+                    alpha_bits, a16, lda, b16, ldb,
+                    beta_bits, c_in, c, ldc, c_bf16,
+                } => {
+                    eat(&[7, u8::from(*transa), u8::from(*transb), u8::from(*c_bf16)]);
+                    eat(&alpha_bits.to_le_bytes());
+                    eat(&beta_bits.to_le_bytes());
+                    for v in [*m, *n, *k, *a16, *lda, *b16, *ldb, *c_in, *c, *ldc] {
+                        eat(&v.to_le_bytes());
+                    }
+                }
+                GpuOp::MxGemm {
+                    m, n, k, alpha_bits, a, a_scales, b, b_scales,
+                    beta_bits, c, d, ldc, c_bf16,
+                } => {
+                    eat(&[8, u8::from(*c_bf16)]);
+                    for v in [*m, *n, *k, *ldc] {
+                        eat(&v.to_le_bytes());
+                    }
+                    eat(&alpha_bits.to_le_bytes());
+                    eat(&beta_bits.to_le_bytes());
+                    for v in [*a, *a_scales, *b, *b_scales, *c, *d] {
+                        eat(&v.to_le_bytes());
+                    }
+                }
             }
         }
         h
@@ -676,6 +913,70 @@ mod imp {
                         "[cuda-graph] eager-repair DtoD failed: {r:?}"
                     );
                 }
+                GpuOp::BatchedSgemm {
+                    transa, transb, m, n, k,
+                    a, lda, stride_a, b, ldb, stride_b, c, ldc, stride_c,
+                    batch, tf32,
+                } => {
+                    let r = unsafe {
+                        crate::cuda::cublas_inner::sgemm_strided_batched_raw(
+                            *transa, *transb, *m, *n, *k,
+                            *a as *const f32, *lda, *stride_a,
+                            *b as *const f32, *ldb, *stride_b,
+                            *c as *mut f32, *ldc, *stride_c,
+                            *batch, *tf32,
+                        )
+                    };
+                    assert!(r.is_ok(), "[cuda-graph] eager-repair batched sgemm failed: {r:?}");
+                }
+                GpuOp::StorageGemm {
+                    transa, transb, m, n, k,
+                    alpha_bits, a16, lda, b16, ldb,
+                    beta_bits, c_in, c, ldc, c_bf16,
+                } => {
+                    unsafe {
+                        crate::cuda::storage_gemm::gemm16_into(
+                            *transa,
+                            *transb,
+                            *m,
+                            *n,
+                            *k,
+                            f32::from_bits(*alpha_bits),
+                            *a16,
+                            *lda,
+                            *b16,
+                            *ldb,
+                            f32::from_bits(*beta_bits),
+                            *c_in,
+                            *c,
+                            *ldc,
+                            *c_bf16,
+                        );
+                    }
+                }
+                GpuOp::MxGemm {
+                    m, n, k, alpha_bits, a, a_scales, b, b_scales,
+                    beta_bits, c, d, ldc, c_bf16,
+                } => {
+                    let ok = unsafe {
+                        crate::cuda::lt_matmul::matmul_mxfp8(
+                            *m,
+                            *n,
+                            *k,
+                            f32::from_bits(*alpha_bits),
+                            *a as *const c_void,
+                            *a_scales as *const c_void,
+                            *b as *const c_void,
+                            *b_scales as *const c_void,
+                            f32::from_bits(*beta_bits),
+                            *c as *const c_void,
+                            *d as *mut c_void,
+                            *ldc,
+                            *c_bf16,
+                        )
+                    };
+                    assert!(ok, "[cuda-graph] eager-repair mxfp8 gemm failed");
+                }
             }
         }
     }
@@ -742,6 +1043,30 @@ mod imp {
                         GpuOp::HtoD { dst, len, .. } => format!("htod dst={dst:#x} n={len}"),
                         GpuOp::DtoD { dst, src, len } => {
                             format!("dtod dst={dst:#x} src={src:#x} n={len}")
+                        }
+                        GpuOp::BatchedSgemm {
+                            transa, transb, m, n, k, a, b, c, batch, tf32, ..
+                        } => {
+                            format!(
+                                "batched_sgemm[ta={transa} tb={transb} tf32={tf32}] a={a:#x} \
+                                 b={b:#x} c={c:#x} {m}x{n}x{k} batch={batch}"
+                            )
+                        }
+                        GpuOp::StorageGemm {
+                            transa, transb, m, n, k, a16, b16, c_in, c, c_bf16, ..
+                        } => {
+                            format!(
+                                "storage_gemm[ta={transa} tb={transb} c_bf16={c_bf16}] a16={a16:#x} \
+                                 b16={b16:#x} c_in={c_in:#x} c={c:#x} {m}x{n}x{k}"
+                            )
+                        }
+                        GpuOp::MxGemm {
+                            m, n, k, a, a_scales, b, b_scales, c, d, c_bf16, ..
+                        } => {
+                            format!(
+                                "mx_gemm[c_bf16={c_bf16}] a={a:#x}(s={a_scales:#x}) \
+                                 b={b:#x}(s={b_scales:#x}) c={c:#x} d={d:#x} {m}x{n}x{k}"
+                            )
                         }
                     };
                     crate::nsl_log!(INFO, "cuda-graph", "[cuda-graph] region {id}: first divergence at op {i}:\n  prev: {}\n  cur:  {}",
@@ -810,6 +1135,8 @@ mod imp {
             REGIONS_SEEN.fetch_add(1, Ordering::Relaxed);
             RegionState::Record { prev_digest: None, streak: 0, attempts: 0, rounds: 0, prev_seq: None }
         });
+        let cur_epoch = eviction_epoch();
+        let epoch_valid = state.is_valid_for_epoch(cur_epoch);
         let active = match state {
             RegionState::Eager => {
                 with_regions(|r| r.borrow_mut().insert((id, phase), RegionState::Eager));
@@ -817,6 +1144,9 @@ mod imp {
             }
             RegionState::Record { prev_digest, streak, attempts, rounds, prev_seq } => {
                 if streak >= STABLE_STREAK {
+                    // Snapshot eviction epoch BEFORE beginning stream capture so
+                    // any concurrent/mid-capture eviction is detected at region_end.
+                    let capture_epoch = cur_epoch;
                     // Stable — capture this pass.
                     let stream = crate::cuda::inner::current_stream();
                     let r = unsafe {
@@ -839,6 +1169,7 @@ mod imp {
                         seq: Vec::new(),
                         exec: 0,
                         launch_event: 0,
+                        eviction_epoch: capture_epoch,
                         prev_digest,
                         streak,
                         attempts,
@@ -855,6 +1186,7 @@ mod imp {
                         seq: Vec::new(),
                         exec: 0,
                         launch_event: 0,
+                        eviction_epoch: cur_epoch,
                         prev_digest,
                         streak,
                         attempts,
@@ -865,29 +1197,66 @@ mod imp {
                     }
                 }
             }
-            RegionState::Captured { exec, seq, attempts, launch_event } => {
-                // H1 fence: the HtoD staging buffers are about to be refreshed
-                // with this step's payloads — wait for the PREVIOUS launch of
-                // this graph (whose memcpy nodes read those buffers) first.
-                if launch_event != 0
-                    && seq.iter().any(|op| matches!(op, GpuOp::HtoD { .. }))
-                {
+            RegionState::Captured { exec, seq, attempts, launch_event, eviction_epoch } => {
+                if !epoch_valid {
+                    // An operand-cache eviction occurred since this graph was
+                    // captured: a persistent cast/MXFP8 buffer baked into `exec`
+                    // may have been freed. Tear down the stale exec safely and
+                    // re-record without burning a capture-failure attempt.
+                    if log_on() {
+                        crate::nsl_log!(
+                            INFO,
+                            "cuda-graph",
+                            "[cuda-graph] region {id}.{phase}: invalidated by eviction epoch {eviction_epoch} -> {cur_epoch} — re-recording"
+                        );
+                    }
                     sync_launch_event(launch_event);
-                }
-                Active {
-                    id,
-                    phase,
-                    mode: Mode::Skipping { idx: 0 },
-                    seq,
-                    exec,
-                    launch_event,
-                    prev_digest: None,
-                    streak: 0,
-                    attempts,
-                    rounds: 0,
-                    prev_seq: None,
-                    post: None,
-                    deferred: Vec::new(),
+                    destroy_launch_event(launch_event);
+                    if exec != 0 {
+                        unsafe { cuGraphExecDestroy(exec as CUgraphExec) };
+                    }
+                    drop(seq);
+                    Active {
+                        id,
+                        phase,
+                        mode: Mode::Recording { tainted: false },
+                        seq: Vec::new(),
+                        exec: 0,
+                        launch_event: 0,
+                        eviction_epoch: cur_epoch,
+                        prev_digest: None,
+                        streak: 0,
+                        attempts,
+                        rounds: 0,
+                        prev_seq: None,
+                        post: None,
+                        deferred: Vec::new(),
+                    }
+                } else {
+                    // H1 fence: the HtoD staging buffers are about to be refreshed
+                    // with this step's payloads — wait for the PREVIOUS launch of
+                    // this graph (whose memcpy nodes read those buffers) first.
+                    if launch_event != 0
+                        && seq.iter().any(|op| matches!(op, GpuOp::HtoD { .. }))
+                    {
+                        sync_launch_event(launch_event);
+                    }
+                    Active {
+                        id,
+                        phase,
+                        mode: Mode::Skipping { idx: 0 },
+                        seq,
+                        exec,
+                        launch_event,
+                        eviction_epoch,
+                        prev_digest: None,
+                        streak: 0,
+                        attempts,
+                        rounds: 0,
+                        prev_seq: None,
+                        post: None,
+                        deferred: Vec::new(),
+                    }
                 }
             }
         };
@@ -1021,6 +1390,20 @@ mod imp {
                         // Captured launches never executed — re-issue them.
                         repair(&active.seq);
                         fail_state(active.attempts)
+                    } else if eviction_epoch() != active.eviction_epoch {
+                        // An operand-cache eviction fired mid-capture: discard
+                        // the graph, replay eagerly, and re-record cleanly.
+                        if log_on() {
+                            crate::nsl_log!(
+                                INFO,
+                                "cuda-graph",
+                                "[cuda-graph] region {id}.{}: eviction epoch changed mid-capture — re-recording",
+                                active.phase
+                            );
+                        }
+                        unsafe { cuGraphDestroy(graph) };
+                        repair(&active.seq);
+                        RegionState::re_record(active.attempts)
                     } else {
                         let mut exec: CUgraphExec = std::ptr::null_mut();
                         let ri = unsafe { cuGraphInstantiateWithFlags(&mut exec, graph, 0) };
@@ -1060,13 +1443,16 @@ mod imp {
                                     seq: std::mem::take(&mut active.seq),
                                     attempts: active.attempts,
                                     launch_event,
+                                    eviction_epoch: active.eviction_epoch,
                                 }
                             }
                         }
                     }
                 }
                 Mode::Skipping { idx } => {
-                    if idx == active.seq.len() {
+                    if idx == active.seq.len()
+                        && eviction_epoch() == active.eviction_epoch
+                    {
                         let stream = crate::cuda::inner::current_stream();
                         let rl = unsafe { cuGraphLaunch(active.exec as CUgraphExec, stream) };
                         if rl != CUresult::CUDA_SUCCESS {
@@ -1091,8 +1477,17 @@ mod imp {
                                 seq: std::mem::take(&mut active.seq),
                                 attempts: active.attempts,
                                 launch_event: active.launch_event,
+                                eviction_epoch: active.eviction_epoch,
                             }
                         }
+                    } else if idx == active.seq.len() {
+                        // Eviction epoch advanced mid-replay: discard the stale
+                        // graph, eagerly re-issue verified ops, and re-record.
+                        sync_launch_event(active.launch_event);
+                        destroy_launch_event(active.launch_event);
+                        unsafe { cuGraphExecDestroy(active.exec as CUgraphExec) };
+                        repair(&active.seq);
+                        RegionState::re_record(active.attempts)
                     } else {
                         // Host issued FEWER ops than captured: the skipped
                         // prefix matched, so re-issue it and drop the graph.
@@ -1174,7 +1569,7 @@ mod imp {
         args: &[*mut c_void],
         name_ptr: *const u8,
     ) -> bool {
-        if !enabled() {
+        if !enabled() || is_suppressed() {
             return true;
         }
         let outcome = with_active(|a| {
@@ -1346,28 +1741,13 @@ mod imp {
         )
     }
 
-    /// The full hook. Every cuBLAS gemm wrapper routes here so that ops which
-    /// differ in wrapper or transposition cannot compare equal.
-    ///
-    /// The `strides` for a `batch == 1` op are the natural per-slice extents
-    /// rather than 0, so a single-slice call recorded through the batched hook
-    /// and one recorded through the 2-D hook describe the same geometry.
-    #[allow(clippy::too_many_arguments)]
-    pub fn on_sgemm_full(
-        kind: SgemmKind, precision: GemmPrecision, transa: bool, transb: bool,
-        a: usize, b: usize, c: usize, m: u64, n: u64, k: u64, alpha: f32, beta: f32,
-        batch: u64, stride_a: u64, stride_b: u64, stride_c: u64,
-    ) -> bool {
+    /// Shared record/verify/skip driver for pseudo-ops whose issuance happens
+    /// immediately in the calling wrapper (`Sgemm`, `BatchedSgemm`,
+    /// `StorageGemm`, `MxGemm`). Returns `false` when verified and skipped.
+    fn record_or_skip_op(op: GpuOp) -> bool {
         if !enabled() {
             return true;
         }
-        let op = GpuOp::Sgemm {
-            kind, precision, transa, transb,
-            a, b, c, m, n, k,
-            alpha_bits: alpha.to_bits(),
-            beta_bits: beta.to_bits(),
-            batch, stride_a, stride_b, stride_c,
-        };
         let outcome = with_active(|act| {
             let mut guard = act.borrow_mut();
             let Some(active) = guard.as_mut() else { return HookOutcome::Issue };
@@ -1397,6 +1777,96 @@ mod imp {
         }
     }
 
+    /// The full hook. Every cuBLAS gemm wrapper routes here so that ops which
+    /// differ in wrapper or transposition cannot compare equal.
+    ///
+    /// The `strides` for a `batch == 1` op are the natural per-slice extents
+    /// rather than 0, so a single-slice call recorded through the batched hook
+    /// and one recorded through the 2-D hook describe the same geometry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_sgemm_full(
+        kind: SgemmKind, precision: GemmPrecision, transa: bool, transb: bool,
+        a: usize, b: usize, c: usize, m: u64, n: u64, k: u64, alpha: f32, beta: f32,
+        batch: u64, stride_a: u64, stride_b: u64, stride_c: u64,
+    ) -> bool {
+        if !enabled() {
+            return true;
+        }
+        record_or_skip_op(GpuOp::Sgemm {
+            kind, precision, transa, transb,
+            a, b, c, m, n, k,
+            alpha_bits: alpha.to_bits(),
+            beta_bits: beta.to_bits(),
+            batch, stride_a, stride_b, stride_c,
+        })
+    }
+
+    /// Hook for raw column-major strided-batched SGEMM
+    /// (`sgemm_strided_batched_raw`), replacing the unconditional
+    /// `"batched-sgemm"` taint. Returns `false` when verified and skipped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_batched_sgemm(
+        transa: bool, transb: bool, m: i64, n: i64, k: i64,
+        a: usize, lda: i64, stride_a: i64,
+        b: usize, ldb: i64, stride_b: i64,
+        c: usize, ldc: i64, stride_c: i64,
+        batch: i64, tf32: bool,
+    ) -> bool {
+        if !enabled() {
+            return true;
+        }
+        record_or_skip_op(GpuOp::BatchedSgemm {
+            transa, transb, m, n, k,
+            a, lda, stride_a, b, ldb, stride_b, c, ldc, stride_c,
+            batch, tf32,
+        })
+    }
+
+    /// Hook for BF16-storage GEMMs (`storage_gemm::gemm16_into`). Records the
+    /// resolved 16-bit operand pointers (`a16`, `b16`), accumulator/output
+    /// pointers (`c_in`, `c`), dimensions, `alpha`/`beta` bit patterns, and
+    /// output dtype (`c_bf16`). Returns `false` when verified and skipped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_storage_gemm(
+        transa: bool, transb: bool, m: u64, n: u64, k: u64,
+        alpha: f32, a16: u64, lda: u64, b16: u64, ldb: u64,
+        beta: f32, c_in: u64, c: u64, ldc: u64, c_bf16: bool,
+    ) -> bool {
+        if !enabled() {
+            return true;
+        }
+        record_or_skip_op(GpuOp::StorageGemm {
+            transa, transb, m, n, k,
+            alpha_bits: alpha.to_bits(),
+            a16, lda, b16, ldb,
+            beta_bits: beta.to_bits(),
+            c_in, c, ldc, c_bf16,
+        })
+    }
+
+    /// Hook for MXFP8 block-scaled GEMMs (`lt_matmul::matmul_mxfp8`). Records
+    /// resolved E4M3 data pointers (`a`, `b`), UE8M0 scale pointers
+    /// (`a_scales`, `b_scales`), accumulator/output pointers (`c`, `d`),
+    /// dimensions, `alpha`/`beta` bit patterns, and output dtype (`c_bf16`).
+    /// Returns `false` when verified and skipped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_mx_gemm(
+        m: i32, n: i32, k: i32, alpha: f32,
+        a: u64, a_scales: u64, b: u64, b_scales: u64,
+        beta: f32, c: u64, d: u64, ldc: i32, c_bf16: bool,
+    ) -> bool {
+        if !enabled() {
+            return true;
+        }
+        record_or_skip_op(GpuOp::MxGemm {
+            m, n, k,
+            alpha_bits: alpha.to_bits(),
+            a, a_scales, b, b_scales,
+            beta_bits: beta.to_bits(),
+            c, d, ldc, c_bf16,
+        })
+    }
+
     /// Disposition for a zero-fill memset inside/outside a region.
     pub enum MemsetAction {
         /// Run the plain synchronous memset (no active region).
@@ -1411,6 +1881,13 @@ mod imp {
     pub fn on_memset(dst: usize, bytes: usize) -> MemsetAction {
         if !enabled() {
             return MemsetAction::Sync;
+        }
+        if is_suppressed() {
+            return if is_capturing() {
+                MemsetAction::AsyncOnComputeStream
+            } else {
+                MemsetAction::Sync
+            };
         }
         let op = GpuOp::Memset { dst, bytes };
         let (action, to_repair) = with_active(|act| {
@@ -1533,6 +2010,26 @@ mod imp {
     /// capture, verify-and-skip during replay.
     pub fn on_dtod(dst: *mut c_void, src: *const c_void, len: usize) -> bool {
         if !enabled() {
+            return true;
+        }
+        if is_suppressed() {
+            if is_capturing() {
+                let stream = crate::cuda::inner::current_stream();
+                let r = unsafe {
+                    cuMemcpyDtoDAsync_v2(
+                        dst as CUdeviceptr,
+                        src as CUdeviceptr,
+                        len,
+                        stream,
+                    )
+                };
+                assert_eq!(
+                    r,
+                    CUresult::CUDA_SUCCESS,
+                    "[cuda-graph] suppressed async DtoD failed: {r:?}"
+                );
+                return false;
+            }
             return true;
         }
         let op = GpuOp::DtoD { dst: dst as usize, src: src as usize, len };
@@ -1670,6 +2167,17 @@ mod imp {
     /// replay the polled work may not be issued yet).
     pub fn in_region() -> bool {
         enabled() && with_active(|a| a.borrow().is_some())
+    }
+
+    /// True ONLY while a region is actively capturing into a CUDA graph
+    /// (`Mode::Capturing`), NOT during eager `Mode::Recording` steps 1–2,
+    /// `Mode::Skipping`, `Mode::EagerRest`, or outside a region.
+    ///
+    /// `lt_matmul.rs` guards cublasLt timed algorithm selection on
+    /// `!is_capturing()` so eager RECORD passes tune and cache optimal GEMM
+    /// algorithms before stream capture begins.
+    pub fn is_capturing() -> bool {
+        enabled() && capture(CaptureState::is_capturing)
     }
 
     // ------------------------------------------------------------------
@@ -1887,6 +2395,299 @@ mod imp {
                 digest(std::slice::from_ref(&same))
             );
         }
+
+        fn make_active(mode: Mode, eviction_epoch: u64) -> Active {
+            Active {
+                id: 7,
+                phase: 0,
+                mode,
+                seq: Vec::new(),
+                exec: 0,
+                launch_event: 0,
+                eviction_epoch,
+                prev_digest: None,
+                streak: 0,
+                attempts: 0,
+                rounds: 0,
+                prev_seq: None,
+                post: None,
+                deferred: Vec::new(),
+            }
+        }
+
+        /// `is_capturing()` must be true ONLY during `Mode::Capturing`, NOT
+        /// during eager `Mode::Recording` steps 1–2, `Mode::Skipping`,
+        /// `Mode::EagerRest`, or outside a region.
+        #[test]
+        fn is_capturing_phase_transitions() {
+            // Disabled global fast-path must return false without touching CUDA.
+            assert!(!is_capturing());
+
+            let state = CaptureState::default();
+            assert!(!state.is_capturing(), "idle state must not report capturing");
+
+            // Eager RECORD step 1 & step 2: cublasLt tuning must stay active!
+            for _step in 1..=2 {
+                *state.active.borrow_mut() =
+                    Some(make_active(Mode::Recording { tainted: false }, 0));
+                assert!(
+                    !state.is_capturing(),
+                    "Mode::Recording must NOT report is_capturing()"
+                );
+                *state.active.borrow_mut() = None;
+            }
+
+            // CAPTURE phase: stream capture is active — tuning must pause.
+            *state.active.borrow_mut() = Some(make_active(Mode::Capturing, 0));
+            assert!(
+                state.is_capturing(),
+                "Mode::Capturing MUST report is_capturing()"
+            );
+
+            // REPLAY / Skipping phase: graph already captured.
+            *state.active.borrow_mut() = Some(make_active(Mode::Skipping { idx: 0 }, 0));
+            assert!(
+                !state.is_capturing(),
+                "Mode::Skipping must NOT report is_capturing()"
+            );
+
+            // EagerRest after divergence/taint.
+            *state.active.borrow_mut() = Some(make_active(Mode::EagerRest, 0));
+            assert!(
+                !state.is_capturing(),
+                "Mode::EagerRest must NOT report is_capturing()"
+            );
+
+            *state.active.borrow_mut() = None;
+            assert!(!state.is_capturing());
+        }
+
+        #[test]
+        fn batched_sgemm_identity_and_digest() {
+            let base = GpuOp::BatchedSgemm {
+                transa: false,
+                transb: false,
+                m: 64,
+                n: 64,
+                k: 64,
+                a: 0x1000,
+                lda: 64,
+                stride_a: 4096,
+                b: 0x2000,
+                ldb: 64,
+                stride_b: 4096,
+                c: 0x3000,
+                ldc: 64,
+                stride_c: 4096,
+                batch: 8,
+                tf32: true,
+            };
+            assert!(base == base.clone());
+            assert_eq!(
+                digest(std::slice::from_ref(&base)),
+                digest(std::slice::from_ref(&base.clone()))
+            );
+            // Must not collide with GpuOp::Sgemm.
+            let (sgemm, _) = colliding_pair();
+            assert!(base != sgemm);
+            assert_ne!(
+                digest(std::slice::from_ref(&base)),
+                digest(std::slice::from_ref(&sgemm))
+            );
+
+            let mutations: [fn(&mut GpuOp); 16] = [
+                |o| { if let GpuOp::BatchedSgemm { transa, .. } = o { *transa = true; } },
+                |o| { if let GpuOp::BatchedSgemm { transb, .. } = o { *transb = true; } },
+                |o| { if let GpuOp::BatchedSgemm { m, .. } = o { *m += 1; } },
+                |o| { if let GpuOp::BatchedSgemm { n, .. } = o { *n += 1; } },
+                |o| { if let GpuOp::BatchedSgemm { k, .. } = o { *k += 1; } },
+                |o| { if let GpuOp::BatchedSgemm { a, .. } = o { *a += 16; } },
+                |o| { if let GpuOp::BatchedSgemm { lda, .. } = o { *lda += 1; } },
+                |o| { if let GpuOp::BatchedSgemm { stride_a, .. } = o { *stride_a = 0; } },
+                |o| { if let GpuOp::BatchedSgemm { b, .. } = o { *b += 16; } },
+                |o| { if let GpuOp::BatchedSgemm { ldb, .. } = o { *ldb += 1; } },
+                |o| { if let GpuOp::BatchedSgemm { stride_b, .. } = o { *stride_b = 0; } },
+                |o| { if let GpuOp::BatchedSgemm { c, .. } = o { *c += 16; } },
+                |o| { if let GpuOp::BatchedSgemm { ldc, .. } = o { *ldc += 1; } },
+                |o| { if let GpuOp::BatchedSgemm { stride_c, .. } = o { *stride_c += 64; } },
+                |o| { if let GpuOp::BatchedSgemm { batch, .. } = o { *batch += 1; } },
+                |o| { if let GpuOp::BatchedSgemm { tf32, .. } = o { *tf32 = false; } },
+            ];
+            for (idx, mutate) in mutations.into_iter().enumerate() {
+                let mut other = base.clone();
+                mutate(&mut other);
+                assert!(base != other, "BatchedSgemm field {idx} missing from PartialEq");
+                assert_ne!(
+                    digest(std::slice::from_ref(&base)),
+                    digest(std::slice::from_ref(&other)),
+                    "BatchedSgemm field {idx} missing from digest"
+                );
+            }
+            // Fast-path when disabled does not touch CUDA.
+            assert!(on_batched_sgemm(
+                false, false, 64, 64, 64,
+                0x1000, 64, 4096, 0x2000, 64, 4096, 0x3000, 64, 4096, 8, true
+            ));
+        }
+
+        #[test]
+        fn storage_gemm_identity_and_digest() {
+            let base = GpuOp::StorageGemm {
+                transa: false,
+                transb: true,
+                m: 128,
+                n: 256,
+                k: 512,
+                alpha_bits: 1.0f32.to_bits(),
+                a16: 0x10000,
+                lda: 128,
+                b16: 0x20000,
+                ldb: 256,
+                beta_bits: 0.0f32.to_bits(),
+                c_in: 0x30000,
+                c: 0x30000,
+                ldc: 128,
+                c_bf16: true,
+            };
+            assert!(base == base.clone());
+            assert_eq!(
+                digest(std::slice::from_ref(&base)),
+                digest(std::slice::from_ref(&base.clone()))
+            );
+
+            let mutations: [fn(&mut GpuOp); 15] = [
+                |o| { if let GpuOp::StorageGemm { transa, .. } = o { *transa = true; } },
+                |o| { if let GpuOp::StorageGemm { transb, .. } = o { *transb = false; } },
+                |o| { if let GpuOp::StorageGemm { m, .. } = o { *m += 16; } },
+                |o| { if let GpuOp::StorageGemm { n, .. } = o { *n += 16; } },
+                |o| { if let GpuOp::StorageGemm { k, .. } = o { *k += 16; } },
+                |o| { if let GpuOp::StorageGemm { alpha_bits, .. } = o { *alpha_bits = 0.5f32.to_bits(); } },
+                |o| { if let GpuOp::StorageGemm { a16, .. } = o { *a16 += 32; } },
+                |o| { if let GpuOp::StorageGemm { lda, .. } = o { *lda += 1; } },
+                |o| { if let GpuOp::StorageGemm { b16, .. } = o { *b16 += 32; } },
+                |o| { if let GpuOp::StorageGemm { ldb, .. } = o { *ldb += 1; } },
+                |o| { if let GpuOp::StorageGemm { beta_bits, .. } = o { *beta_bits = 1.0f32.to_bits(); } },
+                |o| { if let GpuOp::StorageGemm { c_in, .. } = o { *c_in += 32; } },
+                |o| { if let GpuOp::StorageGemm { c, .. } = o { *c += 32; } },
+                |o| { if let GpuOp::StorageGemm { ldc, .. } = o { *ldc += 1; } },
+                |o| { if let GpuOp::StorageGemm { c_bf16, .. } = o { *c_bf16 = false; } },
+            ];
+            for (idx, mutate) in mutations.into_iter().enumerate() {
+                let mut other = base.clone();
+                mutate(&mut other);
+                assert!(base != other, "StorageGemm field {idx} missing from PartialEq");
+                assert_ne!(
+                    digest(std::slice::from_ref(&base)),
+                    digest(std::slice::from_ref(&other)),
+                    "StorageGemm field {idx} missing from digest"
+                );
+            }
+            assert!(on_storage_gemm(
+                false, true, 128, 256, 512,
+                1.0, 0x10000, 128, 0x20000, 256, 0.0, 0x30000, 0x30000, 128, true
+            ));
+        }
+
+        #[test]
+        fn mx_gemm_identity_and_digest() {
+            let base = GpuOp::MxGemm {
+                m: 256,
+                n: 512,
+                k: 1024,
+                alpha_bits: 1.0f32.to_bits(),
+                a: 0x10000,
+                a_scales: 0x18000,
+                b: 0x20000,
+                b_scales: 0x28000,
+                beta_bits: 0.0f32.to_bits(),
+                c: 0x30000,
+                d: 0x40000,
+                ldc: 256,
+                c_bf16: true,
+            };
+            assert!(base == base.clone());
+            assert_eq!(
+                digest(std::slice::from_ref(&base)),
+                digest(std::slice::from_ref(&base.clone()))
+            );
+
+            let mutations: [fn(&mut GpuOp); 13] = [
+                |o| { if let GpuOp::MxGemm { m, .. } = o { *m += 32; } },
+                |o| { if let GpuOp::MxGemm { n, .. } = o { *n += 32; } },
+                |o| { if let GpuOp::MxGemm { k, .. } = o { *k += 32; } },
+                |o| { if let GpuOp::MxGemm { alpha_bits, .. } = o { *alpha_bits = 0.25f32.to_bits(); } },
+                |o| { if let GpuOp::MxGemm { a, .. } = o { *a += 16; } },
+                |o| { if let GpuOp::MxGemm { a_scales, .. } = o { *a_scales += 16; } },
+                |o| { if let GpuOp::MxGemm { b, .. } = o { *b += 16; } },
+                |o| { if let GpuOp::MxGemm { b_scales, .. } = o { *b_scales += 16; } },
+                |o| { if let GpuOp::MxGemm { beta_bits, .. } = o { *beta_bits = 1.0f32.to_bits(); } },
+                |o| { if let GpuOp::MxGemm { c, .. } = o { *c += 16; } },
+                |o| { if let GpuOp::MxGemm { d, .. } = o { *d += 16; } },
+                |o| { if let GpuOp::MxGemm { ldc, .. } = o { *ldc += 32; } },
+                |o| { if let GpuOp::MxGemm { c_bf16, .. } = o { *c_bf16 = false; } },
+            ];
+            for (idx, mutate) in mutations.into_iter().enumerate() {
+                let mut other = base.clone();
+                mutate(&mut other);
+                assert!(base != other, "MxGemm field {idx} missing from PartialEq");
+                assert_ne!(
+                    digest(std::slice::from_ref(&base)),
+                    digest(std::slice::from_ref(&other)),
+                    "MxGemm field {idx} missing from digest"
+                );
+            }
+            assert!(on_mx_gemm(
+                256, 512, 1024, 1.0,
+                0x10000, 0x18000, 0x20000, 0x28000, 0.0, 0x30000, 0x40000, 256, true
+            ));
+        }
+
+        #[test]
+        fn eviction_epoch_invalidation() {
+            let e0 = eviction_epoch();
+            let captured = RegionState::Captured {
+                exec: 0,
+                seq: Vec::new(),
+                attempts: 1,
+                launch_event: 0,
+                eviction_epoch: e0,
+            };
+            assert!(
+                captured.is_valid_for_epoch(e0),
+                "captured graph is valid while bf16_cast_cache::EVICTION_EPOCH is unchanged"
+            );
+
+            // Simulate bf16_cast_cache::evict bumping the shared EVICTION_EPOCH.
+            let e1 =
+                crate::cuda::bf16_cast_cache::EVICTION_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+            assert!(e1 > e0, "EVICTION_EPOCH must strictly advance on eviction");
+            assert_eq!(eviction_epoch(), e1);
+            assert!(
+                !captured.is_valid_for_epoch(e1),
+                "captured graph must be invalidated once EVICTION_EPOCH advances"
+            );
+
+            // Re-recording after eviction must clear digest/streak/rounds
+            // without burning capture attempts or exiling the region to Eager.
+            let reset = RegionState::re_record(1);
+            assert!(reset.is_valid_for_epoch(e1));
+            match reset {
+                RegionState::Record {
+                    prev_digest,
+                    streak,
+                    attempts,
+                    rounds,
+                    prev_seq,
+                } => {
+                    assert_eq!(prev_digest, None);
+                    assert_eq!(streak, 0);
+                    assert_eq!(attempts, 1, "eviction invalidation must not burn capture attempts");
+                    assert_eq!(rounds, 0);
+                    assert!(prev_seq.is_none());
+                }
+                _ => panic!("re_record must return RegionState::Record"),
+            }
+        }
     }
 }
 
@@ -1948,7 +2749,7 @@ pub extern "C" fn nsl_cuda_graphs_report() {
 
 #[cfg(feature = "cuda")]
 pub(crate) use imp::{
-    enabled, in_region, on_dtod, on_htod, on_kernel, on_memset, on_sgemm_batched,
-    on_sgemm_full, queue_deferred_free, taint, taint_at,
-    CaptureState, GemmPrecision, MemsetAction, SgemmKind,
+    enabled, in_region, is_capturing, on_batched_sgemm, on_dtod, on_htod, on_kernel, on_memset,
+    on_mx_gemm, on_sgemm_batched, on_sgemm_full, on_storage_gemm, queue_deferred_free,
+    suppress_nested_ops, taint, taint_at, CaptureState, GemmPrecision, MemsetAction, SgemmKind,
 };

@@ -249,6 +249,13 @@ fn fold_type(
                     && defs.contains_key(name)
                 {
                     out.poisoned_types.insert(name.to_string());
+                } else if let Some(cv) = eval_const(init, env, interner) {
+                    // Direct scalar `int` / `float` config fields (e.g.
+                    // `_n_heads: int = n_heads`, `_dropout_p: float = dropout_p`).
+                    // Unlike 1-element `full([1], v)` tensors, scalar fields
+                    // keep full f64/i64 precision at runtime without f32
+                    // truncation.
+                    propose_value(out, type_name, field_name, as_f64(cv));
                 }
             }
         }
@@ -685,5 +692,43 @@ mod tests {
         assert_eq!(f.values["Attn"]["_n_heads"], 20.0);
         assert_eq!(f.values["Attn"]["_dropout_p"], (0.1f32) as f64);
         assert_ne!(f.values["Attn"]["_dropout_p"], 0.1f64);
+    }
+
+    #[test]
+    fn scalar_config_fields_fold_without_tensor_wrapper() {
+        let f = fold(
+            "model GQAttn(d_model: int, n_heads: int, n_kv_heads: int, head_dim: int, dropout_p: float):\n    \
+                 _d_model: int = d_model\n    \
+                 _n_heads: int = n_heads\n    \
+                 _n_kv_heads: int = n_kv_heads\n    \
+                 _head_dim: int = head_dim\n    \
+                 _n_rep: int = n_heads // n_kv_heads\n    \
+                 _dropout_p: float = dropout_p\n    \
+                 wq: Tensor = randn([d_model, n_heads * head_dim])\n\n\
+             model Root:\n    \
+                 attn: GQAttn = GQAttn(512, 8, 2, 64, 0.1)\n",
+        );
+        assert_eq!(f.dims["GQAttn"]["wq"], vec![512, 512]);
+        assert!(!f.dims["GQAttn"].contains_key("_n_heads"));
+        assert_eq!(f.values["GQAttn"]["_d_model"], 512.0);
+        assert_eq!(f.values["GQAttn"]["_n_heads"], 8.0);
+        assert_eq!(f.values["GQAttn"]["_n_kv_heads"], 2.0);
+        assert_eq!(f.values["GQAttn"]["_head_dim"], 64.0);
+        assert_eq!(f.values["GQAttn"]["_n_rep"], 4.0);
+        assert_eq!(f.values["GQAttn"]["_dropout_p"], 0.1f64);
+    }
+
+    #[test]
+    fn conflicting_scalar_config_fields_are_dropped() {
+        let f = fold(
+            "model M(p: float):\n    \
+                 _dropout_p: float = p\n    \
+                 w: Tensor = randn([4, 4])\n\n\
+             model Root:\n    \
+                 a: M = M(0.0)\n    \
+                 b: M = M(0.1)\n",
+        );
+        assert!(f.values.get("M").map_or(true, |m| !m.contains_key("_dropout_p")));
+        assert_eq!(f.dims["M"]["w"], vec![4, 4]);
     }
 }

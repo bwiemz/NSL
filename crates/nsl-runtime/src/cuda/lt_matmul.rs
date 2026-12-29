@@ -105,22 +105,22 @@ use cudarc::cublaslt::sys as lt;
 /// Candidates requested from `cublasLtMatmulAlgoGetHeuristic` per shape.
 /// 8 is the customary depth (the heuristic orders by predicted speed;
 /// measured winners in the wild are overwhelmingly in the first handful).
-const HEURISTIC_CANDIDATES: usize = 8;
+pub(super) const HEURISTIC_CANDIDATES: usize = 8;
 
 /// Autotune scratch cap: a shape whose f32 output exceeds this many bytes is
 /// picked untimed (heuristic[0]) rather than risk an allocation spike.
-const TUNE_SCRATCH_CAP_BYTES: usize = 1 << 30;
+pub(super) const TUNE_SCRATCH_CAP_BYTES: usize = 1 << 30;
 
 /// One cached issue plan: the descriptor/layout handles and the chosen algo.
 /// Raw cublasLt handles are opaque host-side objects, valid until destroyed;
 /// plans live for the whole process (destroyed only by [`reset_for_test`]).
-struct Plan {
-    desc: lt::cublasLtMatmulDesc_t,
-    adesc: lt::cublasLtMatrixLayout_t,
-    bdesc: lt::cublasLtMatrixLayout_t,
-    cdesc: lt::cublasLtMatrixLayout_t,
-    algo: lt::cublasLtMatmulAlgo_t,
-    ws_bytes: usize,
+pub(super) struct Plan {
+    pub(super) desc: lt::cublasLtMatmulDesc_t,
+    pub(super) adesc: lt::cublasLtMatrixLayout_t,
+    pub(super) bdesc: lt::cublasLtMatrixLayout_t,
+    pub(super) cdesc: lt::cublasLtMatrixLayout_t,
+    pub(super) algo: lt::cublasLtMatmulAlgo_t,
+    pub(super) ws_bytes: usize,
 }
 
 // SAFETY: the handles are plain host allocations owned by cublasLt; nothing
@@ -163,7 +163,7 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| crate::matmul_config::config().lt)
 }
 
-fn tune_enabled() -> bool {
+pub(super) fn tune_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::matmul_config::config().lt_tune)
 }
@@ -194,7 +194,7 @@ fn workspace_bytes_configured() -> usize {
 ///   allocator's free lists at all.
 ///
 /// Returns 0 on failure.
-fn raw_device_alloc(bytes: usize) -> u64 {
+pub(super) fn raw_device_alloc(bytes: usize) -> u64 {
     if bytes == 0 {
         return 0;
     }
@@ -237,7 +237,7 @@ use super::context::LtHandle;
 
 /// Process-global cublasLt handle, created on first engaged GEMM. `None`
 /// (creation failed) makes every call fall back — printed once below.
-fn lt_handle() -> Option<lt::cublasLtHandle_t> {
+pub(super) fn lt_handle() -> Option<lt::cublasLtHandle_t> {
     // Roadmap A4 step 3a: per device, not per process — a cublasLt handle
     // binds the context current at `cublasLtCreate`. Same `OnceLock`, so the
     // creation and its one-time failure diagnostic still happen exactly once.
@@ -260,8 +260,8 @@ fn lt_handle() -> Option<lt::cublasLtHandle_t> {
                  (NSL_MATMUL_BF16_LT=1): workspace {} MiB, autotune {}",
                 workspace_bytes_configured() >> 20,
                 if super::graph_capture::enabled() {
-                    "off (--cuda-graphs: a mid-capture sync would invalidate \
-                     the capture; heuristic[0] per shape)"
+                    "on during eager record passes (--cuda-graphs: timed tuning runs \
+                     before capture and pauses inside cuStreamBeginCapture)"
                 } else if crate::deterministic_ops::is_deterministic() {
                     "off (--deterministic: a timed winner varies across runs; \
                      heuristic[0] per shape)"
@@ -282,7 +282,7 @@ fn lt_handle() -> Option<lt::cublasLtHandle_t> {
 /// for the life of the process). `(0, 0)` when the allocation failed —
 /// heuristics then select zero-workspace kernels, which is still at worst
 /// DFALT-equivalent.
-fn workspace() -> (u64, usize) {
+pub(super) fn workspace() -> (u64, usize) {
     // Roadmap A4 step 3a: a device pointer, so per device. Still allocated
     // once and never freed — captured graph nodes may reference it for the
     // life of the process.
@@ -305,7 +305,7 @@ fn workspace() -> (u64, usize) {
     })
 }
 
-fn print_fallback_once(what: &str) {
+pub(super) fn print_fallback_once(what: &str) {
     static WARNED: AtomicBool = AtomicBool::new(false);
     if !WARNED.swap(true, Ordering::Relaxed) {
         crate::nsl_log!(INFO, "nsl-matmul", 
@@ -316,7 +316,7 @@ fn print_fallback_once(what: &str) {
 }
 
 /// Destroy a half-built plan's handles (creation-failure cleanup path).
-unsafe fn destroy_handles(
+pub(super) unsafe fn destroy_handles(
     desc: lt::cublasLtMatmulDesc_t,
     adesc: lt::cublasLtMatrixLayout_t,
     bdesc: lt::cublasLtMatrixLayout_t,
@@ -498,7 +498,7 @@ unsafe fn build_plan(
     // a pure function of (shapes, library, device, workspace cap), so the
     // untimed pick keeps Lt available and cross-run stable.
     let tune = tune_enabled()
-        && !super::graph_capture::enabled()
+        && !super::graph_capture::is_capturing()
         && !crate::deterministic_ops::is_deterministic()
         && out_bytes <= TUNE_SCRATCH_CAP_BYTES
         && tune_budget_allows(shapes_tuned());
@@ -507,7 +507,7 @@ unsafe fn build_plan(
     // TF32 section), when the operands have the alignment `AlgoCheck` assumes.
     if tune && align >= 256 {
         // SAFETY: handle and descriptors are live.
-        candidates.extend(unsafe {
+        let enumerated = unsafe {
             enumerate_configs(
                 handle,
                 desc,
@@ -518,8 +518,10 @@ unsafe fn build_plan(
                 lt::cudaDataType_t::CUDA_R_16BF,
                 c_type,
                 lt::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                &ENUM_TILES,
             )
-        });
+        };
+        merge_unique_candidates(&mut candidates, enumerated);
     }
     let mut chosen: usize = 0;
     if tune && candidates.len() > 1 {
@@ -821,6 +823,13 @@ pub(crate) const TF32_LT_MIN_MNK: u64 = 1 << 28;
 /// timed alongside.
 const ENUM_TILES: [i32; 5] = [19, 20, 21, 23, 24];
 
+/// Large-tile whitelist for MXFP8 enumeration (`cublasLtMatmulTile_t` ids):
+/// includes `UNDEFINED` (0, for Blackwell `nvjet` kernels whose tile is fixed
+/// inside the algorithm id), the 5 winning TF32/BF16 large tiles (64x256,
+/// 128x128, 256x64, 128x256, 256x128), and `256x256` (513, CUDA 12.8+/Blackwell
+/// wide FP8 tile).
+const MX_ENUM_TILES: [i32; 7] = [0, 19, 20, 21, 23, 24, 513];
+
 /// Candidates re-timed in the second round of a tune.
 const TUNE_FINALISTS: usize = 4;
 
@@ -833,15 +842,16 @@ const TUNE_FINALISTS: usize = 4;
 const TUNE_BUDGET_SHAPES: u64 = 128;
 
 /// Whether one more shape may be timed, given how many have been.
-fn tune_budget_allows(tuned_so_far: u64) -> bool {
+pub(super) fn tune_budget_allows(tuned_so_far: u64) -> bool {
     tuned_so_far < TUNE_BUDGET_SHAPES
 }
 
-/// Shapes timed so far, every path (bf16, TF32, MXFP8).
-fn shapes_tuned() -> u64 {
+/// Shapes timed so far, every path (bf16, TF32, MXFP8, batched).
+pub(super) fn shapes_tuned() -> u64 {
     TUNED.load(Ordering::Relaxed)
         + TF32_TUNED.load(Ordering::Relaxed)
         + MX_TUNED.load(Ordering::Relaxed)
+        + BATCHED_TUNED.load(Ordering::Relaxed)
 }
 
 fn print_budget_once() {
@@ -882,23 +892,57 @@ fn with_tf32_plans<R>(f: impl FnOnce(&mut HashMap<Tf32Key, Option<Plan>>) -> R) 
 /// Does a GEMM of this size take the timed cublasLt path (TF32, and bf16-storage
 /// products without `--bf16-lt`)? Checked before anything is built, so a
 /// declining call costs a few loads.
+///
+/// Remains active under `--cuda-graphs`: eager RECORD passes tune and cache
+/// optimal plans, and active `Mode::Capturing` pauses only fresh timing syncs
+/// (while continuing to replay cached plans into the captured graph).
 pub(crate) fn timed_lt_applies(m: u64, n: u64, k: u64) -> bool {
     m.saturating_mul(n).saturating_mul(k) >= TF32_LT_MIN_MNK
         && tune_enabled()
-        && !super::graph_capture::enabled()
         && !crate::deterministic_ops::is_deterministic()
 }
 
 /// One candidate algorithm and the workspace it needs.
-struct Candidate {
-    algo: lt::cublasLtMatmulAlgo_t,
-    ws: usize,
-    from_heuristic: bool,
+pub(super) struct Candidate {
+    pub(super) algo: lt::cublasLtMatmulAlgo_t,
+    pub(super) ws: usize,
+    pub(super) from_heuristic: bool,
+}
+
+/// Append `extra` candidates onto `base`, deduplicating by the exact 64-byte
+/// `cublasLtMatmulAlgo_t.data` payload so heuristic candidates preserve their
+/// priority (`from_heuristic == true`) and identical configs are never timed twice.
+fn merge_unique_candidates(base: &mut Vec<Candidate>, extra: Vec<Candidate>) {
+    let mut seen: std::collections::HashSet<[u64; 8]> =
+        base.iter().map(|c| c.algo.data).collect();
+    for c in extra {
+        if seen.insert(c.algo.data) {
+            base.push(c);
+        }
+    }
+}
+
+/// Whether MXFP8 plan building should run `enumerate_configs` alongside the
+/// heuristic candidates. Enumeration is enabled only when timed tuning is active
+/// (disabled under `--deterministic`, `graph_capture::is_capturing()`, or over
+/// budget) and operands meet the 256-byte alignment `cublasLtMatmulAlgoCheck`
+/// assumes.
+fn should_enumerate_mx(tune: bool, align: u32) -> bool {
+    tune && align >= 256
+}
+
+/// Pick the fallback index when timing does not run (or fails): prefer the
+/// first heuristic candidate (`from_heuristic == true`), else index `0`.
+fn select_untimed_candidate(cands: &[Candidate]) -> Option<usize> {
+    if cands.is_empty() {
+        return None;
+    }
+    Some(cands.iter().position(|c| c.from_heuristic).unwrap_or(0))
 }
 
 /// Every configuration of every algorithm cublasLt implements for these types
-/// (A and B `ab_type`, C and D f32, `ct` compute) that `cublasLtMatmulAlgoCheck`
-/// accepts for this problem, restricted to [`ENUM_TILES`] and no split-k.
+/// (A and B `ab_type`, C and D `c_type`, `ct` compute) that `cublasLtMatmulAlgoCheck`
+/// accepts for this problem, restricted to `tile_whitelist` and no split-k.
 ///
 /// # Safety
 /// `handle` and the four descriptors are live.
@@ -913,6 +957,7 @@ unsafe fn enumerate_configs(
     ab_type: lt::cudaDataType_t,
     c_type: lt::cudaDataType_t,
     ct: lt::cublasComputeType_t,
+    tile_whitelist: &[i32],
 ) -> Vec<Candidate> {
     let ok = lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS;
     let f32t = lt::cudaDataType_t::CUDA_R_32F;
@@ -953,7 +998,7 @@ unsafe fn enumerate_configs(
         }
         let tiles = cap_list(&algo, lt::cublasLtMatmulAlgoCapAttributes_t::CUBLASLT_ALGO_CAP_TILE_IDS);
         let stages = cap_list(&algo, lt::cublasLtMatmulAlgoCapAttributes_t::CUBLASLT_ALGO_CAP_STAGES_IDS);
-        for &tile in tiles.iter().filter(|t| ENUM_TILES.contains(t)) {
+        for &tile in tiles.iter().filter(|t| tile_whitelist.contains(t)) {
             for &stage in &stages {
                 let mut a = algo;
                 let one = 1i32;
@@ -1172,7 +1217,7 @@ unsafe fn tf32_build_plan(
     // assumes the maximum, so it only joins when the operands have it.
     if align >= 256 {
         // SAFETY: handle and descriptors are live.
-        cands.extend(unsafe {
+        let enumerated = unsafe {
             enumerate_configs(
                 handle,
                 desc,
@@ -1183,8 +1228,10 @@ unsafe fn tf32_build_plan(
                 f32t,
                 f32t,
                 lt::cublasComputeType_t::CUBLAS_COMPUTE_32F_FAST_TF32,
+                &ENUM_TILES,
             )
-        });
+        };
+        merge_unique_candidates(&mut cands, enumerated);
     }
     if cands.is_empty() {
         // SAFETY: live, about to be abandoned.
@@ -1224,7 +1271,7 @@ fn verbose_from_env() -> bool {
 /// # Safety
 /// As [`time_candidates`]; `out_bytes` is C's footprint.
 #[allow(clippy::too_many_arguments)]
-unsafe fn tune_two_rounds(
+pub(super) unsafe fn tune_two_rounds(
     handle: lt::cublasLtHandle_t,
     desc: lt::cublasLtMatmulDesc_t,
     adesc: lt::cublasLtMatrixLayout_t,
@@ -1266,7 +1313,7 @@ unsafe fn tune_two_rounds(
 
 /// One `[*-lt]` verbose line for a tuned shape.
 #[allow(clippy::too_many_arguments)]
-fn log_tune(tag: &str, opa: i32, opb: i32, m: i32, n: i32, k: i32, w: &Candidate, ms: f32, h0: Option<f32>, total: usize) {
+pub(super) fn log_tune(tag: &str, opa: i32, opb: i32, m: i32, n: i32, k: i32, w: &Candidate, ms: f32, h0: Option<f32>, total: usize) {
     if !*VERBOSE.get_or_init(verbose_from_env) {
         return;
     }
@@ -1337,6 +1384,11 @@ pub(crate) unsafe fn matmul_f32_tf32(
             return false;
         }
         None => {
+            if super::graph_capture::is_capturing() {
+                // Never synchronize mid-capture to tune an unseen shape;
+                // shapes seen during eager RECORD passes already hit the cache.
+                return false;
+            }
             if !tune_budget_allows(shapes_tuned()) {
                 print_budget_once();
                 return false;
@@ -1431,6 +1483,9 @@ pub(crate) fn reset_for_test() {
         MX_ISSUED.store(0, Ordering::Relaxed);
         MX_TUNED.store(0, Ordering::Relaxed);
         MX_FALLBACKS.store(0, Ordering::Relaxed);
+        BATCHED_ISSUED.store(0, Ordering::Relaxed);
+        BATCHED_TUNED.store(0, Ordering::Relaxed);
+        BATCHED_FALLBACKS.store(0, Ordering::Relaxed);
         return;
     }
     // Drain inside the cache, destroy outside it: `destroy_handles` is a
@@ -1453,6 +1508,12 @@ pub(crate) fn reset_for_test() {
         // SAFETY: as above.
         unsafe { destroy_handles(p.desc, p.adesc, p.bdesc, p.cdesc) };
     }
+    let drained: Vec<Option<Plan>> =
+        with_batched_plans(|plans| std::mem::take(plans).into_values().collect());
+    for p in drained.into_iter().flatten() {
+        // SAFETY: as above.
+        unsafe { destroy_handles(p.desc, p.adesc, p.bdesc, p.cdesc) };
+    }
     TF32_ISSUED.store(0, Ordering::Relaxed);
     TF32_TUNED.store(0, Ordering::Relaxed);
     TF32_FALLBACKS.store(0, Ordering::Relaxed);
@@ -1462,6 +1523,9 @@ pub(crate) fn reset_for_test() {
     MX_ISSUED.store(0, Ordering::Relaxed);
     MX_TUNED.store(0, Ordering::Relaxed);
     MX_FALLBACKS.store(0, Ordering::Relaxed);
+    BATCHED_ISSUED.store(0, Ordering::Relaxed);
+    BATCHED_TUNED.store(0, Ordering::Relaxed);
+    BATCHED_FALLBACKS.store(0, Ordering::Relaxed);
 }
 
 // ---------------------------------------------------------------------------
@@ -1506,7 +1570,7 @@ pub(crate) fn mx_stats() -> (u64, u64, u64) {
 
 /// Point the descriptor's A/B block-scale attributes at `a_scales` /
 /// `b_scales`. `false` when cublasLt refuses either.
-unsafe fn mx_set_scale_pointers(
+pub(super) unsafe fn mx_set_scale_pointers(
     desc: lt::cublasLtMatmulDesc_t,
     a_scales: *const std::ffi::c_void,
     b_scales: *const std::ffi::c_void,
@@ -1663,7 +1727,7 @@ unsafe fn build_mx_plan(
             got
         }
     };
-    let candidates: Vec<Candidate> = if query_ok {
+    let mut candidates: Vec<Candidate> = if query_ok {
         results[..returned.max(0) as usize]
             .iter()
             .filter(|r| r.state == ok && r.workspaceSize <= ws_bytes)
@@ -1676,20 +1740,37 @@ unsafe fn build_mx_plan(
     } else {
         Vec::new()
     };
-    if candidates.is_empty() {
-        // SAFETY: live handles, abandoned.
-        unsafe { destroy_handles(desc, adesc, bdesc, cdesc) };
-        return None;
-    }
-    // Timed selection as the bf16 path: scratch D, beta = 0, never the
-    // caller's C; off under --deterministic, graph capture, or past the budget.
+    // Timed selection as the bf16/TF32 paths: scratch D, beta = 0, never the
+    // caller's C; off under --deterministic, active graph capture, or past budget.
     let out_bytes = (ldc as usize) * (n as usize) * 4;
     let tune = tune_enabled()
-        && !super::graph_capture::enabled()
+        && !super::graph_capture::is_capturing()
         && !crate::deterministic_ops::is_deterministic()
         && out_bytes <= TUNE_SCRATCH_CAP_BYTES
         && tune_budget_allows(shapes_tuned());
-    let mut chosen = 0;
+    if should_enumerate_mx(tune, align) {
+        // SAFETY: handle and descriptors are live.
+        let enumerated = unsafe {
+            enumerate_configs(
+                handle,
+                desc,
+                adesc,
+                bdesc,
+                cdesc,
+                ws_bytes,
+                e4m3,
+                c_type,
+                lt::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                &MX_ENUM_TILES,
+            )
+        };
+        merge_unique_candidates(&mut candidates, enumerated);
+    }
+    let Some(mut chosen) = select_untimed_candidate(&candidates) else {
+        // SAFETY: live handles, abandoned.
+        unsafe { destroy_handles(desc, adesc, bdesc, cdesc) };
+        return None;
+    };
     if tune && candidates.len() > 1 {
         // SAFETY: the caller's live operands; the descriptor holds their scales.
         if let Some((i, ms, h0)) = unsafe {
@@ -1818,6 +1899,24 @@ pub(crate) unsafe fn matmul_mxfp8(
     if !unsafe { mx_set_scale_pointers(desc, a_scales, b_scales) } {
         return decline("mxfp8: scale pointer attribute refused");
     }
+    if !super::graph_capture::on_mx_gemm(
+        m,
+        n,
+        k,
+        alpha,
+        a as u64,
+        a_scales as u64,
+        b as u64,
+        b_scales as u64,
+        beta,
+        c as u64,
+        d as u64,
+        ldc,
+        c_bf16,
+    ) {
+        MX_ISSUED.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
     let (ws_ptr, _) = workspace();
     let stream = super::inner::current_stream() as lt::cudaStream_t;
     // SAFETY: process-lifetime plan handles; the caller's live device buffers.
@@ -1853,9 +1952,650 @@ pub(crate) unsafe fn matmul_mxfp8(
     true
 }
 
+// ---------------------------------------------------------------------------
+// Strided-Batched cublasLt GEMMs (`CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT` +
+// `CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET`), supporting TF32 and BF16
+// with context-owned `BatchedPlanCache` and timed algorithm selection.
+// ---------------------------------------------------------------------------
+
+/// Operand and compute precision for [`matmul_batched_lt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum BatchedLtMode {
+    /// f32 operands & output, `CUBLAS_COMPUTE_32F_FAST_TF32` tensor-core compute.
+    Tf32,
+    /// bf16 operands, f32 or bf16 output (`c_bf16`), `CUBLAS_COMPUTE_32F` compute.
+    #[cfg_attr(not(test), allow(dead_code))] // BF16 batched callers (e.g. BF16 Muon Newton-Schulz)
+    Bf16 { c_bf16: bool },
+}
+
+impl BatchedLtMode {
+    fn ab_type(self) -> lt::cudaDataType_t {
+        match self {
+            BatchedLtMode::Tf32 => lt::cudaDataType_t::CUDA_R_32F,
+            BatchedLtMode::Bf16 { .. } => lt::cudaDataType_t::CUDA_R_16BF,
+        }
+    }
+
+    fn c_type(self) -> lt::cudaDataType_t {
+        match self {
+            BatchedLtMode::Tf32 | BatchedLtMode::Bf16 { c_bf16: false } => {
+                lt::cudaDataType_t::CUDA_R_32F
+            }
+            BatchedLtMode::Bf16 { c_bf16: true } => lt::cudaDataType_t::CUDA_R_16BF,
+        }
+    }
+
+    fn c_elem_bytes(self) -> usize {
+        match self {
+            BatchedLtMode::Tf32 | BatchedLtMode::Bf16 { c_bf16: false } => 4,
+            BatchedLtMode::Bf16 { c_bf16: true } => 2,
+        }
+    }
+
+    fn compute_type(self) -> lt::cublasComputeType_t {
+        match self {
+            BatchedLtMode::Tf32 => lt::cublasComputeType_t::CUBLAS_COMPUTE_32F_FAST_TF32,
+            BatchedLtMode::Bf16 { .. } => lt::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+        }
+    }
+
+    fn log_tag(self) -> &'static str {
+        match self {
+            BatchedLtMode::Tf32 => "batched-tf32-lt",
+            BatchedLtMode::Bf16 { .. } => "batched-bf16-lt",
+        }
+    }
+}
+
+/// Cache key for strided-batched cublasLt plans (column-major layout).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct BatchedPlanKey {
+    pub(crate) mode: BatchedLtMode,
+    pub(crate) transa: bool,
+    pub(crate) transb: bool,
+    pub(crate) m: i32,
+    pub(crate) n: i32,
+    pub(crate) k: i32,
+    pub(crate) batch: i32,
+    pub(crate) lda: i32,
+    pub(crate) ldb: i32,
+    pub(crate) ldc: i32,
+    pub(crate) stride_a: i64,
+    pub(crate) stride_b: i64,
+    pub(crate) stride_c: i64,
+    pub(crate) align_log2: u32,
+}
+
+#[derive(Default)]
+struct BatchedPlanCache(HashMap<BatchedPlanKey, Option<Plan>>);
+
+fn with_batched_plans<R>(f: impl FnOnce(&mut HashMap<BatchedPlanKey, Option<Plan>>) -> R) -> R {
+    super::context::current().with_cache(|c: &mut BatchedPlanCache| f(&mut c.0))
+}
+
+static BATCHED_ISSUED: AtomicU64 = AtomicU64::new(0);
+static BATCHED_TUNED: AtomicU64 = AtomicU64::new(0);
+static BATCHED_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// (issued, tuned shapes, fallbacks) for the strided-batched cublasLt path.
+#[cfg(test)]
+fn batched_stats() -> (u64, u64, u64) {
+    (
+        BATCHED_ISSUED.load(Ordering::Relaxed),
+        BATCHED_TUNED.load(Ordering::Relaxed),
+        BATCHED_FALLBACKS.load(Ordering::Relaxed),
+    )
+}
+
+/// Exact output buffer footprint (in bytes) spanned by `batch` column-major
+/// `[m, n]` slices with leading dimension `ldc` and inter-batch stride
+/// `stride_c`. Used to size `tune_two_rounds`'s scratch buffer without risking
+/// out-of-bounds writes across batch slices.
+fn batched_output_footprint_bytes(
+    mode: BatchedLtMode,
+    ldc: i32,
+    n: i32,
+    batch: i32,
+    stride_c: i64,
+) -> Option<usize> {
+    if ldc <= 0 || n <= 0 || batch <= 0 || stride_c < 0 {
+        return None;
+    }
+    let slice_elems = (ldc as usize).checked_mul(n as usize)?;
+    let total_elems = if batch == 1 {
+        slice_elems
+    } else {
+        let stride_elems = usize::try_from(stride_c).ok()?;
+        (batch as usize - 1)
+            .checked_mul(stride_elems)?
+            .checked_add(slice_elems)?
+    };
+    total_elems.checked_mul(mode.c_elem_bytes())
+}
+
+/// Pure precondition check for [`matmul_batched_lt`] (column-major contract).
+/// Runs before any CUDA / cuBLASLt handle touch so invalid or non-disjoint
+/// shapes cleanly decline to the caller's fallback.
+#[allow(clippy::too_many_arguments)]
+fn batched_lt_preconditions_ok(
+    mode: BatchedLtMode,
+    transa: bool,
+    transb: bool,
+    m: i32,
+    n: i32,
+    k: i32,
+    batch: i32,
+    lda: i32,
+    ldb: i32,
+    ldc: i32,
+    stride_a: i64,
+    stride_b: i64,
+    stride_c: i64,
+    a: usize,
+    b: usize,
+    c: usize,
+) -> bool {
+    if m <= 0 || n <= 0 || k <= 0 || batch <= 0 {
+        return false;
+    }
+    let min_lda = if transa { k } else { m };
+    let min_ldb = if transb { n } else { k };
+    if lda < min_lda || ldb < min_ldb || ldc < m {
+        return false;
+    }
+    if stride_a < 0 || stride_b < 0 || stride_c < 0 {
+        return false;
+    }
+    // Output slices must not overlap when batch > 1 (stride_c == 0 would race).
+    if batch > 1 && stride_c < i64::from(ldc) * i64::from(n) {
+        return false;
+    }
+    if a == 0 || b == 0 || c == 0 {
+        return false;
+    }
+    // Element alignment floor (4 B for f32, 2 B for bf16).
+    let ab_align = match mode {
+        BatchedLtMode::Tf32 => 4usize,
+        BatchedLtMode::Bf16 { .. } => 2usize,
+    };
+    let c_align = mode.c_elem_bytes();
+    if !(a | b).is_multiple_of(ab_align) || !c.is_multiple_of(c_align) {
+        return false;
+    }
+    batched_output_footprint_bytes(mode, ldc, n, batch, stride_c).is_some()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_batched_plan_key(
+    mode: BatchedLtMode,
+    transa: bool,
+    transb: bool,
+    m: i32,
+    n: i32,
+    k: i32,
+    batch: i32,
+    lda: i32,
+    ldb: i32,
+    ldc: i32,
+    stride_a: i64,
+    stride_b: i64,
+    stride_c: i64,
+    a: usize,
+    b: usize,
+    c: usize,
+) -> BatchedPlanKey {
+    let align_log2 = (a | b | c | 256).trailing_zeros();
+    BatchedPlanKey {
+        mode,
+        transa,
+        transb,
+        m,
+        n,
+        k,
+        batch,
+        lda,
+        ldb,
+        ldc,
+        stride_a,
+        stride_b,
+        stride_c,
+        align_log2,
+    }
+}
+
+/// Attach `CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT` and
+/// `CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET` onto a live matrix layout.
+unsafe fn set_layout_batch_attrs(
+    layout: lt::cublasLtMatrixLayout_t,
+    batch: i32,
+    stride: i64,
+) -> bool {
+    use lt::cublasLtMatrixLayoutAttribute_t as L;
+    let ok = lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS;
+    // SAFETY: `layout` is live; `batch` is `i32` (4 B) and `stride` is `i64` (8 B).
+    unsafe {
+        lt::cublasLtMatrixLayoutSetAttribute(
+            layout,
+            L::CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT,
+            &batch as *const i32 as *const std::ffi::c_void,
+            std::mem::size_of::<i32>(),
+        ) == ok
+            && lt::cublasLtMatrixLayoutSetAttribute(
+                layout,
+                L::CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+                &stride as *const i64 as *const std::ffi::c_void,
+                std::mem::size_of::<i64>(),
+            ) == ok
+    }
+}
+
+/// Build a strided-batched cublasLt plan (column-major), query up to
+/// [`HEURISTIC_CANDIDATES`] heuristic algorithms, optionally enumerate
+/// [`ENUM_TILES`] + deduplicate, and time via [`tune_two_rounds`] when tuning
+/// is allowed (disabled under `--deterministic` or `graph_capture::is_capturing()`).
+unsafe fn build_batched_plan(
+    handle: lt::cublasLtHandle_t,
+    key: &BatchedPlanKey,
+    a: *const std::ffi::c_void,
+    b: *const std::ffi::c_void,
+) -> Option<Plan> {
+    let ok = lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS;
+    let (_, ws_bytes) = workspace();
+    let ab_type = key.mode.ab_type();
+    let c_type = key.mode.c_type();
+    let compute = key.mode.compute_type();
+    let align = 1u32 << key.align_log2;
+    let opa = i32::from(key.transa);
+    let opb = i32::from(key.transb);
+
+    let (a_rows, a_cols) = if key.transa {
+        (key.k as u64, key.m as u64)
+    } else {
+        (key.m as u64, key.k as u64)
+    };
+    let (b_rows, b_cols) = if key.transb {
+        (key.n as u64, key.k as u64)
+    } else {
+        (key.k as u64, key.n as u64)
+    };
+
+    let mut desc: lt::cublasLtMatmulDesc_t = std::ptr::null_mut();
+    let mut adesc: lt::cublasLtMatrixLayout_t = std::ptr::null_mut();
+    let mut bdesc: lt::cublasLtMatrixLayout_t = std::ptr::null_mut();
+    let mut cdesc: lt::cublasLtMatrixLayout_t = std::ptr::null_mut();
+
+    // SAFETY: out-pointers to live locals; checked and destroyed on any failure.
+    let built = unsafe {
+        'build: {
+            if lt::cublasLtMatmulDescCreate(&mut desc, compute, lt::cudaDataType_t::CUDA_R_32F)
+                != ok
+            {
+                break 'build false;
+            }
+            use lt::cublasLtMatmulDescAttributes_t as D;
+            if lt::cublasLtMatmulDescSetAttribute(
+                desc,
+                D::CUBLASLT_MATMUL_DESC_TRANSA,
+                &opa as *const i32 as *const std::ffi::c_void,
+                4,
+            ) != ok
+                || lt::cublasLtMatmulDescSetAttribute(
+                    desc,
+                    D::CUBLASLT_MATMUL_DESC_TRANSB,
+                    &opb as *const i32 as *const std::ffi::c_void,
+                    4,
+                ) != ok
+            {
+                break 'build false;
+            }
+            if lt::cublasLtMatrixLayoutCreate(&mut adesc, ab_type, a_rows, a_cols, i64::from(key.lda))
+                != ok
+                || lt::cublasLtMatrixLayoutCreate(
+                    &mut bdesc,
+                    ab_type,
+                    b_rows,
+                    b_cols,
+                    i64::from(key.ldb),
+                ) != ok
+                || lt::cublasLtMatrixLayoutCreate(
+                    &mut cdesc,
+                    c_type,
+                    key.m as u64,
+                    key.n as u64,
+                    i64::from(key.ldc),
+                ) != ok
+            {
+                break 'build false;
+            }
+            if !set_layout_batch_attrs(adesc, key.batch, key.stride_a)
+                || !set_layout_batch_attrs(bdesc, key.batch, key.stride_b)
+                || !set_layout_batch_attrs(cdesc, key.batch, key.stride_c)
+            {
+                break 'build false;
+            }
+            true
+        }
+    };
+    if !built {
+        // SAFETY: handles are exactly as left above.
+        unsafe { destroy_handles(desc, adesc, bdesc, cdesc) };
+        return None;
+    }
+
+    let mut results: [lt::cublasLtMatmulHeuristicResult_t; HEURISTIC_CANDIDATES] =
+        // SAFETY: POD out-array read only up to `returned`.
+        unsafe { std::mem::zeroed() };
+    let mut returned: i32 = 0;
+    // SAFETY: preference created, configured, queried once, destroyed.
+    let query_ok = unsafe {
+        let mut pref: lt::cublasLtMatmulPreference_t = std::ptr::null_mut();
+        if lt::cublasLtMatmulPreferenceCreate(&mut pref) != ok {
+            false
+        } else {
+            use lt::cublasLtMatmulPreferenceAttributes_t as P;
+            let red_mask: u32 =
+                lt::cublasLtReductionScheme_t::CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE as u32;
+            let set_u32 = |attr, v: &u32| {
+                lt::cublasLtMatmulPreferenceSetAttribute(
+                    pref,
+                    attr,
+                    v as *const u32 as *const std::ffi::c_void,
+                    4,
+                ) == ok
+            };
+            let got = lt::cublasLtMatmulPreferenceSetAttribute(
+                pref,
+                P::CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                &ws_bytes as *const usize as *const std::ffi::c_void,
+                std::mem::size_of::<usize>(),
+            ) == ok
+                && set_u32(P::CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &red_mask)
+                && set_u32(P::CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, &align)
+                && set_u32(P::CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, &align)
+                && set_u32(P::CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &align)
+                && set_u32(P::CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &align)
+                && lt::cublasLtMatmulAlgoGetHeuristic(
+                    handle,
+                    desc,
+                    adesc,
+                    bdesc,
+                    cdesc,
+                    cdesc,
+                    pref,
+                    HEURISTIC_CANDIDATES as i32,
+                    results.as_mut_ptr(),
+                    &mut returned,
+                ) == ok;
+            lt::cublasLtMatmulPreferenceDestroy(pref);
+            got
+        }
+    };
+
+    let mut candidates: Vec<Candidate> = if query_ok {
+        results[..returned.clamp(0, HEURISTIC_CANDIDATES as i32) as usize]
+            .iter()
+            .filter(|r| r.state == ok && r.workspaceSize <= ws_bytes)
+            .map(|r| Candidate {
+                algo: r.algo,
+                ws: r.workspaceSize,
+                from_heuristic: true,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let out_bytes = batched_output_footprint_bytes(
+        key.mode,
+        key.ldc,
+        key.n,
+        key.batch,
+        key.stride_c,
+    );
+    let tune = out_bytes.is_some_and(|b| b <= TUNE_SCRATCH_CAP_BYTES)
+        && tune_enabled()
+        && !super::graph_capture::is_capturing()
+        && !crate::deterministic_ops::is_deterministic()
+        && tune_budget_allows(shapes_tuned());
+
+    if tune && align >= 256 {
+        // SAFETY: handle and descriptors are live.
+        let enumerated = unsafe {
+            enumerate_configs(
+                handle,
+                desc,
+                adesc,
+                bdesc,
+                cdesc,
+                ws_bytes,
+                ab_type,
+                c_type,
+                compute,
+                &ENUM_TILES,
+            )
+        };
+        merge_unique_candidates(&mut candidates, enumerated);
+    }
+
+    let Some(mut chosen) = select_untimed_candidate(&candidates) else {
+        // SAFETY: live handles, abandoned.
+        unsafe { destroy_handles(desc, adesc, bdesc, cdesc) };
+        return None;
+    };
+
+    if tune
+        && candidates.len() > 1
+        && let Some(out_bytes) = out_bytes
+    {
+        // SAFETY: caller's live operands; `out_bytes` covers all `batch` slices.
+        if let Some((i, ms, h0)) = unsafe {
+            tune_two_rounds(
+                handle,
+                desc,
+                adesc,
+                bdesc,
+                cdesc,
+                a,
+                b,
+                out_bytes,
+                &candidates,
+            )
+        } {
+            chosen = i;
+            BATCHED_TUNED.fetch_add(1, Ordering::Relaxed);
+            log_tune(
+                key.mode.log_tag(),
+                opa,
+                opb,
+                key.m,
+                key.n,
+                key.k,
+                &candidates[i],
+                ms,
+                h0,
+                candidates.len(),
+            );
+        }
+    }
+
+    Some(Plan {
+        desc,
+        adesc,
+        bdesc,
+        cdesc,
+        algo: candidates[chosen].algo,
+        ws_bytes: candidates[chosen].ws,
+    })
+}
+
+/// Issue a column-major strided-batched GEMM
+/// `C[b] = alpha * op(A[b]) * op(B[b]) + beta * C[b]` through cublasLt using
+/// `CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT` + `CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET`
+/// with context-owned `BatchedPlanCache` and timed algorithm selection.
+///
+/// Returns `true` when launched (caller must not also call cuBLAS), or `false`
+/// when declined / failed (nothing written to `c`; caller falls back cleanly to
+/// `cublasGemmStridedBatchedEx`).
+///
+/// # Safety
+/// `a`, `b`, `c` are live device buffers spanning `batch` slices according to
+/// their leading dimensions and strides.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn matmul_batched_lt(
+    mode: BatchedLtMode,
+    transa: bool,
+    transb: bool,
+    m: i32,
+    n: i32,
+    k: i32,
+    batch: i32,
+    alpha: f32,
+    a: *const std::ffi::c_void,
+    lda: i32,
+    stride_a: i64,
+    b: *const std::ffi::c_void,
+    ldb: i32,
+    stride_b: i64,
+    beta: f32,
+    c: *mut std::ffi::c_void,
+    ldc: i32,
+    stride_c: i64,
+) -> bool {
+    if !batched_lt_preconditions_ok(
+        mode,
+        transa,
+        transb,
+        m,
+        n,
+        k,
+        batch,
+        lda,
+        ldb,
+        ldc,
+        stride_a,
+        stride_b,
+        stride_c,
+        a as usize,
+        b as usize,
+        c as usize,
+    ) {
+        BATCHED_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let Some(handle) = lt_handle() else {
+        BATCHED_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return false;
+    };
+    let key = make_batched_plan_key(
+        mode,
+        transa,
+        transb,
+        m,
+        n,
+        k,
+        batch,
+        lda,
+        ldb,
+        ldc,
+        stride_a,
+        stride_b,
+        stride_c,
+        a as usize,
+        b as usize,
+        c as usize,
+    );
+    let hit = with_batched_plans(|plans| {
+        plans.get(&key).map(|p| {
+            p.as_ref()
+                .map(|p| (p.desc, p.adesc, p.bdesc, p.cdesc, p.algo, p.ws_bytes))
+        })
+    });
+    let (desc, adesc, bdesc, cdesc, algo, ws_need) = match hit {
+        Some(Some(t)) => t,
+        Some(None) => {
+            BATCHED_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        None => {
+            // SAFETY: caller's live operands for this batched shape.
+            let plan = unsafe { build_batched_plan(handle, &key, a, b) };
+            let resolved = with_batched_plans(|plans| match plans.entry(key) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    if let Some(p) = plan {
+                        // SAFETY: newcomer's handles were never published.
+                        unsafe { destroy_handles(p.desc, p.adesc, p.bdesc, p.cdesc) };
+                    }
+                    e.get()
+                        .as_ref()
+                        .map(|p| (p.desc, p.adesc, p.bdesc, p.cdesc, p.algo, p.ws_bytes))
+                }
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    let t = plan
+                        .as_ref()
+                        .map(|p| (p.desc, p.adesc, p.bdesc, p.cdesc, p.algo, p.ws_bytes));
+                    v.insert(plan);
+                    t
+                }
+            });
+            match resolved {
+                Some(t) => t,
+                None => {
+                    BATCHED_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+            }
+        }
+    };
+    let (ws_ptr, _) = workspace();
+    let stream = super::inner::current_stream() as lt::cudaStream_t;
+    // SAFETY: process-lifetime plan handles; caller's live device buffers.
+    let st = unsafe {
+        lt::cublasLtMatmul(
+            handle,
+            desc,
+            &alpha as *const f32 as *const std::ffi::c_void,
+            a,
+            adesc,
+            b,
+            bdesc,
+            &beta as *const f32 as *const std::ffi::c_void,
+            c as *const std::ffi::c_void,
+            cdesc,
+            c,
+            cdesc,
+            &algo,
+            ws_ptr as *mut std::ffi::c_void,
+            ws_need,
+            stream,
+        )
+    };
+    if st != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+        let displaced = with_batched_plans(|plans| plans.insert(key, None));
+        if let Some(Some(p)) = displaced {
+            // SAFETY: just unpublished; no launch in flight uses them.
+            unsafe { destroy_handles(p.desc, p.adesc, p.bdesc, p.cdesc) };
+        }
+        BATCHED_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        print_fallback_once("batched cublasLtMatmul launch failure");
+        return false;
+    }
+    BATCHED_ISSUED.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
 #[cfg(test)]
 mod tune_budget_tests {
     use super::*;
+
+    fn fake_candidate(tag: u64, ws: usize, from_heuristic: bool) -> Candidate {
+        Candidate {
+            algo: lt::cublasLtMatmulAlgo_t {
+                data: [tag, tag.wrapping_mul(3), 0, 0, 0, 0, 0, 0],
+            },
+            ws,
+            from_heuristic,
+        }
+    }
 
     #[test]
     fn the_budget_admits_exactly_its_size() {
@@ -1863,5 +2603,190 @@ mod tune_budget_tests {
         assert!(tune_budget_allows(TUNE_BUDGET_SHAPES - 1));
         assert!(!tune_budget_allows(TUNE_BUDGET_SHAPES));
         assert!(!tune_budget_allows(TUNE_BUDGET_SHAPES + 7));
+    }
+
+    #[test]
+    fn mx_candidate_dedup_preserves_heuristic_priority_and_drops_duplicates() {
+        let mut base = vec![
+            fake_candidate(1, 0, true),
+            fake_candidate(2, 1024, true),
+        ];
+        let extra = vec![
+            fake_candidate(2, 1024, false), // duplicate of heuristic[1]
+            fake_candidate(3, 2048, false), // new enumerated candidate
+            fake_candidate(1, 0, false),    // duplicate of heuristic[0]
+            fake_candidate(3, 2048, false), // duplicate within enumerated set
+            fake_candidate(4, 4096, false), // new enumerated candidate
+        ];
+
+        merge_unique_candidates(&mut base, extra);
+
+        assert_eq!(base.len(), 4);
+        assert_eq!(base[0].algo.data[0], 1);
+        assert!(base[0].from_heuristic, "heuristic[0] must retain priority");
+        assert_eq!(base[1].algo.data[0], 2);
+        assert!(base[1].from_heuristic, "heuristic[1] must retain from_heuristic=true");
+        assert_eq!(base[2].algo.data[0], 3);
+        assert!(!base[2].from_heuristic);
+        assert_eq!(base[3].algo.data[0], 4);
+        assert!(!base[3].from_heuristic);
+    }
+
+    #[test]
+    fn mx_enumeration_guard_and_untimed_selection() {
+        // MX_ENUM_TILES contains UNDEFINED (0), the 5 BF16/TF32 tiles, and 256x256 (513).
+        assert!(MX_ENUM_TILES.contains(&0));
+        for t in ENUM_TILES {
+            assert!(MX_ENUM_TILES.contains(&t));
+        }
+        assert!(MX_ENUM_TILES.contains(&513));
+
+        // Enumeration requires BOTH timed tuning enabled AND 256-byte alignment.
+        assert!(should_enumerate_mx(true, 256));
+        assert!(!should_enumerate_mx(false, 256));
+        assert!(!should_enumerate_mx(true, 128));
+        assert!(!should_enumerate_mx(true, 16));
+
+        // Untimed selection prefers first heuristic candidate, else 0, else None.
+        assert_eq!(select_untimed_candidate(&[]), None);
+        let enum_only = vec![fake_candidate(10, 0, false), fake_candidate(11, 0, false)];
+        assert_eq!(select_untimed_candidate(&enum_only), Some(0));
+        let mixed = vec![fake_candidate(10, 0, false), fake_candidate(11, 0, true)];
+        assert_eq!(select_untimed_candidate(&mixed), Some(1));
+    }
+
+    #[test]
+    fn batched_plan_key_distinguishes_mode_transpose_batch_and_strides() {
+        let base = make_batched_plan_key(
+            BatchedLtMode::Tf32,
+            false,
+            false,
+            64,
+            64,
+            64,
+            8,
+            64,
+            64,
+            64,
+            4096,
+            4096,
+            4096,
+            0x1000,
+            0x2000,
+            0x3000,
+        );
+        assert_eq!(base.align_log2, 8, "alignment class caps at 256 bytes (log2=8)");
+
+        let mut variants = Vec::new();
+        variants.push(make_batched_plan_key(
+            BatchedLtMode::Bf16 { c_bf16: false },
+            false, false, 64, 64, 64, 8, 64, 64, 64, 4096, 4096, 4096, 0x1000, 0x2000, 0x3000,
+        ));
+        variants.push(make_batched_plan_key(
+            BatchedLtMode::Bf16 { c_bf16: true },
+            false, false, 64, 64, 64, 8, 64, 64, 64, 4096, 4096, 4096, 0x1000, 0x2000, 0x3000,
+        ));
+        variants.push(make_batched_plan_key(
+            BatchedLtMode::Tf32,
+            true, false, 64, 64, 64, 8, 64, 64, 64, 4096, 4096, 4096, 0x1000, 0x2000, 0x3000,
+        ));
+        variants.push(make_batched_plan_key(
+            BatchedLtMode::Tf32,
+            false, true, 64, 64, 64, 8, 64, 64, 64, 4096, 4096, 4096, 0x1000, 0x2000, 0x3000,
+        ));
+        variants.push(make_batched_plan_key(
+            BatchedLtMode::Tf32,
+            false, false, 64, 64, 64, 4, 64, 64, 64, 4096, 4096, 4096, 0x1000, 0x2000, 0x3000,
+        ));
+        variants.push(make_batched_plan_key(
+            BatchedLtMode::Tf32,
+            false, false, 64, 64, 64, 8, 64, 64, 64, 0, 4096, 4096, 0x1000, 0x2000, 0x3000,
+        ));
+        variants.push(make_batched_plan_key(
+            BatchedLtMode::Tf32,
+            false, false, 64, 64, 64, 8, 64, 64, 64, 4096, 0, 4096, 0x1000, 0x2000, 0x3000,
+        ));
+        variants.push(make_batched_plan_key(
+            BatchedLtMode::Tf32,
+            false, false, 64, 64, 64, 8, 64, 64, 64, 4096, 4096, 8192, 0x1000, 0x2000, 0x3000,
+        ));
+        variants.push(make_batched_plan_key(
+            BatchedLtMode::Tf32,
+            false, false, 64, 64, 64, 8, 64, 64, 64, 4096, 4096, 4096, 0x1004, 0x2000, 0x3000,
+        ));
+
+        let mut set = std::collections::HashSet::new();
+        assert!(set.insert(base));
+        for (i, v) in variants.into_iter().enumerate() {
+            assert_ne!(base, v, "variant {i} must differ from base key");
+            assert!(set.insert(v), "variant {i} collided in HashSet");
+        }
+    }
+
+    #[test]
+    fn batched_lt_preconditions_and_footprint_checks() {
+        // Valid TF32 strided-batched shape (including broadcast stride_b = 0).
+        assert!(batched_lt_preconditions_ok(
+            BatchedLtMode::Tf32,
+            false, false, 64, 128, 32, 4,
+            64, 32, 64, 64 * 32, 0, 64 * 128,
+            0x1000, 0x2000, 0x3000,
+        ));
+        // Valid transposed BF16 shape (lda >= k when transa, ldb >= n when transb).
+        assert!(batched_lt_preconditions_ok(
+            BatchedLtMode::Bf16 { c_bf16: true },
+            true, true, 64, 128, 32, 4,
+            32, 128, 64, 32 * 64, 128 * 32, 64 * 128,
+            0x1002, 0x2002, 0x3002,
+        ));
+        // Invalid: zero/negative dims or batch.
+        assert!(!batched_lt_preconditions_ok(
+            BatchedLtMode::Tf32, false, false, 0, 64, 64, 4, 64, 64, 64, 4096, 4096, 4096, 0x1000, 0x2000, 0x3000,
+        ));
+        assert!(!batched_lt_preconditions_ok(
+            BatchedLtMode::Tf32, false, false, 64, 64, 64, 0, 64, 64, 64, 4096, 4096, 4096, 0x1000, 0x2000, 0x3000,
+        ));
+        // Invalid: lda < k when transa, or ldc < m.
+        assert!(!batched_lt_preconditions_ok(
+            BatchedLtMode::Tf32, true, false, 32, 64, 64, 2, 32, 64, 32, 2048, 4096, 2048, 0x1000, 0x2000, 0x3000,
+        ));
+        assert!(!batched_lt_preconditions_ok(
+            BatchedLtMode::Tf32, false, false, 64, 64, 64, 2, 64, 64, 32, 4096, 4096, 4096, 0x1000, 0x2000, 0x3000,
+        ));
+        // Invalid: overlapping output slices (stride_c < ldc * n when batch > 1).
+        assert!(!batched_lt_preconditions_ok(
+            BatchedLtMode::Tf32, false, false, 64, 64, 64, 2, 64, 64, 64, 4096, 4096, 0, 0x1000, 0x2000, 0x3000,
+        ));
+        // Invalid: misaligned TF32 pointer (2-byte aligned instead of 4-byte).
+        assert!(!batched_lt_preconditions_ok(
+            BatchedLtMode::Tf32, false, false, 64, 64, 64, 2, 64, 64, 64, 4096, 4096, 4096, 0x1002, 0x2000, 0x3000,
+        ));
+        // Invalid: null pointer declines cleanly without touching CUDA.
+        let before = batched_stats().2;
+        let ok = unsafe {
+            matmul_batched_lt(
+                BatchedLtMode::Tf32,
+                false, false, 64, 64, 64, 2, 1.0,
+                std::ptr::null(), 64, 4096,
+                0x2000 as *const _, 64, 4096,
+                0.0, 0x3000 as *mut _, 64, 4096,
+            )
+        };
+        assert!(!ok, "null operand must decline cleanly without initializing CUDA");
+        assert!(batched_stats().2 > before, "declined batched Lt call must count as fallback");
+
+        // Exact multi-batch output footprint calculation.
+        assert_eq!(
+            batched_output_footprint_bytes(BatchedLtMode::Tf32, 64, 32, 4, 4096),
+            Some((3 * 4096 + 64 * 32) * 4)
+        );
+        assert_eq!(
+            batched_output_footprint_bytes(BatchedLtMode::Bf16 { c_bf16: true }, 64, 32, 1, 0),
+            Some(64 * 32 * 2)
+        );
+        assert_eq!(
+            batched_output_footprint_bytes(BatchedLtMode::Tf32, 64, 32, 2, -1),
+            None
+        );
     }
 }

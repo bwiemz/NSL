@@ -42,7 +42,16 @@ const TEMPLATES: &[&str] = &[
 ];
 
 /// `precision="bf16"` is planned over the source-AD step.
-const SOURCE_AD: &[&str] = &["models/coder1b/pretrain_prod.nsl", "models/coder500m/pretrain_prod.nsl"];
+const SOURCE_AD: &[&str] = &[
+    "models/coder50m/pretrain_bf16.nsl",
+    "models/coder50m/pretrain_prod.nsl",
+    "models/coder500m/pretrain_bf16.nsl",
+    "models/coder500m/pretrain_prod.nsl",
+    "models/coder1b/pretrain_bf16.nsl",
+    "models/coder1b/pretrain_prod.nsl",
+    "models/coder7b/pretrain_bf16.nsl",
+    "models/coder7b/pretrain_prod.nsl",
+];
 
 #[test]
 fn every_program_compiles() {

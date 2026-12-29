@@ -321,14 +321,30 @@ fn an_exported_function_keeps_its_c_name() {
         .filter(|p| p.extension().is_some_and(|e| e == "o") && p.exists())
         .collect();
     assert!(!objects.is_empty(), "no objects in:\n{text}");
-    let exports_relu = objects.iter().any(|o| {
+    let mut exports_relu = false;
+    let mut bogus_export_imports = Vec::new();
+    for o in &objects {
         use object::{Object, ObjectSymbol};
         let bytes = std::fs::read(o).unwrap();
         let file = object::File::parse(&*bytes).unwrap();
-        file.symbols().any(|s| s.is_definition() && matches!(s.name(), Ok("relu" | "_relu")))
-    });
+        for s in file.symbols() {
+            if s.is_definition() && matches!(s.name(), Ok("relu" | "_relu")) {
+                exports_relu = true;
+            }
+            if s.is_undefined()
+                && let Ok(name) = s.name()
+                && name.contains("a__relu")
+            {
+                bogus_export_imports.push(format!("{}: {name}", o.display()));
+            }
+        }
+    }
     for o in &objects {
         let _ = std::fs::remove_file(o);
     }
     assert!(exports_relu, "no object defines `relu`: {objects:?}");
+    assert!(
+        bogus_export_imports.is_empty(),
+        "emitted bogus undefined import(s) for @export fn (breaks Windows COFF link.exe): {bogus_export_imports:?}"
+    );
 }

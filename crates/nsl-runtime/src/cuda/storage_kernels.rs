@@ -35,6 +35,12 @@ enum Kernel {
     Swiglu(nsl_kir::kernels::swiglu::SwigluKernel),
     /// The residual add + RMSNorm: storages of `x`, `o`, the sum `h`, the norm output.
     AddRmsNorm([Storage; 4]),
+    /// Storage-parameterized key dropout forward (`inp -> out`).
+    DropoutKey(Storage, Storage),
+    /// Storage-parameterized key dropout backward (`grad -> dx`).
+    DropoutBwd(Storage, Storage),
+    /// Storage-parameterized key dropout replay (`inp -> out`).
+    DropoutApply(Storage, Storage),
 }
 
 /// The NUL-terminated PTX module and entry name of `k`, lowered once and kept
@@ -58,6 +64,9 @@ fn module(k: Kernel) -> (&'static str, &'static str) {
             Kernel::AddRmsNorm([x, o, h, n]) => {
                 nsl_kir::kernels::norm::build_add_rmsnorm(x, o, h, n)
             }
+            Kernel::DropoutKey(i, o) => nsl_kir::kernels::dropout::build_dropout_key_st(i, o),
+            Kernel::DropoutBwd(i, o) => nsl_kir::kernels::dropout::build_dropout_bwd_st(i, o),
+            Kernel::DropoutApply(i, o) => nsl_kir::kernels::dropout::build_dropout_apply_st(i, o),
         };
         let name: &'static str = Box::leak(format!("{}\0", ir.name).into_boxed_str());
         if let Err(errors) = nsl_kir::kir_verify::verify(&ir) {
@@ -369,6 +378,131 @@ pub(crate) fn swiglu_backward(grad: i64, up: i64, gate: i64, out: Storage, round
     let du = alloc_like(like, out);
     launch_swiglu(nsl_kir::kernels::swiglu::SwigluOp::Backward, &[grad, up, gate], &[dg, du], out, round_silu);
     (dg, du)
+}
+
+/// Storage-generic key dropout forward (`nsl_dropout_key_{f32,bf16,...}`).
+/// Returns `(out_tensor, key_tensor)` where `key_tensor` holds the 8-word
+/// `u32` counter key (`DROPOUT_KEY_WORDS`).
+pub(crate) fn dropout_key(
+    inp: i64,
+    p: f64,
+    seed: u64,
+    seed_ptr: u64,
+    out_st: Storage,
+) -> (i64, i64) {
+    super::inner::set_oom_context("dropout_key_dt");
+    let ti = NslTensor::from_ptr_ref(inp);
+    let n = ti.len as usize;
+    let out = alloc_like(ti, out_st);
+    let key_bytes = nsl_kir::kernels::dropout::DROPOUT_KEY_WORDS * 4;
+    let key_data = super::inner::alloc_managed(key_bytes);
+    let shape = crate::memory::checked_alloc(std::mem::size_of::<i64>()) as *mut i64;
+    let strides = crate::memory::checked_alloc(std::mem::size_of::<i64>()) as *mut i64;
+    unsafe {
+        *shape = nsl_kir::kernels::dropout::DROPOUT_KEY_WORDS as i64;
+        *strides = 1;
+    }
+    let key = Box::into_raw(Box::new(NslTensor::new(
+        key_data,
+        shape,
+        strides,
+        1,
+        nsl_kir::kernels::dropout::DROPOUT_KEY_WORDS as i64,
+        ti.device,
+        crate::tensor::DTYPE_I32,
+        1,
+        0,
+    ))) as i64;
+    let threshold = ((1.0 - p) * (u32::MAX as f64)) as u32;
+    let scale = (1.0 / (1.0 - p)) as f32;
+    let k = Kernel::DropoutKey(storage_of(ti), out_st);
+    let grid = ((n as i64 + 255) / 256).max(1);
+    launch_grid(
+        k,
+        grid,
+        0,
+        &mut [
+            data(inp),
+            data(out),
+            data(key),
+            n as u64,
+            u64::from(threshold),
+            u64::from(scale.to_bits()),
+            seed,
+            seed_ptr,
+        ],
+    );
+    (out, key)
+}
+
+/// Storage-generic key dropout replay (`nsl_dropout_apply_{f32,bf16,...}`).
+pub(crate) fn dropout_apply(inp: i64, key: i64, p: f64, out_st: Storage) -> i64 {
+    super::inner::set_oom_context("dropout_apply_dt");
+    let ti = NslTensor::from_ptr_ref(inp);
+    let n = ti.len as usize;
+    let out = alloc_like(ti, out_st);
+    let threshold = ((1.0 - p) * (u32::MAX as f64)) as u32;
+    let scale = (1.0 / (1.0 - p)) as f32;
+    let k = Kernel::DropoutApply(storage_of(ti), out_st);
+    launch(
+        k,
+        n,
+        &mut [
+            data(inp),
+            data(out),
+            data(key),
+            n as u64,
+            u64::from(threshold),
+            u64::from(scale.to_bits()),
+        ],
+    );
+    out
+}
+
+/// Storage-generic key dropout backward (`nsl_dropout_bwd_{f32,bf16,...}`).
+pub(crate) fn dropout_bwd(grad: i64, key: i64, p: f64, out_st: Storage) -> i64 {
+    super::inner::set_oom_context("dropout_bwd_dt");
+    let tg = NslTensor::from_ptr_ref(grad);
+    let n = tg.len as usize;
+    let dx = alloc_like(tg, out_st);
+    let threshold = ((1.0 - p) * (u32::MAX as f64)) as u32;
+    let scale = (1.0 / (1.0 - p)) as f32;
+    let k = Kernel::DropoutBwd(storage_of(tg), out_st);
+    launch(
+        k,
+        n,
+        &mut [
+            data(grad),
+            data(dx),
+            data(key),
+            n as u64,
+            u64::from(threshold),
+            u64::from(scale.to_bits()),
+        ],
+    );
+    dx
+}
+
+#[cfg(test)]
+mod dropout_dt_tests {
+    use super::*;
+
+    #[test]
+    fn bf16_dropout_modules_verify_and_lower() {
+        for inp in [Storage::F32, Storage::Bf16] {
+            for out in [Storage::F32, Storage::Bf16] {
+                for k in [
+                    Kernel::DropoutKey(inp, out),
+                    Kernel::DropoutBwd(inp, out),
+                    Kernel::DropoutApply(inp, out),
+                ] {
+                    let (ptx, name) = module(k);
+                    assert!(ptx.contains(".visible .entry "), "{k:?}");
+                    assert!(name.ends_with('\0'), "{k:?}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

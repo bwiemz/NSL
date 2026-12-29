@@ -39,3 +39,29 @@
 model WrgaAdapter():
     fn forward(self, x: Tensor) -> Tensor:
         return x
+
+## Low-Rank Adaptation residual branch (Hu et al., 2021):
+## `delta(x) = (alpha / rank) * ((x @ A) @ B)`.
+##
+## `a` is initialized with small normal weights `N(0, 1/d_in)` and `b` starts
+## at zero so the adapter contributes an exact zero residual at initialization.
+## Can be used directly in custom models or attached via
+## `@freeze` + `@adapter(type=lora, target=["GQAttention.wq", ...], rank=16, alpha=32)`.
+model LoRALinear(d_in: int, d_out: int, rank: int, alpha: float):
+    a: Tensor = randn([d_in, rank]) * sqrt(full([1], 1.0 / float(d_in)))
+    b: Tensor = zeros([rank, d_out])
+    _scale: float = alpha / float(rank)
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return ((x @ self.a) @ self.b) * self._scale
+
+## Gated Low-Rank Adaptation residual branch:
+## `delta(x) = gate * ((x @ A) @ B)` with a learned per-output channel gate.
+## Matches the `@wrga(mode=auto, adapter=GatedLoRA, ...)` custom adapter contract.
+model GatedLoRA(d_in: int, d_out: int, rank: int):
+    a: Tensor = randn([d_in, rank]) * sqrt(full([1], 1.0 / float(d_in)))
+    b: Tensor = zeros([rank, d_out])
+    gate: Tensor = ones([d_out])
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return self.gate * ((x @ self.a) @ self.b)

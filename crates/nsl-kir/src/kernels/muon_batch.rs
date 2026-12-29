@@ -507,6 +507,169 @@ fn build_update() -> KernelIR {
     finish(b, exit)
 }
 
+/// BF16 workspace variants of the batched Muon Newton-Schulz kernels:
+/// momentum `m`, grad `g`, param `p`, and `norms` stay f32, while the
+/// Newton-Schulz iterate `Y`/`Y2` and Gram workspaces `A`/`AA` are stored
+/// bf16 (halving workspace VRAM and running the 3 batched NS GEMMs on BF16
+/// Tensor Cores with f32 accumulation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MuonBatchBf16Op {
+    Pack,
+    Poly,
+    Update,
+}
+
+impl MuonBatchBf16Op {
+    pub const ALL: [MuonBatchBf16Op; 3] = [
+        MuonBatchBf16Op::Pack,
+        MuonBatchBf16Op::Poly,
+        MuonBatchBf16Op::Update,
+    ];
+
+    pub fn kernel_name(self) -> &'static str {
+        match self {
+            MuonBatchBf16Op::Pack => "nsl_muon_batch_pack_bf16",
+            MuonBatchBf16Op::Poly => "nsl_muon_batch_poly_bf16",
+            MuonBatchBf16Op::Update => "nsl_muon_batch_update_bf16",
+        }
+    }
+
+    pub fn param_names(self) -> &'static [&'static str] {
+        match self {
+            MuonBatchBf16Op::Pack => MuonBatchOp::Pack.param_names(),
+            MuonBatchBf16Op::Poly => MuonBatchOp::Poly.param_names(),
+            MuonBatchBf16Op::Update => MuonBatchOp::Update.param_names(),
+        }
+    }
+}
+
+fn bf16_ptr() -> KirType {
+    KirType::Ptr(Box::new(KirType::Bf16), AddressSpace::Global)
+}
+
+fn load_bf16_as_f32(b: &mut KirBuilder, base: VarId, i: VarId) -> VarId {
+    let h = load_at(b, KirType::Bf16, AddressSpace::Global, base, i);
+    cast(b, h, KirType::F32)
+}
+
+fn store_f32_as_bf16(b: &mut KirBuilder, base: VarId, i: VarId, v: VarId) {
+    let h = cast(b, v, KirType::Bf16);
+    store_at(b, KirType::Bf16, AddressSpace::Global, base, i, h);
+}
+
+/// Build BF16 workspace variant `op` as KIR.
+pub fn build_bf16(op: MuonBatchBf16Op) -> KernelIR {
+    match op {
+        MuonBatchBf16Op::Pack => build_pack_bf16(),
+        MuonBatchBf16Op::Poly => build_poly_bf16(),
+        MuonBatchBf16Op::Update => build_update_bf16(),
+    }
+}
+
+/// [`build_bf16`] lowered to a NUL-terminated PTX module.
+pub fn ptx_bf16(op: MuonBatchBf16Op) -> Vec<u8> {
+    verified_ptx(build_bf16(op))
+}
+
+fn build_pack_bf16() -> KernelIR {
+    use AddressSpace::Global;
+    use KirType::{F32, U32, U64};
+    let mut b = KirBuilder::new(MuonBatchBf16Op::Pack.kernel_name());
+    let mtab = b.add_param("mtab", table(), Global);
+    let gtab = b.add_param("gtab", table(), Global);
+    let mu = b.add_param("mu", F32, Global);
+    let nest = b.add_param("nest", U32, Global);
+    let norms = b.add_param("norms", f32_ptr(), Global);
+    let ybase = b.add_param("ybase", bf16_ptr(), Global);
+    let r = b.add_param("r", U32, Global);
+    let c = b.add_param("c", U32, Global);
+    let tr = b.add_param("tr", U32, Global);
+    let eps = b.add_param("eps", F32, Global);
+    let entry = b.new_block();
+    let mut n = None;
+    let (i, _, exit) = element(&mut b, entry, |b| *n.insert(op2(b, U32, KirOp::Mul, r, c)));
+    let n = n.expect("the element count");
+    let mat = matrix(&mut b, 1);
+    let mp = load_at(&mut b, f32_ptr(), Global, mtab, mat);
+    let gp = load_at(&mut b, f32_ptr(), Global, gtab, mat);
+    let iw = cast(&mut b, i, U64);
+    let x = load_at(&mut b, F32, Global, mp, iw);
+    let u_zero = konst(&mut b, U32, ConstValue::U32(0));
+    let nest_on = cmp(&mut b, nest, u_zero, CmpOp::Ne);
+    let u = update_direction(&mut b, nest_on, x, gp, iw, mu);
+    let nv = load_at(&mut b, F32, Global, norms, mat);
+    let root = var(&mut b, F32);
+    b.emit(KirOp::Sqrt(root, nv));
+    let denom = op2(&mut b, F32, KirOp::AddRn, root, eps);
+    let one = konst(&mut b, F32, ConstValue::F32(1.0));
+    let inv = op2(&mut b, F32, KirOp::Div, one, denom);
+    let y = op2(&mut b, F32, KirOp::MulRn, u, inv);
+    let d = workspace_index(&mut b, tr, i, r, c);
+    let at = slot(&mut b, mat, n, d);
+    store_f32_as_bf16(&mut b, ybase, at, y);
+    finish(b, exit)
+}
+
+fn build_poly_bf16() -> KernelIR {
+    use AddressSpace::Global;
+    use KirType::{F32, U32};
+    let mut b = KirBuilder::new(MuonBatchBf16Op::Poly.kernel_name());
+    let abase = b.add_param("abase", bf16_ptr(), Global);
+    let aabase = b.add_param("aabase", bf16_ptr(), Global);
+    let nsa = b.add_param("nsa", F32, Global);
+    let nsb = b.add_param("nsb", F32, Global);
+    let nsc = b.add_param("nsc", F32, Global);
+    let rdim = b.add_param("rdim", U32, Global);
+    let r2 = b.add_param("r2", U32, Global);
+    let entry = b.new_block();
+    let (i, _, exit) = element(&mut b, entry, |_| r2);
+    let mat = matrix(&mut b, 1);
+    let o = slot(&mut b, mat, r2, i);
+    let a = load_bf16_as_f32(&mut b, abase, o);
+    let aa = load_bf16_as_f32(&mut b, aabase, o);
+    let t1 = op2(&mut b, F32, KirOp::MulRn, a, nsb);
+    let t2 = op2(&mut b, F32, KirOp::MulRn, aa, nsc);
+    let v = op2(&mut b, F32, KirOp::AddRn, t1, t2);
+    let row = op2(&mut b, U32, KirOp::Div, i, rdim);
+    let start = op2(&mut b, U32, KirOp::Mul, row, rdim);
+    let col = op2(&mut b, U32, KirOp::Sub, i, start);
+    let diag = cmp(&mut b, row, col, CmpOp::Eq);
+    let shifted = op2(&mut b, F32, KirOp::AddRn, v, nsa);
+    let w = var(&mut b, F32);
+    b.emit(KirOp::Select(w, diag, shifted, v));
+    store_f32_as_bf16(&mut b, abase, o, w);
+    finish(b, exit)
+}
+
+fn build_update_bf16() -> KernelIR {
+    use AddressSpace::Global;
+    use KirType::{F32, U32, U64};
+    let mut b = KirBuilder::new(MuonBatchBf16Op::Update.kernel_name());
+    let ptab = b.add_param("ptab", table(), Global);
+    let ybase = b.add_param("ybase", bf16_ptr(), Global);
+    let r = b.add_param("r", U32, Global);
+    let c = b.add_param("c", U32, Global);
+    let tr = b.add_param("tr", U32, Global);
+    let decay = b.add_param("decay", F32, Global);
+    let step = b.add_param("step", F32, Global);
+    let entry = b.new_block();
+    let mut n = None;
+    let (i, _, exit) = element(&mut b, entry, |b| *n.insert(op2(b, U32, KirOp::Mul, r, c)));
+    let n = n.expect("the element count");
+    let mat = matrix(&mut b, 1);
+    let pp = load_at(&mut b, f32_ptr(), Global, ptab, mat);
+    let s = workspace_index(&mut b, tr, i, r, c);
+    let at = slot(&mut b, mat, n, s);
+    let o = load_bf16_as_f32(&mut b, ybase, at);
+    let iw = cast(&mut b, i, U64);
+    let p = load_at(&mut b, F32, Global, pp, iw);
+    let t1 = op2(&mut b, F32, KirOp::MulRn, p, decay);
+    let t2 = op2(&mut b, F32, KirOp::MulRn, step, o);
+    let v = op2(&mut b, F32, KirOp::SubRn, t1, t2);
+    store_at(&mut b, F32, Global, pp, iw, v);
+    finish(b, exit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

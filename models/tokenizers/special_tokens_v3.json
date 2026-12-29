@@ -1,0 +1,42 @@
+{
+  "_comment": "Single source of truth for Tokenizer v3 reserved token surfaces (16 contiguous tail-reserved slots 32752..32767 in vocab 32768). extract.py neutralizes exactly these in raw text; train_tokenizer.py reserves exactly these; tokenizer_bpe pre-splits on them before BPE counting so zero compound special merges can form.",
+  "version": 3,
+  "vocab_size": 32768,
+  "surfaces": [
+    "<|endoftext|>",
+    "<|pad|>",
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|tool_call|>",
+    "<|tool_result|>",
+    "<|file_sep|>",
+    "<|repo_name|>",
+    "<|fim_prefix|>",
+    "<|fim_middle|>",
+    "<|fim_suffix|>",
+    "<|fim_pad|>",
+    "<|think|>",
+    "</think>",
+    "<|code_start|>",
+    "<|code_end|>"
+  ],
+  "tokenizer": "nsl_code_v3_v32768.json",
+  "ids": {
+    "<|endoftext|>": 32752,
+    "<|pad|>": 32753,
+    "<|im_start|>": 32754,
+    "<|im_end|>": 32755,
+    "<|tool_call|>": 32756,
+    "<|tool_result|>": 32757,
+    "<|file_sep|>": 32758,
+    "<|repo_name|>": 32759,
+    "<|fim_prefix|>": 32760,
+    "<|fim_middle|>": 32761,
+    "<|fim_suffix|>": 32762,
+    "<|fim_pad|>": 32763,
+    "<|think|>": 32764,
+    "</think>": 32765,
+    "<|code_start|>": 32766,
+    "<|code_end|>": 32767
+  }
+}
