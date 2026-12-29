@@ -1576,14 +1576,15 @@ fn field_may_take(tensor: i64) -> bool {
 /// Gives up a reference a container has to `tensor`, one it counted for
 /// itself, when it replaces the value or is freed. A tensor that something
 /// counting no reference has held ([`nsl_tensor_lend_uncounted`]) is left, to
-/// leak. While a `grad` block or train step is open, also under `@no_grad`,
-/// the release waits for `nsl_tape_stop`: the tape records some tensors
-/// without a reference.
+/// leak. So is a quantized weight, which compiled code types as a tensor: it
+/// is not an [`NslTensor`] and has no mark to say who holds it. While a `grad`
+/// block or train step is open, also under `@no_grad`, the release waits for
+/// `nsl_tape_stop`: the tape records some tensors without a reference.
 ///
 /// Only for a reference that was taken: releasing one that was not frees a
 /// tensor something else still uses.
 pub(crate) fn release_held(tensor: i64) {
-    if tensor == 0 || !field_may_take(tensor) {
+    if tensor == 0 || crate::quantize::is_qtensor(tensor) || !field_may_take(tensor) {
         return;
     }
     if autodiff::is_tape_open() {

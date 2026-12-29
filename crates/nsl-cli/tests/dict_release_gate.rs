@@ -452,3 +452,53 @@ print(run(1000))
         "7000",
     );
 }
+
+/// In a `quant` block model a weight is a quantized handle typed as a tensor,
+/// and `.clone()` of it is that handle again. A dict or list that replaces or
+/// is freed with one leaves it, rather than read it as a tensor.
+#[test]
+fn a_quantized_weight_in_a_dict_or_a_list_is_left_alone() {
+    prints_after_churn(
+        &[],
+        r#"model M:
+    w: Tensor = ones([4, 4])
+
+    fn weights(self) -> list<Tensor>:
+        return [self.w.clone() for i in range(3)]
+
+    fn copy_weight(self) -> Tensor:
+        return self.w.clone()
+
+    fn in_dict(self, x: Tensor) -> Tensor:
+        let d = {"w": self.w.clone(), "v": self.copy_weight()}
+        let y = x @ d["w"] + x @ d["v"]
+        d["w"] = self.copy_weight()
+        d["w"] = d["w"].to(cpu)
+        let z = y + x @ d["w"]
+        d["w"] = ones([4, 4])
+        return z + d["w"]
+
+    fn in_list(self, x: Tensor) -> Tensor:
+        let ws = self.weights()
+        let tail = ws[1:3]
+        let y = x @ ws[0]
+        for i in range(2):
+            let t = ws[i]
+            y = y + x @ t
+        ws[0] = ones([4, 4])
+        return y + ws[0] + x @ tail[1]
+
+fn run_quantized():
+    let m = M()
+    quant static q from m:
+        default: int8, per_tensor
+    let x = ones([4, 4])
+    for i in range(3):
+        print(sum(q.in_dict(x)).item())
+        print(sum(q.in_list(x)).item())
+
+run_quantized()
+"#,
+        "208\n272\n208\n272\n208\n272",
+    );
+}

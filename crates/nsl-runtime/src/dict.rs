@@ -472,6 +472,34 @@ mod tests {
         nsl_tensor_free(a);
     }
 
+    /// Compiled code types a quantized weight as a tensor, and `.clone()` of
+    /// one is the same handle with one more reference. It has no mark to say
+    /// who holds it, so a dict and a list leave it.
+    #[test]
+    fn a_quantized_weight_is_left_by_a_dict_and_a_list() {
+        use crate::list::{nsl_list_free, nsl_list_push_owned, nsl_list_set_owned};
+        use crate::quantize::{DTYPE_INT8, GRAN_PER_TENSOR, QuantizedTensor, alloc_qtensor};
+
+        let shape = [4_i64];
+        let weight = alloc_qtensor(shape.as_ptr(), 1, DTYPE_INT8, GRAN_PER_TENSOR, 0, 0) as i64;
+        let cloned = || {
+            nsl_tensor_retain(weight);
+            weight
+        };
+        let dict = nsl_dict_new();
+        nsl_dict_set_owned(dict, key(c"k"), cloned());
+        nsl_dict_set_owned(dict, key(c"k"), cloned());
+        nsl_dict_free(dict);
+        let list = nsl_list_new();
+        nsl_list_push_owned(list, cloned());
+        nsl_list_set_owned(list, 0, cloned());
+        nsl_list_free(list);
+        assert_eq!(QuantizedTensor::from_ptr_ref(weight).refcount.load(Ordering::SeqCst), 5);
+        for _ in 0..5 {
+            nsl_tensor_free(weight);
+        }
+    }
+
     /// A str is a key whatever it spells, and a container never is one. The
     /// first strs here begin as the headers of the runtime's objects do.
     #[test]

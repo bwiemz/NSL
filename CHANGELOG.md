@@ -2282,6 +2282,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
     - a list or tuple inside a list (`cache[i] = [k, v]` still peaks at 278 MB);
     - an element, or a name stored in a slot, that is also used as `k.T` or sliced (`ks[l][0:1, :]`), so a KV cache that multiplies by `k.T` needs `k.transpose(0, 1)` to be released;
     - a cache whose new entries come back in a tuple from a function that also passes them to a helper or uses them as `k.T` (a 4-layer, 512-step one still peaks at 1033 MB);
+    - a quantized weight (a `.clone()` or `.to()` of one in a `quant` block model), in a list or a dict;
     - anything stored inside a `grad`, `train` or `distill` block, and everything under `--source-ad` or `--linear-types`.
   - Speed and memory: the loops over int lists that were measured, a bubble sort among them, run as fast as before. An element of a list of tensors read in place (`sum(ts[i])`, `ts[i].sum()`) now holds a reference for the statement: on tiny tensors such a loop is about 15% slower (1.5 million reads, 0.19 s against 0.16 s). A name bound to an element of a list of tensors (`let a = ts[i]`) now takes and releases a reference, about 20 ns a read: a loop that does nothing else with `a` takes 0.7 s for 30 million reads against 0.09 s before, and one that also sums it is about 25% slower. A list or tuple takes the same memory as before.
 
@@ -2290,7 +2291,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - A key-value cache grown with `tensor_cat` for 600 steps peaked at 415 MB and now peaks at 13 MB; one of 1,000 steps went from 384 MB to 13 MB.
   - This covers `d[k] = v`, `d[k] op= v` and dict literals, when `v` is a new tensor (an operation, a slice, a function that returns a new one) or a name that nothing else holds.
   - `d[k]` copies a tensor as before. A value read by name (`d.k`, a `grad` target, a dict with mixed value types) stays alive for good.
-  - Still kept, as before: a value taken from a parameter, field or list, a value stored from a name that was first passed to a function of yours, anything stored inside a `grad`, `train` or `distill` block, and everything under `--source-ad` or `--linear-types`.
+  - Still kept, as before: a value taken from a parameter, field or list, a value stored from a name that was first passed to a function of yours, a quantized weight, anything stored inside a `grad`, `train` or `distill` block, and everything under `--source-ad` or `--linear-types`.
   - While a `grad` block or train step is open, also in a `@no_grad` function it calls, a release waits until the block ends.
 <!-- nan-relu-sign-and-bad-indices -->
 - **`relu` and `sign` keep a NaN.** Both turned it into 0, so a network that had diverged could go on reporting finite losses. On the CPU, `relu`'s gradient passes a NaN input the incoming gradient, as PyTorch's does, in both AD modes; `abs` and `l1_loss` still give a NaN input no gradient. `sign(NaN)` is NaN as in NumPy (PyTorch gives 0); `nsl.math`'s scalar `sign` agrees. The CUDA kernels are unchanged: `relu` and `sign` still give 0 there, and `relu`'s tape-AD gradient still gives a NaN input none.
