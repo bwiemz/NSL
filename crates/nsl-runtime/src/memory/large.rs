@@ -23,6 +23,10 @@
 //! memory until they are written to. It is not made from a kept buffer, which
 //! would have to be cleared all over, nor kept when freed, and its size does
 //! not count towards what was once in use. It does push kept buffers out.
+//!
+//! While a buffer is kept, the start of it cannot be read or written. Reading a
+//! freed tensor of this size crashed when the buffer was unmapped at once, and
+//! it still does, rather than reading what the buffer holds next.
 
 use std::alloc::{Layout, alloc, alloc_zeroed, dealloc, realloc};
 use std::cell::Cell;
@@ -46,6 +50,11 @@ const DEFAULT_LIMIT_MB: usize = 1024;
 
 /// Most buffers kept.
 const MOST_KEPT: usize = 16;
+
+/// Bytes at the start of a kept buffer that are closed to reads and writes. A
+/// pass over a freed tensor starts here. Closing all of it would cost as much
+/// again as a tenth of a pass, for each reuse.
+const GUARDED: usize = 1 << 20;
 
 /// Whether `CACHE` is in use: in a program, not in a shared library, whose host
 /// decides about its own memory.
@@ -262,6 +271,28 @@ pub(super) fn for_size(size: usize) -> Option<&'static Mutex<Cache>> {
     (size >= COUNTED && ON.load(Ordering::Relaxed)).then_some(&CACHE)
 }
 
+/// Closes the whole pages among the first `GUARDED` bytes of a buffer to reads
+/// and writes, or opens them again. Returns whether it did.
+///
+/// # Safety
+/// The buffer is an allocation that nothing uses while it is closed.
+#[cfg(unix)]
+unsafe fn set_open((at, size): Buffer, open: bool) -> bool {
+    // SAFETY: reads a constant of the system.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let start = at.next_multiple_of(page);
+    let end = (at + size.min(GUARDED)) / page * page;
+    let access = if open { libc::PROT_READ | libc::PROT_WRITE } else { libc::PROT_NONE };
+    // SAFETY: whole pages inside the caller's allocation.
+    end <= start || unsafe { libc::mprotect(start as *mut libc::c_void, end - start, access) == 0 }
+}
+
+/// Buffers are only kept where `set_open` can close them.
+#[cfg(not(unix))]
+unsafe fn set_open(_: Buffer, _: bool) -> bool {
+    true
+}
+
 fn lock(cache: &Mutex<Cache>) -> MutexGuard<'_, Cache> {
     cache.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -274,8 +305,13 @@ fn layout(size: usize) -> Layout {
 /// The buffers are allocations nothing uses, with the sizes given.
 unsafe fn free_all(buffers: Vec<Buffer>) {
     for (at, size) in buffers {
-        // SAFETY: the caller's promise.
-        unsafe { dealloc(at as *mut u8, layout(size)) };
+        // SAFETY: the caller's promise. The allocator may write into what it is
+        // given back, so it is opened first; if that fails it is leaked.
+        unsafe {
+            if size < LARGE || set_open((at, size), true) {
+                dealloc(at as *mut u8, layout(size));
+            }
+        }
     }
 }
 
@@ -342,6 +378,8 @@ pub(super) unsafe fn allocate(cache: &Mutex<Cache>, size: usize, zeroed: bool) -
     // nothing uses, and it is taken out of the cache.
     unsafe {
         free_all(unwanted);
+        // A buffer that cannot be opened again is leaked.
+        let found = found.filter(|&buffer| set_open(buffer, true));
         let at = match found {
             Some((at, had)) if had == size => at as *mut u8,
             Some((at, had)) => {
@@ -370,7 +408,17 @@ pub(super) unsafe fn allocate(cache: &Mutex<Cache>, size: usize, zeroed: bool) -
 /// `at` is an allocation of `size` bytes and alignment 8 that nothing uses
 /// from here on.
 pub(super) unsafe fn free(cache: &Mutex<Cache>, at: *mut u8, size: usize) {
-    let unwanted = lock(cache).release(at as usize);
+    let unwanted = {
+        let mut cache = lock(cache);
+        let unwanted = cache.release(at as usize);
+        // Closed under the lock, so that no thread takes it before.
+        if let Some(&buffer) = cache.kept.last().filter(|kept| kept.0 == at as usize) {
+            // SAFETY: a kept buffer, which nothing uses. One that stays open
+            // is only not guarded.
+            unsafe { set_open(buffer, false) };
+        }
+        unwanted
+    };
     // SAFETY: the caller's buffer and buffers that were kept.
     unsafe {
         match unwanted {
@@ -685,6 +733,42 @@ mod tests {
         assert_eq!(limit_of(Some("0")), 0);
         assert_eq!(limit_of(Some(" 64 ")), 64 << 20);
         assert_eq!(limit_of(Some("lots")), DEFAULT_LIMIT_MB << 20);
+    }
+
+    /// What `/proc/self/maps` says may be done with the byte at `at`.
+    #[cfg(target_os = "linux")]
+    fn access(at: usize) -> String {
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        maps.lines()
+            .find_map(|line| {
+                let (range, rest) = line.split_once(' ')?;
+                let (from, to) = range.split_once('-')?;
+                let from = usize::from_str_radix(from, 16).ok()?;
+                let to = usize::from_str_radix(to, 16).ok()?;
+                (from <= at && at < to).then(|| rest[..3].to_string())
+            })
+            .expect("a mapped address")
+    }
+
+    /// A read of a freed tensor still crashes while its buffer waits.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_start_of_a_kept_buffer_is_closed_until_it_is_used_again() {
+        let cache = Mutex::new(Cache::new(1024 * MB));
+        // SAFETY: each buffer is used within its size and freed once.
+        unsafe {
+            let first = allocate(&cache, LARGE, false);
+            let start = (first as usize).next_multiple_of(64 << 10);
+            let past = first as usize + 2 * GUARDED;
+            free(&cache, first, LARGE);
+            assert_eq!((access(start), access(past)), ("---".to_string(), "rw-".to_string()));
+            let again = allocate(&cache, LARGE, false);
+            assert_eq!(again, first);
+            assert_eq!(access(start), "rw-");
+            std::ptr::write_bytes(again, 1, LARGE);
+            free(&cache, again, LARGE);
+            free_all(lock(&cache).empty());
+        }
     }
 
     /// Real memory through the cache: a buffer comes back as it was or resized
