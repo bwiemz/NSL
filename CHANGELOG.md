@@ -2271,6 +2271,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- List elements are released when replaced or freed with their list (2026-12-28). -->
+- **A list releases a tensor when its slot is written over, and when the list is freed.** A list never gave up an element, so a key-value cache kept in a list leaked every entry it replaced.
+  - A 4-layer GPT generating 1,024 tokens with a KV cache peaked at 2090 MB and now peaks at 17 MB, with the same output.
+  - A cache grown through a tuple-returning function for 600 steps went from 277 MB to 13 MB, a list element replaced and read back from 231 MB to 13 MB, lists made in a loop from 231 MB to 12 MB, and a list field replaced by its method from 140 MB to 13 MB.
+  - This covers `xs.append(v)`, `xs[i] = v`, `xs[i] op= v`, list literals and comprehensions, when `v` is a new tensor or a name that alone holds it. A name taken out of a returned tuple counts when every `return` of the callee puts a new tensor of its own at that position.
+  - Whatever may keep an element gets it for good, as before: a second name that is stored or returned, iteration, slicing, or a function that keeps its argument.
+  - The items of a list written as the argument of `stack` or `tensor_cat` no longer count as kept by the function, and a method call is judged by the method of the receiver's model when several models have one of that name, so some temporaries passed as arguments are now freed.
+  - Still kept, as before: a list or tuple inside a list (`cache[i] = [k, v]` still peaks at 278 MB), anything stored inside a `grad`, `train` or `distill` block, and everything under `--source-ad` or `--linear-types`.
+
 <!-- Dict values are released when replaced or freed with their dict (2026-12-28). -->
 - **A dict releases a tensor when its entry is replaced, and when the dict is freed.** A dict never gave up a value, so a loop that updated one leaked a tensor a step.
   - A key-value cache grown with `tensor_cat` for 600 steps peaked at 415 MB and now peaks at 13 MB; one of 1,000 steps went from 384 MB to 13 MB.
