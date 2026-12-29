@@ -2283,6 +2283,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - `model_save` (and `nsl convert` and `nsl cep`) now record in the file's header that its tensors are row-major, and a file without that record, from an earlier build, is read as it was written. A block-packed `datatype` takes its blocks from the longer entry. A 1-D expanded field takes the first element, the only one those builds saved correctly, with a warning when the others differ. The other elements are still junk when such a file is loaded into a field that is not expanded, so load it into the expanded model and save it again. A 1-D strided view (a column of a matrix) was saved as whatever lay next to it, and those values cannot be recovered.
   - The embedded and sidecar weights of a `--standalone` build are matched to parameters by name and converted to the field's dtype (f64, f32, fp16, bf16). They were handed out in the file's sorted order (fields `z` and `a` got each other's values) and copied as f64 bytes, so an f32 field held junk. A name, shape or dtype that does not fit is now refused. So is a `model_load` of a sub-model (`m.enc`) when the file does not say which tensors are its own, as when its parent has fields of the same names.
   - The same mistake is fixed where else a tensor's bytes are copied out: `nsl_model_call` results that are views and gradients from `nsl_model_backward` (nslpy reads both as row-major), pipeline stage messages, `@inspect` dumps and statistics, tensor trace statistics (which also read a half-precision tensor past its end), a prompt's token ids held in a 1-D view, and the disaggregated worker's argmax.
+<!-- Temporaries of model field initializers released (2026-12-29). -->
+- **A model field's initializer no longer leaks the tensors it makes on the way to the value.** `w: Tensor = randn([n, n]) * 0.02` kept the `randn` for the life of the process, so the standard library's layers held about twice the memory of their weights.
+  - An initializer that gives a tensor to a function, constructor or method of yours, or to a function value (`head: Head = Head(ones([n]) * 2.0)`), still keeps its tensors: what is called may hold one without a reference of its own.
+  - So does an initializer that builds a list, dict or tuple from computed values the checker does not type as tensors (`[t * 2.0]` with an unannotated `t`).
 <!-- AWQ scale count checked on load (2026-12-29). -->
 - **A quantized model file with the wrong number of AWQ channel scales is refused.** `model_load` and `load_quantized_safetensors` took any number of them. `matmul` then ignored them and `dequantize` applied them to the first rows only, so the model gave wrong numbers without a message. Files NSL wrote are not affected.
 
@@ -4315,6 +4319,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   restored to their pre-700bfaa8 structural assertions now that R7 is retired.
 
 ### Changed
+
+<!-- Attention intermediates released after their last use (2026-12-29). -->
+- **The built-in attention (`scaled_dot_product_attention` and its `_masked` and `_packed` forms) uses much less memory.** It releases each step of its computation after its last use, also while a gradient tape records. It used to keep the score matrices until the tape stopped, four `batch x heads x S x S` tensors per layer in training where the backward reads one, and without a tape until the whole attention was done. Peak memory of a forward and backward through two layers fell from about 1.2 GB to 405 MB, the figure of the same attention written out. Outputs and gradients have the same bits.
 
 <!-- CPU conv2d, pooling and slice-gradient kernels (2026-12-28). -->
 - **CPU `conv2d` and its gradients are over 10x faster, and slice gradients and pooling faster.**
