@@ -291,7 +291,7 @@ pub static REGISTRY: &[EnvVar] = &[
         "1024",
         Perf,
         Runtime,
-        "Most MiB of freed CPU buffers of 32 MiB and more that a program keeps for reuse. 0 returns each to the system, so that a use after free of one faults."
+        "Most MiB of freed CPU buffers of 32 MiB and more kept for reuse (none under ulimit -v or -d). 0 returns each to the system, so a use after free of one faults."
     ),
     var!(
         "NSL_CPU_THREADS",

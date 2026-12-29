@@ -219,9 +219,12 @@ leaves its host's allocator alone.
 glibc maps each buffer of 32 MiB and more on its own whatever the settings, and
 unmaps it when freed. A program keeps such buffers itself (`memory/large.rs`)
 and gives them to later allocations, resizing one where the size differs. What
-it keeps and the buffers of 1 MiB and more in use together stay within what
-such buffers took at once before, and what it keeps within `NSL_CPU_CACHE_MB`
-(1024).
+it keeps and the tensor buffers in use together stay within what tensor buffers
+took at once before (those under 1 MiB are counted a MiB at a time, those under
+1 KiB not at all), and what it keeps within `NSL_CPU_CACHE_MB` (1024). A
+zero-filled buffer is neither made from a kept one nor kept, and does not count
+towards that mark: the pages of a new one take no memory until written to. Under
+a limit on the address space (`ulimit -v`, `-d`) nothing is kept.
 
 **Kernel threads** (`src/par.rs`). On Linux a compiled program (one whose
 `main` ran `nsl_args_init`) keeps a pool of threads from its first large kernel

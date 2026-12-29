@@ -16,7 +16,8 @@ pub extern "C" fn nsl_alloc(size: i64) -> *mut u8 {
         return std::ptr::null_mut();
     }
     let layout = Layout::from_size_align(size as usize, 8).unwrap();
-    let ptr = unsafe { alloc(layout) };
+    // SAFETY: `size > 0`.
+    let ptr = large::retrying(|| unsafe { alloc(layout) });
     if ptr.is_null() {
         crate::nsl_log!(ERROR, "nsl", "nsl: out of memory");
         std::process::abort();
@@ -57,8 +58,11 @@ pub(crate) fn checked_alloc(size: usize) -> *mut u8 {
     let ptr = match large::for_size(size) {
         // SAFETY: `size > 0`.
         Some(cache) => unsafe { large::allocate(cache, size, false) },
-        // SAFETY: `size > 0`.
-        None => unsafe { alloc(Layout::from_size_align(size, 8).unwrap()) },
+        None => {
+            large::count_small(size as isize);
+            // SAFETY: `size > 0`.
+            large::retrying(|| unsafe { alloc(Layout::from_size_align(size, 8).unwrap()) })
+        }
     };
     if ptr.is_null() {
         crate::nsl_log!(ERROR, "nsl", "nsl: out of memory");
@@ -82,8 +86,11 @@ pub(crate) fn checked_alloc_zeroed(size: usize) -> *mut u8 {
     let ptr = match large::for_size(size) {
         // SAFETY: `size > 0`.
         Some(cache) => unsafe { large::allocate(cache, size, true) },
-        // SAFETY: `size > 0`.
-        None => unsafe { std::alloc::alloc_zeroed(Layout::from_size_align(size, 8).unwrap()) },
+        None => {
+            large::count_small(size as isize);
+            // SAFETY: `size > 0`.
+            large::retrying(|| unsafe { std::alloc::alloc_zeroed(Layout::from_size_align(size, 8).unwrap()) })
+        }
     };
     if ptr.is_null() {
         crate::nsl_log!(ERROR, "nsl", "nsl: out of memory");
@@ -117,7 +124,9 @@ pub(crate) unsafe fn checked_realloc(ptr: *mut u8, old_size: usize, new_size: us
         peak::record_free(old_size);
         peak::record_alloc(new_size);
     }
-    let new_ptr = unsafe { std::alloc::realloc(ptr, old_layout, new_size) };
+    // A realloc that fails leaves the buffer as it was, to be tried again.
+    // SAFETY: the caller's promise, and `new_size > 0`.
+    let new_ptr = large::retrying(|| unsafe { std::alloc::realloc(ptr, old_layout, new_size) });
     if new_ptr.is_null() {
         crate::nsl_log!(ERROR, "nsl", "nsl: out of memory");
         std::process::abort();
@@ -136,8 +145,11 @@ pub(crate) unsafe fn checked_free(ptr: *mut u8, size: usize) {
         match large::for_size(size) {
             // SAFETY: the caller's promise.
             Some(cache) => unsafe { large::free(cache, ptr, size) },
-            // SAFETY: the caller's promise.
-            None => unsafe { dealloc(ptr, Layout::from_size_align(size, 8).unwrap()) },
+            None => {
+                large::count_small(-(size as isize));
+                // SAFETY: the caller's promise.
+                unsafe { dealloc(ptr, Layout::from_size_align(size, 8).unwrap()) }
+            }
         }
     }
 }

@@ -111,7 +111,8 @@ including the autodiff `TAPE` itself.)
 | `nsl-runtime/src/trace.rs` | `PAUSED` | FFI/RUNTIME-OK | Depth of `TracePause` guards on this thread: an f16/bf16 kernel that computes in f32 traces one op, not its conversions. Scoped to one runtime call and released on drop. |
 | `nsl-runtime/src/trace.rs` | `TRACE_TEST_RECORDING` | TEST | `#[cfg(test)]`; exists precisely because a process-global flag let parallel test threads inject stray ops (the bug class this whole doc is about). |
 | `nsl-runtime/src/memory.rs` | `ALLOC_COUNT`, `FREE_COUNT`, `ALLOC_BYTES`, `FREE_BYTES`, `CUDA_ALLOC_COUNT`, `CUDA_FREE_COUNT`, `CUDA_ALLOC_BYTES`, `CUDA_FREE_BYTES` | TEST | `#[cfg(test)]` fuzz counters (NOT feature-gated, as previously claimed). |
-| `nsl-runtime/src/memory/large.rs` | `CACHE`, `ON` | RUNTIME-OK | Process-wide, not thread-local: the freed CPU tensor buffers of 32 MiB and more that a program keeps for its next allocations, and whether it keeps any. Memory belongs to the process; a buffer freed on one thread serves another. |
+| `nsl-runtime/src/memory/large.rs` | `CACHE`, `ON`, `SMALL` | RUNTIME-OK | Process-wide, not thread-local: the freed CPU tensor buffers of 32 MiB and more that a program keeps for its next allocations, whether it keeps any, and the bytes in use in buffers of 1 KiB to 1 MiB, which push kept ones out. Memory belongs to the process; a buffer freed on one thread serves another. |
+| `nsl-runtime/src/memory/large.rs` | `UNSAID` | RUNTIME-OK | What this thread allocated, less what it freed, in buffers of 1 KiB to 1 MiB and not yet added to `SMALL`: it adds a MiB at a time so that a small allocation takes no lock and no atomic. A thread that exits leaves under 1 MiB uncounted. |
 <!-- TL-INVENTORY-END -->
 
 Retired: the `nsl-cli` build-path globals (`WRGA_TARGET_OVERRIDE` /
