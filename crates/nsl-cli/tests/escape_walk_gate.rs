@@ -239,3 +239,55 @@ run()
 "#;
     prints(&format!("{chain}{body}"), "64\n128\n1152");
 }
+
+/// A tensor that only picks an element out, or filters one, in a
+/// comprehension is not put into the list, so a temporary passed for it is
+/// freed with the statement.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_temporary_only_indexed_with_in_a_comprehension_is_freed() {
+    // 8 MB a call: 200 of them do not fit in the limit unless each is freed.
+    let source = r#"fn pick(table: Tensor, ids: Tensor) -> float:
+    let got = [table[ids.shape[0] - 1000000].sum().item() for i in range(1)]
+    return got[0]
+
+fn count(ids: Tensor) -> int:
+    return len([[1 for j in range(2) if j < ids.shape[0]] for i in range(1)])
+
+fn run():
+    let total = 0.0
+    let table = ones([3, 2])
+    for i in range(200):
+        total += pick(table, ones([1000000]))
+        total += float(count(ones([1000000])))
+    print(total)
+
+run()
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("main.nsl"), source).unwrap();
+    let built = Command::new(env!("CARGO_BIN_EXE_nsl"))
+        .args(["build", "main.nsl", "-o", "prog"])
+        .current_dir(dir.path())
+        .env(
+            "NSL_STDLIB_PATH",
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib"),
+        )
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let out = Command::new("sh")
+        .args(["-c", "ulimit -v 200000; exec ./prog"])
+        .current_dir(dir.path())
+        .env("MALLOC_ARENA_MAX", "1")
+        .env("NSL_CPU_THREADS", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && out.stdout.trim_ascii_end() == b"600",
+        "{:?}\n{}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

@@ -41,7 +41,7 @@
 //!   * it is placed in an aggregate literal (`[p]`, `(p, q)`, `{"k": p}`),
 //!     unless that is the list `stack` or `tensor_cat` copies from,
 //!   * it is captured by a lambda, or named by the element or an iterable of
-//!     a comprehension,
+//!     a comprehension other than to index or filter,
 //!   * it is yielded,
 //!   * it is passed to a callee that escapes it in turn.
 //!
@@ -895,7 +895,7 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             // A lambda body can outlive the call frame; anything it mentions
             // escapes, wherever in it that is.
             ExprKind::Lambda { body, .. } => {
-                let t = self.taint_of_mentions(body);
+                let t = self.taint_of_mentions(body, true);
                 self.escape_all(&t);
                 Taint::new()
             }
@@ -928,14 +928,14 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             } => {
                 for g in generators {
                     let mut t = self.taint_of(&g.iterable);
-                    t.extend(self.taint_of_mentions(&g.iterable));
+                    t.extend(self.taint_of_mentions(&g.iterable, false));
                     self.escape_all(&t);
                     for condition in &g.conditions {
                         self.visit_reads(condition);
                     }
                 }
                 let mut t = self.taint_of(element);
-                t.extend(self.taint_of_mentions(element));
+                t.extend(self.taint_of_mentions(element, false));
                 self.escape_all(&t);
                 Taint::new()
             }
@@ -1250,9 +1250,14 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
     }
 
     /// The parameters behind every name `e` mentions, at any depth: what a
-    /// lambda captures, and what a comprehension may put into its list.
-    fn taint_of_mentions(&self, e: &Expr) -> Taint {
-        let mut mentions = Mentions::default();
+    /// lambda captures (`captured`), or what a comprehension may put into its
+    /// list. An index or a condition there is only read, and the list is given
+    /// neither; what a call in one keeps is found by the walk of each part.
+    fn taint_of_mentions(&self, e: &Expr, captured: bool) -> Taint {
+        let mut mentions = Mentions {
+            captured,
+            ..Mentions::default()
+        };
         mentions.visit_expr(e);
         if mentions.opaque {
             return self.params.values().copied().collect();
@@ -1268,11 +1273,13 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
     }
 }
 
-/// Every name an expression reads.
+/// The names an expression mentions; see [`Walker::taint_of_mentions`].
 #[derive(Default)]
 struct Mentions {
     names: HashSet<Symbol>,
     self_ref: bool,
+    /// A closure keeps every name it mentions, an index or a condition too.
+    captured: bool,
     /// It holds a block the visitor does not look into.
     opaque: bool,
 }
@@ -1284,11 +1291,26 @@ impl Visitor for Mentions {
     }
 
     fn visit_expr(&mut self, expr: &Expr) {
-        match expr.kind {
+        match &expr.kind {
             ExprKind::Ident(sym) => {
-                self.names.insert(sym);
+                self.names.insert(*sym);
             }
             ExprKind::SelfRef => self.self_ref = true,
+            ExprKind::Subscript { object, .. } if !self.captured => self.visit_expr(object),
+            ExprKind::ListComp {
+                element,
+                generators,
+            } if !self.captured => {
+                self.visit_expr(element);
+                for g in generators {
+                    self.visit_expr(&g.iterable);
+                }
+            }
+            ExprKind::Lambda { body, .. } => {
+                let outer = std::mem::replace(&mut self.captured, true);
+                self.visit_expr(body);
+                self.captured = outer;
+            }
             _ => walk_expr(self, expr),
         }
     }
@@ -1802,6 +1824,29 @@ mod tests {
         let a = analyze_src("fn f(into, a, b):\n    a = b\n    into.append(a)\n");
         assert!(!a.param_is_captive("f", 1));
         assert!(!a.param_is_captive("f", 2), "b is stored under the name a");
+    }
+
+    /// What only picks an element out, or filters one, is not put into the
+    /// list: counting it kept a temporary passed for it, which then leaked.
+    #[test]
+    fn a_comprehension_is_not_given_an_index_or_a_condition() {
+        for body in [
+            "    return len([table[p.shape[0] - 1] for i in range(1)])\n",
+            "    return len([i for i in table[p.shape[0]:]])\n",
+            "    return len([table[0][len(table[p.shape[0]])] for i in range(1)])\n",
+            "    return len([[1 for j in range(2) if j < sum(p).item()] for i in range(1)])\n",
+        ] {
+            let a = analyze_src(&format!("fn f(table, p):\n{body}"));
+            assert!(a.param_is_captive("f", 1), "{body}");
+        }
+        // A closure there keeps what it names, and a call what it stores.
+        for body in [
+            "    return len([|| table[p.shape[0]] for i in range(1)])\n",
+            "    return len([table[add(table, p)] for i in range(1)])\n",
+        ] {
+            let a = analyze_src(&format!("{KEEP}fn f(table, p):\n{body}"));
+            assert!(!a.param_is_captive("f", 1), "{body}");
+        }
     }
 
     /// Each pass carries an alias one assignment further, so the walk must go
