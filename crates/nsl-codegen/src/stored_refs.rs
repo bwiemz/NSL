@@ -79,9 +79,6 @@ pub struct StoredRefs {
     /// The functions whose declared result holds no tensor: they return
     /// nothing, a number, a bool or a string.
     scalar_returns: HashSet<String>,
-    /// Of those, the parameters that a list or dict may be given to without
-    /// being kept: see [`Callees::takes_elements_only`].
-    reading_params: HashSet<(String, usize)>,
     outlives: HashSet<NodeId>,
     /// See [`Self::borrowed_element`].
     borrowed_elements: HashSet<NodeId>,
@@ -326,17 +323,6 @@ impl StoredRefs {
             resolve,
             is_model: types.is_model,
         };
-        for (key, def) in imported.iter().chain(&local) {
-            for (i, param) in def.params.iter().enumerate() {
-                let reads = refs.scalar_returns.contains(key)
-                    && calls.takes_elements_only(key, def, param.name, &mut HashSet::new());
-                if reads {
-                    refs.reading_params.insert((key.clone(), i));
-                } else {
-                    refs.reading_params.remove(&(key.clone(), i));
-                }
-            }
-        }
         refs.only_read = only_read(stmts, calls, &refs.constructors);
         let unannounced = unannounced(stmts, resolve, types.is_tensor);
         for body in &bodies {

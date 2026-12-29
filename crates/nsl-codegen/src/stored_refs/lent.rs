@@ -466,18 +466,7 @@ impl Uses<'_> {
                 // Its result holds nothing, and what it stores takes its own
                 // reference.
                 if self.refs.scalar_returns.contains(&name) {
-                    for (i, arg) in args.iter().enumerate() {
-                        // One of the containers, only taken elements out of.
-                        let read = arg.name.is_none()
-                            && self.capturing == 0
-                            && matches!(unparen(&arg.value).kind,
-                                ExprKind::Ident(list) if self.of.contains(&list))
-                            && self.refs.reading_params.contains(&(name.clone(), i));
-                        if !read {
-                            self.consume(&arg.value);
-                        }
-                    }
-                    return;
+                    return self.args(args, true);
                 }
                 let builtin = !self.refs.callees.contains_key(&name)
                     && !self.refs.constructors.contains(&name);
