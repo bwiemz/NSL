@@ -381,11 +381,14 @@ several threads through `src/par.rs`; every split gives the same bits, so
 
 Host matmul reads its operands through their strides, so a transposed weight is
 not copied first. It uses the `matrixmultiply` kernels, which are picked for
-the CPU at run time, and its own loops for products of a few rows. Both add an
-element's products in the order of `k`, in blocks of 256, fused with
-multiply-add where the CPU has it. A result is therefore the same alone or in a
-batch and from a view or a contiguous copy, but its last bits can differ
-between a CPU with FMA and one without.
+the CPU at run time, and its own loops for products of a few rows. A product of
+up to 12 columns (a matrix times a column vector) goes to the kernels in
+`src/cpu_matmul/narrow.rs` on x86 with AVX2 and FMA or AVX-512: the packing
+kernel's tiles are up to 16 columns wide, so they work on the rows of A side by
+side instead. All of these add an element's products in the order of `k`, in
+blocks of 256, fused with multiply-add where the CPU has it. A result is
+therefore the same alone or in a batch and from a view or a contiguous copy,
+but its last bits can differ between a CPU with FMA and one without.
 
 The f32 `exp` and `tanh` of tensor ops, and what is built from them (sigmoid,
 SiLU, GELU, softmax, log-softmax), do not come from libm: `src/vmath.rs`

@@ -4336,6 +4336,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+<!-- CPU matmul with few columns (2026-12-29). -->
+- **A matrix times a column vector, or times a matrix of up to 12 columns, is several times faster on the CPU.** The packing kernel fills tiles up to 16 columns wide, so for one column it mostly computed columns that do not exist: `A @ x` with `x` of shape `[n, 1]` was several times slower than the same product written as a row. Such a product now works on the rows of `A` side by side, with AVX-512 or AVX2, and a transposed `A` times a column is computed as the row product it is. A loop of `tanh(A @ x + u)` runs about 4 to 5 times faster at both 256 and 4096. Results have the same bits as before.
+
 <!-- Attention intermediates released after their last use (2026-12-29). -->
 - **The built-in attention (`scaled_dot_product_attention` and its `_masked` and `_packed` forms) uses much less memory.** It releases each step of its computation after its last use, also while a gradient tape records. It used to keep the score matrices until the tape stopped, four `batch x heads x S x S` tensors per layer in training where the backward reads one, and without a tape until the whole attention was done. Peak memory of a forward and backward through two layers fell from about 1.2 GB to 405 MB, the figure of the same attention written out. Outputs and gradients have the same bits.
 
