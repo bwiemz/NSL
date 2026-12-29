@@ -120,6 +120,9 @@ pub enum Rewrite {
     CallForward,
     /// The shape `e` of `zeros(n)` or `x.reshape(-1)`, one int: `[e]`.
     ListOfOne,
+    /// The pipe `e` into a builtin, `x |> sin` or `x |> clamp(0.0, 1.0)`:
+    /// the call it stands for, `sin(x)` or `clamp(x, 0.0, 1.0)`.
+    PipeCall,
 }
 
 /// A call that hands a model to a function of the program. Where that function

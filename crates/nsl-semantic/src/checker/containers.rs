@@ -148,6 +148,7 @@ impl TypeChecker<'_> {
     /// `ty` as an error message names it.
     pub(crate) fn describe(&self, ty: &Type) -> String {
         match ty {
+            Type::Model { name, .. } if self.is_class(ty) => format!("class {}", self.resolve_name(*name)),
             Type::Struct { name, .. } | Type::Enum { name, .. } | Type::Model { name, .. } => {
                 self.resolve_name(*name)
             }
@@ -990,6 +991,16 @@ impl TypeChecker<'_> {
     /// An argument for a parameter with no type annotation, whose body was
     /// compiled for a tensor.
     pub(crate) fn check_untyped_argument(&mut self, i: usize, arg: &Arg, ty: &Type) {
+        if self.is_class(ty) {
+            // The function would be given a copy for instances of the model.
+            let name = self.describe(ty);
+            self.error(
+                format!("argument {} is the {name}, not an instance of it", i + 1),
+                arg.span,
+                "a model's name alone is the class; construct an instance with `(...)`",
+            );
+            return;
+        }
         if !matches!(family(ty), Family::Tensor | Family::Other) {
             self.error(
                 format!(

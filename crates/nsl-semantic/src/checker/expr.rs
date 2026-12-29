@@ -116,7 +116,11 @@ impl<'a> TypeChecker<'a> {
                 if let Some((sid, info)) = self.scopes.lookup(self.current_scope, *sym) {
                     let ty = info.ty.clone();
                     self.refuse_retyped_use(sid, *sym, &ty, expr.span);
-                    ty
+                    if self.callee != Some(expr.id) && self.class_bindings.contains(&(sid, *sym)) {
+                        self.class_value(ty)
+                    } else {
+                        ty
+                    }
                 } else {
                     let name = self.resolve_name(*sym);
                     let mut error = Diagnostic::error(format!("undefined variable `{name}`"))
@@ -146,7 +150,13 @@ impl<'a> TypeChecker<'a> {
             ExprKind::UnaryOp { op, operand } => self.check_unary_op(*op, operand, expr.span),
             ExprKind::Call { callee, args } => self.check_call(callee, args, expr.span),
             ExprKind::MemberAccess { object, member } => {
-                let ty = self.check_member_access(object, *member, expr.span);
+                let mut ty = self.check_member_access(object, *member, expr.span);
+                // A module exports the models it declares, never instances.
+                if self.callee != Some(expr.id)
+                    && matches!(self.type_map.get(&object.id), Some(Type::Module { .. }))
+                {
+                    ty = self.class_value(ty);
+                }
                 if self.callee != Some(expr.id)
                     && self.refuse_read_of_untyped(object, *member, expr.span)
                 {
@@ -216,6 +226,17 @@ impl<'a> TypeChecker<'a> {
                     _ => Type::Unknown,
                 }
             }
+            // `x |> sin` is `sin(x)`: the front end writes the call out, so
+            // that a builtin is typed, checked and compiled one way. (Into a
+            // builtin, a pipe was compiled as a call of the runtime function
+            // of that name, whatever the builtin takes and hands back.)
+            ExprKind::Pipe { left, right } if self.builtin_pipe_target(right).is_some() => {
+                let Some((callee, rest)) = self.builtin_pipe_target(right) else { return Type::Error };
+                let mut args = vec![Arg { name: None, value: (**left).clone(), span: left.span }];
+                args.extend_from_slice(rest);
+                self.rewrites.insert(expr.id, crate::Rewrite::PipeCall);
+                self.check_call(callee, &args, expr.span)
+            }
             ExprKind::Pipe { left, right } => {
                 let left_ty = self.check_expr(left);
                 let right_ty = self.check_expr(right);
@@ -233,13 +254,13 @@ impl<'a> TypeChecker<'a> {
                 if items.is_empty() {
                     Type::List(Box::new(Type::Unknown))
                 } else {
-                    let types: Vec<Type> = items.iter().map(|e| self.check_element(e)).collect();
+                    let types: Vec<Type> = items.iter().map(|e| self.check_expr(e)).collect();
                     let elem_ty = self.common_element(items.iter(), &types, "list elements");
                     Type::List(Box::new(elem_ty))
                 }
             }
             ExprKind::TupleLiteral(items) => {
-                let types: Vec<Type> = items.iter().map(|e| self.check_element(e)).collect();
+                let types: Vec<Type> = items.iter().map(|e| self.check_expr(e)).collect();
                 Type::Tuple(types)
             }
             ExprKind::DictLiteral(entries) => {
@@ -260,7 +281,7 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
                     let values = entries.iter().map(|(_, v)| v);
-                    let types: Vec<Type> = values.clone().map(|v| self.check_element(v)).collect();
+                    let types: Vec<Type> = values.clone().map(|v| self.check_expr(v)).collect();
                     let val_ty = self.common_element(values, &types, "dict values");
                     Type::Dict(Box::new(key_ty), Box::new(val_ty))
                 }
@@ -369,16 +390,16 @@ impl<'a> TypeChecker<'a> {
                     self.diagnostics.push(
                         Diagnostic::error(format!(
                             "if-expression branch type mismatch: then branch has type {}, else branch has type {}",
-                            display_type(&then_ty),
-                            display_type(&else_ty)
+                            self.describe(&then_ty),
+                            self.describe(&else_ty)
                         ))
                         .with_label(
                             then_expr.span,
-                            format!("then branch is {}", display_type(&then_ty)),
+                            format!("then branch is {}", self.describe(&then_ty)),
                         )
                         .with_label(
                             else_expr.span,
-                            format!("else branch is {}", display_type(&else_ty)),
+                            format!("else branch is {}", self.describe(&else_ty)),
                         ),
                     );
                     Type::Unknown

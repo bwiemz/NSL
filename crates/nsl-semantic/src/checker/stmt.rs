@@ -166,7 +166,7 @@ impl<'a> TypeChecker<'a> {
                         self.diagnostics.push(
                             Diagnostic::error(format!(
                                 "return type mismatch: expected {}, got {}",
-                                display_type(expected), display_type(&ty)
+                                self.describe(expected), self.describe(&ty)
                             ))
                             .with_label(expr.span, "wrong type"),
                         );
@@ -248,7 +248,7 @@ impl<'a> TypeChecker<'a> {
                         self.diagnostics.push(
                             Diagnostic::error(format!(
                                 "type mismatch in assignment: expected {}, got {}",
-                                display_type(&target_ty), display_type(&value_ty)
+                                self.describe(&target_ty), self.describe(&value_ty)
                             ))
                             .with_label(value.span, "wrong type"),
                         );

@@ -333,7 +333,10 @@ impl Compiler<'_> {
             let nsl_ast::pattern::PatternKind::Ident(sym) = &pattern.kind else {
                 continue;
             };
-            self.types.module_bindings.insert(*sym);
+            self.types
+                .module_bindings
+                .entry((stmt.span.file_id, *sym))
+                .or_insert(stmt.span.start);
             if *is_const
                 && let Some(value) = value
                 && let Some(v) = self.fold_module_const(value)

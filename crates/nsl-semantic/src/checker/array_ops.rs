@@ -165,7 +165,11 @@ impl<'a> TypeChecker<'a> {
         if !is_array_builtin(name, false) {
             return None;
         }
-        let of_a_tensor = arg_types.first().is_some_and(Type::is_tensor);
+        // `argmax` and `argmin` take only a tensor, so an operand of unknown
+        // type is one, and `keepdim` and `dim=none` mean what they do there.
+        let of_a_tensor = arg_types.first().is_some_and(|ty| {
+            ty.is_tensor() || (matches!(name, "argmax" | "argmin") && ty.is_indeterminate())
+        });
         let always = is_array_constructor(name)
             || matches!(
                 name,

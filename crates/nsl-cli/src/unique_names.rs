@@ -394,6 +394,19 @@ pub(crate) fn apply_rewrites(
     walk.rewrites.len() < analysis.rewrites.len()
 }
 
+/// The call a pipe stands for (see [`Rewrite::PipeCall`]).
+fn pipe_call(pipe: ExprKind) -> ExprKind {
+    let ExprKind::Pipe { left, right } = pipe else { return pipe };
+    let first = Arg { name: None, span: left.span, value: *left };
+    match right.kind {
+        ExprKind::Call { callee, mut args } => {
+            args.insert(0, first);
+            ExprKind::Call { callee, args }
+        }
+        _ => ExprKind::Call { callee: right, args: vec![first] },
+    }
+}
+
 /// Give a copy of a declaration node ids of its own: the type checker keys
 /// its results by them.
 pub(crate) fn renumber(stmt: &mut Stmt) {
@@ -841,6 +854,7 @@ impl Renamer {
                 (Rewrite::CallForward, Some(member)) => ExprKind::MemberAccess { object: Box::new(inner), member },
                 (Rewrite::CallForward, None) => inner.kind,
                 (Rewrite::ListOfOne, _) => ExprKind::ListLiteral(vec![inner]),
+                (Rewrite::PipeCall, _) => pipe_call(inner.kind),
             };
         }
     }

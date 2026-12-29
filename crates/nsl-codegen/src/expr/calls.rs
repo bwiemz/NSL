@@ -244,6 +244,7 @@ impl Compiler<'_> {
         {
             return self.compile_indirect_call(builder, state, callee, args);
         }
+        self.refuse_hidden_module_binding(state, callee)?;
 
         // M39b: matmul rewrite dispatch — VmapTransformer records (NodeId → target_name)
         // for matmul call sites that need batched semantics.  "batched_matmul" and

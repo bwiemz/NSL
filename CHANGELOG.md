@@ -2271,6 +2271,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Model classes as values, pipes into builtins, and builtin calls on untyped values. -->
+- **Model classes, pipes into builtins and a few builtin calls are compile errors where they cannot work, and give the right result where they can.**
+  - A model's name used as a value is the class, not an instance. Calling it through a variable, list, dict or field, reading a field of it, or passing or storing it where an instance goes is a compile error; some of these ran the constructor's machine code as the model and aborted or segfaulted. Lists and dicts of classes, and a class's methods without `self`, work as before.
+  - `x |> f` into a builtin is the call `f(x)`, and `x |> f(a)` is `f(x, a)`. `t |> sin`, `|> cos` and `|> exp` printed the tensor's handle as a number or failed in the code generator. A tensor field of the model whose method it is still multiplies (`x |> mean`).
+  - A function or method that calls a name the module binds above it (`let cos = |x| x`) is told that the binding is not visible there. The builtin of that name ran instead.
+  - `argmax` and `argmin` of a value of unknown type take `keepdim=` and `dim=none` as for a tensor: `keepdim=true` was ignored, and `dim=none` looked along dim 0 where it looks along the last dim.
+  - `copy_data` into `contiguous(x.T)`, or into an `unsqueeze` of a transposed tensor, is a compile error (the write was lost). `.T` of a one-dimensional tensor is the tensor, so writing through it is accepted.
+  - A `@pure` function that calls a parameter or variable holding a function is rejected, also when it is named like a pure builtin.
+
 <!-- Builtin calls that type-checked and then crashed, failed to compile or did nothing. -->
 - **Builtin calls that passed `nsl check` now run, or are compile errors.**
   - One int is a shape, as in NumPy and PyTorch: `zeros(n)`, `ones(4)`, `rand(n)`, `randn(n)`, `empty(n)`, `full(n, 1.0)`, `x.reshape(-1)` and `x.expand(n)` read the int as a list's address and crashed. A float, bool, str or other value that is not a shape is a compile error (`full([2], "a")` filled the tensor with the string's address, and `zeros(["a"])` used it as a size). A negative dimension is reported; it panicked inside the runtime.

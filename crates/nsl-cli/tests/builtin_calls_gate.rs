@@ -19,6 +19,8 @@ fn nsl(command: &str, source: &str, args: &[&str]) -> Output {
     std::fs::write(&path, source).unwrap();
     Command::new(env!("CARGO_BIN_EXE_nsl"))
         .env("NSL_STDLIB_PATH", workspace_root().join("stdlib"))
+        // Says whether source AD compiled a gradient or fell back to the tape.
+        .env("NSL_LOG", "info")
         .current_dir(dir.path())
         .arg(command)
         .arg(&path)
@@ -31,6 +33,8 @@ fn lines(source: &str, args: &[&str]) -> Vec<String> {
     let out = nsl("run", source, args);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "run failed:\n{stderr}");
+    // Under `--source-ad` the gradient has to be source AD's, not the tape's.
+    assert!(!stderr.contains("falling back"), "source AD was not used:\n{stderr}");
     String::from_utf8_lossy(&out.stdout).lines().map(|l| l.trim().to_string()).collect()
 }
 
@@ -101,7 +105,7 @@ print(w.shape)
 fn an_int_shape_differentiates_like_the_list() {
     let source = r#"fn loss(w: Tensor, n: int) -> Tensor:
     let b = ones(n)
-    return (w.reshape(-1) * b * 3.0).sum()
+    return sum(w.reshape(-1) * b * 3.0)
 let w = tensor([[1.0, 2.0], [3.0, 4.0]])
 let (value, g) = grad(w):
     loss(w, 4)
@@ -190,6 +194,9 @@ fn copy_data_into_a_temporary_copy_is_a_compile_error() {
         "tensor_slice(x, 0, 0, 1)",
         "x[0].reshape(2)",
         "x.T.reshape(4)",
+        "contiguous(x.T)",
+        "x.T.unsqueeze(0).reshape(4)",
+        "unsqueeze(x.T, 0).reshape(4)",
         "d[\"w\"]",
         "d.w",
         "d[\"w\"].reshape(4)",
@@ -218,6 +225,9 @@ print(x)
 let y = zeros([3, 2])
 copy_data(y, x.T)
 print(y)
+let z = zeros([4])
+copy_data(z.T.reshape([2, 2]), ones([2, 2]))
+print(z)
 let s = tensor([[1.0, 2.0], [3.0, 4.0]])
 copy_data(s.T, s)
 print(s)
@@ -233,6 +243,7 @@ print(s)
             "tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])",
             "tensor([[1.0, 3.0, 5.0], [2.0, 4.0, 6.0]])",
             "tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])",
+            "tensor([1.0, 1.0, 1.0, 1.0])",
             "tensor([[1.0, 3.0], [2.0, 4.0]])",
             "tensor([[1.0, 2.0], [3.0, 4.0]])",
         ]
@@ -285,7 +296,7 @@ fn every_math_builtin_runs_on_a_tensor() {
 fn sin_and_cos_have_gradients() {
     let source = r#"let x = tensor([0.0, 1.0])
 let (value, g) = grad(x):
-    (sin(x) + cos(x) * 2.0).sum()
+    sum(sin(x) + cos(x) * 2.0)
 print(g[0].item())
 print(g[1].item())
 "#;
@@ -320,4 +331,96 @@ print(round(2.5))
         &[],
     );
     assert_eq!(out, ["2.57", "2.67", "0.12", "1200", "1757", "20", "7", "2"]);
+}
+
+/// `x |> f` is `f(x)`. Into a builtin it was a call of the runtime function of
+/// that name: `t |> sin` printed the tensor's handle as a number.
+#[test]
+fn a_pipe_into_a_builtin_is_the_call() {
+    let out = lines(
+        r#"let t = tensor([0.0, 1.0])
+let pairs = tensor([[1.0, 3.0], [2.0, 0.0]])
+print((t |> sin) * 2.0)
+print(sin(t) * 2.0)
+print(t |> cos |> exp)
+print(exp(cos(t)))
+print(0.5 |> sin)
+print(sin(0.5))
+print(t |> clamp(0.25, 0.75))
+print(pairs |> argmax(dim=1))
+print(t |> relu |> sum)
+model M:
+    mean: Tensor = full([2, 2], 2.0)
+    fn forward(self, x: Tensor) -> Tensor:
+        return x |> mean
+print(M()(ones([1, 2])))
+"#,
+        &[],
+    );
+    assert_eq!(out.len(), 10, "{out:?}");
+    assert_eq!(out[0], out[1]);
+    assert_eq!(out[2], out[3]);
+    assert_eq!(out[4], out[5]);
+    // A tensor field named like a builtin still multiplies.
+    assert_eq!(out[6..], ["tensor([0.25, 0.75])", "tensor([1.0, 0.0])", "1.0", "tensor([[4.0, 4.0]])"]);
+}
+
+/// A name the module binds is that binding, which a function does not see; it
+/// is not the builtin of the same name.
+#[test]
+fn a_module_binding_named_like_a_builtin_is_not_replaced_by_it() {
+    for call in ["cos(t)", "t |> cos"] {
+        let source = format!(
+            "let cos = |x: Tensor| x\nfn run() -> float:\n    let t = ones([4])\n    return float(sum({call}))\nprint(run())\n"
+        );
+        let out = nsl("run", &source, &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{source}");
+        assert!(stderr.contains("'cos' is bound at the module's top level"), "{source}: {stderr}");
+    }
+    // Bound below the function, the name in it is the builtin.
+    let out = lines(
+        "fn run() -> float:\n    return float(sum(ones([4])))\nlet sum = run()\nprint(sum)\nlet cos = |x: Tensor| x\nprint(cos(ones([1])))\n",
+        &[],
+    );
+    assert_eq!(out, ["4", "tensor([1.0])"]);
+}
+
+/// The argument names of `argmax` and `argmin` hold where the operand's type
+/// is not known.
+#[test]
+fn argmax_of_an_untyped_value_takes_its_named_arguments() {
+    let out = lines(
+        r#"fn f(x):
+    print(argmax(x, 0, keepdim=false))
+    print(argmax(x, dim=none))
+    print(argmax(x))
+    print(argmax(x, dim=1, keepdim=true))
+    print(argmin(x, keepdim=false, dim=0))
+f(tensor([[1.0, 3.0], [2.0, 0.0]]))
+"#,
+        &[],
+    );
+    assert_eq!(
+        out,
+        [
+            "tensor([1.0, 0.0])",
+            "tensor([1.0, 0.0])",
+            "tensor([1.0, 0.0])",
+            "tensor([[1.0], [0.0]])",
+            "tensor([0.0, 1.0])",
+        ]
+    );
+}
+
+/// A parameter that holds a function is not the builtin of its name, so a
+/// `@pure` function calling it is not known to be pure.
+#[test]
+fn a_function_value_named_like_a_pure_builtin_is_not_pure() {
+    for name in ["sin", "floor", "empty", "other"] {
+        refused(
+            &format!("@pure\nfn f(x: float, {name}: (float) -> float) -> float:\n    return {name}(x)\n"),
+            "has effects",
+        );
+    }
 }

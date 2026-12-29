@@ -2,7 +2,7 @@ use super::containers::{sequence_element, tensor_with_dims};
 use super::*;
 
 /// A method entry, under a name no program can write, that marks a model type
-/// as the class itself rather than an instance.
+/// as the class itself (`Linear`, not `Linear(4, 4)`).
 const CLASS_MARKER: &str = "<class>";
 
 impl<'a> TypeChecker<'a> {
@@ -499,6 +499,24 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
+    /// The callee and the further arguments of a pipe into a builtin. Not of
+    /// one into a tensor field of the model whose method this is, which
+    /// multiplies by the field.
+    pub(crate) fn builtin_pipe_target<'e>(&mut self, right: &'e Expr) -> Option<(&'e Expr, &'e [Arg])> {
+        let (callee, rest): (&Expr, &[Arg]) = match &right.kind {
+            ExprKind::Call { callee, args } => (callee, args),
+            _ => (right, &[]),
+        };
+        let ExprKind::Ident(sym) = callee.kind else { return None };
+        let self_sym = Symbol(self.interner.get_or_intern_static("self"));
+        let field = self.scopes.lookup(self.current_scope, self_sym).is_some_and(|(_, info)| {
+            matches!(&info.ty, Type::Model { fields, .. }
+                if fields.iter().any(|(field, ty)| *field == sym && ty.is_tensor()))
+        });
+        let builtin = self.scopes.lookup(self.current_scope, sym).is_some_and(|(_, info)| info.is_builtin);
+        (builtin && !field).then_some((callee, rest))
+    }
+
     /// Does `sym` name a builtin here, not a declaration of the program's own?
     fn names_builtin(&self, sym: Symbol) -> bool {
         self.scopes
@@ -513,7 +531,7 @@ impl<'a> TypeChecker<'a> {
             .iter()
             .map(Type::strip_borrow)
             .enumerate()
-            .filter(|(_, ty)| matches!(ty, Type::Model { .. }))
+            .filter(|(_, ty)| matches!(ty, Type::Model { .. }) && !self.is_class(ty))
             .map(|(i, ty)| (i, ty.clone()))
             .collect();
         if models.is_empty() {
@@ -537,39 +555,45 @@ impl<'a> TypeChecker<'a> {
         self.model_calls.push(crate::ModelArgCall { callee: callee.id, function, module, args: models });
     }
 
-    /// The type of one element of a list, tuple or dict literal. A model's
-    /// name alone is the class, not an instance, and its type is marked so: a
-    /// call on such an element is not a call of `forward`.
-    pub(crate) fn check_element(&mut self, element: &Expr) -> Type {
-        let ty = self.check_expr(element);
-        match (ty, &element.kind) {
-            (Type::Model { name, fields, mut methods }, ExprKind::Ident(sym))
-                if self.model_ctor_params.contains_key(sym) || self.imported_models.contains(sym) =>
-            {
+    /// The type of a model class used as a value. It shares `Type::Model`
+    /// with instances (a class may be kept in a list, and its methods that
+    /// take no `self` called), and is marked so that nothing takes it for
+    /// one: it cannot be called, read from, or stored where an instance goes.
+    pub(crate) fn class_value(&mut self, ty: Type) -> Type {
+        match ty {
+            Type::Model { name, fields, mut methods } => {
                 let marker = Symbol(self.interner.get_or_intern_static(CLASS_MARKER));
                 methods.push((marker, Type::Void));
                 Type::Model { name, fields, methods }
             }
-            (ty, _) => ty,
+            ty => ty,
         }
     }
 
-    /// Whether `callee`, typed as a model, is an instance of it: anything
-    /// but a name that constructs one. A bare name is compiled as the call it
-    /// is, so it is left alone.
-    fn is_instance(&self, callee: &Expr) -> bool {
+    /// Whether `ty` is [`Self::class_value`]'s.
+    pub(crate) fn is_class(&self, ty: &Type) -> bool {
+        matches!(ty.strip_borrow(), Type::Model { methods, .. }
+            if methods.iter().any(|(method, _)| self.resolve_name(*method) == CLASS_MARKER))
+    }
+
+    /// Whether `ty` is a model class or a container of one.
+    pub(crate) fn holds_class(&self, ty: &Type) -> bool {
+        match ty.strip_borrow() {
+            Type::List(elem) | Type::Dict(_, elem) => self.holds_class(elem),
+            Type::Tuple(elems) => elems.iter().any(|elem| self.holds_class(elem)),
+            ty => self.is_class(ty),
+        }
+    }
+
+    /// Whether a call of `callee`, typed as a model instance, is to be written
+    /// out as its `forward`. A bare name is compiled as the call it is, and
+    /// `nn.Linear(..)` constructs.
+    fn calls_forward_of(&self, callee: &Expr) -> bool {
         match &callee.kind {
             ExprKind::Ident(_) => false,
-            // `nn.Linear(..)` constructs.
             ExprKind::MemberAccess { object, .. } => {
                 !matches!(self.type_map.get(&object.id), Some(Type::Module { .. }))
             }
-            ExprKind::Paren(inner) => match &inner.kind {
-                ExprKind::Ident(sym) => {
-                    !self.model_ctor_params.contains_key(sym) && !self.imported_models.contains(sym)
-                }
-                _ => self.is_instance(inner),
-            },
             _ => true,
         }
     }
@@ -664,7 +688,15 @@ impl<'a> TypeChecker<'a> {
         // M51: Track callee names for effect call graph construction
         if let ExprKind::Ident(sym) = &callee.kind {
             let callee_name = self.interner.resolve(sym.0).unwrap_or("").to_string();
-            if !callee_name.is_empty() {
+            // A parameter or variable holding a function is not the builtin
+            // or function of that name: its effects are not known, which the
+            // effect checker takes a name it has never heard of to mean.
+            let value = self.scopes.lookup(self.current_scope, *sym).is_some_and(|(sid, info)| {
+                !info.is_builtin && !self.fn_bindings.contains(&(sid, *sym))
+            });
+            if value {
+                self.current_callees.push(format!("<value {callee_name}>"));
+            } else if !callee_name.is_empty() {
                 self.current_callees.push(callee_name);
             }
         }
@@ -917,11 +949,23 @@ impl<'a> TypeChecker<'a> {
             }
         }
 
+        // A class kept in a variable or a container. Calling it was compiled
+        // as `forward` on an instance that does not exist.
+        if self.is_class(&callee_ty) {
+            let Type::Model { name, .. } = callee_ty.strip_borrow() else { return Type::Error };
+            let name = self.resolve_name(*name);
+            self.error(
+                format!("cannot call the class {name}: it is not an instance, and is constructed only by its name"),
+                span,
+                format!("construct an instance with `{name}(...)` and call that"),
+            );
+            return Type::Error;
+        }
+
         // `self.layer(x)`, `blocks[i](x)`: what is called is a model instance,
         // so this is its `forward`, which the front end writes out.
         if let Type::Model { methods, .. } = callee_ty.strip_borrow()
-            && !methods.iter().any(|(method, _)| self.resolve_name(*method) == CLASS_MARKER)
-            && self.is_instance(callee)
+            && self.calls_forward_of(callee)
         {
             self.rewrites.insert(callee.id, crate::Rewrite::CallForward);
             return self.forward_return_type(methods);
@@ -967,6 +1011,18 @@ impl<'a> TypeChecker<'a> {
                 *ret.clone()
             }
             Type::Model { name, methods, .. } => {
+                // A constructor's and `forward`'s parameters are not checked
+                // here, so a class would reach an instance's place unseen.
+                for (arg, ty) in args.iter().zip(&arg_types) {
+                    if self.holds_class(ty) {
+                        let got = self.describe(ty);
+                        self.error(
+                            format!("a model cannot be passed the {got}"),
+                            arg.span,
+                            "a model's name alone is the class; construct an instance with `(...)`",
+                        );
+                    }
+                }
                 // `m(x)` on a model instance runs its `forward`, and is what
                 // that returns. (Typed as the model, the result of
                 // `float(m(x))` was the tensor's address.)
@@ -1268,7 +1324,10 @@ impl<'a> TypeChecker<'a> {
                 }
                 ExprKind::Ident(sym) if self.names_builtin(*sym) => match self.resolve_name(*sym).as_str() {
                     "tensor_slice" => true,
-                    "unsqueeze" | "contiguous" => args.first().is_some_and(|a| self.is_copy_of_part(&a.value)),
+                    "unsqueeze" => args.first().is_some_and(|a| self.is_copy_of_part(&a.value)),
+                    "contiguous" => args
+                        .first()
+                        .is_some_and(|a| self.is_copy_of_part(&a.value) || self.is_transposed(&a.value)),
                     _ => false,
                 },
                 _ => false,
@@ -1277,15 +1336,31 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Whether `expr` is written as a transposed view.
+    /// Whether `expr` is written as a transposed view, or a view of one that
+    /// keeps its layout.
     fn is_transposed(&self, expr: &Expr) -> bool {
         match &expr.kind {
             ExprKind::Paren(inner) => self.is_transposed(inner),
-            ExprKind::MemberAccess { member, .. } => self.resolve_name(*member) == "T",
-            ExprKind::Call { callee, .. } => matches!(
-                &callee.kind,
-                ExprKind::MemberAccess { member, .. } if self.resolve_name(*member) == "transpose"
-            ),
+            // `.T` of a tensor of one dimension is the tensor.
+            ExprKind::MemberAccess { object, member } if self.resolve_name(*member) == "T" => {
+                let vector = self
+                    .type_map
+                    .get(&object.id)
+                    .and_then(Type::as_tensor_parts)
+                    .is_some_and(|(shape, ..)| shape.rank() == 1);
+                !vector || self.is_transposed(object)
+            }
+            ExprKind::Call { callee, args } => match &callee.kind {
+                ExprKind::MemberAccess { object, member } => match self.resolve_name(*member).as_str() {
+                    "transpose" => true,
+                    "unsqueeze" | "expand" => self.is_transposed(object),
+                    _ => false,
+                },
+                ExprKind::Ident(sym) if self.names_builtin(*sym) && self.resolve_name(*sym) == "unsqueeze" => {
+                    args.first().is_some_and(|a| self.is_transposed(&a.value))
+                }
+                _ => false,
+            },
             _ => false,
         }
     }
@@ -1597,7 +1672,23 @@ impl<'a> TypeChecker<'a> {
                     Type::Error
                 }
             },
-            Type::Model { fields, methods, .. } => {
+            Type::Model { name, fields, methods } => {
+                // A class has no fields, and only its methods without `self`
+                // can run without an instance. Anything else read the
+                // constructor's machine code as the model.
+                if self.is_class(&obj_ty)
+                    && !(methods.iter().any(|(method, _)| *method == member)
+                        && self.resolve_name(member) != "forward"
+                        && !self.self_methods.contains(&(*name, member)))
+                {
+                    let (model, member) = (self.resolve_name(*name), self.resolve_name(member));
+                    self.error(
+                        format!("`{model}` is the model class, not an instance: `.{member}` needs one"),
+                        span,
+                        format!("construct it with `{model}(...)`"),
+                    );
+                    return Type::Error;
+                }
                 if let Some((_, field_ty)) = fields.iter().find(|(name, _)| *name == member) {
                     return field_ty.clone();
                 }

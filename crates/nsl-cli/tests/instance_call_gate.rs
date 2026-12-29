@@ -14,14 +14,20 @@ fn workspace_root() -> PathBuf {
 }
 
 fn run_files(files: &[(&str, &str)], args: &[&str]) -> Output {
+    nsl("run", files, args)
+}
+
+fn nsl(command: &str, files: &[(&str, &str)], args: &[&str]) -> Output {
     let dir = tempfile::tempdir().unwrap();
     for (name, source) in files {
         std::fs::write(dir.path().join(name), source).unwrap();
     }
     Command::new(env!("CARGO_BIN_EXE_nsl"))
         .env("NSL_STDLIB_PATH", workspace_root().join("stdlib"))
+        // Says whether source AD compiled a gradient or fell back to the tape.
+        .env("NSL_LOG", "info")
         .current_dir(dir.path())
-        .arg("run")
+        .arg(command)
         .arg(files[0].0)
         .args(args)
         .output()
@@ -130,6 +136,43 @@ print(g)
     }
 }
 
+/// Source AD differentiates through `self.field(x)` as it does through
+/// `self.field.forward(x)`, and does not fall back to the tape.
+#[test]
+fn source_ad_differentiates_through_field_calls_without_forward() {
+    let source = format!(
+        r#"{LAYERS}
+model Net:
+    one: Scale = Scale()
+    two: Scale = Scale()
+    fn forward(self, x: Tensor) -> Tensor:
+        let h = self.one§(x)
+        return self.two§(h)
+
+let m = Net()
+let data = full([2, 2], 0.25)
+train(model = m, epochs = 3):
+    optimizer: SGD(lr = 0.1)
+    step(batch):
+        let loss = sum(m.forward(data))
+
+print(m.one.w)
+let x = ones([1, 2])
+let (value, g) = grad(x):
+    sum(m.forward(x))
+print(g)
+"#
+    );
+    let tape = same_as_explicit(&source, &[]);
+    for written in ["", ".forward"] {
+        let out = run_files(&[("main.nsl", &source.replace('§', written))], &["--source-ad"]);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(stdout(out), tape, "{written:?}");
+        assert!(stderr.contains("source AD gradient summary: 2/2"), "{written:?}: {stderr}");
+        assert!(!stderr.contains("falling back"), "{written:?}: {stderr}");
+    }
+}
+
 /// `forward` may keep the tensor it is given; the field still holds it after
 /// the call's temporaries are released.
 #[test]
@@ -216,6 +259,80 @@ fn a_class_in_a_list_is_not_an_instance() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("cannot call"), "{stderr}");
+}
+
+const CLASS: &str = r#"model Scale:
+    w: Tensor = full([2, 2], 0.5)
+    fn forward(self, x: Tensor) -> Tensor:
+        return x @ self.w
+    fn double(n: int) -> int:
+        return n * 2
+struct Holder:
+    c: Scale
+model Outer:
+    c: Scale
+    fn forward(self, x: Tensor) -> Tensor:
+        return self.c(x)
+let x = ones([2, 2])
+"#;
+
+/// A model's name used as a value is the class: it has no parameters, so
+/// calling it, reading a field of it or putting it where an instance goes is a
+/// compile error. Run as `forward`, it took the constructor's machine code for
+/// the model.
+#[test]
+fn a_model_class_is_never_taken_for_an_instance() {
+    let cannot = "cannot call the class Scale";
+    for (program, message) in [
+        ("let l = []\nl.append(Scale)\nprint(l[0](x))\n", cannot),
+        ("fn pick() -> Scale:\n    return Scale\nprint(pick()(x))\n", "got class Scale"),
+        ("let h = Holder(c = Scale)\nprint(h.c(x))\n", "got class Scale"),
+        ("let d = {\"a\": Scale()}\nd[\"b\"] = Scale\nprint(d[\"b\"](x))\n", "got class Scale"),
+        ("let l = [Scale()]\nl.append(Scale)\nprint(l[1](x))\n", "cannot append class Scale"),
+        ("let f = true\nprint((Scale if f else Scale)(x))\n", cannot),
+        ("let C = Scale\nprint((C)(x))\n", cannot),
+        ("let C = Scale\nlet l = [C]\nprint(l[0](x))\n", cannot),
+        ("print((Scale)(x))\n", cannot),
+        ("let C = Scale\nlet c = C()\nprint(c.w)\n", cannot),
+        ("print(Scale.w)\n", "`Scale` is the model class"),
+        ("print(Scale.forward(x))\n", "`Scale` is the model class"),
+        ("fn run(m: Scale) -> Tensor:\n    return m(x)\nprint(run(Scale))\n", "got class Scale"),
+        ("fn run(m) -> Tensor:\n    return m(x)\nprint(run(Scale))\n", "is the class Scale"),
+        ("print(Outer(c = Scale)(x))\n", "passed the class Scale"),
+        (
+            "model Net:\n    one: Scale = Scale\n    fn forward(self, x: Tensor) -> Tensor:\n        return self.one(x)\nprint(Net()(x))\n",
+            "its initializer is class Scale",
+        ),
+        (
+            "model Net:\n    two: [Scale; 2] = Scale\n    fn forward(self, x: Tensor) -> Tensor:\n        return self.two[0](x)\nprint(Net()(x))\n",
+            "class Scale",
+        ),
+    ] {
+        let out = nsl("check", &[("main.nsl", &format!("{CLASS}{program}"))], &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{program}: {stderr}");
+        assert!(stderr.contains(message), "{program}: want `{message}`, got:\n{stderr}");
+    }
+}
+
+/// A class can still be kept in a list or a dict, and its methods without
+/// `self` called; a list of instances takes instances.
+#[test]
+fn containers_of_model_classes_and_static_methods_still_work() {
+    let program = r#"let l = [Scale]
+l.append(Scale)
+l[0] = Scale
+let d = {"a": Scale}
+d["b"] = Scale
+print(len(l) + len(d))
+print(Scale.double(4))
+let instances = [Scale()]
+instances.append(Scale())
+instances[0] = Scale()
+print(instances[1](x))
+"#;
+    let out = stdout(run_files(&[("main.nsl", &format!("{CLASS}{program}"))], &[]));
+    assert_eq!(out, "4\n8\ntensor([[1.0, 1.0], [1.0, 1.0]])\n");
 }
 
 #[test]
