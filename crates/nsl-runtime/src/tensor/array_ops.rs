@@ -12,7 +12,10 @@ use std::ffi::c_void;
 use crate::autodiff::{self, TapeOp, TapePause};
 use crate::cpu::BroadcastPlan;
 use crate::elementwise::{self, CHEAP};
-use crate::list::NslList;
+use crate::deterministic_ops::{
+    nsl_tensor_reduce_mean_deterministic, nsl_tensor_reduce_sum_deterministic,
+};
+use crate::list::{NslList, nsl_list_free, nsl_list_new, nsl_list_push};
 use crate::memory::{checked_alloc, checked_alloc_zeroed};
 
 use super::creation::constant;
@@ -21,7 +24,7 @@ use super::halfprec;
 use super::{
     DTYPE_BF16, DTYPE_F32, DTYPE_F64, DTYPE_FP16, DTYPE_I32, NslTensor, dtype_element_size,
     nsl_tensor_contiguous, nsl_tensor_free, nsl_tensor_retain, nsl_tensor_to_device,
-    nsl_tensor_transpose,
+    nsl_tensor_transpose, nsl_tensor_mean_dim, nsl_tensor_reshape, nsl_tensor_sum_dim,
 };
 
 /// Integers above this are not all representable in f32.
@@ -816,6 +819,142 @@ pub extern "C" fn nsl_tensor_extreme(
     out
 }
 
+// === Reductions over several dims ===
+
+/// The dims `dims`, a list of ints, names in a tensor of `ndim` dimensions:
+/// each once, in ascending order.
+fn listed_dims(what: &str, dims: i64, ndim: i64) -> Vec<usize> {
+    let list = NslList::checked(dims);
+    if list.len == 0 {
+        fail(&format!(
+            "{what}: the list of dims is empty; leave the dim out to reduce every element"
+        ));
+    }
+    if ndim == 0 {
+        fail(&format!("{what}: a tensor of no dimensions has no dim to name"));
+    }
+    // SAFETY: the list's `len` slots.
+    let slots = unsafe { std::slice::from_raw_parts(list.data, list.len as usize) };
+    let mut named: Vec<usize> = slots.iter().map(|&d| resolve_dim(what, d, ndim)).collect();
+    named.sort_unstable();
+    if let Some(pair) = named.windows(2).find(|pair| pair[0] == pair[1]) {
+        fail(&format!("{what}: dim {} is listed twice", pair[0]));
+    }
+    named
+}
+
+/// `a` reshaped to `shape`.
+fn reshaped(a_ptr: i64, shape: &[i64]) -> i64 {
+    let list = nsl_list_new();
+    shape.iter().for_each(|&d| nsl_list_push(list, d));
+    let out = nsl_tensor_reshape(a_ptr, list);
+    nsl_list_free(list);
+    out
+}
+
+/// `a`, of `shape`, with the dims of `named` (ascending) moved behind the
+/// others, in order, and flattened into one last dim.
+fn flatten_dims(a_ptr: i64, shape: &[i64], named: &[usize]) -> i64 {
+    let ndim = shape.len();
+    let kept = ndim - named.len();
+    nsl_tensor_retain(a_ptr);
+    let mut current = a_ptr;
+    if named.iter().enumerate().any(|(i, &d)| d != kept + i) {
+        for (moved, &d) in named.iter().enumerate() {
+            for i in (d - moved) as i64..ndim as i64 - 1 {
+                let next = nsl_tensor_transpose(current, i, i + 1);
+                nsl_tensor_free(current);
+                current = next;
+            }
+        }
+    }
+    let mut flat = shape_of(NslTensor::from_ptr_ref(current));
+    let n = flat.split_off(kept).iter().product();
+    flat.push(n);
+    let out = reshaped(current, &flat);
+    nsl_tensor_free(current);
+    out
+}
+
+/// `max` (`min` when `min`) along the last dim, which stays at size 1. The
+/// gradient is split evenly between the elements that tie.
+fn extreme_of_last(a_ptr: i64, min: bool) -> i64 {
+    let what = if min { "min" } else { "max" };
+    let device = NslTensor::from_ptr_ref(a_ptr).device;
+    let a = Host::new(a_ptr);
+    let (mut shape, dtype) = (a.shape(), a.t().dtype);
+    let n = shape.pop().unwrap_or(1) as usize;
+    let outer = shape.iter().product::<i64>() as usize;
+    if n == 0 && outer > 0 {
+        fail(&format!("{what} of an empty tensor"));
+    }
+    let found = arg_extremes(&a, outer, n, 1, min, Nan::Wins);
+    shape.push(1);
+    let out = alloc(&shape, dtype);
+    for (o, &j) in found.iter().enumerate().take(outer) {
+        set(out, o, a.get(o * n + j));
+    }
+    let out = on_device(out, device);
+    if !(autodiff::is_recording() && is_float(dtype)) {
+        return out;
+    }
+    let share = alloc(&a.shape(), partial_dtype(device, dtype));
+    for (o, &j) in found.iter().enumerate().take(outer) {
+        let lane = o * n..(o + 1) * n;
+        let best = a.get(o * n + j);
+        let tied = |v: f64| if best.is_nan() { v.is_nan() } else { v == best };
+        let count = lane.clone().filter(|&i| tied(a.get(i))).count() as f64;
+        for i in lane {
+            set(share, i, if tied(a.get(i)) { 1.0 / count } else { 0.0 });
+        }
+    }
+    record_partials(a_ptr, share, 0, 0, out);
+    out
+}
+
+/// `x.sum((0, 1))` and the like: the `kind` reduction (0 sum, 1 mean, 2 max,
+/// 3 min) over every dim `dims` names, all at once. Those dims are flattened
+/// into one, which is then reduced, so the result is that of a single
+/// reduction over all of them. With `keepdim` they stay, at size 1. A `max` or
+/// `min` splits its gradient evenly between the elements that tie, as one of a
+/// whole tensor does (and PyTorch's `amax`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_tensor_reduce_dims(
+    a_ptr: i64,
+    dims: i64,
+    keepdim: i64,
+    kind: i64,
+    deterministic: i64,
+) -> i64 {
+    let what = ["sum", "mean", "max", "min"][kind as usize];
+    let shape = shape_of(NslTensor::from_ptr_ref(a_ptr));
+    let named = listed_dims(what, dims, shape.len() as i64);
+    let out_shape: Vec<i64> = shape
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &d)| match named.contains(&i) {
+            false => Some(d),
+            true => (keepdim != 0).then_some(1),
+        })
+        .collect();
+    let flat = flatten_dims(a_ptr, &shape, &named);
+    let last = NslTensor::from_ptr_ref(flat).ndim - 1;
+    let reduced = match (kind, deterministic != 0) {
+        (0, false) => nsl_tensor_sum_dim(flat, last, 0),
+        (0, true) => nsl_tensor_reduce_sum_deterministic(flat, last, 0),
+        (1, false) => nsl_tensor_mean_dim(flat, last, 0),
+        (1, true) => nsl_tensor_reduce_mean_deterministic(flat, last, 0),
+        _ => extreme_of_last(flat, kind == 3),
+    };
+    nsl_tensor_free(flat);
+    if shape_of(NslTensor::from_ptr_ref(reduced)) == out_shape {
+        return reduced;
+    }
+    let out = reshaped(reduced, &out_shape);
+    nsl_tensor_free(reduced);
+    out
+}
+
 /// The index of the maximum (minimum when `is_min`): of the flattened tensor,
 /// or along `dim` when `has_dim`. NaNs are passed over, as in `argmax`. The
 /// indices are f32 (f64 for an f64 operand).
@@ -1114,6 +1253,29 @@ mod tests {
         assert!(float_mod(1.0, 0.0).is_nan());
         assert_eq!(float_floordiv(-1.0, 0.0), f64::NEG_INFINITY);
         assert_eq!((int_op(OP_FLOORDIV, -7, 2), int_op(OP_MOD, -7, 2)), (-4, 1));
+    }
+
+    /// A reduction over dims that are not adjacent, or are named out of
+    /// order, sums exactly the elements that share the kept positions.
+    #[test]
+    fn reducing_listed_dims_keeps_the_others_in_order() {
+        let shape = [2i64, 3, 4];
+        let input = alloc(&shape, DTYPE_F64);
+        for i in 0..24 {
+            set(input, i, i as f64);
+        }
+        for named in [[2i64, 0], [-1, -3]] {
+            let dims = nsl_list_new();
+            named.iter().for_each(|&d| nsl_list_push(dims, d));
+            for (keepdim, shape) in [(0, vec![3]), (1, vec![1, 3, 1])] {
+                let out = Host::new(nsl_tensor_reduce_dims(input, dims, keepdim, 0, 0));
+                assert_eq!(out.shape(), shape);
+                let sums: Vec<f64> = (0..3).map(|i| out.get(i)).collect();
+                assert_eq!(sums, [60.0, 92.0, 124.0]);
+                let max = Host::new(nsl_tensor_reduce_dims(input, dims, keepdim, 2, 0));
+                assert_eq!((max.get(0), max.get(1), max.get(2)), (15.0, 19.0, 23.0));
+            }
+        }
     }
 
     #[test]

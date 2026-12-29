@@ -140,6 +140,20 @@ impl<'a> TypeChecker<'a> {
                             .with_label(stmt.span, "not inside a function"),
                     );
                 }
+                // A bare `return` where a value is declared was a compiler
+                // crash.
+                if expr.is_none()
+                    && let Some(declared) = &self.current_return_type
+                    && !matches!(declared, Type::Void | Type::Optional(_) | Type::NoneType)
+                    && !declared.is_indeterminate()
+                {
+                    let message = format!(
+                        "`return` gives no value, but the return type is {}",
+                        display_type(declared)
+                    );
+                    self.diagnostics
+                        .push(Diagnostic::error(message).with_label(stmt.span, "add the value"));
+                }
                 if let Some(expr) = expr {
                     let mut ty = self.check_expr(expr);
                     let expected = self.current_return_type.clone();
@@ -158,18 +172,29 @@ impl<'a> TypeChecker<'a> {
                         );
                     } else if matches!(expected, Some(Type::Void))
                         && ty != Type::Error
-                        // A method with no return type does hand a value back.
-                        && self
-                            .scopes
-                            .enclosing_function(self.current_scope)
-                            .is_some_and(|f| self.scopes.kind(f) == ScopeKind::Function)
+                        && let Some(function) =
+                            self.scopes.enclosing_function(self.current_scope)
                     {
-                        self.diagnostics.push(
-                            Diagnostic::error(
-                                "this function returns a value but declares no return type",
-                            )
-                            .with_label(expr.span, "add one to the signature, such as `-> Tensor`"),
-                        );
+                        // A method's caller reads the value by the declared
+                        // type too: with none, a tensor it returned was
+                        // printed as its address. `return self.reset()`
+                        // hands nothing back.
+                        let what = match self.scopes.kind(function) {
+                            ScopeKind::Function => Some("function"),
+                            ScopeKind::Method if ty != Type::Void => Some("method"),
+                            _ => None,
+                        };
+                        if let Some(what) = what {
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "this {what} returns a value but declares no return type"
+                                ))
+                                .with_label(
+                                    expr.span,
+                                    "add one to the signature, such as `-> Tensor`",
+                                ),
+                            );
+                        }
                     }
                 }
             }

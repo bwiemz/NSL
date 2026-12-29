@@ -170,6 +170,21 @@ impl<'a> TypeChecker<'a> {
                     self.refuse_float_subscript(index);
                     self.refuse_tensor_positions(index, obj_ty.is_tensor());
                 }
+                if let Type::Dict(..) = obj_ty.strip_borrow() {
+                    match index.as_ref() {
+                        SubscriptKind::Index(key) => {
+                            let ty = self.type_map.get(&key.id).cloned().unwrap_or(Type::Unknown);
+                            self.refuse_non_str_key(&ty, key.span);
+                        }
+                        _ => {
+                            self.error(
+                                "a dict is read by one str key",
+                                expr.span,
+                                "it has no positions to slice",
+                            );
+                        }
+                    }
+                }
                 match &obj_ty {
                     // A slice of a sequence is one of the same kind.
                     Type::List(_) if matches!(index.as_ref(), SubscriptKind::Slice { .. }) => {
@@ -233,14 +248,15 @@ impl<'a> TypeChecker<'a> {
                 } else {
                     // Dict literal keys that are bare identifiers are treated as
                     // string-like keys (e.g. { vocab_size: 50257 }), not variable lookups.
-                    let key_ty = if matches!(entries[0].0.kind, ExprKind::Ident(_)) {
-                        Type::Str
-                    } else {
-                        self.check_expr(&entries[0].0)
-                    };
-                    for (k, _) in &entries[1..] {
-                        if !matches!(k.kind, ExprKind::Ident(_)) {
-                            self.check_expr(k);
+                    let mut key_ty = Type::Str;
+                    for (i, (k, _)) in entries.iter().enumerate() {
+                        if matches!(k.kind, ExprKind::Ident(_)) {
+                            continue;
+                        }
+                        let ty = self.check_expr(k);
+                        self.refuse_non_str_key(&ty, k.span);
+                        if i == 0 && ty.is_indeterminate() {
+                            key_ty = ty;
                         }
                     }
                     let values = entries.iter().map(|(_, v)| v);

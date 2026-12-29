@@ -230,6 +230,9 @@ pub(crate) fn is_tracing() -> bool {
 #[repr(C)]
 pub struct NslTensor {
     pub(crate) magic: u32,          // MUST be first — 0x4E534C54 ("NSLT") when live, 0x0000DEAD after free
+    /// [`TENSOR_GUARD`], in what would be padding, so that a str that begins
+    /// with the magic's bytes is not taken for a tensor (a dict key).
+    pub(crate) guard: u32,
     pub(crate) data: *mut c_void,   // Opaque: CPU f64 or GPU f32
     pub(crate) shape: *mut i64,
     pub(crate) strides: *mut i64,
@@ -255,6 +258,9 @@ pub struct NslTensor {
     /// Decouples tensor identity from memory address for safe intermediate cleanup.
     pub(crate) tape_id: i64,
 }
+
+/// The word after the magic number: bytes that no UTF-8 text holds.
+pub(crate) const TENSOR_GUARD: u32 = u32::MAX;
 
 pub const NSL_TENSOR_DATA_OFFSET: usize = std::mem::offset_of!(NslTensor, data);
 // The ABI declares this offset as a number (`nsl_abi::wire::tensor::DATA_OFFSET`)
@@ -530,6 +536,7 @@ impl NslTensor {
     ) -> Self {
         Self {
             magic: TENSOR_MAGIC,
+            guard: TENSOR_GUARD,
             data,
             shape,
             strides,
