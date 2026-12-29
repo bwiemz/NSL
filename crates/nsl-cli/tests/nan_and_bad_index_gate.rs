@@ -116,6 +116,74 @@ fn the_gradient_of_relu_at_a_nan_is_not_dropped() {
     prints(&["run", "--target", "cpu", "--source-ad"], source, &expected);
 }
 
+/// `l1_loss` gives a NaN difference no gradient, as `abs` does. Source AD takes
+/// it from the runtime's own rule (`nsl_l1_backward`), which must not use
+/// `sign`: that now keeps the NaN.
+#[test]
+fn the_gradient_of_l1_loss_at_a_nan_is_zero() {
+    let source = "from nsl.nn.losses import l1_loss\n\
+                  let nan = tensor([0.0]).item() / tensor([0.0]).item()\n\
+                  let w = tensor([nan, 2.0, -1.0, 0.0])\n\
+                  let t = tensor([0.0, 0.0, 0.0, 0.0])\n\
+                  let (l, g) = grad(w):\n\
+                  \x20   l1_loss(w, t)\n\
+                  print(l)\n\
+                  print(g)\n";
+    let expected = ["NaN", "tensor([0.0, 0.25, -0.25, 0.0])"];
+    prints(&["run", "--target", "cpu", "--tape-ad"], source, &expected);
+    let out = nsl(&["run", "--target", "cpu", "--source-ad"], source);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        !stderr.contains("falling back to tape"),
+        "the tape differentiated it, so source AD's rule was not tested:\n{stderr}"
+    );
+    assert_eq!(stdout.lines().collect::<Vec<_>>(), expected, "{stderr}");
+}
+
+#[test]
+fn math_sign_keeps_a_nan() {
+    prints(
+        &["run", "--target", "cpu"],
+        "from nsl.math import sign\n\
+         let nan = tensor([0.0]).item() / tensor([0.0]).item()\n\
+         print(sign(nan))\n\
+         print(sign(2.5))\n\
+         print(sign(-2.5))\n\
+         print(sign(-0.0))\n",
+        &["NaN", "1", "-1", "0"],
+    );
+}
+
+/// `Lion` steps by `sign`, so a NaN gradient reaches the weight, as with every
+/// other optimizer. `sign(NaN) = 0` left that weight where it was for the rest
+/// of training (its momentum stayed NaN), without a word.
+#[test]
+fn a_nan_gradient_reaches_the_weight_under_lion_as_under_adamw() {
+    let program = |optimizer: &str| {
+        format!(
+            "model Linear:\n\
+             \x20   w: Tensor = ones([2, 1])\n\
+             \x20   fn forward(self, x: Tensor) -> Tensor:\n\
+             \x20       return x @ self.w\n\
+             let nan = tensor([0.0]).item() / tensor([0.0]).item()\n\
+             let m = Linear()\n\
+             let x = tensor([[1.0, nan], [1.0, 1.0]])\n\
+             train(model = m, epochs = 2):\n\
+             \x20   optimizer: {optimizer}(lr = 0.01)\n\
+             \x20   step(batch):\n\
+             \x20       let loss = sum(m.forward(x))\n\
+             print(m.w[1, 0])\n"
+        )
+    };
+    for optimizer in ["Lion", "AdamW"] {
+        for mode in ["--tape-ad", "--source-ad"] {
+            prints(&["run", "--target", "cpu", mode], &program(optimizer), &["NaN"]);
+        }
+    }
+}
+
 #[test]
 fn multinomial_refuses_weights_that_are_no_distribution() {
     let message = "weights must be finite and not negative";
@@ -136,6 +204,12 @@ fn multinomial_refuses_weights_that_are_no_distribution() {
     fails(
         "print(multinomial(tensor([0.0, 0.0]), 1))\n",
         "sum of probabilities must be > 0",
+    );
+    // Each weight is finite, 1e308, and their sum is not.
+    let huge = "1".to_string() + &"0".repeat(154) + ".0";
+    fails(
+        &format!("print(multinomial(tensor([1.0, 1.0]).to(f64) * {huge} * {huge}, 1))\n"),
+        "sum of probabilities must be > 0 and finite",
     );
 }
 
@@ -158,6 +232,13 @@ fn argmax_and_topk_refuse_an_index_f32_cannot_hold() {
     fails(&format!("{late}print(argmax(x, 0))\n"), message);
     fails(&format!("{late}print(x.argmax())\n"), message);
     fails(&format!("{late}print(topk(x, 1, 0)[\"indices\"])\n"), message);
+
+    // An f64 tensor's indices are f64, which holds them.
+    prints(
+        &["run", "--target", "cpu"],
+        &format!("{late}print(argmax(x.to(f64), 0))\n"),
+        &["tensor([16777217.0])"],
+    );
 
     // The only 1 is at 0: every index `topk` returns is exact.
     prints(

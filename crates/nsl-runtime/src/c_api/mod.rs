@@ -2805,6 +2805,42 @@ mod tests {
         }
     }
 
+    /// An integer f32 cannot hold fails the load, naming the tensor; it used
+    /// to be rounded to a neighbouring one.
+    #[cfg(feature = "interop")]
+    #[test]
+    fn load_safetensors_weights_refuses_an_integer_f32_cannot_hold() {
+        use std::io::Write;
+
+        let load = |dtype, bytes: &[u8]| {
+            let view = safetensors::tensor::TensorView::new(dtype, vec![1], bytes).unwrap();
+            let map = HashMap::from([("vocab.ids".to_string(), view)]);
+            let serialized = safetensors::tensor::serialize(map, None).unwrap();
+            let mut tmp = tempfile::NamedTempFile::new().unwrap();
+            tmp.write_all(&serialized).unwrap();
+            tmp.flush().unwrap();
+            load_safetensors_weights(tmp.path().to_str().unwrap()).map(|(_, ptrs)| {
+                let value = NslTensor::from_ptr_ref(ptrs[0]).read_scalar_as_f64(0);
+                for ptr in ptrs {
+                    crate::tensor::nsl_tensor_free(ptr);
+                }
+                value
+            })
+        };
+
+        use safetensors::Dtype::{I32, I64};
+        assert_eq!(load(I64, &16_777_216i64.to_le_bytes()), Ok(16_777_216.0));
+        assert_eq!(load(I32, &(-16_777_216i32).to_le_bytes()), Ok(-16_777_216.0));
+        for (dtype, bytes, value) in [
+            (I64, 16_777_217i64.to_le_bytes().to_vec(), "16777217"),
+            (I32, (-16_777_217i32).to_le_bytes().to_vec(), "-16777217"),
+        ] {
+            let err = load(dtype, &bytes).unwrap_err();
+            assert!(err.contains("vocab.ids"), "error must name the tensor: {err}");
+            assert!(err.contains(value), "error must name the value: {err}");
+        }
+    }
+
     /// The mid-loop refusal frees the tensors allocated for earlier entries
     /// (they are not yet owned by any NslModel). Calling twice would abort on a
     /// double-free if the cleanup were wrong, so a clean second failure pins the

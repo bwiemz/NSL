@@ -6,7 +6,8 @@
 //!   assert on unequal tensors and decoded the wrong text.
 //! * The dict `load_safetensors` returns iterated in a different order on
 //!   every run.
-//! * An int64 (or int32) value that f32 cannot hold was rounded without a word.
+//! * An int64 (or int32) value that f32 cannot hold was rounded without a word,
+//!   by `load_safetensors` and by `nsl convert`.
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -253,6 +254,39 @@ fn a_loaded_state_dict_iterates_in_name_order_on_every_run() {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(printed(&String::from_utf8_lossy(&out.stdout)), sorted);
     }
+}
+
+/// `nsl convert` writes an NSLM file of f32, so it refuses what the loaders do.
+#[test]
+fn convert_refuses_an_integer_f32_cannot_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("i.nslm");
+    let convert = |dtype: Dtype, bytes: Vec<u8>| {
+        write_safetensors(&dir.path().join("i.safetensors"), &[("ids", dtype, vec![1], bytes)]);
+        nsl(dir.path(), &["convert", "i.safetensors", "i.nslm"])
+    };
+
+    for (dtype, bytes, value) in [
+        (Dtype::I64, 16_777_217i64.to_le_bytes().to_vec(), "16777217"),
+        (Dtype::I32, (-16_777_217i32).to_le_bytes().to_vec(), "-16777217"),
+    ] {
+        let out = convert(dtype, bytes);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "converted {value}: {stderr}");
+        assert!(
+            stderr.contains("'ids'") && stderr.contains(value),
+            "expected the name and {value}:\n{stderr}"
+        );
+        assert!(!output.exists(), "wrote an output for {value}");
+    }
+
+    let out = convert(Dtype::I64, 16_777_216i64.to_le_bytes().to_vec());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let written = std::fs::read(&output).unwrap();
+    assert!(
+        written.ends_with(&16_777_216.0f32.to_le_bytes()),
+        "the value is not in the output"
+    );
 }
 
 #[test]
