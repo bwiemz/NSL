@@ -1571,7 +1571,7 @@ impl AdjointGenerator {
 
             // --- Conv/Pool backward ---
             // Conv2d gradients delegate to the runtime `nsl_conv2d_*_backward`
-            // FFIs, which wrap the same verified nested-loop `conv2d_backward`
+            // FFIs, which wrap the same `conv2d_backward` kernels
             // the tape path uses — so source-AD conv gradients are byte-identical
             // to the tape gradients. `kind` selects input/weight/bias; inputs are
             // [grad_output, input, weight]. (This replaced an earlier
@@ -8982,7 +8982,7 @@ mod tests {
     /// op (reifying `grad` to the conv output shape) feeding a
     /// `PrimalOp::Conv2dBackward` op carrying the same kind/stride/padding —
     /// which in turn calls the runtime `nsl_conv2d_{input,weight,bias}_backward`
-    /// FFI wrapping the verified `conv2d_backward` shared with the tape path.
+    /// FFI, which wraps the `conv2d_backward` shared with the tape path.
     /// (Previously both arms refused loudly because the old transpose+matmul
     /// lowering was wrong for 4D convolution.)
     #[test]

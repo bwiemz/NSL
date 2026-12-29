@@ -174,6 +174,38 @@ pub(crate) unsafe fn matmul<T: Element>(
     crate::par::split(plan.items(), plan.ns_per_item(), |items| unsafe { plan.run(items) });
 }
 
+/// `matmul` of one product whose C is part of a wider matrix: row `i` of C
+/// starts `i * rsc` elements after `c`.
+///
+/// # Safety
+/// As for `matmul`, C being those `m` rows of `n` elements, and `rsc >= n`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn matmul_into<T: Element>(
+    a: Operand<T>,
+    b: Operand<T>,
+    c: *mut T,
+    rsc: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+) {
+    if m * n == 0 {
+        return;
+    }
+    if k == 0 {
+        // An empty sum.
+        for i in 0..m {
+            // SAFETY: row `i` of C, and all-zero bytes are 0.0.
+            unsafe { std::ptr::write_bytes(c.add(i * rsc), 0, n) };
+        }
+        return;
+    }
+    let mut plan = Plan::new(a, b, c, &[], 1, m, k, n);
+    plan.rsc = rsc;
+    // SAFETY: the caller's promise, and `split` hands out each item once.
+    crate::par::split(plan.items(), plan.ns_per_item(), |items| unsafe { plan.run(items) });
+}
+
 /// One matmul, cut into items that any thread may compute: a tile of rows (or
 /// of columns) of one product.
 struct Plan<'a, T> {
@@ -185,6 +217,8 @@ struct Plan<'a, T> {
     m: usize,
     k: usize,
     n: usize,
+    /// Elements from one row of C to the next: `n`, except for `matmul_into`.
+    rsc: usize,
     /// Whether the `thin` loops compute it, rather than the packing kernel.
     thin: bool,
 }
@@ -214,7 +248,7 @@ impl<'a, T: Element> Plan<'a, T> {
         // For a view whose rows are not contiguous (a transposed weight), the
         // thin loops win only for one or two rows.
         let thin = m <= if b.cs == 1 { T::thin_rows() } else { 2 };
-        Plan { a, b, c: Shared(c), dims, batch, m, k, n, thin }
+        Plan { a, b, c: Shared(c), dims, batch, m, k, n, rsc: n, thin }
     }
 
     /// Threads take tiles along the longer side of C. So a tile is never cut in
@@ -258,11 +292,11 @@ impl<'a, T: Element> Plan<'a, T> {
                 in_b += at * d.b_step;
                 rest /= d.extent;
             }
-            let (mut rows, mut cols, mut in_c) = (self.m, self.n, x * self.m * self.n);
+            let (mut rows, mut cols, mut in_c) = (self.m, self.n, x * self.m * self.rsc);
             if self.by_rows() {
                 rows = to - from;
                 in_a += from as isize * self.a.rs;
-                in_c += from * self.n;
+                in_c += from * self.rsc;
             } else {
                 cols = to - from;
                 in_b += from as isize * self.b.cs;
@@ -274,9 +308,9 @@ impl<'a, T: Element> Plan<'a, T> {
                 let a = Operand { data: self.a.data.offset(in_a), ..self.a };
                 let b = Operand { data: self.b.data.offset(in_b), ..self.b };
                 if self.thin {
-                    thin(rows, self.k, cols, a, b, self.c.at(in_c), self.n);
+                    thin(rows, self.k, cols, a, b, self.c.at(in_c), self.rsc);
                 } else {
-                    T::packed(rows, self.k, cols, a, b, self.c.at(in_c), self.n);
+                    T::packed(rows, self.k, cols, a, b, self.c.at(in_c), self.rsc);
                 }
             }
         }
@@ -755,6 +789,36 @@ mod tests {
         assert_eq!(shape(&[dim(2, 8, 0)], 1), (1, 2, 8), "one row each: the batch step is the row step");
         assert_eq!(shape(&[dim(2, 8, 16)], 2), (2, 2, 4), "B is batched");
         assert_eq!(shape(&[dim(2, 0, 0)], 2), (2, 2, 4), "A broadcasts along the batch");
+    }
+
+    /// `matmul_into` writes `matmul`'s bits to rows that lie apart, and nothing
+    /// between them.
+    fn into_wider_rows<T: Element>(of: fn(f64) -> T, to: fn(T) -> f64, _: f64) {
+        for &(m, k, n) in SHAPES {
+            let (a, b) = (values(m * k, 11, of), values(k * n, 12, of));
+            let (ra, rb) = (row_major(&a, k), row_major(&b, n));
+            let want = product(ra, rb, m, k, n, of(f64::NAN));
+            let (rsc, gap) = (n + 5, of(123.0));
+            let mut got = vec![gap; m * rsc];
+            // SAFETY: the operands hold these shapes and `got` the `m` rows.
+            unsafe { matmul_into(ra, rb, got.as_mut_ptr(), rsc, m, k, n) };
+            for (i, row) in got.chunks_exact(rsc).enumerate() {
+                same_bits(&row[..n], &want[i * n..][..n], to, format_args!("row {i} of {m}x{k}x{n}"));
+                assert!(row[n..].iter().all(|&v| to(v) == 123.0), "gap after row {i} of {m}x{k}x{n}");
+            }
+        }
+        // An empty sum is zero, in those rows only.
+        let data = [of(1.0); 4];
+        let (operand, mut got) = (row_major(&data, 1), [of(123.0); 10]);
+        // SAFETY: there is nothing to read, and `got` holds 2 rows of 5.
+        unsafe { matmul_into(operand, operand, got.as_mut_ptr(), 5, 2, 0, 3) };
+        let want = [0.0, 0.0, 0.0, 123.0, 123.0, 0.0, 0.0, 0.0, 123.0, 123.0];
+        assert_eq!(got.map(to), want);
+    }
+
+    #[test]
+    fn a_product_into_a_wider_matrix_has_the_same_bits() {
+        both_types!(into_wider_rows);
     }
 
     #[test]
