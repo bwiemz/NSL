@@ -4336,6 +4336,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+<!-- Large CPU buffers kept for reuse (2026-12-29). -->
+- **Programs that make and drop tensors of 32 MiB and more no longer have the kernel fault each one in again (Linux).** glibc unmaps such a buffer as soon as it is freed, and faulting in a new one costs more than filling it. The runtime now keeps freed buffers for the next allocation, resizing one whose size differs. What is kept and the buffers of 1 MiB and more in use never exceed together what such buffers once took at the same time, so keeping them does not raise the peak; `NSL_CPU_CACHE_MB` (default 1024) bounds what is kept, and 0 turns it off.
+
 <!-- CPU matmul with few columns (2026-12-29). -->
 - **A matrix times a column vector, or times a matrix of up to 12 columns, is several times faster on the CPU.** The packing kernel fills tiles up to 16 columns wide, so for one column it mostly computed columns that do not exist: `A @ x` with `x` of shape `[n, 1]` was several times slower than the same product written as a row. Such a product now works on the rows of `A` side by side, with AVX-512 or AVX2, and a transposed `A` times a column is computed as the row product it is. A loop of `tanh(A @ x + u)` runs about 4 to 5 times faster at both 256 and 4096. Results have the same bits as before.
 

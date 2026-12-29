@@ -285,6 +285,15 @@ pub static REGISTRY: &[EnvVar] = &[
         "Test knob: forces the stale-CPDT-precision-plan refusal so the moment-dtype staleness gate is testable; the build fails."
     ),
     var!(
+        "NSL_CPU_CACHE_MB",
+        Int,
+        "a whole number of MiB; 0 keeps nothing",
+        "1024",
+        Perf,
+        Runtime,
+        "Most MiB of freed CPU buffers of 32 MiB and more that a program keeps for reuse. 0 returns each to the system, so that a use after free of one faults."
+    ),
+    var!(
         "NSL_CPU_THREADS",
         Int,
         "a positive integer",

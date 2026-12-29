@@ -2,6 +2,8 @@ use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+mod large;
+
 // Thread-local registry mapping pointers from `nsl_alloc` to their sizes,
 // so `nsl_free` can reconstruct the Layout for deallocation.
 thread_local! {
@@ -52,8 +54,12 @@ pub(crate) fn checked_alloc(size: usize) -> *mut u8 {
         // Use align=8 dangling pointer to match our Layout alignment.
         return std::ptr::NonNull::<u64>::dangling().as_ptr() as *mut u8;
     }
-    let layout = Layout::from_size_align(size, 8).unwrap();
-    let ptr = unsafe { alloc(layout) };
+    let ptr = match large::for_size(size) {
+        // SAFETY: `size > 0`.
+        Some(cache) => unsafe { large::allocate(cache, size, false) },
+        // SAFETY: `size > 0`.
+        None => unsafe { alloc(Layout::from_size_align(size, 8).unwrap()) },
+    };
     if ptr.is_null() {
         crate::nsl_log!(ERROR, "nsl", "nsl: out of memory");
         std::process::abort();
@@ -73,8 +79,12 @@ pub(crate) fn checked_alloc_zeroed(size: usize) -> *mut u8 {
         // Use align=8 dangling pointer to match our Layout alignment.
         return std::ptr::NonNull::<u64>::dangling().as_ptr() as *mut u8;
     }
-    let layout = Layout::from_size_align(size, 8).unwrap();
-    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    let ptr = match large::for_size(size) {
+        // SAFETY: `size > 0`.
+        Some(cache) => unsafe { large::allocate(cache, size, true) },
+        // SAFETY: `size > 0`.
+        None => unsafe { std::alloc::alloc_zeroed(Layout::from_size_align(size, 8).unwrap()) },
+    };
     if ptr.is_null() {
         crate::nsl_log!(ERROR, "nsl", "nsl: out of memory");
         std::process::abort();
@@ -112,6 +122,7 @@ pub(crate) unsafe fn checked_realloc(ptr: *mut u8, old_size: usize, new_size: us
         crate::nsl_log!(ERROR, "nsl", "nsl: out of memory");
         std::process::abort();
     }
+    large::resized((ptr, old_size), (new_ptr, new_size));
     new_ptr
 }
 
@@ -122,8 +133,12 @@ pub(crate) unsafe fn checked_free(ptr: *mut u8, size: usize) {
         stats::cpu_free(size);
         #[cfg(feature = "test-hooks")]
         peak::record_free(size);
-        let layout = Layout::from_size_align(size, 8).unwrap();
-        unsafe { dealloc(ptr, layout) };
+        match large::for_size(size) {
+            // SAFETY: the caller's promise.
+            Some(cache) => unsafe { large::free(cache, ptr, size) },
+            // SAFETY: the caller's promise.
+            None => unsafe { dealloc(ptr, Layout::from_size_align(size, 8).unwrap()) },
+        }
     }
 }
 
@@ -147,9 +162,11 @@ const MALLOC_SETTINGS: [(libc::c_int, &str, &str, libc::c_int); 4] = [
 
 /// Keeps freed tensor buffers in the process: by default glibc hands much of
 /// that memory back to the kernel, and the next training step page-faults it in
-/// again. A setting the user made through `MALLOC_*` or `GLIBC_TUNABLES` stays.
-/// Does nothing with another C library.
+/// again. A setting the user made through `MALLOC_*` or `GLIBC_TUNABLES` stays,
+/// and another C library keeps its own. The buffers glibc would map on their
+/// own, whatever its settings, are kept here instead (`large`).
 pub(crate) fn keep_freed_memory() {
+    large::keep();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         let tunables = std::env::var_os("GLIBC_TUNABLES").unwrap_or_default();

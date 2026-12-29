@@ -216,6 +216,13 @@ matmul's packing buffers) do not each reserve 64 MB of address space. A value
 set through `MALLOC_*` or `GLIBC_TUNABLES` is left alone, and a shared library
 leaves its host's allocator alone.
 
+glibc maps each buffer of 32 MiB and more on its own whatever the settings, and
+unmaps it when freed. A program keeps such buffers itself (`memory/large.rs`)
+and gives them to later allocations, resizing one where the size differs. What
+it keeps and the buffers of 1 MiB and more in use together stay within what
+such buffers took at once before, and what it keeps within `NSL_CPU_CACHE_MB`
+(1024).
+
 **Kernel threads** (`src/par.rs`). On Linux a compiled program (one whose
 `main` ran `nsl_args_init`) keeps a pool of threads from its first large kernel
 on. Anything else starts threads for each kernel: the host of a shared library
