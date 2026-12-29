@@ -1076,3 +1076,127 @@ print(held[1])
         &["tensor([3.0, 3.0])", "tensor([4.0, 4.0])"],
     );
 }
+
+/// Helpers for the programs below, which keep what a function without types
+/// was given and read it once the caller has dropped it.
+const KEPT: &str = "\
+fn mk(v: float) -> Tensor:
+    return full([64], v)
+
+fn total(t: Tensor) -> float:
+    return sum(t).item()
+
+fn churn() -> float:
+    for i in 0..30:
+        let tmp = full([64], 101.0)
+        let z = total(tmp * 2.0)
+    return 0.0
+";
+
+/// `p` reaches a list of the caller's through a local, a pattern, a
+/// comprehension, a function value or another function: each takes it a
+/// reference where it is stored.
+#[test]
+fn what_is_reached_through_a_local_keeps_its_own_reference() {
+    let forms = [
+        "for q in [p]:\n        into.append(q)",
+        "let l = [q for q in [p]]\n    into.append(l[0])",
+        "into.append([q for q in [p]][0])",
+        "let l = [p]\n    into.append(l[0])",
+        "let t = (p, p)\n    into.append(t[1])",
+        "let (a, b) = (p, p)\n    into.append(a)",
+        "match p:\n        case q:\n            into.append(q)",
+        "let d = {\"k\": p}\n    into.append(d[\"k\"])",
+        "let d = {\"k\": p}\n    into.append(d.k)",
+        "let d = {}\n    d[\"k\"] = p\n    let a = d[\"k\"]\n    into.append(a)",
+        "let g = |x| x\n    into.append(g(p))",
+        "let g = |i: int| p\n    into.append(g(0))",
+        "let q = if true:\n        p\n    else:\n        p\n    into.append(q)",
+        "into[0] = if true:\n        p\n    else:\n        p",
+        "let xs = []\n    xs.append(p)\n    for x in xs:\n        let y = x\n        into.append(y)",
+        "let l = [[p]]\n    into.append(l[0][0])",
+        "let xs = []\n    xs.append(p)\n    keep(into, xs[0])",
+        "let xs = []\n    xs.append(p)\n    let a = xs[0]\n    keep(into, a)",
+        "fn g(into: list<Tensor>, q):\n        let l = [q]\n        into.append(l[0])\n    g(into, p)",
+    ];
+    let mut source = String::from(KEPT);
+    source.push_str("\nfn keep(into: list<Tensor>, t):\n    let d = {\"k\": t}\n    into.append(d[\"k\"])\n");
+    for (i, body) in forms.iter().enumerate() {
+        source.push_str(&format!(
+            "\nfn f{i}(into: list<Tensor>, p):\n    {body}\n\n\
+             fn run{i}():\n    let a: list<Tensor> = [mk(0.0)]\n    f{i}(a, mk(1.0) * 3.0)\n    \
+             let w = churn()\n    print(total(a[-1]))\n\nrun{i}()\n"
+        ));
+    }
+    assert_prints(&[("main.nsl", &source)], "reached", &["192"; 19]);
+}
+
+/// A function of the program that has the name of a builtin which copies what
+/// it is given keeps it like any other.
+#[test]
+fn a_function_named_like_a_copying_builtin_keeps_what_it_is_given() {
+    for name in ["stack", "len", "tensor_cat", "save_safetensors"] {
+        let source = format!(
+            "{KEPT}
+fn {name}(l: list<Tensor>, into: list<list<Tensor>>):
+    into.append(l)
+
+fn f(into: list<list<Tensor>>, p):
+    let l: list<Tensor> = []
+    l.append(p)
+    {name}(l, into)
+
+fn run():
+    let a: list<list<Tensor>> = []
+    f(a, mk(1.0) * 3.0)
+    let w = churn()
+    print(total(a[0][0]))
+
+run()
+"
+        );
+        assert_prints(&[("main.nsl", &source)], &format!("named_{name}"), &["192"]);
+    }
+}
+
+/// A list or dict that dies with the call, and hands out nothing that
+/// outlasts it, takes no reference: 500 calls with a 640 KB argument would
+/// otherwise keep 320 MB each.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_container_that_dies_with_the_call_takes_no_reference() {
+    let bodies = [
+        "let d = {}\n    d[\"w\"] = p\n    return d[\"w\"].sum().item()",
+        "let d = {}\n    d[\"w\"] = p\n    return total(d[\"w\"])",
+        "let xs = [0]\n    xs[0] = p\n    return 1.0",
+        "let u = p\n    let xs = []\n    xs.append(u)\n    return total(xs[0])",
+        "let xs = []\n    xs.append(p)\n    let n = 0.0\n    for x in xs:\n        n = n + total(x)\n    return n",
+        "let xs = []\n    xs.append(p)\n    let a = xs[0]\n    show(a)\n    return xs.len() * 1.0",
+        "let out = []\n    for (a, b) in zip([p], [p]):\n        out.append(a)\n    return total(out[0])",
+    ];
+    for (i, body) in bodies.iter().enumerate() {
+        let source = format!(
+            "fn total(t: Tensor) -> float:
+    return sum(t).item()
+
+fn show(t: Tensor):
+    let n = total(t)
+
+fn g(p) -> float:
+    {body}
+
+fn f(x: Tensor) -> float:
+    return g(x * 2.0)
+
+fn run():
+    let n = 0.0
+    for i in 0..500:
+        n = n + f(ones([400, 400]))
+    print(\"done\")
+
+run()
+"
+        );
+        runs_in_150_mb(&source, &format!("confined{i}"));
+    }
+}

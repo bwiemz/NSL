@@ -22,8 +22,8 @@ use crate::tuple_ownership::unparen;
 
 /// A pattern that binds names to what `source` holds.
 pub(super) struct Binder {
-    names: HashSet<Symbol>,
-    source: Expr,
+    pub(super) names: HashSet<Symbol>,
+    pub(super) source: Expr,
     /// Of a `for` or `while let`.
     in_loop: Option<InLoop>,
 }
