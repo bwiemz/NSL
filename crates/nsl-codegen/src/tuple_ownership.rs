@@ -39,6 +39,7 @@ use nsl_semantic::types::{DType, Device, Shape, Type};
 use crate::compiler::Compiler;
 use crate::context::{FuncState, Lent};
 use crate::error::CodegenError;
+use crate::ownership_expr::Ownership;
 
 /// A function body's tuples.
 #[derive(Default)]
@@ -92,7 +93,7 @@ pub(crate) fn unparen(expr: &Expr) -> &Expr {
 
 /// Whether `expr` names a value that lives somewhere else: a variable, a
 /// field or an element.
-fn is_place(expr: &Expr) -> bool {
+pub(crate) fn is_place(expr: &Expr) -> bool {
     match &unparen(expr).kind {
         ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => true,
         ExprKind::Subscript { index, .. } => matches!(**index, SubscriptKind::Index(_)),
@@ -597,6 +598,60 @@ impl Compiler<'_> {
             self.compile_call_by_name(builder, "nsl_tuple_release", &[tuple])?;
         }
         Ok(tuple)
+    }
+
+    /// `let (x, y) = batch`: the inputs and targets of a data loader's batch,
+    /// the fields `x` and `y` of a `TensorLoader`'s and `input_ids` and
+    /// `labels` of a `DataLoader`'s, each read as `batch.x` is. Returns the
+    /// batch.
+    pub(crate) fn compile_batch_unpack(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        patterns: &[Pattern],
+        value: &Expr,
+    ) -> Result<Value, CodegenError> {
+        let names = match patterns {
+            [a, b]
+                if [a, b]
+                    .iter()
+                    .all(|p| matches!(p.kind, PatternKind::Ident(_) | PatternKind::Wildcard)) =>
+            {
+                [(a, ["x", "input_ids"]), (b, ["y", "labels"])]
+            }
+            _ => {
+                return Err(CodegenError::new(
+                    "a data loader's batch unpacks into two names, its inputs and its targets, \
+                     as in `let (x, y) = batch`",
+                ))
+            }
+        };
+        let batch = self.compile_expr(builder, state, value)?;
+        let x = self.compile_string_literal(builder, "x")?;
+        let tensors = self.compile_call_by_name(builder, "nsl_dict_contains", &[batch, x])?;
+        for (pattern, [tensor_key, token_key]) in names {
+            let PatternKind::Ident(sym) = pattern.kind else {
+                continue;
+            };
+            let tensor_key = self.compile_string_literal(builder, tensor_key)?;
+            let token_key = self.compile_string_literal(builder, token_key)?;
+            let key = builder.ins().select(tensors, tensor_key, token_key);
+            let stored = self.compile_call_by_name(builder, "nsl_dict_get_str", &[batch, key])?;
+            // Traced, so that the gradient reaches the batch's tensor.
+            let copy = self.compile_call_by_name(builder, "nsl_tensor_clone_traced", &[stored])?;
+            state.cleanup.tensor_temporaries.push(copy);
+            self.set_ownership(builder, state, copy, Ownership::Owned);
+            let ty = match self.node_type(pattern.id) {
+                ty if ty.is_tensor() => ty.clone(),
+                _ => Type::Tensor {
+                    shape: Shape::unknown(),
+                    dtype: DType::Unknown,
+                    device: Device::Unknown,
+                },
+            };
+            self.bind_element(builder, state, sym, pattern.id, copy, Some(ty))?;
+        }
+        Ok(batch)
     }
 
     /// A literal that is taken apart where it is written. It holds a reference

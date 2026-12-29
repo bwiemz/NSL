@@ -12,10 +12,12 @@
 //! reference of its own on each tensor, function value and tuple it captured,
 //! so those stay alive as long as the closure can be called.
 //!
-//! `owned` counts them, in the order the captures are laid out: the low 32
-//! bits are the number of tensor captures, the next 16 the number of function
-//! captures and the top 16 the number of tuple captures. Any other capture is
-//! a plain copy (or a tuple the closure never gives up).
+//! `owned` counts them, in the order the captures are laid out: the low 16
+//! bits are the number of tensor captures, bits 32 to 47 the number of
+//! function captures and the top 16 the number of tuple captures. Any other
+//! capture is a plain copy (or a tuple the closure never gives up). Bits 16
+//! to 31 are the compiler's: the parameters that what the function returns
+//! holds without a reference, which a caller reads.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -70,7 +72,7 @@ pub extern "C" fn nsl_closure_release(value: i64) {
             // and `owned` counts only captures it stored.
             unsafe {
                 let owned = (*(value as *const Header)).owned;
-                let tensors = (owned & u64::from(u32::MAX)) as usize;
+                let tensors = (owned & u64::from(u16::MAX)) as usize;
                 let functions = (owned >> 32 & 0xffff) as usize;
                 let tuples = (owned >> 48) as usize;
                 let captures = (value as *const u8).add(size_of::<Header>()) as *const i64;

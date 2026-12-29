@@ -288,7 +288,6 @@ fn run_build_shared_multi(
     let entry_data = &graph.modules[&graph.entry];
     let mut imported_options = crate::pipeline::options_for_imported_module(options, entry_data);
     imported_options.imported_model.functions.stored_fields = graph.stored_fields(&interner);
-    imported_options.imported_model.functions.receivers = graph.member_receivers(&interner);
     let layout_options = crate::pipeline::options_for_imported_module(
         &nsl_codegen::CompileOptions::default(),
         entry_data,
@@ -332,7 +331,7 @@ fn run_build_shared_multi(
                 };
 
                 for stmt in &dep_data.ast.stmts {
-                    if let nsl_ast::stmt::StmtKind::FnDef(fn_def) = &stmt.kind {
+                    if let Some(fn_def) = crate::loader::exported_fn(stmt, &interner) {
                         let raw_name = interner.resolve(fn_def.name.0).unwrap_or("<unknown>").to_string();
                         let mangled_name = crate::mangling::mangle(&dep_data.module_prefix, &raw_name);
                         let sig = temp_compiler.build_fn_signature(fn_def);
@@ -468,7 +467,8 @@ fn run_build_shared_multi(
             entry_options.imported_model.tensor_fields_without_dims =
                 imported_tensor_fields_without_dims;
             entry_options.imported_model.field_values = imported_model_field_values;
-            entry_options.imported_model.functions = graph.imported_functions(&interner);
+            entry_options.imported_model.functions = graph.imported_functions(&interner, &graph.entry);
+            entry_options.export.model_symbols = graph.lends_models(&graph.entry);
             let entry_options = &entry_options;
 
             match nsl_codegen::compile_entry_returning_plan(
@@ -500,14 +500,33 @@ fn run_build_shared_multi(
             // separate flags.
             let mut import_options = imported_options.clone();
             import_options.export.emit_table = false;
-            match nsl_codegen::compile_module(
-                &mod_data.ast,
-                &interner,
-                &mod_data.type_map,
-                &mod_data.module_prefix,
-                dump_ir,
-                &import_options,
-            ) {
+            let compiled = if mod_data.model_modules.is_empty() {
+                nsl_codegen::compile_module(
+                    &mod_data.ast,
+                    &interner,
+                    &mod_data.type_map,
+                    &mod_data.module_prefix,
+                    dump_ir,
+                    &import_options,
+                )
+            } else {
+                // A function of it was copied for a model of another module.
+                let lib = super::normal::library_imports(&graph, path, &interner, &source_map, &layout_options);
+                import_options.imported_model.functions = graph.imported_functions(&interner, path);
+                nsl_codegen::compile_module_with_imports(
+                    &mod_data.ast,
+                    &interner,
+                    &mod_data.type_map,
+                    &mod_data.module_prefix,
+                    &lib.fns,
+                    lib.struct_layouts,
+                    lib.model_names,
+                    lib.model_method_bodies,
+                    dump_ir,
+                    &import_options,
+                )
+            };
+            match compiled {
                 Ok(bytes) => bytes,
                 Err(e) => crate::pipeline::exit_on_codegen_error_in(&source_map, &e, path),
             }

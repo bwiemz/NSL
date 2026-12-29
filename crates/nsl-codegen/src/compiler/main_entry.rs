@@ -753,7 +753,12 @@ impl Compiler<'_> {
             if let Some(fn_def) = fn_def {
                 let name = self.resolve_sym(fn_def.name).to_string();
                 if let Some(config) = self.features.vmap_configs.get(&name).cloned() {
+                    let listed = |e: &nsl_ast::expr::Expr| {
+                        use nsl_semantic::types::Type;
+                        matches!(self.node_type(e.id).strip_borrow(), Type::List(_) | Type::Tuple(_))
+                    };
                     let mut transformer = crate::vmap::VmapTransformer::new(self.interner, &config);
+                    transformer.listed = Some(&listed);
                     // Running the function unbatched instead would give
                     // wrong values.
                     let result = transformer

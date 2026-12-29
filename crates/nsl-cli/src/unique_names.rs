@@ -29,7 +29,7 @@ use nsl_ast::expr::{Arg, Expr, ExprKind, FStringPart, SubscriptKind};
 use nsl_ast::pattern::{Pattern, PatternKind};
 use nsl_ast::stmt::{Block, Stmt, StmtKind};
 use nsl_ast::types::{DeviceExpr, TypeExpr, TypeExprKind};
-use nsl_ast::{Module, Symbol};
+use nsl_ast::{Module, NodeId, Symbol};
 use nsl_errors::Diagnostic;
 use nsl_lexer::Interner;
 use nsl_semantic::scope::{ScopeId, ScopeMap};
@@ -78,6 +78,13 @@ impl UniqueNames {
 /// Every unique name of the program and the name its definition was written
 /// with, longest first: one unique name can begin another.
 static DEFINED_AS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// Also restore `written` for `unique`, a copy made of that definition.
+pub(crate) fn add_defined_as(unique: String, written: String) {
+    let mut defined_as = DEFINED_AS.lock().unwrap_or_else(|e| e.into_inner());
+    defined_as.push((unique, written));
+    defined_as.sort_by_key(|(unique, _)| std::cmp::Reverse(unique.len()));
+}
 
 /// Put the names definitions were written with back into a message from a
 /// later stage of the compiler, which knows nothing of modules.
@@ -351,6 +358,33 @@ struct Renamer {
     scopes: Vec<HashSet<Symbol>>,
     /// Every name bound anywhere in the module.
     bound: HashSet<Symbol>,
+    /// Expressions that name a function (`f`, `alias.f`), each with the
+    /// function it is to name instead.
+    retarget: HashMap<NodeId, Symbol>,
+    /// Give every node a new id.
+    renumber: bool,
+    /// Every name referred to that no local binding hides, `alias.f` as `f`.
+    used: HashSet<Symbol>,
+}
+
+/// Make the expression at each id of `retarget` name the function given.
+pub(crate) fn retarget_calls(stmts: &mut [Stmt], retarget: HashMap<NodeId, Symbol>) {
+    Renamer { retarget, ..Renamer::default() }.block(stmts);
+}
+
+/// Give a copy of a declaration node ids of its own: the type checker keys
+/// its results by them.
+pub(crate) fn renumber(stmt: &mut Stmt) {
+    Renamer { renumber: true, ..Renamer::default() }.stmt(stmt);
+}
+
+/// Add to `used` the names `stmt` refers to. `aliases` are the module aliases
+/// of its module.
+pub(crate) fn names_used(stmt: &mut Stmt, aliases: &[Symbol], used: &mut HashSet<Symbol>) {
+    let modules = aliases.iter().map(|a| (*a, HashMap::new())).collect();
+    let mut walker = Renamer { modules, ..Renamer::default() };
+    walker.stmt(stmt);
+    used.extend(walker.used);
 }
 
 impl Renamer {
@@ -405,7 +439,7 @@ impl Renamer {
                 let value = Expr {
                     kind: ExprKind::StringLiteral(interner.resolve(written.0).unwrap_or("").to_string()),
                     span: decorator.span,
-                    id: nsl_ast::NodeId::next(),
+                    id: NodeId::next(),
                 };
                 args.push(Arg { name: Some(export[1]), value, span: decorator.span });
             }
@@ -456,7 +490,14 @@ impl Renamer {
         self.callable(&mut f.params, &mut f.return_type, &mut f.body.stmts);
     }
 
+    fn fresh_id(&self, id: &mut NodeId) {
+        if self.renumber {
+            *id = NodeId::next();
+        }
+    }
+
     fn stmt(&mut self, stmt: &mut Stmt) {
+        self.fresh_id(&mut stmt.id);
         match &mut stmt.kind {
             StmtKind::VarDecl { pattern, type_ann, value, .. } => {
                 self.opt_type(type_ann);
@@ -645,6 +686,7 @@ impl Renamer {
     }
 
     fn pattern(&mut self, pattern: &mut Pattern) {
+        self.fresh_id(&mut pattern.id);
         match &mut pattern.kind {
             PatternKind::Ident(name) | PatternKind::Rest(Some(name)) => self.bind(*name),
             PatternKind::Literal(e) => self.expr(e),
@@ -678,10 +720,17 @@ impl Renamer {
     }
 
     fn expr(&mut self, e: &mut Expr) {
+        if let Some(function) = self.retarget.get(&e.id)
+            && let ExprKind::Ident(name) | ExprKind::MemberAccess { member: name, .. } = &mut e.kind
+        {
+            *name = *function;
+        }
+        self.fresh_id(&mut e.id);
         match &mut e.kind {
             ExprKind::Ident(name) => {
                 if !self.is_local(*name) {
                     self.type_name(name);
+                    self.used.insert(*name);
                 }
             }
             ExprKind::MemberAccess { object, member } => {
@@ -692,6 +741,8 @@ impl Renamer {
                     if let Some(unique) = members.get(member) {
                         *member = *unique;
                     }
+                    self.used.insert(*member);
+                    self.fresh_id(&mut object.id);
                 } else {
                     self.expr(object);
                 }
@@ -781,6 +832,7 @@ impl Renamer {
     }
 
     fn type_expr(&mut self, t: &mut TypeExpr) {
+        self.fresh_id(&mut t.id);
         match &mut t.kind {
             TypeExprKind::Named(name) => self.type_name(name),
             TypeExprKind::Generic { name, args } => {

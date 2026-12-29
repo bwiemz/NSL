@@ -2301,6 +2301,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **A function held in a struct field no longer loses its argument to a model method of the same name.**
   - `h.step(p)` on a struct was judged as the method `step` of whichever model declared one, so the tensor a caller passed on could be released while the function still held it; the program aborted with `invalid tensor handle`.
   - A member call is now a method call only on an instance of that model. In an imported module that is decided by the module's own type check, so a method called on a model parameter, on an element of a list field, on a loop variable or on a local still releases its argument.
+<!-- A model passed to an untyped parameter (2026-12-28). -->
+- **`nsl.inference.generate` builds and runs, as does a top-level `fn` of your own that uses an untyped parameter as a model.** It failed with "cannot dispatch '.forward()' on a generic (untyped) value here". A call that passes a model to such a parameter now gets a copy of the function compiled for that model's class (`fn generate(lm, ...)`, one per class). Greedy `generate` gives the tokens of the hand-written `argmax` loop.
+  - The copy is made where the function calls the parameter, or a method that the model declares, on it (itself, or through a function it passes it to). A parameter that only calls other methods, such as `v.sum()`, is compiled as before.
+  - Still refused, as before: a function whose name the module also binds to something else (`let run = other`) or defines twice.
+  - Behaviour change: a function of an imported module that calls an untyped parameter or a method on it, and that nothing refers to, is no longer compiled. Importing `generate` without calling it builds.
+  - `generate` takes batched prompts `[batch, seq]` (and `[1, seq]`). Its loop body appended correctly only for `[seq]`.
+  - Still refused, as before: reading a field of an untyped parameter, a *method* that takes a model through an untyped parameter, and a list of models passed to one.
+- **An imported module can construct an imported struct.** The link failed with "multiple definition of `__nsl_struct_…`".
+
+<!-- Decorated functions can be imported (2026-12-28). -->
+- **A function decorated with `@no_grad`, `@pure` or `@deterministic` can be imported.** It was refused with "cannot call expression of type Unknown", `nsl.inference.generate` among them.
+<!-- CPU maxpool2d and conv2d operand checks (2026-12-28). -->
+- **Fixed: wrong results from CPU `maxpool2d`.**
+  - A window of only `-inf` gave its gradient to the first element of the whole tensor. It now gives it to the window's own first element, as PyTorch does.
+  - A window wholly in the padding (a padding of more than half the kernel) did the same. It now gives no input a gradient.
+  - NaN was ignored. A window holding a NaN is now NaN, and its gradient goes to the last NaN, as in PyTorch.
+- **Fixed: operands that do not fit are refused.** `conv2d` with a weight for another number of channels, or a bias of the wrong length, ran and returned a result. These, a stride below 1, a negative padding, a pooling kernel below 1, a `maxpool2d`/`avgpool2d` of an integer tensor, and a `conv2d`/`maxpool2d` input that is not 4-D now stop the program with a message.
+<!-- Crashes on dicts, batches, tuple dims, sorted, str methods and bare returns (2026-12-28). -->
+- **Programs that segfaulted, dumped a Cranelift verifier error or printed a wrong value now work or say why.**
+  - `let (x, y) = batch`, on a data loader's batch in its loop or in a train step, binds the batch's `x` and `y` (`input_ids` and `labels` for a `DataLoader`). Unpacking any other dict, an int, a str or a struct is a compile error. Indexing or unpacking a value of unknown type that is not a list stops with a message. Every list access checks for it: a loop that does nothing but read a list takes about a quarter longer.
+  - `sum`, `mean`, `max` and `min` take a tuple or list of dims, as in `x.sum((0, 2))`, and reduce over all of them at once. A `max` or `min` over several dims splits its gradient evenly between ties, as `torch.amax` does. Under `@vmap` only the form `sum(x, (0, 1))` is batched, with `x` mapped and the dims written as numbers; any other reduction over several dims is a compile error there.
+  - **Behaviour change:** `dim=none` is no `dim` at all, as in NumPy and PyTorch: `sum`, `mean`, `max` and `min` reduce every element (they reduced dim 0), and `argmax` and `argmin` do what they do without a dim. With `keepdim`, `sum` and `mean` now refuse it, as they do `keepdim` with no `dim`.
+  - `sorted` takes `key=` and `reverse=`, keeping equal keys in their order as Python does. `sorted`, `reversed`, `enumerate` and `zip` refuse a tensor, str, dict or scalar, which crashed. `sorted` orders one-element tensors by their value and stops on larger ones, and refuses dicts, structs and models without a `key`; it ordered all of these by address. `filter` over a tensor, str or dict gives a list that prints its values, not addresses.
+  - A dict key must be a str: another type is a compile error, in a literal, a subscript or a `Dict<K, V>` annotation. Where the compiler could not tell the type, a key that is a tensor, list, dict, float or small int stops with a message.
+  - `str.split` takes no arguments (split on white space), a separator and `maxsplit`; `str.strip` takes the characters to strip. A wrong number or type of arguments to a str method is a compile error. **Behaviour change:** `s.split("")` stops with a message, as Python does. It gave the characters.
+  - **Behaviour change:** a model method that returns a value must declare its return type, as a function must. Without one, a value of unknown type printed as its address.
+  - A bare `return` works in a model method with no return type, and is a compile error where a value is declared. Both were verifier errors.
 
 <!-- topk with NaN (2026-12-28). -->
 - **Fixed: `topk` returned the wrong elements for a tensor with NaN.** `topk([1, NaN, 2, 4], 2)` gave `[1.0, NaN]`, and some such inputs aborted the program inside the sort. NaN now ranks above every number, as in PyTorch; equal values still come lowest index first, and -0.0 equals 0.0.
@@ -2361,6 +2388,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   `return` expression: binding the result to a name, or any statement after the
   call, made the build panic with `block is not filled`. A launch also no longer
   leaks the list and tensors it builds for the softmax normalisers.
+
+<!-- Function values and the tensors they keep (2026-12-28). -->
+- **A function called through a value no longer hands back freed tensors.**
+  - `let f = |x: Tensor| [x]` followed by `f(t * 1.0)` returned a list holding a tensor the call had already freed: the program stopped with `invalid tensor handle`, or read whatever had taken its place. The same went for a lambda that built a dict or a struct or returned something it had captured (including a closure made for one call, or rebound afterwards), a function declared inside another function, a named function passed around as a value, a function value called in a model's field initializer, and `map` with a function that keeps its argument.
+  - Each function value now records which parameters its result holds, and a call through it takes a reference under the rule a direct call follows: for a temporary, and for a named value only where the result may outlast the name. A loop that calls through a value keeps no more memory than one that calls directly.
+  - A call of a struct's function field (`h.step(x)`) is no longer analysed as a call of a model method that happens to have the same name.
+  - `x.to(f64) |> f` through a function value no longer leaks the converted tensor on every call.
 
 <!-- Loop names over lists, and bindings on paths not taken (2026-12-28). -->
 - **A `for` loop's name no longer reads a freed tensor after the loop.** With `for b in [a * 2.0, a]:` followed by `a = ...`, reading `b` read freed memory (a wrong value, or `invalid tensor handle`); so did a list bound to a name, a zipped, enumerated or chained one, and one a function built around `a`. Where the loop's name is read after the loop, or the body may keep it without a reference of its own, and what the list holds may be released from then on, the list now takes its own reference. Assigning or returning a tensor takes one, and a function proven to keep nothing of its argument needs none. That reference is never given back, so such a list keeps those tensors each time it is made.
@@ -4271,6 +4305,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+<!-- CPU conv2d, pooling and slice-gradient kernels (2026-12-28). -->
+- **CPU `conv2d` and its gradients are over 10x faster, and slice gradients and pooling faster.**
+  - `conv2d` is a matrix product per sample on the threaded matmul (`im2col`), and its backward the two transposed products. It was one scalar loop, on one thread. The rearranged input is built a bounded block of output pixels at a time, so the memory a convolution needs beyond its operands does not grow with the image.
+  - Only the gradients that are wanted are computed, so a first layer no longer pays for its input gradient.
+  - `maxpool2d` compares eight windows at a time, on several threads. A slice's gradient is copied in contiguous runs, where each element cost a division per dimension.
+
+    | ms per call, forward / forward and weight gradient (4-core x86-64 under some load; NSL before used one thread) | before | after, 1 thread | after, 4 threads | PyTorch, 1 thread |
+    |---|---:|---:|---:|---:|
+    | 7x7 stride 2, 8x3x224x224 to 64 channels | 1602 / 5091 | 50 / 104 | 26 / 57 | 36 / 66 |
+    | 3x3, 8x64x56x56 to 64 | 1906 / 5832 | 34 / 64 | 16 / 36 | 16 / 37 |
+    | 1x1, 8x256x28x28 to 256 | 1382 / 4315 | 9.4 / 22 | 5.1 / 12 | 7.2 / 15 |
+    | 3x3, 1x256x14x14 to 256 | 220 / 638 | 2.6 / 6.2 | 1.8 / 4.5 | 2.5 / 5.9 |
+    | 3x3, 256x3x8x8 to 8 | 6.9 / 19 | 0.60 / 1.4 | 0.40 / 1.0 | 0.32 / 0.82 |
+
+  - A CNN training run (two conv layers, batch 64, 20 steps) takes 0.21 s, where it took 8.1 s (0.34 s on one thread; PyTorch on one thread 0.34 s). Its losses are unchanged to 6 decimals.
+  - 100 gradients of a slice of a `[64, 16, 30, 30]` tensor: 1.65 s to 0.25 s. 100 3x3 `maxpool2d` calls: 1.41 s to 0.31 s; 200 2x2 ones: 0.41 s to 0.24 s.
+  - The five-shape benchmark's peak memory is 150 MB (146 MB before; PyTorch 706 MB). One 3x3 convolution of a `[1, 64, 512, 512]` input peaks at 330 MB (323 MB before).
+  - **Rounding changes.** An f32 `conv2d` (and an fp16 or bf16 one, which computes in f32) adds its terms in f32, as PyTorch does; each output value used to be summed in f64 and rounded once. Outputs and gradients can differ in their last digits. f64 results can differ in their last bits too (another order of addition, fused multiply-adds). Results do not depend on the thread count.
+  - **Padding takes part as zeros**, as in PyTorch's reference kernel: an infinite or NaN weight, or output gradient, now gives NaN where a window reaches into the padding. Those terms used to be skipped.
 <!-- CPU topk, max/min/argmax, last-axis sum/mean and cumsum kernels (2026-12-28). -->
 - **CPU `topk`, `max`, `min`, `argmax`, `argmin`, `reduce_max`, `sum`/`mean` over the last axis and `cumsum` are faster.** Results are the same bit for bit, gradients included: float sums add in the same order and round as before. The only changes in results are the `topk` and `argmax` fixes under Fixed.
   - `topk(50)` of 50257 f32 values: 1.8 ms to 22 µs on `randn` data, 110 µs to 11 µs on sorted data.

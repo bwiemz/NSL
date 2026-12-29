@@ -15,7 +15,8 @@ struct Entry {
 }
 
 /// What a dict starts with, so that a read by name of anything else stops.
-const DICT_MAGIC: u64 = u64::from_le_bytes(*b"NSLDICT\0");
+/// No str begins with it: `0xFF` is in no UTF-8 text.
+pub(crate) const DICT_MAGIC: u64 = u64::from_le_bytes(*b"\xffNSDICT\xff");
 
 #[derive(Default)]
 #[repr(C)]
@@ -82,8 +83,56 @@ impl NslDict {
     }
 }
 
-unsafe fn as_cstr(ptr: i64) -> &'static CStr {
-    unsafe { CStr::from_ptr(ptr as *const c_char) }
+/// Whether the bytes at `ptr` are those of `word`, reading none after the
+/// first that differs: `word` holds no zero byte, so on a str this stops
+/// within it.
+fn starts_with(ptr: i64, word: u64) -> bool {
+    // SAFETY: `ptr` is a str or a container; see above.
+    word.to_le_bytes()
+        .iter()
+        .enumerate()
+        .all(|(i, &byte)| unsafe { *(ptr as *const u8).add(i) } == byte)
+}
+
+/// Whether `value`, a pointer, is a dict, a list or a tensor rather than a str.
+/// A str may well begin with a tensor's four magic bytes, so the guard after
+/// them is compared too.
+fn is_container(value: i64) -> bool {
+    let tensor = u64::from(crate::tensor::TENSOR_GUARD) << 32
+        | u64::from(crate::tensor::TENSOR_MAGIC);
+    [DICT_MAGIC, crate::list::LIST_MAGIC, tensor]
+        .into_iter()
+        .any(|word| starts_with(value, word))
+}
+
+/// `key` as a str. The compiler refuses any other key type it can see; one it
+/// could not is stopped here when it is no pointer (an int, a float) or one of
+/// the runtime's containers, rather than read as text.
+fn key_of(key: i64) -> &'static CStr {
+    if !crate::value::is_address(key) || is_container(key) {
+        crate::fatal::die(
+            crate::fatal::Fatal::Unsupported,
+            "nsl: a dict key must be a str, and this one is not. The compiler did not know its \
+             type; annotate the parameter it comes from",
+        );
+    }
+    // SAFETY: a str is a NUL-terminated string.
+    unsafe { CStr::from_ptr(key as *const c_char) }
+}
+
+/// `ptr` as a dict, for what compiled code calls on a value it may not have
+/// known the type of: anything else stops with a message.
+fn checked(ptr: i64, what: &str) -> &'static mut NslDict {
+    if crate::value::magic_of(ptr) != Some(DICT_MAGIC) {
+        crate::fatal::die(
+            crate::fatal::Fatal::Unsupported,
+            &format!(
+                "nsl: cannot {what} this value: it is not a dict. The compiler did not know its \
+                 type; annotate the parameter it comes from"
+            ),
+        );
+    }
+    NslDict::from_ptr(ptr)
 }
 
 /// Every `(key, value slot)` of a dict, in insertion order.
@@ -102,15 +151,15 @@ pub extern "C" fn nsl_dict_new() -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dict_set_str(dict_ptr: i64, key: i64, value: i64) {
-    NslDict::from_ptr(dict_ptr).set(unsafe { as_cstr(key) }, value);
+    checked(dict_ptr, "store into").set(key_of(key), value);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dict_get_str(dict_ptr: i64, key: i64) -> i64 {
-    let key = unsafe { as_cstr(key) };
+    let key = key_of(key);
     // The compiler reads by name what it cannot type, so this may be a
     // tensor or a struct.
-    if dict_ptr == 0 || dict_ptr % 8 != 0 || unsafe { *(dict_ptr as *const u64) } != DICT_MAGIC {
+    if crate::value::magic_of(dict_ptr) != Some(DICT_MAGIC) {
         crate::fatal::die(
             crate::fatal::Fatal::Unsupported,
             &format!(
@@ -128,18 +177,18 @@ pub extern "C" fn nsl_dict_get_str(dict_ptr: i64, key: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dict_len(dict_ptr: i64) -> i64 {
-    NslDict::from_ptr(dict_ptr).entries.len() as i64
+    checked(dict_ptr, "take the length of").entries.len() as i64
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dict_contains(dict_ptr: i64, key: i64) -> i8 {
-    NslDict::from_ptr(dict_ptr).get(unsafe { as_cstr(key) }).is_some() as i8
+    checked(dict_ptr, "look for a key in").get(key_of(key)).is_some() as i8
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dict_keys(dict_ptr: i64) -> i64 {
     let result = nsl_list_new();
-    for entry in &NslDict::from_ptr(dict_ptr).entries {
+    for entry in &checked(dict_ptr, "list the keys of").entries {
         nsl_list_push(result, entry.key.as_ptr() as i64);
     }
     result
@@ -183,6 +232,40 @@ mod tests {
             assert_eq!(value, if i == 3 { -1 } else { i as i64 });
             assert_eq!(nsl_dict_get_str(dict, want.as_ptr() as i64), value);
         }
+        nsl_dict_free(dict);
+    }
+
+    /// A str is a key whatever it spells, and a container never is one. The
+    /// first strs here begin as the headers of the runtime's objects do.
+    #[test]
+    fn a_str_that_spells_a_header_is_a_key() {
+        let spelled = ["NSLDICT", "NSLLIST", "TLSN", "TLSNegotiation", "DEAD", "", "T"];
+        let dict = nsl_dict_new();
+        // Aligned to 8 and no longer than the str, as a str on the heap is.
+        let keys: Vec<Box<[u64]>> = spelled
+            .iter()
+            .map(|word| {
+                let mut bytes = word.as_bytes().to_vec();
+                bytes.resize((bytes.len() + 1).next_multiple_of(8), 0);
+                bytes.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
+            })
+            .collect();
+        for (i, key) in keys.iter().enumerate() {
+            assert!(!is_container(key.as_ptr() as i64), "{}", spelled[i]);
+            nsl_dict_set_str(dict, key.as_ptr() as i64, i as i64);
+        }
+        for (i, (key, value)) in entries(dict).enumerate() {
+            assert_eq!((key.to_str().unwrap(), value), (spelled[i], i as i64));
+        }
+        assert_eq!(nsl_dict_len(dict), spelled.len() as i64);
+
+        let list = nsl_list_new();
+        let tensor = crate::tensor::ad_ops::nsl_tensor_scalar(1.0, 0);
+        for container in [dict, list, tensor] {
+            assert!(is_container(container));
+        }
+        crate::tensor::nsl_tensor_free(tensor);
+        crate::list::nsl_list_free(list);
         nsl_dict_free(dict);
     }
 }

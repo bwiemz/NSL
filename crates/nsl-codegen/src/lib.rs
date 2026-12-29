@@ -504,6 +504,8 @@ pub fn debug_clear_allocator_slot_channels() {
     debug_channels::ALLOC_SLOTS_POST_HINT.with(|c| c.set(None));
 }
 
+/// What [`compiler::Compiler::build_fn_signature`] gives, for the CLI to name.
+pub use cranelift_codegen::ir::Signature;
 pub use error::CodegenError;
 pub use standalone::create_weight_object;
 pub use wrga_fusion::{FusionDecision, FusionPlan, FusionTarget};
@@ -1417,12 +1419,6 @@ pub struct ImportedFunctions {
     /// Set for every module: one that reads such a field into a name takes a
     /// reference of its own, wherever the store is written.
     pub stored_fields: std::collections::HashSet<String>,
-    /// What the check of the module a member call is written in says its
-    /// receiver is: the model it is an instance of, or `None` for anything
-    /// else. By the receiver's node, which is unique across modules. That
-    /// module's compile dispatches the call on this, so escape analysis, which
-    /// has no types for another module's bodies, can too. Set for every module.
-    pub receivers: std::collections::HashMap<nsl_ast::NodeId, Option<String>>,
 }
 
 /// A model's `list`, `dict` and tuple fields, each with the type names its
@@ -1790,6 +1786,10 @@ pub struct ExportOptions {
     pub functions_out: Option<
         std::sync::Arc<std::sync::Mutex<Option<Vec<crate::c_header::ExportInfo>>>>,
     >,
+    /// Export this unit's model constructors and methods: a function of
+    /// another object was compiled for one of them. Set on the entry module of
+    /// a multi-file build, whose symbols are otherwise its own.
+    pub model_symbols: bool,
 }
 
 /// Facts forwarded from semantic analysis: what the CLI bridge

@@ -257,6 +257,23 @@ impl Compiler<'_> {
         Ok(Iteration { cursor, stop, step, source: Source::List(list), elem, made })
     }
 
+    /// Stand before the first element of `list`, already compiled, whose
+    /// elements are `elem`.
+    pub(crate) fn list_iteration(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        list: Value,
+        elem: Type,
+    ) -> Result<Iteration, CodegenError> {
+        let cursor = builder.declare_var(cl_types::I64);
+        let start = builder.ins().iconst(cl_types::I64, 0);
+        builder.def_var(cursor, start);
+        let stop = self.compile_call_by_name(builder, "nsl_list_len", &[list])?;
+        let step = Step::Constant(1);
+        // Its caller made the list or borrowed it, and frees it if it made it.
+        Ok(Iteration { cursor, stop, step, source: Source::List(list), elem, made: None })
+    }
+
     /// Let go of what `begin_iteration` took, after the loop's last block.
     pub(crate) fn end_iteration(
         &mut self,

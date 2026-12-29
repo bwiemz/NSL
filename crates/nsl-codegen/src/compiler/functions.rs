@@ -71,6 +71,35 @@ fn nested_function_names(stmts: &[Stmt]) -> Vec<nsl_ast::Symbol> {
     names.found
 }
 
+/// Whether a value of this type can hold no tensor.
+fn holds_no_tensor(ty: &nsl_semantic::types::Type) -> bool {
+    use nsl_semantic::types::Type;
+    match ty.strip_borrow() {
+        Type::Int
+        | Type::Float
+        | Type::Bool
+        | Type::Str
+        | Type::Void
+        | Type::NoneType
+        | Type::F32
+        | Type::F64
+        | Type::Fp16
+        | Type::Bf16
+        | Type::Fp8E4m3
+        | Type::Fp8E5m2
+        | Type::Int8
+        | Type::Int16
+        | Type::Int32
+        | Type::Int64
+        | Type::Int4
+        | Type::Uint8 => true,
+        Type::List(item) | Type::Optional(item) => holds_no_tensor(item),
+        Type::Dict(_, value) => holds_no_tensor(value),
+        Type::Tuple(items) => items.iter().all(holds_no_tensor),
+        _ => false,
+    }
+}
+
 impl Compiler<'_> {
     /// Build the interprocedural parameter-escape facts consumed by call-site
     /// argument lowering (`crate::escape`).
@@ -123,6 +152,12 @@ impl Compiler<'_> {
         modules.declared.extend(self.registry.functions.keys().cloned());
         modules.declared.extend(self.types.struct_layouts.keys().cloned());
         modules.declared.extend(imported.declared_names.iter().cloned());
+        modules.fields.extend(
+            self.types
+                .struct_layouts
+                .values()
+                .flat_map(|layout| layout.fields.iter().map(|field| field.name.clone())),
+        );
         for (module, fns) in &imported.by_module {
             let declares = modules.declares.entry(module.clone()).or_default();
             for (name, def) in fns {
@@ -159,28 +194,26 @@ impl Compiler<'_> {
             }
         }
 
-        modules.model_fields = self.models.model_field_types.clone();
-
         let interner = self.interner;
         let resolve = |sym: nsl_ast::Symbol| {
             interner.resolve(sym.0).unwrap_or("<unknown>").to_string()
         };
-        let receivers = |object: &nsl_ast::expr::Expr| {
+        let receiver = |object: &nsl_ast::expr::Expr| {
             use crate::escape::Receiver;
-            match self.node_type(object.id).strip_borrow() {
+            use nsl_semantic::types::Type;
+            let mut ty = self.node_type(object.id).strip_borrow();
+            while let Type::Optional(inner) = ty {
+                ty = inner.strip_borrow();
+            }
+            match ty {
                 Type::Model { name, .. } => Receiver::Model(resolve(*name)),
-                // Written in another module: ask that module's check.
-                Type::Unknown => match imported.receivers.get(&object.id) {
-                    Some(Some(model)) => Receiver::Model(model.clone()),
-                    Some(None) => Receiver::NotModel,
-                    None => Receiver::Unknown,
-                },
-                _ => Receiver::NotModel,
+                Type::Struct { .. } => Receiver::Struct,
+                Type::Unknown | Type::Error => Receiver::Unknown,
+                _ => Receiver::Other,
             }
         };
-        self.escape = crate::escape::EscapeAnalysis::analyze_in_modules(
-            &defs, &modules, &receivers, &resolve,
-        );
+        self.escape =
+            crate::escape::EscapeAnalysis::analyze_typed(&defs, &modules, &receiver, &resolve);
         // After it: what a loop body keeps of the loop's names asks it.
         let nested = nested_function_names(stmts);
         self.registry.nested_fns = nested
@@ -423,6 +456,8 @@ impl Compiler<'_> {
         };
         let reads_tuple_tensor = |value: &nsl_ast::expr::Expr| self.reads_tuple_tensor(value);
         let is_tensor = |value: &nsl_ast::expr::Expr| self.node_type(value.id).is_tensor();
+        let holds_no_tensor =
+            |value: &nsl_ast::expr::Expr| holds_no_tensor(self.node_type(value.id));
         let declares_tensor =
             |declared: Option<&nsl_ast::types::TypeExpr>| self.declares_tensor(declared);
         let is_model = |object: &nsl_ast::expr::Expr| match self.node_type(object.id).strip_borrow() {
@@ -453,6 +488,7 @@ impl Compiler<'_> {
                 untaken: &untaken,
                 reads_tuple_tensor: &reads_tuple_tensor,
                 is_tensor: &is_tensor,
+                holds_no_tensor: &holds_no_tensor,
                 declares_tensor: &declares_tensor,
                 is_model: &is_model,
                 lends_elements: &lends_elements,
