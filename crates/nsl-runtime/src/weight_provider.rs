@@ -4,8 +4,18 @@
 //! `nsl_standalone_init_sidecar`. After init, `nsl_model_load` checks here first
 //! and skips file I/O entirely when a provider is active.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
+
+use crate::checkpoint::{
+    canonical_param_name, checkpoint_dtype_name, is_non_trainable_live_name, live_param_name,
+    live_shape,
+};
+use crate::list::NslList;
+use crate::tensor::host_bytes::{check_write, write_packed};
+use crate::tensor::{DTYPE_BF16, DTYPE_F32, DTYPE_F64, DTYPE_FP16, NslTensor};
+use crate::weights_file::read_element;
 
 // NSLW file format constants
 const NSLW_MAGIC: &[u8; 4] = b"NSLW";
@@ -279,9 +289,6 @@ fn build_provider(data: WeightData, metas: Vec<TensorMeta>) -> WeightProvider {
 
 // ── Integration with nsl_model_load ─────────────────────────────────────────
 
-/// If a weight provider is active, copy tensor data into the tensors in `list`
-/// (by index order, matching `ordered_names`) and return `true`.
-/// Returns `false` if no provider is set.
 /// Whether a standalone weight provider is armed — `nsl_train_checkpoint_load`
 /// refuses to resume in that configuration (θ would come from the embedded
 /// weights while moments come from the sidecar: mixed state).
@@ -289,63 +296,244 @@ pub fn provider_is_set() -> bool {
     WEIGHT_PROVIDER.get().is_some()
 }
 
-pub fn try_load_from_provider(tensors: &crate::list::NslList) -> bool {
-    try_load_from_provider_prefix(tensors, tensors.len as usize)
+/// If a weight provider is active, load its values into the first `count`
+/// tensors of `tensors` and return `true`; `false` if no provider is set.
+/// (With adapters, `count` leaves out the adapter tensors, which the embedded
+/// weights do not hold.)
+///
+/// Each parameter takes the entry of its own name in `names`, the list
+/// `model_load` is given: the blob is sorted by name, which is not the order
+/// of the model's fields. Without names (the positional `nsl_model_load`,
+/// which compiled programs do not call) entries are taken in the blob's order.
+pub(crate) fn try_load_from_provider(
+    tensors: &NslList,
+    names: Option<&NslList>,
+    count: usize,
+) -> bool {
+    let Some(provider) = WEIGHT_PROVIDER.get() else {
+        return false;
+    };
+    let count = count.min(tensors.len as usize);
+    if let Err(why) = load_entries(provider, tensors, names, count) {
+        crate::nsl_log!(ERROR, "nsl", "nsl: weight_provider: {why}");
+        std::process::abort();
+    }
+    true
 }
 
-/// [`try_load_from_provider`] for the first `count` tensors of `list` only:
-/// the base parameters of a model whose adapter tensors follow them, which
-/// the embedded weights do not hold.
-pub fn try_load_from_provider_prefix(tensors: &crate::list::NslList, count: usize) -> bool {
-    let provider = match WEIGHT_PROVIDER.get() {
-        Some(p) => p,
-        None => return false,
+/// Every parameter's bytes are made and checked before any is written.
+fn load_entries(
+    provider: &WeightProvider,
+    tensors: &NslList,
+    names: Option<&NslList>,
+    count: usize,
+) -> Result<(), String> {
+    let stored: Vec<&TensorMeta> = provider
+        .ordered_names
+        .iter()
+        .filter_map(|n| provider.index.get(n))
+        .collect();
+    let chosen = match names {
+        Some(names) => {
+            if (names.len as usize) < count {
+                return Err(format!("{} names for {count} tensors", names.len));
+            }
+            let live: Vec<String> = (0..count).map(|i| live_param_name(names, i)).collect();
+            entries_by_name(&stored, &live)?
+        }
+        None => (0..count)
+            .map(|i| match stored.get(i) {
+                Some(&meta) => Ok(Some(meta)),
+                None => Err(format!("no weight entry for tensor index {i}")),
+            })
+            .collect::<Result<_, _>>()?,
     };
 
-    let raw = provider.data.as_slice();
+    let blob = provider.data.as_slice();
+    let mut writes = Vec::with_capacity(count);
+    for (i, meta) in chosen.into_iter().enumerate() {
+        let Some(meta) = meta else { continue };
+        let ptr = unsafe { *tensors.data.add(i) };
+        let named = |why: String| format!("tensor '{}' {why}", meta.name);
+        if crate::quantize::is_qtensor(ptr) {
+            return Err(named(
+                "is quantized in the model, and embedded weights are not".into(),
+            ));
+        }
+        let tensor = NslTensor::from_ptr_ref(ptr);
+        let bytes = entry_bytes(meta, blob, &live_shape(tensor), tensor.dtype).map_err(named)?;
+        check_write(tensor, &bytes).map_err(named)?;
+        writes.push((tensor, bytes, meta));
+    }
+    for (tensor, bytes, meta) in writes {
+        write_packed(tensor, &bytes).map_err(|why| format!("tensor '{}' {why}", meta.name))?;
+    }
+    Ok(())
+}
 
-    for i in 0..count.min(tensors.len as usize) {
-        let tensor_ptr = unsafe { *tensors.data.add(i) };
-        let tensor = crate::tensor::NslTensor::from_ptr(tensor_ptr);
-        let byte_count = (tensor.len as usize) * tensor.element_size();
+/// The entry each parameter in `live` is loaded from; `None` for a
+/// non-trainable parameter the blob does not hold.
+///
+/// `live` names the fields of the model `model_load` was given. That may be a
+/// sub-model, whose `w` the blob calls `enc.w` while the blob's `w` is its
+/// parent's. So a path of the blob that has every trainable parameter under it
+/// says where this model's weights are: it is used if it is the only such path
+/// and at most one segment long (`w`, `m.w`), and the load is refused
+/// otherwise. Where no path has them all (`model.w` beside `head.b`), each
+/// parameter takes the entry of its own name, or of its name under one segment.
+fn entries_by_name<'a>(
+    stored: &[&'a TensorMeta],
+    live: &[String],
+) -> Result<Vec<Option<&'a TensorMeta>>, String> {
+    let files: Vec<(String, &'a TensorMeta)> = stored
+        .iter()
+        .map(|&m| (canonical_param_name(&m.name), m))
+        .collect();
+    let live: Vec<String> = live.iter().map(|n| canonical_param_name(n)).collect();
+    // Whether `file` is `name` under `root`, which is empty or ends in '.'. A
+    // prefixed entry that is itself a parameter's name is that parameter's.
+    let is_under = |file: &String, root: &str, name: &str| {
+        file.strip_prefix(root) == Some(name) && (root.is_empty() || !live.contains(file))
+    };
+    let ambiguous = |name: &str, entries: &[&str]| {
+        format!(
+            "parameter '{name}' matches more than one tensor in the weights ({})",
+            entries[..entries.len().min(8)].join(", ")
+        )
+    };
 
-        // Look up by index order
-        let meta = provider.ordered_names.get(i).and_then(|n| provider.index.get(n));
-        let meta = match meta {
-            Some(m) => m,
-            None => {
-                crate::nsl_log!(ERROR, "nsl", "nsl: weight_provider: no weight entry for tensor index {}",
-                    i
-                );
-                std::process::abort();
+    let trainable: Vec<&String> = live
+        .iter()
+        .filter(|n| !is_non_trainable_live_name(n))
+        .collect();
+    let mut root = None;
+    if let Some(&first) = trainable.first() {
+        let mut roots: Vec<&str> = files
+            .iter()
+            .filter_map(|(file, _)| file.strip_suffix(first.as_str()))
+            .filter(|root| root.is_empty() || root.ends_with('.'))
+            .collect();
+        roots.sort_unstable();
+        roots.dedup();
+        roots.retain(|root| {
+            trainable
+                .iter()
+                .all(|name| files.iter().any(|(file, _)| is_under(file, root, name)))
+        });
+        root = match roots[..] {
+            [] => None,
+            [one] if one.is_empty() || (one.matches('.').count() == 1 && !one.contains('[')) => {
+                Some(one)
+            }
+            [deeper] => {
+                return Err(format!(
+                    "the weights built into this program have this model's parameters only \
+                     under '{deeper}', and a load reads a name or that name under one segment"
+                ));
+            }
+            _ => {
+                let named: Vec<String> = roots.iter().map(|r| format!("{r}{first}")).collect();
+                let named: Vec<&str> = named.iter().map(String::as_str).collect();
+                return Err(ambiguous(first, &named));
             }
         };
-
-        if meta.nbytes < byte_count {
-            crate::nsl_log!(ERROR, "nsl", "nsl: weight_provider: tensor '{}' stored size {} < required {} bytes",
-                meta.name, meta.nbytes, byte_count
-            );
-            std::process::abort();
-        }
-
-        let src_offset = meta.offset;
-        if src_offset + byte_count > raw.len() {
-            crate::nsl_log!(ERROR, "nsl", "nsl: weight_provider: tensor '{}' offset {} + {} exceeds blob size {}",
-                meta.name, src_offset, byte_count, raw.len()
-            );
-            std::process::abort();
-        }
-
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                raw[src_offset..].as_ptr(),
-                tensor.data as *mut u8,
-                byte_count,
-            );
-        }
     }
 
-    true
+    live.iter()
+        .map(|name| {
+            let mut hits: Vec<_> = files
+                .iter()
+                .filter(|(file, _)| is_under(file, root.unwrap_or(""), name))
+                .collect();
+            if hits.is_empty() && root.is_none() {
+                hits = files
+                    .iter()
+                    .filter(|(file, _)| {
+                        file.split_once('.').is_some_and(|(prefix, rest)| {
+                            rest == name && !prefix.contains('[')
+                        }) && !live.contains(file)
+                    })
+                    .collect();
+            }
+            match hits[..] {
+                [&(_, meta)] => Ok(Some(meta)),
+                [] if is_non_trainable_live_name(name) => Ok(None),
+                [] => Err(format!(
+                    "the weights built into this program have no tensor named '{name}' \
+                     (they have {})",
+                    files
+                        .iter()
+                        .take(8)
+                        .map(|(file, _)| file.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+                _ => Err(ambiguous(
+                    name,
+                    &hits.iter().map(|(file, _)| file.as_str()).collect::<Vec<_>>(),
+                )),
+            }
+        })
+        .collect()
+}
+
+/// `meta`'s values as the bytes of a tensor of `shape` and `dtype`: the stored
+/// ones when the blob already has that type, converted otherwise. The build
+/// writes every tensor as f64, whatever the model's field is. An `Err`
+/// completes a sentence that names the tensor.
+fn entry_bytes<'a>(
+    meta: &TensorMeta,
+    blob: &'a [u8],
+    shape: &[i64],
+    dtype: u16,
+) -> Result<Cow<'a, [u8]>, String> {
+    if meta.shape != shape {
+        return Err(format!(
+            "has shape {:?} in the weights but {shape:?} in the model",
+            meta.shape
+        ));
+    }
+    let (stored_as, stored_dtype, width) = match meta.dtype.as_str() {
+        "f64" => ("F64", DTYPE_F64, 8),
+        "f32" => ("F32", DTYPE_F32, 4),
+        other => return Err(format!("is stored as '{other}', which is not read")),
+    };
+    let count = shape.iter().product::<i64>() as usize;
+    let data = (meta.offset.checked_add(meta.nbytes))
+        .filter(|_| count.checked_mul(width) == Some(meta.nbytes))
+        .and_then(|end| blob.get(meta.offset..end))
+        .ok_or_else(|| {
+            format!(
+                "records {} bytes at offset {} for {count} elements, which the {}-byte blob \
+                 does not hold",
+                meta.nbytes,
+                meta.offset,
+                blob.len()
+            )
+        })?;
+    if dtype == stored_dtype {
+        return Ok(Cow::Borrowed(data));
+    }
+    let encode: fn(f64, &mut Vec<u8>) = match dtype {
+        DTYPE_F64 => |v, out| out.extend_from_slice(&v.to_le_bytes()),
+        DTYPE_F32 => |v, out| out.extend_from_slice(&(v as f32).to_le_bytes()),
+        DTYPE_FP16 => |v, out| out.extend_from_slice(&half::f16::from_f64(v).to_le_bytes()),
+        DTYPE_BF16 => |v, out| out.extend_from_slice(&half::bf16::from_f64(v).to_le_bytes()),
+        other => {
+            return Err(format!(
+                "has dtype {} in the model; embedded weights load into f64, f32, fp16 and bf16 \
+                 fields only",
+                checkpoint_dtype_name(other)
+            ));
+        }
+    };
+    let mut out = Vec::new();
+    for i in 0..count {
+        let value = read_element(stored_as, data, i)
+            .ok_or_else(|| format!("has no element {i} in the weights"))?;
+        encode(value, &mut out);
+    }
+    Ok(Cow::Owned(out))
 }
 
 // ── Standalone CLI arg parser ────────────────────────────────────────────────

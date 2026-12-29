@@ -3969,44 +3969,31 @@ pub(crate) fn gpu_elementwise_binary(a_ptr: i64, b_ptr: i64, ptx: &str, kernel_n
     out_ptr as i64
 }
 
-/// CPU fallback for a unary elementwise op when GPU allocation fails.
-#[cfg(feature = "cuda")]
-fn cpu_fallback_unary(a_ptr: i64, kernel_name: &str) -> i64 {
-    let a = crate::tensor::NslTensor::from_ptr_ref(a_ptr);
-    let a_cpu = if a.device > 0 { crate::tensor::nsl_tensor_to_device(a_ptr, 0) } else { a_ptr };
-    let op_fn: fn(f64) -> f64 = match kernel_name.trim_end_matches('\0') {
-        "nsl_neg_f32" => |x| -x,
-        "nsl_relu_f32" => |x| if x > 0.0 { x } else { 0.0 },
-        "nsl_exp_f32" => |x| x.exp(),
-        "nsl_log_f32" => |x| x.ln(),
-        "nsl_sqrt_f32" => |x| x.sqrt(),
-        "nsl_abs_f32" => |x| x.abs(),
-        "nsl_sign_f32" => |x| if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 },
-        "nsl_sigmoid_f32" => |x| 1.0 / (1.0 + (-x).exp()),
-        "nsl_tanh_f32" => |x| x.tanh(),
-        _ => |x| x,
-    };
-    let a_t = crate::tensor::NslTensor::from_ptr_ref(a_cpu);
-    let n = a_t.len as usize;
-    let result_ptr = crate::tensor::nsl_tensor_zeros_like(a_cpu);
-    let result_t = crate::tensor::NslTensor::from_ptr_ref(result_ptr);
-    // Read and write by tag. The download keeps the device's f32 (C5 step 2a),
-    // so a raw f64 read would walk past the input; `zeros_like` makes the
-    // runtime's default dtype rather than the input's, so the output gets the
-    // same treatment.
-    for i in 0..n {
-        result_t.write_scalar_from_f64(i, op_fn(a_t.read_scalar_as_f64(i)));
-    }
-    let result_gpu = crate::tensor::nsl_tensor_to_device(result_ptr, a.device as i64);
-    if a_cpu != a_ptr { crate::tensor::nsl_tensor_free(a_cpu); }
-    crate::tensor::nsl_tensor_free(result_ptr);
-    result_gpu
+/// What a GPU unary op computes on the host when the device has no memory for
+/// its result: the CPU op itself, `host_op`, on a copy of the operand. It
+/// records nothing on the tape; the caller records the device tensors.
+#[cfg(any(feature = "cuda", test))]
+fn cpu_fallback_unary(a_ptr: i64, host_op: extern "C" fn(i64) -> i64) -> i64 {
+    let _untaped = crate::autodiff::TapePause::new();
+    let device = i64::from(crate::tensor::NslTensor::from_ptr_ref(a_ptr).device);
+    // A transfer to where a tensor already is only takes a reference.
+    let a_cpu = crate::tensor::nsl_tensor_to_device(a_ptr, 0);
+    let out_cpu = host_op(a_cpu);
+    let out = crate::tensor::nsl_tensor_to_device(out_cpu, device);
+    crate::tensor::nsl_tensor_free(a_cpu);
+    crate::tensor::nsl_tensor_free(out_cpu);
+    out
 }
 
 /// GPU elementwise unary op.
-/// Falls back to CPU on GPU OOM.
+/// Falls back to `host_op`, the same op on the CPU, on GPU OOM.
 #[cfg(feature = "cuda")]
-pub(crate) fn gpu_elementwise_unary(a_ptr: i64, ptx: &str, kernel_name: &str) -> i64 {
+pub(crate) fn gpu_elementwise_unary(
+    a_ptr: i64,
+    ptx: &str,
+    kernel_name: &str,
+    host_op: extern "C" fn(i64) -> i64,
+) -> i64 {
     use crate::tensor::NslTensor;
     inner::set_oom_context(kernel_name.trim_end_matches('\0'));
     let a = NslTensor::from_ptr_ref(a_ptr);
@@ -4017,7 +4004,7 @@ pub(crate) fn gpu_elementwise_unary(a_ptr: i64, ptx: &str, kernel_name: &str) ->
     // owned ref, freed after), mirroring gpu_elementwise_binary's guard.
     if !a.is_contiguous() {
         let a_c = crate::tensor::nsl_tensor_contiguous(a_ptr);
-        let result = gpu_elementwise_unary(a_c, ptx, kernel_name);
+        let result = gpu_elementwise_unary(a_c, ptx, kernel_name, host_op);
         crate::tensor::nsl_tensor_free(a_c);
         return result;
     }
@@ -4026,7 +4013,7 @@ pub(crate) fn gpu_elementwise_unary(a_ptr: i64, ptx: &str, kernel_name: &str) ->
         Some(ptr) => ptr,
         None => {
             crate::nsl_log!(WARN, "nsl", "[nsl] GPU OOM in {} — falling back to CPU", kernel_name.trim_end_matches('\0'));
-            return cpu_fallback_unary(a_ptr, kernel_name);
+            return cpu_fallback_unary(a_ptr, host_op);
         }
     };
     let shape = NslTensor::copy_shape(a.shape, a.ndim);
@@ -11414,5 +11401,56 @@ mod math_mode_precedence_tests {
         let bf16 = || cfg(MODE_BF16, false);
         assert_eq!(resolve_math_mode_from(bf16(), None, s("0"), false).0, CublasMathMode::Bf16);
         assert_eq!(resolve_math_mode_from(bf16(), s("1"), None, false).0, CublasMathMode::Pedantic);
+    }
+}
+
+/// The host stand-in of a GPU unary op. Outside `--features cuda` too: it
+/// touches no device, so the ordinary CPU lane runs it.
+#[cfg(test)]
+mod host_fallback {
+    use super::cpu_fallback_unary;
+    use crate::tensor::activation::{
+        nsl_tensor_gelu, nsl_tensor_relu, nsl_tensor_sign, nsl_tensor_silu,
+    };
+    use crate::tensor::trig::{nsl_tensor_cos, nsl_tensor_sin};
+    use crate::tensor::{nsl_tensor_free, NslTensor, DTYPE_F32};
+
+    fn elements(t: i64) -> Vec<f32> {
+        let t = NslTensor::from_ptr_ref(t);
+        (0..t.len as usize).map(|i| t.read_scalar_as_f64(i) as f32).collect()
+    }
+
+    /// It was a second table of formulas: `relu` and `sign` turned a NaN into
+    /// 0 there, and `sin`, `cos`, `silu` and `gelu`, which it did not list,
+    /// returned their input.
+    #[test]
+    fn computes_what_the_cpu_op_computes() {
+        let x = crate::cpu::create_tensor_with_shape_rs_dtype(&[4], DTYPE_F32);
+        // SAFETY: the four f32 elements of the tensor made above.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                [f32::NAN, -1.5, 0.0, 2.0].as_ptr(),
+                NslTensor::from_ptr(x).data_f32(),
+                4,
+            );
+        }
+        let bits = |v: Vec<f32>| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let ops: [extern "C" fn(i64) -> i64; 6] = [
+            nsl_tensor_relu,
+            nsl_tensor_sign,
+            nsl_tensor_gelu,
+            nsl_tensor_silu,
+            nsl_tensor_sin,
+            nsl_tensor_cos,
+        ];
+        for op in ops {
+            let (got, want) = (cpu_fallback_unary(x, op), op(x));
+            assert_eq!(bits(elements(got)), bits(elements(want)));
+            assert!(elements(got)[0].is_nan(), "a NaN was dropped: {:?}", elements(got));
+            assert_ne!(bits(elements(got)), bits(elements(x)), "the input came back");
+            nsl_tensor_free(got);
+            nsl_tensor_free(want);
+        }
+        nsl_tensor_free(x);
     }
 }

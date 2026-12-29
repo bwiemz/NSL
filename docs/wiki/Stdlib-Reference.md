@@ -47,6 +47,11 @@ The conversions themselves (`load_safetensors`, `save_safetensors`,
 `from_hf`, `to_onnx`) are compiler intrinsics callable without importing
 this module; what lives here is the shim-revision marker.
 
+`load_safetensors` reads float, FP8, FP4, uint8 and int8/32/64 tensors as
+f32, refuses an integer f32 cannot hold exactly (integers up to 2^24 fit)
+and any other dtype (bool, for one); its dict iterates in name order.
+`save_safetensors` writes each tensor in its own dtype.
+
 ### `fn compat_version() -> int`
 
 The compatibility-shim revision. Bumped when the shims below change
@@ -197,7 +202,8 @@ Linear interpolation: `a` at `t = 0`, `b` at `t = 1`. `t` outside
 
 ### `fn sign(x: float) -> float`
 
-The sign of `x` as -1.0, 0.0 or 1.0. Exactly 0.0 maps to 0.0.
+The sign of `x` as -1.0, 0.0 or 1.0. Exactly 0.0 maps to 0.0, and a NaN
+stays a NaN, as with the tensor `sign`.
 
 ### `fn max_val(a: float, b: float) -> float`
 

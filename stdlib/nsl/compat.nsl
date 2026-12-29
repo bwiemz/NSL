@@ -4,6 +4,11 @@
 ## The conversions themselves (`load_safetensors`, `save_safetensors`,
 ## `from_hf`, `to_onnx`) are compiler intrinsics callable without importing
 ## this module; what lives here is the shim-revision marker.
+##
+## `load_safetensors` reads float, FP8, FP4, uint8 and int8/32/64 tensors as
+## f32, refuses an integer f32 cannot hold exactly (integers up to 2^24 fit)
+## and any other dtype (bool, for one); its dict iterates in name order.
+## `save_safetensors` writes each tensor in its own dtype.
 
 # NeuralScript Interop Module (nsl.compat)
 #

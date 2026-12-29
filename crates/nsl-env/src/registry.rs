@@ -267,6 +267,24 @@ pub static REGISTRY: &[EnvVar] = &[
         "Test harness only: names the model_load refusal scenario the re-exec'd child runs (expected to abort)."
     ),
     var!(
+        "NSL_CKPT_VIEWS_EMBEDDED",
+        Bool,
+        "present (any value)",
+        "unset (the test starts the child and checks its outcome)",
+        Test,
+        Test,
+        "Test harness only: marks the re-exec'd child that loads embedded weights, which needs a process of its own."
+    ),
+    var!(
+        "NSL_CKPT_VIEWS_REFUSAL",
+        Str,
+        "name of a refusal case in checkpoint_views.rs",
+        "unset (the test starts one child per case)",
+        Test,
+        Test,
+        "Test harness only: names the embedded-weights refusal the re-exec'd child runs (expected to abort)."
+    ),
+    var!(
         "NSL_COLLECTIVES",
         Enum,
         "sim or empty / sim-gpu / nccl; anything else refuses init (rc -2)",

@@ -305,11 +305,15 @@ fn create_token_tensor(token_ids_ptr: i64, num_tokens: u32) -> i64 {
 ///
 /// Returns the token ID with the highest logit value.
 fn sample_argmax(logits_ptr: i64) -> i64 {
-    use crate::tensor::NslTensor;
-
     if logits_ptr == 0 {
         return 0;
     }
+    // A model may return its logits as a view (a transpose, an expansion).
+    crate::tensor::with_row_major([logits_ptr], |[rows]| argmax_row_major(rows))
+}
+
+fn argmax_row_major(logits_ptr: i64) -> i64 {
+    use crate::tensor::NslTensor;
 
     let tensor = NslTensor::from_ptr(logits_ptr);
     let len = tensor.len as usize;

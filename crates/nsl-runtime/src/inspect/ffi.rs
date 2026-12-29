@@ -93,7 +93,12 @@ pub unsafe extern "C" fn nsl_inspect_dump_full(
         let elem = crate::tensor::dtype_element_size(tensor.dtype);
         let byte_len = (tensor.len as usize).saturating_mul(elem);
         let mut v = vec![0u8; byte_len];
-        unsafe { std::ptr::copy_nonoverlapping(tensor.data as *const u8, v.as_mut_ptr(), byte_len) };
+        // The dump records a shape and no strides: a view is written row-major.
+        let _pause = crate::autodiff::TapePause::new();
+        let row_major = crate::tensor::shape_ops::nsl_tensor_contiguous(tensor_handle);
+        let data = crate::tensor::NslTensor::from_ptr_ref(row_major).data as *const u8;
+        unsafe { std::ptr::copy_nonoverlapping(data, v.as_mut_ptr(), byte_len) };
+        crate::tensor::nsl_tensor_free(row_major);
         v
     } else {
         // GPU path or null data: skip raw bytes, record an empty payload so the

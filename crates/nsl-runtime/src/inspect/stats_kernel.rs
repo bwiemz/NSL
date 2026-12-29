@@ -121,7 +121,15 @@ pub(crate) fn read_host_f64(handle: i64, t: &NslTensor) -> Result<Vec<f64>, &'st
             return Err("GPU tensor stats require the `cuda` feature (refusing rather than reading device memory)");
         }
     }
-    read_cpu_f64(t)
+    if t.data.is_null() || t.strides_are_row_major() {
+        return read_cpu_f64(t);
+    }
+    // A view's elements are not `data[0 .. len]`.
+    let _pause = crate::autodiff::TapePause::new();
+    let row_major = crate::tensor::nsl_tensor_contiguous(handle);
+    let result = read_cpu_f64(NslTensor::from_ptr(row_major));
+    crate::tensor::nsl_tensor_free(row_major);
+    result
 }
 
 /// Stage a GPU-resident tensor to the host and read it as `f64`.

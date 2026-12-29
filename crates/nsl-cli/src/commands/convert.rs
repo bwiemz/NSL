@@ -186,27 +186,13 @@ fn convert_safetensors_to_nslm(input_path: &std::path::Path, output_path: &std::
                 }
                 out
             }
-            safetensors::Dtype::I32 => {
-                let raw = view.data();
-                let count = raw.len() / 4;
-                let mut out = Vec::with_capacity(count * 4);
-                for i in 0..count {
-                    let b: [u8; 4] = raw[i * 4..(i + 1) * 4].try_into().unwrap();
-                    let v = i32::from_le_bytes(b) as f32;
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-                out
-            }
-            safetensors::Dtype::I64 => {
-                let raw = view.data();
-                let count = raw.len() / 8;
-                let mut out = Vec::with_capacity(count * 4);
-                for i in 0..count {
-                    let b: [u8; 8] = raw[i * 8..(i + 1) * 8].try_into().unwrap();
-                    let v = i64::from_le_bytes(b) as f32;
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-                out
+            dtype @ (safetensors::Dtype::I32 | safetensors::Dtype::I64) => {
+                // Refuses an integer f32 cannot hold, as the loaders do.
+                nsl_runtime::safetensors_io::convert_to_f32(dtype, view.data())
+                    .map_err(|e| format!("safetensors tensor '{name}': {e}"))?
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect()
             }
             other => {
                 return Err(format!(
@@ -238,7 +224,12 @@ fn convert_safetensors_to_nslm(input_path: &std::path::Path, output_path: &std::
             )
         })
         .collect();
-    let header = format!(r#"{{"params":[{}]}}"#, params_json.join(","));
+    // The record `model_load` needs to know these bytes are in row-major order:
+    // without it a file is read as an earlier build's.
+    let header = format!(
+        r#"{{"params":[{}],"layout":"row-major"}}"#,
+        params_json.join(",")
+    );
     let header_bytes = header.as_bytes();
 
     // Write NSLM file

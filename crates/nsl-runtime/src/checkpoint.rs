@@ -1,4 +1,7 @@
+use std::borrow::Cow;
+
 use crate::list::NslList;
+use crate::tensor::host_bytes::{check_write, packed_bytes, write_packed};
 use crate::tensor::{
     DTYPE_BF16, DTYPE_CUSTOM_START, DTYPE_F32, DTYPE_F64, DTYPE_FP16, DTYPE_FP8E4M3,
     DTYPE_FP8E5M2, DTYPE_I32, DTYPE_INT8, DTYPE_INT8_BLOCKWISE, DTYPE_U16_SEGMENT,
@@ -8,6 +11,10 @@ use std::io::Write;
 
 const MAGIC: &[u8; 4] = b"NSLM";
 const VERSION: u32 = 1;
+/// The header's `layout`: every tensor's bytes are its elements in the
+/// row-major order of its shape. Builds that did not record it wrote
+/// `data[0 .. len]` of the buffer instead, which [`entry_values`] reads.
+const ROW_MAJOR_LAYOUT: &str = "row-major";
 
 /// Write helper: aborts on I/O error instead of panicking across extern "C".
 fn write_or_abort(file: &mut std::fs::File, buf: &[u8], context: &str) {
@@ -124,9 +131,7 @@ pub extern "C" fn nsl_model_save(
         }
 
         let tensor = NslTensor::from_ptr(tensor_ptr);
-        check_tensor_contiguous(tensor, i);
-        let elem_size = tensor.element_size();
-        let nbytes = (tensor.len as u64) * (elem_size as u64);
+        let nbytes = tensor.data_byte_size() as u64;
         let shape: Vec<i64> = (0..tensor.ndim as usize)
             .map(|d| unsafe { *tensor.shape.add(d) })
             .collect();
@@ -137,7 +142,10 @@ pub extern "C" fn nsl_model_save(
         ));
         data_offset += nbytes;
     }
-    let header = format!(r#"{{"params":[{}]}}"#, params_json.join(","));
+    let header = format!(
+        r#"{{"params":[{}],"layout":"{ROW_MAJOR_LAYOUT}"}}"#,
+        params_json.join(",")
+    );
     let header_bytes = header.as_bytes();
 
     static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -218,31 +226,12 @@ pub extern "C" fn nsl_model_save(
             continue;
         }
 
-        let tensor = NslTensor::from_ptr(tensor_ptr);
-        let byte_count = (tensor.len as usize) * tensor.element_size();
-
-        if tensor.device > 0 {
-            let cpu_ptr = crate::tensor::nsl_tensor_to_device(tensor_ptr, 0);
-            let cpu_tensor = NslTensor::from_ptr(cpu_ptr);
-            if cpu_tensor.dtype == tensor.dtype {
-                let data_slice = unsafe {
-                    std::slice::from_raw_parts(cpu_tensor.data as *const u8, byte_count)
-                };
-                write_or_abort(&mut file, data_slice, "write tensor data (GPU->CPU)");
-            } else {
-                crate::nsl_log!(ERROR, "nsl", "nsl: model_save: unsupported dtype transition in GPU staging \
-                     (device dtype {} -> staged dtype {}) for tensor #{}",
-                    tensor.dtype, cpu_tensor.dtype, i
-                );
-                std::process::abort();
-            }
-            crate::tensor::nsl_tensor_free(cpu_ptr);
-        } else {
-            let data_slice = unsafe {
-                std::slice::from_raw_parts(tensor.data as *const u8, byte_count)
-            };
-            write_or_abort(&mut file, data_slice, "write tensor data");
-        }
+        // Row-major order of the shape, whatever the strides, on the host.
+        let bytes = packed_bytes(NslTensor::from_ptr_ref(tensor_ptr)).unwrap_or_else(|why| {
+            crate::nsl_log!(ERROR, "nsl", "nsl: model_save: parameter #{i} {why}");
+            std::process::abort();
+        });
+        write_or_abort(&mut file, &bytes, "write tensor data");
     }
 
     for &ptr in &materialized {
@@ -343,6 +332,8 @@ struct NslmEntry {
 #[derive(serde::Deserialize)]
 struct NslmHeader {
     params: Vec<NslmEntry>,
+    #[serde(default)]
+    layout: Option<String>,
 }
 
 /// A parsed `.nslm` file: its entries, and where the data section starts.
@@ -350,6 +341,8 @@ struct NslmHeader {
 struct NslmLayout {
     entries: Vec<NslmEntry>,
     data_start: usize,
+    /// Whether the header records [`ROW_MAJOR_LAYOUT`].
+    row_major: bool,
 }
 
 /// Parse and structurally validate an `.nslm` file before anything reads its
@@ -380,6 +373,11 @@ fn parse_nslm(data: &[u8]) -> Result<NslmLayout, String> {
         })? as usize;
     let header: NslmHeader = serde_json::from_slice(&data[16..header_end])
         .map_err(|e| format!("the header is not a valid parameter table: {e}"))?;
+    let row_major = match header.layout.as_deref() {
+        None => false,
+        Some(ROW_MAJOR_LAYOUT) => true,
+        Some(other) => return Err(format!("the data is laid out as '{other}', which is not read")),
+    };
     let data_start = header_end + (64 - header_end % 64) % 64;
     let mut next = 0u64;
     for (i, e) in header.params.iter().enumerate() {
@@ -400,13 +398,17 @@ fn parse_nslm(data: &[u8]) -> Result<NslmLayout, String> {
             have.map_or_else(|| "none".to_string(), |h| h.to_string())
         ));
     }
-    Ok(NslmLayout { entries: header.params, data_start })
+    Ok(NslmLayout {
+        entries: header.params,
+        data_start,
+        row_major,
+    })
 }
 
 /// `blocks.0.attn.wq` and `blocks[0].attn.wq` are the same path: the train
 /// block names checkpoint entries with dotted indices, `model_save` with
 /// brackets.
-fn canonical_param_name(name: &str) -> String {
+pub(crate) fn canonical_param_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 4);
     for (i, seg) in name.split('.').enumerate() {
         if i > 0 && !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()) {
@@ -433,7 +435,7 @@ fn param_names_match(file: &str, live: &str) -> bool {
     file == live || file.split_once('.').is_some_and(|(_, rest)| rest == live)
 }
 
-fn live_param_name(names: &NslList, i: usize) -> String {
+pub(crate) fn live_param_name(names: &NslList, i: usize) -> String {
     let ptr = unsafe { *names.data.add(i) };
     if ptr == 0 {
         return "?".into();
@@ -443,7 +445,11 @@ fn live_param_name(names: &NslList, i: usize) -> String {
         .into_owned()
 }
 
-fn live_shape(tensor: &NslTensor) -> Vec<i64> {
+fn list_tensors(list: &NslList) -> impl Iterator<Item = i64> + '_ {
+    (0..list.len as usize).map(|i| unsafe { *list.data.add(i) })
+}
+
+pub(crate) fn live_shape(tensor: &NslTensor) -> Vec<i64> {
     (0..tensor.ndim as usize).map(|d| unsafe { *tensor.shape.add(d) }).collect()
 }
 
@@ -452,15 +458,50 @@ fn live_shape(tensor: &NslTensor) -> Vec<i64> {
 /// Training checkpoints (`checkpoint_save`) intentionally omit these derived
 /// buffers, so direct `model_load` of a checkpoint may leave them untouched
 /// while still requiring every trainable parameter to be present and matched.
-fn is_non_trainable_live_name(name: &str) -> bool {
+pub(crate) fn is_non_trainable_live_name(name: &str) -> bool {
     let leaf = name.rsplit('.').next().unwrap_or(name);
     leaf.starts_with('_') || leaf == "inv_freq"
+}
+
+/// The size a file without the layout marker records for a custom dtype: one
+/// element size per element, also where the dtype packs several to a block.
+fn unpacked_byte_size(tensor: &NslTensor) -> Option<u64> {
+    if tensor.dtype < DTYPE_CUSTOM_START {
+        return None;
+    }
+    let recorded = tensor.len as usize * tensor.element_size();
+    (recorded >= tensor.data_byte_size()).then_some(recorded as u64)
+}
+
+/// A 1-D expanded view: every element is the one at `data`.
+fn is_expanded_vector(tensor: &NslTensor) -> bool {
+    tensor.ndim == 1 && tensor.len > 1 && unsafe { *tensor.strides } == 0
+}
+
+/// What to store into `tensor` from the bytes the file holds for it.
+///
+/// A file without the layout marker was written as `data[0 .. len]`, an
+/// element size at a time:
+/// - a block-packed custom dtype got its blocks followed by what lay past
+///   them, so the first `data_byte_size()` bytes are the tensor;
+/// - a 1-D expanded field got its one element followed by what lay past it,
+///   so only the first element is a value.
+fn entry_values<'a>(row_major: bool, tensor: &NslTensor, stored: &'a [u8]) -> Cow<'a, [u8]> {
+    if row_major {
+        return Cow::Borrowed(stored);
+    }
+    if is_expanded_vector(tensor) {
+        return Cow::Owned(stored[..tensor.element_size()].repeat(tensor.len as usize));
+    }
+    // All of it, unless the entry is a block-packed tensor's longer one.
+    Cow::Borrowed(&stored[..tensor.data_byte_size()])
 }
 
 fn validate_entry_against_handle(
     file_idx: usize,
     e: &NslmEntry,
     handle_ptr: i64,
+    row_major: bool,
 ) -> Result<(), String> {
     if crate::quantize::is_qtensor(handle_ptr) {
         let qt = crate::quantize::QuantizedTensor::from_ptr_ref(handle_ptr);
@@ -534,8 +575,9 @@ fn validate_entry_against_handle(
         ));
     }
     let shape = live_shape(tensor);
-    let bytes = (tensor.len as u64) * (tensor.element_size() as u64);
-    if e.shape != shape || e.nbytes != bytes {
+    let bytes = tensor.data_byte_size() as u64;
+    let sized = e.nbytes == bytes || (!row_major && unpacked_byte_size(tensor) == Some(e.nbytes));
+    if e.shape != shape || !sized {
         return Err(format!(
             "tensor #{file_idx} '{}' is {:?} ({} bytes) in the file but {shape:?} ({bytes} bytes) \
              in the model",
@@ -574,7 +616,7 @@ fn check_nslm_against_live(
                     ));
                 }
             }
-            validate_entry_against_handle(i, e, handle_ptr)?;
+            validate_entry_against_handle(i, e, handle_ptr, layout.row_major)?;
         }
         return Ok((0..layout.entries.len()).collect());
     }
@@ -615,7 +657,7 @@ fn check_nslm_against_live(
                 ));
             }
             let handle_ptr = unsafe { *tensors.data.add(live_idx) };
-            validate_entry_against_handle(i, e, handle_ptr)?;
+            validate_entry_against_handle(i, e, handle_ptr, layout.row_major)?;
             matched_live[live_idx] = true;
             mapping.push(live_idx);
         }
@@ -678,6 +720,29 @@ fn read_validated_nslm(
     let layout = parse_nslm(&data).map_err(|e| format!("'{path}': {e}"))?;
     let mapping = check_nslm_against_live(&layout, tensors, names, base_count)
         .map_err(|e| format!("'{path}': {e}"))?;
+    // Whether each destination can hold its entry's values, before any is written.
+    for (i, (e, &live_idx)) in layout.entries.iter().zip(&mapping).enumerate() {
+        let handle_ptr = unsafe { *tensors.data.add(live_idx) };
+        if crate::quantize::is_qtensor(handle_ptr) {
+            continue;
+        }
+        let tensor = NslTensor::from_ptr_ref(handle_ptr);
+        let start = layout.data_start + e.offset as usize;
+        let stored = &data[start..start + e.nbytes as usize];
+        let values = entry_values(layout.row_major, tensor, stored);
+        check_write(tensor, &values)
+            .map_err(|why| format!("'{path}': tensor #{i} '{}' {why}", e.name))?;
+        if is_expanded_vector(tensor) && *values != *stored {
+            crate::nsl_log!(
+                WARN,
+                "nsl",
+                "nsl: checkpoint load: '{path}': tensor #{i} '{}' is an expanded view, and the \
+                 file does not record a row-major layout: builds that wrote such files saved only \
+                 the first element of a 1-D expanded field correctly, so that element is loaded",
+                e.name
+            );
+        }
+    }
     Ok((data, layout, mapping))
 }
 
@@ -770,25 +835,10 @@ fn copy_nslm_into(data: &[u8], layout: &NslmLayout, tensors: &NslList, mapping: 
             continue;
         }
 
-        let tensor = NslTensor::from_ptr(handle_ptr);
-        if tensor.device > 0 {
-            #[cfg(feature = "cuda")]
-            {
-                crate::cuda::inner::memcpy_htod(
-                    tensor.data,
-                    src.as_ptr() as *const std::ffi::c_void,
-                    src.len(),
-                );
-            }
-            #[cfg(not(feature = "cuda"))]
-            {
-                crate::nsl_log!(ERROR, "nsl", "nsl: checkpoint load: tensor {live_idx} is on GPU but CUDA not compiled");
-                std::process::abort();
-            }
-        } else {
-            unsafe {
-                std::ptr::copy_nonoverlapping(src.as_ptr(), tensor.data as *mut u8, src.len());
-            }
+        let tensor = NslTensor::from_ptr_ref(handle_ptr);
+        if let Err(why) = write_packed(tensor, &entry_values(layout.row_major, tensor, src)) {
+            crate::nsl_log!(ERROR, "nsl", "nsl: checkpoint load: tensor {live_idx} {why}");
+            std::process::abort();
         }
     }
 }
@@ -836,7 +886,7 @@ fn model_load_impl(
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_model_load(path_ptr: i64, path_len: i64, param_tensors_ptr: i64) {
     let tensors = NslList::from_ptr(param_tensors_ptr);
-    if crate::weight_provider::try_load_from_provider(tensors) {
+    if crate::weight_provider::try_load_from_provider(tensors, None, tensors.len as usize) {
         return;
     }
     let path = unsafe {
@@ -857,14 +907,16 @@ pub extern "C" fn nsl_model_load_named(
     param_tensors_ptr: i64,
 ) {
     let tensors = NslList::from_ptr(param_tensors_ptr);
-    if crate::weight_provider::try_load_from_provider(tensors) {
+    let names = NslList::from_ptr(param_names_ptr);
+    let count = tensors.len as usize;
+    if crate::weight_provider::try_load_from_provider(tensors, Some(names), count) {
         return;
     }
     let path = unsafe {
         let slice = std::slice::from_raw_parts(path_ptr as *const u8, path_len as usize);
         std::str::from_utf8_unchecked(slice)
     };
-    model_load_impl(path, tensors, Some(NslList::from_ptr(param_names_ptr)), None);
+    model_load_impl(path, tensors, Some(names), None);
 }
 
 /// [`nsl_model_load_named`] for a model that carries adapters. The first
@@ -885,14 +937,15 @@ pub extern "C" fn nsl_model_load_with_adapters(
     let tensors = NslList::from_ptr(param_tensors_ptr);
     let base = (base_count.max(0) as usize).min(tensors.len as usize);
     // Embedded weights are the base model's: hand the provider those only.
-    if crate::weight_provider::try_load_from_provider_prefix(tensors, base) {
+    let names = NslList::from_ptr(param_names_ptr);
+    if crate::weight_provider::try_load_from_provider(tensors, Some(names), base) {
         return;
     }
     let path = unsafe {
         let slice = std::slice::from_raw_parts(path_ptr as *const u8, path_len as usize);
         std::str::from_utf8_unchecked(slice)
     };
-    model_load_impl(path, tensors, Some(NslList::from_ptr(param_names_ptr)), Some(base));
+    model_load_impl(path, tensors, Some(names), Some(base));
 }
 
 // ---------------------------------------------------------------------------
@@ -1105,13 +1158,13 @@ fn sidecar_param_entries(header: &[u8]) -> Result<Vec<NslmEntry>, String> {
         .map_err(|e| format!("the sidecar's params table is malformed: {e}"))
 }
 
-/// Read one moment tensor's raw f32 bytes into `buf` (device tensors are
+/// One moment tensor's bytes, row-major on the host (device tensors are
 /// staged D2H; host-resident tensors — `--optim-state-offload` — are read in
 /// place). Aborts on the compositions the checkpoint contract refuses:
 /// null slots (ZeRO placeholders) and non-f32 moments (CPDT precision) are
 /// refused at codegen, so hitting one here means the refusal drifted — abort
 /// loudly rather than serialize garbage.
-fn read_moment_bytes(tensor_ptr: i64, which: &str, idx: usize, buf: &mut Vec<u8>) -> usize {
+fn moment_bytes(tensor_ptr: i64, which: &str, idx: usize) -> Cow<'static, [u8]> {
     if tensor_ptr == 0 {
         crate::nsl_log!(ERROR, "nsl", "nsl: train_checkpoint_save: {which}[{idx}] is a null moment slot \
              (ZeRO placeholder?) — full-state checkpointing does not compose \
@@ -1119,7 +1172,7 @@ fn read_moment_bytes(tensor_ptr: i64, which: &str, idx: usize, buf: &mut Vec<u8>
         );
         std::process::abort();
     }
-    let tensor = NslTensor::from_ptr(tensor_ptr);
+    let tensor = NslTensor::from_ptr_ref(tensor_ptr);
     // f32 moments, or a bf16 first moment (`first_moment_dtype="bf16"`), which
     // is serialized as its bf16 bytes and named "bf16" in the header.
     if !(tensor.dtype == DTYPE_F32 || (which == "m" && tensor.dtype == DTYPE_BF16)) {
@@ -1130,32 +1183,10 @@ fn read_moment_bytes(tensor_ptr: i64, which: &str, idx: usize, buf: &mut Vec<u8>
         );
         std::process::abort();
     }
-    check_tensor_contiguous(tensor, idx);
-    let byte_count = (tensor.len as usize) * tensor.element_size();
-    if tensor.device > 0 {
-        #[cfg(feature = "cuda")]
-        {
-            let start = buf.len();
-            buf.resize(start + byte_count, 0);
-            crate::cuda::inner::memcpy_dtoh(
-                buf[start..].as_mut_ptr() as *mut std::ffi::c_void,
-                tensor.data,
-                byte_count,
-            );
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            crate::nsl_log!(ERROR, "nsl", "nsl: train_checkpoint_save: {which}[{idx}] is on GPU but CUDA \
-                 not compiled"
-            );
-            std::process::abort();
-        }
-    } else {
-        let slice =
-            unsafe { std::slice::from_raw_parts(tensor.data as *const u8, byte_count) };
-        buf.extend_from_slice(slice);
-    }
-    byte_count
+    packed_bytes(tensor).unwrap_or_else(|why| {
+        crate::nsl_log!(ERROR, "nsl", "nsl: train_checkpoint_save: {which}[{idx}] {why}");
+        std::process::abort();
+    })
 }
 
 /// Save the FULL training state: θ as a normal `.nslm` (via
@@ -1257,7 +1288,7 @@ pub extern "C" fn nsl_train_checkpoint_save(
                 std::process::abort();
             }
             let tensor = NslTensor::from_ptr(tensor_ptr);
-            let nbytes = (tensor.len as u64) * (tensor.element_size() as u64);
+            let nbytes = tensor.data_byte_size() as u64;
             let shape: Vec<i64> = (0..tensor.ndim as usize)
                 .map(|d| unsafe { *tensor.shape.add(d) })
                 .collect();
@@ -1268,7 +1299,7 @@ pub extern "C" fn nsl_train_checkpoint_save(
             .to_str()
             .unwrap_or("?");
             // The moment's own dtype: "f32", or "bf16" for a first moment
-            // kept in bf16 (`first_moment_dtype="bf16"`). `read_moment_bytes`
+            // kept in bf16 (`first_moment_dtype="bf16"`). `moment_bytes`
             // refuses anything else before the data is written.
             let dtype = checkpoint_dtype_name(tensor.dtype);
             params_json.push(format!(
@@ -1373,14 +1404,11 @@ pub extern "C" fn nsl_train_checkpoint_save(
     let pad_buf = [0u8; 64];
     write_or_abort(&mut file, &pad_buf[..padding], "write optim padding");
 
-    // Moment data: staged through one reusable buffer per tensor.
-    let mut buf: Vec<u8> = Vec::new();
+    // Moment data, one tensor at a time.
     for (which, list) in [("m", &m_list), ("v", &v_list)] {
         for i in 0..list.len as usize {
             let tensor_ptr = unsafe { *list.data.add(i) };
-            buf.clear();
-            read_moment_bytes(tensor_ptr, which, i, &mut buf);
-            write_or_abort(&mut file, &buf, "write moment data");
+            write_or_abort(&mut file, &moment_bytes(tensor_ptr, which, i), "write moment data");
         }
     }
     sync_or_abort(&file, &optim_tmp);
@@ -1893,7 +1921,7 @@ pub extern "C" fn nsl_train_checkpoint_load(
                 std::process::abort();
             }
             let shape = live_shape(tensor);
-            let live_bytes = (tensor.len as u64) * (tensor.element_size() as u64);
+            let live_bytes = tensor.data_byte_size() as u64;
             if e.nbytes != live_bytes || e.shape != shape {
                 crate::nsl_log!(ERROR, "nsl", "nsl: train_checkpoint_load: {which}[{i}] drifted between \
                      save and resume: sidecar has shape {:?} ({} bytes), live \
@@ -1923,36 +1951,28 @@ pub extern "C" fn nsl_train_checkpoint_load(
         std::process::abort();
     }
 
+    // Each moment's destination and bytes; every one must be storable before
+    // θ or any moment is written.
+    let moments: Vec<(&NslTensor, &[u8])> = saved
+        .iter()
+        .zip(list_tensors(m_list).chain(list_tensors(v_list)))
+        .map(|(e, tensor_ptr)| {
+            let start = data_start + e.offset as usize;
+            (NslTensor::from_ptr_ref(tensor_ptr), &data[start..start + e.nbytes as usize])
+        })
+        .collect();
+    let refuse_moment = |k: usize, why: String| -> ! {
+        crate::nsl_log!(ERROR, "nsl", "nsl: train_checkpoint_load: moment '{}' {why}", saved[k].name);
+        std::process::abort();
+    };
+    for (k, &(tensor, src)) in moments.iter().enumerate() {
+        check_write(tensor, src).unwrap_or_else(|why| refuse_moment(k, why));
+    }
+
     // All checks passed — NOW mutate: θ first, then moments.
     copy_nslm_into(&model_data, &model_layout, param_tensors, &model_mapping);
-    for (k, e) in saved.iter().enumerate() {
-        let (list, i) = if k < m_list.len as usize {
-            (&m_list, k)
-        } else {
-            (&v_list, k - m_list.len as usize)
-        };
-        let tensor = NslTensor::from_ptr(unsafe { *list.data.add(i) });
-        let start = data_start + e.offset as usize;
-        let src = &data[start..start + e.nbytes as usize];
-        if tensor.device > 0 {
-            #[cfg(feature = "cuda")]
-            crate::cuda::inner::memcpy_htod(
-                tensor.data,
-                src.as_ptr() as *const std::ffi::c_void,
-                src.len(),
-            );
-            #[cfg(not(feature = "cuda"))]
-            {
-                crate::nsl_log!(ERROR, "nsl", "nsl: train_checkpoint_load: moment #{k} is on GPU but \
-                     CUDA not compiled"
-                );
-                std::process::abort();
-            }
-        } else {
-            unsafe {
-                std::ptr::copy_nonoverlapping(src.as_ptr(), tensor.data as *mut u8, src.len());
-            }
-        }
+    for (k, &(tensor, src)) in moments.iter().enumerate() {
+        write_packed(tensor, src).unwrap_or_else(|why| refuse_moment(k, why));
     }
     // Item 8: apply the resume block LAST — after every byte of θ and m/v is
     // in place, so an abort in the walk above cannot leave the loader armed
@@ -2025,23 +2045,6 @@ struct ResumeState {
     /// from the default by value alone.
     global_seed_set: bool,
     rng: crate::rng_state::RngSnapshot,
-}
-
-fn check_tensor_contiguous(tensor: &NslTensor, idx: usize) {
-    if tensor.ndim <= 1 {
-        return;
-    }
-    let mut expected_stride = 1i64;
-    for d in (0..tensor.ndim as usize).rev() {
-        let actual = unsafe { *tensor.strides.add(d) };
-        if actual != expected_stride {
-            crate::nsl_log!(ERROR, "nsl", "nsl: model_save: parameter {} is not contiguous (dim {} stride {} expected {})",
-                idx, d, actual, expected_stride
-            );
-            std::process::abort();
-        }
-        expected_stride *= unsafe { *tensor.shape.add(d) };
-    }
 }
 
 #[cfg(test)]
@@ -2184,6 +2187,46 @@ mod layout_tests {
         let huge = format!(r#"{{"params":[{}]}}"#, entry("a", 0, u64::MAX));
         assert!(parse_nslm(&nslm(&huge, 4)).is_err());
         assert!(parse_nslm(&nslm(r#"{"params":[{"name":"a"}]}"#, 0)).unwrap_err().contains("not a valid parameter table"));
+    }
+
+    #[test]
+    fn an_expanded_destination_refuses_differing_values_before_anything_is_written() {
+        let f32s = |shape: &[i64]| crate::cpu::create_tensor_with_shape_rs_dtype(shape, DTYPE_F32);
+        let first = f32s(&[1]);
+        let one = f32s(&[1]);
+        for t in [first, one] {
+            unsafe { *(NslTensor::from_ptr(t).data as *mut f32) = 0.0 };
+        }
+        // Two elements in one place of memory.
+        let expanded = NslTensor::new_view_i64(one, &[2], &[0], 1, 2);
+        let tensors = crate::list::nsl_list_new();
+        crate::list::nsl_list_push(tensors, first);
+        crate::list::nsl_list_push(tensors, expanded);
+
+        let dir = std::env::temp_dir().join(format!("nsl_ckpt_expanded_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("two.nslm");
+        let h = format!(
+            r#"{{"params":[{},{}],"layout":"row-major"}}"#,
+            entry("a", 0, 4),
+            entry("b", 4, 8)
+        );
+        let mut file = nslm(&h, 0);
+        file.extend([7.0f32, 1.0, 2.0].iter().flat_map(|v| v.to_le_bytes()));
+        std::fs::write(&path, &file).unwrap();
+
+        let err = read_validated_nslm(path.to_str().unwrap(), NslList::from_ptr(tensors), None, None)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(err.contains("'b' is an expanded view"), "{err}");
+        for t in [first, one] {
+            assert_eq!(unsafe { *(NslTensor::from_ptr(t).data as *const f32) }, 0.0);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        crate::list::nsl_list_free(tensors);
+        for t in [expanded, one, first] {
+            crate::tensor::nsl_tensor_free(t);
+        }
     }
 
     #[test]
@@ -2478,7 +2521,7 @@ mod layout_tests {
         for (len, scale_bytes) in [(3, 12), (5, 20), (1usize << (usize::BITS - 2), 0)] {
             awq.q_channel_scales_len = Some(len);
             awq.nbytes = without_scales + scale_bytes;
-            let err = validate_entry_against_handle(4, awq, live_awq)
+            let err = validate_entry_against_handle(4, awq, live_awq, layout.row_major)
                 .expect_err("a wrong number of AWQ scales must be refused");
             assert!(err.contains("AWQ channel scales"), "{err}");
         }
