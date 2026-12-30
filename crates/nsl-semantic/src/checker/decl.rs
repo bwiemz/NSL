@@ -157,6 +157,7 @@ impl<'a> TypeChecker<'a> {
         let prev_scope = self.current_scope;
         let prev_return = self.current_return_type.take();
         self.current_scope = scope;
+        self.fn_bodies.insert(scope, fn_def.name);
 
         // Set expected return type
         if let Type::Function { ret, .. } = &fn_ty {

@@ -122,8 +122,13 @@ pub enum Rewrite {
     /// The shape `e` of `zeros(n)` or `x.reshape(-1)`, one int: `[e]`.
     ListOfOne,
     /// The pipe `e` into a builtin, `x |> sin` or `x |> clamp(0.0, 1.0)`:
-    /// the call it stands for, `sin(x)` or `clamp(x, 0.0, 1.0)`.
+    /// the call it stands for, `sin(x)` or `clamp(x, 0.0, 1.0)`. Also a pipe
+    /// into a value that [`Rewrite::CallValue`] is about.
     PipeCall,
+    /// The callee `e` of `f(x)` where `f` is a variable or a parameter and
+    /// also the name of a function or a builtin: `(e)`, which every later pass
+    /// takes for the call of a value that it is, not of what the name means.
+    CallValue,
 }
 
 /// A call that hands a model to a function of the program. Where that function

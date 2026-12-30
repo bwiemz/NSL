@@ -347,6 +347,24 @@ impl<'a> TypeChecker<'a> {
         if args.iter().all(|a| a.name.is_none()) {
             return;
         }
+        // The names declared for `f` are not those of a value that hides it.
+        // A model instance is written out as its `forward`, and checked there.
+        if let ExprKind::Ident(sym) = callee.kind
+            && self.calls_shadowing_value(sym)
+        {
+            if let Some(Type::Function { .. }) = self.type_map.get(&callee.id)
+                && let Some(arg) = args.iter().find(|a| a.name.is_some())
+            {
+                let name = self.resolve_name(sym);
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "`{name}` is a value here, whose parameters have no names"
+                    ))
+                    .with_label(arg.span, "pass the arguments by position"),
+                );
+            }
+            return;
+        }
         let (names, callable) = match &callee.kind {
             ExprKind::Ident(sym) => {
                 let key = (None, *sym);
@@ -495,9 +513,10 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
-    /// The callee and the further arguments of a pipe into a builtin. Not of
-    /// one into a tensor field of the model whose method this is, which
-    /// multiplies by the field.
+    /// The callee and the further arguments of a pipe into a builtin, or into
+    /// a local value named like something else (which code generation would
+    /// take a pipe's name for). Not of one into a tensor field of the model
+    /// whose method this is, which multiplies by the field.
     pub(crate) fn builtin_pipe_target<'e>(&mut self, right: &'e Expr) -> Option<(&'e Expr, &'e [Arg])> {
         let (callee, rest): (&Expr, &[Arg]) = match &right.kind {
             ExprKind::Call { callee, args } => (callee, args),
@@ -510,7 +529,7 @@ impl<'a> TypeChecker<'a> {
                 if fields.iter().any(|(field, ty)| *field == sym && ty.is_tensor()))
         });
         let builtin = self.scopes.lookup(self.current_scope, sym).is_some_and(|(_, info)| info.is_builtin);
-        (builtin && !field).then_some((callee, rest))
+        ((builtin || self.calls_shadowing_value(sym)) && !field).then_some((callee, rest))
     }
 
     /// Does `sym` name a builtin here, not a declaration of the program's own?
@@ -566,11 +585,11 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Whether a call of `callee`, typed as a model instance, is to be written
-    /// out as its `forward`. A bare name is compiled as the call it is, and
-    /// `nn.Linear(..)` constructs.
+    /// out as its `forward`. A bare name is compiled as the call it is, unless
+    /// it also names something else, and `nn.Linear(..)` constructs.
     fn calls_forward_of(&self, callee: &Expr) -> bool {
         match &callee.kind {
-            ExprKind::Ident(_) => false,
+            ExprKind::Ident(sym) => self.calls_shadowing_value(*sym),
             ExprKind::MemberAccess { object, .. } => {
                 !matches!(self.type_map.get(&object.id), Some(Type::Module { .. }))
             }
@@ -666,7 +685,11 @@ impl<'a> TypeChecker<'a> {
         }
 
         // M51: Track callee names for effect call graph construction
-        if let ExprKind::Ident(sym) = &callee.kind {
+        let mut named = callee;
+        while let ExprKind::Paren(inner) = &named.kind {
+            named = inner;
+        }
+        if let ExprKind::Ident(sym) = &named.kind {
             let callee_name = self.interner.resolve(sym.0).unwrap_or("").to_string();
             // A parameter or variable holding a function is not the builtin
             // or function of that name: its effects are not known, which the
@@ -936,6 +959,15 @@ impl<'a> TypeChecker<'a> {
         {
             self.rewrites.insert(callee.id, crate::Rewrite::CallForward);
             return self.forward_return_type(methods);
+        }
+
+        // `scale(x)` where `scale` is a parameter or a variable and also the
+        // name of a function or a builtin: it is the value that is called.
+        if let ExprKind::Ident(sym) = callee.kind
+            && !matches!(callee_ty, Type::Error)
+            && self.calls_shadowing_value(sym)
+        {
+            self.rewrites.insert(callee.id, crate::Rewrite::CallValue);
         }
 
         match &callee_ty {

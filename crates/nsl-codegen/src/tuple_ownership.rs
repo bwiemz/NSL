@@ -325,8 +325,10 @@ impl Compiler<'_> {
                     crate::escape::method_key(&name, "forward")
                 } else {
                     match &unparen(callee).kind {
+                        // A variable of that name is what is called.
                         ExprKind::Ident(sym)
-                            if self.registry.functions.contains_key(self.resolve_sym(*sym)) =>
+                            if !state.variables.contains_key(sym)
+                                && self.registry.functions.contains_key(self.resolve_sym(*sym)) =>
                         {
                             self.resolve_sym(*sym).to_string()
                         }
