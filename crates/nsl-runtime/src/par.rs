@@ -22,6 +22,11 @@
 //! each take the next chunk nobody has, so a worker that wakes late, or not at
 //! all on a busy machine, holds nothing up: the caller does its share. Which
 //! thread runs a chunk changes nothing in the result.
+//!
+//! Kernels that follow one another closely, as in a training or decoding loop,
+//! make a run. In one, idle workers look for work for longer before they sleep,
+//! and `split_often` hands matrix products and copies out in much smaller shares
+//! than it takes to be worth waking a sleeping thread.
 
 use std::any::Any;
 use std::cell::{Cell, UnsafeCell};
@@ -35,9 +40,34 @@ use std::time::{Duration, Instant};
 /// starting where there is no pool.
 const MIN_NS_PER_THREAD: usize = 100_000;
 
+/// What a thread has to bring to a `split_often` whose workers are looking for
+/// work, as they are in a run of kernels: handing them a job then costs a few
+/// microseconds.
+const MIN_NS_PER_AWAKE_THREAD: usize = 10_000;
+
 /// How long a thread with nothing to do keeps looking before it sleeps. Kernels
 /// often follow each other closely, and waking a sleeping thread takes longer.
 const SPIN: Duration = Duration::from_micros(50);
+
+/// How long it looks in a run of kernels instead, and the furthest apart two
+/// kernels of one run are. Waking takes from tens to hundreds of microseconds.
+const LINGER: Duration = Duration::from_micros(200);
+
+/// How old a run has to be, and how many kernels it has to have had, before the
+/// workers are kept up for it and woken for a small one. A shorter burst would
+/// pay for a wake it never gets back.
+const WARM_UP: Duration = Duration::from_micros(500);
+const WARM_KERNELS: u32 = 4;
+
+/// A `split_often` that takes this much longer than twice its work would on one
+/// thread was held up: a thread that had taken a chunk lost its core to another
+/// program. The finer the cut, the more often that happens to a caller that has
+/// to wait for every chunk.
+const STALL: Duration = Duration::from_micros(500);
+
+/// How long after it was held up `split_often` cuts as `split` does, and idle
+/// workers look no longer than usual.
+const BACK_OFF: Duration = Duration::from_millis(100);
 
 /// Most chunks a job of the pool can have: one bit of `Pool::claim` each. Asking
 /// for more (`NSL_CPU_THREADS` above 32) starts threads for the call.
@@ -57,7 +87,9 @@ fn max_threads() -> usize {
 }
 
 fn cores() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get())
+    static N: OnceLock<usize> = OnceLock::new();
+    // Asking reads files on Linux.
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
 }
 
 /// How many threads `split` shares this work among; 0 or 1 is the caller only.
@@ -70,6 +102,132 @@ pub(crate) fn threads_for(items: usize, ns_per_item: usize) -> usize {
 /// work is worth it. `ns_per_item` is a rough cost of one item.
 pub(crate) fn split(items: usize, ns_per_item: usize, f: impl Fn(Range<usize>) + Sync) {
     split_into(threads_for(items, ns_per_item), items, f);
+}
+
+/// `split` for the kernels a loop spends its time in, matrix products and
+/// copies, which follow one another a few microseconds apart. In a run of them
+/// much smaller shares pay than where the workers have to be woken first, as
+/// long as the threads have cores to themselves.
+pub(crate) fn split_often(items: usize, ns_per_item: usize, f: impl Fn(Range<usize>) + Sync) {
+    if !workers_can_linger() {
+        return split(items, ns_per_item, f);
+    }
+    split_often_on(pool, max_threads(), items, ns_per_item, f)
+}
+
+/// `split_often` on the pool `pool` finds, if any, with up to `limit` threads.
+fn split_often_on(
+    pool: impl FnOnce() -> Option<&'static Pool>,
+    limit: usize,
+    items: usize,
+    ns_per_item: usize,
+    f: impl Fn(Range<usize>) + Sync,
+) {
+    let work = items.saturating_mul(ns_per_item);
+    // Too little for two threads however ready they are.
+    if work < 2 * MIN_NS_PER_AWAKE_THREAD || IN_CHUNK.get() {
+        return split(items, ns_per_item, f);
+    }
+    let now = Instant::now();
+    let pace = PACE.get();
+    if pace.backing_off(now) {
+        return split(items, ns_per_item, f);
+    }
+    let threads = threads_often(items, ns_per_item, pace.finer(now), limit);
+    let chunk = |t: usize| f(items * t / threads..items * (t + 1) / threads);
+    // The finer cut pays on the pool only, not on threads started for it. The
+    // pool is found before the clock is read: the first kernel starts it, which
+    // is no reason to back off.
+    if let Some(pool) = (threads > 1).then(pool).flatten() {
+        let began = Instant::now();
+        if pool.run(threads, &chunk) {
+            // `run` has noted the kernel.
+            let ended = Instant::now();
+            if held_up(ended - began, work) {
+                PACE.set(Pace { held_up: Some(ended), ..PACE.get() });
+            }
+            return;
+        }
+    }
+    split(items, ns_per_item, &f);
+    // Unless `split` handed it to the pool, it has not been noted.
+    if PACE.get().run == pace.run {
+        note_kernel(now, Instant::now());
+    }
+}
+
+/// Whether a job shared among threads, `work` ns of it on one, took so long that
+/// one of them cannot have been running.
+fn held_up(took: Duration, work: usize) -> bool {
+    took > Duration::from_nanos(work as u64).saturating_mul(2).saturating_add(STALL)
+}
+
+/// How many threads `split_often` shares this work among, cut finer or not, of
+/// `limit` at most.
+fn threads_often(items: usize, ns_per_item: usize, finer: bool, limit: usize) -> usize {
+    let share = if finer { MIN_NS_PER_AWAKE_THREAD } else { MIN_NS_PER_THREAD };
+    let worth = items.saturating_mul(ns_per_item) / share;
+    worth.min(items).min(limit).min(MAX_CHUNKS)
+}
+
+/// Whether there can be workers that keep looking for work: only a program
+/// keeps them, they sleep at once where there are not cores for all
+/// (`Pool::start`), and a job of more than `MAX_CHUNKS` does not use them.
+fn workers_can_linger() -> bool {
+    KEEP_WORKERS.load(Ordering::Relaxed) && (2..=cores().min(MAX_CHUNKS)).contains(&max_threads())
+}
+
+/// What a thread knows about the kernels it ran last.
+#[derive(Clone, Copy)]
+struct Pace {
+    /// The current run of kernels, each close behind the one before: when it
+    /// began, when its latest one ended, and how many it has had.
+    run: Option<(Instant, Instant, u32)>,
+    /// Until when all the workers are looking for work, as far as this thread
+    /// knows.
+    awake_until: Option<Instant>,
+    /// When a shared job was last held up.
+    held_up: Option<Instant>,
+}
+
+impl Pace {
+    const NEW: Pace = Pace { run: None, awake_until: None, held_up: None };
+
+    /// Whether kernels have been following closely, up to `now`, for long
+    /// enough that keeping the workers up for them pays.
+    fn in_a_run(&self, now: Instant) -> bool {
+        self.run.is_some_and(|(began, last, kernels)| {
+            now.saturating_duration_since(last) < LINGER
+                && now.saturating_duration_since(began) >= WARM_UP
+                && kernels >= WARM_KERNELS
+        })
+    }
+
+    /// Whether a kernel starting at `now` is worth cutting finer.
+    fn finer(&self, now: Instant) -> bool {
+        self.awake_until.is_some_and(|until| now < until) || self.in_a_run(now)
+    }
+
+    /// A kernel ran from `began` to `ended`.
+    fn ran(&mut self, began: Instant, ended: Instant) {
+        self.run = match self.run {
+            Some((first, last, kernels)) if began.saturating_duration_since(last) < LINGER => {
+                Some((first, ended, kernels.saturating_add(1)))
+            }
+            _ => Some((began, ended, 1)),
+        };
+    }
+
+    fn backing_off(&self, now: Instant) -> bool {
+        self.held_up.is_some_and(|then| now.saturating_duration_since(then) < BACK_OFF)
+    }
+}
+
+/// Notes a kernel of this thread that did not go to the pool.
+fn note_kernel(began: Instant, ended: Instant) {
+    let mut pace = PACE.get();
+    pace.ran(began, ended);
+    PACE.set(pace);
 }
 
 /// `split` with the number of threads given.
@@ -104,6 +262,7 @@ fn split_on(
 
 thread_local! {
     static IN_CHUNK: Cell<bool> = const { Cell::new(false) };
+    static PACE: Cell<Pace> = const { Cell::new(Pace::NEW) };
 }
 
 /// Runs `f` as part of a split, so that a split it makes stays on this thread.
@@ -203,7 +362,10 @@ struct Pool {
     /// The process that has the workers: a forked child has a copy of this and
     /// none of them.
     process: u32,
-    spin: Duration,
+    /// Whether an idle thread looks for work before it sleeps.
+    may_spin: bool,
+    /// For how long after the latest job, in microseconds.
+    linger_us: AtomicU64,
     /// Workers that were started, numbered from 1.
     workers: AtomicUsize,
     /// The caller's bed, then worker `t`'s at `t`.
@@ -238,7 +400,8 @@ impl Pool {
         let pool: &'static Pool = Box::leak(Box::new(Pool {
             process: std::process::id(),
             // A thread that spins while others wait for a core is in their way.
-            spin: if workers < cores() { SPIN } else { Duration::ZERO },
+            may_spin: workers < cores(),
+            linger_us: AtomicU64::new(SPIN.as_micros() as u64),
             workers: AtomicUsize::new(0),
             beds: std::array::from_fn(|_| Bed::default()),
             busy: AtomicBool::new(false),
@@ -254,6 +417,12 @@ impl Pool {
 
     fn in_its_process(&self) -> bool {
         self.process == std::process::id()
+    }
+
+    /// How long a thread with nothing to do looks for work before it sleeps.
+    fn spin(&self) -> Duration {
+        let micros = if self.may_spin { self.linger_us.load(Ordering::Relaxed) } else { 0 };
+        Duration::from_micros(micros)
     }
 
     /// The number of the latest job.
@@ -299,7 +468,7 @@ impl Pool {
         IN_CHUNK.set(true);
         let mut seen = 0;
         loop {
-            self.beds[me].wait_until(self.spin, || self.latest() != seen);
+            self.beds[me].wait_until(self.spin(), || self.latest() != seen);
             seen = self.latest();
             while let Some(t) = self.take(seen, me) {
                 self.run_chunk(t, true);
@@ -315,6 +484,12 @@ impl Pool {
         if chunks > MAX_CHUNKS || self.busy.swap(true, Ordering::Acquire) {
             return false;
         }
+        let began = Instant::now();
+        let pace = PACE.get();
+        // No longer than usual on a machine that has shown it is busy.
+        let linger = if pace.in_a_run(began) && !pace.backing_off(began) { LINGER } else { SPIN };
+        // Published with the job: a worker reads it after seeing the job.
+        self.linger_us.store(linger.as_micros() as u64, Ordering::Relaxed);
         // SAFETY: every chunk of the last job has finished, and none of this
         // one can be taken before `claim` is stored below.
         unsafe { *self.job.get() = Job { call: call::<F>, chunk: std::ptr::from_ref(chunk).cast() } };
@@ -325,7 +500,8 @@ impl Pool {
         self.claim.store(u64::from(job) << 32 | u64::from(absent), Ordering::Release);
         // Nothing from here to the end of the wait may unwind: the workers
         // borrow from this frame.
-        let wanted = chunks.saturating_sub(1).min(self.workers.load(Ordering::Relaxed));
+        let workers = self.workers.load(Ordering::Relaxed);
+        let wanted = chunks.saturating_sub(1).min(workers);
         for bed in &self.beds[1..=wanted] {
             bed.wake();
         }
@@ -334,7 +510,15 @@ impl Pool {
                 self.run_chunk(t, false);
             }
         });
-        self.beds[0].wait_until(self.spin, || self.pending.load(Ordering::Acquire) == 0);
+        self.beds[0].wait_until(self.spin(), || self.pending.load(Ordering::Acquire) == 0);
+        let ended = Instant::now();
+        let mut pace = PACE.get();
+        // Workers still looking see this job too and look on; a sleeping one
+        // that it was not given to sleeps on.
+        let all_looking = wanted == workers || pace.awake_until.is_some_and(|until| began < until);
+        pace.ran(began, ended);
+        pace.awake_until = (self.may_spin && all_looking).then(|| ended + linger);
+        PACE.set(pace);
         let panicked = self.panic.lock().unwrap_or_else(PoisonError::into_inner).take();
         self.busy.store(false, Ordering::Release);
         if let Some(payload) = panicked {
@@ -438,6 +622,194 @@ mod tests {
         split(1000, 1, |_| assert_eq!(std::thread::current().id(), me));
     }
 
+    #[test]
+    fn work_in_a_run_is_cut_finer() {
+        // 40 us: under one thread's share on its own, four shares in a run.
+        assert_eq!(threads_often(40, 1_000, false, 4), 0);
+        assert_eq!(threads_often(40, 1_000, true, 4), 4);
+        // Never more threads than items, nor than a pool has chunks for.
+        assert_eq!(threads_often(3, 1_000_000, true, 4), 3);
+        assert_eq!(threads_often(1000, 1_000_000, true, 40), MAX_CHUNKS);
+        // Otherwise it is what `split` would do.
+        for (items, ns) in [(48, 3_000), (100, 1), (7, 90_000), (1000, 5_000)] {
+            let split = threads_for(items, ns).min(MAX_CHUNKS);
+            assert_eq!(threads_often(items, ns, false, max_threads()), split, "{items} of {ns}");
+        }
+    }
+
+    #[test]
+    fn a_job_is_held_up_when_it_takes_far_longer_than_one_thread_would() {
+        // A lost core costs a time slice, milliseconds.
+        assert!(held_up(Duration::from_millis(4), 40_000));
+        // The wait for a sleeping worker, and work slower than estimated, are not that.
+        assert!(!held_up(Duration::from_micros(300), 40_000));
+        assert!(!held_up(Duration::from_millis(15), 10_000_000));
+        assert!(!held_up(Duration::ZERO, usize::MAX));
+    }
+
+    /// `start` and then `us` microseconds.
+    fn after(start: Instant) -> impl Fn(u64) -> Instant {
+        move |us| start + Duration::from_micros(us)
+    }
+
+    #[test]
+    fn a_short_burst_is_not_a_run() {
+        let at = after(Instant::now());
+        let mut pace = Pace::NEW;
+        assert!(!pace.finer(at(0)));
+        // Two or three kernels close behind each other: not worth a wake.
+        for k in 0..3 {
+            pace.ran(at(30 * k), at(30 * k + 20));
+            assert!(!pace.finer(at(30 * k + 25)), "after {} kernels", k + 1);
+        }
+        // Nor two long ones, however much time they took.
+        let mut pace = Pace::NEW;
+        pace.ran(at(0), at(900));
+        pace.ran(at(910), at(1800));
+        assert!(!pace.finer(at(1810)));
+    }
+
+    #[test]
+    fn kernels_that_go_on_following_closely_are_a_run() {
+        let at = after(Instant::now());
+        let mut pace = Pace::NEW;
+        for k in 0..40 {
+            let began = 30 * k;
+            assert_eq!(pace.finer(at(began)), began >= 500, "at {began} us");
+            pace.ran(at(began), at(began + 20));
+        }
+        // A gap of `LINGER` ends it, and the next run starts from nothing.
+        let later = 30 * 40 + 200;
+        assert!(!pace.finer(at(later)));
+        pace.ran(at(later), at(later + 20));
+        assert!(!pace.finer(at(later + 25)));
+    }
+
+    #[test]
+    fn workers_given_a_job_are_counted_on_while_they_look() {
+        let at = after(Instant::now());
+        let pace = Pace { awake_until: Some(at(100)), ..Pace::NEW };
+        assert!(pace.finer(at(99)));
+        assert!(!pace.finer(at(100)));
+    }
+
+    #[test]
+    fn a_job_that_was_held_up_is_followed_by_a_pause_in_fine_cuts() {
+        let at = after(Instant::now());
+        let pace = Pace { held_up: Some(at(0)), ..Pace::NEW };
+        assert!(pace.backing_off(at(99_999)));
+        assert!(!pace.backing_off(at(100_000)));
+        assert!(!Pace::NEW.backing_off(at(0)));
+    }
+
+    #[test]
+    fn a_job_of_a_run_has_the_workers_linger() {
+        let pool = Pool::start(1);
+        let linger = || pool.linger_us.load(Ordering::Relaxed);
+        PACE.set(Pace::NEW);
+        assert!(pool.run(2, &|_| {}));
+        assert_eq!(linger(), SPIN.as_micros() as u64);
+        // The latest kernel is put in the future, so that a test thread that
+        // loses its core here does not let the run end.
+        let now = Instant::now();
+        let latest = now + Duration::from_secs(60);
+        PACE.set(Pace { run: Some((now - Duration::from_millis(5), latest, 10)), ..Pace::NEW });
+        assert!(pool.run(2, &|_| {}));
+        assert_eq!(linger(), LINGER.as_micros() as u64);
+        // And the job is one more kernel of the run.
+        assert_eq!(PACE.get().run.map(|(_, _, kernels)| kernels), Some(11));
+        // Not on a thread that was just held up.
+        PACE.set(Pace { held_up: Some(latest), ..PACE.get() });
+        assert!(pool.run(2, &|_| {}));
+        assert_eq!(linger(), SPIN.as_micros() as u64);
+        PACE.set(Pace::NEW);
+    }
+
+    #[test]
+    fn workers_are_counted_on_only_if_they_all_look_for_work() {
+        let pool = Pool::start(2);
+        let counted_on = || PACE.get().awake_until.is_some();
+        PACE.set(Pace::NEW);
+        // One of the two is given the job: the other may be asleep.
+        assert!(pool.run(2, &|_| {}));
+        assert!(!counted_on());
+        assert!(pool.run(3, &|_| {}));
+        assert_eq!(counted_on(), pool.may_spin);
+        // Both were still looking when a job for one of them came.
+        let soon = Instant::now() + Duration::from_secs(3600);
+        PACE.set(Pace { awake_until: Some(soon), ..Pace::NEW });
+        assert!(pool.run(2, &|_| {}));
+        assert_eq!(counted_on(), pool.may_spin);
+        PACE.set(Pace::NEW);
+    }
+
+    #[test]
+    fn split_often_hands_work_to_the_pool_only_when_it_pays() {
+        let pool = Pool::start(3);
+        let soon = Instant::now() + Duration::from_secs(3600);
+        let awake = Pace { awake_until: Some(soon), ..Pace::NEW };
+        // Whether the pool was given a job says which way the work went.
+        let used = |pace: Pace, ns: usize| {
+            let before = pool.latest();
+            PACE.set(pace);
+            assert!(visits_every_item_once(|n, f| split_often_on(|| Some(pool), 4, n, ns, f), 5));
+            pool.latest() != before
+        };
+        // 150 us of work: worth threads only if the workers are up, and not
+        // just after being held up.
+        assert!(used(awake, 30_000));
+        assert!(!used(Pace::NEW, 30_000));
+        assert!(!used(Pace { held_up: Some(soon), ..awake }, 30_000));
+        // 15 us: never, and it does not count towards a run.
+        assert!(!used(awake, 3_000));
+        assert!(PACE.get().run.is_none());
+        PACE.set(Pace::NEW);
+    }
+
+    #[test]
+    fn a_shared_job_that_takes_far_too_long_marks_the_thread() {
+        let pool = Pool::start(3);
+        let soon = Instant::now() + Duration::from_secs(3600);
+        PACE.set(Pace { awake_until: Some(soon), ..Pace::NEW });
+        // 120 us of work that takes 5 ms.
+        split_often_on(|| Some(pool), 4, 4, 30_000, |_| std::thread::sleep(Duration::from_millis(5)));
+        assert!(PACE.get().held_up.is_some());
+        PACE.set(Pace::NEW);
+    }
+
+    /// Shared, on its own because the pool is busy, or cut as `split` does.
+    #[test]
+    fn split_often_visits_every_item_once_on_any_path() {
+        let pool = Pool::start(3);
+        let now = Instant::now();
+        let paces = [
+            Pace::NEW,
+            Pace { awake_until: Some(now + Duration::from_secs(60)), ..Pace::NEW },
+            Pace { held_up: Some(now + Duration::from_secs(60)), ..Pace::NEW },
+        ];
+        for items in [1, 5, 64, 1000] {
+            for pace in paces {
+                PACE.set(pace);
+                assert!(visits_every_item_once(|n, f| split_often_on(|| Some(pool), 4, n, 30_000, f), items), "{items}");
+                PACE.set(pace);
+                pool.busy.store(true, Ordering::Relaxed);
+                assert!(visits_every_item_once(|n, f| split_often_on(|| Some(pool), 4, n, 30_000, f), items), "{items}");
+                pool.busy.store(false, Ordering::Relaxed);
+            }
+        }
+        PACE.set(Pace::NEW);
+    }
+
+    /// Without a pool, as in this test binary, `split_often` is `split`.
+    #[test]
+    fn split_often_visits_every_item_once() {
+        for items in [0, 1, 5, 64, 1000] {
+            for ns in [1, 1_000, 1_000_000] {
+                assert!(visits_every_item_once(|n, f| split_often(n, ns, f), items), "{items} items of {ns} ns");
+            }
+        }
+    }
+
     /// The pool's ranges are the ones started threads get, whatever the number
     /// of workers: more chunks than workers, more workers than chunks, none.
     #[test]
@@ -497,7 +869,7 @@ mod tests {
             assert_eq!(ran.load(Ordering::Relaxed), (1 << chunks) - 1, "job {job}");
             // Now and then let the workers go to sleep.
             if job % 1000 == 0 {
-                std::thread::sleep(SPIN * 4);
+                std::thread::sleep(LINGER * 4);
             }
         }
     }

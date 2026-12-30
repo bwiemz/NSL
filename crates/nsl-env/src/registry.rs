@@ -318,7 +318,7 @@ pub static REGISTRY: &[EnvVar] = &[
         "the core count, at most 16",
         Perf,
         Runtime,
-        "Threads one large CPU kernel (matmul, activation, softmax) may use. Results are bit-identical for every value."
+        "Threads one CPU kernel (matmul, tensor copy, activation, softmax) may use. Results are bit-identical for every value."
     ),
     var!(
         "NSL_CSHA_DUMP_GRADS",
