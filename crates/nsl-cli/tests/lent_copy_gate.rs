@@ -128,8 +128,17 @@ fn a_copy_made_by_a_callee_keeps_its_tensors() {
 fn a_list_in_a_struct_or_from_a_function_value_keeps_its_tensors() {
     holders_keep_their_tensor(
         "struct Many:\n    xs: list<Tensor>\n\n\
-         fn back(xs: list<Tensor>) -> list<Tensor>:\n    return reversed(xs)\n\n",
+         fn back(xs: list<Tensor>) -> list<Tensor>:\n    return reversed(xs)\n\n\
+         fn same(xs: list<Tensor>) -> list<Tensor>:\n    return xs\n\n\
+         model Back:\n    n: int = 0\n\n    \
+         fn forward(self, xs: list<Tensor>) -> list<Tensor>:\n        return reversed(xs)\n\n\
+         model Same:\n    n: int = 0\n\n    \
+         fn forward(self, xs: list<Tensor>) -> list<Tensor>:\n        return xs\n\n",
         &[
+            ("    let net = Back()\n    let h = net([s])\n", "h[0]"),
+            ("    let net = Same()\n    let h = net([s])\n", "h[0]"),
+            ("    let h = map(same, [[s]])\n", "h[0][0]"),
+            ("    let g = |xs: list<Tensor>| xs\n    let h = g([s])\n", "h[0]"),
             ("    let b = Many(xs=[s])\n    let h = reversed(b.xs)\n", "h[0]"),
             ("    let b = Many(xs=[s])\n    let h = b.xs[0:1]\n", "h[0]"),
             ("    let d = {\"k\": [s]}\n    let h = reversed(d[\"k\"])\n", "h[0]"),
@@ -279,4 +288,109 @@ print(train(4000))
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "{:?}\n{stdout}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
     assert_eq!(stdout.trim(), "16384");
+}
+
+/// A field the program assigns somewhere is still followed to what a function
+/// value put there.
+#[test]
+fn a_slice_of_an_assigned_field_keeps_what_a_function_value_put_there() {
+    prints(
+        r#"struct KV:
+    ks: list<Tensor>
+
+fn reset(c: KV):
+    c.ks = []
+
+fn run():
+    let make = |a: Tensor| KV(ks=[a])
+    let out: list<list<Tensor>> = []
+    for i in range(3):
+        let w = full([4], 1.0)
+        let cache = make(w)
+        out.append(cache.ks[0:1])
+        let next = make(w * 1.0)
+        let ks = next.ks
+        out.append(ks[0:1])
+    let junk = full([4], 99.0)
+    for h in out:
+        print(h[0].sum().item())
+    print(junk.sum().item())
+
+run()
+"#,
+        "4 4 4 4 4 4 396",
+    );
+}
+
+/// A call takes a reference to an argument only if what it returns can hold
+/// it: 4,000 steps of 64 KiB tensors, each replaced before its result is read,
+/// stay under the limit.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_result_that_cannot_hold_an_argument_does_not_keep_it() {
+    let source = r#"struct Batch:
+    x: Tensor
+    y: Tensor
+
+struct Entry:
+    loss: Tensor
+
+model Loss:
+    n: int = 0
+
+    fn forward(self, b: Batch) -> (Tensor, Tensor):
+        return (b.x.sum(), b.y.sum())
+
+fn sqnorm(t: Tensor) -> Tensor:
+    return (t * t).sum()
+
+fn record(metrics: list<Tensor>, log: list<Entry>):
+    log.append(Entry(loss=metrics[0]))
+
+fn train(steps: int) -> float:
+    let net = Loss()
+    let norms = |ps: list<Tensor>| [ps[0].sum(), ps[1].sum()]
+    let log: list<Entry> = []
+    let x = full([16384], 1.0)
+    let y = full([16384], 1.0)
+    let total = 0.0
+    for step in range(steps):
+        let out = net(Batch(x=x, y=y))
+        let n = norms([x, y])
+        let m = map(sqnorm, [x, y])
+        let g = full([16384], 0.0)
+        let get = |k: int| [g, x]
+        let h = get(0)
+        x = x * 1.0
+        y = y * 1.0
+        let loss = x.sum()
+        let pred = full([16384], 1.0)
+        record([loss, pred], log)
+        total = total + out[1].item() + n[0].item() + m[0].item() + h[0].sum().item()
+    return total / log[0].loss.item()
+
+print(train(4000))
+"#;
+    for flags in BOTH_AD {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("prog");
+        let args = [&["build", "-o", program.to_str().unwrap()], flags].concat();
+        let built = nsl(dir.path(), source, &args);
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        let run = Command::new("sh")
+            .args(["-c", "ulimit -v 153600 && exec \"$0\""])
+            .arg(&program)
+            .env("MALLOC_ARENA_MAX", "1")
+            .env("NSL_CPU_THREADS", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            run.status.success(),
+            "{flags:?}: {:?}\n{stdout}\n{}",
+            run.status,
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(stdout.trim(), "12000", "{flags:?}");
+    }
 }

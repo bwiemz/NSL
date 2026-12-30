@@ -105,6 +105,11 @@ fn holds_no_tensor(ty: &nsl_semantic::types::Type) -> bool {
 }
 
 /// Whether a value of this type is known to be a list, dict, tuple or struct.
+fn lists_containers(ty: &nsl_semantic::types::Type) -> bool {
+    use nsl_semantic::types::Type;
+    matches!(ty.strip_borrow(), Type::List(item) if is_container(item))
+}
+
 fn is_container(ty: &nsl_semantic::types::Type) -> bool {
     use nsl_semantic::types::Type;
     match ty.strip_borrow() {
@@ -514,6 +519,8 @@ impl Compiler<'_> {
             |value: &nsl_ast::expr::Expr| holds_no_tensor(self.node_type(value.id));
         let is_container =
             |value: &nsl_ast::expr::Expr| is_container(self.node_type(value.id));
+        let lists_containers =
+            |value: &nsl_ast::expr::Expr| lists_containers(self.node_type(value.id));
         let declares_tensor =
             |declared: Option<&nsl_ast::types::TypeExpr>| self.declares_tensor(declared);
         let is_model = |object: &nsl_ast::expr::Expr| match self.node_type(object.id).strip_borrow() {
@@ -546,6 +553,7 @@ impl Compiler<'_> {
                 is_tensor: &is_tensor,
                 holds_no_tensor: &holds_no_tensor,
                 is_container: &is_container,
+                lists_containers: &lists_containers,
                 declares_tensor: &declares_tensor,
                 is_model: &is_model,
                 lends_elements: &lends_elements,
