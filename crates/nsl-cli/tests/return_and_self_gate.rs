@@ -4,7 +4,7 @@
 //! `fn double(x: int) -> int:` with `x * 2` as its body compiled and died with
 //! SIGILL (`-> float` and `-> bool` printed zero and false). A model method
 //! that did not declare `self` could not say `self.w`, one with no parameters
-//! panicked the compiler, and `m(x)` was not held to `forward`'s parameters:
+//! panicked the compiler, and `m(x)` was not held to `forward`'s count:
 //! all of these, and `return self.reset()` in a `-> void` method, ended in
 //! Cranelift's verifier or worse.
 
@@ -172,6 +172,182 @@ quiet(0)
     assert_eq!(out, ["pos", "neg", "zero", "2", "0", "10", "7", "4", "5", "6", "0"]);
 }
 
+/// A function above the enum it returns, or `-> _`, has no known type where it
+/// is called further up: cases naming every variant still cover it.
+#[test]
+fn an_exhaustive_match_of_a_value_of_unknown_type_needs_no_return() {
+    let out = lines(
+        r#"struct S:
+    c: Color
+
+fn before_the_enum() -> int:
+    match later():
+        case Color.Red:
+            return 10
+        case Color.Green:
+            return 20
+
+fn early() -> Color:
+    return Color.Red
+
+enum Color:
+    Red
+    Green
+
+fn call_of_a_later_function() -> int:
+    match later():
+        case Red:
+            return 1
+        case Green:
+            return 2
+
+fn call_of_a_function_above_the_enum() -> int:
+    match early():
+        case Red | Green:
+            return 3
+
+fn struct_field(s: S) -> int:
+    match s.c:
+        case Red:
+            return 4
+        case Green:
+            return 5
+
+fn inferred() -> _:
+    return Color.Green
+
+fn flag() -> _:
+    return false
+
+fn inferred_enum() -> int:
+    match inferred():
+        case Red:
+            return 6
+        case Green:
+            return 7
+
+fn inferred_bool() -> int:
+    match flag():
+        case true:
+            return 8
+        case false:
+            return 9
+
+fn later() -> Color:
+    return Color.Green
+
+print(before_the_enum())
+print(call_of_a_later_function())
+print(call_of_a_function_above_the_enum())
+print(struct_field(S(Color.Green)))
+print(inferred_enum())
+print(inferred_bool())
+"#,
+        &[],
+    );
+    assert_eq!(out, ["20", "2", "3", "5", "7", "9"]);
+    // Cases that leave a value out are still refused.
+    let later = "fn f() -> int:\n    match g():\n        case";
+    for rest in [
+        " A:\n            return 1\nfn g() -> E:\n    return E.B\nenum E:\n    A\n    B\n",
+        " true:\n            return 1\nfn g() -> bool:\n    return true\n",
+        " 0:\n            return 1\nfn g() -> int:\n    return 0\n",
+    ] {
+        refused(&format!("{later}{rest}print(f())\n"), "function `f` is missing a `return`");
+    }
+    refused(
+        "enum E:\n    A\n    B\nfn f() -> int:\n    match g():\n        case A:\n            return 1\n\
+         fn g() -> E:\n    return E.B\nprint(f())\n",
+        "function `f` is missing a `return`",
+    );
+}
+
+/// `m(x)` runs whatever `forward`'s parameters are declared as, where the value
+/// can be passed at all.
+#[test]
+fn an_instance_call_is_not_held_to_the_types_of_forward() {
+    let out = lines(
+        r#"enum Tag:
+    A
+    B
+
+model Embed:
+    table: Tensor = ones([16, 4])
+
+    fn forward(self, ids: Tensor<[batch, seq], int32>) -> Tensor:
+        return embedding_lookup(self.table, ids)
+
+model Half:
+    fn forward(self, x: Tensor<[2, 2], bf16>) -> Tensor:
+        return x * 2.0
+
+model Single:
+    fn forward(self, x: Tensor<[2], fp32>) -> Tensor:
+        return x * 2.0
+
+model Fixed:
+    fn forward(self, x: Tensor<[4, 8], fp32>) -> Tensor:
+        return x * 2.0
+
+model Masked:
+    fn apply(self, x: Tensor, mask) -> Tensor:
+        return x * mask
+
+    fn forward(self, x: Tensor, mask: Optional<Tensor>) -> Tensor:
+        if mask != none:
+            return self.apply(x, mask)
+        return x
+
+model Position:
+    fn forward(self, x: int, pos: Optional<int>) -> int:
+        if pos != none:
+            return x + 1
+        return x
+
+model Rate:
+    fn forward(self, x: int, rate: Optional<float>) -> int:
+        return x
+
+model Code:
+    fn forward(self, x: int) -> int:
+        return x
+
+model Plain:
+    fn forward(self, x) -> Tensor:
+        return x * 2.0
+
+model Sum:
+    fn forward(self, xs: List<float>) -> float:
+        return xs[0] + xs[1]
+
+let embed = Embed()
+let half = Half()
+let single = Single()
+let fixed = Fixed()
+let masked = Masked()
+let position = Position()
+let rate = Rate()
+let code = Code()
+let plain = Plain()
+let total = Sum()
+print(embed(randint(0, 10, [2, 3])).shape)
+print(half(ones([2, 2])).sum().item())
+print(single(ones([2]).to(f64)).sum().item())
+print(fixed(ones([2, 8])).sum().item())
+print(masked(ones([2]), ones([2]) * 3.0).sum().item())
+print(masked(ones([2]), none).sum().item())
+print(position(3, 3))
+print(position(7, none))
+print(rate(5, 2))
+print(code(Tag.B))
+print(plain(input = ones([2])).sum().item())
+print(total([1, 2]))
+"#,
+        &[],
+    );
+    assert_eq!(out, ["[2, 3, 4]", "8", "4", "32", "6", "2", "4", "7", "5", "1", "4", "3"]);
+}
+
 /// Spec §4 declares methods without `self` and reads `self.w` in them.
 #[test]
 fn a_method_need_not_declare_self() {
@@ -248,11 +424,26 @@ fn a_call_is_held_to_the_parameters_of_what_it_calls() {
     ] {
         refused(&format!("{model}print({call})\n"), message);
     }
-    refused(
-        "model M:\n    w: Tensor = ones([2])\n    fn forward(x: float) -> float:\n        return x\n\
-         let m = M()\nprint(m(ones([2])))\n",
-        "argument 1: expected float",
-    );
+    // What cannot be passed: a float for anything else, an address for a
+    // number, an int for a bool.
+    for (param, arg, message) in [
+        ("float", "ones([2])", "argument 1: expected float"),
+        ("int", "ones([2])", "argument 1: expected int"),
+        ("int", "\"a\"", "argument 1: expected int"),
+        ("int", "2.5", "argument 1: expected int"),
+        ("Optional<float>", "2.5", "argument 1: expected float?"),
+        ("Tensor", "2.5", "argument 1: expected Tensor"),
+        ("bool", "1", "argument 1: expected bool"),
+    ] {
+        refused(
+            &format!(
+                "model M:\n    fn forward(self, x: {param}):\n        print(1)\n\
+                 let m = M()\nm({arg})\n"
+            ),
+            message,
+        );
+    }
+    refused(&format!("{model}print(m(x = a, x = a))\n"), "argument `x` of `m` is passed in position 2");
     let library = ("lib.nsl", "fn add(x, y) -> Tensor:\n    return x + y\n");
     for (call, message) in [
         ("k.add(ones([2]))", "too few arguments: expected 2, got 1"),

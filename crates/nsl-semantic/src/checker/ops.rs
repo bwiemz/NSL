@@ -7,8 +7,23 @@ enum Callee {
     Builtin,
     /// A function of the program, or a function value.
     Function,
-    /// A model's method (`m(x)` included) or an imported module's function.
+    /// A model's method or an imported module's function.
     Member,
+    /// `m(x)`, which runs `forward` without being held to its types.
+    Instance,
+}
+
+/// Whether a value of type `arg` cannot be passed for a parameter of type
+/// `param` at all: code generation turns an int into a float and nothing
+/// back, and passes an address as it is.
+fn cannot_be_passed(arg: &Type, param: &Type) -> bool {
+    let (arg, param) = (arg.strip_borrow(), param.strip_borrow());
+    let address = arg.is_tensor()
+        || matches!(arg, Type::Str | Type::List(_) | Type::Tuple(_) | Type::Dict(..));
+    (crate::checker::is_float_scalar(arg) && !crate::checker::is_float_scalar(param))
+        || (dtype_rank(arg).0 == 1 && matches!(param, Type::Bool))
+        // The address would be read as the number.
+        || (address && is_number(param))
 }
 
 impl<'a> TypeChecker<'a> {
@@ -358,6 +373,7 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         let forward = Symbol(self.interner.get_or_intern_static("forward"));
+        let mut instance = false;
         let (names, callable) = match &callee.kind {
             // `m(x = a)` binds the parameters of `m.forward`.
             ExprKind::Ident(sym)
@@ -368,6 +384,7 @@ impl<'a> TypeChecker<'a> {
                 let Some(Type::Model { name, .. }) = self.type_map.get(&callee.id) else {
                     return;
                 };
+                instance = true;
                 (self.method_param_names(*name, forward), *sym)
             }
             ExprKind::Ident(sym) => {
@@ -406,8 +423,13 @@ impl<'a> TypeChecker<'a> {
         let Some(names) = names else {
             return;
         };
+        // `m(input = x)` runs, bound by position. Of `m(x)`, only the name of
+        // another parameter says that the program meant something else.
+        let misplaced = |i: usize, n: Symbol| {
+            names.get(i) != Some(&n) && (!instance || names.contains(&n))
+        };
         let Some((index, arg)) =
-            args.iter().enumerate().find(|(i, a)| a.name.is_some_and(|n| names.get(*i) != Some(&n)))
+            args.iter().enumerate().find(|(i, a)| a.name.is_some_and(|n| misplaced(*i, n)))
         else {
             return;
         };
@@ -669,13 +691,23 @@ impl<'a> TypeChecker<'a> {
             );
         }
         for (i, (arg_ty, param_ty)) in arg_types.iter().zip(params.iter()).enumerate() {
+            // `m(x)` was never held to `forward`'s types, and programs that
+            // run pass a float tensor for `int32`, another shape, or a `T`
+            // for `Optional<T>`.
+            if callee == Callee::Instance && !cannot_be_passed(arg_ty, param_ty) {
+                // `[1, 2]` still fills a `List<float>` with floats.
+                self.adapt_literal(&args[i].value, arg_ty.clone(), param_ty);
+                continue;
+            }
             self.check_argument(i, &args[i], arg_ty, param_ty);
             // A method or a module's function is handed anything that goes
             // where a tensor's address does (tuples, by design of their
             // ownership). A float does not, and failed the verifier.
             let held = match callee {
                 Callee::Function => true,
-                Callee::Member => crate::checker::is_float_scalar(arg_ty.strip_borrow()),
+                Callee::Member | Callee::Instance => {
+                    crate::checker::is_float_scalar(arg_ty.strip_borrow())
+                }
                 Callee::Builtin => false,
             };
             if held && matches!(param_ty, Type::Unknown) {
@@ -1048,7 +1080,7 @@ impl<'a> TypeChecker<'a> {
                 // that returns. (Typed as the model, the result of
                 // `float(m(x))` was the tensor's address.)
                 if let Some(params) = &forward {
-                    self.check_arguments(args, &arg_types, params, Callee::Member, span);
+                    self.check_arguments(args, &arg_types, params, Callee::Instance, span);
                     return self.forward_return_type(methods);
                 }
                 // A constructor call passes one argument per model parameter.
