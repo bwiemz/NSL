@@ -666,7 +666,8 @@ impl Compiler<'_> {
                         return Ok(result);
                     }
                     self.hold_if_kept(builder, state, &name, 0, left, left_val)?;
-                    let result = self.compile_call_by_name(builder, &name, &[left_val])?;
+                    let arg = self.narrow_int_param(builder, &name, 0, left, left_val);
+                    let result = self.compile_call_by_name(builder, &name, &[arg])?;
                     self.own_pipe_result(builder, state, pipe, &name, result);
                     Ok(result)
                 } else {
@@ -678,12 +679,12 @@ impl Compiler<'_> {
                 if let Some(name) = func_name {
                     let left_val = self.compile_pipe_argument(builder, state, &name, 0, left)?;
                     self.hold_if_kept(builder, state, &name, 0, left, left_val)?;
-                    let mut arg_vals = vec![left_val];
+                    let mut arg_vals = vec![self.narrow_int_param(builder, &name, 0, left, left_val)];
                     for (i, arg) in args.iter().enumerate() {
                         let v =
                             self.compile_pipe_argument(builder, state, &name, i + 1, &arg.value)?;
                         self.hold_if_kept(builder, state, &name, i + 1, &arg.value, v)?;
-                        arg_vals.push(v);
+                        arg_vals.push(self.narrow_int_param(builder, &name, i + 1, &arg.value, v));
                     }
                     let result = self.compile_call_by_name(builder, &name, &arg_vals)?;
                     self.own_pipe_result(builder, state, pipe, &name, result);
