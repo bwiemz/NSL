@@ -2273,6 +2273,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 <!-- Int arguments of narrower int parameters (2026-12-30). -->
 - **An `int` can be passed to an `int32` or `int16` parameter.** The checker accepted it, but even `f(3)` for `fn f(v: int32)` failed the build with a Cranelift verifier error (`arg 0 has type i64, expected i32`). It now converts as `let x: int32 = n` does, wrapping a value out of range, in calls of functions, methods, constructors, lambdas and function values, in pipes, and in `map`, `filter` and `sorted`. An `int8` or `uint8` parameter still takes only a value of its own type.
+<!-- imported-main-not-run -->
+- **A program no longer runs the `fn main` of a file it imports a helper from.** A file holding only imports and definitions ran the `main` of an imported module, whatever it had imported from it. It now runs its own `fn main`, or one it imports by name (`from train import main`).
 
 <!-- Missing returns, model methods without `self`, argument checks (2026-12-30). -->
 - **A function that could end without a `return`, and several method calls, crashed the compiler or the program.** They now run, or are compile errors.
@@ -2313,6 +2315,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - `f(x).shape`, `.ndim`, `.T` and `f(x)[i, j]` free the call's result. Each leaked the whole tensor every time.
   - Arithmetic on i32 `DataLoader` batches and u16 `load_mmap` tokens works where it aborted: `* / + - abs relu clamp sum mean cumsum topk` and the float functions (`sin` and `cos` among them), with the dtype rules in `docs/architecture/runtime.md`. `topk` of integers gives f64 values and, as for floats, f32 indices. `softmax`, `log_softmax`, `multinomial`, `rotate_half` and `lt_scalar` refuse integers. A result that cannot be exact is an error.
   - `arange` stops instead of returning rounded values past 2^24; an f64 annotation gives them exactly. `multinomial` refuses to return an index above 2^24 (f64 weights are unaffected), as `argmax` and `topk` do, instead of rounding it.
+<!-- locals-that-shadow-functions -->
+- **A call of a variable or parameter calls what it holds, also when its name is a function's or a builtin's.**
+  - `scale(x)`, where `scale` was a loop variable, a name a `let (..)` or a comprehension bound, or a model instance, ran the top-level function `scale` without a word; `abs(x)`, `sum(x)` or `range(n)` of such a value ran the builtin. The same held for the names of model classes, structs, enum variants and imports, and for `x |> scale`.
+  - The value is now what is called, and a model instance runs its `forward`, also one that arrives through a parameter with no type.
+  - A value whose type is not known to be a function (an untyped `sum` given a tensor) is refused: annotate it or rename it.
+  - A function or a model field initializer that names a module-level variable, a nested function that names a variable or nested function around it, and a lambda that calls the nested function it is written in got the top-level function of that name. These are compile errors now, as they are when no function has the name. Module `const` scalars are read as before.
 
 <!-- nan-relu-sign-and-bad-indices -->
 - **`relu` and `sign` keep a NaN.** Both turned it into 0, so a network that had diverged could go on reporting finite losses. On the CPU, `relu`'s gradient passes a NaN input the incoming gradient, as PyTorch's does, in both AD modes; `abs` and `l1_loss` still give a NaN input no gradient. `sign(NaN)` is NaN as in NumPy (PyTorch gives 0); `nsl.math`'s scalar `sign` agrees. The CUDA kernels are unchanged: `relu` and `sign` still give 0 there, and `relu`'s tape-AD gradient still gives a NaN input none.

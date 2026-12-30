@@ -325,8 +325,12 @@ impl Compiler<'_> {
                     crate::escape::method_key(&name, "forward")
                 } else {
                     match &unparen(callee).kind {
+                        // A call written `(f)(x)` of a variable calls what it
+                        // holds. A bare `f(x)` runs the function, whatever an
+                        // earlier block bound to that name.
                         ExprKind::Ident(sym)
-                            if self.registry.functions.contains_key(self.resolve_sym(*sym)) =>
+                            if Self::called_variable(state, callee).is_none()
+                                && self.registry.functions.contains_key(self.resolve_sym(*sym)) =>
                         {
                             self.resolve_sym(*sym).to_string()
                         }

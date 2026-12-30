@@ -6,6 +6,7 @@ mod model;
 mod containers;
 mod ops;
 mod returns;
+mod shadowing;
 mod stmt;
 #[cfg(test)]
 mod tests;
@@ -59,6 +60,16 @@ pub struct TypeChecker<'a> {
     /// of the program is a call of a function value, whose effects its name
     /// does not tell.
     pub(crate) fn_bindings: HashSet<(ScopeId, Symbol)>,
+    /// The bindings that hold a value: variables, parameters and pattern
+    /// names.
+    pub(crate) value_bindings: HashSet<(ScopeId, Symbol)>,
+    /// The names that also mean something else than a local value. See the
+    /// `shadowing` module.
+    pub(crate) program_names: HashSet<Symbol>,
+    /// Those of them that the program declares or imports itself.
+    pub(crate) declared_names: HashSet<Symbol>,
+    /// The function each function body's scope belongs to.
+    pub(crate) fn_bodies: HashMap<ScopeId, Symbol>,
     pub effect_checker: crate::effects::EffectChecker,
     current_scope: ScopeId,
     current_return_type: Option<Type>,
@@ -161,6 +172,10 @@ impl<'a> TypeChecker<'a> {
             class_values: HashSet::new(),
             member_object: None,
             fn_bindings: HashSet::new(),
+            value_bindings: HashSet::new(),
+            program_names: HashSet::new(),
+            declared_names: HashSet::new(),
+            fn_bodies: HashMap::new(),
             effect_checker: crate::effects::EffectChecker::new(),
             current_scope: ScopeId::ROOT,
             current_return_type: None,
@@ -210,6 +225,7 @@ impl<'a> TypeChecker<'a> {
         self.collect_top_level_decls(&module.stmts);
         self.collect_model_signatures(&module.stmts);
         self.collect_call_param_names(&module.stmts);
+        self.collect_program_names(&module.stmts);
 
         for stmt in &module.stmts {
             self.check_stmt(stmt);
@@ -527,6 +543,11 @@ impl<'a> TypeChecker<'a> {
         self.untyped_params.remove(&(self.current_scope, name));
         self.class_bindings.remove(&(self.current_scope, name));
         self.fn_bindings.remove(&(self.current_scope, name));
+        if is_param {
+            self.value_bindings.insert((self.current_scope, name));
+        } else {
+            self.value_bindings.remove(&(self.current_scope, name));
+        }
         if self.scopes.declare(self.current_scope, name, info.clone()).is_err() {
             // NSL allows rebinding (Python-like semantics), so update the existing binding
             if let Some(existing) = self.scopes.lookup_mut(self.current_scope, name) {
@@ -581,6 +602,12 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Declare a name a pattern binds.
+    fn declare_value(&mut self, name: Symbol, ty: Type, span: Span, is_const: bool) {
+        self.declare_symbol(name, ty, span, is_const, false);
+        self.value_bindings.insert((self.current_scope, name));
+    }
+
     fn declare_pattern(&mut self, pattern: &Pattern, ty: &Type) {
         self.declare_pattern_with_const(pattern, ty, false);
     }
@@ -591,7 +618,7 @@ impl<'a> TypeChecker<'a> {
                 // Codegen reads the declared type here: `let x: float = 3`
                 // stores a float.
                 self.type_map.insert(pattern.id, ty.clone());
-                self.declare_symbol(*sym, ty.clone(), pattern.span, is_const, false);
+                self.declare_value(*sym, ty.clone(), pattern.span, is_const);
             }
             PatternKind::Tuple(pats) | PatternKind::List(pats) => {
                 let rest_positions: Vec<usize> = pats
@@ -619,7 +646,7 @@ impl<'a> TypeChecker<'a> {
                         match &p.kind {
                             PatternKind::Rest(Some(sym)) => {
                                 let rest_ty = self.pattern_rest_type(ty, i, pats.len());
-                                self.declare_symbol(*sym, rest_ty, p.span, is_const, false);
+                                self.declare_value(*sym, rest_ty, p.span, is_const);
                             }
                             PatternKind::Rest(None) => {}
                             _ => {
@@ -637,7 +664,7 @@ impl<'a> TypeChecker<'a> {
             }
             PatternKind::Wildcard => {} // Don't bind anything
             PatternKind::Rest(Some(sym)) => {
-                self.declare_symbol(*sym, Type::Unknown, pattern.span, is_const, false);
+                self.declare_value(*sym, Type::Unknown, pattern.span, is_const);
             }
             _ => {} // Literal, Constructor, etc. — no bindings in M2
         }

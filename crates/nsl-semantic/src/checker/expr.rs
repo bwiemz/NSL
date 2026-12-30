@@ -116,6 +116,7 @@ impl<'a> TypeChecker<'a> {
                 if let Some((sid, info)) = self.scopes.lookup(self.current_scope, *sym) {
                     let ty = info.ty.clone();
                     self.refuse_retyped_use(sid, *sym, &ty, expr.span);
+                    self.refuse_unseen_value(*sym, expr.span);
                     if self.class_bindings.contains(&(sid, *sym)) {
                         self.note_class_value(expr.id, *sym, &ty);
                     }
