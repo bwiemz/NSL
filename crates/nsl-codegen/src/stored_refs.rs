@@ -35,6 +35,7 @@
 //!   tuple of its own must not release.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use nsl_ast::decl::{FnDef, ModelDef, ModelMember};
 use nsl_ast::expr::{Arg, Expr, ExprKind, SubscriptKind};
@@ -2016,8 +2017,14 @@ struct Marks {
     read: HashSet<Symbol>,
     /// The reads already followed to their source.
     followed: HashSet<NodeId>,
+    /// The calls, reads and pipes [`Walk::value`] has walked, and by which
+    /// walk. Several paths reach each one, so walking it again every time
+    /// takes time exponential in how deep they nest.
+    walked: HashSet<(NodeId, bool)>,
     /// The lambda bodies [`Walk::returned_by`] is in.
     entered: HashSet<NodeId>,
+    /// The names it found each lambda body returns.
+    returns: HashMap<NodeId, Rc<HashSet<Symbol>>>,
 }
 
 impl Marks {
@@ -2171,6 +2178,16 @@ impl Walk<'_> {
 
     /// The value of `expr` goes where `marks` says: find what it contains.
     fn value(&self, expr: &Expr, marks: &mut Marks) {
+        if matches!(
+            expr.kind,
+            ExprKind::Call { .. }
+                | ExprKind::Pipe { .. }
+                | ExprKind::Subscript { .. }
+                | ExprKind::MemberAccess { .. }
+        ) && !marks.walked.insert((expr.id, self.returns_from_values.is_some()))
+        {
+            return;
+        }
         match &expr.kind {
             ExprKind::Ident(name) => {
                 if !marks.seen.insert(*name) {
@@ -2337,22 +2354,13 @@ impl Walk<'_> {
                     }
                 }
                 ExprKind::Lambda { params, body } => {
-                    if !marks.entered.insert(body.id) {
+                    let Some(names) = self.lambda_returns(body, marks) else {
                         continue;
-                    }
-                    let mut inside = Marks {
-                        entered: std::mem::take(&mut marks.entered),
-                        ..Marks::default()
                     };
-                    self.value(body, &mut inside);
-                    marks.entered = std::mem::take(&mut inside.entered);
-                    marks.entered.remove(&body.id);
                     for (i, back) in back.iter_mut().enumerate() {
-                        *back |= params.get(i).is_some_and(|p| {
-                            inside.seen.contains(&p.name) || inside.holds(&p.name)
-                        });
+                        *back |= params.get(i).is_some_and(|p| names.contains(&p.name));
                     }
-                    for &name in inside.seen.iter().chain(&inside.held).chain(&inside.read) {
+                    for &name in names.iter() {
                         // A closure keeps each tensor it captured for as long
                         // as it lives. A list it captured may hold some only
                         // by what its literal took.
@@ -2373,6 +2381,32 @@ impl Walk<'_> {
             }
         }
         Some(back)
+    }
+
+    /// The names a lambda's result may be or hold, or `None` inside the
+    /// analysis of that lambda.
+    fn lambda_returns(&self, body: &Expr, marks: &mut Marks) -> Option<Rc<HashSet<Symbol>>> {
+        if let Some(names) = marks.returns.get(&body.id) {
+            return Some(names.clone());
+        }
+        if !marks.entered.insert(body.id) {
+            return None;
+        }
+        let mut inside = Marks {
+            entered: std::mem::take(&mut marks.entered),
+            returns: std::mem::take(&mut marks.returns),
+            ..Marks::default()
+        };
+        self.value(body, &mut inside);
+        marks.entered = inside.entered;
+        marks.entered.remove(&body.id);
+        marks.returns = inside.returns;
+        let mut names = inside.seen;
+        names.extend(inside.held);
+        names.extend(inside.read);
+        let names = Rc::new(names);
+        marks.returns.insert(body.id, names.clone());
+        Some(names)
     }
 
     /// The functions a call to `callee` may reach.

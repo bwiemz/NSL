@@ -322,6 +322,35 @@ run()
     );
 }
 
+/// Each call is walked once however deep it nests. Walking it once for each
+/// path that reaches it takes time exponential in the depth: this would not
+/// finish building.
+#[test]
+fn deeply_nested_calls_build() {
+    let nest = |open: &str, close: &str| format!("{}s{}", open.repeat(40), close.repeat(40));
+    let source = format!(
+        r#"fn f(x: list<Tensor>) -> list<list<Tensor>>:
+    return [x]
+
+fn run():
+    let g = f
+    let s = [ones([4])]
+    let y = {}
+    let z = {}
+    s = [zeros([4])]
+    let junk = full([4], 99.0)
+    print(y[0].sum().item())
+    print(z[0].sum().item())
+    print(junk.sum().item())
+
+run()
+"#,
+        nest("g(", ")[0]"),
+        nest("reversed(", ")"),
+    );
+    prints(&source, "4 4 396");
+}
+
 /// A call takes a reference to an argument only if what it returns can hold
 /// it: 4,000 steps of 64 KiB tensors, each replaced before its result is read,
 /// stay under the limit.
