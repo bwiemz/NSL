@@ -1,6 +1,31 @@
 use super::containers::{sequence_element, tensor_with_dims};
 use super::*;
 
+/// What a call reaches, for holding its arguments to the parameters.
+#[derive(Clone, Copy, PartialEq)]
+enum Callee {
+    Builtin,
+    /// A function of the program, or a function value.
+    Function,
+    /// A model's method or an imported module's function.
+    Member,
+    /// `m(x)`, which runs `forward` without being held to its types.
+    Instance,
+}
+
+/// Whether a value of type `arg` cannot be passed for a parameter of type
+/// `param` at all: code generation turns an int into a float and nothing
+/// back, and passes an address as it is.
+fn cannot_be_passed(arg: &Type, param: &Type) -> bool {
+    let (arg, param) = (arg.strip_borrow(), param.strip_borrow());
+    let address = arg.is_tensor()
+        || matches!(arg, Type::Str | Type::List(_) | Type::Tuple(_) | Type::Dict(..));
+    (crate::checker::is_float_scalar(arg) && !crate::checker::is_float_scalar(param))
+        || (dtype_rank(arg).0 == 1 && matches!(param, Type::Bool))
+        // The address would be read as the number.
+        || (address && is_number(param))
+}
+
 impl<'a> TypeChecker<'a> {
     pub(crate) fn check_binary_op(&mut self, left: &Expr, op: BinOp, right: &Expr, span: Span) -> Type {
         let lty = self.check_expr(left);
@@ -347,7 +372,21 @@ impl<'a> TypeChecker<'a> {
         if args.iter().all(|a| a.name.is_none()) {
             return;
         }
+        let forward = Symbol(self.interner.get_or_intern_static("forward"));
+        let mut instance = false;
         let (names, callable) = match &callee.kind {
+            // `m(x = a)` binds the parameters of `m.forward`.
+            ExprKind::Ident(sym)
+                if !self.model_ctor_params.contains_key(sym)
+                    && !self.imported_models.contains(sym)
+                    && matches!(self.type_map.get(&callee.id), Some(Type::Model { .. })) =>
+            {
+                let Some(Type::Model { name, .. }) = self.type_map.get(&callee.id) else {
+                    return;
+                };
+                instance = true;
+                (self.method_param_names(*name, forward), *sym)
+            }
             ExprKind::Ident(sym) => {
                 let key = (None, *sym);
                 let names = self
@@ -364,21 +403,7 @@ impl<'a> TypeChecker<'a> {
                 (names.or_else(fields), *sym)
             }
             ExprKind::MemberAccess { object, member } => match self.type_map.get(&object.id) {
-                Some(Type::Model { name, .. }) => {
-                    let key = (Some(*name), *member);
-                    let local = self.call_param_names.get(&key);
-                    let imported = self.import_param_names.direct.get(&key);
-                    // A model of this module and an imported model can share
-                    // a declared name (the import carries an alias). The
-                    // receiver's type does not say which one it is, so when
-                    // their lists differ the call is not judged.
-                    let names = match (local, imported) {
-                        (Some(l), Some(i)) if l != i => None,
-                        (Some(l), _) => Some(l),
-                        (None, i) => i,
-                    };
-                    (names.cloned(), *member)
-                }
+                Some(Type::Model { name, .. }) => (self.method_param_names(*name, *member), *member),
                 // `alias.f(...)` after `import m as alias`.
                 Some(Type::Module { .. }) => {
                     let names = match &object.kind {
@@ -398,8 +423,13 @@ impl<'a> TypeChecker<'a> {
         let Some(names) = names else {
             return;
         };
+        // `m(input = x)` runs, bound by position. Of `m(x)`, only the name of
+        // another parameter says that the program meant something else.
+        let misplaced = |i: usize, n: Symbol| {
+            names.get(i) != Some(&n) && (!instance || names.contains(&n))
+        };
         let Some((index, arg)) =
-            args.iter().enumerate().find(|(i, a)| a.name.is_some_and(|n| names.get(*i) != Some(&n)))
+            args.iter().enumerate().find(|(i, a)| a.name.is_some_and(|n| misplaced(*i, n)))
         else {
             return;
         };
@@ -419,6 +449,21 @@ impl<'a> TypeChecker<'a> {
                 "arguments are bound by position, not by name: pass them in declaration order",
             ),
         );
+    }
+
+    /// The declared parameter names of `model`'s `method`. A model of this
+    /// module and an imported model can share a declared name (the import
+    /// carries an alias); the receiver's type does not say which one it is, so
+    /// when their lists differ the call is not judged.
+    fn method_param_names(&self, model: Symbol, method: Symbol) -> Option<Vec<Symbol>> {
+        let key = (Some(model), method);
+        let local = self.call_param_names.get(&key);
+        let imported = self.import_param_names.direct.get(&key);
+        match (local, imported) {
+            (Some(l), Some(i)) if l != i => None,
+            (Some(l), _) => Some(l.clone()),
+            (None, i) => i.cloned(),
+        }
     }
 
     /// `fused_kl_ce(..., alpha, temperature)`: where the two weights are
@@ -587,6 +632,90 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The parameters of `forward`, where `callee` is a model instance called
+    /// by its name (`m(x)`) and not a model being constructed.
+    fn instance_forward(&self, callee: &Expr, callee_ty: &Type) -> Option<Vec<Type>> {
+        let ExprKind::Ident(sym) = &callee.kind else { return None };
+        if self.model_ctor_params.contains_key(sym) || self.imported_models.contains(sym) {
+            return None;
+        }
+        let Type::Model { methods, .. } = callee_ty else { return None };
+        match methods.iter().find(|(method, _)| self.resolve_name(*method) == "forward") {
+            Some((_, Type::Function { params, .. })) => Some(params.clone()),
+            _ => None,
+        }
+    }
+
+    fn callee_kind(&self, callee: &Expr) -> Callee {
+        match &callee.kind {
+            ExprKind::Ident(sym) if !self.names_builtin(*sym) => Callee::Function,
+            ExprKind::MemberAccess { object, .. }
+                if matches!(
+                    self.type_map.get(&object.id).map(Type::strip_borrow),
+                    Some(Type::Model { .. } | Type::Module { .. })
+                ) =>
+            {
+                Callee::Member
+            }
+            _ => Callee::Builtin,
+        }
+    }
+
+    /// The count and types of a call's arguments. A builtin with an untyped
+    /// parameter may take any number; what the program declares takes what it
+    /// declares. A method's call with the wrong count used to reach code
+    /// generation and fail Cranelift's verifier.
+    fn check_arguments(
+        &mut self,
+        args: &[Arg],
+        arg_types: &[Type],
+        params: &[Type],
+        callee: Callee,
+        span: Span,
+    ) {
+        let is_variadic =
+            callee == Callee::Builtin && params.iter().any(|p| matches!(p, Type::Unknown));
+        if arg_types.len() != params.len() && !is_variadic {
+            let (many, label) = if arg_types.len() > params.len() {
+                ("many", "extra arguments")
+            } else {
+                ("few", "missing arguments")
+            };
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "too {many} arguments: expected {}, got {}",
+                    params.len(),
+                    arg_types.len()
+                ))
+                .with_label(span, label),
+            );
+        }
+        for (i, (arg_ty, param_ty)) in arg_types.iter().zip(params.iter()).enumerate() {
+            // `m(x)` was never held to `forward`'s types, and programs that
+            // run pass a float tensor for `int32`, another shape, or a `T`
+            // for `Optional<T>`.
+            if callee == Callee::Instance && !cannot_be_passed(arg_ty, param_ty) {
+                // `[1, 2]` still fills a `List<float>` with floats.
+                self.adapt_literal(&args[i].value, arg_ty.clone(), param_ty);
+                continue;
+            }
+            self.check_argument(i, &args[i], arg_ty, param_ty);
+            // A method or a module's function is handed anything that goes
+            // where a tensor's address does (tuples, by design of their
+            // ownership). A float does not, and failed the verifier.
+            let held = match callee {
+                Callee::Function => true,
+                Callee::Member | Callee::Instance => {
+                    crate::checker::is_float_scalar(arg_ty.strip_borrow())
+                }
+                Callee::Builtin => false,
+            };
+            if held && matches!(param_ty, Type::Unknown) {
+                self.check_untyped_argument(i, &args[i], arg_ty);
+            }
+        }
+    }
+
     pub(crate) fn check_call(&mut self, callee: &Expr, args: &[Arg], span: Span) -> Type {
         self.callee = Some(callee.id);
         let callee_ty = self.check_expr(callee);
@@ -595,6 +724,7 @@ impl<'a> TypeChecker<'a> {
             ExprKind::Ident(sym) if self.names_builtin(sym) => self.resolve_name(sym),
             _ => String::new(),
         };
+        let forward = self.instance_forward(callee, &callee_ty);
         let arg_types: Vec<Type> = if matches!(builtin.as_str(), "map" | "filter") {
             self.check_map_arguments(args, span)
         } else if builtin == "sorted" {
@@ -602,10 +732,11 @@ impl<'a> TypeChecker<'a> {
         } else {
             let wanted: &[Type] = match &callee_ty {
                 Type::Function { params, .. } => params,
-                _ => &[],
+                _ => forward.as_deref().unwrap_or_default(),
             };
             args.iter().enumerate().map(|(i, a)| self.check_expr_as(&a.value, wanted.get(i))).collect()
         };
+        self.note_diverging_call(callee.id, &builtin, args);
         self.check_named_argument_order(callee, args);
         self.check_kl_ce_literals(callee, args);
         self.record_model_arguments(callee, &arg_types);
@@ -940,52 +1071,16 @@ impl<'a> TypeChecker<'a> {
 
         match &callee_ty {
             Type::Function { params, ret } => {
-                // A builtin with an untyped parameter may take any number of
-                // arguments; a function of the program takes what it declares.
-                let own = matches!(callee.kind, ExprKind::Ident(sym) if !self.names_builtin(sym));
-                let is_variadic = !own && params.iter().any(|p| matches!(p, Type::Unknown));
-                if arg_types.len() > params.len() && !is_variadic {
-                    self.diagnostics.push(
-                        Diagnostic::error(format!(
-                            "too many arguments: expected {}, got {}",
-                            params.len(),
-                            arg_types.len()
-                        ))
-                        .with_label(span, "extra arguments"),
-                    );
-                }
-                if arg_types.len() < params.len() && !is_variadic {
-                    self.diagnostics.push(
-                        Diagnostic::error(format!(
-                            "too few arguments: expected {}, got {}",
-                            params.len(),
-                            arg_types.len()
-                        ))
-                        .with_label(span, "missing arguments"),
-                    );
-                }
-
-                // Check each arg type against param type
-                for (i, (arg_ty, param_ty)) in
-                    arg_types.iter().zip(params.iter()).enumerate()
-                {
-                    self.check_argument(i, &args[i], arg_ty, param_ty);
-                    if own && matches!(param_ty, Type::Unknown) {
-                        self.check_untyped_argument(i, &args[i], arg_ty);
-                    }
-                }
-
+                let kind = self.callee_kind(callee);
+                self.check_arguments(args, &arg_types, params, kind, span);
                 *ret.clone()
             }
             Type::Model { name, methods, .. } => {
                 // `m(x)` on a model instance runs its `forward`, and is what
                 // that returns. (Typed as the model, the result of
                 // `float(m(x))` was the tensor's address.)
-                if let ExprKind::Ident(sym) = &callee.kind
-                    && !self.model_ctor_params.contains_key(sym)
-                    && !self.imported_models.contains(sym)
-                    && methods.iter().any(|(method, _)| self.resolve_name(*method) == "forward")
-                {
+                if let Some(params) = &forward {
+                    self.check_arguments(args, &arg_types, params, Callee::Instance, span);
                     return self.forward_return_type(methods);
                 }
                 // A constructor call passes one argument per model parameter.

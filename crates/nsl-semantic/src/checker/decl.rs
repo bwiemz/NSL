@@ -164,6 +164,20 @@ impl<'a> TypeChecker<'a> {
         }
 
         // Declare params
+        for param in &fn_def.params {
+            // `fn f(x, self)` failed Cranelift's verifier: the checker took
+            // `self` for a receiver and code generation passed it.
+            if self.resolve_name(param.name) == "self" {
+                let name = self.resolve_name(fn_def.name);
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "`self` is the model a method is called on, and `{name}` is not a method: \
+                         give this parameter another name"
+                    ))
+                    .with_label(param.span, "not in a model method"),
+                );
+            }
+        }
         self.declare_params_from_signature(fn_def, &fn_ty);
 
         // Check body (track callees for effect graph)
@@ -172,10 +186,13 @@ impl<'a> TypeChecker<'a> {
             self.check_stmt(s);
         }
         let callees = std::mem::replace(&mut self.current_callees, prev_callees);
+        let fn_name = self.interner.resolve(fn_def.name.0).unwrap_or("?").to_string();
+        if let Type::Function { ret, .. } = &fn_ty {
+            self.check_missing_return("function", &fn_name, fn_def, ret);
+        }
 
         // M51: Register function with effect checker for propagation/validation.
         // Local effects are computed from direct builtin calls in the callee list.
-        let fn_name = self.interner.resolve(fn_def.name.0).unwrap_or("?").to_string();
         let mut local_effects = crate::effects::EffectSet::PURE;
         for callee in &callees {
             let ce = crate::effects::classify_builtin_effects(callee);
