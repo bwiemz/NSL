@@ -2271,6 +2271,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- rebound-parameters-release -->
+- **A function that reassigns a tensor parameter no longer keeps every tensor the name held.**
+  - `x = layer(x)`, `let x = x @ w` or `x += 1.0` on a parameter `x: Tensor` stranded each replaced tensor until the program exited, in training and inference alike (197 KB a call for a 128×128 input).
+  - Such a parameter now holds a reference of its own, as after `let x = __x`, and is released at each rebind, on return, and where a model method runs off its end.
+  - This applies where the function only computes with the parameter: in arithmetic; as an argument of a builtin that keeps none of its arguments and gives a tensor or a number; of a function or model method shown to keep nothing of it and not to hand it back; through a field, an index or a loop over it; as a returned value; or under another name outside a loop. A second name for the same tensor, as `let s = x.contiguous()` or `x.T` of a vector, is held to the same rule. A function behaves as before when it puts the parameter in a list, dict, struct or tuple (other than one it returns), stores into it, captures it in a lambda or comprehension, passes it to anything else (a function value, or a function that stores it, returns it or rebinds and returns it), returns a list, dict, string, struct or model, or returns from inside a `grad` block. In a program that declares a function under a builtin's name inside another function, passing it to a function or method of the program counts as anything else.
+
 <!-- Int arguments of narrower int parameters (2026-12-30). -->
 - **An `int` can be passed to an `int32` or `int16` parameter.** The checker accepted it, but even `f(3)` for `fn f(v: int32)` failed the build with a Cranelift verifier error (`arg 0 has type i64, expected i32`). It now converts as `let x: int32 = n` does, wrapping a value out of range, in calls of functions, methods, constructors, lambdas and function values, in pipes, and in `map`, `filter` and `sorted`. An `int8` or `uint8` parameter still takes only a value of its own type.
 <!-- views-and-aliases-released -->
