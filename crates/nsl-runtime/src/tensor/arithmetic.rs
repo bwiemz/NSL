@@ -12,6 +12,7 @@ use crate::memory::checked_alloc;
 #[cfg(feature = "cuda")]
 use super::get_shape_vec;
 use super::halfprec;
+use super::int_ops;
 use super::{nsl_tensor_contiguous, nsl_tensor_free, nsl_tensor_to_device, NslTensor};
 
 /// If `b` is on a different device than `a`, transfer `b` to `a`'s device.
@@ -27,9 +28,27 @@ fn reconcile_device(a: i64, b: i64) -> (i64, bool) {
     }
 }
 
+/// Release the operands the caller gave up (`flags`), for an op that makes a
+/// new tensor. The same handle twice is released once per flag, as the other
+/// paths do.
+fn release_relinquished(a: i64, b: i64, flags: u8) {
+    use crate::tensor::fbip_flags::{relinquish_a, relinquish_b};
+    if relinquish_a(flags) {
+        nsl_tensor_free(a);
+    }
+    if relinquish_b(flags) {
+        nsl_tensor_free(b);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_add(a: i64, b: i64, flags: u8) -> i64 {
     super::require_same_dtype("nsl_tensor_add", a, b);
+    if int_ops::host_int(a) && int_ops::host_int(b) {
+        let result = int_ops::pair_int(a, b, "tensor + tensor", |x, y| x + y);
+        release_relinquished(a, b, flags);
+        return result;
+    }
     use crate::tensor::fbip_flags::{relinquish_a, relinquish_b};
     let relinq_a = relinquish_a(flags);
     let relinq_b = relinquish_b(flags);
@@ -145,6 +164,11 @@ pub extern "C" fn nsl_tensor_add(a: i64, b: i64, flags: u8) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_sub(a: i64, b: i64, flags: u8) -> i64 {
     super::require_same_dtype("nsl_tensor_sub", a, b);
+    if int_ops::host_int(a) && int_ops::host_int(b) {
+        let result = int_ops::pair_int(a, b, "tensor - tensor", |x, y| x - y);
+        release_relinquished(a, b, flags);
+        return result;
+    }
     use crate::tensor::fbip_flags::{relinquish_a, relinquish_b};
     let relinq_a = relinquish_a(flags);
     let relinq_b = relinquish_b(flags);
@@ -218,6 +242,11 @@ pub extern "C" fn nsl_tensor_sub(a: i64, b: i64, flags: u8) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_mul(a: i64, b: i64, flags: u8) -> i64 {
     super::require_same_dtype("nsl_tensor_mul", a, b);
+    if int_ops::host_int(a) && int_ops::host_int(b) {
+        let result = int_ops::pair_int(a, b, "tensor * tensor", |x, y| x * y);
+        release_relinquished(a, b, flags);
+        return result;
+    }
     use crate::tensor::fbip_flags::{relinquish_a, relinquish_b};
     let relinq_a = relinquish_a(flags);
     let relinq_b = relinquish_b(flags);
@@ -306,6 +335,11 @@ pub extern "C" fn nsl_tensor_mul(a: i64, b: i64, flags: u8) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_div(a: i64, b: i64, flags: u8) -> i64 {
     super::require_same_dtype("nsl_tensor_div", a, b);
+    if int_ops::host_int(a) && int_ops::host_int(b) {
+        let result = int_ops::quotient(a, b, "tensor / tensor");
+        release_relinquished(a, b, flags);
+        return result;
+    }
     use crate::tensor::fbip_flags::{relinquish_a, relinquish_b};
     let relinq_a = relinquish_a(flags);
     let relinq_b = relinquish_b(flags);
@@ -408,6 +442,9 @@ pub extern "C" fn nsl_tensor_neg(a_ptr: i64) -> i64 {
             { crate::fatal::cuda_not_compiled(); }
         }
     }
+    if int_ops::host_int(a_ptr) {
+        return int_ops::map_int(a_ptr, "-tensor", |x| -x);
+    }
     super::fbip_record_alloc();
     let a_c = nsl_tensor_contiguous(a_ptr);
     let a = NslTensor::from_ptr(a_c);
@@ -468,11 +505,19 @@ pub extern "C" fn nsl_tensor_add_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
             { crate::fatal::cuda_not_compiled(); }
         }
     }
+    // Token ids with a number give f32 (label arithmetic in cross_entropy).
+    if int_ops::host_int(a_ptr) {
+        let whole = int_ops::is_whole(s);
+        let result = int_ops::map_f32(a_ptr, "tensor + number", whole, move |v| v + s);
+        #[cfg(feature = "interop")]
+        crate::trace::record_scalar(crate::trace::OpType::Add, a_ptr, s, result);
+        if relinq_a { nsl_tensor_free(a_ptr); }
+        return result;
+    }
     // FBIP: mutate in-place when uniquely owned (CPU) or when caller relinquished.
-    // Skip for i32 — needs type conversion to float, can't mutate in-place.
     {
         let t = NslTensor::from_ptr(a_ptr);
-        if t.dtype != crate::tensor::DTYPE_I32 && relinq_a {
+        if relinq_a {
             let sf = s as f32;
             elementwise::map_dtype_in_place(t, move |v| v.plus(sf), move |v| v.plus(s));
             // Ownership transfer: no refcount bump.
@@ -488,19 +533,8 @@ pub extern "C" fn nsl_tensor_add_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
     let shape = NslTensor::copy_shape(a.shape, ndim);
     let strides = NslTensor::compute_strides(shape, ndim);
 
-    // Output dtype: i32 inputs produce f32 (used for label arithmetic in cross_entropy)
-    let out_dtype: u16 = if a.dtype == crate::tensor::DTYPE_I32 { 1 } else { a.dtype };
     let sf = s as f32;
-    let data: *mut c_void = if a.dtype == crate::tensor::DTYPE_I32 {
-        // i32 → f32 with scalar add
-        let n = len as usize;
-        let buf = checked_alloc(n * std::mem::size_of::<f32>()) as *mut f32;
-        // SAFETY: `a` holds `n` i32 values and `buf` is new room for `n` f32s.
-        unsafe { elementwise::map(a.data as *const i32, buf, n, CHEAP, move |v| v as f32 + sf) };
-        buf as *mut c_void
-    } else {
-        elementwise::map_dtype(a, move |v| v.plus(sf), move |v| v.plus(s))
-    };
+    let data = elementwise::map_dtype(a, move |v| v.plus(sf), move |v| v.plus(s));
 
     let result = Box::new(NslTensor::new(
         data,
@@ -509,7 +543,7 @@ pub extern "C" fn nsl_tensor_add_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
         ndim,
         len,
         a.device,
-        out_dtype,
+        a.dtype,
         1,
         0,
     ));
@@ -551,12 +585,18 @@ pub extern "C" fn nsl_tensor_mul_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
             { crate::fatal::cuda_not_compiled(); }
         }
     }
+    if int_ops::host_int(a_ptr) {
+        let whole = int_ops::is_whole(s);
+        let result = int_ops::map_f32(a_ptr, "tensor * number", whole, move |v| v * s);
+        #[cfg(feature = "interop")]
+        crate::trace::record_scalar(crate::trace::OpType::Mul, a_ptr, s, result);
+        if relinq_a { nsl_tensor_free(a_ptr); }
+        return result;
+    }
     // FBIP: mutate in-place when uniquely owned (CPU) or when caller relinquished.
-    // Skip for i32 — the dtype arms below would flat-index it as f64 (8-byte
-    // writes into a 4-byte-element buffer). Same guard as nsl_tensor_add_scalar.
     {
         let t = NslTensor::from_ptr(a_ptr);
-        if t.dtype != crate::tensor::DTYPE_I32 && relinq_a {
+        if relinq_a {
             let sf = s as f32;
             elementwise::map_dtype_in_place(t, move |v| v.times(sf), move |v| v.times(s));
             // Ownership transfer: no refcount bump.
@@ -601,41 +641,39 @@ pub extern "C" fn nsl_tensor_mul_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
     result
 }
 
-/// Scalar-RHS division (mfu-fusion C3 scalar sweep): `out = a / s`, one
-/// kernel launch replacing the decomposed `Div(x, Constant)` chain (scalar
-/// CPU tensor + synchronous HtoD + full-size broadcast materialize + the
-/// nsl_div_f32 launch). Clone of the [`nsl_tensor_mul_scalar`] template:
-/// host narrows `s as f32` for the f32 path (the identical single narrowing
-/// `nsl_tensor_scalar` performed), GPU arm via the scalar-op launcher with a
-/// kernel whose `div.approx.f32` is copied verbatim from `nsl_div_f32`, CPU
-/// arm the bit-exact loop.
+/// `1 / s`, when multiplying by it rounds exactly as dividing by `s` does:
+/// `s` is a power of two whose reciprocal is a normal number.
+fn exact_reciprocal(s: f32) -> Option<f32> {
+    let r = s.recip();
+    (s.is_normal() && s.to_bits() & 0x007f_ffff == 0 && r.is_normal()).then_some(r)
+}
+
+/// `out = a / s`: `tensor / number` in a program, and the source-AD backward's
+/// division by a constant. On the host, IEEE division of each element, as
+/// NumPy and PyTorch do it: `s` is narrowed to the element's type once, and a multiply
+/// by the reciprocal (which rounds twice: `49 * (1/49) != 1`) is used only
+/// where the two cannot differ, for a power of two.
 ///
-/// ADJOINT-ONLY: emitted by codegen exclusively inside the source-AD
-/// backward. There is no `TapeOp::DivScalar`, so running this under an armed
-/// tape would silently drop the op from the graph (the #396 silent-drop
-/// class) — it refuses instead.
+/// The GPU kernel's `div.approx.f32` is copied verbatim from `nsl_div_f32`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_div_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
     use crate::tensor::fbip_flags::relinquish_a;
-    assert!(
-        !autodiff::is_recording(),
-        "nsl_tensor_div_scalar: called while the autodiff tape is recording; \
-         this adjoint-only op has no tape rule (use nsl_tensor_div with a \
-         scalar tensor on taped paths)"
-    );
     let relinq_a = relinquish_a(flags);
     {
         let ta = NslTensor::from_ptr_ref(a_ptr);
         if ta.device > 0 {
             #[cfg(feature = "cuda")]
             {
-                if relinq_a {
+                if relinq_a && !autodiff::is_recording() {
                     crate::cuda::gpu_scalar_op_inplace(a_ptr, s as f32, crate::cuda::kernels::div_scalar_f32_ptx(), "nsl_div_scalar_f32\0");
                     // Ownership transfer: relinquished A ref becomes the result ref.
                     super::fbip_record_reuse();
                     return a_ptr;
                 }
                 let result = crate::cuda::gpu_scalar_op(a_ptr, s as f32, crate::cuda::kernels::div_scalar_f32_ptx(), "nsl_div_scalar_f32\0");
+                if autodiff::is_recording() {
+                    autodiff::maybe_record(autodiff::TapeOp::DivScalar { a: a_ptr, scalar: s, out: result });
+                }
                 if relinq_a { nsl_tensor_free(a_ptr); }
                 return result;
             }
@@ -643,14 +681,26 @@ pub extern "C" fn nsl_tensor_div_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
             { crate::fatal::cuda_not_compiled(); }
         }
     }
+    if int_ops::host_int(a_ptr) {
+        // Both sides rounded to f32 first, as the float paths divide.
+        let sf = f64::from(s as f32);
+        let result = int_ops::map_f32(a_ptr, "tensor / number", false, move |v| v / sf);
+        #[cfg(feature = "interop")]
+        crate::trace::record_scalar(crate::trace::OpType::Div, a_ptr, s, result);
+        if relinq_a { nsl_tensor_free(a_ptr); }
+        return result;
+    }
     // FBIP: mutate in-place when the caller relinquished (CPU).
-    // Skip for i32 — the dtype arms below would flat-index it as f64 (8-byte
-    // writes into a 4-byte-element buffer). Same guard as nsl_tensor_mul_scalar.
     {
         let t = NslTensor::from_ptr(a_ptr);
-        if t.dtype != crate::tensor::DTYPE_I32 && relinq_a {
-            let sf = s as f32;
-            elementwise::map_dtype_in_place(t, move |v| v / sf, move |v| v / s);
+        if relinq_a && !autodiff::is_recording() {
+            match exact_reciprocal(s as f32) {
+                Some(r) => elementwise::map_dtype_in_place(t, move |v| v.times(r), move |v| v / s),
+                None => {
+                    let sf = s as f32;
+                    elementwise::map_dtype_in_place(t, move |v| v / sf, move |v| v / s)
+                }
+            }
             // Ownership transfer: no refcount bump.
             super::fbip_record_reuse();
             return a_ptr;
@@ -664,8 +714,13 @@ pub extern "C" fn nsl_tensor_div_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
     let shape = NslTensor::copy_shape(a.shape, ndim);
     let strides = NslTensor::compute_strides(shape, ndim);
 
-    let sf = s as f32;
-    let data = elementwise::map_dtype(a, move |v| v / sf, move |v| v / s);
+    let data = match exact_reciprocal(s as f32) {
+        Some(r) => elementwise::map_dtype(a, move |v| v.times(r), move |v| v / s),
+        None => {
+            let sf = s as f32;
+            elementwise::map_dtype(a, move |v| v / sf, move |v| v / s)
+        }
+    };
 
     let result = Box::new(NslTensor::new(
         data,
@@ -680,12 +735,20 @@ pub extern "C" fn nsl_tensor_div_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
     ));
     let result = NslTensor::publish(result);
     nsl_tensor_free(a_c);
+    if autodiff::is_recording() {
+        autodiff::maybe_record(autodiff::TapeOp::DivScalar { a: a_ptr, scalar: s, out: result });
+    }
+    #[cfg(feature = "interop")]
+    crate::trace::record_scalar(crate::trace::OpType::Div, a_ptr, s, result);
     if relinq_a { nsl_tensor_free(a_ptr); }
     result
 }
 
 /// Scalar-RHS subtraction (mfu-fusion C3 scalar sweep): `out = a - s`.
-/// Same template, contract, and adjoint-only refusal as
+/// ADJOINT-ONLY: emitted by codegen exclusively inside the source-AD
+/// backward. There is no `TapeOp::SubScalar`, so running this under an armed
+/// tape would silently drop the op from the graph (the #396 silent-drop
+/// class) -- it refuses instead. The same template as
 /// [`nsl_tensor_div_scalar`] above; the GPU kernel's `sub.f32` is copied
 /// verbatim from `nsl_sub_f32`.
 #[unsafe(no_mangle)]

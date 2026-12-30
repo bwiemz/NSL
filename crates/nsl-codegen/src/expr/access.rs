@@ -265,15 +265,14 @@ impl Compiler<'_> {
 
         // Tensor property access
         if obj_type.is_tensor() {
+            // A temporary whose property is read (`f(x).shape`, `(a @ b).T`)
+            // is this statement's to free: the shape and the rank are copies,
+            // and a transpose holds a reference of its own.
+            self.track_nested_result(builder, state, object, obj_val);
             return match member_name.as_str() {
                 "shape" => self.compile_call_by_name(builder, "nsl_tensor_shape", &[obj_val]),
                 "ndim" => self.compile_call_by_name(builder, "nsl_tensor_ndim", &[obj_val]),
-                "T" => {
-                    // A temporary being transposed (`(a @ b).T`) is this
-                    // statement's to free; the result holds its own reference.
-                    self.track_owned_tensor_expr_result(builder, state, object, obj_val);
-                    self.compile_call_by_name(builder, "nsl_tensor_matrix_t", &[obj_val])
-                }
+                "T" => self.compile_call_by_name(builder, "nsl_tensor_matrix_t", &[obj_val]),
                 _ => Err(CodegenError::new(format!(
                     "unknown tensor property '.{member_name}'"
                 ))),
@@ -642,6 +641,9 @@ impl Compiler<'_> {
                     &[obj_val, indices_list],
                 )?;
                 self.compile_call_by_name(builder, "nsl_list_free", &[indices_list])?;
+                // The element is a copy, so a tensor made only to be read
+                // here (`f(x)[0, 1]`) is this statement's to free.
+                self.track_nested_result(builder, state, object, obj_val);
                 Ok(elem)
             }
         }
