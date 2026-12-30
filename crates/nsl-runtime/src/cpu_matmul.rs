@@ -50,8 +50,13 @@ const NARROW_ROWS: usize = 3;
 const NARROW_TERMS: usize = 32;
 
 /// Most rows of A for which `direct` beats the packing kernel, B's rows lying
-/// together.
+/// together, and the fewest values of `k` for which setting it up is worth it.
+/// The thin loops are close behind it for one row, which takes a longer `k` and
+/// more columns.
 const DIRECT_ROWS: usize = 64;
+const DIRECT_TERMS: usize = 16;
+const DIRECT_ONE_ROW_TERMS: usize = 32;
+const DIRECT_ONE_ROW_COLUMNS: usize = 64;
 
 /// When A is a transposed view and C one column, the fewest rows for which the
 /// `thin` loops beat the other paths, taking C for a row.
@@ -327,7 +332,7 @@ impl<'a, T: Element> Plan<'a, T> {
         let one_pass = n <= NARROW_COLUMNS && n.is_power_of_two();
         let narrow = m >= NARROW_ROWS && one_pass && k >= NARROW_TERMS && a.cs == 1;
         let turned = m <= 2 && b.rs == 1 && b.cs != 1 && n >= NARROW_ROWS && k >= NARROW_TERMS;
-        let direct = m <= DIRECT_ROWS && b.cs == 1 && n > 1;
+        let direct = Self::reads_in_place(m, k, n, b);
         let path = if let Some(kernel) = T::narrow_kernel().filter(|_| narrow) {
             Path::Narrow(kernel)
         } else if n == 1 && a.rs == 1 && m >= TRANSPOSED_ROWS {
@@ -365,6 +370,26 @@ impl<'a, T: Element> Plan<'a, T> {
             _ => MACS_PER_NS,
         };
         elements.saturating_mul(self.k) / speed
+    }
+
+    /// Whether `direct` beats the path the product would take without it.
+    fn reads_in_place(m: usize, k: usize, n: usize, b: Operand<T>) -> bool {
+        let (terms, columns) = match m {
+            1 => (DIRECT_ONE_ROW_TERMS, DIRECT_ONE_ROW_COLUMNS),
+            // One column is a matrix times a vector, which has its own paths.
+            _ => (DIRECT_TERMS, 2),
+        };
+        // Rows of B that lie a large power of two apart fall into few sets of
+        // the cache. The packing kernel copies them together, and the thin
+        // loops take them a few at a time. A stride of 0 is one row over and
+        // over.
+        let apart = b.rs.unsigned_abs() * std::mem::size_of::<T>();
+        let every = |bytes: usize| apart != 0 && apart.is_multiple_of(bytes);
+        let crowded = (m == 1 && every(4096))
+            || (m > 24 && every(8192))
+            // Half as wide, the AVX2 kernels read the same rows more often.
+            || (direct::half_width() && ((m == 2 && every(16384)) || (m >= 8 && every(32768))));
+        m <= DIRECT_ROWS && b.cs == 1 && k >= terms && n >= columns && !crowded
     }
 
     /// Whether the thin loops beat the packing kernel. For a view of B whose
@@ -1183,7 +1208,9 @@ mod tests {
     }
 
     /// The `direct` kernels take 8, 4, 2 and 1 rows at a time, or 4, 2 and 1,
-    /// by tiles of several vectors, single vectors and a part of one.
+    /// by tiles of several vectors, single vectors and a part of one, over
+    /// groups of 24 vectors of columns, and stop asking for rows of B near the
+    /// last one.
     fn direct_kernels_agree<T: Element>(
         kernels: Vec<(&'static str, direct::Kernel<T>)>,
         of: fn(f64) -> T,
@@ -1191,7 +1218,10 @@ mod tests {
         to: fn(T) -> f64,
     ) {
         let rows = [1, 2, 3, 4, 5, 7, 8, 9, 11, 13, 16, 17, 31, DIRECT_ROWS];
-        let columns = [2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 95, 96, 97, 127, 128, 129, 131, 200, 260];
+        let columns = [
+            2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 95, 96, 97, 127, 128, 129, 131, 200, 260,
+            383, 384, 385, 800,
+        ];
         for (name, kernel) in kernels {
             let check = |m: usize, k: usize, n: usize| {
                 let seed = (m * 1000 + k * 10 + n) as u64;
@@ -1216,8 +1246,8 @@ mod tests {
                     check(m, 3, n);
                 }
             }
-            for k in [1, 2, 63, 255, 256, 257, 513] {
-                for (m, n) in [(1, 129), (2, 17), (3, 200), (5, 33), (8, 48), (9, 50), (15, 96), (DIRECT_ROWS, 19)] {
+            for k in [1, 2, 7, 8, 9, 63, 255, 256, 257, 264, 265, 513] {
+                for (m, n) in [(1, 129), (2, 17), (3, 200), (5, 33), (8, 48), (9, 50), (15, 96), (DIRECT_ROWS, 19), (7, 401), (13, 790)] {
                     check(m, k, n);
                 }
             }
@@ -1369,6 +1399,26 @@ mod tests {
             assert_eq!(path(by_columns(m), m, 100, 100), few(m), "A^T, m = {m}");
         }
         assert_eq!(path(by_rows(100), DIRECT_ROWS + 1, 100, 100), "packed");
+        // Too little to set a kernel up for, and rows of B that would crowd
+        // the cache: the paths these products had before.
+        let takes = |m: usize| if f32::direct_kernel().is_some() { "direct" } else { few(m) };
+        let had = |m: usize| if m <= f32::thin_rows() { "thin" } else { "packed" };
+        for (m, k, n) in [(9, DIRECT_TERMS, 100), (2, 100, 2), (1, DIRECT_ONE_ROW_TERMS, DIRECT_ONE_ROW_COLUMNS)] {
+            assert_eq!(path(by_rows(k), m, k, n), takes(m), "{m}x{k}x{n}");
+        }
+        for (m, k, n) in [(9, DIRECT_TERMS - 1, 100), (1, DIRECT_ONE_ROW_TERMS - 1, 100), (1, 100, DIRECT_ONE_ROW_COLUMNS - 1)] {
+            assert_eq!(path(by_rows(k), m, k, n), had(m), "{m}x{k}x{n}");
+        }
+        for (m, n) in [(1, 1024), (25, 2048), (64, 4096)] {
+            assert_eq!(path(by_rows(100), m, 100, n), had(m), "{m} rows, B {n} apart");
+        }
+        for (m, n) in [(2, 4096), (8, 8192), (24, 16384)] {
+            let kept = if direct::half_width() { had(m) } else { takes(m) };
+            assert_eq!(path(by_rows(100), m, 100, n), kept, "{m} rows, B {n} apart");
+        }
+        for (m, n) in [(24, 2048), (64, 1024), (64, 4100)] {
+            assert_eq!(path(by_rows(100), m, 100, n), takes(m), "{m} rows, B {n} apart");
+        }
         // B's columns lying together.
         let mut turned = |m: usize, k: usize, n: usize| {
             let b = by_columns(k);

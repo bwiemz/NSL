@@ -33,6 +33,19 @@ macro_rules! detected {
     };
 }
 
+/// Whether the kernels for this CPU are the AVX2 ones, whose tiles hold half as
+/// many columns as AVX-512's.
+pub(super) fn half_width() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        !std::arch::is_x86_feature_detected!("avx512f")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
 detected!(f32_kernel, f32, f32_avx512, f32_avx2);
 detected!(f64_kernel, f64, f64_avx512, f64_avx2);
 
@@ -69,10 +82,10 @@ mod x86 {
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
 
-    use super::super::{BLOCK_K, Product};
+    use super::super::{BLOCK_K, Operand, Product};
 
     /// How many values of `k` ahead a row of B is asked for.
-    const AHEAD_ROWS: isize = 8;
+    const AHEAD_ROWS: usize = 8;
 
     /// A vector of columns of C.
     ///
@@ -236,28 +249,40 @@ mod x86 {
         let &Product { k, a, b, c, rsc, .. } = product;
         // SAFETY (here and below): the caller's contract.
         let mut sums = [[unsafe { V::zero() }; W]; R];
-        for p in k0..k.min(k0 + BLOCK_K) {
-            unsafe {
-                let row = b.data.offset(p as isize * b.rs).add(j);
-                // Rows of B lie far apart for the hardware to follow; a hint
-                // only, which may point past B.
-                let ahead = row.wrapping_offset(AHEAD_ROWS * b.rs);
-                for w in 0..W {
-                    _mm_prefetch::<_MM_HINT_T0>(ahead.wrapping_add(w * V::LANES).cast());
-                }
-                let mut values = [V::zero(); W];
-                for (w, value) in values.iter_mut().enumerate() {
-                    let at = row.add(w * V::LANES);
-                    *value = if PART && w == W - 1 { V::load_part(at, mask) } else { V::load(at) };
-                }
-                for (r, sums) in sums.iter_mut().enumerate() {
-                    let x = V::splat(a.data.offset((i + r) as isize * a.rs + p as isize * a.cs));
-                    for (sum, &value) in sums.iter_mut().zip(&values) {
-                        *sum = V::fused(x, value, *sum);
+        let end = k.min(k0 + BLOCK_K);
+        // A row of B is asked for before it is read, while there is one that
+        // far ahead: a hint past the end of B can cost more than the products.
+        let asked = end.min(k.saturating_sub(AHEAD_ROWS)).max(k0);
+        macro_rules! add_rows {
+            ($rows:expr, $ask:literal) => {
+                for p in $rows {
+                    unsafe {
+                        let row = b.data.offset(p as isize * b.rs).add(j);
+                        if $ask {
+                            // Rows of B lie too far apart for the hardware to
+                            // follow.
+                            let ahead = row.offset(AHEAD_ROWS as isize * b.rs);
+                            for w in 0..W {
+                                _mm_prefetch::<_MM_HINT_T0>(ahead.add(w * V::LANES).cast());
+                            }
+                        }
+                        let mut values = [V::zero(); W];
+                        for (w, value) in values.iter_mut().enumerate() {
+                            let at = row.add(w * V::LANES);
+                            *value = if PART && w == W - 1 { V::load_part(at, mask) } else { V::load(at) };
+                        }
+                        for (r, sums) in sums.iter_mut().enumerate() {
+                            let x = V::splat(a.data.offset((i + r) as isize * a.rs + p as isize * a.cs));
+                            for (sum, &value) in sums.iter_mut().zip(&values) {
+                                *sum = V::fused(x, value, *sum);
+                            }
+                        }
                     }
                 }
-            }
+            };
         }
+        add_rows!(k0..asked, true);
+        add_rows!(asked..end, false);
         let last = k0 + BLOCK_K >= k;
         let mut nan = false;
         for (r, sums) in sums.into_iter().enumerate() {
@@ -338,6 +363,21 @@ mod x86 {
         nan
     }
 
+    /// The columns of the product in groups whose part of a block of B stays in
+    /// cache while every band of rows reads it. A group is whole tiles of every
+    /// width.
+    ///
+    /// # Safety
+    /// As for `tile`, for the whole product.
+    unsafe fn panels<V: Vector>(product: Product<V::Scalar>) -> impl Iterator<Item = Product<V::Scalar>> {
+        let width = 24 * V::LANES;
+        (0..product.n).step_by(width).map(move |j| {
+            // SAFETY: column `j` is inside B and C.
+            let (b, c) = unsafe { (Operand { data: product.b.data.add(j), ..product.b }, product.c.add(j)) };
+            Product { n: width.min(product.n - j), b, c, ..product }
+        })
+    }
+
     /// Rows in bands of 8, then 4, 2 and 1. A band holds as many accumulators
     /// as the 32 registers take, and a single row enough for the additions to
     /// overlap.
@@ -352,20 +392,22 @@ mod x86 {
         let (m, k) = (product.m, product.k);
         let mut nan = false;
         for k0 in (0..k).step_by(BLOCK_K) {
-            let mut i = m - m % 8;
             // SAFETY (here and below): the bands lie within the `m` rows.
-            unsafe {
-                nan |= sweep::<V, 8, 3>(&product, 0..i, k0);
-                if i + 4 <= m {
-                    nan |= sweep::<V, 4, 6>(&product, i..i + 4, k0);
-                    i += 4;
-                }
-                if i + 2 <= m {
-                    nan |= sweep::<V, 2, 8>(&product, i..i + 2, k0);
-                    i += 2;
-                }
-                if i < m {
-                    nan |= sweep::<V, 1, 8>(&product, i..i + 1, k0);
+            for panel in unsafe { panels::<V>(product) } {
+                let mut i = m - m % 8;
+                unsafe {
+                    nan |= sweep::<V, 8, 3>(&panel, 0..i, k0);
+                    if i + 4 <= m {
+                        nan |= sweep::<V, 4, 6>(&panel, i..i + 4, k0);
+                        i += 4;
+                    }
+                    if i + 2 <= m {
+                        nan |= sweep::<V, 2, 8>(&panel, i..i + 2, k0);
+                        i += 2;
+                    }
+                    if i < m {
+                        nan |= sweep::<V, 1, 8>(&panel, i..i + 1, k0);
+                    }
                 }
             }
         }
@@ -384,16 +426,18 @@ mod x86 {
         let (m, k) = (product.m, product.k);
         let mut nan = false;
         for k0 in (0..k).step_by(BLOCK_K) {
-            let mut i = m - m % 4;
             // SAFETY (here and below): the bands lie within the `m` rows.
-            unsafe {
-                nan |= sweep::<V, 4, 3>(&product, 0..i, k0);
-                if i + 2 <= m {
-                    nan |= sweep::<V, 2, 4>(&product, i..i + 2, k0);
-                    i += 2;
-                }
-                if i < m {
-                    nan |= sweep::<V, 1, 6>(&product, i..i + 1, k0);
+            for panel in unsafe { panels::<V>(product) } {
+                let mut i = m - m % 4;
+                unsafe {
+                    nan |= sweep::<V, 4, 3>(&panel, 0..i, k0);
+                    if i + 2 <= m {
+                        nan |= sweep::<V, 2, 4>(&panel, i..i + 2, k0);
+                        i += 2;
+                    }
+                    if i < m {
+                        nan |= sweep::<V, 1, 6>(&panel, i..i + 1, k0);
+                    }
                 }
             }
         }
