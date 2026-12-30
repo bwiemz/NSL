@@ -2271,6 +2271,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- List elements are released when replaced or freed with their list (2026-12-28). -->
+- **A list releases a tensor when its slot is written over, and when the list is freed.** A list never gave up an element, so a key-value cache kept in a list leaked every entry it replaced.
+  - A 4-layer GPT generating 1,024 tokens with a KV cache peaked at 2090 MB and now peaks at 16 MB, with the same output.
+  - A cache grown through a tuple-returning function for 600 steps went from 277 MB to 13 MB, a list element replaced and read back from 231 MB to 13 MB, lists made in a loop from 231 MB to 13 MB, and a list field replaced by its method from 140 MB to 13 MB.
+  - This covers `xs.append(v)`, `xs[i] = v`, `xs[i] op= v`, list literals and comprehensions, when `v` is a new tensor or a name that alone holds it. A name taken out of a returned tuple counts when every `return` of the callee puts a new tensor of its own at that position.
+  - Whatever may keep an element gets it for good, as before: a second name that is stored or returned, iteration, or a function that keeps its argument or may hand that very tensor back (`p.to(f32)`, `p.T`, `half_to_f32(p)`, `cast_like(p, q)`).
+  - Temporaries are freed where they were before: the stricter check of what a function keeps applies to list elements only.
+  - Still kept, as before:
+    - an element passed to an imported or standard-library function or an imported model's method, passed in a call that has a keyword argument, or passed to a model called by name (`m(x, ks[0])`; `m.forward(x, ks[0])` releases it). So a KV cache split over two files is not freed yet;
+    - an element bound to a name that is then a `grad` target, and an element indexed by row (`ks[0][i]`);
+    - a list or tuple inside a list (`cache[i] = [k, v]` still peaks at 278 MB);
+    - an element, or a name stored in a slot, that is also used as `k.T` or sliced (`ks[l][0:1, :]`), so a KV cache that multiplies by `k.T` needs `k.transpose(0, 1)` to be released;
+    - a cache whose new entries come back in a tuple from a function that also passes them to a helper or uses them as `k.T` (a 4-layer, 512-step one still peaks at 1033 MB);
+    - a quantized weight (a `.clone()` or `.to()` of one in a `quant` block model), in a list or a dict;
+    - anything stored inside a `grad`, `train` or `distill` block, and everything under `--source-ad` or `--linear-types`.
+  - Speed and memory: the loops over int lists that were measured, a bubble sort among them, run as fast as before. An element of a list of tensors read in place (`sum(ts[i])`, `ts[i].sum()`) now holds a reference for the statement: on tiny tensors such a loop is about 15% slower (1.5 million reads, 0.19 s against 0.16 s). A name bound to an element of a list of tensors (`let a = ts[i]`) now takes and releases a reference, about 20 ns a read: a loop that does nothing else with `a` takes 0.7 s for 30 million reads against 0.09 s before, and one that also sums it is about 25% slower. A list or tuple takes the same memory as before.
+
+<!-- Dict values are released when replaced or freed with their dict (2026-12-28). -->
+- **A dict releases a tensor when its entry is replaced, and when the dict is freed.** A dict never gave up a value, so a loop that updated one leaked a tensor a step.
+  - A key-value cache grown with `tensor_cat` for 600 steps peaked at 415 MB and now peaks at 13 MB; one of 1,000 steps went from 384 MB to 13 MB.
+  - This covers `d[k] = v`, `d[k] op= v` and dict literals, when `v` is a new tensor (an operation, a slice, a function that returns a new one) or a name that nothing else holds.
+  - `d[k]` copies a tensor as before. A value read by name (`d.k`, a `grad` target, a dict with mixed value types) stays alive for good.
+  - Still kept, as before: a value taken from a parameter, field or list, a value unpacked from a returned tuple (`let (out, k) = step(...)` then `d["k"] = k`; a list releases these), a value returned by an imported function, a value stored from a name that was first passed to a function of yours, a quantized weight, anything stored inside a `grad`, `train` or `distill` block, and everything under `--source-ad` or `--linear-types`.
+  - While a `grad` block or train step is open, also in a `@no_grad` function it calls, a release waits until the block ends.
 <!-- Exactness and leaks the PyTorch benchmarks found (2026-12-29). -->
 - **Division by a number, `fn main`, reads of call results, integer batches and `arange` past 2^24.**
   - `tensor / number` is IEEE division, as in NumPy and PyTorch. It multiplied by the rounded reciprocal, so `full([1], 49.0) / 49.0` was not 1. A power-of-two divisor still multiplies (same bits).

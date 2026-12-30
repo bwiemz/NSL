@@ -898,9 +898,7 @@ fn listed_dims(what: &str, dims: i64, ndim: i64) -> Vec<usize> {
     if ndim == 0 {
         fail(&format!("{what}: a tensor of no dimensions has no dim to name"));
     }
-    // SAFETY: the list's `len` slots.
-    let slots = unsafe { std::slice::from_raw_parts(list.data, list.len as usize) };
-    let mut named: Vec<usize> = slots.iter().map(|&d| resolve_dim(what, d, ndim)).collect();
+    let mut named: Vec<usize> = list.peek_all().iter().map(|&d| resolve_dim(what, d, ndim)).collect();
     named.sort_unstable();
     if let Some(pair) = named.windows(2).find(|pair| pair[0] == pair[1]) {
         fail(&format!("{what}: dim {} is listed twice", pair[0]));
@@ -1084,13 +1082,8 @@ pub(crate) fn require_f32_indices(what: &str, n: usize) {
 // === Construction ===
 
 fn list_items(list_ptr: i64) -> &'static [i64] {
-    let list = NslList::from_ptr(list_ptr);
-    if list.len == 0 {
-        &[]
-    } else {
-        // SAFETY: a list holds `len` i64 slots.
-        unsafe { std::slice::from_raw_parts(list.data, list.len as usize) }
-    }
+    // Numbers, or inner lists of numbers, read into the new tensor.
+    NslList::from_ptr(list_ptr).peek_all()
 }
 
 /// How a list's element was stored: 0 float (the f64's bits), 1 int, 2 bool.

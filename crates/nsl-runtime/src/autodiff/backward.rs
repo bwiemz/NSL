@@ -1570,7 +1570,7 @@ pub extern "C" fn nsl_tape_backward_train(loss_ptr: i64, param_list: i64) -> i64
 fn tape_backward_impl(loss_ptr: i64, param_list: i64, strict: bool) -> i64 {
     let params_nsl = NslList::from_ptr(param_list);
     let param_ptrs: Vec<i64> = (0..params_nsl.len as usize)
-        .map(|i| unsafe { *params_nsl.data.add(i) })
+        .map(|i| params_nsl.share(i))
         .collect();
 
     // Pause recording during backward (don't tape gradient computation)
@@ -2303,9 +2303,9 @@ pub(crate) fn run_backward_core_strict(
                     *logsumexp = 0;
 
                     let list = crate::list::NslList::from_ptr(result_list);
-                    let dq_ptr = unsafe { *list.data.add(0) };
-                    let dk_ptr = unsafe { *list.data.add(1) };
-                    let dv_ptr = unsafe { *list.data.add(2) };
+                    let dq_ptr = list.share(0);
+                    let dk_ptr = list.share(1);
+                    let dv_ptr = list.share(2);
 
                     accumulate_wanted(&mut grad_map, &plan, *q, dq_ptr);
                     accumulate_wanted(&mut grad_map, &plan, *k, dk_ptr);
@@ -2538,7 +2538,7 @@ pub extern "C" fn nsl_debug_grad_checksum(grads_list: i64, num_params: i64) {
     let n = num_params as usize;
     crate::nsl_log!(INFO, "debug-training", "[debug-training] gradient checksums ({} params):", n);
     for i in 0..n {
-        let grad_ptr = unsafe { *grads.data.add(i) };
+        let grad_ptr = grads.share(i);
         if grad_ptr == 0 {
             crate::nsl_log!(WARN, "autodiff", "  param[{}]: NULL gradient", i);
             continue;

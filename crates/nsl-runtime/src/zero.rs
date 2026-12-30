@@ -485,7 +485,7 @@ pub extern "C" fn nsl_zero_partition_bytes(params_list_ptr: i64, num_params: i64
 
     let mut sizes = vec![0u64; num_params.max(0) as usize];
     for (i, size) in sizes.iter_mut().enumerate().take(n) {
-        let tensor_raw = unsafe { *list.data.add(i) };
+        let tensor_raw = list.peek(i);
         if tensor_raw != 0 {
             let t = NslTensor::from_ptr_ref(tensor_raw);
             *size = t.data_byte_size() as u64;
@@ -1296,7 +1296,7 @@ pub extern "C" fn nsl_zero_reduce_grads(grads_list_ptr: i64, num_params: i64) ->
             if i >= list.len as usize {
                 break;
             }
-            let raw = unsafe { *list.data.add(i) };
+            let raw = list.peek(i);
             if raw == 0 {
                 continue;
             }
@@ -1398,7 +1398,7 @@ pub extern "C" fn nsl_zero_reduce_grads(grads_list_ptr: i64, num_params: i64) ->
         if i >= list.len as usize {
             break;
         }
-        let tensor_raw = unsafe { *list.data.add(i) };
+        let tensor_raw = list.peek(i);
         if tensor_raw == 0 {
             continue;
         }
@@ -1620,7 +1620,7 @@ pub extern "C" fn nsl_zero_sync_params(params_list_ptr: i64, num_params: i64) ->
             if i >= list.len as usize {
                 break;
             }
-            let raw = unsafe { *list.data.add(i) };
+            let raw = list.peek(i);
             if raw == 0 {
                 continue;
             }
@@ -1693,7 +1693,7 @@ pub extern "C" fn nsl_zero_sync_params(params_list_ptr: i64, num_params: i64) ->
         if i >= list.len as usize {
             break;
         }
-        let tensor_raw = unsafe { *list.data.add(i) };
+        let tensor_raw = list.peek(i);
         if tensor_raw == 0 {
             continue;
         }
@@ -2818,7 +2818,7 @@ pub extern "C" fn nsl_zero3_reduce_grad_slot(list_ptr: i64, idx: i64) -> i64 {
     if idx < 0 || idx >= list.len {
         return -1;
     }
-    let raw = unsafe { *list.data.add(idx as usize) };
+    let raw = list.peek(idx as usize);
     if raw == 0 {
         return 0; // null slot (already consumed) — nothing to reduce
     }

@@ -176,9 +176,12 @@ macro_rules! for_each_runtime_fn {
             // List
             [collections] nsl_list_new() -> i64 = list::nsl_list_new;
             [collections] nsl_list_push(i64, i64) -> () = list::nsl_list_push;
+            [collections] nsl_list_push_owned(i64, i64) -> () = list::nsl_list_push_owned;
             [collections] nsl_list_get(i64, i64) -> i64 = list::nsl_list_get;
+            [collections] nsl_list_get_tensor(i64, i64) -> i64 = list::nsl_list_get_tensor;
             [collections] nsl_list_len(i64) -> i64 = list::nsl_list_len;
             [collections] nsl_list_set(i64, i64, i64) -> () = list::nsl_list_set;
+            [collections] nsl_list_set_owned(i64, i64, i64) -> () = list::nsl_list_set_owned;
             [collections] nsl_list_contains(i64, i64, i64) -> i8 = value::nsl_list_contains;
             [collections] nsl_list_free(i64) -> () = list::nsl_list_free;
             // A list of tensors that holds a reference to each element
@@ -198,7 +201,9 @@ macro_rules! for_each_runtime_fn {
             // Dict
             [collections] nsl_dict_new() -> i64 = dict::nsl_dict_new;
             [collections] nsl_dict_set_str(i64, i64, i64) -> () = dict::nsl_dict_set_str;
+            [collections] nsl_dict_set_owned(i64, i64, i64) -> () = dict::nsl_dict_set_owned;
             [collections] nsl_dict_get_str(i64, i64) -> i64 = dict::nsl_dict_get_str;
+            [collections] nsl_dict_peek_str(i64, i64) -> i64 = dict::nsl_dict_peek_str;
             [collections] nsl_dict_len(i64) -> i64 = dict::nsl_dict_len;
             [collections] nsl_dict_contains(i64, i64) -> i8 = dict::nsl_dict_contains;
             [collections] nsl_dict_keys(i64) -> i64 = dict::nsl_dict_keys;
@@ -1477,8 +1482,11 @@ mod tests {
         // 671: packed QuantizedTensor GPU/memory/AWQ/MSE + quantized safetensors I/O rows.
         // 675: QAT STE fake_quant forward & backward rows.
         // 679: storage-generic dropout_{key,bwd,apply}_dt + fused multi-tensor Lion step.
-        // 682: the scalar float `//` and `%` and the integer zero-divisor report.
-        // 684: `round(x, ndigits)` on a float and on an int.
-        assert_eq!(RUNTIME_ABI.len(), 684);
+        // 681: the two rows for dict values a dict releases.
+        // 684: the three for list elements a list releases.
+        // Both lines of work add rows again:
+        // 687: the scalar float `//` and `%` and the integer zero-divisor report.
+        // 689: `round(x, ndigits)` on a float and on an int.
+        assert_eq!(RUNTIME_ABI.len(), 689);
     }
 }

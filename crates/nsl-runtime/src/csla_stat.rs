@@ -47,7 +47,7 @@ pub extern "C" fn nsl_csla_assert_params_unaliased(list_ptr: i64) {
     }
     let list = unsafe { &*(list_ptr as *const crate::list::NslList) };
     let n = list.len as usize;
-    let slots: &[i64] = unsafe { std::slice::from_raw_parts(list.data, n) };
+    let slots: &[i64] = &list.peek_all()[..n];
     // Conservative element width per dtype; training params are f64/f32
     // (exact), half-family dtypes get 2, everything else 1 (an
     // under-estimate can only shrink intervals, i.e. miss exotic-dtype

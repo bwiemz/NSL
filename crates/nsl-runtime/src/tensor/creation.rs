@@ -27,7 +27,7 @@ pub(crate) fn tensor_from_shape_list(shape_list: i64, fill: f64) -> i64 {
 
     let shape = checked_alloc((ndim as usize) * std::mem::size_of::<i64>()) as *mut i64;
     for i in 0..ndim as usize {
-        unsafe { *shape.add(i) = *list.data.add(i) };
+        unsafe { *shape.add(i) = list.peek(i) };
     }
 
     let len = NslTensor::total_elements(shape, ndim);
@@ -84,7 +84,7 @@ pub(crate) fn tensor_from_shape_list_f16(shape_list: i64, fill: f64) -> i64 {
 
     let shape = checked_alloc((ndim as usize) * std::mem::size_of::<i64>()) as *mut i64;
     for i in 0..ndim as usize {
-        unsafe { *shape.add(i) = *list.data.add(i) };
+        unsafe { *shape.add(i) = list.peek(i) };
     }
 
     let len = NslTensor::total_elements(shape, ndim);
@@ -116,7 +116,7 @@ pub(crate) fn tensor_from_shape_list_f64(shape_list: i64, fill: f64) -> i64 {
 
     let shape = checked_alloc((ndim as usize) * std::mem::size_of::<i64>()) as *mut i64;
     for i in 0..ndim as usize {
-        unsafe { *shape.add(i) = *list.data.add(i) };
+        unsafe { *shape.add(i) = list.peek(i) };
     }
 
     let len = NslTensor::total_elements(shape, ndim);

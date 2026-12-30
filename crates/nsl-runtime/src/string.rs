@@ -191,7 +191,7 @@ pub extern "C" fn nsl_str_join(sep: i64, list_ptr: i64) -> i64 {
 
     let mut parts: Vec<String> = Vec::new();
     for i in 0..list.len {
-        let elem_ptr = unsafe { *list.data.add(i as usize) };
+        let elem_ptr = list.peek(i as usize);
         let elem = unsafe { as_cstr(elem_ptr) }.to_str().unwrap_or("");
         parts.push(elem.to_string());
     }
@@ -272,9 +272,10 @@ mod tests {
     }
 
     fn parts(list: i64) -> Vec<String> {
-        let list = crate::list::NslList::from_ptr(list);
-        (0..list.len as usize)
-            .map(|i| unsafe { as_cstr(*list.data.add(i)) }.to_string_lossy().into_owned())
+        crate::list::NslList::from_ptr(list)
+            .peek_all()
+            .iter()
+            .map(|&item| unsafe { as_cstr(item) }.to_string_lossy().into_owned())
             .collect()
     }
 

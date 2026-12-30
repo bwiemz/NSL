@@ -782,7 +782,7 @@ pub extern "C" fn nsl_fase_fused_adamw_step_bf16sr_multi_idx(
     assert!(idx_list != 0, "bf16sr_multi_idx: null idx_list");
     let idxs_l = crate::list::NslList::from_ptr(idx_list);
     let idxs: Vec<i64> =
-        (0..idxs_l.len as usize).map(|k| unsafe { *idxs_l.data.add(k) }).collect();
+        (0..idxs_l.len as usize).map(|k| idxs_l.peek(k)).collect();
     bf16sr_multi_impl(
         params_list, m_list, v_list, mp_list, Some(&idxs), lr, beta1,
         one_minus_beta1, beta2, one_minus_beta2, eps, wd, bc1_inv, bc2_inv,
@@ -857,7 +857,7 @@ fn bf16sr_multi_impl(
                 return wd;
             }
             let ex = crate::list::NslList::from_ptr(wd_exempt_list);
-            let flag = unsafe { *ex.data.add(i) };
+            let flag = ex.peek(i);
             crate::optim_groups::nsl_optim_param_wd(tp, flag, wd_exempt_non_rank2, wd)
         };
 
@@ -900,14 +900,7 @@ fn bf16sr_multi_impl(
         let key = sr_step_key(seed, step as u64);
 
         for i in sel {
-            let (tp, mp_, vp, ap) = unsafe {
-                (
-                    *params.data.add(i),
-                    *ms.data.add(i),
-                    *vs.data.add(i),
-                    *mps.data.add(i),
-                )
-            };
+            let (tp, mp_, vp, ap) = (params.share(i), ms.share(i), vs.share(i), mps.share(i));
             assert!(
                 tp != 0 && mp_ != 0 && vp != 0 && ap != 0,
                 "bf16sr_multi_idx: null tensor at param {i}"

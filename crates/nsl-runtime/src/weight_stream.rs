@@ -874,7 +874,7 @@ fn zero3_pack_each(pw_list_ptr: i64, gather: bool) {
     }
     let list = crate::list::NslList::from_ptr(pw_list_ptr);
     for i in 0..list.len as usize {
-        let ptr = unsafe { *list.data.add(i) };
+        let ptr = list.share(i);
         if ptr == 0 {
             continue;
         }
@@ -895,7 +895,7 @@ fn srbf16_pack_each(pw_list_ptr: i64, upload: bool) {
     }
     let list = crate::list::NslList::from_ptr(pw_list_ptr);
     for i in 0..list.len as usize {
-        let ptr = unsafe { *list.data.add(i) };
+        let ptr = list.share(i);
         if ptr == 0 {
             continue;
         }
@@ -978,7 +978,7 @@ fn upload_pack_inner(pw_list_ptr: i64, prefetch: bool) {
     let mut layout: Vec<(i64, usize, usize)> = Vec::with_capacity(n); // (ptr, off, bytes)
     let mut total = 0usize;
     for i in 0..n {
-        let ptr = unsafe { *list.data.add(i) };
+        let ptr = list.share(i);
         let Some(m) = table.get(&ptr) else {
             crate::nsl_log!(ERROR, "weight-stream", "[weight-stream] FATAL: upload_pack of unregistered tensor {ptr}");
             std::process::abort();
@@ -1108,7 +1108,7 @@ pub extern "C" fn nsl_weight_stream_await_pack(pw_list_ptr: i64) {
         // (Codegen decides `was_prefetched` from compile-time info alone, so
         // it calls await for packs the runtime chose to keep resident.)
         let Some(first) = (0..list.len as usize)
-            .map(|i| unsafe { *list.data.add(i) })
+            .map(|i| list.share(i))
             .find(|p| {
                 let guard = MIRRORS.lock().unwrap();
                 !guard
@@ -1216,7 +1216,7 @@ pub extern "C" fn nsl_weight_stream_evict_pack(pw_list_ptr: i64, writeback: i64)
         let mut slot: i64 = -1;
         let mut regions: Vec<(i64, usize, usize)> = Vec::with_capacity(n); // (ptr, off, bytes)
         for i in 0..n {
-            let ptr = unsafe { *list.data.add(i) };
+            let ptr = list.share(i);
             let Some(m) = table.get(&ptr) else {
                 crate::nsl_log!(ERROR, "weight-stream", "[weight-stream] FATAL: evict_pack of unregistered tensor {ptr}");
                 std::process::abort();
@@ -1437,7 +1437,7 @@ pub extern "C" fn nsl_weight_stream_evict_pack_async(pw_list_ptr: i64) {
         let mut slot: i64 = -1;
         let mut regions: Vec<(i64, *mut u8, usize, usize)> = Vec::with_capacity(n);
         for i in 0..n {
-            let ptr = unsafe { *list.data.add(i) };
+            let ptr = list.share(i);
             let Some(m) = table.get(&ptr) else {
                 crate::nsl_log!(ERROR, "weight-stream", "[weight-stream] FATAL: evict_pack_async of unregistered tensor {ptr}");
                 std::process::abort();

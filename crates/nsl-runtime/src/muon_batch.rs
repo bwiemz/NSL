@@ -645,17 +645,17 @@ pub extern "C" fn nsl_muon_step_batch(
     type Lists = (Vec<u64>, Vec<u64>, Vec<u64>);
     let mut groups: HashMap<(usize, usize), Lists> = HashMap::new();
     for i in 0..count {
-        let route = unsafe { *routes.data.add(i) };
+        let route = routes.peek(i);
         if route != 0 {
             continue; // AdamW-routed: stdlib arm handles it.
         }
-        let p_ptr = unsafe { *params.data.add(i) };
+        let p_ptr = params.share(i);
         let p = NslTensor::from_ptr(p_ptr);
         if p.ndim != 2 {
             continue; // non-rank-2: stdlib arm's AdamW branch handles it.
         }
-        let g_ptr = unsafe { *grads.data.add(i) };
-        let m_ptr = unsafe { *ms.data.add(i) };
+        let g_ptr = grads.share(i);
+        let m_ptr = ms.share(i);
         let g = NslTensor::from_ptr(g_ptr);
         let m = NslTensor::from_ptr(m_ptr);
         for (t, what) in [(&*p, "param"), (&*g, "grad"), (&*m, "momentum")] {
@@ -786,8 +786,8 @@ pub(crate) fn muon_adamw_arm_step(
     let idx_list = crate::list::nsl_list_new();
     let mut n_arm = 0usize;
     for i in 0..count {
-        let route = unsafe { *routes.data.add(i) };
-        let p = NslTensor::from_ptr_ref(unsafe { *params.data.add(i) });
+        let route = routes.peek(i);
+        let p = NslTensor::from_ptr_ref(params.peek(i));
         if route != 0 || p.ndim != 2 {
             crate::list::nsl_list_push(idx_list, i as i64);
             n_arm += 1;
