@@ -1264,6 +1264,7 @@ impl Compiler<'_> {
                             self.declares_tensor(fn_def.return_type.as_ref());
                         self.note_return_sources(&mut builder, &mut state, &fn_def.params, &rewritten_stmts);
                         self.open_owned_slots(&mut builder, &mut state, &rewritten_stmts);
+                        self.own_rebound_params(&mut builder, &mut state, &fn_def.params, &rewritten_stmts)?;
                         for stmt in &rewritten_stmts {
                             if let Err(e) = self.compile_stmt(&mut builder, &mut state, stmt) {
                                 body_err = Some(e);
@@ -1278,7 +1279,7 @@ impl Compiler<'_> {
                         // Add implicit return if body doesn't end with one
                         let current = state.current_block.unwrap_or(entry);
                         if !crate::types::is_block_filled(&builder, current) {
-                            self.free_owned(&mut builder, &state, None)?;
+                            self.free_method_end(&mut builder, &mut state)?;
                             if is_no_grad {
                                 self.compile_call_by_name(&mut builder, "nsl_tape_resume", &[])?;
                             }
@@ -1428,6 +1429,7 @@ impl Compiler<'_> {
                             self.declares_tensor(fn_def.return_type.as_ref());
                         self.note_return_sources(&mut builder, &mut state, &fn_def.params, &fn_def.body.stmts);
                         self.open_owned_slots(&mut builder, &mut state, &fn_def.body.stmts);
+                        self.own_rebound_params(&mut builder, &mut state, &fn_def.params, &fn_def.body.stmts)?;
                         for stmt in &fn_def.body.stmts {
                             if let Err(e) = self.compile_stmt(&mut builder, &mut state, stmt) {
                                 body_err = Some(e);
@@ -1442,7 +1444,7 @@ impl Compiler<'_> {
                         // Add implicit return if body doesn't end with one.
                         let current = state.current_block.unwrap_or(entry);
                         if !crate::types::is_block_filled(&builder, current) {
-                            self.free_owned(&mut builder, &state, None)?;
+                            self.free_method_end(&mut builder, &mut state)?;
                             if is_no_grad {
                                 self.compile_call_by_name(&mut builder, "nsl_tape_resume", &[])?;
                             }
