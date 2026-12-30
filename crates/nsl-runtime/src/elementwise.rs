@@ -45,6 +45,11 @@ pub(crate) fn split(len: usize, cost: usize, f: &(dyn Fn(Range<usize>) + Sync)) 
     if len == 0 {
         return;
     }
+    // One block is not shared, and a few elements are not charged for a whole
+    // one: `split_often` would count them towards a run of kernels.
+    if len <= BLOCK {
+        return f(0..len);
+    }
     par::split_often(len.div_ceil(BLOCK), cost, |blocks| {
         f(blocks.start * BLOCK..len.min(blocks.end * BLOCK));
     });
