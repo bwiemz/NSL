@@ -362,6 +362,7 @@ impl StoredRefs {
             });
         }
 
+        let nested = |value: &Expr| !(types.is_tensor)(value) && !(types.holds_no_tensor)(value);
         // What a body keeps depends on what the functions it calls keep.
         loop {
             let mut changed = false;
@@ -374,6 +375,9 @@ impl StoredRefs {
                     resolve,
                     values_keep: None,
                     itself: None,
+                    nested: Some(&nested),
+                    is_model: Some(types.is_model),
+                    returns_from_values: None,
                 };
                 let mut returned = Marks::default();
                 for expr in &body.facts.returned {
@@ -413,6 +417,9 @@ impl StoredRefs {
                     resolve,
                     values_keep: None,
                     itself: None,
+                    nested: Some(&nested),
+                    is_model: Some(types.is_model),
+                    returns_from_values: None,
                 };
                 let mut kept = walk.kept();
                 walk.rebound(&mut kept);
@@ -474,6 +481,9 @@ impl StoredRefs {
                         resolve,
                         values_keep: Some(types.is_model),
                         itself: None,
+                        nested: Some(&nested),
+                        is_model: Some(types.is_model),
+                        returns_from_values: None,
                     };
                     let mut marks = walk.kept();
                     for expr in &facts.returned {
@@ -529,6 +539,9 @@ impl StoredRefs {
             resolve,
             values_keep: None,
             itself: None,
+            nested: None,
+            is_model: None,
+            returns_from_values: None,
         };
         // Literals handed straight to a builtin that is done with them.
         let mut consumed = HashSet::new();
@@ -1975,6 +1988,7 @@ struct Marks {
     seen: HashSet<Symbol>,
 }
 
+#[derive(Clone, Copy)]
 struct Walk<'b> {
     refs: &'b StoredRefs,
     facts: &'b Facts,
@@ -1985,9 +1999,76 @@ struct Walk<'b> {
     /// The function being walked, by the name it calls itself by, and what
     /// its mask says so far.
     itself: Option<(Symbol, u16)>,
+    /// `Types::is_model`, where the types are known.
+    is_model: Option<&'b dyn Fn(&Expr) -> bool>,
+    /// Given the `Types`: whether an element read gives a container, which
+    /// holds its tensors by the references of the one it was read from.
+    nested: Option<&'b dyn Fn(&Expr) -> bool>,
+    /// Given `Types::is_model`: take a function value that returns a
+    /// container to leave there what it captured and what it was given. Only
+    /// for [`Walk::rebound`], whose marks count only where a name lets go.
+    returns_from_values: Option<&'b dyn Fn(&Expr) -> bool>,
 }
 
 impl Walk<'_> {
+    /// What `name` is bound to, taken apart or whole.
+    fn sources(&self, name: Symbol) -> impl Iterator<Item = &Expr> {
+        let whole = self.facts.bound.get(&name).into_iter().flatten();
+        let apart = self.facts.destructures.iter().filter_map(move |(patterns, value)| {
+            let at = patterns.iter().position(|pattern| {
+                let mut names = HashSet::new();
+                pattern_names(pattern, &mut names);
+                names.contains(&name)
+            })?;
+            Some(match &unparen(value).kind {
+                ExprKind::TupleLiteral(items) | ExprKind::ListLiteral(items)
+                    if items.len() == patterns.len() =>
+                {
+                    &items[at]
+                }
+                _ => value,
+            })
+        });
+        whole.chain(apart)
+    }
+
+    /// `expr` is kept by a container that takes no reference of its own. If
+    /// it is read out of a list or a struct, that is what holds it.
+    fn hold_read(&self, expr: &Expr, marks: &mut Marks) {
+        self.hold(expr, marks);
+        let mut source = unparen(expr);
+        while let ExprKind::Subscript { object, .. } | ExprKind::MemberAccess { object, .. } =
+            &source.kind
+        {
+            source = unparen(object);
+        }
+        if source.id != unparen(expr).id {
+            self.hold(source, marks);
+        }
+    }
+
+    /// A builtin that puts the elements of its lists in the list it makes
+    /// takes no reference to them: the result holds what the lists hold.
+    fn copies(&self, callee: &Expr, args: &[&Expr], marks: &mut Marks) {
+        let ExprKind::Ident(sym) = unparen(callee).kind else {
+            return;
+        };
+        let name = (self.resolve)(sym);
+        if self.facts.is_local(sym)
+            || self.refs.callees.contains_key(&name)
+            || self.refs.constructors.contains(&name)
+        {
+            return;
+        }
+        let lists = match name.as_str() {
+            "reversed" | "sorted" | "enumerate" => args.get(..1),
+            "filter" => args.get(1..),
+            "zip" => Some(args),
+            _ => None,
+        };
+        lists.into_iter().flatten().for_each(|list| self.hold(list, marks));
+    }
+
     /// `expr` is stored in a container.
     fn hold(&self, expr: &Expr, marks: &mut Marks) {
         marks.elements.insert(expr.id);
@@ -2005,7 +2086,7 @@ impl Walk<'_> {
             }
             ExprKind::Ident(name) => {
                 if marks.held.insert(*name) {
-                    for value in self.facts.bound.get(name).into_iter().flatten() {
+                    for value in self.sources(*name) {
                         self.hold(value, marks);
                     }
                 }
@@ -2021,7 +2102,7 @@ impl Walk<'_> {
                 if !marks.seen.insert(*name) {
                     return;
                 }
-                for value in self.facts.bound.get(name).into_iter().flatten() {
+                for value in self.sources(*name) {
                     self.value(value, marks);
                 }
             }
@@ -2032,7 +2113,7 @@ impl Walk<'_> {
             }
             ExprKind::DictLiteral(pairs) => {
                 for (_, value) in pairs {
-                    self.hold(value, marks);
+                    self.hold_read(value, marks);
                 }
             }
             // A tuple takes its own references; a container inside it does not.
@@ -2067,7 +2148,28 @@ impl Walk<'_> {
                 {
                     marks.called.insert(name);
                 }
-                self.arguments(callee, args.iter().map(|a| &a.value), marks);
+                let args: Vec<&Expr> = args.iter().map(|a| &a.value).collect();
+                self.copies(callee, &args, marks);
+                if let Some(is_model) = self.returns_from_values
+                    && self.nested.is_some_and(|nested| nested(expr))
+                    && self.calls_a_value(callee, &self.callee_keys(callee), is_model)
+                {
+                    self.hold(callee, marks);
+                    args.iter().for_each(|arg| self.hold_read(arg, marks));
+                }
+                self.arguments(callee, args.into_iter(), marks);
+            }
+            // A slice is another list of the same elements.
+            ExprKind::Subscript { object, index }
+                if matches!(**index, SubscriptKind::Slice { .. }) =>
+            {
+                self.hold(object, marks);
+            }
+            // So is a container read out of one, or out of a struct.
+            ExprKind::Subscript { object, .. } | ExprKind::MemberAccess { object, .. }
+                if self.nested.is_some_and(|nested| nested(expr)) =>
+            {
+                self.hold(object, marks);
             }
             // An element read out of what a call returns may be one the call
             // was given. Only where calls are taken to keep: a mark of
@@ -2083,9 +2185,12 @@ impl Walk<'_> {
                     ExprKind::Call { callee, args } => (callee.as_ref(), args.as_slice()),
                     _ => (right.as_ref(), &[][..]),
                 };
-                let args = std::iter::once(left.as_ref()).chain(rest.iter().map(|a| &a.value));
+                let args: Vec<&Expr> = std::iter::once(left.as_ref())
+                    .chain(rest.iter().map(|a| &a.value))
+                    .collect();
                 marks.calls.insert(callee.id);
-                self.arguments(callee, args, marks);
+                self.copies(callee, &args, marks);
+                self.arguments(callee, args.into_iter(), marks);
             }
             _ => {}
         }
@@ -2131,7 +2236,7 @@ impl Walk<'_> {
         {
             for (i, arg) in args.enumerate() {
                 if mask & mask_bit(i) != 0 {
-                    self.hold(arg, marks);
+                    self.hold_read(arg, marks);
                 }
             }
             return;
@@ -2142,7 +2247,7 @@ impl Walk<'_> {
             .is_some_and(|is_model| self.calls_a_value(callee, &keys, is_model));
         for (i, arg) in args.enumerate() {
             if unseen || keys.iter().any(|key| self.refs.keeps(key, i)) {
-                self.hold(arg, marks);
+                self.hold_read(arg, marks);
             }
         }
     }
@@ -2218,12 +2323,13 @@ impl Walk<'_> {
         if self.facts.reassigned.is_empty() {
             return;
         }
+        let walk = Walk { returns_from_values: self.is_model, ..*self };
         for (name, value, bound_at) in &self.facts.lets {
             let Some(&read) = self.facts.last_read.get(name) else {
                 continue;
             };
             let mut inside = Marks::default();
-            self.value(value, &mut inside);
+            walk.value(value, &mut inside);
             let stale = inside.held.iter().chain(&inside.called).any(|held| {
                 let assignments = self.facts.reassigned.get(held).into_iter().flatten();
                 assignments.into_iter().any(|&(start, end)| {
@@ -2237,7 +2343,7 @@ impl Walk<'_> {
                 })
             });
             if stale {
-                self.value(value, kept);
+                walk.value(value, kept);
             }
         }
     }

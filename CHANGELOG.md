@@ -2271,6 +2271,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- lent-copy-keeps-its-tensor -->
+- **A copy of a list no longer reads a tensor after it was freed.** A list literal or constructor borrows a named tensor until something may still need it after the name lets go, and a copy of the list was not counted as such a something. Rebinding the name then freed the tensor, and reading the copy returned whatever took its memory.
+  - This affected `reversed`, `sorted`, `zip`, `enumerate`, `filter` and slicing of lists, an element or field read into a struct or dict (`Box(t=xs[0])`, `Box(xs=[s])` then `reversed(b.xs)`), and functions, methods, lambdas and nested functions that return such a copy of what they are given.
+  - A reference is taken only where the copy is stored or is read after the name is bound again, so loops over `zip(params, grads)` and the like free what each step replaces as before.
+
 <!-- Int arguments of narrower int parameters (2026-12-30). -->
 - **An `int` can be passed to an `int32` or `int16` parameter.** The checker accepted it, but even `f(3)` for `fn f(v: int32)` failed the build with a Cranelift verifier error (`arg 0 has type i64, expected i32`). It now converts as `let x: int32 = n` does, wrapping a value out of range, in calls of functions, methods, constructors, lambdas and function values, in pipes, and in `map`, `filter` and `sorted`. An `int8` or `uint8` parameter still takes only a value of its own type.
 <!-- views-and-aliases-released -->
