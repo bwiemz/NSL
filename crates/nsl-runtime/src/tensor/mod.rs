@@ -15,6 +15,7 @@ pub mod int8_blockwise;
 pub(crate) mod extreme;
 pub(crate) mod halfprec;
 pub(crate) mod host_bytes;
+pub(crate) mod int_ops;
 pub(crate) mod strided_copy;
 #[cfg(test)]
 mod alias_tests;
@@ -1174,7 +1175,7 @@ fn element_offset(tensor: &NslTensor, indices: &NslList, mut visit: impl FnMut(u
     }
     let mut offset = 0;
     for axis in 0..tensor.ndim as usize {
-        let index = unsafe { *indices.data.add(axis) };
+        let index = indices.peek(axis);
         let size = unsafe { *tensor.shape.add(axis) };
         let at = if index < 0 { index + size } else { index };
         if !(0..size).contains(&at) {
@@ -1634,6 +1635,27 @@ fn note_field_record(tensor: i64) {
 /// has held the tensor: the field then keeps it for good.
 fn field_may_take(tensor: i64) -> bool {
     NslTensor::from_ptr_ref(tensor).field_flags.load(Ordering::SeqCst) & LENT_UNCOUNTED == 0
+}
+
+/// Gives up a reference a container has to `tensor`, one it counted for
+/// itself, when it replaces the value or is freed. A tensor that something
+/// counting no reference has held ([`nsl_tensor_lend_uncounted`]) is left, to
+/// leak. So is a quantized weight, which compiled code types as a tensor: it
+/// is not an [`NslTensor`] and has no mark to say who holds it. While a `grad`
+/// block or train step is open, also under `@no_grad`, the release waits for
+/// `nsl_tape_stop`: the tape records some tensors without a reference.
+///
+/// Only for a reference that was taken: releasing one that was not frees a
+/// tensor something else still uses.
+pub(crate) fn release_held(tensor: i64) {
+    if tensor == 0 || crate::quantize::is_qtensor(tensor) || !field_may_take(tensor) {
+        return;
+    }
+    if autodiff::is_tape_open() {
+        autodiff::defer_transient_free(tensor);
+    } else {
+        nsl_tensor_free(tensor);
+    }
 }
 
 /// Called when a list, dict or struct that takes no reference of its own is
@@ -2714,7 +2736,7 @@ pub extern "C" fn nsl_tensor_zeros_on(shape_list: i64, device: i64) -> i64 {
         let mut len: i64 = 1;
         let shape = checked_alloc((ndim as usize) * std::mem::size_of::<i64>()) as *mut i64;
         for i in 0..ndim as usize {
-            let dim = unsafe { *list.data.add(i) };
+            let dim = list.peek(i);
             unsafe { *shape.add(i) = dim };
             len *= dim;
         }
@@ -2769,7 +2791,7 @@ pub extern "C" fn nsl_tensor_zeros_f16_on(shape_list: i64, device: i64) -> i64 {
         let mut len: i64 = 1;
         let shape = checked_alloc((ndim as usize) * std::mem::size_of::<i64>()) as *mut i64;
         for i in 0..ndim as usize {
-            let dim = unsafe { *list.data.add(i) };
+            let dim = list.peek(i);
             unsafe { *shape.add(i) = dim };
             len *= dim;
         }
@@ -3075,7 +3097,7 @@ pub extern "C" fn nsl_clip_grad_norm(grad_list_ptr: i64, max_norm: f64) {
         let mut admissible = num_grads > 0;
         let mut any = false;
         for g in 0..num_grads {
-            let ptr = unsafe { *list.data.add(g) };
+            let ptr = list.share(g);
             if ptr == 0 {
                 continue;
             }
@@ -3093,7 +3115,7 @@ pub extern "C" fn nsl_clip_grad_norm(grad_list_ptr: i64, max_norm: f64) {
             // an independent copy per list slot and sums over all of them, so a
             // gradient listed twice contributes twice to the norm.
             let ptrs: Vec<i64> = (0..num_grads)
-                .map(|g| unsafe { *list.data.add(g) })
+                .map(|g| list.share(g))
                 .collect();
             let sum_sq = crate::cuda::gpu_sum_sq_many_f32(&ptrs);
             let norm = sum_sq.sqrt();
@@ -3109,7 +3131,7 @@ pub extern "C" fn nsl_clip_grad_norm(grad_list_ptr: i64, max_norm: f64) {
             // more than once, so this is reachable.
             let mut scaled: Vec<*mut c_void> = Vec::with_capacity(num_grads);
             for g in 0..num_grads {
-                let ptr = unsafe { *list.data.add(g) };
+                let ptr = list.share(g);
                 if ptr == 0 {
                     continue;
                 }
@@ -3127,7 +3149,7 @@ pub extern "C" fn nsl_clip_grad_norm(grad_list_ptr: i64, max_norm: f64) {
     // Collect grad pointers, transferring GPU tensors to CPU for computation
     let mut cpu_grads: Vec<(i64, bool)> = Vec::with_capacity(num_grads); // (ptr, was_gpu)
     for g in 0..num_grads {
-        let tensor_ptr = unsafe { *list.data.add(g) };
+        let tensor_ptr = list.share(g);
         if tensor_ptr == 0 {
             cpu_grads.push((0, false));
             continue;
@@ -3162,7 +3184,7 @@ pub extern "C" fn nsl_clip_grad_norm(grad_list_ptr: i64, max_norm: f64) {
     // Scale the original tensors (GPU or CPU)
     let mut scaled_on_host: Vec<i64> = Vec::new();
     for (g, &(cpu_ptr, was_gpu)) in cpu_grads.iter().enumerate() {
-        let tensor_ptr = unsafe { *list.data.add(g) };
+        let tensor_ptr = list.share(g);
         if tensor_ptr == 0 || cpu_ptr == 0 { continue; }
         let tensor = NslTensor::from_ptr(tensor_ptr);
         if !was_gpu {
@@ -5585,7 +5607,8 @@ pub extern "C" fn nsl_train_fold_tied_grads(param_list_ptr: i64, accum_list_ptr:
     let params = crate::list::NslList::from_ptr(param_list_ptr);
     let accum = crate::list::NslList::from_ptr(accum_list_ptr);
     let len = params.len.min(accum.len).max(0) as usize;
-    let at = |list: &crate::list::NslList, i: usize| unsafe { *list.data.add(i) };
+    // Gradients are added up in place; no handle is kept.
+    let at = |list: &crate::list::NslList, i: usize| list.peek(i);
     let mut first_slot = std::collections::HashMap::with_capacity(len);
     for slot in 0..len {
         let first = *first_slot.entry(at(params, slot)).or_insert(slot);
@@ -5611,7 +5634,7 @@ pub extern "C" fn nsl_train_fold_tied_grads(param_list_ptr: i64, accum_list_ptr:
 pub extern "C" fn nsl_train_optim_params(param_list_ptr: i64) -> i64 {
     let params = crate::list::NslList::from_ptr(param_list_ptr);
     let len = params.len.max(0) as usize;
-    let at = |list: &crate::list::NslList, i: usize| unsafe { *list.data.add(i) };
+    let at = |list: &crate::list::NslList, i: usize| list.peek(i);
     let mut seen = std::collections::HashSet::with_capacity(len);
     let repeats: Vec<bool> = (0..len).map(|i| !seen.insert(at(params, i))).collect();
     if !repeats.contains(&true) {
@@ -5619,7 +5642,7 @@ pub extern "C" fn nsl_train_optim_params(param_list_ptr: i64) -> i64 {
     }
     let out = crate::list::nsl_list_new();
     for (slot, &repeat) in repeats.iter().enumerate() {
-        let param = at(crate::list::NslList::from_ptr(param_list_ptr), slot);
+        let param = crate::list::NslList::from_ptr(param_list_ptr).share(slot);
         let entry = if repeat {
             nsl_tensor_zeros_like(param)
         } else {
@@ -5639,8 +5662,8 @@ pub extern "C" fn nsl_train_optim_params_free(optim_list_ptr: i64, param_list_pt
     let optim = crate::list::NslList::from_ptr(optim_list_ptr);
     let params = crate::list::NslList::from_ptr(param_list_ptr);
     for slot in 0..optim.len.max(0) as usize {
-        let entry = unsafe { *optim.data.add(slot) };
-        if entry != unsafe { *params.data.add(slot) } {
+        let entry = optim.share(slot);
+        if entry != params.share(slot) {
             nsl_tensor_free(entry);
         }
     }
@@ -5689,7 +5712,7 @@ pub extern "C" fn nsl_train_param_slot(tensor_ptr: i64, param_list_ptr: i64) -> 
     }
     let params = crate::list::NslList::from_ptr(param_list_ptr);
     (0..params.len.max(0))
-        .find(|&i| unsafe { *params.data.add(i as usize) } == tensor_ptr)
+        .find(|&i| params.share(i as usize) == tensor_ptr)
         .unwrap_or(-1)
 }
 
@@ -5730,7 +5753,7 @@ pub extern "C" fn nsl_train_input_device_guard(input_ptr: i64, param_list_ptr: i
     if params.len == 0 {
         return;
     }
-    let first_param = unsafe { *params.data.add(0) };
+    let first_param = params.share(0);
     if first_param == 0 || NslTensor::from_ptr(first_param).device == 0 {
         return;
     }
@@ -5791,7 +5814,7 @@ pub extern "C" fn nsl_tensor_from_static(
     let mut len: i64 = 1;
     let shape = checked_alloc((ndim as usize) * std::mem::size_of::<i64>()) as *mut i64;
     for i in 0..ndim as usize {
-        let dim = unsafe { *list.data.add(i) };
+        let dim = list.peek(i);
         unsafe { *shape.add(i) = dim };
         len *= dim;
     }
@@ -5819,7 +5842,7 @@ pub extern "C" fn nsl_tensor_from_slab(
     let mut len: i64 = 1;
     let shape = checked_alloc((ndim as usize) * std::mem::size_of::<i64>()) as *mut i64;
     for i in 0..ndim as usize {
-        let dim = unsafe { *list.data.add(i) };
+        let dim = list.peek(i);
         unsafe { *shape.add(i) = dim };
         len *= dim;
     }

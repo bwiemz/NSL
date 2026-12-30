@@ -373,6 +373,11 @@ impl Compiler<'_> {
                         // See `releasing.rs`.
                         took_reference |=
                             value.as_ref().is_some_and(|v| self.hands_its_own_reference(v));
+                        // `let t = xs[i]` may read the tensor the name already
+                        // has: the reference it had is given up all the same.
+                        took_reference |= value
+                            .as_ref()
+                            .is_some_and(|v| self.reads_list_tensor_for_a_name(state, v));
 
                         // The checker recorded the declared type; `let x: float = 3`
                         // holds a float, whatever the type of its initializer.
@@ -805,7 +810,9 @@ impl Compiler<'_> {
             }
 
             StmtKind::GradBlock(grad) => {
+                let outer = std::mem::replace(&mut state.flags.in_ad_block, true);
                 self.compile_grad_block(builder, state, grad)?;
+                state.flags.in_ad_block = outer;
             }
 
             StmtKind::TrainBlock(train) => {
@@ -813,14 +820,18 @@ impl Compiler<'_> {
                 // `compile_train_block` can look up its `@fused_lm_ce`
                 // config by AST NodeId instead of hitting
                 // `fused_ce_configs.first()`.
+                let outer = std::mem::replace(&mut state.flags.in_ad_block, true);
                 self.compile_train_block(builder, state, train, stmt.id)?;
+                state.flags.in_ad_block = outer;
             }
 
             StmtKind::DistillBlock(distill) => {
                 // CPKD: distillation training loop with a structurally
                 // frozen teacher (I-11); delegates into the train-block
                 // lowering with an `active_distill_context` installed.
+                let outer = std::mem::replace(&mut state.flags.in_ad_block, true);
                 self.compile_distill_block(builder, state, distill, stmt.id)?;
+                state.flags.in_ad_block = outer;
             }
 
             StmtKind::StructDef(_)
@@ -1146,7 +1157,7 @@ impl Compiler<'_> {
         self.owning_lets_in(state, body, &mut syms);
         syms.retain(|s| {
             state.owning_names.get(s) == Some(&true)
-                || self.sym_bindings_all_owning_in_block(body, *s)
+                || self.sym_bindings_all_owning_in_block(state, body, *s)
         });
         let inserted = self.eltls_predeclare_loop_lets(builder, state, &syms);
 

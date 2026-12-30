@@ -1259,6 +1259,9 @@ pub extern "C" fn nsl_l1_backward(
 /// `result[i] = x[i] - logsumexp(x, dim)`
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_logsoftmax(tensor_ptr: i64, dim: i64) -> i64 {
+    if super::int_ops::host_int(tensor_ptr) {
+        super::int_ops::refuse("log_softmax", tensor_ptr);
+    }
     // GPU dispatch: native GPU log_softmax kernel (last dim) or CPU-redirect (other dims)
     {
         let tensor = NslTensor::from_ptr(tensor_ptr);

@@ -7,7 +7,7 @@ pub extern "C" fn nsl_enumerate(list_ptr: i64) -> i64 {
     for i in 0..src.len {
         let pair = nsl_list_new();
         nsl_list_push(pair, i);
-        nsl_list_push(pair, unsafe { *src.data.add(i as usize) });
+        nsl_list_push(pair, src.share(i as usize));
         nsl_list_push(result, pair);
     }
     result
@@ -21,8 +21,8 @@ pub extern "C" fn nsl_zip(list_a: i64, list_b: i64) -> i64 {
     let result = nsl_list_new();
     for i in 0..min_len {
         let pair = nsl_list_new();
-        nsl_list_push(pair, unsafe { *a.data.add(i as usize) });
-        nsl_list_push(pair, unsafe { *b.data.add(i as usize) });
+        nsl_list_push(pair, a.share(i as usize));
+        nsl_list_push(pair, b.share(i as usize));
         nsl_list_push(result, pair);
     }
     result
@@ -33,7 +33,7 @@ pub extern "C" fn nsl_reversed(list_ptr: i64) -> i64 {
     let src = NslList::checked(list_ptr);
     let result = nsl_list_new();
     for i in (0..src.len).rev() {
-        nsl_list_push(result, unsafe { *src.data.add(i as usize) });
+        nsl_list_push(result, src.share(i as usize));
     }
     result
 }

@@ -102,7 +102,7 @@ fn list_tensors(list_ptr: i64) -> Vec<i64> {
     }
     let list = crate::list::NslList::from_ptr(list_ptr);
     (0..list.len as usize)
-        .map(|i| unsafe { *list.data.add(i) })
+        .map(|i| list.share(i))
         .filter(|&t| t != 0)
         .collect()
 }

@@ -3,7 +3,9 @@ use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{Linkage, Module};
 
-use nsl_ast::stmt::StmtKind;
+use nsl_ast::expr::{Expr, ExprKind};
+use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_ast::visitor::{walk_expr, Visitor};
 
 use super::Compiler;
 use crate::context::FuncState;
@@ -12,7 +14,7 @@ use crate::error::CodegenError;
 impl Compiler<'_> {
     // ── Pass 3: Compile top-level stmts into main() ─────────────────
 
-    pub fn compile_main(&mut self, stmts: &[nsl_ast::stmt::Stmt]) -> Result<(), CodegenError> {
+    pub fn compile_main(&mut self, stmts: &[Stmt]) -> Result<(), CodegenError> {
         // Item 2 step 2: the phase scope lives at the CALLEE, not at each call
         // site. Reaches compile_train_block_inner, and with it most registered passes.
         // Scoping here means every caller — including ones added later — is
@@ -50,12 +52,11 @@ impl Compiler<'_> {
             .cloned()
             .collect();
 
-        // A program of definitions only runs its `fn main()`, if it has one.
         // A library has no program to run.
-        let runs_main_fn = top_level.is_empty();
-        if runs_main_fn && self.compile_options.export.shared_lib {
+        if top_level.is_empty() && self.compile_options.export.shared_lib {
             return Ok(());
         }
+        let runs_main_fn = self.runs_fn_main(stmts, &top_level)?;
 
         let mut sig = self.module.make_signature();
         sig.call_conv = self.call_conv;
@@ -298,13 +299,8 @@ impl Compiler<'_> {
             for stmt in &top_level {
                 self.compile_stmt(&mut builder, &mut state, stmt)?;
             }
-            if runs_main_fn && let Some((_, sig)) = self.registry.functions.get("main") {
-                if !sig.params.is_empty() {
-                    return Err(CodegenError::new(
-                        "nothing calls `fn main`: the program has no other statements, and `main` takes arguments",
-                    ));
-                }
-                self.compile_call_by_name(&mut builder, "main", &[])?;
+            if runs_main_fn {
+                self.run_fn_main(&mut builder)?;
             }
 
             let current = state.current_block.unwrap_or(entry);
@@ -890,4 +886,83 @@ impl Compiler<'_> {
             None
         }
     }
+
+    /// Whether `fn main()` is what runs: the program has no statements of its
+    /// own outside its definitions, or only constants beside a `fn main` of its
+    /// own that is named nowhere outside its definition. A name anywhere else
+    /// may be a call a constant reaches, and `main` must not run twice. An
+    /// imported module's `main` is not looked for past a constant: that module
+    /// may have called it already, and nothing here can tell. A program with
+    /// statements runs them, and a `fn main` of its own that nothing refers to
+    /// would never run, which is refused rather than left silent. A library has
+    /// no program to run.
+    pub(crate) fn runs_fn_main(&self, stmts: &[Stmt], top_level: &[Stmt]) -> Result<bool, CodegenError> {
+        if self.compile_options.export.shared_lib {
+            return Ok(false);
+        }
+        let own_main = |s: &Stmt| matches!(&undecorated(s).kind, StmtKind::FnDef(f) if self.resolve_sym(f.name) == "main");
+        let own = stmts.iter().any(own_main);
+        let named = stmts.iter().filter(|s| !own_main(s)).any(|s| self.refers_to_main(s));
+        if top_level.is_empty() || (own && !named && top_level.iter().all(is_binding_only)) {
+            return Ok(true);
+        }
+        if own && !named {
+            return Err(CodegenError::new(
+                "`fn main` is never called: a program with statements outside its definitions runs \
+                 those, not `main`. Call `main()` from them, or move them into `main`",
+            ));
+        }
+        Ok(false)
+    }
+
+    /// Call `fn main()`, if the program has one.
+    pub(crate) fn run_fn_main(&mut self, builder: &mut FunctionBuilder) -> Result<(), CodegenError> {
+        if let Some((_, sig)) = self.registry.functions.get("main") {
+            if !sig.params.is_empty() {
+                return Err(CodegenError::new(
+                    "nothing calls `fn main`: the program has no statements of its own, and `main` takes arguments",
+                ));
+            }
+            self.compile_call_by_name(builder, "main", &[])?;
+        }
+        Ok(())
+    }
+
+    /// Whether any expression in `stmt`, at any depth, names `main`.
+    fn refers_to_main(&self, stmt: &Stmt) -> bool {
+        struct Names<'a, 'b> {
+            compiler: &'a Compiler<'b>,
+            found: bool,
+        }
+        impl Visitor for Names<'_, '_> {
+            fn visit_expr(&mut self, expr: &Expr) {
+                match &expr.kind {
+                    ExprKind::Ident(sym) if self.compiler.resolve_sym(*sym) == "main" => self.found = true,
+                    _ => walk_expr(self, expr),
+                }
+            }
+        }
+        let mut names = Names { compiler: self, found: false };
+        names.visit_stmt(stmt);
+        names.found
+    }
+}
+
+fn undecorated(stmt: &Stmt) -> &Stmt {
+    match &stmt.kind {
+        StmtKind::Decorated { stmt, .. } => undecorated(stmt),
+        _ => stmt,
+    }
+}
+
+/// A statement that only makes a name: a `const`, or a decorated definition.
+fn is_binding_only(stmt: &Stmt) -> bool {
+    matches!(
+        undecorated(stmt).kind,
+        StmtKind::VarDecl { is_const: true, .. }
+            | StmtKind::FnDef(_)
+            | StmtKind::StructDef(_)
+            | StmtKind::ModelDef(_)
+            | StmtKind::EnumDef(_)
+    )
 }

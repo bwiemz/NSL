@@ -873,7 +873,7 @@ impl Compiler<'_> {
     /// with the other loop lets, so each iteration releases the one before.
     pub(crate) fn loop_owned_bindings(&self, state: &FuncState, body: &Block) -> Vec<Symbol> {
         let mut names = Vec::new();
-        self.collect_owned_bindings(state, body, false, &mut names);
+        self.collect_owned_bindings(state, body, false, false, &mut names);
         // A predeclared slot reads as zero until its `let`: not for a name
         // that means something else there.
         names.retain(|sym| {
@@ -888,6 +888,7 @@ impl Compiler<'_> {
         state: &FuncState,
         block: &Block,
         nested: bool,
+        in_grad: bool,
         out: &mut Vec<Symbol>,
     ) {
         for stmt in &block.stmts {
@@ -901,7 +902,12 @@ impl Compiler<'_> {
                         if nested
                             && (self.releasing.lets.contains(&pattern.id)
                                 || (self.node_type(value.id).is_tensor()
-                                    && self.owns_binding(state, pattern.id))) =>
+                                    && self.owns_binding(state, pattern.id))
+                                // `name = xs[i]` of a releasing list takes a
+                                // reference each time it runs. Not in a `grad`
+                                // block, where it only borrows.
+                                || (!in_grad
+                                    && self.reads_list_tensor_for_a_name(state, value))) =>
                     {
                         out.push(*sym);
                     }
@@ -928,21 +934,21 @@ impl Compiler<'_> {
                     // runs on the tape; source AD frees its intermediates
                     // itself.
                     if !self.grad_uses_source_ad(grad) {
-                        self.collect_owned_bindings(state, &grad.body, true, out);
+                        self.collect_owned_bindings(state, &grad.body, true, true, out);
                     }
                 }
                 StmtKind::If { then_block, elif_clauses, else_block, .. } => {
-                    self.collect_owned_bindings(state, then_block, true, out);
+                    self.collect_owned_bindings(state, then_block, true, in_grad, out);
                     for (_, block) in elif_clauses {
-                        self.collect_owned_bindings(state, block, true, out);
+                        self.collect_owned_bindings(state, block, true, in_grad, out);
                     }
                     if let Some(block) = else_block {
-                        self.collect_owned_bindings(state, block, true, out);
+                        self.collect_owned_bindings(state, block, true, in_grad, out);
                     }
                 }
                 StmtKind::Match { arms, .. } => {
                     for arm in arms {
-                        self.collect_owned_bindings(state, &arm.body, true, out);
+                        self.collect_owned_bindings(state, &arm.body, true, in_grad, out);
                     }
                 }
                 _ => {}

@@ -163,6 +163,16 @@ impl ModuleGraph {
                     let name = interner.resolve(name.0).unwrap_or("<unknown>");
                     out.declared_names.insert(name.to_string());
                 }
+                if let StmtKind::Decorated { stmt: inner, .. } = &stmt.kind
+                    && let StmtKind::ModelDef(model_def) = &inner.kind
+                {
+                    for member in &model_def.members {
+                        if let nsl_ast::decl::ModelMember::Method(def, _) = member {
+                            let name = interner.resolve(def.name.0).unwrap_or("<unknown>");
+                            out.decorated_methods.insert(name.to_string());
+                        }
+                    }
+                }
                 match &stmt.kind {
                     StmtKind::FnDef(fn_def) => {
                         let name = interner.resolve(fn_def.name.0).unwrap_or("<unknown>").to_string();

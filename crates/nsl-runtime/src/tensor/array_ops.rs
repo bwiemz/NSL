@@ -416,7 +416,8 @@ fn int_op(op: i64, x: i64, y: i64) -> i64 {
             if y < 0 {
                 fail("integers to negative integer powers are not allowed");
             }
-            (x as i32).wrapping_pow(y.min(i64::from(u32::MAX)) as u32) as i64
+            // Beyond i64 is beyond every integer dtype: `int_result` refuses it.
+            x.checked_pow(y.min(i64::from(u32::MAX)) as u32).unwrap_or(i64::MAX)
         }
         _ => {
             if y == 0 {
@@ -430,6 +431,23 @@ fn int_op(op: i64, x: i64, y: i64) -> i64 {
             if op == OP_MOD { r } else { q }
         }
     }
+}
+
+/// `v`, the integer result of `op`, if the result's dtype holds it: writing it
+/// anyway would saturate or panic.
+fn int_result(op: i64, v: i64, dtype: u16) -> f64 {
+    let fits = if dtype == super::DTYPE_U16_TOKEN {
+        u16::try_from(v).is_ok()
+    } else {
+        i32::try_from(v).is_ok()
+    };
+    if !fits {
+        fail(&format!(
+            "integer `{}` overflows the result's dtype; convert the tensor with `.to(f64)` first",
+            op_name(op)
+        ));
+    }
+    v as f64
 }
 
 /// Run `$body` with `$f` bound to the kernel of `$op` on a pair of elements of
@@ -558,11 +576,8 @@ pub extern "C" fn nsl_tensor_elementwise_pair(a_ptr: i64, b_ptr: i64, op: i64) -
         // Integers divide as integers; a zero divisor aborts, so no threads.
         let out = alloc(plan.out_shape(), dtype);
         plan.walk(|i, ia, ib| {
-            set(
-                out,
-                i,
-                int_op(op, a.get(ia) as i64, b.get(ib) as i64) as f64,
-            )
+            let v = int_op(op, a.get(ia) as i64, b.get(ib) as i64);
+            set(out, i, int_result(op, v, dtype))
         });
         out
     };
@@ -601,7 +616,7 @@ pub extern "C" fn nsl_tensor_elementwise_number(a_ptr: i64, s: f64, op: i64, rev
         let out = alloc(&a.shape(), dtype);
         for i in 0..a.len() {
             let (x, y) = pair(a.get(i));
-            set(out, i, int_op(op, x as i64, y as i64) as f64);
+            set(out, i, int_result(op, int_op(op, x as i64, y as i64), dtype));
         }
         out
     } else if let Some(out) = (op == OP_POW && reversed == 0)
@@ -883,9 +898,7 @@ fn listed_dims(what: &str, dims: i64, ndim: i64) -> Vec<usize> {
     if ndim == 0 {
         fail(&format!("{what}: a tensor of no dimensions has no dim to name"));
     }
-    // SAFETY: the list's `len` slots.
-    let slots = unsafe { std::slice::from_raw_parts(list.data, list.len as usize) };
-    let mut named: Vec<usize> = slots.iter().map(|&d| resolve_dim(what, d, ndim)).collect();
+    let mut named: Vec<usize> = list.peek_all().iter().map(|&d| resolve_dim(what, d, ndim)).collect();
     named.sort_unstable();
     if let Some(pair) = named.windows(2).find(|pair| pair[0] == pair[1]) {
         fail(&format!("{what}: dim {} is listed twice", pair[0]));
@@ -1069,13 +1082,8 @@ pub(crate) fn require_f32_indices(what: &str, n: usize) {
 // === Construction ===
 
 fn list_items(list_ptr: i64) -> &'static [i64] {
-    let list = NslList::from_ptr(list_ptr);
-    if list.len == 0 {
-        &[]
-    } else {
-        // SAFETY: a list holds `len` i64 slots.
-        unsafe { std::slice::from_raw_parts(list.data, list.len as usize) }
-    }
+    // Numbers, or inner lists of numbers, read into the new tensor.
+    NslList::from_ptr(list_ptr).peek_all()
 }
 
 /// How a list's element was stored: 0 float (the f64's bits), 1 int, 2 bool.
