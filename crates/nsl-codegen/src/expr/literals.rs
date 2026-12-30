@@ -384,12 +384,15 @@ impl Compiler<'_> {
         expr: &Expr,
         val: Value,
     ) -> bool {
+        builder.func.dfg.value_type(val) == cl_types::I64 && self.may_be_lent(expr)
+    }
+
+    /// [`Self::takes_lent_value`], before there is a value to look at.
+    pub(crate) fn may_be_lent(&self, expr: &Expr) -> bool {
         let ty = self.node_type(expr.id);
         let unknown = ty.is_indeterminate()
             || matches!(ty, Type::Optional(inner) if inner.is_tensor());
-        unknown
-            && builder.func.dfg.value_type(val) == cl_types::I64
-            && self.stored_refs.borrowed_element(expr.id)
+        unknown && self.stored_refs.borrowed_element(expr.id)
     }
 
     /// Give a list that is freed with its tensors its reference to `val`, the

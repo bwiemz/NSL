@@ -177,3 +177,55 @@ fn a_tuple_that_stays_in_the_function_holds_nothing() {
     assert!(out.status.success(), "{:?}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
     assert_eq!(stdout.trim(), "16384");
 }
+
+/// A tuple that could leave but does not: the name it is bound to gives the
+/// references up. 4,000 calls of 64 KiB stay under the limit.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tuple_that_could_leave_but_stays_is_given_up() {
+    let program = "fn skipped(t, out: List<(Tensor, int)>):\n    let p = (t, 1)\n    \
+        if out.len() > 0:\n        out.append(p)\n\n\
+        fn chosen(t, out: List<(Tensor, int)>):\n    let p = (t, 1) if 1 > 0 else (t, 2)\n    \
+        if out.len() > 0:\n        out.append(p)\n\n\
+        fn replaced(t, out: List<(Tensor, int)>):\n    let p = (t, 1)\n    \
+        p = (zeros([4]), 2)\n    out.append(p)\n\n\
+        fn run():\n    let x = ones([16384])\n    let out: List<(Tensor, int)> = []\n    \
+        let others: List<(Tensor, int)> = []\n    for i in range(4000):\n        \
+        skipped(x * 1.0, out)\n        chosen(x * 1.0, out)\n        \
+        replaced(x * 1.0, others)\n    print(out.len() + others.len())\n\n\
+        run()\n";
+    let dir = tempfile::tempdir().unwrap();
+    let out = nsl(dir.path(), &[("program.nsl", program)], &["build", "-o", "steps"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new("sh")
+        .args(["-c", "ulimit -v 153600; exec ./steps"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{:?}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout.trim(), "4000");
+}
+
+/// Giving those references up takes nothing from what did get the tuple, or
+/// from a tensor the tuple was made with.
+#[test]
+fn a_name_that_gives_its_tuple_up_takes_nothing_else() {
+    let program = "fn total(t: Tensor) -> float:\n    return t.sum().item()\n\n\
+        fn keep(t, out: List<(Tensor, int)>):\n    for i in range(3):\n        \
+        let p = (t, i)\n        if i == 1:\n            out.append(p)\n\n\
+        fn later(t, out: List<(int) -> float>):\n    let p = (t, 1)\n    \
+        let q = (t, 2)\n    out.append(|i: int| total(p[0]) + float(i))\n    \
+        if out.len() > 9:\n        out.append(|i: int| total(q[0]))\n\n\
+        fn mixed(t, x: Tensor, out: List<(Tensor, Tensor)>) -> Tensor:\n    \
+        let p = (t, x * 3.0)\n    if out.len() > 9:\n        out.append(p)\n    \
+        let (a, b) = p\n    p = (t, x)\n    return b\n\n\
+        fn run():\n    let out: List<(Tensor, int)> = []\n    keep(ones([4]) * 2.0, out)\n    \
+        let fns: List<(int) -> float> = []\n    later(ones([4]) * 2.0, fns)\n    \
+        let pairs: List<(Tensor, Tensor)> = []\n    \
+        let b = mixed(ones([4]) * 2.0, ones([4]), pairs)\n    let junk = full([4], 99.0)\n    \
+        print(out[0][0].sum().item())\n    let f = fns[0]\n    print(f(0))\n    \
+        print(b.sum().item())\n    print(junk.sum().item())\n\n\
+        run()\n";
+    prints(&[("program.nsl", program)], "8 8 12 396");
+}
