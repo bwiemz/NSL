@@ -144,6 +144,11 @@ impl ScopeMap {
         None
     }
 
+    /// The names declared in `scope` itself.
+    pub fn names(&self, scope: ScopeId) -> impl Iterator<Item = Symbol> + '_ {
+        self.scopes[scope.0 as usize].symbols.keys().copied()
+    }
+
     pub fn parent(&self, scope: ScopeId) -> Option<ScopeId> {
         self.scopes[scope.0 as usize].parent
     }

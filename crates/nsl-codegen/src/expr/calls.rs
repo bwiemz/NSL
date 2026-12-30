@@ -237,6 +237,11 @@ impl Compiler<'_> {
         // tensor local named `sum` keeps builtin dispatch exactly as
         // before (rerouting it through an integer-as-pointer jump would
         // be worse than the status quo in every way).
+        //
+        // A variable or parameter named like a function or a builtin no
+        // longer gets here: the front end writes its call `(f)(x)`, whatever
+        // bound it (`Rewrite::CallValue`), which also covers loop, match and
+        // tuple names, and values that are not functions.
         if let ExprKind::Ident(sym) = &callee.kind
             && state.live_fn_bindings.contains_key(sym)
             && state.variables.contains_key(sym)
@@ -3920,7 +3925,22 @@ impl Compiler<'_> {
                          (it is not written out where the program takes the class {model} as a value)"
                     )
                 }
-                ty => format!("cannot call expression of type {ty:?}"),
+                ty => match Self::called_variable(state, callee) {
+                    Some(sym) => {
+                        let name = self.resolve_sym(sym);
+                        let what = if ty.is_indeterminate() {
+                            "its type is not known".to_string()
+                        } else {
+                            format!("it is a {ty:?}")
+                        };
+                        format!(
+                            "cannot call `{name}`: it is a variable or parameter here, not a function \
+                             or builtin of that name, and {what}. Annotate it with its function type, \
+                             such as `(int) -> int`, or rename it"
+                        )
+                    }
+                    None => format!("cannot call expression of type {ty:?}"),
+                },
             }));
         };
         let value = self.compile_expr(builder, state, callee)?;
@@ -3928,6 +3948,18 @@ impl Compiler<'_> {
             .ins()
             .load(cl_types::I64, MemFlagsData::trusted(), value, crate::closure::CODE);
         Ok(Callee { value, code, params, ret: *ret })
+    }
+
+    /// The variable that `(f)(x)` calls: how the front end writes the call of
+    /// a value that hides another meaning of its name.
+    pub(crate) fn called_variable(state: &FuncState, callee: &Expr) -> Option<nsl_ast::Symbol> {
+        let ExprKind::Paren(inner) = &callee.kind else {
+            return None;
+        };
+        match crate::tuple_ownership::unparen(inner).kind {
+            ExprKind::Ident(sym) if state.variables.contains_key(&sym) => Some(sym),
+            _ => None,
+        }
     }
 
     pub(crate) fn call_callee(

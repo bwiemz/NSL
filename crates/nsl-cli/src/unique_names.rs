@@ -408,6 +408,14 @@ pub(crate) fn apply_rewrites(
     walk.rewrites.len() < asked
 }
 
+/// `expr` without the parentheses around it.
+fn unwrapped(expr: Expr) -> Expr {
+    match expr.kind {
+        ExprKind::Paren(inner) => unwrapped(*inner),
+        kind => Expr { kind, ..expr },
+    }
+}
+
 /// The call a pipe stands for (see [`Rewrite::PipeCall`]).
 fn pipe_call(pipe: ExprKind) -> ExprKind {
     let ExprKind::Pipe { left, right } = pipe else { return pipe };
@@ -865,10 +873,13 @@ impl Renamer {
             let span = e.span;
             let inner = std::mem::replace(e, Expr { kind: ExprKind::NoneLiteral, span, id: NodeId::next() });
             e.kind = match (rewrite, self.forward) {
-                (Rewrite::CallForward, Some(member)) => ExprKind::MemberAccess { object: Box::new(inner), member },
+                (Rewrite::CallForward, Some(member)) => {
+                    ExprKind::MemberAccess { object: Box::new(unwrapped(inner)), member }
+                }
                 (Rewrite::CallForward, None) => inner.kind,
                 (Rewrite::ListOfOne, _) => ExprKind::ListLiteral(vec![inner]),
                 (Rewrite::PipeCall, _) => pipe_call(inner.kind),
+                (Rewrite::CallValue, _) => ExprKind::Paren(Box::new(inner)),
             };
         }
     }
