@@ -174,6 +174,9 @@ struct Walk<'a, 'f> {
     /// What each name other than a candidate's is bound and assigned: the
     /// functions its new tensors rest on, or `None` for any other value.
     held: HashMap<Symbol, Option<HashSet<String>>>,
+    /// `Some` for the walks of [`returns`] and [`tuple_returns`]: each name
+    /// bound or assigned another's tensor, with that other.
+    aliases: Option<Vec<(Symbol, Symbol)>>,
     /// The values put into each candidate that are not new themselves.
     stored: Vec<(Symbol, Source)>,
     /// The functions the new values put into each candidate rest on.
@@ -358,6 +361,23 @@ impl Walk<'_, '_> {
         let new = self.is_tensor(value) && (self.facts.new_value)(value, &mut rests);
         self.named.extend(rests.names);
         new.then_some(rests.functions)
+    }
+
+    /// `name` bound or assigned `value`, when that is another name's tensor
+    /// and this walk follows such aliases: the value is then accounted for.
+    fn holds_alias(&mut self, name: Symbol, value: Option<&Expr>) -> bool {
+        let Some(value) = value.filter(|value| self.capturing == 0 && self.is_tensor(value)) else {
+            return false;
+        };
+        let Some(source) = self.plain_name(value) else {
+            return false;
+        };
+        let Some(aliases) = &mut self.aliases else {
+            return false;
+        };
+        aliases.push((name, source));
+        self.hold(name, Some(Vec::new()));
+        true
     }
 
     /// `name` bound or assigned `value`, or something this walk does not see.
@@ -681,7 +701,7 @@ impl Walk<'_, '_> {
                     // `total += v` is `total = total + v`.
                     self.holds(*name, None);
                     self.operand(value);
-                } else {
+                } else if op != AssignOp::Assign || !self.holds_alias(*name, Some(value)) {
                     self.holds(*name, (op == AssignOp::Assign).then_some(value));
                     self.visit_expr(value);
                 }
@@ -732,6 +752,9 @@ impl Visitor for Walk<'_, '_> {
                     self.bind(name);
                     *self.lets.entry(name).or_default() += 1;
                     if !self.candidates.contains(&name) {
+                        if self.holds_alias(name, value.as_ref()) {
+                            return;
+                        }
                         self.holds(name, value.as_ref());
                         if let Some(value) = value {
                             self.visit_expr(value);
@@ -930,6 +953,7 @@ fn walk<'a, 'f>(
     dicts_count: bool,
     slots: Option<Slots>,
     tuples: Option<Vec<Option<Vec<Returned>>>>,
+    aliases: Option<Vec<(Symbol, Symbol)>>,
 ) -> Walk<'a, 'f> {
     let mut walk = Walk {
         facts,
@@ -945,6 +969,7 @@ fn walk<'a, 'f>(
         named: HashSet::new(),
         shared: HashSet::new(),
         held: HashMap::new(),
+        aliases,
         stored: Vec::new(),
         needs: Vec::new(),
         returned: Vec::new(),
@@ -991,6 +1016,43 @@ impl Walk<'_, '_> {
             && !params.contains(&name)
             && !self.shared.contains(&name);
         only.then(|| self.held.get(&name)?.as_ref()).flatten()
+    }
+
+    /// `name` and every name it shares tensors with through `a = b`.
+    fn alias_group(&self, name: Symbol) -> HashSet<Symbol> {
+        let aliases = self.aliases.as_deref().unwrap_or_default();
+        let mut group = HashSet::from([name]);
+        let mut next = vec![name];
+        while let Some(member) = next.pop() {
+            for &(a, b) in aliases {
+                for (from, to) in [(a, b), (b, a)] {
+                    if from == member && group.insert(to) {
+                        next.push(to);
+                    }
+                }
+            }
+        }
+        group
+    }
+
+    /// The functions the tensor a returned `name` holds rests on, when the
+    /// caller's reference is the only one to outlive the function: the name and
+    /// those it is aliased with are each [`Self::alone`] and in no list. Each
+    /// took a reference of its own, and ends with the function.
+    fn leaves_alone(
+        &self,
+        name: Symbol,
+        params: &HashSet<Symbol>,
+        listed: &HashSet<Symbol>,
+    ) -> Option<Vec<String>> {
+        let mut needs = Vec::new();
+        for member in self.alias_group(name) {
+            if listed.contains(&member) {
+                return None;
+            }
+            needs.extend(self.alone(member, params)?.iter().cloned());
+        }
+        Some(needs)
     }
 
     /// The names put into a candidate list.
@@ -1101,7 +1163,7 @@ pub(super) fn find(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> Te
     if candidates.is_empty() {
         return TensorLists::default();
     }
-    let mut walk = walk(body, facts, candidates, false, None, None);
+    let mut walk = walk(body, facts, candidates, false, None, None, None);
     if walk.shadowed(params) {
         return TensorLists::default();
     }
@@ -1119,7 +1181,7 @@ pub(super) fn find(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> Te
 /// to: each is alone in the sense of a list's names, and is neither returned
 /// nor put into a list.
 pub(super) fn given_to_dicts(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> HashSet<Symbol> {
-    let walk = walk(body, facts, candidates(body), true, None, None);
+    let walk = walk(body, facts, candidates(body), true, None, None, None);
     if walk.shadowed(params) {
         return HashSet::new();
     }
@@ -1149,7 +1211,7 @@ pub(super) fn given_to_dicts(body: &[Stmt], params: &HashSet<Symbol>, facts: &Fa
 
 /// What the slots of the lists in `body` may release.
 pub(super) fn list_slots(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> ListSlots {
-    let mut walk = walk(body, facts, HashSet::new(), false, Some(Slots::default()), None);
+    let mut walk = walk(body, facts, HashSet::new(), false, Some(Slots::default()), None, None);
     let slots = walk.slots.take().unwrap_or_default();
     if walk.shadowed(params) {
         return ListSlots::default();
@@ -1193,7 +1255,7 @@ pub(super) fn returns(def: &FnDef, facts: &Facts) -> Option<Vec<String>> {
     }
     let body = &def.body.stmts;
     let params: HashSet<Symbol> = def.params.iter().map(|param| param.name).collect();
-    let walk = walk(body, facts, candidates(body), false, None, None);
+    let walk = walk(body, facts, candidates(body), false, None, None, Some(Vec::new()));
     if walk.shadowed(&params) {
         return None;
     }
@@ -1204,12 +1266,12 @@ pub(super) fn returns(def: &FnDef, facts: &Facts) -> Option<Vec<String>> {
         match returned {
             Returned::New(functions) => needs.extend_from_slice(functions),
             // A name a list also took is not the caller's alone.
-            Returned::Name(name) if !listed.contains(name) => {
+            Returned::Name(name) => {
                 if named.insert(*name) {
-                    needs.extend(walk.alone(*name, &params)?.iter().cloned());
+                    needs.extend(walk.leaves_alone(*name, &params, &listed)?);
                 }
             }
-            Returned::Name(_) | Returned::Other => return None,
+            Returned::Other => return None,
         }
     }
     (!walk.returned.is_empty()).then_some(needs)
@@ -1223,7 +1285,8 @@ pub(super) fn tuple_returns(def: &FnDef, facts: &Facts) -> Option<Vec<Option<Vec
     }
     let body = &def.body.stmts;
     let params: HashSet<Symbol> = def.params.iter().map(|param| param.name).collect();
-    let mut walk = walk(body, facts, candidates(body), false, None, Some(Vec::new()));
+    let tuples = Some(Vec::new());
+    let mut walk = walk(body, facts, candidates(body), false, None, tuples, Some(Vec::new()));
     if walk.shadowed(&params) {
         return None;
     }
@@ -1238,10 +1301,12 @@ pub(super) fn tuple_returns(def: &FnDef, facts: &Facts) -> Option<Vec<Option<Vec
         for items in &returns {
             match &items[i] {
                 Returned::New(functions) => needs.extend_from_slice(functions),
-                Returned::Name(name) if !listed.contains(name) => {
-                    needs.extend(walk.alone(*name, &params)?.iter().cloned());
+                // Each position takes a reference of its own, also where two
+                // hold one tensor.
+                Returned::Name(name) => {
+                    needs.extend(walk.leaves_alone(*name, &params, &listed)?);
                 }
-                Returned::Name(_) | Returned::Other => return None,
+                Returned::Other => return None,
             }
         }
         Some(needs)
