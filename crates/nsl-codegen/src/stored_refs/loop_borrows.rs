@@ -59,6 +59,11 @@ impl Binder {
         pattern_names(pattern, &mut names);
         Binder { names, source: subject.clone(), in_loop: None }
     }
+
+    /// The names it binds, and the value they are bound from.
+    pub(super) fn bound(&self) -> (&HashSet<Symbol>, &Expr) {
+        (&self.names, &self.source)
+    }
 }
 
 /// A loop over a tensor: its names and its statement.

@@ -2271,6 +2271,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- untyped-param-store-keeps-its-tensor -->
+- **Storing a parameter that has no type no longer leaves the container reading freed memory.** In `fn record(loss, history: List<Tensor>): history.append(loss)`, the compiler did not know `loss` was a tensor, so the list took no reference; the caller then freed its temporary and `history` read whatever took the memory.
+  - This covers appending or assigning into a list or dict, another name for the parameter, a list, tuple, dict or struct built around it, and the same inside methods, nested functions and lambdas.
+  - The store now behaves as it does for a typed parameter, memory included. One case costs more than before: a list the function fills and throws away used to take no memory with an untyped parameter, and now keeps the tensor, as it already did with a typed one.
+
 <!-- Int arguments of narrower int parameters (2026-12-30). -->
 - **An `int` can be passed to an `int32` or `int16` parameter.** The checker accepted it, but even `f(3)` for `fn f(v: int32)` failed the build with a Cranelift verifier error (`arg 0 has type i64, expected i32`). It now converts as `let x: int32 = n` does, wrapping a value out of range, in calls of functions, methods, constructors, lambdas and function values, in pipes, and in `map`, `filter` and `sorted`. An `int8` or `uint8` parameter still takes only a value of its own type.
 <!-- views-and-aliases-released -->

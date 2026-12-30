@@ -1,0 +1,129 @@
+//! A parameter with no type is not known to be a tensor until it is stored.
+//! The store takes the reference a typed parameter's would: without one the
+//! caller, done with what it passed, freed the tensor under the container.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn nsl(dir: &Path, files: &[(&str, &str)], args: &[&str]) -> Output {
+    for (name, source) in files {
+        std::fs::write(dir.join(name), source).unwrap();
+    }
+    Command::new(env!("CARGO_BIN_EXE_nsl"))
+        .args(args)
+        .arg(dir.join(files[0].0))
+        .current_dir(dir)
+        .env("NSL_STDLIB_PATH", Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib"))
+        // Freed memory is overwritten, so a tensor freed too early shows.
+        .env("MALLOC_PERTURB_", "165")
+        .output()
+        .unwrap()
+}
+
+const BOTH_AD: [&[&str]; 2] = [&[], &["--source-ad"]];
+
+#[track_caller]
+fn prints(files: &[(&str, &str)], expected: &str) {
+    for flags in BOTH_AD {
+        let dir = tempfile::tempdir().unwrap();
+        let out = nsl(dir.path(), files, &[&["run"], flags].concat());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{flags:?}: {:?}\n{stdout}\n{}\nprogram:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr),
+            files[0].1
+        );
+        let lines: Vec<&str> = stdout.split_whitespace().collect();
+        let wanted: Vec<&str> = expected.split_whitespace().collect();
+        assert_eq!(lines, wanted, "{flags:?} program:\n{}", files[0].1);
+    }
+}
+
+const PRELUDE: &str = "struct Box:\n    t: Tensor\n\n";
+
+/// Each case is the type of a container, how it starts, a body of
+/// `put(t, out)` that stores `t` in it, and how to read it back.
+#[track_caller]
+fn stores_keep_their_tensor(cases: &[(&str, &str, &str, &str)]) {
+    let mut source = PRELUDE.to_string();
+    let mut calls = String::new();
+    for (i, (ty, empty, body, read)) in cases.iter().enumerate() {
+        source += &format!(
+            "fn put{i}(t, out: {ty}):\n{body}\n\
+             fn case{i}():\n    let out: {ty} = {empty}\n    put{i}(ones([4]) * 2.0, out)\n    \
+             let junk = full([4], 99.0)\n    print({read}.sum().item())\n    \
+             print(junk.sum().item())\n\n"
+        );
+        calls += &format!("case{i}()\n");
+    }
+    prints(&[("program.nsl", &(source + &calls))], &"8 396 ".repeat(cases.len()));
+}
+
+#[test]
+fn a_tensor_appended_or_assigned_is_kept() {
+    stores_keep_their_tensor(&[
+        ("List<Tensor>", "[]", "    out.append(t)\n", "out[0]"),
+        ("List<Tensor>", "[zeros([4])]", "    out[0] = t\n", "out[0]"),
+        ("dict<str, Tensor>", "{}", "    out[\"k\"] = t\n", "out[\"k\"]"),
+    ]);
+}
+
+#[test]
+fn another_name_for_the_parameter_is_kept_too() {
+    stores_keep_their_tensor(&[
+        ("List<Tensor>", "[]", "    let u = t\n    let v = u\n    out.append(v)\n", "out[0]"),
+        (
+            "List<Tensor>",
+            "[]",
+            "    match t:\n        case u:\n            out.append(u)\n",
+            "out[0]",
+        ),
+        ("List<Tensor>", "[]", "    out.append(t if 1 > 0 else t)\n", "out[0]"),
+    ]);
+}
+
+#[test]
+fn a_container_built_around_the_parameter_keeps_it() {
+    stores_keep_their_tensor(&[
+        ("List<list<Tensor>>", "[]", "    out.append([t])\n", "out[0][0]"),
+        ("List<list<Tensor>>", "[]", "    let xs = [t]\n    out.append(xs)\n", "out[0][0]"),
+        ("List<(Tensor, int)>", "[]", "    out.append((t, 1))\n", "out[0][0]"),
+        ("List<(Tensor, int)>", "[]", "    let p = (t, 1)\n    out.append(p)\n", "out[0][0]"),
+        ("List<dict<str, Tensor>>", "[]", "    out.append({\"k\": t})\n", "out[0][\"k\"]"),
+        ("List<Box>", "[]", "    out.append(Box(t=t))\n", "out[0].t"),
+        ("dict<str, list<Tensor>>", "{}", "    out[\"k\"] = [t]\n", "out[\"k\"][0]"),
+    ]);
+}
+
+/// A training loop's history, a function value, a method, a nested function,
+/// the top level and a function of another file.
+#[test]
+fn a_store_behind_any_call_keeps_it() {
+    let helper = "fn record(loss, history: List<Tensor>):\n    history.append(loss)\n";
+    let main = "from helper import record\n\n\
+        fn local(t, out: List<Tensor>):\n    out.append(t)\n\n\
+        fn outer(t, out: List<Tensor>):\n    local(t, out)\n\n\
+        model M:\n    w: Tensor = zeros([4])\n\n    fn put(self, t, out: List<Tensor>):\n        \
+        out.append(t)\n\n\
+        fn run():\n    let history: List<Tensor> = []\n    let x = ones([4])\n    \
+        for i in range(3):\n        let loss = x * 2.0\n        record(loss, history)\n    \
+        let g = local\n    g(x * 2.0, history)\n    \
+        let m = M()\n    m.put(x * 2.0, history)\n    \
+        outer(x * 2.0, history)\n    \
+        fn nested(t, o: List<Tensor>):\n        let u = t\n        o.append(u)\n    \
+        nested(x * 2.0, history)\n    \
+        let junk = full([4], 99.0)\n    for h in history:\n        print(h.sum().item())\n    \
+        print(junk.sum().item())\n\n\
+        run()\n\n\
+        let out: List<Tensor> = []\n\
+        local(ones([4]) * 2.0, out)\n\
+        let more = full([4], 99.0)\n\
+        print(out[0].sum().item())\n\
+        print(more.sum().item())\n";
+    prints(
+        &[("program.nsl", main), ("helper.nsl", helper)],
+        "8 8 8 8 8 8 8 396 8 396",
+    );
+}

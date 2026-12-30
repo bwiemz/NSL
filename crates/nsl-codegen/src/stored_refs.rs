@@ -273,6 +273,7 @@ impl StoredRefs {
             local: true,
             params: Vec::new(),
             facts: Facts::of(stmts, &[], resolve),
+            lent: HashSet::new(),
         }];
         for (is_local, defs) in [(false, &imported), (true, &local)] {
             for (key, def) in defs {
@@ -280,11 +281,18 @@ impl StoredRefs {
                 refs.callees.insert(key.clone(), Callee::new(params));
                 let params: Vec<Symbol> = def.params.iter().map(|p| p.name).collect();
                 let facts = Facts::of(&def.body.stmts, &params, resolve);
+                let lent = if is_local {
+                    let names = with_aliases(params.iter().copied().collect(), &facts);
+                    Reads::in_body(&def.body.stmts, &names, types.is_tensor).found
+                } else {
+                    HashSet::new()
+                };
                 bodies.push(Body {
                     key: Some(key.clone()),
                     local: is_local,
                     params,
                     facts,
+                    lent,
                 });
             }
         }
@@ -359,6 +367,7 @@ impl StoredRefs {
                 local: true,
                 params: model.params.iter().map(|p| p.name).collect(),
                 facts,
+                lent: HashSet::new(),
             });
         }
 
@@ -367,6 +376,10 @@ impl StoredRefs {
             let mut changed = false;
             let mut outlives = HashSet::new();
             let mut found = Vec::new();
+            // What a function was lent and stores: a parameter with no type
+            // is only known to be a tensor where it is stored, and the store
+            // takes the reference there that a typed one's would.
+            let mut handed = HashSet::new();
             for body in &bodies {
                 let walk = Walk {
                     refs: &refs,
@@ -388,6 +401,13 @@ impl StoredRefs {
                 let stored: HashSet<Symbol> = kept.held.union(&kept.seen).copied().collect();
                 walk.rebound(&mut kept);
                 if body.local {
+                    let stored_values = body.facts.stored.iter().map(|expr| expr.id);
+                    handed.extend(stored_values.filter(|id| body.lent.contains(id)));
+                    handed.extend(kept.elements.intersection(&body.lent).copied());
+                    let mut seen = HashSet::new();
+                    for value in body.facts.stored.iter().chain(&body.facts.appended) {
+                        in_tuples(value, &body.facts, &body.lent, &mut seen, &mut handed);
+                    }
                     outlives.extend(kept.elements);
                     outlives.extend(walk.fields_in_named_containers());
                     outlives.extend(returned.fields.iter().copied());
@@ -404,7 +424,7 @@ impl StoredRefs {
             // there, as in any body. What it returns is for the call through
             // the value to hold, by its mask; only what a lambda captured and
             // returns has no caller that could.
-            let mut borrowed = HashSet::new();
+            let mut borrowed = handed;
             let mut value_masks = HashMap::new();
             for body in &unannounced {
                 let mut walk = Walk {
@@ -638,6 +658,9 @@ struct Body {
     local: bool,
     params: Vec<Symbol>,
     facts: Facts,
+    /// Expressions that read a parameter, by its name or another. Only of a
+    /// function of this module.
+    lent: HashSet<NodeId>,
 }
 
 /// The places in one body where a value goes somewhere.
@@ -1120,50 +1143,142 @@ struct Unannounced {
     choices: HashSet<NodeId>,
 }
 
+/// Whether `expr` is one of `names`, or an `if` that may give one.
+fn reads(names: &HashSet<Symbol>, expr: &Expr) -> bool {
+    match &unparen(expr).kind {
+        ExprKind::Ident(name) => names.contains(name),
+        ExprKind::IfExpr { then_expr, else_expr, .. } => {
+            reads(names, then_expr) || reads(names, else_expr)
+        }
+        _ => false,
+    }
+}
+
+/// `names`, and the names of a body that get what one of them holds: `let u =
+/// t`, `u = t`, `let (u, _) = (t, 1)`, `case u` of a `match t`.
+fn with_aliases(mut names: HashSet<Symbol>, facts: &Facts) -> HashSet<Symbol> {
+    loop {
+        let known = names.len();
+        for (name, values) in &facts.bound {
+            if values.iter().any(|value| reads(&names, value)) {
+                names.insert(*name);
+            }
+        }
+        for (patterns, value) in &facts.destructures {
+            if let ExprKind::TupleLiteral(items) | ExprKind::ListLiteral(items) =
+                &unparen(value).kind
+                && items.len() == patterns.len()
+            {
+                for (pattern, item) in patterns.iter().zip(items) {
+                    if reads(&names, item) {
+                        pattern_names(pattern, &mut names);
+                    }
+                }
+            }
+        }
+        for binder in &facts.binders {
+            let (bound, source) = binder.bound();
+            if reads(&names, source) {
+                names.extend(bound);
+            }
+        }
+        if names.len() == known {
+            return names;
+        }
+    }
+}
+
+/// The parts of `lent` that a stored `value` puts in a tuple, which takes its
+/// reference where it is built, whatever holds the tuple afterwards.
+fn in_tuples(
+    value: &Expr,
+    facts: &Facts,
+    lent: &HashSet<NodeId>,
+    seen: &mut HashSet<Symbol>,
+    handed: &mut HashSet<NodeId>,
+) {
+    match &value.kind {
+        ExprKind::Paren(inner) => in_tuples(inner, facts, lent, seen, handed),
+        ExprKind::TupleLiteral(items) => {
+            for item in items {
+                if lent.contains(&item.id) {
+                    handed.insert(item.id);
+                }
+                in_tuples(item, facts, lent, seen, handed);
+            }
+        }
+        ExprKind::ListLiteral(items) => {
+            items.iter().for_each(|item| in_tuples(item, facts, lent, seen, handed));
+        }
+        ExprKind::DictLiteral(pairs) => {
+            pairs.iter().for_each(|(_, value)| in_tuples(value, facts, lent, seen, handed));
+        }
+        ExprKind::IfExpr { then_expr, else_expr, .. } => {
+            in_tuples(then_expr, facts, lent, seen, handed);
+            in_tuples(else_expr, facts, lent, seen, handed);
+        }
+        ExprKind::Ident(name) if seen.insert(*name) => {
+            for value in facts.bound.get(name).into_iter().flatten() {
+                in_tuples(value, facts, lent, seen, handed);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The reads of the names in `of`, and the values assigned that are one.
+struct Reads<'a> {
+    of: &'a HashSet<Symbol>,
+    is_tensor: &'a dyn Fn(&Expr) -> bool,
+    found: HashSet<NodeId>,
+    assigned: HashSet<NodeId>,
+    choices: HashSet<NodeId>,
+}
+
+impl<'a> Reads<'a> {
+    fn in_body(
+        stmts: &[Stmt],
+        of: &'a HashSet<Symbol>,
+        is_tensor: &'a dyn Fn(&Expr) -> bool,
+    ) -> Self {
+        let mut found = Reads {
+            of,
+            is_tensor,
+            found: HashSet::new(),
+            assigned: HashSet::new(),
+            choices: HashSet::new(),
+        };
+        stmts.iter().for_each(|stmt| found.visit_stmt(stmt));
+        found
+    }
+}
+
+impl Visitor for Reads<'_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        if let StmtKind::Assign { value, .. } = &stmt.kind
+            && reads(self.of, value)
+        {
+            self.assigned.insert(value.id);
+        }
+        walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        if reads(self.of, expr) {
+            self.found.insert(expr.id);
+            if matches!(expr.kind, ExprKind::IfExpr { .. }) && !(self.is_tensor)(expr) {
+                self.choices.insert(expr.id);
+            }
+        }
+        walk_expr(self, expr);
+    }
+}
+
 fn unannounced(
     stmts: &[Stmt],
     resolve: &dyn Fn(Symbol) -> String,
     is_tensor: &dyn Fn(&Expr) -> bool,
 ) -> Vec<Unannounced> {
-    /// The reads of the names in `of`, and the values assigned that are one.
-    struct Reads<'a> {
-        of: &'a HashSet<Symbol>,
-        is_tensor: &'a dyn Fn(&Expr) -> bool,
-        found: HashSet<NodeId>,
-        assigned: HashSet<NodeId>,
-        choices: HashSet<NodeId>,
-    }
-    impl Reads<'_> {
-        fn reads(&self, expr: &Expr) -> bool {
-            match &unparen(expr).kind {
-                ExprKind::Ident(name) => self.of.contains(name),
-                ExprKind::IfExpr { then_expr, else_expr, .. } => {
-                    self.reads(then_expr) || self.reads(else_expr)
-                }
-                _ => false,
-            }
-        }
-    }
-    impl Visitor for Reads<'_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            if let StmtKind::Assign { value, .. } = &stmt.kind
-                && self.reads(value)
-            {
-                self.assigned.insert(value.id);
-            }
-            walk_stmt(self, stmt);
-        }
-
-        fn visit_expr(&mut self, expr: &Expr) {
-            if self.reads(expr) {
-                self.found.insert(expr.id);
-                if matches!(expr.kind, ExprKind::IfExpr { .. }) && !(self.is_tensor)(expr) {
-                    self.choices.insert(expr.id);
-                }
-            }
-            walk_expr(self, expr);
-        }
-    }
     struct Find<'a> {
         /// How many blocks deep.
         depth: u32,
@@ -1182,25 +1297,15 @@ fn unannounced(
                 .filter(|name| lambda && !own.contains(name))
                 .copied()
                 .collect();
-            let lent_names: HashSet<Symbol> = own.union(&captures).copied().collect();
-            let reads = |of| {
-                let mut reads = Reads {
-                    of,
-                    is_tensor: self.is_tensor,
-                    found: HashSet::new(),
-                    assigned: HashSet::new(),
-                    choices: HashSet::new(),
-                };
-                stmts.iter().for_each(|stmt| reads.visit_stmt(stmt));
-                reads
-            };
+            let lent_names = with_aliases(own.union(&captures).copied().collect(), &facts);
             let Reads {
                 found: lent,
                 assigned,
                 choices,
                 ..
-            } = reads(&lent_names);
-            let captured = reads(&captures).found;
+            } = Reads::in_body(stmts, &lent_names, self.is_tensor);
+            let captures = with_aliases(captures, &facts);
+            let captured = Reads::in_body(stmts, &captures, self.is_tensor).found;
             self.found.push(Unannounced {
                 id,
                 name: None,
