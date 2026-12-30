@@ -155,7 +155,9 @@ without `->` returns nothing. Default parameter values, generic functions
 (`fn f<T>`) and variadic parameters are not supported.
 
 The statements outside functions are the program. A program without any runs
-its `fn main()`, if it has one; `const` declarations do not count as
+its `fn main()`, if it has one, or the `main` it imports by name
+(`from train import main`); the `main` of a module it only takes other names
+from is not run. `const` declarations do not count as
 statements, so `main` still runs with them, unless a `const` or a definition
 other than `main` itself names `main`: a `const` may call it that way, and it
 is not run a second time. A program with other statements runs those and not
