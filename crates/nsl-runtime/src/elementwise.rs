@@ -22,15 +22,20 @@ use crate::tensor::{
 
 /// Elements costed together by [`split`]: a vectorised element takes less
 /// than the nanosecond `par::split` counts in.
-const BLOCK: usize = 1024;
+pub(crate) const BLOCK: usize = 1024;
 
 /// Rough cost in ns of `BLOCK` f32 or f64 elements, which decides when threads
-/// are worth it: from about 400,000 elements.
+/// are worth it: from about 400,000 elements, or 40,000 in a run of kernels
+/// (`par::split_often`).
 pub(crate) const CHEAP: usize = BLOCK / 2;
 /// The same for f16 and bf16, which are converted on the way in and out.
 pub(crate) const HALF: usize = BLOCK * 4;
 
 /// `par::split` over `len` elements, `cost` ns per `BLOCK` of them.
+///
+/// Threads get whole blocks of `BLOCK`, so an element keeps its place in the
+/// vectorised loop however many they are. Where two NaNs meet, which one an
+/// operation keeps can depend on that place.
 ///
 /// `f` is a trait object so that there is one copy of the code that starts
 /// threads, not one for each op and dtype (some 4 KB apiece).

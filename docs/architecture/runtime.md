@@ -256,8 +256,9 @@ that follow one another closely, as in a training step, matrix products, copies,
 element-wise ops, optimizer steps, activations, softmax, LayerNorm (both ways),
 RMSNorm, the bias gradient and the batched weight gradient are shared from about
 20 µs, and idle workers look for work for 200 µs before they sleep instead of
-50 µs. After a shared kernel is held up, as on a busy machine, both go back to
-the usual values for 100 ms. Anything else starts threads for each kernel: the
+50 µs. After a shared kernel is held up (its caller waits most of a long time for
+another thread, as on a busy machine), both go back to the usual values for
+100 ms. Anything else starts threads for each kernel: the
 host of a shared library may unload it, and a worker left waiting inside would
 then run code that is gone. Windows and macOS builds do too, since a program is
 not yet told from a library there. A forked child and a caller that finds the
