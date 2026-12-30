@@ -18,32 +18,30 @@ use std::collections::{HashMap, HashSet};
 use cranelift_codegen::ir::types as cl_types;
 use cranelift_codegen::ir::InstBuilder;
 use cranelift_frontend::{FunctionBuilder, Variable};
-use nsl_ast::decl::Param;
 use nsl_ast::expr::{Expr, ExprKind, FStringPart, MatchArm, SubscriptKind};
 use nsl_ast::operator::BinOp;
 use nsl_ast::pattern::{Pattern, PatternKind};
 use nsl_ast::stmt::{Block, Stmt, StmtKind};
 use nsl_ast::visitor::{walk_block, walk_expr, walk_stmt, Visitor};
 use nsl_ast::Symbol;
-use nsl_semantic::types::{DType, Device, Shape, Type};
+use nsl_semantic::types::Type;
 
 use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::error::CodegenError;
-use crate::stmt::is_scalar_result;
 use crate::tuple_ownership::unparen;
 
-struct Scan<'a, 'c> {
+pub(crate) struct Scan<'a, 'c> {
     compiler: &'a Compiler<'c>,
     /// Statements that bind each name.
-    sites: HashMap<Symbol, u32>,
+    pub(crate) sites: HashMap<Symbol, u32>,
     /// Names bound where only some paths, or each iteration, go.
     conditional: HashSet<Symbol>,
     /// Names a pattern, a parameter or a nested function binds, and names
     /// that hold something other than a tensor somewhere.
-    excluded: HashSet<Symbol>,
+    pub(crate) excluded: HashSet<Symbol>,
     /// Names some statement binds to a tensor without a reference for them.
-    unreferenced: HashSet<Symbol>,
+    pub(crate) unreferenced: HashSet<Symbol>,
     depth: usize,
 }
 
@@ -188,54 +186,6 @@ impl Visitor for Scan<'_, '_> {
     /// Patterns of comprehensions, `match` arms and the like.
     fn visit_pattern(&mut self, pattern: &Pattern) {
         self.exclude(pattern);
-    }
-}
-
-struct Exits<'a, 'c> {
-    compiler: &'a Compiler<'c>,
-    name: Symbol,
-    returns_nothing: bool,
-    /// Inside a `grad`, `train` or `distill` block, where a `return` releases
-    /// no locals.
-    in_block: bool,
-    release: bool,
-}
-
-impl Visitor for Exits<'_, '_> {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        match &stmt.kind {
-            StmtKind::Return(value) => {
-                let releases = !self.in_block
-                    && value.as_ref().is_none_or(|value| {
-                        let compiler = self.compiler;
-                        let ty = compiler.node_type(value.id);
-                        self.returns_nothing
-                            || ty.is_tensor()
-                            || is_scalar_result(ty)
-                            || (compiler.returns_own_tuple(value)
-                                && compiler
-                                    .stored_refs
-                                    .borrowed_at_return(value.id)
-                                    .is_some_and(|kept| !kept.contains(&self.name)))
-                    });
-                self.release &= releases;
-            }
-            // Their returns are their own.
-            StmtKind::FnDef(_) | StmtKind::ModelDef(_) => {}
-            StmtKind::GradBlock(_) | StmtKind::TrainBlock(_) | StmtKind::DistillBlock(_) => {
-                let outer = std::mem::replace(&mut self.in_block, true);
-                walk_stmt(self, stmt);
-                self.in_block = outer;
-            }
-            _ => walk_stmt(self, stmt),
-        }
-    }
-
-    fn visit_expr(&mut self, expr: &Expr) {
-        // A lambda's body returns from the lambda.
-        if !matches!(expr.kind, ExprKind::Lambda { .. }) {
-            walk_expr(self, expr);
-        }
     }
 }
 
@@ -574,7 +524,8 @@ impl Compiler<'_> {
             .collect()
     }
 
-    fn scan_bindings(&self, body: &[Stmt]) -> Scan<'_, '_> {
+    /// How the names of a function body are bound.
+    pub(crate) fn scan_bindings(&self, body: &[Stmt]) -> Scan<'_, '_> {
         let mut scan = Scan {
             compiler: self,
             sites: HashMap::new(),
@@ -587,75 +538,6 @@ impl Compiler<'_> {
             scan.visit_stmt(stmt);
         }
         scan
-    }
-
-    /// A parameter is lent, so nothing releases what its name holds, and a
-    /// body that binds it again (`x = layer(x)`) would strand every tensor the
-    /// name held after the first. Such a name takes a reference of its own on
-    /// entry, as after `let x = __x`, and is released like any local.
-    ///
-    /// That is for a declared tensor that every binding gives a tensor with a
-    /// reference for the name, in a body every exit of which releases it: an
-    /// exit that released nothing would strand the caller's tensor as well.
-    ///
-    /// Call after [`Compiler::open_owned_slots`], which sets `owning_names`.
-    pub(crate) fn own_rebound_params(
-        &mut self,
-        builder: &mut FunctionBuilder,
-        state: &mut FuncState,
-        params: &[Param],
-        body: &[Stmt],
-    ) -> Result<(), CodegenError> {
-        // Under linear types a binding moves its tensor instead, and a dtype
-        // method's values are bits.
-        if state.ownership.lowering.is_some()
-            || self.features.linear_types_enabled
-            || state.flags.in_dtype_method
-        {
-            return Ok(());
-        }
-        let returns_nothing = builder.func.signature.returns.is_empty();
-        let owned: Vec<(Symbol, Variable)> = {
-            let bindings = self.scan_bindings(body);
-            params
-                .iter()
-                .filter(|param| !param.is_variadic && self.declares_tensor(param.type_ann.as_ref()))
-                .map(|param| param.name)
-                .filter(|name| {
-                    bindings.sites.contains_key(name)
-                        && !bindings.excluded.contains(name)
-                        && !bindings.unreferenced.contains(name)
-                        && state.param_symbols.contains(name)
-                        && self.every_exit_releases(body, *name, returns_nothing)
-                })
-                .filter_map(|name| match state.variables.get(&name) {
-                    Some(&(var, cl_types::I64)) => Some((name, var)),
-                    _ => None,
-                })
-                .collect()
-        };
-        for (name, var) in owned {
-            let value = builder.use_var(var);
-            self.compile_call_by_name(builder, "nsl_tensor_retain", &[value])?;
-            state.param_symbols.remove(&name);
-            state.owning_names.insert(name, true);
-            // What the sweeps and rebinds go by.
-            state.variable_types.insert(
-                name,
-                Type::Tensor { shape: Shape::unknown(), dtype: DType::Unknown, device: Device::Unknown },
-            );
-        }
-        Ok(())
-    }
-
-    /// Whether every `return` of a body releases the local `name`, as the
-    /// `Return` arm of `compile_stmt` decides it.
-    fn every_exit_releases(&self, body: &[Stmt], name: Symbol, returns_nothing: bool) -> bool {
-        let mut exits = Exits { compiler: self, name, returns_nothing, in_block: false, release: true };
-        for stmt in body {
-            exits.visit_stmt(stmt);
-        }
-        exits.release
     }
 
     /// Whether binding `name` to `value` takes a reference here: an owning

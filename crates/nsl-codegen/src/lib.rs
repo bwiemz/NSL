@@ -66,6 +66,7 @@ mod new_tensors;
 mod stored_refs;
 pub use stored_refs::stored_field_names;
 mod lent_results;
+mod rebound_params;
 mod releasing;
 mod tuple_ownership;
 pub mod ew_chain_fusion;

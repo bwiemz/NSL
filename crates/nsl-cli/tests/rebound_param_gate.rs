@@ -289,3 +289,138 @@ print(v.sum().item())
         "272 256 0.49000006914138794 0.3136000633239746 0.20070406794548035 3.4336001873016357 32",
     );
 }
+
+/// Such a parameter is still released where a callee takes or hands back what
+/// it holds, and while a loop walks it: they hold references of their own.
+#[test]
+fn what_a_callee_takes_or_hands_back_outlives_the_rebind() {
+    prints(
+        r#"fn junk() -> float:
+    let p = full([4], 99.0)
+    let q = full([4], 77.0)
+    return p.sum().item() + q.sum().item()
+
+struct Box:
+    t: Tensor
+
+fn stash(d: dict<str, Tensor>, xs: list<Tensor>, b: Box, v: Tensor) -> int:
+    d["g"] = v
+    xs.append(v)
+    b.t = v
+    return 1
+
+fn twice(v: Tensor) -> (Tensor, int):
+    let p = (v, 2)
+    return p
+
+fn either(v: Tensor, c: bool) -> Tensor:
+    return v if c else v * 2.0
+
+fn stashed(x: Tensor) -> float:
+    let d: dict<str, Tensor> = {"k": zeros([4])}
+    let xs = [zeros([4])]
+    let b = Box(t=zeros([4]))
+    x = x * 2.0
+    let n = stash(d, xs, b, x)
+    x = x * 3.0
+    let j = junk()
+    return d["g"].sum().item() + xs[1].sum().item() + b.t.sum().item() + x.sum().item()
+
+fn handed(x: Tensor) -> float:
+    x = x * 2.0
+    let a = either(x, true)
+    let (b, n) = twice(x)
+    x = x * 3.0
+    let j = junk()
+    return a.sum().item() + b.sum().item() + x.sum().item()
+
+fn walked(x: Tensor) -> float:
+    let acc = 0.0
+    x = x * 1.0
+    for row in x:
+        x = x * 2.0
+        let j = junk()
+        acc = acc + row.sum().item()
+    return acc + x.sum().item()
+
+let a = full([4], 1.0)
+let m = full([2, 2], 1.0)
+for i in range(2):
+    print(stashed(a))
+    print(handed(a))
+    print(walked(m))
+    a = a + 1.0
+    m = m + 1.0
+    let j = junk()
+    print(a.sum().item())
+    print(m.sum().item())
+"#,
+        "48 40 20 8 8 96 80 40 12 12",
+    );
+}
+
+/// The analyses take such a name for a parameter, which nothing releases, so
+/// it is left as it was where one of them might have lent from it: a list or a
+/// struct made around it, a loop's name over that list, another name for it
+/// in a loop or in a returned tuple.
+#[test]
+fn a_parameter_something_borrows_from_is_left_as_it_was() {
+    prints(
+        r#"struct Box:
+    t: Tensor
+
+fn held(x: Tensor) -> float:
+    let acc = 0.0
+    for i in range(3):
+        let s = [x]
+        let d = {"k": x}
+        let b = Box(t=x)
+        let x = x * 2.0
+        let j = full([4], 99.0)
+        acc = acc + s[0].sum().item() + d["k"].sum().item() + b.t.sum().item()
+    return acc
+
+fn walked(x: Tensor) -> float:
+    x = x * 2.0
+    let t = zeros([4])
+    for t in [x]:
+        let n = 1
+    x = x * 3.0
+    let j = full([4], 99.0)
+    return t.sum().item()
+
+let a = full([4], 1.0)
+print(held(a))
+print(walked(a))
+print(a.sum().item())
+"#,
+        "84 8 4",
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn another_name_for_a_parameter_does_not_keep_the_callers_tensor() {
+    runs_in_150_mb(
+        r#"fn looped(x: Tensor, c: bool) -> float:
+    for i in range(2):
+        let y = x
+    if c:
+        x = x * 2.0
+    return 1.0
+
+fn paired(x: Tensor, c: bool) -> (Tensor, int):
+    let y = x
+    let g = |v| v + y
+    if c:
+        x = x + 1.0
+    return (x, 1)
+
+for i in range(300):
+    let v = full([512, 512], 1.0)
+    let r = looped(v, false)
+    let (a, b) = paired(v, false)
+print("done")
+"#,
+    );
+}
