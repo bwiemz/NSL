@@ -3952,7 +3952,7 @@ impl Compiler<'_> {
 
     /// The variable that `(f)(x)` calls: how the front end writes the call of
     /// a value that hides another meaning of its name.
-    fn called_variable(state: &FuncState, callee: &Expr) -> Option<nsl_ast::Symbol> {
+    pub(crate) fn called_variable(state: &FuncState, callee: &Expr) -> Option<nsl_ast::Symbol> {
         let ExprKind::Paren(inner) = &callee.kind else {
             return None;
         };
