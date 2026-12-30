@@ -90,9 +90,15 @@ const BUILTINS_OF_A_TENSOR: &[&str] = &[
     "sum",
 ];
 
-/// Tensor methods that always allocate their result: not those that may hand
-/// back the receiver or a view of it (`reshape`, `transpose`, `unsqueeze`,
-/// `expand`, `contiguous`, `to`).
+/// Tensor methods that always hand back a view: a handle of its own, holding
+/// its own reference to the data it shares.
+const VIEWS: &[&str] = &["expand", "reshape", "transpose", "unsqueeze"];
+
+/// Tensor methods that may hand back the receiver itself, counted: their
+/// result is new only when the receiver is.
+const MAY_HAND_BACK: &[&str] = &["contiguous", "to"];
+
+/// Tensor methods that always allocate their result.
 const METHODS: &[&str] = &[
     "abs",
     "argmax",
@@ -187,7 +193,10 @@ impl Values<'_> {
                     ExprKind::MemberAccess { object, member } => {
                         let method = (self.name)(*member);
                         if self.is_tensor(object) {
-                            return METHODS.contains(&method.as_str());
+                            let method = method.as_str();
+                            return METHODS.contains(&method)
+                                || VIEWS.contains(&method)
+                                || (MAY_HAND_BACK.contains(&method) && self.is_new(object, rests));
                         }
                         match model(self.ty(object)) {
                             Some(model) if method != "to" => {

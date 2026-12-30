@@ -2271,6 +2271,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- views-and-aliases-released -->
+- **A function returning a view, or a name bound to another, no longer keeps a list from freeing what it replaces.** A key-value cache that held what `.reshape(..).transpose(..)` or `let k = kr` returned grew without bound.
+  - A `reshape`, `transpose`, `unsqueeze` or `expand` is counted as a new tensor, and `contiguous` or `to` of a new one; so is a returned name that other names of the function were bound to (`let k = kr`), when none of them is kept elsewhere.
+  - A 4-layer Llama-style model decoding 1,000 tokens with a KV cache in a list peaked at 4068 MB and now peaks at 56 MB, with the same output.
+
 <!-- List elements are released when replaced or freed with their list (2026-12-28). -->
 - **A list releases a tensor when its slot is written over, and when the list is freed.** A list never gave up an element, so a key-value cache kept in a list leaked every entry it replaced.
   - A 4-layer GPT generating 1,024 tokens with a KV cache peaked at 2090 MB and now peaks at 16 MB, with the same output.
