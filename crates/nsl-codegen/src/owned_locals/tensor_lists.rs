@@ -40,6 +40,14 @@
 //!
 //! A tensor that some other code may hold without a reference is never one of
 //! these: a parameter, what a function lends back, an alias.
+//!
+//! Any other list may still hold a reference to a tensor in one of its slots
+//! (`nsl_list_push_owned`, `nsl_list_set_owned`) and give it up when the slot
+//! is written over. A read that may keep the handle forfeits that reference,
+//! in the runtime, so [`list_slots`] names the reads that keep none, and the
+//! names whose tensors such a slot may take. One may come out of a tuple, at
+//! a position [`tuple_returns`] finds every `return` of the callee fills with
+//! a new tensor of its own.
 
 use std::collections::{HashMap, HashSet};
 
@@ -58,6 +66,27 @@ use crate::expr::{builtin_returns_owned_ref, tensor_method_returns_owned_ref};
 use crate::new_tensors::{Rests, always_returns};
 use crate::tuple_ownership::unparen;
 
+/// What the slots of the lists in a body may release.
+#[derive(Debug, Default)]
+pub(super) struct ListSlots {
+    /// Reads `xs[i]` whose value is done with when their statement ends.
+    pub transient: HashSet<NodeId>,
+    /// Reads `name = xs[i]` where the name takes a reference of its own.
+    pub bound: HashSet<NodeId>,
+    /// Names whose tensors a list that takes a reference to them may release.
+    pub sources: HashSet<Symbol>,
+}
+
+/// What the walk gathers for [`list_slots`] besides.
+#[derive(Default)]
+struct Slots {
+    transient: HashSet<NodeId>,
+    /// The reads each name is bound to.
+    reads: HashMap<Symbol, Vec<NodeId>>,
+    /// Names put into a list by `append` or `xs[i] = name`.
+    listed: HashSet<Symbol>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct TensorLists {
     pub names: HashSet<Symbol>,
@@ -72,6 +101,16 @@ pub(super) struct TensorLists {
 /// list's reference.
 fn may_hand_back(name: &str) -> bool {
     matches!(name, "contiguous" | "to")
+}
+
+/// The parts of `expr`, when it reads one element: `xs[i]`.
+fn element_read(expr: &Expr) -> Option<(&Expr, &Expr, &SubscriptKind)> {
+    match &unparen(expr).kind {
+        ExprKind::Subscript { object, index } if matches!(**index, SubscriptKind::Index(_)) => {
+            Some((unparen(expr), object, index))
+        }
+        _ => None,
+    }
 }
 
 /// The names a `let` binds to a list literal or comprehension.
@@ -142,6 +181,16 @@ struct Walk<'a, 'f> {
     returned: Vec<Returned>,
     /// Inside a lambda, a nested function or a block expression.
     capturing: u32,
+    /// Whether a value put into a dict is read there and its address not kept
+    /// without a reference (see [`given_to_dicts`]).
+    dicts_count: bool,
+    /// The names put into a dict, when `dicts_count`.
+    in_dicts: HashSet<Symbol>,
+    /// `Some` for the walk of [`list_slots`], which has no candidates.
+    slots: Option<Slots>,
+    /// `Some` for the walk of [`tuple_returns`]: what each `return` hands back
+    /// at each position, `None` for one that is not a tuple literal.
+    tuples: Option<Vec<Option<Vec<Returned>>>>,
 }
 
 impl Walk<'_, '_> {
@@ -192,6 +241,17 @@ impl Walk<'_, '_> {
         }
     }
 
+    /// `value` put into a dict by a literal or `d[k] = value`.
+    fn put_into_dict(&mut self, value: &Expr) {
+        match self.plain_name(value) {
+            Some(name) if self.dicts_count && self.capturing == 0 => {
+                self.stray.insert(name);
+                self.in_dicts.insert(name);
+            }
+            _ => self.visit_expr(value),
+        }
+    }
+
     /// The name `expr` is, when it is neither a candidate nor an element.
     fn plain_name(&self, expr: &Expr) -> Option<Symbol> {
         match expr.kind {
@@ -211,12 +271,39 @@ impl Walk<'_, '_> {
         }
         if let Some(name) = self.plain_name(expr) {
             self.stray.insert(name);
+        } else if let (Some(slots), Some((read, object, index))) =
+            (&mut self.slots, element_read(expr))
+        {
+            slots.transient.insert(read.id);
+            self.visit_expr(object);
+            for part in index.exprs() {
+                self.visit_expr(part);
+            }
         } else if !self.is_element(expr) {
             self.visit_expr(expr);
         } else if let ExprKind::Subscript { index, .. } = &unparen(expr).kind {
             for part in index.exprs() {
                 self.visit_expr(part);
             }
+        }
+    }
+
+    /// Whether `expr` is a read [`list_slots`] may find done with.
+    fn slot_read(&self, expr: &Expr) -> bool {
+        self.slots.is_some() && element_read(expr).is_some()
+    }
+
+    /// `value` put into a list by `append` or `xs[i] = value`, which takes a
+    /// reference of its own to a name's tensor.
+    fn put_into_slot(&mut self, value: &Expr) {
+        match self.plain_name(value) {
+            Some(name) if self.capturing == 0 && self.slots.is_some() => {
+                self.stray.insert(name);
+                if let Some(slots) = &mut self.slots {
+                    slots.listed.insert(name);
+                }
+            }
+            _ => self.visit_expr(value),
         }
     }
 
@@ -275,11 +362,101 @@ impl Walk<'_, '_> {
 
     /// `name` bound or assigned `value`, or something this walk does not see.
     fn holds(&mut self, name: Symbol, value: Option<&Expr>) {
-        let new = value.and_then(|value| self.new_value(value));
+        let new = value.and_then(|value| {
+            if self.is_tensor(value)
+                && self.capturing == 0
+                && let Some((read, ..)) = element_read(value)
+                && let Some(slots) = &mut self.slots
+            {
+                // The name takes a reference of its own, as to a new tensor.
+                slots.reads.entry(name).or_default().push(read.id);
+                return Some(Vec::new());
+            }
+            self.new_value(value)
+        });
+        self.hold(name, new);
+    }
+
+    /// `name` holds a new tensor resting on `new`, or something else.
+    fn hold(&mut self, name: Symbol, new: Option<Vec<String>>) {
         let held = self.held.entry(name).or_insert_with(|| Some(HashSet::new()));
         match (held.as_mut(), new) {
             (Some(held), Some(new)) => held.extend(new),
             _ => *held = None,
+        }
+    }
+
+    /// The key of the function or method `value` calls, when `parts` take the
+    /// tensors of the tuple it returns apart: each may then be new.
+    fn tuple_call(&mut self, parts: &[Pattern], value: &Expr) -> Option<String> {
+        if (self.slots.is_none() && self.tuples.is_none())
+            || self.capturing > 0
+            || parts.iter().any(|part| matches!(part.kind, PatternKind::Rest(_)))
+            || !matches!(self.facts.ty(value).strip_borrow(), Type::Tuple(items) if items.len() == parts.len())
+            || !crate::tuple_ownership::settled(&self.facts.ty(value))
+        {
+            return None;
+        }
+        let ExprKind::Call { callee, .. } = &unparen(value).kind else {
+            return None;
+        };
+        let (key, function) = match &unparen(callee).kind {
+            ExprKind::Ident(name) => ((self.facts.name)(*name), Some(*name)),
+            ExprKind::MemberAccess { object, member } => {
+                let Type::Model { name, .. } = self.facts.ty(object).strip_borrow().clone() else {
+                    return None;
+                };
+                let model = (self.facts.name)(name);
+                let method = (self.facts.name)(*member);
+                (crate::escape::method_key(&model, &method), None)
+            }
+            _ => return None,
+        };
+        if !(self.facts.is_plain_function)(&key) {
+            return None;
+        }
+        self.named.extend(function);
+        Some(key)
+    }
+
+    /// `let (a, b) = f()`, where `key` is `f`.
+    fn destructure(&mut self, parts: &[Pattern], value: &Expr, key: &str) {
+        let ty = self.facts.ty(value);
+        let Type::Tuple(items) = ty.strip_borrow() else {
+            return;
+        };
+        for (i, (part, item)) in parts.iter().zip(items).enumerate() {
+            match part.kind {
+                PatternKind::Ident(name) if item.is_tensor() => {
+                    self.bind(name);
+                    *self.lets.entry(name).or_default() += 1;
+                    let needs = HashSet::from([format!("{key}#{i}")]);
+                    self.hold(name, Some(needs.into_iter().collect()));
+                }
+                _ => self.visit_pattern(part),
+            }
+        }
+    }
+
+    /// One item of a returned tuple literal: a name it holds once leaves with
+    /// it as a returned name does.
+    fn returned_item(&mut self, items: &[Expr], item: &Expr) -> Returned {
+        match self.plain_name(item) {
+            Some(name)
+                if items
+                    .iter()
+                    .filter(|other| matches!(unparen(other).kind, ExprKind::Ident(n) if n == name))
+                    .count()
+                    == 1 =>
+            {
+                self.stray.insert(name);
+                Returned::Name(name)
+            }
+            _ => {
+                let new = self.new_value(item);
+                self.visit_expr(item);
+                new.map_or(Returned::Other, Returned::New)
+            }
         }
     }
 
@@ -378,7 +555,10 @@ impl Walk<'_, '_> {
                     if method != "len" {
                         self.refuse(list);
                     }
-                } else if self.is_element(object) || self.plain_name(object).is_some() {
+                } else if self.is_element(object)
+                    || self.plain_name(object).is_some()
+                    || self.slot_read(object)
+                {
                     let reads = method == "item"
                         || (tensor_method_returns_owned_ref(&method) == Some(true)
                             && !may_hand_back(&method));
@@ -390,8 +570,21 @@ impl Walk<'_, '_> {
                 } else {
                     self.visit_expr(object);
                 }
-                for arg in args {
-                    self.visit_expr(&arg.value);
+                match self.facts.ty(object).strip_borrow() {
+                    Type::List(_) if appends => {
+                        for arg in args {
+                            self.put_into_slot(&arg.value);
+                        }
+                    }
+                    Type::Model { name, .. } => {
+                        let key = crate::escape::method_key(&(self.facts.name)(*name), &method);
+                        self.arguments(&key, args);
+                    }
+                    _ => {
+                        for arg in args {
+                            self.visit_expr(&arg.value);
+                        }
+                    }
                 }
             }
             ExprKind::Ident(name) if self.builtin(*name, &["print", "len"]) => {
@@ -414,6 +607,23 @@ impl Walk<'_, '_> {
                     }
                 }
             }
+            // `half_to_f32(x)` and `cast_like(x, like)` hand `x` itself back
+            // where nothing is converted, and a callee or a list may keep that
+            // result with no reference of its own. A slot is not released
+            // after one. (The lists freed with their tensors are found as
+            // before.)
+            ExprKind::Ident(name)
+                if self.slots.is_some()
+                    && self.builtin(*name, &["half_to_f32", "cast_like"]) =>
+            {
+                for (i, arg) in args.iter().enumerate() {
+                    if i == 0 {
+                        self.visit_expr(&arg.value);
+                    } else {
+                        self.operand(&arg.value);
+                    }
+                }
+            }
             ExprKind::Ident(name) => {
                 let text = (self.facts.name)(*name);
                 let reads = builtin_returns_owned_ref(&text)
@@ -421,22 +631,38 @@ impl Walk<'_, '_> {
                     && !(self.facts.is_user_function)(&text);
                 if reads {
                     self.named.insert(*name);
-                } else {
-                    self.visit_expr(callee);
-                }
-                for arg in args {
-                    if reads {
+                    for arg in args {
                         self.operand(&arg.value);
-                    } else {
-                        self.visit_expr(&arg.value);
                     }
+                    return;
                 }
+                self.visit_expr(callee);
+                if self.slots.is_some() && (self.facts.is_plain_function)(&text) {
+                    self.named.insert(*name);
+                }
+                self.arguments(&text, args);
             }
             _ => {
                 self.visit_expr(callee);
                 for arg in args {
                     self.visit_expr(&arg.value);
                 }
+            }
+        }
+    }
+
+    /// The arguments of a call of the function or method `key`. For
+    /// [`list_slots`], an element or name passed to a parameter that a plain
+    /// function is known not to keep is only read.
+    fn arguments(&mut self, key: &str, args: &[Arg]) {
+        let plain = self.slots.is_some()
+            && (self.facts.is_plain_function)(key)
+            && args.iter().all(|arg| arg.name.is_none());
+        for (i, arg) in args.iter().enumerate() {
+            if plain && (self.facts.reads_slot_argument)(key, i) {
+                self.operand(&arg.value);
+            } else {
+                self.visit_expr(&arg.value);
             }
         }
     }
@@ -481,7 +707,13 @@ impl Walk<'_, '_> {
                     }
                 } else {
                     self.visit_expr(target);
-                    self.visit_expr(value);
+                    match self.facts.ty(object).strip_borrow() {
+                        Type::Dict { .. } if op == AssignOp::Assign => self.put_into_dict(value),
+                        Type::List(_) if op == AssignOp::Assign => self.put_into_slot(value),
+                        // `xs[i] += v` only reads `v`.
+                        _ if op != AssignOp::Assign && self.slots.is_some() => self.operand(value),
+                        _ => self.visit_expr(value),
+                    }
                 }
             }
             _ => {
@@ -514,6 +746,16 @@ impl Visitor for Walk<'_, '_> {
                         None => self.refuse(name),
                     }
                 }
+                PatternKind::Tuple(ref parts) => match value
+                    .as_ref()
+                    .and_then(|value| Some((value, self.tuple_call(parts, value)?)))
+                {
+                    Some((value, key)) => {
+                        self.destructure(parts, value, &key);
+                        self.visit_expr(value);
+                    }
+                    None => walk_stmt(self, stmt),
+                },
                 _ => walk_stmt(self, stmt),
             },
             StmtKind::Assign { target, op, value } => self.assign(target, *op, value),
@@ -526,6 +768,24 @@ impl Visitor for Walk<'_, '_> {
                 self.loop_over(iterable, pattern);
                 self.visit_block(body);
                 self.loops.truncate(outside);
+            }
+            StmtKind::Return(value) if self.tuples.is_some() => {
+                let items = value.as_ref().and_then(|value| match &unparen(value).kind {
+                    ExprKind::TupleLiteral(items) => Some(items),
+                    _ => None,
+                });
+                let returned = match items {
+                    Some(items) if self.capturing == 0 => {
+                        Some(items.iter().map(|item| self.returned_item(items, item)).collect())
+                    }
+                    _ => {
+                        walk_stmt(self, stmt);
+                        None
+                    }
+                };
+                if let Some(tuples) = &mut self.tuples {
+                    tuples.push(returned);
+                }
             }
             StmtKind::Return(value) => {
                 // Returning takes a reference for the caller.
@@ -624,6 +884,15 @@ impl Visitor for Walk<'_, '_> {
                 }
             }
             ExprKind::Call { callee, args } => self.call(callee, args),
+            ExprKind::DictLiteral(pairs) if self.dicts_count => {
+                for (key, value) in pairs {
+                    // A bare name as a key is a string, not a use of it.
+                    if !matches!(key.kind, ExprKind::Ident(_)) {
+                        self.visit_expr(key);
+                    }
+                    self.put_into_dict(value);
+                }
+            }
             ExprKind::FString(parts) => {
                 for part in parts {
                     if let FStringPart::Expr(value) = part {
@@ -654,7 +923,14 @@ impl Visitor for Walk<'_, '_> {
 }
 
 /// Everything the walk of `body` finds.
-fn walk<'a, 'f>(body: &[Stmt], facts: &'a Facts<'f>, candidates: HashSet<Symbol>) -> Walk<'a, 'f> {
+fn walk<'a, 'f>(
+    body: &[Stmt],
+    facts: &'a Facts<'f>,
+    candidates: HashSet<Symbol>,
+    dicts_count: bool,
+    slots: Option<Slots>,
+    tuples: Option<Vec<Option<Vec<Returned>>>>,
+) -> Walk<'a, 'f> {
     let mut walk = Walk {
         facts,
         candidates,
@@ -673,6 +949,10 @@ fn walk<'a, 'f>(body: &[Stmt], facts: &'a Facts<'f>, candidates: HashSet<Symbol>
         needs: Vec::new(),
         returned: Vec::new(),
         capturing: 0,
+        dicts_count,
+        in_dicts: HashSet::new(),
+        slots,
+        tuples,
     };
     for stmt in body {
         walk.visit_stmt(stmt);
@@ -711,6 +991,17 @@ impl Walk<'_, '_> {
             && !params.contains(&name)
             && !self.shared.contains(&name);
         only.then(|| self.held.get(&name)?.as_ref()).flatten()
+    }
+
+    /// The names put into a candidate list.
+    fn listed_names(&self) -> HashSet<Symbol> {
+        self.stored
+            .iter()
+            .filter_map(|(_, source)| match source {
+                Source::Name(name) => Some(*name),
+                Source::Element(_) => None,
+            })
+            .collect()
     }
 
     /// The candidates that are freed with their tensors.
@@ -810,7 +1101,7 @@ pub(super) fn find(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> Te
     if candidates.is_empty() {
         return TensorLists::default();
     }
-    let mut walk = walk(body, facts, candidates);
+    let mut walk = walk(body, facts, candidates, false, None, None);
     if walk.shadowed(params) {
         return TensorLists::default();
     }
@@ -824,6 +1115,76 @@ pub(super) fn find(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> Te
     TensorLists { names, values }
 }
 
+/// The names of `body` whose tensors a dict may release the reference it takes
+/// to: each is alone in the sense of a list's names, and is neither returned
+/// nor put into a list.
+pub(super) fn given_to_dicts(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> HashSet<Symbol> {
+    let walk = walk(body, facts, candidates(body), true, None, None);
+    if walk.shadowed(params) {
+        return HashSet::new();
+    }
+    let elsewhere: HashSet<Symbol> = walk
+        .stored
+        .iter()
+        .filter_map(|(_, source)| match source {
+            Source::Name(name) => Some(*name),
+            Source::Element(_) => None,
+        })
+        .chain(walk.returned.iter().filter_map(|returned| match returned {
+            Returned::Name(name) => Some(*name),
+            Returned::New(_) | Returned::Other => None,
+        }))
+        .collect();
+    walk.in_dicts
+        .iter()
+        .copied()
+        .filter(|name| {
+            !elsewhere.contains(name)
+                && walk.alone(*name, params).is_some_and(|functions| {
+                    functions.iter().all(|f| facts.new_returns.contains(f))
+                })
+        })
+        .collect()
+}
+
+/// What the slots of the lists in `body` may release.
+pub(super) fn list_slots(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> ListSlots {
+    let mut walk = walk(body, facts, HashSet::new(), false, Some(Slots::default()), None);
+    let slots = walk.slots.take().unwrap_or_default();
+    if walk.shadowed(params) {
+        return ListSlots::default();
+    }
+    let returned: HashSet<Symbol> = walk
+        .returned
+        .iter()
+        .filter_map(|returned| match returned {
+            Returned::Name(name) => Some(*name),
+            Returned::New(_) | Returned::Other => None,
+        })
+        .collect();
+    // A name that alone holds its tensor, and does not leave with it.
+    let kept = |name: Symbol| {
+        !returned.contains(&name)
+            && walk.alone(name, params).is_some_and(|functions| {
+                functions.iter().all(|f| facts.new_returns.contains(f))
+            })
+    };
+    // One that reads a slot is not also put into one.
+    let bound = slots
+        .reads
+        .iter()
+        .filter(|&(name, _)| !slots.listed.contains(name) && kept(*name))
+        .flat_map(|(_, reads)| reads.iter().copied())
+        .collect();
+    let sources = slots
+        .listed
+        .iter()
+        .copied()
+        .filter(|&name| !slots.reads.contains_key(&name) && kept(name))
+        .collect();
+    ListSlots { transient: slots.transient, bound, sources }
+}
+
 /// The functions that must return new tensors for every `return` of this
 /// function's body to, or `None` when one does not whatever they do.
 pub(super) fn returns(def: &FnDef, facts: &Facts) -> Option<Vec<String>> {
@@ -832,18 +1193,11 @@ pub(super) fn returns(def: &FnDef, facts: &Facts) -> Option<Vec<String>> {
     }
     let body = &def.body.stmts;
     let params: HashSet<Symbol> = def.params.iter().map(|param| param.name).collect();
-    let walk = walk(body, facts, candidates(body));
+    let walk = walk(body, facts, candidates(body), false, None, None);
     if walk.shadowed(&params) {
         return None;
     }
-    let listed: HashSet<Symbol> = walk
-        .stored
-        .iter()
-        .filter_map(|(_, source)| match source {
-            Source::Name(name) => Some(*name),
-            Source::Element(_) => None,
-        })
-        .collect();
+    let listed = walk.listed_names();
     let mut needs = Vec::new();
     let mut named = HashSet::new();
     for returned in &walk.returned {
@@ -859,4 +1213,38 @@ pub(super) fn returns(def: &FnDef, facts: &Facts) -> Option<Vec<String>> {
         }
     }
     (!walk.returned.is_empty()).then_some(needs)
+}
+
+/// For a body that returns a tuple literal on every path: what each position
+/// rests on to be a new tensor of its own every time, or `None`.
+pub(super) fn tuple_returns(def: &FnDef, facts: &Facts) -> Option<Vec<Option<Vec<String>>>> {
+    if !always_returns(&def.body) {
+        return None;
+    }
+    let body = &def.body.stmts;
+    let params: HashSet<Symbol> = def.params.iter().map(|param| param.name).collect();
+    let mut walk = walk(body, facts, candidates(body), false, None, Some(Vec::new()));
+    if walk.shadowed(&params) {
+        return None;
+    }
+    let returns = walk.tuples.take()?.into_iter().collect::<Option<Vec<_>>>()?;
+    let arity = returns.first()?.len();
+    if returns.iter().any(|items| items.len() != arity) {
+        return None;
+    }
+    let listed = walk.listed_names();
+    let position = |i: usize| {
+        let mut needs = Vec::new();
+        for items in &returns {
+            match &items[i] {
+                Returned::New(functions) => needs.extend_from_slice(functions),
+                Returned::Name(name) if !listed.contains(name) => {
+                    needs.extend(walk.alone(*name, &params)?.iter().cloned());
+                }
+                Returned::Name(_) | Returned::Other => return None,
+            }
+        }
+        Some(needs)
+    };
+    Some((0..arity).map(position).collect())
 }

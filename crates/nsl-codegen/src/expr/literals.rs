@@ -3,7 +3,7 @@ use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 use nsl_abi::format_spec::{FormatSpec, ValueClass};
 
-use nsl_ast::expr::{Expr, ExprKind, FStringPart};
+use nsl_ast::expr::{SubscriptKind, Expr, ExprKind, FStringPart};
 use nsl_semantic::types::Type;
 
 use crate::compiler::Compiler;
@@ -24,6 +24,17 @@ pub(super) enum Elements {
     /// The argument of `stack` or `tensor_cat`, released with its tensors
     /// once the call returns.
     ForOneCall,
+}
+
+/// What [`Compiler::hand_to_container`] did for the container.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Handed {
+    /// No reference: not a tensor, or one the container only borrows.
+    Nothing,
+    /// The statement's own reference is now the container's.
+    Moved,
+    /// A second reference was taken for the container.
+    Retained,
 }
 
 impl Compiler<'_> {
@@ -68,17 +79,21 @@ impl Compiler<'_> {
         for elem in elements {
             let val = self.compile_expr(builder, state, elem)?;
             let slot = self.element_slot(builder, val, &elem_ty);
-            builder.ins().call(push_ref, &[list_ptr, slot]);
             if takes_tensors {
+                builder.ins().call(push_ref, &[list_ptr, slot]);
                 self.hand_to_tensor_list(builder, state, elem, val)?;
                 continue;
             }
             // A computed tensor moves into the list: the statement-end sweep
             // freed it under the list and reads then hit freed memory. A
-            // named one is retained only when the list outlives the name,
-            // since nothing releases what such a list holds.
+            // named one is retained only when the list outlives the name.
             let outlives = self.stored_refs.outlives(elem.id);
-            self.store_in_new_container(builder, state, elem, val, outlives);
+            let handed = self.store_in_new_container(builder, state, elem, val, outlives);
+            if self.list_may_release(state, elem, handed) {
+                self.compile_call_by_name(builder, "nsl_list_push_owned", &[list_ptr, slot])?;
+            } else {
+                builder.ins().call(push_ref, &[list_ptr, slot]);
+            }
         }
         Ok(list_ptr)
     }
@@ -182,6 +197,78 @@ impl Compiler<'_> {
                 && rests.names.iter().all(|name| !state.variables.contains_key(name)))
     }
 
+    /// Whether a dict that `handed` just gave a reference to the tensor `expr`
+    /// is may release it: nothing else can hold that tensor without a
+    /// reference of its own.
+    pub(crate) fn dict_may_release(&self, state: &FuncState, expr: &Expr, handed: Handed) -> bool {
+        if handed == Handed::Nothing || !self.containers_release_here(state) {
+            return false;
+        }
+        if let ExprKind::Ident(name) = unparen(expr).kind {
+            // The name keeps its reference, so the dict needs its own.
+            return handed == Handed::Retained && state.owned.releases_from_dict(name);
+        }
+        self.is_made_here(state, expr)
+    }
+
+    /// The same for a slot of a list: whether the list may give up the
+    /// reference `handed` gave it, when the slot is written over or the list
+    /// is freed.
+    pub(crate) fn list_may_release(&self, state: &FuncState, expr: &Expr, handed: Handed) -> bool {
+        if handed == Handed::Nothing || !self.containers_release_here(state) {
+            return false;
+        }
+        if let ExprKind::Ident(name) = unparen(expr).kind {
+            return handed == Handed::Retained && state.owned.releases_from_list(name);
+        }
+        self.is_made_here(state, expr)
+    }
+
+    /// Whether `expr` is `xs[i]`, a tensor of a list that may hold a
+    /// reference of its own to it: a read of one takes a reference rather
+    /// than make the list forfeit its.
+    fn reads_releasing_list(&self, state: &FuncState, expr: &Expr) -> bool {
+        matches!(&expr.kind, ExprKind::Subscript { object, index }
+            if matches!(**index, SubscriptKind::Index(_))
+                && matches!(self.node_type(object.id).strip_borrow(), Type::List(e) if e.is_tensor())
+                && !state.owned.holds_tensors(object))
+            && self.node_type(expr.id).is_tensor()
+            && self.containers_release_here(state)
+    }
+
+    /// `name = xs[i]`, where the name takes a reference of its own.
+    pub(crate) fn reads_list_tensor_for_a_name(&self, state: &FuncState, expr: &Expr) -> bool {
+        let expr = unparen(expr);
+        state.owned.reads_for_a_name(expr.id) && self.reads_releasing_list(state, expr)
+    }
+
+    /// `xs[i]` whose value is done with when the statement ends, which holds
+    /// a reference to it until then.
+    pub(crate) fn reads_list_tensor_for_the_statement(&self, state: &FuncState, expr: &Expr) -> bool {
+        state.owned.reads_for_the_statement(expr.id)
+            && state.holds.within_statement()
+            && self.reads_releasing_list(state, expr)
+    }
+
+    /// [`Self::is_new_tensor`], where no local is called instead of a builtin.
+    fn is_made_here(&self, state: &FuncState, expr: &Expr) -> bool {
+        let mut rests = Rests::default();
+        self.with_values(|values| values.is_new(expr, &mut rests))
+            && rests.functions.iter().all(|f| self.new_returns.contains(f))
+            // A local of a builtin's name is called instead of it.
+            && rests.names.iter().all(|name| !state.variables.contains_key(name))
+    }
+
+    /// Whether dicts and lists release tensors stored by this code. Not in a
+    /// `grad`, `train` or `distill` block, or where this compiler does not
+    /// count the references (dtype methods, `--linear-types`, `--source-ad`).
+    pub(crate) fn containers_release_here(&self, state: &FuncState) -> bool {
+        !(state.flags.in_ad_block
+            || state.flags.in_dtype_method
+            || self.features.linear_types_enabled
+            || self.features.source_ad_enabled)
+    }
+
     /// Whether what keeps the value of `expr` alive is not a field a store
     /// could release: it is read from one, which the statement holds, or a
     /// name with a reference of its own.
@@ -209,16 +296,18 @@ impl Compiler<'_> {
         expr: &Expr,
         val: Value,
         outlives: bool,
-    ) {
+    ) -> Handed {
         use crate::ownership_expr::Ownership;
         let ty = self.node_type(expr.id);
         let tensor = ty.is_tensor();
         let optional = matches!(ty, Type::Optional(inner) if inner.is_tensor());
+        // The reference taken for a borrowed value is not one the container
+        // may give up.
         if self.retain_borrowed_value(builder, expr, val) {
-            return;
+            return Handed::Nothing;
         }
         if !(tensor || optional) || builder.func.dfg.value_type(val) != cl_types::I64 {
-            return;
+            return Handed::Nothing;
         }
         if tensor
             && (outlives
@@ -227,13 +316,15 @@ impl Compiler<'_> {
                 || state.cleanup.tensor_temporaries.contains(&val)
                 || state.cleanup.match_aliases.contains(&val))
         {
-            self.hand_to_container(builder, state, expr, val);
-        } else if !(state.flags.in_dtype_method
+            return self.hand_to_container(builder, state, expr, val);
+        }
+        if !(state.flags.in_dtype_method
             || self.stored_refs.only_read(expr.id) && self.holds_itself(state, expr))
         {
             // In a dtype method a value typed as a tensor may be one element.
             let _ = self.compile_call_by_name(builder, "nsl_tensor_lend_uncounted", &[val]);
         }
+        Handed::Nothing
     }
 
     /// Give a container its own reference to `val`, the value of `expr`, if it
@@ -247,23 +338,26 @@ impl Compiler<'_> {
         state: &mut FuncState,
         expr: &Expr,
         val: Value,
-    ) {
+    ) -> Handed {
         use crate::ownership_expr::Ownership;
+        // The reference taken for a borrowed value is not one the container
+        // may give up.
         if self.retain_borrowed_value(builder, expr, val) {
-            return;
+            return Handed::Nothing;
         }
         if !self.node_type(expr.id).is_tensor() || builder.func.dfg.value_type(val) != cl_types::I64 {
-            return;
+            return Handed::Nothing;
         }
         let ownership = self.get_ownership(state, val);
         if matches!(ownership, Ownership::Owned) || self.expr_call_returns_owning_ref(expr) {
             self.consume_ownership(state, val);
-            return;
+            return Handed::Moved;
         }
         let _ = self.compile_call_by_name(builder, "nsl_tensor_retain", &[val]);
         if matches!(ownership, Ownership::Unknown) {
             self.note_unknown_fallback(state, val);
         }
+        Handed::Retained
     }
 
     /// A value of unknown type that a lambda or a nested function was lent,
@@ -375,8 +469,6 @@ impl Compiler<'_> {
         let call = builder.ins().call(new_ref, &[]);
         let dict_ptr = builder.inst_results(call)[0];
 
-        let set_id = self.registry.runtime_fns["nsl_dict_set_str"].0;
-        let set_ref = self.module.declare_func_in_func(set_id, builder.func);
         for (key_expr, val_expr) in pairs {
             // Bare ident keys are treated as string literals (matching checker behavior)
             let key_val = match &key_expr.kind {
@@ -388,10 +480,15 @@ impl Compiler<'_> {
             };
             let val_val = self.compile_expr(builder, state, val_expr)?;
             let slot = self.element_slot(builder, val_val, &value_ty);
-            builder.ins().call(set_ref, &[dict_ptr, key_val, slot]);
             // As for list elements above.
             let outlives = self.stored_refs.outlives(val_expr.id);
-            self.store_in_new_container(builder, state, val_expr, val_val, outlives);
+            let handed = self.store_in_new_container(builder, state, val_expr, val_val, outlives);
+            let set = if self.dict_may_release(state, val_expr, handed) {
+                "nsl_dict_set_owned"
+            } else {
+                "nsl_dict_set_str"
+            };
+            self.compile_call_by_name(builder, set, &[dict_ptr, key_val, slot])?;
         }
         Ok(dict_ptr)
     }
@@ -615,13 +712,19 @@ impl Compiler<'_> {
     ) -> Result<(), CodegenError> {
         let Some((generator, inner)) = generators.split_first() else {
             let val = self.compile_expr(builder, state, element)?;
+            let mut push = "nsl_list_push";
             match takes {
-                Elements::Stored => self.hand_to_container(builder, state, element, val),
+                Elements::Stored => {
+                    let handed = self.hand_to_container(builder, state, element, val);
+                    if self.list_may_release(state, element, handed) {
+                        push = "nsl_list_push_owned";
+                    }
+                }
                 Elements::Held => self.hand_to_tensor_list(builder, state, element, val)?,
                 Elements::ForOneCall => self.hand_to_call_list(builder, state, element, val)?,
             }
             let slot = self.to_slot(builder, val);
-            self.compile_call_by_name(builder, "nsl_list_push", &[result, slot])?;
+            self.compile_call_by_name(builder, push, &[result, slot])?;
             return Ok(());
         };
         let it = self.begin_iteration(builder, state, &generator.iterable)?;

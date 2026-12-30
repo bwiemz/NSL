@@ -174,7 +174,7 @@ impl Compiler<'_> {
                 loop_pattern.is_none_or(|p| !self.pattern_binds_sym(p, *sym))
             })
             // Every in-body binding must be owning (see doc comment).
-            .filter(|sym| self.sym_bindings_all_owning_in_block(body, *sym))
+            .filter(|sym| self.sym_bindings_all_owning_in_block(state, body, *sym))
             .filter_map(|sym| {
                 let is_tensor = state
                     .variable_types
@@ -623,7 +623,7 @@ impl Compiler<'_> {
         self.materialize_non_owning_aliases_before_loop(builder, state, body, Some(pattern))?;
         let mut predecl_syms = self.eltls_predeclare_loop_lets_checked(builder, state, body);
         if let Some(name) = row {
-            if self.sym_bindings_all_owning_in_block(body, name) {
+            if self.sym_bindings_all_owning_in_block(state, body, name) {
                 if !state.variables.contains_key(&name) {
                     state.loop_only_names.insert(name);
                 }
@@ -1046,7 +1046,7 @@ impl Compiler<'_> {
                 }
             }
             if let Some(subject) = lent_subject
-                && self.sym_bindings_all_owning_in_block(&arm.body, subject)
+                && self.sym_bindings_all_owning_in_block(state, &arm.body, subject)
             {
                 state.non_owning_symbols.remove(&subject);
             }

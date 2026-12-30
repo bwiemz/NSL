@@ -122,6 +122,9 @@ pub fn tape_cert_status(op: &TapeOp) -> TapeCertStatus {
         TapeOp::MulScalar { .. } => {
             Certified(&["mul_literal", "mul_literal_vgrad", "mul_literal_vin"])
         }
+        TapeOp::DivScalar { .. } => {
+            Certified(&["div_literal", "div_literal_vgrad", "div_literal_vin"])
+        }
         TapeOp::AddScalar { .. } => {
             Certified(&["add_literal", "add_literal_vgrad", "add_literal_vin"])
         }
@@ -379,6 +382,11 @@ fn tape_cert_samples() -> Vec<TapeOp> {
         TapeOp::MulScalar {
             a: 0,
             scalar: 0.0,
+            out: 0,
+        },
+        TapeOp::DivScalar {
+            a: 0,
+            scalar: 1.0,
             out: 0,
         },
         TapeOp::AddScalar { a: 0, out: 0 },

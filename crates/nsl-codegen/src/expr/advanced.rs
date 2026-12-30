@@ -583,12 +583,8 @@ impl Compiler<'_> {
                     let neg = builder.ins().fneg(scalar);
                     self.compile_traced_call(builder, "nsl_tensor_add_scalar", &[lhs, neg, flags])?
                 }
-                BinOp::Div => {
-                    // tensor / scalar = tensor * (1/scalar)
-                    let one = builder.ins().f64const(1.0);
-                    let inv = builder.ins().fdiv(one, scalar);
-                    self.compile_traced_call(builder, "nsl_tensor_mul_scalar", &[lhs, inv, flags])?
-                }
+                // Division, not a multiply by `1/scalar`, which rounds twice.
+                BinOp::Div => self.compile_traced_call(builder, "nsl_tensor_div_scalar", &[lhs, scalar, flags])?,
                 _ => {
                     return Err(CodegenError::new(format!(
                         "unsupported tensor-scalar op: {op:?}"
@@ -1093,13 +1089,17 @@ impl Compiler<'_> {
                     Type::List(elem) => elem.as_ref().clone(),
                     _ => Type::Unknown,
                 };
+                let mut push = "nsl_list_push";
                 if state.owned.holds_tensors(object) {
                     self.hand_to_tensor_list(builder, state, &arg.value, val)?;
                 } else {
-                    self.hand_to_container(builder, state, &arg.value, val);
+                    let handed = self.hand_to_container(builder, state, &arg.value, val);
+                    if self.list_may_release(state, &arg.value, handed) {
+                        push = "nsl_list_push_owned";
+                    }
                 }
                 let slot = self.element_slot(builder, val, &elem);
-                self.compile_call_by_name(builder, "nsl_list_push", &[obj_val, slot])
+                self.compile_call_by_name(builder, push, &[obj_val, slot])
             }
             "len" => self.compile_call_by_name(builder, "nsl_list_len", &[obj_val]),
             _ => Err(CodegenError::new(format!(

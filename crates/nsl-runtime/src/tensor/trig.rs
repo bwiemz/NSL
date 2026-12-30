@@ -7,10 +7,14 @@ use std::sync::atomic::Ordering;
 use crate::autodiff;
 use crate::memory::checked_alloc;
 
-use super::{NslTensor, nsl_tensor_contiguous, nsl_tensor_free};
+use super::activation::unary_of_int;
+use super::{int_ops, NslTensor, nsl_tensor_contiguous, nsl_tensor_free};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_sin(tensor_ptr: i64) -> i64 {
+    if int_ops::host_int(tensor_ptr) {
+        return unary_of_int(tensor_ptr, "nsl_tensor_sin", None, nsl_tensor_sin);
+    }
     {
         let ta = NslTensor::from_ptr_ref(tensor_ptr);
         if ta.device > 0 {
@@ -78,6 +82,9 @@ pub extern "C" fn nsl_tensor_sin(tensor_ptr: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_cos(tensor_ptr: i64) -> i64 {
+    if int_ops::host_int(tensor_ptr) {
+        return unary_of_int(tensor_ptr, "nsl_tensor_cos", None, nsl_tensor_cos);
+    }
     {
         let ta = NslTensor::from_ptr_ref(tensor_ptr);
         if ta.device > 0 {

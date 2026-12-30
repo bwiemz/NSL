@@ -353,7 +353,7 @@ fn load_entries(
     let mut writes = Vec::with_capacity(count);
     for (i, meta) in chosen.into_iter().enumerate() {
         let Some(meta) = meta else { continue };
-        let ptr = unsafe { *tensors.data.add(i) };
+        let ptr = tensors.peek(i);
         let named = |why: String| format!("tensor '{}' {why}", meta.name);
         if crate::quantize::is_qtensor(ptr) {
             return Err(named(

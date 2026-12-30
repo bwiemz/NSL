@@ -265,15 +265,14 @@ impl Compiler<'_> {
 
         // Tensor property access
         if obj_type.is_tensor() {
+            // A temporary whose property is read (`f(x).shape`, `(a @ b).T`)
+            // is this statement's to free: the shape and the rank are copies,
+            // and a transpose holds a reference of its own.
+            self.track_nested_result(builder, state, object, obj_val);
             return match member_name.as_str() {
                 "shape" => self.compile_call_by_name(builder, "nsl_tensor_shape", &[obj_val]),
                 "ndim" => self.compile_call_by_name(builder, "nsl_tensor_ndim", &[obj_val]),
-                "T" => {
-                    // A temporary being transposed (`(a @ b).T`) is this
-                    // statement's to free; the result holds its own reference.
-                    self.track_owned_tensor_expr_result(builder, state, object, obj_val);
-                    self.compile_call_by_name(builder, "nsl_tensor_matrix_t", &[obj_val])
-                }
+                "T" => self.compile_call_by_name(builder, "nsl_tensor_matrix_t", &[obj_val]),
                 _ => Err(CodegenError::new(format!(
                     "unknown tensor property '.{member_name}'"
                 ))),
@@ -453,7 +452,14 @@ impl Compiler<'_> {
                 let obj_type = self.node_type(object.id).clone();
                 match &obj_type {
                     Type::Dict(_, value_ty) => {
-                        let fid = self.registry.runtime_fns["nsl_dict_get_str"].0;
+                        // A tensor is copied at once, so the dict may go on
+                        // to release it.
+                        let get = if value_ty.is_tensor() {
+                            "nsl_dict_peek_str"
+                        } else {
+                            "nsl_dict_get_str"
+                        };
+                        let fid = self.registry.runtime_fns[get].0;
                         let fref = self.module.declare_func_in_func(fid, builder.func);
                         let call = builder.ins().call(fref, &[obj_val, idx_val]);
                         let value = builder.inst_results(call)[0];
@@ -539,7 +545,15 @@ impl Compiler<'_> {
                         };
                         // Untyped, the object may be a tensor as well, or,
                         // with a string key, a dict.
-                        let get = if !obj_type.is_indeterminate() {
+                        // A list may give up the reference it has to a
+                        // tensor, so a read that is done with it, or that a
+                        // name owns, takes one and leaves the list's.
+                        let for_name = self.reads_list_tensor_for_a_name(state, full_expr);
+                        let held = !for_name
+                            && self.reads_list_tensor_for_the_statement(state, full_expr);
+                        let get = if for_name || held {
+                            "nsl_list_get_tensor"
+                        } else if !obj_type.is_indeterminate() {
                             "nsl_list_get"
                         } else if self.node_type(idx_expr.id) == &Type::Str {
                             "nsl_dict_get_str"
@@ -552,6 +566,10 @@ impl Compiler<'_> {
                         // its own: the tuple may give its up first.
                         if self.reads_tuple_tensor(full_expr) {
                             self.compile_call_by_name(builder, "nsl_tensor_retain", &[element])?;
+                        }
+                        if held {
+                            state.holds.push(element);
+                        } else if for_name || self.reads_tuple_tensor(full_expr) {
                             state.cleanup.tensor_temporaries.push(element);
                             self.set_ownership(builder, state, element, Ownership::Owned);
                         }
@@ -623,6 +641,9 @@ impl Compiler<'_> {
                     &[obj_val, indices_list],
                 )?;
                 self.compile_call_by_name(builder, "nsl_list_free", &[indices_list])?;
+                // The element is a copy, so a tensor made only to be read
+                // here (`f(x)[0, 1]`) is this statement's to free.
+                self.track_nested_result(builder, state, object, obj_val);
                 Ok(elem)
             }
         }

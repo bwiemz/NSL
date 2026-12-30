@@ -37,9 +37,9 @@ fn text<'a>(slot: i64) -> std::borrow::Cow<'a, str> {
     unsafe { CStr::from_ptr(slot as *const c_char) }.to_string_lossy()
 }
 
+/// The slots of a list that is only compared or printed here.
 fn items<'a>(slot: i64) -> &'a [i64] {
-    let list = NslList::checked(slot);
-    unsafe { std::slice::from_raw_parts(list.data, list.len as usize) }
+    NslList::checked(slot).peek_all()
 }
 
 /// Whether `value` is in the range of a user-space address: small ints and the
@@ -151,7 +151,7 @@ fn equal(a: i64, b: i64, d: Desc) -> bool {
         b'{' => {
             crate::dict::nsl_dict_len(a) == crate::dict::nsl_dict_len(b)
                 && crate::dict::entries(a)
-                    .all(|(k, x)| crate::dict::get(b, k).is_some_and(|y| equal(x, y, &d[1..])))
+                    .all(|(k, x)| crate::dict::peek(b, k).is_some_and(|y| equal(x, y, &d[1..])))
         }
         _ => a == b,
     }
@@ -253,7 +253,8 @@ pub extern "C" fn nsl_sorted(list: i64, ty: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_sorted_by(list: i64, keys: i64, ty: i64, reverse: i64) -> i64 {
     let d = desc(ty);
-    let values = items(list);
+    // The copy keeps the handles.
+    let values: &[i64] = NslList::checked(list).share_all();
     let keys = if keys == 0 { values } else { items(keys) };
     assert_eq!(keys.len(), values.len(), "one key for each element");
     let mut order: Vec<usize> = (0..values.len()).collect();

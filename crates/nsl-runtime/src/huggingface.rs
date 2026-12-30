@@ -77,7 +77,7 @@ pub fn load_weights_from_dict(model_ptr: i64, metadata: &[ParamMeta], dict_ptr: 
             let keys_list = crate::list::NslList::from_ptr(keys_list_ptr);
             let mut found_ptr: i64 = 0;
             for i in 0..keys_list.len as usize {
-                let key_i64 = unsafe { *keys_list.data.add(i) };
+                let key_i64 = keys_list.peek(i);
                 let key_str = unsafe {
                     std::ffi::CStr::from_ptr(key_i64 as *const c_char)
                         .to_str()
@@ -286,7 +286,7 @@ pub extern "C" fn nsl_hf_load(
                     let keys_list_ptr = crate::dict::nsl_dict_keys(shard_dict);
                     let keys_list = crate::list::NslList::from_ptr(keys_list_ptr);
                     for i in 0..keys_list.len as usize {
-                        let key_i64 = unsafe { *keys_list.data.add(i) };
+                        let key_i64 = keys_list.peek(i);
                         let tensor_ptr =
                             crate::dict::nsl_dict_get_str(shard_dict, key_i64);
                         crate::dict::nsl_dict_set_str(merged_dict, key_i64, tensor_ptr);

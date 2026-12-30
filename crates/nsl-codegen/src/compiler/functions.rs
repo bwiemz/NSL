@@ -156,6 +156,7 @@ impl Compiler<'_> {
         modules.declared.extend(self.registry.functions.keys().cloned());
         modules.declared.extend(self.types.struct_layouts.keys().cloned());
         modules.declared.extend(imported.declared_names.iter().cloned());
+        modules.decorated_methods = imported.decorated_methods.clone();
         modules.fields.extend(
             self.types
                 .struct_layouts
@@ -253,10 +254,21 @@ impl Compiler<'_> {
                 .or_insert(needs);
         }
         let mut bodies = Bodies::new();
+        // The bodies to read the returned tuples of, once it is known which
+        // calls are as written; `None` for a key that two have.
+        let mut tuple_bodies = std::collections::HashMap::new();
         // The bodies that can be read for `handle_returns`; `None` for a key
         // that two have.
         let mut plain_bodies = std::collections::HashMap::new();
         let mut local_models = std::collections::HashSet::new();
+        // The functions and methods of this module that are called as written,
+        // for `plain_functions`. `@no_grad` changes nothing about the call.
+        let mut as_written = std::collections::HashSet::new();
+        let only_no_grad = |decorators: &[nsl_ast::decl::Decorator]| {
+            decorators
+                .iter()
+                .all(|d| matches!(d.name.as_slice(), [name] if self.resolve_sym(*name) == "no_grad"))
+        };
         // An adapter rewrites the body of the model it targets.
         let adapted = |model: &str| {
             self.bus
@@ -265,14 +277,23 @@ impl Compiler<'_> {
                 .any(|site| site.target_model == model)
         };
         for stmt in stmts {
-            let (stmt, decorated) = match &stmt.kind {
-                StmtKind::Decorated { stmt, .. } => (stmt.as_ref(), true),
-                _ => (stmt, false),
+            let (stmt, decorated, unchanged) = match &stmt.kind {
+                StmtKind::Decorated { stmt, decorators } => {
+                    (stmt.as_ref(), true, only_no_grad(decorators))
+                }
+                _ => (stmt, false, true),
             };
             match &stmt.kind {
                 StmtKind::FnDef(def) => {
                     let needs = if decorated { None } else { self.new_return_needs(def) };
                     let key = self.resolve_sym(def.name).to_string();
+                    if unchanged {
+                        as_written.insert(key.clone());
+                    }
+                    tuple_bodies
+                        .entry(key.clone())
+                        .and_modify(|seen| *seen = None)
+                        .or_insert(unchanged.then_some(def));
                     plain_bodies
                         .entry(key.clone())
                         .and_modify(|seen| *seen = None)
@@ -287,6 +308,15 @@ impl Compiler<'_> {
                             let needs = if plain { self.new_return_needs(def) } else { None };
                             let method = self.resolve_sym(def.name);
                             let key = crate::escape::method_key(&model, method);
+                            let unchanged =
+                                !decorated && !adapted(&model) && only_no_grad(decorators);
+                            if unchanged {
+                                as_written.insert(key.clone());
+                            }
+                            tuple_bodies
+                                .entry(key.clone())
+                                .and_modify(|seen| *seen = None)
+                                .or_insert(unchanged.then_some(def));
                             plain_bodies
                                 .entry(key.clone())
                                 .and_modify(|seen| *seen = None)
@@ -315,8 +345,18 @@ impl Compiler<'_> {
         // A function declared inside another takes the name where it is called.
         for name in nested_function_names(stmts) {
             let name = self.resolve_sym(name).to_string();
+            as_written.remove(&name);
             plain_bodies.remove(&name);
+            tuple_bodies.remove(&name);
             bodies.insert(name, None);
+        }
+        self.plain_functions = as_written;
+        // The position `i` of the tuple `key` returns is under `key#i`.
+        for (key, def) in tuple_bodies {
+            let positions = def.and_then(|def| self.tuple_return_needs(def));
+            for (i, needs) in positions.into_iter().flatten().enumerate() {
+                add(&mut bodies, format!("{key}#{i}"), needs);
+            }
         }
         self.new_returns = crate::new_tensors::new_returns(bodies);
         let handles = plain_bodies

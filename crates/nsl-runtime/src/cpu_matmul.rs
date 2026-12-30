@@ -5,11 +5,13 @@
 //! AVX2 with FMA, AVX, NEON or portable). Its kernels fill a tile of up to 16
 //! rows, so for a product of only a few rows (one token through an output
 //! layer) they would mostly compute rows that do not exist. The `thin` loops
-//! here do those.
+//! here do those. Likewise the tiles are up to 16 columns wide, so a product
+//! of only a few columns (a matrix times a column vector) goes to the `narrow`
+//! kernels, which work on the rows of A side by side, when `k` is not small.
 //!
-//! Both round alike: an element of C is the sum, over blocks of 256 values of
+//! All round alike: an element of C is the sum, over blocks of 256 values of
 //! `k`, of that block's products added in the order of `k`, each fused into its
-//! addition where the CPU can, and both give a sum that underflowed to zero the
+//! addition where the CPU can, and all give a sum that underflowed to zero the
 //! same sign. The blocks depend on `k` alone. So a result is
 //! the same for every number of threads, for a product on its own or in a
 //! batch, and for operands stored contiguously or as strided views. It is not
@@ -20,6 +22,8 @@ use std::sync::OnceLock;
 
 use crate::par::Shared;
 
+mod narrow;
+
 /// Values of `k` whose products are summed before the sum is added to C. It is
 /// `matrixmultiply`'s block size for both f32 and f64, which `thin` must match.
 const BLOCK_K: usize = 256;
@@ -28,8 +32,23 @@ const BLOCK_K: usize = 256;
 /// largest of `matrixmultiply`'s kernel sizes.
 const TILE: usize = 16;
 
-/// Rough speed of one thread, to decide how many a product is worth.
+/// Rough speed of one thread, to decide how many a product is worth; for a
+/// `narrow` product, per column of C up to that.
 const MACS_PER_NS: usize = 32;
+const NARROW_MACS_PER_NS: usize = 8;
+
+/// Most columns of C, and fewest rows of A and values of `k`, for which
+/// `narrow` beats the other paths when A's rows lie together. It reads A once
+/// for 4, 2 or 1 columns; other counts take it several times over and can lose.
+/// For a small `k`, what it does for each element of C costs more than the
+/// products.
+const NARROW_COLUMNS: usize = 4;
+const NARROW_ROWS: usize = 3;
+const NARROW_TERMS: usize = 32;
+
+/// When A is a transposed view and C one column, the fewest rows for which the
+/// `thin` loops beat the other paths, taking C for a row.
+const TRANSPOSED_ROWS: usize = 8;
 
 /// A matrix where it lies: element `(i, j)` is at `data + i * rs + j * cs`, so
 /// a transposed, stepped or expanded view is read without copying it.
@@ -52,6 +71,21 @@ impl<T: Copy> Operand<T> {
     }
 }
 
+/// One product as the `narrow` kernels take it: A `[m, k]` whose rows lie
+/// together (`a.cs == 1`), B `[k, n]`, and C with `rsc` elements a row.
+#[derive(Clone, Copy)]
+// Only the x86 kernels read the fields: there is none for other CPUs.
+#[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), allow(dead_code))]
+pub(crate) struct Product<T> {
+    m: usize,
+    k: usize,
+    n: usize,
+    a: Operand<T>,
+    b: Operand<T>,
+    c: *mut T,
+    rsc: usize,
+}
+
 /// One batch dimension of a product: its extent, and how many elements of A
 /// and of B one step along it skips (0 where that operand broadcasts).
 #[derive(Clone, Copy)]
@@ -69,6 +103,8 @@ pub(crate) trait Element:
 
     fn fused(a: Self, b: Self, c: Self) -> Self;
 
+    fn not_a_number(self) -> bool;
+
     /// Most rows for which `thin` beats the packing kernel when B's rows are
     /// contiguous: about half the rows of that kernel's tile.
     fn thin_rows() -> usize;
@@ -83,10 +119,13 @@ pub(crate) trait Element:
     /// AVX-512 and NEON kernels do. Its AVX ones add C's first block to zero,
     /// which makes it +0.0, and `thin` has to do the same.
     fn packed_keeps_negative_zero() -> bool;
+
+    /// The `narrow` kernel for this CPU, if there is one.
+    fn narrow_kernel() -> Option<narrow::Kernel<Self>>;
 }
 
 macro_rules! element {
-    ($t:ty, $gemm:ident, $thin_rows:expr) => {
+    ($t:ty, $gemm:ident, $thin_rows:expr, $narrow:expr) => {
         impl Element for $t {
             const ZERO: Self = 0.0;
 
@@ -95,8 +134,17 @@ macro_rules! element {
                 a.mul_add(b, c)
             }
 
+            #[inline(always)]
+            fn not_a_number(self) -> bool {
+                <$t>::is_nan(self)
+            }
+
             fn thin_rows() -> usize {
                 $thin_rows
+            }
+
+            fn narrow_kernel() -> Option<narrow::Kernel<Self>> {
+                $narrow
             }
 
             unsafe fn packed(m: usize, k: usize, n: usize, a: Operand<Self>, b: Operand<Self>, c: *mut Self, rsc: usize) {
@@ -138,8 +186,8 @@ fn f32_thin_rows() -> usize {
     4
 }
 
-element!(f32, sgemm, f32_thin_rows());
-element!(f64, dgemm, 4);
+element!(f32, sgemm, f32_thin_rows(), narrow::f32_kernel());
+element!(f64, dgemm, 4, narrow::f64_kernel());
 
 /// Writes `A[x] @ B[x]` to the `x`-th row-major `[m, n]` matrix of C, for every
 /// `x` of the batch, on several threads when that is worth it. `a` and `b` are
@@ -219,8 +267,19 @@ struct Plan<'a, T> {
     n: usize,
     /// Elements from one row of C to the next: `n`, except for `matmul_into`.
     rsc: usize,
-    /// Whether the `thin` loops compute it, rather than the packing kernel.
-    thin: bool,
+    path: Path<T>,
+}
+
+/// What computes a product.
+#[derive(Clone, Copy)]
+enum Path<T> {
+    /// The packing kernel.
+    Packed,
+    Thin,
+    Narrow(narrow::Kernel<T>),
+    /// One column of C, A's columns lying together: C is also its own
+    /// transpose, `x^T @ A^T`, a single row for the `thin` loops.
+    Transposed,
 }
 
 impl<'a, T: Element> Plan<'a, T> {
@@ -245,10 +304,16 @@ impl<'a, T: Element> Plan<'a, T> {
                 (a.rs, m, batch, dims) = (rs, m * batch, 1, &[]);
             }
         }
-        // For a view whose rows are not contiguous (a transposed weight), the
-        // thin loops win only for one or two rows.
-        let thin = m <= if b.cs == 1 { T::thin_rows() } else { 2 };
-        Plan { a, b, c: Shared(c), dims, batch, m, k, n, rsc: n, thin }
+        // `narrow` reads A along its rows.
+        let one_pass = n <= NARROW_COLUMNS && n.is_power_of_two();
+        let narrow = m >= NARROW_ROWS && one_pass && k >= NARROW_TERMS && a.cs == 1;
+        let path = match T::narrow_kernel().filter(|_| narrow) {
+            Some(kernel) => Path::Narrow(kernel),
+            None if n == 1 && a.rs == 1 && m >= TRANSPOSED_ROWS => Path::Transposed,
+            None if Self::few_rows(m, b) => Path::Thin,
+            None => Path::Packed,
+        };
+        Plan { a, b, c: Shared(c), dims, batch, m, k, n, rsc: n, path }
     }
 
     /// Threads take tiles along the longer side of C. So a tile is never cut in
@@ -267,7 +332,38 @@ impl<'a, T: Element> Plan<'a, T> {
 
     fn ns_per_item(&self) -> usize {
         let elements = TILE.min(self.m.max(self.n)) * self.m.min(self.n);
-        elements.saturating_mul(self.k) / MACS_PER_NS
+        let speed = match self.path {
+            Path::Narrow(_) => MACS_PER_NS.min(NARROW_MACS_PER_NS * self.n),
+            _ => MACS_PER_NS,
+        };
+        elements.saturating_mul(self.k) / speed
+    }
+
+    /// Whether the thin loops beat the packing kernel. For a view of B whose
+    /// rows are not contiguous (a transposed weight), they win only for one or
+    /// two rows.
+    fn few_rows(m: usize, b: Operand<T>) -> bool {
+        m <= if b.cs == 1 { T::thin_rows() } else { 2 }
+    }
+
+    /// Which NaN a sum of several is differs between the thin loops and the
+    /// packing kernel, and depends on the operand order the compiler picks for
+    /// a fused instruction. So where `narrow` or `Transposed` met one, the part
+    /// is computed again as a few rows or many always were.
+    ///
+    /// # Safety
+    /// As for `run`, for the `rows` by `cols` part of C that was just written.
+    unsafe fn keep_nan_bits(&self, rows: usize, cols: usize, a: Operand<T>, b: Operand<T>, c: *mut T) {
+        // SAFETY: the caller's promise.
+        unsafe {
+            if (0..rows).any(|i| (0..cols).any(|j| (*c.add(i * self.rsc + j)).not_a_number())) {
+                if Self::few_rows(self.m, self.b) {
+                    thin(rows, self.k, cols, a, b, c, self.rsc);
+                } else {
+                    T::packed(rows, self.k, cols, a, b, c, self.rsc);
+                }
+            }
+        }
     }
 
     /// Computes a run of items; the tiles of one product go to the kernel in
@@ -307,10 +403,23 @@ impl<'a, T: Element> Plan<'a, T> {
             unsafe {
                 let a = Operand { data: self.a.data.offset(in_a), ..self.a };
                 let b = Operand { data: self.b.data.offset(in_b), ..self.b };
-                if self.thin {
-                    thin(rows, self.k, cols, a, b, self.c.at(in_c), self.rsc);
-                } else {
-                    T::packed(rows, self.k, cols, a, b, self.c.at(in_c), self.rsc);
+                let c = self.c.at(in_c);
+                match self.path {
+                    Path::Packed => T::packed(rows, self.k, cols, a, b, c, self.rsc),
+                    Path::Thin => thin(rows, self.k, cols, a, b, c, self.rsc),
+                    Path::Narrow(kernel) => {
+                        kernel(Product { m: rows, k: self.k, n: cols, a, b, c, rsc: self.rsc });
+                        zero_sign_of_packed(rows, cols, c, self.rsc);
+                        self.keep_nan_bits(rows, cols, a, b, c);
+                    }
+                    Path::Transposed if self.rsc == 1 => {
+                        let x = Operand { data: b.data, rs: 0, cs: b.rs };
+                        let at = Operand { data: a.data, rs: a.cs, cs: a.rs };
+                        thin(1, self.k, rows, x, at, c, rows);
+                        self.keep_nan_bits(rows, cols, a, b, c);
+                    }
+                    // The column lies apart (`matmul_into`), so it is no row.
+                    Path::Transposed => T::packed(rows, self.k, cols, a, b, c, self.rsc),
                 }
             }
         }
@@ -339,10 +448,21 @@ fn one_stride(dims: impl Iterator<Item = (usize, isize)>) -> Option<isize> {
 /// of `n` elements of C are writable and nothing else touches them.
 unsafe fn thin<T: Element>(m: usize, k: usize, n: usize, a: Operand<T>, b: Operand<T>, c: *mut T, rsc: usize) {
     // SAFETY: the caller's promise.
-    unsafe { thin_sums(m, k, n, a, b, c, rsc) };
+    unsafe {
+        thin_sums(m, k, n, a, b, c, rsc);
+        zero_sign_of_packed(m, n, c, rsc);
+    }
+}
+
+/// Gives the sums of C that are zero the sign `packed` would give them.
+///
+/// # Safety
+/// The `m` rows of `n` elements of C are initialised and nothing else touches
+/// them.
+unsafe fn zero_sign_of_packed<T: Element>(m: usize, n: usize, c: *mut T, rsc: usize) {
     if !T::packed_keeps_negative_zero() {
         for i in 0..m {
-            // SAFETY: row `i` of C, written above.
+            // SAFETY: row `i` of C.
             let row = unsafe { std::slice::from_raw_parts_mut(c.add(i * rsc), n) };
             for sum in row {
                 // -0.0 becomes +0.0; every other value stays.
@@ -819,6 +939,280 @@ mod tests {
     #[test]
     fn a_product_into_a_wider_matrix_has_the_same_bits() {
         both_types!(into_wider_rows);
+    }
+
+    /// Values in [-1, 1) with, one time in `rare`, a value that arithmetic
+    /// treats specially: a signed zero, an infinity, a NaN of either sign and
+    /// of two payloads, a subnormal, or one whose products overflow.
+    fn special<T: Element>(len: usize, seed: u64, rare: u64, of: fn(f64) -> T, bits: fn(u32) -> T) -> Vec<T> {
+        let mut x = seed;
+        (0..len)
+            .map(|_| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                if !(x >> 33).is_multiple_of(rare) {
+                    return of((x >> 11) as f64 / (1u64 << 52) as f64 - 1.0);
+                }
+                // As f32 bits, which `bits` widens for f64.
+                let kinds = [
+                    0x0000_0000u32,
+                    0x8000_0000,
+                    0x7f80_0000,
+                    0xff80_0000,
+                    0x7fc0_0000,
+                    0xffc0_0000,
+                    0x7fc0_1234,
+                    0x0010_0000,
+                    0x8010_0000,
+                    0x0080_0000,
+                    0x7f7f_ffff,
+                    0xff7f_ffff,
+                ];
+                bits(kinds[(x >> 7) as usize % kinds.len()])
+            })
+            .collect()
+    }
+
+    /// Memory that ends where an unreadable page begins, so that a read past
+    /// the last element of an operand faults.
+    #[cfg(unix)]
+    struct Guarded {
+        map: *mut u8,
+        len: usize,
+    }
+
+    #[cfg(unix)]
+    impl Guarded {
+        fn holding<T: Copy>(values: &[T]) -> (Self, *const T) {
+            let page = 4096usize.max(unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize);
+            let bytes = size_of_val(values);
+            let data = bytes.div_ceil(page) * page;
+            // SAFETY: a new private mapping of `data` bytes and one page more.
+            unsafe {
+                let map = libc::mmap(
+                    std::ptr::null_mut(),
+                    data + page,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                );
+                assert_ne!(map, libc::MAP_FAILED);
+                let map = map as *mut u8;
+                assert_eq!(libc::mprotect(map.add(data).cast(), page, libc::PROT_NONE), 0);
+                let at = map.add(data - bytes) as *mut T;
+                std::ptr::copy_nonoverlapping(values.as_ptr(), at, values.len());
+                (Self { map, len: data + page }, at)
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Guarded {
+        fn drop(&mut self) {
+            // SAFETY: the mapping `holding` made.
+            unsafe { libc::munmap(self.map.cast(), self.len) };
+        }
+    }
+
+    /// One `[m, k] @ [k, n]` by `kernel` against the packing kernel, A's rows
+    /// being `rs` apart and B laid out by rows or by columns.
+    #[allow(clippy::too_many_arguments)]
+    fn narrow_against_packed<T: Element>(
+        kernel: narrow::Kernel<T>,
+        (a, rs): (&[T], usize),
+        (b, b_by_columns): (&[T], bool),
+        (m, k, n): (usize, usize, usize),
+        to: fn(T) -> f64,
+        garbage: T,
+        what: &str,
+    ) {
+        #[cfg(unix)]
+        let (_guard, a_data) = Guarded::holding(a);
+        #[cfg(not(unix))]
+        let a_data = a.as_ptr();
+        let ra = Operand { data: a_data, rs: rs as isize, cs: 1 };
+        let rb = if b_by_columns {
+            Operand { data: b.as_ptr(), rs: 1, cs: k as isize }
+        } else {
+            Operand { data: b.as_ptr(), rs: n as isize, cs: 1 }
+        };
+        // Two more elements a row, which must stay as they were.
+        let rsc = n + 2;
+        let (mut got, mut want) = (vec![garbage; m * rsc], vec![garbage; m * rsc]);
+        // SAFETY: the operands hold these shapes and each C its `m` rows.
+        unsafe {
+            T::packed(m, k, n, ra, rb, want.as_mut_ptr(), rsc);
+            kernel(Product { m, k, n, a: ra, b: rb, c: got.as_mut_ptr(), rsc });
+            zero_sign_of_packed(m, n, got.as_mut_ptr(), rsc);
+        }
+        for (at, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            let (g, w) = (to(g), to(w));
+            // Which NaN a kernel gives is left to `Plan::keep_nan_bits`.
+            let same = g.to_bits() == w.to_bits() || (g.is_nan() && w.is_nan());
+            assert!(same, "{what} {m}x{k}x{n} rows {rs} apart, at {at}: {g} vs {w}");
+        }
+    }
+
+    /// The `narrow` kernels work on 16, 8 or 4 rows at a time, on 4 or 2 values
+    /// of `k` within blocks of 256, and on 4, 2 or 1 columns.
+    fn narrow_kernels_agree<T: Element>(
+        kernels: Vec<(&'static str, narrow::Kernel<T>)>,
+        of: fn(f64) -> T,
+        bits: fn(u32) -> T,
+        to: fn(T) -> f64,
+    ) {
+        for (name, kernel) in kernels {
+            for m in [1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 50] {
+                for k in [1, 2, 3, 4, 5, 6, 7, 255, 256, 257, 259, 600] {
+                    for n in [1, 2, 3, 5, 8, 11, 12, 14] {
+                        // Rows one after the other, with room between them, and
+                        // one row repeated.
+                        for rs in [k, k + 3, 0] {
+                            if rs != k && (k + m + n) % 3 != 0 {
+                                continue;
+                            }
+                            let len = if rs == 0 { k } else { (m - 1) * rs + k };
+                            // Special values rare in A, and in both.
+                            let seed = (m * 1000 + k * 10 + n) as u64;
+                            for rare_in_b in [u64::MAX, 97] {
+                                let a = special(len, seed, 61, of, bits);
+                                let b = special(k * n, seed + 1, rare_in_b, of, bits);
+                                let by_columns = (m + k) % 2 == 0;
+                                narrow_against_packed(kernel, (&a, rs), (&b, by_columns), (m, k, n), to, of(123.0), name);
+                            }
+                        }
+                    }
+                }
+            }
+            // Enough of A for the kernel to fetch ahead.
+            for (m, k, n) in [(400, 3000, 1), (33, 40_000, 3)] {
+                let (a, b) = (values(m * k, 13, of), values(k * n, 14, of));
+                narrow_against_packed(kernel, (&a, k), (&b, false), (m, k, n), to, of(123.0), name);
+            }
+        }
+    }
+
+    #[test]
+    fn the_narrow_kernels_have_the_packing_kernel_bits() {
+        narrow_kernels_agree::<f32>(narrow::f32_kernels(), |v| v as f32, f32::from_bits, |v| v as f64);
+        narrow_kernels_agree::<f64>(
+            narrow::f64_kernels(),
+            |v| v,
+            widened,
+            |v| v,
+        );
+    }
+
+    /// A product that meets infinities and NaNs has the bits of the path it
+    /// took before there were `narrow` kernels, NaN signs and payloads too,
+    /// which differ between those paths.
+    fn special_values_keep_their_bits<T: Element>(of: fn(f64) -> T, bits: fn(u32) -> T, to: fn(T) -> f64) {
+        for (m, k, n) in [(3, 600, 1), (4, 33, 2), (8, 600, 1), (9, 600, 1), (33, 259, 2), (100, 40, 4), (300, 600, 1)] {
+            for seed in 0..8 {
+                // Some rows meet several NaNs, some none.
+                let a = special(m * k, seed, 211, of, bits);
+                let b = special(k * n, seed + 100, if seed % 2 == 0 { u64::MAX } else { 301 }, of, bits);
+                let at: Vec<T> = (0..k * m).map(|x| a[(x % m) * k + x / m]).collect();
+                let (ra, rb) = (row_major(&a, k), row_major(&b, n));
+                let ta = Operand { data: at.as_ptr(), rs: 1, cs: m as isize };
+                for (operand, what) in [(ra, "A"), (ta, "A^T")] {
+                    let mut want = vec![of(123.0); m * n];
+                    // SAFETY: the operands hold these shapes and `want` C.
+                    unsafe {
+                        if m <= T::thin_rows() {
+                            thin(m, k, n, operand, rb, want.as_mut_ptr(), n);
+                        } else {
+                            T::packed(m, k, n, operand, rb, want.as_mut_ptr(), n);
+                        }
+                    }
+                    let got = product(operand, rb, m, k, n, of(123.0));
+                    same_bits(&got, &want, to, format_args!("{what} {m}x{k}x{n}, seed {seed}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_product_with_nans_has_the_bits_it_had() {
+        special_values_keep_their_bits::<f32>(|v| v as f32, f32::from_bits, |v| v as f64);
+        special_values_keep_their_bits::<f64>(|v| v, widened, |v| v);
+    }
+
+    /// The same kind of value in f64: its sign, exponent and payload.
+    fn widened(b: u32) -> f64 {
+        let f = f32::from_bits(b);
+        if f.is_nan() {
+            f64::from_bits(((b as u64 & 0x8000_0000) << 32) | 0x7ff8_0000_0000_0000 | (b as u64 & 0x3f_ffff))
+        } else if f.abs() == f32::MAX {
+            f64::MAX.copysign(f as f64)
+        } else if f != 0.0 && f.abs() <= f32::MIN_POSITIVE {
+            (f as f64 / f32::MIN_POSITIVE as f64) * f64::MIN_POSITIVE
+        } else {
+            f as f64
+        }
+    }
+
+    /// Which products go to which path.
+    #[test]
+    fn a_column_and_a_few_columns_leave_the_packing_kernel() {
+        let data = [0.0f32; 1];
+        let by_rows = |cols: usize| Operand { data: data.as_ptr(), rs: cols as isize, cs: 1 };
+        let by_columns = |rows: usize| Operand { data: data.as_ptr(), rs: 1, cs: rows as isize };
+        let stepped = Operand { data: data.as_ptr(), rs: 200, cs: 2 };
+        let mut c = [0.0f32; 1];
+        let mut path = |a: Operand<f32>, m: usize, k: usize, n: usize| {
+            match Plan::new(a, by_rows(n), c.as_mut_ptr(), &[], 1, m, k, n).path {
+                Path::Packed => "packed",
+                Path::Thin => "thin",
+                Path::Narrow(_) => "narrow",
+                Path::Transposed => "transposed",
+            }
+        };
+        let narrow = if f32::narrow_kernel().is_some() { "narrow" } else { "packed" };
+        assert_eq!(path(by_rows(100), 100, 100, 1), narrow);
+        assert_eq!(path(by_rows(100), 100, 100, 2), narrow);
+        assert_eq!(path(by_rows(100), 100, 100, NARROW_COLUMNS), narrow);
+        assert_eq!(path(by_rows(100), 100, 100, 3), "packed");
+        assert_eq!(path(by_rows(NARROW_TERMS), 100, NARROW_TERMS, 1), narrow);
+        assert_eq!(path(by_rows(100), 100, 100, NARROW_COLUMNS + 1), "packed");
+        assert_eq!(path(by_rows(100), 100, 100, 1000), "packed");
+        // Few values of `k`: the paths these products had before.
+        for k in [4, 16, NARROW_TERMS - 1] {
+            assert_eq!(path(by_rows(k), 100, k, 1), "packed", "k = {k}");
+            assert_eq!(path(by_rows(k), 100, k, 4), "packed", "k = {k}");
+        }
+        assert_eq!(path(by_rows(100), 1, 100, 1000), "thin");
+        assert_eq!(path(by_rows(100), 1, 100, 1), "thin");
+        assert_eq!(path(by_columns(100), 100, 100, 1), "transposed");
+        assert_eq!(path(by_columns(100), 100, 4, 1), "transposed");
+        assert_eq!(path(by_columns(100), 100, 100, 2), "packed");
+        assert_eq!(path(stepped, 100, 100, 1), "packed");
+    }
+
+    /// The column `matmul_into` writes may lie apart, and a transposed A has
+    /// the bits of the contiguous one wherever C is.
+    #[test]
+    fn a_transposed_a_times_a_column_has_the_same_bits() {
+        fn check<T: Element>(of: fn(f64) -> T, to: fn(T) -> f64) {
+            for (m, k) in [(8, 3), (9, 257), (100, 600), (600, 40), (1030, 513)] {
+                let (a, b) = (values(m * k, 15, of), values(k, 16, of));
+                let at: Vec<T> = (0..k * m).map(|x| a[(x % m) * k + x / m]).collect();
+                let (ra, rb) = (row_major(&a, k), row_major(&b, 1));
+                let ta = Operand { data: at.as_ptr(), rs: 1, cs: m as isize };
+                let mut want = vec![of(f64::NAN); m];
+                // SAFETY: the operands hold these shapes.
+                unsafe { T::packed(m, k, 1, ra, rb, want.as_mut_ptr(), 1) };
+                same_bits(&product(ta, rb, m, k, 1, of(f64::NAN)), &want, to, format_args!("A^T {m}x{k}x1"));
+                let mut apart = vec![of(123.0); 2 * m];
+                // SAFETY: as above, and `apart` holds `m` rows of 2.
+                unsafe { matmul_into(ta, rb, apart.as_mut_ptr(), 2, m, k, 1) };
+                let column: Vec<T> = apart.iter().copied().step_by(2).collect();
+                same_bits(&column, &want, to, format_args!("A^T {m}x{k}x1 into a wider matrix"));
+                assert!(apart.iter().skip(1).step_by(2).all(|&v| to(v) == 123.0));
+            }
+        }
+        check::<f32>(|v| v as f32, |v| v as f64);
+        check::<f64>(|v| v, |v| v);
     }
 
     #[test]

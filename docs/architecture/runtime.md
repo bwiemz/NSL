@@ -177,6 +177,23 @@ among all four; the GPU converts f32 ↔ fp16/bf16 and refuses f64. The
 contract and the steps that built it are
 `docs/superpowers/specs/2026-09-26-dtype-semantics-design.md` (roadmap C5).
 
+**Arithmetic on integer tensors** (`tensor/int_ops.rs`, CPU). Token batches
+are i32 and `load_mmap` tokens are u16. With a fractional number, a division,
+or a float function (`exp`, `sigmoid`, ...) the result is f32; with a whole
+number or another integer tensor, `+ - *` work on the exact values, `neg`,
+`abs`, `sign` and `relu` give i32, `sum` and `cumsum` give f64 and `mean` f32.
+A value or result f32 cannot hold exactly (beyond 2^24), or an i32 overflow,
+stops the program; `softmax`, `log_softmax`, `multinomial`, `rotate_half` and
+`lt_scalar` refuse integers and name `.to(f32)`. `topk` of integers gives f64
+values.
+
+**Index results** (`argmax`, `argmin`, `topk`, `multinomial`) are f64 for an
+f64 operand and f32 for any other, integers included. An index f32 cannot hold
+stops the program rather than round: `argmax` and `argmin` refuse an axis
+longer than 2^24, `topk` and `multinomial` an index above it. `arange` likewise
+stops rather than round a whole value it cannot hold in f32; an f64 annotation
+gives the exact values.
+
 **Strides and contiguity (PR #585).** `compute_strides` produces row-major
 strides; `is_contiguous` compares the stored strides against that expectation
 for every rank ≥ 1 (rank 0 is trivially contiguous). Until #585 rank 1 was
@@ -215,6 +232,22 @@ also caps glibc at two arenas, so that threads which allocate little (a
 matmul's packing buffers) do not each reserve 64 MB of address space. A value
 set through `MALLOC_*` or `GLIBC_TUNABLES` is left alone, and a shared library
 leaves its host's allocator alone.
+
+glibc maps each buffer of 32 MiB and more on its own whatever the settings, and
+unmaps it when freed. A program keeps such buffers itself (`memory/large.rs`)
+and gives them to later allocations, resizing one where the size differs. What
+it keeps and the tensor buffers in use together stay within what tensor buffers
+took at once before (those under 1 MiB are counted a MiB at a time by each
+thread, and what is left when it ends; those under 64 bytes are not), and what it
+keeps within `NSL_CPU_CACHE_MB` (1024). A zero-filled buffer is neither made
+from a kept one nor kept, and does not count towards that mark: the pages of a
+new one take no memory until written to. Under a limit on the address space
+(`ulimit -v`, `-d`) nothing is kept. The whole pages in the first MiB of a kept
+buffer are closed with `mprotect` while it waits, so a pass over a freed tensor
+still crashes. Its first few KiB, in the page it shares with glibc's chunk
+header, cannot be closed; they are filled with ones, so a read of those alone
+gives NaN (-1 from int32) until the buffer is reused. Windows builds keep
+nothing, having no such guard there.
 
 **Kernel threads** (`src/par.rs`). On Linux a compiled program (one whose
 `main` ran `nsl_args_init`) keeps a pool of threads from its first large kernel
@@ -381,11 +414,15 @@ several threads through `src/par.rs`; every split gives the same bits, so
 
 Host matmul reads its operands through their strides, so a transposed weight is
 not copied first. It uses the `matrixmultiply` kernels, which are picked for
-the CPU at run time, and its own loops for products of a few rows. Both add an
-element's products in the order of `k`, in blocks of 256, fused with
-multiply-add where the CPU has it. A result is therefore the same alone or in a
-batch and from a view or a contiguous copy, but its last bits can differ
-between a CPU with FMA and one without.
+the CPU at run time, and its own loops for products of a few rows. A product of
+1, 2 or 4 columns (a matrix times a column vector) with 32 or more values of `k`
+goes to the kernels in `src/cpu_matmul/narrow.rs` on x86 with AVX2 and FMA or
+AVX-512: the packing kernel's tiles are up to 16 columns wide, so they work on
+the rows of A side by side instead. All of these add an element's products in
+the order of `k`, in blocks of 256, fused with multiply-add where the CPU has
+it. A result is therefore the same alone or in a batch and from a view or a
+contiguous copy, but its last bits can differ between a CPU with FMA and one
+without.
 
 The f32 `exp` and `tanh` of tensor ops, and what is built from them (sigmoid,
 SiLU, GELU, softmax, log-softmax), do not come from libm: `src/vmath.rs`

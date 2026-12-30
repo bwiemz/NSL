@@ -3285,7 +3285,7 @@ impl Compiler<'_> {
             // leaves borrowed cannot be.
             if state.param_symbols.contains(&sym)
                 || !state.variable_types.get(&sym).is_some_and(|ty| ty.is_tensor())
-                || !bodies.iter().all(|body| self.sym_bindings_all_owning_in_block(body, sym))
+                || !bodies.iter().all(|body| self.sym_bindings_all_owning_in_block(state, body, sym))
             {
                 continue;
             }

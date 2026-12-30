@@ -503,3 +503,28 @@ print(x.sum().item())
     let expected = "6 6 18 18 6\n".repeat(3) + "6\n";
     assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
 }
+
+/// A shape, a rank or one element read straight out of a call's result: 1 MB
+/// tensors, 300 times over, for each form.
+#[test]
+#[cfg(target_os = "linux")]
+fn tensors_read_in_place_are_freed() {
+    runs_in_150_mb(
+        r#"fn mk() -> Tensor:
+    return ones([512, 512])
+let total = 0
+for i in range(300):
+    total += mk().shape[0] + mk().ndim
+    let a = mk()[i, 0] + (mk())[0, i]
+    let s = mk().shape
+    if mk().shape[1] > 0 and mk()[0, 0] > 0.0:
+        total += 1
+    let b = 1.0 if mk().ndim == 2 else mk()[1, 1]
+    while mk().shape[0] < 0:
+        total += 1
+    let c = [mk()[j, j] for j in range(1)]
+print(total, mk().shape, mk()[1, 2])
+print("done")
+"#,
+    );
+}

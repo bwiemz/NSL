@@ -159,13 +159,25 @@ pub fn unsupported_dtype(op: &str, dtype: impl std::fmt::Display) -> ! {
 /// convert between dtypes implicitly -- the CPU used to narrow to f32 whenever
 /// either side was f32 ("f32 wins") -- so the op refuses and names the fix.
 pub fn mixed_dtypes(op: &str, a: u16, b: u16) -> ! {
+    use crate::tensor::int_ops::is_int;
+    // There is no `.to` an integer dtype: only the integer side can convert.
+    let fix = match (is_int(a), is_int(b)) {
+        (true, false) => format!("`.to({})`", crate::checkpoint::checkpoint_dtype_name(b)),
+        (false, true) => format!("`.to({})`", crate::checkpoint::checkpoint_dtype_name(a)),
+        (true, true) => "`.to(f32)`, on both".to_string(),
+        (false, false) => format!(
+            "`.to({})` or `.to({})`",
+            crate::checkpoint::checkpoint_dtype_name(a),
+            crate::checkpoint::checkpoint_dtype_name(b)
+        ),
+    };
     let a = crate::checkpoint::checkpoint_dtype_name(a);
     let b = crate::checkpoint::checkpoint_dtype_name(b);
     die(
         Fatal::UnsupportedDtype,
         &format!(
             "{op}: operands have different dtypes, {a} and {b}; NSL does not convert \
-             between dtypes implicitly -- convert one operand with `.to({a})` or `.to({b})`"
+             between dtypes implicitly -- convert one operand with {fix}"
         ),
     )
 }

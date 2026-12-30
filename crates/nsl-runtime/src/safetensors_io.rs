@@ -358,7 +358,7 @@ fn save_dict_safetensors_impl(dict_ptr: i64, path: &str) {
     let mut quant_schema: BTreeMap<String, QuantEntryMeta> = BTreeMap::new();
 
     for i in 0..keys_list.len as usize {
-        let key_i64 = unsafe { *keys_list.data.add(i) };
+        let key_i64 = keys_list.peek(i);
         let name = unsafe {
             std::ffi::CStr::from_ptr(key_i64 as *const std::os::raw::c_char)
                 .to_str()
@@ -984,7 +984,7 @@ mod tests {
         let keys = NslList::from_ptr(nsl_dict_keys(loaded));
         let names: Vec<String> = (0..keys.len as usize)
             .map(|i| unsafe {
-                let key = *keys.data.add(i) as *const std::os::raw::c_char;
+                let key = keys.peek(i) as *const std::os::raw::c_char;
                 std::ffi::CStr::from_ptr(key).to_str().unwrap().to_owned()
             })
             .collect();

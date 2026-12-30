@@ -15,6 +15,7 @@ use crate::par::{self, Shared};
 use crate::string::nsl_str_from_rust;
 use crate::tensor::array_ops::{argmax_positions, fail, require_f32_indices, F32_EXACT};
 use crate::tensor::halfprec;
+use crate::tensor::int_ops;
 use crate::tensor::reduction::around_axis;
 use crate::tensor::{
     f32_to_bf16_bits, f32_to_f16_bits, nsl_tensor_free, nsl_tensor_to_device, with_row_major, NslTensor,
@@ -51,9 +52,9 @@ fn redirect_gpu_input_to_host(tensor_ptr: i64, op: impl FnOnce(i64) -> i64) -> i
 /// An index output in its operand's dtype: f64 only for an f64 input, f32
 /// for anything else (C5: helpers mint their operand's dtype). The ops build
 /// indices in f64 and convert once here; f32 is exact below 2^24, far above
-/// any vocab (`argmax` and `topk` refuse an index above it). They used to
-/// return f64 whatever the input, which an upload to the input's GPU then
-/// narrowed, and which an f64-refusing upload cannot.
+/// any vocab (`argmax`, `topk` and `multinomial` refuse an index above it).
+/// They used to return f64 whatever the input, which an upload to the input's
+/// GPU then narrowed, and which an f64-refusing upload cannot.
 fn index_output_in_operand_dtype(f64_ptr: i64, in_dtype: u16) -> i64 {
     if in_dtype == 0 {
         return f64_ptr;
@@ -61,6 +62,19 @@ fn index_output_in_operand_dtype(f64_ptr: i64, in_dtype: u16) -> i64 {
     let out = crate::tensor::precision_cast::convert_untaped(f64_ptr, 1);
     nsl_tensor_free(f64_ptr);
     out
+}
+
+/// Refuse the indices `found` of `what` if an f32 tensor cannot hold one of
+/// them. They are positions on an axis of `n` elements.
+fn refuse_inexact_indices(what: &str, found: &[f64], n: usize) {
+    if n as i64 <= F32_EXACT {
+        return;
+    }
+    if let Some(at) = found.iter().find(|&&at| at > F32_EXACT as f64) {
+        fail(&format!(
+            "{what}: the result holds the index {at}: an f32 tensor cannot hold indices above 2^24"
+        ));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -452,6 +466,22 @@ fn topk_on_host(
 /// replaced by `k`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_topk(tensor_ptr: i64, k: i64, dim: i64) -> i64 {
+    let operand_dtype = NslTensor::from_ptr_ref(tensor_ptr).dtype;
+    // Token ids are ranked as f64, which holds each exactly: their values come
+    // back f64. Their indices are f32, as for every operand but an f64 one.
+    if int_ops::host_int(tensor_ptr) {
+        let _untaped = autodiff::TapePause::new();
+        let wide = int_ops::widened(tensor_ptr);
+        let out = topk_of(wide, k, dim, operand_dtype);
+        nsl_tensor_free(wide);
+        return out;
+    }
+    topk_of(tensor_ptr, k, dim, operand_dtype)
+}
+
+/// [`nsl_tensor_topk`] of a float tensor, with the index dtype an operand of
+/// `operand_dtype` gives.
+fn topk_of(tensor_ptr: i64, k: i64, dim: i64, operand_dtype: u16) -> i64 {
     // Host-side implementation: stage GPU inputs on the CPU and upload both
     // result tensors before the dict is built. The dict wraps two tensors,
     // so this keeps the staging inline instead of re-entering through
@@ -482,7 +512,7 @@ pub extern "C" fn nsl_tensor_topk(tensor_ptr: i64, k: i64, dim: i64) -> i64 {
     out_shape[d] = k as i64;
 
     // values output matches input dtype; indices are built in f64 and take
-    // the input's dtype at the end (`index_output_in_operand_dtype`)
+    // the operand's dtype at the end (`index_output_in_operand_dtype`)
     let values_ptr = create_tensor_with_shape_rs_dtype(&out_shape, in_dtype);
     let indices_ptr = create_tensor_with_shape_rs(&out_shape);
     let idx_data = NslTensor::from_ptr(indices_ptr).data_f64();
@@ -500,19 +530,15 @@ pub extern "C" fn nsl_tensor_topk(tensor_ptr: i64, k: i64, dim: i64) -> i64 {
         });
     }
 
-    // The indices of a tensor of any dtype but f64 are f32. Only an index
+    // The indices of an operand of any dtype but f64 are f32. Only an index
     // that does not fit is refused: the values of a longer tensor are right.
-    if in_dtype != DTYPE_F64 && dim_size as i64 > F32_EXACT {
+    if operand_dtype != DTYPE_F64 {
         // SAFETY: the index tensor's `cells` elements, filled just above.
         let found = unsafe { std::slice::from_raw_parts(idx_data, cells) };
-        if let Some(at) = found.iter().find(|&&at| at > F32_EXACT as f64) {
-            fail(&format!(
-                "topk: the result holds the index {at}: an f32 tensor cannot hold indices above 2^24"
-            ));
-        }
+        refuse_inexact_indices("topk", found, dim_size);
     }
 
-    let indices_ptr = index_output_in_operand_dtype(indices_ptr, in_dtype);
+    let indices_ptr = index_output_in_operand_dtype(indices_ptr, operand_dtype);
 
     // Hand the results back on the input's device and drop the CPU staging
     // copies — the dict must hold the device-resident tensors.
@@ -564,6 +590,9 @@ const MULTINOMIAL_NS: usize = 30;
 /// For 2D input of shape [batch, n], returns shape [batch, num_samples].
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_multinomial(tensor_ptr: i64, num_samples: i64) -> i64 {
+    if int_ops::host_int(tensor_ptr) {
+        int_ops::refuse("multinomial", tensor_ptr);
+    }
     let tensor = NslTensor::from_ptr(tensor_ptr);
     if tensor.device != 0 {
         return redirect_gpu_input_to_host(tensor_ptr, |cpu| {
@@ -659,6 +688,12 @@ pub extern "C" fn nsl_tensor_multinomial(tensor_ptr: i64, num_samples: i64) -> i
         });
     }
 
+    if in_dtype != DTYPE_F64 {
+        // SAFETY: the result's elements, every one drawn above.
+        let drawn = unsafe { std::slice::from_raw_parts(result_data, batch_size * num_samples) };
+        refuse_inexact_indices("multinomial", drawn, num_categories);
+    }
+
     index_output_in_operand_dtype(result_ptr, in_dtype)
 }
 
@@ -716,6 +751,9 @@ pub extern "C" fn nsl_tensor_argmax(tensor_ptr: i64, dim: i64) -> i64 {
 /// Cumulative sum along dimension `dim`. Output same shape as input.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_cumsum(tensor_ptr: i64, dim: i64) -> i64 {
+    if int_ops::host_int(tensor_ptr) {
+        return int_ops::cumsum(tensor_ptr, dim);
+    }
     let tensor = NslTensor::from_ptr_ref(tensor_ptr);
     let out = if tensor.device != 0 {
         redirect_gpu_input_to_host(tensor_ptr, |cpu| cumsum_on_host(cpu, dim))
@@ -888,6 +926,9 @@ fn cumsum_on_host(tensor_ptr: i64, dim: i64) -> i64 {
 /// Element-wise `< scalar` comparison. Returns 1.0 where true, 0.0 otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_lt_scalar(tensor_ptr: i64, scalar: f64) -> i64 {
+    if crate::tensor::int_ops::host_int(tensor_ptr) {
+        crate::tensor::int_ops::refuse("lt_scalar", tensor_ptr);
+    }
     let tensor = NslTensor::from_ptr(tensor_ptr);
     if tensor.device != 0 {
         // The CPU f32 arm below compares in f32 against the ROUNDED

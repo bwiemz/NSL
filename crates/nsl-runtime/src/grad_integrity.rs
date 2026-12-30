@@ -404,7 +404,7 @@ pub extern "C" fn nsl_grad_integrity_check(grads_list: i64, num_params: i64) {
         nz: vec![false; n],
     };
     for i in 0..n.min(grads.len as usize) {
-        let grad_ptr = unsafe { *grads.data.add(i) };
+        let grad_ptr = grads.share(i);
         if grad_ptr == 0 {
             continue; // missing (the count stays 0)
         }
