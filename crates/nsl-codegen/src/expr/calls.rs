@@ -96,7 +96,7 @@ impl Compiler<'_> {
                 for (i, arg) in args.iter().enumerate() {
                     let v = self.compile_expr(builder, state, &arg.value)?;
                     self.hold_if_kept(builder, state, &member_name, i, &arg.value, v)?;
-                    arg_vals.push(v);
+                    arg_vals.push(self.narrow_int_param(builder, &member_name, i, &arg.value, v));
                 }
                 let result = self.compile_call_by_name(builder, &member_name, &arg_vals)?;
                 self.register_ffi_result_ownership(
@@ -3876,7 +3876,7 @@ impl Compiler<'_> {
                 closures.push(v);
             }
             self.hold_if_kept(builder, state, func_name, i, &arg.value, v)?;
-            arg_vals.push(v);
+            arg_vals.push(self.narrow_int_param(builder, func_name, i, &arg.value, v));
         }
         let result = self.compile_call_by_name(builder, func_name, &arg_vals)?;
         self.register_ffi_result_ownership(builder, state, func_name, result, &arg_vals);
@@ -3889,8 +3889,9 @@ impl Compiler<'_> {
     /// An argument as the parameter type of the call it is passed to: an
     /// integer widens, to a float if that is what the parameter is, and a
     /// float takes the parameter's width (an `f32` or `bf16` parameter is
-    /// narrower than `float`). No integer narrows and no float becomes an
-    /// integer -- those still fail loudly in Cranelift's verifier.
+    /// narrower than `float`). No integer narrows here, where a value's type
+    /// in the program is not known (see [`Self::narrow_int_arg`]), and no float
+    /// becomes an integer -- those still fail loudly in Cranelift's verifier.
     pub(crate) fn coerce_arg(&self, builder: &mut FunctionBuilder, val: Value, to: cranelift_codegen::ir::Type) -> Value {
         let from = builder.func.dfg.value_type(val);
         if (from.is_int() && (to.is_float() || to.bits() > from.bits()))
@@ -3899,6 +3900,58 @@ impl Compiler<'_> {
             self.coerce(builder, val, to)
         } else {
             val
+        }
+    }
+
+    /// An argument of type `ty` as a narrower integer parameter (`int32` or
+    /// `int16`), as `let x: int32 = n` converts it. Only what the checker types
+    /// as an integer: a value of unknown type may be an address, which must not
+    /// be cut short. Not to 8 bits, where a `uint8` over 127 reads back as a
+    /// negative number: that still fails in Cranelift's verifier.
+    pub(crate) fn narrow_int_arg(
+        &self,
+        builder: &mut FunctionBuilder,
+        ty: &Type,
+        val: Value,
+        to: cranelift_codegen::ir::Type,
+    ) -> Value {
+        let from = builder.func.dfg.value_type(val);
+        if is_int_type(ty) && from.is_int() && to.is_int() && to.bits() > 8 && to.bits() < from.bits() {
+            self.coerce(builder, val, to)
+        } else {
+            val
+        }
+    }
+
+    /// [`Self::narrow_int_arg`] for parameter `index` of the program's function
+    /// `name`, the receiver of a method being parameter 0.
+    pub(crate) fn narrow_int_param(
+        &self,
+        builder: &mut FunctionBuilder,
+        name: &str,
+        index: usize,
+        arg: &Expr,
+        val: Value,
+    ) -> Value {
+        let param = self.registry.functions.get(name).and_then(|(_, sig)| sig.params.get(index));
+        match param {
+            Some(param) => self.narrow_int_arg(builder, self.node_type(arg.id), val, param.value_type),
+            None => val,
+        }
+    }
+
+    /// [`Self::narrow_int_arg`] for a list's element of type `elem`, given to
+    /// a `function` of one parameter.
+    fn narrow_int_element(
+        &self,
+        builder: &mut FunctionBuilder,
+        function: &Callee,
+        elem: &Type,
+        val: Value,
+    ) -> Value {
+        match function.params.first() {
+            Some(param) => self.narrow_int_arg(builder, elem, val, nsl_type_to_cl(param)),
+            None => val,
         }
     }
 
@@ -3991,7 +4044,13 @@ impl Compiler<'_> {
                 args.len()
             )));
         }
-        let values: Vec<Value> = args.iter().map(|&(_, value)| value).collect();
+        let values: Vec<Value> = args
+            .iter()
+            .zip(&function.params)
+            .map(|(&(arg, value), param)| {
+                self.narrow_int_arg(builder, self.node_type(arg.id), value, nsl_type_to_cl(param))
+            })
+            .collect();
         let result = self.call_callee(builder, function, &values);
         self.registry.indirect_callees.insert(callee.id);
         // A closure made to be called once, as in `make(k)(x)`.
@@ -4078,10 +4137,15 @@ impl Compiler<'_> {
         if temporary || self.stored_refs.escaping_call(callee) {
             self.keep_if_captures_held(builder, function.value)?;
         }
+        let elem = match self.node_type(list.value.id).strip_borrow() {
+            Type::List(elem) => elem.as_ref().clone(),
+            _ => Type::Unknown,
+        };
         let it = self.begin_iteration(builder, state, &list.value)?;
         let result = self.compile_call_by_name(builder, "nsl_list_new", &[])?;
         self.for_each(builder, state, &it, |this, builder, state, element, next| {
-            let returned = this.call_callee(builder, &function, &[element]);
+            let given = this.narrow_int_element(builder, &function, &elem, element);
+            let returned = this.call_callee(builder, &function, &[given]);
             let kept = if func_name == "map" {
                 if may_hold {
                     this.hold_if_value_keeps(builder, function.value, 0, element)?;
@@ -4159,9 +4223,10 @@ impl Compiler<'_> {
             };
         };
         let keys = self.compile_call_by_name(builder, "nsl_list_new", &[])?;
-        let it = self.list_iteration(builder, list, elem)?;
+        let it = self.list_iteration(builder, list, elem.clone())?;
         self.for_each(builder, state, &it, |this, builder, _, element, _| {
-            let key = this.call_callee(builder, &function, &[element]);
+            let given = this.narrow_int_element(builder, &function, &elem, element);
+            let key = this.call_callee(builder, &function, &[given]);
             let slot = this.to_slot(builder, key);
             this.compile_call_by_name(builder, "nsl_list_push", &[keys, slot])?;
             Ok(())
