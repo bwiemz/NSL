@@ -20,6 +20,7 @@ use crate::tensor::{
     nsl_tensor_matmul as tensor_matmul,
     nsl_tensor_mul as tensor_mul,
     nsl_tensor_mul_scalar as tensor_mul_scalar,
+    nsl_tensor_div_scalar as tensor_div_scalar,
     nsl_tensor_neg as tensor_neg,
     nsl_tensor_retain,
     nsl_tensor_rotate_half as tensor_rotate_half,
@@ -1827,6 +1828,14 @@ pub(crate) fn run_backward_core_strict(
                 if let Some(&g) = grad_map.get(out) {
                     let g_in = read_operand(g);
                     let scaled = tensor_mul_scalar(g_in, *scalar, 0);
+                    tensor_free(g_in);
+                    accumulate_grad(&mut grad_map, *a, scaled);
+                }
+            }
+            TapeOp::DivScalar { a, scalar, out } => {
+                if let Some(&g) = grad_map.get(out) {
+                    let g_in = read_operand(g);
+                    let scaled = tensor_div_scalar(g_in, *scalar, 0);
                     tensor_free(g_in);
                     accumulate_grad(&mut grad_map, *a, scaled);
                 }

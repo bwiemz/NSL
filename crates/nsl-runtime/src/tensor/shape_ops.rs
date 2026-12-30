@@ -962,6 +962,9 @@ pub extern "C" fn nsl_tensor_cat(tensor_list: i64, dim: i64) -> i64 {
 ///   output[half..last_dim] = input[0..half]     (copy first half)
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_rotate_half(tensor_ptr: i64) -> i64 {
+    if super::int_ops::host_int(tensor_ptr) {
+        super::int_ops::refuse("rotate_half", tensor_ptr);
+    }
     let t_check = NslTensor::from_ptr(tensor_ptr);
     let result = if t_check.device > 0 {
         #[cfg(feature = "cuda")]

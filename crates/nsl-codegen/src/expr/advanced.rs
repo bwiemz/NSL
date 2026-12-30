@@ -583,12 +583,8 @@ impl Compiler<'_> {
                     let neg = builder.ins().fneg(scalar);
                     self.compile_traced_call(builder, "nsl_tensor_add_scalar", &[lhs, neg, flags])?
                 }
-                BinOp::Div => {
-                    // tensor / scalar = tensor * (1/scalar)
-                    let one = builder.ins().f64const(1.0);
-                    let inv = builder.ins().fdiv(one, scalar);
-                    self.compile_traced_call(builder, "nsl_tensor_mul_scalar", &[lhs, inv, flags])?
-                }
+                // Division, not a multiply by `1/scalar`, which rounds twice.
+                BinOp::Div => self.compile_traced_call(builder, "nsl_tensor_div_scalar", &[lhs, scalar, flags])?,
                 _ => {
                     return Err(CodegenError::new(format!(
                         "unsupported tensor-scalar op: {op:?}"

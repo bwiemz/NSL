@@ -416,7 +416,8 @@ fn int_op(op: i64, x: i64, y: i64) -> i64 {
             if y < 0 {
                 fail("integers to negative integer powers are not allowed");
             }
-            (x as i32).wrapping_pow(y.min(i64::from(u32::MAX)) as u32) as i64
+            // Beyond i64 is beyond every integer dtype: `int_result` refuses it.
+            x.checked_pow(y.min(i64::from(u32::MAX)) as u32).unwrap_or(i64::MAX)
         }
         _ => {
             if y == 0 {
@@ -430,6 +431,23 @@ fn int_op(op: i64, x: i64, y: i64) -> i64 {
             if op == OP_MOD { r } else { q }
         }
     }
+}
+
+/// `v`, the integer result of `op`, if the result's dtype holds it: writing it
+/// anyway would saturate or panic.
+fn int_result(op: i64, v: i64, dtype: u16) -> f64 {
+    let fits = if dtype == super::DTYPE_U16_TOKEN {
+        u16::try_from(v).is_ok()
+    } else {
+        i32::try_from(v).is_ok()
+    };
+    if !fits {
+        fail(&format!(
+            "integer `{}` overflows the result's dtype; convert the tensor with `.to(f64)` first",
+            op_name(op)
+        ));
+    }
+    v as f64
 }
 
 /// Run `$body` with `$f` bound to the kernel of `$op` on a pair of elements of
@@ -558,11 +576,8 @@ pub extern "C" fn nsl_tensor_elementwise_pair(a_ptr: i64, b_ptr: i64, op: i64) -
         // Integers divide as integers; a zero divisor aborts, so no threads.
         let out = alloc(plan.out_shape(), dtype);
         plan.walk(|i, ia, ib| {
-            set(
-                out,
-                i,
-                int_op(op, a.get(ia) as i64, b.get(ib) as i64) as f64,
-            )
+            let v = int_op(op, a.get(ia) as i64, b.get(ib) as i64);
+            set(out, i, int_result(op, v, dtype))
         });
         out
     };
@@ -601,7 +616,7 @@ pub extern "C" fn nsl_tensor_elementwise_number(a_ptr: i64, s: f64, op: i64, rev
         let out = alloc(&a.shape(), dtype);
         for i in 0..a.len() {
             let (x, y) = pair(a.get(i));
-            set(out, i, int_op(op, x as i64, y as i64) as f64);
+            set(out, i, int_result(op, int_op(op, x as i64, y as i64), dtype));
         }
         out
     } else if let Some(out) = (op == OP_POW && reversed == 0)

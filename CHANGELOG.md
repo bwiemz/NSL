@@ -2271,6 +2271,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Exactness and leaks the PyTorch benchmarks found (2026-12-29). -->
+- **Division by a number, `fn main`, reads of call results, integer batches and `arange` past 2^24.**
+  - `tensor / number` is IEEE division, as in NumPy and PyTorch. It multiplied by the rounded reciprocal, so `full([1], 49.0) / 49.0` was not 1. A power-of-two divisor still multiplies (same bits).
+  - A top-level `const` no longer stops the program's own `fn main` from running, unless something outside `main` names it (a `const` may call it that way, and it must not run twice). With a `const`, an imported module's `fn main` is not run, as before. A `fn main` that nothing calls in a program with other top-level statements is now a compile error (it was silently skipped), and so is one with parameters in a program with no statements.
+  - `f(x).shape`, `.ndim`, `.T` and `f(x)[i, j]` free the call's result. Each leaked the whole tensor every time.
+  - Arithmetic on i32 `DataLoader` batches and u16 `load_mmap` tokens works where it aborted: `* / + - abs relu clamp sum mean cumsum topk` and the float functions (`sin` and `cos` among them), with the dtype rules in `docs/architecture/runtime.md`. `topk` of integers gives f64 values and, as for floats, f32 indices. `softmax`, `log_softmax`, `multinomial`, `rotate_half` and `lt_scalar` refuse integers. A result that cannot be exact is an error.
+  - `arange` stops instead of returning rounded values past 2^24; an f64 annotation gives them exactly. `multinomial` refuses to return an index above 2^24 (f64 weights are unaffected), as `argmax` and `topk` do, instead of rounding it.
+
 <!-- nan-relu-sign-and-bad-indices -->
 - **`relu` and `sign` keep a NaN.** Both turned it into 0, so a network that had diverged could go on reporting finite losses. On the CPU, `relu`'s gradient passes a NaN input the incoming gradient, as PyTorch's does, in both AD modes; `abs` and `l1_loss` still give a NaN input no gradient. `sign(NaN)` is NaN as in NumPy (PyTorch gives 0); `nsl.math`'s scalar `sign` agrees. The CUDA kernels are unchanged: `relu` and `sign` still give 0 there, and `relu`'s tape-AD gradient still gives a NaN input none.
 - The `Lion` optimizer, which steps by `sign`, writes a NaN gradient into the weight (on the CPU), as SGD, Adam and AdamW do. It used to leave that weight unchanged for the rest of training without a word: its momentum had become NaN, and `sign(NaN)` was 0.
