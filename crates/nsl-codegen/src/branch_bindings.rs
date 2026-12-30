@@ -31,17 +31,17 @@ use crate::context::FuncState;
 use crate::error::CodegenError;
 use crate::tuple_ownership::unparen;
 
-struct Scan<'a, 'c> {
+pub(crate) struct Scan<'a, 'c> {
     compiler: &'a Compiler<'c>,
     /// Statements that bind each name.
-    sites: HashMap<Symbol, u32>,
+    pub(crate) sites: HashMap<Symbol, u32>,
     /// Names bound where only some paths, or each iteration, go.
     conditional: HashSet<Symbol>,
     /// Names a pattern, a parameter or a nested function binds, and names
     /// that hold something other than a tensor somewhere.
-    excluded: HashSet<Symbol>,
+    pub(crate) excluded: HashSet<Symbol>,
     /// Names some statement binds to a tensor without a reference for them.
-    unreferenced: HashSet<Symbol>,
+    pub(crate) unreferenced: HashSet<Symbol>,
     depth: usize,
 }
 
@@ -516,6 +516,16 @@ impl Compiler<'_> {
     /// and for each whether it then has one at every binding, so that a loop
     /// may release it.
     pub(crate) fn names_owning_their_tensor(&self, body: &[Stmt]) -> HashMap<Symbol, bool> {
+        let Scan { sites, conditional, excluded, unreferenced, .. } = self.scan_bindings(body);
+        conditional
+            .into_iter()
+            .filter(|name| sites[name] > 1 && !excluded.contains(name))
+            .map(|name| (name, !unreferenced.contains(&name)))
+            .collect()
+    }
+
+    /// How the names of a function body are bound.
+    pub(crate) fn scan_bindings(&self, body: &[Stmt]) -> Scan<'_, '_> {
         let mut scan = Scan {
             compiler: self,
             sites: HashMap::new(),
@@ -527,12 +537,7 @@ impl Compiler<'_> {
         for stmt in body {
             scan.visit_stmt(stmt);
         }
-        let Scan { sites, conditional, excluded, unreferenced, .. } = scan;
-        conditional
-            .into_iter()
-            .filter(|name| sites[name] > 1 && !excluded.contains(name))
-            .map(|name| (name, !unreferenced.contains(&name)))
-            .collect()
+        scan
     }
 
     /// Whether binding `name` to `value` takes a reference here: an owning
