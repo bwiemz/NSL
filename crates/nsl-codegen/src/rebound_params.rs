@@ -95,7 +95,8 @@ impl Compiler<'_> {
         for (name, var, names) in owned {
             state.rebound_params.extend(names);
             let value = builder.use_var(var);
-            self.compile_call_by_name(builder, "nsl_tensor_retain", &[value])?;
+            // An untyped caller may pass what is no tensor at all.
+            self.compile_call_by_name(builder, "nsl_value_retain", &[value])?;
             state.param_symbols.remove(&name);
             state.owning_names.insert(name, true);
             // What the sweeps and rebinds go by.
@@ -347,7 +348,9 @@ impl<'a> Uses<'a, '_> {
                 Runs::TensorMethod => keeps_none,
                 // One proven to keep nothing of it, nor to hand it back.
                 Runs::Written { key } => {
-                    keeps_none && compiler.escape.param_only_reads(key, index)
+                    keeps_none
+                        && !compiler.escape.judges_nested_fns()
+                        && compiler.escape.param_only_reads(key, index)
                 }
                 Runs::Unknown => false,
             };

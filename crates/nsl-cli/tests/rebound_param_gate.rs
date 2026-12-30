@@ -813,6 +813,61 @@ print(t.sum().item())
     );
 }
 
+/// The analysis judges a call by a nested function of a builtin's name even
+/// where that function is out of scope.
+#[test]
+fn a_nested_function_with_a_builtins_name_does_not_vouch_for_another_callee() {
+    prints(
+        r#"fn mean(t, out: List<Tensor>) -> float:
+    out.append(t)
+    return 0.0
+
+fn f(p: Tensor, out: List<Tensor>) -> float:
+    if false:
+        fn mean(t: Tensor, o: List<Tensor>) -> float:
+            return 1.0
+    return mean(p, out)
+
+fn run(out: List<Tensor>, x: Tensor):
+    x = x * 2.0
+    let r = f(x, out)
+    x = x * 2.0
+    let junk = full([4], 99.0)
+    print(out[0].sum().item())
+    print(junk.sum().item())
+
+let out: List<Tensor> = []
+run(out, ones([4]))
+"#,
+        "8 396",
+    );
+}
+
+/// An untyped caller can hand such a parameter a value that is no tensor.
+#[test]
+fn what_is_no_tensor_passes_through_such_a_parameter() {
+    prints(
+        r#"struct S:
+    a: int
+    b: int
+
+fn f(x: Tensor, rebind: bool) -> int:
+    if rebind:
+        x = x * 2.0
+    return 1
+
+fn g(v) -> int:
+    return f(v, false)
+
+let s = S(a=5, b=6)
+print(g(s))
+print(s.a)
+print(s.b)
+"#,
+        "1 5 6",
+    );
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn another_name_for_a_parameter_does_not_keep_the_callers_tensor() {

@@ -365,6 +365,13 @@ impl EscapeAnalysis {
         self.enabled && Self::captive_in(&self.slot_infos, callee, arg_idx)
     }
 
+    /// Whether some body declares a function under a builtin's name. A call of
+    /// that name anywhere else in the body is judged by the nested function,
+    /// whatever it really reaches, so no answer about a callee can be trusted.
+    pub(crate) fn judges_nested_fns(&self) -> bool {
+        self.slot_infos.keys().any(|key| key.contains('%'))
+    }
+
     fn captive_in(infos: &HashMap<String, EscapeInfo>, callee: &str, arg_idx: usize) -> bool {
         match infos.get(callee) {
             // A variadic callee has no 1:1 argument-to-parameter mapping, so
