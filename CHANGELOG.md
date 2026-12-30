@@ -2271,6 +2271,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Missing returns, model methods without `self`, argument checks (2026-12-30). -->
+- **A function that could end without a `return`, and several method calls, crashed the compiler or the program.** They now run, or are compile errors.
+  - A function or method with a declared return type whose body could reach its end compiled, then died with SIGILL or returned 0 or `false`. A trailing expression is not a return value (spec §1). It is now a compile error naming the function: `return` on every path, or end the path in `exit(..)`, `assert(false, ..)` or a `while true` with no `break`. A call of a function of your own that never comes back does not count. A `match` with no `case _` counts when its cases name every variant of the enum, or both `true` and `false`. Kernels and `serve` endpoints are not checked.
+  - A model method need not declare `self` to say `self.w`, as in spec §4. It failed with "`self` used outside of model method", and a method with no parameters at all panicked the compiler.
+  - `self` anywhere but first in a method, or in a function that is not a method, is a compile error. It failed the code generator's verifier in some programs.
+  - `m(x)` is checked against `forward`'s parameters as `m.forward(x)` is (count, types, names). The wrong count reached the verifier.
+  - A method or `module.function` call with the wrong number of arguments is a compile error also when a parameter has no type, and so is passing a float to such a parameter. Both failed the verifier.
+  - `return print(x)` or `return self.reset()` in a `-> void` method failed the verifier; it runs the call and returns.
+
 <!-- nan-relu-sign-and-bad-indices -->
 - **`relu` and `sign` keep a NaN.** Both turned it into 0, so a network that had diverged could go on reporting finite losses. On the CPU, `relu`'s gradient passes a NaN input the incoming gradient, as PyTorch's does, in both AD modes; `abs` and `l1_loss` still give a NaN input no gradient. `sign(NaN)` is NaN as in NumPy (PyTorch gives 0); `nsl.math`'s scalar `sign` agrees. The CUDA kernels are unchanged: `relu` and `sign` still give 0 there, and `relu`'s tape-AD gradient still gives a NaN input none.
 - The `Lion` optimizer, which steps by `sign`, writes a NaN gradient into the weight (on the CPU), as SGD, Adam and AdamW do. It used to leave that weight unchanged for the rest of training without a word: its momentum had become NaN, and `sign(NaN)` was 0.

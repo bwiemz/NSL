@@ -508,6 +508,16 @@ impl Compiler<'_> {
                 for handle in state.param_syncs.clone() {
                     self.compile_call_by_name(builder, "nsl_train_params_free", &[handle])?;
                 }
+                // `return print(x)` under `-> void`: the value is evaluated for
+                // what it does, as a statement of its own, and the function
+                // has no result to carry it in.
+                let expr = match expr {
+                    Some(e) if builder.func.signature.returns.is_empty() => {
+                        self.compile_discarded_expr(builder, state, e)?;
+                        &None
+                    }
+                    _ => expr,
+                };
                 if let Some(e) = expr {
                     if self.expr_is_dataloader_handle(state, e) {
                         return Err(CodegenError::new(

@@ -5,6 +5,7 @@ mod expr;
 mod model;
 mod containers;
 mod ops;
+mod returns;
 mod stmt;
 #[cfg(test)]
 mod tests;
@@ -75,6 +76,9 @@ pub struct TypeChecker<'a> {
     untyped_params: HashMap<(ScopeId, Symbol), bool>,
     /// The expression being called: its `.name` looks up a method.
     callee: Option<NodeId>,
+    /// The callees of the calls that never come back (`exit(..)`,
+    /// `assert(false)`): a path through one needs no `return`.
+    diverging_calls: HashSet<NodeId>,
     /// The scopes of `grad` block and train step bodies, which record on the
     /// autodiff tape, with what to call each.
     tape_scopes: Vec<(ScopeId, &'static str)>,
@@ -161,6 +165,7 @@ impl<'a> TypeChecker<'a> {
             retyped_by_loop: HashMap::new(),
             untyped_params: HashMap::new(),
             callee: None,
+            diverging_calls: HashSet::new(),
             tape_scopes: Vec::new(),
             current_callees: Vec::new(),
             import_types: HashMap::new(),
