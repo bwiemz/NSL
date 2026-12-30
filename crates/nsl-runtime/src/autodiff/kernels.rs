@@ -7,8 +7,9 @@
 //! one the plain loop did when it was compiled for release.
 
 use crate::elementwise::Float;
+use crate::par::{self, Shared};
 use crate::tensor::Real;
-use crate::vmath::Vectorised;
+use crate::vmath::{self, Vectorised};
 
 /// The three gradients of `layernorm(x, w, b)`, over rows of `weight.len()`
 /// elements:
@@ -23,27 +24,80 @@ use crate::vmath::Vectorised;
 /// `grad`, `input` and `dx` hold the rows one after another, `mean` and
 /// `inv_std` hold one value a row (the forward's), and `dw` and `db` start at
 /// zero and hold a value for each element of a row.
-pub(super) struct LayerNormBackward<'a, G, X, W> {
+///
+/// Threads share `d_x` by rows, and `d_w` and `d_b` by columns, so that each of
+/// their cells still adds its rows in order.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn layernorm_grads<G, X, W>(
+    grad: &[G],
+    input: &[X],
+    weight: &[W],
+    mean: &[f64],
+    inv_std: &[f64],
+    dx: &mut [X],
+    dw: &mut [W],
+    db: &mut [W],
+) where
+    G: Real + Sync,
+    X: Real + Send + Sync,
+    W: Real + Send + Sync,
+{
+    let (n, rows) = (weight.len(), mean.len());
+    if n == 0 {
+        return;
+    }
+    assert!(grad.len() == rows * n && input.len() == rows * n && dx.len() == rows * n);
+    assert!(inv_std.len() == rows && dw.len() == n && db.len() == n);
+    let dx = Shared(dx.as_mut_ptr());
+    // About 1 ns an element, here and below.
+    par::split_often(rows, n, |some| {
+        let cells = some.start * n..some.end * n;
+        // SAFETY: inside `dx`, and no two ranges share a row.
+        let dx = unsafe { std::slice::from_raw_parts_mut(dx.at(cells.start), cells.len()) };
+        vmath::vectorised(LayerNormInputGrad {
+            grad: &grad[cells.clone()],
+            input: &input[cells],
+            weight,
+            mean: &mean[some.clone()],
+            inv_std: &inv_std[some],
+            dx,
+        });
+    });
+    let (dw, db) = (Shared(dw.as_mut_ptr()), Shared(db.as_mut_ptr()));
+    par::split_often(n, rows, |columns| {
+        let (start, len) = (columns.start, columns.len());
+        // SAFETY: inside `dw` and `db`, and no two ranges share a column.
+        let (dw, db) = unsafe {
+            (std::slice::from_raw_parts_mut(dw.at(start), len), std::slice::from_raw_parts_mut(db.at(start), len))
+        };
+        // Summed apart from the other threads' columns, which may share a cache
+        // line with these: every row writes every sum.
+        let (mut sum_w, mut sum_b) = (dw.to_vec(), db.to_vec());
+        vmath::vectorised(LayerNormParamGrads { grad, input, mean, inv_std, n, start, dw: &mut sum_w, db: &mut sum_b });
+        dw.copy_from_slice(&sum_w);
+        db.copy_from_slice(&sum_b);
+    });
+}
+
+/// `d_x` of some rows of [`layernorm_grads`].
+pub(super) struct LayerNormInputGrad<'a, G, X, W> {
     pub(super) grad: &'a [G],
     pub(super) input: &'a [X],
     pub(super) weight: &'a [W],
     pub(super) mean: &'a [f64],
     pub(super) inv_std: &'a [f64],
     pub(super) dx: &'a mut [X],
-    pub(super) dw: &'a mut [W],
-    pub(super) db: &'a mut [W],
 }
 
-impl<G: Real, X: Real, W: Real> Vectorised for LayerNormBackward<'_, G, X, W> {
+impl<G: Real, X: Real, W: Real> Vectorised for LayerNormInputGrad<'_, G, X, W> {
     #[inline(always)]
     fn run(self) {
-        let LayerNormBackward { grad, input, weight, mean, inv_std, dx, dw, db } = self;
+        let LayerNormInputGrad { grad, input, weight, mean, inv_std, dx } = self;
         let n = weight.len();
         if n == 0 {
             return;
         }
         let nf = n as f64;
-        let (dw, db) = (&mut dw[..n], &mut db[..n]);
         // `z` and `d` of the row at hand.
         let mut z = vec![0.0_f64; n];
         let mut d = vec![0.0_f64; n];
@@ -52,17 +106,50 @@ impl<G: Real, X: Real, W: Real> Vectorised for LayerNormBackward<'_, G, X, W> {
             let (grad, input, dx) = (&grad[..n], &input[..n], &mut dx[..n]);
             let (z, d) = (&mut z[..n], &mut d[..n]);
             for j in 0..n {
-                let g = grad[j].wide();
                 z[j] = (input[j].wide() - mean).times(inv_std);
-                d[j] = g.times(weight[j].wide());
-                // The new term's NaN is kept in `dw`, the sum's in `db`.
-                dw[j] = W::narrow(g.times(z[j]).plus(dw[j].wide()));
-                db[j] = W::narrow(db[j].wide().plus(g));
+                d[j] = grad[j].wide().times(weight[j].wide());
             }
             let (sum, sum_z) = row_sums(d, z);
             let scale = (1.0 / nf) * inv_std;
             for j in 0..n {
                 dx[j] = X::narrow((nf * d[j] - sum - z[j].times(sum_z)).times(scale));
+            }
+        }
+    }
+}
+
+/// `d_w` and `d_b` of [`layernorm_grads`] for the `dw.len()` columns from
+/// `start`, of rows of `n` elements: adds every row to `dw` and `db`, one after
+/// another.
+pub(super) struct LayerNormParamGrads<'a, G, X, W> {
+    pub(super) grad: &'a [G],
+    pub(super) input: &'a [X],
+    pub(super) mean: &'a [f64],
+    pub(super) inv_std: &'a [f64],
+    pub(super) n: usize,
+    pub(super) start: usize,
+    pub(super) dw: &'a mut [W],
+    pub(super) db: &'a mut [W],
+}
+
+impl<G: Real, X: Real, W: Real> Vectorised for LayerNormParamGrads<'_, G, X, W> {
+    #[inline(always)]
+    fn run(self) {
+        let LayerNormParamGrads { grad, input, mean, inv_std, n, start, dw, db } = self;
+        let len = dw.len();
+        if len == 0 {
+            return;
+        }
+        let db = &mut db[..len];
+        let rows = grad.chunks_exact(n).zip(input.chunks_exact(n));
+        for ((grad, input), (&mean, &inv_std)) in rows.zip(mean.iter().zip(inv_std)) {
+            let (grad, input) = (&grad[start..start + len], &input[start..start + len]);
+            for j in 0..len {
+                let g = grad[j].wide();
+                let z = (input[j].wide() - mean).times(inv_std);
+                // The new term's NaN is kept in `dw`, the sum's in `db`.
+                dw[j] = W::narrow(g.times(z).plus(dw[j].wide()));
+                db[j] = W::narrow(db[j].wide().plus(g));
             }
         }
     }
@@ -87,21 +174,43 @@ fn row_sums(d: &[f64], z: &[f64]) -> (f64, f64) {
 
 /// Adds the rows of `rows`, each of `sums.len()` elements, to `sums`, one row
 /// after another. Where an element and its sum are both NaN, the element's is
-/// kept.
+/// kept. Threads share the columns.
+pub(super) fn add_rows<T: Float + Send + Sync>(rows: &[T], sums: &mut [T]) {
+    let width = sums.len();
+    if width == 0 {
+        return;
+    }
+    let count = rows.len() / width;
+    let sums = Shared(sums.as_mut_ptr());
+    // About a quarter of a nanosecond an element.
+    par::split_often(width, count.div_ceil(4), |columns| {
+        // SAFETY: inside `sums`, and no two ranges share a column.
+        let sums = unsafe { std::slice::from_raw_parts_mut(sums.at(columns.start), columns.len()) };
+        // As in `layernorm_grads`, away from the other threads' cache lines.
+        let mut own = sums.to_vec();
+        vmath::vectorised(AddRows { rows, width, start: columns.start, sums: &mut own });
+        sums.copy_from_slice(&own);
+    });
+}
+
+/// [`add_rows`] for the `sums.len()` columns from `start`, of rows of `width`
+/// elements.
 pub(super) struct AddRows<'a, T> {
     pub(super) rows: &'a [T],
+    pub(super) width: usize,
+    pub(super) start: usize,
     pub(super) sums: &'a mut [T],
 }
 
 impl<T: Float> Vectorised for AddRows<'_, T> {
     #[inline(always)]
     fn run(self) {
-        let AddRows { rows, sums } = self;
+        let AddRows { rows, width, start, sums } = self;
         if sums.is_empty() {
             return;
         }
-        for row in rows.chunks_exact(sums.len()) {
-            for (sum, &v) in sums.iter_mut().zip(row) {
+        for row in rows.chunks_exact(width) {
+            for (sum, &v) in sums.iter_mut().zip(&row[start..]) {
                 *sum = v.plus(*sum);
             }
         }
@@ -210,6 +319,31 @@ pub(super) mod tests {
         (dx, dw, db)
     }
 
+    /// Both kernels of `layernorm_backward` compiled for `isa`, the columns cut
+    /// at `cut`: `(dx, dw, db)`.
+    #[allow(clippy::type_complexity)]
+    fn layernorm_on<G: Element, X: Element, W: Element>(
+        isa: Isa,
+        grad: &[G],
+        input: &[X],
+        weight: &[W],
+        mean: &[f64],
+        inv_std: &[f64],
+        cut: usize,
+    ) -> (Vec<X>, Vec<W>, Vec<W>) {
+        let n = weight.len();
+        let mut dx = vec![X::default(); grad.len()];
+        let (mut dw, mut db) = (vec![W::default(); n], vec![W::default(); n]);
+        // SAFETY: the CPU has every ISA of `supported`.
+        unsafe { run_on(isa, LayerNormInputGrad { grad, input, weight, mean, inv_std, dx: &mut dx }) };
+        for (start, end) in [(0, cut), (cut, n)] {
+            let (dw, db) = (&mut dw[start..end], &mut db[start..end]);
+            // SAFETY: as above.
+            unsafe { run_on(isa, LayerNormParamGrads { grad, input, mean, inv_std, n, start, dw, db }) };
+        }
+        (dx, dw, db)
+    }
+
     fn check_layernorm<G: Element, X: Element, W: Element>() {
         let lengths = [1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 33, 64, 65, 130];
         let mut seed = 0;
@@ -225,21 +359,9 @@ pub(super) mod tests {
                     let inv_std = values::<f64>(rows, seed + 4000, if special == 2 { 2 } else { 0 });
                     let want = layernorm_one_at_a_time(&grad, &input, &weight, &mean, &inv_std);
                     let want = (bits(&want.0), bits(&want.1), bits(&want.2));
+                    // The columns in two parts, as two threads take them.
                     for isa in Isa::supported() {
-                        let mut dx = vec![X::default(); rows * n];
-                        let (mut dw, mut db) = (vec![W::default(); n], vec![W::default(); n]);
-                        let kernel = LayerNormBackward {
-                            grad: &grad,
-                            input: &input,
-                            weight: &weight,
-                            mean: &mean,
-                            inv_std: &inv_std,
-                            dx: &mut dx,
-                            dw: &mut dw,
-                            db: &mut db,
-                        };
-                        // SAFETY: the CPU has every ISA of `supported`.
-                        unsafe { run_on(isa, kernel) };
+                        let (dx, dw, db) = layernorm_on(isa, &grad, &input, &weight, &mean, &inv_std, n / 3);
                         let got = (bits(&dx), bits(&dw), bits(&db));
                         assert!(got == want, "{isa:?}: {rows} rows of {n}, specials every {special}");
                     }
@@ -267,19 +389,8 @@ pub(super) mod tests {
         for isa in Isa::supported() {
             // Two rows of one element: the gradients differ in payload, so
             // `dw` and `db` see two NaNs meet.
-            let (mut dx, mut dw, mut db) = ([0.0_f64; 2], [0.0_f64], [0.0_f64]);
-            let kernel = LayerNormBackward {
-                grad: &[nan(1), nan(2)],
-                input: &[1.0_f64, 1.0],
-                weight: &[1.0_f64],
-                mean: &[0.0, 0.0],
-                inv_std: &[1.0, 1.0],
-                dx: &mut dx,
-                dw: &mut dw,
-                db: &mut db,
-            };
-            // SAFETY: the CPU has every ISA of `supported`.
-            unsafe { run_on(isa, kernel) };
+            let (grad, input) = ([nan(1), nan(2)], [1.0_f64, 1.0]);
+            let (dx, dw, db) = layernorm_on(isa, &grad, &input, &[1.0_f64], &[0.0, 0.0], &[1.0, 1.0], 0);
             assert_eq!(bits(&dx), bits(&[nan(1), nan(2)]), "{isa:?}");
             assert_eq!((dw[0].to_bits(), db[0].to_bits()), (nan(2).to_bits(), nan(1).to_bits()), "{isa:?}");
         }
@@ -308,10 +419,14 @@ pub(super) mod tests {
                     seed += 1;
                     let g = values::<T>(rows * cols, seed, special);
                     let want = bits(&column_sums_one_at_a_time(&g, cols));
+                    // The columns in two parts, as two threads take them.
                     for isa in Isa::supported() {
                         let mut sums = vec![T::default(); cols];
-                        // SAFETY: the CPU has every ISA of `supported`.
-                        unsafe { run_on(isa, AddRows { rows: &g, sums: &mut sums }) };
+                        let (left, right) = sums.split_at_mut(cols / 3);
+                        for (start, sums) in [(0, left), (cols / 3, right)] {
+                            // SAFETY: the CPU has every ISA of `supported`.
+                            unsafe { run_on(isa, AddRows { rows: &g, width: cols, start, sums }) };
+                        }
                         assert!(bits(&sums) == want, "{isa:?}: {rows} rows of {cols}, specials every {special}");
                     }
                 }

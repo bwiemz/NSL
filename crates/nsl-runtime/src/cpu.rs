@@ -634,7 +634,8 @@ impl<T: FusedScalar> vmath::Vectorised for FusedBlocks<'_, T> {
 unsafe fn fused_buffer<T: FusedScalar>(a: *const T, b: Option<*const T>, len: usize, ops: &[i64]) -> *mut c_void {
     let out = Shared(checked_alloc(len * std::mem::size_of::<T>()) as *mut T);
     let (a, b) = (Shared(a as *mut T), b.map(|b| Shared(b as *mut T)));
-    crate::par::split(len, fused_chain_ns::<T>(ops), |range| {
+    let cost = fused_chain_ns::<T>(ops).saturating_mul(elementwise::BLOCK);
+    elementwise::split(len, cost, &|range| {
         vmath::vectorised(FusedBlocks { a, b, out, range, ops });
     });
     out.0 as *mut c_void
