@@ -13,6 +13,9 @@ pub(crate) enum Reach {
     Visible,
     /// The nested function whose body this is, which calls itself by name.
     Myself,
+    /// A constructor parameter, read in a method, which does not have it: the
+    /// name means there what it does outside the model.
+    Absent,
     Unseen,
 }
 
@@ -77,7 +80,12 @@ impl<'a> TypeChecker<'a> {
             }
             match self.scopes.kind(scope) {
                 ScopeKind::Lambda => in_lambda = true,
-                ScopeKind::Function | ScopeKind::Method => in_function = true,
+                ScopeKind::Method if self.scopes.kind(sid) == ScopeKind::Model => {
+                    return Reach::Absent;
+                }
+                // A model's scope is that of its field initialisers, which
+                // are compiled in its constructor, outside the module's body.
+                ScopeKind::Function | ScopeKind::Method | ScopeKind::Model => in_function = true,
                 _ => {}
             }
             let Some(parent) = self.scopes.parent(scope) else { break };
@@ -101,10 +109,17 @@ impl<'a> TypeChecker<'a> {
         })
     }
 
+    /// Whether a call of `sym` here calls a variable or a parameter, and not a
+    /// nested function, whose declaration names its parameters.
+    pub(crate) fn calls_shadowing_variable(&self, sym: Symbol) -> bool {
+        self.calls_shadowing_value(sym)
+            && self.shadowing_scope(sym).is_some_and(|sid| self.value_bindings.contains(&(sid, sym)))
+    }
+
     /// Refuse a read of a value that hides another meaning of its name from
-    /// where the value is not there: a function does not see the variables of
-    /// its module or of the function around it, and would take the name for
-    /// the function or builtin.
+    /// where the value is not there: a function or a field initialiser does
+    /// not see the variables of its module or of the function around it, and
+    /// would take the name for the function or builtin.
     pub(crate) fn refuse_unseen_value(&mut self, sym: Symbol, span: Span) {
         let Some(sid) = self.shadowing_scope(sym) else { return };
         if !matches!(self.reach(sid, sym), Reach::Unseen) {
@@ -147,9 +162,9 @@ impl<'a> TypeChecker<'a> {
             ))
             .with_label(span, "not visible here")
             .with_note(format!(
-                "a function, and a lambda for the nested function it is written in, sees \
-                 neither, and `{name}` also names something else: rename one of the two, \
-                 or pass the value as a parameter"
+                "neither a function nor a field initialiser sees the variables around it, nor \
+                 does a lambda see the nested function it is written in; `{name}` also names \
+                 something else: rename one of the two, or pass the value as a parameter"
             )),
         );
     }

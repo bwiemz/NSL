@@ -330,6 +330,55 @@ print(apply(|a: int, b: int| a * 100 + b))
 /// name.
 #[test]
 fn a_shadowing_value_that_is_not_visible_is_refused() {
+    // A field initialiser is compiled in the model's constructor. Calling the
+    // module's value there passed the function's code as the instance.
+    let instance = r#"
+model M:
+    count: int = 0
+
+    fn forward(self, x: int) -> int:
+        self.count = self.count + 1
+        return x + self.count
+
+fn net(x: int) -> int:
+    return x * 10
+
+let net = M()
+
+model N:
+    k: int = net(3)
+
+    fn forward(self) -> int:
+        return self.k
+
+print(N().forward())
+"#;
+    refused(instance, "fieldmodel", "the module's variable");
+    for (init, tag) in [
+        ("k: List<int> = map(|v: int| net(v), [1, 2])", "fieldlambda"),
+        ("k: int = 3 |> net", "fieldpipe"),
+    ] {
+        refused(&instance.replace("k: int = net(3)", init), tag, "the module's variable");
+    }
+    refused(
+        r#"
+fn scale(x: int) -> int:
+    return x * 10
+
+let fs = [|v: float| v * 2.0]
+let (scale, other) = (fs[0], 1)
+
+model N:
+    k: float = scale(3.0)
+
+    fn forward(self) -> float:
+        return self.k
+
+print(N().forward())
+"#,
+        "fieldtuple",
+        "the module's variable",
+    );
     refused(
         r#"
 fn scale(x: int) -> int:
@@ -421,5 +470,145 @@ print(run(unit, ones([3])))
     assert_eq!(
         printed(&[("prog.nsl", src)], "tensors"),
         ["tensor([-99.0, -99.0, -99.0])"]
+    );
+}
+
+/// A field initialiser still calls the function where the value is bound only
+/// after the model, and calls a constructor parameter.
+#[test]
+fn a_field_initialiser_calls_what_its_constructor_sees() {
+    let src = r#"
+fn net(x: int) -> int:
+    return x * 10
+
+model Early:
+    k: int = net(3)
+
+    fn forward(self) -> int:
+        return self.k
+
+let net = |v: int| v * 2
+
+model Given(net: (int) -> int):
+    k: int = net(3)
+    all: List<int> = map(|v: int| net(v), [1, 2])
+
+    fn forward(self) -> int:
+        return self.k * 100 + self.all[1]
+
+print(Early().forward())
+print(Given(|v: int| v * 7).forward())
+"#;
+    assert_eq!(printed(&[("prog.nsl", src)], "fieldsees"), ["30", "2114"]);
+}
+
+/// A method does not see its model's constructor parameters, so there a name
+/// still means the builtin or the function.
+#[test]
+fn a_constructor_parameter_does_not_hide_a_name_from_a_method() {
+    let src = r#"
+model Rooted(sqrt):
+    w: Tensor = ones([2]) * 4.0
+
+    fn forward(self, x: Tensor) -> Tensor:
+        let y = sqrt(x * self.w)
+        return y + (x |> sqrt)
+
+fn act(x: Tensor) -> Tensor:
+    return x * 3.0
+
+model Acted(act: (Tensor) -> Tensor):
+    w: Tensor = ones([2]) * 4.0
+
+    fn forward(self, x: Tensor) -> Tensor:
+        fn inner(v: Tensor) -> Tensor:
+            return act(v)
+        return act(x * self.w) + inner(x)
+
+print(Rooted(1).forward(ones([2])))
+print(Acted(act).forward(ones([2])))
+"#;
+    assert_eq!(
+        printed(&[("prog.nsl", src)], "ctorparam"),
+        ["tensor([3.0, 3.0])", "tensor([15.0, 15.0])"]
+    );
+
+    // Calling a `bool` was an error already, and is the only one.
+    let out = run(
+        &[(
+            "prog.nsl",
+            r#"
+model N(softmax: bool):
+    fn forward(self, x: Tensor) -> Tensor:
+        return softmax(x)
+
+print(N(true).forward(ones([2])))
+"#,
+        )],
+        "ctorbool",
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("not callable") && !stderr.contains("cannot see"), "{stderr}");
+}
+
+/// Named arguments are accepted where they were: by a nested function, also
+/// one named like a top-level or an imported function, and by a function value
+/// where they are in the order the function of its name declares, if any.
+#[test]
+fn named_arguments_to_a_shadowing_name() {
+    let lib = r#"
+fn joined(a: int, b: int) -> int:
+    return a - b
+"#;
+    let src = r#"
+from lib import joined
+
+fn helper(a: int, b: int) -> int:
+    return a - b
+
+fn scale(x: int, y: int) -> int:
+    return x * 10 + y
+
+fn outer() -> int:
+    fn helper(a: int, b: int) -> int:
+        return a * 10 + b
+    return helper(a=1, b=2)
+
+fn imported() -> int:
+    fn joined(a: int, b: int) -> int:
+        return a * 10 + b
+    return joined(a=3, b=4)
+
+fn builtin_named(abs: (int) -> int) -> int:
+    return abs(x=3)
+
+fn value_named(scale: (int, int) -> int) -> int:
+    return scale(x=1, y=2)
+
+print(outer())
+print(imported())
+print(builtin_named(|v: int| v * 2))
+print(value_named(|a: int, b: int| a * 100 + b))
+"#;
+    assert_eq!(
+        printed(&[("prog.nsl", src), ("lib.nsl", lib)], "namedok"),
+        ["12", "34", "6", "102"]
+    );
+    // One out of that order was refused already, and still is.
+    refused(
+        r#"
+fn helper(a: int, b: int) -> int:
+    return a - b
+
+fn outer() -> int:
+    fn helper(a: int, b: int) -> int:
+        return a * 10 + b
+    return helper(b=2, a=1)
+
+print(outer())
+"#,
+        "nestedorder",
+        "which binds parameter",
     );
 }

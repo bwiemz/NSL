@@ -347,22 +347,12 @@ impl<'a> TypeChecker<'a> {
         if args.iter().all(|a| a.name.is_none()) {
             return;
         }
-        // The names declared for `f` are not those of a value that hides it.
-        // A model instance is written out as its `forward`, and checked there.
+        // A model instance that hides another meaning of its name is written
+        // out as its `forward`, and checked there.
         if let ExprKind::Ident(sym) = callee.kind
             && self.calls_shadowing_value(sym)
+            && !matches!(self.type_map.get(&callee.id), Some(Type::Function { .. }))
         {
-            if let Some(Type::Function { .. }) = self.type_map.get(&callee.id)
-                && let Some(arg) = args.iter().find(|a| a.name.is_some())
-            {
-                let name = self.resolve_name(sym);
-                self.diagnostics.push(
-                    Diagnostic::error(format!(
-                        "`{name}` is a value here, whose parameters have no names"
-                    ))
-                    .with_label(arg.span, "pass the arguments by position"),
-                );
-            }
             return;
         }
         let (names, callable) = match &callee.kind {
@@ -421,6 +411,18 @@ impl<'a> TypeChecker<'a> {
         else {
             return;
         };
+        // These are the names of the function called so. A variable or
+        // parameter that hides it has none to compare with.
+        if let ExprKind::Ident(sym) = callee.kind
+            && self.calls_shadowing_variable(sym)
+        {
+            let name = self.resolve_name(sym);
+            self.diagnostics.push(
+                Diagnostic::error(format!("`{name}` is a value here, whose parameters have no names"))
+                    .with_label(arg.span, "pass the arguments by position"),
+            );
+            return;
+        }
         let given = self.resolve_name(arg.name.expect("found by is_some_and"));
         let binds = match names.get(index) {
             Some(n) => format!("parameter `{}`", self.resolve_name(*n)),
