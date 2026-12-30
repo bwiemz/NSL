@@ -2271,6 +2271,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- views-and-aliases-released -->
+- **A function returning a view, or a name bound to another, no longer keeps a list from freeing what it replaces.** A key-value cache that held what `.reshape(..).transpose(..)` or `let k = kr` returned grew without bound.
+  - A `reshape`, `transpose`, `unsqueeze` or `expand` is counted as a new tensor, and `contiguous` or `to` of a new one; so is a returned name that other names of the function were bound to (`let k = kr`), when none of them is kept elsewhere.
+  - A 4-layer Llama-style model decoding 1,000 tokens with a KV cache in a list peaked at 4068 MB and now peaks at 56 MB, with the same output.
 <!-- imported-main-not-run -->
 - **A program no longer runs the `fn main` of a file it imports a helper from.** A file holding only imports and definitions ran the `main` of an imported module, whatever it had imported from it. It now runs its own `fn main`, or one it imports by name (`from train import main`).
 
