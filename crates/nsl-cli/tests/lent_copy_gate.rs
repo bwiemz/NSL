@@ -203,3 +203,80 @@ print(train(4000))
         assert_eq!(stdout.trim(), "16384", "{flags:?}");
     }
 }
+
+/// A function value may return what it is given in a container without taking
+/// a reference, so a tensor taken apart and handed to one is not released when
+/// its name is bound again.
+#[test]
+fn a_function_value_given_a_destructured_tensor_does_not_lose_it() {
+    prints(
+        r#"fn pair(v: float) -> (Tensor, Tensor):
+    return (full([4], v), full([4], v))
+
+fn checked(xs: list<Tensor>) -> list<Tensor>:
+    print(xs.len())
+    return xs
+
+fn wrap(x: Tensor) -> list<Tensor>:
+    return checked([x])
+
+fn apply(f: (Tensor) -> list<Tensor>) -> float:
+    let (a, b) = pair(1.0)
+    let h = f(a)
+    let (a, b) = pair(0.0)
+    let junk = full([4], 99.0)
+    print(junk.sum().item())
+    return h[0].sum().item()
+
+print(apply(wrap))
+"#,
+        "1 396 4",
+    );
+}
+
+/// Only what holds the same tensor counts. A slice of a tensor, its shape or a
+/// row of it is a value of its own, so the temporaries these are taken from are
+/// still freed: 4,000 steps of 64 KiB stay under the limit.
+#[cfg(target_os = "linux")]
+#[test]
+fn reading_out_of_a_tensor_does_not_keep_it() {
+    let helper = "fn row(x: Tensor) -> Tensor:\n    return x[0]\n";
+    let source = r#"from helper import row
+
+struct Info:
+    n: int
+
+fn front(t: Tensor) -> Tensor:
+    return t[0:8192]
+
+fn info(t: Tensor) -> Info:
+    return Info(n=t.shape[0])
+
+fn train(steps: int) -> float:
+    let w = full([16384], 1.0)
+    let total = 0.0
+    for i in range(steps):
+        let y = front(w * 1.0)
+        let seen = info(w * 1.0)
+        let z = row(w * 1.0)
+        total = total + y.sum().item() * 0.0 + z.sum().item() * 0.0
+    return total + w.sum().item()
+
+print(train(4000))
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("helper.nsl"), helper).unwrap();
+    let program = dir.path().join("prog");
+    let built = nsl(dir.path(), source, &["build", "-o", program.to_str().unwrap()]);
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let run = Command::new("sh")
+        .args(["-c", "ulimit -v 153600 && exec \"$0\""])
+        .arg(&program)
+        .env("MALLOC_ARENA_MAX", "1")
+        .env("NSL_CPU_THREADS", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success(), "{:?}\n{stdout}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    assert_eq!(stdout.trim(), "16384");
+}

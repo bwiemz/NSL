@@ -119,6 +119,9 @@ pub(crate) struct Types<'a> {
     /// Whether a value of this module can hold no tensor: a number, a str,
     /// or a container of such.
     pub holds_no_tensor: &'a dyn Fn(&Expr) -> bool,
+    /// Whether a value of this module is known to be a list, dict, tuple or
+    /// struct: what is read out of one is not a copy of it.
+    pub is_container: &'a dyn Fn(&Expr) -> bool,
     /// Whether a function declared to return this returns a tensor.
     pub declares_tensor: &'a dyn Fn(Option<&TypeExpr>) -> bool,
     /// Whether `object` in `object.method(..)` is a model, so that the call
@@ -362,7 +365,10 @@ impl StoredRefs {
             });
         }
 
-        let nested = |value: &Expr| !(types.is_tensor)(value) && !(types.holds_no_tensor)(value);
+        // Only where the types say so: an imported module has none, and a
+        // parameter without one is a tensor.
+        let nested =
+            |value: &Expr| (types.is_container)(value) && !(types.holds_no_tensor)(value);
         // What a body keeps depends on what the functions it calls keep.
         loop {
             let mut changed = false;
@@ -389,7 +395,8 @@ impl StoredRefs {
                 let mut kept = walk.kept();
                 // What is stored, before the names rebinding adds: a name
                 // only read after a rebind is not one the body gives away.
-                let stored: HashSet<Symbol> = kept.held.union(&kept.seen).copied().collect();
+                let stored: HashSet<Symbol> =
+                    kept.held.iter().chain(&kept.seen).chain(&kept.read).copied().collect();
                 walk.rebound(&mut kept);
                 if body.local {
                     outlives.extend(kept.elements);
@@ -398,7 +405,7 @@ impl StoredRefs {
                 }
                 if let Some(key) = &body.key {
                     let kept_params: Vec<bool> =
-                        body.params.iter().map(|p| returned.held.contains(p)).collect();
+                        body.params.iter().map(|p| returned.holds(p)).collect();
                     let stored_params: Vec<bool> =
                         body.params.iter().map(|p| stored.contains(p)).collect();
                     found.push((key.clone(), kept_params, stored_params));
@@ -437,7 +444,7 @@ impl StoredRefs {
                         .params
                         .iter()
                         .enumerate()
-                        .filter(|(_, p)| returned.held.contains(p) || unshared.contains(p))
+                        .filter(|(_, p)| returned.holds(p) || unshared.contains(p))
                         .fold(mask, |mask, (i, _)| mask | mask_bit(i));
                     if found == mask || body.name.is_none() {
                         mask = found;
@@ -1986,6 +1993,18 @@ struct Marks {
     /// tensor for the container, and the store may be inside any call.
     fields: HashSet<NodeId>,
     seen: HashSet<Symbol>,
+    /// Names an element was read out of. What they hold matters to a rebind
+    /// and to a caller, but only the element read takes a reference.
+    read: HashSet<Symbol>,
+    /// The reads already followed to their source.
+    followed: HashSet<NodeId>,
+}
+
+impl Marks {
+    /// Whether a container reached holds `name`, or something read out of it.
+    fn holds(&self, name: &Symbol) -> bool {
+        self.held.contains(name) || self.read.contains(name)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2033,17 +2052,50 @@ impl Walk<'_> {
     }
 
     /// `expr` is kept by a container that takes no reference of its own. If
-    /// it is read out of a list or a struct, that is what holds it.
+    /// it is read out of a list or a struct, rebinding that must not free it.
     fn hold_read(&self, expr: &Expr, marks: &mut Marks) {
         self.hold(expr, marks);
+        let Some(nested) = self.nested else {
+            return;
+        };
         let mut source = unparen(expr);
         while let ExprKind::Subscript { object, .. } | ExprKind::MemberAccess { object, .. } =
             &source.kind
         {
+            // What is read out of a tensor is a value of its own.
+            if !nested(object) {
+                return;
+            }
             source = unparen(object);
         }
-        if source.id != unparen(expr).id {
+        if source.id == unparen(expr).id || !marks.followed.insert(source.id) {
+            return;
+        }
+        // A list read out of a list is held whole, and so is a temporary. A
+        // tensor read out of one is only that tensor, not its siblings.
+        if nested(expr) || !matches!(source.kind, ExprKind::Ident(_)) {
             self.hold(source, marks);
+            return;
+        }
+        let mut aside = Marks {
+            followed: std::mem::take(&mut marks.followed),
+            ..Marks::default()
+        };
+        self.hold(source, &mut aside);
+        marks.read.extend(aside.held.into_iter().chain(aside.read));
+        marks.called.extend(aside.called);
+        marks.calls.extend(aside.calls);
+        marks.followed = aside.followed;
+    }
+
+    /// [`Self::hold_read`] for what a function value is given. A mark on a
+    /// name says that whatever holds it takes a reference of its own, which
+    /// [`StoredRefs::exposed`] relies on and a function value may not do.
+    fn hold_given(&self, arg: &Expr, marks: &mut Marks) {
+        let new = !marks.elements.contains(&arg.id);
+        self.hold_read(arg, marks);
+        if new && matches!(unparen(arg).kind, ExprKind::Ident(_)) {
+            marks.elements.remove(&arg.id);
         }
     }
 
@@ -2155,17 +2207,12 @@ impl Walk<'_> {
                     && self.calls_a_value(callee, &self.callee_keys(callee), is_model)
                 {
                     self.hold(callee, marks);
-                    args.iter().for_each(|arg| self.hold_read(arg, marks));
+                    args.iter().for_each(|arg| self.hold_given(arg, marks));
                 }
                 self.arguments(callee, args.into_iter(), marks);
             }
-            // A slice is another list of the same elements.
-            ExprKind::Subscript { object, index }
-                if matches!(**index, SubscriptKind::Slice { .. }) =>
-            {
-                self.hold(object, marks);
-            }
-            // So is a container read out of one, or out of a struct.
+            // A list read out of a list or a struct, or a slice of one, is the
+            // same elements.
             ExprKind::Subscript { object, .. } | ExprKind::MemberAccess { object, .. }
                 if self.nested.is_some_and(|nested| nested(expr)) =>
             {
@@ -2330,7 +2377,8 @@ impl Walk<'_> {
             };
             let mut inside = Marks::default();
             walk.value(value, &mut inside);
-            let stale = inside.held.iter().chain(&inside.called).any(|held| {
+            let held = inside.held.iter().chain(&inside.called).chain(&inside.read);
+            let stale = held.into_iter().any(|held| {
                 let assignments = self.facts.reassigned.get(held).into_iter().flatten();
                 assignments.into_iter().any(|&(start, end)| {
                     // Between the `let` and the read, or anywhere in a loop
