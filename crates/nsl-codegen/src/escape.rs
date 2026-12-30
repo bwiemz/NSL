@@ -160,7 +160,7 @@ const ALIAS_PRESERVING_METHODS: &[&str] = &[
 ///
 /// Kept deliberately broad — a false entry costs one stranded tensor, a
 /// missing entry costs a use-after-free.
-const RETAINING_BUILTINS: &[&str] = &[
+pub(crate) const RETAINING_BUILTINS: &[&str] = &[
     "append",
     "push",
     "insert",
@@ -363,6 +363,15 @@ impl EscapeAnalysis {
     /// lent to the call. Stricter than [`Self::param_is_captive`].
     pub fn param_only_reads(&self, callee: &str, arg_idx: usize) -> bool {
         self.enabled && Self::captive_in(&self.slot_infos, callee, arg_idx)
+    }
+
+    /// Whether the DECLARED parameter `index` of `callee`, `self` counted, is
+    /// proven by the stricter rules not to be kept or handed back.
+    pub fn declared_param_only_reads(&self, callee: &str, index: usize) -> bool {
+        self.enabled
+            && self.slot_infos.get(callee).is_some_and(|info| {
+                !info.variadic && info.param_escapes.get(index) == Some(&false)
+            })
     }
 
     fn captive_in(infos: &HashMap<String, EscapeInfo>, callee: &str, arg_idx: usize) -> bool {

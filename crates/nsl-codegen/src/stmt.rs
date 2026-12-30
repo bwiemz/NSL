@@ -1387,7 +1387,7 @@ impl Compiler<'_> {
 
     /// The sweep: over `only` those names when given, and over all but
     /// `except` when a tuple is returned.
-    fn emit_local_sweep(
+    pub(crate) fn emit_local_sweep(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,

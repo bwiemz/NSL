@@ -109,9 +109,31 @@ model Net:
         return x
 
     fn observe(self, x: Tensor):
-        let g = x * 2.0
-        x = g + 1.0
+        x = x * 2.0
+        x = x + 1.0
 
+model Lin:
+    w: Tensor = full([512, 512], 0.001)
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return x @ self.w
+
+fn halve(t: Tensor) -> Tensor:
+    return t * 0.5
+
+model Deep:
+    a: Lin = Lin()
+    blocks: list<Lin> = [Lin(), Lin()]
+
+    fn forward(self, x: Tensor) -> Tensor:
+        x = x + self.a(x)
+        x = x + self.a.forward(x)
+        for blk in self.blocks:
+            x = blk(x)
+        x = halve(x)
+        return x
+
+let deep = Deep()
 let m = Net()
 let w = full([512, 512], 0.001)
 let v = ones([512, 512])
@@ -123,6 +145,7 @@ for i in range(300):
     let e = repeat(v, 3)
     let f = m.forward(v)
     m.observe(v)
+    let g = deep.forward(v)
 print(v.sum().item())
 print("done")
 "#,
@@ -395,6 +418,114 @@ print(walked(a))
 print(a.sum().item())
 "#,
         "84 8 4",
+    );
+}
+
+/// A parameter declared with no type is kept without a reference, so whatever
+/// may reach one is not lent such a name: the call of its function, directly,
+/// through a typed parameter, a method or a function value. Nor is a nested
+/// function that has a builtin's name.
+#[test]
+fn an_argument_a_callee_keeps_without_a_reference_is_not_released() {
+    prints(
+        r#"fn junk() -> float:
+    let p = full([4], 99.0)
+    let q = full([4], 77.0)
+    return p.sum().item() + q.sum().item()
+
+fn stash(l: list<Tensor>, v) -> int:
+    l.append(v)
+    return 0
+
+fn forwarded(t: Tensor, l: list<Tensor>) -> int:
+    return stash(l, t)
+
+model H:
+    xs: list<Tensor> = []
+
+    fn keep(self, v) -> int:
+        self.xs.append(v)
+        return 0
+
+fn kept(x: Tensor, l: list<Tensor>) -> float:
+    let h = H()
+    x = x * 2.0
+    let a = stash(l, x)
+    x = x * 3.0
+    let b = forwarded(x, l)
+    x = x * 5.0
+    let g = stash
+    let c = g(l, x)
+    x = x * 2.0
+    let d = h.keep(x)
+    x = x * 7.0
+    let j = junk()
+    let held = l[0].sum().item() + l[1].sum().item() + l[2].sum().item()
+    return held + h.xs[0].sum().item() + x.sum().item()
+
+fn nested(x: Tensor, out: list<list<Tensor>>):
+    fn stack(l: list<Tensor>, o: list<list<Tensor>>) -> int:
+        o.append(l)
+        return 0
+    x = x * 2.0
+    let r = stack([x], out)
+    x = x * 3.0
+
+let a = full([4], 1.0)
+let l: list<Tensor> = []
+print(kept(a, l))
+let out: list<list<Tensor>> = []
+nested(a, out)
+let j = junk()
+print(out[0][0].sum().item())
+print(a.sum().item())
+"#,
+        "2072 8 4",
+    );
+}
+
+/// A method that runs off its end releases the parameters it took a reference
+/// for, and no other local: one may hold a tensor without a reference.
+#[test]
+fn a_method_running_off_its_end_keeps_its_other_locals() {
+    prints(
+        r#"fn junk() -> float:
+    let p = full([4], 99.0)
+    let q = full([4], 77.0)
+    return p.sum().item() + q.sum().item()
+
+fn stash(l: list<Tensor>, v):
+    l.append(v)
+
+model M:
+    n: int = 0
+
+    fn keep(self, l: list<Tensor>, x: Tensor):
+        x = x * 2.0
+        let y = ones([4]) * 6.0
+        stash(l, y)
+
+    fn walk(self, xs):
+        for v in xs:
+            let u = v
+
+    fn call(self, x):
+        let g = || x
+        let u: Tensor = g()
+
+let m = M()
+let a = ones([4])
+let l: list<Tensor> = []
+m.keep(l, a)
+let xs = [full([4], 2.0)]
+m.walk(xs)
+m.call(a)
+let j = junk()
+print(l[0].sum().item())
+print(xs[0].sum().item())
+print(a.sum().item())
+"#,
+        "24 8 4",
     );
 }
 

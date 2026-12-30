@@ -633,6 +633,7 @@ const NOT_A_PASS: &[(&str, &str)] = &[
     ("autotune", "kernel autotuner, invoked BY passes rather than being one"),
     ("bin", "binaries, not library modules"),
     ("branch_bindings", "which names own their tensor under branches - operates on the AST, not the WengertList (same class as escape)"),
+    ("rebound_params", "which parameters take their own reference - an AST analysis like branch_bindings"),
     ("builtins", "FFI symbol registration (language-facing half of the registry)"),
     ("c_export_table", "C ABI export table"),
     ("c_header", "C header emission"),

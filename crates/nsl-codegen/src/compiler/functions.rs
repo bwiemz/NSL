@@ -75,6 +75,23 @@ fn nested_function_names(stmts: &[Stmt]) -> Vec<nsl_ast::Symbol> {
     names.found
 }
 
+/// Whether a function written inside `body` has a parameter with no type. The
+/// escape analysis does not say what such a function keeps.
+fn nests_an_untyped_parameter(body: &nsl_ast::stmt::Block) -> bool {
+    struct Nested(bool);
+    impl nsl_ast::visitor::Visitor for Nested {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if let StmtKind::FnDef(def) = &stmt.kind {
+                self.0 |= def.params.iter().any(|param| param.type_ann.is_none());
+            }
+            nsl_ast::visitor::walk_stmt(self, stmt);
+        }
+    }
+    let mut nested = Nested(false);
+    nsl_ast::visitor::walk_block(&mut nested, body);
+    nested.0
+}
+
 /// Whether a value of this type can hold no tensor.
 fn holds_no_tensor(ty: &nsl_semantic::types::Type) -> bool {
     use nsl_semantic::types::Type;
@@ -219,6 +236,13 @@ impl Compiler<'_> {
         };
         self.escape =
             crate::escape::EscapeAnalysis::analyze_typed(&defs, &modules, &receiver, &resolve);
+        self.keeps_untyped = defs.iter().any(|(key, def)| {
+            def.params.iter().enumerate().any(|(index, param)| {
+                param.type_ann.is_none()
+                    && resolve(param.name) != "self"
+                    && !self.escape.declared_param_only_reads(key, index)
+            }) || nests_an_untyped_parameter(&def.body)
+        });
         // After it: what a loop body keeps of the loop's names asks it.
         let nested = nested_function_names(stmts);
         self.registry.nested_fns = nested

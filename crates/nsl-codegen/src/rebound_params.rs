@@ -39,7 +39,8 @@ fn bare_name(expr: &Expr) -> Option<Symbol> {
 
 impl Compiler<'_> {
     /// Call after [`Compiler::open_owned_slots`], which sets `owning_names`,
-    /// and before the body is compiled.
+    /// and before the body is compiled. Records in `state.rebound_params` the
+    /// parameters taken and the other names for them.
     pub(crate) fn own_rebound_params(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -56,32 +57,42 @@ impl Compiler<'_> {
             return Ok(());
         }
         let returns_nothing = builder.func.signature.returns.is_empty();
-        let owned: Vec<(Symbol, Variable)> = {
+        let owned: Vec<(Symbol, Variable, HashSet<Symbol>)> = {
             let bindings = self.scan_bindings(body);
+            // A call of one of these runs what it holds.
+            let locals: HashSet<Symbol> = bindings
+                .sites
+                .keys()
+                .chain(&bindings.excluded)
+                .copied()
+                .chain(params.iter().map(|param| param.name))
+                .chain(state.variables.keys().copied())
+                .collect();
             params
                 .iter()
                 .filter(|param| !param.is_variadic && self.declares_tensor(param.type_ann.as_ref()))
                 .map(|param| param.name)
-                .filter(|&name| {
+                .filter_map(|name| {
+                    let &(var, cl_types::I64) = state.variables.get(&name)? else {
+                        return None;
+                    };
                     if !bindings.sites.contains_key(&name) || !state.param_symbols.contains(&name) {
-                        return false;
+                        return None;
                     }
                     let names = aliases_of(name, body);
-                    names.iter().all(|alias| {
+                    let taken = names.iter().all(|alias| {
                         !bindings.excluded.contains(alias)
                             && !bindings.unreferenced.contains(alias)
                             // Another parameter's name is not released.
                             && (*alias == name || params.iter().all(|p| p.name != *alias))
-                    }) && self.uses_leave_nothing_behind(&names, body)
-                        && self.every_exit_releases(body, &names, returns_nothing)
-                })
-                .filter_map(|name| match state.variables.get(&name) {
-                    Some(&(var, cl_types::I64)) => Some((name, var)),
-                    _ => None,
+                    }) && self.uses_leave_nothing_behind(&names, &locals, body)
+                        && self.every_exit_releases(body, &names, returns_nothing);
+                    taken.then_some((name, var, names))
                 })
                 .collect()
         };
-        for (name, var) in owned {
+        for (name, var, names) in owned {
+            state.rebound_params.extend(names);
             let value = builder.use_var(var);
             self.compile_call_by_name(builder, "nsl_tensor_retain", &[value])?;
             state.param_symbols.remove(&name);
@@ -95,8 +106,14 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    fn uses_leave_nothing_behind(&self, names: &HashSet<Symbol>, body: &[Stmt]) -> bool {
-        let mut uses = Uses { compiler: self, names, in_loop: false, captured: false, safe: true };
+    fn uses_leave_nothing_behind(
+        &self,
+        names: &HashSet<Symbol>,
+        locals: &HashSet<Symbol>,
+        body: &[Stmt],
+    ) -> bool {
+        let mut uses =
+            Uses { compiler: self, names, locals, in_loop: false, captured: false, safe: true };
         for stmt in body {
             uses.visit_stmt(stmt);
         }
@@ -159,20 +176,35 @@ fn aliases_of(name: Symbol, body: &[Stmt]) -> HashSet<Symbol> {
     }
 }
 
+/// What a call runs, as far as whether it may keep an argument without a
+/// reference of its own.
+enum Runs<'t> {
+    /// A builtin of this name.
+    Builtin(&'t str),
+    TensorMethod,
+    /// A function or model method written in the program.
+    Written { key: String, params: &'t [Type] },
+    /// A function value, or anything else.
+    Unknown,
+}
+
 /// Walks the uses of a parameter and its aliases. A use is safe where it keeps
 /// no handle: an operand, an argument of a call that yields a tensor or a
-/// number, the object of a field or an element, a returned value, or another
-/// name outside a loop. Any other place a name appears is not.
+/// number and cannot keep it, the object of a field or an element, a returned
+/// value, or another name outside a loop. Any other place a name appears is
+/// not.
 struct Uses<'a, 'c> {
     compiler: &'a Compiler<'c>,
     names: &'a HashSet<Symbol>,
+    /// Every name the body or its parameters bind.
+    locals: &'a HashSet<Symbol>,
     in_loop: bool,
     /// Inside a lambda or a comprehension, where no use is safe.
     captured: bool,
     safe: bool,
 }
 
-impl Uses<'_, '_> {
+impl<'a> Uses<'a, '_> {
     fn is_name(&self, expr: &Expr) -> bool {
         bare_name(expr).is_some_and(|name| self.names.contains(&name))
     }
@@ -204,27 +236,86 @@ impl Uses<'_, '_> {
         }
     }
 
-    fn call(&mut self, result: &Expr, callee: &Expr, args: &[&Expr]) {
-        let builtin = bare_name(callee)
-            .map(|name| self.compiler.resolve_sym(name))
-            .filter(|name| !self.compiler.registry.functions.contains_key(*name));
-        let mut stores = false;
-        match &unparen(callee).kind {
-            ExprKind::MemberAccess { object, member } => {
-                stores = matches!(self.compiler.resolve_sym(*member), "append" | "push" | "insert");
-                self.read(object);
+    fn runs(&self, callee: &Expr) -> Runs<'a> {
+        let compiler = self.compiler;
+        let callee = unparen(callee);
+        let method = |model: Symbol, name: &str, methods: &'a [(Symbol, Type)]| {
+            match methods.iter().find(|(m, _)| compiler.resolve_sym(*m) == name) {
+                Some((_, Type::Function { params, .. })) => Runs::Written {
+                    key: crate::escape::method_key(compiler.resolve_sym(model), name),
+                    params,
+                },
+                _ => Runs::Unknown,
             }
+        };
+        // `m(x)` runs the model's `forward`.
+        if let Type::Model { name, methods, .. } = compiler.node_type(callee.id).strip_borrow() {
+            return method(*name, "forward", methods);
+        }
+        match &callee.kind {
+            ExprKind::Ident(sym) => {
+                let name = compiler.resolve_sym(*sym);
+                if self.locals.contains(sym) || compiler.registry.nested_fns.contains(name) {
+                    Runs::Unknown
+                } else if !compiler.registry.functions.contains_key(name) {
+                    Runs::Builtin(name)
+                } else {
+                    match compiler.node_type(callee.id) {
+                        Type::Function { params, .. }
+                            if !compiler.types.struct_layouts.contains_key(name) =>
+                        {
+                            Runs::Written { key: name.to_string(), params }
+                        }
+                        _ => Runs::Unknown,
+                    }
+                }
+            }
+            ExprKind::MemberAccess { object, member } => {
+                match compiler.node_type(object.id).strip_borrow() {
+                    Type::Model { name, methods, .. } => {
+                        method(*name, compiler.resolve_sym(*member), methods)
+                    }
+                    ty if ty.is_tensor() => Runs::TensorMethod,
+                    _ => Runs::Unknown,
+                }
+            }
+            _ => Runs::Unknown,
+        }
+    }
+
+    fn call(&mut self, result: &Expr, callee: &Expr, args: &[&Expr]) {
+        let runs = self.runs(callee);
+        match &unparen(callee).kind {
+            ExprKind::MemberAccess { object, .. } => self.read(object),
             _ => self.visit_expr(callee),
         }
-        let keeps_nothing = !stores
-            && (Self::keeps_no_handle(self.compiler.node_type(result.id)) || builtin == Some("print"));
-        let takes_lists = matches!(builtin, Some("tensor_cat" | "stack"));
-        for &arg in args {
+        let compiler = self.compiler;
+        let keeps_none = Self::keeps_no_handle(compiler.node_type(result.id));
+        for (index, &arg) in args.iter().enumerate() {
+            let lent = match &runs {
+                Runs::Builtin(name) => {
+                    (keeps_none || *name == "print")
+                        && !crate::escape::RETAINING_BUILTINS.contains(name)
+                }
+                Runs::TensorMethod => keeps_none,
+                // A parameter declared a tensor takes its own reference to
+                // what its function keeps, unless it hands it on to one that
+                // takes none.
+                Runs::Written { key, params } => {
+                    keeps_none
+                        && !compiler.keeps_untyped
+                        && params.get(index).is_some_and(Type::is_tensor)
+                        && !compiler.escape.param_reaches_value(key, index)
+                }
+                Runs::Unknown => false,
+            };
             match &unparen(arg).kind {
-                ExprKind::ListLiteral(items) if keeps_nothing && takes_lists => {
+                ExprKind::ListLiteral(items)
+                    if lent && matches!(runs, Runs::Builtin("tensor_cat" | "stack")) =>
+                {
                     items.iter().for_each(|item| self.read(item));
                 }
-                _ if keeps_nothing => self.read(arg),
+                _ if lent => self.read(arg),
                 _ => self.visit_expr(arg),
             }
         }

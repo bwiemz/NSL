@@ -28,20 +28,18 @@ impl Compiler<'_> {
         Ok(is_no_grad)
     }
 
-    /// What a method that runs off its end releases, as a bare `return` does.
+    /// What a method that runs off its end releases: the names it took a
+    /// reference for, and its containers.
     pub(crate) fn free_method_end(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
     ) -> Result<(), CodegenError> {
-        self.free_tensor_temporaries(builder, state, None);
-        self.free_linear_consumes(builder, state, None);
-        if !state.flags.in_dtype_method && !state.flags.in_tape_region {
-            self.emit_return_local_sweep(builder, state);
+        if !state.rebound_params.is_empty() && !state.flags.in_tape_region {
+            let rebound = state.rebound_params.clone();
+            self.emit_local_sweep(builder, state, Some(&rebound), None);
         }
-        self.free_owned(builder, state, None)?;
-        self.teardown_dataloaders(builder, state);
-        Ok(())
+        self.free_owned(builder, state, None)
     }
 
     pub fn compile_fn_def(&mut self, fn_def: &FnDef) -> Result<(), CodegenError> {

@@ -1128,7 +1128,9 @@ impl Compiler<'_> {
     ) -> Option<cranelift_frontend::Variable> {
         for candidate in ["x", "hidden_states", "input", "inputs"] {
             for (sym, (var, _)) in state.variables.iter() {
-                if self.resolve_sym(*sym) != candidate {
+                // A parameter the body binds again is no longer the input
+                // the caller passed.
+                if self.resolve_sym(*sym) != candidate || state.rebound_params.contains(sym) {
                     continue;
                 }
                 if matches!(
