@@ -3,6 +3,7 @@ use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{Linkage, Module};
 
+use nsl_ast::decl::ImportItems;
 use nsl_ast::expr::{Expr, ExprKind};
 use nsl_ast::stmt::{Stmt, StmtKind};
 use nsl_ast::visitor::{walk_expr, Visitor};
@@ -888,8 +889,10 @@ impl Compiler<'_> {
     }
 
     /// Whether `fn main()` is what runs: the program has no statements of its
-    /// own outside its definitions, or only constants beside a `fn main` of its
-    /// own that is named nowhere outside its definition. A name anywhere else
+    /// own outside its definitions and declares `fn main` or imports it by
+    /// name, or has only constants beside a `fn main` of its own that is named
+    /// nowhere outside its definition. An imported module's `main` that the
+    /// program did not ask for by name does not run. A name anywhere else
     /// may be a call a constant reaches, and `main` must not run twice. An
     /// imported module's `main` is not looked for past a constant: that module
     /// may have called it already, and nothing here can tell. A program with
@@ -903,10 +906,12 @@ impl Compiler<'_> {
         let own_main = |s: &Stmt| matches!(&undecorated(s).kind, StmtKind::FnDef(f) if self.resolve_sym(f.name) == "main");
         let own = stmts.iter().any(own_main);
         let named = stmts.iter().filter(|s| !own_main(s)).any(|s| self.refers_to_main(s));
-        if top_level.is_empty() || (own && !named && top_level.iter().all(is_binding_only)) {
+        if (top_level.is_empty() && (own || stmts.iter().any(|s| self.imports_main(s))))
+            || (own && !named && top_level.iter().all(is_binding_only))
+        {
             return Ok(true);
         }
-        if own && !named {
+        if own && !named && !top_level.is_empty() {
             return Err(CodegenError::new(
                 "`fn main` is never called: a program with statements outside its definitions runs \
                  those, not `main`. Call `main()` from them, or move them into `main`",
@@ -926,6 +931,17 @@ impl Compiler<'_> {
             self.compile_call_by_name(builder, "main", &[])?;
         }
         Ok(())
+    }
+
+    /// Whether `stmt` is a `from .. import` that binds the name `main`.
+    fn imports_main(&self, stmt: &Stmt) -> bool {
+        let StmtKind::FromImport(import) = &stmt.kind else {
+            return false;
+        };
+        let ImportItems::Named(items) = &import.items else {
+            return false;
+        };
+        items.iter().any(|item| self.resolve_sym(item.alias.unwrap_or(item.name)) == "main")
     }
 
     /// Whether any expression in `stmt`, at any depth, names `main`.
