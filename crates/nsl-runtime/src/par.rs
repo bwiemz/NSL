@@ -60,9 +60,9 @@ const WARM_UP: Duration = Duration::from_micros(500);
 const WARM_KERNELS: u32 = 4;
 
 /// A `split_often` that takes this much longer than twice its work would on one
-/// thread was held up: a thread that had taken a chunk lost its core to another
-/// program. The finer the cut, the more often that happens to a caller that has
-/// to wait for every chunk.
+/// thread, mostly waiting, was held up: a thread that had taken a chunk lost its
+/// core to another program. The finer the cut, the more often that happens to a
+/// caller that has to wait for every chunk.
 const STALL: Duration = Duration::from_micros(500);
 
 /// How long after it was held up `split_often` cuts as `split` does, and idle
@@ -108,8 +108,11 @@ pub(crate) fn split(items: usize, ns_per_item: usize, f: impl Fn(Range<usize>) +
 /// copies, which follow one another a few microseconds apart. In a run of them
 /// much smaller shares pay than where the workers have to be woken first, as
 /// long as the threads have cores to themselves.
+#[inline]
 pub(crate) fn split_often(items: usize, ns_per_item: usize, f: impl Fn(Range<usize>) + Sync) {
-    if !workers_can_linger() {
+    // Work too small to share is every small tensor's, and must not pay for
+    // what follows.
+    if items.saturating_mul(ns_per_item) < 2 * MIN_NS_PER_AWAKE_THREAD || !workers_can_linger() {
         return split(items, ns_per_item, f);
     }
     split_often_on(pool, max_threads(), items, ns_per_item, f)
@@ -143,7 +146,7 @@ fn split_often_on(
         if pool.run(threads, &chunk) {
             // `run` has noted the kernel.
             let ended = Instant::now();
-            if held_up(ended - began, work) {
+            if held_up(ended - began, PACE.get().waited, work) {
                 PACE.set(Pace { held_up: Some(ended), ..PACE.get() });
             }
             return;
@@ -156,10 +159,14 @@ fn split_often_on(
     }
 }
 
-/// Whether a job shared among threads, `work` ns of it on one, took so long that
-/// one of them cannot have been running.
-fn held_up(took: Duration, work: usize) -> bool {
+/// Whether a job shared among threads, `work` ns of it on one by estimate, took
+/// so long that one of them cannot have been running: far longer than `work`,
+/// more than half of it spent by the caller, done with its own chunks, waiting
+/// for another thread's. Work that is only slower than estimated (a libm call an
+/// element, say) keeps the caller as busy as the others.
+fn held_up(took: Duration, waited: Duration, work: usize) -> bool {
     took > Duration::from_nanos(work as u64).saturating_mul(2).saturating_add(STALL)
+        && waited.saturating_mul(2) > took
 }
 
 /// How many threads `split_often` shares this work among, cut finer or not, of
@@ -188,10 +195,13 @@ struct Pace {
     awake_until: Option<Instant>,
     /// When a shared job was last held up.
     held_up: Option<Instant>,
+    /// How long the caller of the latest job given to the pool waited for the
+    /// other threads after its own chunks.
+    waited: Duration,
 }
 
 impl Pace {
-    const NEW: Pace = Pace { run: None, awake_until: None, held_up: None };
+    const NEW: Pace = Pace { run: None, awake_until: None, held_up: None, waited: Duration::ZERO };
 
     /// Whether kernels have been following closely, up to `now`, for long
     /// enough that keeping the workers up for them pays.
@@ -510,9 +520,11 @@ impl Pool {
                 self.run_chunk(t, false);
             }
         });
+        let done = Instant::now();
         self.beds[0].wait_until(self.spin(), || self.pending.load(Ordering::Acquire) == 0);
         let ended = Instant::now();
         let mut pace = PACE.get();
+        pace.waited = ended - done;
         // Workers still looking see this job too and look on; a sleeping one
         // that it was not given to sleeps on.
         let all_looking = wanted == workers || pace.awake_until.is_some_and(|until| began < until);
@@ -638,13 +650,16 @@ mod tests {
     }
 
     #[test]
-    fn a_job_is_held_up_when_it_takes_far_longer_than_one_thread_would() {
-        // A lost core costs a time slice, milliseconds.
-        assert!(held_up(Duration::from_millis(4), 40_000));
-        // The wait for a sleeping worker, and work slower than estimated, are not that.
-        assert!(!held_up(Duration::from_micros(300), 40_000));
-        assert!(!held_up(Duration::from_millis(15), 10_000_000));
-        assert!(!held_up(Duration::ZERO, usize::MAX));
+    fn a_job_is_held_up_when_its_caller_waits_far_longer_than_one_thread_would_take() {
+        let held = |took, waited, work| held_up(Duration::from_micros(took), Duration::from_micros(waited), work);
+        // A lost core costs a time slice, milliseconds, spent waiting.
+        assert!(held(4_000, 3_900, 40_000));
+        // The wait for a sleeping worker is not that.
+        assert!(!held(300, 250, 40_000));
+        // Nor is work slower than estimated, which the caller does its share of.
+        assert!(!held(15_000, 900, 40_000));
+        assert!(!held(15_000, 14_000, 10_000_000));
+        assert!(!held(0, 0, usize::MAX));
     }
 
     /// `start` and then `us` microseconds.
@@ -767,12 +782,22 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_job_that_takes_far_too_long_marks_the_thread() {
+    fn a_shared_job_that_keeps_its_caller_waiting_marks_the_thread() {
         let pool = Pool::start(3);
         let soon = Instant::now() + Duration::from_secs(3600);
         PACE.set(Pace { awake_until: Some(soon), ..Pace::NEW });
-        // 120 us of work that takes 5 ms.
-        split_often_on(|| Some(pool), 4, 4, 30_000, |_| std::thread::sleep(Duration::from_millis(5)));
+        // 120 us of work. The caller's chunk ends once the workers have theirs,
+        // which take 100 ms.
+        let (started, began) = (AtomicUsize::new(0), Instant::now());
+        split_often_on(|| Some(pool), 4, 4, 30_000, |chunk| {
+            if chunk.start != 0 {
+                started.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            while chunk.start == 0 && started.load(Ordering::Relaxed) < 3 && began.elapsed() < Duration::from_secs(10) {
+                std::thread::yield_now();
+            }
+        });
         assert!(PACE.get().held_up.is_some());
         PACE.set(Pace::NEW);
     }

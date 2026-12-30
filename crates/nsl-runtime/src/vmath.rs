@@ -20,7 +20,7 @@
 
 use std::mem::MaybeUninit;
 
-use crate::elementwise::Float;
+use crate::elementwise::{self, Float};
 use crate::par::{self, Shared};
 
 // === The functions ===
@@ -279,11 +279,9 @@ pub(crate) unsafe fn map_into<T: Copy + Send + Sync, const N: usize>(
 ) {
     let src = src.map(|p| Shared(p as *mut T));
     let dst = Shared(dst as *mut MaybeUninit<T>);
-    par::split(len, ns, |r| {
-        // An empty tensor's pointers need not be valid to make a slice of.
-        if r.is_empty() {
-            return;
-        }
+    // Not on an empty tensor, whose pointers need not be valid to make a slice
+    // of.
+    elementwise::split(len, ns.saturating_mul(elementwise::BLOCK), &|r| {
         // SAFETY: the ranges are inside the buffers and disjoint in `dst`,
         // which nothing else reads or writes.
         let (src, dst) = unsafe {
@@ -322,10 +320,7 @@ pub(crate) unsafe fn map_in_place<T: Copy + Send>(
     op: impl Fn(T) -> T + Sync + Copy,
 ) {
     let data = Shared(data);
-    par::split(len, ns, |r| {
-        if r.is_empty() {
-            return;
-        }
+    elementwise::split(len, ns.saturating_mul(elementwise::BLOCK), &|r| {
         // SAFETY: the ranges are inside the buffer and disjoint.
         let data = unsafe { std::slice::from_raw_parts_mut(data.at(r.start), r.len()) };
         vectorised(MapInPlace { data, op });
@@ -470,7 +465,7 @@ pub(crate) unsafe fn apply_to_slices<T: Copy + Default + Send + Sync, const N: u
     }
     let src = src.map(|p| Shared(p as *mut T));
     let dst = Shared(dst);
-    par::split(outer * inner, ns.saturating_mul(len), |slices| {
+    par::split_often(outer * inner, ns.saturating_mul(len), |slices| {
         if !slices.is_empty() {
             vectorised(Slices { src, dst, len, inner, slices, op });
         }
@@ -642,7 +637,7 @@ pub(crate) unsafe fn softmax_slices(src: *const f32, dst: *mut f32, [outer, len,
         return unsafe { apply_to_slices([src], dst, [outer, len, inner], ns, Softmax) };
     }
     let (src, dst) = (Shared(src as *mut f32), Shared(dst));
-    par::split(outer * inner, ns.saturating_mul(len), |slices| {
+    par::split_often(outer * inner, ns.saturating_mul(len), |slices| {
         if !slices.is_empty() {
             vectorised(SoftmaxColumns { src, dst, len, inner, slices });
         }

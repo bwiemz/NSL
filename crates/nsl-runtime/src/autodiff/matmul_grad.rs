@@ -1,5 +1,7 @@
 //! The weight gradient of a batched matmul against one weight matrix.
 
+use std::mem::MaybeUninit;
+
 use crate::cpu_matmul::{self, BatchDim, Operand};
 use crate::par::Shared;
 use crate::tensor::strided_copy::layout;
@@ -92,32 +94,48 @@ fn sum_products<T: Copy + Default + Into<f64> + Send>(
     d: usize,
     o: usize,
     out: *mut T,
-    narrow: impl Fn(f64) -> T,
+    narrow: impl Fn(f64) -> T + Sync,
     products: impl Fn(usize, usize, *mut T),
 ) {
     let cells = d * o;
-    let mut total = vec![0.0f64; cells];
-    let mut buffer = vec![T::default(); group * cells];
+    // Neither is zeroed up front, which would be one thread's work: `products`
+    // fills `buffer`, and the first group's threads start `total` at zero.
+    let mut total = Vec::<MaybeUninit<f64>>::with_capacity(cells);
+    let mut buffer = Vec::<MaybeUninit<T>>::with_capacity(group * cells);
+    // SAFETY: elements that need not be initialised.
+    unsafe {
+        total.set_len(cells);
+        buffer.set_len(group * cells);
+    }
     for first in (0..batch).step_by(group) {
         let count = group.min(batch - first);
-        products(first, count, buffer.as_mut_ptr());
-        let (sums, parts) = (Shared(total.as_mut_ptr()), Shared(buffer.as_mut_ptr()));
-        crate::par::split(d, o * count, |rows| {
+        let last = first + count == batch;
+        products(first, count, buffer.as_mut_ptr().cast::<T>());
+        let (sums, parts) = (Shared(total.as_mut_ptr()), Shared(buffer.as_mut_ptr().cast::<T>()));
+        let out = Shared(out);
+        crate::par::split_often(d, o * count, |rows| {
             let (start, len) = (rows.start * o, rows.len() * o);
-            // SAFETY: the row ranges are disjoint, and `buffer`, which holds
-            // `count` products, is only read.
+            // SAFETY: the row ranges are disjoint. `buffer` is only read, and
+            // `products` has written `count` products to it. These cells of
+            // `total` are zeroed in the first group, which makes them 0.0.
             let (sums, products) = unsafe {
+                if first == 0 {
+                    std::ptr::write_bytes(sums.at(start), 0, len);
+                }
                 (
-                    std::slice::from_raw_parts_mut(sums.at(start), len),
+                    std::slice::from_raw_parts_mut(sums.at(start).cast::<f64>(), len),
                     std::slice::from_raw_parts(parts.at(0) as *const T, count * cells),
                 )
             };
-            vmath::vectorised(AddProducts { sums, products, cells, start });
+            vmath::vectorised(AddProducts { sums: &mut *sums, products, cells, start });
+            if last {
+                for (i, &sum) in sums.iter().enumerate() {
+                    // SAFETY: `out` holds `d * o` elements, and these are this
+                    // thread's.
+                    unsafe { *out.at(start + i) = narrow(sum) };
+                }
+            }
         });
-    }
-    for (i, &sum) in total.iter().enumerate() {
-        // SAFETY: `out` holds `d * o` elements.
-        unsafe { *out.add(i) = narrow(sum) };
     }
 }
 
@@ -186,6 +204,8 @@ mod tests {
             (19, 3, 2, 700),
             // Each product large enough to be threaded on its own.
             (3, 128, 256, 256),
+            // Sums large enough to be shared among threads, over three groups.
+            (17, 2, 400, 300),
             (4, 0, 3, 2),
             (3, 4, 0, 2),
             (3, 4, 2, 0),
