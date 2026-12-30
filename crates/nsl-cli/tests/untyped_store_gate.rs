@@ -81,6 +81,12 @@ fn another_name_for_the_parameter_is_kept_too() {
             "out[0]",
         ),
         ("List<Tensor>", "[]", "    out.append(t if 1 > 0 else t)\n", "out[0]"),
+        (
+            "List<Tensor>",
+            "[]",
+            "    let u = if 1 > 0:\n        t\n    else:\n        t\n    out.append(u)\n",
+            "out[0]",
+        ),
     ]);
 }
 
@@ -126,4 +132,48 @@ fn a_store_behind_any_call_keeps_it() {
         &[("program.nsl", main), ("helper.nsl", helper)],
         "8 8 8 8 8 8 8 396 8 396",
     );
+}
+
+/// A tuple owns what is in it wherever it goes: returned, or built inside a
+/// function declared in another.
+#[test]
+fn a_tuple_that_leaves_the_function_keeps_it() {
+    let program = "fn pair(t) -> (Tensor, int):\n    return (t, 1)\n\n\
+        fn many(t) -> list<(Tensor, int)>:\n    return [(t, 2)]\n\n\
+        fn save(out: List<(Tensor, int)>, p: (Tensor, int)):\n    out.append(p)\n\n\
+        fn put(t, out: List<(Tensor, int)>):\n    save(out, (t, 3))\n\n\
+        fn run():\n    let a = pair(ones([4]) * 2.0)\n    let b = many(ones([4]) * 2.0)\n    \
+        let out: List<(Tensor, int)> = []\n    put(ones([4]) * 2.0, out)\n    \
+        fn nested(t, o: List<(Tensor, int)>):\n        o.append((t, 4))\n    \
+        nested(ones([4]) * 2.0, out)\n    let junk = full([4], 99.0)\n    \
+        print(a[0].sum().item())\n    print(b[0][0].sum().item())\n    \
+        print(out[0][0].sum().item())\n    print(out[1][0].sum().item())\n    \
+        print(junk.sum().item())\n\n\
+        run()\n";
+    prints(&[("program.nsl", program)], "8 8 8 8 396");
+}
+
+/// A tuple with no known type is never released, so one that stays in the
+/// function takes no reference: 4,000 steps of 64 KiB stay under the limit.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tuple_that_stays_in_the_function_holds_nothing() {
+    let program = "fn step(t) -> float:\n    let p = (t, 1)\n    p = (t, 2)\n    \
+        let (a, b) = (t, 3)\n    let u: float = p[0].sum().item()\n    \
+        let v: float = a.sum().item()\n    return u + v\n\n\
+        fn run():\n    let x = ones([16384])\n    let total = 0.0\n    \
+        for i in range(4000):\n        total = total + step(x * 1.0)\n    \
+        print(total / 8000.0)\n\n\
+        run()\n";
+    let dir = tempfile::tempdir().unwrap();
+    let out = nsl(dir.path(), &[("program.nsl", program)], &["build", "-o", "steps"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new("sh")
+        .args(["-c", "ulimit -v 153600; exec ./steps"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{:?}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout.trim(), "16384");
 }

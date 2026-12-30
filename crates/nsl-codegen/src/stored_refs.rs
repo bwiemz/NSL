@@ -404,10 +404,8 @@ impl StoredRefs {
                     let stored_values = body.facts.stored.iter().map(|expr| expr.id);
                     handed.extend(stored_values.filter(|id| body.lent.contains(id)));
                     handed.extend(kept.elements.intersection(&body.lent).copied());
-                    let mut seen = HashSet::new();
-                    for value in body.facts.stored.iter().chain(&body.facts.appended) {
-                        in_tuples(value, &body.facts, &body.lent, &mut seen, &mut handed);
-                    }
+                    let tupled = walk.in_leaving_tuples(true);
+                    handed.extend(tupled.intersection(&body.lent).copied());
                     outlives.extend(kept.elements);
                     outlives.extend(walk.fields_in_named_containers());
                     outlives.extend(returned.fields.iter().copied());
@@ -461,6 +459,10 @@ impl StoredRefs {
                 borrowed.extend(kept.elements.intersection(&body.lent).copied());
                 borrowed.extend(returned.elements.intersection(&body.choices).copied());
                 borrowed.extend(body.assigned.iter().copied());
+                // What a lambda returns has no type its caller could release
+                // a tuple by, so a reference in one would never be given up.
+                let tupled = walk.in_leaving_tuples(body.name.is_some());
+                borrowed.extend(tupled.intersection(&body.lent).copied());
                 outlives.extend(kept.elements);
                 outlives.extend(walk.fields_in_named_containers());
                 outlives.extend(returned.fields.iter().copied());
@@ -669,6 +671,8 @@ struct Facts {
     returned: Vec<Expr>,
     /// Assigned to a name, field or element that already exists.
     stored: Vec<Expr>,
+    /// Those of `stored` assigned to a name.
+    renamed: HashSet<NodeId>,
     /// A `train` or `distill` block is among the statements.
     trains: bool,
     /// Passed to `append`, `push` or `insert`.
@@ -1143,87 +1147,66 @@ struct Unannounced {
     choices: HashSet<NodeId>,
 }
 
-/// Whether `expr` is one of `names`, or an `if` that may give one.
-fn reads(names: &HashSet<Symbol>, expr: &Expr) -> bool {
+/// The names `expr` may give the value of.
+fn each_read(expr: &Expr, read: &mut dyn FnMut(Symbol)) {
     match &unparen(expr).kind {
-        ExprKind::Ident(name) => names.contains(name),
+        ExprKind::Ident(name) => read(*name),
         ExprKind::IfExpr { then_expr, else_expr, .. } => {
-            reads(names, then_expr) || reads(names, else_expr)
+            each_read(then_expr, read);
+            each_read(else_expr, read);
         }
-        _ => false,
+        // The block of an `if` gives its last expression.
+        ExprKind::BlockExpr(block) => {
+            if let Some(StmtKind::Expr(last)) = block.stmts.last().map(|stmt| &stmt.kind) {
+                each_read(last, read);
+            }
+        }
+        _ => {}
     }
+}
+
+/// Whether `expr` may give the value of one of `names`.
+fn reads(names: &HashSet<Symbol>, expr: &Expr) -> bool {
+    let mut any = false;
+    each_read(expr, &mut |name| any |= names.contains(&name));
+    any
 }
 
 /// `names`, and the names of a body that get what one of them holds: `let u =
 /// t`, `u = t`, `let (u, _) = (t, 1)`, `case u` of a `match t`.
 fn with_aliases(mut names: HashSet<Symbol>, facts: &Facts) -> HashSet<Symbol> {
-    loop {
-        let known = names.len();
-        for (name, values) in &facts.bound {
-            if values.iter().any(|value| reads(&names, value)) {
-                names.insert(*name);
+    // From each name to those that get its value.
+    let mut flows: HashMap<Symbol, Vec<Symbol>> = HashMap::new();
+    let mut flow = |value: &Expr, into: &[Symbol]| {
+        each_read(value, &mut |read| flows.entry(read).or_default().extend_from_slice(into));
+    };
+    for (name, values) in &facts.bound {
+        values.iter().for_each(|value| flow(value, &[*name]));
+    }
+    for (patterns, value) in &facts.destructures {
+        if let ExprKind::TupleLiteral(items) | ExprKind::ListLiteral(items) = &unparen(value).kind
+            && items.len() == patterns.len()
+        {
+            for (pattern, item) in patterns.iter().zip(items) {
+                let mut bound = HashSet::new();
+                pattern_names(pattern, &mut bound);
+                flow(item, &bound.into_iter().collect::<Vec<_>>());
             }
-        }
-        for (patterns, value) in &facts.destructures {
-            if let ExprKind::TupleLiteral(items) | ExprKind::ListLiteral(items) =
-                &unparen(value).kind
-                && items.len() == patterns.len()
-            {
-                for (pattern, item) in patterns.iter().zip(items) {
-                    if reads(&names, item) {
-                        pattern_names(pattern, &mut names);
-                    }
-                }
-            }
-        }
-        for binder in &facts.binders {
-            let (bound, source) = binder.bound();
-            if reads(&names, source) {
-                names.extend(bound);
-            }
-        }
-        if names.len() == known {
-            return names;
         }
     }
-}
-
-/// The parts of `lent` that a stored `value` puts in a tuple, which takes its
-/// reference where it is built, whatever holds the tuple afterwards.
-fn in_tuples(
-    value: &Expr,
-    facts: &Facts,
-    lent: &HashSet<NodeId>,
-    seen: &mut HashSet<Symbol>,
-    handed: &mut HashSet<NodeId>,
-) {
-    match &value.kind {
-        ExprKind::Paren(inner) => in_tuples(inner, facts, lent, seen, handed),
-        ExprKind::TupleLiteral(items) => {
-            for item in items {
-                if lent.contains(&item.id) {
-                    handed.insert(item.id);
-                }
-                in_tuples(item, facts, lent, seen, handed);
-            }
-        }
-        ExprKind::ListLiteral(items) => {
-            items.iter().for_each(|item| in_tuples(item, facts, lent, seen, handed));
-        }
-        ExprKind::DictLiteral(pairs) => {
-            pairs.iter().for_each(|(_, value)| in_tuples(value, facts, lent, seen, handed));
-        }
-        ExprKind::IfExpr { then_expr, else_expr, .. } => {
-            in_tuples(then_expr, facts, lent, seen, handed);
-            in_tuples(else_expr, facts, lent, seen, handed);
-        }
-        ExprKind::Ident(name) if seen.insert(*name) => {
-            for value in facts.bound.get(name).into_iter().flatten() {
-                in_tuples(value, facts, lent, seen, handed);
-            }
-        }
-        _ => {}
+    // A `for` binds what its source holds, not the source.
+    for (bound, source) in facts.binders.iter().filter_map(loop_borrows::Binder::of_match) {
+        flow(source, &bound.iter().copied().collect::<Vec<_>>());
     }
+    let mut next: Vec<Symbol> = names.iter().copied().collect();
+    while let Some(name) = next.pop() {
+        for &into in flows.get(&name).into_iter().flatten() {
+            if names.insert(into) {
+                next.push(into);
+            }
+        }
+    }
+    names
 }
 
 /// The reads of the names in `of`, and the values assigned that are one.
@@ -1953,6 +1936,7 @@ impl Visitor for Collect<'_> {
                     }
                     self.piped(name, value);
                     self.facts.declared.insert(name);
+                    self.facts.renamed.insert(value.id);
                     self.facts.bound.entry(name).or_default().push(value.clone());
                     self.facts
                         .reassigned
@@ -2078,6 +2062,8 @@ struct Marks {
     /// tensor for the container, and the store may be inside any call.
     fields: HashSet<NodeId>,
     seen: HashSet<Symbol>,
+    /// The elements of the tuples reached.
+    in_tuples: HashSet<NodeId>,
 }
 
 struct Walk<'b> {
@@ -2143,6 +2129,7 @@ impl Walk<'_> {
             // A tuple takes its own references; a container inside it does not.
             ExprKind::TupleLiteral(items) => {
                 for item in items {
+                    marks.in_tuples.extend([item.id, unparen(item).id]);
                     self.value(item, marks);
                 }
             }
@@ -2280,8 +2267,29 @@ impl Walk<'_> {
 
     /// What the body stores, appends, or hands to a function that stores it.
     fn kept(&self) -> Marks {
+        self.kept_of(&self.facts.stored)
+    }
+
+    /// The elements of the tuples that leave this body, or are put where
+    /// something else may read them: returned (if `returns`), appended, stored
+    /// in a container or a field, or handed to a function that stores them. A
+    /// name a tuple is bound or assigned to does not count.
+    fn in_leaving_tuples(&self, returns: bool) -> HashSet<NodeId> {
+        let elsewhere = self.facts.stored.iter().filter(|v| !self.facts.renamed.contains(&v.id));
+        let mut marks = self.kept_of(elsewhere);
+        for expr in self.facts.returned.iter().filter(|_| returns) {
+            self.value(expr, &mut marks);
+        }
+        for expr in &self.facts.fields {
+            self.hold(expr, &mut marks);
+        }
+        marks.in_tuples
+    }
+
+    /// [`Self::kept`], with `stored` for what is assigned somewhere.
+    fn kept_of<'e>(&self, stored: impl IntoIterator<Item = &'e Expr>) -> Marks {
         let mut kept = Marks::default();
-        for expr in &self.facts.stored {
+        for expr in stored {
             self.value(expr, &mut kept);
         }
         for expr in &self.facts.appended {

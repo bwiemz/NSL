@@ -521,8 +521,10 @@ impl Compiler<'_> {
     fn tuple_masks(&self, builder: &FunctionBuilder, items: &[(&Expr, Value)]) -> (i64, i64) {
         let (mut tensors, mut tuples) = (0i64, 0i64);
         for (i, (item, value)) in items.iter().enumerate().take(64) {
-            if self.node_type(item.id).is_tensor()
-                && builder.func.dfg.value_type(*value) == cl_types::I64
+            // A value of unknown type is released only if it is a tensor.
+            if (self.node_type(item.id).is_tensor()
+                && builder.func.dfg.value_type(*value) == cl_types::I64)
+                || self.takes_lent_value(builder, item, *value)
             {
                 tensors |= 1 << i;
             } else if self.is_tuple(item) {

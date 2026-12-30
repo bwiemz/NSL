@@ -60,9 +60,9 @@ impl Binder {
         Binder { names, source: subject.clone(), in_loop: None }
     }
 
-    /// The names it binds, and the value they are bound from.
-    pub(super) fn bound(&self) -> (&HashSet<Symbol>, &Expr) {
-        (&self.names, &self.source)
+    /// The names a `match` arm binds, and its subject.
+    pub(super) fn of_match(&self) -> Option<(&HashSet<Symbol>, &Expr)> {
+        self.in_loop.is_none().then_some((&self.names, &self.source))
     }
 }
 

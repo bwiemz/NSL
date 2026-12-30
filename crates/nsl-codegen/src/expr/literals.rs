@@ -369,16 +369,27 @@ impl Compiler<'_> {
         expr: &Expr,
         val: Value,
     ) -> bool {
-        let ty = self.node_type(expr.id);
-        let unknown = ty.is_indeterminate()
-            || matches!(ty, Type::Optional(inner) if inner.is_tensor());
-        let borrowed = unknown
-            && builder.func.dfg.value_type(val) == cl_types::I64
-            && self.stored_refs.borrowed_element(expr.id);
+        let borrowed = self.takes_lent_value(builder, expr, val);
         if borrowed {
             let _ = self.compile_call_by_name(builder, "nsl_value_retain", &[val]);
         }
         borrowed
+    }
+
+    /// Whether `val`, the value of `expr`, is one a container that it goes in
+    /// takes a reference to if it turns out to be a tensor.
+    pub(crate) fn takes_lent_value(
+        &self,
+        builder: &FunctionBuilder,
+        expr: &Expr,
+        val: Value,
+    ) -> bool {
+        let ty = self.node_type(expr.id);
+        let unknown = ty.is_indeterminate()
+            || matches!(ty, Type::Optional(inner) if inner.is_tensor());
+        unknown
+            && builder.func.dfg.value_type(val) == cl_types::I64
+            && self.stored_refs.borrowed_element(expr.id)
     }
 
     /// Give a list that is freed with its tensors its reference to `val`, the
