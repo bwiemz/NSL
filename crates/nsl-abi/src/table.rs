@@ -314,6 +314,7 @@ macro_rules! for_each_runtime_fn {
             // Tensor memory
             [tensor] nsl_tensor_clone(i64) -> i64 = tensor::nsl_tensor_clone;
             [tensor] nsl_tensor_clone_traced(i64) -> i64 = tensor::nsl_tensor_clone_traced;
+            [tensor] nsl_tensor_clone_stored(i64) -> i64 = tensor::nsl_tensor_clone_stored;
             [tensor] nsl_tensor_free(i64) -> () = tensor::nsl_tensor_free;
             [tensor] nsl_tensor_free_if_valid(i64) -> () = tensor::nsl_tensor_free_if_valid;
             [tensor] nsl_tensor_free_transient(i64) -> () = tensor::nsl_tensor_free_transient;
@@ -1487,6 +1488,7 @@ mod tests {
         // Both lines of work add rows again:
         // 687: the scalar float `//` and `%` and the integer zero-divisor report.
         // 689: `round(x, ndigits)` on a float and on an int.
-        assert_eq!(RUNTIME_ABI.len(), 689);
+        // 690: the copy of a container's tensor that keeps `none`.
+        assert_eq!(RUNTIME_ABI.len(), 690);
     }
 }

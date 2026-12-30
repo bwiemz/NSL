@@ -3079,8 +3079,9 @@ impl Compiler<'_> {
     }
 
     /// Refuse `what` (`train`, `model_save`, `model_load`) on a model with
-    /// parameters in a `list`, `dict` or tuple: their number is only known at
-    /// run time, so they would be left untrained and unsaved without a word.
+    /// parameters in a `list`, `dict`, tuple or `[Tensor; N]` field: the walk
+    /// over a model's parameters does not enter them, so they would be left
+    /// untrained and unsaved without a word.
     pub(crate) fn check_no_container_params(
         &self,
         what: &str,
@@ -3088,7 +3089,12 @@ impl Compiler<'_> {
     ) -> Result<(), CodegenError> {
         match self.container_param_path(type_name, type_name, 0) {
             None => Ok(()),
-            Some(path) => Err(CodegenError::new(format!(
+            Some((path, true)) => Err(CodegenError::new(format!(
+                "{what}(): `{path}` is a `[Tensor; N]` field, whose tensors are never trained or \
+                 saved: declare them as separate fields, or give the field a name starting with \
+                 `_` if it holds no parameters"
+            ))),
+            Some((path, false)) => Err(CodegenError::new(format!(
                 "{what}(): `{path}` holds parameters in a list, dict or tuple, which are never \
                  trained or saved: a model's parameters are its tensor fields, its sub-models \
                  and its `[Block; N]` arrays. Declare it as `[Block; N]` (or as separate fields), \
@@ -3097,15 +3103,21 @@ impl Compiler<'_> {
         }
     }
 
-    /// The first such field at or below `type_name`.
-    fn container_param_path(&self, prefix: &str, type_name: &str, depth: usize) -> Option<String> {
+    /// The first such field at or below `type_name`, and whether it is a
+    /// `[Tensor; N]`.
+    fn container_param_path(
+        &self,
+        prefix: &str,
+        type_name: &str,
+        depth: usize,
+    ) -> Option<(String, bool)> {
         if depth > 16 {
             return None;
         }
         if let Some(fields) = self.models.model_container_fields.get(type_name) {
             for (field, elements) in fields {
                 if elements.iter().any(|e| self.type_holds_tensors(e, 0)) {
-                    return Some(format!("{prefix}.{field}"));
+                    return Some((format!("{prefix}.{field}"), false));
                 }
             }
         }
@@ -3119,7 +3131,13 @@ impl Compiler<'_> {
             let found = match field_type.strip_prefix('[') {
                 Some(array) => {
                     let element = array.split(';').next().unwrap_or("").trim();
-                    self.container_param_path(&format!("{path}.0"), element, depth + 1)
+                    // Not `Buffer`: the optimizer never updates one, so
+                    // there is nothing to refuse.
+                    if matches!(element, "Tensor" | "Param") {
+                        (!field.name.starts_with('_')).then(|| (path.clone(), true))
+                    } else {
+                        self.container_param_path(&format!("{path}.0"), element, depth + 1)
+                    }
                 }
                 None => self.container_param_path(&path, field_type, depth + 1),
             };

@@ -3,11 +3,12 @@
 //! both sides of the threading threshold, and which NaN survives.
 
 use super::arithmetic::*;
-use super::shape_ops::nsl_tensor_transpose;
+use super::shape_ops::{nsl_tensor_expand, nsl_tensor_transpose};
 use super::{
-    f32_to_bf16_bits, f32_to_f16_bits, nsl_tensor_add_inplace, nsl_tensor_bias_add, nsl_tensor_free,
-    nsl_tensor_layernorm, nsl_tensor_mul_scalar_inplace, NslTensor, DTYPE_BF16, DTYPE_F32, DTYPE_F64,
-    DTYPE_FP16, DTYPE_I32,
+    f32_to_bf16_bits, f32_to_f16_bits, nsl_rmsnorm_backward_fused, nsl_rmsnorm_dgamma_backward,
+    nsl_rmsnorm_dx_backward, nsl_rmsnorm_dx_backward_add, nsl_tensor_add_inplace, nsl_tensor_bias_add,
+    nsl_tensor_contiguous, nsl_tensor_free, nsl_tensor_layernorm, nsl_tensor_mul_scalar_inplace,
+    nsl_tensor_rmsnorm, NslTensor, DTYPE_BF16, DTYPE_F32, DTYPE_F64, DTYPE_FP16, DTYPE_I32,
 };
 use crate::cpu::create_tensor_with_shape_rs_dtype;
 use crate::tensor::fbip_flags::RELINQUISH_A;
@@ -426,6 +427,52 @@ fn layernorm_reads_a_strided_weight_in_index_order() {
             nsl_tensor_free(out);
         }
         for p in [view, base, zero, x] {
+            nsl_tensor_free(p);
+        }
+    }
+}
+
+/// `rmsnorm` and its backward ops read the weight straight from its buffer:
+/// a view was read in storage order, and a broadcast one (a stride of 0) past
+/// its end. Each op must answer as it does for a row-major copy.
+#[test]
+fn rmsnorm_and_its_backward_read_a_strided_weight_in_index_order() {
+    let list_of = |v: i64| {
+        let list = crate::list::nsl_list_new();
+        crate::list::nsl_list_push(list, v);
+        list
+    };
+    let item = |list: i64, i: i64| crate::list::nsl_list_get(list, i);
+    for dtype in [DTYPE_F64, DTYPE_F32] {
+        let x = tensor(&[3, 6], dtype, |i| i as f64 * 0.25 - 2.0);
+        let dy = tensor(&[3, 6], dtype, |i| (i % 5) as f64 - 1.5);
+        let res = tensor(&[3, 6], dtype, |i| i as f64 * 0.125);
+        let base = tensor(&[3, 2], dtype, |i| i as f64 + 1.0);
+        let one = tensor(&[1], dtype, |_| 2.0);
+        for view in [nsl_tensor_transpose(base, 0, 1), nsl_tensor_expand(one, list_of(6))] {
+            assert!(!NslTensor::from_ptr_ref(view).is_contiguous());
+            let copy = nsl_tensor_contiguous(view);
+            let run = |w: i64| {
+                let fused = nsl_rmsnorm_backward_fused(dy, x, w, res, 1e-5);
+                [
+                    nsl_tensor_rmsnorm(x, w, 1e-5),
+                    nsl_rmsnorm_dx_backward(dy, x, w, 1e-5),
+                    nsl_rmsnorm_dx_backward_add(dy, x, w, res, 1e-5),
+                    nsl_rmsnorm_dgamma_backward(dy, x, w, 1e-5),
+                    item(fused, 0),
+                    item(fused, 1),
+                ]
+            };
+            let ops = ["forward", "dx", "dx_add", "dgamma", "fused dx", "fused dgamma"];
+            for ((got, want), op) in run(view).into_iter().zip(run(copy)).zip(ops) {
+                assert_elements(got, &values(want), &format!("rmsnorm {op} dtype {dtype}"));
+                nsl_tensor_free(got);
+                nsl_tensor_free(want);
+            }
+            nsl_tensor_free(copy);
+            nsl_tensor_free(view);
+        }
+        for p in [x, dy, res, base, one] {
             nsl_tensor_free(p);
         }
     }

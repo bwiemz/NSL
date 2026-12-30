@@ -1951,6 +1951,7 @@ fn never_a_number(ty: &Type) -> bool {
             | Type::Function { .. }
             | Type::Module { .. }
             | Type::FixedModelArray { .. }
+            | Type::FixedTensorArray { .. }
             | Type::QuantizedTensor
     )
 }

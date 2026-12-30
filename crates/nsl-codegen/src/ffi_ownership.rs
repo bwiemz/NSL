@@ -75,6 +75,7 @@ fn build_table() -> HashMap<&'static str, FfiOwnershipKind> {
     m.insert("nsl_format_tensor", NotATensor);
     m.insert("nsl_tensor_clone", OwnedNewResult);
     m.insert("nsl_tensor_clone_traced", OwnedNewResult);
+    m.insert("nsl_tensor_clone_stored", OwnedNewResult);
     m.insert("nsl_tensor_contiguous", OwnedNewResult);
     m.insert("nsl_tensor_to_device", OwnedNewResult);
     // The dtype forms of `.to()`. Like to_device and contiguous, each hands

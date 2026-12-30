@@ -66,7 +66,8 @@ impl<'a> TypeResolver<'a> {
                 if let Type::Model { name, .. } = &elem {
                     Type::FixedModelArray { element_model: *name, size: *size }
                 } else {
-                    // For now, only model arrays supported
+                    // Only a model holds other arrays inline
+                    // (`resolve_field_type`); elsewhere a list is there.
                     Type::Unknown
                 }
             }

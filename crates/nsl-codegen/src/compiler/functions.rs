@@ -709,11 +709,37 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// The field at `slot` was initialized with `val`, the value of `init`.
-    /// A tensor read from another field gets a reference of this field's own,
-    /// as `self.f = other.f` would give it. One taken from a list, or picked
-    /// by an `if`, is lent: nothing counts it, so whoever releases it must
-    /// not. A parameter's is the caller's to keep.
+    /// Compile `init`, the initializer of a model field or of one element of a
+    /// `[T; N]` field, and store it where `slot` says, as an object and an
+    /// offset into it.
+    fn store_initializer(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        md: &nsl_ast::decl::ModelDef,
+        init: &nsl_ast::expr::Expr,
+        cl_type: cranelift_codegen::ir::Type,
+        slot: impl FnOnce(&mut FunctionBuilder) -> (Value, i64),
+    ) -> Result<(), CodegenError> {
+        // What the initializer reads is held until the slot has its own
+        // reference.
+        let mark = self.begin_value_holds(state);
+        let val = self.compile_expr(builder, state, init)?;
+        let val = self.coerce(builder, val, cl_type);
+        let (object, offset) = slot(builder);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), val, object, offset as i32);
+        self.keep_initializer(builder, state, md, init, (object, offset), val)?;
+        self.free_initializer_temporaries(builder, state, init, val)?;
+        self.end_value_holds(builder, state, mark)
+    }
+
+    /// The slot at `object + offset` was initialized with `val`, the value of
+    /// `init`. A tensor read from another field gets a reference of this
+    /// slot's own, as `self.f = other.f` would give it. One taken from a list,
+    /// or picked by an `if`, is lent: nothing counts it, so whoever releases
+    /// it must not. A parameter's is the caller's to keep.
     fn keep_initializer(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -974,15 +1000,10 @@ impl Compiler<'_> {
                                         )));
                                     }
                                     for (i, item) in items.iter().enumerate() {
-                                        let val = self.compile_expr(&mut builder, &mut state, item)?;
-                                        builder.ins().store(
-                                            MemFlagsData::trusted(),
-                                            val,
-                                            ptr,
-                                            (field_offset + i * 8) as i32,
-                                        );
-                                        self.free_initializer_temporaries(
-                                            &mut builder, &mut state, item, val,
+                                        let offset = (field_offset + i * 8) as i64;
+                                        self.store_initializer(
+                                            &mut builder, &mut state, md, item, cl_types::I64,
+                                            |_| (ptr, offset),
                                         )?;
                                     }
                                     continue;
@@ -1015,26 +1036,25 @@ impl Compiler<'_> {
                                     builder.seal_block(loop_body);
                                     state.current_block = Some(loop_body);
 
-                                    let init_val = self.compile_expr(
-                                        &mut builder,
-                                        &mut state,
-                                        &init_expr_clone,
-                                    )?;
-                                    let counter = builder.use_var(counter_var);
-                                    let eight = builder.ins().iconst(cl_types::I64, 8);
-                                    let elem_byte_offset = builder.ins().imul(counter, eight);
-                                    let base_off =
-                                        builder.ins().iconst(cl_types::I64, field_offset as i64);
-                                    let total_off = builder.ins().iadd(base_off, elem_byte_offset);
-                                    let addr = builder.ins().iadd(ptr, total_off);
-                                    builder.ins().store(MemFlagsData::trusted(), init_val, addr, 0);
                                     // Inside the body: what one element's
-                                    // initializer made, before the next.
-                                    self.free_initializer_temporaries(
+                                    // initializer made is released before the
+                                    // next.
+                                    self.store_initializer(
                                         &mut builder,
                                         &mut state,
+                                        md,
                                         &init_expr_clone,
-                                        init_val,
+                                        cl_types::I64,
+                                        |builder| {
+                                            let counter = builder.use_var(counter_var);
+                                            let eight = builder.ins().iconst(cl_types::I64, 8);
+                                            let elem_off = builder.ins().imul(counter, eight);
+                                            let base_off = builder
+                                                .ins()
+                                                .iconst(cl_types::I64, field_offset as i64);
+                                            let total_off = builder.ins().iadd(base_off, elem_off);
+                                            (builder.ins().iadd(ptr, total_off), 0)
+                                        },
                                     )?;
 
                                     let next_counter = builder.use_var(counter_var);
@@ -1070,20 +1090,11 @@ impl Compiler<'_> {
                             field_info.iter().find(|(n, _, _)| *n == field_name)
                         {
                             if let Some(init_expr) = init {
-                                // What the initializer reads is held until
-                                // the field has its own reference.
-                                let mark = self.begin_value_holds(&mut state);
-                                let val = self.compile_expr(&mut builder, &mut state, init_expr)?;
-                                let val = self.coerce(&mut builder, val, *cl_type);
-                                builder
-                                    .ins()
-                                    .store(MemFlagsData::trusted(), val, ptr, *offset as i32);
-                                let field = (ptr, *offset as i64);
-                                self.keep_initializer(&mut builder, &mut state, md, init_expr, field, val)?;
-                                self.free_initializer_temporaries(
-                                    &mut builder, &mut state, init_expr, val,
+                                let offset = *offset as i64;
+                                self.store_initializer(
+                                    &mut builder, &mut state, md, init_expr, *cl_type,
+                                    |_| (ptr, offset),
                                 )?;
-                                self.end_value_holds(&mut builder, &mut state, mark)?;
                             } else {
                                 // Store zero for uninitialized fields
                                 let zero = if cl_type.is_float() {

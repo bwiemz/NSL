@@ -313,7 +313,7 @@ impl Compiler<'_> {
                         // identity of the stored tensor, so the gradient
                         // reaches it.
                         let cloned = self
-                            .compile_call_by_name(builder, "nsl_tensor_clone_traced", &[value])?;
+                            .compile_call_by_name(builder, "nsl_tensor_clone_stored", &[value])?;
                         state.cleanup.tensor_temporaries.push(cloned);
                         // ELTLS: the clone is a fresh owned tensor.
                         self.set_ownership(builder, state, cloned, Ownership::Owned);
@@ -466,7 +466,7 @@ impl Compiler<'_> {
                         if value_ty.is_tensor() {
                             let cloned = self.compile_call_by_name(
                                 builder,
-                                "nsl_tensor_clone_traced",
+                                "nsl_tensor_clone_stored",
                                 &[value],
                             )?;
                             state.cleanup.tensor_temporaries.push(cloned);
@@ -486,19 +486,23 @@ impl Compiler<'_> {
                         let end = builder.ins().select(last, open, next);
                         self.compile_call_by_name(builder, "nsl_str_slice", &[obj_val, idx_val, end, open])
                     }
-                    Type::FixedModelArray { size, .. } => {
-                        // `blocks[i]` on a `[Block; N]` field. The array is
-                        // N inline element pointers (the layout the
-                        // `for block in self.blocks` loop walks), not an
-                        // NslList, and the list path below read its first
-                        // words as a list header: `m.blocks[0].w` yielded a
-                        // garbage handle and aborted on first use.
+                    Type::FixedModelArray { size, .. } | Type::FixedTensorArray { size, .. } => {
+                        // `blocks[i]` on a `[Block; N]` or `[Tensor; N]`
+                        // field. The array is N inline element pointers (the
+                        // layout the `for block in self.blocks` loop walks),
+                        // not an NslList, and the list path below read its
+                        // first words as a list header: `m.blocks[0].w`
+                        // yielded a garbage handle and aborted on first use.
                         let size = *size;
+                        let array = match &obj_type {
+                            Type::FixedTensorArray { .. } => "tensor array",
+                            _ => "model array",
+                        };
                         if let ExprKind::IntLiteral(i) = &idx_expr.kind
                             && !(0..size).contains(i)
                         {
                             return Err(CodegenError::new(format!(
-                                "index {i} is out of range for a model array of {size} element(s)"
+                                "index {i} is out of range for a {array} of {size} element(s)"
                             )));
                         }
                         // An `int32` index, at the width of the address.
@@ -516,9 +520,9 @@ impl Compiler<'_> {
                             limit,
                         );
                         let in_range = builder.ins().band(non_negative, below_limit);
-                        let message = "nsl: model array index out of range";
-                        self.intern_string(message)?;
-                        let message_ptr = self.compile_string_literal(builder, message)?;
+                        let message = format!("nsl: {array} index out of range");
+                        self.intern_string(&message)?;
+                        let message_ptr = self.compile_string_literal(builder, &message)?;
                         self.compile_call_by_name(builder, "nsl_assert", &[in_range, message_ptr])?;
                         let eight = builder.ins().iconst(cl_types::I64, 8);
                         let offset = builder.ins().imul(idx_val, eight);

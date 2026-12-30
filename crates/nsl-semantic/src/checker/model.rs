@@ -32,7 +32,7 @@ impl<'a> TypeChecker<'a> {
                     decorators,
                     span,
                 } => {
-                    let ty = self.resolve_type(type_ann);
+                    let ty = self.resolve_field_type(type_ann);
                     self.declare_symbol(*name, ty.clone(), *span, false, false);
                     fields.push((*name, ty.clone()));
                     if let Some(init_expr) = init {
@@ -44,8 +44,14 @@ impl<'a> TypeChecker<'a> {
                         let init_ty = self.check_expr(init_expr);
                         let init_ty = self.creation_dtype_from_annotation(init_expr, init_ty, Some(&ty));
                         self.check_field_init_dtype(*name, &ty, &init_ty, init_expr.span);
-                        if let Type::FixedModelArray { element_model, size } = ty {
-                            self.check_model_array_init(element_model, size, init_expr);
+                        match &ty {
+                            Type::FixedModelArray { element_model, size } => {
+                                self.check_model_array_init(*element_model, *size, init_expr);
+                            }
+                            Type::FixedTensorArray { size, .. } => {
+                                self.check_tensor_array_init(*name, *size, init_expr);
+                            }
+                            _ => {}
                         }
                     }
                     for deco in decorators {
@@ -265,6 +271,41 @@ impl<'a> TypeChecker<'a> {
             self.declare_symbol(model_def.name, model_ty, model_def.span, true, false);
         }
         self.class_bindings.insert((self.current_scope, model_def.name));
+    }
+
+    /// A `[Tensor; N]` field takes a list of `N` tensors, or one initializer
+    /// that is run for each element.
+    fn check_tensor_array_init(&mut self, field: Symbol, size: i64, init: &Expr) {
+        let name = self.resolve_name(field);
+        let items: Vec<&Expr> = match &init.kind {
+            ExprKind::ListLiteral(items) => {
+                if items.len() as i64 != size {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "field `{name}` holds {size} tensors; this list has {}",
+                            items.len()
+                        ))
+                        .with_label(init.span, format!("expected {size} elements")),
+                    );
+                    return;
+                }
+                items.iter().collect()
+            }
+            _ => vec![init],
+        };
+        for item in items {
+            let item_ty = self.type_map.get(&item.id).cloned().unwrap_or(Type::Unknown);
+            let unset = matches!(item_ty, Type::NoneType);
+            if !(item_ty.is_tensor() || item_ty.is_indeterminate() || unset) {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "an element of field `{name}` must be a tensor, found {}",
+                        display_type(&item_ty)
+                    ))
+                    .with_label(item.span, "not a tensor"),
+                );
+            }
+        }
     }
 
     /// The initialiser of a `[M; n]` field is either one expression the

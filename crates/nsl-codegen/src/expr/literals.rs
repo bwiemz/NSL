@@ -662,6 +662,12 @@ impl Compiler<'_> {
                 let desc = self.compile_type_descriptor(builder, ty)?;
                 return self.compile_call_by_name(builder, "nsl_value_to_str", &[val, desc]);
             }
+            // Its value is an address, which says nothing about the tensors.
+            Type::FixedTensorArray { .. } => {
+                return Err(CodegenError::new(
+                    "a `[Tensor; N]` field cannot be printed as a whole; print its elements",
+                ));
+            }
             // By the value itself, which also covers an expression the
             // checker could not type.
             _ if builder.func.dfg.value_type(val).is_float() => "nsl_float_to_str",

@@ -937,6 +937,17 @@ impl Compiler<'_> {
                         builder.ins().store(MemFlagsData::trusted(), new_val, addr, 0);
                         self.assign_container_store_tail(builder, state, new_val);
                     }
+                    // Reads of a `[Tensor; N]` element borrow it for as long as
+                    // the model lives, so no store may release it.
+                    SubscriptKind::Index(_)
+                        if matches!(obj_type.strip_borrow(), Type::FixedTensorArray { .. }) =>
+                    {
+                        return Err(CodegenError::new(
+                            "an element of a `[Tensor; N]` field cannot be assigned; write into the \
+                             tensor it holds (`x[i][j] = v`), or keep tensors that change in separate \
+                             fields or a list",
+                        ));
+                    }
                     SubscriptKind::Index(idx_expr) => {
                         let idx_val = self.compile_expr(builder, state, idx_expr)?;
                         let is_dict = matches!(obj_type, nsl_semantic::types::Type::Dict { .. });
@@ -1050,6 +1061,15 @@ impl Compiler<'_> {
                 ) {
                     return Err(CodegenError::new(format!(
                         "a whole model array cannot be assigned; assign its elements (`{}[i] = ...`)",
+                        self.resolve_sym(*member)
+                    )));
+                }
+                if matches!(
+                    self.node_type(target.id).strip_borrow(),
+                    Type::FixedTensorArray { .. }
+                ) {
+                    return Err(CodegenError::new(format!(
+                        "`{}` is a `[Tensor; N]` field and cannot be assigned",
                         self.resolve_sym(*member)
                     )));
                 }

@@ -58,7 +58,10 @@ pub(crate) fn field_kind_of_type(ty: &Type) -> FieldKind {
     match ty {
         Type::Tensor { .. } | Type::Param { .. } | Type::QuantizedTensor => FieldKind::Tensor,
         Type::Buffer { .. } => FieldKind::Buffer,
-        Type::Model { .. } | Type::Struct { .. } | Type::FixedModelArray { .. } => FieldKind::Nested,
+        Type::Model { .. }
+        | Type::Struct { .. }
+        | Type::FixedModelArray { .. }
+        | Type::FixedTensorArray { .. } => FieldKind::Nested,
         Type::Borrow(inner) | Type::Optional(inner) => field_kind_of_type(inner),
         // Undetermined: as before kinds, a pointer-sized slot is a tensor.
         Type::Unknown | Type::Error => FieldKind::Tensor,
