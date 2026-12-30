@@ -15,11 +15,19 @@ struct Flow {
     breaks: bool,
 }
 
-/// What an unguarded `case` accepts, as far as covering every value goes.
-enum Covers {
-    All,
-    /// Variants of the subject's enum, or `true` and `false`.
-    Values(Vec<String>),
+/// What the unguarded cases of a `match` test its subject for.
+#[derive(Default)]
+struct Cases {
+    /// The tags they compare it with, as code generation resolves them;
+    /// `true` is 1.
+    tags: HashSet<usize>,
+    /// What each qualified case says the subject is: how many values it has,
+    /// and the names of its variants. `true` and `false` say `bool`.
+    named: Vec<(usize, Vec<Symbol>)>,
+    /// The variants written alone, of a subject of unknown type.
+    bare: Vec<Symbol>,
+    /// A case is qualified with an enum this module cannot see.
+    unseen: bool,
 }
 
 impl TypeChecker<'_> {
@@ -133,7 +141,8 @@ impl TypeChecker<'_> {
             .type_map
             .get(&subject.id)
             .map_or(&Type::Unknown, Type::strip_borrow);
-        let mut covered: HashSet<String> = HashSet::new();
+        let typed = matches!(ty, Type::Enum { .. } | Type::Bool);
+        let mut cases = Cases::default();
         let mut all = Flow::default();
         let mut exhaustive = false;
         for arm in arms {
@@ -143,15 +152,15 @@ impl TypeChecker<'_> {
             if arm.guard.is_some() {
                 continue;
             }
-            match self.covers(&arm.pattern, ty) {
-                Covers::All => exhaustive = true,
-                Covers::Values(values) => {
-                    covered.extend(values);
-                    exhaustive = self.covers_every_value(ty, &covered);
-                }
+            // No later arm is reached after a catch-all.
+            if self.read_case(&arm.pattern, ty, &mut cases) {
+                exhaustive = true;
+                break;
             }
-            // No later arm is reached.
-            if exhaustive {
+            exhaustive = self.covers_every_value(ty, &cases);
+            // Nor after every value of a typed subject. Of an unknown one that
+            // is a guess: a later `case _` that falls through still counts.
+            if exhaustive && typed {
                 break;
             }
         }
@@ -159,84 +168,130 @@ impl TypeChecker<'_> {
         all
     }
 
-    /// Whether the variants, or `true` and `false`, that the cases name are
-    /// every value the subject can have.
-    fn covers_every_value(&self, subject: &Type, covered: &HashSet<String>) -> bool {
-        let names = |variants: &mut dyn Iterator<Item = Symbol>| -> Vec<String> {
-            variants.map(|v| self.resolve_name(v)).collect()
-        };
-        let bools = vec!["true".to_string(), "false".to_string()];
-        let all_covered = |values: &[String]| values.iter().all(|v| covered.contains(v));
+    /// Whether the tests the cases make leave out no value of the subject.
+    fn covers_every_value(&self, subject: &Type, cases: &Cases) -> bool {
+        let all_of = |values: usize| (0..values).all(|tag| cases.tags.contains(&tag));
         match subject {
-            Type::Enum { variants, .. } => all_covered(&names(&mut variants.iter().map(|v| v.0))),
-            Type::Bool => all_covered(&bools),
+            Type::Enum { variants, .. } => all_of(variants.len()),
+            Type::Bool => all_of(2),
             // A forward call, say, whose signature was read before the enum
             // it returns (`Unknown`, or `Error` where the enum is below the
-            // function too). The cases are held to the enums of this module
-            // they can all belong to; where there is none (an imported enum),
-            // the match is not judged.
+            // function too). A qualified case says what the subject is; bare
+            // names alone leave it any enum that has them all. Each of those
+            // has to be covered, and where there is none the match is not
+            // exhaustive. An enum the module cannot see is not judged.
             Type::Unknown | Type::Error => {
-                let mut meant = self
-                    .enum_variants
-                    .iter()
-                    .map(|variants| names(&mut variants.iter().copied()))
-                    .chain([bools.clone()])
-                    .filter(|values| covered.iter().all(|c| values.contains(c)))
-                    .peekable();
-                meant.peek().is_none() || meant.any(|values| all_covered(&values))
+                let fits = |variants: &[Symbol]| cases.bare.iter().all(|n| variants.contains(n));
+                let meant: Vec<usize> = if cases.named.is_empty() {
+                    let local = self.enum_variants.iter().map(|(_, variants)| variants.clone());
+                    local.chain(self.imported_enums()).filter(|v| fits(v)).map(|v| v.len()).collect()
+                } else if cases.named.iter().all(|(_, variants)| fits(variants)) {
+                    cases.named.iter().map(|(values, _)| *values).collect()
+                } else {
+                    Vec::new()
+                };
+                cases.unseen || !meant.is_empty() && meant.into_iter().all(all_of)
             }
             _ => false,
         }
     }
 
-    /// Read a pattern as `compile_pattern_test` in code generation does.
-    fn covers(&self, pattern: &Pattern, subject: &Type) -> Covers {
+    /// Read a pattern as `compile_pattern_test` in code generation does,
+    /// noting what it tests for. True if it accepts everything.
+    fn read_case(&self, pattern: &Pattern, subject: &Type, cases: &mut Cases) -> bool {
         match &pattern.kind {
-            PatternKind::Wildcard => Covers::All,
+            PatternKind::Wildcard => return true,
             // A variant of the subject's enum, or else a name that binds it.
-            PatternKind::Ident(name) => match subject {
-                Type::Enum { variants, .. } if variants.iter().any(|(v, _)| v == name) => {
-                    Covers::Values(vec![self.resolve_name(*name)])
+            PatternKind::Ident(name) => return !self.read_bare(*name, subject, cases),
+            PatternKind::Constructor { path, .. } => match path.as_slice() {
+                // `Red()` binds nothing.
+                [name] => {
+                    self.read_bare(*name, subject, cases);
                 }
-                // Of an unknown subject, any enum's variant is a test.
-                Type::Unknown | Type::Error if self.names_variant(*name) => {
-                    Covers::Values(vec![self.resolve_name(*name)])
-                }
-                _ => Covers::All,
-            },
-            PatternKind::Constructor { path, .. } => {
-                Covers::Values(path.last().map(|v| self.resolve_name(*v)).into_iter().collect())
-            }
-            PatternKind::Literal(literal) => match literal.kind {
-                ExprKind::BoolLiteral(value) => Covers::Values(vec![value.to_string()]),
-                _ => Covers::Values(Vec::new()),
-            },
-            PatternKind::Or(alternatives) => {
-                let mut values = Vec::new();
-                for alternative in alternatives {
-                    match self.covers(alternative, subject) {
-                        Covers::All => return Covers::All,
-                        Covers::Values(more) => values.extend(more),
+                [.., owner, variant] => {
+                    // The tag is the written enum's, whatever the subject is.
+                    let variants = match subject {
+                        Type::Enum { name, .. } if name == owner => variants_of(subject),
+                        _ => self.named_enum(path),
+                    };
+                    let Some(variants) = variants else {
+                        cases.unseen = true;
+                        return false;
+                    };
+                    if let Some(tag) = variants.iter().position(|v| v == variant) {
+                        cases.tags.insert(tag);
+                        cases.named.push((variants.len(), variants));
                     }
                 }
-                Covers::Values(values)
+                [] => {}
+            },
+            PatternKind::Literal(literal) => {
+                if let ExprKind::BoolLiteral(value) = literal.kind {
+                    cases.tags.insert(usize::from(value));
+                    cases.named.push((2, Vec::new()));
+                }
             }
-            _ => Covers::Values(Vec::new()),
+            PatternKind::Or(alternatives) => {
+                return alternatives.iter().any(|a| self.read_case(a, subject, cases));
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Note the test a variant written alone makes, if it makes one.
+    fn read_bare(&self, name: Symbol, subject: &Type, cases: &mut Cases) -> bool {
+        let tag = match subject {
+            Type::Enum { variants, .. } => variants.iter().position(|(v, _)| *v == name),
+            // Of an unknown subject, a variant of any enum here is a test.
+            // Code generation takes the last enum that has the name.
+            Type::Unknown | Type::Error => {
+                let tag = self
+                    .enum_variants
+                    .iter()
+                    .rev()
+                    .find_map(|(_, variants)| variants.iter().position(|v| *v == name));
+                if tag.is_some() {
+                    cases.bare.push(name);
+                }
+                tag
+            }
+            _ => None,
+        };
+        cases.tags.extend(tag);
+        tag.is_some()
+    }
+
+    /// The variants of the enum in `Enum.Variant` or `module.Enum.Variant`:
+    /// one of this module's (perhaps further down) or an imported one.
+    fn named_enum(&self, path: &[Symbol]) -> Option<Vec<Symbol>> {
+        let [.., owner, _] = path else { return None };
+        if let Some((_, variants)) = self.enum_variants.iter().find(|(name, _)| name == owner) {
+            return Some(variants.clone());
+        }
+        let ty_of = |name| self.scopes.lookup(self.current_scope, name).map(|(_, info)| &info.ty);
+        match path {
+            [module, owner, _] => match ty_of(*module)? {
+                Type::Module { exports } => variants_of(exports.get(owner)?),
+                _ => None,
+            },
+            _ => variants_of(ty_of(*owner)?),
         }
     }
 
-    fn names_variant(&self, name: Symbol) -> bool {
-        // An enum further down has not declared its variants as names yet.
-        if self.enum_variants.iter().any(|variants| variants.contains(&name)) {
-            return true;
-        }
-        self.scopes.lookup(self.current_scope, name).is_some_and(|(_, info)| match &info.ty {
-            Type::Enum { variants, .. } => variants.iter().any(|(v, _)| *v == name),
-            Type::Function { ret, .. } => {
-                matches!(&**ret, Type::Enum { variants, .. } if variants.iter().any(|(v, _)| *v == name))
-            }
-            _ => false,
+    /// The variants of each enum imported by name, or along with its module.
+    fn imported_enums(&self) -> impl Iterator<Item = Vec<Symbol>> + '_ {
+        self.import_types.values().flat_map(|ty| match ty {
+            Type::Module { exports } => exports.values().filter_map(|t| variants_of(t)).collect(),
+            _ => variants_of(ty).into_iter().collect::<Vec<_>>(),
         })
+    }
+}
+
+fn variants_of(ty: &Type) -> Option<Vec<Symbol>> {
+    match ty {
+        Type::Enum { variants, .. } => Some(variants.iter().map(|v| v.0).collect()),
+        _ => None,
     }
 }
 

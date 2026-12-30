@@ -79,9 +79,9 @@ pub struct TypeChecker<'a> {
     /// The callees of the calls that never come back (`exit(..)`,
     /// `assert(false)`): a path through one needs no `return`.
     diverging_calls: HashSet<NodeId>,
-    /// The variants of each enum of this module, known before any is checked:
+    /// Each enum of this module and its variants, known before any is checked:
     /// a forward call's `match` is judged against them.
-    enum_variants: Vec<Vec<Symbol>>,
+    enum_variants: Vec<(Symbol, Vec<Symbol>)>,
     /// The scopes of `grad` block and train step bodies, which record on the
     /// autodiff tape, with what to call each.
     tape_scopes: Vec<(ScopeId, &'static str)>,
@@ -255,7 +255,8 @@ impl<'a> TypeChecker<'a> {
                 }
                 StmtKind::EnumDef(enum_def) => {
                     self.declare_symbol(enum_def.name, Type::Unknown, stmt.span, true, false);
-                    self.enum_variants.push(enum_def.variants.iter().map(|v| v.name).collect());
+                    let variants = enum_def.variants.iter().map(|v| v.name).collect();
+                    self.enum_variants.push((enum_def.name, variants));
                 }
                 StmtKind::DatasetDef(def) => {
                     self.declare_symbol(def.name, Type::Unknown, stmt.span, true, false);

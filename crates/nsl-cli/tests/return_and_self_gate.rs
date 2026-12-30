@@ -34,8 +34,13 @@ fn nsl(command: &str, files: &[(&str, &str)], args: &[&str]) -> Output {
 }
 
 fn lines(source: &str, args: &[&str]) -> Vec<String> {
-    let out = nsl("run", &[("prog.nsl", source)], args);
+    lines_of(&[("prog.nsl", source)], args)
+}
+
+fn lines_of(files: &[(&str, &str)], args: &[&str]) -> Vec<String> {
+    let out = nsl("run", files, args);
     let stderr = String::from_utf8_lossy(&out.stderr);
+    let source = files[0].1;
     assert!(out.status.success(), "run failed:\n{source}\n{stderr}");
     // Under `--source-ad` the gradient has to be source AD's, not the tape's.
     assert!(!stderr.contains("falling back"), "source AD was not used:\n{stderr}");
@@ -260,6 +265,112 @@ print(inferred_bool())
          fn g() -> E:\n    return E.B\nprint(f())\n",
         "function `f` is missing a `return`",
     );
+}
+
+/// `fn f() -> int`, after `decls`, matching what `g` returns: each arm a
+/// pattern and the statement it runs.
+fn matching(decls: &str, arms: &[(&str, &str)]) -> String {
+    let mut source = format!("{decls}fn f() -> int:\n    match g():\n");
+    for (pattern, body) in arms {
+        source.push_str(&format!("        case {pattern}:\n            {body}\n"));
+    }
+    source + "print(f())\n"
+}
+
+/// Each of these was accepted as exhaustive and ran off the end of `f`.
+#[test]
+fn a_match_that_leaves_a_value_out_is_refused_whatever_else_has_the_names() {
+    let one = ("return 1", "return 2");
+    let jobs = "enum Status:\n    Ok\n    Failed\nenum Job:\n    Ok\n    Failed\n    Pending\n\
+                fn g() -> _:\n    return Job.Pending\n";
+    let two = "enum A:\n    P\n    Q\nenum B:\n    R\n    S\nfn g() -> _:\n    return A.Q\n";
+    let flag = "enum E:\n    A\n    B\nfn g() -> _:\n    return false\n";
+    // Typed: code generation compares with the tag in the enum a case names.
+    let sev = "enum Sev:\n    Low\n    High\nenum Level:\n    Off\n    Low\n    High\n\
+               fn g() -> Sev:\n    return Sev.Low\n";
+    // Of an unknown subject, a bare `Up` compares with `Other.Up`'s tag.
+    let dirs = "enum Dir:\n    Up\n    Down\nenum Other:\n    A\n    B\n    Up\n\
+                fn g() -> _:\n    return Dir.Up\n";
+    for (decls, first, second) in [
+        (jobs, "Job.Ok", "Job.Failed"),
+        (jobs, "Ok", "Failed"),
+        (two, "P", "R"),
+        (flag, "true", "E.B"),
+        (flag, "true", "B"),
+        (sev, "Level.Low", "Level.High"),
+        (dirs, "Up", "Down"),
+    ] {
+        let source = matching(decls, &[(first, one.0), (second, one.1)]);
+        refused(&source, "function `f` is missing a `return`");
+    }
+    // A later arm that falls through, or leaves `while true`, still counts
+    // where the cases above it only seem to cover the subject.
+    let e = "enum E:\n    A\n    B\nfn g() -> _:\n    return E.B\n";
+    for arms in [["A", "B"], ["E.A", "E.B"]] {
+        let arms = [(arms[0], one.0), (arms[1], one.1), ("_", "print(3)")];
+        refused(&matching(e, &arms), "function `f` is missing a `return`");
+    }
+    refused(
+        &format!(
+            "{e}fn f() -> int:\n    while true:\n        match g():\n            case A:\n                \
+             return 1\n            case B:\n                return 2\n            case _:\n                \
+             break\nprint(f())\n"
+        ),
+        "function `f` is missing a `return`",
+    );
+    // A qualified case says which of two enums with the same names it is.
+    let ok = "enum Status:\n    Ok\n    Failed\nenum Job:\n    Ok\n    Failed\n    Pending\n\
+              fn g() -> _:\n    return Status.Failed\n";
+    let source = matching(ok, &[("Status.Ok", one.0), ("Status.Failed", one.1)]);
+    assert_eq!(lines(&source, &[]), ["2"]);
+}
+
+/// The same across modules, where the subject's type is unknown: the enum a
+/// case is qualified with is the imported one.
+#[test]
+fn a_match_on_an_imported_enum_of_unknown_type_is_judged_by_the_enum_it_names() {
+    let color = "enum Color:\n    Red\n    Green\n    Blue\n";
+    // Declared after the function, or not declared as its result at all.
+    let late = format!("fn blue() -> Color:\n    return Color.Blue\n{color}");
+    let inferred = format!("{color}fn blue() -> _:\n    return Color.Blue\n");
+    let paint = "enum Paint:\n    Red\n    Green\n    Blue\n    Black\n";
+    let pick = |head: &str, call: &str, owner: &str, variants: &[&str]| {
+        let mut source = format!("{head}fn pick() -> str:\n    match {call}():\n");
+        for v in variants {
+            source.push_str(&format!("        case {owner}{v}:\n            return \"{v}\"\n"));
+        }
+        source + "print(pick())\n"
+    };
+    let all = ["Red", "Green", "Blue"];
+    let named = "from lib import Color, blue\n";
+    for lib in [&late, &inferred] {
+        for (head, call, owner) in [
+            (named, "blue", "Color."),
+            // A local enum with these names and one more is not the subject.
+            (&format!("{named}{paint}"), "blue", "Color."),
+            ("from lib import *\n", "blue", "Color."),
+            ("import lib as c\n", "c.blue", "c.Color."),
+            // An enum this module cannot see is not judged.
+            ("from lib import blue\n", "blue", "Color."),
+        ] {
+            let main = pick(head, call, owner, &all);
+            assert_eq!(lines_of(&[("prog.nsl", &main), ("lib.nsl", lib)], &[]), ["Blue"]);
+        }
+        let again = ("again.nsl", "from lib import Color, blue\n");
+        let main = pick("from again import Color, blue\n", "blue", "Color.", &all);
+        assert_eq!(lines_of(&[("prog.nsl", &main), ("lib.nsl", lib), again], &[]), ["Blue"]);
+
+        for (head, call, owner, variants) in [
+            (named, "blue", "Color.", &all[..1]),
+            ("import lib as c\n", "c.blue", "c.Color.", &all[..2]),
+            // Bare names are tests of `Mine`'s tags, and `Color` has them too.
+            (&format!("{named}enum Mine:\n    Red\n    Green\n"), "blue", "", &all[..2]),
+        ] {
+            let main = pick(head, call, owner, variants);
+            let files = [("prog.nsl", main.as_str()), ("lib.nsl", lib.as_str())];
+            refused_by("build", &files, "function `pick` is missing a `return`");
+        }
+    }
 }
 
 /// `m(x)` runs whatever `forward`'s parameters are declared as, where the value
