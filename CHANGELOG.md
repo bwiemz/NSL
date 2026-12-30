@@ -2271,6 +2271,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- imported-main-not-run -->
+- **A program no longer runs the `fn main` of a file it imports a helper from.** A file holding only imports and definitions ran the `main` of an imported module, whatever it had imported from it. It now runs its own `fn main`, or one it imports by name (`from train import main`).
+
 <!-- List elements are released when replaced or freed with their list (2026-12-28). -->
 - **A list releases a tensor when its slot is written over, and when the list is freed.** A list never gave up an element, so a key-value cache kept in a list leaked every entry it replaced.
   - A 4-layer GPT generating 1,024 tokens with a KV cache peaked at 2090 MB and now peaks at 16 MB, with the same output.
