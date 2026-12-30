@@ -474,8 +474,7 @@ impl<'m, 'c, 'a> Walk<'m, 'c, 'a> {
             ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => true,
             ExprKind::Subscript { object, .. } => {
                 let ty = self.ty(object);
-                ty.is_tensor()
-                    || matches!(ty, Type::Dict(_, _) | Type::List(_) | Type::FixedTensorArray { .. })
+                ty.is_tensor() || matches!(ty, Type::Dict(_, _) | Type::List(_))
             }
             ExprKind::IfExpr { then_expr, else_expr, .. } => {
                 self.owning_if(arm, then_expr, else_expr)
@@ -509,7 +508,7 @@ impl<'m, 'c, 'a> Walk<'m, 'c, 'a> {
             ExprKind::MemberAccess { object, .. } => !self.ty(object).is_tensor(),
             ExprKind::Subscript { object, .. } => match self.ty(object) {
                 Type::Dict(_, value) => !value.is_tensor(),
-                ty => matches!(ty, Type::List(_) | Type::FixedTensorArray { .. }),
+                ty => matches!(ty, Type::List(_)),
             },
             ExprKind::IfExpr { then_expr, else_expr, .. } => {
                 !self.ty(arm).is_tensor() && (self.needs(then_expr) || self.needs(else_expr))
@@ -653,10 +652,7 @@ impl<'m, 'c, 'a> Walk<'m, 'c, 'a> {
                     // A copy out of a dict of tensors comes with its own
                     // reference, and is not retained: see `compile_if_expr`.
                     ExprKind::Subscript { object, .. } => {
-                        matches!(
-                            self.ty(object),
-                            Type::List(_) | Type::Dict(_, _) | Type::FixedTensorArray { .. }
-                        )
+                        matches!(self.ty(object), Type::List(_) | Type::Dict(_, _))
                     }
                     _ => false,
                 };
@@ -915,9 +911,7 @@ impl Module<'_, '_> {
                 // An element or `.T` of a tensor is a tensor of its own.
                 if ty.is_tensor() {
                     Some(Leaves::made())
-                } else if ty.is_indeterminate()
-                    || matches!(ty, Type::List(_) | Type::FixedTensorArray { .. })
-                {
+                } else if ty.is_indeterminate() || matches!(ty, Type::List(_)) {
                     Some(Leaves { containers: BTreeSet::from([i]), ..Default::default() })
                 } else {
                     None

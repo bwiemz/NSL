@@ -641,18 +641,11 @@ impl Compiler<'_> {
                             });
                             offset += (*size as usize) * 8;
 
-                            // Record array marker in field_type_map. It is also
-                            // what makes a read of the field give the address of
-                            // the array, so a written-out tensor type needs one.
-                            use nsl_ast::types::TypeExprKind as T;
-                            let elem_name = match &element_type.kind {
-                                T::Named(elem_sym) => Some(self.resolve_sym(*elem_sym).to_string()),
-                                T::Tensor { .. } => Some("Tensor".to_string()),
-                                T::Param { .. } => Some("Param".to_string()),
-                                T::Buffer { .. } => Some("Buffer".to_string()),
-                                _ => None,
-                            };
-                            if let Some(elem_name) = elem_name {
+                            // Record array marker in field_type_map
+                            if let nsl_ast::types::TypeExprKind::Named(elem_sym) =
+                                &element_type.kind
+                            {
+                                let elem_name = self.resolve_sym(*elem_sym).to_string();
                                 field_type_map
                                     .insert(field_name, format!("[{};{}]", elem_name, size));
                             }

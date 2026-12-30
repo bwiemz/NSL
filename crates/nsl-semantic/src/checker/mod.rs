@@ -488,11 +488,16 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// A model field's declared type. A `[Tensor; N]` field holds its tensors
-    /// inline, as a `[Block; N]` field holds its models. Elsewhere (a struct
-    /// field, a parameter) the same annotation names no type of its own, and
-    /// what is there is a list.
+    /// inline, as a `[Block; N]` field holds its models. Only a bare element
+    /// name (`Tensor`, `Param`, `Buffer`) says so: a field written
+    /// `[Tensor<[4], f32>; N]` is one untyped slot, which programs use to hold
+    /// a list. Elsewhere (a struct field, a parameter) the annotation names no
+    /// type of its own, and what is there is a list.
     fn resolve_field_type(&mut self, type_expr: &TypeExpr) -> Type {
-        if let nsl_ast::types::TypeExprKind::FixedArray { element_type, size } = &type_expr.kind {
+        use nsl_ast::types::TypeExprKind as T;
+        if let T::FixedArray { element_type, size } = &type_expr.kind
+            && matches!(element_type.kind, T::Named(_))
+        {
             return match self.resolve_type(element_type) {
                 Type::Model { name, .. } => Type::FixedModelArray { element_model: name, size: *size },
                 element if element.is_tensor() => {

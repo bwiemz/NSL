@@ -98,7 +98,7 @@ pub enum Type {
     },
 
     /// Fixed-size array of tensors, held inline in a model: [Tensor; 4].
-    /// `element` is a tensor type.
+    /// `element` is the tensor type of a bare `Tensor`, `Param` or `Buffer`.
     FixedTensorArray {
         element: Box<Type>,
         size: i64,

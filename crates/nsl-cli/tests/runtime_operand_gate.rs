@@ -163,7 +163,7 @@ for i in range(3):
 fn a_tensor_array_field_is_indexed_looped_over_and_measured() {
     let source = r#"model M:
     r: [Tensor; 2] = [ones([2]), full([2], 3.0)]
-    p: [Param<[2], f32>; 2] = zeros([2])
+    p: [Param; 2] = zeros([2])
 
     fn first(self) -> Tensor:
         return self.r[0]
@@ -207,6 +207,78 @@ print(m.r[i])
         stdout_of(&[], source),
         "2240 2 2\ntensor([1.0, 1.0])\ntensor([3.0, 3.0])\ntensor([5.0, 3.0])\n"
     );
+}
+
+/// A written-out element type makes no tensor array: the field is one untyped
+/// slot, which programs use to hold a list.
+#[test]
+fn a_field_with_a_written_out_element_type_still_holds_a_list() {
+    let source = r#"fn make() -> list<Tensor>:
+    return [ones([2]), ones([2]) * 2.0]
+
+model M:
+    cache: [Tensor<[2], f32>; 2]
+    r: [Tensor<[2], f32>; 2] = make()
+    one: [Tensor<[2], f32>; 2] = full([2], 4.0)
+
+    fn step(self, x: Tensor) -> Tensor:
+        self.cache = [x, x * 2.0]
+        let out: Tensor = self.cache[0] + self.cache[1]
+        return out
+
+    fn second(self) -> Tensor:
+        let t: Tensor = self.r[1]
+        return t
+
+    fn scale(self, x: Tensor) -> Tensor:
+        return x * self.one
+
+let m = M()
+print(m.step(ones([2])))
+print(m.step(ones([2]) * 2.0))
+print(m.second())
+print(m.scale(ones([2])))
+"#;
+    assert_eq!(
+        stdout_of(&[], source),
+        "tensor([3.0, 3.0])\ntensor([6.0, 6.0])\ntensor([2.0, 2.0])\ntensor([4.0, 4.0])\n"
+    );
+}
+
+/// The optimizer never updates a `Buffer`, so an array of them is no reason to
+/// refuse to train the model, or to save and load its parameters.
+#[test]
+fn a_buffer_array_field_does_not_stop_training_or_saving() {
+    for (element, read) in [("Buffer", " * self.masks[1]"), ("Buffer<[4], f32>", "")] {
+        let source = format!(
+            r#"model M:
+    w: Tensor = ones([4])
+    masks: [{element}; 2] = ones([4])
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return x * self.w{read}
+
+let m = M()
+train(model = m, epochs = 2):
+    optimizer: SGD(lr = 0.1)
+    step(batch):
+        let loss = mean(m.forward(ones([4])) * m.forward(ones([4])))
+print(m.w)
+model_save(m, "m.nslm")
+let n = M()
+model_load(n, "m.nslm")
+print(n.w)
+"#
+        );
+        for flags in [&[][..], &["--source-ad"]] {
+            // Two steps of w - 0.1 * 2 * w / 4, from 1.
+            assert_eq!(
+                numbers(flags, &source),
+                [0.9025; 8],
+                "{element} {flags:?}"
+            );
+        }
+    }
 }
 
 /// PyTorch's gradients of the same function, `x = full((2,), 1.5)`.

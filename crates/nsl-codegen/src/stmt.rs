@@ -3110,7 +3110,9 @@ impl Compiler<'_> {
             let found = match field_type.strip_prefix('[') {
                 Some(array) => {
                     let element = array.split(';').next().unwrap_or("").trim();
-                    if matches!(element, "Tensor" | "Param" | "Buffer") {
+                    // Not `Buffer`: the optimizer never updates one, so
+                    // there is nothing to refuse.
+                    if matches!(element, "Tensor" | "Param") {
                         (!field.name.starts_with('_')).then(|| (path.clone(), true))
                     } else {
                         self.container_param_path(&format!("{path}.0"), element, depth + 1)

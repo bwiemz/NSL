@@ -48,8 +48,8 @@ impl<'a> TypeChecker<'a> {
                             Type::FixedModelArray { element_model, size } => {
                                 self.check_model_array_init(*element_model, *size, init_expr);
                             }
-                            Type::FixedTensorArray { element, size } => {
-                                self.check_tensor_array_init(*name, element, *size, init_expr);
+                            Type::FixedTensorArray { size, .. } => {
+                                self.check_tensor_array_init(*name, *size, init_expr);
                             }
                             _ => {}
                         }
@@ -252,9 +252,8 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// A `[Tensor; N]` field takes a list of `N` tensors, or one initializer
-    /// that is run for each element. Each is held to the element annotation,
-    /// as a tensor field's initializer is to its own.
-    fn check_tensor_array_init(&mut self, field: Symbol, element: &Type, size: i64, init: &Expr) {
+    /// that is run for each element.
+    fn check_tensor_array_init(&mut self, field: Symbol, size: i64, init: &Expr) {
         let name = self.resolve_name(field);
         let items: Vec<&Expr> = match &init.kind {
             ExprKind::ListLiteral(items) => {
@@ -274,7 +273,6 @@ impl<'a> TypeChecker<'a> {
         };
         for item in items {
             let item_ty = self.type_map.get(&item.id).cloned().unwrap_or(Type::Unknown);
-            let item_ty = self.creation_dtype_from_annotation(item, item_ty, Some(element));
             let unset = matches!(item_ty, Type::NoneType);
             if !(item_ty.is_tensor() || item_ty.is_indeterminate() || unset) {
                 self.diagnostics.push(
@@ -284,9 +282,7 @@ impl<'a> TypeChecker<'a> {
                     ))
                     .with_label(item.span, "not a tensor"),
                 );
-                continue;
             }
-            self.check_field_init_dtype(field, element, &item_ty, item.span);
         }
     }
 
