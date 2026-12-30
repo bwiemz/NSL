@@ -251,9 +251,11 @@ nothing, having no such guard there.
 
 **Kernel threads** (`src/par.rs`). On Linux a compiled program (one whose
 `main` ran `nsl_args_init`) keeps a pool of threads from the first kernel it
-shares on. A kernel is shared from about 200 µs of work, and a matrix product or
-copy in a run of kernels that follow one another closely from about 20 µs. In
-such a run idle workers look for work for 200 µs before they sleep instead of
+shares on. A kernel is shared from about 200 µs of work. In a run of kernels
+that follow one another closely, as in a training step, matrix products, copies,
+element-wise ops, optimizer steps, activations, softmax, LayerNorm (both ways),
+RMSNorm, the bias gradient and the batched weight gradient are shared from about
+20 µs, and idle workers look for work for 200 µs before they sleep instead of
 50 µs. After a shared kernel is held up, as on a busy machine, both go back to
 the usual values for 100 ms. Anything else starts threads for each kernel: the
 host of a shared library may unload it, and a worker left waiting inside would

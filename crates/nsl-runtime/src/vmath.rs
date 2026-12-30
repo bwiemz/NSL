@@ -279,7 +279,7 @@ pub(crate) unsafe fn map_into<T: Copy + Send + Sync, const N: usize>(
 ) {
     let src = src.map(|p| Shared(p as *mut T));
     let dst = Shared(dst as *mut MaybeUninit<T>);
-    par::split(len, ns, |r| {
+    par::split_often(len, ns, |r| {
         // An empty tensor's pointers need not be valid to make a slice of.
         if r.is_empty() {
             return;
@@ -322,7 +322,7 @@ pub(crate) unsafe fn map_in_place<T: Copy + Send>(
     op: impl Fn(T) -> T + Sync + Copy,
 ) {
     let data = Shared(data);
-    par::split(len, ns, |r| {
+    par::split_often(len, ns, |r| {
         if r.is_empty() {
             return;
         }
@@ -470,7 +470,7 @@ pub(crate) unsafe fn apply_to_slices<T: Copy + Default + Send + Sync, const N: u
     }
     let src = src.map(|p| Shared(p as *mut T));
     let dst = Shared(dst);
-    par::split(outer * inner, ns.saturating_mul(len), |slices| {
+    par::split_often(outer * inner, ns.saturating_mul(len), |slices| {
         if !slices.is_empty() {
             vectorised(Slices { src, dst, len, inner, slices, op });
         }
@@ -642,7 +642,7 @@ pub(crate) unsafe fn softmax_slices(src: *const f32, dst: *mut f32, [outer, len,
         return unsafe { apply_to_slices([src], dst, [outer, len, inner], ns, Softmax) };
     }
     let (src, dst) = (Shared(src as *mut f32), Shared(dst));
-    par::split(outer * inner, ns.saturating_mul(len), |slices| {
+    par::split_often(outer * inner, ns.saturating_mul(len), |slices| {
         if !slices.is_empty() {
             vectorised(SoftmaxColumns { src, dst, len, inner, slices });
         }

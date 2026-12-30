@@ -108,8 +108,11 @@ pub(crate) fn split(items: usize, ns_per_item: usize, f: impl Fn(Range<usize>) +
 /// copies, which follow one another a few microseconds apart. In a run of them
 /// much smaller shares pay than where the workers have to be woken first, as
 /// long as the threads have cores to themselves.
+#[inline]
 pub(crate) fn split_often(items: usize, ns_per_item: usize, f: impl Fn(Range<usize>) + Sync) {
-    if !workers_can_linger() {
+    // Work too small to share is every small tensor's, and must not pay for
+    // what follows.
+    if items.saturating_mul(ns_per_item) < 2 * MIN_NS_PER_AWAKE_THREAD || !workers_can_linger() {
         return split(items, ns_per_item, f);
     }
     split_often_on(pool, max_threads(), items, ns_per_item, f)

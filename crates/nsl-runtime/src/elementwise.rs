@@ -40,7 +40,7 @@ pub(crate) fn split(len: usize, cost: usize, f: &(dyn Fn(Range<usize>) + Sync)) 
     if len == 0 {
         return;
     }
-    par::split(len.div_ceil(BLOCK), cost, |blocks| {
+    par::split_often(len.div_ceil(BLOCK), cost, |blocks| {
         f(blocks.start * BLOCK..len.min(blocks.end * BLOCK));
     });
 }

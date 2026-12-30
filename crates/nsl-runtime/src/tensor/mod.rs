@@ -3669,7 +3669,7 @@ unsafe fn layernorm_rows<T: Real>(
     let grouped = num_rows - num_rows % 4;
     // About 1 ns an element: two passes of f64 additions and one over the
     // output.
-    par::split(num_rows, n, |rows| {
+    par::split_often(num_rows, n, |rows| {
         let (x, w, b, out) = (x, w, b, out);
         let stats = stats.map(|(m, s)| (m.0, s.0));
         elementwise::widest(LayerNormRows { x: x.0, w: w.0, b: b.0, out: out.0, rows, n, eps, stats, grouped });
@@ -3764,7 +3764,7 @@ impl<T: Real> Kernel for RmsNormRows<T> {
 unsafe fn rmsnorm_rows<T: Real>(x: *const T, w: *const T, out: *mut T, num_rows: usize, n: usize, eps: f64, rms: *mut f64) {
     let (x, w, out, rms) = (Shared(x as *mut T), Shared(w as *mut T), Shared(out), Shared(rms));
     // About 1 ns an element: a pass of f64 additions and a division.
-    par::split(num_rows, n, |rows| {
+    par::split_often(num_rows, n, |rows| {
         let (x, w, out, rms) = (x, w, out, rms);
         elementwise::widest(RmsNormRows { x: x.0, w: w.0, out: out.0, rows, n, eps, rms: rms.0 });
     });

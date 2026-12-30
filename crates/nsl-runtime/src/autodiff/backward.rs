@@ -35,7 +35,7 @@ use crate::tensor::{
 };
 
 use super::activity::{out_key, tensor_key, Plan};
-use super::kernels::{AddRows, LayerNormBackward};
+use super::kernels::{add_rows, layernorm_grads};
 use super::grad_utils::{
     accumulate_grad, broadcast_grad_along_dim, create_tensor_with_shape_dtype,
     create_tensor_with_shape_dtype_device, ones_like, reduce_grad_for_broadcast, reshape_to_shape,
@@ -119,10 +119,10 @@ fn bias_backward(g: i64) -> i64 {
         unsafe {
             if g_t.dtype == 1 {
                 let (rows, sums) = (part(g_t.data_f32(), rows * cols), part_mut(grad_bias_t.data_f32(), cols));
-                vmath::vectorised(AddRows { rows, sums });
+                add_rows(rows, sums);
             } else {
                 let (rows, sums) = (part(g_t.data_f64(), rows * cols), part_mut(grad_bias_t.data_f64(), cols));
-                vmath::vectorised(AddRows { rows, sums });
+                add_rows(rows, sums);
             }
         }
     });
@@ -734,16 +734,16 @@ fn layernorm_backward_host(
         // `w`, and a tensor with elements has no null pointer.
         unsafe {
             use std::slice::{from_raw_parts as part, from_raw_parts_mut as part_mut};
-            vmath::vectorised(LayerNormBackward {
-                grad: part(g as *const _, total),
-                input: part(x as *const _, total),
-                weight: part(w as *const _, n),
-                mean: part(mean_t.data_f64(), num_rows),
-                inv_std: part(inv_std_t.data_f64(), num_rows),
-                dx: part_mut(dx.data.cast(), total),
-                dw: part_mut(dw.data.cast(), n),
-                db: part_mut(db.data.cast(), n),
-            });
+            layernorm_grads(
+                part(g as *const _, total),
+                part(x as *const _, total),
+                part(w as *const _, n),
+                part(mean_t.data_f64(), num_rows),
+                part(inv_std_t.data_f64(), num_rows),
+                part_mut(dx.data.cast(), total),
+                part_mut(dw.data.cast(), n),
+                part_mut(db.data.cast(), n),
+            );
         }
     })));
 
@@ -2694,24 +2694,28 @@ mod tests {
 
     fn check_bias_backward<T: Element>() {
         let mut seed = 11;
+        let mut cases = Vec::new();
         for cols in [1, 3, 8, 17, 33] {
             for rows in [1, 2, 5] {
-                for special in [0, 2 * cols as u64, 2] {
-                    seed += 1;
-                    let data: Vec<T> = values(rows * cols, seed, special);
-                    let (r, c) = (rows as i64, cols as i64);
-                    for g in [tensor(&[r, c], &data), tensor(&[1, r, c], &data), strided(rows, cols, &data)] {
-                        let want = column_sums_one_at_a_time(&elements::<T>(g), cols);
-                        let got = bias_backward(g);
-                        assert_eq!(
-                            bits(&elements::<T>(got)),
-                            bits(&want),
-                            "{rows} rows of {cols}, specials every {special}"
-                        );
-                        tensor_free(got);
-                        tensor_free(g);
-                    }
-                }
+                cases.extend([0, 2 * cols as u64, 2].map(|special| (cols, rows, special)));
+            }
+        }
+        // Large enough that threads share the columns.
+        cases.push((301, 3000, 2 * 301));
+        for (cols, rows, special) in cases {
+            seed += 1;
+            let data: Vec<T> = values(rows * cols, seed, special);
+            let (r, c) = (rows as i64, cols as i64);
+            for g in [tensor(&[r, c], &data), tensor(&[1, r, c], &data), strided(rows, cols, &data)] {
+                let want = column_sums_one_at_a_time(&elements::<T>(g), cols);
+                let got = bias_backward(g);
+                assert_eq!(
+                    bits(&elements::<T>(got)),
+                    bits(&want),
+                    "{rows} rows of {cols}, specials every {special}"
+                );
+                tensor_free(got);
+                tensor_free(g);
             }
         }
     }
@@ -2724,37 +2728,41 @@ mod tests {
 
     fn check_layernorm_backward<T: Element>() {
         let mut seed = 500;
+        let mut cases = Vec::new();
         for n in [1, 7, 16, 33] {
             for rows in [2, 5] {
-                for special in [0, 3 * n as u64, 2] {
-                    seed += 10;
-                    let (g, x) = (values::<T>(rows * n, seed, special), values::<T>(rows * n, seed + 1, special));
-                    let w: Vec<T> = values(n, seed + 2, special);
-                    let mean: Vec<f64> = values(rows, seed + 3, 0);
-                    let inv_std: Vec<f64> = values(rows, seed + 4, 0);
-                    let grad = strided(rows, n, &g);
-                    let input = strided(rows, n, &x);
-                    let weight = tensor(&[n as i64], &w);
-                    let mean_t = tensor(&[rows as i64], &mean);
-                    let inv_std_t = tensor(&[rows as i64], &inv_std);
-                    let want = layernorm_one_at_a_time(
-                        &elements::<T>(grad),
-                        &elements::<T>(input),
-                        &w,
-                        &mean,
-                        &inv_std,
-                    );
-                    let (dx, dw, db) = layernorm_backward(grad, input, mean_t, inv_std_t, weight);
-                    let got = [dx, dw, db].map(|t| bits(&elements::<T>(t)));
-                    assert_eq!(
-                        got,
-                        [bits(&want.0), bits(&want.1), bits(&want.2)],
-                        "{rows} rows of {n}, specials every {special}"
-                    );
-                    for t in [grad, input, weight, mean_t, inv_std_t, dx, dw, db] {
-                        tensor_free(t);
-                    }
-                }
+                cases.extend([0, 3 * n as u64, 2].map(|special| (n, rows, special)));
+            }
+        }
+        // Large enough that threads share the rows, and then the columns.
+        cases.push((131, 3001, 3 * 131));
+        for (n, rows, special) in cases {
+            seed += 10;
+            let (g, x) = (values::<T>(rows * n, seed, special), values::<T>(rows * n, seed + 1, special));
+            let w: Vec<T> = values(n, seed + 2, special);
+            let mean: Vec<f64> = values(rows, seed + 3, 0);
+            let inv_std: Vec<f64> = values(rows, seed + 4, 0);
+            let grad = strided(rows, n, &g);
+            let input = strided(rows, n, &x);
+            let weight = tensor(&[n as i64], &w);
+            let mean_t = tensor(&[rows as i64], &mean);
+            let inv_std_t = tensor(&[rows as i64], &inv_std);
+            let want = layernorm_one_at_a_time(
+                &elements::<T>(grad),
+                &elements::<T>(input),
+                &w,
+                &mean,
+                &inv_std,
+            );
+            let (dx, dw, db) = layernorm_backward(grad, input, mean_t, inv_std_t, weight);
+            let got = [dx, dw, db].map(|t| bits(&elements::<T>(t)));
+            assert_eq!(
+                got,
+                [bits(&want.0), bits(&want.1), bits(&want.2)],
+                "{rows} rows of {n}, specials every {special}"
+            );
+            for t in [grad, input, weight, mean_t, inv_std_t, dx, dw, db] {
+                tensor_free(t);
             }
         }
     }
