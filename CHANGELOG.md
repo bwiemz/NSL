@@ -2271,6 +2271,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- rebound-parameters-release -->
+- **A function that reassigns a tensor parameter no longer keeps every tensor the name held.**
+  - `x = layer(x)`, `let x = x @ w` or `x += 1.0` on a parameter `x: Tensor` stranded each replaced tensor until the program exited, in training and inference alike (197 KB a call for a 128×128 input).
+  - Such a parameter now holds a reference of its own, as after `let x = __x`, and is released at each rebind and on return. A model method that runs off its end now releases its locals, as a bare `return` already did.
+  - Not covered: a function that returns a list, dict, string, struct or model, and a body with a `return` inside a `grad` or `train` block. These behave as before.
+
 <!-- Int arguments of narrower int parameters (2026-12-30). -->
 - **An `int` can be passed to an `int32` or `int16` parameter.** The checker accepted it, but even `f(3)` for `fn f(v: int32)` failed the build with a Cranelift verifier error (`arg 0 has type i64, expected i32`). It now converts as `let x: int32 = n` does, wrapping a value out of range, in calls of functions, methods, constructors, lambdas and function values, in pipes, and in `map`, `filter` and `sorted`. An `int8` or `uint8` parameter still takes only a value of its own type.
 <!-- views-and-aliases-released -->

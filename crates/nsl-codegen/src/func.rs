@@ -28,6 +28,22 @@ impl Compiler<'_> {
         Ok(is_no_grad)
     }
 
+    /// What a method that runs off its end releases, as a bare `return` does.
+    pub(crate) fn free_method_end(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+    ) -> Result<(), CodegenError> {
+        self.free_tensor_temporaries(builder, state, None);
+        self.free_linear_consumes(builder, state, None);
+        if !state.flags.in_dtype_method && !state.flags.in_tape_region {
+            self.emit_return_local_sweep(builder, state);
+        }
+        self.free_owned(builder, state, None)?;
+        self.teardown_dataloaders(builder, state);
+        Ok(())
+    }
+
     pub fn compile_fn_def(&mut self, fn_def: &FnDef) -> Result<(), CodegenError> {
         self.compile_fn_def_named(fn_def, None)
     }
@@ -204,6 +220,7 @@ impl Compiler<'_> {
             }
 
             self.open_owned_slots(&mut builder, &mut state, &fn_def.body.stmts);
+            self.own_rebound_params(&mut builder, &mut state, &fn_def.params, &fn_def.body.stmts)?;
             for stmt in &fn_def.body.stmts {
                 self.compile_stmt(&mut builder, &mut state, stmt)?;
             }

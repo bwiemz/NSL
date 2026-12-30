@@ -1,0 +1,291 @@
+//! A tensor parameter that a function binds again, as in `x = layer(x)`: each
+//! tensor the name held is freed, and whatever else holds one of them, the
+//! caller's included, can still read it.
+//!
+//! As in `field_store_leak_gate`, the memory tests run under an address-space
+//! limit that they can only meet when the tensors are freed.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn nsl(dir: &Path, source: &str, args: &[&str]) -> Output {
+    let program = dir.join("program.nsl");
+    std::fs::write(&program, source).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_nsl"))
+        .args(args)
+        .arg(&program)
+        .current_dir(dir)
+        .env("NSL_STDLIB_PATH", Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib"))
+        // Freed memory is overwritten, so a tensor freed too early shows.
+        .env("MALLOC_PERTURB_", "165")
+        .output()
+        .unwrap()
+}
+
+const BOTH_AD: [&[&str]; 2] = [&[], &["--source-ad"]];
+
+#[track_caller]
+fn prints(source: &str, expected: &str) {
+    for flags in BOTH_AD {
+        let dir = tempfile::tempdir().unwrap();
+        let out = nsl(dir.path(), source, &[&["run"], flags].concat());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{flags:?}: {:?}\n{stdout}\n{}\nprogram:\n{source}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let lines: Vec<&str> = stdout.split_whitespace().collect();
+        let wanted: Vec<&str> = expected.split_whitespace().collect();
+        assert_eq!(lines, wanted, "{flags:?} program:\n{source}");
+    }
+}
+
+/// Build `source` and run it with 150 MB of address space, on one thread and
+/// one allocator arena.
+#[cfg(target_os = "linux")]
+#[track_caller]
+fn runs_in_150_mb(source: &str) {
+    for flags in BOTH_AD {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("prog");
+        let args = [&["build", "-o", program.to_str().unwrap()], flags].concat();
+        let out = nsl(dir.path(), source, &args);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg("ulimit -v 150000; exec ./prog")
+            .current_dir(dir.path())
+            .env("MALLOC_ARENA_MAX", "1")
+            .env("NSL_CPU_THREADS", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && out.stdout.ends_with(b"done\n"),
+            "{flags:?}: {:?}\n{}\nprogram:\n{source}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// 1 MB tensors, 300 times over: 300 MB for each rebind that frees nothing.
+#[test]
+#[cfg(target_os = "linux")]
+fn tensors_a_rebound_parameter_held_are_freed() {
+    runs_in_150_mb(
+        r#"fn step(x: Tensor, w: Tensor) -> Tensor:
+    x = x @ w
+    x = relu(x)
+    let x = x + 1.0
+    if x.sum().item() > 0.0:
+        x = x * 0.5
+    return x
+
+fn total(x: Tensor) -> float:
+    x = x + 1.0
+    x += 1.0
+    return x.sum().item()
+
+fn pair(x: Tensor) -> (Tensor, Tensor):
+    x = x * 2.0
+    return (x, x + 1.0)
+
+fn discard(x: Tensor):
+    x = x + 1.0
+
+fn repeat(x: Tensor, n: int) -> Tensor:
+    for i in range(n):
+        x = x + 1.0
+    return x
+
+model Net:
+    w: Tensor = full([512, 512], 0.001)
+
+    fn forward(self, x: Tensor) -> Tensor:
+        x = x @ self.w
+        x = relu(x)
+        return x
+
+    fn observe(self, x: Tensor):
+        let g = x * 2.0
+        x = g + 1.0
+
+let m = Net()
+let w = full([512, 512], 0.001)
+let v = ones([512, 512])
+for i in range(300):
+    let a = step(v, w)
+    let b = total(v)
+    let (c, d) = pair(v)
+    discard(v)
+    let e = repeat(v, 3)
+    let f = m.forward(v)
+    m.observe(v)
+print(v.sum().item())
+print("done")
+"#,
+    );
+}
+
+#[test]
+fn what_else_holds_a_tensor_of_a_rebound_parameter_can_still_read_it() {
+    prints(
+        r#"fn junk() -> float:
+    let p = full([4], 99.0)
+    let q = full([4], 77.0)
+    return p.sum().item() + q.sum().item()
+
+struct Box:
+    t: Tensor
+
+fn aliased(x: Tensor) -> Tensor:
+    let first = x
+    x = x + 1.0
+    let second = x
+    x = x * 2.0
+    let j = junk()
+    return first + second + x
+
+fn swapped(x: Tensor, y: Tensor) -> Tensor:
+    let t = x
+    x = y
+    y = t
+    let j = junk()
+    x = x * 100.0
+    return x + y
+
+fn listed(x: Tensor) -> float:
+    let xs = []
+    x = x + 1.0
+    xs.append(x)
+    x = x + 1.0
+    let ys = [x, x]
+    x = x + 1.0
+    let j = junk()
+    return xs[0].sum().item() + ys[1].sum().item() + x.sum().item()
+
+fn stored(x: Tensor) -> float:
+    let d = {"k": zeros([4])}
+    x = x + 1.0
+    d["k"] = x
+    let b = Box(t=x)
+    x = x + 1.0
+    let j = junk()
+    return d["k"].sum().item() + b.t.sum().item() + x.sum().item()
+
+fn keep(xs: list<Tensor>, v: Tensor):
+    xs.append(v)
+
+fn given_away(x: Tensor, xs: list<Tensor>) -> Tensor:
+    x = x * 3.0
+    keep(xs, x)
+    x = x * 3.0
+    return x
+
+fn captured(x: Tensor) -> float:
+    let f = |v| v + x
+    x = x + 100.0
+    let j = junk()
+    return f(x).sum().item()
+
+fn some_paths(x: Tensor, k: int) -> Tensor:
+    if k == 0:
+        return x
+    match k:
+        case 1:
+            x = x + 1.0
+        case _:
+            x = x
+    for i in range(3):
+        x = x + 1.0
+        if i == k:
+            return x * 2.0
+    return x
+
+fn views(x: Tensor) -> float:
+    x = x * 2.0
+    let v = x[1]
+    let t = x.T
+    let c = x.contiguous()
+    x = x.reshape([16])
+    x = x[0:4]
+    let j = junk()
+    return v.sum().item() + t.sum().item() + c.sum().item() + x.sum().item()
+
+fn handed_back(x: Tensor) -> Tensor:
+    let g = |v| v
+    for i in range(3):
+        x = g(x)
+        x = x + 1.0
+        x = x
+    return x
+
+let a = full([4], 1.0)
+let b = full([4], 2.0)
+let m = full([4, 4], 1.0)
+for i in range(2):
+    print(aliased(a).sum().item())
+    print(swapped(a, b).sum().item())
+    print(listed(a))
+    print(stored(a))
+    let out = []
+    let r = given_away(a, out)
+    let p = some_paths(a, 0)
+    let q = some_paths(a, 1)
+    let s = some_paths(a, 5)
+    let h = handed_back(a)
+    print(captured(a))
+    print(views(m))
+    a = a + 1.0
+    let j = junk()
+    print(out[0].sum().item())
+    print(r.sum().item())
+    print(p.sum().item())
+    print(q.sum().item())
+    print(s.sum().item())
+    print(h.sum().item())
+    print(a.sum().item())
+    print(b.sum().item())
+"#,
+        "28 804 36 28 408 80 12 36 4 32 16 16 8 8 44 808 48 40 416 80 24 72 8 40 20 20 12 8",
+    );
+}
+
+#[test]
+fn a_rebound_parameter_in_a_gradient_keeps_its_value() {
+    prints(
+        r#"fn chain(x: Tensor) -> Tensor:
+    x = x * 2.0
+    x = x * x
+    x = x + 1.0
+    return x
+
+fn loss_of(w: Tensor, x: Tensor) -> Tensor:
+    w = w * 1.0
+    x = x @ w
+    x = relu(x)
+    let y = x
+    x = x - 0.5
+    x = x * x + y * 0.0
+    return mean(x)
+
+let v = ones([8, 4])
+let w = full([4, 4], 2.0)
+let (a, ga) = grad(w):
+    chain(w).sum()
+print(a.item())
+print(ga.sum().item())
+let u = full([4, 4], 0.3)
+for step in range(3):
+    let (loss, g) = grad(u):
+        loss_of(u, v)
+    print(loss.item())
+    u = u - 0.1 * g
+print(u.sum().item())
+print(v.sum().item())
+"#,
+        "272 256 0.49000006914138794 0.3136000633239746 0.20070406794548035 3.4336001873016357 32",
+    );
+}

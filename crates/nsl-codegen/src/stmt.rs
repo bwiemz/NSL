@@ -125,6 +125,23 @@ pub(crate) fn is_trainable_param_leaf_name(param_name: &str) -> bool {
     !leaf_name.starts_with('_') && leaf_name != "inv_freq"
 }
 
+/// A number or a flag: a returned value that cannot be a local's tensor.
+pub(crate) fn is_scalar_result(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Int
+            | Type::Float
+            | Type::Bool
+            | Type::F32
+            | Type::F64
+            | Type::Int8
+            | Type::Int16
+            | Type::Int32
+            | Type::Int64
+            | Type::Uint8
+    )
+}
+
 /// CFTP v10 (item 5): return the declared tensor rank of `ty` when it is
 /// unambiguously a tensor with a non-empty shape.
 ///
@@ -620,19 +637,7 @@ impl Compiler<'_> {
                     //
                     // Aggregate returns (list/dict/tuple/str/model) stay
                     // excluded: they can alias a local without a retain.
-                    let ret_is_scalar = matches!(
-                        ret_ty,
-                        Type::Int
-                            | Type::Float
-                            | Type::Bool
-                            | Type::F32
-                            | Type::F64
-                            | Type::Int8
-                            | Type::Int16
-                            | Type::Int32
-                            | Type::Int64
-                            | Type::Uint8
-                    );
+                    let ret_is_scalar = is_scalar_result(&ret_ty);
                     // Two kinds of returned value hold references of their own,
                     // so that locals can be released under them. A tuple built
                     // right here holds one to every tensor in it: all locals
@@ -1367,7 +1372,7 @@ impl Compiler<'_> {
 
     /// Whether `expr` is a tuple literal that holds its own reference to every
     /// tensor in it, and holds nothing else that could reach a local's.
-    fn returns_own_tuple(&self, expr: &nsl_ast::expr::Expr) -> bool {
+    pub(crate) fn returns_own_tuple(&self, expr: &nsl_ast::expr::Expr) -> bool {
         let ExprKind::TupleLiteral(items) = &crate::tuple_ownership::unparen(expr).kind else {
             return false;
         };
