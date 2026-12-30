@@ -725,9 +725,6 @@ pub struct Compiler<'a> {
     /// parameter escapes = the historical blanket refusal) until
     /// `build_escape_analysis` runs.
     pub escape: crate::escape::EscapeAnalysis,
-    /// Whether some function may keep an argument it declares no type for,
-    /// which it then holds without a reference.
-    pub keeps_untyped: bool,
     /// Where a stored tensor needs a reference of its own, built with
     /// `escape`; see [`crate::stored_refs`].
     pub(crate) stored_refs: crate::stored_refs::StoredRefs,
@@ -1331,7 +1328,6 @@ impl<'a> Compiler<'a> {
             passes: crate::pass_manager::PassManager::begin(),
             registry: FunctionRegistry::new(),
             escape: crate::escape::EscapeAnalysis::disabled(),
-            keeps_untyped: true,
             stored_refs: Default::default(),
             lent_calls: Default::default(),
             releasing: Default::default(),

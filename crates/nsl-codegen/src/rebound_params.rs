@@ -5,11 +5,12 @@
 //! reference of its own on entry instead, as after `let x = __x`, and is
 //! released at each rebind and return.
 //!
-//! The analyses that run before the body is compiled still take the name for a
-//! parameter, which nothing releases, and so may give no reference to what
-//! reads it: a list around it, a loop's name over that list, a closure. So the
-//! name is only released where no use of it, or of another name for it, can
-//! leave such a borrow behind. Every other body keeps what it held, as before.
+//! Not everything that holds a tensor counts it: the analyses that run before
+//! the body is compiled still take the name for a parameter, which nothing
+//! releases, and `reversed([s])` or a callee with an untyped parameter keeps a
+//! handle with no reference of its own. So the name is only released where no
+//! use of it, or of another name for its tensor, can leave such a holder
+//! behind. Every other body keeps what it held, as before.
 
 use std::collections::HashSet;
 
@@ -79,7 +80,7 @@ impl Compiler<'_> {
                     if !bindings.sites.contains_key(&name) || !state.param_symbols.contains(&name) {
                         return None;
                     }
-                    let names = aliases_of(name, body);
+                    let names = self.aliases_of(name, body);
                     let taken = names.iter().all(|alias| {
                         !bindings.excluded.contains(alias)
                             && !bindings.unreferenced.contains(alias)
@@ -104,6 +105,89 @@ impl Compiler<'_> {
             );
         }
         Ok(())
+    }
+
+    /// The names whose own tensor `expr` may evaluate to: a name itself, and
+    /// what hands back what it is given, as `x.contiguous()`, `x.to(..)`,
+    /// `cast_like(x, y)` and `x.T` of a vector do.
+    fn may_be(&self, expr: &Expr, out: &mut Vec<Symbol>) {
+        let builtin = |callee: &Expr| {
+            bare_name(callee)
+                .is_some_and(|name| crate::escape::may_return_argument(self.resolve_sym(name)))
+        };
+        match &unparen(expr).kind {
+            ExprKind::Ident(name) => out.push(*name),
+            ExprKind::MemberAccess { object, member } if self.resolve_sym(*member) == "T" => {
+                self.may_be(object, out)
+            }
+            ExprKind::Call { callee, args } => match &unparen(callee).kind {
+                ExprKind::MemberAccess { object, member }
+                    if matches!(self.resolve_sym(*member), "contiguous" | "to") =>
+                {
+                    self.may_be(object, out)
+                }
+                _ if builtin(callee) => args.iter().for_each(|arg| self.may_be(&arg.value, out)),
+                _ => {}
+            },
+            ExprKind::Pipe { left, right } => {
+                let (callee, rest) = match &right.kind {
+                    ExprKind::Call { callee, args } => (callee.as_ref(), args.as_slice()),
+                    _ => (right.as_ref(), &[][..]),
+                };
+                if builtin(callee) {
+                    self.may_be(left, out);
+                    rest.iter().for_each(|arg| self.may_be(&arg.value, out));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `name` and the names bound to its tensor, or to one of theirs, as in
+    /// `let y = x`.
+    fn aliases_of(&self, name: Symbol, body: &[Stmt]) -> HashSet<Symbol> {
+        struct Copies<'a, 'c>(&'a Compiler<'c>, Vec<(Symbol, Symbol)>);
+        impl Copies<'_, '_> {
+            fn copy(&mut self, to: Symbol, value: &Expr) {
+                let mut from = Vec::new();
+                self.0.may_be(value, &mut from);
+                self.1.extend(from.into_iter().map(|from| (to, from)));
+            }
+        }
+        impl Visitor for Copies<'_, '_> {
+            fn visit_stmt(&mut self, stmt: &Stmt) {
+                match &stmt.kind {
+                    StmtKind::VarDecl { pattern, value: Some(value), .. } => {
+                        if let PatternKind::Ident(to) = pattern.kind {
+                            self.copy(to, value);
+                        }
+                    }
+                    StmtKind::Assign { target, op: AssignOp::Assign, value } => {
+                        if let ExprKind::Ident(to) = target.kind {
+                            self.copy(to, value);
+                        }
+                    }
+                    _ => {}
+                }
+                walk_stmt(self, stmt);
+            }
+        }
+        let mut copies = Copies(self, Vec::new());
+        for stmt in body {
+            copies.visit_stmt(stmt);
+        }
+        let mut names = HashSet::from([name]);
+        loop {
+            let before = names.len();
+            for &(to, from) in &copies.1 {
+                if names.contains(&from) {
+                    names.insert(to);
+                }
+            }
+            if names.len() == before {
+                return names;
+            }
+        }
     }
 
     fn uses_leave_nothing_behind(
@@ -137,62 +221,22 @@ impl Compiler<'_> {
     }
 }
 
-/// `name` and the names bound to it, or to one of those, as in `let y = x`.
-fn aliases_of(name: Symbol, body: &[Stmt]) -> HashSet<Symbol> {
-    struct Copies(Vec<(Symbol, Symbol)>);
-    impl Visitor for Copies {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            match &stmt.kind {
-                StmtKind::VarDecl { pattern, value: Some(value), .. } => {
-                    if let (PatternKind::Ident(to), Some(from)) = (&pattern.kind, bare_name(value)) {
-                        self.0.push((*to, from));
-                    }
-                }
-                StmtKind::Assign { target, op: AssignOp::Assign, value } => {
-                    if let (ExprKind::Ident(to), Some(from)) = (&target.kind, bare_name(value)) {
-                        self.0.push((*to, from));
-                    }
-                }
-                _ => {}
-            }
-            walk_stmt(self, stmt);
-        }
-    }
-    let mut copies = Copies(Vec::new());
-    for stmt in body {
-        copies.visit_stmt(stmt);
-    }
-    let mut names = HashSet::from([name]);
-    loop {
-        let before = names.len();
-        for &(to, from) in &copies.0 {
-            if names.contains(&from) {
-                names.insert(to);
-            }
-        }
-        if names.len() == before {
-            return names;
-        }
-    }
-}
-
-/// What a call runs, as far as whether it may keep an argument without a
-/// reference of its own.
+/// What a call runs, as far as whether it may keep an argument.
 enum Runs<'t> {
     /// A builtin of this name.
     Builtin(&'t str),
     TensorMethod,
     /// A function or model method written in the program.
-    Written { key: String, params: &'t [Type] },
+    Written { key: String },
     /// A function value, or anything else.
     Unknown,
 }
 
-/// Walks the uses of a parameter and its aliases. A use is safe where it keeps
-/// no handle: an operand, an argument of a call that yields a tensor or a
-/// number and cannot keep it, the object of a field or an element, a returned
-/// value, or another name outside a loop. Any other place a name appears is
-/// not.
+/// Walks the uses of a parameter's tensor, by any name or expression that
+/// may give it ([`Compiler::may_be`]). A use is safe where it keeps no handle:
+/// an operand, an argument of a call that yields a tensor or a number and
+/// cannot keep it, the object of a field or an element, a returned value, or
+/// another name outside a loop. Any other place it appears is not.
 struct Uses<'a, 'c> {
     compiler: &'a Compiler<'c>,
     names: &'a HashSet<Symbol>,
@@ -205,14 +249,19 @@ struct Uses<'a, 'c> {
 }
 
 impl<'a> Uses<'a, '_> {
+    /// Whether `expr` may give the tensor of one of the names.
     fn is_name(&self, expr: &Expr) -> bool {
-        bare_name(expr).is_some_and(|name| self.names.contains(&name))
+        let mut from = Vec::new();
+        self.compiler.may_be(expr, &mut from);
+        from.iter().any(|name| self.names.contains(name))
     }
 
     /// An expression in a place that keeps no handle to what it is.
     fn read(&mut self, expr: &Expr) {
-        if self.captured || !self.is_name(expr) {
+        if self.captured {
             self.visit_expr(expr);
+        } else {
+            self.parts(expr);
         }
     }
 
@@ -220,7 +269,10 @@ impl<'a> Uses<'a, '_> {
     /// is released, unless the name is its own.
     fn copy(&mut self, to: Symbol, from: &Expr) {
         if self.is_name(from) {
-            self.safe &= !self.in_loop || bare_name(from) == Some(to);
+            let mut sources = Vec::new();
+            self.compiler.may_be(from, &mut sources);
+            self.safe &= !self.in_loop || sources == [to];
+            self.read(from);
         } else {
             self.visit_expr(from);
         }
@@ -239,13 +291,12 @@ impl<'a> Uses<'a, '_> {
     fn runs(&self, callee: &Expr) -> Runs<'a> {
         let compiler = self.compiler;
         let callee = unparen(callee);
-        let method = |model: Symbol, name: &str, methods: &'a [(Symbol, Type)]| {
-            match methods.iter().find(|(m, _)| compiler.resolve_sym(*m) == name) {
-                Some((_, Type::Function { params, .. })) => Runs::Written {
-                    key: crate::escape::method_key(compiler.resolve_sym(model), name),
-                    params,
-                },
-                _ => Runs::Unknown,
+        let method = |model: Symbol, name: &str, methods: &[(Symbol, Type)]| {
+            if methods.iter().any(|(m, _)| compiler.resolve_sym(*m) == name) {
+                let key = crate::escape::method_key(compiler.resolve_sym(model), name);
+                Runs::Written { key }
+            } else {
+                Runs::Unknown
             }
         };
         // `m(x)` runs the model's `forward`.
@@ -260,13 +311,10 @@ impl<'a> Uses<'a, '_> {
                 } else if !compiler.registry.functions.contains_key(name) {
                     Runs::Builtin(name)
                 } else {
-                    match compiler.node_type(callee.id) {
-                        Type::Function { params, .. }
-                            if !compiler.types.struct_layouts.contains_key(name) =>
-                        {
-                            Runs::Written { key: name.to_string(), params }
-                        }
-                        _ => Runs::Unknown,
+                    if compiler.types.struct_layouts.contains_key(name) {
+                        Runs::Unknown
+                    } else {
+                        Runs::Written { key: name.to_string() }
                     }
                 }
             }
@@ -294,18 +342,12 @@ impl<'a> Uses<'a, '_> {
         for (index, &arg) in args.iter().enumerate() {
             let lent = match &runs {
                 Runs::Builtin(name) => {
-                    (keeps_none || *name == "print")
-                        && !crate::escape::RETAINING_BUILTINS.contains(name)
+                    (keeps_none || *name == "print") && crate::escape::keeps_no_argument(name)
                 }
                 Runs::TensorMethod => keeps_none,
-                // A parameter declared a tensor takes its own reference to
-                // what its function keeps, unless it hands it on to one that
-                // takes none.
-                Runs::Written { key, params } => {
-                    keeps_none
-                        && !compiler.keeps_untyped
-                        && params.get(index).is_some_and(Type::is_tensor)
-                        && !compiler.escape.param_reaches_value(key, index)
+                // One proven to keep nothing of it, nor to hand it back.
+                Runs::Written { key } => {
+                    keeps_none && compiler.escape.param_only_reads(key, index)
                 }
                 Runs::Unknown => false,
             };
@@ -371,7 +413,9 @@ impl Visitor for Uses<'_, '_> {
             StmtKind::Expr(expr) => self.visit_expr(expr),
             StmtKind::For { iterable, body, .. } => {
                 // A loop over a tensor holds it while it runs.
-                if !(self.is_name(iterable) && self.compiler.node_type(iterable.id).is_tensor()) {
+                if self.compiler.node_type(iterable.id).is_tensor() {
+                    self.read(iterable);
+                } else {
                     self.visit_expr(iterable);
                 }
                 let outer = std::mem::replace(&mut self.in_loop, true);
@@ -394,9 +438,20 @@ impl Visitor for Uses<'_, '_> {
     }
 
     fn visit_expr(&mut self, expr: &Expr) {
+        // Reached other than through `read`: something may keep it.
+        if self.is_name(expr) {
+            self.safe = false;
+        } else {
+            self.parts(expr);
+        }
+    }
+}
+
+impl Uses<'_, '_> {
+    /// The uses inside `expr`, whatever becomes of its own value.
+    fn parts(&mut self, expr: &Expr) {
         match &expr.kind {
-            // Reached other than through `read`: something may keep it.
-            ExprKind::Ident(name) => self.safe &= !self.names.contains(name),
+            ExprKind::Paren(inner) => self.read(inner),
             ExprKind::BinaryOp { left, right, .. } => {
                 self.read(left);
                 self.read(right);
