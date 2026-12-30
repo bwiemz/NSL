@@ -805,7 +805,7 @@ impl Compiler<'_> {
                 self.compile_expr(builder, state, &arg.value)?
             };
             self.hold_if_kept(builder, state, &escape_key, i, &arg.value, v)?;
-            arg_vals.push(v);
+            arg_vals.push(self.narrow_int_param(builder, &mangled, i + 1, &arg.value, v));
         }
 
         self.compile_call_by_name(builder, &mangled, &arg_vals)
