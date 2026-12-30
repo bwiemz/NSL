@@ -233,6 +233,22 @@ matmul's packing buffers) do not each reserve 64 MB of address space. A value
 set through `MALLOC_*` or `GLIBC_TUNABLES` is left alone, and a shared library
 leaves its host's allocator alone.
 
+glibc maps each buffer of 32 MiB and more on its own whatever the settings, and
+unmaps it when freed. A program keeps such buffers itself (`memory/large.rs`)
+and gives them to later allocations, resizing one where the size differs. What
+it keeps and the tensor buffers in use together stay within what tensor buffers
+took at once before (those under 1 MiB are counted a MiB at a time by each
+thread, and what is left when it ends; those under 64 bytes are not), and what it
+keeps within `NSL_CPU_CACHE_MB` (1024). A zero-filled buffer is neither made
+from a kept one nor kept, and does not count towards that mark: the pages of a
+new one take no memory until written to. Under a limit on the address space
+(`ulimit -v`, `-d`) nothing is kept. The whole pages in the first MiB of a kept
+buffer are closed with `mprotect` while it waits, so a pass over a freed tensor
+still crashes. Its first few KiB, in the page it shares with glibc's chunk
+header, cannot be closed; they are filled with ones, so a read of those alone
+gives NaN (-1 from int32) until the buffer is reused. Windows builds keep
+nothing, having no such guard there.
+
 **Kernel threads** (`src/par.rs`). On Linux a compiled program (one whose
 `main` ran `nsl_args_init`) keeps a pool of threads from its first large kernel
 on. Anything else starts threads for each kernel: the host of a shared library
@@ -398,11 +414,15 @@ several threads through `src/par.rs`; every split gives the same bits, so
 
 Host matmul reads its operands through their strides, so a transposed weight is
 not copied first. It uses the `matrixmultiply` kernels, which are picked for
-the CPU at run time, and its own loops for products of a few rows. Both add an
-element's products in the order of `k`, in blocks of 256, fused with
-multiply-add where the CPU has it. A result is therefore the same alone or in a
-batch and from a view or a contiguous copy, but its last bits can differ
-between a CPU with FMA and one without.
+the CPU at run time, and its own loops for products of a few rows. A product of
+1, 2 or 4 columns (a matrix times a column vector) with 32 or more values of `k`
+goes to the kernels in `src/cpu_matmul/narrow.rs` on x86 with AVX2 and FMA or
+AVX-512: the packing kernel's tiles are up to 16 columns wide, so they work on
+the rows of A side by side instead. All of these add an element's products in
+the order of `k`, in blocks of 256, fused with multiply-add where the CPU has
+it. A result is therefore the same alone or in a batch and from a view or a
+contiguous copy, but its last bits can differ between a CPU with FMA and one
+without.
 
 The f32 `exp` and `tanh` of tensor ops, and what is built from them (sigmoid,
 SiLU, GELU, softmax, log-softmax), do not come from libm: `src/vmath.rs`
