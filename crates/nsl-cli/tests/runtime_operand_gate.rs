@@ -8,6 +8,8 @@
 //! * Reading a `none` tensor back from a dict aborted: the read copies the
 //!   tensor, and there was none to copy.
 //! * `m.r[0]` on a `[Tensor; N]` field took the field for a list.
+//! * An element of such a field that was read from another field held no
+//!   reference: the next store to that field freed the tensor under it.
 
 use std::process::{Command, Output};
 
@@ -206,6 +208,85 @@ print(m.r[i])
     assert_eq!(
         stdout_of(&[], source),
         "2240 2 2\ntensor([1.0, 1.0])\ntensor([3.0, 3.0])\ntensor([5.0, 3.0])\n"
+    );
+}
+
+/// Each source field is stored to before and after it is tied. The written-out
+/// form, one untyped slot, is initialized the same way.
+#[test]
+fn a_tensor_array_element_keeps_what_it_read_from_a_field() {
+    let source = r#"model Leaf:
+    w: Tensor = ones([2])
+
+model Net:
+    w: Tensor = ones([2])
+    sub: Leaf = Leaf()
+
+struct S:
+    w: Tensor
+
+model Tied(net: Net, s: S):
+    a: [Tensor; 1] = [net.w]
+    b: [Tensor; 2] = net.w
+    p: [Param; 1] = [s.w]
+    f: [Buffer; 1] = [net.sub.w]
+    one: [Tensor<[2], f32>; 1] = net.w
+
+let net = Net()
+let s = S(ones([2]))
+net.w = full([2], 3.0)
+net.sub.w = full([2], 4.0)
+s.w = full([2], 5.0)
+let m = Tied(net, s)
+net.w = full([2], 8.0)
+net.sub.w = full([2], 8.0)
+s.w = full([2], 8.0)
+for i in range(3):
+    let other: Tensor = full([2], 9.0)
+    print(sum(other))
+print(m.a[0])
+print(m.b[0])
+print(m.b[1])
+print(m.p[0])
+print(m.f[0])
+let one: Tensor = m.one
+print(one)
+"#;
+    assert_eq!(
+        stdout_of(&[], source),
+        "18.0\n18.0\n18.0\ntensor([3.0, 3.0])\ntensor([3.0, 3.0])\ntensor([3.0, 3.0])\n\
+         tensor([5.0, 5.0])\ntensor([4.0, 4.0])\ntensor([3.0, 3.0])\n"
+    );
+}
+
+/// As for a scalar field, what an element's initializer reads is held while
+/// the rest of it runs, here a call that stores to the field just read.
+#[test]
+fn an_array_element_initializer_holds_what_it_reads() {
+    let source = r#"model Net:
+    w: Tensor = ones([2])
+
+    fn bump(self) -> float:
+        self.w = self.w * 2.0
+        return 1.0
+
+fn add(t: Tensor, s: float) -> Tensor:
+    return t + s
+
+model M(net: Net):
+    a: [Tensor; 1] = [add(net.w, net.bump())]
+    b: [Tensor; 2] = add(net.w, net.bump())
+
+let net = Net()
+net.w = full([2], 3.0)
+let m = M(net)
+print(m.a[0])
+print(m.b[0])
+print(m.b[1])
+"#;
+    assert_eq!(
+        stdout_of(&[], source),
+        "tensor([4.0, 4.0])\ntensor([7.0, 7.0])\ntensor([13.0, 13.0])\n"
     );
 }
 
