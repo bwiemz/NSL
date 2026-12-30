@@ -151,6 +151,20 @@ impl<'a> TypeChecker<'a> {
                             .with_label(fn_def.span, "not a constructor"),
                         );
                     }
+                    // Spec §4 declares methods with or without `self`.
+                    // Anywhere but first it was skipped by name here and in
+                    // code generation, but counted by position elsewhere.
+                    if let Some(param) =
+                        fn_def.params.iter().skip(1).find(|p| self.resolve_name(p.name) == "self")
+                    {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "`self` is the model the method is called on: declare it first, \
+                                 or leave it out",
+                            )
+                            .with_label(param.span, "not the first parameter"),
+                        );
+                    }
                     let method_ty = self.build_fn_type(fn_def);
                     methods.push((fn_def.name, method_ty));
 
@@ -228,6 +242,14 @@ impl<'a> TypeChecker<'a> {
                 // Check method body
                 for s in &fn_def.body.stmts {
                     self.check_stmt(s);
+                }
+                if let Type::Function { ret, .. } = &method_ty {
+                    let name = format!(
+                        "{}.{}",
+                        self.resolve_name(model_def.name),
+                        self.resolve_name(fn_def.name)
+                    );
+                    self.check_missing_return("method", &name, fn_def, ret);
                 }
 
                 self.current_scope = prev_method;

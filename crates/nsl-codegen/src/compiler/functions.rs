@@ -1199,19 +1199,17 @@ impl Compiler<'_> {
                             state.flags.is_fp8_compute = true;
                         }
 
-                        // First Cranelift param is self (pointer)
+                        // First Cranelift param is self (pointer), declared
+                        // or not: `fn forward(x)` may say `self.w` (spec §4).
+                        // The checker declares `self` in every method, so the
+                        // name is interned.
                         let self_val = builder.block_params(entry)[0];
-                        // Find the "self" symbol from the AST params
-                        let self_sym = fn_def
-                            .params
-                            .iter()
-                            .find(|p| self.resolve_sym(p.name) == "self")
-                            .map(|p| p.name)
-                            .unwrap_or_else(|| fn_def.params[0].name);
-                        let self_var = builder.declare_var(pointer_type());
-                        builder.def_var(self_var, self_val);
-                        state.variables.insert(self_sym, (self_var, pointer_type()));
-                        state.param_symbols.insert(self_sym);
+                        if let Some(self_sym) = self.interner.get("self").map(nsl_ast::Symbol) {
+                            let self_var = builder.declare_var(pointer_type());
+                            builder.def_var(self_var, self_val);
+                            state.variables.insert(self_sym, (self_var, pointer_type()));
+                            state.param_symbols.insert(self_sym);
+                        }
 
                         // Bind remaining params (skip "self" in AST)
                         let mut cl_param_idx = 1usize;
