@@ -351,6 +351,9 @@ jobs:
     # on every PR, whatever the PR changed. Move this pin together with the
     # `cuda:` version below.
     runs-on: ubuntu-24.04
+    # A healthy run takes about 6 minutes. Without a limit, a hung toolkit
+    # install holds the job for GitHub's default of 6 hours.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
