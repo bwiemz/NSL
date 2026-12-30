@@ -794,7 +794,10 @@ impl Compiler<'_> {
         let ty = self.node_type(operand.id).clone();
         match op {
             UnaryOp::Neg
-                if ty.is_tensor() || (ty.is_indeterminate() && !state.flags.in_dtype_method) =>
+                if ty.is_tensor()
+                    || (ty.is_indeterminate()
+                        && !state.flags.in_dtype_method
+                        && !builder.func.dfg.value_type(val).is_float()) =>
             {
                 let result = self.compile_call_by_name(builder, "nsl_tensor_neg", &[val])?;
                 // Of an operand of unknown type the result stays as it was:

@@ -721,6 +721,18 @@ impl Compiler<'_> {
                 )));
             }
             let val = self.compile_nested_expr(builder, state, &args[0].value)?;
+            // A float the checker could not type is still a number.
+            if builder.func.dfg.value_type(val) == cl_types::F64 {
+                match func_name.as_str() {
+                    "sqrt" => return Ok(builder.ins().sqrt(val)),
+                    "abs" => return Ok(builder.ins().fabs(val)),
+                    "neg" => return Ok(builder.ins().fneg(val)),
+                    "exp" | "log" | "sin" | "cos" => {
+                        return self.compile_call_by_name(builder, &format!("nsl_{func_name}"), &[val]);
+                    }
+                    _ => {}
+                }
+            }
             // FBIP Phase 2: emit inplace variant when arg is single-use
             let rt_name = self.fbip_select_variant(state, &args[0].value, &func_name);
             return self.compile_traced_call(builder, &rt_name, &[val]);
