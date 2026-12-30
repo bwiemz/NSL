@@ -23,15 +23,25 @@ impl<'a> TypeChecker<'a> {
     /// declared functions and types.
     pub(crate) fn collect_program_names(&mut self, stmts: &[Stmt]) {
         self.program_names = self.scopes.names(ScopeId::ROOT).collect();
+        self.declared_names = self
+            .program_names
+            .iter()
+            .copied()
+            .filter(|sym| {
+                self.scopes.lookup(ScopeId::ROOT, *sym).is_some_and(|(_, info)| !info.is_builtin)
+            })
+            .collect();
         let mut stmts: Vec<&Stmt> = stmts.iter().collect();
         while let Some(stmt) = stmts.pop() {
             match &stmt.kind {
                 StmtKind::Decorated { stmt, .. } => stmts.push(stmt),
                 StmtKind::EnumDef(def) => {
                     self.program_names.extend(def.variants.iter().map(|v| v.name));
+                    self.declared_names.extend(def.variants.iter().map(|v| v.name));
                 }
                 StmtKind::KernelDef(kernel) => {
                     self.program_names.insert(kernel.name);
+                    self.declared_names.insert(kernel.name);
                 }
                 _ => {}
             }
@@ -78,9 +88,17 @@ impl<'a> TypeChecker<'a> {
 
     /// Whether a call of the name `sym` here is to be a call of the value it
     /// holds, and not of what else the name means.
+    ///
+    /// Not of a nested function named like a builtin only: code generation
+    /// calls that by its name, and judges what it keeps by its body. A `for`
+    /// takes `range(..)` for the builtin without looking, so that one is.
     pub(crate) fn calls_shadowing_value(&self, sym: Symbol) -> bool {
-        self.shadowing_scope(sym)
-            .is_some_and(|sid| matches!(self.reach(sid, sym), Reach::Visible))
+        self.shadowing_scope(sym).is_some_and(|sid| {
+            let by_name = !self.declared_names.contains(&sym)
+                && self.fn_bindings.contains(&(sid, sym))
+                && self.resolve_name(sym) != "range";
+            !by_name && matches!(self.reach(sid, sym), Reach::Visible)
+        })
     }
 
     /// Refuse a read of a value that hides another meaning of its name from
@@ -92,7 +110,11 @@ impl<'a> TypeChecker<'a> {
         if !matches!(self.reach(sid, sym), Reach::Unseen) {
             return;
         }
-        // A function reads a module's `const` scalar, which is folded.
+        // Code generation refuses a module variable that hides only a builtin,
+        // and it reads a module's `const` scalar, which is folded.
+        if sid == ScopeId::ROOT && !self.declared_names.contains(&sym) {
+            return;
+        }
         if sid == ScopeId::ROOT
             && self.scopes.lookup(sid, sym).is_some_and(|(_, info)| {
                 let scalar = matches!(

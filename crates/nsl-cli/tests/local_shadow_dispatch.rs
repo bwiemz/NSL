@@ -109,6 +109,12 @@ fn ranged():
         for i in range(3):
             print(i)
 
+fn nested_range():
+    fn range(n: int) -> List<int>:
+        return [n, n + 1]
+    for i in range(3):
+        print(i)
+
 fn shown(print: (int) -> int) -> int:
     return print(4)
 
@@ -120,12 +126,13 @@ fn measured(len: (str) -> int) -> int:
 
 absolute(-3)
 ranged()
+nested_range()
 print(shown(|v: int| v + 1))
 print(measured(count))
 "#;
     assert_eq!(
         printed(&[("prog.nsl", src)], "builtin"),
-        ["-6", "-6", "3", "3", "5", "3"]
+        ["-6", "-6", "3", "3", "3", "4", "5", "3"]
     );
 }
 

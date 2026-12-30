@@ -65,6 +65,8 @@ pub struct TypeChecker<'a> {
     /// The names that also mean something else than a local value. See the
     /// `shadowing` module.
     pub(crate) program_names: HashSet<Symbol>,
+    /// Those of them that the program declares or imports itself.
+    pub(crate) declared_names: HashSet<Symbol>,
     /// The function each function body's scope belongs to.
     pub(crate) fn_bodies: HashMap<ScopeId, Symbol>,
     pub effect_checker: crate::effects::EffectChecker,
@@ -165,6 +167,7 @@ impl<'a> TypeChecker<'a> {
             fn_bindings: HashSet::new(),
             value_bindings: HashSet::new(),
             program_names: HashSet::new(),
+            declared_names: HashSet::new(),
             fn_bodies: HashMap::new(),
             effect_checker: crate::effects::EffectChecker::new(),
             current_scope: ScopeId::ROOT,
