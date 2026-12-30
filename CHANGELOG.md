@@ -2273,7 +2273,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 <!-- float-of-unknown-type-is-a-number -->
 - **Arithmetic on `.item()` of a parameter with no type compiles.** The checker gives no type to what such a parameter's methods return, and a value of unknown type was treated as a tensor even where it was a float. `t.sum().item() + t.mean().item()` failed the build with a Cranelift verifier error, as did `-`, `*` and `/` between such values and numbers, comparisons, unary minus, `abs`, `sqrt`, `exp`, `log`, `sin`, `cos`, `int()` and `float()` of one.
-  - Not covered: a number held in a typed variable beside the parameter itself (`let k: float = 2.0` then `k * t`) behaves as before. Annotate the parameter.
+  - Not covered, and annotating the parameter avoids each: a number held in a typed variable beside the parameter itself (`let k: float = 2.0` then `k * t`) behaves as before; such a float put in a list or tuple and read back is still treated as a tensor; `floor`, `ceil`, `round`, `clamp` and a lambda capturing one still fail to build.
 
 <!-- Int arguments of narrower int parameters (2026-12-30). -->
 - **An `int` can be passed to an `int32` or `int16` parameter.** The checker accepted it, but even `f(3)` for `fn f(v: int32)` failed the build with a Cranelift verifier error (`arg 0 has type i64, expected i32`). It now converts as `let x: int32 = n` does, wrapping a value out of range, in calls of functions, methods, constructors, lambdas and function values, in pipes, and in `map`, `filter` and `sorted`. An `int8` or `uint8` parameter still takes only a value of its own type.

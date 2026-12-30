@@ -168,7 +168,15 @@ impl Compiler<'_> {
                     || left_type.is_tensor()
                     || both_indeterminate
                     || left_is_float_literal));
-        self.check_tensor_operands(op, left, right, left_is_tensor, right_is_tensor)?;
+        self.check_tensor_operands(
+            op,
+            left,
+            right,
+            left_is_tensor,
+            right_is_tensor,
+            left_is_float_value,
+            right_is_float_value,
+        )?;
         if left_is_tensor || right_is_tensor {
             let flags = self.compute_fbip_flags(builder, state, lhs, rhs);
             return self.compile_tensor_binary_op(
