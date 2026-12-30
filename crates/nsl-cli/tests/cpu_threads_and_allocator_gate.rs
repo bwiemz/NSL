@@ -113,6 +113,45 @@ print(read_file("/proc/self/status"))
     }
 }
 
+/// Matrix products too small to wake a worker for are shared once a loop of
+/// them has gone on for a while: a lone product stays on its thread, a loop does
+/// not, and prints the same. The operands differ from place to place and from
+/// one product to the next, so a tile computed wrongly or left out shows.
+#[cfg(target_os = "linux")]
+#[test]
+fn products_in_a_row_share_the_workers() {
+    if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+        return;
+    }
+    let program = |products: usize| {
+        format!(
+            r#"fn work() -> int:
+    let a = arange(0.0, 4096.0).reshape([16, 256]) % 7.0
+    let w = arange(0.0, 196608.0).reshape([256, 768]) % 5.0
+    let p = arange(0.0, 12288.0).reshape([16, 768]) % 3.0
+    let total = 0.0
+    for i in range({products}):
+        let y = (a * float(i + 1)) @ w
+        total = total + sum(y * p).item()
+    print(total)
+    return 0
+
+let r = work()
+print(read_file("/proc/self/status"))
+"#
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for (products, expected) in [(1, "1"), (100, "2")] {
+        build(dir.path(), &program(products), &[]);
+        let printed = |threads: &str| run(dir.path(), &[("NSL_CPU_THREADS", threads)]);
+        let two = printed("2");
+        let kept = two.lines().find_map(|l| l.strip_prefix("Threads:")).expect("a thread count");
+        assert_eq!(kept.trim(), expected, "{products} products\n{two}");
+        assert_eq!(two.lines().next(), printed("1").lines().next(), "{products} products");
+    }
+}
+
 /// Two freed 16 MB tensors: they stay in the heap, unless the user's own
 /// settings have glibc map such blocks, which it then unmaps.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

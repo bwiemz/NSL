@@ -36,9 +36,15 @@ const BLOCK_K: usize = 256;
 const TILE: usize = 16;
 
 /// Rough speed of one thread, to decide how many a product is worth; for a
-/// `narrow` product, per column of C up to that.
+/// `narrow` product, per column of C up to that. Reading B in place is slower
+/// than the packing kernel on large products, and much slower one row at a time,
+/// where little of B is in the cache.
 const MACS_PER_NS: usize = 32;
 const NARROW_MACS_PER_NS: usize = 8;
+const DIRECT_MACS_PER_NS: usize = 20;
+const ONE_ROW_MACS_PER_NS: usize = 4;
+const TURNED_MACS_PER_NS: usize = 2;
+const LONG_TURNED_MACS_PER_NS: usize = 5;
 
 /// Most columns of C, and fewest rows of A and values of `k`, for which
 /// `narrow` beats the other paths when A's rows lie together. It reads A once
@@ -237,8 +243,8 @@ pub(crate) unsafe fn matmul<T: Element>(
         return;
     }
     let plan = Plan::new(a, b, c, dims, batch, m, k, n);
-    // SAFETY: the caller's promise, and `split` hands out each item once.
-    crate::par::split(plan.items(), plan.ns_per_item(), |items| unsafe { plan.run(items) });
+    // SAFETY: the caller's promise, and `split_often` hands out each item once.
+    crate::par::split_often(plan.items(), plan.ns_per_item(), |items| unsafe { plan.run(items) });
 }
 
 /// `matmul` of one product whose C is part of a wider matrix: row `i` of C
@@ -269,8 +275,8 @@ pub(crate) unsafe fn matmul_into<T: Element>(
     }
     let mut plan = Plan::new(a, b, c, &[], 1, m, k, n);
     plan.rsc = rsc;
-    // SAFETY: the caller's promise, and `split` hands out each item once.
-    crate::par::split(plan.items(), plan.ns_per_item(), |items| unsafe { plan.run(items) });
+    // SAFETY: the caller's promise, and `split_often` hands out each item once.
+    crate::par::split_often(plan.items(), plan.ns_per_item(), |items| unsafe { plan.run(items) });
 }
 
 /// One matmul, cut into items that any thread may compute: a tile of rows (or
@@ -367,6 +373,11 @@ impl<'a, T: Element> Plan<'a, T> {
         let elements = TILE.min(self.m.max(self.n)) * self.m.min(self.n);
         let speed = match self.path {
             Path::Narrow(_) => MACS_PER_NS.min(NARROW_MACS_PER_NS * self.n),
+            Path::Direct(_) if self.m == 1 => ONE_ROW_MACS_PER_NS,
+            Path::Direct(_) => DIRECT_MACS_PER_NS,
+            // With a long `k` it does several times better than with a short one.
+            Path::Turned(_) if self.k >= BLOCK_K => LONG_TURNED_MACS_PER_NS,
+            Path::Turned(_) => TURNED_MACS_PER_NS,
             _ => MACS_PER_NS,
         };
         elements.saturating_mul(self.k) / speed

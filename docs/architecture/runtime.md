@@ -250,12 +250,17 @@ gives NaN (-1 from int32) until the buffer is reused. Windows builds keep
 nothing, having no such guard there.
 
 **Kernel threads** (`src/par.rs`). On Linux a compiled program (one whose
-`main` ran `nsl_args_init`) keeps a pool of threads from its first large kernel
-on. Anything else starts threads for each kernel: the host of a shared library
-may unload it, and a worker left waiting inside would then run code that is
-gone. Windows and macOS builds do too, since a program is not yet told from a
-library there. A forked child and a caller that finds the pool busy start
-threads as well, and a split made inside a split runs on the thread it is on.
+`main` ran `nsl_args_init`) keeps a pool of threads from the first kernel it
+shares on. A kernel is shared from about 200 µs of work, and a matrix product or
+copy in a run of kernels that follow one another closely from about 20 µs. In
+such a run idle workers look for work for 200 µs before they sleep instead of
+50 µs. After a shared kernel is held up, as on a busy machine, both go back to
+the usual values for 100 ms. Anything else starts threads for each kernel: the
+host of a shared library may unload it, and a worker left waiting inside would
+then run code that is gone. Windows and macOS builds do too, since a program is
+not yet told from a library there. A forked child and a caller that finds the
+pool busy start threads as well, and a split made inside a split runs on the
+thread it is on.
 
 **Slabs** (`src/slab.rs`). `nsl_slab_alloc` / `nsl_slab_offset` carve a
 host slab; `nsl_gpu_slab_init` / `nsl_gpu_slab_destroy` reserve one device

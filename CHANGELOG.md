@@ -4425,6 +4425,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+<!-- finer-threading-of-small-kernels -->
+- **Loops of small matrix products and copies now run on several threads (Linux), so decoding and small-model training are faster.**
+  - Why: a product of some tens of microseconds was too small to be worth waking a thread for, so decoding a small model ran almost entirely on one core.
+  - Once products or copies have followed one another closely for half a millisecond, they are shared from about 20 µs of work instead of 200 µs, and idle workers look for work for 200 µs before they sleep instead of 50 µs. Short bursts are cut as before. Results have the same bits.
+  - The time a product with few rows or a transposed operand takes on one thread was estimated several times too low, so matrix-vector and other such products stayed on one thread. In a loop they are now up to 5 times as fast.
+  - If a shared kernel takes far longer than it should, because other programs need the cores, the program goes back to the usual shares, and the usual 50 µs, for 100 ms.
+  - 4 threads on 4-core x86-64, against the previous runtime: KV-cached decoding takes 1.01 instead of 1.59 ms per token (4 layers, batch 1), 2.3 instead of 5.7 ms per step at batch 16, and 1.34 instead of 1.70 ms per token with the standard library's decoder blocks. Training steps of small transformers, MLPs and a convnet take 5 to 32% less time.
+  - The costs:
+    - CPU time. Workers looking for work occupy cores: decoding now takes 2 to 3 times the CPU time at batch 1, and training up to 1.3 times. `NSL_CPU_THREADS=1` turns threads off.
+    - A copy of 150 to 500 KB that one thread reads next, such as a slice followed by an elementwise op, can take up to 2.4 times as long for the two together.
+    - Several programs sharing the cores: with four at once on four cores, a tight loop of small products was up to 1.4 times as slow, while decoding and training stayed within 5%.
+
 <!-- few-row-products-read-b-in-place -->
 - **Decoding and small batches are faster on x86: matrix products with few rows no longer copy the weights first.** With 64 rows of `A` or fewer (one token, or a small batch), packing `B` into panels cost about as much as multiplying, so most such products now read `B` where it lies, with AVX-512 or AVX2. The scores of one token in attention (`q @ k^T`) are computed several values at a time instead of one. On a 4-core AVX-512 machine, KV-cached decoding of a 4-layer model at batch 16 takes about a third less time per step, and a smaller single-sequence model 10 to 20% less per token. One case is slower: on one thread, 9 to 48 rows against some matrices of about 50,000 columns (an output layer) take up to 25% longer; on four threads they are level. Results have the same bits as before.
 
@@ -4533,7 +4545,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - Why: glibc returned each large buffer to the kernel as soon as it was freed, so every training step page-faulted its tensors in again, and every large kernel started and joined new threads.
   - At start, a program sets glibc's mmap threshold to 32 MiB, its trim threshold to 128 MiB, its top padding to 1 MiB and its arena count to 2. A `MALLOC_*` or `GLIBC_TUNABLES` setting of your own is left alone.
   - The cost: up to 128 MiB of freed memory stays resident (a softmax benchmark's peak went from 65 to 81 MB).
-  - Kernel threads are started once, at the first large kernel. Shared libraries, forked children and systems other than Linux start threads per call, as before.
+  - Kernel threads are started once, at the first kernel that is shared among threads. Shared libraries, forked children and systems other than Linux start threads per call, as before.
   - Measured on a 4-core machine: 100 MLP training steps 6.7 → 5.2 s; address space at 4 threads 408 → 40 MB.
   - Results have the same bits.
 <!-- CPU performance (2026-12-24): matrix multiply, math functions, elementwise ops, copies and reductions. -->
@@ -4555,7 +4567,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **CPU kernels are 1.5 to 5 times as fast: they use several threads, matmul uses AVX2, and fused chains no longer run an interpreter per element. Results are bit-identical, with one exception.**
   - Why: every CPU kernel ran on one thread and was compiled for the oldest x86-64 CPU. A fused chain such as `sqrt(relu(a))` looked up its op codes again for every element, which made fusing slower than not fusing.
   - Only loops whose items are independent are split: rows of a matmul (or whole matrices of a batch), elements of an elementwise op or activation, slices of a softmax. A matmul element still adds its products in the same order, one rounding each, and no fused multiply-add is used. So the result does not depend on the thread count or the CPU; tests compare the bits with the textbook loops. (Host matmul has since moved to fused kernels: it still does not depend on the thread count, but its last bits can differ between CPUs.)
-  - A kernel starts a thread per 100 us of work, up to the core count (16 at most). `NSL_CPU_THREADS` sets the limit; `1` turns threads off.
+  - A kernel starts a thread per 100 us of work (per 10 us in a loop of small matrix products and copies), up to the core count (16 at most). `NSL_CPU_THREADS` sets the limit; `1` turns threads off.
   - Whole programs, one thread and four, against before: 512x512 `a @ b` 138 -> 81 -> 51 ms; `relu(a @ b)` 136 -> 79 -> 44 ms; `softmax(gelu(a), -1)` 695 -> 669 -> 213 ms; `a * b + a` 154 -> 154 -> 99 ms; `sqrt(relu(a))`, `sign`, `clamp` 327 -> 107 -> 64 ms.
   - The exception: `gelu` in a fused f32 chain used a rounded constant and could differ from `gelu` on its own in the last bit. It gives the same result now.
   - Removed `nsl_fused_matmul_epilogue`, which no compiled program calls.

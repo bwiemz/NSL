@@ -22,6 +22,11 @@ use super::NslTensor;
 /// Side of the square tiles of a transposing copy.
 const TILE: usize = 32;
 
+/// A transposing copy of one block with fewer elements than this is not cut as
+/// finely as other kernels of a loop: cut so, a 160 by 160 block was half again
+/// as slow, and a 200 by 200 one still slower.
+const SMALL_BLOCK: usize = 50_000;
+
 /// Elements of a long innermost run that one thread takes at a time.
 const RUN: usize = 1 << 14;
 
@@ -176,7 +181,16 @@ impl Plan {
                 } else {
                     per_piece
                 };
-                par::split(outer * pieces, ns.max(1), copy_pieces);
+                if tiled && outer == 1 && self.rows.len * self.run.len < SMALL_BLOCK {
+                    par::split(pieces, ns.max(1), copy_pieces);
+                } else {
+                    // Where one thread reads the copy next, it fetches most of
+                    // it from other cores' caches, and a small tensor is then
+                    // slower than if it had been copied on that thread. It pays
+                    // where the next kernel is shared the same way, as on the
+                    // KV caches of a decoding loop.
+                    par::split_often(outer * pieces, ns.max(1), copy_pieces);
+                }
             }
         }
     }
