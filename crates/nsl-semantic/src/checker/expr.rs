@@ -176,7 +176,11 @@ impl<'a> TypeChecker<'a> {
                 // read element 3) or to fail Cranelift's verifier.
                 if matches!(
                     obj_ty,
-                    Type::List(_) | Type::Str | Type::Tuple(_) | Type::FixedModelArray { .. }
+                    Type::List(_)
+                        | Type::Str
+                        | Type::Tuple(_)
+                        | Type::FixedModelArray { .. }
+                        | Type::FixedTensorArray { .. }
                 ) || obj_ty.is_tensor()
                 {
                     self.refuse_float_subscript(index);
@@ -224,6 +228,19 @@ impl<'a> TypeChecker<'a> {
                     // not define); member access on a fields-empty Model is
                     // lenient (`checker::ops.rs`), as in the for-loop arm.
                     Type::FixedModelArray { element_model, .. } => self.element_model_type(*element_model),
+                    Type::FixedTensorArray { element, .. }
+                        if matches!(index.as_ref(), SubscriptKind::Index(_)) =>
+                    {
+                        *element.clone()
+                    }
+                    Type::FixedTensorArray { .. } => {
+                        self.error(
+                            "a tensor array is read by one index",
+                            expr.span,
+                            "loop over it, or name the elements one by one",
+                        );
+                        Type::Error
+                    }
                     ty if ty.is_tensor() => self.tensor_subscript(&obj_ty, index, expr.span),
                     _ => Type::Unknown,
                 }

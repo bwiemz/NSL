@@ -389,7 +389,7 @@ impl<'a> TypeChecker<'a> {
         for member in &model_def.members {
             match member {
                 ModelMember::LayerDecl { name, type_ann, .. } => {
-                    fields.push((*name, self.resolve_type(type_ann)));
+                    fields.push((*name, self.resolve_field_type(type_ann)));
                 }
                 ModelMember::Method(fn_def, _) => {
                     methods.push((fn_def.name, self.build_fn_type(fn_def)));
@@ -485,6 +485,23 @@ impl<'a> TypeChecker<'a> {
                 self.check_expr(default);
             }
         }
+    }
+
+    /// A model field's declared type. A `[Tensor; N]` field holds its tensors
+    /// inline, as a `[Block; N]` field holds its models. Elsewhere (a struct
+    /// field, a parameter) the same annotation names no type of its own, and
+    /// what is there is a list.
+    fn resolve_field_type(&mut self, type_expr: &TypeExpr) -> Type {
+        if let nsl_ast::types::TypeExprKind::FixedArray { element_type, size } = &type_expr.kind {
+            return match self.resolve_type(element_type) {
+                Type::Model { name, .. } => Type::FixedModelArray { element_model: name, size: *size },
+                element if element.is_tensor() => {
+                    Type::FixedTensorArray { element: Box::new(element), size: *size }
+                }
+                _ => Type::Unknown,
+            };
+        }
+        self.resolve_type(type_expr)
     }
 
     fn resolve_type(&mut self, type_expr: &TypeExpr) -> Type {

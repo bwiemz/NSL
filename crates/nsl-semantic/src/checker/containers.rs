@@ -123,6 +123,7 @@ fn orderable(ty: &Type) -> bool {
         | Type::Module { .. }
         | Type::Function { .. }
         | Type::FixedModelArray { .. }
+        | Type::FixedTensorArray { .. }
         | Type::QuantizedTensor
         | Type::NoneType
         | Type::Optional(_)
@@ -515,6 +516,7 @@ impl TypeChecker<'_> {
             // The element is the model the array was declared with, fields
             // and methods included, exactly as `blocks[i]` resolves it.
             Type::FixedModelArray { element_model, .. } => self.element_model_type(*element_model),
+            Type::FixedTensorArray { element, .. } => *element.clone(),
             // The rows, `t[0]` to `t[-1]`.
             t if t.is_tensor() => tensor_with_dims(t, |dims| {
                 dims.remove(0);
@@ -1019,9 +1021,12 @@ impl TypeChecker<'_> {
         let described = self.describe(&first);
         match (name, args) {
             ("len", [_]) => match first {
-                Type::Str | Type::List(_) | Type::Dict(..) | Type::Tuple(_) | Type::FixedModelArray { .. } => {
-                    Some(Type::Int)
-                }
+                Type::Str
+                | Type::List(_)
+                | Type::Dict(..)
+                | Type::Tuple(_)
+                | Type::FixedModelArray { .. }
+                | Type::FixedTensorArray { .. } => Some(Type::Int),
                 _ if first.is_tensor() => {
                     refuse(self, format!("{described} has no `len`"), "a tensor's sizes are in `x.shape`")
                 }

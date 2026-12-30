@@ -3487,7 +3487,7 @@ impl Compiler<'_> {
             Type::Str => "nsl_print_str",
             Type::Bool => "nsl_print_bool",
             t if t.is_tensor() => "nsl_tensor_print",
-            Type::List(_) | Type::Tuple(_) | Type::Dict(..) => {
+            Type::List(_) | Type::Tuple(_) | Type::Dict(..) | Type::FixedTensorArray { .. } => {
                 let text = self.value_to_string(builder, val, &arg_type)?;
                 let printed = self.compile_call_by_name(builder, "nsl_print_str", &[text])?;
                 self.free_string_if(builder, text, text != val)?;

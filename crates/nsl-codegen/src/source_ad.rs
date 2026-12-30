@@ -7662,7 +7662,9 @@ impl<'a> WengertExtractor<'a> {
                 if parts.len() == 2 {
                     let elem = parts[0].trim().to_string();
                     let n = parts[1].trim().parse::<usize>().unwrap_or(0);
-                    if n > 0 {
+                    // The elements of a `[Tensor; N]` are tensors, not models:
+                    // there is nothing to unroll into, so the tape takes it.
+                    if n > 0 && !matches!(elem.as_str(), "Tensor" | "Param" | "Buffer") {
                         (elem, n)
                     } else {
                         self.is_static = false;

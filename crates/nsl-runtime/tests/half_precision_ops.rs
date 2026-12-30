@@ -101,6 +101,7 @@ unsafe extern "C" {
     fn nsl_tensor_to_str(t: i64) -> i64;
     fn nsl_tensor_clone(t: i64) -> i64;
     fn nsl_tensor_clone_traced(t: i64) -> i64;
+    fn nsl_tensor_clone_stored(t: i64) -> i64;
     fn nsl_tensor_zeros_like(t: i64) -> i64;
     fn nsl_tensor_ones_like(t: i64) -> i64;
     fn nsl_tensor_zeros_like_host_f32(t: i64) -> i64;
@@ -667,9 +668,10 @@ fn cases() -> Vec<Case> {
                 assert_eq!(nsl_tensor_stats(c.a(), out.as_mut_ptr()), 0);
                 out.into_iter().map(Number).collect()
             }),
-            case!("clone", [nsl_tensor_clone, nsl_tensor_clone_traced], |c| vec![
+            case!("clone", [nsl_tensor_clone, nsl_tensor_clone_traced, nsl_tensor_clone_stored], |c| vec![
                 T(nsl_tensor_clone(c.a())),
                 T(nsl_tensor_clone_traced(c.a())),
+                T(nsl_tensor_clone_stored(c.a())),
             ]),
             case!("clip_grad_norm", [nsl_clip_grad_norm], |c| {
                 let (x, y) = (c.a(), c.b());

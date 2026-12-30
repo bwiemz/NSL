@@ -97,6 +97,13 @@ pub enum Type {
         size: i64,
     },
 
+    /// Fixed-size array of tensors, held inline in a model: [Tensor; 4].
+    /// `element` is a tensor type.
+    FixedTensorArray {
+        element: Box<Type>,
+        size: i64,
+    },
+
     /// Immutable borrow: &T — read-only access, cannot be consumed or mutated.
     /// The inner type is the borrowed type (e.g., &Tensor<[N], f32> -> Borrow(Tensor{...})).
     Borrow(Box<Type>),
@@ -493,6 +500,7 @@ pub fn display_type(ty: &Type) -> String {
         Type::Error => "error".into(),
         Type::NoneType => "None".into(),
         Type::FixedModelArray { size, .. } => format!("[model; {}]", size),
+        Type::FixedTensorArray { element, size } => format!("[{}; {}]", display_type(element), size),
         Type::Borrow(inner) => format!("&{}", display_type(inner)),
         // Their names are symbols, which only an interner can resolve.
         Type::Struct { .. } => "struct".into(),

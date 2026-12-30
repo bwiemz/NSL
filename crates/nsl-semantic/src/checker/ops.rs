@@ -322,7 +322,11 @@ impl<'a> TypeChecker<'a> {
                 "" => self.resolve_name(*name),
                 p => format!("{p}.{}", self.resolve_name(*name)),
             };
-            match field_ty.as_tensor_parts() {
+            let held = match field_ty {
+                Type::FixedTensorArray { element, .. } => element.as_ref(),
+                ty => ty,
+            };
+            match held.as_tensor_parts() {
                 Some((_, dtype, _)) => {
                     if device_refusal(device, *dtype).is_some() {
                         out.push((path, *dtype));
@@ -1822,6 +1826,7 @@ fn never_a_number(ty: &Type) -> bool {
             | Type::Function { .. }
             | Type::Module { .. }
             | Type::FixedModelArray { .. }
+            | Type::FixedTensorArray { .. }
             | Type::QuantizedTensor
     )
 }

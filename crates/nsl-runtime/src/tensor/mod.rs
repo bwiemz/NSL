@@ -198,7 +198,9 @@ enum BadHandle {
 fn bad_handle(ptr: i64, why: BadHandle) -> ! {
     use std::io::Write;
     let what = match why {
-        BadHandle::Null => "null handle".to_string(),
+        BadHandle::Null => "null handle: the value is `none`, or was never assigned \
+                            (test it with `!= none` before using it)"
+            .to_string(),
         BadHandle::Implausible => {
             "not an address a tensor can live at (first page, or not 8-aligned)".to_string()
         }
@@ -325,6 +327,65 @@ fn require_norm_dtypes<const N: usize>(op: &str, input: i64, params: [i64; N]) {
     }
     for p in params {
         require_same_dtype(op, input, p);
+    }
+}
+
+/// Refuse a tensor that a float-only layer op cannot read. Their kernels take
+/// f32 and f64 (f16 and bf16 are widened first) and read anything else as one
+/// of those, which panicked on the integer ids a `DataLoader` gives.
+pub(crate) fn require_float_input(op: &str, input: i64) {
+    let dtype = NslTensor::from_ptr_ref(input).dtype;
+    if matches!(dtype, DTYPE_F32 | DTYPE_F64) || halfprec::is_half(dtype) {
+        return;
+    }
+    let hint = if dtype == DTYPE_I32 { " (`x + 0.0` converts it to f32)" } else { "" };
+    crate::fatal::die(
+        crate::fatal::Fatal::UnsupportedDtype,
+        &format!(
+            "nsl: {op} needs a float tensor, but its input is {}{hint}",
+            crate::checkpoint::checkpoint_dtype_name(dtype)
+        ),
+    );
+}
+
+/// Refuse a learned weight or bias that does not hold exactly `len` values, one
+/// for each column the op normalises. The kernels read `len` consecutive
+/// values from it, so a shorter one was read out of bounds and a longer one
+/// was cut off without a word. Its shape is free; a view is for the caller to
+/// copy first (`with_row_major`), so that the values are read in index order.
+pub(crate) fn require_param_len(op: &str, what: &str, param: i64, len: i64) {
+    let t = NslTensor::from_ptr_ref(param);
+    if t.len != len {
+        crate::fatal::die(
+            crate::fatal::Fatal::ShapeMismatch,
+            &format!(
+                "nsl: {op} shape mismatch -- the {what} has shape {:?}, but the input needs {len} values there",
+                get_shape_vec(t)
+            ),
+        );
+    }
+}
+
+/// The size of the last dimension, over which `op` normalises.
+fn last_dim(op: &str, input: i64) -> i64 {
+    let shape = get_shape_vec(NslTensor::from_ptr_ref(input));
+    let Some(&n) = shape.last() else {
+        crate::fatal::die(
+            crate::fatal::Fatal::ShapeMismatch,
+            &format!("nsl: {op} needs an input of at least 1 dimension (got a 0-d tensor)"),
+        );
+    };
+    n
+}
+
+/// What `layernorm` and `rmsnorm` ask of their operands, checked before either
+/// device's kernel reads them.
+fn require_norm_operands<const N: usize>(op: &str, ffi: &str, input: i64, params: [(&str, i64); N]) {
+    require_float_input(op, input);
+    require_norm_dtypes(ffi, input, params.map(|(_, p)| p));
+    let n = last_dim(op, input);
+    for (what, p) in params {
+        require_param_len(op, what, p, n);
     }
 }
 
@@ -1955,6 +2016,17 @@ pub extern "C" fn nsl_tensor_clone_traced(tensor_ptr: i64) -> i64 {
         });
     }
     out
+}
+
+/// The copy a read of a container's tensor makes. A `none` stored there (a
+/// null handle) reads back as `none`, as from a model field, a list or a
+/// tuple; there is nothing to copy.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_tensor_clone_stored(tensor_ptr: i64) -> i64 {
+    if tensor_ptr == 0 {
+        return 0;
+    }
+    nsl_tensor_clone_traced(tensor_ptr)
 }
 
 // === In-place mutation ops (NOT taped -- used outside grad blocks) ===
@@ -3680,7 +3752,7 @@ unsafe fn rmsnorm_rows<T: Real>(x: *const T, w: *const T, out: *mut T, num_rows:
 pub extern "C" fn nsl_tensor_layernorm(
     input_ptr: i64, weight_ptr: i64, bias_ptr: i64, eps: f64,
 ) -> i64 {
-    require_norm_dtypes("nsl_tensor_layernorm", input_ptr, [weight_ptr, bias_ptr]);
+    require_norm_operands("layernorm", "nsl_tensor_layernorm", input_ptr, [("weight", weight_ptr), ("bias", bias_ptr)]);
     // GPU path: native fused LayerNorm kernel.
     {
         let input_ref = NslTensor::from_ptr(input_ptr);
@@ -3693,7 +3765,10 @@ pub extern "C" fn nsl_tensor_layernorm(
                 // Ensure gamma/beta are on GPU
                 let g_gpu = nsl_tensor_to_device(weight_ptr, target_device);
                 let b_gpu = nsl_tensor_to_device(bias_ptr, target_device);
-                let result = crate::cuda::gpu_layernorm_f32(c_input, g_gpu, b_gpu, eps as f32);
+                // The kernel reads both linearly: a view is copied first.
+                let result = with_row_major([g_gpu, b_gpu], |[g, b]| {
+                    crate::cuda::gpu_layernorm_f32(c_input, g, b, eps as f32)
+                });
                 nsl_tensor_free(c_input);
                 nsl_tensor_free(g_gpu);
                 nsl_tensor_free(b_gpu);
@@ -3705,7 +3780,7 @@ pub extern "C" fn nsl_tensor_layernorm(
                     let input = NslTensor::from_ptr(input_ptr);
                     let ndim = input.ndim as usize;
                     let n = unsafe { *input.shape.add(ndim - 1) } as usize;
-                    let num_rows = (input.len as usize) / n;
+                    let num_rows = (input.len as usize).checked_div(n).unwrap_or(0);
                     // Compute mean/inv_std on CPU for the backward pass
                     let cpu_input = nsl_tensor_to_device(input_ptr, 0);
                     let ci = NslTensor::from_ptr(cpu_input);
@@ -3773,7 +3848,7 @@ pub extern "C" fn nsl_tensor_layernorm(
     let total = input.len as usize;
     let ndim = input.ndim as usize;
     let n = unsafe { *input.shape.add(ndim - 1) } as usize;
-    let num_rows = total / n;
+    let num_rows = total.checked_div(n).unwrap_or(0);
 
     let in_dtype = input.dtype;
     let out_shape = NslTensor::copy_shape(input.shape, ndim as i64);
@@ -3797,14 +3872,10 @@ pub extern "C" fn nsl_tensor_layernorm(
         }
         let weight = NslTensor::from_ptr_ref(w_rm);
         let bias = NslTensor::from_ptr_ref(b_rm);
-        if weight.len < n as i64 || bias.len < n as i64 {
-            crate::nsl_log!(ERROR, "nsl", "nsl: layernorm shape mismatch -- the input's last dimension is {} but weight has {} elements and bias {}", n, weight.len, bias.len);
-            std::process::abort();
-        }
         // SAFETY: the input is row-major with `num_rows` rows of `n`, the
-        // output is new and of its size, weight and bias hold at least `n`
-        // values of the input's dtype, and any statistics have room for a
-        // value per row.
+        // output is new and of its size, weight and bias are row-major and
+        // hold `n` values of the input's dtype (`require_norm_operands`), and
+        // any statistics have room for a value per row.
         unsafe {
             if in_dtype == DTYPE_F32 {
                 layernorm_rows(input.data_f32(), weight.data_f32(), bias.data_f32(), out_data_raw as *mut f32, num_rows, n, eps, stats);
@@ -3853,7 +3924,7 @@ pub extern "C" fn nsl_tensor_layernorm(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_rmsnorm(input_ptr: i64, weight_ptr: i64, eps: f64) -> i64 {
-    require_norm_dtypes("nsl_tensor_rmsnorm", input_ptr, [weight_ptr]);
+    require_norm_operands("rmsnorm", "nsl_tensor_rmsnorm", input_ptr, [("weight", weight_ptr)]);
     // GPU path: native fused RMSNorm kernel.
     {
         let input_ref = NslTensor::from_ptr(input_ptr);
@@ -3863,7 +3934,8 @@ pub extern "C" fn nsl_tensor_rmsnorm(input_ptr: i64, weight_ptr: i64, eps: f64) 
                 let target_device = input_ref.device as i64;
                 let c_input = nsl_tensor_contiguous(input_ptr);
                 let g_gpu = nsl_tensor_to_device(weight_ptr, target_device);
-                let result = crate::cuda::gpu_rmsnorm_f32(c_input, g_gpu, eps as f32);
+                // The kernel reads the weight linearly: a view is copied first.
+                let result = with_row_major([g_gpu], |[g]| crate::cuda::gpu_rmsnorm_f32(c_input, g, eps as f32));
                 nsl_tensor_free(c_input);
                 nsl_tensor_free(g_gpu);
                 if autodiff::is_recording() {
@@ -3873,7 +3945,7 @@ pub extern "C" fn nsl_tensor_rmsnorm(input_ptr: i64, weight_ptr: i64, eps: f64) 
                     let input = NslTensor::from_ptr(input_ptr);
                     let ndim = input.ndim as usize;
                     let n = unsafe { *input.shape.add(ndim - 1) } as usize;
-                    let num_rows = (input.len as usize) / n;
+                    let num_rows = (input.len as usize).checked_div(n).unwrap_or(0);
                     let cpu_input = nsl_tensor_to_device(input_ptr, 0);
                     let ci = NslTensor::from_ptr(cpu_input);
                     let rms_shape = crate::memory::checked_alloc(std::mem::size_of::<i64>()) as *mut i64;
@@ -3915,12 +3987,11 @@ pub extern "C" fn nsl_tensor_rmsnorm(input_ptr: i64, weight_ptr: i64, eps: f64) 
     let effective_input_ptr = if need_contig { NslTensor::make_contiguous(x_ptr) } else { x_ptr };
 
     let input = NslTensor::from_ptr_ref(effective_input_ptr);
-    let weight = NslTensor::from_ptr_ref(w_ptr);
 
     let total = input.len as usize;
     let ndim = input.ndim as usize;
     let n = unsafe { *input.shape.add(ndim - 1) } as usize;
-    let num_rows = total / n;
+    let num_rows = total.checked_div(n).unwrap_or(0);
 
     let in_dtype = input.dtype;
     let out_shape = NslTensor::copy_shape(input.shape, ndim as i64);
@@ -3933,10 +4004,17 @@ pub extern "C" fn nsl_tensor_rmsnorm(input_ptr: i64, weight_ptr: i64, eps: f64) 
     let rms_strides = NslTensor::compute_strides(rms_shape, 1);
     let rms_data = checked_alloc(num_rows * std::mem::size_of::<f64>()) as *mut f64;
 
-    if num_rows > 0 {
+    // The row loop reads `n` consecutive values of the weight, so a strided
+    // one is copied first.
+    with_row_major([w_ptr], |[w_rm]| {
+        if num_rows == 0 {
+            return;
+        }
+        let weight = NslTensor::from_ptr_ref(w_rm);
         // SAFETY: the input is row-major with `num_rows` rows of `n`, the
         // output and the root mean squares are new and of those sizes, and the
-        // weight holds `n` values of the input's dtype from its first.
+        // weight is row-major and holds `n` values of the input's dtype
+        // (`require_norm_operands`).
         unsafe {
             if in_dtype == DTYPE_F32 {
                 let w = weight.data_f32();
@@ -3946,7 +4024,7 @@ pub extern "C" fn nsl_tensor_rmsnorm(input_ptr: i64, weight_ptr: i64, eps: f64) 
                 rmsnorm_rows(input.data_f64(), w, out_data_raw as *mut f64, num_rows, n, eps, rms_data);
             }
         }
-    }
+    });
 
     // Output allocated via checked_alloc (CPU heap) — device must be 0
     let out = Box::new(NslTensor::new(
@@ -4018,6 +4096,7 @@ pub extern "C" fn nsl_rmsnorm_dgamma_backward(
             None => dg,
         };
     }
+    require_backward_operands(dy_ptr, x_ptr, gamma_ptr);
     // Read only by the cuda device-dispatch below; the CPU arm re-binds `x`
     // from its contiguous copy.
     #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
@@ -4044,22 +4123,18 @@ pub extern "C" fn nsl_rmsnorm_dgamma_backward(
 
     // CPU reference (f64 accumulation, row-major order). Contiguous copies
     // first — the flat indexing below is meaningless on strided views
-    // (review L4); both acquires are owned refs, freed at the end.
+    // (review L4); all three acquires are owned refs, freed at the end.
     let dy_c = nsl_tensor_contiguous(dy_ptr);
     let x_c = nsl_tensor_contiguous(x_ptr);
+    let g_c = nsl_tensor_contiguous(gamma_ptr);
     let dy = NslTensor::from_ptr(dy_c);
     let x = NslTensor::from_ptr(x_c);
-    let gamma = NslTensor::from_ptr(gamma_ptr);
+    let gamma = NslTensor::from_ptr(g_c);
     let ndim = x.ndim as usize;
     let n = unsafe { *x.shape.add(ndim - 1) } as usize;
     let total = x.len as usize;
-    let num_rows = total / n;
+    let num_rows = total.checked_div(n).unwrap_or(0);
     let nf = n as f64;
-    assert_eq!(
-        gamma.len as usize, n,
-        "rmsnorm dgamma: gamma len {} != last dim {}",
-        gamma.len, n
-    );
 
     let rd = |t: &NslTensor, i: usize| -> f64 {
         if t.dtype == 1 { unsafe { *t.data_f32().add(i) as f64 } } else { unsafe { *t.data_f64().add(i) } }
@@ -4094,7 +4169,26 @@ pub extern "C" fn nsl_rmsnorm_dgamma_backward(
     }
     nsl_tensor_free(dy_c);
     nsl_tensor_free(x_c);
+    nsl_tensor_free(g_c);
     dg_ptr
+}
+
+/// What the RMSNorm backward ops ask of their operands before either device
+/// reads them: `dy` has an element for each of `x`'s, and `gamma` a value for
+/// each column of `x`'s last dimension.
+fn require_backward_operands(dy: i64, x: i64, gamma: i64) {
+    const OP: &str = "rmsnorm backward";
+    require_param_len(OP, "weight", gamma, last_dim(OP, x));
+    let (dy, x) = (NslTensor::from_ptr_ref(dy), NslTensor::from_ptr_ref(x));
+    if dy.len != x.len {
+        crate::fatal::die(
+            crate::fatal::Fatal::ShapeMismatch,
+            &format!(
+                "nsl: {OP} shape mismatch -- the gradient has {} elements but the input has {}",
+                dy.len, x.len
+            ),
+        );
+    }
 }
 
 /// Round 3 — the RMSNorm backward as one pass: `[dx, dgamma]` as an `NslList`,
@@ -4118,6 +4212,7 @@ pub extern "C" fn nsl_rmsnorm_backward_fused(
     res_ptr: i64,
     eps: f64,
 ) -> i64 {
+    require_backward_operands(dy_ptr, x_ptr, gamma_ptr);
     let pair = |dx: i64, dg: i64| {
         let list = crate::list::nsl_list_new();
         crate::list::nsl_list_push(list, dx);
@@ -4194,6 +4289,7 @@ pub extern "C" fn nsl_rmsnorm_dx_backward_add(
             nsl_rmsnorm_dx_backward_add(dy, x, g, res, eps)
         });
     }
+    require_backward_operands(dy_ptr, x_ptr, gamma_ptr);
     let x = NslTensor::from_ptr(x_ptr);
     let r = NslTensor::from_ptr(res_ptr);
     // Fallback for any shape/device/dtype mismatch: the exact decomposed
@@ -4242,6 +4338,7 @@ pub extern "C" fn nsl_rmsnorm_dx_backward(
             nsl_rmsnorm_dx_backward(dy, x, g, eps)
         });
     }
+    require_backward_operands(dy_ptr, x_ptr, gamma_ptr);
     let x = NslTensor::from_ptr(x_ptr);
 
     #[cfg(feature = "cuda")]
@@ -4267,20 +4364,19 @@ pub extern "C" fn nsl_rmsnorm_dx_backward(
         return dx;
     }
 
-    // The CPU loop reads `dy` and `x` linearly. A strided adjoint (the
-    // Transpose adjoint returns a view) or a strided input was read in storage
-    // order — `sum(rmsnorm(x).transpose(0, 1) * w)` came back up to 0.99 off
-    // in an element. `nsl_rmsnorm_dgamma_backward` and the GPU arm above
-    // already materialize both.
+    // The CPU loop reads `dy`, `x` and `gamma` linearly. A strided adjoint
+    // (the Transpose adjoint returns a view), input or weight was read in
+    // storage order — `sum(rmsnorm(x).transpose(0, 1) * w)` came back up to
+    // 0.99 off in an element. `nsl_rmsnorm_dgamma_backward` and the GPU arm
+    // above already materialize all three.
     {
-        let dy_probe = NslTensor::from_ptr(dy_ptr);
-        if !x.is_contiguous() || !dy_probe.is_contiguous() {
-            let dy_c = nsl_tensor_contiguous(dy_ptr);
-            let x_c = nsl_tensor_contiguous(x_ptr);
-            let dx = nsl_rmsnorm_dx_backward(dy_c, x_c, gamma_ptr, eps);
-            nsl_tensor_free(dy_c);
-            nsl_tensor_free(x_c);
-            return dx;
+        let strided = [dy_ptr, x_ptr, gamma_ptr]
+            .into_iter()
+            .any(|p| !NslTensor::from_ptr_ref(p).is_contiguous());
+        if strided {
+            return with_row_major([dy_ptr, x_ptr, gamma_ptr], |[dy, x, g]| {
+                nsl_rmsnorm_dx_backward(dy, x, g, eps)
+            });
         }
     }
 
@@ -4290,7 +4386,7 @@ pub extern "C" fn nsl_rmsnorm_dx_backward(
     let ndim = x.ndim as usize;
     let n = unsafe { *x.shape.add(ndim - 1) } as usize;
     let total = x.len as usize;
-    let num_rows = total / n;
+    let num_rows = total.checked_div(n).unwrap_or(0);
     let nf = n as f64;
 
     let rd = |t: &NslTensor, i: usize| -> f64 {
@@ -4363,6 +4459,8 @@ pub extern "C" fn nsl_tensor_dropout(tensor_ptr: i64, p: f64, training: i8) -> i
         }
         return out;
     }
+
+    require_float_input("dropout", tensor_ptr);
 
     // GPU dispatch: native dropout kernel with per-element PRNG
     {
@@ -4501,6 +4599,8 @@ pub extern "C" fn nsl_tensor_dropout_fwd_mask(tensor_ptr: i64, p: f64) -> i64 {
         );
         std::process::abort();
     }
+
+    require_float_input("dropout", tensor_ptr);
 
     // GPU dispatch: same kernel as the tape path (out, mask both f32).
     {
@@ -4864,10 +4964,14 @@ pub extern "C" fn nsl_tensor_conv2d(
         #[cfg(feature = "cuda")]
         {
             let c_input = nsl_tensor_contiguous(input_ptr);
-            let result = crate::cuda::gpu_conv2d_f32(
-                c_input, weight_ptr, bias_ptr,
-                stride_h as u64, stride_w as u64, pad_h as u64, pad_w as u64,
-            );
+            // The kernel reads the weight and the bias linearly: a view is
+            // copied first.
+            let result = with_row_major([weight_ptr, bias_ptr], |[w, b]| {
+                crate::cuda::gpu_conv2d_f32(
+                    c_input, w, b,
+                    stride_h as u64, stride_w as u64, pad_h as u64, pad_w as u64,
+                )
+            });
             nsl_tensor_free(c_input);
             // Record tape op on the result (same as CPU path)
             if autodiff::is_recording() {

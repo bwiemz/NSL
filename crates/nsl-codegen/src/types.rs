@@ -52,7 +52,8 @@ pub fn nsl_type_to_cl(ty: &Type) -> types::Type {
         | Type::Enum { .. }
         | Type::Module { .. }
         | Type::NoneType
-        | Type::FixedModelArray { .. } => types::I64,
+        | Type::FixedModelArray { .. }
+        | Type::FixedTensorArray { .. } => types::I64,
     }
 }
 

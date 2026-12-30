@@ -568,6 +568,7 @@ pub extern "C" fn nsl_embedding_backward(
             nsl_embedding_backward(grad, indices_ptr, weight_ptr)
         });
     }
+    require_embedding_grad("nsl_embedding_backward", grad_ptr, indices_ptr, weight_ptr);
     let grad_c = nsl_tensor_contiguous(grad_ptr);
     let idx_c = nsl_tensor_contiguous(indices_ptr);
     let weight_c = nsl_tensor_contiguous(weight_ptr);
@@ -720,6 +721,27 @@ pub extern "C" fn nsl_embedding_backward(
     publish_cpu_result_to_device(result, out_device, "ad_embedding_backward")
 }
 
+/// The scatter reads one row of `grad` for each id, by position: `grad` must
+/// hold that many values for the table's width. A table of another rank has
+/// its own message.
+fn require_embedding_grad(op: &str, grad: i64, indices: i64, weight: i64) {
+    let weight = NslTensor::from_ptr_ref(weight);
+    if weight.ndim != 2 {
+        return;
+    }
+    // SAFETY: a 2-D tensor's header holds two dimensions.
+    let width = unsafe { *weight.shape.add(1) };
+    let (rows, ids) = (NslTensor::from_ptr_ref(grad).len, NslTensor::from_ptr_ref(indices).len);
+    if ids.checked_mul(width) != Some(rows) {
+        crate::fatal::die(
+            crate::fatal::Fatal::ShapeMismatch,
+            &format!(
+                "{op}: the gradient has {rows} elements, not a row of {width} for each of the {ids} ids"
+            ),
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 5b'. nsl_embedding_backward_accum — the scatter-add straight into a buffer
 // ---------------------------------------------------------------------------
@@ -793,6 +815,7 @@ pub extern "C" fn nsl_embedding_backward_accum(
             );
         }
     }
+    require_embedding_grad("nsl_embedding_backward_accum", grad_ptr, indices_ptr, acc_ptr);
     #[cfg(feature = "cuda")]
     {
         static FORCE_CPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1566,20 +1589,32 @@ pub extern "C" fn nsl_tensor_batchnorm(
             nsl_tensor_batchnorm(x, gamma, beta, eps, _training)
         });
     }
-    let t_c = nsl_tensor_contiguous(input_ptr);
-    let inp = NslTensor::from_ptr(t_c);
-    let g = NslTensor::from_ptr(gamma_ptr);
-    let b = NslTensor::from_ptr(beta_ptr);
+    super::require_float_input("batch_norm", input_ptr);
+    super::require_same_dtype("nsl_tensor_batchnorm", input_ptr, gamma_ptr);
+    super::require_same_dtype("nsl_tensor_batchnorm", input_ptr, beta_ptr);
+    // batch_size = shape[0], channels = shape[1], spatial = product of shape[2..]
+    let shape_in = super::get_shape_vec(NslTensor::from_ptr_ref(input_ptr));
+    let [batch, channels, rest @ ..] = shape_in.as_slice() else {
+        crate::fatal::die(
+            crate::fatal::Fatal::ShapeMismatch,
+            &format!("nsl: batch_norm needs an input of at least 2 dimensions (got shape {shape_in:?})"),
+        );
+    };
+    super::require_param_len("batch_norm", "weight", gamma_ptr, *channels);
+    super::require_param_len("batch_norm", "bias", beta_ptr, *channels);
+    let (batch, channels) = (*batch as usize, *channels as usize);
+    let spatial: usize = rest.iter().map(|&d| d as usize).product::<usize>().max(1);
 
-    let ndim = inp.ndim as usize;
+    // All three are read linearly: a view is copied first.
+    let t_c = nsl_tensor_contiguous(input_ptr);
+    let g_c = nsl_tensor_contiguous(gamma_ptr);
+    let b_c = nsl_tensor_contiguous(beta_ptr);
+    let inp = NslTensor::from_ptr(t_c);
+    let g = NslTensor::from_ptr(g_c);
+    let b = NslTensor::from_ptr(b_c);
+
     let len = inp.len as usize;
     let dtype = inp.dtype;
-    let shape_slice = unsafe { std::slice::from_raw_parts(inp.shape, ndim) };
-
-    // batch_size = shape[0], channels = shape[1], spatial = product of shape[2..]
-    let batch = if ndim > 0 { shape_slice[0] as usize } else { 1 };
-    let channels = if ndim > 1 { shape_slice[1] as usize } else { len / batch.max(1) };
-    let spatial: usize = shape_slice[2..].iter().map(|&d| d as usize).product::<usize>().max(1);
 
     let elem_size = if dtype == 1 { 4 } else { 8 };
     let out_data = checked_alloc(len * elem_size);
@@ -1614,8 +1649,8 @@ pub extern "C" fn nsl_tensor_batchnorm(
             let var = var_sum / count;
             let rstd = 1.0 / (var + eps_f).sqrt();
 
-            let gc = if c < g.len as usize { unsafe { *gamma_data.add(c) } } else { 1.0 };
-            let bc = if c < b.len as usize { unsafe { *beta_data.add(c) } } else { 0.0 };
+            let gc = unsafe { *gamma_data.add(c) };
+            let bc = unsafe { *beta_data.add(c) };
 
             for n in 0..batch {
                 for s in 0..spatial {
@@ -1653,8 +1688,8 @@ pub extern "C" fn nsl_tensor_batchnorm(
             let var = var_sum / count;
             let rstd = 1.0 / (var + eps).sqrt();
 
-            let gc = if c < g.len as usize { unsafe { *gamma_data.add(c) } } else { 1.0 };
-            let bc = if c < b.len as usize { unsafe { *beta_data.add(c) } } else { 0.0 };
+            let gc = unsafe { *gamma_data.add(c) };
+            let bc = unsafe { *beta_data.add(c) };
 
             for n in 0..batch {
                 for s in 0..spatial {
@@ -1673,6 +1708,8 @@ pub extern "C" fn nsl_tensor_batchnorm(
     ));
     let out = NslTensor::publish(result);
     nsl_tensor_free(t_c);
+    nsl_tensor_free(g_c);
+    nsl_tensor_free(b_c);
     out
 }
 

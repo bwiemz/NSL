@@ -2271,6 +2271,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- norm-operands-none-reads-and-tensor-array-fields -->
+- **`layernorm` and `rmsnorm` check their weight and bias before reading them.** `rmsnorm` read as many values as the input's last dimension whatever the weight held: a shorter weight was read past its end, and an expanded or transposed one was read in storage order, both giving wrong values without a word. A weight or bias now has to hold exactly that many values (in any shape, read in index order); any other count stops the program with a shape mismatch, including the longer one `layernorm` used to cut off. The RMSNorm backward ops, the embedding gradient and `batch_norm` check the sizes of what they read in the same way.
+- A norm or `dropout` given an integer tensor, such as the ids of a `DataLoader` batch, aborted with a Rust panic. It now stops with a message naming the dtype. `dropout` outside training still passes any tensor through.
+- Reading a `none` tensor back from a dict (`d["k"]` or `d.k`) aborted with `clone called on null tensor`. It reads back as `none`, as from a field, a list or a tuple, and `!= none` tests it.
+- **A model field declared `[Tensor; N]` can be read.** `m.r[0]` failed with `cannot index ... not a list`. An element can be read by a literal or computed index, the field can be looped over and measured with `len`, and gradients pass through it. Its elements cannot be assigned (writing into one, `m.r[0][i] = v`, works), and it cannot be printed or sliced as a whole. Such a field was never trained or saved: `train`, `model_save` and `model_load` now refuse a model that has one, unless its name starts with `_`.
+
 <!-- nan-relu-sign-and-bad-indices -->
 - **`relu` and `sign` keep a NaN.** Both turned it into 0, so a network that had diverged could go on reporting finite losses. On the CPU, `relu`'s gradient passes a NaN input the incoming gradient, as PyTorch's does, in both AD modes; `abs` and `l1_loss` still give a NaN input no gradient. `sign(NaN)` is NaN as in NumPy (PyTorch gives 0); `nsl.math`'s scalar `sign` agrees. The CUDA kernels are unchanged: `relu` and `sign` still give 0 there, and `relu`'s tape-AD gradient still gives a NaN input none.
 - The `Lion` optimizer, which steps by `sign`, writes a NaN gradient into the weight (on the CPU), as SGD, Adam and AdamW do. It used to leave that weight unchanged for the rest of training without a word: its momentum had become NaN, and `sign(NaN)` was 0.

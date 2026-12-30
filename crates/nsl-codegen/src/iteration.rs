@@ -37,6 +37,8 @@ enum Source {
     /// Nothing: the cursor is the element.
     Range,
     List(Value),
+    /// The inline element slots of a model's `[Tensor; N]` field.
+    Slots(Value),
     /// A tensor this iteration holds a reference to.
     Rows(Value),
     /// A value of unknown type: a list, or a tensor.
@@ -227,6 +229,13 @@ impl Compiler<'_> {
             return Ok(Iteration { cursor, stop, step, source, elem, made: None });
         }
         let value = self.compile_expr(builder, state, iterable)?;
+        // A `[Tensor; N]` field: `value` is the address of its N inline slots.
+        if let Type::FixedTensorArray { element, size } = ty.strip_borrow() {
+            let stop = builder.ins().iconst(cl_types::I64, *size);
+            let source = Source::Slots(value);
+            let elem = element.as_ref().clone();
+            return Ok(Iteration { cursor, stop, step, source, elem, made: None });
+        }
         if ty.is_indeterminate() {
             let stop = self.compile_call_by_name(builder, "nsl_value_len", &[value])?;
             let source = Source::Untyped(value);
@@ -331,6 +340,12 @@ impl Compiler<'_> {
             Source::Rows(tensor) => {
                 let axis = builder.ins().iconst(cl_types::I64, 0);
                 return self.compile_call_by_name(builder, "nsl_tensor_select", &[tensor, axis, cursor]);
+            }
+            Source::Slots(base) => {
+                let offset = builder.ins().imul_imm_s(cursor, 8);
+                let addr = builder.ins().iadd(base, offset);
+                let flags = cranelift_codegen::ir::MemFlagsData::trusted();
+                return Ok(builder.ins().load(cl_types::I64, flags, addr, 0));
             }
             Source::List(list) => ("nsl_list_get", list),
             Source::Untyped(value) => ("nsl_value_get", value),
