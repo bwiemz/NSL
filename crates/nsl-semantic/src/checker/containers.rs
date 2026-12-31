@@ -1005,6 +1005,18 @@ impl TypeChecker<'_> {
         }
     }
 
+    /// A `[Tensor; N]` field given to a parameter with no type. The value is
+    /// the address of the field's slots inside the model, which the body would
+    /// read as a tensor's or a list's. No annotation declares such a parameter
+    /// (`[Tensor; N]` there names no type), so there is none to suggest.
+    pub(crate) fn refuse_tensor_array_argument(&mut self, i: usize, span: Span, ty: &Type) {
+        self.error(
+            format!("argument {} is {}, a model's field that no parameter can take", i + 1, self.describe(ty)),
+            span,
+            "pass the model, or one element of the field",
+        );
+    }
+
     /// The result of a builtin that reduces numbers, a list or a string to
     /// one value, or None where the tensor rules decide.
     pub(crate) fn check_reduction(&mut self, name: &str, args: &[Type], span: Span) -> Option<Type> {
