@@ -2276,6 +2276,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - Only functions returning a tensor, a number, a bool or nothing did, so `fn report(x: Tensor) -> str` kept every intermediate of every call. Sixty calls on 4 MB tensors peaked at 235 to 464 MB and now peak at 12 to 17 MB.
   - A local is freed only where no use of it, or of another name for its tensor, can leave a holder behind. A tensor stored in a list, dict or struct, captured by a lambda, passed to a function not proven to let go of it, or bound by a name some `for` or `match` also binds is kept, as before.
   - Such a function now takes a rebound tensor parameter (`x = f(x)`) too, and frees what the name held.
+<!-- A release checks whether the variable holds a borrow (2026-12-31). -->
+- **A tensor a name only borrowed is no longer freed because another path owns one under that name.** After `if k: let t = p else: let t = x * 2.0`, or a loop whose body does `let t = p` and then returns, breaks or comes round again, the function could release `t` while it held `p`. The caller then read freed memory, or the program aborted with `invalid tensor handle`. Releasing such a variable now checks, at run time, whether the value in it was borrowed.
 <!-- tensor-array-is-no-argument -->
 - **A `[Tensor; N]` field given to a parameter with no type is a compile error.** `f(m.ws)` and `m.ws |> f` compiled, and the function read the address of the field's slots as a tensor or a list: the program stopped at run time with `invalid tensor handle`. Pass the model, or one element.
 
