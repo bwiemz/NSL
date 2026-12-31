@@ -797,7 +797,7 @@ impl Compiler<'_> {
         // The same walk over the body, for tensors. Under linear types a
         // binding moves its tensor instead.
         if state.ownership.lowering.is_none() {
-            state.owning_names = self.names_owning_their_tensor(body);
+            (state.owning_names, state.flagged_names) = self.names_owning_their_tensor(body);
         }
         // Under linear types a use gives a reference up, and a dtype method's
         // values are bits.
