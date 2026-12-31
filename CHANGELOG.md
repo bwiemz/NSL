@@ -2271,6 +2271,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- tensor-array-is-no-argument -->
+- **A `[Tensor; N]` field given to a parameter with no type is a compile error.** `f(m.ws)` and `m.ws |> f` compiled, and the function read the address of the field's slots as a tensor or a list: the program stopped at run time with `invalid tensor handle`. Pass the model, or one element.
+
 <!-- lent-copy-keeps-its-tensor -->
 - **A copy of a list no longer reads a tensor after it was freed.** A list literal or constructor borrows a named tensor until something may still need it after the name lets go, and a copy of the list was not counted as such a something. Rebinding the name then freed the tensor, and reading the copy returned whatever took its memory.
   - This affected `reversed`, `sorted`, `zip`, `enumerate`, `filter` and slicing of lists, an element or field read into a struct or dict (`Box(t=xs[0])`, `Box(xs=[s])` then `reversed(b.xs)`), and functions, methods, lambdas and nested functions that return such a copy of what they are given.
