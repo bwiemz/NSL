@@ -2272,7 +2272,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 ### Fixed
 
 <!-- A loop that reuses a number's name leaves one variable (2026-12-31). -->
-- **A `for` or `while let` that reuses the name of a number or flag no longer loses the value outside the loop.** After `let c = 5`, a `for c in …` inside a branch or loop that never ran left `c` reading 0, and on the next turn of an enclosing loop, statements above the `for` still read the old value. This covers a name declared by `let`, or as a parameter annotated `int`, `float` or `bool`, that every binding in the function gives an `int`, `float` or `bool`. A name that also holds anything else is unchanged.
+- **A `for` or `while let` that reuses the name of a number or flag no longer loses the value outside the loop.** After `let c = 5`, a `for c in …` inside a branch or loop that never ran left `c` reading 0, and on the next turn of an enclosing loop, statements above the `for` still read the old value. This covers a name declared by `let`, or as a parameter annotated `int`, `float` or `bool`, that every binding in the function gives an `int`, `float` or `bool`. A name that also holds anything else is unchanged, as is one whose loop values are stored at another width (`int32` over a `range`).
 
 <!-- lent-copy-keeps-its-tensor -->
 - **A copy of a list no longer reads a tensor after it was freed.** A list literal or constructor borrows a named tensor until something may still need it after the name lets go, and a copy of the list was not counted as such a something. Rebinding the name then freed the tensor, and reading the copy returned whatever took its memory.
