@@ -870,10 +870,8 @@ impl Compiler<'_> {
                     self.update_non_owning_binding(state, *sym, Some(source));
                 }
                 // `+=` and its kin always make a new value.
-                let lent = matches!(op, AssignOp::Assign)
-                    && !took_reference
-                    && state.non_owning_symbols.contains(sym);
-                self.note_slot(builder, state, *sym, lent);
+                let assigned = matches!(op, AssignOp::Assign).then_some(value);
+                self.note_binding(builder, state, *sym, assigned, took_reference);
                 // Free intermediate tensor temporaries (keep final_val which is now owned by the variable)
                 self.free_tensor_temporaries(builder, state, Some(final_val));
                 // M38b: Free linear tensors consumed during this assignment's RHS

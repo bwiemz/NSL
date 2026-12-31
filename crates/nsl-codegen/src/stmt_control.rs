@@ -523,7 +523,7 @@ impl Compiler<'_> {
         self.free_loop_lets(builder, state, &predecl_syms);
         if !carried.is_empty() {
             let ran = builder.use_var(ran);
-            self.hold_unbound(builder, &carried, ran)?;
+            self.hold_unbound(builder, state, &carried, ran)?;
         }
         self.end_paths(state);
         Ok(())
@@ -608,7 +608,7 @@ impl Compiler<'_> {
         };
         if !carried.is_empty() {
             let any = self.iteration_has_next(builder, &iteration);
-            self.hold_unbound(builder, &carried, any)?;
+            self.hold_unbound(builder, state, &carried, any)?;
         }
 
         let header_block = builder.create_block();

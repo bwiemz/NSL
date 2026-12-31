@@ -2941,7 +2941,6 @@ impl Compiler<'_> {
                                 builder.def_var(var, held);
                                 state.param_symbols.remove(&param.name);
                                 state.non_owning_symbols.remove(&param.name);
-                                self.note_slot(builder, state, param.name, false);
                                 let ty = state.variable_types.get(&param.name);
                                 if !ty.is_some_and(Type::is_tensor) {
                                     state.variable_types.insert(

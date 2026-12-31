@@ -609,13 +609,51 @@ main()
     ]);
 }
 
+/// Builds `source`, which ends by printing `done`, and runs it with too
+/// little memory for what a leak in any of its loops would hold.
+#[cfg(target_os = "linux")]
+#[track_caller]
+fn runs_within_memory(source: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("program.nsl"), source).unwrap();
+    let program = dir.path().join("prog");
+    let out = Command::new(env!("CARGO_BIN_EXE_nsl"))
+        .args(["build", "program.nsl", "-o", program.to_str().unwrap()])
+        .current_dir(dir.path())
+        .env(
+            "NSL_STDLIB_PATH",
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib"),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg("ulimit -v 150000; exec ./prog")
+        .current_dir(dir.path())
+        .env("MALLOC_ARENA_MAX", "1")
+        .env("NSL_CPU_THREADS", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && out.stdout.ends_with(b"done\n"),
+        "{:?}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// Names a pattern also binds, holding tensors of their own. Each function
 /// replaces a 4 MB tensor 60 times under 150 MB of address space.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_name_a_pattern_also_binds_is_still_released() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = r#"fn by_for(x: Tensor, l: List<Tensor>) -> int:
+    runs_within_memory(
+        r#"fn by_for(x: Tensor, l: List<Tensor>) -> int:
     let t = x * 2.0
     for i in range(60):
         let t = x * 3.0
@@ -666,35 +704,87 @@ print(by_assign(x))
 print(by_let(x))
 print(by_update(x))
 print("done")
-"#;
-    std::fs::write(dir.path().join("program.nsl"), source).unwrap();
-    let program = dir.path().join("prog");
-    let out = Command::new(env!("CARGO_BIN_EXE_nsl"))
-        .args(["build", "program.nsl", "-o", program.to_str().unwrap()])
-        .current_dir(dir.path())
-        .env(
-            "NSL_STDLIB_PATH",
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib"),
-        )
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+"#,
     );
-    let out = Command::new("sh")
-        .arg("-c")
-        .arg("ulimit -v 150000; exec ./prog")
-        .current_dir(dir.path())
-        .env("MALLOC_ARENA_MAX", "1")
-        .env("NSL_CPU_THREADS", "1")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success() && out.stdout.ends_with(b"done\n"),
-        "{:?}\n{}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr)
+}
+
+/// A borrow that may as well be a new tensor (a row of an untyped value, a
+/// call or `if` that may hand one back, an alias of a name that owns) is not
+/// recorded as one: its release is the only one the tensor gets.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_may_have_been_made_here_is_still_released() {
+    runs_within_memory(
+        r#"fn by_alias(q: Tensor, c: int) -> int:
+    let ls: List<Tensor> = []
+    for y in ls:
+        print(1)
+    let x = q * 1.0
+    for x in ls:
+        print(1)
+    let y = q * 1.0
+    for i in range(60):
+        x = q * 2.0
+        if c > 100:
+            x = q
+        let y = x
+    return 0
+
+fn by_row(p) -> int:
+    let x = ones([4])
+    for i in range(60):
+        x = p[0]
+    return 0
+
+fn by_value(p) -> int:
+    let gs = [|v| v * 2.0]
+    let x = ones([4])
+    for i in range(60):
+        x = gs[0](p)
+    return 0
+
+fn by_call(v, k: int) -> int:
+    let g = |a| a if k > 0 else a * 2.0
+    let t = v * 1.0
+    for i in range(60):
+        t = t * 1.0
+        let t = g(v)
+        let u = t
+    return 0
+
+fn by_if(v, c: bool) -> int:
+    let t = v * 1.0
+    for i in range(60):
+        t = t * 1.0
+        let t = v if c else v * 2.0
+        let u = t
+    return 0
+
+fn by_hold(p: Tensor, c: bool, e: List<Tensor>):
+    let t = p * 1.0
+    for i in range(2):
+        t = t * 1.0
+        if c:
+            let t = p
+        else:
+            t = p * 2.0
+        if i == 0:
+            for t in e:
+                print(1)
+
+let x = ones([1000, 1000])
+print(by_alias(x, 0))
+print(by_row(ones([2, 1000, 1000])))
+print(by_value(x))
+print(by_call(x, 0))
+print(by_if(x, false))
+let e: List<Tensor> = []
+let i = 0
+while i < 60:
+    let p = ones([1000, 1000])
+    by_hold(p, true, e)
+    i += 1
+print("done")
+"#,
     );
 }

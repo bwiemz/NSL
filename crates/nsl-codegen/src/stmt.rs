@@ -478,8 +478,7 @@ impl Compiler<'_> {
                         }
                         // `let q = (p)` borrows as `let q = p` does.
                         self.update_non_owning_binding(state, sym, value.as_ref().map(unparen));
-                        let lent = !took_reference && state.non_owning_symbols.contains(&sym);
-                        self.note_slot(builder, state, sym, lent);
+                        self.note_binding(builder, state, sym, value.as_ref(), took_reference);
 
                         // Free intermediate tensor temporaries (keep init_val which is now owned by the variable)
                         self.free_tensor_temporaries(builder, state, Some(init_val));

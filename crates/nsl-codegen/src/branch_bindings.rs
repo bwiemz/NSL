@@ -518,23 +518,23 @@ impl Compiler<'_> {
     /// may release it.
     ///
     /// The second result is the flagged names (see [`Self::note_slot`]): those
-    /// bound where only some paths go, or also by a pattern, a parameter or
-    /// something that is not a tensor. Any other name is bound in the order
-    /// the statements are compiled in, so its mark is right.
+    /// whose mark may not fit the path taken. Every other name takes a
+    /// reference wherever it is bound to a borrow, or is bound in one place or
+    /// in the order the statements are compiled in.
     pub(crate) fn names_owning_their_tensor(
         &self,
         body: &[Stmt],
     ) -> (HashMap<Symbol, bool>, HashSet<Symbol>) {
         let Scan { sites, conditional, excluded, unreferenced, .. } = self.scan_bindings(body);
-        let flagged = sites
-            .keys()
-            .filter(|name| conditional.contains(name) || excluded.contains(name))
-            .copied()
-            .collect();
-        let owning = conditional
+        let owning: HashMap<Symbol, bool> = conditional
             .into_iter()
             .filter(|name| sites[name] > 1 && !excluded.contains(name))
             .map(|name| (name, !unreferenced.contains(&name)))
+            .collect();
+        let flagged = sites
+            .keys()
+            .filter(|name| excluded.contains(name) || owning.get(name) == Some(&false))
+            .copied()
             .collect();
         (owning, flagged)
     }
@@ -560,6 +560,75 @@ impl Compiler<'_> {
         if !state.current_block.is_some_and(|block| is_block_filled(builder, block)) {
             let value = builder.ins().iconst(cl_types::I8, i64::from(borrowed));
             builder.def_var(flag, value);
+        }
+    }
+
+    /// [`Self::note_slot`] for a `let` or an assignment of `value`.
+    ///
+    /// The mark says the name *may* borrow. Only a borrow that something else
+    /// is sure to hold is recorded: where the tensor may have been made here
+    /// (by a call or an `if` that may also hand one back, or as a row of a
+    /// value of unknown type) the flag stays clear, and releases go by the
+    /// marks.
+    pub(crate) fn note_binding(
+        &self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        name: Symbol,
+        value: Option<&Expr>,
+        took_reference: bool,
+    ) {
+        let Some(flag) = borrow_flag(builder, state, name) else {
+            return;
+        };
+        if state.current_block.is_some_and(|block| is_block_filled(builder, block)) {
+            return;
+        }
+        let value = value.filter(|_| !took_reference && state.non_owning_symbols.contains(&name));
+        let held = match value.map(|value| &unparen(value).kind) {
+            // What another local holds, as far as it borrowed it itself.
+            Some(ExprKind::Ident(source)) => {
+                let lender = !state.param_symbols.contains(source)
+                    && !state.borrowed_batch_symbols.contains(source);
+                match lender.then(|| borrow_flag(builder, state, *source)).flatten() {
+                    Some(source) => builder.use_var(source),
+                    None => builder.ins().iconst(cl_types::I8, 1),
+                }
+            }
+            // An element of a list or tuple, or a field, that outlives this.
+            Some(ExprKind::Subscript { object, .. }) => {
+                let list = matches!(
+                    self.node_type(object.id).strip_borrow(),
+                    Type::List(_) | Type::Tuple(_)
+                );
+                builder.ins().iconst(cl_types::I8, i64::from(list && is_place(object)))
+            }
+            Some(ExprKind::MemberAccess { object, .. }) => {
+                builder.ins().iconst(cl_types::I8, i64::from(is_place(object)))
+            }
+            _ => builder.ins().iconst(cl_types::I8, 0),
+        };
+        builder.def_var(flag, held);
+    }
+
+    /// `name`, in each of `slots`, has a reference of its own unless `bound`.
+    pub(crate) fn own_unless(
+        &self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        name: Symbol,
+        slots: [Variable; 2],
+        bound: Value,
+    ) {
+        if !state.flagged_names.contains(&name) {
+            return;
+        }
+        for slot in slots {
+            let flag = flag_of(builder, state, slot);
+            let was = builder.use_var(flag);
+            let none = builder.ins().iconst(cl_types::I8, 0);
+            let now = builder.ins().select(bound, was, none);
+            builder.def_var(flag, now);
         }
     }
 
@@ -713,6 +782,18 @@ impl Compiler<'_> {
                 _ => {}
             }
         }
+    }
+}
+
+/// A name, or an element or field reached from one: what it holds is still
+/// held after the statement.
+fn is_place(expr: &Expr) -> bool {
+    match &unparen(expr).kind {
+        ExprKind::Ident(_) => true,
+        ExprKind::Subscript { object, .. } | ExprKind::MemberAccess { object, .. } => {
+            is_place(object)
+        }
+        _ => false,
     }
 }
 

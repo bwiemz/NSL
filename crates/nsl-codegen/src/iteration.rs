@@ -66,6 +66,8 @@ pub(crate) struct Carried {
     var: Variable,
     ty: cl_types::Type,
     owns_tensor: bool,
+    /// The variable the name had when the loop began.
+    before: Variable,
 }
 
 impl Compiler<'_> {
@@ -468,7 +470,7 @@ impl Compiler<'_> {
                 && !state.param_symbols.contains(&name)
                 && !state.non_owning_symbols.contains(&name)
                 && !state.borrowed_batch_symbols.contains(&name);
-            carried.push(Carried { name, var, ty, owns_tensor });
+            carried.push(Carried { name, var, ty, owns_tensor, before });
         }
         carried
     }
@@ -502,6 +504,7 @@ impl Compiler<'_> {
     pub(crate) fn hold_unbound(
         &mut self,
         builder: &mut FunctionBuilder,
+        state: &mut FuncState,
         carried: &[Carried],
         bound: Value,
     ) -> Result<(), CodegenError> {
@@ -510,6 +513,7 @@ impl Compiler<'_> {
             let none = builder.ins().iconst(cl_types::I64, 0);
             let held = builder.ins().select(bound, none, value);
             self.compile_call_by_name(builder, "nsl_tensor_retain", &[held])?;
+            self.own_unless(builder, state, name.name, [name.before, name.var], bound);
         }
         Ok(())
     }
