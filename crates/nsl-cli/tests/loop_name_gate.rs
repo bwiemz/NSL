@@ -226,6 +226,51 @@ print(c)
     ]);
 }
 
+/// The name belongs to a loop, and a loop inside it uses it again.
+#[test]
+fn a_loop_keeps_the_name_of_the_loop_around_it() {
+    prints(&[
+        (
+            r#"for c in range(2):
+    for c in range(0):
+        pass
+    print(c)
+"#,
+            "0 1",
+        ),
+        (
+            r#"fn f(k: int) -> int:
+    for (e, v) in enumerate([4, 7, 9]):
+        if k > 0:
+            for e in [100]:
+                pass
+        print(e)
+    let e = 10
+    return e
+
+print(f(0))
+"#,
+            "0 1 2 10",
+        ),
+        (
+            r#"fn f() -> int:
+    let c = 5
+    for a in [5, 5]:
+        print(c)
+        for q in range(0):
+            for a in [1]:
+                pass
+        for c in [a]:
+            pass
+    return 0
+
+print(f())
+"#,
+            "5 5 0",
+        ),
+    ]);
+}
+
 /// A variable the loop may not write to: a train step's batch, or one that
 /// holds a handle, whatever the last type recorded for the name.
 #[test]

@@ -469,7 +469,12 @@ impl Compiler<'_> {
         let mut carried = Vec::new();
         for name in names {
             let before = state.variables.get(&name).copied();
-            let Some((before, ty)) = before.filter(|_| !state.loop_only_names.contains(&name)) else {
+            // A number or flag that only a loop has bound may belong to one
+            // around this loop, where the program can still read it.
+            let readable = |_: &(Variable, _)| {
+                !state.loop_only_names.contains(&name) || state.number_names.contains(&name)
+            };
+            let Some((before, ty)) = before.filter(readable) else {
                 state.loop_only_names.insert(name);
                 state.variables.insert(name, (placeholder, cl_types::I64));
                 continue;
