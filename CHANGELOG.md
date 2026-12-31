@@ -2271,6 +2271,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- A loop that reuses a number's name leaves one variable (2026-12-31). -->
+- **A `for` or `while let` that reuses the name of an `int`, `float` or `bool` no longer loses the value outside the loop.** After `let c = 5`, a `for c in …` inside a branch or loop that never ran left `c` reading 0, and on the next turn of an enclosing loop, statements above the `for` still read the old value. A name of another type is unchanged.
+
 <!-- untyped-param-store-keeps-its-tensor -->
 - **Storing a parameter that has no type no longer leaves the container reading freed memory.** In `fn record(loss, history: List<Tensor>): history.append(loss)`, the compiler did not know `loss` was a tensor, so the list took no reference; the caller then freed its temporary and `history` read whatever took the memory.
   - This covers appending or assigning into a list or dict, another name for the parameter, a list, tuple, dict or struct built around it, and the same inside methods, nested functions and lambdas.

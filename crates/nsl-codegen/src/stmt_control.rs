@@ -522,6 +522,8 @@ impl Compiler<'_> {
             let ran = builder.use_var(ran);
             self.hold_unbound(builder, &carried, ran)?;
         }
+        let value_ty = self.node_type(expr.id).clone();
+        self.return_carried(builder, state, &carried, &value_ty);
         self.end_paths(state);
         Ok(())
     }
@@ -668,6 +670,7 @@ impl Compiler<'_> {
         builder.seal_block(exit_block);
         state.current_block = Some(exit_block);
         self.free_loop_lets(builder, state, &predecl_syms);
+        self.return_carried(builder, state, &carried, iteration.element_type());
         self.end_iteration(builder, state, &iteration)
     }
 

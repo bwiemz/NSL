@@ -20,6 +20,7 @@ use nsl_semantic::types::{Shape, Type};
 use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::error::CodegenError;
+use crate::stmt::is_scalar_result;
 
 pub(crate) struct Iteration {
     cursor: Variable,
@@ -46,6 +47,10 @@ enum Source {
 }
 
 impl Iteration {
+    pub(crate) fn element_type(&self) -> &Type {
+        &self.elem
+    }
+
     /// Is each element a new tensor, for whoever runs the loop to free?
     pub(crate) fn makes_rows(&self) -> bool {
         matches!(self.source, Source::Rows(_))
@@ -66,6 +71,9 @@ pub(crate) struct Carried {
     var: Variable,
     ty: cl_types::Type,
     owns_tensor: bool,
+    /// The variable the name had before, where nothing says it held anything
+    /// but a number or a flag.
+    outer: Option<Variable>,
 }
 
 impl Compiler<'_> {
@@ -462,11 +470,16 @@ impl Compiler<'_> {
             let var = builder.declare_var(ty);
             builder.def_var(var, value);
             state.variables.insert(name, (var, ty));
+            let outer = state
+                .variable_types
+                .get(&name)
+                .is_none_or(is_scalar_result)
+                .then_some(before);
             let owns_tensor = state.variable_types.get(&name).is_some_and(Type::is_tensor)
                 && !state.param_symbols.contains(&name)
                 && !state.non_owning_symbols.contains(&name)
                 && !state.borrowed_batch_symbols.contains(&name);
-            carried.push(Carried { name, var, ty, owns_tensor });
+            carried.push(Carried { name, var, ty, owns_tensor, outer });
         }
         carried
     }
@@ -488,6 +501,30 @@ impl Compiler<'_> {
                 let value = builder.use_var(bound);
                 builder.def_var(name.var, value);
                 state.variables.insert(name.name, (name.var, ty));
+            }
+        }
+    }
+
+    /// After a loop over values of type `element`: give each number or flag it
+    /// carried the variable it had before. The name is then one variable to
+    /// all that surrounds the loop, so a path that skips the loop, and the
+    /// next turn of an enclosing one, read what it holds.
+    pub(crate) fn return_carried(
+        &self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        carried: &[Carried],
+        element: &Type,
+    ) {
+        if !all_scalar(element) {
+            return;
+        }
+        for name in carried {
+            let Some(outer) = name.outer else { continue };
+            if state.variables.get(&name.name) == Some(&(name.var, name.ty)) {
+                let value = builder.use_var(name.var);
+                builder.def_var(outer, value);
+                state.variables.insert(name.name, (outer, name.ty));
             }
         }
     }
@@ -559,5 +596,15 @@ impl Compiler<'_> {
             PatternKind::Wildcard => Ok(()),
             _ => Err(CodegenError::new("only ident, tuple, and list patterns in for loops")),
         }
+    }
+}
+
+/// A number or a flag, or a tuple or list of only those: nothing a pattern
+/// takes from it is a handle.
+fn all_scalar(ty: &Type) -> bool {
+    match ty {
+        Type::Tuple(parts) => parts.iter().all(all_scalar),
+        Type::List(element) => all_scalar(element),
+        other => is_scalar_result(other),
     }
 }
