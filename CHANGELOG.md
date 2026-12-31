@@ -2274,6 +2274,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 <!-- A train body runs again, so a loop in it cannot retype an outer name (2026-12-31). -->
 - **A loop in a `step`, `eval` or callback body can no longer give a name from outside the body a value of another type.** The body runs again, and its next run read what the loop had left: after `for k in ones([2, 2])` in a step, the second step printed a tensor handle as the int `k`. This is now a compile error, as it already was in a loop nested in another loop. Some such programs ran correctly by accident and are now refused too; use another loop variable name. A name that only the body declares, or one of the same type, is unaffected.
   - A `let` of an outer name inside a block, the body included, writes the same variable and no longer hides such a reuse. Reading the outer name after `if c: let k = 5` followed by a row loop over `k` printed a tensor handle, with or without a train block, and is now a compile error.
+<!-- tensor-array-is-no-argument -->
+- **A `[Tensor; N]` field given to a parameter with no type is a compile error.** `f(m.ws)` and `m.ws |> f` compiled, and the function read the address of the field's slots as a tensor or a list: the program stopped at run time with `invalid tensor handle`. Pass the model, or one element.
 
 <!-- lent-copy-keeps-its-tensor -->
 - **A copy of a list no longer reads a tensor after it was freed.** A list literal or constructor borrows a named tensor until something may still need it after the name lets go, and a copy of the list was not counted as such a something. Rebinding the name then freed the tensor, and reading the copy returned whatever took its memory.

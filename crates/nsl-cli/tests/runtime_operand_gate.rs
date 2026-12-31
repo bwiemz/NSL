@@ -438,3 +438,25 @@ fn what_a_tensor_array_field_does_not_support_is_refused() {
     // A `_` name marks a field that holds no parameters, as for a list.
     stdout_of(&[], &format!("{}model_save(m, \"m.nslm\")\n", model.replace(" r:", " _r:").replace("self.r", "self._r")));
 }
+
+/// A parameter with no type was given the address of the field's slots, and
+/// its body read that as a tensor's or a list's.
+#[test]
+fn a_tensor_array_field_is_not_an_argument() {
+    let model = "model M:\n    r: [Tensor; 2] = ones([2])\n\
+                 fn f(x) -> Tensor:\n    return x + 1.0\n\
+                 fn g(x: [Tensor; 2]) -> Tensor:\n    return x[1]\n\
+                 model K:\n    s: int = 0\n\
+                 \x20   fn go(self, x) -> Tensor:\n        return x + 1.0\n\
+                 let m = M()\nlet k = K()\nlet h = |x| x + 1.0\n";
+    for call in ["f(m.r)", "m.r |> f", "g(m.r)", "k.go(m.r)", "h(m.r)"] {
+        assert_stops(
+            &format!("{model}print({call})\n"),
+            None,
+            "a model's field that no parameter can take",
+        );
+    }
+    // The model itself and an element of the field still are.
+    let source = format!("{model}fn e(m: M) -> Tensor:\n    return m.r[0]\nprint(e(m))\nprint(f(m.r[1]))\n");
+    assert_eq!(stdout_of(&[], &source), "tensor([1.0, 1.0])\ntensor([2.0, 2.0])\n");
+}
