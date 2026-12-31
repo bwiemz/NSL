@@ -2449,6 +2449,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - Where the second name is itself kept, say stored in a struct, nothing changes. Nor does anything for a list of tensors or of other values.
   - Loops carrying a list over to the next iteration peaked at 61 MB (300,000 iterations) and 200 MB (a million); both now peak at 13 MB.
 
+<!-- A dict that a `for` walks is freed, all but its keys (2026-12-31). -->
+- **A dict that a `for` or a comprehension walks is freed when its `let` runs again and when its function returns.** `for k in d` counted as a use that might keep the dict, so a dict built and then walked stayed allocated until the program exited.
+  - Byte-pair-encoding training that counts pairs into a new dict and walks it in each of 300 merges peaked at 82 MB and now peaks at 52 MB, with the same results. A loop that makes and walks a one-entry dict a million times went from 276 MB to 32 MB.
+  - This covers a dict of int, float, bool or str values walked by its name, where nothing else holds it.
+  - The key strings of a walked dict are still kept, since the loop variable is one of them and may be in a name or a container. So is the whole dict where its values are lists, tensors or anything else; where it is walked any other way (`for k in (d)`, `d.keys()`); where it is both assigned (`d = {}`) and walked; and where a `let` inside a loop over it binds its name again.
+
 <!-- A loop frees the list it made for itself (2026-12-28). -->
 - **A loop over a string, a dict or a list written in place no longer keeps that list until the program exits.**
   - `for ch in s` lists the characters and `for k in d` the keys, and `for v in [a, b]`, a comprehension, a slice, `split`, `sorted`, `reversed`, `zip`, `enumerate`, `map` and `filter` build a list to walk. None of these were freed. The list is now freed when the loop ends, also for a comprehension and for `min`, `max`, `sum`, `mean`, `map` and `filter`, and when a `return` leaves the loop. A program's own function with the name of one of those builtins keeps its list.
