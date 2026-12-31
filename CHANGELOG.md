@@ -2272,7 +2272,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 ### Fixed
 
 <!-- A `grad` block no longer keeps the rest of its function's containers (2026-12-31). -->
-- **A `train`, `grad` or `distill` block no longer stops the rest of its function freeing containers.** One block anywhere in a function or at the top level kept every list, dict, string and struct there, and with them their tensors, so a list rebuilt each step of a hand-written training loop grew without limit. Now only the containers a block names are kept.
+- **A `train`, `grad` or `distill` block no longer stops the rest of its function freeing containers.** One block anywhere in a function or at the top level kept every list, dict, string and struct there, and with them their tensors, so a list rebuilt each step of a hand-written training loop grew without limit. Now only the containers a block names are kept. A tensor read out of such a list into a name the block uses (`let x = batch[0]`) is still never freed.
 
 <!-- lent-copy-keeps-its-tensor -->
 - **A copy of a list no longer reads a tensor after it was freed.** A list literal or constructor borrows a named tensor until something may still need it after the name lets go, and a copy of the list was not counted as such a something. Rebinding the name then freed the tensor, and reading the copy returned whatever took its memory.
