@@ -28,6 +28,20 @@ impl Compiler<'_> {
         Ok(is_no_grad)
     }
 
+    /// What a method that runs off its end releases: the names it took a
+    /// reference for, and its containers.
+    pub(crate) fn free_method_end(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+    ) -> Result<(), CodegenError> {
+        if !state.rebound_params.is_empty() && !state.flags.in_tape_region {
+            let rebound = state.rebound_params.clone();
+            self.emit_local_sweep(builder, state, Some(&rebound), None);
+        }
+        self.free_owned(builder, state, None)
+    }
+
     pub fn compile_fn_def(&mut self, fn_def: &FnDef) -> Result<(), CodegenError> {
         self.compile_fn_def_named(fn_def, None)
     }
@@ -204,6 +218,7 @@ impl Compiler<'_> {
             }
 
             self.open_owned_slots(&mut builder, &mut state, &fn_def.body.stmts);
+            self.own_rebound_params(&mut builder, &mut state, &fn_def.params, &fn_def.body.stmts)?;
             for stmt in &fn_def.body.stmts {
                 self.compile_stmt(&mut builder, &mut state, stmt)?;
             }

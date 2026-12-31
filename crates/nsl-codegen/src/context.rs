@@ -356,6 +356,9 @@ pub struct FuncState {
     pub current_function_name: Option<String>,
     /// Semantic types for variables, used by step-variable cleanup to identify tensors.
     pub variable_types: HashMap<Symbol, nsl_semantic::types::Type>,
+    /// Parameters that take a reference of their own, and the other names for
+    /// them; see `rebound_params.rs`.
+    pub rebound_params: HashSet<Symbol>,
     /// ELTLS Task 16.1: Symbols that were pre-declared by the loop-body
     /// let-tensor predeclare pass. Used by eltls_clear_old_slot to unlock
     /// the slot-free path even when variable_types has no recorded entry
@@ -437,6 +440,7 @@ impl FuncState {
             weights_by_name: HashMap::new(),
             current_function_name: None,
             variable_types: HashMap::new(),
+            rebound_params: HashSet::new(),
             eltls_loop_predeclared: HashSet::new(),
             sweepable_dict_locals: HashSet::new(),
             dict_loop_rebind: HashSet::new(),
