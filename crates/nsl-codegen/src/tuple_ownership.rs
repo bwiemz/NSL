@@ -22,7 +22,9 @@
 //! That holds only while whoever takes a tuple apart knows what is in it, so
 //! a reference is given up only where the types say so ([`settled`]): a name
 //! bound from a place of unknown type borrows, as does everything in a
-//! function whose parameter is not declared to be a tuple.
+//! function whose parameter is not declared to be a tuple. The exception is a
+//! literal whose only references are to what it was lent: giving such a tuple
+//! up only undoes them.
 
 use std::collections::{HashMap, HashSet};
 
@@ -143,7 +145,7 @@ impl Visitor for Sites<'_, '_> {
                         Type::Unknown | Type::Error => self.compiler.node_type(value.id),
                         ty => ty,
                     };
-                    if settled_tuple(declared) {
+                    if settled_tuple(declared) || self.compiler.holds_only_loans(value) {
                         self.found.push(pattern.id);
                     }
                 }
@@ -160,9 +162,10 @@ impl Visitor for Sites<'_, '_> {
                 }
                 _ => {}
             },
-            StmtKind::Assign { target, .. }
+            StmtKind::Assign { target, value, .. }
                 if matches!(target.kind, ExprKind::Ident(_))
-                    && settled_tuple(self.compiler.node_type(target.id)) =>
+                    && (settled_tuple(self.compiler.node_type(target.id))
+                        || self.compiler.holds_only_loans(value)) =>
             {
                 self.found.push(target.id);
             }
@@ -173,6 +176,38 @@ impl Visitor for Sites<'_, '_> {
 }
 
 impl Compiler<'_> {
+    /// Whether `expr` is a tuple literal, or an `if` choosing between such,
+    /// whose references are all ones it takes to what it is lent
+    /// ([`Self::takes_lent_value`]). Giving such a tuple up undoes those and
+    /// can free nothing else, so the name it is bound to does that whatever
+    /// the types say.
+    fn holds_only_loans(&self, expr: &Expr) -> bool {
+        self.loans_in(expr) == Some(true)
+    }
+
+    /// `None` if `expr` may hold a reference of another sort, else whether it
+    /// takes any to what it is lent.
+    fn loans_in(&self, expr: &Expr) -> Option<bool> {
+        match &unparen(expr).kind {
+            ExprKind::TupleLiteral(items) => {
+                let mut lends = false;
+                for item in items {
+                    let ty = self.node_type(item.id);
+                    if self.may_be_lent(item) {
+                        lends = true;
+                    } else if ty.is_tensor() || self.is_tuple(item) {
+                        return None;
+                    }
+                }
+                Some(lends)
+            }
+            ExprKind::IfExpr { then_expr, else_expr, .. } => {
+                Some(self.loans_in(then_expr)? | self.loans_in(else_expr)?)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_tuple(&self, expr: &Expr) -> bool {
         matches!(self.node_type(expr.id).strip_borrow(), Type::Tuple(_))
     }
@@ -521,8 +556,10 @@ impl Compiler<'_> {
     fn tuple_masks(&self, builder: &FunctionBuilder, items: &[(&Expr, Value)]) -> (i64, i64) {
         let (mut tensors, mut tuples) = (0i64, 0i64);
         for (i, (item, value)) in items.iter().enumerate().take(64) {
-            if self.node_type(item.id).is_tensor()
-                && builder.func.dfg.value_type(*value) == cl_types::I64
+            // A value of unknown type is released only if it is a tensor.
+            if (self.node_type(item.id).is_tensor()
+                && builder.func.dfg.value_type(*value) == cl_types::I64)
+                || self.takes_lent_value(builder, item, *value)
             {
                 tensors |= 1 << i;
             } else if self.is_tuple(item) {
