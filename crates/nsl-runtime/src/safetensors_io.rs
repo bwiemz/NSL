@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::io::{Read, Write};
 
-use crate::dict::{nsl_dict_get_str, nsl_dict_keys, nsl_dict_new, nsl_dict_set_str};
+use crate::dict::{nsl_dict_keys, nsl_dict_new, nsl_dict_peek_str, nsl_dict_set_str};
 use crate::list::NslList;
 use crate::memory::{checked_alloc, checked_alloc_zeroed, checked_free};
 use crate::quantize::{
@@ -332,10 +332,11 @@ fn open_safetensors(path: &str) -> Result<(Metadata, Box<dyn Read>), String> {
 
     let mut file = std::fs::File::open(path).map_err(unreadable)?;
     let found = file.metadata().map_err(unreadable)?;
-    let (mut source, size): (Box<dyn Read>, u64) = if found.is_file() {
+    let (mut source, size): (Box<dyn Read>, u64) = if found.is_file() && found.len() > 0 {
         (Box::new(file), found.len())
     } else {
-        // A pipe has no length to check the header against until it is read.
+        // A pipe has no length to check the header against until it is read,
+        // and some files that look regular report none.
         let mut all = Vec::new();
         file.read_to_end(&mut all).map_err(unreadable)?;
         let size = all.len() as u64;
@@ -354,11 +355,15 @@ fn open_safetensors(path: &str) -> Result<(Metadata, Box<dyn Read>), String> {
     if length > size - 8 {
         return Err(unparsable(Bad::InvalidHeaderLength));
     }
-    let mut header = vec![0; length as usize];
-    source.read_exact(&mut header).map_err(unreadable)?;
-    let header = std::str::from_utf8(&header).map_err(|e| unparsable(Bad::InvalidHeader(e)))?;
-    let header: Metadata =
-        serde_json::from_str(header).map_err(|e| unparsable(Bad::InvalidHeaderDeserialization(e)))?;
+    // The header as the library is given it: its length, then itself.
+    let mut prefix = length.to_le_bytes().to_vec();
+    prefix.resize(8 + length as usize, 0);
+    source.read_exact(&mut prefix[8..]).map_err(unreadable)?;
+    let header = std::str::from_utf8(&prefix[8..]).ok().and_then(|h| serde_json::from_str::<Metadata>(h).ok());
+    let Some(header) = header else {
+        let why = safetensors::SafeTensors::read_metadata(&prefix).err();
+        return Err(unparsable(why.expect("a header that does not parse")));
+    };
     // Checked before anything is allocated for what the header claims.
     if header.data_len() as u64 != size - 8 - length {
         return Err(unparsable(Bad::MetadataIncompleteBuffer));
@@ -383,11 +388,18 @@ pub extern "C" fn nsl_safetensors_load(path_ptr: i64, path_len: i64, device: i64
         })
     };
 
-    let refuse = |why: String| -> ! {
+    load_dict(path, device).unwrap_or_else(|why| {
         crate::nsl_log!(ERROR, "nsl", "[nsl] safetensors_load: {why}");
         std::process::abort();
-    };
-    let (header, mut source) = open_safetensors(path).unwrap_or_else(|why| refuse(why));
+    })
+}
+
+/// The dict of name → tensor the file at `path` holds, or why there is none.
+fn load_dict(path: &str, device: i64) -> Result<i64, String> {
+    let (header, mut source) = open_safetensors(path)?;
+    // The data is read in the order it is in, but of the tensors that cannot
+    // be converted the first by name is the one to report.
+    let mut refused: Option<(String, String)> = None;
 
     let mut loaded: Vec<(String, i64)> = Vec::new();
     let mut raw = Vec::new();
@@ -398,23 +410,30 @@ pub extern "C" fn nsl_safetensors_load(path_ptr: i64, path_len: i64, device: i64
         let ndim = shape.len() as i64;
         let len: i64 = shape.iter().map(|&d| d as i64).product();
         let size = info.data_offsets.1 - info.data_offsets.0;
-        let cut_off = |e: std::io::Error| -> ! { refuse(format!("cannot read '{path}': {e}")) };
+        let cut_off = |e: std::io::Error| format!("cannot read '{path}': {e}");
         // A file's f32 elements are a CPU tensor's own, as they stand.
         let as_stored = info.dtype == safetensors::Dtype::F32 && cfg!(target_endian = "little");
 
         let tensor = if as_stored && device == 0 {
             let data = checked_alloc_zeroed(size.max(1));
             let into = unsafe { std::slice::from_raw_parts_mut(data, size) };
-            source.read_exact(into).unwrap_or_else(|e| cut_off(e));
+            source.read_exact(into).map_err(cut_off)?;
             owning_tensor(data as *mut c_void, shape, ndim, len, 0, DTYPE_F32)
         } else {
             raw.resize(size, 0);
-            source.read_exact(&mut raw).unwrap_or_else(|e| cut_off(e));
+            source.read_exact(&mut raw).map_err(cut_off)?;
             if as_stored {
                 allocate_typed_tensor(&raw, shape, ndim, len, device as u8, DTYPE_F32)
             } else {
-                let mut values = convert_to_f32(info.dtype, &raw)
-                    .unwrap_or_else(|e| refuse(format!("tensor '{name}' in '{path}': {e}")));
+                let mut values = match convert_to_f32(info.dtype, &raw) {
+                    Ok(values) => values,
+                    Err(why) => {
+                        if refused.as_ref().is_none_or(|(first, _)| name < *first) {
+                            refused = Some((name, why));
+                        }
+                        continue;
+                    }
+                };
                 // F4 unpacks 2 elements/byte; trim padding nibble if total elements is odd.
                 if info.dtype == safetensors::Dtype::F4 && values.len() > len as usize {
                     values.truncate(len as usize);
@@ -423,6 +442,13 @@ pub extern "C" fn nsl_safetensors_load(path_ptr: i64, path_len: i64, device: i64
             }
         };
         loaded.push((name, Box::into_raw(Box::new(tensor)) as i64));
+    }
+
+    if let Some((name, why)) = refused {
+        for (_, tensor_ptr) in loaded {
+            crate::tensor::nsl_tensor_free(tensor_ptr);
+        }
+        return Err(format!("tensor '{name}' in '{path}': {why}"));
     }
 
     // The dict iterates in the order of its insertions, and a program sees it.
@@ -435,7 +461,7 @@ pub extern "C" fn nsl_safetensors_load(path_ptr: i64, path_len: i64, device: i64
         unsafe { checked_free(key, name.len() + 1) };
     }
 
-    dict
+    Ok(dict)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -486,7 +512,8 @@ fn save_dict_safetensors_impl(dict_ptr: i64, path: &str) {
                 .unwrap_or("?")
                 .to_owned()
         };
-        let handle_ptr = nsl_dict_get_str(dict_ptr, key_i64);
+        // Nothing of the value is kept, so the dict goes on releasing it.
+        let handle_ptr = nsl_dict_peek_str(dict_ptr, key_i64);
 
         if is_qtensor(handle_ptr) {
             let qt_orig = QuantizedTensor::from_ptr_ref(handle_ptr);
@@ -827,6 +854,7 @@ pub extern "C" fn nsl_load_quantized_safetensors(path_ptr: i64, device: i64) -> 
 mod tests {
     use super::*;
     use crate::tensor::nsl_tensor_free;
+    use crate::dict::nsl_dict_get_str;
     use std::collections::HashMap;
     use std::io::Write;
 
@@ -932,7 +960,17 @@ mod tests {
         let claims = br#"{"w":{"dtype":"F32","shape":[1000000000],"data_offsets":[0,4000000000]}}"#;
         let mut huge = (claims.len() as u64).to_le_bytes().to_vec();
         huge.extend_from_slice(claims);
-        let cases: [(&[u8], Bad); 5] = [
+        let with_header = |json: &str, data: usize| {
+            let mut file = (json.len() as u64).to_le_bytes().to_vec();
+            file.extend_from_slice(json.as_bytes());
+            file.resize(file.len() + data, 0);
+            file
+        };
+        let gap = with_header(r#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}}"#, 8);
+        let short = with_header(r#"{"w":{"dtype":"F32","shape":[2],"data_offsets":[0,4]}}"#, 4);
+        let cases: [(&[u8], Bad); 7] = [
+            (&gap, Bad::InvalidOffset("w".to_string())),
+            (&short, Bad::TensorInvalidInfo),
             (&whole[..whole.len() - 1], Bad::MetadataIncompleteBuffer),
             (&long, Bad::MetadataIncompleteBuffer),
             (&huge, Bad::MetadataIncompleteBuffer),
@@ -946,6 +984,35 @@ mod tests {
             let said = open_safetensors(path_str).err().expect("refused");
             assert_eq!(said, format!("parse error in '{path_str}': {why}"));
         }
+    }
+
+    #[test]
+    fn the_tensor_reported_as_unreadable_is_the_first_by_name() {
+        // By offset the file has z before a.
+        let json = r#"{"z":{"dtype":"U64","shape":[1],"data_offsets":[0,8]},"a":{"dtype":"I16","shape":[1],"data_offsets":[8,10]}}"#;
+        let mut file = (json.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(json.as_bytes());
+        file.resize(file.len() + 10, 0);
+        let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        std::fs::write(&path, file).unwrap();
+        let said = load_dict(path.to_str().unwrap(), 0).expect_err("neither can be read");
+        assert!(said.starts_with("tensor 'a' in "), "{said}");
+    }
+
+    #[test]
+    fn a_save_leaves_the_dict_its_references() {
+        let refs = |p: i64| NslTensor::from_ptr(p).refcount.load(std::sync::atomic::Ordering::SeqCst);
+        let t = Box::into_raw(Box::new(allocate_f32_tensor(&[1.0], &[1], 1, 1, 0))) as i64;
+        // One reference for this test, one for the dict.
+        NslTensor::from_ptr(t).refcount.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dict = nsl_dict_new();
+        crate::dict::nsl_dict_set_owned(dict, c"w".as_ptr() as i64, t);
+        let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        let path_str = path.to_str().unwrap();
+        nsl_safetensors_save(dict, path_str.as_ptr() as i64, path_str.len() as i64);
+        crate::dict::nsl_dict_free(dict);
+        assert_eq!(refs(t), 1);
+        nsl_tensor_free(t);
     }
 
     #[cfg(unix)]
