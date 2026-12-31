@@ -177,13 +177,17 @@ macro_rules! for_each_runtime_fn {
             [collections] nsl_list_new() -> i64 = list::nsl_list_new;
             [collections] nsl_list_push(i64, i64) -> () = list::nsl_list_push;
             [collections] nsl_list_push_owned(i64, i64) -> () = list::nsl_list_push_owned;
+            [collections] nsl_list_push_shared(i64, i64) -> () = list::nsl_list_push_shared;
             [collections] nsl_list_get(i64, i64) -> i64 = list::nsl_list_get;
             [collections] nsl_list_get_tensor(i64, i64) -> i64 = list::nsl_list_get_tensor;
+            [collections] nsl_list_get_shared(i64, i64) -> i64 = list::nsl_list_get_shared;
             [collections] nsl_list_len(i64) -> i64 = list::nsl_list_len;
             [collections] nsl_list_set(i64, i64, i64) -> () = list::nsl_list_set;
             [collections] nsl_list_set_owned(i64, i64, i64) -> () = list::nsl_list_set_owned;
+            [collections] nsl_list_set_shared(i64, i64, i64) -> () = list::nsl_list_set_shared;
             [collections] nsl_list_contains(i64, i64, i64) -> i8 = value::nsl_list_contains;
             [collections] nsl_list_free(i64) -> () = list::nsl_list_free;
+            [collections] nsl_list_release(i64) -> () = list::nsl_list_release;
             // A list of tensors that holds a reference to each element
             [collections] nsl_list_release_tensors(i64) -> () = list::nsl_list_release_tensors;
             [collections] nsl_list_replace_tensor(i64, i64, i64) -> () = list::nsl_list_replace_tensor;
@@ -1489,6 +1493,7 @@ mod tests {
         // 687: the scalar float `//` and `%` and the integer zero-divisor report.
         // 689: `round(x, ndigits)` on a float and on an int.
         // 690: the copy of a container's tensor that keeps `none`.
-        assert_eq!(RUNTIME_ABI.len(), 690);
+        // 694: the four for lists whose slots hold a reference to a list.
+        assert_eq!(RUNTIME_ABI.len(), 694);
     }
 }
