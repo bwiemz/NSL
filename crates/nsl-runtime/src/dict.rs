@@ -6,6 +6,10 @@
 //! the dict is freed. A read that hands the value out ([`nsl_dict_get_str`])
 //! gives that reference up for good, so what reaches the tensor keeps it
 //! alive, or it leaks.
+//!
+//! The keys are strs, which count no references: [`nsl_dict_keys`] hands out
+//! their addresses, so a dict whose keys were listed for a loop is freed
+//! without them ([`nsl_dict_free_keep_keys`]).
 
 use std::ffi::CStr;
 use std::os::raw::c_char;
@@ -322,6 +326,23 @@ pub extern "C" fn nsl_dict_free(dict_ptr: i64) {
     }
 }
 
+/// [`nsl_dict_free`] for a dict that a `for` or a comprehension walks: every
+/// key stays allocated, for good. The loop variable is the address of one (see
+/// [`nsl_dict_keys`]), and it may still be in a name or a container.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_dict_free_keep_keys(dict_ptr: i64) {
+    if dict_ptr == 0 {
+        return;
+    }
+    let dict = unsafe { Box::from_raw(dict_ptr as *mut NslDict) };
+    for entry in dict.entries {
+        if let Some(value) = entry.held() {
+            crate::tensor::release_held(value);
+        }
+        std::mem::forget(entry.key);
+    }
+}
+
 /// Frees a dict whose every value is a tensor it alone holds, releasing each
 /// once: `share` leaves [`nsl_dict_free`] none to release again.
 #[unsafe(no_mangle)]
@@ -422,6 +443,42 @@ mod tests {
         assert_eq!((refs(a), refs(b)), (2, 2));
         nsl_dict_free(dict);
         assert_eq!((refs(a), refs(b)), (2, 2));
+        for t in [a, a, b, b] {
+            nsl_tensor_free(t);
+        }
+    }
+
+    #[test]
+    fn keys_listed_for_a_loop_outlive_a_dict_freed_keeping_them() {
+        let name = |i: i64| CString::new(format!("key number {i:04}")).unwrap();
+        let dict = nsl_dict_new();
+        for i in 0..100 {
+            nsl_dict_set_str(dict, key(&name(i)), i);
+        }
+        let keys = nsl_dict_keys(dict);
+        nsl_dict_free_keep_keys(dict);
+        // Strs of the same length, to take the place of any that was freed.
+        let after: Vec<CString> = (100..300).map(name).collect();
+        for i in 0..100 {
+            let kept = crate::list::nsl_list_get(keys, i) as *const c_char;
+            // SAFETY: a key of the dict, which this free leaves allocated.
+            assert_eq!(unsafe { CStr::from_ptr(kept) }, name(i).as_c_str());
+        }
+        drop(after);
+        crate::list::nsl_list_free(keys);
+        nsl_dict_free_keep_keys(0);
+    }
+
+    #[test]
+    fn a_dict_freed_keeping_its_keys_releases_what_it_holds() {
+        let (a, b) = (tensor(2), tensor(1));
+        let dict = nsl_dict_new();
+        nsl_dict_set_owned(dict, key(c"owned"), a);
+        nsl_dict_set_owned(dict, key(c"taken"), a);
+        nsl_dict_set_str(dict, key(c"plain"), b);
+        assert_eq!(nsl_dict_get_str(dict, key(c"taken")), a);
+        nsl_dict_free_keep_keys(dict);
+        assert_eq!((refs(a), refs(b)), (2, 2), "only the value still held is released");
         for t in [a, a, b, b] {
             nsl_tensor_free(t);
         }

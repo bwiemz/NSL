@@ -212,6 +212,7 @@ macro_rules! for_each_runtime_fn {
             [collections] nsl_dict_contains(i64, i64) -> i8 = dict::nsl_dict_contains;
             [collections] nsl_dict_keys(i64) -> i64 = dict::nsl_dict_keys;
             [collections] nsl_dict_free(i64) -> () = dict::nsl_dict_free;
+            [collections] nsl_dict_free_keep_keys(i64) -> () = dict::nsl_dict_free_keep_keys;
             [collections] nsl_dict_free_tensor_values(i64) -> () = dict::nsl_dict_free_tensor_values;
             // String comparison
             [collections] nsl_str_eq(i64, i64) -> i64 = string_ops::nsl_str_eq;
@@ -1494,6 +1495,7 @@ mod tests {
         // 689: `round(x, ndigits)` on a float and on an int.
         // 690: the copy of a container's tensor that keeps `none`.
         // 694: the four for lists whose slots hold a reference to a list.
-        assert_eq!(RUNTIME_ABI.len(), 694);
+        // 695: the free of a walked dict, which keeps its keys.
+        assert_eq!(RUNTIME_ABI.len(), 695);
     }
 }

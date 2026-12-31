@@ -2449,6 +2449,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - Where the second name is itself kept, say stored in a struct, nothing changes. Nor does anything for a list of tensors or of other values.
   - Loops carrying a list over to the next iteration peaked at 61 MB (300,000 iterations) and 200 MB (a million); both now peak at 13 MB.
 
+<!-- A dict that a `for` walks is freed, all but its keys (2026-12-31). -->
+- **A dict made with `{...}` and never handed on is now freed also where a `for` or a comprehension walks it.** `for k in d` counted as a use that might keep the dict, so a dict built and then walked stayed allocated until the program exited. It is now freed when its `let` runs again and when its function returns.
+  - Byte-pair-encoding training that counts pairs into a new dict and walks it in each of 300 merges peaked at 82 MB and now peaks at 52 MB, with the same results. A loop that makes and walks a one-entry dict a million times went from 276 MB to 32 MB.
+  - This covers a dict that a `let` binds to a `{...}` in the function that walks it, with int, float, bool or str values, walked by its name. Apart from the walk, the code may look keys up and set them, use `in` and `len`, and print the dict or make a string of it.
+  - Any other walked dict is kept as before. That includes one got from a function call, even where nothing else holds it, and one passed to another function, returned, bound to a second name, put in a container or captured by a closure. So is one with values that are lists, tensors or anything else, one walked as `for k in (d)`, one both assigned (`d = {}`) and walked, and one that a `let` inside a loop over it binds again. This goes by the name: where one `d` of a function is kept, so is every other `d` there.
+  - The key strings of a freed walked dict are still kept, since the loop variable is one of them and may be in a name or a container.
+
 <!-- A loop frees the list it made for itself (2026-12-28). -->
 - **A loop over a string, a dict or a list written in place no longer keeps that list until the program exits.**
   - `for ch in s` lists the characters and `for k in d` the keys, and `for v in [a, b]`, a comprehension, a slice, `split`, `sorted`, `reversed`, `zip`, `enumerate`, `map` and `filter` build a list to walk. None of these were freed. The list is now freed when the loop ends, also for a comprehension and for `min`, `max`, `sum`, `mean`, `map` and `filter`, and when a `return` leaves the loop. A program's own function with the name of one of those builtins keeps its list.

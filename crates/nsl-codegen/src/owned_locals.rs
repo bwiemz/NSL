@@ -28,6 +28,11 @@
 //! read of that slot forfeits it, in the runtime, so the list in it leaks
 //! rather than being freed under the reader.
 //!
+//! A `for` or a comprehension over a dict of plain values reads it too: the
+//! loop walks a list of the keys, not the dict. But the loop variable is the
+//! address of a key the dict holds, which the body may put anywhere, so a dict
+//! walked so is freed without its keys ([`Heap::WalkedDict`]).
+//!
 //! A closure is reference counted, so the name only drops its own reference:
 //! one that another closure captured lives on in that closure.
 //!
@@ -74,6 +79,9 @@ pub(crate) enum Heap {
     TensorList,
     /// A dict and its keys, not its values.
     Dict,
+    /// A dict that is walked: not its keys either, which the loop variable
+    /// points into, and whatever was given the loop variable.
+    WalkedDict,
     Struct,
     Closure,
 }
@@ -82,7 +90,7 @@ impl Heap {
     /// Whether `return name` hands this to the caller, so that the name's
     /// other values can still be freed.
     fn can_move(self) -> bool {
-        matches!(self, Heap::Str | Heap::List | Heap::Dict)
+        matches!(self, Heap::Str | Heap::List | Heap::Dict | Heap::WalkedDict)
     }
 
     fn free_fn(self) -> &'static str {
@@ -91,6 +99,7 @@ impl Heap {
             Heap::List => "nsl_list_free",
             Heap::TensorList => "nsl_list_release_tensors",
             Heap::Dict => "nsl_dict_free",
+            Heap::WalkedDict => "nsl_dict_free_keep_keys",
             Heap::Struct => "nsl_free",
             Heap::Closure => "nsl_closure_release",
         }
@@ -215,11 +224,15 @@ impl OwnedSlots {
     }
 }
 
+/// A value that owns nothing.
+fn plain(ty: &Type) -> bool {
+    matches!(ty, Type::Int | Type::Float | Type::Bool | Type::Str)
+}
+
 /// A list whose elements own nothing. Only such a list is given references of
 /// their own by slots and names, so that releasing one releases nothing else.
 fn plain_list(ty: &Type) -> bool {
-    matches!(ty, Type::List(elem)
-        if matches!(**elem, Type::Int | Type::Float | Type::Bool | Type::Str))
+    matches!(ty, Type::List(elem) if plain(elem))
 }
 
 /// What the walk asks the compiler.
@@ -436,7 +449,7 @@ struct Scan<'a, 'f> {
     /// expression. A closure holds a reference of its own on a function value
     /// it captures; on nothing else here.
     captured: HashSet<Symbol>,
-    /// Lists and strings a `for` walks.
+    /// Lists, strings and dicts of plain values that a `for` walks.
     iterated: HashSet<Symbol>,
     /// Those of the loops the walk is inside.
     walking: Vec<Symbol>,
@@ -568,12 +581,17 @@ impl Scan<'_, '_> {
     }
 
     /// The iterable of a `for` or a comprehension. A list's elements are
-    /// copied out one by one, and so are a string's characters.
+    /// copied out one by one, and so are a string's characters. A dict's keys
+    /// are listed for the loop, which keeps nothing of the dict but the keys;
+    /// one of anything but plain values is left alone.
     fn walk_over(&mut self, iterable: &Expr) {
+        let walked = |ty: Type| match ty {
+            Type::List(_) | Type::Str => true,
+            Type::Dict(_, value) => plain(&value),
+            _ => false,
+        };
         match &iterable.kind {
-            ExprKind::Ident(sym)
-                if matches!(self.facts.ty(iterable), Type::List(_) | Type::Str) =>
-            {
+            ExprKind::Ident(sym) if walked(self.facts.ty(iterable)) => {
                 self.iterated.insert(*sym);
                 self.read(iterable);
             }
@@ -991,7 +1009,11 @@ fn slots_for(
         {
             return None;
         }
-        Some(heap)
+        // A walk leaves pointers into a dict's keys, which nothing tracks.
+        Some(match heap {
+            Heap::Dict if scan.iterated.contains(name) => Heap::WalkedDict,
+            heap => heap,
+        })
     };
 
     let mut plan = Plan::default();
