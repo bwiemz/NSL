@@ -2271,6 +2271,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- Tensor locals of functions returning strings and lists (2026-12-31). -->
+- **A function that returns a string, a list of numbers, a dict or struct with no tensor in it now frees its tensor locals.**
+  - Only functions returning a tensor, a number, a bool or nothing did, so `fn report(x: Tensor) -> str` kept every intermediate of every call. Sixty calls on 4 MB tensors peaked at 235 to 464 MB and now peak at 12 to 17 MB.
+  - A local is freed only where no use of it, or of another name for its tensor, can leave a holder behind. A tensor stored in a list, dict or struct, captured by a lambda, passed to a function not proven to let go of it, or bound by a name some `for` or `match` also binds is kept, as before.
+  - Such a function now takes a rebound tensor parameter (`x = f(x)`) too, and frees what the name held.
+
 <!-- float-of-unknown-type-is-a-number -->
 - **Arithmetic on `.item()` of a parameter with no type compiles.** The checker gives no type to what such a parameter's methods return, and a value of unknown type was treated as a tensor even where it was a float. `t.sum().item() + t.mean().item()` failed the build with a Cranelift verifier error, as did `-`, `*` and `/` between such values and numbers, comparisons, unary minus, `abs`, `sqrt`, `exp`, `log`, `sin`, `cos`, `int()` and `float()` of one.
   - Not covered, and annotating the parameter avoids each: a number held in a typed variable beside the parameter itself (`let k: float = 2.0` then `k * t`) behaves as before; such a float put in a list or tuple and read back is still treated as a tensor; `floor`, `ceil`, `round`, `clamp` and a lambda capturing one still fail to build.

@@ -300,6 +300,9 @@ pub struct FuncState {
     /// Names that take a reference to what they borrow, see
     /// [`crate::branch_bindings`].
     pub(crate) owning_names: HashMap<Symbol, bool>,
+    /// The names of a function body of which no use leaves a holder behind
+    /// ([`crate::rebound_params`]).
+    pub(crate) plain_release: HashSet<Symbol>,
     /// The function is declared `-> Tensor`.
     pub(crate) returns_tensor: bool,
     /// And what it can then hand back without holding, see
@@ -419,6 +422,7 @@ impl FuncState {
             non_owning_symbols: HashSet::new(),
             borrowed_ifs: HashSet::new(),
             owning_names: HashMap::new(),
+            plain_release: HashSet::new(),
             returns_tensor: false,
             return_sources: None,
             tuples: Default::default(),
