@@ -141,6 +141,10 @@ impl Compiler<'_> {
             &right.kind,
             nsl_ast::expr::ExprKind::FloatLiteral(_) | nsl_ast::expr::ExprKind::IntLiteral(_)
         );
+        // A float in hand is a number, whatever the checker could say of it: a
+        // tensor is an address. `.item()` of a parameter with no type is one.
+        let left_is_float_value = builder.func.dfg.value_type(lhs).is_float();
+        let right_is_float_value = builder.func.dfg.value_type(rhs).is_float();
         let both_indeterminate = left_type.is_indeterminate()
             && right_type.is_indeterminate()
             && !state.flags.in_dtype_method
@@ -150,6 +154,7 @@ impl Compiler<'_> {
             || (left_type.is_indeterminate()
                 && !state.flags.in_dtype_method
                 && !left_is_float_literal
+                && !left_is_float_value
                 && (matches!(op, BinOp::MatMul)
                     || right_type.is_tensor()
                     || both_indeterminate
@@ -158,11 +163,20 @@ impl Compiler<'_> {
             || (right_type.is_indeterminate()
                 && !state.flags.in_dtype_method
                 && !right_is_float_literal
+                && !right_is_float_value
                 && (matches!(op, BinOp::MatMul)
                     || left_type.is_tensor()
                     || both_indeterminate
                     || left_is_float_literal));
-        self.check_tensor_operands(op, left, right, left_is_tensor, right_is_tensor)?;
+        self.check_tensor_operands(
+            op,
+            left,
+            right,
+            left_is_tensor,
+            right_is_tensor,
+            left_is_float_value,
+            right_is_float_value,
+        )?;
         if left_is_tensor || right_is_tensor {
             let flags = self.compute_fbip_flags(builder, state, lhs, rhs);
             return self.compile_tensor_binary_op(
