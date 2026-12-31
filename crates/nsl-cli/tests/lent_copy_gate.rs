@@ -367,6 +367,18 @@ run()
     prints(&source, "4 4 4 4 396");
 }
 
+/// `x |> f` is `f(x)`, for a function value too.
+#[test]
+fn a_pipe_into_a_function_value_keeps_its_tensors() {
+    holders_keep_their_tensor(
+        "",
+        &[
+            ("    let f = |xs: list<Tensor>| reversed(xs)\n    let h = [s] |> f\n", "h[0]"),
+            ("    let f = |xs: list<Tensor>| xs\n    let h = [s] |> f\n", "h[0]"),
+        ],
+    );
+}
+
 /// Lambdas that call each other are analysed until nothing more is found, not
 /// once each with whatever was known at the time.
 #[test]

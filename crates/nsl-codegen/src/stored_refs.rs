@@ -523,8 +523,8 @@ impl StoredRefs {
                         walk.hold(expr, &mut marks);
                     }
                     walk.rebound(&mut marks);
+                    escaping_calls.extend(marks.all_calls().copied());
                     escaping.extend(marks.elements);
-                    escaping_calls.extend(marks.calls);
                 }
                 // What a lambda was lent and hands on to a function value
                 // that may hand it straight back.
@@ -2026,12 +2026,38 @@ struct Marks {
     /// walk. Several paths reach each one, so walking it again every time
     /// takes time exponential in how deep they nest.
     walked: HashSet<(NodeId, bool)>,
+    /// Set on the [`Self::asides`] of another, which follow no read aside of
+    /// their own.
+    is_aside: bool,
+    /// Where [`Walk::hold_read`] follows what was read, one for each walk.
+    /// What they reach counts as read. All the reads share one, so that each
+    /// name and call is walked once however many reads lead to it.
+    asides: [Option<Box<Marks>>; 2],
 }
 
 impl Marks {
     /// Whether a container reached holds `name`, or something read out of it.
     fn holds(&self, name: &Symbol) -> bool {
-        self.held.contains(name) || self.read.contains(name)
+        self.held.contains(name)
+            || self.read.contains(name)
+            || self.asides().any(|aside| aside.held.contains(name))
+    }
+
+    fn asides(&self) -> impl Iterator<Item = &Marks> {
+        self.asides.iter().flatten().map(|aside| &**aside)
+    }
+
+    /// The names something was read out of.
+    fn read_names(&self) -> impl Iterator<Item = &Symbol> {
+        self.read.iter().chain(self.asides().flat_map(|aside| &aside.held))
+    }
+
+    fn called_names(&self) -> impl Iterator<Item = &Symbol> {
+        self.called.iter().chain(self.asides().flat_map(|aside| &aside.called))
+    }
+
+    fn all_calls(&self) -> impl Iterator<Item = &NodeId> {
+        self.calls.iter().chain(self.asides().flat_map(|aside| &aside.calls))
     }
 }
 
@@ -2117,19 +2143,21 @@ impl Walk<'_> {
         }
         // A list read out of a list is held whole, and so is a temporary. A
         // tensor read out of one is only that tensor, not its siblings.
-        if nested(expr) || !matches!(source.kind, ExprKind::Ident(_)) {
+        if nested(expr) || !matches!(source.kind, ExprKind::Ident(_)) || marks.is_aside {
             self.hold(source, marks);
             return;
         }
-        let mut aside = Marks {
-            followed: std::mem::take(&mut marks.followed),
-            ..Marks::default()
-        };
+        let walk = usize::from(self.returns_from_values.is_some());
+        let mut aside = marks.asides[walk].take().unwrap_or_else(|| {
+            Box::new(Marks {
+                is_aside: true,
+                ..Marks::default()
+            })
+        });
+        aside.followed = std::mem::take(&mut marks.followed);
         self.hold(source, &mut aside);
-        marks.read.extend(aside.held.into_iter().chain(aside.read));
-        marks.called.extend(aside.called);
-        marks.calls.extend(aside.calls);
-        marks.followed = aside.followed;
+        marks.followed = std::mem::take(&mut aside.followed);
+        marks.asides[walk] = Some(aside);
     }
 
     /// [`Self::hold_read`] for what a function value is given. A mark on a
@@ -2245,24 +2273,8 @@ impl Walk<'_> {
                 self.value(else_expr, marks);
             }
             ExprKind::Call { callee, args } => {
-                marks.calls.insert(callee.id);
-                // A closure holds what it captured: rebinding the name of
-                // one releases that while the result still holds it.
-                if self.values_keep.is_some()
-                    && let ExprKind::Ident(name) = callee.kind
-                    && self.facts.is_local(name)
-                {
-                    marks.called.insert(name);
-                }
                 let args: Vec<&Expr> = args.iter().map(|a| &a.value).collect();
-                self.copies(callee, &args, marks);
-                if let Some(is_model) = self.returns_from_values
-                    && self.nested.is_some_and(|nested| nested(expr))
-                    && self.calls_a_value(callee, &self.callee_keys(callee), is_model)
-                {
-                    self.handed_back(expr, callee, &args, is_model, marks);
-                }
-                self.arguments(callee, args.into_iter(), marks);
+                self.call_result(expr, callee, args, marks);
             }
             // A list read out of a list or a struct, or a slice of one, is the
             // same elements.
@@ -2293,12 +2305,32 @@ impl Walk<'_> {
                 let args: Vec<&Expr> = std::iter::once(left.as_ref())
                     .chain(rest.iter().map(|a| &a.value))
                     .collect();
-                marks.calls.insert(callee.id);
-                self.copies(callee, &args, marks);
-                self.arguments(callee, args.into_iter(), marks);
+                self.call_result(expr, callee, args, marks);
             }
             _ => {}
         }
+    }
+
+    /// The value of `call`, which calls `callee` with `args`, goes where
+    /// `marks` says.
+    fn call_result(&self, call: &Expr, callee: &Expr, args: Vec<&Expr>, marks: &mut Marks) {
+        marks.calls.insert(callee.id);
+        // A closure holds what it captured: rebinding the name of one
+        // releases that while the result still holds it.
+        if self.values_keep.is_some()
+            && let ExprKind::Ident(name) = callee.kind
+            && self.facts.is_local(name)
+        {
+            marks.called.insert(name);
+        }
+        self.copies(callee, &args, marks);
+        if let Some(is_model) = self.returns_from_values
+            && self.nested.is_some_and(|nested| nested(call))
+            && self.calls_a_value(callee, &self.callee_keys(callee), is_model)
+        {
+            self.handed_back(call, callee, &args, is_model, marks);
+        }
+        self.arguments(callee, args.into_iter(), marks);
     }
 
     /// For [`Walk::rebound`]: mark what `call`, a call of a function value
@@ -2431,7 +2463,7 @@ impl Walk<'_> {
         self.value(body, &mut inside);
         let lambdas = &mut *self.lambdas.borrow_mut();
         let known = lambdas.returns.entry(body.id).or_default();
-        for name in inside.seen.into_iter().chain(inside.held).chain(inside.read) {
+        for &name in inside.seen.iter().chain(&inside.held).chain(inside.read_names()) {
             if !known.contains(&name) {
                 Rc::make_mut(known).insert(name);
                 lambdas.grew = true;
@@ -2574,7 +2606,11 @@ impl Walk<'_> {
             };
             let mut inside = Marks::default();
             walk.value(value, &mut inside);
-            let held = inside.held.iter().chain(&inside.called).chain(&inside.read);
+            let held = inside
+                .held
+                .iter()
+                .chain(inside.called_names())
+                .chain(inside.read_names());
             let stale = held.into_iter().any(|held| {
                 let assignments = self.facts.reassigned.get(held).into_iter().flatten();
                 assignments.into_iter().any(|&(start, end)| {
