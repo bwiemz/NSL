@@ -66,9 +66,8 @@ mod tensor_lists;
 pub(crate) enum Heap {
     Str,
     /// Freeing it leaves its elements alone, but for the lists its slots have
-    /// references of their own to. A read of another list's slot may have put
-    /// something else here, which is left alone. (A tuple is reference counted,
-    /// see [`crate::tuple_ownership`].)
+    /// references of their own to. (A tuple is reference counted, see
+    /// [`crate::tuple_ownership`].)
     List,
     /// A list of tensors that holds a reference to each element, and releases
     /// them when it is freed.
@@ -89,7 +88,7 @@ impl Heap {
     fn free_fn(self) -> &'static str {
         match self {
             Heap::Str => "nsl_string_free",
-            Heap::List => "nsl_list_release",
+            Heap::List => "nsl_list_free",
             Heap::TensorList => "nsl_list_release_tensors",
             Heap::Dict => "nsl_dict_free",
             Heap::Struct => "nsl_free",
@@ -103,6 +102,15 @@ impl Heap {
 struct Slot {
     name: Symbol,
     heap: Heap,
+    /// A counted read `let n = xs[i]` fills it.
+    reads: bool,
+}
+
+impl Slot {
+    fn free_fn(&self) -> &'static str {
+        // A read may have found something that is no list in the slot it read.
+        if self.reads { "nsl_list_release" } else { self.heap.free_fn() }
+    }
 }
 
 /// A `let` or assignment that writes a slot.
@@ -999,7 +1007,7 @@ fn slots_for(
             if !fresh && !assigned.contains(&binding.name) {
                 continue;
             }
-            plan.slots.push(Slot { name: binding.name, heap });
+            plan.slots.push(Slot { name: binding.name, heap, reads: read.is_some() });
             slot_of.insert(binding.name, plan.slots.len() - 1);
             plan.slots.len() - 1
         } else {
@@ -1138,10 +1146,10 @@ impl Compiler<'_> {
             let value = builder.use_var(var);
             self.compile_call_by_name(builder, "nsl_tuple_retain", &[value])?;
         }
-        let heap = state.owned.plan.slots[store.slot].heap;
+        let free = state.owned.plan.slots[store.slot].free_fn();
         let slot = state.owned.vars[store.slot];
         let old = builder.use_var(slot);
-        self.compile_call_by_name(builder, heap.free_fn(), &[old])?;
+        self.compile_call_by_name(builder, free, &[old])?;
         // A counted read compiled without its reference has none to give.
         let counted = store.read.is_none_or(|read| state.owned.read.contains(&read));
         debug_assert!(counted, "a counted read was not emitted with its reference");
@@ -1173,7 +1181,7 @@ impl Compiler<'_> {
                 continue;
             }
             let value = builder.use_var(*var);
-            self.compile_call_by_name(builder, slot.heap.free_fn(), &[value])?;
+            self.compile_call_by_name(builder, slot.free_fn(), &[value])?;
         }
         Ok(())
     }
