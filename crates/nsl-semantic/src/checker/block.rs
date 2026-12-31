@@ -205,9 +205,11 @@ impl<'a> TypeChecker<'a> {
                         }),
                     );
                     let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Block);
+                    self.repeating_scopes.insert(scope);
                     let prev = self.current_scope;
                     self.current_scope = scope;
                     self.declare_symbol(*param, batch_type, body.span, false, true);
+                    self.note_own_bindings();
                     self.tape_scopes.push((scope, "train step"));
                     for s in &body.stmts {
                         self.check_stmt(s);
@@ -224,9 +226,11 @@ impl<'a> TypeChecker<'a> {
                         }),
                     );
                     let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Block);
+                    self.repeating_scopes.insert(scope);
                     let prev = self.current_scope;
                     self.current_scope = scope;
                     self.declare_symbol(*param, eval_type, body.span, false, true);
+                    self.note_own_bindings();
                     for s in &body.stmts {
                         self.check_stmt(s);
                     }
@@ -236,6 +240,7 @@ impl<'a> TypeChecker<'a> {
                     for cb in callbacks {
                         // Create a new scope and declare callback params
                         let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Block);
+                        self.repeating_scopes.insert(scope);
                         let prev = self.current_scope;
                         self.current_scope = scope;
 
@@ -260,6 +265,7 @@ impl<'a> TypeChecker<'a> {
                             };
                             self.declare_symbol(param.name, param_ty, param.span, false, true);
                         }
+                        self.note_own_bindings();
 
                         for s in &cb.body.stmts {
                             self.check_stmt(s);
@@ -663,9 +669,11 @@ impl<'a> TypeChecker<'a> {
                         }),
                     );
                     let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Block);
+                    self.repeating_scopes.insert(scope);
                     let prev = self.current_scope;
                     self.current_scope = scope;
                     self.declare_symbol(*param, batch_type, body.span, false, true);
+                    self.note_own_bindings();
                     if matches!(section, TrainSection::Step { .. }) {
                         self.tape_scopes.push((scope, "train step"));
                     }
@@ -677,6 +685,7 @@ impl<'a> TypeChecker<'a> {
                 TrainSection::Callbacks(callbacks) => {
                     for cb in callbacks {
                         let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Block);
+                        self.repeating_scopes.insert(scope);
                         let prev = self.current_scope;
                         self.current_scope = scope;
                         for param in &cb.params {
@@ -697,6 +706,7 @@ impl<'a> TypeChecker<'a> {
                             };
                             self.declare_symbol(param.name, param_ty, param.span, false, true);
                         }
+                        self.note_own_bindings();
                         for s in &cb.body.stmts {
                             self.check_stmt(s);
                         }

@@ -84,6 +84,7 @@ impl<'a> TypeChecker<'a> {
                 let prev = self.current_scope;
                 self.current_scope = scope;
                 self.declare_pattern(pattern, &elem_ty);
+                self.note_own_bindings();
                 self.note_retyping_by_loop(pattern);
                 for s in &body.stmts {
                     self.check_stmt(s);
@@ -108,6 +109,7 @@ impl<'a> TypeChecker<'a> {
                 let prev = self.current_scope;
                 self.current_scope = scope;
                 self.declare_pattern(pattern, &inner_ty);
+                self.note_own_bindings();
                 self.note_retyping_by_loop(pattern);
                 for s in &body.stmts {
                     self.check_stmt(s);
@@ -121,6 +123,7 @@ impl<'a> TypeChecker<'a> {
                     let prev = self.current_scope;
                     self.current_scope = scope;
                     self.check_match_pattern(&arm.pattern, &subject_ty, false);
+                    self.note_own_bindings();
                     if let Some(guard) = &arm.guard {
                         self.check_expr(guard);
                     }
