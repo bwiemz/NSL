@@ -447,14 +447,19 @@ impl TypeChecker<'_> {
             if same && !unknown {
                 continue;
             }
-            if nested {
+            let between_runs = !nested && self.kept_between_runs(name);
+            if nested || between_runs {
                 let now = if unknown { "a value of unknown type".to_string() } else { self.describe(&ty) };
                 self.error(
                     format!(
-                        "`{}` is {} outside this loop and cannot become {now} in it: \
-                         an enclosing loop could use it again",
+                        "`{}` is {} outside this loop and cannot become {now} in it: {}",
                         self.resolve_name(name),
                         self.describe(&outer),
+                        if between_runs {
+                            "the body around the loop runs again and could use it"
+                        } else {
+                            "an enclosing loop could use it again"
+                        },
                     ),
                     span,
                     "use another name",
@@ -466,6 +471,19 @@ impl TypeChecker<'_> {
                 self.retyped_by_loop.insert((declared_in, name), LoopRetype { function, ty, at: span });
             }
         }
+    }
+
+    /// Is `name` declared outside a `step`, `eval` or callback body around
+    /// the current loop, so that the body's next run could use what the loop
+    /// left in it?
+    fn kept_between_runs(&self, name: Symbol) -> bool {
+        let parent = self.scopes.parent(self.current_scope);
+        let Some((declared_in, _)) = parent.and_then(|p| self.scopes.lookup(p, name)) else {
+            return false;
+        };
+        std::iter::successors(parent, |&s| self.scopes.parent(s))
+            .take_while(|&s| s != declared_in)
+            .any(|s| self.repeating_scopes.contains(&s))
     }
 
     /// `name`, declared in `scope`, is being used: see

@@ -96,6 +96,8 @@ pub struct TypeChecker<'a> {
     /// The scopes of `grad` block and train step bodies, which record on the
     /// autodiff tape, with what to call each.
     tape_scopes: Vec<(ScopeId, &'static str)>,
+    /// The scopes of `step`, `eval` and callback bodies, which run again.
+    repeating_scopes: HashSet<ScopeId>,
     /// M51: Tracks callee function names during function body checking
     /// for effect call graph construction.
     current_callees: Vec<String>,
@@ -186,6 +188,7 @@ impl<'a> TypeChecker<'a> {
             diverging_calls: HashSet::new(),
             enum_variants: Vec::new(),
             tape_scopes: Vec::new(),
+            repeating_scopes: HashSet::new(),
             current_callees: Vec::new(),
             import_types: HashMap::new(),
             wrga_configs: Vec::new(),

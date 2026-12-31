@@ -205,6 +205,7 @@ impl<'a> TypeChecker<'a> {
                         }),
                     );
                     let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Block);
+                    self.repeating_scopes.insert(scope);
                     let prev = self.current_scope;
                     self.current_scope = scope;
                     self.declare_symbol(*param, batch_type, body.span, false, true);
@@ -224,6 +225,7 @@ impl<'a> TypeChecker<'a> {
                         }),
                     );
                     let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Block);
+                    self.repeating_scopes.insert(scope);
                     let prev = self.current_scope;
                     self.current_scope = scope;
                     self.declare_symbol(*param, eval_type, body.span, false, true);
@@ -236,6 +238,7 @@ impl<'a> TypeChecker<'a> {
                     for cb in callbacks {
                         // Create a new scope and declare callback params
                         let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Block);
+                        self.repeating_scopes.insert(scope);
                         let prev = self.current_scope;
                         self.current_scope = scope;
 
@@ -663,6 +666,7 @@ impl<'a> TypeChecker<'a> {
                         }),
                     );
                     let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Block);
+                    self.repeating_scopes.insert(scope);
                     let prev = self.current_scope;
                     self.current_scope = scope;
                     self.declare_symbol(*param, batch_type, body.span, false, true);
@@ -677,6 +681,7 @@ impl<'a> TypeChecker<'a> {
                 TrainSection::Callbacks(callbacks) => {
                     for cb in callbacks {
                         let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Block);
+                        self.repeating_scopes.insert(scope);
                         let prev = self.current_scope;
                         self.current_scope = scope;
                         for param in &cb.params {

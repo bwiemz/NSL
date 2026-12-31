@@ -98,3 +98,60 @@ print(f(2))
         "label\n1\n4\n2\n5\na\n2\n"
     );
 }
+
+/// A `step`, `eval` or callback body runs again, so a loop in one is like a
+/// loop inside a loop: the next run would read what the loop left in a name
+/// declared outside the body. A tensor's row printed as the int `k` on the
+/// second step.
+#[test]
+fn a_train_body_cannot_retype_a_name_it_will_read_again() {
+    let head = "\
+model Linear:
+    w: Tensor = ones([2, 1])
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return x @ self.w
+
+let m = Linear()
+let k = 7
+train(model = m, epochs = 2):
+    optimizer: AdamW(lr = 0.001)
+    step(batch):
+";
+    let tail = "        let loss = sum(m.forward(ones([4, 2])))\n";
+    let mut wrong = Vec::new();
+    for (name, body) in [
+        ("tensor rows", "        print(k)\n        for k in ones([2, 2]):\n            pass\n"),
+        ("strs", "        print(k + 1)\n        for k in [\"a\"]:\n            pass\n"),
+        ("in an if", "        if true:\n            print(k + 1)\n            for k in [\"a\"]:\n                pass\n"),
+        ("while let", "        print(k + 1)\n        while let k = \"a\":\n            break\n"),
+    ] {
+        let out = nsl(&format!("{head}{body}{tail}"), &["check"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() != Some(1) || !stderr.contains("the body around the loop runs again") {
+            wrong.push(format!("{name}: {:?} {stderr}", out.status.code()));
+        }
+    }
+    for (name, sections) in [
+        ("eval", "        let loss = sum(m.forward(ones([4, 2])))\n    eval(batch):\n        print(k + 1)\n        for k in [\"a\"]:\n            pass\n"),
+        ("callback", "        let loss = sum(m.forward(ones([4, 2])))\n    callbacks:\n        on_step(step, loss):\n            print(k + 1)\n            for k in [\"a\"]:\n                pass\n"),
+    ] {
+        let out = nsl(&format!("{head}{sections}"), &["check"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() != Some(1) || !stderr.contains("the body around the loop runs again") {
+            wrong.push(format!("{name}: {:?} {stderr}", out.status.code()));
+        }
+    }
+    // A name of the same type, or one the body declares for itself, is fine.
+    for (name, body) in [
+        ("same type", "        print(k + 1)\n        for k in range(3):\n            pass\n"),
+        ("the body's own", "        let n = 1\n        print(n + 1)\n        for n in [\"a\"]:\n            pass\n"),
+        ("first bound by the loop", "        for n in [\"a\"]:\n            print(n)\n"),
+    ] {
+        let out = nsl(&format!("{head}{body}{tail}"), &["check"]);
+        if out.status.code() != Some(0) {
+            wrong.push(format!("{name}: {:?} {}", out.status.code(), String::from_utf8_lossy(&out.stderr)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

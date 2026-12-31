@@ -2271,6 +2271,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- A train body runs again, so a loop in it cannot retype an outer name (2026-12-31). -->
+- **A loop in a `step`, `eval` or callback body can no longer give a name from outside the body a value of another type.** The body runs again, and its next run read what the loop had left: after `for k in ones([2, 2])` in a step, the second step printed a tensor handle as the int `k`. This is now a compile error, as it already was in a loop nested in another loop. Some such programs ran correctly by accident and are now refused too; use another loop variable name. A name the body declares itself, or one of the same type, is unaffected.
+
 <!-- lent-copy-keeps-its-tensor -->
 - **A copy of a list no longer reads a tensor after it was freed.** A list literal or constructor borrows a named tensor until something may still need it after the name lets go, and a copy of the list was not counted as such a something. Rebinding the name then freed the tensor, and reading the copy returned whatever took its memory.
   - This affected `reversed`, `sorted`, `zip`, `enumerate`, `filter` and slicing of lists, an element or field read into a struct or dict (`Box(t=xs[0])`, `Box(xs=[s])` then `reversed(b.xs)`), and functions, methods, lambdas and nested functions that return such a copy of what they are given.
