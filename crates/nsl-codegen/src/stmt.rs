@@ -478,6 +478,7 @@ impl Compiler<'_> {
                         }
                         // `let q = (p)` borrows as `let q = p` does.
                         self.update_non_owning_binding(state, sym, value.as_ref().map(unparen));
+                        self.note_binding(builder, state, sym, value.as_ref(), took_reference);
 
                         // Free intermediate tensor temporaries (keep init_val which is now owned by the variable)
                         self.free_tensor_temporaries(builder, state, Some(init_val));
@@ -1337,6 +1338,7 @@ impl Compiler<'_> {
             }
             _ => old_val,
         };
+        let released = self.unless_borrowed(builder, state, sym, released);
         let _ = self.compile_call_by_name(builder, "nsl_tensor_free_if_valid", &[released]);
         // Purge tracking queues so the statement/function cleanup paths don't
         // try to free this value again.
@@ -1417,14 +1419,15 @@ impl Compiler<'_> {
             .filter_map(|sym| {
                 let (var, cl_type) = state.variables[&sym];
                 if cl_type == cl_types::I64 {
-                    Some(var)
+                    Some((sym, var))
                 } else {
                     None
                 }
             })
             .collect();
-        for var in locals {
+        for (sym, var) in locals {
             let val = builder.use_var(var);
+            let val = self.unless_borrowed(builder, state, sym, val);
             let _ = self.compile_call_by_name(builder, "nsl_tensor_free_if_valid", &[val]);
         }
 

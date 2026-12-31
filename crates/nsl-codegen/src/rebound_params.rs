@@ -105,6 +105,12 @@ impl Compiler<'_> {
                 Type::Tensor { shape: Shape::unknown(), dtype: DType::Unknown, device: Device::Unknown },
             );
         }
+        // Every other parameter the body binds again holds a borrow until it is.
+        for param in params {
+            if state.param_symbols.contains(&param.name) {
+                self.note_slot(builder, state, param.name, true);
+            }
+        }
         Ok(())
     }
 

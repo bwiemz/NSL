@@ -2273,6 +2273,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 <!-- A `grad` block no longer keeps the rest of its function's containers (2026-12-31). -->
 - **A `train`, `grad` or `distill` block no longer stops the rest of its function freeing containers.** One block anywhere in a function or at the top level kept every list, dict, string and struct there, and with them their tensors, so a list rebuilt each step of a hand-written training loop grew without limit. Now only the containers a block names are kept. A tensor read out of such a list into a name the block uses (`let x = batch[0]`) is still never freed.
+<!-- A release checks whether the variable holds a borrow (2026-12-31). -->
+- **A tensor a name only borrowed is no longer freed because another path owns one under that name.** After `if k: let t = p else: let t = x * 2.0`, or a loop whose body does `let t = p` and then returns, breaks or comes round again, the function could release `t` while it held `p`. The caller then read freed memory, or the program aborted with `invalid tensor handle`. Releasing such a variable now checks, at run time, whether the value in it was borrowed.
 <!-- tensor-array-is-no-argument -->
 - **A `[Tensor; N]` field given to a parameter with no type is a compile error.** `f(m.ws)` and `m.ws |> f` compiled, and the function read the address of the field's slots as a tensor or a list: the program stopped at run time with `invalid tensor handle`. Pass the model, or one element.
 

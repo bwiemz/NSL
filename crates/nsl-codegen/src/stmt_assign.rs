@@ -401,6 +401,7 @@ impl Compiler<'_> {
         if let Some(ty) = ty {
             state.variable_types.insert(sym, ty);
         }
+        self.note_slot(builder, state, sym, true);
     }
 
     /// Recursively destructure patterns from a list/tuple value.
@@ -868,6 +869,9 @@ impl Compiler<'_> {
                     let source = if took_reference { value } else { unparen(value) };
                     self.update_non_owning_binding(state, *sym, Some(source));
                 }
+                // `+=` and its kin always make a new value.
+                let assigned = matches!(op, AssignOp::Assign).then_some(value);
+                self.note_binding(builder, state, *sym, assigned, took_reference);
                 // Free intermediate tensor temporaries (keep final_val which is now owned by the variable)
                 self.free_tensor_temporaries(builder, state, Some(final_val));
                 // M38b: Free linear tensors consumed during this assignment's RHS

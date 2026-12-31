@@ -66,6 +66,8 @@ pub(crate) struct Carried {
     var: Variable,
     ty: cl_types::Type,
     owns_tensor: bool,
+    /// The variable the name had when the loop began.
+    before: Variable,
 }
 
 impl Compiler<'_> {
@@ -376,6 +378,7 @@ impl Compiler<'_> {
         state.variable_types.insert(name, it.elem.clone());
         state.non_owning_symbols.remove(&name);
         state.dataloader_symbols.remove(&name);
+        self.note_slot(builder, state, name, false);
     }
 
     /// Emit a loop running `body` once per element. `body` gets the element
@@ -462,11 +465,12 @@ impl Compiler<'_> {
             let var = builder.declare_var(ty);
             builder.def_var(var, value);
             state.variables.insert(name, (var, ty));
+            self.move_slot_flag(builder, state, name, before);
             let owns_tensor = state.variable_types.get(&name).is_some_and(Type::is_tensor)
                 && !state.param_symbols.contains(&name)
                 && !state.non_owning_symbols.contains(&name)
                 && !state.borrowed_batch_symbols.contains(&name);
-            carried.push(Carried { name, var, ty, owns_tensor });
+            carried.push(Carried { name, var, ty, owns_tensor, before });
         }
         carried
     }
@@ -488,6 +492,7 @@ impl Compiler<'_> {
                 let value = builder.use_var(bound);
                 builder.def_var(name.var, value);
                 state.variables.insert(name.name, (name.var, ty));
+                self.move_slot_flag(builder, state, name.name, bound);
             }
         }
     }
@@ -499,6 +504,7 @@ impl Compiler<'_> {
     pub(crate) fn hold_unbound(
         &mut self,
         builder: &mut FunctionBuilder,
+        state: &mut FuncState,
         carried: &[Carried],
         bound: Value,
     ) -> Result<(), CodegenError> {
@@ -507,6 +513,7 @@ impl Compiler<'_> {
             let none = builder.ins().iconst(cl_types::I64, 0);
             let held = builder.ins().select(bound, none, value);
             self.compile_call_by_name(builder, "nsl_tensor_retain", &[held])?;
+            self.own_unless(builder, state, name.name, [name.before, name.var], bound);
         }
         Ok(())
     }
@@ -533,6 +540,7 @@ impl Compiler<'_> {
                 builder.def_var(var, element);
                 state.variables.insert(*sym, (var, ty));
                 self.mark_borrowed_binding(state, *sym, &it.elem);
+                self.note_slot(builder, state, *sym, true);
                 state.pattern_bound_symbols.insert(*sym);
                 Ok(())
             }
