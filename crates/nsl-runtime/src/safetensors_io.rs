@@ -287,7 +287,7 @@ type Entries = BTreeMap<String, (safetensors::Dtype, Payload, Vec<usize>)>;
 fn write_safetensors(path: &str, entries: Entries, metadata: Option<HashMap<String, String>>) -> Result<(), String> {
     let mut ordered: Vec<_> = entries.into_iter().collect();
     // Stable, and the names are already in order.
-    ordered.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    ordered.sort_by_key(|(_, (dtype, ..))| std::cmp::Reverse(*dtype));
 
     let mut end = 0;
     let infos = ordered
