@@ -34,6 +34,7 @@
 //! * [`StoredRefs::borrowed_at_return`]: the names a function that returns a
 //!   tuple of its own must not release.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -391,6 +392,7 @@ impl StoredRefs {
                     is_model: Some(types.is_model),
                     returns_from_values: None,
                     lists_containers: types.lists_containers,
+                    lambdas: &RefCell::default(),
                 };
                 let mut returned = Marks::default();
                 for expr in &body.facts.returned {
@@ -440,6 +442,7 @@ impl StoredRefs {
                     is_model: Some(types.is_model),
                     returns_from_values: None,
                     lists_containers: types.lists_containers,
+                    lambdas: &RefCell::default(),
                 };
                 let mut kept = walk.kept();
                 walk.rebound(&mut kept);
@@ -509,6 +512,7 @@ impl StoredRefs {
                         is_model: Some(types.is_model),
                         returns_from_values: None,
                         lists_containers: types.lists_containers,
+                        lambdas: &RefCell::default(),
                     };
                     let mut marks = walk.kept();
                     for expr in &facts.returned {
@@ -568,6 +572,7 @@ impl StoredRefs {
             is_model: None,
             returns_from_values: None,
             lists_containers: &|_| false,
+            lambdas: &RefCell::default(),
         };
         // Literals handed straight to a builtin that is done with them.
         let mut consumed = HashSet::new();
@@ -2021,10 +2026,6 @@ struct Marks {
     /// walk. Several paths reach each one, so walking it again every time
     /// takes time exponential in how deep they nest.
     walked: HashSet<(NodeId, bool)>,
-    /// The lambda bodies [`Walk::returned_by`] is in.
-    entered: HashSet<NodeId>,
-    /// The names it found each lambda body returns.
-    returns: HashMap<NodeId, Rc<HashSet<Symbol>>>,
 }
 
 impl Marks {
@@ -2032,6 +2033,19 @@ impl Marks {
     fn holds(&self, name: &Symbol) -> bool {
         self.held.contains(name) || self.read.contains(name)
     }
+}
+
+/// What [`Walk::lambda_returns`] has found of the lambda bodies.
+#[derive(Default)]
+struct Lambdas {
+    /// The names each result may be or hold, as far as found.
+    returns: HashMap<NodeId, Rc<HashSet<Symbol>>>,
+    /// The bodies whose names are all found.
+    done: HashSet<NodeId>,
+    /// The bodies analysed in this round, and whether any result grew.
+    visited: HashSet<NodeId>,
+    grew: bool,
+    in_round: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -2056,6 +2070,7 @@ struct Walk<'b> {
     returns_from_values: Option<&'b dyn Fn(&Expr) -> bool>,
     /// `Types::lists_containers`.
     lists_containers: &'b dyn Fn(&Expr) -> bool,
+    lambdas: &'b RefCell<Lambdas>,
 }
 
 impl Walk<'_> {
@@ -2354,9 +2369,7 @@ impl Walk<'_> {
                     }
                 }
                 ExprKind::Lambda { params, body } => {
-                    let Some(names) = self.lambda_returns(body, marks) else {
-                        continue;
-                    };
+                    let names = self.lambda_returns(body);
                     for (i, back) in back.iter_mut().enumerate() {
                         *back |= params.get(i).is_some_and(|p| names.contains(&p.name));
                     }
@@ -2383,30 +2396,48 @@ impl Walk<'_> {
         Some(back)
     }
 
-    /// The names a lambda's result may be or hold, or `None` inside the
-    /// analysis of that lambda.
-    fn lambda_returns(&self, body: &Expr, marks: &mut Marks) -> Option<Rc<HashSet<Symbol>>> {
-        if let Some(names) = marks.returns.get(&body.id) {
-            return Some(names.clone());
+    /// The names a lambda's result may be or hold. Lambdas can call each
+    /// other in a cycle, so this goes round from nothing until no result
+    /// grows, analysing each body once a round. A result read while its own
+    /// analysis is still running is only what has been found so far.
+    fn lambda_returns(&self, body: &Expr) -> Rc<HashSet<Symbol>> {
+        if self.lambdas.borrow().in_round {
+            return self.lambda_round(body);
         }
-        if !marks.entered.insert(body.id) {
-            return None;
+        if !self.lambdas.borrow().done.contains(&body.id) {
+            loop {
+                self.lambdas.borrow_mut().in_round = true;
+                self.lambda_round(body);
+                let lambdas = &mut *self.lambdas.borrow_mut();
+                lambdas.in_round = false;
+                let visited = std::mem::take(&mut lambdas.visited);
+                if !std::mem::take(&mut lambdas.grew) {
+                    lambdas.done.extend(visited);
+                    break;
+                }
+            }
         }
-        let mut inside = Marks {
-            entered: std::mem::take(&mut marks.entered),
-            returns: std::mem::take(&mut marks.returns),
-            ..Marks::default()
-        };
+        self.lambdas.borrow().returns[&body.id].clone()
+    }
+
+    fn lambda_round(&self, body: &Expr) -> Rc<HashSet<Symbol>> {
+        {
+            let lambdas = &mut *self.lambdas.borrow_mut();
+            if lambdas.done.contains(&body.id) || !lambdas.visited.insert(body.id) {
+                return lambdas.returns.entry(body.id).or_default().clone();
+            }
+        }
+        let mut inside = Marks::default();
         self.value(body, &mut inside);
-        marks.entered = inside.entered;
-        marks.entered.remove(&body.id);
-        marks.returns = inside.returns;
-        let mut names = inside.seen;
-        names.extend(inside.held);
-        names.extend(inside.read);
-        let names = Rc::new(names);
-        marks.returns.insert(body.id, names.clone());
-        Some(names)
+        let lambdas = &mut *self.lambdas.borrow_mut();
+        let known = lambdas.returns.entry(body.id).or_default();
+        for name in inside.seen.into_iter().chain(inside.held).chain(inside.read) {
+            if !known.contains(&name) {
+                Rc::make_mut(known).insert(name);
+                lambdas.grew = true;
+            }
+        }
+        known.clone()
     }
 
     /// The functions a call to `callee` may reach.

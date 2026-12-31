@@ -322,25 +322,41 @@ run()
     );
 }
 
-/// Each call is walked once however deep it nests. Walking it once for each
-/// path that reaches it takes time exponential in the depth: this would not
-/// finish building.
+/// Each call is walked once however deep it nests, and each lambda once a
+/// round. Walking them once for each path that reaches them takes time
+/// exponential in the depth: these would not finish building.
 #[test]
 fn deeply_nested_calls_build() {
     let nest = |open: &str, close: &str| format!("{}s{}", open.repeat(40), close.repeat(40));
+    // A function value wrapped in itself over and over.
+    let rebinds = "    step = |xs: list<Tensor>| step(xs)\n".repeat(16);
+    // Each lambda reads two elements of what the one before made.
+    let mut chain = String::from("    let k0 = f(s)\n");
+    for i in 1..24 {
+        let last = i - 1;
+        chain += &format!(
+            "    let w{i} = |xs: list<Tensor>| two(k{last}[0][0], k{last}[0][0])\n    \
+             let k{i} = [w{i}(s)]\n"
+        );
+    }
     let source = format!(
         r#"fn f(x: list<Tensor>) -> list<list<Tensor>>:
     return [x]
 
 fn run():
     let g = f
+    let two = |a: Tensor, b: Tensor| [a, b]
     let s = [ones([4])]
     let y = {}
     let z = {}
-    s = [zeros([4])]
+    let step = |xs: list<Tensor>| reversed(xs)
+{rebinds}    let t = step(s)
+{chain}    s = [zeros([4])]
     let junk = full([4], 99.0)
     print(y[0].sum().item())
     print(z[0].sum().item())
+    print(t[0].sum().item())
+    print(k23[0][0].sum().item())
     print(junk.sum().item())
 
 run()
@@ -348,7 +364,34 @@ run()
         nest("g(", ")[0]"),
         nest("reversed(", ")"),
     );
-    prints(&source, "4 4 396");
+    prints(&source, "4 4 4 4 396");
+}
+
+/// Lambdas that call each other are analysed until nothing more is found, not
+/// once each with whatever was known at the time.
+#[test]
+fn lambdas_that_call_each_other_keep_their_tensors() {
+    prints(
+        r#"fn run():
+    let s1 = ones([4])
+    let s2 = ones([4])
+    let a = |xs: list<Tensor>| [ones([4])]
+    let b = |xs: list<Tensor>| [ones([4])]
+    for i in range(2):
+        b = |xs: list<Tensor>| a(xs)
+        a = |xs: list<Tensor>| reversed(xs) if len(xs) > 0 else b(xs)
+    let h = [a([s1]), b([s2])]
+    s1 = zeros([4])
+    s2 = zeros([4])
+    let junk = full([4], 99.0)
+    print(h[0][0].sum().item())
+    print(h[1][0].sum().item())
+    print(junk.sum().item())
+
+run()
+"#,
+        "4 4 396",
+    );
 }
 
 /// A call takes a reference to an argument only if what it returns can hold
