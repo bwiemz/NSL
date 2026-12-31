@@ -43,7 +43,32 @@ pub(crate) struct Scan<'a, 'c> {
     pub(crate) excluded: HashSet<Symbol>,
     /// Names some statement binds to a tensor without a reference for them.
     pub(crate) unreferenced: HashSet<Symbol>,
+    /// Names some binding may give a tensor.
+    may_hold_tensor: HashSet<Symbol>,
     depth: usize,
+}
+
+/// Can a value of this type not be a tensor handle?
+fn never_a_tensor(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Int
+            | Type::Float
+            | Type::Bool
+            | Type::Str
+            | Type::F32
+            | Type::F64
+            | Type::Int32
+            | Type::Int64
+            | Type::List(_)
+            | Type::Dict(..)
+            | Type::Tuple(_)
+            | Type::Function { .. }
+            | Type::Struct { .. }
+            | Type::Enum { .. }
+            | Type::Model { .. }
+            | Type::Module { .. }
+    )
 }
 
 impl Scan<'_, '_> {
@@ -63,7 +88,14 @@ impl Scan<'_, '_> {
         if !referenced {
             self.unreferenced.insert(name);
         }
+        self.note_type(name, self.compiler.node_type(value.id));
         self.bind(name, tensor);
+    }
+
+    fn note_type(&mut self, name: Symbol, ty: &Type) {
+        if !never_a_tensor(ty) {
+            self.may_hold_tensor.insert(name);
+        }
     }
 
     fn bind(&mut self, name: Symbol, tensor: bool) {
@@ -79,6 +111,7 @@ impl Scan<'_, '_> {
     fn exclude(&mut self, pattern: &Pattern) {
         let mut names = HashSet::new();
         self.compiler.collect_pattern_bound_symbols(pattern, &mut names);
+        self.may_hold_tensor.extend(&names);
         self.excluded.extend(names);
     }
 
@@ -113,6 +146,10 @@ impl Visitor for Scan<'_, '_> {
                             if !self.compiler.stored_refs.releases_on_rebind(id) {
                                 self.unreferenced.insert(name);
                             }
+                            match &ty {
+                                Some(ty) => self.note_type(name, ty),
+                                None => drop(self.may_hold_tensor.insert(name)),
+                            }
                             self.bind(name, ty.is_some_and(|t| t.is_tensor()));
                         }
                     }
@@ -126,6 +163,7 @@ impl Visitor for Scan<'_, '_> {
                 if let ExprKind::Ident(name) = &target.kind {
                     // `a += 1` is typed by its target, and makes a new tensor.
                     if op.binary().is_some() {
+                        self.note_type(*name, self.compiler.node_type(target.id));
                         self.bind(*name, self.compiler.node_type(target.id).is_tensor());
                     } else {
                         let tensor = self.compiler.node_type(value.id).is_tensor();
@@ -153,6 +191,7 @@ impl Visitor for Scan<'_, '_> {
                             if !self.compiler.stored_refs.releases_on_rebind(part.id) {
                                 self.unreferenced.insert(name);
                             }
+                            self.may_hold_tensor.insert(name);
                             self.bind(name, true);
                         }
                     }
@@ -525,7 +564,8 @@ impl Compiler<'_> {
         &self,
         body: &[Stmt],
     ) -> (HashMap<Symbol, bool>, HashSet<Symbol>) {
-        let Scan { sites, conditional, excluded, unreferenced, .. } = self.scan_bindings(body);
+        let Scan { sites, conditional, excluded, unreferenced, may_hold_tensor, .. } =
+            self.scan_bindings(body);
         let owning: HashMap<Symbol, bool> = conditional
             .into_iter()
             .filter(|name| sites[name] > 1 && !excluded.contains(name))
@@ -534,6 +574,9 @@ impl Compiler<'_> {
         let flagged = sites
             .keys()
             .filter(|name| excluded.contains(name) || owning.get(name) == Some(&false))
+            // No release looks at a name that only ever holds a number, a
+            // model or the like.
+            .filter(|name| may_hold_tensor.contains(name))
             .copied()
             .collect();
         (owning, flagged)
@@ -677,6 +720,7 @@ impl Compiler<'_> {
             conditional: HashSet::new(),
             excluded: HashSet::new(),
             unreferenced: HashSet::new(),
+            may_hold_tensor: HashSet::new(),
             depth: 0,
         };
         for stmt in body {
