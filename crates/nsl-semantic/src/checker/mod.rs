@@ -37,6 +37,8 @@ struct LoopRetype {
     function: Option<ScopeId>,
     ty: Type,
     at: Span,
+    /// The blocks around the loop, and what holds them.
+    around: Vec<ScopeId>,
 }
 
 pub struct TypeChecker<'a> {
@@ -98,6 +100,9 @@ pub struct TypeChecker<'a> {
     tape_scopes: Vec<(ScopeId, &'static str)>,
     /// The scopes of `step`, `eval` and callback bodies, which run again.
     repeating_scopes: HashSet<ScopeId>,
+    /// Names bound by a pattern or a body's parameter in that scope: each is a
+    /// variable of its own, not the one of that name further out.
+    own_bindings: HashSet<(ScopeId, Symbol)>,
     /// M51: Tracks callee function names during function body checking
     /// for effect call graph construction.
     current_callees: Vec<String>,
@@ -189,6 +194,7 @@ impl<'a> TypeChecker<'a> {
             enum_variants: Vec::new(),
             tape_scopes: Vec::new(),
             repeating_scopes: HashSet::new(),
+            own_bindings: HashSet::new(),
             current_callees: Vec::new(),
             import_types: HashMap::new(),
             wrga_configs: Vec::new(),
@@ -565,6 +571,9 @@ impl<'a> TypeChecker<'a> {
             is_builtin: false,
         };
         self.retyped_by_loop.remove(&(self.current_scope, name));
+        // A `let` writes the variable a loop inside this block left its value in.
+        let here = self.current_scope;
+        self.retyped_by_loop.retain(|&(_, n), retype| n != name || !retype.around.contains(&here));
         self.untyped_params.remove(&(self.current_scope, name));
         self.class_bindings.remove(&(self.current_scope, name));
         self.fn_bindings.remove(&(self.current_scope, name));
@@ -631,6 +640,13 @@ impl<'a> TypeChecker<'a> {
     fn declare_value(&mut self, name: Symbol, ty: Type, span: Span, is_const: bool) {
         self.declare_symbol(name, ty, span, is_const, false);
         self.value_bindings.insert((self.current_scope, name));
+    }
+
+    /// Call where the current scope holds only what a pattern or a body's
+    /// parameter list just bound.
+    pub(crate) fn note_own_bindings(&mut self) {
+        let scope = self.current_scope;
+        self.own_bindings.extend(self.scopes.names(scope).map(|name| (scope, name)));
     }
 
     fn declare_pattern(&mut self, pattern: &Pattern, ty: &Type) {

@@ -458,6 +458,10 @@ impl TypeChecker<'_> {
                 if !same || unknown {
                     changed.push((depth, s, outer.clone(), unknown));
                 }
+                // The loop cannot reach past a variable of its own.
+                if self.own_bindings.contains(&(s, name)) {
+                    break;
+                }
             }
             let Some((_, _, outer, unknown)) = changed.first() else { continue };
             // Declared outside a body that runs again: its next run could use it.
@@ -482,7 +486,8 @@ impl TypeChecker<'_> {
                 continue;
             }
             for (_, declared_in, ..) in changed {
-                self.retyped_by_loop.insert((declared_in, name), LoopRetype { function, ty: ty.clone(), at: span });
+                let retype = LoopRetype { function, ty: ty.clone(), at: span, around: around.clone() };
+                self.retyped_by_loop.insert((declared_in, name), retype);
             }
         }
     }
