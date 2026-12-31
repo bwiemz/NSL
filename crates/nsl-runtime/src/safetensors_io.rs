@@ -999,6 +999,8 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), by_library);
     }
 
+    // Windows does not let a mapped file be written over at all.
+    #[cfg(unix)]
     #[test]
     fn a_tensor_mapped_from_the_file_being_saved_keeps_its_values() {
         let values: Vec<f32> = (0..5000).map(|i| i as f32).collect();
