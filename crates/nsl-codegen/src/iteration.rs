@@ -71,8 +71,8 @@ pub(crate) struct Carried {
     var: Variable,
     ty: cl_types::Type,
     owns_tensor: bool,
-    /// The variable the name had before, where nothing says it held anything
-    /// but a number or a flag.
+    /// The variable the name had before, where it held a number or a flag, or
+    /// is a parameter nothing else is recorded about.
     outer: Option<Variable>,
 }
 
@@ -470,11 +470,13 @@ impl Compiler<'_> {
             let var = builder.declare_var(ty);
             builder.def_var(var, value);
             state.variables.insert(name, (var, ty));
-            let outer = state
+            // Only a parameter has no type recorded and is known to be safe to
+            // write: the caller owns it.
+            let was_scalar = state
                 .variable_types
                 .get(&name)
-                .is_none_or(is_scalar_result)
-                .then_some(before);
+                .map_or_else(|| state.param_symbols.contains(&name), is_scalar_result);
+            let outer = was_scalar.then_some(before);
             let owns_tensor = state.variable_types.get(&name).is_some_and(Type::is_tensor)
                 && !state.param_symbols.contains(&name)
                 && !state.non_owning_symbols.contains(&name)
