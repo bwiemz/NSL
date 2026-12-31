@@ -1098,6 +1098,13 @@ impl Compiler<'_> {
                         push = "nsl_list_push_owned";
                     }
                 }
+                // The list takes a reference of its own, which lets the name
+                // go on to release its.
+                if state.owned.counts_store(arg.value.id) {
+                    push = "nsl_list_push_shared";
+                } else {
+                    debug_assert!(!state.owned.frees_list(&arg.value), "a freed list was lent");
+                }
                 let slot = self.element_slot(builder, val, &elem);
                 self.compile_call_by_name(builder, push, &[obj_val, slot])
             }

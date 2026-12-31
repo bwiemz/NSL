@@ -1023,6 +1023,13 @@ impl Compiler<'_> {
                             (false, true) => "nsl_list_set_owned",
                             (false, false) => set,
                         };
+                        // As for `append`, see `compile_list_method_call`.
+                        let set = if state.owned.counts_store(value.id) {
+                            "nsl_list_set_shared"
+                        } else {
+                            debug_assert!(!state.owned.frees_list(value), "a freed list was lent");
+                            set
+                        };
                         self.compile_call_by_name(builder, set, &[obj_val, idx_val, slot])?;
                         if holds {
                             // The list has its own, so the value's temporary

@@ -21,6 +21,13 @@
 //! fear: `b` takes a share of the list, which its slot gives back, so the use
 //! of `a` is a read.
 //!
+//! Nor is `xs.append(a)` or `xs[i] = a` of such a list: the slot of `xs` takes a
+//! reference of its own, which it gives up when it is written over or `xs` is
+//! freed, so the use of `a` is a read too. And `let n = xs[i]` takes one for
+//! `n`, where `n` gets a slot, and leaves the slot of `xs` its own. Any other
+//! read of that slot forfeits it, in the runtime, so the list in it leaks
+//! rather than being freed under the reader.
+//!
 //! A closure is reference counted, so the name only drops its own reference:
 //! one that another closure captured lives on in that closure.
 //!
@@ -53,7 +60,9 @@ mod tensor_lists;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Heap {
     Str,
-    /// Freeing it leaves its elements alone. (A tuple is reference counted,
+    /// Freeing it leaves its elements alone, but for the lists its slots have
+    /// references of their own to. A read of another list's slot may have put
+    /// something else here, which is left alone. (A tuple is reference counted,
     /// see [`crate::tuple_ownership`].)
     List,
     /// A list of tensors that holds a reference to each element, and releases
@@ -75,7 +84,7 @@ impl Heap {
     fn free_fn(self) -> &'static str {
         match self {
             Heap::Str => "nsl_string_free",
-            Heap::List => "nsl_list_free",
+            Heap::List => "nsl_list_release",
             Heap::TensorList => "nsl_list_release_tensors",
             Heap::Dict => "nsl_dict_free",
             Heap::Struct => "nsl_free",
@@ -99,6 +108,8 @@ struct Store {
     /// The statement's value is newly allocated, so the slot takes it.
     /// Otherwise the slot is cleared: a literal, or a value made elsewhere.
     fresh: bool,
+    /// The read `xs[i]` that takes the slot's reference, where one does.
+    read: Option<NodeId>,
 }
 
 #[derive(Debug, Default)]
@@ -117,6 +128,11 @@ struct Plan {
     list_slots: tensor_lists::ListSlots,
     /// The `b = a` statements where `b`'s slot takes a share of `a`'s list.
     shares: HashSet<NodeId>,
+    /// The values `append` and `xs[i] = v` store with a reference of the list's
+    /// own. What the walk took for a read on that account is exactly these.
+    counted_stores: HashSet<NodeId>,
+    /// The reads `xs[i]` that take a reference for the name they are bound to.
+    counted_reads: HashSet<NodeId>,
 }
 
 /// A function body's slots.
@@ -124,6 +140,8 @@ struct Plan {
 pub(crate) struct OwnedSlots {
     plan: Plan,
     vars: Vec<Variable>,
+    /// The counted reads emitted with their reference.
+    read: HashSet<NodeId>,
 }
 
 impl OwnedSlots {
@@ -159,6 +177,36 @@ impl OwnedSlots {
     pub(crate) fn reads_for_a_name(&self, id: NodeId) -> bool {
         self.plan.list_slots.bound.contains(&id)
     }
+
+    /// Whether `append` or `xs[i] = v` gives the list a reference of its own to
+    /// the value `v` of this id.
+    pub(crate) fn counts_store(&self, v: NodeId) -> bool {
+        self.plan.counted_stores.contains(&v)
+    }
+
+    /// Whether the read `id` is to take a reference to the list it reads, for
+    /// the name it is bound to. The caller emits it so.
+    pub(crate) fn counts_read(&mut self, id: NodeId) -> bool {
+        let counts = self.plan.counted_reads.contains(&id);
+        if counts {
+            self.read.insert(id);
+        }
+        counts
+    }
+
+    /// Whether `value` names something freed as a list, which a list may only
+    /// be given with a reference of its own.
+    pub(crate) fn frees_list(&self, value: &Expr) -> bool {
+        matches!(unparen(value).kind, ExprKind::Ident(name)
+            if self.plan.slots.iter().any(|slot| slot.name == name && slot.heap == Heap::List))
+    }
+}
+
+/// A list whose elements own nothing. Only such a list is given references of
+/// their own by slots and names, so that releasing one releases nothing else.
+fn plain_list(ty: &Type) -> bool {
+    matches!(ty, Type::List(elem)
+        if matches!(**elem, Type::Int | Type::Float | Type::Bool | Type::Str))
 }
 
 /// What the walk asks the compiler.
@@ -296,6 +344,14 @@ struct Scan<'a, 'f> {
     aliases: HashSet<NodeId>,
     /// Those to take as any other use of `a`, since `b` gets no slot.
     refused: &'a HashSet<NodeId>,
+    /// Whether lists and names take references of their own to lists here.
+    counts: bool,
+    /// See [`Plan::counted_stores`], and the names of those values.
+    stored: HashSet<NodeId>,
+    stored_names: HashSet<Symbol>,
+    /// Each `let n = xs[i]` where `n` may take a reference: the statement, and
+    /// the read.
+    reads: HashMap<NodeId, NodeId>,
     /// Callees taken for what their name says: a builtin, or a struct.
     named_callees: HashSet<Symbol>,
     /// Inside a lambda, a nested function or a block expression.
@@ -309,7 +365,7 @@ struct Scan<'a, 'f> {
 }
 
 impl<'a, 'f> Scan<'a, 'f> {
-    fn of(body: &[Stmt], facts: &'a Facts<'f>, refused: &'a HashSet<NodeId>) -> Self {
+    fn of(body: &[Stmt], facts: &'a Facts<'f>, refused: &'a HashSet<NodeId>, counts: bool) -> Self {
         let mut scan = Scan {
             facts,
             bindings: Vec::new(),
@@ -321,6 +377,10 @@ impl<'a, 'f> Scan<'a, 'f> {
             bound: HashSet::new(),
             aliases: HashSet::new(),
             refused,
+            counts,
+            stored: HashSet::new(),
+            stored_names: HashSet::new(),
+            reads: HashMap::new(),
             named_callees: HashSet::new(),
             capturing: 0,
             lowered: false,
@@ -338,9 +398,7 @@ impl Scan<'_, '_> {
     /// share of another name's list. Not of a list that may hold tensors: one
     /// freed with its tensors releases them however many names share it.
     fn takes_share(&mut self, stmt: NodeId, value: &Expr) -> bool {
-        let plain = matches!(self.facts.ty(value), Type::List(elem)
-            if matches!(*elem, Type::Int | Type::Float | Type::Bool | Type::Str));
-        let takes = plain
+        let takes = plain_list(&self.facts.ty(value))
             && self.capturing == 0
             && matches!(unparen(value).kind, ExprKind::Ident(_))
             && !self.refused.contains(&stmt);
@@ -348,6 +406,38 @@ impl Scan<'_, '_> {
             self.aliases.insert(stmt);
         }
         takes
+    }
+
+    /// The read `xs[i]` a `let` of `value` may take a reference of its own to:
+    /// a plain list, out of a list.
+    fn counted_read(&self, value: &Expr) -> Option<NodeId> {
+        let value = unparen(value);
+        let ExprKind::Subscript { object, index } = &value.kind else {
+            return None;
+        };
+        let counted = self.counts
+            && self.capturing == 0
+            && matches!(**index, SubscriptKind::Index(_))
+            && matches!(self.facts.ty(object), Type::List(elem) if plain_list(&elem));
+        counted.then_some(value.id)
+    }
+
+    /// `value`, which `append` or `xs[i] = value` puts in the list `object`. A
+    /// name of a plain list is only read where the list takes a reference.
+    fn store_in(&mut self, object: &Expr, value: &Expr) {
+        match unparen(value).kind {
+            ExprKind::Ident(name)
+                if self.counts
+                    && self.capturing == 0
+                    && matches!(self.facts.ty(object), Type::List(_))
+                    && plain_list(&self.facts.ty(value)) =>
+            {
+                self.stored.insert(value.id);
+                self.stored_names.insert(name);
+                self.read(value);
+            }
+            _ => self.visit_expr(value),
+        }
     }
 
     /// A use of `expr` that reads it and keeps nothing.
@@ -422,9 +512,12 @@ impl Scan<'_, '_> {
                 } else {
                     self.visit_expr(object);
                 }
+                let appends = matches!(method.as_str(), "append" | "push") && args.len() == 1;
                 for arg in args {
                     if reads_args {
                         self.read(&arg.value);
+                    } else if appends {
+                        self.store_in(object, &arg.value);
                     } else {
                         self.visit_expr(&arg.value);
                     }
@@ -495,7 +588,9 @@ impl Visitor for Scan<'_, '_> {
                         self.escaped.insert(*sym);
                     }
                     shares = value.as_ref().is_some_and(|v| self.takes_share(stmt.id, v));
-                    let heap = if shares {
+                    let read = value.as_ref().and_then(|v| self.counted_read(v));
+                    self.reads.extend(read.map(|read| (stmt.id, read)));
+                    let heap = if shares || read.is_some() {
                         Some(Heap::List)
                     } else {
                         value.as_ref().and_then(|v| self.facts.allocates(v))
@@ -536,10 +631,15 @@ impl Visitor for Scan<'_, '_> {
                     // `xs[i] = v` and `p.a = v` read the object.
                     self.visit_expr(target);
                 }
-                if appends || shares {
-                    self.read(value);
-                } else {
-                    self.visit_expr(value);
+                match &target.kind {
+                    ExprKind::Subscript { object, index }
+                        if *op == AssignOp::Assign
+                            && matches!(**index, SubscriptKind::Index(_)) =>
+                    {
+                        self.store_in(object, value);
+                    }
+                    _ if appends || shares => self.read(value),
+                    _ => self.visit_expr(value),
                 }
             }
             StmtKind::For { pattern, iterable, body } => {
@@ -667,13 +767,25 @@ impl Visitor for Scan<'_, '_> {
 }
 
 /// `release_tensors`: whether a list may be freed with its tensors here.
-fn plan(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts, release_tensors: bool) -> Plan {
+/// `counts`: whether lists and names take references of their own to lists.
+fn plan(
+    body: &[Stmt],
+    params: &HashSet<Symbol>,
+    facts: &Facts,
+    release_tensors: bool,
+    mut counts: bool,
+) -> Plan {
     // A share is only given back by `b`'s slot. Where `b` gets none, `a` is
     // kept by the use after all, which can cost another name its slot, so
     // plan until every share has a slot.
     let mut refused = HashSet::new();
     loop {
-        let scan = Scan::of(body, facts, &refused);
+        let scan = Scan::of(body, facts, &refused, counts);
+        // A block the walk does not follow stores and frees in ways of its own.
+        if counts && (scan.lowered || scan.opaque) {
+            counts = false;
+            continue;
+        }
         let mut plan = slots_for(&scan, body, params, facts, release_tensors);
         let slot_is_list = |stmt: &NodeId| {
             plan.stores.get(stmt).is_some_and(|s| plan.slots[s.slot].heap == Heap::List)
@@ -712,7 +824,9 @@ fn slots_for(
     let mut lets: HashMap<Symbol, usize> = HashMap::new();
     let mut assigned = HashSet::new();
     for binding in &scan.bindings {
-        if let Some(heap) = binding.heap {
+        if let Some(heap) = binding.heap
+            && !scan.reads.contains_key(&binding.stmt)
+        {
             let entry = heaps.entry(binding.name).or_insert(Some(heap));
             if *entry != Some(heap) {
                 *entry = None;
@@ -722,6 +836,13 @@ fn slots_for(
             *lets.entry(binding.name).or_default() += 1;
         } else {
             assigned.insert(binding.name);
+        }
+    }
+    // A read only makes a list slot: a name that holds something else keeps the
+    // slot it has for that, and reads as before.
+    for binding in &scan.bindings {
+        if scan.reads.contains_key(&binding.stmt) {
+            heaps.entry(binding.name).or_insert(Some(Heap::List));
         }
     }
     let (lists, dict_values, list_slots) = if release_tensors && !scan.lowered {
@@ -738,6 +859,11 @@ fn slots_for(
         }
         let heap = (*heaps.get(name)?)?;
         if scan.escaped.contains(name) || params.contains(name) {
+            return None;
+        }
+        // A store into a list only lends a list: for a name of anything else
+        // it may be what keeps the value.
+        if heap != Heap::List && scan.stored_names.contains(name) {
             return None;
         }
         if heap != Heap::Closure && (scan.lowered || scan.captured.contains(name)) {
@@ -763,7 +889,9 @@ fn slots_for(
     let mut slot_of: HashMap<Symbol, usize> = HashMap::new();
     for binding in &scan.bindings {
         let Some(heap) = owns(&binding.name) else { continue };
-        let fresh = binding.heap.is_some();
+        let read = scan.reads.get(&binding.stmt).copied().filter(|_| heap == Heap::List);
+        let fresh = binding.heap.is_some()
+            && (read.is_some() || !scan.reads.contains_key(&binding.stmt));
         let slot = if binding.is_let {
             // Without an assignment, a `let` of a shared value writes nothing.
             if !fresh && !assigned.contains(&binding.name) {
@@ -776,8 +904,10 @@ fn slots_for(
             let Some(&slot) = slot_of.get(&binding.name) else { continue };
             slot
         };
-        plan.stores.insert(binding.stmt, Store { name: binding.name, slot, fresh });
+        plan.counted_reads.extend(read);
+        plan.stores.insert(binding.stmt, Store { name: binding.name, slot, fresh, read });
     }
+    plan.counted_stores = scan.stored.clone();
     plan.tensor_lists = lists.names;
     plan.tensor_list_values = lists.values;
     plan.dict_values = dict_values;
@@ -803,8 +933,11 @@ impl Compiler<'_> {
         // values are bits.
         let release_tensors =
             !self.features.linear_types_enabled && !state.flags.in_dtype_method;
-        let plan =
-            self.with_facts(|facts| plan(body, &state.param_symbols, facts, release_tensors));
+        // Nor, under --source-ad, do lists take references of their own.
+        let counts = self.containers_release_here(state);
+        let plan = self.with_facts(|facts| {
+            plan(body, &state.param_symbols, facts, release_tensors, counts)
+        });
         state.owned.vars = plan
             .slots
             .iter()
@@ -848,7 +981,7 @@ impl Compiler<'_> {
             // A `train`, `grad` or `quant` block frees and rewrites in ways the
             // walk does not follow.
             let refused = HashSet::new();
-            let scan = Scan::of(&def.body.stmts, facts, &refused);
+            let scan = Scan::of(&def.body.stmts, facts, &refused, false);
             if scan.lowered || scan.opaque {
                 return None;
             }
@@ -863,7 +996,7 @@ impl Compiler<'_> {
     ) -> Option<Vec<Option<Vec<String>>>> {
         self.with_facts(|facts| {
             let refused = HashSet::new();
-            let scan = Scan::of(&def.body.stmts, facts, &refused);
+            let scan = Scan::of(&def.body.stmts, facts, &refused, false);
             if scan.lowered || scan.opaque {
                 return None;
             }
@@ -907,7 +1040,10 @@ impl Compiler<'_> {
         let slot = state.owned.vars[store.slot];
         let old = builder.use_var(slot);
         self.compile_call_by_name(builder, heap.free_fn(), &[old])?;
-        let keep = store.fresh && cl_type == cl_types::I64;
+        // A counted read compiled without its reference has none to give.
+        let counted = store.read.is_none_or(|read| state.owned.read.contains(&read));
+        debug_assert!(counted, "a counted read was not emitted with its reference");
+        let keep = store.fresh && counted && cl_type == cl_types::I64;
         let new = if keep {
             builder.use_var(var)
         } else {

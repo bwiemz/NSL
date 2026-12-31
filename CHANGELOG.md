@@ -2347,6 +2347,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - `f(x).shape`, `.ndim`, `.T` and `f(x)[i, j]` free the call's result. Each leaked the whole tensor every time.
   - Arithmetic on i32 `DataLoader` batches and u16 `load_mmap` tokens works where it aborted: `* / + - abs relu clamp sum mean cumsum topk` and the float functions (`sin` and `cos` among them), with the dtype rules in `docs/architecture/runtime.md`. `topk` of integers gives f64 values and, as for floats, f32 indices. `softmax`, `log_softmax`, `multinomial`, `rotate_half` and `lt_scalar` refuse integers. A result that cannot be exact is an error.
   - `arange` stops instead of returning rounded values past 2^24; an f64 annotation gives them exactly. `multinomial` refuses to return an index above 2^24 (f64 weights are unaffected), as `argmax` and `topk` do, instead of rounding it.
+<!-- Lists in lists are freed when replaced or dropped (2026-12-31). -->
+- **A list in a list is freed when its slot is written over, and when the outer list is freed.** Every replaced or dropped inner list stayed allocated until the program exited.
+  - Byte-pair-encoding training that rewrites 15,000 words in each of 300 merges peaked at 700 MB and now peaks at 82 MB, with the same results.
+  - This covers `xs.append(v)` and `xs[i] = v` where `v` is a name of a list of int, float, bool or str, and `let n = xs[i]` of such a list.
+  - Still kept: the strings in those lists; a list stored from a literal or from any expression other than a name; a list whose name is used in another way (passed to a function, returned, put in a dict, tuple or struct, captured by a lambda); and a list of lists stored in a list.
+  - A slot read in any other way (`xs[i][j]`, `len(xs[i])`, `f(xs[i])`, `n = xs[i]` without `let`, `for row in xs`, `reversed`, `sorted`, `enumerate`, `zip`) keeps the list it holds for good.
+  - Nothing changes under `--source-ad` or `--linear-types`, or in a function (or a top level) with a `grad`, `train` or `distill` block.
 <!-- locals-that-shadow-functions -->
 - **A call of a variable or parameter calls what it holds, also when its name is a function's or a builtin's.**
   - `scale(x)`, where `scale` was a loop variable, a name a `let (..)` or a comprehension bound, or a model instance, ran the top-level function `scale` without a word; `abs(x)`, `sum(x)` or `range(n)` of such a value ran the builtin. The same held for the names of model classes, structs, enum variants and imports, and for `x |> scale`.

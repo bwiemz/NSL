@@ -13,10 +13,13 @@ pub(crate) const LIST_MAGIC: u64 = u64::from_le_bytes(*b"\xffNSLIST\xff");
 /// takes a reference for each holder and releases it (`nsl_tuple_retain`,
 /// `nsl_tuple_release`), and the tuple holds its own reference to the tensors
 /// and tuples a literal put in it (`nsl_tuple_mark`). A list may hold a
-/// reference of its own to a tensor in a slot (`nsl_list_push_owned`,
-/// `nsl_list_set_owned`), which it gives up when the slot is written by another
-/// such store or when the list is freed. A read that may keep the handle
-/// forfeits that reference, so the tensor leaks and is never freed under it.
+/// reference of its own to a tensor or a list in a slot
+/// (`nsl_list_push_owned`, `nsl_list_set_owned` for a tensor,
+/// `nsl_list_push_shared`, `nsl_list_set_shared` for a list), which it gives up
+/// when the slot is written by another such store or when the list is freed. A
+/// read that may keep the handle forfeits that reference, so the value leaks and
+/// is never freed under it. One that takes a reference of its own
+/// (`nsl_list_get_tensor`, `nsl_list_get_shared`, a slice) forfeits nothing.
 #[repr(C)]
 pub struct NslList {
     magic: u64,
@@ -32,8 +35,8 @@ pub struct NslList {
     tensors: u64,
     /// Likewise for tuples.
     tuples: u64,
-    /// The slots holding a tensor this list has a reference of its own to,
-    /// and may give up.
+    /// The slots holding a tensor or a list this list has a reference of its
+    /// own to, and may give up.
     owned: Owned,
 }
 
@@ -262,6 +265,33 @@ impl NslList {
     }
 }
 
+/// Whether `value` is a list, or a tuple.
+#[inline]
+fn is_list(value: i64) -> bool {
+    crate::value::magic_of(value) == Some(LIST_MAGIC)
+}
+
+/// Take, and give up, a reference for a slot to what is in it: a list, or a
+/// tensor.
+fn retain_slot(value: i64) {
+    if is_list(value) { nsl_tuple_retain(value) } else { crate::tensor::nsl_tensor_retain(value) }
+}
+
+fn release_slot(value: i64) {
+    if is_list(value) { nsl_list_free(value) } else { crate::tensor::release_held(value) }
+}
+
+/// Store `value`, to which the caller took a reference for the list, over the
+/// slot at `index`, and give up the one the list had to what was there: last,
+/// so that `xs[i] = xs[i]` is sound.
+fn store_held(list: &mut NslList, index: usize, value: i64) {
+    let old = list.store(index, value);
+    list.mark(index);
+    if let Some(old) = old {
+        release_slot(old);
+    }
+}
+
 /// Kept out of line, so that the message does not stop
 /// [`NslList::slot`] being inlined.
 #[cold]
@@ -330,6 +360,18 @@ pub extern "C" fn nsl_list_push_owned(list_ptr: i64, value: i64) {
     list.mark(list.len as usize - 1);
 }
 
+/// [`nsl_list_push`] of a value that a name may go on to release: the list
+/// takes a reference of its own to it, if it is a list.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_list_push_shared(list_ptr: i64, value: i64) {
+    nsl_list_push(list_ptr, value);
+    if is_list(value) {
+        nsl_tuple_retain(value);
+        let list = NslList::from_ptr(list_ptr);
+        list.mark(list.len as usize - 1);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_list_get(list_ptr: i64, index: i64) -> i64 {
     let list = NslList::checked(list_ptr);
@@ -345,6 +387,18 @@ pub extern "C" fn nsl_list_get_tensor(list_ptr: i64, index: i64) -> i64 {
     let list = NslList::checked(list_ptr);
     let value = list.peek(list.slot(index, ""));
     crate::tensor::nsl_tensor_retain(value);
+    value
+}
+
+/// `name = xs[i]`, where the name takes a reference of its own to the list in
+/// the slot and gives it up with [`nsl_list_release`]. The slot keeps its own.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_list_get_shared(list_ptr: i64, index: i64) -> i64 {
+    let list = NslList::checked(list_ptr);
+    let value = list.peek(list.slot(index, ""));
+    if is_list(value) {
+        nsl_tuple_retain(value);
+    }
     value
 }
 
@@ -369,12 +423,20 @@ pub extern "C" fn nsl_list_set(list_ptr: i64, index: i64, value: i64) {
 pub extern "C" fn nsl_list_set_owned(list_ptr: i64, index: i64, value: i64) {
     let list = NslList::checked(list_ptr);
     let actual = list.slot(index, " in assignment");
-    let old = list.store(actual, value);
-    list.mark(actual);
-    // Last, so that `xs[i] = xs[i]` is sound.
-    if let Some(old) = old {
-        crate::tensor::release_held(old);
+    store_held(list, actual, value);
+}
+
+/// `xs[i] = v` as [`nsl_list_push_shared`] appends: a list is stored with a
+/// reference of the list's own, anything else as [`nsl_list_set`] stores it.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_list_set_shared(list_ptr: i64, index: i64, value: i64) {
+    if !is_list(value) {
+        return nsl_list_set(list_ptr, index, value);
     }
+    let list = NslList::checked(list_ptr);
+    let actual = list.slot(index, " in assignment");
+    nsl_tuple_retain(value);
+    store_held(list, actual, value);
 }
 
 #[unsafe(no_mangle)]
@@ -404,7 +466,7 @@ pub extern "C" fn nsl_list_slice(list_ptr: i64, lo: i64, hi: i64, step_val: i64)
             NslList::from_ptr(result).tuples |= 1 << at;
         }
         if list.marked(i as usize) {
-            crate::tensor::nsl_tensor_retain(value);
+            retain_slot(value);
             NslList::from_ptr(result).mark(at as usize);
         }
     };
@@ -444,7 +506,7 @@ pub extern "C" fn nsl_list_slice(list_ptr: i64, lo: i64, hi: i64, step_val: i64)
 
 /// Give up one reference to an NslList; the last one frees it and its backing
 /// data buffer, and gives up the references of its own it still has to the
-/// tensors in it. Every other element is owned by whoever stored it.
+/// tensors and lists in it. Every other element is owned by whoever stored it.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_list_free(list_ptr: i64) {
     if list_ptr == 0 {
@@ -472,10 +534,19 @@ pub extern "C" fn nsl_list_free(list_ptr: i64) {
 fn release_owned(list: &mut NslList) {
     for (i, &value) in list.peek_all().iter().enumerate() {
         if list.marked(i) {
-            crate::tensor::release_held(value);
+            release_slot(value);
         }
     }
     list.owned.clear();
+}
+
+/// [`nsl_list_free`] for a name's slot, which may have been filled by a read
+/// of a slot that holds no list: anything else is left alone.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_list_release(value: i64) {
+    if is_list(value) {
+        nsl_list_free(value);
+    }
 }
 
 /// Free a list of tensors that holds its own reference to every element:
@@ -697,6 +768,109 @@ mod tests {
         assert_eq!(NslList::from_ptr(list).shares, u32::MAX);
         NslList::from_ptr(list).shares = 0;
         nsl_list_free(list);
+    }
+
+    /// The references to `list` beyond the first.
+    fn shares(list: i64) -> u32 {
+        NslList::from_ptr(list).shares
+    }
+
+    /// A list holding `value`, for a list of lists to be given.
+    fn inner(value: i64) -> i64 {
+        let list = nsl_list_new();
+        nsl_list_push(list, value);
+        list
+    }
+
+    #[test]
+    fn a_shared_slot_holds_one_reference_until_it_is_replaced_or_the_list_is_freed() {
+        let (a, b, outer) = (inner(1), inner(2), nsl_list_new());
+        nsl_list_push_shared(outer, a);
+        nsl_list_push_shared(outer, a);
+        assert_eq!(shares(a), 2);
+        nsl_list_set_shared(outer, 0, b);
+        assert_eq!((shares(a), shares(b)), (1, 1));
+        // Over itself, the new reference comes before the old one goes.
+        nsl_list_set_shared(outer, -2, b);
+        assert_eq!(shares(b), 1);
+        nsl_list_free(outer);
+        assert_eq!((shares(a), shares(b)), (0, 0));
+        assert_eq!((nsl_list_get(a, 0), nsl_list_get(b, 0)), (1, 2));
+        nsl_list_release(a);
+        nsl_list_release(b);
+    }
+
+    #[test]
+    fn a_counted_read_keeps_the_list_and_the_slot_and_a_plain_one_forfeits_the_slot() {
+        let (a, b, outer) = (inner(1), inner(2), nsl_list_new());
+        nsl_list_push_shared(outer, a);
+        nsl_list_push_shared(outer, b);
+        assert_eq!(nsl_list_get_shared(outer, 0), a);
+        assert_eq!(nsl_list_get(outer, 1), b);
+        assert_eq!((shares(a), shares(b)), (2, 1));
+        // The slot gives up its own reference to `a`, and leaves the one to `b`.
+        nsl_list_set_shared(outer, 0, b);
+        assert_eq!((shares(a), shares(b)), (1, 2));
+        nsl_list_set_shared(outer, 1, a);
+        assert_eq!((shares(a), shares(b)), (2, 2));
+        nsl_list_free(outer);
+        assert_eq!((shares(a), shares(b)), (1, 1));
+        for list in [a, a, b, b] {
+            nsl_list_release(list);
+        }
+    }
+
+    #[test]
+    fn a_plain_store_over_a_shared_slot_leaves_its_reference() {
+        let (a, b, outer) = (inner(1), inner(2), nsl_list_new());
+        nsl_list_push_shared(outer, a);
+        nsl_list_set(outer, 0, b);
+        nsl_list_free(outer);
+        assert_eq!((shares(a), shares(b)), (1, 0));
+        for list in [a, a, b] {
+            nsl_list_release(list);
+        }
+    }
+
+    #[test]
+    fn what_is_no_list_is_stored_read_and_released_as_it_is() {
+        let (a, outer, tensor) = (inner(1), nsl_list_new(), tensor(0));
+        nsl_list_push_shared(outer, 7);
+        nsl_list_push_shared(outer, 0);
+        nsl_list_push_shared(outer, a);
+        nsl_list_set_shared(outer, 2, 9);
+        nsl_list_set_shared(outer, 1, tensor);
+        assert_eq!(NslList::from_ptr(outer).peek_all(), [7, tensor, 9]);
+        assert_eq!(nsl_list_get_shared(outer, 0), 7);
+        assert_eq!((nsl_list_get_shared(outer, 1), refs(tensor)), (tensor, 1));
+        nsl_list_release(7);
+        nsl_list_release(0);
+        nsl_list_release(tensor);
+        assert_eq!(refs(tensor), 1);
+        nsl_list_free(outer);
+        // A plain store leaves the list's reference to what was there.
+        assert_eq!((shares(a), refs(tensor)), (1, 1));
+        nsl_list_release(a);
+        nsl_list_release(a);
+        nsl_tensor_free(tensor);
+    }
+
+    #[test]
+    fn a_slice_takes_references_of_its_own_to_the_shared_slots() {
+        let lists: Vec<i64> = (0..70).map(inner).collect();
+        let outer = nsl_list_new();
+        for &list in &lists {
+            nsl_list_push_shared(outer, list);
+        }
+        let slice = nsl_list_slice(outer, 1, i64::MIN, i64::MIN);
+        assert!(lists[1..].iter().all(|&list| shares(list) == 2));
+        assert_eq!(shares(lists[0]), 1);
+        nsl_list_free(outer);
+        assert!(lists[1..].iter().all(|&list| shares(list) == 1));
+        nsl_list_free(slice);
+        assert!(lists.iter().all(|&list| shares(list) == 0));
+        assert!(lists.iter().enumerate().all(|(i, &list)| nsl_list_get(list, 0) == i as i64));
+        lists.iter().for_each(|&list| nsl_list_release(list));
     }
 
     #[test]

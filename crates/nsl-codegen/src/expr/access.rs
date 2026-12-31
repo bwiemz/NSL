@@ -557,6 +557,9 @@ impl Compiler<'_> {
                             && self.reads_list_tensor_for_the_statement(state, full_expr);
                         let get = if for_name || held {
                             "nsl_list_get_tensor"
+                        } else if state.owned.counts_read(full_expr.id) {
+                            // `let n = xs[i]` of a list, which `n` releases.
+                            "nsl_list_get_shared"
                         } else if !obj_type.is_indeterminate() {
                             "nsl_list_get"
                         } else if self.node_type(idx_expr.id) == &Type::Str {
