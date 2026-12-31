@@ -98,3 +98,101 @@ print(f(2))
         "label\n1\n4\n2\n5\na\n2\n"
     );
 }
+
+/// A `step`, `eval` or callback body runs again, so a loop in one is like a
+/// loop inside a loop: the next run would read what the loop left in a name
+/// declared outside the body. A tensor's row printed as the int `k` on the
+/// second step.
+#[test]
+fn a_train_body_cannot_retype_a_name_it_will_read_again() {
+    let head = "\
+model Linear:
+    w: Tensor = ones([2, 1])
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return x @ self.w
+
+let m = Linear()
+let k = 7
+train(model = m, epochs = 2):
+    optimizer: AdamW(lr = 0.001)
+    step(batch):
+";
+    let tail = "        let loss = sum(m.forward(ones([4, 2])))\n";
+    let mut wrong = Vec::new();
+    for (name, body) in [
+        ("tensor rows", "        print(k)\n        for k in ones([2, 2]):\n            pass\n"),
+        ("strs", "        print(k + 1)\n        for k in [\"a\"]:\n            pass\n"),
+        ("in an if", "        if true:\n            print(k + 1)\n            for k in [\"a\"]:\n                pass\n"),
+        ("while let", "        print(k + 1)\n        while let k = \"a\":\n            break\n"),
+        // The body's `let` writes the same variable as the outer `k`.
+        ("its own let too", "        let k = 5\n        for k in ones([2, 2]):\n            pass\n"),
+        ("its own let in an if", "        if true:\n            let k = 5\n            for k in [\"a\"]:\n                pass\n"),
+    ] {
+        let out = nsl(&format!("{head}{body}{tail}"), &["check"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() != Some(1) || !stderr.contains("the body around the loop runs again") {
+            wrong.push(format!("{name}: {:?} {stderr}", out.status.code()));
+        }
+    }
+    for (name, sections) in [
+        ("eval", "        let loss = sum(m.forward(ones([4, 2])))\n    eval(batch):\n        print(k + 1)\n        for k in [\"a\"]:\n            pass\n"),
+        ("callback", "        let loss = sum(m.forward(ones([4, 2])))\n    callbacks:\n        on_step(step, loss):\n            print(k + 1)\n            for k in [\"a\"]:\n                pass\n"),
+    ] {
+        let out = nsl(&format!("{head}{sections}"), &["check"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() != Some(1) || !stderr.contains("the body around the loop runs again") {
+            wrong.push(format!("{name}: {:?} {stderr}", out.status.code()));
+        }
+    }
+    // A name of the same type, or one the body declares for itself, is fine.
+    for (name, body) in [
+        ("same type", "        print(k + 1)\n        for k in range(3):\n            pass\n"),
+        ("the body's own", "        let n = 1\n        print(n + 1)\n        for n in [\"a\"]:\n            pass\n"),
+        ("first bound by the loop", "        for n in [\"a\"]:\n            print(n)\n"),
+    ] {
+        let out = nsl(&format!("{head}{body}{tail}"), &["check"]);
+        if out.status.code() != Some(0) {
+            wrong.push(format!("{name}: {:?} {}", out.status.code(), String::from_utf8_lossy(&out.stderr)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A `let` in a block writes the variable an outer block declared, so the loop's
+/// value is read through the outer name too. It printed a tensor handle.
+#[test]
+fn a_block_let_of_an_outer_name_does_not_hide_the_reuse() {
+    let src = "let k = 7\nif true:\n    let k = 5\n    for k in ones([2, 2]):\n        pass\nprint(k)\n";
+    let out = nsl(src, &["check"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("cannot be used here"), "{stderr}");
+}
+
+/// A `match` arm's name, an outer loop's and a body's parameter are variables of
+/// their own: a loop inside reaches no further. A later `let` in the block gives
+/// the variable its type back. Each of these runs correctly.
+#[test]
+fn a_reuse_stops_at_a_variable_of_its_own() {
+    let mut wrong = Vec::new();
+    for (name, src) in [
+        ("match arm", "let k = 7\nmatch \"abc\":\n    case k:\n        for k in [1.5]:\n            print(k)\nprint(k + 1)\n"),
+        ("match arm in a loop", "let k = 7\nfor i in range(2):\n    match \"q\":\n        case k:\n            for k in [\"a\"]:\n                print(k)\n    print(k + 1)\n"),
+        ("outer loop's name", "let line = 0\nfor line in [\"a b\", \"c d\"]:\n    for line in line.split(\" \"):\n        print(line)\n"),
+        ("let again in the block", "let k = 7\nif true:\n    let k = 5\n    for k in [\"a\"]:\n        pass\n    let k = 6\n    print(k)\nprint(k)\n"),
+        (
+            "step and callback parameters",
+            "model Linear:\n    w: Tensor = ones([2, 1])\n\n    fn forward(self, x: Tensor) -> Tensor:\n        return x @ self.w\n\n\
+             let m = Linear()\nlet batch = \"full\"\nlet step = 100\ntrain(model = m, epochs = 2):\n    optimizer: AdamW(lr = 0.001)\n    \
+             step(batch):\n        for batch in range(2):\n            print(batch)\n        let loss = sum(m.forward(ones([4, 2])))\n    \
+             callbacks:\n        on_step(step, loss):\n            for step in [\"a\"]:\n                print(step)\nprint(batch)\nprint(step + 1)\n",
+        ),
+    ] {
+        let out = nsl(src, &["check"]);
+        if out.status.code() != Some(0) {
+            wrong.push(format!("{name}: {:?} {}", out.status.code(), String::from_utf8_lossy(&out.stderr)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
