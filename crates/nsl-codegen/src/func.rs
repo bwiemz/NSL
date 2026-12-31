@@ -85,11 +85,6 @@ impl Compiler<'_> {
                 builder.def_var(var, param_val);
                 state.variables.insert(param.name, (var, cl_type));
                 state.param_symbols.insert(param.name);
-                if let Some(TypeExprKind::Named(ty)) = param.type_ann.as_ref().map(|t| &t.kind)
-                    && matches!(self.resolve_sym(*ty), "int" | "float" | "bool")
-                {
-                    state.scalar_slots.insert(var.as_u32());
-                }
                 // Params are function-root bindings for the
                 // shadow-dispatch guard (no open scope here, so they
                 // stay live for the whole body — the checker's scoping
@@ -223,6 +218,7 @@ impl Compiler<'_> {
             }
 
             self.open_owned_slots(&mut builder, &mut state, &fn_def.body.stmts);
+            state.number_names = self.number_names(&fn_def.params, &fn_def.body.stmts);
             self.own_rebound_params(&mut builder, &mut state, &fn_def.params, &fn_def.body.stmts)?;
             for stmt in &fn_def.body.stmts {
                 self.compile_stmt(&mut builder, &mut state, stmt)?;

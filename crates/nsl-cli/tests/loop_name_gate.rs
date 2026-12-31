@@ -306,3 +306,90 @@ f(9, 2.5, true)
         ),
     ]);
 }
+
+/// The name counts as a number only where every binding of it is one,
+/// wherever those are written.
+#[test]
+fn every_binding_of_a_name_decides_whether_a_loop_may_write_it() {
+    let step = r#"model M:
+    w: Tensor = ones([4])
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return x * self.w
+
+let m = M()
+let loader = DataLoader(arange(0, 16), batch_size=2, seq_len=4)
+let n = 3
+
+train(model = m, epochs = 2):
+    optimizer: SGD(lr = 0.01)
+    step(batch):
+        let loss = sum(m.forward(ones([4])))
+        print(n)
+        for n in [[1, 2]]:
+            pass
+"#;
+    prints(&[
+        // A later step reads the number, not the list.
+        (step, "3 3 3 3"),
+        (
+            r#"fn f(n: int, k: int) -> int:
+    for i in range(3):
+        pass
+    let i = 5
+    let (a, b) = (6, 7)
+    let s = 100
+    for (n, t) in [(n, 1)]:
+        pass
+    if k > 0:
+        for i in range(3):
+            pass
+        for a in range(3):
+            pass
+        for n in range(3):
+            pass
+        for (s, w) in enumerate(["x"]):
+            pass
+    print(i)
+    print(a)
+    print(n)
+    print(s)
+    return 0
+
+f(9, 0)
+"#,
+            "5 6 9 100",
+        ),
+        (
+            r#"model M:
+    w: Tensor = ones([2])
+
+    fn f(self, n: int, k: int):
+        if k > 0:
+            for n in range(3):
+                pass
+        print(n)
+
+let m = M()
+m.f(9, 0)
+"#,
+            "9",
+        ),
+        // Also a tensor's name: left to the tensor's own handling.
+        (
+            r#"fn f(k: int, x):
+    let c = 5
+    let c = x * 2.0
+    if k > 0:
+        let c = 7
+    for c in range(3):
+        pass
+    let c = ones([4])
+    print(sum(c).item())
+
+f(0, zeros([1]))
+"#,
+            "4",
+        ),
+    ]);
+}

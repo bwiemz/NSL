@@ -9,12 +9,21 @@
 //! A list made for the loop is freed when it ends, or by a `return` out of
 //! it. Only the list itself: what was read from it may be kept.
 
+use std::collections::HashSet;
+
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types as cl_types;
 use cranelift_codegen::ir::{Block, InstBuilder, Value};
 use cranelift_frontend::{FunctionBuilder, Variable};
 
+use nsl_ast::block::TrainSection;
+use nsl_ast::decl::Param;
 use nsl_ast::expr::{Arg, Expr, ExprKind, SubscriptKind};
+use nsl_ast::pattern::{Pattern, PatternKind};
+use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_ast::types::TypeExprKind;
+use nsl_ast::visitor::{walk_pattern, walk_stmt, Visitor};
+use nsl_ast::{NodeId, Symbol};
 use nsl_semantic::types::{Shape, Type};
 
 use crate::compiler::Compiler;
@@ -47,10 +56,6 @@ enum Source {
 }
 
 impl Iteration {
-    pub(crate) fn element_type(&self) -> &Type {
-        &self.elem
-    }
-
     /// Is each element a new tensor, for whoever runs the loop to free?
     pub(crate) fn makes_rows(&self) -> bool {
         matches!(self.source, Source::Rows(_))
@@ -470,16 +475,7 @@ impl Compiler<'_> {
             let var = builder.declare_var(ty);
             builder.def_var(var, value);
             state.variables.insert(name, (var, ty));
-            // Only a variable declared for a number or a flag may be written:
-            // the recorded type is the name's latest, which may be another
-            // variable's (a train step's batch, a `match` arm's binding).
-            let outer = (state.scalar_slots.contains(&before.as_u32())
-                && state.variable_types.get(&name).is_none_or(is_scalar_result))
-            .then_some(before);
-            // As is the loop's own, for a loop inside this one.
-            if outer.is_some() {
-                state.scalar_slots.insert(var.as_u32());
-            }
+            let outer = state.number_names.contains(&name).then_some(before);
             let owns_tensor = state.variable_types.get(&name).is_some_and(Type::is_tensor)
                 && !state.param_symbols.contains(&name)
                 && !state.non_owning_symbols.contains(&name)
@@ -510,8 +506,8 @@ impl Compiler<'_> {
         }
     }
 
-    /// After a loop over values of type `element`: give each number or flag it
-    /// carried the variable it had before. The name is then one variable to
+    /// After a loop: give each number or flag it carried the variable it had
+    /// before. The name is then one variable to
     /// all that surrounds the loop, so a path that skips the loop, and the
     /// next turn of an enclosing one, read what it holds.
     pub(crate) fn return_carried(
@@ -519,11 +515,7 @@ impl Compiler<'_> {
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
         carried: &[Carried],
-        element: &Type,
     ) {
-        if !all_scalar(element) {
-            return;
-        }
         for name in carried {
             let Some(outer) = name.outer else { continue };
             if state.variables.get(&name.name) == Some(&(name.var, name.ty)) {
@@ -604,12 +596,117 @@ impl Compiler<'_> {
     }
 }
 
-/// A number or a flag, or a tuple or list of only those: nothing a pattern
-/// takes from it is a handle.
-fn all_scalar(ty: &Type) -> bool {
-    match ty {
-        Type::Tuple(parts) => parts.iter().all(all_scalar),
-        Type::List(element) => all_scalar(element),
-        other => is_scalar_result(other),
+/// The bindings of a function body, for [`Compiler::number_names`].
+struct Numbers<'a, 'c> {
+    compiler: &'a Compiler<'c>,
+    /// Names a `let` or a parameter declares.
+    declared: HashSet<Symbol>,
+    /// Names some binding gives anything but a number or a flag.
+    other: HashSet<Symbol>,
+    /// There is a block the walk does not look inside.
+    unseen: bool,
+}
+
+impl Numbers<'_, '_> {
+    fn is_number(&self, id: NodeId) -> bool {
+        is_scalar_result(self.compiler.node_type(id))
+    }
+
+    fn step_params(&mut self, sections: &[TrainSection]) {
+        for section in sections {
+            match section {
+                TrainSection::Step { param, .. } | TrainSection::Eval { param, .. } => {
+                    self.other.insert(*param);
+                }
+                TrainSection::Callbacks(callbacks) => {
+                    let params = callbacks.iter().flat_map(|callback| &callback.params);
+                    self.other.extend(params.map(|param| param.name));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Visitor for Numbers<'_, '_> {
+    // The checker records each name a pattern binds, so one it has no type
+    // for is no number.
+    fn visit_pattern(&mut self, pattern: &Pattern) {
+        if let PatternKind::Ident(name) | PatternKind::Rest(Some(name)) = &pattern.kind
+            && !self.is_number(pattern.id)
+        {
+            self.other.insert(*name);
+        }
+        walk_pattern(self, pattern);
+    }
+
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::VarDecl { pattern, value, .. } => {
+                // The declared type need not be what the value is.
+                if let PatternKind::Ident(name) = pattern.kind
+                    && value.as_ref().is_some_and(|value| !self.is_number(value.id))
+                {
+                    self.other.insert(name);
+                }
+                self.compiler.collect_pattern_bound_symbols(pattern, &mut self.declared);
+            }
+            StmtKind::Assign { target, value, .. } => match &target.kind {
+                ExprKind::Ident(name) => {
+                    if !self.is_number(target.id) || !self.is_number(value.id) {
+                        self.other.insert(*name);
+                    }
+                }
+                ExprKind::TupleLiteral(items) | ExprKind::ListLiteral(items) => {
+                    for item in items {
+                        if let ExprKind::Ident(name) = item.kind {
+                            self.other.insert(name);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            // Its body is a function of its own.
+            StmtKind::FnDef(def) => {
+                self.other.insert(def.name);
+                return;
+            }
+            StmtKind::TrainBlock(train) => self.step_params(&train.sections),
+            StmtKind::DistillBlock(distill) => self.step_params(&distill.sections),
+            StmtKind::QuantBlock(_) | StmtKind::ServeBlock(_) => self.unseen = true,
+            _ => {}
+        }
+        walk_stmt(self, stmt);
+    }
+}
+
+impl Compiler<'_> {
+    /// The names that hold a number or a flag at every binding of a function
+    /// body, and that a `let` or a parameter declares. Every variable such a
+    /// name has holds a number, so a loop may write one of them for another.
+    pub(crate) fn number_names(&self, params: &[Param], body: &[Stmt]) -> HashSet<Symbol> {
+        let mut scan = Numbers {
+            compiler: self,
+            declared: HashSet::new(),
+            other: HashSet::new(),
+            unseen: false,
+        };
+        for stmt in body {
+            scan.visit_stmt(stmt);
+        }
+        for param in params {
+            let number = matches!(
+                param.type_ann.as_ref().map(|ty| &ty.kind),
+                Some(TypeExprKind::Named(ty))
+                    if matches!(self.resolve_sym(*ty), "int" | "float" | "bool")
+            );
+            let names = if number { &mut scan.declared } else { &mut scan.other };
+            names.insert(param.name);
+        }
+        if scan.unseen {
+            return HashSet::new();
+        }
+        scan.declared.retain(|name| !scan.other.contains(name));
+        scan.declared
     }
 }
