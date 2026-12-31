@@ -325,6 +325,8 @@ pub struct EscapeAnalysis {
     infos: HashMap<String, EscapeInfo>,
     /// The same by the rules for list slots; see the module documentation.
     slot_infos: HashMap<String, EscapeInfo>,
+    /// [`Self::judges_nested_fns`], found once: it is asked for every argument.
+    judges_nested: bool,
     enabled: bool,
 }
 
@@ -340,6 +342,7 @@ impl EscapeAnalysis {
         Self {
             infos: HashMap::new(),
             slot_infos: HashMap::new(),
+            judges_nested: false,
             enabled: false,
         }
     }
@@ -369,7 +372,7 @@ impl EscapeAnalysis {
     /// that name anywhere else in the body is judged by the nested function,
     /// whatever it really reaches, so no answer about a callee can be trusted.
     pub(crate) fn judges_nested_fns(&self) -> bool {
-        self.slot_infos.keys().any(|key| key.contains('%'))
+        self.judges_nested
     }
 
     fn captive_in(infos: &HashMap<String, EscapeInfo>, callee: &str, arg_idx: usize) -> bool {
@@ -448,9 +451,11 @@ impl EscapeAnalysis {
         if std::env::var("NSL_NO_ESCAPE_ANALYSIS").as_deref() == Ok("1") {
             return Self::disabled();
         }
+        let slot_infos = Self::judge(defs, modules, receiver, resolve, true);
         Self {
             infos: Self::judge(defs, modules, receiver, resolve, false),
-            slot_infos: Self::judge(defs, modules, receiver, resolve, true),
+            judges_nested: slot_infos.keys().any(|key| key.contains('%')),
+            slot_infos,
             enabled: true,
         }
     }

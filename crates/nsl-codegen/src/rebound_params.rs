@@ -11,8 +11,11 @@
 //! handle with no reference of its own. So the name is only released where no
 //! use of it, or of another name for its tensor, can leave such a holder
 //! behind. Every other body keeps what it held, as before.
+//!
+//! The same proof lets a function returning a string, a list of numbers or the
+//! like release its tensor locals (`state.plain_release`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use cranelift_codegen::ir::types as cl_types;
 use cranelift_frontend::{FunctionBuilder, Variable};
@@ -28,7 +31,7 @@ use nsl_semantic::types::{DType, Device, Shape, Type};
 use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::error::CodegenError;
-use crate::stmt::is_scalar_result;
+use crate::stmt::{holds_no_tensor_result, is_scalar_result};
 use crate::tuple_ownership::unparen;
 
 fn bare_name(expr: &Expr) -> Option<Symbol> {
@@ -40,8 +43,10 @@ fn bare_name(expr: &Expr) -> Option<Symbol> {
 
 impl Compiler<'_> {
     /// Call after [`Compiler::open_owned_slots`], which sets `owning_names`,
-    /// and before the body is compiled. Records in `state.rebound_params` the
-    /// parameters taken and the other names for them.
+    /// and before the body is compiled. Records in `state.plain_release` the
+    /// names of which no use leaves a holder behind, and in
+    /// `state.rebound_params` the parameters taken and the other names for
+    /// them.
     pub(crate) fn own_rebound_params(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -69,6 +74,20 @@ impl Compiler<'_> {
                 .chain(params.iter().map(|param| param.name))
                 .chain(state.variables.keys().copied())
                 .collect();
+            let copies = self.copies(body);
+            // The names that may not be released, and every name whose tensor
+            // one of those is bound to.
+            let mut held = self.names_a_use_keeps(&locals, body);
+            held.extend(&bindings.excluded);
+            held.extend(&bindings.unreferenced);
+            let mut held = copies.sources_of(held);
+            // Another parameter's name is not released either.
+            for param in params {
+                let sources = copies.sources_of([param.name]);
+                held.extend(sources.into_iter().filter(|name| *name != param.name));
+            }
+            state.plain_release =
+                bindings.sites.keys().copied().filter(|name| !held.contains(name)).collect();
             params
                 .iter()
                 .filter(|param| !param.is_variadic && self.declares_tensor(param.type_ann.as_ref()))
@@ -77,18 +96,12 @@ impl Compiler<'_> {
                     let &(var, cl_types::I64) = state.variables.get(&name)? else {
                         return None;
                     };
-                    if !bindings.sites.contains_key(&name) || !state.param_symbols.contains(&name) {
+                    if !state.plain_release.contains(&name) || !state.param_symbols.contains(&name) {
                         return None;
                     }
-                    let names = self.aliases_of(name, body);
-                    let taken = names.iter().all(|alias| {
-                        !bindings.excluded.contains(alias)
-                            && !bindings.unreferenced.contains(alias)
-                            // Another parameter's name is not released.
-                            && (*alias == name || params.iter().all(|p| p.name != *alias))
-                    }) && self.uses_leave_nothing_behind(&names, &locals, body)
-                        && self.every_exit_releases(body, &names, returns_nothing);
-                    taken.then_some((name, var, names))
+                    let names = copies.aliases_of(name);
+                    self.every_exit_releases(body, &names, &state.plain_release, returns_nothing)
+                        .then_some((name, var, names))
                 })
                 .collect()
         };
@@ -150,18 +163,17 @@ impl Compiler<'_> {
         }
     }
 
-    /// `name` and the names bound to its tensor, or to one of theirs, as in
-    /// `let y = x`.
-    fn aliases_of(&self, name: Symbol, body: &[Stmt]) -> HashSet<Symbol> {
-        struct Copies<'a, 'c>(&'a Compiler<'c>, Vec<(Symbol, Symbol)>);
-        impl Copies<'_, '_> {
+    /// Where `body` binds one name's tensor to another, as in `let y = x`.
+    fn copies(&self, body: &[Stmt]) -> Copies {
+        struct Find<'a, 'c>(&'a Compiler<'c>, Vec<(Symbol, Symbol)>);
+        impl Find<'_, '_> {
             fn copy(&mut self, to: Symbol, value: &Expr) {
                 let mut from = Vec::new();
                 self.0.may_be(value, &mut from);
-                self.1.extend(from.into_iter().map(|from| (to, from)));
+                self.1.extend(from.into_iter().map(|from| (from, to)));
             }
         }
-        impl Visitor for Copies<'_, '_> {
+        impl Visitor for Find<'_, '_> {
             fn visit_stmt(&mut self, stmt: &Stmt) {
                 match &stmt.kind {
                     StmtKind::VarDecl { pattern, value: Some(value), .. } => {
@@ -179,36 +191,35 @@ impl Compiler<'_> {
                 walk_stmt(self, stmt);
             }
         }
-        let mut copies = Copies(self, Vec::new());
+        let mut find = Find(self, Vec::new());
         for stmt in body {
-            copies.visit_stmt(stmt);
+            find.visit_stmt(stmt);
         }
-        let mut names = HashSet::from([name]);
-        loop {
-            let before = names.len();
-            for &(to, from) in &copies.1 {
-                if names.contains(&from) {
-                    names.insert(to);
-                }
-            }
-            if names.len() == before {
-                return names;
-            }
+        let mut copies = Copies::default();
+        for (from, to) in find.1 {
+            copies.to.entry(from).or_default().push(to);
+            copies.from.entry(to).or_default().push(from);
         }
+        copies
     }
 
-    fn uses_leave_nothing_behind(
-        &self,
-        names: &HashSet<Symbol>,
-        locals: &HashSet<Symbol>,
-        body: &[Stmt],
-    ) -> bool {
-        let mut uses =
-            Uses { compiler: self, names, locals, in_loop: false, captured: false, safe: true };
+    /// The names whose tensor some use in `body` may leave a holder of.
+    fn names_a_use_keeps(&self, locals: &HashSet<Symbol>, body: &[Stmt]) -> HashSet<Symbol> {
+        let mut uses = Uses {
+            compiler: self,
+            locals,
+            in_loop: false,
+            captured: false,
+            kept: HashSet::new(),
+            keeps_all: false,
+        };
         for stmt in body {
             uses.visit_stmt(stmt);
         }
-        uses.safe
+        if uses.keeps_all {
+            uses.kept.extend(locals);
+        }
+        uses.kept
     }
 
     /// Whether every `return` of a body releases the locals `names`, as the
@@ -217,10 +228,17 @@ impl Compiler<'_> {
         &self,
         body: &[Stmt],
         names: &HashSet<Symbol>,
+        plain: &HashSet<Symbol>,
         returns_nothing: bool,
     ) -> bool {
-        let mut exits =
-            Exits { compiler: self, names, returns_nothing, in_block: false, release: true };
+        let mut exits = Exits {
+            compiler: self,
+            names,
+            plain,
+            returns_nothing,
+            in_block: false,
+            release: true,
+        };
         for stmt in body {
             exits.visit_stmt(stmt);
         }
@@ -239,28 +257,64 @@ enum Runs<'t> {
     Unknown,
 }
 
-/// Walks the uses of a parameter's tensor, by any name or expression that
-/// may give it ([`Compiler::may_be`]). A use is safe where it keeps no handle:
-/// an operand, an argument of a call that yields a tensor or a number and
-/// cannot keep it, the object of a field or an element, a returned value, or
-/// another name outside a loop. Any other place it appears is not.
+/// The names each name's tensor is bound to, and the other way round.
+#[derive(Default)]
+struct Copies {
+    to: HashMap<Symbol, Vec<Symbol>>,
+    from: HashMap<Symbol, Vec<Symbol>>,
+}
+
+impl Copies {
+    /// `name` and the names bound to its tensor, or to one of theirs.
+    fn aliases_of(&self, name: Symbol) -> HashSet<Symbol> {
+        Self::reach(&self.to, [name])
+    }
+
+    /// `names` and every name one of whose aliases is among them.
+    fn sources_of(&self, names: impl IntoIterator<Item = Symbol>) -> HashSet<Symbol> {
+        Self::reach(&self.from, names)
+    }
+
+    fn reach(
+        edges: &HashMap<Symbol, Vec<Symbol>>,
+        names: impl IntoIterator<Item = Symbol>,
+    ) -> HashSet<Symbol> {
+        let mut reached: HashSet<Symbol> = names.into_iter().collect();
+        let mut work: Vec<Symbol> = reached.iter().copied().collect();
+        while let Some(name) = work.pop() {
+            for &next in edges.get(&name).into_iter().flatten() {
+                if reached.insert(next) {
+                    work.push(next);
+                }
+            }
+        }
+        reached
+    }
+}
+
+/// Walks the uses of a body's tensors, by any name or expression that may give
+/// one ([`Compiler::may_be`]). A use is safe where it keeps no handle: an
+/// operand, an argument of a call that yields a tensor or a number and cannot
+/// keep it, the object of a field or an element, a returned value, or another
+/// name outside a loop. Any other place a name appears keeps it.
 struct Uses<'a, 'c> {
     compiler: &'a Compiler<'c>,
-    names: &'a HashSet<Symbol>,
     /// Every name the body or its parameters bind.
     locals: &'a HashSet<Symbol>,
     in_loop: bool,
     /// Inside a lambda or a comprehension, where no use is safe.
     captured: bool,
-    safe: bool,
+    kept: HashSet<Symbol>,
+    /// A block that may keep any of them was met.
+    keeps_all: bool,
 }
 
 impl<'a> Uses<'a, '_> {
-    /// Whether `expr` may give the tensor of one of the names.
-    fn is_name(&self, expr: &Expr) -> bool {
+    /// The names whose tensor `expr` may give.
+    fn names_of(&self, expr: &Expr) -> Vec<Symbol> {
         let mut from = Vec::new();
         self.compiler.may_be(expr, &mut from);
-        from.iter().any(|name| self.names.contains(name))
+        from
     }
 
     /// An expression in a place that keeps no handle to what it is.
@@ -275,14 +329,11 @@ impl<'a> Uses<'a, '_> {
     /// `to = from` or `let to = from`. In a loop only the last reference taken
     /// is released, unless the name is its own.
     fn copy(&mut self, to: Symbol, from: &Expr) {
-        if self.is_name(from) {
-            let mut sources = Vec::new();
-            self.compiler.may_be(from, &mut sources);
-            self.safe &= !self.in_loop || sources == [to];
-            self.read(from);
-        } else {
-            self.visit_expr(from);
+        let sources = self.names_of(from);
+        if self.in_loop && sources != [to] {
+            self.kept.extend(sources);
         }
+        self.read(from);
     }
 
     /// Whether a value of this type can hold on to a tensor it was given: a
@@ -410,7 +461,8 @@ impl Visitor for Uses<'_, '_> {
                     {
                         root = object;
                     }
-                    self.safe &= !self.is_name(root);
+                    let stored_into = self.names_of(root);
+                    self.kept.extend(stored_into);
                     self.visit_expr(target);
                     self.visit_expr(value);
                 }
@@ -441,18 +493,16 @@ impl Visitor for Uses<'_, '_> {
             StmtKind::TrainBlock(_)
             | StmtKind::DistillBlock(_)
             | StmtKind::QuantBlock(_)
-            | StmtKind::ServeBlock(_) => self.safe = false,
+            | StmtKind::ServeBlock(_) => self.keeps_all = true,
             _ => walk_stmt(self, stmt),
         }
     }
 
     fn visit_expr(&mut self, expr: &Expr) {
         // Reached other than through `read`: something may keep it.
-        if self.is_name(expr) {
-            self.safe = false;
-        } else {
-            self.parts(expr);
-        }
+        let reached = self.names_of(expr);
+        self.kept.extend(reached);
+        self.parts(expr);
     }
 }
 
@@ -509,6 +559,8 @@ impl Uses<'_, '_> {
 struct Exits<'a, 'c> {
     compiler: &'a Compiler<'c>,
     names: &'a HashSet<Symbol>,
+    /// [`FuncState::plain_release`].
+    plain: &'a HashSet<Symbol>,
     returns_nothing: bool,
     /// Inside a `grad`, `train` or `distill` block, where a `return` releases
     /// no locals.
@@ -524,14 +576,19 @@ impl Visitor for Exits<'_, '_> {
                     && value.as_ref().is_none_or(|value| {
                         let compiler = self.compiler;
                         let ty = compiler.node_type(value.id);
+                        let own_tuple = compiler
+                            .returns_own_tuple(value)
+                            .then(|| compiler.stored_refs.borrowed_at_return(value.id))
+                            .flatten();
                         self.returns_nothing
                             || ty.is_tensor()
                             || is_scalar_result(ty)
-                            || (compiler.returns_own_tuple(value)
-                                && compiler
-                                    .stored_refs
-                                    .borrowed_at_return(value.id)
-                                    .is_some_and(|kept| kept.is_disjoint(self.names)))
+                            || match own_tuple {
+                                Some(kept) => kept.is_disjoint(self.names),
+                                None => {
+                                    holds_no_tensor_result(ty) && self.names.is_subset(self.plain)
+                                }
+                            }
                     });
                 self.release &= releases;
             }
