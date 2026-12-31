@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet};
 
 use cranelift_codegen::ir::types as cl_types;
-use cranelift_codegen::ir::InstBuilder;
+use cranelift_codegen::ir::{InstBuilder, Value};
 use cranelift_frontend::{FunctionBuilder, Variable};
 use nsl_ast::expr::{Expr, ExprKind, FStringPart, MatchArm, SubscriptKind};
 use nsl_ast::operator::BinOp;
@@ -30,6 +30,7 @@ use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::error::CodegenError;
 use crate::tuple_ownership::unparen;
+use crate::types::is_block_filled;
 
 pub(crate) struct Scan<'a, 'c> {
     compiler: &'a Compiler<'c>,
@@ -515,13 +516,86 @@ impl Compiler<'_> {
     /// The names of a function body that take a reference to what they borrow,
     /// and for each whether it then has one at every binding, so that a loop
     /// may release it.
-    pub(crate) fn names_owning_their_tensor(&self, body: &[Stmt]) -> HashMap<Symbol, bool> {
+    ///
+    /// The second result is the flagged names (see [`Self::note_slot`]): those
+    /// bound where only some paths go, or also by a pattern, a parameter or
+    /// something that is not a tensor. Any other name is bound in the order
+    /// the statements are compiled in, so its mark is right.
+    pub(crate) fn names_owning_their_tensor(
+        &self,
+        body: &[Stmt],
+    ) -> (HashMap<Symbol, bool>, HashSet<Symbol>) {
         let Scan { sites, conditional, excluded, unreferenced, .. } = self.scan_bindings(body);
-        conditional
+        let flagged = sites
+            .keys()
+            .filter(|name| conditional.contains(name) || excluded.contains(name))
+            .copied()
+            .collect();
+        let owning = conditional
             .into_iter()
             .filter(|name| sites[name] > 1 && !excluded.contains(name))
             .map(|name| (name, !unreferenced.contains(&name)))
-            .collect()
+            .collect();
+        (owning, flagged)
+    }
+
+    /// A flagged name's slot has just been bound: record for its releases
+    /// whether it holds somebody else's tensor (`borrowed`).
+    ///
+    /// Where paths meet, the compile-time marks keep what the last path
+    /// compiled left, so a release could free what another path only
+    /// borrowed. The flag travels with the slot's value through joins, loop
+    /// turns and `break`, and a release reads it. It can only keep a release
+    /// from happening; one never bound reads 0.
+    pub(crate) fn note_slot(
+        &self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        name: Symbol,
+        borrowed: bool,
+    ) {
+        let Some(flag) = borrow_flag(builder, state, name) else {
+            return;
+        };
+        if !state.current_block.is_some_and(|block| is_block_filled(builder, block)) {
+            let value = builder.ins().iconst(cl_types::I8, i64::from(borrowed));
+            builder.def_var(flag, value);
+        }
+    }
+
+    /// `name` moves to another slot, holding what `from` held.
+    pub(crate) fn move_slot_flag(
+        &self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        name: Symbol,
+        from: Variable,
+    ) {
+        if !state.flagged_names.contains(&name) {
+            return;
+        }
+        let from = flag_of(builder, state, from);
+        let value = builder.use_var(from);
+        if let Some(flag) = borrow_flag(builder, state, name) {
+            builder.def_var(flag, value);
+        }
+    }
+
+    /// `value`, read from `name`'s slot to be released: nothing where the slot
+    /// holds a borrow.
+    pub(crate) fn unless_borrowed(
+        &self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        name: Symbol,
+        value: Value,
+    ) -> Value {
+        let Some(flag) = borrow_flag(builder, state, name) else {
+            return value;
+        };
+        let borrowed = builder.use_var(flag);
+        let none = builder.ins().iconst(cl_types::I64, 0);
+        builder.ins().select(borrowed, none, value)
     }
 
     /// How the names of a function body are bound.
@@ -583,9 +657,10 @@ impl Compiler<'_> {
             .map(|(&name, &(var, _))| (name, var))
             .collect();
         locals.sort_by_key(|&(name, _)| self.resolve_sym(name));
-        for (_, var) in locals {
+        for (name, var) in locals {
             let value = builder.use_var(var);
-            self.compile_call_by_name(builder, "nsl_tensor_free_if_valid", &[value])?;
+            let released = self.unless_borrowed(builder, state, name, value);
+            self.compile_call_by_name(builder, "nsl_tensor_free_if_valid", &[released])?;
             // In a loop, a `let` under an `if` in the branch may not run next
             // time: the slot must not still name what was just released.
             let zero = builder.ins().iconst(cl_types::I64, 0);
@@ -639,4 +714,21 @@ impl Compiler<'_> {
             }
         }
     }
+}
+
+/// The flag of the slot `name` has now, if it is a flagged name.
+fn borrow_flag(
+    builder: &mut FunctionBuilder,
+    state: &mut FuncState,
+    name: Symbol,
+) -> Option<Variable> {
+    if !state.flagged_names.contains(&name) {
+        return None;
+    }
+    let &(slot, ty) = state.variables.get(&name)?;
+    (ty == cl_types::I64).then(|| flag_of(builder, state, slot))
+}
+
+fn flag_of(builder: &mut FunctionBuilder, state: &mut FuncState, slot: Variable) -> Variable {
+    *state.borrow_flags.entry(slot.as_u32()).or_insert_with(|| builder.declare_var(cl_types::I8))
 }

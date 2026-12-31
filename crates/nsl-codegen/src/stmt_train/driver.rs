@@ -2941,6 +2941,7 @@ impl Compiler<'_> {
                                 builder.def_var(var, held);
                                 state.param_symbols.remove(&param.name);
                                 state.non_owning_symbols.remove(&param.name);
+                                self.note_slot(builder, state, param.name, false);
                                 let ty = state.variable_types.get(&param.name);
                                 if !ty.is_some_and(Type::is_tensor) {
                                     state.variable_types.insert(
@@ -3080,19 +3081,20 @@ impl Compiler<'_> {
                     let is_tensor = sem_ty.map(|t| t.is_tensor()).unwrap_or(false);
                     let is_unknown = sem_ty.map(|t| t.is_indeterminate()).unwrap_or(true);
                     if is_tensor || is_unknown {
-                        Some((var, is_tensor))
+                        Some((sym, var, is_tensor))
                     } else {
                         None
                     }
                 })
                 .collect();
-            for (var, is_tensor) in step_tensor_vars {
+            for (sym, var, is_tensor) in step_tensor_vars {
                 let val = builder.use_var(var);
                 let is_loss = epilogue_loss.is_some_and(|sym| state.variables[&sym].0 == var);
                 let is_copy = loss_copies
                     .iter()
                     .any(|sym| state.variables.get(sym).is_some_and(|&(held, _)| held == var));
                 if !is_loss && (is_copy || !wengert_freed_vals.contains(&val)) {
+                    let val = self.unless_borrowed(builder, state, sym, val);
                     if is_tensor {
                         let _ = self.compile_call_by_name(builder, "nsl_tensor_free", &[val]);
                     } else {
@@ -3293,6 +3295,7 @@ impl Compiler<'_> {
                 let value = builder.use_var(var);
                 self.compile_call_by_name(builder, "nsl_tensor_retain", &[value])?;
                 state.non_owning_symbols.remove(&sym);
+                self.note_slot(builder, state, sym, false);
             }
         }
         Ok(lent)
@@ -3394,6 +3397,7 @@ impl Compiler<'_> {
             if state.variable_types.get(&sym).is_some_and(Type::is_tensor)
                 && !state.non_owning_symbols.contains(&sym)
             {
+                let held = self.unless_borrowed(builder, state, sym, held);
                 self.compile_call_by_name(builder, "nsl_tensor_free", &[held])?;
             }
         } else {

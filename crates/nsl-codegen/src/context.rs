@@ -300,6 +300,13 @@ pub struct FuncState {
     /// Names that take a reference to what they borrow, see
     /// [`crate::branch_bindings`].
     pub(crate) owning_names: HashMap<Symbol, bool>,
+    /// Names whose borrow mark may not fit the path taken: the marks are kept
+    /// in the order statements are compiled, not the order they run. See
+    /// [`crate::branch_bindings`].
+    pub(crate) flagged_names: HashSet<Symbol>,
+    /// For each slot of a flagged name, a byte that is 1 at run time while it
+    /// holds a borrow.
+    pub(crate) borrow_flags: HashMap<u32, Variable>,
     /// The function is declared `-> Tensor`.
     pub(crate) returns_tensor: bool,
     /// And what it can then hand back without holding, see
@@ -419,6 +426,8 @@ impl FuncState {
             non_owning_symbols: HashSet::new(),
             borrowed_ifs: HashSet::new(),
             owning_names: HashMap::new(),
+            flagged_names: HashSet::new(),
+            borrow_flags: HashMap::new(),
             returns_tensor: false,
             return_sources: None,
             tuples: Default::default(),

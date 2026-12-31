@@ -2271,6 +2271,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- A release checks whether the variable holds a borrow (2026-12-31). -->
+- **A tensor a name only borrowed is no longer freed because another path owns one under that name.** After `if k: let t = p else: let t = x * 2.0`, or a loop whose body does `let t = p` and then returns, breaks or comes round again, the function could release `t` while it held `p`. The caller then read freed memory, or the program aborted with `invalid tensor handle`. Releasing such a variable now checks, at run time, whether the value in it was borrowed.
+
 <!-- untyped-param-store-keeps-its-tensor -->
 - **Storing a parameter that has no type no longer leaves the container reading freed memory.** In `fn record(loss, history: List<Tensor>): history.append(loss)`, the compiler did not know `loss` was a tensor, so the list took no reference; the caller then freed its temporary and `history` read whatever took the memory.
   - This covers appending or assigning into a list or dict, another name for the parameter, a list, tuple, dict or struct built around it, and the same inside methods, nested functions and lambdas.

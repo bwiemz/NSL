@@ -827,6 +827,8 @@ impl Compiler<'_> {
             state.variable_types.insert(sym, ty);
             state.non_owning_symbols.remove(&sym);
         }
+        // `val` came with a reference.
+        self.note_slot(builder, state, sym, false);
     }
 
     /// Before a statement whose parts may not all run. There is one record of
@@ -899,6 +901,7 @@ impl Compiler<'_> {
                 };
                 builder.def_var(var, val);
                 state.variables.insert(*sym, (var, cl_types::I64));
+                self.note_slot(builder, state, *sym, false);
             }
             PatternKind::Wildcard => {
                 self.compile_call_by_name(builder, "nsl_tensor_free", &[val])?;
