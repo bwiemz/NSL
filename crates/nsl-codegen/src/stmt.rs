@@ -454,6 +454,9 @@ impl Compiler<'_> {
                             let var = builder.declare_var(cl_type);
                             builder.def_var(var, init_val);
                             state.variables.insert(sym, (var, cl_type));
+                            if is_scalar_result(&declared) {
+                                state.scalar_slots.insert(var.as_u32());
+                            }
                         }
 
                         // Record semantic type for step-variable cleanup

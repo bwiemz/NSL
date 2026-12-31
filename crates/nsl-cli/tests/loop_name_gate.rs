@@ -225,3 +225,84 @@ print(c)
         ),
     ]);
 }
+
+/// A variable the loop may not write to: a train step's batch, or one that
+/// holds a handle, whatever the last type recorded for the name.
+#[test]
+fn a_loop_writes_only_a_variable_declared_for_a_number() {
+    let train = r#"model M:
+    w: Tensor = ones([4])
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return x * self.w
+
+"#;
+    let step_batch = format!(
+        "{train}{}",
+        r#"let m = M()
+let loader = DataLoader(arange(0, 16), batch_size=2, seq_len=4)
+let batch = 0
+
+train(model = m, epochs = 2):
+    optimizer: SGD(lr = 0.01)
+    step(batch):
+        let loss = sum(m.forward(ones([4])))
+        for batch in range(3):
+            pass
+
+print("done")
+"#
+    );
+    let parameter = format!(
+        "{train}{}",
+        r#"fn run(target: Tensor) -> int:
+    let m = M()
+    let loader = DataLoader(arange(0, 16), batch_size=2, seq_len=4)
+    train(model = m, epochs = 2):
+        optimizer: SGD(lr = 0.01)
+        step(batch):
+            let loss = sum(m.forward(target))
+            for target in range(3):
+                pass
+    print("done")
+    return 0
+
+run(ones([4]))
+"#
+    );
+    prints(&[
+        (&step_batch, "done"),
+        (&parameter, "done"),
+        (
+            r#"fn f(c) -> int:
+    for i in range(3):
+        let y = c * 2
+        for c in range(3):
+            pass
+    print("done")
+    return 0
+
+f(ones([4]))
+"#,
+            "done",
+        ),
+        (
+            r#"fn f(n: int, x: float, b: bool) -> int:
+    if n < 0:
+        for n in range(3):
+            pass
+        for x in [1.5]:
+            pass
+        for b in [false]:
+            pass
+    print(n)
+    print(x)
+    print(b)
+    return 0
+
+f(9, 2.5, true)
+"#,
+            "9 2.5 true",
+        ),
+    ]);
+}
