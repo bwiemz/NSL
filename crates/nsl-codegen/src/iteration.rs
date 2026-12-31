@@ -469,12 +469,7 @@ impl Compiler<'_> {
         let mut carried = Vec::new();
         for name in names {
             let before = state.variables.get(&name).copied();
-            // A number or flag that only a loop has bound may belong to one
-            // around this loop, where the program can still read it.
-            let readable = |_: &(Variable, _)| {
-                !state.loop_only_names.contains(&name) || state.number_names.contains(&name)
-            };
-            let Some((before, ty)) = before.filter(readable) else {
+            let Some((before, ty)) = before.filter(|_| !state.loop_only_names.contains(&name)) else {
                 state.loop_only_names.insert(name);
                 state.variables.insert(name, (placeholder, cl_types::I64));
                 continue;
@@ -612,7 +607,7 @@ impl Compiler<'_> {
 /// The bindings of a function body, for [`Compiler::number_names`].
 struct Numbers<'a, 'c> {
     compiler: &'a Compiler<'c>,
-    /// Names a `let`, a parameter or a loop declares.
+    /// Names a `let` or a parameter declares.
     declared: HashSet<Symbol>,
     /// Names some binding gives anything but a number or a flag.
     other: HashSet<Symbol>,
@@ -684,10 +679,6 @@ impl Visitor for Numbers<'_, '_> {
                 self.other.insert(def.name);
                 return;
             }
-            // Readable inside its loop, where another may use the name again.
-            StmtKind::For { pattern, .. } | StmtKind::WhileLet { pattern, .. } => {
-                self.compiler.collect_pattern_bound_symbols(pattern, &mut self.declared);
-            }
             StmtKind::TrainBlock(train) => self.step_params(&train.sections),
             StmtKind::DistillBlock(distill) => self.step_params(&distill.sections),
             StmtKind::QuantBlock(_) | StmtKind::ServeBlock(_) => self.unseen = true,
@@ -699,7 +690,7 @@ impl Visitor for Numbers<'_, '_> {
 
 impl Compiler<'_> {
     /// The names that hold a number or a flag at every binding of a function
-    /// body, and that a `let`, a parameter or a loop declares. Every variable such a
+    /// body, and that a `let` or a parameter declares. Every variable such a
     /// name has holds a number, so a loop may write one of them for another.
     pub(crate) fn number_names(&self, params: &[Param], body: &[Stmt]) -> HashSet<Symbol> {
         let mut scan = Numbers {

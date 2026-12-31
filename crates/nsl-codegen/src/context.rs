@@ -322,8 +322,7 @@ pub struct FuncState {
     /// does not release them.
     pub pattern_bound_symbols: HashSet<Symbol>,
     /// Names that so far only a loop has bound. The program cannot read such
-    /// a name after its loop, so a later loop keeps no value for it, unless it
-    /// is a number or a flag, which costs nothing to keep.
+    /// a name after its loop, so a later loop has no value to keep for it.
     pub(crate) loop_only_names: HashSet<Symbol>,
     /// For each statement being compiled whose parts may not all run, the
     /// names that held no reference of their own where it began.
