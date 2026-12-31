@@ -673,7 +673,15 @@ impl Compiler<'_> {
         } else {
             self.compile_expr(builder, state, &args[0].value)?
         };
-        let src_type = self.node_type(args[0].value.id).clone();
+        let mut src_type = self.node_type(args[0].value.id).clone();
+        // What the checker could not type and is a float is converted as one.
+        // Not in a `datatype` method: nothing types its body, so `int()` of a
+        // float there leaves a float, as its `return` expects.
+        if src_type.is_indeterminate()
+            && !state.flags.in_dtype_method
+            && builder.func.dfg.value_type(val) == cl_types::F64 {
+            src_type = Type::Float;
+        }
 
         // A tensor converts as the number its one element holds (the pointer
         // itself is never the answer).

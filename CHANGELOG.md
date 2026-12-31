@@ -2271,6 +2271,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- float-of-unknown-type-is-a-number -->
+- **Arithmetic on `.item()` of a parameter with no type compiles.** The checker gives no type to what such a parameter's methods return, and a value of unknown type was treated as a tensor even where it was a float. `t.sum().item() + t.mean().item()` failed the build with a Cranelift verifier error, as did `-`, `*` and `/` between such values and numbers, comparisons, unary minus, `abs`, `sqrt`, `exp`, `log`, `sin`, `cos`, `int()` and `float()` of one.
+  - Not covered, and annotating the parameter avoids each: a number held in a typed variable beside the parameter itself (`let k: float = 2.0` then `k * t`) behaves as before; such a float put in a list or tuple and read back is still treated as a tensor; `floor`, `ceil`, `round`, `clamp` and a lambda capturing one still fail to build.
 <!-- rebound-parameters-release -->
 - **A function that reassigns a tensor parameter no longer keeps every tensor the name held.**
   - `x = layer(x)`, `let x = x @ w` or `x += 1.0` on a parameter `x: Tensor` stranded each replaced tensor until the program exited, in training and inference alike (197 KB a call for a 128×128 input).
