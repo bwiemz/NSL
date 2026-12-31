@@ -998,6 +998,21 @@ impl Walk<'_, '_> {
         counts.get(&name).copied().unwrap_or(0)
     }
 
+    /// The names a block mentions are used in ways this walk does not follow:
+    /// none of those lists is released, nor one sharing with it, no dict, slot
+    /// or list source is keyed on one, and a list whose loop variable is one
+    /// is kept.
+    ///
+    /// Reads that do not bind a name (`transient`) are left as found: inside
+    /// a block every element read takes the plain `nsl_list_get`, which
+    /// forfeits the slot's reference, so a later store outside the block
+    /// releases nothing still held.
+    fn used_in_blocks(&mut self, names: &HashSet<Symbol>) {
+        self.refused.extend(names);
+        self.shared.extend(names);
+        self.stray.extend(names);
+    }
+
     /// Whether a callee taken for its name is a local or a parameter instead.
     fn shadowed(&self, params: &HashSet<Symbol>) -> bool {
         self.named
@@ -1157,13 +1172,20 @@ impl Walk<'_, '_> {
     }
 }
 
-/// The lists of `body` that are freed with their tensors.
-pub(super) fn find(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> TensorLists {
+/// The lists of `body` that are freed with their tensors. `blocks` are the
+/// names a block's lowering reaches ([`super::names_in_lowered_blocks`]).
+pub(super) fn find(
+    body: &[Stmt],
+    params: &HashSet<Symbol>,
+    facts: &Facts,
+    blocks: &HashSet<Symbol>,
+) -> TensorLists {
     let candidates = candidates(body);
     if candidates.is_empty() {
         return TensorLists::default();
     }
     let mut walk = walk(body, facts, candidates, false, None, None, None);
+    walk.used_in_blocks(blocks);
     if walk.shadowed(params) {
         return TensorLists::default();
     }
@@ -1180,8 +1202,14 @@ pub(super) fn find(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> Te
 /// The names of `body` whose tensors a dict may release the reference it takes
 /// to: each is alone in the sense of a list's names, and is neither returned
 /// nor put into a list.
-pub(super) fn given_to_dicts(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> HashSet<Symbol> {
-    let walk = walk(body, facts, candidates(body), true, None, None, None);
+pub(super) fn given_to_dicts(
+    body: &[Stmt],
+    params: &HashSet<Symbol>,
+    facts: &Facts,
+    blocks: &HashSet<Symbol>,
+) -> HashSet<Symbol> {
+    let mut walk = walk(body, facts, candidates(body), true, None, None, None);
+    walk.used_in_blocks(blocks);
     if walk.shadowed(params) {
         return HashSet::new();
     }
@@ -1210,8 +1238,14 @@ pub(super) fn given_to_dicts(body: &[Stmt], params: &HashSet<Symbol>, facts: &Fa
 }
 
 /// What the slots of the lists in `body` may release.
-pub(super) fn list_slots(body: &[Stmt], params: &HashSet<Symbol>, facts: &Facts) -> ListSlots {
+pub(super) fn list_slots(
+    body: &[Stmt],
+    params: &HashSet<Symbol>,
+    facts: &Facts,
+    blocks: &HashSet<Symbol>,
+) -> ListSlots {
     let mut walk = walk(body, facts, HashSet::new(), false, Some(Slots::default()), None, None);
+    walk.used_in_blocks(blocks);
     let slots = walk.slots.take().unwrap_or_default();
     if walk.shadowed(params) {
         return ListSlots::default();

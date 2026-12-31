@@ -24,6 +24,10 @@
 //! A closure is reference counted, so the name only drops its own reference:
 //! one that another closure captured lives on in that closure.
 //!
+//! A `train`, `grad` or `distill` block is lowered in ways this walk does not
+//! follow, so a name one mentions owns nothing but closures (see
+//! [`names_in_lowered_blocks`]).
+//!
 //! A list of tensors may hold a reference to each and be freed with them,
 //! which has rules of its own: see [`tensor_lists`].
 
@@ -36,7 +40,8 @@ use nsl_ast::expr::{Arg, Expr, ExprKind, FStringPart, SubscriptKind};
 use nsl_ast::operator::{AssignOp, BinOp};
 use nsl_ast::pattern::{Pattern, PatternKind};
 use nsl_ast::stmt::{Stmt, StmtKind};
-use nsl_ast::visitor::{walk_expr, walk_stmt, Visitor};
+use nsl_ast::block::TrainSection;
+use nsl_ast::visitor::{walk_expr, walk_pattern, walk_stmt, Visitor};
 use nsl_ast::{NodeId, Symbol};
 use nsl_semantic::types::Type;
 
@@ -275,6 +280,97 @@ struct Binding {
     heap: Option<Heap>,
 }
 
+/// Every name a `train`, `grad` or `distill` block among `body` mentions, at
+/// any depth: read, assigned, bound, or taken as a parameter. The block
+/// lowerings free tensors and rewrite statements in ways the ownership walks
+/// do not follow, so no slot, tensor list, dict value or list source is keyed
+/// on one of these names. A block reaches a container only by naming it.
+pub(crate) fn names_in_lowered_blocks(body: &[Stmt]) -> HashSet<Symbol> {
+    #[derive(Default)]
+    struct Mentions {
+        names: HashSet<Symbol>,
+        depth: u32,
+    }
+    impl Mentions {
+        /// What [`walk_stmt`] does not reach of a block.
+        fn unwalked(&mut self, stmt: &Stmt) {
+            let sections = match &stmt.kind {
+                StmtKind::TrainBlock(block) => {
+                    block.config.iter().for_each(|arg| self.visit_expr(&arg.value));
+                    &block.sections
+                }
+                StmtKind::DistillBlock(block) => {
+                    let settings = block.config.iter().chain(&block.loss);
+                    settings.for_each(|arg| self.visit_expr(&arg.value));
+                    &block.sections
+                }
+                _ => return,
+            };
+            for section in sections {
+                match section {
+                    TrainSection::Step { param, .. } | TrainSection::Eval { param, .. } => {
+                        self.names.insert(*param);
+                    }
+                    TrainSection::Callbacks(callbacks) => {
+                        let params = callbacks.iter().flat_map(|callback| &callback.params);
+                        self.names.extend(params.map(|param| param.name));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    impl Visitor for Mentions {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            let kind = match &stmt.kind {
+                StmtKind::Decorated { stmt, .. } => &stmt.kind,
+                kind => kind,
+            };
+            let enters = matches!(
+                kind,
+                StmtKind::GradBlock(_) | StmtKind::TrainBlock(_) | StmtKind::DistillBlock(_)
+            );
+            self.depth += u32::from(enters);
+            self.unwalked(stmt);
+            if let StmtKind::FnDef(def) = &stmt.kind
+                && self.depth > 0
+            {
+                self.names.insert(def.name);
+                self.names.extend(def.params.iter().map(|param| param.name));
+            }
+            walk_stmt(self, stmt);
+            self.depth -= u32::from(enters);
+        }
+
+        fn visit_pattern(&mut self, pattern: &Pattern) {
+            if self.depth > 0 {
+                collect_pattern_syms(pattern, &mut self.names);
+            }
+            walk_pattern(self, pattern);
+        }
+
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.depth > 0 {
+                match &expr.kind {
+                    ExprKind::Ident(name) => {
+                        self.names.insert(*name);
+                    }
+                    ExprKind::Lambda { params, .. } => {
+                        self.names.extend(params.iter().map(|param| param.name));
+                    }
+                    _ => {}
+                }
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut mentions = Mentions::default();
+    for stmt in body {
+        mentions.visit_stmt(stmt);
+    }
+    mentions.names
+}
+
 struct Scan<'a, 'f> {
     facts: &'a Facts<'f>,
     bindings: Vec<Binding>,
@@ -300,10 +396,12 @@ struct Scan<'a, 'f> {
     named_callees: HashSet<Symbol>,
     /// Inside a lambda, a nested function or a block expression.
     capturing: u32,
-    /// A `train`, `grad` or `distill` block. Their lowerings free tensors and
-    /// rewrite statements in ways this walk does not follow, but closures are
-    /// only ever made and released by the statements themselves.
+    /// A `train`, `grad` or `distill` block, which keeps what a function
+    /// returns from counting as new.
     lowered: bool,
+    /// [`names_in_lowered_blocks`]. Closures are only ever made and released
+    /// by the statements themselves, so theirs are still released.
+    in_blocks: HashSet<Symbol>,
     /// A `quant` or `serve` block, which this walk does not follow at all.
     opaque: bool,
 }
@@ -324,6 +422,7 @@ impl<'a, 'f> Scan<'a, 'f> {
             named_callees: HashSet::new(),
             capturing: 0,
             lowered: false,
+            in_blocks: names_in_lowered_blocks(body),
             opaque: false,
         };
         for stmt in body {
@@ -724,10 +823,11 @@ fn slots_for(
             assigned.insert(binding.name);
         }
     }
-    let (lists, dict_values, list_slots) = if release_tensors && !scan.lowered {
-        let lists = tensor_lists::find(body, params, facts);
-        let dict_values = tensor_lists::given_to_dicts(body, params, facts);
-        (lists, dict_values, tensor_lists::list_slots(body, params, facts))
+    let (lists, dict_values, list_slots) = if release_tensors {
+        let blocks = &scan.in_blocks;
+        let lists = tensor_lists::find(body, params, facts, blocks);
+        let dict_values = tensor_lists::given_to_dicts(body, params, facts, blocks);
+        (lists, dict_values, tensor_lists::list_slots(body, params, facts, blocks))
     } else {
         Default::default()
     };
@@ -740,7 +840,9 @@ fn slots_for(
         if scan.escaped.contains(name) || params.contains(name) {
             return None;
         }
-        if heap != Heap::Closure && (scan.lowered || scan.captured.contains(name)) {
+        if heap != Heap::Closure
+            && (scan.in_blocks.contains(name) || scan.captured.contains(name))
+        {
             return None;
         }
         // A returned struct or closure is left alone, as any other use of one
