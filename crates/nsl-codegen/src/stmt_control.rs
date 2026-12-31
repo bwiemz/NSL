@@ -81,6 +81,7 @@ impl Compiler<'_> {
             let current_val = builder.use_var(var);
             self.compile_call_by_name(builder, "nsl_tensor_retain", &[current_val])?;
             took_reference(state, sym);
+            self.note_slot(builder, state, sym, false);
         }
 
         Ok(())
@@ -194,6 +195,7 @@ impl Compiler<'_> {
             let current_val = builder.use_var(var);
             let _ = self.compile_call_by_name(builder, "nsl_tensor_retain", &[current_val])?;
             took_reference(state, sym);
+            self.note_slot(builder, state, sym, false);
         }
 
         Ok(())
@@ -490,6 +492,7 @@ impl Compiler<'_> {
             state.variables.insert(sym, (var, ty));
             let value_ty = self.node_type(expr.id).clone();
             self.mark_borrowed_binding(state, sym, &value_ty);
+            self.note_slot(builder, state, sym, true);
             state.pattern_bound_symbols.insert(sym);
         }
         if !carried.is_empty() {
@@ -520,7 +523,7 @@ impl Compiler<'_> {
         self.free_loop_lets(builder, state, &predecl_syms);
         if !carried.is_empty() {
             let ran = builder.use_var(ran);
-            self.hold_unbound(builder, &carried, ran)?;
+            self.hold_unbound(builder, state, &carried, ran)?;
         }
         self.return_carried(builder, state, &carried);
         self.end_paths(state);
@@ -606,7 +609,7 @@ impl Compiler<'_> {
         };
         if !carried.is_empty() {
             let any = self.iteration_has_next(builder, &iteration);
-            self.hold_unbound(builder, &carried, any)?;
+            self.hold_unbound(builder, state, &carried, any)?;
         }
 
         let header_block = builder.create_block();
@@ -1005,6 +1008,7 @@ impl Compiler<'_> {
                 });
                 // It holds no reference to the subject.
                 self.mark_borrowed_binding(state, *name, &subject_ty);
+                self.note_slot(builder, state, *name, true);
                 state.pattern_bound_symbols.insert(*name);
                 lent_before = Some((*name, state.non_owning_symbols.contains(name)));
                 // A value of unknown type gets no reference where it goes, so
