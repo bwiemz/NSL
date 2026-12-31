@@ -2271,6 +2271,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+<!-- A `grad` block no longer keeps the rest of its function's containers (2026-12-31). -->
+- **A `train`, `grad` or `distill` block no longer stops the rest of its function freeing containers.** One block anywhere in a function or at the top level kept every list, dict, string and struct there, and with them their tensors, so a list rebuilt each step of a hand-written training loop grew without limit. Now only the containers a block names are kept.
+
 <!-- untyped-param-store-keeps-its-tensor -->
 - **Storing a parameter that has no type no longer leaves the container reading freed memory.** In `fn record(loss, history: List<Tensor>): history.append(loss)`, the compiler did not know `loss` was a tensor, so the list took no reference; the caller then freed its temporary and `history` read whatever took the memory.
   - This covers appending or assigning into a list or dict, another name for the parameter, a list, tuple, dict or struct built around it, and the same inside methods, nested functions and lambdas.
