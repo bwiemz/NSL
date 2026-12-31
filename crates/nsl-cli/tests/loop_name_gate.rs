@@ -2,20 +2,24 @@
 //! stays one variable to everything around the loop.
 
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
+
+fn run(source: &str) -> Output {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("program.nsl"), source).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_nsl"))
+        .args(["run", "program.nsl"])
+        .current_dir(dir.path())
+        .env("NSL_STDLIB_PATH", Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib"))
+        .output()
+        .unwrap()
+}
 
 /// Each case is a program and what it prints.
 #[track_caller]
 fn prints(cases: &[(&str, &str)]) {
     for &(source, expected) in cases {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("program.nsl"), source).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_nsl"))
-            .args(["run", "program.nsl"])
-            .current_dir(dir.path())
-            .env("NSL_STDLIB_PATH", Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib"))
-            .output()
-            .unwrap();
+        let out = run(source);
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
             out.status.success(),
@@ -26,6 +30,14 @@ fn prints(cases: &[(&str, &str)]) {
         let lines: Vec<&str> = stdout.lines().collect();
         assert_eq!(lines.join(" "), expected, "program:\n{source}");
     }
+}
+
+/// The checker refuses the program, so no loop of it is ever compiled.
+#[track_caller]
+fn refused(source: &str, reason: &str) {
+    let out = run(source);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && stderr.contains(reason), "{:?}\n{stderr}\nprogram:\n{source}", out.status);
 }
 
 #[test]
@@ -270,9 +282,10 @@ print("done")
 run(ones([4]))
 "#
     );
+    // A step body runs again, so the checker no longer lets this one through.
+    refused(&parameter, "cannot become int in it");
     prints(&[
         (&step_batch, "done"),
-        (&parameter, "done"),
         (
             r#"fn f(c) -> int:
     for i in range(3):
@@ -329,9 +342,9 @@ train(model = m, epochs = 2):
         for n in [[1, 2]]:
             pass
 "#;
+    // A step body runs again, so the checker no longer lets this one through.
+    refused(step, "cannot become list<int> in it");
     prints(&[
-        // A later step reads the number, not the list.
-        (step, "3 3 3 3"),
         (
             r#"fn f(n: int, k: int) -> int:
     for i in range(3):
