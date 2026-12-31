@@ -2271,8 +2271,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
-<!-- A `grad` block no longer keeps the rest of its function's containers (2026-12-31). -->
-- **A `train`, `grad` or `distill` block no longer stops the rest of its function freeing containers.** One block anywhere in a function or at the top level kept every list, dict, string and struct there, and with them their tensors, so a list rebuilt each step of a hand-written training loop grew without limit. Now only the containers a block names are kept. A tensor read out of such a list into a name the block uses (`let x = batch[0]`) is still never freed.
 <!-- A train body runs again, so a loop in it cannot retype an outer name (2026-12-31). -->
 - **A loop in a `step`, `eval` or callback body can no longer give a name from outside the body a value of another type.** The body runs again, and its next run read what the loop had left: after `for k in ones([2, 2])` in a step, the second step printed a tensor handle as the int `k`. This is now a compile error, as it already was in a loop nested in another loop. Some such programs ran correctly by accident and are now refused too; use another loop variable name. A name that only the body declares, or one of the same type, is unaffected.
   - A `let` of an outer name inside a block, the body included, writes the same variable and no longer hides such a reuse. Reading the outer name after `if c: let k = 5` followed by a row loop over `k` printed a tensor handle, with or without a train block, and is now a compile error.
@@ -2295,6 +2293,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 <!-- float-of-unknown-type-is-a-number -->
 - **Arithmetic on `.item()` of a parameter with no type compiles.** The checker gives no type to what such a parameter's methods return, and a value of unknown type was treated as a tensor even where it was a float. `t.sum().item() + t.mean().item()` failed the build with a Cranelift verifier error, as did `-`, `*` and `/` between such values and numbers, comparisons, unary minus, `abs`, `sqrt`, `exp`, `log`, `sin`, `cos`, `int()` and `float()` of one.
   - Not covered, and annotating the parameter avoids each: a number held in a typed variable beside the parameter itself (`let k: float = 2.0` then `k * t`) behaves as before; such a float put in a list or tuple and read back is still treated as a tensor; `floor`, `ceil`, `round`, `clamp` and a lambda capturing one still fail to build.
+<!-- A `grad` block no longer keeps the rest of its function's containers (2026-12-31). -->
+- **A `train`, `grad` or `distill` block no longer stops the rest of its function freeing containers.** One block anywhere in a function or at the top level kept every list, dict, string and struct there, and with them their tensors, so a list rebuilt each step of a hand-written training loop grew without limit. Now only the containers a block names are kept. A tensor read out of such a list into a name the block uses (`let x = batch[0]`) is still never freed.
 <!-- rebound-parameters-release -->
 - **A function that reassigns a tensor parameter no longer keeps every tensor the name held.**
   - `x = layer(x)`, `let x = x @ w` or `x += 1.0` on a parameter `x: Tensor` stranded each replaced tensor until the program exited, in training and inference alike (197 KB a call for a 128×128 input).
