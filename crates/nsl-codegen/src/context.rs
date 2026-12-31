@@ -293,6 +293,9 @@ pub struct FuncState {
     /// function — which is exactly the checker's scoping for those.
     pub fn_binding_scopes: Vec<Vec<Symbol>>,
     pub param_symbols: HashSet<Symbol>,
+    /// The names that hold a number or a flag at every binding of this body
+    /// (see [`crate::compiler::Compiler::number_names`]).
+    pub(crate) number_names: HashSet<Symbol>,
     pub non_owning_symbols: HashSet<Symbol>,
     /// The `if` expressions of unknown type with an arm that borrows: what
     /// they yield is nobody's to release (see `compile_if_expr`).
@@ -426,6 +429,7 @@ impl FuncState {
             live_fn_bindings: HashMap::new(),
             fn_binding_scopes: Vec::new(),
             param_symbols: HashSet::new(),
+            number_names: HashSet::new(),
             non_owning_symbols: HashSet::new(),
             borrowed_ifs: HashSet::new(),
             owning_names: HashMap::new(),

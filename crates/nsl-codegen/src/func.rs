@@ -218,6 +218,7 @@ impl Compiler<'_> {
             }
 
             self.open_owned_slots(&mut builder, &mut state, &fn_def.body.stmts);
+            state.number_names = self.number_names(&fn_def.params, &fn_def.body.stmts);
             self.own_rebound_params(&mut builder, &mut state, &fn_def.params, &fn_def.body.stmts)?;
             for stmt in &fn_def.body.stmts {
                 self.compile_stmt(&mut builder, &mut state, stmt)?;
