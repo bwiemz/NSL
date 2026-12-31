@@ -59,6 +59,11 @@ impl Binder {
         pattern_names(pattern, &mut names);
         Binder { names, source: subject.clone(), in_loop: None }
     }
+
+    /// The names a `match` arm binds, and its subject.
+    pub(super) fn of_match(&self) -> Option<(&HashSet<Symbol>, &Expr)> {
+        self.in_loop.is_none().then_some((&self.names, &self.source))
+    }
 }
 
 /// A loop over a tensor: its names and its statement.
