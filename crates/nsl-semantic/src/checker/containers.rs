@@ -421,40 +421,55 @@ impl TypeChecker<'_> {
     /// A `for` or `while let` leaves what it bound in the function's variable
     /// of that name (a `match` arm and a comprehension do not). Where that is
     /// a value of another type, the variable cannot be used afterwards; inside
-    /// an enclosing loop, whose next turn would use it, the loop itself is
-    /// refused. Call with the loop's scope current, its pattern declared.
+    /// an enclosing loop, or a train body that runs again, whose next turn
+    /// could use it, the loop itself is refused. Call with the loop's scope
+    /// current, its pattern declared.
     pub(crate) fn note_retyping_by_loop(&mut self, pattern: &Pattern) {
         let function = self.scopes.enclosing_function(self.current_scope);
+        // The blocks around the loop, innermost first, then what holds them.
+        let mut around = Vec::new();
         let mut scope = self.scopes.parent(self.current_scope);
-        let mut nested = false;
         while let Some(s) = scope {
-            match self.scopes.kind(s) {
-                ScopeKind::Loop => nested = true,
-                ScopeKind::Block => {}
-                _ => break,
+            around.push(s);
+            if !matches!(self.scopes.kind(s), ScopeKind::Block | ScopeKind::Loop) {
+                break;
             }
             scope = self.scopes.parent(s);
         }
+        let nested = around.iter().any(|&s| self.scopes.kind(s) == ScopeKind::Loop);
+        // The innermost of them that runs again, a `step`, `eval` or callback body.
+        let repeating = around.iter().position(|s| self.repeating_scopes.contains(s));
         for (name, ty, span) in self.bound_by(pattern) {
-            let Some(outer) = self.scopes.enclosing_local(self.current_scope, name) else { continue };
-            let outer = outer.ty.clone();
-            // An element of unknown type may be anything, a tensor handle
-            // included, which only a tensor's name can take.
-            let unknown = ty == Type::Unknown && !outer.is_indeterminate() && !outer.is_tensor();
-            let same = outer.is_indeterminate()
-                || ty.is_indeterminate()
-                || (fits(&ty, &outer) && fits(&outer, &ty));
-            if same && !unknown {
-                continue;
+            // A `let` in a nested block writes the variable an outer one
+            // declared, so what the loop leaves is read through any of them.
+            let mut changed = Vec::new();
+            for (depth, &s) in around.iter().enumerate() {
+                let Some((declared_in, info)) = self.scopes.lookup(s, name) else { break };
+                if declared_in != s || info.is_builtin {
+                    continue;
+                }
+                let outer = &info.ty;
+                // An element of unknown type may be anything, a tensor handle
+                // included, which only a tensor's name can take.
+                let unknown = ty == Type::Unknown && !outer.is_indeterminate() && !outer.is_tensor();
+                let same = outer.is_indeterminate()
+                    || ty.is_indeterminate()
+                    || (fits(&ty, outer) && fits(outer, &ty));
+                if !same || unknown {
+                    changed.push((depth, s, outer.clone(), unknown));
+                }
             }
-            let between_runs = !nested && self.kept_between_runs(name);
+            let Some((_, _, outer, unknown)) = changed.first() else { continue };
+            // Declared outside a body that runs again: its next run could use it.
+            let between_runs = !nested
+                && repeating.is_some_and(|body| changed.iter().any(|&(depth, ..)| depth > body));
             if nested || between_runs {
-                let now = if unknown { "a value of unknown type".to_string() } else { self.describe(&ty) };
+                let now = if *unknown { "a value of unknown type".to_string() } else { self.describe(&ty) };
                 self.error(
                     format!(
                         "`{}` is {} outside this loop and cannot become {now} in it: {}",
                         self.resolve_name(name),
-                        self.describe(&outer),
+                        self.describe(outer),
                         if between_runs {
                             "the body around the loop runs again and could use it"
                         } else {
@@ -466,24 +481,10 @@ impl TypeChecker<'_> {
                 );
                 continue;
             }
-            let parent = self.scopes.parent(self.current_scope);
-            if let Some((declared_in, _)) = parent.and_then(|p| self.scopes.lookup(p, name)) {
-                self.retyped_by_loop.insert((declared_in, name), LoopRetype { function, ty, at: span });
+            for (_, declared_in, ..) in changed {
+                self.retyped_by_loop.insert((declared_in, name), LoopRetype { function, ty: ty.clone(), at: span });
             }
         }
-    }
-
-    /// Is `name` declared outside a `step`, `eval` or callback body around
-    /// the current loop, so that the body's next run could use what the loop
-    /// left in it?
-    fn kept_between_runs(&self, name: Symbol) -> bool {
-        let parent = self.scopes.parent(self.current_scope);
-        let Some((declared_in, _)) = parent.and_then(|p| self.scopes.lookup(p, name)) else {
-            return false;
-        };
-        std::iter::successors(parent, |&s| self.scopes.parent(s))
-            .take_while(|&s| s != declared_in)
-            .any(|s| self.repeating_scopes.contains(&s))
     }
 
     /// `name`, declared in `scope`, is being used: see

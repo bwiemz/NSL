@@ -125,6 +125,9 @@ train(model = m, epochs = 2):
         ("strs", "        print(k + 1)\n        for k in [\"a\"]:\n            pass\n"),
         ("in an if", "        if true:\n            print(k + 1)\n            for k in [\"a\"]:\n                pass\n"),
         ("while let", "        print(k + 1)\n        while let k = \"a\":\n            break\n"),
+        // The body's `let` writes the same variable as the outer `k`.
+        ("its own let too", "        let k = 5\n        for k in ones([2, 2]):\n            pass\n"),
+        ("its own let in an if", "        if true:\n            let k = 5\n            for k in [\"a\"]:\n                pass\n"),
     ] {
         let out = nsl(&format!("{head}{body}{tail}"), &["check"]);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -154,4 +157,15 @@ train(model = m, epochs = 2):
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A `let` in a block writes the variable an outer block declared, so the loop's
+/// value is read through the outer name too. It printed a tensor handle.
+#[test]
+fn a_block_let_of_an_outer_name_does_not_hide_the_reuse() {
+    let src = "let k = 7\nif true:\n    let k = 5\n    for k in ones([2, 2]):\n        pass\nprint(k)\n";
+    let out = nsl(src, &["check"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("cannot be used here"), "{stderr}");
 }
