@@ -133,6 +133,8 @@ impl Compiler<'_> {
         right: &Expr,
         left_is_tensor: bool,
         right_is_tensor: bool,
+        left_is_float: bool,
+        right_is_float: bool,
     ) -> Result<(), CodegenError> {
         if !(left_is_tensor || right_is_tensor) || !is_tensor_operator(op, !left_is_tensor) {
             return Ok(());
@@ -140,11 +142,13 @@ impl Compiler<'_> {
         let (lty, rty) = (self.node_type(left.id), self.node_type(right.id));
         let literal =
             |e: &Expr| matches!(e.kind, ExprKind::IntLiteral(_) | ExprKind::FloatLiteral(_));
-        let usable =
-            |is_tensor: bool, ty: &Type, e: &Expr| is_tensor || is_number(ty) || literal(e);
+        // `float`: the value in hand is one, whatever its type says.
+        let usable = |is_tensor: bool, float: bool, ty: &Type, e: &Expr| {
+            is_tensor || float || is_number(ty) || literal(e)
+        };
         if (lty.is_tensor() || rty.is_tensor())
-            && usable(left_is_tensor, lty, left)
-            && usable(right_is_tensor, rty, right)
+            && usable(left_is_tensor, left_is_float, lty, left)
+            && usable(right_is_tensor, right_is_float, rty, right)
         {
             return Ok(());
         }
