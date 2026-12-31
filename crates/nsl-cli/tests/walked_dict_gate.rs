@@ -1,6 +1,7 @@
 //! A dict of numbers, bools or strings that a `for` or a comprehension walks
 //! is freed when the `let` runs again and when the function returns, as one
-//! that is only read by key is. Its keys are not: the loop variable is the
+//! that is only read by key is: a `let` binds it to a `{...}` written there,
+//! and nothing else is given it. Its keys are not: the loop variable is the
 //! address of one, and may be kept anywhere. Each such dict used to stay
 //! allocated until the program exited.
 //!
@@ -510,6 +511,104 @@ g2
 1
 1
 1"#,
+    );
+}
+
+/// Walked dicts that are not freed: one a function returned to its caller, one
+/// given to a function that keeps it or keeps nothing, and one bound to a
+/// second name. They read the same.
+#[test]
+fn a_walked_dict_from_a_call_or_handed_on_reads_as_before() {
+    prints(
+        r#"fn make(i: int) -> dict<str, int>:
+    let d = {}
+    d["m" + str(i)] = i
+    return d
+
+fn keep(all: List<dict<str, int>>, d: dict<str, int>):
+    all.append(d)
+
+fn count(d: dict<str, int>) -> int:
+    return len(d)
+
+fn main():
+    let kept = []
+    for step in range(3):
+        let made = make(step)
+        for k in made:
+            print(k + " " + str(made[k]))
+        let d = {}
+        d["g" + str(step)] = step
+        for k in d:
+            print(k + " " + str(count(d)))
+        keep(kept, d)
+        let e = {}
+        e["a" + str(step)] = step
+        let other = e
+        for k in e:
+            print(k)
+        kept.append(other)
+        kept.append(made)
+    let junk = "j" + str(1)
+    print(kept)
+"#,
+        r#"m0 0
+g0 1
+a0
+m1 1
+g1 1
+a1
+m2 2
+g2 1
+a2
+[{"g0": 0}, {"a0": 0}, {"m0": 0}, {"g1": 1}, {"a1": 1}, {"m1": 1}, {"g2": 2}, {"a2": 2}, {"m2": 2}]"#,
+    );
+}
+
+/// `for k in (d)` is not a walk by name, so it keeps the dict.
+#[test]
+fn a_dict_walked_in_parentheses_reads_as_before() {
+    prints(
+        r#"fn first(n: int) -> str:
+    let d = {}
+    d["p" + str(n)] = n
+    for k in (d):
+        print(k + " " + str(d[k]))
+    return [k for k in (d)][0]
+
+fn main():
+    let a = first(1)
+    let b = first(2)
+    let junk = "j" + str(1)
+    print(a + " " + b)
+"#,
+        r#"p1 1
+p2 2
+p1 p2"#,
+    );
+}
+
+/// What else the code may do with a walked dict and still have it freed: look
+/// a key up and set one, `in`, `len`, `print` and making a string of it.
+#[test]
+#[cfg(target_os = "linux")]
+fn memory_is_bounded_for_a_walked_dict_that_is_otherwise_only_read() {
+    runs_in_150_mb(
+        r#"fn main():
+    let total = 0
+    for i in range(1000000):
+        let d = {"a": i}
+        if "a" in d:
+            d["a"] += 1
+        d["a"] = d["a"] + 1
+        for k in d:
+            total = total + d[k] + len(d)
+        if total < 0:
+            print(d)
+            print(str(d) + f"{d}")
+    print(total)
+"#,
+        "500002500000",
     );
 }
 
