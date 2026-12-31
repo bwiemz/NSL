@@ -4455,9 +4455,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   On a 200 MB checkpoint on one machine, saving fell from 0.31 s to 0.05 s,
   loading from 0.29 s to 0.11 s, and the program's peak memory from 586 MB to
   396 MB. The files written are byte for byte what they were.
-  Saving also no longer takes over the references of the dict it saves, so the
-  tensors are released with the dict: a loop that saved a fresh 4 MB tensor 60
-  times grew by 4 MB a turn.
+  Saving also no longer takes over the references of the dict it saves. A loop
+  that stored a new 4 MB tensor under one key and saved the dict each turn grew
+  by 4 MB a turn (235 MB after 60 turns, now 13 MB), because what a save had
+  read was never released when it was replaced.
 
 <!-- Training-step kernels on the pool's threads (2026-12-30). -->
 - **A small model's training step uses more of the machine.** Element-wise ops (fused chains included), optimizer steps, activations, softmax, LayerNorm and RMSNorm now share their work among threads as finely as matrix products and copies do in a run of kernels (from about 20 µs of work instead of 200). LayerNorm's backward and the bias gradient, which ran on one thread, are shared too, as are the zeroing and narrowing of the batched weight gradient. Results are bit-identical. On 4 cores, a training step of two small transformer LMs takes about 28% less time (26 and 28 ms instead of 37 and 40), with no more CPU time; with 2 threads, 10 to 22% less. MLPs and a CNN are within 10% of before.
