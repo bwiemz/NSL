@@ -4474,6 +4474,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   by 4 MB a turn (235 MB after 60 turns, now 13 MB), because what a save had
   read was never released when it was replaced.
 
+<!-- str-allocations -->
+- **Building strs is faster.** `str()` of an int makes one heap allocation
+  where it made three, concatenation one where it made two, and `str()` of a
+  float or bool, `upper`, `lower`, `strip`, `split`, `join` and `replace` one
+  fewer. A str shorter than 8 bytes is now given 8, which also keeps it off the
+  system allocator's slower aligned path.
+
 <!-- Training-step kernels on the pool's threads (2026-12-30). -->
 - **A small model's training step uses more of the machine.** Element-wise ops (fused chains included), optimizer steps, activations, softmax, LayerNorm and RMSNorm now share their work among threads as finely as matrix products and copies do in a run of kernels (from about 20 µs of work instead of 200). LayerNorm's backward and the bias gradient, which ran on one thread, are shared too, as are the zeroing and narrowing of the batched weight gradient. Results are bit-identical. On 4 cores, a training step of two small transformer LMs takes about 28% less time (26 and 28 ms instead of 37 and 40), with no more CPU time; with 2 threads, 10 to 22% less. MLPs and a CNN are within 10% of before.
 
