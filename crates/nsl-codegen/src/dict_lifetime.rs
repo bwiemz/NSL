@@ -29,10 +29,10 @@
 //! (shadowing re-declarations, loop patterns, comprehension generators,
 //! match-expression arms), a subscript WRITE (`r[k] = t` would store a
 //! handle the dict does not own), a locally-bound callee name (the
-//! lambda-shadow guard), or the presence of an opaque block
-//! (`train`/`grad`/`distill`/`quant`/`serve` compile through their own
-//! lowerings this walker does not model — their presence clears every
-//! candidate). Unknown statement shapes keep the DEFAULT walk, which
+//! lambda-shadow guard), a mention in a `train`, `grad` or `distill` block
+//! ([`crate::owned_locals::names_in_lowered_blocks`]), or the presence of a
+//! `quant` or `serve` block (they compile through their own lowerings this
+//! walker does not model, so they clear every candidate). Unknown statement shapes keep the DEFAULT walk, which
 //! vetoes on any bare identifier appearance inside them — fail-closed: a
 //! missed veto is a leak-shaped bug turned use-after-free, so the walk
 //! must only ever ALLOW shapes it fully understands. Review on 7a0f83d9
@@ -92,12 +92,10 @@ impl Visitor for DictLocalScan<'_> {
     fn visit_stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
             // Opaque bodies compile against the same FuncState through their
-            // own lowerings — clear the whole scan.
-            StmtKind::TrainBlock(_)
-            | StmtKind::GradBlock(_)
-            | StmtKind::DistillBlock(_)
-            | StmtKind::QuantBlock(_)
-            | StmtKind::ServeBlock(_) => {
+            // own lowerings — clear the whole scan. A train, grad or distill
+            // block only reaches the names it mentions, which are vetoed
+            // after the walk.
+            StmtKind::QuantBlock(_) | StmtKind::ServeBlock(_) => {
                 self.opaque_block_seen = true;
                 walk_stmt(self, stmt);
             }
@@ -406,6 +404,7 @@ pub(crate) fn collect_sweepable_dict_locals(
     }
     let mut vetoed = scan.vetoed;
     let bound_anywhere = scan.bound_anywhere;
+    vetoed.extend(crate::owned_locals::names_in_lowered_blocks(&body.stmts));
 
     // Loop-rebind pool only: veto on ANY mention outside the owning loop
     // statement. Even the otherwise-allowed subscript read is unsafe

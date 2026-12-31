@@ -300,6 +300,9 @@ pub struct FuncState {
     /// Names that take a reference to what they borrow, see
     /// [`crate::branch_bindings`].
     pub(crate) owning_names: HashMap<Symbol, bool>,
+    /// The names of a function body of which no use leaves a holder behind
+    /// ([`crate::rebound_params`]).
+    pub(crate) plain_release: HashSet<Symbol>,
     /// Names whose borrow mark may not fit the path taken: the marks are kept
     /// in the order statements are compiled, not the order they run. See
     /// [`crate::branch_bindings`].
@@ -426,6 +429,7 @@ impl FuncState {
             non_owning_symbols: HashSet::new(),
             borrowed_ifs: HashSet::new(),
             owning_names: HashMap::new(),
+            plain_release: HashSet::new(),
             flagged_names: HashSet::new(),
             borrow_flags: HashMap::new(),
             returns_tensor: false,

@@ -142,6 +142,31 @@ pub(crate) fn is_scalar_result(ty: &Type) -> bool {
     )
 }
 
+/// Whether a value of type `ty` holds no tensor, so nothing a returned one is
+/// built of can be a local's.
+pub(crate) fn holds_no_tensor_result(ty: &Type) -> bool {
+    match ty.strip_borrow() {
+        Type::List(item) | Type::Optional(item) => holds_no_tensor_result(item),
+        Type::Dict(_, value) => holds_no_tensor_result(value),
+        Type::Tuple(items) => items.iter().all(holds_no_tensor_result),
+        Type::Struct { fields, .. } => fields.iter().all(|(_, ty)| holds_no_tensor_result(ty)),
+        ty => {
+            is_scalar_result(ty)
+                || matches!(
+                    ty,
+                    Type::Str
+                        | Type::Void
+                        | Type::NoneType
+                        | Type::Fp16
+                        | Type::Bf16
+                        | Type::Fp8E4m3
+                        | Type::Fp8E5m2
+                        | Type::Int4
+                )
+        }
+    }
+}
+
 /// CFTP v10 (item 5): return the declared tensor rank of `ty` when it is
 /// unambiguously a tensor with a non-empty shape.
 ///
@@ -636,8 +661,11 @@ impl Compiler<'_> {
                     // shape (measured: live_blocks 5 -> 11 over 3 -> 9 calls,
                     // while the identical `-> void` twin stayed flat at 2).
                     //
-                    // Aggregate returns (list/dict/tuple/str/model) stay
-                    // excluded: they can alias a local without a retain.
+                    // A string, a list of numbers and the like hold no tensor,
+                    // but what built them may have kept one without a
+                    // reference: only the locals of which no use does so go.
+                    // Other aggregate returns stay excluded: they can alias a
+                    // local without a retain.
                     let ret_is_scalar = is_scalar_result(&ret_ty);
                     // Two kinds of returned value hold references of their own,
                     // so that locals can be released under them. A tuple built
@@ -656,6 +684,10 @@ impl Compiler<'_> {
                             self.emit_return_local_sweep(builder, state);
                         } else if let Some(kept) = kept {
                             self.emit_local_sweep(builder, state, None, Some(&kept));
+                        } else if holds_no_tensor_result(&ret_ty) {
+                            let plain = std::mem::take(&mut state.plain_release);
+                            self.emit_local_sweep(builder, state, Some(&plain), None);
+                            state.plain_release = plain;
                         } else if let Some(held) = self.tensors_held_by_lambda(state, e) {
                             self.emit_local_sweep(builder, state, Some(&held), None);
                         }
