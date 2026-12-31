@@ -2273,6 +2273,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 <!-- A release checks whether the variable holds a borrow (2026-12-31). -->
 - **A tensor a name only borrowed is no longer freed because another path owns one under that name.** After `if k: let t = p else: let t = x * 2.0`, or a loop whose body does `let t = p` and then returns, breaks or comes round again, the function could release `t` while it held `p`. The caller then read freed memory, or the program aborted with `invalid tensor handle`. Releasing such a variable now checks, at run time, whether the value in it was borrowed.
+<!-- tensor-array-is-no-argument -->
+- **A `[Tensor; N]` field given to a parameter with no type is a compile error.** `f(m.ws)` and `m.ws |> f` compiled, and the function read the address of the field's slots as a tensor or a list: the program stopped at run time with `invalid tensor handle`. Pass the model, or one element.
 
 <!-- lent-copy-keeps-its-tensor -->
 - **A copy of a list no longer reads a tensor after it was freed.** A list literal or constructor borrows a named tensor until something may still need it after the name lets go, and a copy of the list was not counted as such a something. Rebinding the name then freed the tensor, and reading the copy returned whatever took its memory.

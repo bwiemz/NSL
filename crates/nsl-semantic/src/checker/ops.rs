@@ -731,8 +731,12 @@ impl<'a> TypeChecker<'a> {
                 }
                 Callee::Builtin => false,
             };
-            if held && matches!(param_ty, Type::Unknown) {
-                self.check_untyped_argument(i, &args[i], arg_ty);
+            if matches!(param_ty, Type::Unknown) {
+                if callee != Callee::Builtin && matches!(arg_ty.strip_borrow(), Type::FixedTensorArray { .. }) {
+                    self.refuse_tensor_array_argument(i, args[i].span, arg_ty);
+                } else if held {
+                    self.check_untyped_argument(i, &args[i], arg_ty);
+                }
             }
         }
     }
