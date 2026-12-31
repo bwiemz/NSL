@@ -223,6 +223,7 @@ impl Compiler<'_> {
 
             // 5. Execute user's top-level code
             self.open_owned_slots(&mut builder, &mut state, &top_level);
+            state.number_names = self.number_names(&[], &top_level);
             for stmt in &top_level {
                 self.compile_stmt(&mut builder, &mut state, stmt)?;
             }

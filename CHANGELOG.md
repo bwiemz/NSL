@@ -2312,6 +2312,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **A function returning a view, or a name bound to another, no longer keeps a list from freeing what it replaces.** A key-value cache that held what `.reshape(..).transpose(..)` or `let k = kr` returned grew without bound.
   - A `reshape`, `transpose`, `unsqueeze` or `expand` is counted as a new tensor, and `contiguous` or `to` of a new one; so is a returned name that other names of the function were bound to (`let k = kr`), when none of them is kept elsewhere.
   - A 4-layer Llama-style model decoding 1,000 tokens with a KV cache in a list peaked at 4068 MB and now peaks at 56 MB, with the same output.
+<!-- A loop that reuses a number's name leaves one variable (2026-12-31). -->
+- **A `for` or `while let` that reuses the name of a number or flag no longer loses the value outside the loop.** After `let c = 5`, a `for c in …` inside a branch or loop that never ran left `c` reading 0, and on the next turn of an enclosing loop, statements above the `for` still read the old value. This covers a name declared by `let`, or as a parameter annotated `int`, `float` or `bool`, that every binding in the function gives an `int`, `float` or `bool`. A name that also holds anything else is unchanged, as is one whose loop values are stored at another width (`int32` over a `range`).
 <!-- imported-main-not-run -->
 - **A program no longer runs the `fn main` of a file it imports a helper from.** A file holding only imports and definitions ran the `main` of an imported module, whatever it had imported from it. It now runs its own `fn main`, or one it imports by name (`from train import main`).
 
