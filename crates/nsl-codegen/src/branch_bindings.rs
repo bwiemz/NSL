@@ -586,15 +586,17 @@ impl Compiler<'_> {
         }
         let value = value.filter(|_| !took_reference && state.non_owning_symbols.contains(&name));
         let held = match value.map(|value| &unparen(value).kind) {
-            // What another local holds, as far as it borrowed it itself.
-            Some(ExprKind::Ident(source)) => {
-                let lender = !state.param_symbols.contains(source)
-                    && !state.borrowed_batch_symbols.contains(source);
-                match lender.then(|| borrow_flag(builder, state, *source)).flatten() {
-                    Some(source) => builder.use_var(source),
-                    None => builder.ins().iconst(cl_types::I8, 1),
+            // What another local or a parameter holds, as far as it borrowed
+            // it itself.
+            Some(ExprKind::Ident(source)) => match borrow_flag(builder, state, *source) {
+                // A batch that is also bound again may hold what this
+                // function made.
+                Some(_) if state.borrowed_batch_symbols.contains(source) => {
+                    builder.ins().iconst(cl_types::I8, 0)
                 }
-            }
+                Some(source) => builder.use_var(source),
+                None => builder.ins().iconst(cl_types::I8, 1),
+            },
             // An element of a list or tuple, or a field, that outlives this.
             Some(ExprKind::Subscript { object, .. }) => {
                 let list = matches!(

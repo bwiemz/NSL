@@ -760,6 +760,13 @@ fn by_if(v, c: bool) -> int:
         let u = t
     return 0
 
+fn by_param(v) -> int:
+    let t = v * 1.0
+    for i in range(60):
+        v = v * 1.0
+        t = v
+    return 0
+
 fn by_hold(p: Tensor, c: bool, e: List<Tensor>):
     let t = p * 1.0
     for i in range(2):
@@ -778,6 +785,7 @@ print(by_row(ones([2, 1000, 1000])))
 print(by_value(x))
 print(by_call(x, 0))
 print(by_if(x, false))
+print(by_param(x))
 let e: List<Tensor> = []
 let i = 0
 while i < 60:
@@ -787,4 +795,58 @@ while i < 60:
 print("done")
 "#,
     );
+}
+
+/// A parameter the body binds again is a borrow until it is, and another name
+/// for it borrows just as long.
+#[test]
+fn another_name_for_a_parameter_borrows_until_it_is_bound_again() {
+    prints(&[
+        (
+            r#"fn f(x: Tensor, p) -> int:
+    let u = x * 2.0
+    let j = 0
+    while j < 2:
+        j = j + 1
+        u = p
+    return 0
+
+let x = ones([4])
+let p = x * 5.0
+print(f(x, p))
+print(sum(p).item())
+"#,
+            "0 20",
+        ),
+        (
+            r#"fn f(h) -> float:
+    let prev = h * 1.0
+    for i in range(3):
+        prev = h
+        h = h * 2.0
+    return sum(prev).item()
+
+let x = ones([4])
+print(f(x))
+print(sum(x).item())
+"#,
+            "16 4",
+        ),
+        (
+            r#"fn f(v) -> int:
+    let t = v * 1.0
+    for i in range(3):
+        t = v
+        v = v * 2.0
+    return 0
+
+let x = ones([4])
+print(f(x))
+let j1 = x * 7.0
+let j2 = x * 9.0
+print(sum(x).item())
+"#,
+            "0 4",
+        ),
+    ]);
 }
