@@ -2358,7 +2358,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **A list in a list is freed when its slot is written over, and when the outer list is freed.** Every replaced or dropped inner list stayed allocated until the program exited.
   - Byte-pair-encoding training that rewrites 15,000 words in each of 300 merges peaked at 700 MB and now peaks at 82 MB, with the same results.
   - This covers `xs.append(v)` and `xs[i] = v` where `v` is a name of a list of int, float, bool or str, and `let n = xs[i]` of such a list.
-  - Still kept: the strings in those lists; a list stored from a literal or from any expression other than a name; a list whose name is used in another way (passed to a function, returned, put in a dict, tuple or struct, captured by a lambda); and a list of lists stored in a list.
+  - Still kept: the strings in those lists; a list stored from a literal or from any expression other than a name; a list a function call returned, also when a name holds it; a list whose name is used in another way (passed to a function, returned, put in a dict, tuple or struct, captured by a lambda); and a list of lists stored in a list.
   - A slot read in any other way (`xs[i][j]`, `len(xs[i])`, `f(xs[i])`, `n = xs[i]` without `let`, `for row in xs`, `reversed`, `sorted`, `enumerate`, `zip`) keeps the list it holds for good.
   - Nothing changes under `--source-ad` or `--linear-types`, or in a function (or a top level) with a `grad`, `train` or `distill` block.
 <!-- locals-that-shadow-functions -->

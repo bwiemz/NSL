@@ -790,14 +790,16 @@ mod tests {
         assert_eq!(shares(a), 2);
         nsl_list_set_shared(outer, 0, b);
         assert_eq!((shares(a), shares(b)), (1, 1));
-        // Over itself, the new reference comes before the old one goes.
-        nsl_list_set_shared(outer, -2, b);
-        assert_eq!(shares(b), 1);
-        nsl_list_free(outer);
-        assert_eq!((shares(a), shares(b)), (0, 0));
-        assert_eq!((nsl_list_get(a, 0), nsl_list_get(b, 0)), (1, 2));
-        nsl_list_release(a);
+        // Over itself, where the slot holds the only reference to `b`: the new
+        // one comes before the old one goes, or `b` is freed in between.
         nsl_list_release(b);
+        assert_eq!(shares(b), 0);
+        nsl_list_set_shared(outer, -2, b);
+        assert_eq!((shares(b), nsl_list_get(b, 0)), (0, 2));
+        // The outer list takes `b` with it, and leaves this test's `a`.
+        nsl_list_free(outer);
+        assert_eq!((shares(a), nsl_list_get(a, 0)), (0, 1));
+        nsl_list_release(a);
     }
 
     #[test]
