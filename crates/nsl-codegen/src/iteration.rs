@@ -7,7 +7,9 @@
 //! the element's type, or a tensor, which gives a copy of each row.
 //!
 //! A `for` that takes apart what `zip` or `enumerate` make builds no list of
-//! pairs: it counts, and reads element i of each list as it gets there.
+//! pairs: it counts, and reads element i of each list. A list that the body
+//! could write, one a name or a container holds, is copied first, so the loop
+//! reads what the pairs would have held.
 //!
 //! A list made for the loop is freed when it ends, or by a `return` out of
 //! it. Only the list itself: what was read from it may be kept.
@@ -268,7 +270,8 @@ impl Compiler<'_> {
 
     /// [`Self::begin_iteration`] for a loop that binds `pattern`. Where
     /// `pattern` takes apart what `zip` or `enumerate` make, no list of pairs
-    /// is built: the loop stands before the first element of each argument.
+    /// is built: the loop stands before the first element of each argument, or
+    /// of a copy of it.
     pub(crate) fn begin_pattern_iteration(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -296,14 +299,24 @@ impl Compiler<'_> {
         // Read once, after every argument: what the body appends is not
         // walked, as it was not in the list of pairs.
         let mut stop = self.compile_call_by_name(builder, "nsl_list_len", &[lists[0]])?;
+        if let [_, b] = lists[..] {
+            let other = self.compile_call_by_name(builder, "nsl_list_len", &[b])?;
+            let shorter = builder.ins().icmp(IntCC::SignedLessThan, other, stop);
+            stop = builder.ins().select(shorter, other, stop);
+        }
+        // The pairs held what the lists held before the first pass. A list
+        // that a name or a container holds may be written while the loop runs,
+        // so a copy of it is walked.
+        for (list, made) in lists.iter_mut().zip(&mut made) {
+            if made.is_none() {
+                *list = self.compile_call_by_name(builder, "nsl_list_snapshot", &[*list, stop])?;
+                *made = Some(*list);
+                state.cleanup.loop_containers.push(*list);
+            }
+        }
         let source = match lists[..] {
             [a] => Source::Enumerate(a),
-            _ => {
-                let other = self.compile_call_by_name(builder, "nsl_list_len", &[lists[1]])?;
-                let shorter = builder.ins().icmp(IntCC::SignedLessThan, other, stop);
-                stop = builder.ins().select(shorter, other, stop);
-                Source::Zip(lists[0], lists[1])
-            }
+            _ => Source::Zip(lists[0], lists[1]),
         };
         let cursor = builder.declare_var(cl_types::I64);
         let start = builder.ins().iconst(cl_types::I64, 0);

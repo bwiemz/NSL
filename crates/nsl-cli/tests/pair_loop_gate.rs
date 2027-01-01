@@ -1,18 +1,18 @@
 //! A `for` or a comprehension that takes apart what `zip` or `enumerate` make
-//! builds no list of pairs: it counts, and reads element i of each list as it
-//! gets there. The pairs, a list each, were never freed.
+//! builds no list of pairs: it counts, and reads element i of each list. The
+//! pairs, a list each, were never freed.
 //!
-//! So a write to a later element while the loop runs is now read by the loop,
-//! as in CPython. An append still is not: where the loop ends is found once.
+//! The pairs held what the lists held before the first pass, and the loop still
+//! reads that: a list that the body could write is copied first.
 //!
-//! Reading lazily is only sound where the lists outlive the loop and nothing
-//! releases an element the loop's names hold, so much of this file is programs
-//! that replace or keep what a loop walks. They allocate other values before
-//! reading it back and run with `MALLOC_PERTURB_`, under which freed memory is
-//! overwritten at once.
+//! The copies hold no reference to anything, so this is only sound where
+//! nothing releases an element they or the loop's names hold. Much of this file
+//! is programs that replace or keep what a loop walks. They allocate other
+//! values before reading it back and run with `MALLOC_PERTURB_`, under which
+//! freed memory is overwritten at once.
 //!
 //! The memory test runs a built program under an address-space limit that it
-//! can only meet when no pairs are made.
+//! can only meet when no pairs are made and every copy is freed.
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -318,9 +318,13 @@ after 1
 }
 
 #[test]
-fn a_write_to_a_later_element_is_read_and_an_append_is_not() {
+fn a_write_during_the_loop_is_not_read_by_it() {
     prints(
-        r##"fn main():
+        r##"fn poke(xs: list<int>, x: int) -> int:
+    xs[2] = 900 + x
+    return x
+
+fn main():
     let a = [1, 2, 3]
     let b = [10, 20, 30]
     for (x, y) in zip(a, b):
@@ -345,23 +349,49 @@ fn a_write_to_a_later_element_is_read_and_an_append_is_not() {
     for (r, s) in zip(rows, rows):
         rows[1] = [8, 8]
         print(r, s)
+    let e = [1, 2, 3]
+    print([poke(e, x) for (x, y) in zip(e, e)], e)
+    print([poke(e, x) + y for (i, x) in enumerate(e) for (y, z) in zip(e, e)])
+    let zs = [1, 2, 3]
+    for (i, z) in enumerate(zs):
+        if i < 2:
+            zs[i + 1] = z * 10
+        print(i, z)
+    print(zs)
+    let ts = [ones([2]) * 1.0, ones([2]) * 2.0]
+    for (t, u) in zip(ts, ts):
+        ts[1] = ones([2]) * 5.0
+        print(t)
+    for (i, t) in enumerate(ts):
+        ts[1] = ones([2]) * 6.0
+        print(t)
 
 main()
 "##,
         r##"1 10
-2 77
-500 30
+2 20
+3 30
 [1, 2, 500, 9, 9, 9] [10, 77, 30, 9, 9, 9]
 0 1
 1 2
-2 400
+2 3
 [1, 2, 400, 9, 9, 9]
 [3]
 1 1
-5 5
+2 2
 3 3
 [1] [1]
-[8, 8] [8, 8]"##,
+[2] [2]
+[1, 2, 3] [1, 2, 903]
+[2, 3, 904, 3, 4, 903, 904, 905, 1805]
+0 1
+1 2
+2 3
+[1, 10, 20]
+tensor([1.0, 1.0])
+tensor([2.0, 2.0])
+tensor([1.0, 1.0])
+tensor([5.0, 5.0])"##,
     );
 }
 
@@ -440,7 +470,7 @@ fn a_module_let_named_zip_or_enumerate_is_refused_as_any_call_of_it_is() {
 fn what_a_pair_loop_walked_stays_readable() {
     // Walked names rebound, containers that held a walked list given another,
     // elements kept after their lists are freed, and elements replaced while
-    // the loop runs. The output is CPython's for the same program.
+    // the loop runs. The output is what the list of pairs gave.
     prints(
         r##"struct Box:
     items: list<str>
@@ -651,9 +681,9 @@ strs_sorted()
 [2]
 one1m0
 680 [0, 0] [1, 1]
-680 [101] [2, 2]
-680 [102] [3, 3]
-[[0, 0], [1, 1], [101], [2, 2], [102], [3, 3]]
+680 [1, 1] [2, 2]
+680 [2, 2] [3, 3]
+[[0, 0], [1, 1], [1, 1], [2, 2], [2, 2], [3, 3]]
 [[100], [101], [102], [103]]
 680
 tensor([1.0, 1.0])
@@ -668,8 +698,8 @@ tensor([4.0, 4.0])
 tensor([5.0, 5.0])
 tensor([5.0, 5.0])
 680
-tensor([8.0, 8.0])
-tensor([8.0, 8.0])
+tensor([6.0, 6.0])
+tensor([6.0, 6.0])
 tensor([9.0, 9.0])
 tensor([8.0, 8.0])
 680
@@ -692,11 +722,18 @@ q2q0 []"##,
 #[test]
 #[cfg(target_os = "linux")]
 fn pair_loops_make_no_pairs() {
-    // The pairs of these loops came to about 1 GB, never freed, and the lists
-    // sliced for them to more than 40 MB.
+    // The pairs of these loops came to more than 1 GB, never freed, the lists
+    // sliced for them to more than 40 MB, and the copies of the walked names,
+    // were they left behind, to more than 500 MB.
     let source = r##"fn first(a: List<int>) -> int:
     for (x, y) in zip(a[1:], a[0:]):
         for (i, v) in enumerate(a[2:]):
+            return x + y + i + v
+    return 0
+
+fn head(a: List<int>) -> int:
+    for (x, y) in zip(a, a):
+        for (i, v) in enumerate(a):
             return x + y + i + v
     return 0
 
@@ -716,6 +753,10 @@ fn main():
             for (x, y) in zip(row, row[1:]):
                 total += y - x
         total += first(a)
+    for r in range(200):
+        total += head(a)
+        for (x, y) in zip(a, a):
+            break
     print(total)
     print("done")
 

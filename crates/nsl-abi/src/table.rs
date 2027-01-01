@@ -181,6 +181,7 @@ macro_rules! for_each_runtime_fn {
             [collections] nsl_list_get(i64, i64) -> i64 = list::nsl_list_get;
             [collections] nsl_list_get_tensor(i64, i64) -> i64 = list::nsl_list_get_tensor;
             [collections] nsl_list_get_shared(i64, i64) -> i64 = list::nsl_list_get_shared;
+            [collections] nsl_list_snapshot(i64, i64) -> i64 = list::nsl_list_snapshot;
             [collections] nsl_list_len(i64) -> i64 = list::nsl_list_len;
             [collections] nsl_list_set(i64, i64, i64) -> () = list::nsl_list_set;
             [collections] nsl_list_set_owned(i64, i64, i64) -> () = list::nsl_list_set_owned;
@@ -1494,6 +1495,7 @@ mod tests {
         // 689: `round(x, ndigits)` on a float and on an int.
         // 690: the copy of a container's tensor that keeps `none`.
         // 694: the four for lists whose slots hold a reference to a list.
-        assert_eq!(RUNTIME_ABI.len(), 694);
+        // 695: the copy of a list that a pair loop walks.
+        assert_eq!(RUNTIME_ABI.len(), 695);
     }
 }
