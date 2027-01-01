@@ -79,6 +79,7 @@ impl<'a> TypeChecker<'a> {
                 body,
             } => {
                 let iter_ty = self.check_expr(iterable);
+                self.note_element_read(iterable);
                 let elem_ty = self.iterated_type(&iter_ty, iterable.span);
                 let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Loop);
                 let prev = self.current_scope;
@@ -224,7 +225,9 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             StmtKind::Assign { target, op, value } => {
+                self.store_target = (*op == AssignOp::Assign).then_some(target.id);
                 let target_ty = self.check_expr(target);
+                self.store_target = None;
                 let target_ty = self.tensor_element_target(target).unwrap_or(target_ty);
                 let value_ty = self.check_expr(value);
 

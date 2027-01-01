@@ -1149,6 +1149,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
     hand kernels, each loop unrolled 8×. Registers are within 6 of the hand
     kernels, with no occupancy change at 256 threads.
 
+<!-- A warning for a [] or {} read before its element type is known (2027-01-01). -->
+- **The compiler warns when a `[]` or `{}` is read before its element type is known.**
+  - A `let` of an empty list or dict with no type takes its element type from the first store in the file. A read above that store has no type, and compiled code takes the value for an int.
+  - A float, str, list or dict element read that way printed as a large number, aborted or segfaulted.
+  - The warning is at the first such read. It names the variable and the type to write, such as `d: Dict<str, float>`.
+  - There is no warning for int, bool, tensor, tuple, struct or enum elements. There is none where the annotation would stop the program from type-checking.
+  - Types, generated code and errors are unchanged.
+
 - **The sparse matrix-vector kernels are built by
   `nsl_kir::kernels::spmv`** in place of their hand-written constants
   (new-roadmap item 5): `nsl_csr_spmv_f32` and `nsl_coo_spmv_f32`.

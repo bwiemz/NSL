@@ -9,7 +9,9 @@ impl<'a> TypeChecker<'a> {
         value: Option<&Expr>,
         _span: Span,
     ) {
-        let ann_ty = type_ann.map(|t| self.resolve_type(t));
+        let ann_ty = type_ann
+            .map(|t| self.resolve_type(t))
+            .or_else(|| self.assumed_types.get(&pattern.span).cloned());
         let val_ty = value.map(|v| {
             let ty = self.check_expr_as(v, ann_ty.as_ref());
             let ty = self.creation_dtype_from_annotation(v, ty, ann_ty.as_ref());
@@ -46,6 +48,11 @@ impl<'a> TypeChecker<'a> {
         self.declare_pattern_with_const(pattern, &ty, is_const);
         if !matches!(pattern.kind, PatternKind::Ident(_)) {
             self.refuse_retyping_by_pattern(pattern);
+            if let Some(value) = value {
+                self.note_element_read(value);
+            }
+        } else if ann_ty.is_none() && value.is_some_and(super::containers::is_empty_container) {
+            self.untyped_reads.insert(pattern.span, None);
         }
     }
 

@@ -35,7 +35,7 @@ pub mod wrga;
 use std::collections::{HashMap, HashSet};
 
 use nsl_ast::{Module, Symbol};
-use nsl_errors::Diagnostic;
+use nsl_errors::{Diagnostic, Level};
 use nsl_lexer::Interner;
 
 use crate::checker::{TypeChecker, TypeMap};
@@ -255,6 +255,7 @@ pub fn analyze_with_import_context(
     // and validation run at the end of check_module(). Diagnostics are merged.
 
     // Extract results from type checker, releasing its borrows on interner/scopes
+    let late_types = checker.late_types;
     let mut diagnostics = checker.diagnostics;
     let type_map = checker.type_map;
     let model_calls = checker.model_calls;
@@ -269,6 +270,27 @@ pub fn analyze_with_import_context(
     let fused_ce_configs = checker.fused_ce_configs;
     let fused_kl_ce_configs = checker.fused_kl_ce_configs;
     let pca_configs = checker.pca_configs;
+
+    // Advise annotating a `[]` or `{}` only where the module has no new error
+    // with the annotation written. Nothing else of this second check is kept.
+    for late in late_types {
+        let mut scopes = ScopeMap::new();
+        builtins::register_builtins(&mut scopes, interner);
+        let mut checker = TypeChecker::new(interner, &mut scopes);
+        checker.set_import_types(import_types);
+        checker.set_import_param_names(import_param_names);
+        checker.assumed_types.insert(late.def, late.ty);
+        checker.check_module(module);
+        let known = |new: &Diagnostic| {
+            diagnostics.iter().any(|old| {
+                old.message == new.message
+                    && old.labels.first().map(|l| l.span) == new.labels.first().map(|l| l.span)
+            })
+        };
+        if checker.diagnostics.iter().all(|d| d.level != Level::Error || known(d)) {
+            diagnostics.push(late.warning);
+        }
+    }
 
     // Milestone A: closed decorator namespace. Every decorator anywhere in
     // the module (any host position — the walk reaches member-level vectors

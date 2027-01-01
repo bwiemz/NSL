@@ -132,6 +132,38 @@ fn orderable(ty: &Type) -> bool {
     }
 }
 
+/// `[]` or `{}`.
+pub(super) fn is_empty_container(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::ListLiteral(items) => items.is_empty(),
+        ExprKind::DictLiteral(entries) => entries.is_empty(),
+        ExprKind::Paren(inner) => is_empty_container(inner),
+        _ => false,
+    }
+}
+
+/// `ty` as a `let` can annotate it, if it is made of numbers, bools, strs,
+/// lists and dicts alone. Tensors are left out: annotating a dict of them
+/// changes whether a write through a read reaches the dict.
+fn annotation(ty: &Type) -> Option<String> {
+    Some(match ty {
+        Type::List(elem) => format!("List<{}>", annotation(elem)?),
+        Type::Dict(key, elem) if **key == Type::Str => format!("Dict<str, {}>", annotation(elem)?),
+        Type::Int | Type::Int32 | Type::Int64 | Type::Float | Type::F32 | Type::F64 => display_type(ty),
+        Type::Bool | Type::Str => display_type(ty),
+        _ => return None,
+    })
+}
+
+/// A warning to annotate a `[]` or `{}`, given only if the module still
+/// checks with the annotation: see [`TypeChecker::note_element_read`].
+pub(crate) struct LateType {
+    /// The span of the name the `let` binds.
+    pub def: Span,
+    pub ty: Type,
+    pub warning: Diagnostic,
+}
+
 fn int_literal(expr: &Expr) -> Option<i64> {
     match &expr.kind {
         ExprKind::IntLiteral(n) => Some(*n),
@@ -783,8 +815,48 @@ impl TypeChecker<'_> {
                 **key = Type::Str;
                 **elem = value.clone();
             }
+            _ => return,
+        }
+        let (def, ty) = (info.def_span, info.ty.clone());
+        self.note_late_type(*name, def, ty);
+    }
+
+    /// An element of `container` is read. Where its type is not known yet,
+    /// generated code takes it for an int.
+    pub(crate) fn note_element_read(&mut self, container: &Expr) {
+        match &container.kind {
+            ExprKind::Paren(inner) => self.note_element_read(inner),
+            ExprKind::Ident(name) => {
+                if let Some((_, info)) = self.scopes.lookup(self.current_scope, *name)
+                    && let Some(first) = self.untyped_reads.get_mut(&info.def_span)
+                {
+                    first.get_or_insert(container.span);
+                }
+            }
             _ => {}
         }
+    }
+
+    /// The `[]` or `{}` that `name` was declared as at `def` is now a `ty`.
+    /// That deserves a warning if it was read before and holds something an
+    /// int is the wrong reading of.
+    fn note_late_type(&mut self, name: Symbol, def: Span, ty: Type) {
+        let Some(Some(read)) = self.untyped_reads.remove(&def) else { return };
+        let (Type::List(elem) | Type::Dict(_, elem)) = &ty else { return };
+        let misread = is_float_scalar(elem)
+            || matches!(**elem, Type::Str | Type::List(_) | Type::Dict(..));
+        let Some(annotation) = annotation(&ty).filter(|_| misread) else { return };
+        // A copy of a function made for a model declares the same name.
+        if self.late_types.iter().any(|late| late.def == def) {
+            return;
+        }
+        let name = self.resolve_name(name);
+        let warning = Diagnostic::warning(format!(
+            "`{name}` is read before its element type is known: annotate it, `{name}: {annotation}`"
+        ))
+        .with_label(read, "an element read here is taken for an int")
+        .with_label(def, "add the type here");
+        self.late_types.push(LateType { def, ty, warning });
     }
 
     /// The arguments of `map(f, xs)` and `filter(f, xs)`: the list first, as

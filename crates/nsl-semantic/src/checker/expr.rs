@@ -101,7 +101,10 @@ impl<'a> TypeChecker<'a> {
                 let mut field = None;
                 for part in parts {
                     match part {
-                        FStringPart::Expr(e) => field = Some((self.check_expr(e), e.span)),
+                        FStringPart::Expr(e) => {
+                            field = Some((self.check_expr(e), e.span));
+                            self.note_element_read(e);
+                        }
                         FStringPart::Spec(spec) => {
                             if let Some((ty, span)) = &field {
                                 self.check_format_spec(spec, ty, *span);
@@ -154,6 +157,10 @@ impl<'a> TypeChecker<'a> {
                 self.member_object = Some(object.id);
                 let ty = self.check_member_access(object, *member, expr.span);
                 self.member_object = of_a_member;
+                // `d.key` reads an entry, where it is not a method or a store.
+                if self.callee != Some(expr.id) && self.store_target != Some(expr.id) {
+                    self.note_element_read(object);
+                }
                 // A module exports the models it declares, never instances.
                 if matches!(ty, Type::Model { .. })
                     && matches!(self.type_map.get(&object.id), Some(Type::Module { .. }))
@@ -172,6 +179,9 @@ impl<'a> TypeChecker<'a> {
                 let obj_ty = self.check_expr(object);
                 // Type-check the index expression(s)
                 self.check_subscript_kind(index);
+                if self.store_target != Some(expr.id) {
+                    self.note_element_read(object);
+                }
                 // A position in a sequence is an int (a dict key is any
                 // value). A float index used to be truncated (`xs[7 / 2]`
                 // read element 3) or to fail Cranelift's verifier.
@@ -320,6 +330,7 @@ impl<'a> TypeChecker<'a> {
                 self.current_scope = scope;
                 for generator in generators {
                     let iter_ty = self.check_expr(&generator.iterable);
+                    self.note_element_read(&generator.iterable);
                     let elem_ty = self.iterated_type(&iter_ty, generator.iterable.span);
                     self.declare_pattern(&generator.pattern, &elem_ty);
                     for cond in &generator.conditions {

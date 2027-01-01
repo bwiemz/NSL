@@ -30,6 +30,9 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn check_binary_op(&mut self, left: &Expr, op: BinOp, right: &Expr, span: Span) -> Type {
         let lty = self.check_expr(left);
         let rty = self.check_expr(right);
+        if op == BinOp::In && matches!(rty, Type::List(_)) {
+            self.note_element_read(right);
+        }
 
         if lty.is_indeterminate() || rty.is_indeterminate() {
             return if matches!(lty, Type::Error) || matches!(rty, Type::Error) {
@@ -761,6 +764,14 @@ impl<'a> TypeChecker<'a> {
             };
             args.iter().enumerate().map(|(i, a)| self.check_expr_as(&a.value, wanted.get(i))).collect()
         };
+        // These walk or print what a container given to them holds.
+        if matches!(
+            builtin.as_str(),
+            "print" | "str" | "sum" | "mean" | "max" | "min" | "sorted" | "reversed" | "enumerate"
+                | "zip" | "map" | "filter"
+        ) {
+            args.iter().for_each(|a| self.note_element_read(&a.value));
+        }
         self.note_diverging_call(callee.id, &builtin, args);
         self.check_named_argument_order(callee, args);
         self.check_kl_ce_literals(callee, args);
