@@ -3196,10 +3196,9 @@ pub extern "C" fn nsl_flash_attention_csha_with_saves(
                     while *c.add(end) != 0 && end < (1 << 20) { end += 1; }
                     if end > 0 {
                         let bytes = std::slice::from_raw_parts(c, end);
-                        let _ = std::fs::write(
-                            std::env::temp_dir().join("csha_with_saves.ptx"),
-                            bytes,
-                        );
+                        let dump = std::env::temp_dir().join("csha_with_saves.ptx");
+                        crate::mapped_files::detach(&dump);
+                        let _ = std::fs::write(dump, bytes);
                         crate::nsl_log!(INFO, "csha-dump-fwd", 
                             "[csha-dump-fwd] ptx written to {}/csha_with_saves.ptx ({} bytes)",
                             std::env::temp_dir().display(), end

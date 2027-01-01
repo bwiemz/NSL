@@ -84,6 +84,7 @@ pub unsafe extern "C" fn nsl_health_flush_snapshot(
         Ok(s) => s,
         Err(_) => return 2,
     };
+    crate::mapped_files::detach(s);
     match std::fs::write(std::path::Path::new(s), json) {
         Ok(_) => 0,
         Err(_) => 3,

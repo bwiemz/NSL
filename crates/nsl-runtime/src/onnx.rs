@@ -523,6 +523,7 @@ pub extern "C" fn nsl_onnx_export(trace_ptr: i64, path_ptr: i64, path_len: i64) 
     let model = build_onnx_model(&graph).unwrap_or_else(|why| {
         crate::fatal::die(crate::fatal::Fatal::Unsupported, &format!("to_onnx(\"{path}\"): {why}"))
     });
+    crate::mapped_files::detach(&*path);
     if let Err(e) = std::fs::write(&*path, model.encode_to_vec()) {
         crate::nsl_log!(ERROR, "onnx", "nsl: to_onnx: cannot write '{path}': {e}");
         std::process::exit(1);

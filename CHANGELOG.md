@@ -2531,6 +2531,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 <!-- Saving a value that is not a tensor (2027-01-01). -->
 - **Fixed: `save_safetensors` crashed on a value that is not a tensor.** A float or an int in the dict was a segfault. The compiler now refuses a dict whose values it knows are not tensors, and a first argument that is not a dict. Where it does not know the type, the program stops and names the key. `model_save` checks its parameters the same way.
 
+<!-- Saving over a mapped file (2027-01-01). -->
+- **Fixed: saving over a file that the program had mapped made the next read a bus error.** That is a file `load_mmap` reads, a `-w` weights file, or the weights file of a standalone build. The save cut the file short under the map. Before a runtime writer truncates such a file, it now gives the program a private copy of the mapped bytes. The tensor keeps its values, and the file is written as before.
+  - A symlink, a hard link or another spelling of the path is covered. `append_file`, `model_save` and `train` checkpoints did not truncate, and are unchanged.
+  - **Behaviour change:** a tensor from `load_mmap` no longer shows new bytes written over its file by the same program. Before, it did where the new file was as long.
+  - **Behaviour change:** saving over a mapped file needs memory for a copy of it, and the copy is kept until the program exits. Where there is no memory for it, the program stops with a message and the file is not touched.
+  - Only this process's writes are covered. A mapped file that another process cuts short still crashes the program.
+  - Windows is unchanged. It refuses to truncate a mapped file, so the save fails.
+
 <!-- topk with NaN (2026-12-28). -->
 - **Fixed: `topk` returned the wrong elements for a tensor with NaN.** `topk([1, NaN, 2, 4], 2)` gave `[1.0, NaN]`, and some such inputs aborted the program inside the sort. NaN now ranks above every number, as in PyTorch; equal values still come lowest index first, and -0.0 equals 0.0.
 - **Fixed: the function `argmax(x)` aborted on an integer (i32 or u16) operand in the runtime.**

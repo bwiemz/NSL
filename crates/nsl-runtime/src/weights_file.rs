@@ -184,9 +184,10 @@ pub unsafe extern "C" fn nsl_weights_bind(
     });
     // Mapped rather than read: the tensors are copied out of it one model
     // constructor at a time, for as long as the program constructs models.
-    // SAFETY: the map is read-only and private to this process; the file is
-    // one the user handed to the compiler, and a program that truncates its
-    // own weights file while running it is outside what this can protect.
+    // SAFETY: the map is read-only; the file is one the user handed to the
+    // compiler. A program that writes over it detaches the map first
+    // (`mapped_files`); another process that truncates it is outside what
+    // this can protect.
     let bytes = unsafe { memmap2::Mmap::map(&file) }
         .unwrap_or_else(|e| refuse(&format!("cannot map the weights file '{path}': {e}")));
     let tensors = parse_header(&bytes)
@@ -196,11 +197,17 @@ pub unsafe extern "C" fn nsl_weights_bind(
     if let Some(message) = first_mismatch(&path, &bytes, &tensors, &expected) {
         refuse(&message);
     }
-    let _ = BOUND.set(Bound {
+    let bound = Bound {
         path,
         bytes,
         tensors,
-    });
+    };
+    // One that loses the race is unmapped here, so only the winner is recorded.
+    if BOUND.set(bound).is_ok()
+        && let Some(bound) = BOUND.get()
+    {
+        crate::mapped_files::record(&file, &bound.bytes);
+    }
 }
 
 /// Read element `i` of a stored tensor as f64.

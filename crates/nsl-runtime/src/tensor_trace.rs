@@ -388,6 +388,7 @@ pub extern "C" fn nsl_trace_flush() -> i64 {
         }
 
         let path = "trace.nsltrace";
+        crate::mapped_files::detach(path);
         let Ok(mut file) = std::fs::File::create(path) else {
             crate::nsl_log!(WARN, "nsl-trace", "[nsl-trace] failed to create {path}");
             return -1;

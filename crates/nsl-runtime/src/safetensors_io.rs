@@ -314,6 +314,7 @@ fn write_safetensors(path: &str, entries: Entries, metadata: Option<HashMap<Stri
         }
         file.flush()
     };
+    crate::mapped_files::detach(path);
     write().map_err(|e| format!("write error for '{path}': {e}"))
 }
 

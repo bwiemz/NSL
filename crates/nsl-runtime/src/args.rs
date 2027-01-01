@@ -357,6 +357,7 @@ extern "C" fn nsl_ws_decision_json_atexit() {
         ld(&crate::weight_stream::WS_D2H_TRAFFIC_BYTES),
         plan_fields,
     );
+    crate::mapped_files::detach(&path);
     if let Err(e) = std::fs::write(&path, json) {
         crate::nsl_log!(WARN, "weight-stream", "[weight-stream] warning: could not write decision json to {path}: {e}");
     }

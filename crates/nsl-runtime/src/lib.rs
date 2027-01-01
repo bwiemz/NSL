@@ -79,6 +79,7 @@ pub mod value;
 pub mod math;
 pub mod assert;
 pub mod file_io;
+mod mapped_files;
 pub mod args;
 pub mod events;
 pub mod log;
