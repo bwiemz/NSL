@@ -1033,7 +1033,9 @@ impl Compiler<'_> {
                     "embedding_lookup() takes exactly 2 arguments (weight, indices)",
                 ));
             }
-            let weight_val = self.compile_nested_expr(builder, state, &args[0].value)?;
+            // The weight is only read: a dict's is lent, not copied.
+            let weight_val =
+                self.compile_operand(builder, state, &args[0].value, &[&args[1].value])?;
             let indices_val = self.compile_nested_expr(builder, state, &args[1].value)?;
             return self.compile_call_by_name(
                 builder,
@@ -3370,6 +3372,9 @@ impl Compiler<'_> {
                     let src_own = self.get_ownership(state, src_val);
                     self.set_ownership(builder, state, result, src_own);
                 }
+            }
+            Some(FfiOwnershipKind::Lent) => {
+                self.set_ownership(builder, state, result, Ownership::Lent);
             }
             Some(FfiOwnershipKind::NotATensor) => {
                 // Scalar result — no tracking.

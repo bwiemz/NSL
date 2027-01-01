@@ -2062,6 +2062,34 @@ pub extern "C" fn nsl_tensor_clone_stored(tensor_ptr: i64) -> i64 {
     nsl_tensor_clone_traced(tensor_ptr)
 }
 
+/// A read of a container's tensor for an operator that only reads it: one
+/// more reference to the stored tensor, for the caller to release, where
+/// [`nsl_tensor_clone_stored`] gives a copy. Compiled code asks for it only
+/// where nothing can write the tensor before the operator has run, and never
+/// gives it to an operator to overwrite.
+///
+/// The copy is still made where its identity or its layout is needed: the
+/// autodiff tape and the ONNX trace name a value by its address, a device
+/// tensor takes the transfer paths, and a strided view is made row-major.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_tensor_lend_stored(tensor_ptr: i64) -> i64 {
+    if tensor_ptr == 0 {
+        return 0;
+    }
+    if !crate::quantize::is_qtensor(tensor_ptr) {
+        let tensor = NslTensor::from_ptr_ref(tensor_ptr);
+        if autodiff::is_recording()
+            || is_tracing()
+            || tensor.device != 0
+            || !tensor.strides_are_row_major()
+        {
+            return nsl_tensor_clone_traced(tensor_ptr);
+        }
+    }
+    nsl_tensor_retain(tensor_ptr);
+    tensor_ptr
+}
+
 // === In-place mutation ops (NOT taped -- used outside grad blocks) ===
 
 /// Extract the raw `data` field (device pointer) from an `NslTensor`.
@@ -7553,6 +7581,46 @@ mod tests {
         assert_ne!(result, ptr, "FBIP should not trigger during autodiff recording");
         nsl_tensor_free(result);
         nsl_tensor_free(ptr);
+    }
+
+    fn references(ptr: i64) -> i64 {
+        NslTensor::from_ptr_ref(ptr).refcount.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn lending_a_stored_tensor_adds_a_reference_to_it() {
+        assert_eq!(nsl_tensor_lend_stored(0), 0);
+        let stored = make_counting_f32(2, 3);
+        let lent = nsl_tensor_lend_stored(stored);
+        assert_eq!(lent, stored, "the tensor itself, not a copy");
+        assert_eq!(references(stored), 2);
+        nsl_tensor_free(lent);
+        assert_eq!(references(stored), 1);
+        // The owner may let go first: the lent reference keeps the tensor.
+        let lent = nsl_tensor_lend_stored(stored);
+        nsl_tensor_free(stored);
+        assert_eq!(row_major_values(lent), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        nsl_tensor_free(lent);
+    }
+
+    #[test]
+    fn a_strided_view_or_a_recorded_read_is_not_lent_but_copied() {
+        let stored = make_counting_f32(2, 3);
+        let view = shape_ops::nsl_tensor_transpose(stored, 0, 1);
+        let copy = nsl_tensor_lend_stored(view);
+        assert_ne!(copy, view);
+        assert!(NslTensor::from_ptr_ref(copy).strides_are_row_major());
+        assert_eq!(row_major_values(copy), [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+        assert_eq!(references(view), 1);
+        let params = crate::list::nsl_list_new();
+        crate::autodiff::nsl_tape_start(params);
+        let recorded = nsl_tensor_lend_stored(stored);
+        crate::autodiff::nsl_tape_stop();
+        assert_ne!(recorded, stored, "the tape names a value by its address");
+        for t in [copy, view, recorded, stored] {
+            nsl_tensor_free(t);
+        }
+        crate::list::nsl_list_free(params);
     }
 
     /// A `rows` x `cols` f32 tensor holding 1.0, 2.0, ... in storage order.

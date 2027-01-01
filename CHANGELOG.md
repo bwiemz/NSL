@@ -2300,6 +2300,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - Not covered, and annotating the parameter avoids each: a number held in a typed variable beside the parameter itself (`let k: float = 2.0` then `k * t`) behaves as before; such a float put in a list or tuple and read back is still treated as a tensor; `floor`, `ceil`, `round`, `clamp` and a lambda capturing one still fail to build.
 <!-- A `grad` block no longer keeps the rest of its function's containers (2026-12-31). -->
 - **A `train`, `grad` or `distill` block no longer stops the rest of its function freeing containers.** One block anywhere in a function or at the top level kept every list, dict, string and struct there, and with them their tensors, so a list rebuilt each step of a hand-written training loop grew without limit. Now only the containers a block names are kept. A tensor read out of such a list into a name the block uses (`let x = batch[0]`) is still never freed.
+<!-- A source-AD train step frees its constants (2027-01-01). -->
+- **A `train` block under `--source-ad` no longer keeps a few scalar tensors for every step.** The 1.0 the backward starts from, and each literal the step computes with (`* 2.0`), made a new tensor each step that was never freed, so memory grew with the number of steps, by one to a few small tensors each. `grad` blocks already freed theirs. Under `--layerwise-accum` they are still kept.
 <!-- rebound-parameters-release -->
 - **A function that reassigns a tensor parameter no longer keeps every tensor the name held.**
   - `x = layer(x)`, `let x = x @ w` or `x += 1.0` on a parameter `x: Tensor` stranded each replaced tensor until the program exited, in training and inference alike (197 KB a call for a 128×128 input).
@@ -4585,6 +4587,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 <!-- Attention intermediates released after their last use (2026-12-29). -->
 - **The built-in attention (`scaled_dot_product_attention` and its `_masked` and `_packed` forms) uses much less memory.** It releases each step of its computation after its last use, also while a gradient tape records. It used to keep the score matrices until the tape stopped, four `batch x heads x S x S` tensors per layer in training where the backward reads one, and without a tape until the whole attention was done. Peak memory of a forward and backward through two layers fell from about 1.2 GB to 405 MB, the figure of the same attention written out. Outputs and gradients have the same bits.
+
+<!-- A dict's tensor is lent to the operator that reads it (2027-01-01). -->
+- **Inference that keeps its weights in a dict is faster on the CPU.** `x @ w["w1"] + w["b1"]` copied each weight before using it. A tensor read from a dict and used at once by `+ - * / @`, or as the weight of `embedding_lookup`, is now used where it is. On 4 cores, generating 8000 tokens with an MLP takes 1.60 s instead of 3.45 s on one thread and 0.82 s instead of 4.28 s on four. A beam search takes 0.89 s instead of 1.72 s, and 0.38 s instead of 2.12 s. Outputs are byte for byte the same. The copy is still made where the stored tensor is a strided view, in grad and train blocks, and while a gradient tape records. It is also made where something evaluated before the operator runs could change the tensor: any operand after the read that is more than a name, a literal, a dict or list read of a name, or arithmetic of those. Not covered: a read bound to a name (`let x = w["x"]`), passed to a function, or used by any other operator or builtin still copies.
 
 <!-- CPU conv2d, pooling and slice-gradient kernels (2026-12-28). -->
 - **CPU `conv2d` and its gradients are over 10x faster, and slice gradients and pooling faster.**
