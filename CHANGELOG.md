@@ -2351,6 +2351,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - `d[k]` copies a tensor as before. A value read by name (`d.k`, a `grad` target, a dict with mixed value types) stays alive for good.
   - Still kept, as before: a value taken from a parameter, field or list, a value unpacked from a returned tuple (`let (out, k) = step(...)` then `d["k"] = k`; a list releases these), a value returned by an imported function, a value stored from a name that was first passed to a function of yours, a quantized weight, anything stored inside a `grad`, `train` or `distill` block, and everything under `--source-ad` or `--linear-types`.
   - While a `grad` block or train step is open, also in a `@no_grad` function it calls, a release waits until the block ends.
+<!-- Strs made for one use are freed (2027-01-01). -->
+- **A str made only to be read is freed once it has been read.**
+  - Each of these kept the str until the program exited: a comparison (`if w.lower() == "the"`), `in`, a dict key (`d[w.lower()]`, `d[k.upper()] = v`, a dict literal), `len`, `int` and `float`, a str method's receiver or argument, an index, slice or `*`, and the path and text given to `read_file`, `write_file`, `append_file` and `file_exists`.
+  - Only a str the expression itself makes is freed: a `+` or `*`, an f-string that builds one, `str()` of what is not a str, `upper`, `lower`, `strip`, `replace`, `join`, an index or slice of a str, and `read_file`. A str from a name, a field, a list, a dict, a function of your own, `if` or `match` is left alone.
+  - A name bound to `read_file(..)` now frees the file's text when it is bound again or its function ends, unless something else holds it.
+  - `read_file` allocates up to the file's first zero byte, where the str ends anyway.
+  - Loops that each did one of these peaked at 65 to 258 MB and now peak at 13 MB. On the text benchmarks clean_text went from 316 to 298 MB and vocab_encode from 496 to 480 MB. wordfreq, bpe_encode and metrics_csv did not change, and no run time changed by more than the noise.
+  - Not covered: the lists `split` makes and their strs, a str held by a name, and a str your own function returns.
+
 <!-- Exactness and leaks the PyTorch benchmarks found (2026-12-29). -->
 - **Division by a number, `fn main`, reads of call results, integer batches and `arange` past 2^24.**
   - `tensor / number` is IEEE division, as in NumPy and PyTorch. It multiplied by the rounded reciprocal, so `full([1], 49.0) / 49.0` was not 1. A power-of-two divisor still multiplies (same bits).

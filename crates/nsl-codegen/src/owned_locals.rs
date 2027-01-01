@@ -287,13 +287,10 @@ impl Facts<'_> {
 
     /// What `expr` allocates, when its value is always new and unshared.
     fn allocates(&self, expr: &Expr) -> Option<Heap> {
-        let text_of = |value: &Expr| {
-            if self.passes_through(value) {
-                self.allocates(value).filter(|heap| *heap == Heap::Str)
-            } else {
-                Some(Heap::Str)
-            }
-        };
+        let builtin = |sym, name: &str| self.calls_builtin(sym, &[name]);
+        if makes_new_str(expr, self.node_type, self.name, &builtin) {
+            return Some(Heap::Str);
+        }
         match &expr.kind {
             ExprKind::Paren(inner) => self.allocates(inner),
             ExprKind::ListLiteral(_) | ExprKind::ListComp { .. } | ExprKind::Range { .. } => {
@@ -303,21 +300,9 @@ impl Facts<'_> {
             // Releasing the static value of a lambda that captures nothing
             // does nothing.
             ExprKind::Lambda { .. } => Some(Heap::Closure),
-            ExprKind::FString(parts) => match parts.as_slice() {
-                [FStringPart::Expr(value)] => text_of(value),
-                _ => (parts.len() >= 2).then_some(Heap::Str),
-            },
-            ExprKind::BinaryOp { left, op: BinOp::Add | BinOp::Mul, right } => {
-                (self.ty(left) == Type::Str || self.ty(right) == Type::Str).then_some(Heap::Str)
-            }
-            ExprKind::Call { callee, args } => match &callee.kind {
+            ExprKind::Call { callee, .. } => match &callee.kind {
                 ExprKind::Ident(sym) => {
-                    if self.calls_builtin(*sym, &["str"]) {
-                        match args.as_slice() {
-                            [arg] => text_of(&arg.value),
-                            _ => None,
-                        }
-                    } else if (self.returns_new_closure)(&(self.name)(*sym)) {
+                    if (self.returns_new_closure)(&(self.name)(*sym)) {
                         Some(Heap::Closure)
                     } else {
                         // A struct's constructor, which carries its name.
@@ -329,28 +314,68 @@ impl Facts<'_> {
                         }
                     }
                 }
-                ExprKind::MemberAccess { object, member } if self.ty(object) == Type::Str => {
-                    match (self.name)(*member).as_str() {
-                        "upper" | "lower" | "strip" | "replace" | "join" => Some(Heap::Str),
-                        "split" => Some(Heap::List),
-                        _ => None,
-                    }
-                }
+                ExprKind::MemberAccess { object, member } => (self.ty(object) == Type::Str
+                    && (self.name)(*member) == "split")
+                    .then_some(Heap::List),
                 _ => None,
             },
-            ExprKind::Subscript { object, index } => match (self.ty(object), &**index) {
-                (Type::Str, SubscriptKind::Index(_) | SubscriptKind::Slice { .. }) => {
-                    Some(Heap::Str)
-                }
-                (Type::List(_), SubscriptKind::Slice { .. }) => Some(Heap::List),
-                _ => None,
-            },
+            ExprKind::Subscript { object, index } => (matches!(self.ty(object), Type::List(_))
+                && matches!(**index, SubscriptKind::Slice { .. }))
+            .then_some(Heap::List),
             ExprKind::MemberAccess { object, member } => {
                 (self.ty(object).is_tensor() && (self.name)(*member) == "shape")
                     .then_some(Heap::List)
             }
             _ => None,
         }
+    }
+}
+
+/// Whether `expr` always gives a new str that nothing but its consumer can
+/// reach. One answer for both who ask: what a name's slot may own
+/// ([`Facts::allocates`]) and what a consumer that only reads may free
+/// (`Compiler::string_expr_is_fresh`). `ty` is the type codegen dispatches on,
+/// and `builtin` whether a callee of that symbol is the builtin so named.
+///
+/// `or`, `and`, `if`, `match`, a pipe and a user function's call can hand back
+/// a str somebody else holds, and are not among the forms.
+pub(crate) fn makes_new_str(
+    expr: &Expr,
+    ty: &dyn Fn(NodeId) -> Type,
+    name: &dyn Fn(Symbol) -> String,
+    builtin: &dyn Fn(Symbol, &str) -> bool,
+) -> bool {
+    let again = |value: &Expr| makes_new_str(value, ty, name, builtin);
+    // `str(x)` and `f"{x}"` make a str of what is not one, and hand a str back
+    // as it is.
+    let converted = |value: &Expr| *ty(value.id).strip_borrow() != Type::Str || again(value);
+    match &expr.kind {
+        ExprKind::Paren(inner) => again(inner),
+        ExprKind::FString(parts) => match parts.as_slice() {
+            [FStringPart::Expr(value)] => converted(value),
+            _ => parts.len() >= 2,
+        },
+        // Concatenation and repetition.
+        ExprKind::BinaryOp { left, op: BinOp::Add | BinOp::Mul, right } => {
+            ty(left.id) == Type::Str || ty(right.id) == Type::Str
+        }
+        ExprKind::Call { callee, args } => match &callee.kind {
+            ExprKind::Ident(sym) if builtin(*sym, "str") => {
+                matches!(args.as_slice(), [arg] if converted(&arg.value))
+            }
+            ExprKind::Ident(sym) => builtin(*sym, "read_file"),
+            ExprKind::MemberAccess { object, member } => {
+                ty(object.id) == Type::Str
+                    && matches!(name(*member).as_str(), "upper" | "lower" | "strip" | "replace" | "join")
+            }
+            _ => false,
+        },
+        // A character or a slice is copied out.
+        ExprKind::Subscript { object, index } => {
+            ty(object.id) == Type::Str
+                && matches!(**index, SubscriptKind::Index(_) | SubscriptKind::Slice { .. })
+        }
+        _ => false,
     }
 }
 

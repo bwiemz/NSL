@@ -1027,6 +1027,28 @@ impl Compiler<'_> {
         for arg in args {
             arg_vals.push(self.compile_expr(builder, state, &arg.value)?);
         }
+        let given = arg_vals.clone();
+        let result = self.emit_str_method(builder, &rt_name, method, args, arg_vals)?;
+        // Every str method copies what it keeps, so a str made to be its
+        // receiver or an argument is done with.
+        let operands = std::iter::once(object).chain(args.iter().map(|arg| &arg.value));
+        for (expr, value) in operands.zip(given) {
+            self.free_consumed_str(builder, state, expr, value)?;
+        }
+        Ok(result)
+    }
+
+    /// The call of the runtime's `method`, whose receiver and arguments are
+    /// `arg_vals`.
+    fn emit_str_method(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        rt_name: &str,
+        method: &str,
+        args: &[nsl_ast::expr::Arg],
+        mut arg_vals: Vec<Value>,
+    ) -> Result<Value, CodegenError> {
+        let obj_val = arg_vals[0];
         match method {
             "split" => {
                 // `sep` and `maxsplit`, by position or by name; 0 is no sep.
@@ -1066,7 +1088,7 @@ impl Compiler<'_> {
             }
             _ => {}
         }
-        self.compile_call_by_name(builder, &rt_name, &arg_vals)
+        self.compile_call_by_name(builder, rt_name, &arg_vals)
     }
 
     pub(crate) fn compile_list_method_call(

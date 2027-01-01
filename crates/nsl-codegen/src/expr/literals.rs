@@ -503,6 +503,8 @@ impl Compiler<'_> {
                 "nsl_dict_set_str"
             };
             self.compile_call_by_name(builder, set, &[dict_ptr, key_val, slot])?;
+            // The dict copied it.
+            self.free_consumed_str(builder, state, key_expr, key_val)?;
         }
         Ok(dict_ptr)
     }
@@ -618,34 +620,39 @@ impl Compiler<'_> {
     }
 
     /// True when `expr` always evaluates to a new string that nothing but
-    /// its consumer can reach: a concatenation, an f-string that builds one,
-    /// or `str()` of something that is not a string already. A consumer that
-    /// only reads it (a further concatenation, `print`) frees it afterwards.
+    /// its consumer can reach (see `makes_new_str`). A consumer that only
+    /// reads it (a further concatenation, `print`, a comparison) frees it
+    /// afterwards.
     pub(crate) fn string_expr_is_fresh(&self, state: &FuncState, expr: &Expr) -> bool {
-        // Converting a value that is not a string makes a new one; a string
-        // is passed through as it is.
-        let converted = |value: &Expr| {
-            *self.node_type(value.id).strip_borrow() != Type::Str
-                || self.string_expr_is_fresh(state, value)
-        };
-        match &expr.kind {
-            ExprKind::Paren(inner) => self.string_expr_is_fresh(state, inner),
-            ExprKind::FString(parts) => match parts.as_slice() {
-                [FStringPart::Expr(value)] => converted(value),
-                _ => parts.len() >= 2,
-            },
-            ExprKind::BinaryOp { left, op: nsl_ast::operator::BinOp::Add, right } => {
-                self.node_type(left.id) == &Type::Str || self.node_type(right.id) == &Type::Str
-            }
-            ExprKind::Call { callee, args } => {
-                // The builtin `str`, not a local or a function of that name.
-                matches!(&callee.kind, ExprKind::Ident(sym)
-                    if self.resolve_sym(*sym) == "str" && !state.variables.contains_key(sym))
-                    && !self.registry.functions.contains_key("str")
-                    && matches!(args.as_slice(), [arg] if converted(&arg.value))
-            }
-            _ => false,
-        }
+        crate::owned_locals::makes_new_str(
+            expr,
+            &|id| self.node_type(id).clone(),
+            &|sym| self.resolve_sym(sym).to_string(),
+            &|sym, name| self.calls_builtin_here(state, sym, name),
+        )
+    }
+
+    /// Whether a call of `sym` is the builtin `name`: not a local, a function
+    /// or a kernel of the program's that is so called.
+    fn calls_builtin_here(&self, state: &FuncState, sym: nsl_ast::Symbol, name: &str) -> bool {
+        self.resolve_sym(sym) == name
+            && !state.variables.contains_key(&sym)
+            && !self.registry.functions.contains_key(name)
+            && !self.registry.nested_fns.contains(name)
+            && !self.kernels.kernel_ptx_data.contains_key(name)
+    }
+
+    /// Free `text`, the value of `expr`, once a consumer that only read it is
+    /// done with it, when `expr` made it for that consumer.
+    pub(crate) fn free_consumed_str(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &FuncState,
+        expr: &Expr,
+        text: Value,
+    ) -> Result<(), CodegenError> {
+        let fresh = self.string_expr_is_fresh(state, expr);
+        self.free_string_if(builder, text, fresh)
     }
 
     /// Free `text` when `fresh` says this expression alone owns it.

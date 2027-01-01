@@ -1,0 +1,337 @@
+//! A str made for one use, as in `if w.lower() == "the"`, `counts[w.upper()]`
+//! or `int(str(i))`, is freed once that use has read it. Each used to stay
+//! allocated until the program exited.
+//!
+//! Freeing a str somebody else holds is far worse, so half of this file is
+//! programs whose strs are held in a list, a dict, a field, a closure or
+//! another name while the same uses read them. They allocate other strs
+//! before reading them back and run with `MALLOC_PERTURB_`, under which freed
+//! memory is overwritten at once.
+//!
+//! The memory tests run a built program under an address-space limit that it
+//! can only meet when the strs are freed.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn stdlib() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib")
+}
+
+fn nsl(dir: &Path, source: &str, args: &[&str]) -> Output {
+    let program = dir.join("program.nsl");
+    std::fs::write(&program, source).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_nsl"))
+        .args(args)
+        .arg(&program)
+        .current_dir(dir)
+        .env("NSL_STDLIB_PATH", stdlib())
+        .env("MALLOC_PERTURB_", "165")
+        .output()
+        .unwrap()
+}
+
+/// Allocates and drops strs, so that freed memory is handed out again before a
+/// value that should still be alive is read.
+const CHURN: &str = r##"fn churn() -> int:
+    let n = 0
+    for i in range(50):
+        let a = "zz" + str(i)
+        let b = "yyyyyyyy" + str(i)
+        n += len(a) + len(b)
+    return n
+
+"##;
+
+/// Run `body` after `churn` and compare what it prints.
+#[track_caller]
+fn prints_after_churn(body: &str, expected: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = format!("{CHURN}{body}");
+    let out = nsl(dir.path(), &source, &["run"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{:?}\n{stdout}\n{}\nprogram:\n{source}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stdout.trim_end(), expected.trim_end(), "program:\n{source}");
+}
+
+/// Build `source` and run it with 150 MB of address space.
+#[cfg(target_os = "linux")]
+#[track_caller]
+fn runs_in_150_mb(source: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("prog");
+    let out = nsl(dir.path(), source, &["build", "-o", program.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg("ulimit -v 150000; exec ./prog")
+        .current_dir(dir.path())
+        .env("MALLOC_ARENA_MAX", "1")
+        .env("NSL_CPU_THREADS", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && out.stdout.ends_with(b"done\n"),
+        "{:?}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Every use below reads a str that something else holds, or one copied from
+/// it, and the str is read again at the end.
+#[test]
+fn a_str_that_is_held_survives_the_uses_that_read_it() {
+    prints_after_churn(
+        r##"struct Person:
+    name: str
+
+fn same(s: str) -> str:
+    return s
+
+fn f():
+    let xs = ["a" + str(1), "2" + str(3), "C" + str(4)]
+    let d: Dict<str, str> = {}
+    d["k" + str(1)] = "v" + str(1)
+    let p = Person(name="n" + str(1))
+    let keep = "x" + str(1)
+    let other = keep
+    let blank = ""
+    let g = |n: int| keep + "!"
+    print(xs[0] == "a1", xs[1] < "z", "a" in xs[0], xs[0] in xs, xs[0] in "a1a1")
+    print(len(xs[0]), int(xs[1]), float(xs[1]), len(p.name), p.name == "n1")
+    print(len(str(keep)), str(keep) == "x1", f"{keep}" == "x1")
+    print(len(keep if blank == "" else other), (keep if len(keep) > 1 else blank) in d, (keep) == other)
+    print(len(same(keep)), same(keep) == "x1", g(1) == "x1!", d["k1"] == "v1")
+    print(xs[2].lower(), d["k1"].upper(), str(keep).upper(), "".join([keep]), keep * 1)
+    print(keep[0], keep[-1], keep[0:2], str(keep)[1], f"{keep}"[0:1])
+    print(keep.replace(keep, keep), (keep * 2).split(keep), "-".join(xs).find(keep))
+    print(keep.startswith(keep), p.name.endswith(str(keep)), int(str(xs[1])))
+    print(churn())
+    print(xs)
+    print(d)
+    print(p.name, keep, other, g(1), blank)
+
+f()
+"##,
+        r##"true true true true true
+2 23 23 2 true
+2 true true
+2 false true
+2 true true true
+c4 V1 X1 x1 x1
+x 1 x1 1 x
+x1 ["", "", ""] -1
+true false 23
+680
+["a1", "23", "C4"]
+{"k1": "v1"}
+n1 x1 x1 x1!"##,
+    );
+}
+
+/// A dict copies a key, so a key made for a store or a lookup is freed, and
+/// one a variable holds is not.
+#[test]
+fn a_dict_keeps_its_own_copy_of_a_temporary_key() {
+    prints_after_churn(
+        r##"fn f():
+    let line = "Ab,Cd"
+    let keep = "k" + str(1)
+    let d = {line.lower(): 1, (keep): 2, keep.upper(): 3}
+    d[line.upper()] = 4
+    d[line.upper()] += 5
+    d[keep + "x"] = 6
+    d[keep] += 10
+    let total = d[line.lower()] + d[keep.upper()] + d[keep + "x"]
+    let found = line.lower() in d
+    let words: Dict<str, str> = {}
+    words[line.lower()] = line.lower()
+    words[str(7)] = keep
+    print(churn())
+    print(total, found)
+    print(d)
+    print(words)
+    for k in words:
+        print(k, words[k])
+    print(keep, line)
+
+f()
+"##,
+        r##"680
+10 true
+{"ab,cd": 1, "k1": 12, "K1": 3, "AB,CD": 9, "k1x": 6}
+{"ab,cd": "ab,cd", "7": "k1"}
+ab,cd ab,cd
+7 k1
+k1 Ab,Cd"##,
+    );
+}
+
+/// A file with a zero byte in it: the str ends there, and freeing it must give
+/// back what it took.
+#[test]
+fn a_file_with_a_zero_byte_reads_as_the_str_before_it() {
+    prints_after_churn(
+        r##"fn f():
+    write_file("ab" + ".txt", "ab" * 2)
+    let before = read_file("ab.txt")
+    let n = 0
+    let kept: List<str> = []
+    for i in range(20):
+        n += len(read_file("zero.bin"))
+        let t = read_file("zero.bin")
+        if i % 10 == 0:
+            kept.append(read_file("ab.txt"))
+        n += len(t)
+    print(churn())
+    print(before, n, kept)
+    print(file_exists("ab" + ".txt"), file_exists("no" + ".txt"))
+
+fn setup():
+    let path = "zero" + ".bin"
+    write_file(path, "")
+    append_file(path, "abc" + "")
+
+setup()
+f()
+"##,
+        r##"680
+abab 120 ["abab", "abab"]
+true false"##,
+    );
+}
+
+/// A str bound to a name from `read_file` is released when the name is bound
+/// again, unless something else holds it by then.
+#[test]
+fn a_file_read_into_a_name_survives_where_it_is_kept() {
+    prints_after_churn(
+        r##"fn last(path: str) -> str:
+    let t = read_file(path)
+    t = read_file(path)
+    return t
+
+fn f():
+    write_file("one.txt", "one")
+    write_file("two.txt", "two")
+    let paths = ["one" + ".txt", "two" + ".txt"]
+    let held: List<str> = []
+    let t = read_file(paths[0])
+    held.append(t)
+    t = read_file(paths[1])
+    let alias = t
+    t = read_file(paths[0])
+    let d = {read_file(paths[1]): 1}
+    let r = last(paths[1])
+    print(churn())
+    print(held, alias, t, r, d, paths)
+
+f()
+"##,
+        r##"680
+["one"] two one two {"two": 1} ["one.txt", "two.txt"]"##,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn strs_made_for_a_test_are_freed() {
+    runs_in_150_mb(
+        r##"fn run():
+    let line = "Alpha,Beta,Gamma,Delta"
+    let seen = {"alpha,beta,gamma,delta": 1}
+    let lines = [line]
+    let hits = 0
+    for i in range(1500000):
+        if line.lower() == "x":
+            hits += 1
+        if line.upper() < "A":
+            hits += 1
+        if "zz" in line.lower():
+            hits += 1
+        if line + " " + line in seen:
+            hits += 1
+        if str(i) in lines:
+            hits += 1
+    print(hits)
+
+run()
+print("done")
+"##,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn temporary_dict_keys_are_freed() {
+    runs_in_150_mb(
+        r##"fn run():
+    let line = "Alpha,Beta,Gamma,Delta"
+    let d = {"alpha,beta,gamma,delta": 0, "ALPHA,BETA,GAMMA,DELTA": 0}
+    let total = 0
+    for i in range(1500000):
+        total += d[line.lower()]
+        d[line.upper()] = 1
+        d[line.lower()] += 1
+        let one = {str(i % 7): i}
+        total += len(one)
+    print(total)
+
+run()
+print("done")
+"##,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn strs_a_number_or_a_method_is_read_from_are_freed() {
+    runs_in_150_mb(
+        r##"fn run():
+    let line = "Alpha,Beta,Gamma,Delta"
+    let total = 0
+    for i in range(1000000):
+        total += len(line.upper())
+        total += int(str(i))
+        total += int(float(str(i)))
+        total += len(line.lower().replace(",", " ").strip())
+        total += len(line.upper()[0]) + len(line.lower()[1:3])
+        total += len((str(i) + "x") * 2)
+        if line.startswith(str(i)):
+            total += 1
+    print(total)
+
+run()
+print("done")
+"##,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn strs_made_for_the_file_builtins_are_freed() {
+    runs_in_150_mb(
+        r##"fn run():
+    let line = "Alpha,Beta,Gamma,Delta"
+    let total = 0
+    for i in range(40000):
+        write_file("out" + ".txt", line * 200)
+    write_file("big.txt", line * 3000)
+    for i in range(4000):
+        total += len(read_file("big" + ".txt"))
+        let t = read_file("big.txt")
+        if file_exists("big.txt" + ""):
+            total += len(t)
+    print(total)
+
+run()
+print("done")
+"##,
+    );
+}

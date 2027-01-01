@@ -261,7 +261,11 @@ impl Compiler<'_> {
                     Type::FixedModelArray { size, .. } | Type::FixedTensorArray { size, .. } => {
                         builder.ins().iconst(cl_types::I64, *size)
                     }
-                    Type::Str => self.compile_call_by_name(builder, "nsl_str_len", &[value])?,
+                    Type::Str => {
+                        let length = self.compile_call_by_name(builder, "nsl_str_len", &[value])?;
+                        self.free_consumed_str(builder, state, &arg.value, value)?;
+                        length
+                    }
                     Type::Dict(..) => self.compile_call_by_name(builder, "nsl_dict_len", &[value])?,
                     _ => self.compile_call_by_name(builder, "nsl_list_len", &[value])?,
                 }

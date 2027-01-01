@@ -66,7 +66,11 @@ impl Compiler<'_> {
             let lhs = self.compile_expr(builder, state, left)?;
             let rhs = self.compile_expr(builder, state, right)?;
             let rhs_type = self.node_type(right.id).clone();
-            return self.compile_membership(builder, lhs, rhs, &rhs_type);
+            let found = self.compile_membership(builder, lhs, rhs, &rhs_type)?;
+            // The test reads both sides and keeps neither.
+            self.free_consumed_str(builder, state, left, lhs)?;
+            self.free_consumed_str(builder, state, right, rhs)?;
+            return Ok(found);
         }
 
         let left_type = self.node_type(left.id).clone();
@@ -122,7 +126,10 @@ impl Compiler<'_> {
             let fid = self.registry.runtime_fns["nsl_str_repeat"].0;
             let fref = self.module.declare_func_in_func(fid, builder.func);
             let call = builder.ins().call(fref, &[str_val, int_val]);
-            return Ok(builder.inst_results(call)[0]);
+            let repeated = builder.inst_results(call)[0];
+            let repeated_of = if matches!(left_type, Type::Str) { left } else { right };
+            self.free_consumed_str(builder, state, repeated_of, str_val)?;
+            return Ok(repeated);
         }
 
         // `t == none` / `t != none` asks whether there is a tensor at all, as
@@ -211,7 +218,13 @@ impl Compiler<'_> {
         // float. Only an expression it could not type (a datatype method's
         // body) keeps integer division.
         let exact_int_div = !is_float_type(self.node_type(full_expr.id));
-        self.compile_scalar_binop(builder, state, op, lhs, rhs, &left_type, exact_int_div)
+        let result = self.compile_scalar_binop(builder, state, op, lhs, rhs, &left_type, exact_int_div)?;
+        if op.is_comparison() {
+            // A comparison of two strs reads them and keeps neither.
+            self.free_consumed_str(builder, state, left, lhs)?;
+            self.free_consumed_str(builder, state, right, rhs)?;
+        }
+        Ok(result)
     }
 
     pub(crate) fn compile_short_circuit(
