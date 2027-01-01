@@ -75,7 +75,7 @@ pub struct TensorCleanupState {
     pub tensor_temporaries: Vec<ir::Value>,
     /// The lists made for the loops being compiled, which a `return` out of
     /// them frees; see [`crate::iteration`].
-    pub loop_containers: Vec<ir::Value>,
+    pub loop_containers: Vec<(ir::Value, bool)>,
     /// Cranelift Values of DataLoader pointers that need stop+free at scope exit.
     pub dataloader_vars: Vec<ir::Value>,
     /// The handles in `dataloader_vars` made by `TensorLoader`, whose batches

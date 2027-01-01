@@ -39,6 +39,10 @@
 //! A closure is reference counted, so the name only drops its own reference:
 //! one that another closure captured lives on in that closure.
 //!
+//! A `for` or a comprehension over what `str.split` returns, or over a str's
+//! characters, has its list and the strs in it made for the walk alone. Where
+//! nothing keeps the loop's name, they are freed with the list.
+//!
 //! A `train`, `grad` or `distill` block is lowered in ways this walk does not
 //! follow, so a name one mentions owns nothing but closures (see
 //! [`names_in_lowered_blocks`]).
@@ -157,6 +161,9 @@ struct Plan {
     counted_stores: HashSet<NodeId>,
     /// The reads `xs[i]` that take a reference for the name they are bound to.
     counted_reads: HashSet<NodeId>,
+    /// The iterables of the `for`s and comprehensions that free the strs of
+    /// the list made for them, each with the loop's name.
+    str_walks: HashMap<NodeId, Symbol>,
 }
 
 /// A function body's slots.
@@ -189,6 +196,11 @@ impl OwnedSlots {
     /// The same for a slot of a list, see [`tensor_lists::list_slots`].
     pub(crate) fn releases_from_list(&self, name: Symbol) -> bool {
         self.plan.list_slots.sources.contains(&name)
+    }
+
+    /// Whether the strs of the list made to walk `iterable` are freed with it.
+    pub(crate) fn walks_strs(&self, iterable: NodeId) -> bool {
+        self.plan.str_walks.contains_key(&iterable)
     }
 
     /// Whether the value of the read `id` is done with when its statement
@@ -277,6 +289,21 @@ impl Facts<'_> {
     /// `str(x)` and `f"{x}"` hand a string, borrowed or not, back as it is.
     fn passes_through(&self, expr: &Expr) -> bool {
         *self.ty(expr).strip_borrow() == Type::Str
+    }
+
+    /// Whether a loop over `iterable` walks strs made for it: what
+    /// `str.split` returns, or the characters of a str. Never a dict's keys,
+    /// which are interned and shared.
+    fn walks_new_strs(&self, iterable: &Expr) -> bool {
+        if self.ty(iterable) == Type::Str {
+            return true;
+        }
+        match &unparen(iterable).kind {
+            ExprKind::Call { callee, .. } => matches!(&callee.kind,
+                ExprKind::MemberAccess { object, member }
+                    if self.ty(object) == Type::Str && (self.name)(*member) == "split"),
+            _ => false,
+        }
     }
 
     /// The builtin `builtin`, not a function the program defines by that name.
@@ -484,6 +511,17 @@ struct Scan<'a, 'f> {
     bindings: Vec<Binding>,
     /// Names used in a way that may keep the value's address.
     escaped: HashSet<Symbol>,
+    /// Those the uses alone say that of: `escaped` also has every name a
+    /// pattern binds.
+    kept: HashSet<Symbol>,
+    /// How many times each name is bound.
+    sites: HashMap<Symbol, u32>,
+    /// Each `for` or comprehension over strs made for it, and its name.
+    str_walks: Vec<(NodeId, Symbol)>,
+    /// The names of those the walk is inside.
+    looping: Vec<Symbol>,
+    /// Names mentioned where they are not in `looping`.
+    outside: HashSet<Symbol>,
     /// Names only read, but from a lambda, a nested function or a block
     /// expression. A closure holds a reference of its own on a function value
     /// it captures; on nothing else here.
@@ -542,6 +580,11 @@ impl<'a, 'f> Scan<'a, 'f> {
             facts,
             bindings: Vec::new(),
             escaped: HashSet::new(),
+            kept: HashSet::new(),
+            sites: HashMap::new(),
+            str_walks: Vec::new(),
+            looping: Vec::new(),
+            outside: HashSet::new(),
             captured: HashSet::new(),
             iterated: HashSet::new(),
             walking: Vec::new(),
@@ -679,6 +722,7 @@ impl Scan<'_, '_> {
         match &expr.kind {
             ExprKind::Paren(inner) => self.read(inner),
             ExprKind::Ident(sym) => {
+                self.mention(*sym);
                 if self.capturing > 0 {
                     self.captured.insert(*sym);
                 }
@@ -691,7 +735,34 @@ impl Scan<'_, '_> {
         let mut syms = HashSet::new();
         collect_pattern_syms(pattern, &mut syms);
         self.bound.extend(syms.iter().copied());
+        for &sym in &syms {
+            self.site(sym);
+        }
         self.escaped.extend(syms);
+    }
+
+    /// `sym` is bound here.
+    fn site(&mut self, sym: Symbol) {
+        *self.sites.entry(sym).or_default() += 1;
+    }
+
+    /// `sym` is used here.
+    fn mention(&mut self, sym: Symbol) {
+        if !self.looping.contains(&sym) {
+            self.outside.insert(sym);
+        }
+    }
+
+    /// Notes a walk of `iterable` that may free its strs, and takes its name
+    /// into `looping`: the caller takes it out where the loop's scope ends.
+    fn str_walk(&mut self, pattern: &Pattern, iterable: &Expr) {
+        let PatternKind::Ident(name) = pattern.kind else {
+            return;
+        };
+        if self.capturing == 0 && self.facts.walks_new_strs(iterable) {
+            self.str_walks.push((iterable.id, name));
+            self.looping.push(name);
+        }
     }
 
     /// The iterable of a `for` or a comprehension. A list's elements are
@@ -825,6 +896,7 @@ impl Visitor for Scan<'_, '_> {
                 let mut shares = false;
                 if let PatternKind::Ident(sym) = &pattern.kind {
                     self.bound.insert(*sym);
+                    self.site(*sym);
                     // A `let` in a loop body is not scoped at run time: the
                     // loop around this one can walk what it bound last, and
                     // binding again would free that mid-walk.
@@ -861,6 +933,7 @@ impl Visitor for Scan<'_, '_> {
                     && *op == AssignOp::Assign
                     && self.takes_share(stmt.id, value);
                 if let ExprKind::Ident(sym) = &target.kind {
+                    self.site(*sym);
                     if !appends && (*op != AssignOp::Assign || self.capturing > 0) {
                         self.escaped.insert(*sym);
                     }
@@ -891,12 +964,14 @@ impl Visitor for Scan<'_, '_> {
             StmtKind::For { pattern, iterable, body } => {
                 self.bind(pattern);
                 self.walk_over(iterable);
-                let outside = self.walking.len();
+                let (outside, looping) = (self.walking.len(), self.looping.len());
                 if let ExprKind::Ident(sym) = iterable.kind {
                     self.walking.push(sym);
                 }
+                self.str_walk(pattern, iterable);
                 self.visit_block(body);
                 self.walking.truncate(outside);
+                self.looping.truncate(looping);
             }
             StmtKind::Return(Some(value))
                 if self.capturing == 0 && matches!(unparen(value).kind, ExprKind::Ident(_)) =>
@@ -918,6 +993,8 @@ impl Visitor for Scan<'_, '_> {
             StmtKind::FnDef(def) => {
                 self.bound.insert(def.name);
                 self.bound.extend(def.params.iter().map(|p| p.name));
+                self.site(def.name);
+                def.params.iter().for_each(|p| self.site(p.name));
                 self.capturing += 1;
                 walk_stmt(self, stmt);
                 self.capturing -= 1;
@@ -934,10 +1011,13 @@ impl Visitor for Scan<'_, '_> {
         match &expr.kind {
             // A use none of the arms below claimed.
             ExprKind::Ident(sym) => {
+                self.mention(*sym);
                 self.escaped.insert(*sym);
+                self.kept.insert(*sym);
             }
             ExprKind::Lambda { params, .. } => {
                 self.bound.extend(params.iter().map(|p| p.name));
+                params.iter().for_each(|p| self.site(p.name));
                 self.capturing += 1;
                 walk_expr(self, expr);
                 self.capturing -= 1;
@@ -999,14 +1079,17 @@ impl Visitor for Scan<'_, '_> {
                 }
             }
             ExprKind::ListComp { element, generators } => {
+                let looping = self.looping.len();
                 for generator in generators {
                     self.walk_over(&generator.iterable);
                     self.bind(&generator.pattern);
+                    self.str_walk(&generator.pattern, &generator.iterable);
                     for condition in &generator.conditions {
                         self.visit_expr(condition);
                     }
                 }
                 self.visit_expr(element);
+                self.looping.truncate(looping);
             }
             ExprKind::Call { callee, args } => {
                 if let ExprKind::Ident(sym) = &callee.kind
@@ -1231,6 +1314,19 @@ fn slots_for(
         plan.counted_reads.extend(read);
         plan.stores.insert(binding.stmt, Store { name: binding.name, slot, fresh, read });
     }
+    // A str the loop's name holds is freed with the list it came in, so no
+    // use of the name may keep it. The name means that str nowhere else: one
+    // binding, and no mention outside the loop, where the code would still
+    // read the last str for a name of the module's.
+    plan.str_walks = scan.str_walks.iter().copied().filter(|(_, name)| {
+        scan.sites.get(name) == Some(&1)
+            && !scan.kept.contains(name)
+            && !scan.captured.contains(name)
+            && !scan.returned.contains(name)
+            && !scan.outside.contains(name)
+            && !scan.in_blocks.contains(name)
+            && !params.contains(name)
+    }).collect();
     plan.counted_stores = scan.stored.clone();
     plan.tensor_lists = lists.names;
     plan.tensor_list_values = lists.values;
@@ -1259,9 +1355,12 @@ impl Compiler<'_> {
             !self.features.linear_types_enabled && !state.flags.in_dtype_method;
         // Nor, under --source-ad, do lists take references of their own.
         let counts = self.containers_release_here(state);
-        let plan = self.with_facts(|facts| {
+        let mut plan = self.with_facts(|facts| {
             plan(body, &state.param_symbols, facts, &self.call_facts, release_tensors, counts)
         });
+        if !counts {
+            plan.str_walks.clear();
+        }
         state.owned.vars = plan
             .slots
             .iter()
@@ -1400,5 +1499,128 @@ impl Compiler<'_> {
             self.compile_call_by_name(builder, slot.free_fn(), &[value])?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsl_errors::{FileId, Level};
+
+    /// The names of the loops in function `f` of `src` whose strs are freed
+    /// with the list made for them, in order.
+    fn freed(src: &str) -> Vec<String> {
+        let mut interner = nsl_lexer::Interner::new();
+        let (tokens, _) = nsl_lexer::tokenize(src, FileId(0), &mut interner);
+        let parsed = nsl_parser::parse(&tokens, &mut interner);
+        let analysis = nsl_semantic::analyze(&parsed.module, &mut interner);
+        let errors: Vec<_> = (parsed.diagnostics.iter().chain(&analysis.diagnostics))
+            .filter(|d| matches!(d.level, Level::Error))
+            .map(|d| &d.message)
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}\n{src}");
+        let options = crate::CompileOptions::default();
+        let mut compiler = Compiler::new(&interner, &analysis.type_map, &options).unwrap();
+        compiler.declare_runtime_functions().unwrap();
+        compiler.collect_module_consts(&parsed.module.stmts).unwrap();
+        compiler.declare_user_functions(&parsed.module.stmts).unwrap();
+        compiler.build_escape_analysis(&parsed.module.stmts);
+        let def = parsed.module.stmts.iter().find_map(|stmt| match &stmt.kind {
+            StmtKind::FnDef(def) if compiler.resolve_sym(def.name) == "f" => Some(def),
+            _ => None,
+        });
+        let def = def.expect("a function f");
+        let params = def.params.iter().map(|p| p.name).collect();
+        let found = compiler.with_facts(|facts| {
+            plan(&def.body.stmts, &params, facts, &compiler.call_facts, true, true)
+        });
+        let mut names: Vec<_> = found.str_walks.into_iter().collect();
+        names.sort_by_key(|(id, _)| id.0);
+        names.into_iter().map(|(_, name)| compiler.resolve_sym(name).to_string()).collect()
+    }
+
+    /// `body` as the lines of `fn f(s: str, xs: list<str>, d: dict<str, str>)`.
+    fn in_f(body: &str) -> String {
+        let body = body.replace('\n', "\n    ");
+        format!("fn f(s: str, xs: list<str>, d: dict<str, str>):\n    {body}\n")
+    }
+
+    #[test]
+    fn a_name_that_is_only_read_has_its_strs_freed() {
+        for body in [
+            "for w in s.split(\" \"):\n    print(w)",
+            "for w in s.split():\n    print(w, len(w), int(w), float(w))",
+            "for w in s:\n    print(w == \"a\", w < \"b\", w in s, \"a\" in w, w in d)",
+            "for w in s.split():\n    print(w.upper(), w.split(\",\"), w.find(\"a\"), w[0], w[1:])",
+            "let out = \"\"\nfor w in s.split():\n    out += w\n    out = out + w + \"!\"",
+            "for w in s.split():\n    print(f\"<{w}>\", \"x\".join(w.split(\",\")), w * 2)",
+            "for w in s.split():\n    if w in d:\n        print(d[w])\n    d[w] = \"1\"",
+            "for w in s.split():\n    for c in w:\n        print(c)\n        break",
+            "let ns = [len(w) for w in s.split()]",
+            "let ns = [w.upper() for w in s.split() if w != \"\"]",
+            "for w in (s.split()):\n    print(w)",
+        ] {
+            let mut found = freed(&in_f(body));
+            found.retain(|name| name == "w");
+            assert_eq!(found, ["w"], "{body}");
+        }
+        let two = "for line in s.split(\"\\n\"):\n    for w in line.split():\n        print(w)";
+        assert_eq!(freed(&in_f(two)), ["line", "w"]);
+        let chars = "let n = [c for w in s.split() for c in w if c != \"a\"]";
+        assert_eq!(freed(&in_f(chars)), ["w"]);
+    }
+
+    #[test]
+    fn a_name_that_may_keep_its_str_leaks_it() {
+        for body in [
+            "for w in s.split():\n    xs.append(w)",
+            "for w in s.split():\n    d[\"k\"] = w",
+            "for w in s.split():\n    xs[0] = w",
+            "for w in s.split():\n    let k = w\n    print(k)",
+            "let k = \"\"\nfor w in s.split():\n    k = w\nprint(k)",
+            "for w in s.split():\n    print(str(w))",
+            "for w in s.split():\n    print(f\"{w}\")",
+            "for w in s.split():\n    print(w if len(w) > 1 else \"x\")",
+            "for w in s.split():\n    print([w])",
+            "for w in s.split():\n    print((w, 1))",
+            "for w in s.split():\n    print({\"k\": w})",
+            "for w in s.split():\n    print(g(w))",
+            "for w in s.split():\n    let h = || len(w)\n    print(h())",
+            "for w in s.split():\n    print(w |> len)",
+            "for w in s.split():\n    if w:\n        print(1)",
+            "for w in s.split():\n    for c in (w):\n        print(c)",
+            "let ns = [w for w in s.split()]",
+            "let ns = [x for x in xs for w in s.split() if x == w or w]",
+            "for w in s.split():\n    print(w)\nfor w in s.split():\n    print(w)",
+            "for w in s.split():\n    for w in w.split():\n        print(w)\n    print(w)",
+            "let w = \"before\"\nfor w in s.split():\n    print(w)\nprint(w)",
+            "for w in xs:\n    print(w)",
+            "for w in d:\n    print(w)",
+            "for w in sorted(s.split()):\n    print(w)",
+            "let x = ones([3])\nfor w in s.split():\n    let (l, g) = grad(x):\n        print(len(w))\n        x.sum()",
+        ] {
+            let src = format!("fn g(x: str) -> int:\n    return len(x)\n\n{}", in_f(body));
+            let found = freed(&src);
+            assert!(!found.iter().any(|name| name == "w"), "{body}: {found:?}");
+        }
+        for returned in ["return w", "return (w)"] {
+            let src = format!("fn f(s: str) -> str:\n    for w in s.split():\n        {returned}\n    return \"\"\n");
+            assert!(freed(&src).is_empty(), "{returned}");
+        }
+        let copied = "fn f(s: str) -> str:\n    for w in s.split():\n        return w + \"!\"\n    return \"\"\n";
+        assert_eq!(freed(copied), ["w"]);
+    }
+
+    #[test]
+    fn a_name_that_means_something_else_after_the_loop_leaks_its_strs() {
+        // The checker gives `K` and `g` their module meaning after the loop,
+        // while the code still reads the loop's last str.
+        let constant = "const K = \"k\"\n\nfn f(s: str):\n    for K in s.split():\n        print(K)\n    print(K)\n";
+        assert!(freed(constant).is_empty());
+        let function = "fn g() -> int:\n    return 1\n\nfn f(s: str):\n    for g in s.split():\n        print(g)\n    let h = g\n";
+        assert!(freed(function).is_empty());
+        // Nothing after the loop says the name.
+        let unread = "const K = \"k\"\n\nfn f(s: str):\n    for K in s.split():\n        print(K)\n";
+        assert_eq!(freed(unread), ["K"]);
     }
 }

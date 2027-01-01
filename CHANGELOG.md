@@ -2351,6 +2351,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - `d[k]` copies a tensor as before. A value read by name (`d.k`, a `grad` target, a dict with mixed value types) stays alive for good.
   - Still kept, as before: a value taken from a parameter, field or list, a value unpacked from a returned tuple (`let (out, k) = step(...)` then `d["k"] = k`; a list releases these), a value returned by an imported function, a value stored from a name that was first passed to a function of yours, a quantized weight, anything stored inside a `grad`, `train` or `distill` block, and everything under `--source-ad` or `--linear-types`.
   - While a `grad` block or train step is open, also in a `@no_grad` function it calls, a release waits until the block ends.
+<!-- Loops over split and over a str free its strs (2027-01-01). -->
+- **A `for` or comprehension over `split` or over a str frees the strs it walks.**
+  - `for w in line.split():`, `for c in word:` and `[len(w) for w in s.split(",")]` freed the list when the loop ended but kept every str in it until the program exited.
+  - They are now freed with the list, at the loop's end, `break` or `return`, where the loop's name is only read: compared, printed, measured, converted to a number, indexed or sliced, joined into a new str, looked up as a dict key, tested with `in`, walked, or used as a str method's receiver or argument.
+  - Kept, as before: a name that is stored, returned, captured, given a second name, passed to a function or method other than `print`, `len`, `int`, `float` and a str's own, tested on its own (`if w:`), or used as `str(w)` or `f"{w}"` alone; a name bound twice in its function, or used outside its loop; a name a `grad`, `train` or `distill` block mentions; and everything under `--linear-types` or `--source-ad`.
+  - Loops of 1,000,000 passes that each walked one of these peaked at 127 to 409 MB and now peak at 13 MB. wordfreq went from 319 to 118 MB and vocab_encode from 479 to 351 MB, each with about 10% less CPU time. clean_text, bpe_encode and metrics_csv changed by 6 MB or less.
+  - Not covered: a split list that `sorted`, `reversed`, `enumerate`, `zip`, `map`, `min` or `max` walks, and one a name holds (`let parts = s.split()`).
+
 <!-- Temporary lists for len, join and in are freed (2027-01-01). -->
 - **A list made only for `len`, `join` or `in` is freed once read.**
   - `len(s.split())`, `" ".join(line.split())`, `c in s.split(",")`, `"".join([w.upper() for w in words])` and `x in ["a", "b"]` each kept their list until the program exited.
@@ -2365,7 +2373,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - A name bound to `read_file(..)` now frees the file's text when it is bound again or its function ends, unless something else holds it.
   - `read_file` allocates up to the file's first zero byte, where the str ends anyway.
   - Loops that each did one of these peaked at 65 to 258 MB and now peak at 13 MB. On the text benchmarks clean_text went from 316 to 298 MB and vocab_encode from 496 to 480 MB. wordfreq, bpe_encode and metrics_csv did not change, and no run time changed by more than the noise.
-  - Not covered: the lists `split` makes and their strs, a str held by a name, and a str your own function returns.
+  - Not covered: a str held by a name, and a str your own function returns. The lists `split` makes, and their strs, are in the two entries above.
 
 <!-- Exactness and leaks the PyTorch benchmarks found (2026-12-29). -->
 - **Division by a number, `fn main`, reads of call results, integer batches and `arange` past 2^24.**

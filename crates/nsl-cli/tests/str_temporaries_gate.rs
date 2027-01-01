@@ -417,3 +417,205 @@ print("done")
 "##,
     );
 }
+
+/// A `for` or a comprehension over `split` or over a str frees the strs made
+/// for it when nothing keeps the loop's name. Here every name is kept, copied
+/// or read after its loop, by one route each.
+#[test]
+fn a_loop_name_that_is_held_keeps_its_str() {
+    prints_after_churn(
+        r##"struct Tag:
+    label: str
+
+fn store(xs: List<str>, s: str):
+    xs.append(s)
+
+fn first(s: str) -> str:
+    for w in s.split():
+        if w == "b2":
+            return w
+    return "none"
+
+fn marked(s: str) -> str:
+    for w in s.split():
+        if w == "b2":
+            return w + "!"
+    return ""
+
+fn count(s: str) -> int:
+    let n = 0
+    for w in s.split():
+        if w == "b2":
+            continue
+        if w == "c3":
+            break
+        n += len(w)
+    return n
+
+fn early(s: str) -> int:
+    for line in s.split(";"):
+        for w in line.split():
+            if w == "c3":
+                return len(w) + len(line)
+    return 0
+
+fn f():
+    let text = "a1 " + "b2 " + "c3"
+    let held: List<str> = []
+    let values: Dict<str, str> = {}
+    for a in text.split():
+        held.append(a)
+    for b in text.split():
+        values["k" + b] = b
+    for c in text.split():
+        let again = c
+        held.append(again)
+    for d in text.split():
+        held.append(str(d))
+    for e in text.split():
+        held.append(f"{e}")
+    for g in text.split():
+        held.append(g if len(g) > 1 else "x")
+    for h in text.split():
+        store(held, h)
+    let tag = Tag(label="none")
+    let tags: List<Tag> = []
+    for t in text.split():
+        tag.label = t
+    for u in text.split():
+        tags.append(Tag(label=u))
+    let last = ""
+    for i in text.split():
+        last = i
+    let later = |n: int| "none"
+    for j in text.split():
+        later = |n: int| j + str(n)
+    let copies = [k for k in text.split()]
+    let picked = [m if m != "b2" else "z" for m in text.split()]
+    let listed = [[n] for n in text.split()]
+    let firsts: List<str> = []
+    for o in text.split():
+        firsts.append(o[0])
+    let tail = ""
+    for p in text.split():
+        tail = p[1:]
+    let letters: List<str> = []
+    for q in "x" + "yz":
+        letters.append(q)
+    let sliced = ""
+    for r in "pq" + "":
+        sliced = r[0:1]
+    let word = "before"
+    for word in text.split():
+        print(len(word))
+    for s in text.split():
+        for s in s.split("1"):
+            print(len(s))
+        print(len(s))
+    print(churn())
+    print(held)
+    print(values)
+    print(last, later(1), copies, picked, listed)
+    print(firsts, tail, letters, sliced, word)
+    print(tag.label, tags[0].label, tags[2].label)
+    print(first(text), marked(text), count(text), early(text))
+
+f()
+"##,
+        r##"2
+2
+2
+1
+0
+0
+2
+2
+2
+2
+680
+["a1", "b2", "c3", "a1", "b2", "c3", "a1", "b2", "c3", "a1", "b2", "c3", "a1", "b2", "c3", "a1", "b2", "c3"]
+{"ka1": "a1", "kb2": "b2", "kc3": "c3"}
+c3 c31 ["a1", "b2", "c3"] ["a1", "z", "c3"] [["a1"], ["b2"], ["c3"]]
+["a", "b", "c"] 3 ["x", "y", "z"] q c3
+c3 a1 c3
+b2 b2! 2 10"##,
+    );
+}
+
+/// The strs a loop over `split` or over a str only reads, by each way out of
+/// the loop: its end, `break` and `return`.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_strs_of_a_split_or_of_a_strs_characters_are_freed() {
+    for source in [
+        r##"fn run():
+    let line = "Alpha,Beta,Gamma,Delta"
+    let total = 0
+    for i in range(1500000):
+        for w in line.split(","):
+            total += len(w)
+    print(total)
+"##,
+        r##"fn run():
+    let line = "Alpha,Beta,Gamma,Delta"
+    let total = 0
+    for i in range(1500000):
+        total += len([len(w) for w in line.split(",") if w != "Beta"])
+    print(total)
+"##,
+        r##"fn run():
+    let word = "alpha-beta"
+    let total = 0
+    for i in range(600000):
+        for c in word:
+            if c == "a":
+                total += 1
+    print(total)
+"##,
+        r##"fn run():
+    let word = "alpha-beta"
+    let total = 0
+    for i in range(600000):
+        total += len([c.upper() for c in word])
+    print(total)
+"##,
+        r##"fn run():
+    let line = "alpha beta gamma delta"
+    let counts: Dict<str, int> = {}
+    for i in range(1500000):
+        for w in line.split():
+            if w in counts:
+                counts[w] += 1
+            else:
+                counts[w] = 1
+    print(counts)
+"##,
+        r##"fn has(line: str, what: str) -> int:
+    for w in line.split(","):
+        if w == what:
+            return len(w)
+    return 0
+
+fn run():
+    let line = "Alpha,Beta,Gamma,Delta"
+    let total = 0
+    for i in range(1500000):
+        total += has(line, "Alpha")
+        for w in line.split(","):
+            if w == "Alpha":
+                break
+    print(total)
+"##,
+        r##"fn run():
+    let text = "Alpha Beta\nGamma Delta"
+    let total = 0
+    for i in range(800000):
+        for line in text.split("\n"):
+            for w in line.split():
+                total += len(w)
+    print(total)
+"##,
+    ] {
+        runs_in_150_mb(&format!("{source}\nrun()\nprint(\"done\")\n"));
+    }
+}
