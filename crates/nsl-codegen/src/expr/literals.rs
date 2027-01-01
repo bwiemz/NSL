@@ -680,14 +680,21 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    /// Whether the program has something to call by the name `name`: a function
+    /// or constructor, a nested function anywhere in the module, or a kernel.
+    /// A nested function leaves `registry.functions` once its body is compiled.
+    pub(crate) fn defines_callable(&self, name: &str) -> bool {
+        self.registry.functions.contains_key(name)
+            || self.registry.nested_fns.contains(name)
+            || self.kernels.kernel_ptx_data.contains_key(name)
+    }
+
     /// Whether a call of `sym` is the builtin `name`: not a local, a function
     /// or a kernel of the program's that is so called.
     fn calls_builtin_here(&self, state: &FuncState, sym: nsl_ast::Symbol, name: &str) -> bool {
         self.resolve_sym(sym) == name
             && !state.variables.contains_key(&sym)
-            && !self.registry.functions.contains_key(name)
-            && !self.registry.nested_fns.contains(name)
-            && !self.kernels.kernel_ptx_data.contains_key(name)
+            && !self.defines_callable(name)
     }
 
     /// Free `text`, the value of `expr`, once a consumer that only read it is

@@ -247,6 +247,105 @@ f()
 /// `len`, `join` and `in` free the list they are given when the expression
 /// made it for them. What the list holds goes with it only where nothing else
 /// can reach it: the parts of a `split` and the new strs of a comprehension.
+/// A nested function called `read_file` hands back whatever it likes: the
+/// caller's str, a literal, a number. A name bound to its result owns none of
+/// them.
+#[test]
+fn a_nested_function_named_read_file_is_not_the_builtin() {
+    prints_after_churn(
+        r##"fn echo(p: str) -> int:
+    fn read_file(x: str) -> str:
+        return x
+    let t = read_file(p)
+    print(t)
+    return len(read_file(p))
+
+fn fixed():
+    fn read_file(x: str) -> str:
+        return "a static literal"
+    let t = read_file("q")
+    print(t)
+
+fn number(p: str):
+    fn read_file(x: str) -> int:
+        return len(x)
+    let n = read_file(p)
+    print(n)
+
+fn again(p: str):
+    fn read_file(x: str, n: int) -> str:
+        if n > 0:
+            let t = read_file(x, n - 1)
+            print(t)
+        return x
+    let u = read_file(p, 1)
+    print(u)
+
+fn arm(p: str, nested: bool):
+    if nested:
+        fn read_file(x: str) -> str:
+            return x
+        let t = read_file(p)
+        print(t)
+    let u = read_file("held.txt")
+    print(u)
+
+model M():
+    fn run(self, p: str) -> int:
+        fn read_file(x: str) -> str:
+            return x
+        let t = read_file(p)
+        print(t)
+        return 0
+
+let s = "abc" + "def"
+write_file("held.txt", "from a file")
+print(echo(s))
+print(churn(), s)
+fixed()
+fixed()
+number(s)
+print(churn(), s)
+again(s)
+print(churn(), s)
+arm(s, true)
+arm(s, false)
+print(churn(), s)
+let m = M()
+let ran = m.run(s)
+print(churn(), s)
+if true:
+    fn read_file(x: str) -> str:
+        return x
+    let i = 0
+    while i < 2:
+        let t = read_file(s)
+        print(t)
+        i += 1
+print(churn(), s)
+"##,
+        r##"abcdef
+6
+680 abcdef
+a static literal
+a static literal
+6
+680 abcdef
+abcdef
+abcdef
+680 abcdef
+abcdef
+from a file
+from a file
+680 abcdef
+abcdef
+680 abcdef
+abcdef
+abcdef
+680 abcdef"##,
+    );
+}
+
 #[test]
 fn a_list_that_is_held_survives_len_join_and_in() {
     prints_after_churn(

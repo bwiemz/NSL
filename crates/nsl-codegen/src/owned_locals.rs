@@ -264,6 +264,8 @@ struct Facts<'a> {
     node_type: &'a dyn Fn(NodeId) -> Type,
     name: &'a dyn Fn(Symbol) -> String,
     is_user_function: &'a dyn Fn(&str) -> bool,
+    /// See `Compiler::defines_callable`: nested functions and kernels too.
+    defines_callable: &'a dyn Fn(&str) -> bool,
     /// The function only returns closures it makes there and then.
     returns_new_closure: &'a dyn Fn(&str) -> bool,
     /// The function is known not to keep its argument of that number.
@@ -314,7 +316,10 @@ impl Facts<'_> {
 
     /// What `expr` allocates, when its value is always new and unshared.
     fn allocates(&self, expr: &Expr) -> Option<Heap> {
-        let builtin = |sym, name: &str| self.calls_builtin(sym, &[name]);
+        // A nested function or a kernel of the name is not the builtin either.
+        // A local of the name needs no test: the front end writes its call
+        // `(f)(x)`.
+        let builtin = |sym, name: &str| (self.name)(sym) == name && !(self.defines_callable)(name);
         if makes_new_str(expr, self.node_type, self.name, &builtin) {
             return Some(Heap::Str);
         }
@@ -1388,6 +1393,7 @@ impl Compiler<'_> {
             node_type: &|id| self.node_type(id).clone(),
             name: &|sym| self.resolve_sym(sym).to_string(),
             is_user_function: &|name| self.registry.functions.contains_key(name),
+            defines_callable: &|name| self.defines_callable(name),
             returns_new_closure: &|name| self.registry.new_closure_fns.contains(name),
             reads_argument: &|name, i| self.escape.param_is_captive(name, i),
             reads_slot_argument: &|name, i| {
