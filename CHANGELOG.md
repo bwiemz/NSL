@@ -2631,15 +2631,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **A tensor made for one call is freed when the function it goes to only reads it through a method whose name two models share.** `f(m, ones([1, 100000]))`, where `f` calls `m.l1.forward(x)`, kept every such tensor: `Linear`, `Embedding` and `MLP` all declare `forward`, so `f` was taken to keep its argument.
   - A tensor temporary is now also freed when the rules that already free list slots prove that the callee only reads it.
   - Measured: 400 such calls went from 157 MB to 9 MB, and `serve_classify` at 20,000 requests from 70 MB to 44 MB, with the same output.
-  - The new rule covers a function or method called as written: no decorator but `@no_grad` in the program's own file, and an imported one that the next entry's facts list. A temporary passed straight to an imported one that calls a shared name on anything but `self` is still kept, and so are `str`, list and dict temporaries.
+  - The new rule covers a function or method called as written: no decorator but `@no_grad` in the program's own file, and an imported one that the next entry's facts list. A temporary passed straight to an imported one that calls a shared name is kept by this rule; the proofs two entries down free it. `str`, list and dict temporaries are still kept.
 
 <!-- What a module's compile proves about its functions, passed to the modules compiled after it (module tensors, slice 2a). -->
 - **A list slot fed by an imported function or method frees the tensor it replaces.** `ks[0] = grow(ks[0])`, `ks[0] = g.grow(ks[0])` and `let (y, k) = g.pair(ks[0])` kept every replaced tensor when `grow` or `pair` came from another module.
   - Each module's compile now records which of its functions and methods only read each argument, and which return new tensors. The modules compiled after it use that.
   - Measured at 400 steps: 309 MB, 309 MB and 613 MB went to about 10 MB, with the same output. A temporary passed to an imported function that only concatenates it is freed too (156 MB to 9 MB).
-  - A library that wraps another module's function passes on that the result is new, but not that the argument is only read, because its compile does not see that function's body. `ks[0] = again(ks[0])`, where `again` returns `grow(c)`, still keeps every tensor (308 MB, as before). So does a list slot in a library's own loop that another module's function feeds. A wrapper of another module's model method passes both on.
-  - Not covered: the caller still judges an imported body without its types when asking what it reads. So a method that calls `self.attn.forward_cached(...)`, as `DecoderBlock` does, is taken to keep its arguments, and a KV cache decoded through `nsl.nn.decoder` is still kept (2108 MB at 1000 tokens, unchanged).
   - A decorated or adapted function, and a function whose name a variable or parameter of the calling module also has, get no facts. Neither does anything under `--source-ad` or `--linear-types`.
+
+<!-- A module's proof that an argument is only read stands for the modules compiled after it (module tensors, slice 2b). -->
+- **The KV caches of an imported decoder are freed.** A cached decode through `nsl.nn.decoder` kept every K and V tensor it replaced. The caller judged `DecoderBlock` without its types, could not tell which model's `forward_cached` it calls, and took the arguments to be kept.
+  - Each module's compile now proves, with its types, which arguments its functions and methods only read. It follows only calls that name their callee exactly: no call through a function value, on a value without a type, or by a method's name alone. Every module compiled after it takes that proof, libraries included.
+  - Measured on a 4-block decoder at 250, 500 and 1000 tokens: peak memory went from 181, 580 and 2108 MB to 33, 33 and 38 MB, with the same output. With `--weights` at 1000 tokens it went from 2127 MB to 57 MB; PyTorch prints the same tokens on those weights and peaks at 627 MB.
+  - A 500-step decode over one imported `DecoderBlock` went from 251 MB to 9 MB, with the loop in the program, in a library, in a library that steps through a helper from a third one, behind a wrapper of the program's own, and through a user's model around the block.
+  - A function that wraps another module's now passes on that the argument is only read, and so does a list slot in a library's own loop (both 308 MB to 9 MB). A temporary passed to an imported function that calls a layer is freed too (156 MB to 9 MB).
+  - Not covered: `return block.forward_cached(...)` still keeps every tensor (251 MB at 500 steps), in one file too, because a returned call passes on no tuple positions. The functions that get no facts get no proof either.
 
 <!-- Function values and the tensors they keep (2026-12-28). -->
 - **A function called through a value no longer hands back freed tensors.**
