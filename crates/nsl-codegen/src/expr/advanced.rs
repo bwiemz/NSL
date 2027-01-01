@@ -781,9 +781,9 @@ impl Compiler<'_> {
         // self.buf = t`) stores the raw pointer with no retain and the
         // statement-end free becomes a use-after-free on the stored field.
         //
-        // `param_is_captive` answers false for every unknown callee, so an
-        // imported model or an un-analysed method keeps the historical
-        // blanket refusal (owning call-result args strand, but soundly).
+        // Neither verdict (`releases_argument`) proves anything of an unknown
+        // callee, so an un-analysed method keeps the historical blanket
+        // refusal (owning call-result args strand, but soundly).
         //
         // NOTE: `self` IS part of the declared parameter list — the parser
         // materialises it as `params[0]` — so argument index 0 is parameter
@@ -792,14 +792,14 @@ impl Compiler<'_> {
         // `method_arg_indices_skip_the_self_param`).
         let escape_key = crate::escape::method_key(model_name, method_name);
         if std::env::var("NSL_DEBUG_ESCAPE").as_deref() == Ok("1") {
-            let flags: Vec<bool> = (0..args.len())
-                .map(|i| self.escape.param_is_captive(&escape_key, i))
+            let flags: Vec<bool> = (args.iter().enumerate())
+                .map(|(i, arg)| self.releases_argument(&escape_key, i, &arg.value))
                 .collect();
             nsl_log::nsl_log!(INFO, "codegen", "[escape/site] {escape_key} nargs={} captive={flags:?}", args.len());
         }
         let mut arg_vals = vec![self_val];
         for (i, arg) in args.iter().enumerate() {
-            let v = if self.escape.param_is_captive(&escape_key, i) {
+            let v = if self.releases_argument(&escape_key, i, &arg.value) {
                 self.compile_nested_expr(builder, state, &arg.value)?
             } else {
                 self.compile_expr(builder, state, &arg.value)?

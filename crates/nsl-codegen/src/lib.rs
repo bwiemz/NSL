@@ -1383,6 +1383,9 @@ pub struct ImportedModelOptions {
     /// The free functions and models of the imported modules, for source AD
     /// to inline (see [`ImportedFunctions`]).
     pub functions: ImportedFunctions,
+    /// Where a library module's compile adds its [`OwnershipFacts`], for the
+    /// build to pass on to the modules it compiles later.
+    pub facts_out: Option<std::sync::Arc<std::sync::Mutex<OwnershipFacts>>>,
 }
 
 /// What source AD needs to know about the imported modules to inline a call
@@ -1424,6 +1427,27 @@ pub struct ImportedFunctions {
     /// Set for every module: one that reads such a field into a name takes a
     /// reference of its own, wherever the store is written.
     pub stored_fields: std::collections::HashSet<String>,
+    /// What the compiles of the modules before this one proved of theirs.
+    pub facts: OwnershipFacts,
+}
+
+/// What a library module's compile proved of the functions and methods it
+/// defines, keyed by the names the whole program knows them by. A caller in
+/// another module, which has the bodies but not their types, frees the tensors
+/// it hands them and gets back by these.
+///
+/// Only a function or method called as written is listed: no decorator, no
+/// adapter, and no nested function of its name. One that is not listed gets the
+/// caller's own, more cautious, judgement.
+#[derive(Clone, Debug, Default)]
+pub struct OwnershipFacts {
+    /// A function or `Model::method`, with whether it only reads each declared
+    /// parameter's argument, by the rules for list slots. The index is the
+    /// call's argument index, as `EscapeAnalysis::param_only_reads` takes it.
+    pub only_reads: std::collections::HashMap<String, Vec<bool>>,
+    /// The listed keys, and `key#i` for position `i` of a returned tuple, whose
+    /// every `return` is a new tensor.
+    pub new_returns: std::collections::HashSet<String>,
 }
 
 /// A model's `list`, `dict` and tuple fields, each with the type names its

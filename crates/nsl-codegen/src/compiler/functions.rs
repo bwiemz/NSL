@@ -28,6 +28,42 @@ fn model_def_from_stmt(stmt: &Stmt) -> Option<&nsl_ast::decl::ModelDef> {
     }
 }
 
+/// Every name `stmts` bind to a value: variables, and the parameters of
+/// functions, methods and lambdas.
+fn bound_anywhere(stmts: &[Stmt]) -> std::collections::HashSet<nsl_ast::Symbol> {
+    struct Bound(std::collections::HashSet<nsl_ast::Symbol>);
+    impl nsl_ast::visitor::Visitor for Bound {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match &stmt.kind {
+                StmtKind::FnDef(def) => self.0.extend(def.params.iter().map(|p| p.name)),
+                StmtKind::ModelDef(md) => {
+                    for member in &md.members {
+                        if let nsl_ast::decl::ModelMember::Method(def, _) = member {
+                            self.0.extend(def.params.iter().map(|p| p.name));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            nsl_ast::visitor::walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &nsl_ast::expr::Expr) {
+            if let nsl_ast::expr::ExprKind::Lambda { params, .. } = &expr.kind {
+                self.0.extend(params.iter().map(|p| p.name));
+            }
+            nsl_ast::visitor::walk_expr(self, expr);
+        }
+        fn visit_pattern(&mut self, pattern: &nsl_ast::pattern::Pattern) {
+            crate::dict_lifetime::collect_pattern_syms(pattern, &mut self.0);
+        }
+    }
+    let mut bound = Bound(Default::default());
+    for stmt in stmts {
+        nsl_ast::visitor::Visitor::visit_stmt(&mut bound, stmt);
+    }
+    bound.0
+}
+
 /// The names of the functions declared inside a function, a method or a block.
 fn nested_function_names(stmts: &[Stmt]) -> Vec<nsl_ast::Symbol> {
     struct Names {
@@ -358,6 +394,29 @@ impl Compiler<'_> {
                 add(&mut bodies, crate::escape::method_key(model, method), needs);
             }
         }
+        // What other modules' compiles proved of theirs, which had the types:
+        // it replaces what an imported body shows without them. This
+        // module's own definitions, an adapted model, and a name a variable
+        // of this module may shadow are judged here alone.
+        if self.facts_apply() {
+            let facts = &self.compile_options.imported_model.functions.facts;
+            let bound: std::collections::HashSet<&str> = bound_anywhere(stmts)
+                .into_iter()
+                .map(|name| self.resolve_sym(name))
+                .collect();
+            let usable = |key: &str| {
+                let name = key.split('#').next().unwrap_or(key);
+                !plain_bodies.contains_key(name)
+                    && match name.split_once("::") {
+                        Some((model, _)) => !local_models.contains(model) && !adapted(model),
+                        None => !bound.contains(name),
+                    }
+            };
+            as_written.extend(facts.only_reads.keys().filter(|key| usable(key)).cloned());
+            for key in facts.new_returns.iter().filter(|key| usable(key)) {
+                bodies.insert(key.clone(), Some(Vec::new()));
+            }
+        }
         // A function declared inside another takes the name where it is called.
         for name in nested_function_names(stmts) {
             let name = self.resolve_sym(name).to_string();
@@ -380,6 +439,66 @@ impl Compiler<'_> {
             .filter(|(_, def)| def.is_some_and(|def| self.returns_handles(def)))
             .map(|(key, _)| key);
         self.handle_returns = self.new_returns.iter().cloned().chain(handles).collect();
+    }
+
+    /// Whether [`crate::OwnershipFacts`] are made and used. Under these,
+    /// arguments and results move by other rules.
+    fn facts_apply(&self) -> bool {
+        !(self.features.linear_types_enabled || self.features.source_ad_enabled)
+    }
+
+    /// What this compile proved of the functions and methods `stmts` define,
+    /// for the modules compiled after it. Call after the escape analysis.
+    pub(crate) fn ownership_facts(&self, stmts: &[Stmt]) -> crate::OwnershipFacts {
+        let mut facts = crate::OwnershipFacts::default();
+        // With a nested function of a builtin's name no verdict is trusted.
+        if !self.facts_apply() || self.escape.judges_nested_fns() {
+            return facts;
+        }
+        let mut list = |key: String, def: &nsl_ast::decl::FnDef| {
+            if self.plain_functions.contains(&key) {
+                let reads = (0..def.params.len())
+                    .map(|i| self.escape.param_only_reads(&key, i))
+                    .collect();
+                facts.only_reads.insert(key, reads);
+            }
+        };
+        // A decorated function or method is left out.
+        for stmt in stmts {
+            match &stmt.kind {
+                StmtKind::FnDef(def) => list(self.resolve_sym(def.name).to_string(), def),
+                StmtKind::ModelDef(md) => {
+                    let model = self.resolve_sym(md.name);
+                    for member in &md.members {
+                        if let nsl_ast::decl::ModelMember::Method(def, decorators) = member
+                            && decorators.is_empty()
+                        {
+                            let method = self.resolve_sym(def.name);
+                            list(crate::escape::method_key(model, method), def);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        facts.new_returns = self
+            .new_returns
+            .iter()
+            .filter(|key| facts.only_reads.contains_key(key.split('#').next().unwrap_or(key)))
+            .cloned()
+            .collect();
+        facts
+    }
+
+    /// Whether the module that compiled `callee` found it only reads argument
+    /// `index` too. True of a callee no facts list: then this compile's own
+    /// judgement stands.
+    pub(crate) fn library_reads(&self, callee: &str, index: usize) -> bool {
+        let facts = &self.compile_options.imported_model.functions.facts;
+        facts
+            .only_reads
+            .get(callee)
+            .is_none_or(|reads| reads.get(index) == Some(&true))
     }
 
     /// Whether every `return` of `def` is a new tensor or the result of a
@@ -1509,5 +1628,63 @@ impl Compiler<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsl_errors::{FileId, Level};
+
+    #[test]
+    fn a_modules_facts_list_what_is_read_and_what_is_new() {
+        let src = "model M:
+    saved: Tensor = ones([4])
+    fn doubled(self, x: Tensor) -> Tensor:
+        return x * 2.0
+    fn keeps(self, x: Tensor) -> Tensor:
+        self.saved = x
+        return x * 2.0
+    fn pair(self, x: Tensor) -> (Tensor, Tensor):
+        return (x * 1.0, x)
+    @no_grad
+    fn quiet(self, x: Tensor) -> Tensor:
+        return x * 2.0
+
+fn hands_back(x: Tensor) -> Tensor:
+    return x
+
+@no_grad
+fn decorated(x: Tensor) -> Tensor:
+    return x * 2.0
+";
+        let mut interner = nsl_lexer::Interner::new();
+        let (tokens, _) = nsl_lexer::tokenize(src, FileId(0), &mut interner);
+        let parsed = nsl_parser::parse(&tokens, &mut interner);
+        let analysis = nsl_semantic::analyze(&parsed.module, &mut interner);
+        let errors: Vec<_> = (parsed.diagnostics.iter().chain(&analysis.diagnostics))
+            .filter(|d| matches!(d.level, Level::Error))
+            .map(|d| &d.message)
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        let options = crate::CompileOptions::default();
+        let mut compiler = Compiler::new(&interner, &analysis.type_map, &options).unwrap();
+        let stmts = &parsed.module.stmts;
+        compiler.collect_structs(stmts).unwrap();
+        compiler.collect_models(stmts).unwrap();
+        compiler.declare_runtime_functions().unwrap();
+        compiler.declare_user_functions(stmts).unwrap();
+        compiler.build_escape_analysis(stmts);
+        let facts = compiler.ownership_facts(stmts);
+        let reads = |key: &str| facts.only_reads.get(key).map(|reads| reads[0]);
+        assert_eq!(reads("M::doubled"), Some(true));
+        assert_eq!(reads("M::keeps"), Some(false));
+        assert_eq!(reads("hands_back"), Some(false));
+        // Decorated: not listed.
+        assert_eq!(reads("M::quiet"), None);
+        assert_eq!(reads("decorated"), None);
+        let mut new: Vec<&str> = facts.new_returns.iter().map(String::as_str).collect();
+        new.sort_unstable();
+        assert_eq!(new, ["M::doubled", "M::keeps", "M::pair#0"]);
     }
 }

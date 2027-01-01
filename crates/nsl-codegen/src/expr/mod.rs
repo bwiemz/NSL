@@ -709,11 +709,26 @@ impl Compiler<'_> {
         arg: &Expr,
     ) -> Result<Value, CodegenError> {
         if !self.registry.functions.contains_key(name)
-            || self.escape.param_is_captive(name, index)
+            || self.releases_argument(name, index, arg)
         {
             self.compile_released_operand(builder, state, arg)
         } else {
             self.compile_expr(builder, state, arg)
+        }
+    }
+
+    /// Whether a temporary passed as argument `index` of a call of `callee`
+    /// is this statement's to release. A tensor is also released where the
+    /// rules for list slots prove that a function called as written (as those
+    /// slots require) only reads it; see [`crate::escape`].
+    pub(crate) fn releases_argument(&self, callee: &str, index: usize, arg: &Expr) -> bool {
+        if self.node_type(arg.id).is_tensor()
+            && self.plain_functions.contains(callee)
+            && self.library_reads(callee, index)
+        {
+            self.escape.temporary_is_captive(callee, index)
+        } else {
+            self.escape.param_is_captive(callee, index)
         }
     }
 
