@@ -411,3 +411,43 @@ main()
     );
     assert_eq!(out, "5 5 4\n4 4 4\n4 13740\n8\n12\n16\n20\n24\n28\n32\n");
 }
+
+/// With a nested function named like a builtin, a name in a range bound could
+/// be all that kept a tensor a list had lent to the call. `max(x, x)` calls the
+/// builtin here, which can be `x` itself, and the analysis judges it by the
+/// nested function: the list released the slot under `out`.
+#[test]
+fn a_lent_tensor_is_kept_where_a_nested_function_is_named_like_a_builtin() {
+    let out = stdout_of(
+        r#"fn keep(x, out: list<Tensor>) -> int:
+    if len(out) > 100:
+        fn max(a: int, b: int) -> int:
+            return 1
+        print(max(1, 2))
+    out.append(max(x, x))
+    return len([i for j in range(0) for i in range(len(x))])
+
+fn lend(out: list<Tensor>):
+    let xs: list<Tensor> = []
+    xs.append(ones([3]))
+    print(keep(xs[0], out))
+    xs[0] = ones([3]) * 2.0
+    let n = ones([3]) * 3.0
+    print(out[0])
+    print(n)
+    print(xs[0])
+
+fn main():
+    let out: list<Tensor> = []
+    lend(out)
+
+main()
+"#,
+        &["run"],
+        &[("MALLOC_PERTURB_", "165")],
+    );
+    assert_eq!(
+        out,
+        "0\ntensor([1.0, 1.0, 1.0])\ntensor([3.0, 3.0, 3.0])\ntensor([2.0, 2.0, 2.0])\n"
+    );
+}

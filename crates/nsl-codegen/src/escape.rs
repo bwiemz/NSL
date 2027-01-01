@@ -117,7 +117,8 @@
 //! indices, targets and callees, and a name in a bound can be all that keeps
 //! what a skipped part stores, here or in a caller. So they release a
 //! parameter for it only where the stricter rules release it too
-//! ([`EscapeAnalysis::release_range_bounds`]).
+//! ([`EscapeAnalysis::release_range_bounds`]). Where some body declares a
+//! function under a builtin's name, neither set takes a bound that way.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -459,16 +460,21 @@ impl EscapeAnalysis {
         if std::env::var("NSL_NO_ESCAPE_ANALYSIS").as_deref() == Ok("1") {
             return Self::disabled();
         }
-        let slot_infos = Self::judge(defs, modules, receiver, resolve, true, true);
+        let mut slot_infos = Self::judge(defs, modules, receiver, resolve, true, true);
+        let judges_nested = slot_infos.keys().any(|key| key.contains('%'));
+        // A stricter verdict is not to be trusted where a nested function
+        // stands in for a callee. There a name in a `range` bound still keeps
+        // what it names: it can be all that does.
+        if judges_nested {
+            slot_infos = Self::judge(defs, modules, receiver, resolve, true, false);
+        }
         let mut analysis = Self {
             infos: Self::judge(defs, modules, receiver, resolve, false, false),
-            judges_nested: slot_infos.keys().any(|key| key.contains('%')),
+            judges_nested,
             slot_infos,
             enabled: true,
         };
-        // A stricter verdict is not to be trusted where a nested function
-        // stands in for a callee.
-        if !analysis.judges_nested {
+        if !judges_nested {
             let bounds_read = Self::judge(defs, modules, receiver, resolve, false, true);
             analysis.release_range_bounds(&bounds_read);
         }
@@ -2517,6 +2523,14 @@ mod tests {
             "fn g():\n    fn len(t):\n        return 1\n    return len(2)\nfn f(x):\n    return [i for i in range(x.shape[0])]\n",
         );
         assert!(!a.param_is_captive("f", 0));
+        assert!(!a.param_only_reads("f", 0));
+        // `max(x, x)` here calls the builtin, which can be `x` itself, and is
+        // judged by the nested function.
+        let a = analyze_src(
+            "fn f(x, out):\n    if len(out) > 100:\n        fn max(a, b):\n            return 1\n    out.append(max(x, x))\n    return [i for i in range(x.shape[0])]\n",
+        );
+        assert!(!a.param_is_captive("f", 0));
+        assert!(!a.param_only_reads("f", 0));
     }
 
     #[test]
