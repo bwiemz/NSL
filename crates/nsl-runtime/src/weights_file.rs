@@ -206,7 +206,7 @@ pub unsafe extern "C" fn nsl_weights_bind(
     if BOUND.set(bound).is_ok()
         && let Some(bound) = BOUND.get()
     {
-        crate::mapped_files::record(&file, &bound.bytes);
+        crate::mapped_files::record(file, &bound.bytes);
     }
 }
 

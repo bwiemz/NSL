@@ -188,26 +188,50 @@ fn mapped_weights_keep_their_values_when_saved_over() {
     assert_eq!(printed(out), ["200000", "new"]);
 }
 
-/// Under a limit on address space that holds the map and no copy of it. Linux
-/// only: other systems do not enforce the limit.
+/// A file loaded again and again is mapped once: 15 maps of it would not fit
+/// under the limit on address space. Linux only: other systems do not enforce
+/// the limit.
 #[cfg(target_os = "linux")]
 #[test]
-fn with_no_memory_for_the_copy_the_program_stops_and_the_file_stays() {
+fn loading_one_file_again_maps_it_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "for i in range(15):\n    let m = load_mmap(\"big\", 1)\n    \
+                  print(int(sum(m[0:4])))\nwrite_file(\"big\", \"new\")\nprint(\"written\")\n";
+    build(dir.path(), source, &[]);
+    // Sparse: 128 MiB that takes no disk.
+    std::fs::File::create(dir.path().join("big")).unwrap().set_len(128 << 20).unwrap();
+    let mut expected = vec!["0"; 15];
+    expected.push("written");
+    assert_eq!(printed(limited(dir.path(), "ulimit -v 800000")), expected);
+}
+
+/// Under a limit on file size that holds no copy of the map. Linux only, where
+/// the copy is a file in memory that the limit applies to.
+#[cfg(target_os = "linux")]
+#[test]
+fn where_no_copy_can_be_made_the_program_stops_and_the_file_stays() {
     let dir = tempfile::tempdir().unwrap();
     let source = "let m = load_mmap(\"big\", 1)\nprint(\"mapped\")\n\
                   write_file(\"big\", \"new\")\nprint(\"written\")\n";
     build(dir.path(), source, &[]);
-    // Sparse: half a gigabyte that takes no disk.
-    let len = 512 << 20;
+    let len = 8 << 20;
     std::fs::File::create(dir.path().join("big")).unwrap().set_len(len).unwrap();
-    let out = Command::new("sh")
-        .args(["-c", "ulimit -v 800000 && exec ./prog"])
-        .current_dir(dir.path())
-        .output()
-        .expect("spawn sh");
+    // A shell counts the limit in KiB or in 512 bytes: either is under 8 MiB.
+    // With SIGXFSZ ignored, a write past it fails instead of killing.
+    let out = limited(dir.path(), "trap '' XFSZ && ulimit -f 1024");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{:?}\n{stderr}", out.status);
     assert_eq!(String::from_utf8_lossy(&out.stdout), "mapped\n", "{stderr}");
     assert!(stderr.contains("cannot write 'big': the program has this file mapped"), "{stderr}");
     assert_eq!(std::fs::metadata(dir.path().join("big")).unwrap().len(), len);
+}
+
+/// Run `dir`'s program under `limit`, a shell command.
+#[cfg(target_os = "linux")]
+fn limited(dir: &Path, limit: &str) -> Output {
+    Command::new("sh")
+        .args(["-c", &format!("{limit} && exec ./prog")])
+        .current_dir(dir)
+        .output()
+        .expect("spawn sh")
 }

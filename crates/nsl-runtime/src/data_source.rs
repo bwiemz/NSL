@@ -324,12 +324,11 @@ pub extern "C" fn nsl_load_csv_tensor(path_ptr: i64, path_len: i64, has_header: 
 // Memory-mapped binary reader
 // ---------------------------------------------------------------------------
 
-/// Keep `mmap`, a map of `file`, for the life of the process, and say where it
-/// is. It is recorded for the writers, which detach it before they truncate.
-fn keep_mapped(file: &fs::File, mmap: memmap2::Mmap) -> *mut c_void {
-    let map: &'static memmap2::Mmap = Box::leak(Box::new(mmap));
-    crate::mapped_files::record(file, map);
-    map.as_ptr() as *mut c_void
+/// Where the tensor's bytes of `file` are: `mmap`, or the map an earlier load
+/// of the same file made. It stays for the life of the process, and the writers
+/// detach it before they truncate its file.
+fn keep_mapped(file: fs::File, mmap: memmap2::Mmap) -> *mut c_void {
+    crate::mapped_files::load(file, mmap).as_ptr() as *mut c_void
 }
 
 /// Memory-map a binary file as a flat 1D tensor.
@@ -365,13 +364,13 @@ pub extern "C" fn nsl_load_mmap(path_ptr: i64, path_len: i64, dtype: i64) -> i64
             // f64: zero-copy
             let elem_size = std::mem::size_of::<f64>();
             let n_elements = byte_len / elem_size;
-            create_mmap_tensor(keep_mapped(&file, mmap), n_elements as i64, 0, 0)
+            create_mmap_tensor(keep_mapped(file, mmap), n_elements as i64, 0, 0)
         }
         1 => {
             // f32: zero-copy
             let elem_size = std::mem::size_of::<f32>();
             let n_elements = byte_len / elem_size;
-            create_mmap_tensor(keep_mapped(&file, mmap), n_elements as i64, 1, 0)
+            create_mmap_tensor(keep_mapped(file, mmap), n_elements as i64, 1, 0)
         }
         2 => {
             // i32 -> f64 conversion
@@ -393,7 +392,7 @@ pub extern "C" fn nsl_load_mmap(path_ptr: i64, path_len: i64, dtype: i64) -> i64
             // internal dtype so runtime scalar helpers do not alias BF16.
             let elem_size = std::mem::size_of::<u16>();
             let n_elements = byte_len / elem_size;
-            create_mmap_tensor(keep_mapped(&file, mmap), n_elements as i64, DTYPE_U16_TOKEN, 0)
+            create_mmap_tensor(keep_mapped(file, mmap), n_elements as i64, DTYPE_U16_TOKEN, 0)
         }
         _ => {
             crate::nsl_log!(ERROR, "nsl", "nsl: nsl_load_mmap: unsupported dtype {}", dtype);
