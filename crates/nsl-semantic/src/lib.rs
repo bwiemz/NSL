@@ -129,6 +129,10 @@ pub enum Rewrite {
     /// also the name of a function or a builtin: `(e)`, which every later pass
     /// takes for the call of a value that it is, not of what the name means.
     CallValue,
+    /// The target `d.k` of an assignment (`d.k = v`, `d.k += v`) where `d` is a
+    /// dict: `d["k"]`, which every later pass takes for the store it is. The
+    /// symbol is the `k`.
+    DictKey(nsl_ast::Symbol),
 }
 
 /// A call that hands a model to a function of the program. Where that function

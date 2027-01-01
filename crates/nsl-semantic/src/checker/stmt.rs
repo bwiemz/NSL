@@ -226,6 +226,11 @@ impl<'a> TypeChecker<'a> {
             StmtKind::Assign { target, op, value } => {
                 let target_ty = self.check_expr(target);
                 let target_ty = self.tensor_element_target(target).unwrap_or(target_ty);
+                if let ExprKind::MemberAccess { object, member } = &target.kind
+                    && matches!(self.type_map.get(&object.id), Some(Type::Dict(..)))
+                {
+                    self.rewrites.insert(target.id, crate::Rewrite::DictKey(*member));
+                }
                 let value_ty = self.check_expr(value);
 
                 // Check const violation
