@@ -16,6 +16,7 @@ pub mod effects;
 pub mod export;
 pub mod fp8;
 pub mod inspect;
+mod late_element;
 pub mod moe;
 pub mod nan_analysis;
 pub mod optim_config;
@@ -255,8 +256,8 @@ pub fn analyze_with_import_context(
     // and validation run at the end of check_module(). Diagnostics are merged.
 
     // Extract results from type checker, releasing its borrows on interner/scopes
-    let late_types = checker.late_types;
-    let float_member_reads = checker.float_member_reads;
+    let names = checker.names;
+    let learned = checker.learned;
     let mut diagnostics = checker.diagnostics;
     let type_map = checker.type_map;
     let model_calls = checker.model_calls;
@@ -273,22 +274,26 @@ pub fn analyze_with_import_context(
     let pca_configs = checker.pca_configs;
 
     // Advise annotating a `[]` or `{}` only where the module, with the
-    // annotation written, has no new error and no new float read through
-    // `.key`. All are tried at once and only a set that fails is split, so the
-    // module is mostly checked just once more. Nothing else of that is kept.
+    // annotation written, has no new error. All are tried at once and only a
+    // set that fails is split, in so many checks of the module at the most;
+    // what is left then is not advised. Nothing else of those checks is kept.
+    let mut groups = vec![late_element::advise(module, &names, &type_map, interner, learned)];
     let mut assumed = HashMap::new();
-    let mut groups = vec![late_types];
-    while let Some(mut group) = groups.pop() {
+    let mut checks = 16;
+    while checks > 0
+        && let Some(mut group) = groups.pop()
+    {
         if group.is_empty() {
             continue;
         }
+        checks -= 1;
         let mut scopes = ScopeMap::new();
         builtins::register_builtins(&mut scopes, interner);
         let mut checker = TypeChecker::new(interner, &mut scopes);
         checker.set_import_types(import_types);
         checker.set_import_param_names(import_param_names);
         checker.assumed_types = assumed.clone();
-        checker.assumed_types.extend(group.iter().map(|late| (late.def, late.ty.clone())));
+        checker.assumed_types.extend(group.iter().map(|advice| (advice.def, advice.ty.clone())));
         checker.check_module(module);
         let known = |new: &Diagnostic| {
             diagnostics.iter().any(|old| {
@@ -296,11 +301,9 @@ pub fn analyze_with_import_context(
                     && old.labels.first().map(|l| l.span) == new.labels.first().map(|l| l.span)
             })
         };
-        if checker.float_member_reads <= float_member_reads
-            && checker.diagnostics.iter().all(|d| d.level != Level::Error || known(d))
-        {
+        if checker.diagnostics.iter().all(|d| d.level != Level::Error || known(d)) {
             assumed = checker.assumed_types;
-            diagnostics.extend(group.into_iter().map(|late| late.warning));
+            diagnostics.extend(group.into_iter().map(|advice| advice.warning));
         } else if group.len() > 1 {
             let second = group.split_off(group.len() / 2);
             groups.extend([second, group]);

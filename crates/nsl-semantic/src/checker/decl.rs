@@ -48,11 +48,8 @@ impl<'a> TypeChecker<'a> {
         self.declare_pattern_with_const(pattern, &ty, is_const);
         if !matches!(pattern.kind, PatternKind::Ident(_)) {
             self.refuse_retyping_by_pattern(pattern);
-            if let Some(value) = value {
-                self.note_element_read(value);
-            }
-        } else if ann_ty.is_none() && value.is_some_and(super::containers::is_empty_container) {
-            self.untyped_reads.insert(pattern.span, Vec::new());
+        } else if ann_ty.is_none() && value.is_some_and(crate::late_element::is_empty_container) {
+            self.empty_lets.insert(pattern.span);
         }
     }
 

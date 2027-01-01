@@ -112,45 +112,113 @@ fn a_read_that_never_gets_a_type_is_not() {
     silent("fn f():\n    let xs = []\n    print(xs)\nfn g():\n    let xs = []\n    xs.append(0.5)\n");
 }
 
+/// A list of floats, read by `read` above the store.
+fn float_list(read: &str) -> String {
+    format!("let xs = []\nfor i in 0..2:\n    if len(xs) > 0:\n        {read}\n    xs.append(0.5)\n")
+}
+
 #[test]
-fn every_way_of_reading_an_element_is_seen() {
+fn a_read_that_is_shown_or_put_back_is_warned_about() {
     for read in [
         "print(xs[0])",
         "print(xs[0:1])",
         "xs[0] += 0.5",
         "xs[0] = xs[0]",
+        "xs.append(xs[0] * 2.0)",
         "for x in xs:\n            print(x)",
-        "print([x for x in xs])",
-        "for (i, x) in enumerate(xs):\n            print(x)",
-        "for (a, b) in zip(xs, [1]):\n            print(a)",
-        "for x in reversed(xs):\n            print(x)",
         "print(sorted(xs))",
-        "print(map(|x: float| x, xs))",
         "print(max(xs))",
         "print(sum(xs))",
         "print(xs)",
         "print(str(xs))",
+        "print(float(xs[0]))",
         "print(f\"{xs}\")",
-        "print(1 in xs)",
-        "print([xs])",
-        "print((xs, 1))",
-        "print({\"k\": [xs]})",
-        "print(f\"{[xs]}\")",
-        "let (a, b) = xs",
+        "print(f\"{xs[0]:.4f}\")",
+        "print(0.5 in xs)",
+        "print(xs[0] > 0)",
+        "print(-xs[0] + 1)",
+        "if xs[0] > 0.0 and not xs[0] > 1.0:\n            print(1)",
+        "let y = xs[0]\n        print(y + 1.0)",
+        "let same = xs[0] == 0.5\n        print(same)",
     ] {
-        let source = format!(
-            "let xs = []\nfor i in 0..2:\n    if len(xs) > 0:\n        {read}\n    xs.append(0.5)\n"
-        );
-        advises(&source, "xs: List<float>");
+        advises(&float_list(read), "xs: List<float>");
     }
     advises(
         "let d = {}\nfor i in 0..2:\n    for k in d:\n        print(k)\n    d[\"a\"] = 0.5\n",
         "d: Dict<str, float>",
     );
     advises(
+        "let d = {}\nfor i in 0..2:\n    for k in d:\n        d[k] = d[k] * 0.5\n    d[\"a\"] = 0.5\n",
+        "d: Dict<str, float>",
+    );
+    advises(
         "let d = {}\nfor i in 0..2:\n    if \"a\" in d:\n        print(d.a)\n    d[\"a\"] = \"x\"\n",
         "d: Dict<str, str>",
     );
+}
+
+/// What is not one of the uses above may be right with the annotation too, but
+/// is not looked into.
+/// A dict whose element is `used` above the store of `value`.
+fn used_before_store(used: &str, value: &str) -> String {
+    let used = used.replace('\n', "\n        ");
+    format!("let d = {{}}\nfor i in 0..2:\n    if len(d) > 0:\n        {used}\n    d[\"a\"] = {value}\n")
+}
+
+// Until the type is known `""`, `[]` and `-0.0` are true, and converting a str
+// gives its address. Annotated, `assert(d["a"])` on such a value stops the
+// program.
+#[test]
+fn a_truth_test_of_what_is_read_early_is_not() {
+    let uses = [
+        "if d[\"a\"]:\n    print(1)",
+        "while d[\"a\"]:\n    break",
+        "assert(d[\"a\"])",
+        "print(not d[\"a\"])",
+        "print(1 if d[\"a\"] else 2)",
+        "let y = d[\"a\"]\nif y:\n    print(1)",
+        "let y = d[\"a\"]\nassert(y)",
+        "for k in d:\n    if k:\n        print(1)",
+    ];
+    for value in ["\"\"", "[1]", "-0.0"] {
+        for used in uses {
+            silent(&used_before_store(used, value));
+        }
+    }
+    for used in ["print(int(d[\"a\"]))", "print(float(d[\"a\"]))", "let y = d[\"a\"]\nprint(int((y)))"] {
+        silent(&used_before_store(used, "\"\""));
+    }
+}
+
+#[test]
+fn a_comparison_or_conversion_of_an_early_number_is_warned_about() {
+    for used in [
+        "if d[\"a\"] > 0.0:\n    print(1)",
+        "assert(d[\"a\"] != 1.0, \"one\")",
+        "print(not d[\"a\"] == 1.0)",
+        "print(int(d[\"a\"]))",
+        "let y = d[\"a\"]\nprint(float(y))",
+        "if d:\n    print(d[\"a\"])",
+    ] {
+        advises(&used_before_store(used, "0.5"), "d: Dict<str, float>");
+    }
+}
+
+#[test]
+fn any_other_use_of_what_is_read_early_is_not() {
+    for read in [
+        "print([x for x in xs])",
+        "for (i, x) in enumerate(xs):\n            print(x)",
+        "for x in reversed(xs):\n            print(x)",
+        "print(map(|x: float| x, xs))",
+        "print([xs])",
+        "print((xs, 1))",
+        "let (a, b) = xs",
+        "let m = max(xs)",
+        "let y = xs[0]\n        let z = [y]",
+    ] {
+        silent(&float_list(read));
+    }
 }
 
 #[test]
@@ -161,7 +229,7 @@ fn a_container_is_warned_about_once_at_its_first_read() {
     let read = found[0].labels[0].span;
     assert_eq!(read.start.0 as usize, source.find("d[\"a\"] + 0.5").unwrap());
 
-    let two = "let a = []\nlet b = []\nfor i in 0..2:\n    if i > 0:\n        print(a[0] + b[0])\n    a.append(0.5)\n    b.append(1.5)\n";
+    let two = "let a = []\nlet b = []\nfor i in 0..2:\n    if i > 0:\n        print(a[0])\n        print(b[0])\n    a.append(0.5)\n    b.append(1.5)\n";
     assert_eq!(warnings(two).len(), 2);
 }
 
@@ -210,46 +278,27 @@ fn list_read(before: &str, value: &str, read: &str) -> String {
 }
 
 #[test]
-fn a_read_that_is_right_without_the_type_is_not() {
-    let str_case = "match xs[0]:\n    case \"a\" | \"b\":\n        print(1)\n    case _:\n        print(2)";
-    let show = "fn show(e: str):\n    print(e)\nfn list(e: List<int>):\n    print(e)\n";
-    let get = "fn get() -> str:\n    let xs = []\n    for i in 0..2:\n        if len(xs) > 0:\n            return xs[0]\n        xs.append(\"a\")\n    return \"\"\n";
-    // Floats are found and compared by their bits.
-    for read in ["print(0.5 in xs)", "print(0.5 not in xs)", "print(xs == [0.5])", "print(xs != [0.5])"] {
-        silent(&list_read("", "0.5", read));
-    }
-    // The length of an element with no type is a list's.
-    silent(&list_read("", "[0.5]", "print(len(xs[0]))"));
-    // A str on the left, or in the patterns, compares as strs.
-    for read in ["print(\"a\" == xs[0])", "print(\"a\" != (xs[0]))", "print(\"a\" < xs[0])", str_case] {
-        silent(&list_read("", "\"a\"", read));
-    }
-    // A str, list or dict goes as it is where the type is declared.
-    silent(&list_read(show, "\"a\"", "show(xs[0])"));
-    silent(&list_read(show, "[1]", "list(xs[0])"));
-    silent(&list_read("", "\"a\"", "let y: str = xs[0]\nprint(y)"));
-    silent(&list_read("", "{\"k\": 1}", "let y: Dict<str, int> = xs[0]\nprint(y)"));
-    silent(get);
-    // An empty literal is compared by length, and a typed left operand by type.
-    silent(&list_read("", "\"a\"", "print(xs == [])"));
-    silent(&list_read("", "\"a\"", "print([\"a\"] == xs)"));
-}
-
-#[test]
-fn the_same_read_of_another_type_is_warned_about() {
-    let float_case = "match xs[0]:\n    case 0.5:\n        print(1)\n    case _:\n        print(2)";
-    let bound = "match xs[0]:\n    case \"a\":\n        print(1)\n    case other:\n        print(other)";
-    let show = "fn show(e: float):\n    print(e)\n";
+fn a_read_of_a_str_list_or_dict_is_warned_about() {
+    let case = "match xs[0]:\n    case 0.5:\n        print(1)\n    case _:\n        print(2)";
     advises(&list_read("", "\"a\"", "print(\"a\" in xs)"), "xs: List<str>");
     advises(&list_read("", "\"a\"", "print(len(xs[0]))"), "xs: List<str>");
     advises(&list_read("", "{\"k\": 1}", "print(len(xs[0]))"), "xs: List<Dict<str, int>>");
     advises(&list_read("", "\"a\"", "print(xs[0] == \"a\")"), "xs: List<str>");
-    advises(&list_read("", "\"a\"", bound), "xs: List<str>");
-    advises(&list_read("", "0.5", float_case), "xs: List<float>");
-    advises(&list_read(show, "0.5", "show(xs[0])"), "xs: List<float>");
+    // A str on the left printed 1 for true.
+    advises(&list_read("", "\"a\"", "print(\"a\" == xs[0])"), "xs: List<str>");
+    advises(&list_read("", "\"a\"", "let same = \"a\" == xs[0]\nprint(same)"), "xs: List<str>");
+    advises(&list_read("", "0.5", case), "xs: List<float>");
     advises(&list_read("", "0.5", "let y: float = xs[0]\nprint(y)"), "xs: List<float>");
-    // A list that is read right at one place and wrong at a later one.
-    advises(&list_read("", "[0.5]", "print(len(xs[0]))\nprint(xs[0])"), "xs: List<List<float>>");
+    // -0.0 is found and equal only once the elements are known to be floats.
+    advises(&list_read("", "-1.0 * 0.0", "print(0.0 in xs)\nprint(xs == [0.0])"), "xs: List<float>");
+    // A value passed to a function, and a `match` that binds it, are not
+    // looked into.
+    let show = "fn show(e: float):\n    print(e)\n";
+    silent(&list_read(show, "0.5", "show(xs[0])"));
+    let bound = "match xs[0]:\n    case \"a\":\n        print(1)\n    case other:\n        print(other)";
+    silent(&list_read("", "\"a\"", bound));
+    // The type of `[1]` says nothing of what its sibling holds.
+    silent(&list_read("", "[0.5]", "let n = [[1], xs[0]]\nprint(n)"));
 }
 
 #[test]
@@ -281,23 +330,154 @@ fn a_float_read_through_a_key_is_not() {
 }
 
 /// The warnings' annotations are tried together, and only a set that does not
-/// check is split, so what is advised checks as a whole.
+/// check is split, so what is advised checks as a whole. Each of `n`
+/// containers here holds floats, and a float has no `len` once it is known.
+fn containers(n: usize, fails: impl Fn(usize) -> bool) -> String {
+    (0..n)
+        .map(|i| {
+            let read = if fails(i) { format!("print(len(xs{i}[0]))") } else { format!("print(xs{i}[0])") };
+            format!(
+                "fn f{i}():\n    let xs{i} = []\n    for i in 0..2:\n        if len(xs{i}) > 0:\n            {read}\n        xs{i}.append(0.5)\n"
+            )
+        })
+        .collect()
+}
+
+fn named(found: &[String]) -> Vec<&str> {
+    found.iter().map(|w| w.split('`').nth(1).unwrap()).collect()
+}
+
 #[test]
 fn only_the_containers_that_can_be_annotated_are_advised() {
-    let mut source = String::new();
-    // Every third one appends a list to a list, which has no `+` once typed.
-    for i in 0..9 {
-        let store = if i % 3 == 1 { "xs[0] += [\"b\"]" } else { "print(1)" };
-        source += &format!(
-            "fn f{i}():\n    let xs{i} = []\n    for i in 0..2:\n        if len(xs{i}) > 0:\n            print(xs{i})\n            {}\n        xs{i}.append([\"a\"])\n",
-            store.replace("xs", &format!("xs{i}"))
+    let found = warnings(&containers(9, |i| i % 3 == 1));
+    assert_eq!(named(&found), ["xs0", "xs2", "xs3", "xs5", "xs6", "xs8"], "{found:?}");
+}
+
+/// Splitting stops after a fixed number of checks: the rest is left unsaid.
+#[test]
+fn the_number_of_checks_is_bounded() {
+    let found = warnings(&containers(64, |i| i % 2 == 1));
+    let named = named(&found);
+    assert!(!named.is_empty() && named.len() < 16, "{named:?}");
+    for name in named {
+        assert_eq!(name[2..].parse::<usize>().unwrap() % 2, 0, "{name}");
+    }
+}
+
+/// `d["k"]` is read above the store of a str, with `other` done first.
+fn str_dict(other: &str) -> String {
+    let other = other.replace('\n', "\n    ");
+    format!(
+        "let cfg = {{\"a\": 3, \"b\": \"z\"}}\nlet d = {{}}\nfor i in 0..2:\n    if len(d) > 0:\n        print(d[\"k\"])\n    {other}\n    d[\"k\"] = \"x\"\n"
+    )
+}
+
+/// `xs[0][0]` is read above the append of a list of floats, with `other` done
+/// first.
+fn nested_list(other: &str) -> String {
+    let other = other.replace('\n', "\n    ");
+    format!(
+        "let cfg = {{\"a\": 3, \"b\": \"z\"}}\nlet xs = []\nfor i in 0..2:\n    if len(xs) > 0:\n        print(xs[0][0])\n    {other}\n    xs.append([0.5])\n"
+    )
+}
+
+/// Annotated, an element is read as a str whatever was stored: an int stored
+/// there segfaulted.
+#[test]
+fn a_value_of_a_type_not_seen_gives_no_advice() {
+    advises(&str_dict("print(1)"), "d: Dict<str, str>");
+    for other in [
+        // Stored as it is, or added.
+        "d[\"n\"] = cfg[\"a\"]",
+        "d[\"n\"] = [cfg[\"a\"]][0]",
+        "d[\"k\"] += cfg[\"a\"]",
+        // Through a name that was given one.
+        "let v = cfg[\"a\"]\nd[\"n\"] = v",
+        "let v = \"y\"\nv = cfg[\"a\"]\nd[\"n\"] = v",
+        "let v: str = cfg[\"a\"]\nd[\"n\"] = v",
+        "for v in [cfg[\"a\"]]:\n    d[\"n\"] = v",
+        "let v = \"y\"\nlet w = \"z\"\n(v, w) = (cfg[\"a\"], \"z\")\nd[\"n\"] = v",
+        "fn put(v):\n    let v = v + \"\"\n    d[\"n\"] = v\nput(cfg[\"a\"])",
+        // The dict handed to something else.
+        "let e = d",
+        "let e = d\ne[\"n\"] = 3",
+        "let all = [d]",
+        "let all = {}\nall[\"d\"] = d",
+        "let all = []\nall.append(d)",
+        "let t = (d, 1)",
+        // Another put in its place.
+        "let o = {}\no[\"n\"] = cfg[\"a\"]\nd = o",
+        // Read early and compared with one: the ints were compared.
+        "if len(d) > 0:\n    print(d[\"k\"] == cfg[\"a\"])",
+        "if len(d) > 0:\n    let y = d[\"k\"]\n    y = cfg[\"a\"]\n    print(y)",
+        "if len(d) > 0:\n    let y = d[\"k\"]\n    let l = [y, cfg[\"a\"]]\n    print(l)",
+    ] {
+        silent(&str_dict(other));
+    }
+    // A function or a nested block that writes it.
+    for other in ["fn put(v):\n    d[\"n\"] = v\nput(cfg[\"a\"])", "fn put(v: str):\n    d[\"n\"] = v\nput(cfg[\"a\"])"] {
+        silent(&str_dict(other));
+    }
+    silent(&str_dict("if i > 5:\n    let d = cfg"));
+}
+
+#[test]
+fn an_inner_list_handed_on_gives_no_advice() {
+    advises(&nested_list("print(1)"), "xs: List<List<float>>");
+    advises(&nested_list("if len(xs) > 0:\n    xs[0].append(1.5)\n    xs.append(xs[0])"), "xs: List<List<float>>");
+    for other in [
+        "if len(xs) > 0:\n    xs[0].append(cfg[\"a\"])",
+        "if len(xs) > 0:\n    xs[0][0] = cfg[\"a\"]",
+        "if len(xs) > 0:\n    let inner = xs[0]\n    inner.append(cfg[\"a\"])",
+        "for v in xs:\n    v.append(cfg[\"a\"])",
+        "let inner = []\nif len(xs) > 0:\n    inner = xs[0]\ninner.append(3)",
+        "xs.append([cfg[\"a\"]])",
+        "xs.append(cfg[\"a\"])",
+        "let put = |v: float| xs.append([v])\nput(cfg[\"a\"])",
+    ] {
+        silent(&nested_list(other));
+    }
+    // Late reads too: the list read out can still be written.
+    silent("let cfg = {\"a\": 3, \"b\": \"z\"}\nlet xs = []\nfor i in 0..2:\n    if len(xs) > 0:\n        print(xs[0][0])\n    xs.append([0.5])\nlet inner = xs[0]\ninner.append(cfg[\"a\"])\n");
+}
+
+/// What is put in is of the element type by how it is written.
+#[test]
+fn a_value_plain_from_how_it_is_written_is_advised() {
+    for (value, ty) in [
+        ("float(cfg[\"a\"])", "float"),
+        ("-0.5 * 2", "float"),
+        ("2 * float(i)", "float"),
+        ("total", "float"),
+        ("len(xs) * 0.5", "float"),
+        ("str(cfg[\"a\"])", "str"),
+        ("f\"{i}\" + \"x\"", "str"),
+        ("[i]", "List<int>"),
+        ("[i + 1, len(xs), int(cfg[\"a\"])]", "List<int>"),
+        ("{\"k\": i * 2}", "Dict<str, int>"),
+    ] {
+        advises(
+            &format!(
+                "let cfg = {{\"a\": 3, \"b\": \"z\"}}\nlet total = 0.0\nlet xs = []\nfor i in 0..2:\n    total += 0.5\n    if len(xs) > 0:\n        print(xs[0])\n    xs.append({value})\n"
+            ),
+            &format!("xs: List<{ty}>"),
         );
     }
-    let found = warnings(&source);
-    let named: Vec<&str> = found.iter().map(|w| w.split('`').nth(1).unwrap()).collect();
-    assert_eq!(named, ["xs0", "xs2", "xs3", "xs5", "xs6", "xs8"], "{found:?}");
+    // A loss, as a training script keeps them.
+    advises(
+        "let losses = []\nlet t = zeros([2])\nfor i in 0..2:\n    if len(losses) > 0:\n        print(losses[-1])\n    losses.append(t.sum().item())\n",
+        "losses: List<float>",
+    );
+}
 
-    // Each of these checks alone; both together make one list of two types.
-    let pair = "let xs = []\nlet ys = []\nfor i in 0..2:\n    if len(xs) > 0:\n        print([xs, ys])\n    xs.append(0.5)\n    ys.append(\"a\")\n";
-    advises(pair, "xs: List<float>");
+/// Once the type is known, numbers and strs read out go anywhere.
+#[test]
+fn a_late_read_of_a_number_or_str_goes_anywhere() {
+    let after = "fn show(e: float):\n    print(e)\nfn first() -> float:\n    let d = {}\n    for i in 0..2:\n        if \"a\" in d:\n            print(d[\"a\"])\n        d[\"a\"] = 0.5\n    let total = 0.0\n    for k in d:\n        total = total + d[k]\n    show(d[\"a\"])\n    let kept = [d[\"a\"], total]\n    print(kept)\n    return d[\"a\"]\n";
+    advises(after, "d: Dict<str, float>");
+    let after = "let xs = []\nfor i in 0..2:\n    if len(xs) > 0:\n        print(xs[0])\n    xs.append(0.5)\nlet total = sum(xs)\nlet best = max(xs)\nlet ordered = sorted(xs)\nlet head = xs[0:1]\nlet doubled = [x * 2.0 for x in xs]\nlet has = total in xs\nlet same = xs == ordered\nfor (i, x) in enumerate(xs):\n    print(x + total + best)\n";
+    advises(after, "xs: List<float>");
+    // Per-class sums read early by a compound store, then averaged.
+    let metrics = "fn run(text: str):\n    let pred_n = {}\n    let conf_sum = {}\n    for line in text.split(\"\\n\"):\n        let parts = line.split(\",\")\n        let p = parts[2]\n        let c = float(parts[3])\n        if p in pred_n:\n            pred_n[p] += 1\n            conf_sum[p] += c\n        else:\n            pred_n[p] = 1\n            conf_sum[p] = c\n    for lab in sorted([k for k in pred_n]):\n        print(f\"{lab} {conf_sum[lab] / float(pred_n[lab]):.4f}\")\n";
+    advises(metrics, "conf_sum: Dict<str, float>");
 }

@@ -1154,9 +1154,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - A `let` of an empty list or dict with no type takes its element type from the first store in the file. A read above that store has no type, and compiled code takes the value for an int.
   - A float, str, list or dict element read that way printed as a large number, aborted or segfaulted.
   - The warning is at the first such read. It names the variable and the type to write, such as `d: Dict<str, float>`.
+  - It is given only where all of these hold. Otherwise the compiler says nothing.
+    - Every value put in has the element type by how it is written, such as `0.5`, `float(x)` or `f"{x}"`. A value such as `cfg["a"]` or the result of your own function does not count.
+    - What is read early is only printed, formatted, compared or put back into the same list or dict. A number may also be converted.
+    - What is read early is not tested for truth without a comparison. `""`, `[]` and `-0.0` are true until the type is known.
+    - The list or dict is not passed to your own function, given another name or stored somewhere else.
+    - A list or dict inside it is not read out to be kept or changed elsewhere.
   - There is no warning for int, bool, tensor, tuple, struct or enum elements.
-  - There is none for a read that comes out right without the type, such as `0.5 in xs` on a list of floats.
-  - There is none where the annotation would stop the program from type-checking.
+  - There is none where the annotation would stop the program from type-checking. The compiler checks the program again at most 16 times to find out.
   - There is none for a float read as `d.key`. That read prints the float's bits with the annotation too.
   - Types, generated code and errors are unchanged.
 
