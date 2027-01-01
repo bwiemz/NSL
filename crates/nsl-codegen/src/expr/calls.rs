@@ -609,7 +609,13 @@ impl Compiler<'_> {
                 arg_vals.push(self.compile_expr(builder, state, &arg.value)?);
             }
             let rt_name = format!("nsl_{func_name}");
-            return self.compile_call_by_name(builder, &rt_name, &arg_vals);
+            // `write_file` and `append_file` return nothing.
+            let result = self.compile_call_by_name(builder, &rt_name, &arg_vals)?;
+            // None of the four keeps a str it is given.
+            for (arg, value) in args.iter().zip(arg_vals) {
+                self.free_consumed_str(builder, state, &arg.value, value)?;
+            }
+            return Ok(result);
         }
         // Command-line args
         if func_name == "args" {

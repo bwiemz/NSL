@@ -2351,6 +2351,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - `d[k]` copies a tensor as before. A value read by name (`d.k`, a `grad` target, a dict with mixed value types) stays alive for good.
   - Still kept, as before: a value taken from a parameter, field or list, a value unpacked from a returned tuple (`let (out, k) = step(...)` then `d["k"] = k`; a list releases these), a value returned by an imported function, a value stored from a name that was first passed to a function of yours, a quantized weight, anything stored inside a `grad`, `train` or `distill` block, and everything under `--source-ad` or `--linear-types`.
   - While a `grad` block or train step is open, also in a `@no_grad` function it calls, a release waits until the block ends.
+<!-- Loops over split and over a str free its strs (2027-01-01). -->
+- **A `for` or comprehension over `split` or over a str frees the strs it walks.**
+  - `for w in line.split():`, `for c in word:` and `[len(w) for w in s.split(",")]` freed the list when the loop ended but kept every str in it until the program exited.
+  - They are now freed with the list, at the loop's end, `break` or `return`, where the loop's name is only read: compared, printed, measured, converted to a number, indexed or sliced, joined into a new str, looked up as a dict key, tested with `in`, walked, or used as a str method's receiver or argument.
+  - Kept, as before: a name that is stored, returned, captured, given a second name, passed to a function or method other than `print`, `len`, `int`, `float` and a str's own, tested on its own (`if w:`), or used as `str(w)` or `f"{w}"` alone; a name bound twice in its function, or used outside its loop; a name a `grad`, `train` or `distill` block mentions; and everything under `--linear-types` or `--source-ad`.
+  - Loops of 1,000,000 passes that each walked one of these peaked at 127 to 409 MB and now peak at 13 MB. wordfreq went from 319 to 118 MB and vocab_encode from 479 to 351 MB, each with about 10% less CPU time. clean_text, bpe_encode and metrics_csv changed by 6 MB or less.
+  - Not covered: a split list that `sorted`, `reversed`, `enumerate`, `zip`, `map`, `min` or `max` walks, and one a name holds (`let parts = s.split()`).
+
+<!-- Temporary lists for len, join and in are freed (2027-01-01). -->
+- **A list made only for `len`, `join` or `in` is freed once read.**
+  - `len(s.split())`, `" ".join(line.split())`, `c in s.split(",")`, `"".join([w.upper() for w in words])` and `x in ["a", "b"]` each kept their list until the program exited.
+  - The parts of a `split`, and the new strs a comprehension makes, are freed with the list. A list literal or a comprehension of names and numbers is freed without what it holds.
+  - Only lists of numbers, bools and strs. Not freed: a slice, `sorted`, `reversed` or `zip`, a function's result, and a list a name holds. Not under `--linear-types` or `--source-ad`, or in a `grad` block.
+  - Loops that each did one of these 1,000,000 times peaked at 143 to 299 MB and now peak at 13 MB. clean_text went from 298 to 105 MB. The other text benchmarks did not change.
+
+<!-- Strs made for one use are freed (2027-01-01). -->
+- **A str made only to be read is freed once it has been read.**
+  - Each of these kept the str until the program exited: a comparison (`if w.lower() == "the"`), `in`, a dict key (`d[w.lower()]`, `d[k.upper()] = v`, a dict literal), `len`, `int` and `float`, a str method's receiver or argument, an index, slice or `*`, and the path and text given to `read_file`, `write_file`, `append_file` and `file_exists`.
+  - Only a str the expression itself makes is freed: a `+` or `*`, an f-string that builds one, `str()` of what is not a str, `upper`, `lower`, `strip`, `replace`, `join`, an index or slice of a str, and `read_file`. A str from a name, a field, a list, a dict, a function of your own, `if` or `match` is left alone.
+  - A name bound to `read_file(..)` now frees the file's text when it is bound again or its function ends, unless something else holds it.
+  - A nested function of yours named `read_file` or `str` is not the builtin. What it returns is not freed. In a module that declares one, what the builtin of that name returns is not freed either.
+  - `read_file` allocates up to the file's first zero byte, where the str ends anyway.
+  - Loops that each did one of these peaked at 65 to 258 MB and now peak at 13 MB. On the text benchmarks clean_text went from 316 to 298 MB and vocab_encode from 496 to 480 MB. wordfreq, bpe_encode and metrics_csv did not change, and no run time changed by more than the noise.
+  - Not covered: a str held by a name, and a str your own function returns. The lists `split` makes, and their strs, are in the two entries above.
+
 <!-- Exactness and leaks the PyTorch benchmarks found (2026-12-29). -->
 - **Division by a number, `fn main`, reads of call results, integer batches and `arange` past 2^24.**
   - `tensor / number` is IEEE division, as in NumPy and PyTorch. It multiplied by the rounded reciprocal, so `full([1], 49.0) / 49.0` was not 1. A power-of-two divisor still multiplies (same bits).
@@ -2489,6 +2514,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - `for ch in s` lists the characters and `for k in d` the keys, and `for v in [a, b]`, a comprehension, a slice, `split`, `sorted`, `reversed`, `zip`, `enumerate`, `map` and `filter` build a list to walk. None of these were freed. The list is now freed when the loop ends, also for a comprehension and for `min`, `max`, `sum`, `mean`, `map` and `filter`, and when a `return` leaves the loop. A program's own function with the name of one of those builtins keeps its list.
   - `for ch in s` no longer counts as a use that might keep `s`, so a string built up and then walked is still freed.
   - A loop running 300,000 times over such lists peaked at 414 MB and now peaks at 13 MB. What the list held is not freed by this: 100,000 walks of a 57-character string went from 235 MB to 179 MB, a million walks of `line.split(" ")` from 566 MB to 383 MB, and a million loops over the keys of a fresh dict from 444 MB to 307 MB.
+
+<!-- A loop that takes apart `zip` or `enumerate` counts, and builds no pairs (2027-01-01). -->
+- **`for x, y in zip(a, b)` and `for i, v in enumerate(xs)` no longer build a list of pairs.**
+  - Each pair was a list of its own, about 140 bytes, and none of them was ever freed. A `for` or a comprehension that takes the pair apart now counts, and reads element `i` of each list. A list made for the call, as in `zip(xs[1:], xs)` or `zip(sorted(a), b)`, is now freed when the loop ends.
+  - The loop still reads what the lists held when it started, as it did from the pairs: a list not made for the call is copied first, 8 to 16 bytes an element, and the copy is freed with the loop. A write or an append while the loop runs is not seen by it, where `for x in b` sees a write and CPython sees both.
+  - Peaks and times, before and after: encoding a corpus with a vocabulary went from 496 MB to 214 MB and from 1.05 s to 0.86 s, byte-pair encoding from 335 MB to 126 MB and 0.91 s to 0.77 s, classification metrics over a million labels from 338 MB to 198 MB and 1.34 s to 1.26 s, and ten passes of batched evaluation from 318 MB to 178 MB. Five loops over `zip` of a million elements went from 721 MB and 0.59 s to 26 MB and 0.07 s.
+  - Still builds pairs, which are still never freed: `for p in zip(..)`, a `*rest` pattern, a `zip` or `enumerate` of anything not typed as a list, and one whose result is stored, passed on or given to another function, as in `sorted(zip(a, b))`.
+
+<!-- A comprehension over `range` no longer keeps what only its bounds read (2027-01-01). -->
+- **A function with `[.. for i in range(x.shape[0])]` no longer keeps its caller from freeing `x`.**
+  - A parameter named in the iterable of a comprehension counted as kept, so a tensor made for the call, such as the slice in `predict(data, x[start:end])`, was never freed. A `range` there whose bounds only read (numbers, names, fields, elements, arithmetic and `len`) now counts for nothing, as in a `for` loop, where the function keeps nothing of the parameter in any other place.
+  - "Any other place" is judged by the stricter analysis that list slots already use. The one for temporaries does not look at comprehension conditions, assignment targets or called expressions, and the name in the bound was sometimes all that kept what one of those stored.
+  - Measured: 512 KB slices handed to such a function 960 times peaked at 502 MB and now at 13 MB. Batched evaluation went on from 178 MB to 52 MB at ten passes (318 MB before both changes) and is at 95 MB for thirty (892 MB before), in 0.49 s and 1.38 s where it took 0.67 s and 1.92 s.
+  - Still kept: a bound that calls anything else, as in `range(n_rows(x))`, a parameter the stricter analysis finds kept, and every such parameter in a program with a nested function named like a builtin. A list passed to `zip` still counts as kept by the function that made it, so the predictions that loop walks are not freed (about 0.8 MB a pass).
 
 <!-- A function that returns a name frees what else it owns (2026-12-28). -->
 - **A function that returns its accumulator no longer keeps what it built along the way.**
