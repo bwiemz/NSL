@@ -2497,9 +2497,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 <!-- A comprehension over `range` no longer keeps what only its bounds read (2027-01-01). -->
 - **A function with `[.. for i in range(x.shape[0])]` no longer keeps its caller from freeing `x`.**
-  - A parameter named in the iterable of a comprehension counted as kept, so a tensor made for the call, such as the slice in `predict(data, x[start:end])`, was never freed. A `range` there whose bounds only read (numbers, names, fields, elements, arithmetic and `len`) now counts for nothing, as in a `for` loop.
+  - A parameter named in the iterable of a comprehension counted as kept, so a tensor made for the call, such as the slice in `predict(data, x[start:end])`, was never freed. A `range` there whose bounds only read (numbers, names, fields, elements, arithmetic and `len`) now counts for nothing, as in a `for` loop, where the function keeps nothing of the parameter in any other place.
+  - "Any other place" is judged by the stricter analysis that list slots already use. The one for temporaries does not look at comprehension conditions, assignment targets or called expressions, and the name in the bound was sometimes all that kept what one of those stored.
   - Measured: 512 KB slices handed to such a function 960 times peaked at 502 MB and now at 13 MB. Batched evaluation went on from 178 MB to 52 MB at ten passes (318 MB before both changes) and is at 95 MB for thirty (892 MB before), in 0.49 s and 1.38 s where it took 0.67 s and 1.92 s.
-  - Still kept: a bound that calls anything else, as in `range(n_rows(x))`, and a parameter the comprehension also names elsewhere. A list passed to `zip` still counts as kept by the function that made it, so the predictions that loop walks are not freed (about 0.8 MB a pass).
+  - Still kept: a bound that calls anything else, as in `range(n_rows(x))`, a parameter the stricter analysis finds kept, and every such parameter in a program with a nested function named like a builtin. A list passed to `zip` still counts as kept by the function that made it, so the predictions that loop walks are not freed (about 0.8 MB a pass).
 
 <!-- A function that returns a name frees what else it owns (2026-12-28). -->
 - **A function that returns its accumulator no longer keeps what it built along the way.**

@@ -335,3 +335,79 @@ main()
     let passes = "2\n2 14235\n6 5 7\n2\n2 14235\n10 9 11\n2\n2 14235\n14 13 15\n";
     assert_eq!(out, format!("{passes}4\n8\n12\n"));
 }
+
+/// A name in a range bound was all that kept `x` where another statement stores
+/// it in a part of the body the analysis for temporaries does not walk: a
+/// condition, an index, a callee, or the same in a caller. The tensors stay.
+/// `keep`'s `t` is untyped: such a store takes no reference of its own, so a
+/// caller that frees the argument leaves the list with a dead tensor.
+#[test]
+fn a_tensor_kept_by_a_part_the_analysis_skips_is_not_freed() {
+    let out = stdout_of(
+        r#"fn keep(fs: list<Tensor>, t) -> int:
+    let y = [t]
+    fs.append(y[0])
+    return 0
+
+fn make(fs: list<Tensor>, t) -> () -> int:
+    let n = keep(fs, t)
+    return || n
+
+fn ranged(x: Tensor) -> int:
+    return len([i for i in range(x.shape[0])])
+
+fn condition(fs: list<Tensor>, x: Tensor) -> int:
+    let q = [1 for j in [1] if keep(fs, x) == 0]
+    return len(q) + ranged(x)
+
+fn caller(fs: list<Tensor>, x: Tensor) -> int:
+    return condition(fs, x)
+
+fn target(fs: list<Tensor>, x: Tensor) -> int:
+    let q = [7]
+    q[keep(fs, x)] += 1
+    return len([i for i in range(x.shape[0])])
+
+fn index(fs: list<Tensor>, x: Tensor) -> int:
+    let ys = [7]
+    let q = [ys[keep(fs, x)] for j in [1]]
+    return len([i for i in range(x.shape[0])])
+
+fn summed(fs: list<Tensor>, x: Tensor) -> int:
+    let q = sum([1 for j in [1] if keep(fs, x) == 0])
+    return len([i for i in range(x.shape[0])])
+
+fn callee(fs: list<Tensor>, x: Tensor) -> int:
+    let q = make(fs, x)()
+    return len([i for i in range(x.shape[0])])
+
+fn alias(fs: list<Tensor>, x: Tensor) -> int:
+    let y = x
+    let q = [keep(fs, y) for j in [1]]
+    return len([i for i in range(x.shape[0])])
+
+fn mk(r: int) -> Tensor:
+    return ones([4]) * (r + 2.0)
+
+fn churn() -> int:
+    let n = 0
+    for k in range(30):
+        let c = ones([4]) * float(k + 100)
+        n += int(c.sum().item())
+    return n
+
+fn main():
+    let kept: list<Tensor> = []
+    print(condition(kept, mk(0)), caller(kept, mk(1)), target(kept, mk(2)))
+    print(index(kept, mk(3)), summed(kept, mk(4)), callee(kept, mk(5)))
+    print(alias(kept, mk(6)), churn())
+    for t in kept:
+        print(t.sum().item())
+
+main()
+"#,
+        &["run"],
+        &[("MALLOC_PERTURB_", "165")],
+    );
+    assert_eq!(out, "5 5 4\n4 4 4\n4 13740\n8\n12\n16\n20\n24\n28\n32\n");
+}
