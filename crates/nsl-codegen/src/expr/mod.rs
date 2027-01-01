@@ -722,7 +722,10 @@ impl Compiler<'_> {
     /// rules for list slots prove that a function called as written (as those
     /// slots require) only reads it; see [`crate::escape`].
     pub(crate) fn releases_argument(&self, callee: &str, index: usize, arg: &Expr) -> bool {
-        if self.node_type(arg.id).is_tensor() && self.plain_functions.contains(callee) {
+        if self.node_type(arg.id).is_tensor()
+            && self.plain_functions.contains(callee)
+            && self.library_reads(callee, index)
+        {
             self.escape.temporary_is_captive(callee, index)
         } else {
             self.escape.param_is_captive(callee, index)
