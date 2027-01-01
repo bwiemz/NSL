@@ -12,9 +12,12 @@
 //!   compared), perhaps through a name that is only shown, or put back into the
 //!   same container. A number may also be converted. Nothing read early may be
 //!   tested for truth unless compared: `""`, `[]` and `-0.0` are true until
-//!   the type is known;
+//!   the type is known. A `match` compares it only with literals of its own
+//!   kind, and an `assert` message is a str;
 //! - after that only numbers and strs are read out of it, never a list or dict
-//!   inside it (which could be written through another name); and
+//!   inside it (which could be written through another name);
+//! - only a str is read by member name, as in `d.key`: a float read that way
+//!   is taken for its bits and a bool does not build; and
 //! - the container itself goes nowhere else.
 //!
 //! These are the allowed uses. A use the checker saw that is not allowed here,
@@ -22,7 +25,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use nsl_ast::expr::{Arg, Expr, ExprKind, FStringPart, SubscriptKind};
+use nsl_ast::expr::{Arg, Expr, ExprKind, FStringPart, MatchArm, SubscriptKind};
 use nsl_ast::operator::{AssignOp, BinOp, UnaryOp};
 use nsl_ast::pattern::{Pattern, PatternKind};
 use nsl_ast::stmt::{Stmt, StmtKind};
@@ -176,11 +179,16 @@ pub(crate) fn is_empty_container(expr: &Expr) -> bool {
     }
 }
 
-/// A pattern that only compares.
-fn binds_nothing(pattern: &Pattern) -> bool {
+/// Adds the literals `pattern` compares with to `into`. False if it does
+/// anything but compare.
+fn literals<'p>(pattern: &'p Pattern, into: &mut Vec<&'p Expr>) -> bool {
     match &pattern.kind {
-        PatternKind::Wildcard | PatternKind::Literal(_) => true,
-        PatternKind::Or(alternatives) => alternatives.iter().all(binds_nothing),
+        PatternKind::Wildcard => true,
+        PatternKind::Literal(literal) => {
+            into.push(literal);
+            true
+        }
+        PatternKind::Or(alternatives) => alternatives.iter().all(|p| literals(p, into)),
         _ => false,
     }
 }
@@ -315,13 +323,14 @@ struct Path {
     ty: Type,
     /// How many elements down.
     depth: usize,
+    /// Whether a step of it is by member name.
+    by_name: bool,
 }
 
 /// A name bound to what was read early. It is held to the same uses.
 struct Derived {
     def: Span,
     container: Span,
-    number: bool,
 }
 
 /// The walk that allows uses.
@@ -339,13 +348,20 @@ struct Uses<'a> {
 }
 
 impl Uses<'_> {
+    /// `expr` as a read of a container that is one of the allowed ones.
     fn path(&self, expr: &Expr) -> Option<Path> {
+        // Only a str is read right by member name.
+        self.reached(expr).filter(|path| !path.by_name || path.ty == Type::Str)
+    }
+
+    /// `expr` as any read of a container.
+    fn reached(&self, expr: &Expr) -> Option<Path> {
         match &expr.kind {
-            ExprKind::Paren(inner) => self.path(inner),
+            ExprKind::Paren(inner) => self.reached(inner),
             ExprKind::Ident(_) => {
                 let def = self.names.get(&expr.id)?.1?;
                 let ty = self.containers.get(&def)?.clone();
-                Some(Path { root: expr.id, at: expr.span, def, ty, depth: 0 })
+                Some(Path { root: expr.id, at: expr.span, def, ty, depth: 0, by_name: false })
             }
             ExprKind::Subscript { object, index } if matches!(**index, SubscriptKind::Index(_)) => {
                 self.inside(object, false)
@@ -355,18 +371,14 @@ impl Uses<'_> {
         }
     }
 
-    fn inside(&self, object: &Expr, by_key: bool) -> Option<Path> {
-        let mut path = self.path(object)?;
+    fn inside(&self, object: &Expr, by_name: bool) -> Option<Path> {
+        let mut path = self.reached(object)?;
         path.ty = match path.ty {
             Type::Dict(_, value) => *value,
-            Type::List(elem) if !by_key => *elem,
+            Type::List(elem) if !by_name => *elem,
             _ => return None,
         };
-        // Generated code takes a float's bits for the number through `.key`,
-        // annotated or not.
-        if by_key && matches!(path.ty, Type::Float | Type::F32 | Type::F64) {
-            return None;
-        }
+        path.by_name |= by_name;
         path.depth += 1;
         Some(path)
     }
@@ -551,8 +563,7 @@ impl Uses<'_> {
 
     /// Bind the name at `def` to what was read early from `container`.
     fn derive(&mut self, def: Span, container: Span) {
-        let number = self.containers.get(&container).and_then(element).is_some_and(is_number);
-        self.derived.push(Derived { def, container, number });
+        self.derived.push(Derived { def, container });
     }
 
     /// `expr`'s value is looked at and dropped.
@@ -652,13 +663,41 @@ impl Uses<'_> {
         }
         let number = match self.path(expr) {
             Some(path) => is_number(&path.ty),
-            None => {
-                let def = self.names.get(&expr.id).and_then(|&(_, def)| def);
-                self.derived.iter().all(|d| Some(d.def) != def || d.number)
-            }
+            // By how it is written: a key bound to another name is still a str.
+            None => [Type::Float, Type::Int, Type::Bool].iter().any(|want| self.written_as(expr, want)),
         };
         if number {
             self.shown(expr);
+        }
+    }
+
+    /// Whether `expr`, which reads a container, gives a `want` by how it is
+    /// written.
+    fn written_as(&self, expr: &Expr, want: &Type) -> bool {
+        self.owner(expr).is_some_and(|owner| self.is(expr, want, owner, None, &mut Vec::new()))
+    }
+
+    /// `match subject:`. A literal is compared as the subject's type says:
+    /// once that is known, `case none` stops the program, and `case true`
+    /// matches a float that it did not.
+    fn matched(&mut self, subject: &Expr, arms: &[MatchArm]) {
+        let mut compared = Vec::new();
+        if !arms.iter().all(|arm| literals(&arm.pattern, &mut compared)) {
+            return;
+        }
+        // Each literal and the subject are of one of these.
+        let kinds: [&[Type]; 3] = [&[Type::Float, Type::Int], &[Type::Str], &[Type::Bool]];
+        let fits = compared.is_empty()
+            || kinds.iter().any(|kind| {
+                kind.iter().any(|want| self.written_as(subject, want))
+                    && compared.iter().all(|literal| {
+                        // A literal reads no container, so any owner does.
+                        let owner = Span::DUMMY;
+                        kind.iter().any(|want| self.is(literal, want, owner, None, &mut Vec::new()))
+                    })
+            });
+        if fits {
+            self.shown(subject);
         }
     }
 
@@ -704,12 +743,7 @@ impl Uses<'_> {
             self.allowed.insert(path.root);
         } else if matches!(pattern.kind, PatternKind::Ident(_)) {
             self.allow(&path, true);
-            // A dict's loop name is a key, which is a str.
-            if matches!(path.ty, Type::Dict(..)) {
-                self.derived.push(Derived { def: pattern.span, container: path.def, number: false });
-            } else {
-                self.derive(pattern.span, path.def);
-            }
+            self.derive(pattern.span, path.def);
         }
     }
 
@@ -745,7 +779,13 @@ impl Uses<'_> {
             Some("assert") => {
                 if let [condition, message @ ..] = args {
                     self.tested(&condition.value);
-                    message.iter().for_each(|arg| self.shown(&arg.value));
+                    // A message that is not a str does not build once its type
+                    // is known.
+                    for arg in message {
+                        if self.written_as(&arg.value, &Type::Str) {
+                            self.shown(&arg.value);
+                        }
+                    }
                 }
             }
             Some("len") => args.iter().for_each(|arg| match self.path(&arg.value) {
@@ -801,9 +841,7 @@ impl Visitor for Uses<'_> {
                 elif_clauses.iter().for_each(|(condition, _)| self.tested(condition));
             }
             StmtKind::While { condition, .. } => self.tested(condition),
-            StmtKind::Match { subject, arms } if arms.iter().all(|arm| binds_nothing(&arm.pattern)) => {
-                self.shown(subject);
-            }
+            StmtKind::Match { subject, arms } => self.matched(subject, arms),
             StmtKind::VarDecl { pattern, type_ann, value: Some(value), .. } => {
                 self.bound(pattern, type_ann.is_some(), value);
             }

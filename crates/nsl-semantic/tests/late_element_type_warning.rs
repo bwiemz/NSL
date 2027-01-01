@@ -309,9 +309,10 @@ fn comparing_whole_containers_without_their_type_is_warned_about() {
 }
 
 /// Generated code reads a float through `.key` as its bits, with the
-/// annotation too, so annotating is not advised for it.
+/// annotation too, and does not build a bool read that way. Only a str read by
+/// member name is advised.
 #[test]
-fn a_float_read_through_a_key_is_not() {
+fn only_a_str_is_read_by_member_name() {
     let above = |value: &str, read: &str| {
         format!("let d = {{}}\nfor i in 0..2:\n    if len(d) > 0:\n        {read}\n    d[\"a\"] = {value}\n")
     };
@@ -320,13 +321,106 @@ fn a_float_read_through_a_key_is_not() {
     silent(&above("0.5", "print(d[\"a\"])\n        print(d.a)"));
     silent(&above("{\"b\": 0.5}", "print(d.a.b)"));
     silent(&above("{\"b\": 0.5}", "print(d[\"a\"].b)"));
-    // A str, list or dict is read right once its type is known.
+    for value in ["true", "1", "[true]", "{\"c\": \"x\"}"] {
+        let value = format!("{{\"b\": {value}}}");
+        for read in ["print(d.a.b)", "print(d[\"a\"].b)", "let y = d.a.b\n        print(y)"] {
+            silent(&above(&value, read));
+        }
+        // Nor once the type is known.
+        silent(&format!("{}print(d.a.b)\n", above(&value, "print(d[\"a\"])")));
+    }
+    silent(&above("[0.5]", "print(d.a)"));
+    silent(&above("{\"b\": 1}", "print(d.a)"));
+    // A list of dicts, and a bool further down.
+    silent(&list_read("", "{\"b\": true}", "print(xs[0].b)"));
+    silent(&above("{\"b\": {\"c\": true}}", "print(d.a.b.c)"));
+    silent(&above("{\"b\": {\"c\": true}}", "print(d.a[\"b\"][\"c\"])"));
+    // By key, a bool is read right.
+    advises(&above("{\"b\": true}", "print(d[\"a\"][\"b\"])"), "d: Dict<str, Dict<str, bool>>");
     advises(&above("\"x\"", "print(d.a)"), "d: Dict<str, str>");
-    advises(&above("[0.5]", "print(d.a)"), "d: Dict<str, List<float>>");
-    advises(&above("{\"b\": 1}", "print(d.a.b)"), "d: Dict<str, Dict<str, int>>");
+    advises(&above("{\"b\": \"x\"}", "print(d.a.b)"), "d: Dict<str, Dict<str, str>>");
+    advises(&above("{\"b\": \"x\"}", "print(d[\"a\"].b)"), "d: Dict<str, Dict<str, str>>");
+    advises(&list_read("", "{\"b\": \"x\"}", "print(xs[0].b)"), "xs: List<Dict<str, str>>");
     // One such dict does not silence another container.
     let both = format!("{}{}", above("0.5", "print(d.a)"), list_read("", "0.5", "print(xs[0])"));
     advises(&both, "xs: List<float>");
+}
+
+/// `match` on a read of a list of `value`s with the one pattern `pattern`.
+fn matched(value: &str, pattern: &str) -> String {
+    let read = format!("match xs[0]:\n    case {pattern}:\n        print(1)\n    case _:\n        print(2)");
+    list_read("", value, &read)
+}
+
+// Annotated, `case none` stopped the program and `case true` matched 1.0.
+#[test]
+fn a_match_against_another_kind_of_literal_is_not() {
+    for (value, ty, own, others) in [
+        ("0.5", "float", ["0.5", "1", "0.5 | 1.5"], ["none", "true", "\"a\"", "0.5 | \"a\""]),
+        ("\"x\"", "str", ["\"x\"", "\"\"", "\"x\" | \"y\""], ["none", "true", "1", "\"x\" | 1"]),
+    ] {
+        for pattern in own {
+            advises(&matched(value, pattern), &format!("xs: List<{ty}>"));
+        }
+        for pattern in others {
+            silent(&matched(value, pattern));
+        }
+    }
+    // A list or a dict is compared with no literal.
+    for value in ["[0.5]", "{\"k\": 1}"] {
+        for pattern in ["none", "1", "\"x\""] {
+            silent(&matched(value, pattern));
+        }
+        advises(&matched(value, "_"), &format!("xs: List<{}>", if value.starts_with('[') { "List<float>" } else { "Dict<str, int>" }));
+    }
+    // Through a name.
+    for pattern in ["none", "true"] {
+        let read = format!("let y = xs[0]\nmatch y:\n    case {pattern}:\n        print(1)\n    case _:\n        print(2)");
+        silent(&list_read("", "0.5", &read));
+    }
+    advises(&list_read("", "0.5", "let y = xs[0]\nmatch y:\n    case 0.5:\n        print(1)"), "xs: List<float>");
+}
+
+#[test]
+fn an_assert_message_that_is_not_a_str_is_not() {
+    for value in ["0.5", "[0.5]", "{\"k\": \"x\"}"] {
+        for message in ["xs[0]", "xs", "(xs[0])"] {
+            silent(&list_read("", value, &format!("assert(len(xs) > 0, {message})")));
+        }
+        silent(&list_read("", value, "let y = xs[0]\nassert(len(xs) > 0, y)"));
+    }
+    silent(&list_read("", "0.5", "assert(len(xs) > 0, -xs[0])"));
+    silent(&list_read("", "0.5", "assert(len(xs) > 0, xs[0] + 1.0)"));
+    for message in ["xs[0]", "\"m\" + xs[0]", "f\"{xs[0]}\"", "str(xs[0])"] {
+        advises(&list_read("", "\"x\"", &format!("assert(len(xs) > 0, {message})")), "xs: List<str>");
+    }
+    advises(&list_read("", "\"x\"", "let y = xs[0]\nassert(len(xs) > 0, y)"), "xs: List<str>");
+}
+
+// A key bound to a second name is still a str: `int(z)` parses it once the
+// type is known.
+#[test]
+fn a_conversion_of_a_key_by_another_name_is_not() {
+    let over_keys = |body: &str| {
+        let body = body.replace('\n', "\n        ");
+        format!("let d = {{}}\nfor i in 0..2:\n    for k in d:\n        {body}\n    d[\"a\"] = 1.5\n")
+    };
+    for body in [
+        "print(int(k))",
+        "let z = k\nprint(int(z))",
+        "let z = k\nprint(float(z))",
+        "let z = k\nif int(z) > 0:\n    print(1)",
+        "let z = k\nlet w = z\nprint(int(w))",
+        "let z = k + k\nprint(int(z))",
+        "print(int(k + k))",
+        "print(float(k * 2))",
+    ] {
+        silent(&over_keys(body));
+    }
+    advises(&over_keys("let z = k\nprint(z)"), "d: Dict<str, float>");
+    advises(&over_keys("let y = d[k]\nprint(int(y))"), "d: Dict<str, float>");
+    advises(&over_keys("print(int(d[k] * 2.0))"), "d: Dict<str, float>");
+    advises(&list_read("", "0.5", "for x in xs:\n    print(int(x))"), "xs: List<float>");
 }
 
 /// The warnings' annotations are tried together, and only a set that does not
