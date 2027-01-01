@@ -2464,10 +2464,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
     - a list or dict passed by name to a parameter declared as one, where the function only reads it: looks elements up or sets them, appends, walks it, prints it, or passes it to another function that only reads it.
   - Still kept:
     - a result that no name holds: `total(make(i))`, `for x in make(i)`, or a call on its own line;
-    - anything to or from a function that is recursive, decorated, imported, nested, a method, or called through a value;
+    - anything to or from a function that is decorated, imported, nested, a method, or called through a value;
+    - what only a function's own recursive call, direct or through others, could show: that a result it takes from one and returns is new, or that a parameter it hands back to one is only read. Recursion that does neither is no obstacle;
+    - a result under a name that also holds a value of another kind, such as a dict from a function where the same name elsewhere holds a list. The other values are freed as before;
     - an argument to a parameter of any other type, of none, or marked `*`, and one that the function returns, stores, gives a second name, captures or passes to anything else;
     - lists of lists, tensors or structs, and dicts of them;
-    - the strings in a freed list, and the key strings of a dict that came from a function or was passed to one, as those of a walked dict are;
+    - the strings in a freed list, and the key strings of a dict that came from a function or was passed to one, as those of a walked dict are. Where a name bound to a `{...}` is later assigned such a result, the keys of the `{...}` are kept too;
+    - both of these in a very large body: where its `return`s and its end, times the names it would free, come to more than 10,000, nothing known of functions is used there, since every way out compiles a free of every name;
     - everything here, in a function (or a top level) with a `train`, `grad` or `distill` block, and under `--source-ad` or `--linear-types`.
   - A function's behaviour is not relied on in a body where a local or parameter has its name.
 

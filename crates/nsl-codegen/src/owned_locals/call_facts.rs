@@ -7,8 +7,10 @@
 //!
 //! The body is walked by the rules a name owns its values by, taking no share
 //! and no reference of a list's own: those are uses that keep. A fact rests
-//! only on facts already proven, so no function is proven by way of itself,
-//! and recursion is left alone.
+//! only on facts already proven, so no function is proven by way of itself:
+//! what only its own recursive call could show stays unknown. Recursion that
+//! neither returns what such a call did nor hands a parameter back to it is
+//! no obstacle.
 //!
 //! Only lists and dicts of ints, floats, bools and strs. A caller frees such a
 //! dict without its keys: the function may have walked it and kept one.
@@ -51,26 +53,32 @@ impl CallFacts {
                 || def.params.iter().any(|p| declared(facts, p.type_ann.as_ref()).is_some())
         };
         let candidates: Vec<_> = functions.iter().filter(|(_, def)| has(def)).collect();
+        let by_name: HashMap<&str, usize> =
+            candidates.iter().enumerate().map(|(i, (name, _))| (name.as_str(), i)).collect();
         // Who calls what: a function is walked again only when one it calls
         // is proven to do more.
-        let mut callers: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut calls = vec![Vec::new(); candidates.len()];
+        let mut callers = vec![Vec::new(); candidates.len()];
         for (i, (_, def)) in candidates.iter().enumerate() {
             let mut callees = Callees(HashSet::new());
             for stmt in &def.body.stmts {
                 callees.visit_stmt(stmt);
             }
-            for callee in callees.0 {
-                callers.entry((facts.name)(callee)).or_default().push(i);
+            let callee = |sym| by_name.get((facts.name)(sym).as_str()).copied();
+            calls[i] = callees.0.into_iter().filter_map(callee).collect();
+            calls[i].sort_unstable();
+            for &j in &calls[i] {
+                callers[j].push(i);
             }
         }
         let mut known = CallFacts::default();
-        let mut queue: VecDeque<usize> = (0..candidates.len()).collect();
+        let mut queue: VecDeque<usize> = callees_first(&calls).into();
         let mut queued = vec![true; candidates.len()];
         while let Some(i) = queue.pop_front() {
             queued[i] = false;
             let (name, def) = candidates[i];
             if summarize(def, facts, &known).is_some_and(|found| known.add(name, found)) {
-                for &caller in callers.get(name).into_iter().flatten() {
+                for &caller in &callers[i] {
                     if !std::mem::replace(&mut queued[caller], true) {
                         queue.push_back(caller);
                     }
@@ -92,6 +100,33 @@ impl CallFacts {
         }
         grew
     }
+}
+
+/// The functions, each after those it calls where no cycle of calls prevents
+/// it: a large caller is then walked once, not again for every one of them.
+fn callees_first(calls: &[Vec<usize>]) -> Vec<usize> {
+    let mut order = Vec::with_capacity(calls.len());
+    let mut seen = vec![false; calls.len()];
+    // By hand: a chain of calls may be longer than the stack is deep. Each
+    // entry is a function and how many of its calls have been followed.
+    let mut path = Vec::new();
+    for first in 0..calls.len() {
+        if !std::mem::replace(&mut seen[first], true) {
+            path.push((first, 0));
+        }
+        while let Some((function, followed)) = path.pop() {
+            match calls[function].get(followed) {
+                Some(&callee) => {
+                    path.push((function, followed + 1));
+                    if !std::mem::replace(&mut seen[callee], true) {
+                        path.push((callee, 0));
+                    }
+                }
+                None => order.push(function),
+            }
+        }
+    }
+    order
 }
 
 /// The names a body calls as written.
@@ -377,7 +412,37 @@ fn inner(n: int) -> list<str>:
     }
 
     #[test]
-    fn recursion_is_never_proven() {
+    fn callees_come_before_their_callers() {
+        assert_eq!(callees_first(&[vec![1, 2], vec![2], vec![]]), [2, 1, 0]);
+        assert_eq!(callees_first(&[vec![], vec![0, 2], vec![0]]), [0, 2, 1]);
+        // A cycle has no such order: each is still there once.
+        assert_eq!(callees_first(&[vec![0, 1], vec![2], vec![0]]), [2, 1, 0]);
+        let chain: Vec<_> = (1..100_000).map(|next| vec![next]).chain([Vec::new()]).collect();
+        assert!(callees_first(&chain).into_iter().rev().eq(0..100_000));
+    }
+
+    #[test]
+    fn recursion_that_does_not_carry_the_container_is_proven() {
+        let found = facts(
+            "
+fn mk(n: int) -> list<int>:
+    if n > 0:
+        mk(n - 1)
+    return [n]
+
+fn peek(p: list<int>, n: int) -> int:
+    if n > 0:
+        return peek([0], n - 1) + len(p)
+    return len(p)
+",
+            &["mk", "peek"],
+        );
+        assert_eq!(found[0], (Some(Heap::List), vec![false]));
+        assert_eq!(found[1], (None, vec![true, false]));
+    }
+
+    #[test]
+    fn nothing_is_proven_by_way_of_itself() {
         let found = facts(
             "
 fn down(n: int, p: list<int>) -> list<int>:

@@ -178,6 +178,83 @@ fn memory_is_bounded_where_a_local_takes_a_functions_name() {
     runs_in_150_mb(MEM_SHADOW, "4999950000\n1");
 }
 
+/// A result of another kind than the name's other values is left alone, and
+/// those are freed as before: a list, a string, a struct and a counted read.
+#[test]
+#[cfg(target_os = "linux")]
+fn memory_is_bounded_where_a_name_also_takes_a_result_of_another_kind() {
+    prints(KINDS_APART);
+    runs_in_150_mb(MEM_LIST_NAME, "20000000\n1");
+    runs_in_150_mb(MEM_STR_NAME, "211888890\n2");
+    runs_in_150_mb(MEM_STRUCT_NAME, "1500000\n2");
+    runs_in_150_mb(MEM_READ_NAME, "499999500000\n1");
+}
+
+/// The slot that takes a dict a function made keeps its keys, and the name's
+/// other slots free theirs.
+#[test]
+#[cfg(target_os = "linux")]
+fn memory_is_bounded_for_literal_dicts_beside_one_a_function_made() {
+    prints(KEYS_BESIDE_A_RESULT);
+    runs_in_150_mb(MEM_KEYS_BESIDE, "3000000\n1");
+}
+
+/// Recursion that neither returns what its own call did nor hands a parameter
+/// back to it leaves a function with its facts.
+#[test]
+#[cfg(target_os = "linux")]
+fn memory_is_bounded_around_recursion_that_carries_no_container() {
+    runs_in_150_mb(MEM_RECURSION, "16000000");
+}
+
+/// Facts come through a chain of functions each declared before the one it
+/// calls.
+#[test]
+#[cfg(target_os = "linux")]
+fn memory_is_bounded_through_a_chain_declared_caller_first() {
+    let links: String = (0..40)
+        .map(|i| {
+            let next = i + 1;
+            format!("fn len{i}(p: list<int>) -> int:\n    return len{next}(p)\n\n")
+                + &format!("fn make{i}(n: int) -> list<int>:\n    return make{next}(n)\n\n")
+        })
+        .collect();
+    let source = format!(
+        "{links}fn len40(p: list<int>) -> int:\n    return len(p)\n\n\
+         fn make40(n: int) -> list<int>:\n    return [n, n, n, n, n, n, n, n]\n\n\
+         fn main():\n    let total = 0\n    for i in range(2000000):\n        \
+         let xs = make0(i)\n        total += len0(xs)\n    print(total)\nmain()\n"
+    );
+    runs_in_150_mb(&source, "16000000");
+}
+
+/// Every way out of a body frees every slot. One with very many of both is
+/// compiled without what is known of functions, so that its results and what
+/// it lends get no slot, and the code does not grow as the square of its size.
+#[test]
+fn a_very_large_body_has_no_slots_for_the_sake_of_calls() {
+    let n = 200;
+    let arms: String = (0..n)
+        .map(|i| {
+            format!("    let a{i} = make({i})\n    if k == {i}:\n        return total(a{i})\n")
+        })
+        .collect();
+    let source = format!(
+        "fn make(i: int) -> list<int>:\n    return [i]\n\n\
+         fn total(p: list<int>) -> int:\n    return p[0] + 1\n\n\
+         fn pick(k: int) -> int:\n{arms}    return 0\n\n\
+         fn main():\n    print(pick(7))\n    print(pick({n}))\nmain()\n"
+    );
+    prints((&source, "8\n0"));
+    let dir = tempfile::tempdir().unwrap();
+    let out = nsl(dir.path(), &source, &[], &["build", "--dump-ir", "-o", "prog"]);
+    let ir = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{ir}");
+    // A free of each result on each way out would be some 40,000 calls.
+    let calls = ir.lines().filter(|line| line.contains("call fn")).count();
+    assert!((2 * n..6 * n).contains(&calls), "{calls} calls");
+}
+
 /// A field, a constructor, a list, a dict, a tuple, a literal, a comprehension, a
 /// closure, another name and a `return` each keep what they were given.
 const KEPT_BY_THE_CALLEE: (&str, &str) = (
@@ -1445,5 +1522,211 @@ fn main():
     let other = |k: int| g + k
     print(sum)
     print(other(1))
+main()
+"#;
+
+/// Each name takes values of one kind from `{...}`, `[...]` and reads, and of
+/// another from a function, in blocks of their own.
+const KINDS_APART: (&str, &str) = (
+    r#"fn words(out: list<str>) -> list<str>:
+    let w = ["x", "y"]
+    out.append(w[0])
+    return w
+
+fn make(i: int) -> dict<str, int>:
+    return {"zz": i}
+
+fn main():
+    let seen: list<str> = []
+    let rows: list<list<int>> = [[0], [0]]
+    for i in range(3):
+        if i > 0:
+            let x = [i, i + 1]
+            print(x)
+            let n = rows[0]
+            print(n)
+        if i > 1:
+            let x = make(i)
+            print(x)
+            let n = words(seen)
+            print(n)
+        let row = [i]
+        rows[0] = row
+    let y = [1]
+    print(y)
+    y = [2]
+    print(y)
+    print(seen)
+    print(rows)
+main()
+"#,
+    r#"[1, 2]
+[0]
+[2, 3]
+[1]
+{"zz": 2}
+["x", "y"]
+[1]
+[2]
+["x"]
+[[2], [0]]"#,
+);
+
+#[cfg(target_os = "linux")]
+const MEM_LIST_NAME: &str = r#"fn make() -> dict<str, int>:
+    return {"zz": 1}
+
+fn main():
+    let acc = 0
+    for i in range(1000000):
+        let x = [i for j in range(20)]
+        acc += len(x)
+    print(acc)
+    if acc > 0:
+        let x = make()
+        print(len(x))
+main()
+"#;
+
+#[cfg(target_os = "linux")]
+const MEM_STR_NAME: &str = r#"fn words() -> list<str>:
+    return ["a", "b"]
+
+fn main():
+    let acc = 0
+    for i in range(3000000):
+        let s = "a line long enough that keeping every one of them shows, number " + str(i)
+        acc += len(s)
+    print(acc)
+    if acc > 0:
+        let s = words()
+        print(len(s))
+main()
+"#;
+
+#[cfg(target_os = "linux")]
+const MEM_STRUCT_NAME: &str = r#"struct P:
+    a: int
+    b: int
+    c: int
+    d: int
+    e: int
+    f: int
+    g: int
+    h: int
+
+fn words() -> list<str>:
+    return ["a", "b"]
+
+fn main():
+    let acc = 0
+    for i in range(3000000):
+        let p = P(a=i, b=i, c=i, d=i, e=i, f=i, g=i, h=i)
+        acc += p.h % 2
+    print(acc)
+    if acc > 0:
+        let p = words()
+        print(len(p))
+main()
+"#;
+
+#[cfg(target_os = "linux")]
+const MEM_READ_NAME: &str = r#"fn make() -> dict<str, int>:
+    return {"zz": 1}
+
+fn main():
+    let acc = 0
+    let rows: list<list<int>> = [[0], [0], [0], [0]]
+    for i in range(1000000):
+        let row = [i for j in range(30)]
+        rows[i % 4] = row
+        let n = rows[i % 4]
+        acc += n[0]
+    print(acc)
+    if acc > 0:
+        let n = make()
+        print(len(n))
+main()
+"#;
+
+/// A name's literal dicts share a slot, or not, with one a function made and
+/// walked, whose keys a list still holds.
+const KEYS_BESIDE_A_RESULT: (&str, &str) = (
+    r#"fn walked(i: int, out: list<str>) -> dict<str, int>:
+    let d = {}
+    d["key number " + str(i)] = i
+    for k in d:
+        out.append(k)
+    return d
+
+fn main():
+    let keys: list<str> = []
+    for i in range(3):
+        let d = {"own " + str(i): i}
+        print(d)
+        d = walked(i, keys)
+        print(d)
+    for i in range(3, 6):
+        if i > 0:
+            let e = {"lit " + str(i): i}
+            print(e)
+        if i > 1:
+            let e = walked(i, keys)
+            print(e)
+    let junk = []
+    for i in range(100):
+        junk.append("overwrite " + str(i))
+    print(keys)
+main()
+"#,
+    r#"{"own 0": 0}
+{"key number 0": 0}
+{"own 1": 1}
+{"key number 1": 1}
+{"own 2": 2}
+{"key number 2": 2}
+{"lit 3": 3}
+{"key number 3": 3}
+{"lit 4": 4}
+{"key number 4": 4}
+{"lit 5": 5}
+{"key number 5": 5}
+["key number 0", "key number 1", "key number 2", "key number 3", "key number 4", "key number 5"]"#,
+);
+
+#[cfg(target_os = "linux")]
+const MEM_KEYS_BESIDE: &str = r#"fn make() -> dict<str, int>:
+    return {"zz": 1}
+
+fn main():
+    let acc = 0
+    for i in range(3000000):
+        let d = {"a rather long key, one whose leak would show soon enough if it were kept": i}
+        acc += len(d)
+    print(acc)
+    if acc > 0:
+        let d = make()
+        print(len(d))
+main()
+"#;
+
+#[cfg(target_os = "linux")]
+const MEM_RECURSION: &str = r#"fn mk(n: int) -> list<int>:
+    if n > 0:
+        mk(n - 1)
+    return [n, n, n, n, n, n, n, n]
+
+fn peek(p: list<int>, n: int) -> int:
+    if n > 0:
+        return peek([0], n - 1) + len(p)
+    return len(p)
+
+fn main():
+    let acc = 0
+    for i in range(1000000):
+        let r = mk(0)
+        let s = [i, i, i, i, i, i, i, i]
+        acc += peek(s, 0) + len(r)
+    print(acc)
 main()
 "#;
