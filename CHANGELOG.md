@@ -2495,6 +2495,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - Peaks and times, before and after: encoding a corpus with a vocabulary went from 496 MB to 214 MB and from 1.05 s to 0.84 s, byte-pair encoding from 335 MB to 113 MB and 0.91 s to 0.74 s, classification metrics over a million labels from 338 MB to 198 MB and 1.34 s to 1.24 s, and ten passes of batched evaluation from 318 MB to 178 MB and 0.66 s to 0.55 s. Five loops over `zip` of a million elements went from 721 MB and 0.59 s to 13 MB and 0.03 s.
   - Still builds pairs, which are still never freed: `for p in zip(..)`, a `*rest` pattern, a `zip` or `enumerate` of anything not typed as a list, and one whose result is stored, passed on or given to another function, as in `sorted(zip(a, b))`.
 
+<!-- A comprehension over `range` no longer keeps what only its bounds read (2027-01-01). -->
+- **A function with `[.. for i in range(x.shape[0])]` no longer keeps its caller from freeing `x`.**
+  - A parameter named in the iterable of a comprehension counted as kept, so a tensor made for the call, such as the slice in `predict(data, x[start:end])`, was never freed. A `range` there whose bounds only read (numbers, names, fields, elements, arithmetic and `len`) now counts for nothing, as in a `for` loop.
+  - Measured: 512 KB slices handed to such a function 960 times peaked at 502 MB and now at 13 MB. Batched evaluation went on from 178 MB to 52 MB at ten passes (318 MB before both changes) and is at 95 MB for thirty (892 MB before), in 0.49 s and 1.38 s where it took 0.67 s and 1.92 s.
+  - Still kept: a bound that calls anything else, as in `range(n_rows(x))`, and a parameter the comprehension also names elsewhere. A list passed to `zip` still counts as kept by the function that made it, so the predictions that loop walks are not freed (about 0.8 MB a pass).
+
 <!-- A function that returns a name frees what else it owns (2026-12-28). -->
 - **A function that returns its accumulator no longer keeps what it built along the way.**
   - `return s` counted as a use that might keep the string, so none of the values `s` had held were freed. A function that built a 2000-character string and returned it, called 20 times, peaked at 41 MB; it now peaks at 13 MB.

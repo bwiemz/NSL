@@ -254,3 +254,84 @@ print(kept.t)
         "tensor([2.0, 2.0, 2.0, 2.0])\ntensor([3.0, 3.0, 3.0, 3.0])\n"
     );
 }
+
+/// A comprehension over `range(x.shape[0])` only reads `x`: the 512 KB slices
+/// given to it are freed. 60 MB a pass over the 4 MB tensor, 480 MB in all.
+#[test]
+#[cfg(target_os = "linux")]
+fn tensors_a_comprehension_only_ranges_over_are_freed() {
+    runs_in_150_mb(
+        r#"fn picks(x: Tensor) -> list<int>:
+    return [i for i in range(x.shape[0])]
+
+fn spans(x: Tensor) -> list<int>:
+    return [i for i in 0..x.shape[0]]
+
+fn main():
+    let x = ones([4096, 256])
+    let n = 0
+    for p in range(60):
+        let start = 0
+        while start < 4096:
+            n += len(picks(x[start:start + 512]))
+            n += len(spans(x[start:start + 512]))
+            start += 512
+    print(n)
+    print("done")
+
+main()
+"#,
+    );
+}
+
+/// What such a function also stores, hands back, lists or captures stays.
+#[test]
+fn what_a_function_with_a_range_comprehension_keeps_survives() {
+    let out = stdout_of(
+        r#"fn churn() -> int:
+    let n = 0
+    for i in range(30):
+        let c = ones([2, 2]) * float(i + 100)
+        let l = [i, i + 1, i + 2]
+        n += int(c.sum().item()) + l[2]
+    return n
+
+fn store(out: list<Tensor>, t: Tensor) -> bool:
+    out.append(t)
+    return true
+
+fn stored(t: Tensor, out: list<Tensor>) -> int:
+    return len([i for i in range(t.shape[0]) if i > 0 or store(out, t)])
+
+fn handed_back(t: Tensor) -> Tensor:
+    print(len([i for i in range(t.shape[0])]))
+    return t
+
+fn listed(t: Tensor) -> list<Tensor>:
+    return [t for i in range(t.shape[0])]
+
+fn captured(t: Tensor) -> list<() -> Tensor>:
+    return [|| t for i in range(t.shape[0])]
+
+fn main():
+    let data = ones([2, 2])
+    let kept: list<Tensor> = []
+    for k in range(3):
+        let f = float(k + 1)
+        let n = stored(data * f, kept)
+        let back = handed_back(data * (f + 0.5))
+        let ts = listed(data * (f + 0.25))
+        let fs = captured(data * (f + 0.75))
+        print(n, churn())
+        print(back.sum().item(), ts[1].sum().item(), fs[0]().sum().item())
+    for t in kept:
+        print(t.sum().item())
+
+main()
+"#,
+        &["run"],
+        &[("MALLOC_PERTURB_", "165")],
+    );
+    let passes = "2\n2 14235\n6 5 7\n2\n2 14235\n10 9 11\n2\n2 14235\n14 13 15\n";
+    assert_eq!(out, format!("{passes}4\n8\n12\n"));
+}
