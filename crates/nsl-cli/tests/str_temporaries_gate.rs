@@ -46,9 +46,14 @@ const CHURN: &str = r##"fn churn() -> int:
 /// Run `body` after `churn` and compare what it prints.
 #[track_caller]
 fn prints_after_churn(body: &str, expected: &str) {
-    let dir = tempfile::tempdir().unwrap();
+    prints_in(tempfile::tempdir().unwrap().path(), body, expected);
+}
+
+/// The same, run in `dir`.
+#[track_caller]
+fn prints_in(dir: &Path, body: &str, expected: &str) {
     let source = format!("{CHURN}{body}");
-    let out = nsl(dir.path(), &source, &["run"]);
+    let out = nsl(dir, &source, &["run"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success(),
@@ -174,10 +179,16 @@ k1 Ab,Cd"##,
 }
 
 /// A file with a zero byte in it: the str ends there, and freeing it must give
-/// back what it took.
+/// back what it took. The file is large enough for its buffer to be kept for
+/// reuse by size.
 #[test]
 fn a_file_with_a_zero_byte_reads_as_the_str_before_it() {
-    prints_after_churn(
+    let dir = tempfile::tempdir().unwrap();
+    let mut contents = b"abc\0".to_vec();
+    contents.resize(2 << 20, b'x');
+    std::fs::write(dir.path().join("zero.bin"), contents).unwrap();
+    prints_in(
+        dir.path(),
         r##"fn f():
     write_file("ab" + ".txt", "ab" * 2)
     let before = read_file("ab.txt")
@@ -193,12 +204,6 @@ fn a_file_with_a_zero_byte_reads_as_the_str_before_it() {
     print(before, n, kept)
     print(file_exists("ab" + ".txt"), file_exists("no" + ".txt"))
 
-fn setup():
-    let path = "zero" + ".bin"
-    write_file(path, "")
-    append_file(path, "abc" + "")
-
-setup()
 f()
 "##,
         r##"680
