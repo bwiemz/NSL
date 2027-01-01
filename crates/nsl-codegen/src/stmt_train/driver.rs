@@ -2512,6 +2512,7 @@ impl Compiler<'_> {
                     builder,
                     state,
                     SourceAdGradsInputs {
+                        adjoint: &adjoint,
                         ccr_freed_primal: &ccr_freed_primal,
                         csla_pending: &csla_pending,
                         fase_hook_active,
@@ -2526,6 +2527,7 @@ impl Compiler<'_> {
                         loss_var_id,
                         step_inputs: primal_facts.outer_tensor_inputs(),
                         primal: &effective_primal,
+                        primal_vars: &primal_vars,
                         // Past every id of both tapes: the lowering looks
                         // plans up by id.
                         alias_first_var: effective_primal

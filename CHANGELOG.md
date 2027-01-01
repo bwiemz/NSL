@@ -2300,6 +2300,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - Not covered, and annotating the parameter avoids each: a number held in a typed variable beside the parameter itself (`let k: float = 2.0` then `k * t`) behaves as before; such a float put in a list or tuple and read back is still treated as a tensor; `floor`, `ceil`, `round`, `clamp` and a lambda capturing one still fail to build.
 <!-- A `grad` block no longer keeps the rest of its function's containers (2026-12-31). -->
 - **A `train`, `grad` or `distill` block no longer stops the rest of its function freeing containers.** One block anywhere in a function or at the top level kept every list, dict, string and struct there, and with them their tensors, so a list rebuilt each step of a hand-written training loop grew without limit. Now only the containers a block names are kept. A tensor read out of such a list into a name the block uses (`let x = batch[0]`) is still never freed.
+<!-- A source-AD train step frees its constants (2027-01-01). -->
+- **A `train` block under `--source-ad` no longer keeps a few scalar tensors for every step.** The 1.0 the backward starts from, and each literal the step computes with (`* 2.0`), made a new tensor each step that was never freed, so memory grew with the number of steps, by one to a few small tensors each. `grad` blocks already freed theirs. Under `--layerwise-accum` they are still kept.
 <!-- rebound-parameters-release -->
 - **A function that reassigns a tensor parameter no longer keeps every tensor the name held.**
   - `x = layer(x)`, `let x = x @ w` or `x += 1.0` on a parameter `x: Tensor` stranded each replaced tensor until the program exited, in training and inference alike (197 KB a call for a 128×128 input).
@@ -2599,6 +2601,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   `return` expression: binding the result to a name, or any statement after the
   call, made the build panic with `block is not filled`. A launch also no longer
   leaks the list and tensors it builds for the softmax normalisers.
+
+<!-- Tensor temporaries passed to a function that calls a layer (module tensors, slice 1). -->
+- **A tensor made for one call is freed when the function it goes to only reads it through a method whose name two models share.** `f(m, ones([1, 100000]))`, where `f` calls `m.l1.forward(x)`, kept every such tensor: `Linear`, `Embedding` and `MLP` all declare `forward`, so `f` was taken to keep its argument.
+  - A tensor temporary is now also freed when the rules that already free list slots prove that the callee only reads it.
+  - Measured: 400 such calls went from 157 MB to 9 MB, and `serve_classify` at 20,000 requests from 70 MB to 44 MB, with the same output.
+  - The new rule covers a function or method called as written: no decorator but `@no_grad` in the program's own file, and an imported one that the next entry's facts list. A temporary passed straight to an imported one that calls a shared name on anything but `self` is still kept, and so are `str`, list and dict temporaries.
+
+<!-- What a module's compile proves about its functions, passed to the modules compiled after it (module tensors, slice 2a). -->
+- **A list slot fed by an imported function or method frees the tensor it replaces.** `ks[0] = grow(ks[0])`, `ks[0] = g.grow(ks[0])` and `let (y, k) = g.pair(ks[0])` kept every replaced tensor when `grow` or `pair` came from another module.
+  - Each module's compile now records which of its functions and methods only read each argument, and which return new tensors. The modules compiled after it use that.
+  - Measured at 400 steps: 309 MB, 309 MB and 613 MB went to about 10 MB, with the same output. A temporary passed to an imported function that only concatenates it is freed too (156 MB to 9 MB).
+  - A library that wraps another module's function passes on that the result is new, but not that the argument is only read, because its compile does not see that function's body. `ks[0] = again(ks[0])`, where `again` returns `grow(c)`, still keeps every tensor (308 MB, as before). So does a list slot in a library's own loop that another module's function feeds. A wrapper of another module's model method passes both on.
+  - Not covered: the caller still judges an imported body without its types when asking what it reads. So a method that calls `self.attn.forward_cached(...)`, as `DecoderBlock` does, is taken to keep its arguments, and a KV cache decoded through `nsl.nn.decoder` is still kept (2108 MB at 1000 tokens, unchanged).
+  - A decorated or adapted function, and a function whose name a variable or parameter of the calling module also has, get no facts. Neither does anything under `--source-ad` or `--linear-types`.
 
 <!-- Function values and the tensors they keep (2026-12-28). -->
 - **A function called through a value no longer hands back freed tensors.**
@@ -4579,6 +4595,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 <!-- Attention intermediates released after their last use (2026-12-29). -->
 - **The built-in attention (`scaled_dot_product_attention` and its `_masked` and `_packed` forms) uses much less memory.** It releases each step of its computation after its last use, also while a gradient tape records. It used to keep the score matrices until the tape stopped, four `batch x heads x S x S` tensors per layer in training where the backward reads one, and without a tape until the whole attention was done. Peak memory of a forward and backward through two layers fell from about 1.2 GB to 405 MB, the figure of the same attention written out. Outputs and gradients have the same bits.
+
+<!-- A dict's tensor is lent to the operator that reads it (2027-01-01). -->
+- **Inference that keeps its weights in a dict is faster on the CPU.** `x @ w["w1"] + w["b1"]` copied each weight before using it. A tensor read from a dict and used at once by `+ - * / @`, or as the weight of `embedding_lookup`, is now used where it is. On 4 cores, generating 8000 tokens with an MLP takes 1.60 s instead of 3.45 s on one thread and 0.82 s instead of 4.28 s on four. A beam search takes 0.89 s instead of 1.72 s, and 0.38 s instead of 2.12 s. Outputs are byte for byte the same. The copy is still made where the stored tensor is a strided view, in grad and train blocks, and while a gradient tape records. It is also made where something evaluated before the operator runs could change the tensor: any operand after the read that is more than a name, a literal, a dict or list read of a name, or arithmetic of those. Not covered: a read bound to a name (`let x = w["x"]`), passed to a function, or used by any other operator or builtin still copies.
 
 <!-- CPU conv2d, pooling and slice-gradient kernels (2026-12-28). -->
 - **CPU `conv2d` and its gradients are over 10x faster, and slice gradients and pooling faster.**

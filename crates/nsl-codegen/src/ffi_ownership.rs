@@ -13,6 +13,9 @@ pub enum FfiOwnershipKind {
     OwnedNewResult,
     /// Result aliases input N (view/reshape/squeeze).
     BorrowedFromInput(usize),
+    /// Result is a new reference to a tensor something else holds too:
+    /// released like a new one, never relinquished or written.
+    Lent,
     /// Result is not a tensor (scalar-returning).
     NotATensor,
 }
@@ -76,6 +79,7 @@ fn build_table() -> HashMap<&'static str, FfiOwnershipKind> {
     m.insert("nsl_tensor_clone", OwnedNewResult);
     m.insert("nsl_tensor_clone_traced", OwnedNewResult);
     m.insert("nsl_tensor_clone_stored", OwnedNewResult);
+    m.insert("nsl_tensor_lend_stored", Lent);
     m.insert("nsl_tensor_contiguous", OwnedNewResult);
     m.insert("nsl_tensor_to_device", OwnedNewResult);
     // The dtype forms of `.to()`. Like to_device and contiguous, each hands

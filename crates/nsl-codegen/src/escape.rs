@@ -106,8 +106,10 @@
 //! rules ([`EscapeAnalysis::param_only_reads`]), which also count a result
 //! that can be the argument itself (`p.to(f32)`, `p.T`) and walk every part of
 //! a body. Those rules find more arguments kept, which for a slot only means
-//! that a tensor is not released, as before. Applied to temporaries they
-//! leaked ones the compiler had always freed.
+//! that a tensor is not released, as before. Applied alone to temporaries
+//! they leaked ones the compiler had always freed, so a tensor temporary is
+//! released where either verdict allows it
+//! ([`EscapeAnalysis::temporary_is_captive`]).
 //!
 //! What the sections above say of targets, callees, comprehensions and
 //! `stack` lists holds of the stricter rules only.
@@ -375,6 +377,16 @@ impl EscapeAnalysis {
     /// lent to the call. Stricter than [`Self::param_is_captive`].
     pub fn param_only_reads(&self, callee: &str, arg_idx: usize) -> bool {
         self.enabled && Self::captive_in(&self.slot_infos, callee, arg_idx)
+    }
+
+    /// [`Self::param_is_captive`], or proven by the stricter rules that free
+    /// list slots. Those run a typed receiver's method from its own model
+    /// however many models declare the name (every layer has a `forward`), so
+    /// they prove more there. Only for a temporary that is a tensor: the
+    /// stricter rules were not written for a `str`, list or dict one.
+    pub fn temporary_is_captive(&self, callee: &str, arg_idx: usize) -> bool {
+        self.param_is_captive(callee, arg_idx)
+            || (!self.judges_nested_fns() && self.param_only_reads(callee, arg_idx))
     }
 
     /// Whether some body declares a function under a builtin's name. A call of
@@ -1950,6 +1962,26 @@ mod tests {
         let a = analyze_receiving(src, Receiver::Unknown, &[]);
         assert!(!a.param_only_reads("go", 1));
         assert!(a.param_only_reads("Own::run", 0));
+    }
+
+    /// Two models declare `step`, so the looser rules resolve neither.
+    #[test]
+    fn a_temporary_is_released_where_either_verdict_proves_it() {
+        let src = "model Reads:\n    fn step(self, x: Tensor) -> Tensor:\n        return x * 2.0\nmodel Keeps:\n    fn step(self, x: Tensor) -> int:\n        self.held = x\n        return 0\nfn go(h, p: Tensor):\n    h.step(p)\n";
+        let on = |src: &str, model: &str| {
+            analyze_receiving(src, Receiver::Model(model.to_string()), &[])
+        };
+        let reads = on(src, "Reads");
+        assert!(!reads.param_is_captive("go", 1), "the looser rules are unchanged");
+        assert!(reads.temporary_is_captive("go", 1));
+        assert!(!reads.temporary_is_captive("not_a_function", 0));
+        assert!(!on(src, "Keeps").temporary_is_captive("go", 1));
+        // A function named like a builtin in some body: the stricter rules
+        // add nothing.
+        let nested = format!(
+            "{src}fn other(t: Tensor):\n    fn exp(y: Tensor) -> Tensor:\n        return y\n    exp(t)\n"
+        );
+        assert!(!on(&nested, "Reads").temporary_is_captive("go", 1));
     }
 
     #[test]

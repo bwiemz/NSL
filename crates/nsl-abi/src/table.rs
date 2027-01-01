@@ -320,6 +320,7 @@ macro_rules! for_each_runtime_fn {
             [tensor] nsl_tensor_clone(i64) -> i64 = tensor::nsl_tensor_clone;
             [tensor] nsl_tensor_clone_traced(i64) -> i64 = tensor::nsl_tensor_clone_traced;
             [tensor] nsl_tensor_clone_stored(i64) -> i64 = tensor::nsl_tensor_clone_stored;
+            [tensor] nsl_tensor_lend_stored(i64) -> i64 = tensor::nsl_tensor_lend_stored;
             [tensor] nsl_tensor_free(i64) -> () = tensor::nsl_tensor_free;
             [tensor] nsl_tensor_free_if_valid(i64) -> () = tensor::nsl_tensor_free_if_valid;
             [tensor] nsl_tensor_free_transient(i64) -> () = tensor::nsl_tensor_free_transient;
@@ -1495,7 +1496,8 @@ mod tests {
         // 689: `round(x, ndigits)` on a float and on an int.
         // 690: the copy of a container's tensor that keeps `none`.
         // 694: the four for lists whose slots hold a reference to a list.
-        // 695: the copy of a list that a pair loop walks.
-        assert_eq!(RUNTIME_ABI.len(), 695);
+        // 695: the stored tensor an operator is lent instead of a copy.
+        // 696: the copy of a list that a pair loop walks.
+        assert_eq!(RUNTIME_ABI.len(), 696);
     }
 }

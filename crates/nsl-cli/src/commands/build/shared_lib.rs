@@ -293,6 +293,10 @@ fn run_build_shared_multi(
         entry_data,
     );
 
+    // As in run_build_multi: what each library's compile proves of its functions.
+    let facts = std::sync::Arc::<std::sync::Mutex<nsl_codegen::OwnershipFacts>>::default();
+    let proved = || facts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
     // Compile each module in dependency order (same as run_build_multi but with shared_lib options)
     for path in &graph.dep_order {
         let mod_data = &graph.modules[path];
@@ -468,6 +472,7 @@ fn run_build_shared_multi(
                 imported_tensor_fields_without_dims;
             entry_options.imported_model.field_values = imported_model_field_values;
             entry_options.imported_model.functions = graph.imported_functions(&interner, &graph.entry);
+            entry_options.imported_model.functions.facts = proved();
             entry_options.export.model_symbols = graph.lends_models(&graph.entry);
             let entry_options = &entry_options;
 
@@ -500,6 +505,8 @@ fn run_build_shared_multi(
             // separate flags.
             let mut import_options = imported_options.clone();
             import_options.export.emit_table = false;
+            import_options.imported_model.functions.facts = proved();
+            import_options.imported_model.facts_out = Some(facts.clone());
             let compiled = if mod_data.model_modules.is_empty() {
                 nsl_codegen::compile_module(
                     &mod_data.ast,
@@ -513,6 +520,7 @@ fn run_build_shared_multi(
                 // A function of it was copied for a model of another module.
                 let lib = super::normal::library_imports(&graph, path, &interner, &source_map, &layout_options);
                 import_options.imported_model.functions = graph.imported_functions(&interner, path);
+                import_options.imported_model.functions.facts = proved();
                 nsl_codegen::compile_module_with_imports(
                     &mod_data.ast,
                     &interner,

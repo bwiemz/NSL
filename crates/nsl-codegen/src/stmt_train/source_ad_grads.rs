@@ -28,6 +28,8 @@ use crate::stmt_train::csla_window::CslaPending;
 /// Every binding of `compile_train_block_inner` the gradient collection
 /// reads; names are the driver's.
 pub(crate) struct SourceAdGradsInputs<'a> {
+    /// The tape `grad_lowered` was lowered from.
+    pub(crate) adjoint: &'a crate::wengert::WengertList,
     /// Primal values CCR already freed during the forward.
     pub(crate) ccr_freed_primal: &'a std::collections::HashSet<crate::wengert::VarId>,
     /// The CSLA carrier, when the window save phase deferred the backward.
@@ -54,6 +56,8 @@ pub(crate) struct SourceAdGradsInputs<'a> {
     pub(crate) step_inputs: &'a [crate::wengert::VarId],
     /// The primal tape the forward was lowered from.
     pub(crate) primal: &'a crate::wengert::WengertList,
+    /// What the forward lowering was handed.
+    pub(crate) primal_vars: &'a crate::wengert_lower::VarMap,
     /// A VarId above every one of the primal and adjoint tapes.
     pub(crate) alias_first_var: crate::wengert::VarId,
     /// The accumulation buffers and the scale the hook adds with.
@@ -74,6 +78,7 @@ impl Compiler<'_> {
         inputs: SourceAdGradsInputs<'_>,
     ) -> Result<(Value, Value, bool, std::collections::HashSet<Value>), CodegenError> {
         let SourceAdGradsInputs {
+            adjoint,
             ccr_freed_primal,
             csla_pending,
             fase_hook_active,
@@ -92,6 +97,7 @@ impl Compiler<'_> {
             param_list,
             step_inputs,
             primal,
+            primal_vars,
             alias_first_var,
             accum_list,
             accum_scale,
@@ -419,6 +425,26 @@ impl Compiler<'_> {
         // Collect all Cranelift Values freed by the Wengert cleanup so the
         // step-variable sweep (below) doesn't double-free them.
         let mut wengert_freed: std::collections::HashSet<Value> = std::collections::HashSet::new();
+        // The scalar tensors made for constants are in no owned set. Not under
+        // CSLA, whose window backward goes on reading the forward's.
+        if csla_pending.is_none() {
+            if let Some(gl) = &grad_lowered {
+                wengert_freed.extend(self.free_constant_tensors(
+                    builder,
+                    adjoint,
+                    full_vars,
+                    gl,
+                    freed_adjoint_vars,
+                )?);
+            }
+            wengert_freed.extend(self.free_constant_tensors(
+                builder,
+                primal,
+                primal_vars,
+                full_lowered,
+                &retained_full_vars,
+            )?);
+        }
         if let Some(gl) = &grad_lowered {
             for (vid, val, _) in &gl.owned_values {
                 if !freed_adjoint_vars.contains(vid) {
