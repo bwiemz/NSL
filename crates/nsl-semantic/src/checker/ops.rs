@@ -1322,6 +1322,11 @@ impl<'a> TypeChecker<'a> {
             );
             return;
         }
+        if matches!(name, "save_safetensors" | "nsl_save_quantized_safetensors")
+            && let (Some(arg), Some(ty)) = (args.first(), arg_types.first())
+        {
+            self.refuse_unsaveable(name, &arg.value, ty);
+        }
         if name == "copy_data"
             && let Some(dest) = args.first()
             && self.is_copy_of_part(&dest.value)
@@ -1380,6 +1385,34 @@ impl<'a> TypeChecker<'a> {
                         format!("this is a {got}"),
                     );
                 }
+            }
+        }
+    }
+
+    /// What writes a weights file takes a dict of tensors. The runtime read
+    /// whatever else it was given as one of them: a crash.
+    fn refuse_unsaveable(&mut self, name: &str, expr: &Expr, ty: &Type) {
+        let mut ty = ty.strip_borrow();
+        while let Type::Optional(inner) = ty {
+            ty = inner.strip_borrow();
+        }
+        match ty {
+            Type::Dict(_, value) if !may_be_saved(value) => {
+                let got = self.describe(value);
+                self.error(
+                    format!("`{name}` writes tensors, and this dict's values are {got}"),
+                    expr.span,
+                    "a dict of tensors is wanted",
+                );
+            }
+            Type::Dict(..) | Type::Unknown | Type::Error => {}
+            _ => {
+                let got = self.describe(ty);
+                self.error(
+                    format!("`{name}` takes a dict of tensors, and this is {got}"),
+                    expr.span,
+                    "a dict of tensors is wanted",
+                );
             }
         }
     }
@@ -1938,6 +1971,16 @@ impl<'a> TypeChecker<'a> {
 /// A bool or a number, borrowed or not.
 fn is_number(ty: &Type) -> bool {
     matches!(ty.strip_borrow(), Type::Bool) || dtype_rank(ty).0 > 0
+}
+
+/// Whether a value of type `ty` may be a tensor a weights file can hold. One
+/// the checker does not know is left to the runtime.
+fn may_be_saved(ty: &Type) -> bool {
+    match ty.strip_borrow() {
+        Type::Unknown | Type::Error | Type::QuantizedTensor => true,
+        Type::Optional(inner) => may_be_saved(inner),
+        ty => ty.is_tensor(),
+    }
 }
 
 /// A type none of whose values is a number or a tensor.

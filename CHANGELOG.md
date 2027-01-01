@@ -2528,6 +2528,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - **Behaviour change:** a model method that returns a value must declare its return type, as a function must. Without one, a value of unknown type printed as its address.
   - A bare `return` works in a model method with no return type, and is a compile error where a value is declared. Both were verifier errors.
 
+<!-- Saving a value that is not a tensor (2027-01-01). -->
+- **Fixed: `save_safetensors` crashed on a value that is not a tensor.** A float or an int in the dict was a segfault. The compiler now refuses a dict whose values it knows are not tensors, and a first argument that is not a dict. Where it does not know the type, the program stops and names the key. `model_save` checks its parameters the same way.
+
 <!-- topk with NaN (2026-12-28). -->
 - **Fixed: `topk` returned the wrong elements for a tensor with NaN.** `topk([1, NaN, 2, 4], 2)` gave `[1.0, NaN]`, and some such inputs aborted the program inside the sort. NaN now ranks above every number, as in PyTorch; equal values still come lowest index first, and -0.0 equals 0.0.
 - **Fixed: the function `argmax(x)` aborted on an integer (i32 or u16) operand in the runtime.**
