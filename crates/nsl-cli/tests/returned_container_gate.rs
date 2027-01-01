@@ -190,15 +190,24 @@ fn memory_is_bounded_where_a_name_also_takes_a_result_of_another_kind() {
     runs_in_150_mb(MEM_READ_NAME, "499999500000\n1");
 }
 
-/// The slot that takes a dict a function made keeps its keys, and the name's
-/// other slots free theirs. One slot cannot do both: a `{...}`'s takes no such
-/// dict.
+/// A name that holds `{...}`s and a dict a function made frees both, keys and
+/// all, whether or not they share its slot.
 #[test]
 #[cfg(target_os = "linux")]
 fn memory_is_bounded_for_literal_dicts_beside_one_a_function_made() {
     prints(KEYS_BESIDE_A_RESULT);
     runs_in_150_mb(MEM_KEYS_BESIDE, "3000000\n1");
     runs_in_150_mb(MEM_KEYS_SAME_SLOT, "1\n3000000");
+}
+
+/// The keys go with a dict a function made, one lent to a function that walks
+/// it, and one a `{...}` filled before a function's dict was assigned over it.
+/// All were kept.
+#[test]
+#[cfg(target_os = "linux")]
+fn memory_is_bounded_for_the_keys_of_dicts_made_by_and_lent_to_functions() {
+    runs_in_150_mb(MEM_KEYS_ACROSS_CALLS, "3999998000000");
+    runs_in_150_mb(MEM_KEYS_OF_A_MIXED_NAME, "2000000");
 }
 
 /// Recursion that neither returns what its own call did nor hands a parameter
@@ -1736,6 +1745,44 @@ fn main():
     if acc > 0:
         d = make()
         print(len(d))
+    print(acc)
+main()
+"#;
+
+#[cfg(target_os = "linux")]
+const MEM_KEYS_ACROSS_CALLS: &str = r#"fn make(i: int) -> dict<str, int>:
+    let d = {}
+    d["a rather long key that a function made and its caller walks, then drops"] = i
+    return d
+
+fn walk(d: dict<str, int>) -> int:
+    let t = 0
+    for k in d:
+        t += d[k]
+    return t
+
+fn main():
+    let total = 0
+    for i in range(2000000):
+        let d = make(i)
+        for k in d:
+            total += d[k]
+        let e = {"a rather long key that a literal makes and a function walks, then drops": i}
+        total += walk(e)
+    print(total)
+main()
+"#;
+
+#[cfg(target_os = "linux")]
+const MEM_KEYS_OF_A_MIXED_NAME: &str = r#"fn make(i: int) -> dict<str, int>:
+    return {"zz": i}
+
+fn main():
+    let acc = 0
+    for i in range(2000000):
+        let d = {"a": i}
+        d = make(i)
+        acc += len(d)
     print(acc)
 main()
 "#;

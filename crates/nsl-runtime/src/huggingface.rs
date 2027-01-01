@@ -73,11 +73,8 @@ pub fn load_weights_from_dict(model_ptr: i64, metadata: &[ParamMeta], dict_ptr: 
         } else {
             // Try reverse-mapping: maybe dict keys are HF-style, meta names are NSL-style
             // Search dict keys for one that maps to our field_name
-            let keys_list_ptr = crate::dict::nsl_dict_keys(dict_ptr);
-            let keys_list = crate::list::NslList::from_ptr(keys_list_ptr);
             let mut found_ptr: i64 = 0;
-            for i in 0..keys_list.len as usize {
-                let key_i64 = keys_list.peek(i);
+            for key_i64 in crate::dict::own_keys(dict_ptr) {
                 let key_str = unsafe {
                     std::ffi::CStr::from_ptr(key_i64 as *const c_char)
                         .to_str()
@@ -96,10 +93,7 @@ pub fn load_weights_from_dict(model_ptr: i64, metadata: &[ParamMeta], dict_ptr: 
                     field_name
                 );
                 crate::nsl_log!(ERROR, "nsl", "[nsl] available weights in safetensors file:");
-                let keys_list = crate::dict::nsl_dict_keys(dict_ptr);
-                let n_keys = crate::list::nsl_list_len(keys_list);
-                for k in 0..n_keys {
-                    let k_ptr = crate::list::nsl_list_get(keys_list, k);
+                for k_ptr in crate::dict::own_keys(dict_ptr) {
                     let k_str = unsafe { std::ffi::CStr::from_ptr(k_ptr as *const std::ffi::c_char) }
                         .to_str()
                         .unwrap_or("?");
@@ -283,10 +277,7 @@ pub extern "C" fn nsl_hf_load(
                     );
 
                     // Merge shard tensors into the combined dict
-                    let keys_list_ptr = crate::dict::nsl_dict_keys(shard_dict);
-                    let keys_list = crate::list::NslList::from_ptr(keys_list_ptr);
-                    for i in 0..keys_list.len as usize {
-                        let key_i64 = keys_list.peek(i);
+                    for key_i64 in crate::dict::own_keys(shard_dict) {
                         let tensor_ptr =
                             crate::dict::nsl_dict_get_str(shard_dict, key_i64);
                         crate::dict::nsl_dict_set_str(merged_dict, key_i64, tensor_ptr);
@@ -467,5 +458,7 @@ mod tests {
         load_weights_from_dict(model_ptr, &metadata, dict_ptr);
 
         assert_ne!(slot, 0, "embedding.weight should be found via HF name mapping");
+        // The search of the file's names fills no table that lasts.
+        assert!(!crate::dict::is_interned(c"model.embed_tokens.weight"));
     }
 }

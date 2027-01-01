@@ -9,8 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::io::{Read, Write};
 
-use crate::dict::{nsl_dict_keys, nsl_dict_new, nsl_dict_peek_str, nsl_dict_set_str};
-use crate::list::NslList;
+use crate::dict::{nsl_dict_new, nsl_dict_peek_str, nsl_dict_set_str, own_keys};
 use crate::memory::{checked_alloc, checked_alloc_zeroed, checked_free};
 use crate::quantize::{
     DTYPE_AWQ4 as QDTYPE_AWQ4, DTYPE_FP8_E4M3 as QDTYPE_FP8_E4M3, DTYPE_INT4 as QDTYPE_INT4,
@@ -498,14 +497,10 @@ struct QuantEntryMeta {
 }
 
 fn save_dict_safetensors_impl(dict_ptr: i64, path: &str) {
-    let keys_list_ptr = nsl_dict_keys(dict_ptr);
-    let keys_list = NslList::from_ptr(keys_list_ptr);
-
     let mut entries = Entries::new();
     let mut quant_schema: BTreeMap<String, QuantEntryMeta> = BTreeMap::new();
 
-    for i in 0..keys_list.len as usize {
-        let key_i64 = keys_list.peek(i);
+    for key_i64 in own_keys(dict_ptr) {
         let name = unsafe {
             std::ffi::CStr::from_ptr(key_i64 as *const std::os::raw::c_char)
                 .to_str()
@@ -607,7 +602,6 @@ fn save_dict_safetensors_impl(dict_ptr: i64, path: &str) {
         Some(m)
     };
 
-    crate::list::nsl_list_free(keys_list_ptr);
     if let Err(why) = write_safetensors(path, entries, metadata) {
         crate::nsl_log!(ERROR, "nsl", "[nsl] safetensors_save: {why}");
         std::process::abort();
@@ -853,6 +847,8 @@ pub extern "C" fn nsl_load_quantized_safetensors(path_ptr: i64, device: i64) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dict::nsl_dict_keys;
+    use crate::list::NslList;
     use crate::tensor::nsl_tensor_free;
     use crate::dict::nsl_dict_get_str;
     use std::collections::HashMap;
@@ -1282,6 +1278,8 @@ mod tests {
         let path = out.path().to_str().unwrap().to_owned();
         let c_path = alloc_c_string(&path);
         nsl_save_quantized_safetensors(dict, c_path as i64);
+        // Saving lists the names and fills no table that lasts.
+        assert!(!crate::dict::is_interned(c"layer.10"));
 
         let loaded = nsl_load_quantized_safetensors(c_path as i64, 0);
         let keys = NslList::from_ptr(nsl_dict_keys(loaded));

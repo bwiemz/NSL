@@ -32,9 +32,9 @@
 //! rather than being freed under the reader.
 //!
 //! A `for` or a comprehension over a dict of plain values reads it too: the
-//! loop walks a list of the keys, not the dict. But the loop variable is the
-//! address of a key the dict holds, which the body may put anywhere, so a dict
-//! walked so is freed without its keys ([`Heap::WalkedDict`]).
+//! loop walks a list of the keys, not the dict. The keys listed are interned
+//! (see `nsl_dict_keys`), so the loop variable outlives the dict wherever the
+//! body puts it.
 //!
 //! A closure is reference counted, so the name only drops its own reference:
 //! one that another closure captured lives on in that closure.
@@ -85,9 +85,6 @@ pub(crate) enum Heap {
     TensorList,
     /// A dict and its keys, not its values.
     Dict,
-    /// A dict that is walked: not its keys either, which the loop variable
-    /// points into, and whatever was given the loop variable.
-    WalkedDict,
     Struct,
     Closure,
 }
@@ -96,7 +93,7 @@ impl Heap {
     /// Whether `return name` hands this to the caller, so that the name's
     /// other values can still be freed.
     fn can_move(self) -> bool {
-        matches!(self, Heap::Str | Heap::List | Heap::Dict | Heap::WalkedDict)
+        matches!(self, Heap::Str | Heap::List | Heap::Dict)
     }
 
     fn free_fn(self) -> &'static str {
@@ -105,7 +102,6 @@ impl Heap {
             Heap::List => "nsl_list_free",
             Heap::TensorList => "nsl_list_release_tensors",
             Heap::Dict => "nsl_dict_free",
-            Heap::WalkedDict => "nsl_dict_free_keep_keys",
             Heap::Struct => "nsl_free",
             Heap::Closure => "nsl_closure_release",
         }
@@ -490,9 +486,6 @@ struct Scan<'a, 'f> {
     withheld: HashSet<Symbol>,
     /// Functions whose facts the walk used.
     relied: HashSet<Symbol>,
-    /// Names of dicts lent to a function, which may hold their keys, having
-    /// walked them.
-    keys_outside: HashSet<Symbol>,
     /// See [`Plan::counted_stores`], and the names of those values.
     stored: HashSet<NodeId>,
     stored_names: HashSet<Symbol>,
@@ -536,7 +529,6 @@ impl<'a, 'f> Scan<'a, 'f> {
             calls: None,
             withheld: HashSet::new(),
             relied: HashSet::new(),
-            keys_outside: HashSet::new(),
             stored: HashSet::new(),
             stored_names: HashSet::new(),
             reads: HashMap::new(),
@@ -679,8 +671,8 @@ impl Scan<'_, '_> {
 
     /// The iterable of a `for` or a comprehension. A list's elements are
     /// copied out one by one, and so are a string's characters. A dict's keys
-    /// are listed for the loop, which keeps nothing of the dict but the keys;
-    /// one of anything but plain values is left alone.
+    /// are listed for the loop, which keeps nothing of the dict: they are
+    /// interned. One of anything but plain values is left alone.
     fn walk_over(&mut self, iterable: &Expr) {
         let walked = |ty: Type| match ty {
             Type::List(_) | Type::Str => true,
@@ -768,10 +760,9 @@ impl Scan<'_, '_> {
                     {
                         self.named_callees.insert(*sym);
                         self.read(&arg.value);
-                    } else if let ExprKind::Ident(name) = unparen(&arg.value).kind
+                    } else if matches!(unparen(&arg.value).kind, ExprKind::Ident(_))
                         && self.only_reads(callee, args.len(), i)
                     {
-                        self.keys_outside.insert(name);
                         self.read(&arg.value);
                     } else {
                         self.visit_expr(&arg.value);
@@ -1149,13 +1140,6 @@ fn slots_for(
             hold(&mut heaps, binding.name, heap);
         }
     }
-    // Names a `{...}` fills and an assignment writes: one slot for all of it.
-    let mixed: HashSet<Symbol> = scan
-        .bindings
-        .iter()
-        .filter(|b| !b.called && b.heap == Some(Heap::Dict) && assigned.contains(&b.name))
-        .map(|b| b.name)
-        .collect();
     let (lists, dict_values, list_slots) = if release_tensors {
         let blocks = &scan.in_blocks;
         let lists = tensor_lists::find(body, params, facts, blocks);
@@ -1195,14 +1179,7 @@ fn slots_for(
         {
             return None;
         }
-        // A walk leaves pointers into a dict's keys, which nothing tracks,
-        // and a function the dict was lent to may have walked it.
-        Some(match heap {
-            Heap::Dict if scan.iterated.contains(name) || scan.keys_outside.contains(name) => {
-                Heap::WalkedDict
-            }
-            heap => heap,
-        })
+        Some(heap)
     };
 
     let mut plan = Plan::default();
@@ -1211,12 +1188,8 @@ fn slots_for(
     for binding in &scan.bindings {
         let Some(heap) = owns(&binding.name) else { continue };
         let read = scan.reads.get(&binding.stmt).copied().filter(|_| heap == Heap::List);
-        // Nor does a slot that frees the keys of a `{...}` take a dict a
-        // function made, whose keys have to be kept.
-        let refuses = heap == Heap::Dict && mixed.contains(&binding.name);
-        let made = binding.heap.filter(|&h| {
-            !binding.called || !refuses && heaps.get(&binding.name) == Some(&Some(h))
-        });
+        let made =
+            binding.heap.filter(|&h| !binding.called || heaps.get(&binding.name) == Some(&Some(h)));
         let fresh = made.is_some() && (read.is_some() || !scan.reads.contains_key(&binding.stmt));
         let slot = if binding.is_let {
             // Without an assignment, a `let` of a shared value writes nothing.
@@ -1230,11 +1203,6 @@ fn slots_for(
             let Some(&slot) = slot_of.get(&binding.name) else { continue };
             slot
         };
-        // A function may have walked the dict it made and kept a key: the slot
-        // that takes it keeps keys, and the name's other slots need not.
-        if binding.called && made == Some(Heap::Dict) {
-            plan.slots[slot].heap = Heap::WalkedDict;
-        }
         plan.counted_reads.extend(read);
         plan.stores.insert(binding.stmt, Store { name: binding.name, slot, fresh, read });
     }

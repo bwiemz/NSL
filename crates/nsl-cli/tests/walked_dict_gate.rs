@@ -1,9 +1,11 @@
 //! A dict of numbers, bools or strings that a `for` or a comprehension walks
 //! is freed when the `let` runs again and when the function returns, as one
 //! that is only read by key is: a `let` binds it to a `{...}` written there,
-//! and nothing else is given it. Its keys are not: the loop variable is the
-//! address of one, and may be kept anywhere. Each such dict used to stay
-//! allocated until the program exited.
+//! and nothing else is given it. Each such dict used to stay allocated until
+//! the program exited.
+//!
+//! Its keys are freed with it. A loop is handed an interned copy of each, which
+//! lasts as long as the process, so the loop variable may be kept anywhere.
 //!
 //! Freeing too much is the worse failure, so most of this file is programs
 //! that keep a key, or the dict, and then drop the name it came from. They run
@@ -588,6 +590,203 @@ p1 p2"#,
     );
 }
 
+/// Keys kept in an outer variable, a list, a return value, a struct, a tuple, a
+/// dict and a closure, and read after their dict is freed or bound again.
+#[test]
+fn keys_are_read_after_their_dict_is_freed_or_bound_again() {
+    prints(
+        r#"struct Tag:
+    name: str
+
+fn names(d: dict<str, int>, out: list<str>):
+    for k in d:
+        out.append(k)
+
+fn mk(i: int) -> dict<str, int>:
+    let d = {}
+    d["made " + str(i)] = i
+    d["shared"] = i
+    return d
+
+fn last_key(i: int) -> str:
+    let d = {}
+    d["first " + str(i)] = i
+    d["last " + str(i)] = i
+    let last = ""
+    for k in d:
+        last = k
+    return last
+
+fn early_key(i: int) -> str:
+    let d = {"early " + str(i): i, "shared": i}
+    for k in d:
+        return k
+    return ""
+
+fn all_keys(i: int) -> list<str>:
+    let d = {"comp " + str(i): i, "shared": i}
+    return [k for k in d]
+
+fn assigned_after_lending(out: list<str>):
+    for i in range(3):
+        let d = mk(i)
+        names(d, out)
+        d = mk(i + 10)
+        names(d, out)
+        print(d["shared"] + len(d))
+
+fn outer_variable():
+    let best = ""
+    let seen: list<str> = []
+    for i in range(3):
+        let d = mk(i + 20)
+        for k in d:
+            if k != "shared":
+                best = k
+            seen.append(k)
+        print(best)
+    print(seen)
+
+fn holders():
+    let tags = []
+    let pairs = []
+    let by_step = {}
+    let getter = || "none"
+    for i in range(3):
+        let d = {"held " + str(i): i}
+        for k in d:
+            tags.append(Tag(name=k))
+            pairs.append((k, d[k]))
+            by_step[str(i)] = k
+            getter = || k
+    for t in tags:
+        print(t.name)
+    print(pairs)
+    print(by_step)
+    print(getter())
+
+fn grown_and_walked_again():
+    let kept: list<str> = []
+    for i in range(3):
+        let d = {}
+        d["g " + str(i)] = i
+        d["shared"] = i
+        for k in d:
+            kept.append(k)
+        for j in range(10):
+            d["more " + str(j)] = j
+        d["shared"] = d["shared"] + 1
+        print(d["shared"] + d["g " + str(i)] + len(d))
+        for k in d:
+            if k != "shared" and d[k] == i:
+                kept.append(k)
+        for k in d:
+            d[k] = d[k] + 1
+        print(d["more 9"] + d["shared"])
+    print(kept)
+
+fn key_of_another_dict():
+    let totals = {}
+    for i in range(3):
+        let d = {"shared": i, "other " + str(i): i}
+        for k in d:
+            if k in totals:
+                totals[k] += 1
+            else:
+                totals[k] = 1
+    print(totals)
+
+fn main():
+    let out: list<str> = []
+    assigned_after_lending(out)
+    let a = last_key(1)
+    let b = last_key(2)
+    let c = early_key(3)
+    let e = all_keys(4)
+    let f = all_keys(5)
+    outer_variable()
+    holders()
+    grown_and_walked_again()
+    key_of_another_dict()
+    let junk: list<str> = []
+    for i in range(200):
+        junk.append("junk " + str(i))
+    print(out)
+    print(a + ", " + b + ", " + c)
+    print(e)
+    print(f)
+
+main()
+"#,
+        r#"12
+13
+14
+made 20
+made 21
+made 22
+["made 20", "shared", "made 21", "shared", "made 22", "shared"]
+held 0
+held 1
+held 2
+[("held 0", 0), ("held 1", 1), ("held 2", 2)]
+{"0": "held 0", "1": "held 1", "2": "held 2"}
+held 2
+13
+12
+15
+13
+17
+14
+["g 0", "shared", "g 0", "more 0", "g 1", "shared", "g 1", "more 1", "g 2", "shared", "g 2", "more 2"]
+{"shared": 3, "other 0": 1, "other 1": 1, "other 2": 1}
+["made 0", "shared", "made 10", "shared", "made 1", "shared", "made 11", "shared", "made 2", "shared", "made 12", "shared"]
+last 1, last 2, early 3
+["comp 4", "shared"]
+["comp 5", "shared"]"#,
+    );
+}
+
+/// A batch of a `DataLoader` is a dict that is freed at the end of its step,
+/// its keys with it. A key kept from a walk of one read freed memory.
+#[test]
+fn a_key_of_a_batch_outlives_the_batch() {
+    prints(
+        r#"model M:
+    w: Tensor = ones([4, 1])
+
+fn names(d: dict<str, Tensor>, out: list<str>):
+    for k in d:
+        out.append(k)
+
+let m = M()
+let l = DataLoader(arange(0, 20), batch_size=2, seq_len=4)
+let walked: list<str> = []
+for b in l:
+    for k in b:
+        walked.append(k)
+let lent: list<str> = []
+for b in l:
+    names(b, lent)
+let trained: list<str> = []
+train(model = m, epochs = 1):
+    optimizer: SGD(lr = 0.0001)
+    step(batch):
+        for k in batch:
+            trained.append(k)
+        let loss = mean(m.w)
+let junk: list<str> = []
+for i in range(100):
+    junk.append("junk " + str(i))
+print(walked)
+print(lent)
+print(trained)
+"#,
+        r#"["input_ids", "labels", "input_ids", "labels"]
+["input_ids", "labels", "input_ids", "labels"]
+["input_ids", "labels", "input_ids", "labels"]"#,
+    );
+}
+
 /// What else the code may do with a walked dict and still have it freed: look
 /// a key up and set one, `in`, `len`, `print` and making a string of it.
 #[test]
@@ -613,7 +812,7 @@ fn memory_is_bounded_for_a_walked_dict_that_is_otherwise_only_read() {
 }
 
 /// A dict walked by `for`, in a function that returns early out of the walk and
-/// in a loop. Freeing them keeps 32 bytes of each for its key.
+/// in a loop.
 #[test]
 #[cfg(target_os = "linux")]
 fn memory_is_bounded_for_dicts_walked_by_for() {
@@ -655,5 +854,23 @@ fn memory_is_bounded_for_dicts_walked_by_a_comprehension() {
     print(total)
 "#,
         "500000500000",
+    );
+}
+
+/// The keys of a walked dict go with it: each step used to keep one.
+#[test]
+#[cfg(target_os = "linux")]
+fn memory_is_bounded_for_the_keys_of_walked_dicts() {
+    runs_in_150_mb(
+        r#"fn main():
+    let total = 0
+    for i in range(2000000):
+        let d = {"a rather long key, one whose leak would show soon enough if it were kept": i}
+        for k in d:
+            total += d[k]
+    print(total)
+main()
+"#,
+        "1999999000000",
     );
 }
