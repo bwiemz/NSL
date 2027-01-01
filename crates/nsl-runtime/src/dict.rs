@@ -29,9 +29,9 @@ mod entry {
     use std::ptr::NonNull;
     use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
-    /// An interned key, with the low half of the hash a dict knows it by, so
-    /// that neither a lookup nor growth of the set reads a str to hash it.
-    /// Packed, which makes it 12 bytes.
+    /// An interned key, with the low half of the set's keyed hash of its str, so
+    /// that growth of the set does not read the str. Packed, which makes it 12
+    /// bytes.
     #[derive(Clone, Copy)]
     #[repr(C, packed(4))]
     pub(super) struct Kept {
@@ -69,8 +69,9 @@ mod entry {
 
     type Set = HashSet<Kept, ahash::RandomState>;
 
-    /// Every key a walk has been handed, once each. Nothing frees one. The
-    /// hasher is keyed, so that hashes which share a slot in a dict do not here.
+    /// Every key a walk has been handed, once each. Nothing frees one. None is
+    /// filed by the hash a dict knows it by, which is not keyed: keys that agree
+    /// in its low half are easy to make, and each would be compared with all.
     static INTERNED: LazyLock<Mutex<Set>> = LazyLock::new(Default::default);
 
     /// [`INTERNED`], held.
@@ -80,10 +81,11 @@ mod entry {
         INTERNED.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The hash the interned copy of `key` is filed under, if there is one.
     #[cfg(test)]
-    pub(super) fn holds(key: &CStr) -> bool {
+    pub(super) fn filed_under(key: &CStr) -> Option<u32> {
         // SAFETY: every str in the set lasts as long as the process.
-        interned().iter().any(|kept| unsafe { kept.str() } == key)
+        interned().iter().find(|kept| unsafe { kept.str() } == key).map(|kept| kept.hash)
     }
 
     /// Set in [`Entry::tagged`] when the dict has a reference of its own to
@@ -158,7 +160,8 @@ mod entry {
             // SAFETY: not SHARED, so this is the box `new` leaked, and no walk
             // has handed its address out.
             let own = unsafe { Box::from_raw(self.key.as_ptr()) };
-            let mut kept = Kept { str: own.as_ptr(), hash: self.hash() as u32 };
+            let hash = set.hasher().hash_one(own.to_bytes()) as u32;
+            let mut kept = Kept { str: own.as_ptr(), hash };
             match set.get(&kept) {
                 // SAFETY: a str in the set. `own` is freed as it goes out of
                 // scope.
@@ -357,7 +360,7 @@ pub(crate) fn own_keys(dict_ptr: i64) -> Vec<i64> {
 /// Whether a walk has been handed a key that reads as `key`.
 #[cfg(test)]
 pub(crate) fn is_interned(key: &CStr) -> bool {
-    entry::holds(key)
+    entry::filed_under(key).is_some()
 }
 
 /// The value under `key`, to look at (see [`Entry::peek`]).
@@ -645,6 +648,22 @@ mod tests {
         }
         nsl_tensor_free(a);
         nsl_tensor_free(b);
+    }
+
+    /// Keys are easy to make that agree in the low half of a dict's hash. Filed
+    /// by it, each of these would be compared with all the others.
+    #[test]
+    fn keys_that_agree_in_a_dicts_hash_are_not_all_interned_under_one() {
+        let names = [c"aagXULfm", c"aahTWpBr", c"aalfEbR4", c"aal8HEBZ"];
+        assert!(names.iter().all(|name| hash(name.to_bytes()) as u32 == 0x1234_5678));
+        let dict = nsl_dict_new();
+        for name in names {
+            nsl_dict_set_str(dict, key(name), 0);
+        }
+        crate::list::nsl_list_free(nsl_dict_keys(dict));
+        nsl_dict_free(dict);
+        let first = entry::filed_under(names[0]);
+        assert!(first.is_some() && names.iter().any(|name| entry::filed_under(name) != first));
     }
 
     #[test]
