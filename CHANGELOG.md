@@ -2586,6 +2586,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   call, made the build panic with `block is not filled`. A launch also no longer
   leaks the list and tensors it builds for the softmax normalisers.
 
+<!-- Tensor temporaries passed to a function that calls a layer (module tensors, slice 1). -->
+- **A tensor made for one call is freed when the function it goes to only reads it through a method whose name two models share.** `f(m, ones([1, 100000]))`, where `f` calls `m.l1.forward(x)`, kept every such tensor: `Linear`, `Embedding` and `MLP` all declare `forward`, so `f` was taken to keep its argument.
+  - A tensor temporary is now also freed when the rules that already free list slots prove that the callee only reads it.
+  - Measured: 400 such calls went from 157 MB to 9 MB, and `serve_classify` at 20,000 requests from 70 MB to 44 MB, with the same output.
+  - The new rule covers a function or method of the program's own file with no decorator but `@no_grad`. A temporary passed straight to an imported one that calls a shared name is still kept, and so are `str`, list and dict temporaries.
+
 <!-- Function values and the tensors they keep (2026-12-28). -->
 - **A function called through a value no longer hands back freed tensors.**
   - `let f = |x: Tensor| [x]` followed by `f(t * 1.0)` returned a list holding a tensor the call had already freed: the program stopped with `invalid tensor handle`, or read whatever had taken its place. The same went for a lambda that built a dict or a struct or returned something it had captured (including a closure made for one call, or rebound afterwards), a function declared inside another function, a named function passed around as a value, a function value called in a model's field initializer, and `map` with a function that keeps its argument.

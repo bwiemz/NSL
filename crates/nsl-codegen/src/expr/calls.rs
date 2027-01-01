@@ -3880,10 +3880,10 @@ impl Compiler<'_> {
             // the callee's matching parameter is PROVEN not to escape —
             // otherwise a member-assign / nsl_list_push inside the callee
             // stores the raw pointer with no retain and the statement-end
-            // free becomes a use-after-free on the stored copy.
-            // `param_is_captive` is false for every unknown callee, so an
-            // un-analysed function keeps the historical blanket refusal.
-            let captive = self.escape.param_is_captive(func_name, i);
+            // free becomes a use-after-free on the stored copy. Neither
+            // verdict (`releases_argument`) proves anything of an unknown
+            // callee, so an un-analysed function keeps the blanket refusal.
+            let captive = self.releases_argument(func_name, i, &arg.value);
             let v = if captive {
                 self.compile_nested_expr(builder, state, &arg.value)?
             } else {
