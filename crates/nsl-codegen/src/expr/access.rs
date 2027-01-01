@@ -5,12 +5,15 @@ use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 
 use nsl_ast::expr::{Expr, ExprKind, SubscriptKind};
+use nsl_ast::operator::{BinOp, UnaryOp};
 use nsl_semantic::types::Type;
 
 use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::error::CodegenError;
+use crate::expr::array_ops::is_number;
 use crate::ownership_expr::Ownership;
+use crate::tuple_ownership::unparen;
 
 impl Compiler<'_> {
     pub(crate) fn compile_member_access(
@@ -309,15 +312,11 @@ impl Compiler<'_> {
                     self.compile_call_by_name(builder, "nsl_dict_get_str", &[obj_val, key_str]);
                 if let Ok(value) = result {
                     if self.node_type(expr.id).is_tensor() {
-                        // Traced: inside a grad or train block the copy is an
-                        // identity of the stored tensor, so the gradient
-                        // reaches it.
-                        let cloned = self
-                            .compile_call_by_name(builder, "nsl_tensor_clone_stored", &[value])?;
-                        state.cleanup.tensor_temporaries.push(cloned);
-                        // ELTLS: the clone is a fresh owned tensor.
-                        self.set_ownership(builder, state, cloned, Ownership::Owned);
-                        return Ok(cloned);
+                        // Lent only by a value known to be a dict: this arm
+                        // also reads what the compiler could not type.
+                        let lend = state.lend_read == Some(expr.id)
+                            && matches!(obj_type, Type::Dict(_, _));
+                        return self.take_stored_tensor(builder, state, value, lend);
                     }
                     return Ok(value);
                 }
@@ -327,6 +326,98 @@ impl Compiler<'_> {
         Err(CodegenError::new(format!(
             "member access not supported: .{member_name}"
         )))
+    }
+
+    /// The statement's own reference to `value`, a tensor a dict read found:
+    /// to a copy of it, or, where `compile_operand` asked, to it.
+    fn take_stored_tensor(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        value: Value,
+        lend: bool,
+    ) -> Result<Value, CodegenError> {
+        // Traced: inside a grad or train block the copy is an identity of the
+        // stored tensor, so the gradient reaches it.
+        let (name, ownership) = if lend {
+            ("nsl_tensor_lend_stored", Ownership::Lent)
+        } else {
+            ("nsl_tensor_clone_stored", Ownership::Owned)
+        };
+        let taken = self.compile_call_by_name(builder, name, &[value])?;
+        state.cleanup.tensor_temporaries.push(taken);
+        self.set_ownership(builder, state, taken, ownership);
+        Ok(taken)
+    }
+
+    /// [`Self::compile_nested_expr`] of an operand that an operator only
+    /// reads, `later` being the operands evaluated after it and before the
+    /// operator runs. Where `expr` reads a tensor from a dict and no such
+    /// operand can write a tensor, the operator is lent the dict's own tensor
+    /// instead of a copy of it. A grad, train or distill block reads copies.
+    pub(crate) fn compile_operand(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        expr: &Expr,
+        later: &[&Expr],
+    ) -> Result<Value, CodegenError> {
+        let read = unparen(expr);
+        let lends = !state.flags.in_tape_region
+            && !state.flags.in_ad_block
+            && self.is_dict_tensor_read(read)
+            && later.iter().all(|e| self.evaluates_without_a_call(e));
+        if !lends {
+            return self.compile_nested_expr(builder, state, expr);
+        }
+        let outer = state.lend_read.replace(read.id);
+        let value = self.compile_nested_expr(builder, state, expr);
+        state.lend_read = outer;
+        value
+    }
+
+    /// `d["k"]` or `d.k` of a dict of tensors.
+    fn is_dict_tensor_read(&self, expr: &Expr) -> bool {
+        let object = match &expr.kind {
+            ExprKind::Subscript { object, index }
+                if matches!(index.as_ref(), SubscriptKind::Index(_)) => object,
+            ExprKind::MemberAccess { object, .. } => object,
+            _ => return false,
+        };
+        matches!(self.node_type(object.id), Type::Dict(_, value) if value.is_tensor())
+    }
+
+    /// Whether evaluating `expr` calls no function and writes no tensor. Only
+    /// what is listed here: a name, a number, a dict or list read by a name or
+    /// a literal, and arithmetic of those.
+    fn evaluates_without_a_call(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::IntLiteral(_)
+            | ExprKind::FloatLiteral(_)
+            | ExprKind::BoolLiteral(_)
+            | ExprKind::Ident(_) => true,
+            ExprKind::Paren(inner) => self.evaluates_without_a_call(inner),
+            ExprKind::UnaryOp { op: UnaryOp::Neg, operand } => {
+                self.evaluates_without_a_call(operand)
+            }
+            ExprKind::Subscript { object, index } => {
+                matches!(object.kind, ExprKind::Ident(_))
+                    && matches!(self.node_type(object.id), Type::Dict(_, _) | Type::List(_))
+                    && matches!(index.as_ref(), SubscriptKind::Index(key) if is_name_or_literal(key))
+            }
+            ExprKind::MemberAccess { object, .. } => {
+                matches!(object.kind, ExprKind::Ident(_))
+                    && matches!(self.node_type(object.id), Type::Dict(_, _))
+            }
+            ExprKind::BinaryOp { left, op, right } => {
+                is_arithmetic(*op)
+                    && [left, right].into_iter().all(|e| {
+                        let ty = self.node_type(e.id);
+                        (ty.is_tensor() || is_number(ty)) && self.evaluates_without_a_call(e)
+                    })
+            }
+            _ => false,
+        }
     }
 
     /// `d["k"]` or `d.k` where it is a grad block's target: the tensor the
@@ -452,8 +543,8 @@ impl Compiler<'_> {
                 let obj_type = self.node_type(object.id).clone();
                 match &obj_type {
                     Type::Dict(_, value_ty) => {
-                        // A tensor is copied at once, so the dict may go on
-                        // to release it.
+                        // A tensor is copied, or given one more reference, at
+                        // once, so the dict may go on to release it.
                         let get = if value_ty.is_tensor() {
                             "nsl_dict_peek_str"
                         } else {
@@ -464,16 +555,8 @@ impl Compiler<'_> {
                         let call = builder.ins().call(fref, &[obj_val, idx_val]);
                         let value = builder.inst_results(call)[0];
                         if value_ty.is_tensor() {
-                            let cloned = self.compile_call_by_name(
-                                builder,
-                                "nsl_tensor_clone_stored",
-                                &[value],
-                            )?;
-                            state.cleanup.tensor_temporaries.push(cloned);
-                            // ELTLS: subscript-via-dict clones the stored
-                            // tensor, producing a fresh owned value.
-                            self.set_ownership(builder, state, cloned, Ownership::Owned);
-                            return Ok(cloned);
+                            let lend = state.lend_read == Some(full_expr.id);
+                            return self.take_stored_tensor(builder, state, value, lend);
                         }
                         Ok(self.read_slot(builder, value, value_ty))
                     }
@@ -818,6 +901,23 @@ impl Compiler<'_> {
             }
         }
         None
+    }
+}
+
+/// `+ - * / @`, the operators whose tensor forms only read their operands.
+pub(super) fn is_arithmetic(op: BinOp) -> bool {
+    matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::MatMul)
+}
+
+/// A name or a literal, as a dict key or a list index.
+fn is_name_or_literal(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Ident(_) | ExprKind::IntLiteral(_) | ExprKind::StringLiteral(_) => true,
+        ExprKind::Paren(inner) => is_name_or_literal(inner),
+        ExprKind::UnaryOp { op: UnaryOp::Neg, operand } => {
+            matches!(operand.kind, ExprKind::IntLiteral(_))
+        }
+        _ => false,
     }
 }
 

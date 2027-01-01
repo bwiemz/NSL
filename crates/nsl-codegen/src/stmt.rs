@@ -603,7 +603,11 @@ impl Compiler<'_> {
                             Ownership::Owned => {
                                 self.consume_ownership(state, val);
                             }
-                            Ownership::BorrowedFromVar(_) | Ownership::BorrowedWeight => {
+                            // A lent value is an operator's operand and
+                            // does not get here; it would be shared.
+                            Ownership::BorrowedFromVar(_)
+                            | Ownership::BorrowedWeight
+                            | Ownership::Lent => {
                                 let _ = self.compile_call_by_name(
                                     builder,
                                     "nsl_tensor_retain",
