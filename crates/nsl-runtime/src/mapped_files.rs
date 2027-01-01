@@ -43,6 +43,24 @@ struct Map {
 #[cfg(unix)]
 const HANDLES: usize = 64;
 
+/// A soft limit of the process; `u64::MAX` where there is none to read.
+#[cfg(unix)]
+fn limit_of(resource: impl FnOnce(&mut libc::rlimit) -> libc::c_int) -> u64 {
+    let mut limit = libc::rlimit { rlim_cur: libc::RLIM_INFINITY, rlim_max: libc::RLIM_INFINITY };
+    if resource(&mut limit) != 0 {
+        return u64::MAX;
+    }
+    limit.rlim_cur as u64
+}
+
+/// [`HANDLES`], or an eighth of the descriptor limit where that is fewer.
+#[cfg(unix)]
+fn handles() -> usize {
+    // SAFETY: a struct to fill.
+    let open = limit_of(|limit| unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit) });
+    (open / 8).min(HANDLES as u64) as usize
+}
+
 #[cfg(unix)]
 static MAPPED: std::sync::Mutex<Vec<Mapped>> = std::sync::Mutex::new(Vec::new());
 
@@ -68,7 +86,7 @@ fn add(mapped: &mut Vec<Mapped>, file: File, map: Map) {
         Some(known) => known.maps.push(map),
         None => {
             let open = mapped.iter().filter(|m| m.handle.is_some()).count();
-            let handle = (open < HANDLES).then_some(file);
+            let handle = (open < handles()).then_some(file);
             mapped.push(Mapped { id, handle, maps: vec![map] });
         }
     }
@@ -158,7 +176,13 @@ fn copy_maps_of(path: &Path) -> std::io::Result<()> {
     let copy = nameless_file()?;
     let mut buffer = vec![0; 1 << 20];
     let (mut copied, mut done) = (0, 0);
+    // Writing past this limit raises a signal that ends the program unsaid.
+    // SAFETY: a struct to fill.
+    let file_size = limit_of(|limit| unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, limit) });
     'maps: for map in maps.iter() {
+        if map.bytes.len() as u64 > file_size {
+            return Err(std::io::Error::other("the copy is over the file-size limit (ulimit -f)"));
+        }
         while copied < map.bytes.len() {
             let part = &mut buffer[..(map.bytes.len() - copied).min(1 << 20)];
             // Cut short by another process: this map and the longer ones stay.

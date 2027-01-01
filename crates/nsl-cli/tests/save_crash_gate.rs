@@ -217,8 +217,8 @@ fn where_no_copy_can_be_made_the_program_stops_and_the_file_stays() {
     let len = 8 << 20;
     std::fs::File::create(dir.path().join("big")).unwrap().set_len(len).unwrap();
     // A shell counts the limit in KiB or in 512 bytes: either is under 8 MiB.
-    // With SIGXFSZ ignored, a write past it fails instead of killing.
-    let out = limited(dir.path(), "trap '' XFSZ && ulimit -f 1024");
+    // SIGXFSZ is left as it is: a write past the limit would end the program.
+    let out = limited(dir.path(), "ulimit -f 1024");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{:?}\n{stderr}", out.status);
     assert_eq!(String::from_utf8_lossy(&out.stdout), "mapped\n", "{stderr}");
