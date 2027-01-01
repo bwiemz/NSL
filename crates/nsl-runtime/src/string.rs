@@ -1,4 +1,4 @@
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::os::raw::c_char;
 
 use crate::list::{nsl_list_new, nsl_list_push};
@@ -9,15 +9,11 @@ unsafe fn as_cstr(ptr: i64) -> &'static CStr {
     unsafe { CStr::from_ptr(ptr as *const c_char) }
 }
 
-/// Helper: allocate a C string copy
+/// Helper: allocate a C string copy. A str cannot hold a zero byte: one that
+/// would is empty instead.
 fn alloc_cstring(s: &str) -> i64 {
-    let cstring = CString::new(s).unwrap_or_else(|_| CString::new("").unwrap());
-    let bytes = cstring.as_bytes_with_nul();
-    let ptr = checked_alloc(bytes.len());
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-    }
-    ptr as i64
+    let bytes = s.as_bytes();
+    alloc_bytes(if bytes.contains(&0) { b"" } else { bytes })
 }
 
 /// Helper: allocate a copy of a byte slice as C string
@@ -34,15 +30,37 @@ fn alloc_bytes(bytes: &[u8]) -> i64 {
 pub extern "C" fn nsl_str_concat(a: i64, b: i64) -> i64 {
     let sa = unsafe { as_cstr(a) }.to_bytes();
     let sb = unsafe { as_cstr(b) }.to_bytes();
-    let mut result = Vec::with_capacity(sa.len() + sb.len());
-    result.extend_from_slice(sa);
-    result.extend_from_slice(sb);
-    alloc_bytes(&result)
+    let len = sa.len() + sb.len();
+    let ptr = checked_alloc(len + 1);
+    // SAFETY: `ptr` has room for both and the zero byte, and is new.
+    unsafe {
+        std::ptr::copy_nonoverlapping(sa.as_ptr(), ptr, sa.len());
+        std::ptr::copy_nonoverlapping(sb.as_ptr(), ptr.add(sa.len()), sb.len());
+        *ptr.add(len) = 0;
+    }
+    ptr as i64
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_int_to_str(value: i64) -> i64 {
-    alloc_cstring(&format!("{}", value))
+    // Written from the last digit back, without a `format!` and its String.
+    // 20 bytes hold the longest, `i64::MIN`.
+    let mut text = [0u8; 20];
+    let mut at = text.len();
+    let mut left = value.unsigned_abs();
+    loop {
+        at -= 1;
+        text[at] = b'0' + (left % 10) as u8;
+        left /= 10;
+        if left == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        at -= 1;
+        text[at] = b'-';
+    }
+    alloc_bytes(&text[at..])
 }
 
 #[unsafe(no_mangle)]
@@ -277,6 +295,29 @@ mod tests {
             .iter()
             .map(|&item| unsafe { as_cstr(item) }.to_string_lossy().into_owned())
             .collect()
+    }
+
+    fn text(value: i64) -> &'static str {
+        unsafe { as_cstr(value) }.to_str().unwrap()
+    }
+
+    #[test]
+    fn int_to_str_writes_what_display_does() {
+        for value in [0, 7, -7, 9, 10, -10, 100, 1_000_000_007, i64::MAX, i64::MIN + 1, i64::MIN] {
+            let written = nsl_int_to_str(value);
+            assert_eq!(text(written), value.to_string());
+            nsl_string_free(written);
+        }
+    }
+
+    #[test]
+    fn concat_copies_both_and_a_str_holds_no_zero_byte() {
+        for (a, b) in [("", ""), ("ab", ""), ("", "é"), ("abcdefg", "h"), ("a longer one, ", "and more")] {
+            let joined = nsl_str_concat(s(a), s(b));
+            assert_eq!(text(joined), format!("{a}{b}"));
+            nsl_string_free(joined);
+        }
+        assert_eq!(text(alloc_cstring("a\0b")), "");
     }
 
     /// Python 3's answers.

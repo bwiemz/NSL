@@ -47,6 +47,13 @@ pub extern "C" fn nsl_free(ptr: *mut u8) {
     }
 }
 
+/// What `checked_alloc` and its relatives ask the system allocator for. Under
+/// 8 bytes is asked for as 8: a size below the alignment takes the slower
+/// `posix_memalign` path, and short strs are common.
+fn small_layout(size: usize) -> Layout {
+    Layout::from_size_align(size.max(8), 8).unwrap()
+}
+
 /// Internal helper: allocate uninitialized memory with given size
 pub(crate) fn checked_alloc(size: usize) -> *mut u8 {
     if size == 0 {
@@ -61,7 +68,7 @@ pub(crate) fn checked_alloc(size: usize) -> *mut u8 {
         None => {
             large::count_small(size as isize);
             // SAFETY: `size > 0`.
-            large::retrying(|| unsafe { alloc(Layout::from_size_align(size, 8).unwrap()) })
+            large::retrying(|| unsafe { alloc(small_layout(size)) })
         }
     };
     if ptr.is_null() {
@@ -89,7 +96,7 @@ pub(crate) fn checked_alloc_zeroed(size: usize) -> *mut u8 {
         None => {
             large::count_small(size as isize);
             // SAFETY: `size > 0`.
-            large::retrying(|| unsafe { std::alloc::alloc_zeroed(Layout::from_size_align(size, 8).unwrap()) })
+            large::retrying(|| unsafe { std::alloc::alloc_zeroed(small_layout(size)) })
         }
     };
     if ptr.is_null() {
@@ -113,7 +120,7 @@ pub(crate) unsafe fn checked_realloc(ptr: *mut u8, old_size: usize, new_size: us
         // Use align=8 dangling pointer to match our Layout alignment.
         return std::ptr::NonNull::<u64>::dangling().as_ptr() as *mut u8;
     }
-    let old_layout = Layout::from_size_align(old_size, 8).unwrap();
+    let old_layout = small_layout(old_size);
     #[cfg(test)]
     {
         stats::cpu_free(old_size);
@@ -126,7 +133,7 @@ pub(crate) unsafe fn checked_realloc(ptr: *mut u8, old_size: usize, new_size: us
     }
     // A realloc that fails leaves the buffer as it was, to be tried again.
     // SAFETY: the caller's promise, and `new_size > 0`.
-    let new_ptr = large::retrying(|| unsafe { std::alloc::realloc(ptr, old_layout, new_size) });
+    let new_ptr = large::retrying(|| unsafe { std::alloc::realloc(ptr, old_layout, new_size.max(8)) });
     if new_ptr.is_null() {
         crate::nsl_log!(ERROR, "nsl", "nsl: out of memory");
         std::process::abort();
@@ -148,7 +155,7 @@ pub(crate) unsafe fn checked_free(ptr: *mut u8, size: usize) {
             None => {
                 large::count_small(-(size as isize));
                 // SAFETY: the caller's promise.
-                unsafe { dealloc(ptr, Layout::from_size_align(size, 8).unwrap()) }
+                unsafe { dealloc(ptr, small_layout(size)) }
             }
         }
     }
