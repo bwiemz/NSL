@@ -747,8 +747,9 @@ impl Compiler<'_> {
             self.compile_call_by_name(builder, push, &[result, slot])?;
             return Ok(());
         };
-        let it = self.begin_iteration(builder, state, &generator.iterable)?;
-        self.predeclare_pattern(builder, state, &generator.pattern);
+        let (pattern, iterable) = (&generator.pattern, &generator.iterable);
+        let it = self.begin_pattern_iteration(builder, state, pattern, iterable)?;
+        self.predeclare_pattern(builder, state, pattern);
         self.for_each(builder, state, &it, |this, builder, state, value, next| {
             // What one element reads is held for that element only.
             let held = state.holds.mark();

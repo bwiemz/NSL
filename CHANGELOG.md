@@ -2488,6 +2488,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - `for ch in s` no longer counts as a use that might keep `s`, so a string built up and then walked is still freed.
   - A loop running 300,000 times over such lists peaked at 414 MB and now peaks at 13 MB. What the list held is not freed by this: 100,000 walks of a 57-character string went from 235 MB to 179 MB, a million walks of `line.split(" ")` from 566 MB to 383 MB, and a million loops over the keys of a fresh dict from 444 MB to 307 MB.
 
+<!-- A loop that takes apart `zip` or `enumerate` counts, and builds no pairs (2027-01-01). -->
+- **`for x, y in zip(a, b)` and `for i, v in enumerate(xs)` no longer build a list of pairs.**
+  - Each pair was a list of its own, about 140 bytes, and none of them was ever freed. A `for` or a comprehension that takes the pair apart now counts, and reads element `i` of each list. A list made for the call, as in `zip(xs[1:], xs)` or `zip(sorted(a), b)`, is now freed when the loop ends.
+  - Behaviour change: a write to a later element while the loop runs (`b[j] = v`) is now read by the loop, as in CPython and as `for x in b` already did. It used to read the pairs made before the first pass. What is appended during the loop is still not walked, where CPython would walk it.
+  - Peaks and times, before and after: encoding a corpus with a vocabulary went from 496 MB to 214 MB and from 1.05 s to 0.84 s, byte-pair encoding from 335 MB to 113 MB and 0.91 s to 0.74 s, classification metrics over a million labels from 338 MB to 198 MB and 1.34 s to 1.24 s, and ten passes of batched evaluation from 318 MB to 178 MB and 0.66 s to 0.55 s. Five loops over `zip` of a million elements went from 721 MB and 0.59 s to 13 MB and 0.03 s.
+  - Still builds pairs, which are still never freed: `for p in zip(..)`, a `*rest` pattern, a `zip` or `enumerate` of anything not typed as a list, and one whose result is stored, passed on or given to another function, as in `sorted(zip(a, b))`.
+
 <!-- A function that returns a name frees what else it owns (2026-12-28). -->
 - **A function that returns its accumulator no longer keeps what it built along the way.**
   - `return s` counted as a use that might keep the string, so none of the values `s` had held were freed. A function that built a 2000-character string and returned it, called 20 times, peaked at 41 MB; it now peaks at 13 MB.
