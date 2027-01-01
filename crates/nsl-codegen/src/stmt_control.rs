@@ -589,7 +589,7 @@ impl Compiler<'_> {
             );
         }
 
-        let iteration = self.begin_iteration(builder, state, iterable)?;
+        let iteration = self.begin_pattern_iteration(builder, state, pattern, iterable)?;
         // The rows of a tensor are owned by the loop's name, like a `let` of
         // the body; any other element is a borrow from the list.
         let row = match &pattern.kind {

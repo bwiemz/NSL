@@ -2515,6 +2515,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - `for ch in s` no longer counts as a use that might keep `s`, so a string built up and then walked is still freed.
   - A loop running 300,000 times over such lists peaked at 414 MB and now peaks at 13 MB. What the list held is not freed by this: 100,000 walks of a 57-character string went from 235 MB to 179 MB, a million walks of `line.split(" ")` from 566 MB to 383 MB, and a million loops over the keys of a fresh dict from 444 MB to 307 MB.
 
+<!-- A loop that takes apart `zip` or `enumerate` counts, and builds no pairs (2027-01-01). -->
+- **`for x, y in zip(a, b)` and `for i, v in enumerate(xs)` no longer build a list of pairs.**
+  - Each pair was a list of its own, about 140 bytes, and none of them was ever freed. A `for` or a comprehension that takes the pair apart now counts, and reads element `i` of each list. A list made for the call, as in `zip(xs[1:], xs)` or `zip(sorted(a), b)`, is now freed when the loop ends.
+  - The loop still reads what the lists held when it started, as it did from the pairs: a list not made for the call is copied first, 8 to 16 bytes an element, and the copy is freed with the loop. A write or an append while the loop runs is not seen by it, where `for x in b` sees a write and CPython sees both.
+  - Peaks and times, before and after: encoding a corpus with a vocabulary went from 496 MB to 214 MB and from 1.05 s to 0.86 s, byte-pair encoding from 335 MB to 126 MB and 0.91 s to 0.77 s, classification metrics over a million labels from 338 MB to 198 MB and 1.34 s to 1.26 s, and ten passes of batched evaluation from 318 MB to 178 MB. Five loops over `zip` of a million elements went from 721 MB and 0.59 s to 26 MB and 0.07 s.
+  - Still builds pairs, which are still never freed: `for p in zip(..)`, a `*rest` pattern, a `zip` or `enumerate` of anything not typed as a list, and one whose result is stored, passed on or given to another function, as in `sorted(zip(a, b))`.
+
+<!-- A comprehension over `range` no longer keeps what only its bounds read (2027-01-01). -->
+- **A function with `[.. for i in range(x.shape[0])]` no longer keeps its caller from freeing `x`.**
+  - A parameter named in the iterable of a comprehension counted as kept, so a tensor made for the call, such as the slice in `predict(data, x[start:end])`, was never freed. A `range` there whose bounds only read (numbers, names, fields, elements, arithmetic and `len`) now counts for nothing, as in a `for` loop, where the function keeps nothing of the parameter in any other place.
+  - "Any other place" is judged by the stricter analysis that list slots already use. The one for temporaries does not look at comprehension conditions, assignment targets or called expressions, and the name in the bound was sometimes all that kept what one of those stored.
+  - Measured: 512 KB slices handed to such a function 960 times peaked at 502 MB and now at 13 MB. Batched evaluation went on from 178 MB to 52 MB at ten passes (318 MB before both changes) and is at 95 MB for thirty (892 MB before), in 0.49 s and 1.38 s where it took 0.67 s and 1.92 s.
+  - Still kept: a bound that calls anything else, as in `range(n_rows(x))`, a parameter the stricter analysis finds kept, and every such parameter in a program with a nested function named like a builtin. A list passed to `zip` still counts as kept by the function that made it, so the predictions that loop walks are not freed (about 0.8 MB a pass).
+
 <!-- A function that returns a name frees what else it owns (2026-12-28). -->
 - **A function that returns its accumulator no longer keeps what it built along the way.**
   - `return s` counted as a use that might keep the string, so none of the values `s` had held were freed. A function that built a 2000-character string and returned it, called 20 times, peaked at 41 MB; it now peaks at 13 MB.

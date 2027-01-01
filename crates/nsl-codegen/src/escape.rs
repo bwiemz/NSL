@@ -41,7 +41,8 @@
 //!   * it is placed in an aggregate literal (`[p]`, `(p, q)`, `{"k": p}`),
 //!     unless that is the list `stack` or `tensor_cat` copies from,
 //!   * it is captured by a lambda, or named by the element or an iterable of
-//!     a comprehension other than to index or filter,
+//!     a comprehension other than to index or filter. A `range` there whose
+//!     bounds only read their names may count for nothing: see below,
 //!   * it is yielded,
 //!   * it is passed to a callee that escapes it in turn.
 //!
@@ -112,6 +113,14 @@
 //!
 //! What the sections above say of targets, callees, comprehensions and
 //! `stack` lists holds of the stricter rules only.
+//!
+//! A `range` that only reads its bounds keeps nothing, and the stricter rules
+//! judge it so. The first rules may not take that alone: they skip conditions,
+//! indices, targets and callees, and a name in a bound can be all that keeps
+//! what a skipped part stores, here or in a caller. So they release a
+//! parameter for it only where the stricter rules release it too
+//! ([`EscapeAnalysis::release_range_bounds`]). Where some body declares a
+//! function under a builtin's name, neither set takes a bound that way.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -463,23 +472,52 @@ impl EscapeAnalysis {
         if std::env::var("NSL_NO_ESCAPE_ANALYSIS").as_deref() == Ok("1") {
             return Self::disabled();
         }
-        let slot_infos = Self::judge(defs, modules, receiver, resolve, true);
-        Self {
-            infos: Self::judge(defs, modules, receiver, resolve, false),
-            judges_nested: slot_infos.keys().any(|key| key.contains('%')),
+        let mut slot_infos = Self::judge(defs, modules, receiver, resolve, true, true);
+        let judges_nested = slot_infos.keys().any(|key| key.contains('%'));
+        // A stricter verdict is not to be trusted where a nested function
+        // stands in for a callee. There a name in a `range` bound still keeps
+        // what it names: it can be all that does.
+        if judges_nested {
+            slot_infos = Self::judge(defs, modules, receiver, resolve, true, false);
+        }
+        let mut analysis = Self {
+            infos: Self::judge(defs, modules, receiver, resolve, false, false),
+            judges_nested,
             slot_infos,
             enabled: true,
+        };
+        if !judges_nested {
+            let bounds_read = Self::judge(defs, modules, receiver, resolve, false, true);
+            analysis.release_range_bounds(&bounds_read);
+        }
+        analysis
+    }
+
+    /// Release for a temporary what is kept only by a name in a `range` bound:
+    /// a parameter that the same rules release once a bound that only reads
+    /// counts for nothing (`bounds_read`), and that the stricter rules, which
+    /// walk every part of a body, release as well.
+    fn release_range_bounds(&mut self, bounds_read: &HashMap<String, EscapeInfo>) {
+        for (key, info) in &mut self.infos {
+            let (Some(read), Some(slot)) = (bounds_read.get(key), self.slot_infos.get(key)) else {
+                continue;
+            };
+            for (i, kept) in info.param_escapes.iter_mut().enumerate() {
+                *kept &= read.param_escapes[i] || slot.param_escapes[i];
+            }
         }
     }
 
     /// The facts of every body by one set of rules: those for list slots when
-    /// `strict`.
+    /// `strict`. With `read_bounds`, a comprehension's `range` that only reads
+    /// its bounds keeps nothing of what they name.
     fn judge<R>(
         defs: &HashMap<String, FnDef>,
         modules: &Modules,
         receiver: &dyn Fn(&Expr) -> Receiver,
         resolve: &R,
         strict: bool,
+        read_bounds: bool,
     ) -> HashMap<String, EscapeInfo>
     where
         R: Fn(Symbol) -> String,
@@ -540,6 +578,7 @@ impl EscapeAnalysis {
                     reaches_value: HashSet::new(),
                     backwards: false,
                     strict,
+                    read_bounds,
                 };
                 // Intra-body fixpoint. A store can precede the assignment that
                 // taints the stored symbol — the loop-carried
@@ -753,6 +792,8 @@ struct Walker<'a, R: Fn(Symbol) -> String> {
     backwards: bool,
     /// Judge for a list slot rather than for a temporary.
     strict: bool,
+    /// A comprehension's `range` that only reads its bounds keeps nothing.
+    read_bounds: bool,
 }
 
 impl<R: Fn(Symbol) -> String> Walker<'_, R> {
@@ -1099,7 +1140,13 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
                 generators,
             } => {
                 for g in generators {
-                    let t = self.taint_of_comprehended(&g.iterable);
+                    // A `range` that only reads its bounds puts nothing in the
+                    // list and keeps nothing: it is judged as a `for` judges it.
+                    let t = if self.read_bounds && self.is_read_only_range(&g.iterable) {
+                        self.taint_of(&g.iterable)
+                    } else {
+                        self.taint_of_comprehended(&g.iterable)
+                    };
                     self.escape_all(&t);
                     if self.strict {
                         for condition in &g.conditions {
@@ -1488,6 +1535,54 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             return Taint::new();
         }
         Taint::new()
+    }
+
+    /// Whether `e` is the builtin `range` of bounds that only read what they
+    /// name, or such a range expression.
+    fn is_read_only_range(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Paren(inner) => self.is_read_only_range(inner),
+            ExprKind::Range { start, end, .. } => {
+                [start, end].into_iter().flatten().all(|bound| self.only_reads(bound))
+            }
+            ExprKind::Call { callee, args } => {
+                self.calls_builtin(callee, "range")
+                    && args.iter().all(|a| self.only_reads(&a.value))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether evaluating `e` can keep nothing it names: it runs no code of
+    /// the program's.
+    fn only_reads(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::IntLiteral(_) | ExprKind::Ident(_) => true,
+            ExprKind::Paren(inner)
+            | ExprKind::UnaryOp { operand: inner, .. }
+            | ExprKind::MemberAccess { object: inner, .. } => self.only_reads(inner),
+            ExprKind::BinaryOp { left, right, .. } => {
+                self.only_reads(left) && self.only_reads(right)
+            }
+            ExprKind::Subscript { object, index } => {
+                matches!(index.as_ref(), SubscriptKind::Index(i) if self.only_reads(i))
+                    && self.only_reads(object)
+            }
+            ExprKind::Call { callee, args } => {
+                self.calls_builtin(callee, "len") && args.iter().all(|a| self.only_reads(&a.value))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `callee` is certain to call the builtin `name`.
+    fn calls_builtin(&self, callee: &Expr, name: &str) -> bool {
+        matches!(&callee.kind, ExprKind::Ident(sym)
+            if (self.resolve)(*sym) == name
+                && !self.hides_builtin(*sym)
+                && !self.nested_fns.contains(sym)
+                && self.builtin_named(name).is_none()
+                && self.modules.resolve_call(self.defs, self.key, name) == (None, true))
     }
 
     /// What a comprehension's iterable or element puts into its list.
@@ -2368,6 +2463,106 @@ mod tests {
             let a = analyze_src(&format!("fn f(p):\n    let q = {value}\n    return q\n"));
             assert!(!a.param_only_reads("f", 0), "{value}");
         }
+    }
+
+    #[test]
+    fn a_range_that_only_reads_its_bounds_keeps_nothing() {
+        for range in [
+            "range(x.shape[0])",
+            "range(0, x.shape[0] - 1, 2)",
+            "(range((len(x) + 1) // 2))",
+            "0..x.shape[0]",
+        ] {
+            let a = analyze_src(&format!("fn f(x):\n    return [i for i in {range}]\n"));
+            assert!(a.param_is_captive("f", 0), "{range}");
+            assert!(a.param_only_reads("f", 0), "{range}");
+        }
+        // The list itself, and an element, are what the list is given.
+        for body in ["[x for _ in range(3)]", "[y for y in x]"] {
+            let a = analyze_src(&format!("fn f(x):\n    return {body}\n"));
+            assert!(!a.param_is_captive("f", 0), "{body}");
+        }
+    }
+
+    /// A bound that calls anything else is judged by what it names, as before.
+    #[test]
+    fn a_range_that_runs_the_programs_code_still_keeps_what_it_names() {
+        for src in [
+            "fn keep(t):\n    let l = []\n    l.append(t)\n    return 1\nfn f(x):\n    return [i for i in range(keep(x))]\n",
+            "fn make(t):\n    let l = []\n    l.append(t)\n    return || 1\nfn f(x):\n    return [i for i in range(make(x)())]\n",
+            "fn range(t):\n    return [t]\nfn f(x):\n    return [i for i in range(x.shape[0])]\n",
+            "fn len(t):\n    return 1\nfn f(x):\n    return [i for i in range(len(x))]\n",
+            "fn f(x, range):\n    return [i for i in range(x.shape[0])]\n",
+        ] {
+            let a = analyze_src(src);
+            assert!(!a.param_is_captive("f", 0), "{src}");
+        }
+    }
+
+    /// A condition, an index and a nested condition are not walked for a
+    /// temporary: a name in one of them is kept as before.
+    #[test]
+    fn a_name_used_besides_a_range_bound_is_still_kept() {
+        let keep = "fn keep(fs, t):\n    fs.append(t)\n    return 0\n";
+        for body in [
+            "    return [i for i in range(x.shape[0]) if keep(fs, x) == 0]\n",
+            "    return [ys[keep(fs, x)] for i in range(x.shape[0])]\n",
+            "    return [[j for j in [1] if keep(fs, x) == 0] for i in range(x.shape[0])]\n",
+            "    let y = x\n    return [i for i in range(x.shape[0]) if keep(fs, y) == 0]\n",
+            "    return [i for i in range(x.shape[0]) for j in [1] if keep(fs, x) == j]\n",
+        ] {
+            let a = analyze_src(&format!("{keep}fn f(fs, x, ys):\n{body}"));
+            assert!(!a.param_is_captive("f", 1), "{body}");
+        }
+    }
+
+    /// The same where another statement names it in a part the rules for
+    /// temporaries skip: the bound's mention is all that kept it.
+    #[test]
+    fn a_name_a_skipped_part_keeps_is_not_released_for_a_range_bound() {
+        let defs = "fn keep(fs, t):\n    fs.append(t)\n    return 0\nfn make(fs, t):\n    keep(fs, t)\n    return || 1\n";
+        for store in [
+            "let q = [1 for j in [1] if keep(fs, x) == 0]",
+            "ys[keep(fs, x)] = 1",
+            "ys[keep(fs, x)] += 1",
+            "let q = [ys[keep(fs, x)] for j in [1]]",
+            "let q = sum([1 for j in [1] if keep(fs, x) == 0])",
+            "let q = make(fs, x)()",
+            "let y = x\n    let q = [keep(fs, y) for j in [1]]",
+        ] {
+            let a = analyze_src(&format!(
+                "{defs}fn f(fs, x, ys):\n    {store}\n    return [i for i in range(x.shape[0])]\n"
+            ));
+            assert!(!a.param_is_captive("f", 1), "{store}");
+        }
+        // A caller that keeps it that way was covered by its callee's bound.
+        let a = analyze_src(&format!(
+            "{defs}fn reads(x):\n    return [i for i in range(x.shape[0])]\nfn h(fs, p):\n    let q = [1 for j in [1] if keep(fs, p) == 0]\n    return reads(p)\nfn up(fs, r):\n    return h(fs, r)\nfn only(p):\n    return reads(p)\n"
+        ));
+        assert!(a.param_is_captive("reads", 0) && a.param_is_captive("only", 0));
+        assert!(!a.param_is_captive("h", 1) && !a.param_is_captive("up", 1));
+    }
+
+    /// A skipped part that keeps nothing does not hold the parameter back, and
+    /// a nested function standing in for a callee leaves the bound as it was.
+    #[test]
+    fn a_range_bound_is_released_only_where_the_stricter_rules_release_it() {
+        let a = analyze_src(
+            "fn f(x):\n    let q = [1 for j in [1] if x.shape[0] > j]\n    return [i for i in range(x.shape[0])]\n",
+        );
+        assert!(a.param_is_captive("f", 0) && a.param_only_reads("f", 0));
+        let a = analyze_src(
+            "fn g():\n    fn len(t):\n        return 1\n    return len(2)\nfn f(x):\n    return [i for i in range(x.shape[0])]\n",
+        );
+        assert!(!a.param_is_captive("f", 0));
+        assert!(!a.param_only_reads("f", 0));
+        // `max(x, x)` here calls the builtin, which can be `x` itself, and is
+        // judged by the nested function.
+        let a = analyze_src(
+            "fn f(x, out):\n    if len(out) > 100:\n        fn max(a, b):\n            return 1\n    out.append(max(x, x))\n    return [i for i in range(x.shape[0])]\n",
+        );
+        assert!(!a.param_is_captive("f", 0));
+        assert!(!a.param_only_reads("f", 0));
     }
 
     #[test]

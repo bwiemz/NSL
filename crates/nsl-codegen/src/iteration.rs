@@ -6,6 +6,11 @@
 //! characters, a dict the list of its keys), whose slots are read back as
 //! the element's type, or a tensor, which gives a copy of each row.
 //!
+//! A `for` that takes apart what `zip` or `enumerate` make builds no list of
+//! pairs: it counts, and reads element i of each list. A list that the body
+//! could write, one a name or a container holds, is copied first, so the loop
+//! reads what the pairs would have held.
+//!
 //! A list made for the loop is freed when it ends, or by a `return` out of
 //! it. Only the list itself, as what was read from it may be kept, but for
 //! the strs of a split or of a str's characters where nothing keeps the
@@ -39,9 +44,9 @@ pub(crate) struct Iteration {
     step: Step,
     source: Source,
     elem: Type,
-    /// The list in `source`, when nothing but this iteration can reach it.
-    made: Option<Value>,
-    /// The strs in `made` are freed with it.
+    /// The lists in `source` that nothing but this iteration can reach.
+    made: [Option<Value>; 2],
+    /// The strs in `made` are freed with it: only a walk of one list sets it.
     strs: bool,
 }
 
@@ -51,6 +56,10 @@ enum Source {
     /// Nothing: the cursor is the element.
     Range,
     List(Value),
+    /// `zip(a, b)` that the loop takes apart: element i of each.
+    Zip(Value, Value),
+    /// `enumerate(a)` that the loop takes apart: i and element i.
+    Enumerate(Value),
     /// The inline element slots of a model's `[Tensor; N]` field.
     Slots(Value),
     /// A tensor this iteration holds a reference to.
@@ -199,21 +208,129 @@ impl Compiler<'_> {
                     && matches!(self.node_type(object.id), Type::List(_))
             }
             ExprKind::Call { callee, .. } => match &callee.kind {
-                ExprKind::Ident(sym) => {
-                    let name = self.resolve_sym(*sym);
-                    matches!(name, "sorted" | "reversed" | "zip" | "enumerate" | "map" | "filter")
-                        && !state.variables.contains_key(sym)
-                        && !self.registry.functions.contains_key(name)
-                        && !self.registry.nested_fns.contains(name)
-                        && !self.kernels.kernel_ptx_data.contains_key(name)
-                }
                 ExprKind::MemberAccess { object, member } => {
                     *self.node_type(object.id) == Type::Str && self.resolve_sym(*member) == "split"
                 }
-                _ => false,
+                _ => matches!(
+                    self.builtin_called(state, callee),
+                    Some("sorted" | "reversed" | "zip" | "enumerate" | "map" | "filter")
+                ),
             },
             _ => false,
         }
+    }
+
+    /// The name of the builtin `callee` calls: none where the program has a
+    /// variable, a function or a kernel of that name, or where the call is
+    /// refused because the module binds the name above it.
+    fn builtin_called(&self, state: &FuncState, callee: &Expr) -> Option<&str> {
+        let ExprKind::Ident(sym) = &callee.kind else { return None };
+        let name = self.resolve_sym(*sym);
+        let hidden = state.variables.contains_key(sym)
+            || self.registry.functions.contains_key(name)
+            || self.registry.nested_fns.contains(name)
+            || self.kernels.kernel_ptx_data.contains_key(name)
+            // A loop that does not compile the call must not run the builtin.
+            || self.refuse_hidden_module_binding(state, callee).is_err();
+        (!hidden).then_some(name)
+    }
+
+    /// The arguments of `iterable`, where a loop binding `pattern` can read
+    /// them by index instead of the pairs `zip` or `enumerate` would make:
+    /// the builtin, of lists, taken apart into two.
+    fn paired_lists<'e>(
+        &self,
+        state: &FuncState,
+        pattern: &Pattern,
+        iterable: &'e Expr,
+    ) -> Option<&'e [Arg]> {
+        let (callee, args) = match &iterable.kind {
+            ExprKind::Paren(inner) => return self.paired_lists(state, pattern, inner),
+            ExprKind::Call { callee, args } => (callee, args),
+            _ => return None,
+        };
+        let (PatternKind::Tuple(parts) | PatternKind::List(parts)) = &pattern.kind else {
+            return None;
+        };
+        let [first, second] = parts.as_slice() else { return None };
+        let plain = |part: &Pattern| matches!(part.kind, PatternKind::Ident(_) | PatternKind::Wildcard);
+        let takes_apart = |part: &Pattern| {
+            plain(part) || matches!(part.kind, PatternKind::Tuple(_) | PatternKind::List(_))
+        };
+        let count = match self.builtin_called(state, callee)? {
+            "zip" if takes_apart(first) && takes_apart(second) => 2,
+            // There is nothing in the index to unpack.
+            "enumerate" if plain(first) && takes_apart(second) => 1,
+            _ => return None,
+        };
+        let pairs = matches!(self.node_type(iterable.id), Type::List(elem)
+            if matches!(elem.as_ref(), Type::Tuple(items) if items.len() == 2));
+        let lists = args.len() == count
+            && args.iter().all(|arg| {
+                arg.name.is_none() && matches!(self.node_type(arg.value.id), Type::List(_))
+            });
+        (pairs && lists).then_some(args.as_slice())
+    }
+
+    /// [`Self::begin_iteration`] for a loop that binds `pattern`. Where
+    /// `pattern` takes apart what `zip` or `enumerate` make, no list of pairs
+    /// is built: the loop stands before the first element of each argument, or
+    /// of a copy of it.
+    pub(crate) fn begin_pattern_iteration(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        pattern: &Pattern,
+        iterable: &Expr,
+    ) -> Result<Iteration, CodegenError> {
+        let Some(args) = self.paired_lists(state, pattern, iterable) else {
+            return self.begin_iteration(builder, state, iterable);
+        };
+        let what = if args.len() == 2 { "given to `zip`" } else { "given to `enumerate`" };
+        for arg in args {
+            self.refuse_loader_value(state, &arg.value, what)?;
+        }
+        let mut lists = Vec::with_capacity(2);
+        let mut made = [None; 2];
+        for (arg, made) in args.iter().zip(&mut made) {
+            let list = self.compile_expr(builder, state, &arg.value)?;
+            if self.makes_its_list(state, &arg.value) {
+                *made = Some(list);
+                state.cleanup.loop_containers.push((list, false));
+            }
+            lists.push(list);
+        }
+        // Read once, after every argument: what the body appends is not
+        // walked, as it was not in the list of pairs.
+        let mut stop = self.compile_call_by_name(builder, "nsl_list_len", &[lists[0]])?;
+        if let [_, b] = lists[..] {
+            let other = self.compile_call_by_name(builder, "nsl_list_len", &[b])?;
+            let shorter = builder.ins().icmp(IntCC::SignedLessThan, other, stop);
+            stop = builder.ins().select(shorter, other, stop);
+        }
+        // The pairs held what the lists held before the first pass. A list
+        // that a name or a container holds may be written while the loop runs,
+        // so a copy of it is walked.
+        for (list, made) in lists.iter_mut().zip(&mut made) {
+            if made.is_none() {
+                *list = self.compile_call_by_name(builder, "nsl_list_snapshot", &[*list, stop])?;
+                *made = Some(*list);
+                state.cleanup.loop_containers.push((*list, false));
+            }
+        }
+        let source = match lists[..] {
+            [a] => Source::Enumerate(a),
+            _ => Source::Zip(lists[0], lists[1]),
+        };
+        let cursor = builder.declare_var(cl_types::I64);
+        let start = builder.ins().iconst(cl_types::I64, 0);
+        builder.def_var(cursor, start);
+        let step = Step::Constant(1);
+        let elem = match self.node_type(iterable.id) {
+            Type::List(elem) => elem.as_ref().clone(),
+            _ => Type::Unknown,
+        };
+        Ok(Iteration { cursor, stop, step, source, elem, made, strs: false })
     }
 
     /// Evaluate `iterable` and stand before its first element.
@@ -228,7 +345,8 @@ impl Compiler<'_> {
             builder.def_var(cursor, start);
             let source = Source::Range;
             let elem = Type::Int;
-            return Ok(Iteration { cursor, stop, step, source, elem, made: None, strs: false });
+            let made = [None; 2];
+            return Ok(Iteration { cursor, stop, step, source, elem, made, strs: false });
         }
         let start = builder.ins().iconst(cl_types::I64, 0);
         builder.def_var(cursor, start);
@@ -246,7 +364,7 @@ impl Compiler<'_> {
             }
             let stop = self.compile_call_by_name(builder, "nsl_tensor_shape_dim", &[tensor, start])?;
             let source = Source::Rows(tensor);
-            return Ok(Iteration { cursor, stop, step, source, elem, made: None, strs: false });
+            return Ok(Iteration { cursor, stop, step, source, elem, made: [None; 2], strs: false });
         }
         let value = self.compile_expr(builder, state, iterable)?;
         // A `[Tensor; N]` field: `value` is the address of its N inline slots.
@@ -254,13 +372,13 @@ impl Compiler<'_> {
             let stop = builder.ins().iconst(cl_types::I64, *size);
             let source = Source::Slots(value);
             let elem = element.as_ref().clone();
-            return Ok(Iteration { cursor, stop, step, source, elem, made: None, strs: false });
+            return Ok(Iteration { cursor, stop, step, source, elem, made: [None; 2], strs: false });
         }
         if ty.is_indeterminate() {
             let stop = self.compile_call_by_name(builder, "nsl_value_len", &[value])?;
             let source = Source::Untyped(value);
             let elem = Type::Unknown;
-            return Ok(Iteration { cursor, stop, step, source, elem, made: None, strs: false });
+            return Ok(Iteration { cursor, stop, step, source, elem, made: [None; 2], strs: false });
         }
         let made = match ty {
             // The characters and the keys are listed for this loop.
@@ -287,8 +405,8 @@ impl Compiler<'_> {
             _ => (value, Type::Unknown),
         };
         let stop = self.compile_call_by_name(builder, "nsl_list_len", &[list])?;
-        let made = made.then_some(list);
-        state.cleanup.loop_containers.extend(made.map(|list| (list, strs)));
+        let made = [made.then_some(list), None];
+        state.cleanup.loop_containers.extend(made[0].map(|list| (list, strs)));
         Ok(Iteration { cursor, stop, step, source: Source::List(list), elem, made, strs })
     }
 
@@ -306,7 +424,7 @@ impl Compiler<'_> {
         let stop = self.compile_call_by_name(builder, "nsl_list_len", &[list])?;
         let step = Step::Constant(1);
         // Its caller made the list or borrowed it, and frees it if it made it.
-        Ok(Iteration { cursor, stop, step, source: Source::List(list), elem, made: None, strs: false })
+        Ok(Iteration { cursor, stop, step, source: Source::List(list), elem, made: [None; 2], strs: false })
     }
 
     /// Let go of what `begin_iteration` took, after the loop's last block.
@@ -323,14 +441,14 @@ impl Compiler<'_> {
         self.release_made_list(builder, state, it)
     }
 
-    /// Free the list made for `it`, after the loop's last block.
+    /// Free the lists made for `it`, after the loop's last block.
     pub(crate) fn release_made_list(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
         it: &Iteration,
     ) -> Result<(), CodegenError> {
-        if let Some(list) = it.made {
+        for list in it.made.into_iter().flatten() {
             state.cleanup.loop_containers.retain(|&(v, _)| v != list);
             self.free_loop_list(builder, list, it.strs)?;
         }
@@ -366,7 +484,9 @@ impl Compiler<'_> {
         }
     }
 
-    /// The element at the cursor, as a value of its own type.
+    /// The element at the cursor, as a value of its own type. A loop over
+    /// `zip` or `enumerate` has none: this is the cursor, and
+    /// `bind_iteration_element` reads each part.
     pub(crate) fn iteration_element(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -374,7 +494,7 @@ impl Compiler<'_> {
     ) -> Result<Value, CodegenError> {
         let cursor = builder.use_var(it.cursor);
         let (get, list) = match it.source {
-            Source::Range => return Ok(cursor),
+            Source::Range | Source::Zip(..) | Source::Enumerate(_) => return Ok(cursor),
             Source::Rows(tensor) => {
                 let axis = builder.ins().iconst(cl_types::I64, 0);
                 return self.compile_call_by_name(builder, "nsl_tensor_select", &[tensor, axis, cursor]);
@@ -589,7 +709,17 @@ impl Compiler<'_> {
         it: &Iteration,
         element: Value,
     ) -> Result<(), CodegenError> {
-        use nsl_ast::pattern::PatternKind;
+        match it.source {
+            Source::Zip(a, b) => {
+                let lists = [Some(a), Some(b)];
+                return self.bind_pair(builder, state, pattern, &it.elem, lists, element);
+            }
+            Source::Enumerate(a) => {
+                let lists = [None, Some(a)];
+                return self.bind_pair(builder, state, pattern, &it.elem, lists, element);
+            }
+            _ => {}
+        }
         match &pattern.kind {
             PatternKind::Ident(sym) => {
                 let ty = builder.func.dfg.value_type(element);
@@ -612,17 +742,62 @@ impl Compiler<'_> {
                     false,
                 )?;
                 state.variable_types = saved;
-                let mut names = std::collections::HashSet::new();
-                self.collect_pattern_bound_symbols(pattern, &mut names);
-                for sym in names {
-                    // `it.elem` is the whole tuple's type: any part of it
-                    // may be a tensor.
-                    self.mark_borrowed_binding(state, sym, &Type::Unknown);
-                }
+                self.borrow_parts(state, pattern);
                 Ok(())
             }
             PatternKind::Wildcard => Ok(()),
             _ => Err(CodegenError::new("only ident, tuple, and list patterns in for loops")),
+        }
+    }
+
+    /// Bind the two parts of `pattern` to what the pair of type `pair` would
+    /// have held: element `cursor` of each list, or `cursor` itself where
+    /// there is no list. `_` reads nothing.
+    fn bind_pair(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        pattern: &Pattern,
+        pair: &Type,
+        lists: [Option<Value>; 2],
+        cursor: Value,
+    ) -> Result<(), CodegenError> {
+        let (PatternKind::Tuple(parts) | PatternKind::List(parts)) = &pattern.kind else {
+            return Err(CodegenError::new("a loop over pairs takes two names"));
+        };
+        let saved = state.variable_types.clone();
+        for (i, (part, list)) in parts.iter().zip(lists).enumerate() {
+            if matches!(part.kind, PatternKind::Wildcard) {
+                continue;
+            }
+            // The read `for x in xs` makes: the list keeps no claim on it.
+            let slot = match list {
+                Some(list) => self.compile_call_by_name(builder, "nsl_list_get", &[list, cursor])?,
+                None => cursor,
+            };
+            let ty = self.destructure_element_type(Some(pair), i, None, parts.len());
+            match &part.kind {
+                PatternKind::Ident(sym) => self.bind_slot(builder, state, *sym, slot, ty, false),
+                PatternKind::Tuple(nested) | PatternKind::List(nested) => {
+                    let ty = ty.as_ref();
+                    self.compile_destructure_patterns(builder, state, nested, slot, ty, false)?;
+                }
+                _ => {}
+            }
+        }
+        state.variable_types = saved;
+        self.borrow_parts(state, pattern);
+        Ok(())
+    }
+
+    /// The names of a pattern that took a value apart borrow what it holds.
+    fn borrow_parts(&self, state: &mut FuncState, pattern: &Pattern) {
+        let mut names = std::collections::HashSet::new();
+        self.collect_pattern_bound_symbols(pattern, &mut names);
+        for sym in names {
+            // The type at hand is the whole value's: any part of it may be a
+            // tensor.
+            self.mark_borrowed_binding(state, sym, &Type::Unknown);
         }
     }
 }

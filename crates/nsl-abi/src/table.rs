@@ -181,6 +181,7 @@ macro_rules! for_each_runtime_fn {
             [collections] nsl_list_get(i64, i64) -> i64 = list::nsl_list_get;
             [collections] nsl_list_get_tensor(i64, i64) -> i64 = list::nsl_list_get_tensor;
             [collections] nsl_list_get_shared(i64, i64) -> i64 = list::nsl_list_get_shared;
+            [collections] nsl_list_snapshot(i64, i64) -> i64 = list::nsl_list_snapshot;
             [collections] nsl_list_len(i64) -> i64 = list::nsl_list_len;
             [collections] nsl_list_set(i64, i64, i64) -> () = list::nsl_list_set;
             [collections] nsl_list_set_owned(i64, i64, i64) -> () = list::nsl_list_set_owned;
@@ -1499,6 +1500,7 @@ mod tests {
         // 694: the four for lists whose slots hold a reference to a list.
         // 695: the stored tensor an operator is lent instead of a copy.
         // 696: a temporary list of strs freed with them.
-        assert_eq!(RUNTIME_ABI.len(), 696);
+        // 697: the copy of a list that a pair loop walks.
+        assert_eq!(RUNTIME_ABI.len(), 697);
     }
 }
