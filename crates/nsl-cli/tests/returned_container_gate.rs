@@ -113,12 +113,14 @@ fn a_result_that_something_else_holds_is_not_freed() {
 #[test]
 fn keys_outlive_a_dict_a_function_made_walked_or_was_lent() {
     prints(MADE_AND_WALKED);
+    prints(KEYS_BESIDE_A_RESULT);
     prints(KEYS_HELD_AFTER_A_CALL);
     prints(DICTS_ASSIGNED_AGAIN);
 }
 
 #[test]
 fn what_is_lent_or_made_still_reads_the_same() {
+    prints(KINDS_APART);
     prints(LENT_GROWN_AND_REASSIGNED);
     prints(IFS_AND_PIPES);
     prints(METHODS_AND_COMPREHENSIONS);
@@ -183,7 +185,6 @@ fn memory_is_bounded_where_a_local_takes_a_functions_name() {
 #[test]
 #[cfg(target_os = "linux")]
 fn memory_is_bounded_where_a_name_also_takes_a_result_of_another_kind() {
-    prints(KINDS_APART);
     runs_in_150_mb(MEM_LIST_NAME, "20000000\n1");
     runs_in_150_mb(MEM_STR_NAME, "211888890\n2");
     runs_in_150_mb(MEM_STRUCT_NAME, "1500000\n2");
@@ -195,7 +196,6 @@ fn memory_is_bounded_where_a_name_also_takes_a_result_of_another_kind() {
 #[test]
 #[cfg(target_os = "linux")]
 fn memory_is_bounded_for_literal_dicts_beside_one_a_function_made() {
-    prints(KEYS_BESIDE_A_RESULT);
     runs_in_150_mb(MEM_KEYS_BESIDE, "3000000\n1");
     runs_in_150_mb(MEM_KEYS_SAME_SLOT, "1\n3000000");
 }
