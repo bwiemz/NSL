@@ -1032,8 +1032,11 @@ impl Compiler<'_> {
         // Every str method copies what it keeps, so a str made to be its
         // receiver or an argument is done with.
         let operands = std::iter::once(object).chain(args.iter().map(|arg| &arg.value));
-        for (expr, value) in operands.zip(given) {
+        for (expr, &value) in operands.zip(&given) {
             self.free_consumed_str(builder, state, expr, value)?;
+        }
+        if let ("join", [parts]) = (method, args) {
+            self.free_consumed_list(builder, state, &parts.value, given[1])?;
         }
         Ok(result)
     }

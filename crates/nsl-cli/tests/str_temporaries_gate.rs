@@ -239,6 +239,83 @@ f()
     );
 }
 
+/// `len`, `join` and `in` free the list they are given when the expression
+/// made it for them. What the list holds goes with it only where nothing else
+/// can reach it: the parts of a `split` and the new strs of a comprehension.
+#[test]
+fn a_list_that_is_held_survives_len_join_and_in() {
+    prints_after_churn(
+        r##"struct Bag:
+    parts: List<str>
+
+fn same(s: str) -> str:
+    return s
+
+fn lookup(d: Dict<str, List<str>>) -> List<str>:
+    return d["k"]
+
+fn f():
+    let line = "Ab Cd Ef"
+    let words = line.split()
+    let a = "a" + str(1)
+    let b = "b" + str(2)
+    let d = {"k": [a, b]}
+    let bag = Bag(parts=[b, a])
+    let all = [line.split()]
+    print(len(words), len([w for w in words]), len([str(w) for w in words]))
+    print(len([f"{w}" for w in words]), len([same(w) for w in words]), len(words[0:2]))
+    print("+".join([a, b]), a in [a, b], b in [w for w in words], len((words)))
+    print("+".join(reversed(words)), "".join(sorted([b, a])), "".join(lookup(d)))
+    print("".join(d["k"]), len(lookup(d)), "".join(bag.parts), len(all[0]), "Cd" in all[0])
+    print("-".join([w.upper() for w in words]), "".join([w if w == "Ab" else w.lower() for w in words]))
+    print(len(line.split()), "Cd" in line.split(), "|".join((line.split(" "))), len([line.split()]))
+    print(churn())
+    print(words, a, b)
+    print(d, bag.parts, all)
+
+f()
+"##,
+        r##"3 3 3
+3 3 2
+a1+b2 true false 3
+Ef+Cd+Ab a1b2 a1b2
+a1b2 2 b2a1 3 true
+AB-CD-EF Abcdef
+3 true Ab|Cd|Ef 1
+680
+["Ab", "Cd", "Ef"] a1 b2
+{"k": ["a1", "b2"]} ["b2", "a1"] [["Ab", "Cd", "Ef"]]"##,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn lists_made_for_len_join_and_in_are_freed() {
+    runs_in_150_mb(
+        r##"fn run():
+    let line = "Alpha,Beta,Gamma,Delta"
+    let words = line.split(",")
+    let total = 0
+    for i in range(300000):
+        total += len(line.split(","))
+        total += len("-".join(line.split(",")))
+        total += len(" ".join(["a", "b", "c"]))
+        total += len("".join([w.lower() for w in words]))
+        total += len([w for w in words]) + len([j * 2 for j in range(10)])
+        if "Beta" in line.split(","):
+            total += 1
+        if str(i) in [str(j) for j in range(3)]:
+            total += 1
+        if "zz" in ["aa", "bb"]:
+            total += 1
+    print(total)
+
+run()
+print("done")
+"##,
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn strs_made_for_a_test_are_freed() {

@@ -632,6 +632,54 @@ impl Compiler<'_> {
         )
     }
 
+    /// The call that frees the list `expr` makes once the one thing that reads
+    /// it, `len`, `join` or `in`, is done. A list of `split`'s parts, or of
+    /// strs a comprehension makes, takes them with it; any other literal or
+    /// comprehension of numbers and strs leaves its elements, which may be
+    /// held elsewhere. None for anything else, whose list somebody may hold.
+    fn temporary_list_free(&self, state: &FuncState, expr: &Expr) -> Option<&'static str> {
+        let plain = |value: &Expr| {
+            let ty = self.node_type(value.id).strip_borrow();
+            is_int_type(ty) || is_float_type(ty) || matches!(ty, Type::Bool | Type::Str)
+        };
+        if !self.containers_release_here(state) {
+            return None;
+        }
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.temporary_list_free(state, inner),
+            ExprKind::Call { callee, .. } => match &callee.kind {
+                ExprKind::MemberAccess { object, member }
+                    if *self.node_type(object.id) == Type::Str
+                        && self.resolve_sym(*member) == "split" =>
+                {
+                    Some("nsl_list_free_strs")
+                }
+                _ => None,
+            },
+            ExprKind::ListComp { element, .. } if self.string_expr_is_fresh(state, element) => {
+                Some("nsl_list_free_strs")
+            }
+            ExprKind::ListComp { element, .. } => plain(element).then_some("nsl_list_free"),
+            ExprKind::ListLiteral(items) => items.iter().all(plain).then_some("nsl_list_free"),
+            _ => None,
+        }
+    }
+
+    /// Free `list`, the value of `expr`, once a consumer that only read it is
+    /// done with it, when `expr` made it for that consumer.
+    pub(crate) fn free_consumed_list(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &FuncState,
+        expr: &Expr,
+        list: Value,
+    ) -> Result<(), CodegenError> {
+        if let Some(free) = self.temporary_list_free(state, expr) {
+            self.compile_call_by_name(builder, free, &[list])?;
+        }
+        Ok(())
+    }
+
     /// Whether a call of `sym` is the builtin `name`: not a local, a function
     /// or a kernel of the program's that is so called.
     fn calls_builtin_here(&self, state: &FuncState, sym: nsl_ast::Symbol, name: &str) -> bool {

@@ -528,6 +528,23 @@ pub extern "C" fn nsl_list_free(list_ptr: i64) {
     // Box drops here, freeing the NslList struct
 }
 
+/// [`nsl_list_free`] of a list whose strs nothing else holds, as `split`
+/// makes: they are freed with it. While something else shares the list, they
+/// stay with it.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_list_free_strs(list_ptr: i64) {
+    if list_ptr == 0 {
+        return;
+    }
+    let list = NslList::from_ptr(list_ptr);
+    if list.shares == 0 {
+        for &text in list.peek_all() {
+            crate::string::nsl_string_free(text);
+        }
+    }
+    nsl_list_free(list_ptr);
+}
+
 /// Give up the references of its own a list that is being freed has.
 #[cold]
 #[inline(never)]
@@ -644,6 +661,26 @@ mod tests {
         for &tensor in tensors {
             nsl_tensor_free(tensor);
         }
+    }
+
+    #[test]
+    fn strs_are_freed_with_a_list_that_nothing_else_holds() {
+        use crate::memory::stats;
+        let (text, sep) = (c"ab,c", c",");
+        stats::reset();
+        let list = crate::string::nsl_str_split(text.as_ptr() as i64, sep.as_ptr() as i64);
+        // Shared, the list and its strs stay for the other holder.
+        NslList::from_ptr(list).shares = 1;
+        nsl_list_free_strs(list);
+        let parts: Vec<_> = NslList::from_ptr(list)
+            .peek_all()
+            .iter()
+            // SAFETY: each slot holds a str the split made.
+            .map(|&part| unsafe { std::ffi::CStr::from_ptr(part as *const std::ffi::c_char) })
+            .collect();
+        assert_eq!(parts, [c"ab", c"c"]);
+        nsl_list_free_strs(list);
+        assert_eq!(stats::alloc_bytes(), stats::free_bytes());
     }
 
     #[test]

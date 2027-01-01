@@ -2351,6 +2351,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - `d[k]` copies a tensor as before. A value read by name (`d.k`, a `grad` target, a dict with mixed value types) stays alive for good.
   - Still kept, as before: a value taken from a parameter, field or list, a value unpacked from a returned tuple (`let (out, k) = step(...)` then `d["k"] = k`; a list releases these), a value returned by an imported function, a value stored from a name that was first passed to a function of yours, a quantized weight, anything stored inside a `grad`, `train` or `distill` block, and everything under `--source-ad` or `--linear-types`.
   - While a `grad` block or train step is open, also in a `@no_grad` function it calls, a release waits until the block ends.
+<!-- Temporary lists for len, join and in are freed (2027-01-01). -->
+- **A list made only for `len`, `join` or `in` is freed once read.**
+  - `len(s.split())`, `" ".join(line.split())`, `c in s.split(",")`, `"".join([w.upper() for w in words])` and `x in ["a", "b"]` each kept their list until the program exited.
+  - The parts of a `split`, and the new strs a comprehension makes, are freed with the list. A list literal or a comprehension of names and numbers is freed without what it holds.
+  - Only lists of numbers, bools and strs. Not freed: a slice, `sorted`, `reversed` or `zip`, a function's result, and a list a name holds. Not under `--linear-types` or `--source-ad`, or in a `grad` block.
+  - Loops that each did one of these 1,000,000 times peaked at 143 to 299 MB and now peak at 13 MB. clean_text went from 298 to 105 MB. The other text benchmarks did not change.
+
 <!-- Strs made for one use are freed (2027-01-01). -->
 - **A str made only to be read is freed once it has been read.**
   - Each of these kept the str until the program exited: a comparison (`if w.lower() == "the"`), `in`, a dict key (`d[w.lower()]`, `d[k.upper()] = v`, a dict literal), `len`, `int` and `float`, a str method's receiver or argument, an index, slice or `*`, and the path and text given to `read_file`, `write_file`, `append_file` and `file_exists`.

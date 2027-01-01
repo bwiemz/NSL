@@ -267,7 +267,11 @@ impl Compiler<'_> {
                         length
                     }
                     Type::Dict(..) => self.compile_call_by_name(builder, "nsl_dict_len", &[value])?,
-                    _ => self.compile_call_by_name(builder, "nsl_list_len", &[value])?,
+                    _ => {
+                        let length = self.compile_call_by_name(builder, "nsl_list_len", &[value])?;
+                        self.free_consumed_list(builder, state, &arg.value, value)?;
+                        length
+                    }
                 }
             }
             ("abs", [arg]) if number(&types[0]) => {

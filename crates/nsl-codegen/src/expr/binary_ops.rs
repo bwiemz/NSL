@@ -70,6 +70,7 @@ impl Compiler<'_> {
             // The test reads both sides and keeps neither.
             self.free_consumed_str(builder, state, left, lhs)?;
             self.free_consumed_str(builder, state, right, rhs)?;
+            self.free_consumed_list(builder, state, right, rhs)?;
             return Ok(found);
         }
 
