@@ -16,6 +16,7 @@ pub mod effects;
 pub mod export;
 pub mod fp8;
 pub mod inspect;
+mod late_element;
 pub mod moe;
 pub mod nan_analysis;
 pub mod optim_config;
@@ -35,7 +36,7 @@ pub mod wrga;
 use std::collections::{HashMap, HashSet};
 
 use nsl_ast::{Module, Symbol};
-use nsl_errors::Diagnostic;
+use nsl_errors::{Diagnostic, Level};
 use nsl_lexer::Interner;
 
 use crate::checker::{TypeChecker, TypeMap};
@@ -259,6 +260,8 @@ pub fn analyze_with_import_context(
     // and validation run at the end of check_module(). Diagnostics are merged.
 
     // Extract results from type checker, releasing its borrows on interner/scopes
+    let names = checker.names;
+    let learned = checker.learned;
     let mut diagnostics = checker.diagnostics;
     let type_map = checker.type_map;
     let model_calls = checker.model_calls;
@@ -273,6 +276,43 @@ pub fn analyze_with_import_context(
     let fused_ce_configs = checker.fused_ce_configs;
     let fused_kl_ce_configs = checker.fused_kl_ce_configs;
     let pca_configs = checker.pca_configs;
+
+    // Advise annotating a `[]` or `{}` only where the module, with the
+    // annotation written, has no new error. All are tried at once and only a
+    // set that fails is split, in so many checks of the module at the most;
+    // what is left then is not advised. Nothing else of those checks is kept.
+    let mut groups = vec![late_element::advise(module, &names, &type_map, interner, learned)];
+    let mut assumed = HashMap::new();
+    let mut checks = 16;
+    while checks > 0
+        && let Some(mut group) = groups.pop()
+    {
+        if group.is_empty() {
+            continue;
+        }
+        checks -= 1;
+        let mut scopes = ScopeMap::new();
+        builtins::register_builtins(&mut scopes, interner);
+        let mut checker = TypeChecker::new(interner, &mut scopes);
+        checker.set_import_types(import_types);
+        checker.set_import_param_names(import_param_names);
+        checker.assumed_types = assumed.clone();
+        checker.assumed_types.extend(group.iter().map(|advice| (advice.def, advice.ty.clone())));
+        checker.check_module(module);
+        let known = |new: &Diagnostic| {
+            diagnostics.iter().any(|old| {
+                old.message == new.message
+                    && old.labels.first().map(|l| l.span) == new.labels.first().map(|l| l.span)
+            })
+        };
+        if checker.diagnostics.iter().all(|d| d.level != Level::Error || known(d)) {
+            assumed = checker.assumed_types;
+            diagnostics.extend(group.into_iter().map(|advice| advice.warning));
+        } else if group.len() > 1 {
+            let second = group.split_off(group.len() / 2);
+            groups.extend([second, group]);
+        }
+    }
 
     // Milestone A: closed decorator namespace. Every decorator anywhere in
     // the module (any host position — the walk reaches member-level vectors

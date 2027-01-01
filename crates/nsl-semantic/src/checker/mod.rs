@@ -89,6 +89,15 @@ pub struct TypeChecker<'a> {
     untyped_params: HashMap<(ScopeId, Symbol), bool>,
     /// The expression being called: its `.name` looks up a method.
     callee: Option<NodeId>,
+    /// What each name in an expression referred to, for [`crate::late_element`].
+    pub(crate) names: crate::late_element::Names,
+    /// The `let`s of `[]` or `{}` without a type, by the name's span, that no
+    /// store has given an element type yet.
+    empty_lets: HashSet<Span>,
+    /// Those a store has.
+    pub(crate) learned: Vec<crate::late_element::Learned>,
+    /// Types to check such `let`s with, as if annotated, by the name's span.
+    pub(crate) assumed_types: HashMap<Span, Type>,
     /// The callees of the calls that never come back (`exit(..)`,
     /// `assert(false)`): a path through one needs no `return`.
     diverging_calls: HashSet<NodeId>,
@@ -190,6 +199,10 @@ impl<'a> TypeChecker<'a> {
             retyped_by_loop: HashMap::new(),
             untyped_params: HashMap::new(),
             callee: None,
+            names: HashMap::new(),
+            empty_lets: HashSet::new(),
+            learned: Vec::new(),
+            assumed_types: HashMap::new(),
             diverging_calls: HashSet::new(),
             enum_variants: Vec::new(),
             tape_scopes: Vec::new(),

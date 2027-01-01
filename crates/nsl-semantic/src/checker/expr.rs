@@ -115,6 +115,8 @@ impl<'a> TypeChecker<'a> {
             ExprKind::Ident(sym) => {
                 if let Some((sid, info)) = self.scopes.lookup(self.current_scope, *sym) {
                     let ty = info.ty.clone();
+                    let declared = (!info.is_builtin).then_some(info.def_span);
+                    self.names.insert(expr.id, (*sym, declared));
                     self.refuse_retyped_use(sid, *sym, &ty, expr.span);
                     self.refuse_unseen_value(*sym, expr.span);
                     if self.class_bindings.contains(&(sid, *sym)) {

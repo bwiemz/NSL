@@ -789,7 +789,11 @@ impl TypeChecker<'_> {
                 **key = Type::Str;
                 **elem = value.clone();
             }
-            _ => {}
+            _ => return,
+        }
+        let (def, ty) = (info.def_span, info.ty.clone());
+        if self.empty_lets.remove(&def) {
+            self.learned.push(crate::late_element::Learned { name: *name, def, ty });
         }
     }
 
