@@ -7,10 +7,10 @@
 //!
 //! The body is walked by the rules a name owns its values by, taking no share
 //! and no reference of a list's own: those are uses that keep. A fact rests
-//! only on facts already proven, so no function is proven by way of itself:
-//! what only its own recursive call could show stays unknown. Recursion that
-//! neither returns what such a call did nor hands a parameter back to it is
-//! no obstacle.
+//! only on facts already proven, so none is proven by way of itself:
+//! what would have to be assumed to be shown stays unknown. Recursion where
+//! neither a returned name takes what such a call gave nor a parameter is
+//! handed back to it is no obstacle.
 //!
 //! Only lists and dicts of ints, floats, bools and strs. A caller frees such a
 //! dict without its keys: the function may have walked it and kept one.

@@ -2465,13 +2465,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - Still kept:
     - a result that no name holds: `total(make(i))`, `for x in make(i)`, or a call on its own line;
     - anything to or from a function that is decorated, imported, nested, a method, or called through a value;
-    - what only a function's own recursive call, direct or through others, could show: that a result it takes from one and returns is new, or that a parameter it hands back to one is only read. Recursion that does neither is no obstacle;
-    - a result under a name that also holds a value of another kind, such as a dict from a function where the same name elsewhere holds a list. The other values are freed as before;
+    - what only a function's own recursive call, direct or through others, could show: that what it returns is new, where that is the result of such a call or a name that also takes one, or that a parameter is only read, where the call hands it back to itself. Other recursion is no obstacle;
+    - a result under a name that also gets something new of another kind, such as a dict from a function where the same name elsewhere gets a `[...]`. The `[...]` is freed as before;
     - an argument to a parameter of any other type, of none, or marked `*`, and one that the function returns, stores, gives a second name, captures or passes to anything else;
     - lists of lists, tensors or structs, and dicts of them;
     - the strings in a freed list, and the key strings of a dict that came from a function or was passed to one, as those of a walked dict are;
     - a dict from a function under a name that is assigned and also holds a `{...}` (`d = make()` after `let d = {...}`), where nothing walks the name or lends it: those `{...}` are freed with their keys, as before;
-    - both of these in a very large body: where its `return`s and its end, times the names it would free, come to more than 10,000, nothing known of functions is used there, since every way out compiles a free of every name;
+    - a result or a lent argument in a very large body: where its ways out (its `return`s and its end), times the `let`s whose values it would free, come to more than 10,000, nothing known of functions is used there, since every way out compiles a free for each;
     - everything here, in a function (or a top level) with a `train`, `grad` or `distill` block, and under `--source-ad` or `--linear-types`.
   - A function's behaviour is not relied on in a body where a local or parameter has its name.
 
