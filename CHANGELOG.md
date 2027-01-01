@@ -2469,7 +2469,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
     - a result under a name that also holds a value of another kind, such as a dict from a function where the same name elsewhere holds a list. The other values are freed as before;
     - an argument to a parameter of any other type, of none, or marked `*`, and one that the function returns, stores, gives a second name, captures or passes to anything else;
     - lists of lists, tensors or structs, and dicts of them;
-    - the strings in a freed list, and the key strings of a dict that came from a function or was passed to one, as those of a walked dict are. Where a name bound to a `{...}` is later assigned such a result, the keys of the `{...}` are kept too;
+    - the strings in a freed list, and the key strings of a dict that came from a function or was passed to one, as those of a walked dict are;
+    - a dict from a function under a name that is assigned and also holds a `{...}` (`d = make()` after `let d = {...}`), where nothing walks the name or lends it: those `{...}` are freed with their keys, as before;
     - both of these in a very large body: where its `return`s and its end, times the names it would free, come to more than 10,000, nothing known of functions is used there, since every way out compiles a free of every name;
     - everything here, in a function (or a top level) with a `train`, `grad` or `distill` block, and under `--source-ad` or `--linear-types`.
   - A function's behaviour is not relied on in a body where a local or parameter has its name.

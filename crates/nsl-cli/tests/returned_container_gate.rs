@@ -191,12 +191,14 @@ fn memory_is_bounded_where_a_name_also_takes_a_result_of_another_kind() {
 }
 
 /// The slot that takes a dict a function made keeps its keys, and the name's
-/// other slots free theirs.
+/// other slots free theirs. One slot cannot do both: a `{...}`'s takes no such
+/// dict.
 #[test]
 #[cfg(target_os = "linux")]
 fn memory_is_bounded_for_literal_dicts_beside_one_a_function_made() {
     prints(KEYS_BESIDE_A_RESULT);
     runs_in_150_mb(MEM_KEYS_BESIDE, "3000000\n1");
+    runs_in_150_mb(MEM_KEYS_SAME_SLOT, "1\n3000000");
 }
 
 /// Recursion that neither returns what its own call did nor hands a parameter
@@ -1659,6 +1661,9 @@ const KEYS_BESIDE_A_RESULT: (&str, &str) = (
         out.append(k)
     return d
 
+fn same(d: dict<str, int>) -> dict<str, int>:
+    return d
+
 fn main():
     let keys: list<str> = []
     for i in range(3):
@@ -1673,6 +1678,11 @@ fn main():
         if i > 1:
             let e = walked(i, keys)
             print(e)
+    let base = {"base": 0}
+    for i in range(6, 9):
+        let f = same(base)
+        f = walked(i, keys)
+        print(f)
     let junk = []
     for i in range(100):
         junk.append("overwrite " + str(i))
@@ -1691,7 +1701,10 @@ main()
 {"key number 4": 4}
 {"lit 5": 5}
 {"key number 5": 5}
-["key number 0", "key number 1", "key number 2", "key number 3", "key number 4", "key number 5"]"#,
+{"key number 6": 6}
+{"key number 7": 7}
+{"key number 8": 8}
+["key number 0", "key number 1", "key number 2", "key number 3", "key number 4", "key number 5", "key number 6", "key number 7", "key number 8"]"#,
 );
 
 #[cfg(target_os = "linux")]
@@ -1707,6 +1720,23 @@ fn main():
     if acc > 0:
         let d = make()
         print(len(d))
+main()
+"#;
+
+#[cfg(target_os = "linux")]
+const MEM_KEYS_SAME_SLOT: &str = r#"fn make() -> dict<str, int>:
+    return {"zz": 1}
+
+fn main():
+    let acc = 0
+    let d: dict<str, int> = {}
+    for i in range(3000000):
+        d = {"a rather long key, one whose leak would show soon enough if it were kept": i}
+        acc += len(d)
+    if acc > 0:
+        d = make()
+        print(len(d))
+    print(acc)
 main()
 "#;
 

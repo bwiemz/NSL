@@ -1149,6 +1149,13 @@ fn slots_for(
             hold(&mut heaps, binding.name, heap);
         }
     }
+    // Names a `{...}` fills and an assignment writes: one slot for all of it.
+    let mixed: HashSet<Symbol> = scan
+        .bindings
+        .iter()
+        .filter(|b| !b.called && b.heap == Some(Heap::Dict) && assigned.contains(&b.name))
+        .map(|b| b.name)
+        .collect();
     let (lists, dict_values, list_slots) = if release_tensors {
         let blocks = &scan.in_blocks;
         let lists = tensor_lists::find(body, params, facts, blocks);
@@ -1204,8 +1211,12 @@ fn slots_for(
     for binding in &scan.bindings {
         let Some(heap) = owns(&binding.name) else { continue };
         let read = scan.reads.get(&binding.stmt).copied().filter(|_| heap == Heap::List);
-        let made =
-            binding.heap.filter(|&h| !binding.called || heaps.get(&binding.name) == Some(&Some(h)));
+        // Nor does a slot that frees the keys of a `{...}` take a dict a
+        // function made, whose keys have to be kept.
+        let refuses = heap == Heap::Dict && mixed.contains(&binding.name);
+        let made = binding.heap.filter(|&h| {
+            !binding.called || !refuses && heaps.get(&binding.name) == Some(&Some(h))
+        });
         let fresh = made.is_some() && (read.is_some() || !scan.reads.contains_key(&binding.stmt));
         let slot = if binding.is_let {
             // Without an assignment, a `let` of a shared value writes nothing.
