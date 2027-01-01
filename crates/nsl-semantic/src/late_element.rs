@@ -16,8 +16,8 @@
 //!   kind, and an `assert` message is a str;
 //! - after that only numbers and strs are read out of it, never a list or dict
 //!   inside it (which could be written through another name);
-//! - only a str is read by member name, as in `d.key`: a float read that way
-//!   is taken for its bits and a bool does not build; and
+//! - only a str is read by member name, as in `d.key`: before the type is
+//!   known, other values read that way are not all taken for what they are; and
 //! - the container itself goes nowhere else.
 //!
 //! These are the allowed uses. A use the checker saw that is not allowed here,
@@ -350,7 +350,7 @@ struct Uses<'a> {
 impl Uses<'_> {
     /// `expr` as a read of a container that is one of the allowed ones.
     fn path(&self, expr: &Expr) -> Option<Path> {
-        // Only a str is read right by member name.
+        // Of the reads by member name, only a str's is allowed.
         self.reached(expr).filter(|path| !path.by_name || path.ty == Type::Str)
     }
 

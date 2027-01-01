@@ -1159,7 +1159,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
     - What is read early is only printed, formatted, compared or put back into the same list or dict. A number may also be converted.
     - A `match` compares it only with literals of its own kind, such as `case "a"` for a str. `case none` and `case true` on a number do not count.
     - Used as an `assert` message, it is a str.
-    - Only a str is read as `d.key`, before or after the type is known. With the annotation a float read that way still prints its bits, and a bool does not build.
+    - Only a str is read as `d.key`, before or after the type is known.
     - What is read early is not tested for truth without a comparison. `""`, `[]` and `-0.0` are true until the type is known.
     - The list or dict is not passed to your own function, given another name or stored somewhere else.
     - A list or dict inside it is not read out to be kept or changed elsewhere.
