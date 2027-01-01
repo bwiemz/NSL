@@ -308,8 +308,15 @@ impl Compiler<'_> {
                 self.intern_string(&member_name)?;
             }
             if let Ok(key_str) = self.compile_string_literal(builder, &member_name) {
-                let result =
-                    self.compile_call_by_name(builder, "nsl_dict_get_str", &[obj_val, key_str]);
+                // A tensor of a dict is read as `d["k"]` reads it: copied, or
+                // given one more reference, at once, so the dict keeps its own
+                // and releases it when the entry is stored over. Only of a
+                // value known to be a dict: this arm also reads what the
+                // compiler could not type.
+                let peeks = self.node_type(expr.id).is_tensor()
+                    && matches!(obj_type, Type::Dict(_, _));
+                let get = if peeks { "nsl_dict_peek_str" } else { "nsl_dict_get_str" };
+                let result = self.compile_call_by_name(builder, get, &[obj_val, key_str]);
                 if let Ok(value) = result {
                     if self.node_type(expr.id).is_tensor() {
                         // Lent only by a value known to be a dict: this arm
@@ -318,7 +325,12 @@ impl Compiler<'_> {
                             && matches!(obj_type, Type::Dict(_, _));
                         return self.take_stored_tensor(builder, state, value, lend);
                     }
-                    return Ok(value);
+                    // A float's slot holds its bits, and an int's or a bool's
+                    // is wider than the value: read as `d["k"]` does.
+                    return Ok(match &obj_type {
+                        Type::Dict(_, value_ty) => self.read_slot(builder, value, value_ty),
+                        _ => value,
+                    });
                 }
             }
         }
@@ -520,6 +532,33 @@ impl Compiler<'_> {
         copy.ok_or_else(|| CodegenError::new("an empty subscript"))
     }
 
+    /// A bound or the step of a list or str slice; `i64::MIN` where none is
+    /// written.
+    fn compile_slice_bound(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+        bound: Option<&Expr>,
+    ) -> Result<Value, CodegenError> {
+        let Some(expr) = bound else {
+            return Ok(builder.ins().iconst(cl_types::I64, i64::MIN));
+        };
+        let val = self.compile_expr(builder, state, expr)?;
+        Ok(self.widen_position(builder, val, expr))
+    }
+
+    /// `val`, the value of `expr`, as a position the runtime takes: an
+    /// `int32`, `int16`, `int8` or `uint8` is narrower, the last unsigned.
+    fn widen_position(&self, builder: &mut FunctionBuilder, val: Value, expr: &Expr) -> Value {
+        if matches!(self.node_type(expr.id).strip_borrow(), Type::Uint8)
+            && builder.func.dfg.value_type(val) == cl_types::I8
+        {
+            builder.ins().uextend(cl_types::I64, val)
+        } else {
+            self.coerce_arg(builder, val, cl_types::I64)
+        }
+    }
+
     pub(crate) fn compile_subscript(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -554,6 +593,8 @@ impl Compiler<'_> {
                         let fref = self.module.declare_func_in_func(fid, builder.func);
                         let call = builder.ins().call(fref, &[obj_val, idx_val]);
                         let value = builder.inst_results(call)[0];
+                        // A key made for this lookup is done with.
+                        self.free_consumed_str(builder, state, idx_expr, idx_val)?;
                         if value_ty.is_tensor() {
                             let lend = state.lend_read == Some(full_expr.id);
                             return self.take_stored_tensor(builder, state, value, lend);
@@ -563,11 +604,15 @@ impl Compiler<'_> {
                     Type::Str => {
                         // One character; `s[-1]` is the last, whose end is
                         // the end of the string rather than position 0.
+                        let idx_val = self.widen_position(builder, idx_val, idx_expr);
                         let last = builder.ins().icmp_imm_s(IntCC::Equal, idx_val, -1);
                         let next = builder.ins().iadd_imm_s(idx_val, 1);
                         let open = builder.ins().iconst(cl_types::I64, i64::MIN);
                         let end = builder.ins().select(last, open, next);
-                        self.compile_call_by_name(builder, "nsl_str_slice", &[obj_val, idx_val, end, open])
+                        let one = self.compile_call_by_name(builder, "nsl_str_slice", &[obj_val, idx_val, end, open])?;
+                        // The character is a copy.
+                        self.free_consumed_str(builder, state, object, obj_val)?;
+                        Ok(one)
                     }
                     Type::FixedModelArray { size, .. } | Type::FixedTensorArray { size, .. } => {
                         // `blocks[i]` on a `[Block; N]` or `[Tensor; N]`
@@ -651,6 +696,8 @@ impl Compiler<'_> {
                             "nsl_value_get"
                         };
                         let slot = self.compile_call_by_name(builder, get, &[obj_val, idx_val])?;
+                        // An untyped dict's key made for this lookup.
+                        self.free_consumed_str(builder, state, idx_expr, idx_val)?;
                         let element = self.read_slot(builder, slot, &elem_ty);
                         // A tensor read out of a tuple gets a reference of
                         // its own: the tuple may give its up first.
@@ -668,22 +715,9 @@ impl Compiler<'_> {
                 }
             }
             SubscriptKind::Slice { lower, upper, step } => {
-                let sentinel = builder.ins().iconst(cl_types::I64, i64::MIN);
-                let lo = if let Some(e) = lower {
-                    self.compile_expr(builder, state, e)?
-                } else {
-                    sentinel
-                };
-                let hi = if let Some(e) = upper {
-                    self.compile_expr(builder, state, e)?
-                } else {
-                    builder.ins().iconst(cl_types::I64, i64::MIN)
-                };
-                let st = if let Some(e) = step {
-                    self.compile_expr(builder, state, e)?
-                } else {
-                    builder.ins().iconst(cl_types::I64, i64::MIN)
-                };
+                let lo = self.compile_slice_bound(builder, state, lower.as_ref())?;
+                let hi = self.compile_slice_bound(builder, state, upper.as_ref())?;
+                let st = self.compile_slice_bound(builder, state, step.as_ref())?;
 
                 let obj_type = self.node_type(object.id).clone();
                 let fn_name = match obj_type {
@@ -694,7 +728,11 @@ impl Compiler<'_> {
                 let fid = self.registry.runtime_fns[fn_name].0;
                 let fref = self.module.declare_func_in_func(fid, builder.func);
                 let call = builder.ins().call(fref, &[obj_val, lo, hi, st]);
-                Ok(builder.inst_results(call)[0])
+                let part = builder.inst_results(call)[0];
+                if fn_name == "nsl_str_slice" {
+                    self.free_consumed_str(builder, state, object, obj_val)?;
+                }
+                Ok(part)
             }
             SubscriptKind::MultiDim(dims) => {
                 // Tensor element read: t[i, j, ...] → nsl_tensor_get(t, [i, j, ...]).
@@ -804,7 +842,9 @@ impl Compiler<'_> {
                     let fid = self.registry.runtime_fns["nsl_str_to_int"].0;
                     let fref = self.module.declare_func_in_func(fid, builder.func);
                     let call = builder.ins().call(fref, &[val]);
-                    Ok(builder.inst_results(call)[0])
+                    let number = builder.inst_results(call)[0];
+                    self.free_consumed_str(builder, state, &args[0].value, val)?;
+                    Ok(number)
                 }
                 _ => Ok(val),
             },
@@ -826,7 +866,9 @@ impl Compiler<'_> {
                     let fid = self.registry.runtime_fns["nsl_str_to_float"].0;
                     let fref = self.module.declare_func_in_func(fid, builder.func);
                     let call = builder.ins().call(fref, &[val]);
-                    Ok(builder.inst_results(call)[0])
+                    let number = builder.inst_results(call)[0];
+                    self.free_consumed_str(builder, state, &args[0].value, val)?;
+                    Ok(number)
                 }
                 _ => Ok(builder.ins().fcvt_from_sint(cl_types::F64, val)),
             },

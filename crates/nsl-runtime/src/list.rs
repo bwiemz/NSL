@@ -402,6 +402,20 @@ pub extern "C" fn nsl_list_get_shared(list_ptr: i64, index: i64) -> i64 {
     value
 }
 
+/// The first `count` slots of a list as they are now, for a loop over `zip` or
+/// `enumerate` to walk while the list may be written. As in the pairs those
+/// make, the copy has no reference to what it holds, and the list keeps none of
+/// what was copied that it may give up: `nsl_list_free` frees the copy alone.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_list_snapshot(list_ptr: i64, count: i64) -> i64 {
+    let list = NslList::checked(list_ptr);
+    let result = nsl_list_new();
+    for i in 0..count.min(list.len) {
+        nsl_list_push(result, list.share(i as usize));
+    }
+    result
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_list_len(list_ptr: i64) -> i64 {
     let list = NslList::checked(list_ptr);
@@ -528,6 +542,23 @@ pub extern "C" fn nsl_list_free(list_ptr: i64) {
     // Box drops here, freeing the NslList struct
 }
 
+/// [`nsl_list_free`] of a list whose strs nothing else holds, as `split`
+/// makes: they are freed with it. While something else shares the list, they
+/// stay with it.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_list_free_strs(list_ptr: i64) {
+    if list_ptr == 0 {
+        return;
+    }
+    let list = NslList::from_ptr(list_ptr);
+    if list.shares == 0 {
+        for &text in list.peek_all() {
+            crate::string::nsl_string_free(text);
+        }
+    }
+    nsl_list_free(list_ptr);
+}
+
 /// Give up the references of its own a list that is being freed has.
 #[cold]
 #[inline(never)]
@@ -644,6 +675,26 @@ mod tests {
         for &tensor in tensors {
             nsl_tensor_free(tensor);
         }
+    }
+
+    #[test]
+    fn strs_are_freed_with_a_list_that_nothing_else_holds() {
+        use crate::memory::stats;
+        let (text, sep) = (c"ab,c", c",");
+        stats::reset();
+        let list = crate::string::nsl_str_split(text.as_ptr() as i64, sep.as_ptr() as i64);
+        // Shared, the list and its strs stay for the other holder.
+        NslList::from_ptr(list).shares = 1;
+        nsl_list_free_strs(list);
+        let parts: Vec<_> = NslList::from_ptr(list)
+            .peek_all()
+            .iter()
+            // SAFETY: each slot holds a str the split made.
+            .map(|&part| unsafe { std::ffi::CStr::from_ptr(part as *const std::ffi::c_char) })
+            .collect();
+        assert_eq!(parts, [c"ab", c"c"]);
+        nsl_list_free_strs(list);
+        assert_eq!(stats::alloc_bytes(), stats::free_bytes());
     }
 
     #[test]
@@ -873,6 +924,25 @@ mod tests {
         assert!(lists.iter().all(|&list| shares(list) == 0));
         assert!(lists.iter().enumerate().all(|(i, &list)| nsl_list_get(list, 0) == i as i64));
         lists.iter().for_each(|&list| nsl_list_release(list));
+    }
+
+    #[test]
+    fn a_snapshot_keeps_what_was_there_and_the_list_gives_none_of_it_up() {
+        let (a, b, c) = (tensor(1), tensor(1), tensor(1));
+        let list = nsl_list_new();
+        nsl_list_push_owned(list, a);
+        nsl_list_push_owned(list, b);
+        let copy = nsl_list_snapshot(list, 1);
+        nsl_list_set(list, 0, c);
+        nsl_list_push(list, c);
+        assert_eq!(NslList::from_ptr(copy).peek_all(), [a]);
+        // The copied slot's reference is forfeited, the other's is not.
+        nsl_list_set_owned(list, 1, c);
+        assert_eq!((refs(a), refs(b)), (2, 1));
+        nsl_list_free(copy);
+        assert_eq!(refs(a), 2);
+        nsl_list_free(list);
+        give_back(&[a, a, b, c]);
     }
 
     #[test]

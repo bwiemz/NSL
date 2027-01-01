@@ -30,7 +30,7 @@ use nsl_ast::pattern::{Pattern, PatternKind};
 use nsl_ast::stmt::{Block, Stmt, StmtKind};
 use nsl_ast::types::{DeviceExpr, TypeExpr, TypeExprKind};
 use nsl_ast::{Module, NodeId, Symbol};
-use nsl_errors::Diagnostic;
+use nsl_errors::{Diagnostic, Span};
 use nsl_lexer::Interner;
 use nsl_semantic::Rewrite;
 use nsl_semantic::scope::{ScopeId, ScopeMap};
@@ -365,9 +365,11 @@ struct Renamer {
     retarget: HashMap<NodeId, Symbol>,
     /// Give every node a new id.
     renumber: bool,
-    /// Expressions the checker asked to have written out, with `forward`.
+    /// Expressions the checker asked to have written out, with `forward` and
+    /// the text of each [`Rewrite::DictKey`].
     rewrites: HashMap<NodeId, Rewrite>,
     forward: Option<Symbol>,
+    keys: HashMap<Symbol, String>,
     /// Every name referred to that no local binding hides, `alias.f` as `f`.
     used: HashSet<Symbol>,
 }
@@ -403,7 +405,14 @@ pub(crate) fn apply_rewrites(
     }
     let asked = rewrites.len();
     let forward = Some(Symbol(interner.get_or_intern("forward")));
-    let mut walk = Renamer { rewrites, forward, ..Renamer::default() };
+    let keys = rewrites
+        .values()
+        .filter_map(|rewrite| match rewrite {
+            Rewrite::DictKey(key) => Some((*key, interner.resolve(key.0)?.to_string())),
+            _ => None,
+        })
+        .collect();
+    let mut walk = Renamer { rewrites, forward, keys, ..Renamer::default() };
     walk.block(stmts);
     walk.rewrites.len() < asked
 }
@@ -426,6 +435,18 @@ fn pipe_call(pipe: ExprKind) -> ExprKind {
             ExprKind::Call { callee, args }
         }
         _ => ExprKind::Call { callee: right, args: vec![first] },
+    }
+}
+
+/// `object["key"]` for the access `object.key` (see [`Rewrite::DictKey`]).
+fn dict_key(access: ExprKind, key: Option<&String>, span: Span) -> ExprKind {
+    match (access, key) {
+        (ExprKind::MemberAccess { object, .. }, Some(key)) => {
+            let kind = ExprKind::StringLiteral(key.clone());
+            let key = Expr { kind, span, id: NodeId::next() };
+            ExprKind::Subscript { object, index: Box::new(SubscriptKind::Index(key)) }
+        }
+        (other, _) => other,
     }
 }
 
@@ -880,6 +901,7 @@ impl Renamer {
                 (Rewrite::ListOfOne, _) => ExprKind::ListLiteral(vec![inner]),
                 (Rewrite::PipeCall, _) => pipe_call(inner.kind),
                 (Rewrite::CallValue, _) => ExprKind::Paren(Box::new(inner)),
+                (Rewrite::DictKey(key), _) => dict_key(inner.kind, self.keys.get(&key), span),
             };
         }
     }

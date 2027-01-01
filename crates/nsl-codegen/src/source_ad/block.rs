@@ -307,10 +307,13 @@ impl WengertExtractor<'_> {
         if !step_param && !dict {
             return self.refuse(format!("it reads the field `.{field}` of a value that is not a dict"));
         }
-        let number = matches!(
-            self.type_map.and_then(|types| types.get(&expr.id)).map(unborrowed),
-            Some(Type::Int | Type::Float | Type::Bool | Type::Str | Type::List(_) | Type::Tuple(_))
-        );
+        // A number of any width: `dict_get` of an `f32` handed the graph the
+        // slot's bits for a tensor.
+        let number = self.type_map.and_then(|types| types.get(&expr.id)).map(unborrowed).is_some_and(|ty| {
+            crate::types::is_int_type(ty)
+                || crate::types::is_float_type(ty)
+                || matches!(ty, Type::Str | Type::List(_) | Type::Tuple(_))
+        });
         if number {
             return self.refuse(format!("it reads `.{field}`, a dict value that is not a tensor"));
         }

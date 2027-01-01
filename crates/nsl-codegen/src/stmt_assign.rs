@@ -1035,6 +1035,10 @@ impl Compiler<'_> {
                             set
                         };
                         self.compile_call_by_name(builder, set, &[obj_val, idx_val, slot])?;
+                        if is_dict {
+                            // The dict copied a key made for this store.
+                            self.free_consumed_str(builder, state, idx_expr, idx_val)?;
+                        }
                         if holds {
                             // The list has its own, so the value's temporary
                             // is released like any other.
