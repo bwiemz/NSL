@@ -43,14 +43,14 @@ struct Map {
 #[cfg(unix)]
 const HANDLES: usize = 64;
 
-/// A soft limit of the process; `u64::MAX` where there is none to read.
+/// A soft limit of the process; no limit where there is none to read.
 #[cfg(unix)]
-fn limit_of(resource: impl FnOnce(&mut libc::rlimit) -> libc::c_int) -> u64 {
+fn limit_of(resource: impl FnOnce(&mut libc::rlimit) -> libc::c_int) -> libc::rlim_t {
     let mut limit = libc::rlimit { rlim_cur: libc::RLIM_INFINITY, rlim_max: libc::RLIM_INFINITY };
     if resource(&mut limit) != 0 {
-        return u64::MAX;
+        return libc::RLIM_INFINITY;
     }
-    limit.rlim_cur as u64
+    limit.rlim_cur
 }
 
 /// [`HANDLES`], or an eighth of the descriptor limit where that is fewer.
@@ -58,7 +58,7 @@ fn limit_of(resource: impl FnOnce(&mut libc::rlimit) -> libc::c_int) -> u64 {
 fn handles() -> usize {
     // SAFETY: a struct to fill.
     let open = limit_of(|limit| unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit) });
-    (open / 8).min(HANDLES as u64) as usize
+    (open / 8).min(HANDLES as libc::rlim_t) as usize
 }
 
 #[cfg(unix)]
@@ -180,7 +180,7 @@ fn copy_maps_of(path: &Path) -> std::io::Result<()> {
     // SAFETY: a struct to fill.
     let file_size = limit_of(|limit| unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, limit) });
     'maps: for map in maps.iter() {
-        if map.bytes.len() as u64 > file_size {
+        if map.bytes.len() as libc::rlim_t > file_size {
             return Err(std::io::Error::other("the copy is over the file-size limit (ulimit -f)"));
         }
         while copied < map.bytes.len() {
