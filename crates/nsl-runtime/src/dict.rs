@@ -7,9 +7,10 @@
 //! gives that reference up for good, so what reaches the tensor keeps it
 //! alive, or it leaks.
 //!
-//! The keys are strs, which count no references: [`nsl_dict_keys`] hands out
-//! their addresses, so a dict whose keys were listed for a loop is freed
-//! without them ([`nsl_dict_free_keep_keys`]).
+//! The keys are strs, which count no references, so a loop variable may outlive
+//! the dict it came from: [`nsl_dict_keys`] hands out an interned copy of each,
+//! the same for every dict, which lasts as long as the process. So a dict's own
+//! keys are freed with it.
 
 use std::ffi::CStr;
 use std::os::raw::c_char;
@@ -18,35 +19,166 @@ use entry::Entry;
 
 use crate::list::{nsl_list_new, nsl_list_push};
 
-/// A module of its own, so that every read of a value says which kind it is.
+/// A module of its own, so that every read of a value says which kind it is,
+/// and so that a key is freed only while it is the entry's own.
 mod entry {
-    use std::ffi::CString;
+    use std::collections::HashSet;
+    use std::ffi::CStr;
+    use std::hash::{Hash, Hasher};
+    use std::os::raw::c_char;
+    use std::ptr::NonNull;
+    use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+
+    /// An interned key, with the low half of the set's keyed hash of its str, so
+    /// that growth of the set does not read the str. Packed, which makes it 12
+    /// bytes.
+    #[derive(Clone, Copy)]
+    #[repr(C, packed(4))]
+    pub(super) struct Kept {
+        str: *const c_char,
+        hash: u32,
+    }
+
+    // SAFETY: what `str` points at is never written or freed once interned.
+    unsafe impl Send for Kept {}
+
+    impl Kept {
+        /// # Safety
+        /// The str must outlive what this gives back: an interned one does.
+        unsafe fn str<'a>(self) -> &'a CStr {
+            // SAFETY: the caller's.
+            unsafe { CStr::from_ptr(self.str) }
+        }
+    }
+
+    impl Hash for Kept {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            state.write_u32(self.hash);
+        }
+    }
+
+    impl PartialEq for Kept {
+        fn eq(&self, other: &Self) -> bool {
+            let (a, b) = (self.hash, other.hash);
+            // SAFETY: one is in the set, the other the key being looked up.
+            a == b && unsafe { self.str() == other.str() }
+        }
+    }
+
+    impl Eq for Kept {}
+
+    type Set = HashSet<Kept, ahash::RandomState>;
+
+    /// Every key a walk has been handed, once each. Nothing frees one. None is
+    /// filed by the hash a dict knows it by, which is not keyed: keys that agree
+    /// in its low half are easy to make, and each would be compared with all.
+    static INTERNED: LazyLock<Mutex<Set>> = LazyLock::new(Default::default);
+
+    /// [`INTERNED`], held.
+    pub(super) type Interned = MutexGuard<'static, Set>;
+
+    fn interned() -> Interned {
+        INTERNED.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The hash the interned copy of `key` is filed under, if there is one.
+    #[cfg(test)]
+    pub(super) fn filed_under(key: &CStr) -> Option<u32> {
+        // SAFETY: every str in the set lasts as long as the process.
+        interned().iter().find(|kept| unsafe { kept.str() } == key).map(|kept| kept.hash)
+    }
 
     /// Set in [`Entry::tagged`] when the dict has a reference of its own to
     /// the value, a tensor. A field for it would grow every entry.
     pub(super) const OWNED: u64 = 1 << 63;
+
+    /// Set there when the key is the one in [`INTERNED`].
+    pub(super) const SHARED: u64 = 1 << 62;
 
     fn tag(owned: bool) -> u64 {
         if owned { OWNED } else { 0 }
     }
 
     pub(super) struct Entry {
-        /// The key's hash, which leaves [`OWNED`] clear, and that bit.
+        /// The key's hash, which leaves [`OWNED`] and [`SHARED`] clear, and
+        /// those bits.
         tagged: u64,
-        /// `nsl_dict_keys` hands out this buffer's address; growing `entries`
-        /// does not move it.
-        pub(super) key: CString,
+        /// A `Box` of the entry's own until it is [`SHARED`]. Growing
+        /// `entries` does not move it.
+        key: NonNull<CStr>,
         value: i64,
     }
 
+    impl Drop for Entry {
+        fn drop(&mut self) {
+            if self.tagged & SHARED == 0 {
+                // SAFETY: the box `new` leaked, freed nowhere else.
+                drop(unsafe { Box::from_raw(self.key.as_ptr()) });
+            }
+        }
+    }
+
     impl Entry {
-        pub(super) fn new(hash: u64, key: CString, value: i64, owned: bool) -> Self {
+        pub(super) fn new(hash: u64, key: &CStr, value: i64, owned: bool) -> Self {
+            let key = NonNull::from(Box::leak(Box::<CStr>::from(key)));
             Entry { tagged: hash | tag(owned), key, value }
         }
 
         #[inline]
+        pub(super) fn key(&self) -> &CStr {
+            // SAFETY: the entry's own box, or an interned key.
+            unsafe { self.key.as_ref() }
+        }
+
+        /// The address a walk is handed: that of the interned copy of the key,
+        /// which the entry takes in place of its own, so that a later walk
+        /// does not look it up. `locked` is filled for the first key that is
+        /// not yet interned; `count` is the number of keys the walk lists.
+        #[inline]
+        pub(super) fn walked_key(&mut self, locked: &mut Option<Interned>, count: usize) -> *const c_char {
+            if self.tagged & SHARED == 0 {
+                self.intern(locked, count);
+            }
+            self.key().as_ptr()
+        }
+
+        #[cold]
+        fn intern(&mut self, locked: &mut Option<Interned>, count: usize) {
+            let set = locked.get_or_insert_with(|| {
+                let mut set = interned();
+                // Every key of the walked dict ends up in the set, so it will
+                // hold at least that many: make the room at once.
+                let more = count.saturating_sub(set.len());
+                set.reserve(more);
+                set
+            });
+            // Read again under the lock: a walk of this dict on another thread
+            // may have got here first, and the box is then gone.
+            if self.tagged & SHARED != 0 {
+                return;
+            }
+            // SAFETY: not SHARED, so this is the box `new` leaked, and no walk
+            // has handed its address out.
+            let own = unsafe { Box::from_raw(self.key.as_ptr()) };
+            let hash = set.hasher().hash_one(own.to_bytes()) as u32;
+            let mut kept = Kept { str: own.as_ptr(), hash };
+            match set.get(&kept) {
+                // SAFETY: a str in the set. `own` is freed as it goes out of
+                // scope.
+                Some(shared) => self.key = NonNull::from(unsafe { shared.str() }),
+                None => {
+                    let key: &'static CStr = Box::leak(own);
+                    self.key = NonNull::from(key);
+                    kept.str = key.as_ptr();
+                    set.insert(kept);
+                }
+            }
+            self.tagged |= SHARED;
+        }
+
+        #[inline]
         pub(super) fn hash(&self) -> u64 {
-            self.tagged & !OWNED
+            self.tagged & !(OWNED | SHARED)
         }
 
         /// The value, to look at: the dict keeps its reference, so nothing of
@@ -74,7 +206,7 @@ mod entry {
         #[inline]
         pub(super) fn replace(&mut self, value: i64, owned: bool) -> Option<i64> {
             let old = self.held();
-            self.tagged = self.hash() | tag(owned);
+            self.tagged = (self.tagged & !OWNED) | tag(owned);
             self.value = value;
             old
         }
@@ -95,10 +227,10 @@ struct NslDict {
     slots: Vec<u32>,
 }
 
-/// FNV-1a, without the bit an entry keeps for itself.
+/// FNV-1a, without the bits an entry keeps for itself.
 fn hash(key: &[u8]) -> u64 {
     let h = key.iter().fold(14695981039346656037, |h, &b| (h ^ b as u64).wrapping_mul(1099511628211));
-    h & !entry::OWNED
+    h & !(entry::OWNED | entry::SHARED)
 }
 
 impl NslDict {
@@ -114,7 +246,7 @@ impl NslDict {
         let mut at = hash as usize & mask;
         while let Some(i) = (self.slots[at] as usize).checked_sub(1) {
             let entry = &self.entries[i];
-            if entry.hash() == hash && entry.key.as_bytes() == key {
+            if entry.hash() == hash && entry.key().to_bytes() == key {
                 return Some(i);
             }
             at = (at + 1) & mask;
@@ -130,7 +262,7 @@ impl NslDict {
         if let Some(i) = self.find(hash, key.to_bytes()) {
             return self.entries[i].replace(value, owned);
         }
-        self.entries.push(Entry::new(hash, key.to_owned(), value, owned));
+        self.entries.push(Entry::new(hash, key, value, owned));
         if self.entries.len() * 4 > self.slots.len() * 3 {
             self.slots = vec![0; (self.slots.len() * 2).max(8)];
             for i in 0..self.entries.len() {
@@ -211,9 +343,24 @@ fn checked(ptr: i64, what: &str) -> &'static mut NslDict {
 }
 
 /// Every `(key, value slot)` of a dict, in insertion order, to look at (see
-/// [`Entry::peek`]).
+/// [`Entry::peek`]). A key is good only until the dict is walked or freed.
 pub(crate) fn entries(dict_ptr: i64) -> impl Iterator<Item = (&'static CStr, i64)> {
-    NslDict::from_ptr(dict_ptr).entries.iter().map(|e| (e.key.as_c_str(), e.peek()))
+    NslDict::from_ptr(dict_ptr).entries.iter().map(|e| (e.key(), e.peek()))
+}
+
+/// The address of each of a dict's keys, in insertion order, for the runtime's
+/// own use: nothing is interned, and each is good only until the dict is walked
+/// or freed. Compiled code is handed [`nsl_dict_keys`].
+#[cfg(any(feature = "interop", test))]
+pub(crate) fn own_keys(dict_ptr: i64) -> Vec<i64> {
+    let entries = &checked(dict_ptr, "list the keys of").entries;
+    entries.iter().map(|e| e.key().as_ptr() as i64).collect()
+}
+
+/// Whether a walk has been handed a key that reads as `key`.
+#[cfg(test)]
+pub(crate) fn is_interned(key: &CStr) -> bool {
+    entry::filed_under(key).is_some()
 }
 
 /// The value under `key`, to look at (see [`Entry::peek`]).
@@ -303,11 +450,14 @@ pub extern "C" fn nsl_dict_contains(dict_ptr: i64, key: i64) -> i8 {
     checked(dict_ptr, "look for a key in").position(key_of(key)).is_some() as i8
 }
 
+/// The dict's keys in insertion order, for a loop: the interned copy of each.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_dict_keys(dict_ptr: i64) -> i64 {
     let result = nsl_list_new();
-    for entry in &checked(dict_ptr, "list the keys of").entries {
-        nsl_list_push(result, entry.key.as_ptr() as i64);
+    let entries = &mut checked(dict_ptr, "list the keys of").entries;
+    let (mut locked, count) = (None, entries.len());
+    for entry in entries {
+        nsl_list_push(result, entry.walked_key(&mut locked, count) as i64);
     }
     result
 }
@@ -323,23 +473,6 @@ pub extern "C" fn nsl_dict_free(dict_ptr: i64) {
     let dict = unsafe { Box::from_raw(dict_ptr as *mut NslDict) };
     for value in dict.entries.iter().filter_map(Entry::held) {
         crate::tensor::release_held(value);
-    }
-}
-
-/// [`nsl_dict_free`] for a dict that a `for` or a comprehension walks: every
-/// key stays allocated, for good. The loop variable is the address of one (see
-/// [`nsl_dict_keys`]), and it may still be in a name or a container.
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_dict_free_keep_keys(dict_ptr: i64) {
-    if dict_ptr == 0 {
-        return;
-    }
-    let dict = unsafe { Box::from_raw(dict_ptr as *mut NslDict) };
-    for entry in dict.entries {
-        if let Some(value) = entry.held() {
-            crate::tensor::release_held(value);
-        }
-        std::mem::forget(entry.key);
     }
 }
 
@@ -448,40 +581,137 @@ mod tests {
         }
     }
 
+    /// The str at an address a list of keys holds.
+    fn str_at(list: i64, index: i64) -> &'static CStr {
+        // SAFETY: a key, which nothing frees.
+        unsafe { CStr::from_ptr(crate::list::nsl_list_get(list, index) as *const c_char) }
+    }
+
     #[test]
-    fn keys_listed_for_a_loop_outlive_a_dict_freed_keeping_them() {
-        let name = |i: i64| CString::new(format!("key number {i:04}")).unwrap();
+    fn keys_listed_for_a_loop_outlive_their_dict() {
+        let name = |i: i64| CString::new(format!("walked key {i:04}")).unwrap();
         let dict = nsl_dict_new();
         for i in 0..100 {
             nsl_dict_set_str(dict, key(&name(i)), i);
         }
         let keys = nsl_dict_keys(dict);
-        nsl_dict_free_keep_keys(dict);
+        nsl_dict_free(dict);
         // Strs of the same length, to take the place of any that was freed.
         let after: Vec<CString> = (100..300).map(name).collect();
         for i in 0..100 {
-            let kept = crate::list::nsl_list_get(keys, i) as *const c_char;
-            // SAFETY: a key of the dict, which this free leaves allocated.
-            assert_eq!(unsafe { CStr::from_ptr(kept) }, name(i).as_c_str());
+            assert_eq!(str_at(keys, i), name(i).as_c_str());
         }
         drop(after);
         crate::list::nsl_list_free(keys);
-        nsl_dict_free_keep_keys(0);
     }
 
     #[test]
-    fn a_dict_freed_keeping_its_keys_releases_what_it_holds() {
-        let (a, b) = (tensor(2), tensor(1));
-        let dict = nsl_dict_new();
-        nsl_dict_set_owned(dict, key(c"owned"), a);
-        nsl_dict_set_owned(dict, key(c"taken"), a);
-        nsl_dict_set_str(dict, key(c"plain"), b);
-        assert_eq!(nsl_dict_get_str(dict, key(c"taken")), a);
-        nsl_dict_free_keep_keys(dict);
-        assert_eq!((refs(a), refs(b)), (2, 2), "only the value still held is released");
-        for t in [a, a, b, b] {
-            nsl_tensor_free(t);
+    fn every_dict_with_a_key_hands_out_the_one_copy_of_it() {
+        use crate::list::{nsl_list_free, nsl_list_get, nsl_list_len};
+        let addresses = |list: i64| -> Vec<i64> {
+            (0..nsl_list_len(list)).map(|i| nsl_list_get(list, i)).collect()
+        };
+        let (a, b) = (tensor(1), tensor(2));
+        let (first, second) = (nsl_dict_new(), nsl_dict_new());
+        nsl_dict_set_owned(first, key(c"one copy: x"), a);
+        nsl_dict_set_str(first, key(c"one copy: y"), 2);
+        nsl_dict_set_owned(second, key(c"one copy: x"), b);
+        let listed = nsl_dict_keys(first);
+        let once = addresses(listed);
+        let twice = nsl_dict_keys(second);
+        assert_eq!(addresses(twice), once[..1]);
+        // An entry reads the same under either copy, and a value written over
+        // it leaves the key interned, as does the value a walk does not see.
+        assert_eq!(nsl_dict_peek_str(second, key(c"one copy: x")), b);
+        nsl_dict_set_owned(second, key(c"one copy: x"), b);
+        assert_eq!(refs(b), 2, "the reference the dict had to the replaced value");
+        // Grown after a walk, and walked again.
+        for i in 0..100 {
+            let name = CString::new(format!("one copy: {i}")).unwrap();
+            nsl_dict_set_str(first, key(&name), i);
         }
+        assert_eq!(nsl_dict_get_str(first, key(c"one copy: y")), 2);
+        let again = nsl_dict_keys(first);
+        assert_eq!(addresses(again)[..2], once[..]);
+        assert_eq!(str_at(again, 101), c"one copy: 99");
+        nsl_dict_free(first);
+        nsl_dict_free(second);
+        assert_eq!((refs(a), refs(b)), (1, 1));
+        let third = nsl_dict_new();
+        nsl_dict_set_str(third, key(c"one copy: x"), 0);
+        let last = nsl_dict_keys(third);
+        assert_eq!(addresses(last), once[..1]);
+        nsl_dict_free(third);
+        assert_eq!(str_at(listed, 0), c"one copy: x");
+        for list in [listed, twice, again, last] {
+            nsl_list_free(list);
+        }
+        nsl_tensor_free(a);
+        nsl_tensor_free(b);
+    }
+
+    /// Keys are easy to make that agree in the low half of a dict's hash. Filed
+    /// by it, each of these would be compared with all the others.
+    #[test]
+    fn keys_that_agree_in_a_dicts_hash_are_not_all_interned_under_one() {
+        let names = [c"aagXULfm", c"aahTWpBr", c"aalfEbR4", c"aal8HEBZ"];
+        assert!(names.iter().all(|name| hash(name.to_bytes()) as u32 == 0x1234_5678));
+        let dict = nsl_dict_new();
+        for name in names {
+            nsl_dict_set_str(dict, key(name), 0);
+        }
+        crate::list::nsl_list_free(nsl_dict_keys(dict));
+        nsl_dict_free(dict);
+        let first = entry::filed_under(names[0]);
+        assert!(first.is_some() && names.iter().any(|name| entry::filed_under(name) != first));
+    }
+
+    #[test]
+    fn keys_listed_for_the_runtime_are_the_dicts_own_and_interned_for_no_one() {
+        let dict = nsl_dict_new();
+        nsl_dict_set_str(dict, key(c"only the runtime lists this"), 7);
+        let own = own_keys(dict);
+        assert_eq!(own.len(), 1);
+        assert_eq!(nsl_dict_get_str(dict, own[0]), 7);
+        assert!(!is_interned(c"only the runtime lists this"));
+        let walked = nsl_dict_keys(dict);
+        assert!(is_interned(c"only the runtime lists this"));
+        crate::list::nsl_list_free(walked);
+        nsl_dict_free(dict);
+    }
+
+    #[test]
+    fn dicts_walked_on_several_threads_share_their_keys() {
+        use crate::list::{nsl_list_free, nsl_list_get};
+        let walk = |thread: i64| -> Vec<i64> {
+            let mut seen = Vec::new();
+            for round in 0..20 {
+                let dict = nsl_dict_new();
+                // Each thread adds them from a different place.
+                for i in 0..200 {
+                    let at = (i + thread * 50 + round) % 200;
+                    let name = CString::new(format!("shared across threads {at}")).unwrap();
+                    nsl_dict_set_str(dict, key(&name), at);
+                }
+                let keys = nsl_dict_keys(dict);
+                let mut listed: Vec<(i64, i64)> = (0..200)
+                    .map(|i| {
+                        let address = nsl_list_get(keys, i);
+                        (nsl_dict_get_str(dict, address), address)
+                    })
+                    .collect();
+                listed.sort_unstable();
+                let listed: Vec<i64> = listed.into_iter().map(|(_, address)| address).collect();
+                assert!(seen.is_empty() || seen == listed);
+                seen = listed;
+                nsl_list_free(keys);
+                nsl_dict_free(dict);
+            }
+            seen
+        };
+        let threads: Vec<_> = (0..4).map(|t| std::thread::spawn(move || walk(t))).collect();
+        let found: Vec<Vec<i64>> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(found.iter().all(|addresses| *addresses == found[0]));
     }
 
     #[test]

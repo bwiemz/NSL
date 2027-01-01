@@ -12,8 +12,7 @@
 //! neither a returned name takes what such a call gave nor a parameter is
 //! handed back to it is no obstacle.
 //!
-//! Only lists and dicts of ints, floats, bools and strs. A caller frees such a
-//! dict without its keys: the function may have walked it and kept one.
+//! Only lists and dicts of ints, floats, bools and strs.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
