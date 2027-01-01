@@ -2300,6 +2300,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - Not covered, and annotating the parameter avoids each: a number held in a typed variable beside the parameter itself (`let k: float = 2.0` then `k * t`) behaves as before; such a float put in a list or tuple and read back is still treated as a tensor; `floor`, `ceil`, `round`, `clamp` and a lambda capturing one still fail to build.
 <!-- A `grad` block no longer keeps the rest of its function's containers (2026-12-31). -->
 - **A `train`, `grad` or `distill` block no longer stops the rest of its function freeing containers.** One block anywhere in a function or at the top level kept every list, dict, string and struct there, and with them their tensors, so a list rebuilt each step of a hand-written training loop grew without limit. Now only the containers a block names are kept. A tensor read out of such a list into a name the block uses (`let x = batch[0]`) is still never freed.
+<!-- A source-AD train step frees its constants (2027-01-01). -->
+- **A `train` block under `--source-ad` no longer keeps a few scalar tensors for every step.** The 1.0 the backward starts from, and each literal the step computes with (`* 2.0`), made a new tensor each step that was never freed, so memory grew with the number of steps, by one to a few small tensors each. `grad` blocks already freed theirs. Under `--layerwise-accum` they are still kept.
 <!-- rebound-parameters-release -->
 - **A function that reassigns a tensor parameter no longer keeps every tensor the name held.**
   - `x = layer(x)`, `let x = x @ w` or `x += 1.0` on a parameter `x: Tensor` stranded each replaced tensor until the program exited, in training and inference alike (197 KB a call for a 128×128 input).

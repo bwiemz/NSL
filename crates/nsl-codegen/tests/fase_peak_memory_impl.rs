@@ -329,3 +329,34 @@ train(model = m, epochs = {epochs}, grad_accumulation = 2):
         );
     }
 }
+
+/// The peak of a source-AD loop is the same number of bytes however many steps
+/// run. The scalar tensors made for constants, the 1.0 the backward starts
+/// from among them, used to stay allocated: 4 bytes of data a step for each,
+/// which the one above is too coarse to see.
+#[test]
+fn the_source_ad_peak_does_not_grow_by_a_byte() {
+    let out_dir = tempfile::TempDir::new().expect("tempdir");
+    let peak = |epochs: usize| {
+        let program = out_dir.path().join(format!("constants_{epochs}.nsl"));
+        let source = format!(
+            r#"model Net:
+    w: Tensor = ones([16, 16]) * 0.001
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return x @ self.w
+
+let m = Net()
+let x = ones([1, 16])
+
+train(model = m, epochs = {epochs}, grad_accumulation = 2):
+    optimizer: SGD(lr = 0.001)
+    step(batch):
+        let loss = mean(m.forward(x) * 2.0)
+"#
+        );
+        std::fs::write(&program, source).expect("write the program");
+        run_and_measure_peak(&build_fixture(&program, true, out_dir.path()))
+    };
+    assert_eq!(peak(4), peak(104), "peak bytes after 4 steps and after 104");
+}
