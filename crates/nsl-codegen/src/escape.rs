@@ -121,6 +121,15 @@
 //! parameter for it only where the stricter rules release it too
 //! ([`EscapeAnalysis::release_range_bounds`]). Where some body declares a
 //! function under a builtin's name, neither set takes a bound that way.
+//!
+//! # Across modules
+//!
+//! An imported body is read without its types, so a call in it on a field
+//! (`self.attn.forward_cached(..)`) is resolved by name or not at all. The
+//! module that compiles the body has the types, and exports what it proved
+//! there by a third set of rules: the stricter ones, following a call only
+//! where it names its callee exactly ([`Proofs`]). A later compile takes those
+//! verdicts as they stand, for calls it can name as exactly.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -224,7 +233,11 @@ pub struct EscapeInfo {
 /// ANY parameter list, including a top-level `fn`. Testing the name alone gave
 /// `fn f(self, t)` an `arg_offset` of 1, so `param_is_captive("f", 0)` read the
 /// flag for `t` — a silent off-by-one that could free an escaping argument.
-fn has_self_param<R: Fn(Symbol) -> String>(key: &str, def: &FnDef, resolve: &R) -> bool {
+pub(crate) fn has_self_param<R: Fn(Symbol) -> String>(
+    key: &str,
+    def: &FnDef,
+    resolve: &R,
+) -> bool {
     key.contains("::")
         && !key.contains('%')
         && def
@@ -275,6 +288,28 @@ pub enum Receiver {
     Other,
     /// Nothing is known: an untyped value, or a body of an imported module.
     Unknown,
+}
+
+/// What passes between this compile's analysis and those of other modules.
+/// A verdict is one flag per CALL argument (no `self`): the callee keeps
+/// nothing of it and does not hand that very tensor back.
+#[derive(Debug, Clone, Default)]
+pub struct Proofs {
+    /// What the compiles of earlier modules proved, by the keys this compile
+    /// reaches their callees by: `Model::method`, [`imported_key`], and the
+    /// bare name where a call written here reaches the function by it. A
+    /// proven argument needs no verdict of this compile's own.
+    pub imported: HashMap<String, Vec<bool>>,
+    /// Those compiles' verdicts by the rules for list slots, by the same
+    /// keys: an argument one of them found kept is not taken for read because
+    /// this compile, without the types, reads the body as only reading it.
+    pub refuted: HashMap<String, Vec<bool>>,
+    /// The keys of the module being compiled.
+    pub own: HashSet<String>,
+    /// The keys to prove for the modules compiled after this one: functions
+    /// and methods of this module that are called as written and not
+    /// decorated.
+    pub export: HashSet<String>,
 }
 
 /// The analysis key of free function `name` declared by imported `module`.
@@ -336,6 +371,10 @@ pub struct EscapeAnalysis {
     infos: HashMap<String, EscapeInfo>,
     /// The same by the rules for list slots; see the module documentation.
     slot_infos: HashMap<String, EscapeInfo>,
+    /// [`Proofs::imported`].
+    proven: HashMap<String, Vec<bool>>,
+    /// The verdicts for the [`Proofs::export`] keys, for later modules.
+    exported: HashMap<String, Vec<bool>>,
     /// [`Self::judges_nested_fns`], found once: it is asked for every argument.
     judges_nested: bool,
     enabled: bool,
@@ -353,6 +392,8 @@ impl EscapeAnalysis {
         Self {
             infos: HashMap::new(),
             slot_infos: HashMap::new(),
+            proven: HashMap::new(),
+            exported: HashMap::new(),
             judges_nested: false,
             enabled: false,
         }
@@ -374,9 +415,18 @@ impl EscapeAnalysis {
 
     /// True when `callee` is PROVEN to keep nothing of argument `arg_idx`, nor
     /// to hand that very tensor back, so a list may go on to release a slot it
-    /// lent to the call. Stricter than [`Self::param_is_captive`].
+    /// lent to the call. Stricter than [`Self::param_is_captive`]. Proven by
+    /// the module that compiled `callee`, or by this compile's walk of it.
     pub fn param_only_reads(&self, callee: &str, arg_idx: usize) -> bool {
-        self.enabled && Self::captive_in(&self.slot_infos, callee, arg_idx)
+        let proven = || self.proven.get(callee).and_then(|reads| reads.get(arg_idx));
+        self.enabled
+            && (proven() == Some(&true) || Self::captive_in(&self.slot_infos, callee, arg_idx))
+    }
+
+    /// The verdicts of `callee` for the modules compiled after this one, if it
+    /// is one of [`Proofs::export`]: one flag per call argument.
+    pub(crate) fn proven_for_export(&self, callee: &str) -> Option<&[bool]> {
+        self.exported.get(callee).map(Vec::as_slice)
     }
 
     /// [`Self::param_is_captive`], or proven by the stricter rules that free
@@ -469,25 +519,59 @@ impl EscapeAnalysis {
     where
         R: Fn(Symbol) -> String,
     {
+        Self::analyze_with_proofs(defs, modules, &Proofs::default(), receiver, resolve)
+    }
+
+    /// [`Self::analyze_typed`] taking what other modules proved, and proving
+    /// what later ones take; see [`Proofs`].
+    pub fn analyze_with_proofs<R>(
+        defs: &HashMap<String, FnDef>,
+        modules: &Modules,
+        proofs: &Proofs,
+        receiver: &dyn Fn(&Expr) -> Receiver,
+        resolve: &R,
+    ) -> Self
+    where
+        R: Fn(Symbol) -> String,
+    {
         if std::env::var("NSL_NO_ESCAPE_ANALYSIS").as_deref() == Ok("1") {
             return Self::disabled();
         }
-        let mut slot_infos = Self::judge(defs, modules, receiver, resolve, true, true);
+        let judge = |rules, read_bounds| {
+            Self::judge(defs, modules, proofs, receiver, resolve, rules, read_bounds)
+        };
+        let mut slot_infos = judge(Rules::Slot, true);
         let judges_nested = slot_infos.keys().any(|key| key.contains('%'));
         // A stricter verdict is not to be trusted where a nested function
         // stands in for a callee. There a name in a `range` bound still keeps
         // what it names: it can be all that does.
         if judges_nested {
-            slot_infos = Self::judge(defs, modules, receiver, resolve, true, false);
+            slot_infos = judge(Rules::Slot, false);
         }
+        // A judge of its own, never seeded from the others: they take a
+        // method of a receiver without a type by its name.
+        let exported = if proofs.export.is_empty() || judges_nested {
+            HashMap::new()
+        } else {
+            judge(Rules::Export, true)
+                .into_iter()
+                .filter(|(_, info)| !info.variadic)
+                .map(|(key, info)| {
+                    let reads = info.param_escapes[info.arg_offset..].iter().map(|esc| !esc);
+                    (key, reads.collect())
+                })
+                .collect()
+        };
         let mut analysis = Self {
-            infos: Self::judge(defs, modules, receiver, resolve, false, false),
-            judges_nested,
+            infos: judge(Rules::Temporary, false),
             slot_infos,
+            proven: proofs.imported.clone(),
+            exported,
+            judges_nested,
             enabled: true,
         };
         if !judges_nested {
-            let bounds_read = Self::judge(defs, modules, receiver, resolve, false, true);
+            let bounds_read = judge(Rules::Temporary, true);
             analysis.release_range_bounds(&bounds_read);
         }
         analysis
@@ -508,20 +592,24 @@ impl EscapeAnalysis {
         }
     }
 
-    /// The facts of every body by one set of rules: those for list slots when
-    /// `strict`. With `read_bounds`, a comprehension's `range` that only reads
-    /// its bounds keeps nothing of what they name.
+    /// The facts of every body by one set of rules; under [`Rules::Export`],
+    /// of the [`Proofs::export`] bodies alone. With `read_bounds`, a
+    /// comprehension's `range` that only reads its bounds keeps nothing of
+    /// what they name.
     fn judge<R>(
         defs: &HashMap<String, FnDef>,
         modules: &Modules,
+        proofs: &Proofs,
         receiver: &dyn Fn(&Expr) -> Receiver,
         resolve: &R,
-        strict: bool,
+        rules: Rules,
         read_bounds: bool,
     ) -> HashMap<String, EscapeInfo>
     where
         R: Fn(Symbol) -> String,
     {
+        let strict = rules != Rules::Temporary;
+        let walked = |key: &str| rules != Rules::Export || proofs.export.contains(key);
         let mut nested = HashMap::new();
         if strict {
             for (key, def) in defs {
@@ -539,6 +627,7 @@ impl EscapeAnalysis {
         // Optimistic start: assume nothing escapes, then only ever add.
         let mut infos: HashMap<String, EscapeInfo> = defs
             .iter()
+            .filter(|(k, _)| walked(k))
             .map(|(k, f)| {
                 (
                     k.clone(),
@@ -557,12 +646,14 @@ impl EscapeAnalysis {
         let cap = 2 * defs.values().map(|f| f.params.len()).sum::<usize>() + 2;
         for _ in 0..cap.max(2) {
             let mut changed = false;
-            for (key, def) in defs {
+            for (key, def) in defs.iter().filter(|(key, _)| walked(key)) {
                 let mut walker = Walker {
                     resolve,
                     defs,
                     infos: &infos,
                     modules,
+                    proofs,
+                    closed: rules == Rules::Export,
                     receiver,
                     key: key.as_str(),
                     bound: bound_names(&def.body),
@@ -658,6 +749,18 @@ impl EscapeAnalysis {
 
         infos
     }
+}
+
+/// The rules a body is judged by; see the module documentation.
+#[derive(Clone, Copy, PartialEq)]
+enum Rules {
+    /// For releasing a temporary.
+    Temporary,
+    /// For releasing what a list slot holds.
+    Slot,
+    /// For [`Proofs::export`]: those for a slot, following a call only where
+    /// it names its callee exactly.
+    Export,
 }
 
 /// What a builtin that keeps none of its arguments does with them.
@@ -771,6 +874,10 @@ struct Walker<'a, R: Fn(Symbol) -> String> {
     defs: &'a HashMap<String, FnDef>,
     infos: &'a HashMap<String, EscapeInfo>,
     modules: &'a Modules,
+    proofs: &'a Proofs,
+    /// Follow a call only to a builtin, to a [`Proofs::export`] key, or to
+    /// what an earlier module proved, each named exactly.
+    closed: bool,
     receiver: &'a dyn Fn(&Expr) -> Receiver,
     /// The key of the body being walked.
     key: &'a str,
@@ -1305,7 +1412,9 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
     }
 
     /// The body `object.m(..)` runs, if a method of that name can be the one,
-    /// and whether the call may instead be to the function held in a field.
+    /// whether the call may instead be to the function held in a field, and
+    /// whether the body is the one called for certain (a model's, by the
+    /// receiver's type, not taken by name).
     ///
     /// Only a model has methods. Where the receiver is not typed and no field
     /// has the name, it is taken for the method only one model declares.
@@ -1316,8 +1425,9 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
     /// for another model's method where the name may be a decorated imported
     /// model's, or where it may be a module, whose function of that name is
     /// another one. For a temporary a known receiver's method is taken only
-    /// where one model declares the name.
-    fn method_call(&self, object: &Expr, m: &str) -> (Option<String>, bool) {
+    /// where one model declares the name. For export no method is taken by
+    /// name.
+    fn method_call(&self, object: &Expr, m: &str) -> (Option<String>, bool, bool) {
         let mut receiver = (self.receiver)(object);
         // The types of an imported body are not known, but `self` is.
         if receiver == Receiver::Unknown
@@ -1344,19 +1454,46 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
                 let own = method_key(&model, m);
                 if !self.strict {
                     let field_call = stored && !self.defs.contains_key(&own);
-                    (unique().filter(|key| *key == own), field_call)
-                } else if self.defs.contains_key(&own) {
-                    (Some(own), false)
+                    (unique().filter(|key| *key == own), field_call, false)
+                } else if self.defs.contains_key(&own) && (!self.closed || self.exportable(&own)) {
+                    (Some(own), false, true)
                 } else {
-                    (None, stored)
+                    (None, stored && !self.defs.contains_key(&own), false)
                 }
             }
-            Receiver::Struct => (None, true),
-            Receiver::Other => (None, false),
-            Receiver::Unknown if stored => (None, true),
-            Receiver::Unknown if self.strict && self.is_outside_name(object) => (None, false),
-            Receiver::Unknown => (unique(), false),
+            Receiver::Struct => (None, true, false),
+            Receiver::Other => (None, false, false),
+            Receiver::Unknown if stored => (None, true, false),
+            Receiver::Unknown if self.closed => (None, false, false),
+            Receiver::Unknown if self.strict && self.is_outside_name(object) => {
+                (None, false, false)
+            }
+            Receiver::Unknown => (unique(), false, false),
         }
+    }
+
+    /// Whether the export rules may follow a call to `key`.
+    fn exportable(&self, key: &str) -> bool {
+        self.proofs.export.contains(key) || self.proofs.imported.contains_key(key)
+    }
+
+    /// The key a call of the plain name `sym` reaches for certain, `key` being
+    /// what the module's rules resolve it to: `None` for a call of a value.
+    /// A function this module has no body of goes by its bare name, from a
+    /// body of this module's own, where an earlier module proved something of
+    /// it.
+    fn named_callee(&self, sym: Symbol, name: &str, key: Option<String>) -> Option<String> {
+        if self.is_value_name(sym) {
+            return None;
+        }
+        let bodiless = || {
+            let from = self.key.split('%').next().unwrap_or(self.key);
+            (self.proofs.own.contains(from)
+                && self.modules.imported.get(name) != Some(&None)
+                && self.proofs.imported.contains_key(name))
+            .then(|| name.to_string())
+        };
+        key.or_else(bodiless).filter(|key| !self.closed || self.exportable(key))
     }
 
     fn taint_of_call(&mut self, callee: &Expr, args: &[nsl_ast::expr::Arg]) -> Taint {
@@ -1368,19 +1505,30 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
         let mut called: Option<String> = None;
         let mut maybe_builtin = false;
         let mut field_call = false;
+        // Whether `key` is the body called for certain.
+        let mut exact = false;
         let (key, method_name, receiver): (Option<String>, Option<String>, Option<&Expr>) =
             match &callee.kind {
                 ExprKind::Ident(sym) => {
                     let name = (self.resolve)(*sym);
-                    let (key, builtin) = self.modules.resolve_call(self.defs, self.key, &name);
+                    let (mut key, builtin) = self.modules.resolve_call(self.defs, self.key, &name);
                     maybe_builtin = builtin;
+                    if self.strict {
+                        let named = self.named_callee(*sym, &name, key.clone());
+                        exact = named.is_some();
+                        if self.closed {
+                            key = named;
+                        } else {
+                            key = key.or(named);
+                        }
+                    }
                     called = Some(name);
                     (key, None, None)
                 }
                 ExprKind::MemberAccess { object, member } => {
                     let m = (self.resolve)(*member);
                     let key;
-                    (key, field_call) = self.method_call(object, &m);
+                    (key, field_call, exact) = self.method_call(object, &m);
                     (key, Some(m), Some(object.as_ref()))
                 }
                 // `make(p)(x)`, `fs[f(p)](x)`: the callee runs as well.
@@ -1488,8 +1636,21 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             _ => true,
         };
 
+        // What the module that compiled the callee proved, which stands for
+        // this compile's walk of its body, and what it did not.
+        let named = key.as_deref().filter(|_| self.strict);
+        let proven = named
+            .filter(|_| exact && !through_value && !is_retaining)
+            .filter(|_| args.iter().all(|a| a.name.is_none()))
+            .and_then(|k| self.proofs.imported.get(k))
+            .filter(|reads| reads.len() == args.len());
+        let refuted = named.and_then(|k| self.proofs.refuted.get(k));
+
         for (i, a) in args.iter().enumerate() {
             let mut t = self.taint_of(&a.value);
+            if proven.is_some_and(|reads| reads[i]) {
+                continue;
+            }
             let reaches = through_value
                 || known.is_some_and(|info| {
                     info.param_reaches_value.get(i + offset) == Some(&true)
@@ -1508,6 +1669,7 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             }
             let captive = !is_retaining
                 && arity_ok
+                && !refuted.is_some_and(|reads| reads.get(i) != Some(&true))
                 && known.is_some_and(|info| {
                     info.param_escapes
                         .get(i + offset)
@@ -2569,5 +2731,119 @@ mod tests {
     fn disabled_analysis_reports_nothing_captive() {
         let a = EscapeAnalysis::disabled();
         assert!(!a.param_is_captive("anything", 0));
+    }
+
+    /// `src` analysed with `imported` proven by earlier modules, proving
+    /// `export` for later ones, as a module that declares the imported names
+    /// and `go`. A value named `own` is a model `Lib`; no other has a type.
+    fn analyze_proving(src: &str, export: &[&str], imported: &[(&str, &[bool])]) -> EscapeAnalysis {
+        let mut interner = Interner::new();
+        let defs = parse_defs(src, &mut interner);
+        let names = |keys: Vec<&str>| keys.into_iter().map(String::from).collect();
+        let proofs = Proofs {
+            imported: imported.iter().map(|(k, r)| (k.to_string(), r.to_vec())).collect(),
+            own: names(vec!["go"]),
+            export: names(export.to_vec()),
+            ..Proofs::default()
+        };
+        let modules = Modules {
+            declared: imported.iter().map(|(k, _)| k.to_string()).collect(),
+            ..Modules::default()
+        };
+        let resolve = |sym: Symbol| interner.resolve(sym.0).unwrap_or("<unknown>").to_string();
+        let receiver = |object: &Expr| match &object.kind {
+            ExprKind::Ident(sym) if resolve(*sym) == "own" => Receiver::Model("Lib".to_string()),
+            _ => Receiver::Unknown,
+        };
+        EscapeAnalysis::analyze_with_proofs(&defs, &modules, &proofs, &receiver, &resolve)
+    }
+
+    #[test]
+    fn a_proof_for_export_never_takes_a_method_by_its_name() {
+        let src = "model Lib:
+    fn step(self, x: Tensor) -> Tensor:
+        return x * 2.0
+fn untyped(h, p: Tensor) -> Tensor:
+    return h.step(p)
+fn typed(own: Lib, p: Tensor) -> Tensor:
+    return own.step(p)
+";
+        let a = analyze_proving(src, &["Lib::step", "untyped", "typed"], &[]);
+        assert_eq!(a.proven_for_export("Lib::step"), Some(&[true][..]));
+        assert_eq!(a.proven_for_export("typed"), Some(&[true, true][..]));
+        assert_eq!(a.proven_for_export("untyped").map(|r| r[1]), Some(false));
+        // This compile's own walk does take the only `step` there is.
+        assert!(a.param_only_reads("untyped", 1));
+    }
+
+    #[test]
+    fn a_proof_for_export_takes_only_a_call_it_knows() {
+        let src = "fn dbl(c: Tensor) -> Tensor:
+    return c * 2.0
+fn by_param(dbl: (Tensor) -> Tensor, x: Tensor) -> Tensor:
+    return dbl(x)
+fn by_local(x: Tensor) -> Tensor:
+    let dbl = make()
+    return dbl(x)
+fn direct(x: Tensor) -> Tensor:
+    return dbl(x)
+";
+        let a = analyze_proving(src, &["dbl", "by_param", "by_local", "direct"], &[]);
+        assert_eq!(a.proven_for_export("direct"), Some(&[true][..]));
+        assert_eq!(a.proven_for_export("by_param").map(|r| r[1]), Some(false));
+        assert_eq!(a.proven_for_export("by_local"), Some(&[false][..]));
+        // `dbl` is not listed, as a decorated function is not.
+        let a = analyze_proving(src, &["direct"], &[]);
+        assert_eq!(a.proven_for_export("direct"), Some(&[false][..]));
+        assert_eq!(a.proven_for_export("dbl"), None);
+        let a = analyze_proving("fn go(x: Tensor) -> Tensor:\n    return later(x)\n", &["go"], &[]);
+        assert_eq!(a.proven_for_export("go"), Some(&[false][..]));
+        let later: &[(&str, &[bool])] = &[("later", &[true])];
+        let a = analyze_proving("fn go(x: Tensor) -> Tensor:\n    return later(x)\n", &["go"], later);
+        assert_eq!(a.proven_for_export("go"), Some(&[true][..]));
+    }
+
+    #[test]
+    fn nothing_is_proven_for_export_where_a_nested_function_takes_a_builtins_name() {
+        let src = "fn go(x: Tensor) -> Tensor:
+    fn sum(t: Tensor) -> Tensor:
+        return t
+    return x * 1.0
+";
+        assert_eq!(analyze_proving(src, &["go"], &[]).proven_for_export("go"), None);
+    }
+
+    #[test]
+    fn an_earlier_modules_proof_applies_only_to_a_call_known_to_run_it() {
+        // The bodies hand their argument back; the proofs say otherwise, so
+        // a true answer below is the proof's.
+        let src = "model Lib:
+    fn read(self, c: Tensor) -> Tensor:
+        return c
+fn typed(own: Lib, p: Tensor):
+    own.read(p)
+fn guessed(h, p: Tensor):
+    h.read(p)
+";
+        let a = analyze_proving(src, &[], &[("Lib::read", &[true])]);
+        assert!(a.param_only_reads("Lib::read", 0));
+        assert!(a.param_only_reads("typed", 1));
+        assert!(!a.param_only_reads("guessed", 1));
+        assert!(!a.param_is_captive("typed", 1), "the rules for temporaries walk the body");
+        // A function without a body here, by name.
+        let by_name = "fn go(p: Tensor):
+    peek_at(p)
+fn other(p: Tensor):
+    peek_at(p)
+fn shadowed(peek_at: (Tensor) -> Tensor, p: Tensor):
+    peek_at(p)
+";
+        let a = analyze_proving(by_name, &[], &[("peek_at", &[true])]);
+        assert!(a.param_only_reads("go", 0));
+        // `other` is not a body of this module's own, and `shadowed` calls a value.
+        assert!(!a.param_only_reads("other", 0));
+        assert!(!a.param_only_reads("shadowed", 1));
+        let a = analyze_proving(by_name, &[], &[("peek_at", &[true, true])]);
+        assert!(!a.param_only_reads("go", 0), "a proof of another arity");
     }
 }

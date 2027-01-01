@@ -408,6 +408,7 @@ impl<'a> Uses<'a, '_> {
                     keeps_none
                         && !compiler.escape.judges_nested_fns()
                         && compiler.escape.param_only_reads(key, index)
+                        && compiler.library_reads(key, index)
                 }
                 Runs::Unknown => false,
             };

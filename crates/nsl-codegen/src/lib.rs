@@ -1448,6 +1448,42 @@ pub struct OwnershipFacts {
     /// The listed keys, and `key#i` for position `i` of a returned tuple, whose
     /// every `return` is a new tensor.
     pub new_returns: std::collections::HashSet<String>,
+    /// A listed key, with one flag per CALL argument (no `self`): proven to
+    /// keep nothing of it and not to hand it back, following only calls that
+    /// name their callee exactly (see `escape::Proofs`). A caller in another
+    /// module takes it in place of its own walk of the body. Not listed for a
+    /// module whose bodies an adapter rewrites, or a variadic function.
+    pub proven: std::collections::HashMap<String, Vec<bool>>,
+}
+
+impl OwnershipFacts {
+    /// Add what a later module's compile proved. Module names keep the keys
+    /// apart; should two claim one, neither is known to be the one a caller
+    /// reaches, so what stays is what both say, and nothing proven.
+    pub(crate) fn merge(&mut self, mut later: OwnershipFacts) {
+        let claimed: Vec<String> = later
+            .only_reads
+            .keys()
+            .filter(|key| self.only_reads.contains_key(*key))
+            .cloned()
+            .collect();
+        for key in &claimed {
+            let theirs = later.only_reads.remove(key).unwrap_or_default();
+            later.proven.remove(key);
+            self.proven.remove(key);
+            if let Some(ours) = self.only_reads.get_mut(key) {
+                for (i, read) in ours.iter_mut().enumerate() {
+                    *read &= theirs.get(i) == Some(&true);
+                }
+            }
+            let of_key = |name: &String| name.split('#').next() == Some(key.as_str());
+            self.new_returns.retain(|name| !of_key(name) || later.new_returns.contains(name));
+            later.new_returns.retain(|name| !of_key(name));
+        }
+        self.only_reads.extend(later.only_reads);
+        self.proven.extend(later.proven);
+        self.new_returns.extend(later.new_returns);
+    }
 }
 
 /// A model's `list`, `dict` and tuple fields, each with the type names its
