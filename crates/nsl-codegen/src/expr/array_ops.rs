@@ -29,7 +29,7 @@ pub(super) fn is_none_literal(expr: &Expr) -> bool {
     matches!(unparen(expr).kind, ExprKind::NoneLiteral)
 }
 
-fn is_number(ty: &Type) -> bool {
+pub(super) fn is_number(ty: &Type) -> bool {
     let ty = ty.strip_borrow();
     is_float_type(ty) || is_int_type(ty) || matches!(ty, Type::Bool)
 }

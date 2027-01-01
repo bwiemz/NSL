@@ -413,6 +413,9 @@ pub struct FuncState {
     /// The references the statements being compiled have taken to what they
     /// read, see [`crate::holds`].
     pub(crate) holds: crate::holds::Holds,
+    /// The dict read an operator asks to be lent the stored tensor, not a
+    /// copy of it; see `compile_operand`. Only the read of this node takes it.
+    pub(crate) lend_read: Option<nsl_ast::NodeId>,
 }
 
 impl Default for FuncState {
@@ -465,6 +468,7 @@ impl FuncState {
             self_resolution: SelfResolution::StructPointer,
             owned: Default::default(),
             holds: Default::default(),
+            lend_read: None,
         }
     }
 

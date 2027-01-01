@@ -15,6 +15,13 @@ pub enum Ownership {
     /// relinquish flags set, or free at last use.
     Owned,
 
+    /// A reference of the statement's own to a tensor something else also
+    /// holds: a dict read lent to an operator (`nsl_tensor_lend_stored`).
+    /// It is released like an owned one, but the tensor is not the
+    /// statement's to change: it must never get a relinquish flag or an
+    /// in-place variant, which would overwrite the dict's value.
+    Lent,
+
     /// Alias of a local variable's tensor. The variable still owns the
     /// storage. Consumers that mutate must clone first; consumers that
     /// store must retain.

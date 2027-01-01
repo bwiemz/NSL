@@ -11,6 +11,8 @@ use nsl_semantic::types::Type;
 use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::error::CodegenError;
+use crate::expr::access::is_arithmetic;
+use crate::expr::array_ops::is_number;
 use crate::expr::scalar::constant_int;
 use crate::types::is_float_type;
 
@@ -19,7 +21,8 @@ impl Compiler<'_> {
     /// ownership. Returns a Cranelift I8 constant Value. In a future task
     /// only operands with `Ownership::Owned` will have their relinquish bit
     /// set — `BorrowedFromVar`, `BorrowedWeight`, and `Unknown`
-    /// will all leave the bit clear.
+    /// will all leave the bit clear. So must `Lent`: it is a dict's stored
+    /// tensor, freed with the temporaries but never this operator's to write.
     ///
     /// Currently returns 0 unconditionally. The reason is that the autodiff
     /// tape is GLOBAL runtime state — when a train/grad block runs, the
@@ -66,10 +69,23 @@ impl Compiler<'_> {
             return self.compile_membership(builder, lhs, rhs, &rhs_type);
         }
 
-        let mut lhs = self.compile_nested_expr(builder, state, left)?;
-        let mut rhs = self.compile_nested_expr(builder, state, right)?;
         let left_type = self.node_type(left.id).clone();
         let right_type = self.node_type(right.id).clone();
+        // A tensor read from a dict is lent to `+ - * / @` rather than copied,
+        // where the other side cannot be a str (see `compile_operand`).
+        let beside = |other: &Type| {
+            is_arithmetic(op) && (other.is_tensor() || is_number(other) || other.is_indeterminate())
+        };
+        let mut lhs = if beside(&right_type) {
+            self.compile_operand(builder, state, left, &[right])?
+        } else {
+            self.compile_nested_expr(builder, state, left)?
+        };
+        let mut rhs = if beside(&left_type) {
+            self.compile_operand(builder, state, right, &[])?
+        } else {
+            self.compile_nested_expr(builder, state, right)?
+        };
 
         // String concatenation with +
         if matches!(op, BinOp::Add)
