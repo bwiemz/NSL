@@ -354,10 +354,11 @@ impl Compiler<'_> {
                         // Whether the new name got a reference of its own here.
                         let mut took_reference = false;
 
-                        // `let t = t0`, both tensors: the new name is a second
-                        // OWNER of the tensor (it is swept, and freed on
-                        // rebind, like any other tensor local), so it takes
-                        // its own reference -- as `t = t0` already does in
+                        // `let t = t0`, both tensors (or of unknown type,
+                        // which may be one): the new name is a second OWNER
+                        // of the tensor (it is swept, and freed on rebind,
+                        // like any other such local), so it takes its own
+                        // reference -- as `t = t0` already does in
                         // `compile_assign`. Without the retain two owning
                         // names shared one reference: the teardown sweep
                         // freed the tensor once per name (`free(): double
@@ -369,24 +370,20 @@ impl Compiler<'_> {
                         // `update_non_owning_binding` below marks the new
                         // name non-owning and nothing frees it.
                         if let Some(expr) = value
-                            && let Some(source) = Self::bare_ident(expr)
-                            && self.node_type(expr.id).is_tensor()
                             && builder.func.dfg.value_type(init_val) == cl_types::I64
-                            && state.variables.contains_key(&source)
-                            && !state.param_symbols.contains(&source)
-                            && !state.non_owning_symbols.contains(&source)
-                            && !state.borrowed_batch_symbols.contains(&source)
-                            && !state.flags.in_dtype_method
-                            // Under linear types the binding MOVES the
-                            // tensor: the source gives its reference up.
-                            && state.ownership.lowering.is_none()
+                            && Self::names_releasing_local(state, expr)
                         {
-                            let _ = self.compile_call_by_name(
-                                builder,
-                                "nsl_tensor_retain",
-                                &[init_val],
-                            );
-                            took_reference = true;
+                            let ty = self.node_type(expr.id);
+                            let retain = match (ty.is_tensor(), ty.is_indeterminate()) {
+                                (true, _) => Some("nsl_tensor_retain"),
+                                // Retains only what turns out to be a tensor.
+                                (_, true) => Some("nsl_value_retain"),
+                                _ => None,
+                            };
+                            if let Some(retain) = retain {
+                                self.compile_call_by_name(builder, retain, &[init_val])?;
+                                took_reference = true;
+                            }
                         }
 
                         // `let old = b.t`: a store to the field, or this
@@ -1275,6 +1272,21 @@ impl Compiler<'_> {
             let none = builder.ins().iconst(cl_types::I64, 0);
             builder.def_var(var, none);
         }
+    }
+
+    /// Whether `value` names a local that releases what it holds, so that
+    /// another name bound to it needs a reference of its own.
+    pub(crate) fn names_releasing_local(state: &FuncState, value: &nsl_ast::expr::Expr) -> bool {
+        Self::bare_ident(value).is_some_and(|source| {
+            state.variables.contains_key(&source)
+                && !state.param_symbols.contains(&source)
+                && !state.non_owning_symbols.contains(&source)
+                && !state.borrowed_batch_symbols.contains(&source)
+                && !state.flags.in_dtype_method
+                // Under linear types the binding MOVES the tensor: the
+                // source gives its reference up.
+                && state.ownership.lowering.is_none()
+        })
     }
 
     /// The symbol an expression names when it is a bare identifier, through

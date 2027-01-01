@@ -25,6 +25,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 
 use nsl_ast::expr::{Expr, ExprKind, LambdaParam};
+use nsl_ast::operator::BinOp;
 use nsl_ast::stmt::{Block, Stmt, StmtKind};
 use nsl_ast::visitor::{walk_block, walk_expr, walk_stmt, Visitor};
 use nsl_ast::{NodeId, Symbol};
@@ -51,6 +52,11 @@ const CAPTURES: i32 = 24;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Held {
     Tensor,
+    /// A value of unknown type, if it is a tensor, and 0 if not, in a slot
+    /// of its own counted with the tensors. The value itself, which the
+    /// body reads, has another. Where the closure's result may be the value,
+    /// the slot is 0 and the reference is never given up.
+    Handle,
     Function,
     Tuple,
     /// A tuple whose type does not say what is in it: the closure takes a
@@ -68,6 +74,29 @@ fn held(ty: &Type) -> Held {
         ty if ty.is_tensor() => Held::Tensor,
         _ => Held::Nothing,
     }
+}
+
+/// Whether the value of `expr` may be what `name` holds, or hold it. An
+/// operator's result is new.
+fn hands_back(expr: &Expr, name: Symbol) -> bool {
+    struct HandsBack {
+        name: Symbol,
+        found: bool,
+    }
+    impl Visitor for HandsBack {
+        fn visit_expr(&mut self, expr: &Expr) {
+            match &expr.kind {
+                ExprKind::Ident(name) => self.found |= *name == self.name,
+                // `and` and `or` give one of their operands.
+                ExprKind::BinaryOp { op: BinOp::And | BinOp::Or, .. } => walk_expr(self, expr),
+                ExprKind::BinaryOp { .. } | ExprKind::UnaryOp { .. } => {}
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+    let mut scan = HandsBack { name, found: false };
+    scan.visit_expr(expr);
+    scan.found
 }
 
 /// The names a lambda reads that were bound outside it, in the order first
@@ -251,18 +280,23 @@ impl Compiler<'_> {
         params: &[LambdaParam],
         body: &Expr,
     ) -> Vec<(Held, Symbol, cl_types::Type)> {
-        let mut captures: Vec<(Held, Symbol, cl_types::Type)> = free_names(params, body)
-            .into_iter()
-            .filter_map(|(sym, read)| {
-                let &(_, cl_type) = state.variables.get(&sym)?;
-                let held = if cl_type == cl_types::I64 {
-                    held(self.node_type(read))
-                } else {
-                    Held::Nothing
-                };
-                Some((held, sym, cl_type))
-            })
-            .collect();
+        let mut captures = Vec::new();
+        for (sym, read) in free_names(params, body) {
+            let Some(&(_, cl_type)) = state.variables.get(&sym) else {
+                continue;
+            };
+            let mut how = Held::Nothing;
+            if cl_type == cl_types::I64 {
+                let ty = self.node_type(read);
+                how = held(ty);
+                // A value of unknown type may be a tensor that its name
+                // releases while the closure can still be called.
+                if ty.is_indeterminate() {
+                    captures.push((Held::Handle, sym, cl_type));
+                }
+            }
+            captures.push((how, sym, cl_type));
+        }
         captures.sort_by_key(|&(held, ..)| held);
         captures
     }
@@ -533,7 +567,7 @@ impl Compiler<'_> {
         let one = builder.ins().iconst(cl_types::I64, 1);
         builder.ins().store(MemFlagsData::trusted(), one, closure, REFERENCES);
         let count = |of: Held| captures.iter().filter(|c| c.0 == of).count() as i64;
-        let owned = count(Held::Tensor)
+        let owned = (count(Held::Tensor) + count(Held::Handle))
             | (i64::from(kept) << KEPT_SHIFT)
             | (count(Held::Function) << 32)
             | (count(Held::Tuple) << 48);
@@ -542,14 +576,27 @@ impl Compiler<'_> {
 
         for (i, &(held, sym, _)) in captures.iter().enumerate() {
             let (var, _) = state.variables[&sym];
-            let value = builder.use_var(var);
+            let mut value = builder.use_var(var);
+            if held == Held::Handle {
+                // A result typed as a tensor is returned with a reference
+                // of its own.
+                if self.node_type(body.id).holds_handles() && hands_back(body, sym) {
+                    // What the closure hands back may be this, and may
+                    // outlive it: a reference that is never given up.
+                    self.compile_call_by_name(builder, "nsl_value_retain", &[value])?;
+                    value = builder.ins().iconst(cl_types::I64, 0);
+                } else {
+                    value = self.compile_call_by_name(builder, "nsl_value_handle", &[value])?;
+                }
+            }
             // Stored and loaded with the variable's own type.
             let offset = CAPTURES + 8 * i as i32;
             builder.ins().store(MemFlagsData::trusted(), value, closure, offset);
             // The closure keeps what it captured alive: the name may be
             // rebound, or go out of scope, while the closure can be called.
             let retain = match held {
-                Held::Tensor => "nsl_tensor_retain",
+                // Neither this nor the closure's release does anything to 0.
+                Held::Tensor | Held::Handle => "nsl_tensor_retain",
                 Held::Function => "nsl_closure_retain",
                 Held::Tuple | Held::KeptTuple => "nsl_tuple_retain",
                 Held::Nothing => continue,
@@ -588,6 +635,7 @@ impl Compiler<'_> {
                 .map(|(i, &(sym, cl_type))| (sym, cl_type, builder.block_params(entry)[i]))
                 .collect();
             let closure = builder.block_params(entry)[lambda.params.len()];
+            // A name with a handle has two slots; the value's comes last.
             for (i, &(sym, cl_type)) in lambda.captures.iter().enumerate() {
                 let offset = CAPTURES + 8 * i as i32;
                 let value = builder.ins().load(cl_type, MemFlagsData::trusted(), closure, offset);
