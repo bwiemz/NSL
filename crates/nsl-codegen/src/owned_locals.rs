@@ -8,11 +8,14 @@
 //!
 //! The rule is an allowlist. A name owns its values only when every use of it
 //! reads the value and cannot keep its address. Any other use (an alias, an
-//! argument to a function, an element of a container, a capture) leaves the
-//! name alone, which leaks as before. A use this walk allows by mistake is a
-//! use after free, so a form it does not know is not allowed. Nor does a
-//! name bound again inside a loop over it own anything: that `let` would free
-//! what the loop is walking.
+//! argument to a function not known to only read it, an element of a
+//! container, a capture) leaves the name alone, which leaks as before. A use
+//! this walk allows by mistake is a use after free, so a form it does not know
+//! is not allowed. Nor does a name bound again inside a loop over it own
+//! anything: that `let` would free what the loop is walking.
+//!
+//! Some of the module's own functions are known to hand their caller a new
+//! list or dict, or to only read one they are given: see [`call_facts`].
 //!
 //! `return name` moves a string, list or dict to the caller: that return frees
 //! what every other name owns, and the values `name` held before.
@@ -64,7 +67,10 @@ use crate::error::CodegenError;
 use crate::new_tensors::{Rests, Values};
 use crate::tuple_ownership::unparen;
 
+mod call_facts;
 mod tensor_lists;
+
+pub(crate) use call_facts::CallFacts;
 
 /// What a slot holds, which decides how it is freed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,6 +241,16 @@ fn plain_list(ty: &Type) -> bool {
     matches!(ty, Type::List(elem) if plain(elem))
 }
 
+/// The list or dict of plain values `ty` is: what a function can be known to
+/// make, or to only read.
+fn container(ty: &Type) -> Option<Heap> {
+    match ty {
+        Type::List(elem) if plain(elem) => Some(Heap::List),
+        Type::Dict(key, value) if **key == Type::Str && plain(value) => Some(Heap::Dict),
+        _ => None,
+    }
+}
+
 /// What the walk asks the compiler.
 struct Facts<'a> {
     node_type: &'a dyn Fn(NodeId) -> Type,
@@ -347,6 +363,8 @@ struct Binding {
     name: Symbol,
     is_let: bool,
     heap: Option<Heap>,
+    /// `heap` is by what is known of a function, not by the form of the value.
+    called: bool,
 }
 
 /// Every name a `train`, `grad` or `distill` block among `body` mentions, at
@@ -463,6 +481,18 @@ struct Scan<'a, 'f> {
     refused: &'a HashSet<NodeId>,
     /// Whether lists and names take references of their own to lists here.
     counts: bool,
+    /// Whether `b = a` may be a share: not where the walk is after what a
+    /// function keeps of its parameters.
+    shares: bool,
+    /// What is known of the module's functions, where it is to be used.
+    calls: Option<&'a CallFacts>,
+    /// Functions whose facts are not to be used: the body binds their names.
+    withheld: HashSet<Symbol>,
+    /// Functions whose facts the walk used.
+    relied: HashSet<Symbol>,
+    /// Names of dicts lent to a function, which may hold their keys, having
+    /// walked them.
+    keys_outside: HashSet<Symbol>,
     /// See [`Plan::counted_stores`], and the names of those values.
     stored: HashSet<NodeId>,
     stored_names: HashSet<Symbol>,
@@ -485,7 +515,12 @@ struct Scan<'a, 'f> {
 
 impl<'a, 'f> Scan<'a, 'f> {
     fn of(body: &[Stmt], facts: &'a Facts<'f>, refused: &'a HashSet<NodeId>, counts: bool) -> Self {
-        let mut scan = Scan {
+        Self::new(body, facts, refused, counts).walk(body)
+    }
+
+    /// A walk of `body` that has not begun, with no function's facts.
+    fn new(body: &[Stmt], facts: &'a Facts<'f>, refused: &'a HashSet<NodeId>, counts: bool) -> Self {
+        Scan {
             facts,
             bindings: Vec::new(),
             escaped: HashSet::new(),
@@ -497,6 +532,11 @@ impl<'a, 'f> Scan<'a, 'f> {
             aliases: HashSet::new(),
             refused,
             counts,
+            shares: true,
+            calls: None,
+            withheld: HashSet::new(),
+            relied: HashSet::new(),
+            keys_outside: HashSet::new(),
             stored: HashSet::new(),
             stored_names: HashSet::new(),
             reads: HashMap::new(),
@@ -505,11 +545,20 @@ impl<'a, 'f> Scan<'a, 'f> {
             lowered: false,
             in_blocks: names_in_lowered_blocks(body),
             opaque: false,
-        };
-        for stmt in body {
-            scan.visit_stmt(stmt);
         }
-        scan
+    }
+
+    fn walk(mut self, body: &[Stmt]) -> Self {
+        for stmt in body {
+            self.visit_stmt(stmt);
+        }
+        self
+    }
+
+    /// What is known of the function the name `sym` calls.
+    fn known(&self, sym: Symbol) -> Option<&'a call_facts::Summary> {
+        let calls = self.calls.filter(|_| !self.withheld.contains(&sym))?;
+        calls.get(&(self.facts.name)(sym))
     }
 }
 
@@ -518,7 +567,8 @@ impl Scan<'_, '_> {
     /// share of another name's list. Not of a list that may hold tensors: one
     /// freed with its tensors releases them however many names share it.
     fn takes_share(&mut self, stmt: NodeId, value: &Expr) -> bool {
-        let takes = plain_list(&self.facts.ty(value))
+        let takes = self.shares
+            && plain_list(&self.facts.ty(value))
             && self.capturing == 0
             && matches!(unparen(value).kind, ExprKind::Ident(_))
             && !self.refused.contains(&stmt);
@@ -526,6 +576,53 @@ impl Scan<'_, '_> {
             self.aliases.insert(stmt);
         }
         takes
+    }
+
+    /// What `expr` allocates: [`Facts::allocates`], or the list or dict a
+    /// function makes for its caller.
+    fn allocates(&mut self, expr: &Expr) -> Option<Heap> {
+        if let Some(heap) = self.facts.allocates(expr) {
+            return Some(heap);
+        }
+        let expr = unparen(expr);
+        let ExprKind::Call { callee, .. } = &expr.kind else {
+            return None;
+        };
+        // Not `(f)(x)`, which calls the value `f` holds.
+        let ExprKind::Ident(sym) = callee.kind else {
+            return None;
+        };
+        let heap = self.known(sym)?.result?;
+        if container(&self.facts.ty(expr)) != Some(heap) {
+            return None;
+        }
+        self.relied.insert(sym);
+        Some(heap)
+    }
+
+    /// [`Self::allocates`] for a `let` or an assignment, and whether it is by
+    /// what is known of a function: see [`Binding::called`].
+    fn allocates_for(&mut self, value: &Expr) -> (Option<Heap>, bool) {
+        if let Some(heap) = self.facts.allocates(value) {
+            return (Some(heap), false);
+        }
+        let heap = self.allocates(value);
+        (heap, heap.is_some())
+    }
+
+    /// Whether `callee` names a function that only reads the list or dict it is
+    /// given as argument `i` of `count`.
+    fn only_reads(&mut self, callee: &Expr, count: usize, i: usize) -> bool {
+        let ExprKind::Ident(sym) = callee.kind else {
+            return false;
+        };
+        let reads = self.known(sym).is_some_and(|f| f.lends.len() == count && f.lends[i])
+            && matches!(self.facts.ty(callee), Type::Function { params, .. }
+                if params.get(i).is_some_and(|param| container(param).is_some()));
+        if reads {
+            self.relied.insert(sym);
+        }
+        reads
     }
 
     /// The read `xs[i]` a `let` of `value` may take a reference of its own to:
@@ -660,7 +757,8 @@ impl Scan<'_, '_> {
                 }
             }
             // Calling a closure reads it, and so does handing one to a
-            // function that does not keep it.
+            // function that does not keep it, or a list or dict to one that
+            // only reads it.
             _ => {
                 self.read(callee);
                 for (i, arg) in args.iter().enumerate() {
@@ -669,6 +767,11 @@ impl Scan<'_, '_> {
                         && (self.facts.reads_argument)(&(self.facts.name)(*sym), i)
                     {
                         self.named_callees.insert(*sym);
+                        self.read(&arg.value);
+                    } else if let ExprKind::Ident(name) = unparen(&arg.value).kind
+                        && self.only_reads(callee, args.len(), i)
+                    {
+                        self.keys_outside.insert(name);
                         self.read(&arg.value);
                     } else {
                         self.visit_expr(&arg.value);
@@ -715,12 +818,13 @@ impl Visitor for Scan<'_, '_> {
                     shares = value.as_ref().is_some_and(|v| self.takes_share(stmt.id, v));
                     let read = value.as_ref().and_then(|v| self.counted_read(v));
                     self.reads.extend(read.map(|read| (stmt.id, read)));
-                    let heap = if shares || read.is_some() {
-                        Some(Heap::List)
-                    } else {
-                        value.as_ref().and_then(|v| self.facts.allocates(v))
+                    let (heap, called) = match value {
+                        _ if shares || read.is_some() => (Some(Heap::List), false),
+                        Some(value) => self.allocates_for(value),
+                        None => (None, false),
                     };
-                    self.bindings.push(Binding { stmt: stmt.id, name: *sym, is_let: true, heap });
+                    let binding = Binding { stmt: stmt.id, name: *sym, is_let: true, heap, called };
+                    self.bindings.push(binding);
                 } else {
                     self.bind(pattern);
                 }
@@ -744,14 +848,15 @@ impl Visitor for Scan<'_, '_> {
                     if !appends && (*op != AssignOp::Assign || self.capturing > 0) {
                         self.escaped.insert(*sym);
                     }
-                    let heap = if appends {
-                        Some(Heap::Str)
+                    let (heap, called) = if appends {
+                        (Some(Heap::Str), false)
                     } else if shares {
-                        Some(Heap::List)
+                        (Some(Heap::List), false)
                     } else {
-                        self.facts.allocates(value)
+                        self.allocates_for(value)
                     };
-                    self.bindings.push(Binding { stmt: stmt.id, name: *sym, is_let: false, heap });
+                    let binding = Binding { stmt: stmt.id, name: *sym, is_let: false, heap, called };
+                    self.bindings.push(binding);
                 } else {
                     // `xs[i] = v` and `p.a = v` read the object.
                     self.visit_expr(target);
@@ -839,6 +944,15 @@ impl Visitor for Scan<'_, '_> {
                 self.visit_expr(left);
                 self.read(right);
             }
+            // `x |> f(y)` passes `f` the left side first, so no argument is at
+            // the parameter its place says: nothing known of a function is
+            // used there.
+            ExprKind::Pipe { left, right } => {
+                self.visit_expr(left);
+                let calls = self.calls.take();
+                self.visit_expr(right);
+                self.calls = calls;
+            }
             // Not `and` / `or`, which can hand an operand back.
             ExprKind::BinaryOp {
                 left,
@@ -891,12 +1005,41 @@ impl Visitor for Scan<'_, '_> {
     }
 }
 
+/// The ways out of a body: its `return`s and its end.
+fn exits(body: &[Stmt]) -> usize {
+    struct Returns(usize);
+    impl Visitor for Returns {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt.kind {
+                // Its returns are its own.
+                StmtKind::FnDef(_) => return,
+                StmtKind::Return(_) => self.0 += 1,
+                _ => {}
+            }
+            walk_stmt(self, stmt);
+        }
+    }
+    let mut returns = Returns(1);
+    for stmt in body {
+        returns.visit_stmt(stmt);
+    }
+    returns.0
+}
+
+/// Every way out of a body frees every slot, and each of those frees is
+/// compiled. Where there would be more than this, the body is planned without
+/// what is known of functions, which is what gives a call's result or a lent
+/// list its slot.
+const MOST_FREES: usize = 10_000;
+
 /// `release_tensors`: whether a list may be freed with its tensors here.
-/// `counts`: whether lists and names take references of their own to lists.
+/// `counts`: whether lists and names take references of their own to lists,
+/// and what is known of functions (`calls`) is used.
 fn plan(
     body: &[Stmt],
     params: &HashSet<Symbol>,
     facts: &Facts,
+    calls: &CallFacts,
     release_tensors: bool,
     mut counts: bool,
 ) -> Plan {
@@ -904,14 +1047,35 @@ fn plan(
     // kept by the use after all, which can cost another name its slot, so
     // plan until every share has a slot.
     let mut refused = HashSet::new();
+    let mut withheld: HashSet<Symbol> = HashSet::new();
+    let (mut calls, exits) = (Some(calls), exits(body));
     loop {
-        let scan = Scan::of(body, facts, &refused, counts);
+        let mut scan = Scan::new(body, facts, &refused, counts);
+        scan.calls = calls.filter(|_| counts);
+        scan.withheld.clone_from(&withheld);
+        let scan = scan.walk(body);
         // A block the walk does not follow stores and frees in ways of its own.
         if counts && (scan.lowered || scan.opaque) {
             counts = false;
             continue;
         }
+        // A local or parameter may be called as a function is. That costs the
+        // function's facts here, not every slot of the body.
+        let bound: Vec<Symbol> = scan
+            .relied
+            .iter()
+            .copied()
+            .filter(|f| scan.bound.contains(f) || params.contains(f))
+            .collect();
+        if !bound.is_empty() {
+            withheld.extend(bound);
+            continue;
+        }
         let mut plan = slots_for(&scan, body, params, facts, release_tensors);
+        if scan.calls.is_some() && plan.slots.len().saturating_mul(exits) > MOST_FREES {
+            calls = None;
+            continue;
+        }
         let slot_is_list = |stmt: &NodeId| {
             plan.stores.get(stmt).is_some_and(|s| plan.slots[s.slot].heap == Heap::List)
         };
@@ -946,16 +1110,20 @@ fn slots_for(
 
     // What each name holds, or `None` when two of its values disagree.
     let mut heaps: HashMap<Symbol, Option<Heap>> = HashMap::new();
+    let hold = |heaps: &mut HashMap<Symbol, Option<Heap>>, name, heap| {
+        let entry = heaps.entry(name).or_insert(Some(heap));
+        if *entry != Some(heap) {
+            *entry = None;
+        }
+    };
     let mut lets: HashMap<Symbol, usize> = HashMap::new();
     let mut assigned = HashSet::new();
     for binding in &scan.bindings {
         if let Some(heap) = binding.heap
+            && !binding.called
             && !scan.reads.contains_key(&binding.stmt)
         {
-            let entry = heaps.entry(binding.name).or_insert(Some(heap));
-            if *entry != Some(heap) {
-                *entry = None;
-            }
+            hold(&mut heaps, binding.name, heap);
         }
         if binding.is_let {
             *lets.entry(binding.name).or_default() += 1;
@@ -970,6 +1138,24 @@ fn slots_for(
             heaps.entry(binding.name).or_insert(Some(Heap::List));
         }
     }
+    // What functions make comes last: where a name's other values are of
+    // another kind, the result is not taken, rather than cost them their slot.
+    let others: HashSet<Symbol> = heaps.keys().copied().collect();
+    for binding in &scan.bindings {
+        if let Some(heap) = binding.heap
+            && binding.called
+            && !others.contains(&binding.name)
+        {
+            hold(&mut heaps, binding.name, heap);
+        }
+    }
+    // Names a `{...}` fills and an assignment writes: one slot for all of it.
+    let mixed: HashSet<Symbol> = scan
+        .bindings
+        .iter()
+        .filter(|b| !b.called && b.heap == Some(Heap::Dict) && assigned.contains(&b.name))
+        .map(|b| b.name)
+        .collect();
     let (lists, dict_values, list_slots) = if release_tensors {
         let blocks = &scan.in_blocks;
         let lists = tensor_lists::find(body, params, facts, blocks);
@@ -1009,9 +1195,12 @@ fn slots_for(
         {
             return None;
         }
-        // A walk leaves pointers into a dict's keys, which nothing tracks.
+        // A walk leaves pointers into a dict's keys, which nothing tracks,
+        // and a function the dict was lent to may have walked it.
         Some(match heap {
-            Heap::Dict if scan.iterated.contains(name) => Heap::WalkedDict,
+            Heap::Dict if scan.iterated.contains(name) || scan.keys_outside.contains(name) => {
+                Heap::WalkedDict
+            }
             heap => heap,
         })
     };
@@ -1022,8 +1211,13 @@ fn slots_for(
     for binding in &scan.bindings {
         let Some(heap) = owns(&binding.name) else { continue };
         let read = scan.reads.get(&binding.stmt).copied().filter(|_| heap == Heap::List);
-        let fresh = binding.heap.is_some()
-            && (read.is_some() || !scan.reads.contains_key(&binding.stmt));
+        // Nor does a slot that frees the keys of a `{...}` take a dict a
+        // function made, whose keys have to be kept.
+        let refuses = heap == Heap::Dict && mixed.contains(&binding.name);
+        let made = binding.heap.filter(|&h| {
+            !binding.called || !refuses && heaps.get(&binding.name) == Some(&Some(h))
+        });
+        let fresh = made.is_some() && (read.is_some() || !scan.reads.contains_key(&binding.stmt));
         let slot = if binding.is_let {
             // Without an assignment, a `let` of a shared value writes nothing.
             if !fresh && !assigned.contains(&binding.name) {
@@ -1036,6 +1230,11 @@ fn slots_for(
             let Some(&slot) = slot_of.get(&binding.name) else { continue };
             slot
         };
+        // A function may have walked the dict it made and kept a key: the slot
+        // that takes it keeps keys, and the name's other slots need not.
+        if binding.called && made == Some(Heap::Dict) {
+            plan.slots[slot].heap = Heap::WalkedDict;
+        }
         plan.counted_reads.extend(read);
         plan.stores.insert(binding.stmt, Store { name: binding.name, slot, fresh, read });
     }
@@ -1068,7 +1267,7 @@ impl Compiler<'_> {
         // Nor, under --source-ad, do lists take references of their own.
         let counts = self.containers_release_here(state);
         let plan = self.with_facts(|facts| {
-            plan(body, &state.param_symbols, facts, release_tensors, counts)
+            plan(body, &state.param_symbols, facts, &self.call_facts, release_tensors, counts)
         });
         state.owned.vars = plan
             .slots

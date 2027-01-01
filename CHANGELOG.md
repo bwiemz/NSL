@@ -2360,7 +2360,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **A list in a list is freed when its slot is written over, and when the outer list is freed.** Every replaced or dropped inner list stayed allocated until the program exited.
   - Byte-pair-encoding training that rewrites 15,000 words in each of 300 merges peaked at 700 MB and now peaks at 82 MB, with the same results.
   - This covers `xs.append(v)` and `xs[i] = v` where `v` is a name of a list of int, float, bool or str, and `let n = xs[i]` of such a list.
-  - Still kept: the strings in those lists; a list stored from a literal or from any expression other than a name; a list a function call returned, also when a name holds it; a list whose name is used in another way (passed to a function, returned, put in a dict, tuple or struct, captured by a lambda); and a list of lists stored in a list.
+  - Still kept: the strings in those lists; a list stored from a literal or from any expression other than a name; a list a function call returned, also when a name holds it (unless the function makes it for its caller, see the entry on what a function returns); a list whose name is used in another way (passed to a function that does more than read it, returned, put in a dict, tuple or struct, captured by a lambda); and a list of lists stored in a list.
   - A slot read in any other way (`xs[i][j]`, `len(xs[i])`, `f(xs[i])`, `n = xs[i]` without `let`, `for row in xs`, `reversed`, `sorted`, `enumerate`, `zip`) keeps the list it holds for good.
   - Nothing changes under `--source-ad` or `--linear-types`, or in a function (or a top level) with a `grad`, `train` or `distill` block.
 <!-- locals-that-shadow-functions -->
@@ -2453,8 +2453,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **A dict made with `{...}` and never handed on is now freed also where a `for` or a comprehension walks it.** `for k in d` counted as a use that might keep the dict, so a dict built and then walked stayed allocated until the program exited. It is now freed when its `let` runs again and when its function returns.
   - Byte-pair-encoding training that counts pairs into a new dict and walks it in each of 300 merges peaked at 82 MB and now peaks at 52 MB, with the same results. A loop that makes and walks a one-entry dict a million times went from 276 MB to 32 MB.
   - This covers a dict that a `let` binds to a `{...}` in the function that walks it, with int, float, bool or str values, walked by its name. Apart from the walk, the code may look keys up and set them, use `in` and `len`, and print the dict or make a string of it.
-  - Any other walked dict is kept as before. That includes one got from a function call, even where nothing else holds it, and one passed to another function, returned, bound to a second name, put in a container or captured by a closure. So is one with values that are lists, tensors or anything else, one walked as `for k in (d)`, one both assigned (`d = {}`) and walked, and one that a `let` inside a loop over it binds again. This goes by the name: where one `d` of a function is kept, so is every other `d` there.
+  - Any other walked dict is kept as before. That includes one passed to a function that does more than read it, returned, bound to a second name, put in a container or captured by a closure. (One got from a function of your own, or passed to one that only reads it, is freed too in the cases the next entry gives.) So is one with values that are lists, tensors or anything else, one walked as `for k in (d)`, one both assigned (`d = {}`) and walked, and one that a `let` inside a loop over it binds again. This goes by the name: where one `d` of a function is kept, so is every other `d` there.
   - The key strings of a freed walked dict are still kept, since the loop variable is one of them and may be in a name or a container.
+
+<!-- A list or dict a function makes is its caller's to free, and one it only reads stays so (2026-12-31). -->
+- **A list or dict that a function of your own returns is now freed by the caller, and so is one passed to a function that only reads it.** Both stayed allocated until the program exited.
+  - Counting the pairs of 200,000 ids into a dict and merging them into a new list, one function each, 100 times over, peaked at 210 MB and now peaks at 32 MB. A loop calling a function that returns a one-entry dict a million times went from 276 MB to 32 MB. The results are the same.
+  - Freed, for lists of int, float, bool or str and dicts of those with str keys:
+    - a result bound to a name by `let` or `=`, on the terms of a list written there: when the `let` runs again, the name is assigned or its function returns, provided the name is only used in ways that keep nothing. The function must be a top-level one of the same file whose declared return type is such a list or dict, and every `return` of it must hand over a new one: a `[...]` or `{...}`, a comprehension, `a..b` (not `range(..)`), a slice of a list, `split`, a tensor's `.shape`, a call of another such function, or a local that only ever holds one of these and is given to nothing that keeps it.
+    - a list or dict passed by name to a parameter declared as one, where the function only reads it: looks elements up or sets them, appends, walks it, prints it, or passes it to another function that only reads it.
+  - Still kept:
+    - a result that no name holds: `total(make(i))`, `for x in make(i)`, or a call on its own line;
+    - anything to or from a function that is decorated, imported, nested, a method, or called through a value;
+    - what only a function's own recursive call, direct or through others, could show: that what it returns is new, where that is the result of such a call or a name that also takes one, or that a parameter is only read, where the call hands it back to itself. Other recursion is no obstacle;
+    - a result under a name that also gets something new of another kind, such as a dict from a function where the same name elsewhere gets a `[...]`. The `[...]` is freed as before;
+    - an argument to a parameter of any other type, of none, or marked `*`, and one that the function returns, stores, gives a second name, captures or passes to anything else;
+    - lists of lists, tensors or structs, and dicts of them;
+    - the strings in a freed list, and the key strings of a dict that came from a function or was passed to one, as those of a walked dict are;
+    - a dict from a function under a name that is assigned and also holds a `{...}` (`d = make()` after `let d = {...}`), where nothing walks the name or lends it: those `{...}` are freed with their keys, as before;
+    - a result or a lent argument in a very large body: where its ways out (its `return`s and its end), times the `let`s whose values it would free, come to more than 10,000, nothing known of functions is used there, since every way out compiles a free for each;
+    - everything here, in a function (or a top level) with a `train`, `grad` or `distill` block, and under `--source-ad` or `--linear-types`.
+  - A function's behaviour is not relied on in a body where a local or parameter has its name.
 
 <!-- A loop frees the list it made for itself (2026-12-28). -->
 - **A loop over a string, a dict or a list written in place no longer keeps that list until the program exits.**

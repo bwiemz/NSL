@@ -739,6 +739,9 @@ pub struct Compiler<'a> {
     /// The functions, and `Model::method`s, of this module that are called as
     /// written: not decorated to change that, adapted or shadowed.
     pub(crate) plain_functions: std::collections::HashSet<String>,
+    /// Which functions of this module make a list or dict for their caller, or
+    /// only read one; see [`crate::owned_locals::CallFacts`].
+    pub(crate) call_facts: crate::owned_locals::CallFacts,
     /// [`Self::new_returns`], with the functions and methods of this module
     /// whose every return is a new tensor or a tensor method's result, such as
     /// a view: what these return always has a reference of the caller's own.
@@ -1333,6 +1336,7 @@ impl<'a> Compiler<'a> {
             releasing: Default::default(),
             new_returns: Default::default(),
             plain_functions: Default::default(),
+            call_facts: Default::default(),
             handle_returns: Default::default(),
             free_fn_bodies: HashMap::new(),
             native_step: None,

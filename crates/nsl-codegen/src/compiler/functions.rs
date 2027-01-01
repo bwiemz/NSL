@@ -245,6 +245,7 @@ impl Compiler<'_> {
         self.find_lent_calls(stmts);
         // After the lent calls: which of them a caller claims.
         self.find_releasing(stmts);
+        self.find_call_facts(stmts);
 
         if std::env::var("NSL_DEBUG_ESCAPE").as_deref() == Ok("1") {
             nsl_log::nsl_log!(INFO, "escape", "[escape] analysed {} functions/methods", self.escape.len());
