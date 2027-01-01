@@ -556,6 +556,232 @@ tensor([3.0, 3.0, 3.0, 3.0])
     );
 }
 
+/// A library that passes what it is given on to another library's function or
+/// method, which keeps it or hands it back, applied to a list slot's own value
+/// and to temporaries; also a method that does so through `self`, by a name
+/// two models declare.
+#[test]
+fn what_a_wrapped_callee_keeps_is_not_released() {
+    prints(
+        &[
+            (
+                "lib_k",
+                r#"struct Box:
+    t: Tensor
+
+model Twin:
+    fn stow(self, c: Tensor) -> Tensor:
+        return c * 1.0
+    fn back(self, c: Tensor) -> Tensor:
+        return c * 1.0
+
+model K:
+    held: Tensor = ones([4])
+    seen: list<Tensor> = []
+
+    fn stow(self, c: Tensor) -> Tensor:
+        self.held = c
+        return c * 2.0
+    fn note(self, c: Tensor) -> Tensor:
+        self.seen.append(c)
+        return c * 2.0
+    fn noted(self) -> Tensor:
+        return self.seen[len(self.seen) - 1]
+    fn closed(self, c: Tensor) -> (int) -> Tensor:
+        return |i: int| c * float(i)
+    fn boxed(self, c: Tensor) -> Box:
+        return Box(t=c)
+    fn back(self, c: Tensor) -> Tensor:
+        return c
+    fn stow_by_self(self, c: Tensor) -> Tensor:
+        return self.stow(c)
+    fn back_by_self(self, c: Tensor) -> Tensor:
+        return self.back(c)
+    fn shaped(self, c: Tensor) -> Tensor:
+        return c.reshape([2, 2])
+
+fn back(c: Tensor) -> Tensor:
+    return c
+
+fn note_in(xs: list<Tensor>, c: Tensor) -> Tensor:
+    xs.append(c)
+    return c * 2.0
+
+fn closed(c: Tensor) -> (int) -> Tensor:
+    return |i: int| c * float(i)
+"#,
+            ),
+            (
+                "lib_w",
+                r#"from lib_k import K, Box, back, note_in, closed
+
+fn w_stow(k: K, c: Tensor) -> Tensor:
+    return k.stow(c)
+
+fn w_note(k: K, c: Tensor) -> Tensor:
+    return k.note(c)
+
+fn w_back(k: K, c: Tensor) -> Tensor:
+    return k.back(c)
+
+fn w_shaped(k: K, c: Tensor) -> Tensor:
+    return k.shaped(c)
+
+fn w_free_back(c: Tensor) -> Tensor:
+    return back(c)
+
+fn w_free_note(xs: list<Tensor>, c: Tensor) -> Tensor:
+    return note_in(xs, c)
+
+fn w_closed(k: K, c: Tensor) -> (int) -> Tensor:
+    return k.closed(c)
+
+fn w_boxed(k: K, c: Tensor) -> Box:
+    return k.boxed(c)
+
+fn w_free_closed(c: Tensor) -> (int) -> Tensor:
+    return closed(c)
+"#,
+            ),
+        ],
+        r#"from lib_k import K, Box
+from lib_w import w_stow, w_note, w_back, w_shaped, w_free_back, w_free_note, w_closed, w_boxed, w_free_closed
+
+fn churn() -> float:
+    let s = 0.0
+    for i in range(8):
+        let a = full([4], 999.0)
+        let b = full([2, 2], 998.0)
+        s += sum(a).item() + sum(b).item()
+    return s
+
+fn slots(k: K, r: int) -> float:
+    let total = 0.0
+    let ks = [zeros([4])]
+    ks[0] = full([4], float(r + 2))
+    let a = w_stow(k, ks[0])
+    ks[0] = full([4], 1.0)
+    total += churn()
+    print(k.held)
+    ks[0] = full([4], float(r + 3))
+    ks[0] = w_stow(k, ks[0])
+    ks[0] = full([4], 1.0)
+    total += churn()
+    print(k.held)
+    ks[0] = full([4], float(r + 4))
+    ks[0] = w_note(k, ks[0])
+    ks[0] = full([4], 1.0)
+    total += churn()
+    print(k.noted())
+    let held = full([4], float(r + 5))
+    ks[0] = w_back(k, held)
+    ks[0] = w_back(k, ks[0])
+    ks[0] = full([4], 1.0)
+    total += churn()
+    print(held)
+    ks[0] = w_shaped(k, held)
+    ks[0] = full([4], 1.0)
+    total += churn()
+    print(held)
+    ks[0] = w_free_back(held)
+    ks[0] = w_free_back(ks[0])
+    ks[0] = full([4], 1.0)
+    total += churn()
+    print(held)
+    let xs = [zeros([4])]
+    ks[0] = full([4], float(r + 6))
+    ks[0] = w_free_note(xs, ks[0])
+    ks[0] = full([4], 1.0)
+    total += churn()
+    print(xs[1])
+    ks[0] = full([4], float(r + 12))
+    let lam = w_closed(k, ks[0])
+    ks[0] = full([4], 1.0)
+    total += churn()
+    print(lam(2))
+    ks[0] = full([4], float(r + 13))
+    let box = w_boxed(k, ks[0])
+    ks[0] = full([4], 1.0)
+    total += churn()
+    print(box.t)
+    ks[0] = full([4], float(r + 14))
+    let lam2 = w_free_closed(ks[0])
+    ks[0] = full([4], 1.0)
+    total += churn()
+    print(lam2(3))
+    return total
+
+fn temporaries(k: K, r: int) -> float:
+    let total = 0.0
+    let a = w_stow(k, full([4], float(r + 7)))
+    total += churn()
+    print(k.held)
+    let b = w_note(k, full([4], float(r + 8)))
+    total += churn()
+    print(k.noted())
+    let c = w_back(k, full([4], float(r + 9)))
+    let d = w_shaped(k, full([4], float(r + 10)))
+    let e = w_free_back(full([4], float(r + 11)))
+    total += churn()
+    print(c)
+    print(d)
+    print(e)
+    let f = k.stow_by_self(full([4], float(r + 15)))
+    total += churn()
+    print(k.held)
+    let g = k.back_by_self(full([4], float(r + 16)))
+    total += churn()
+    print(g)
+    return total
+
+fn main():
+    let k = K()
+    let total = 0.0
+    for r in range(2):
+        total += slots(k, r)
+        total += temporaries(k, r)
+    print(total)
+main()
+"#,
+        &["run"],
+        r#"tensor([2.0, 2.0, 2.0, 2.0])
+tensor([3.0, 3.0, 3.0, 3.0])
+tensor([4.0, 4.0, 4.0, 4.0])
+tensor([5.0, 5.0, 5.0, 5.0])
+tensor([5.0, 5.0, 5.0, 5.0])
+tensor([5.0, 5.0, 5.0, 5.0])
+tensor([6.0, 6.0, 6.0, 6.0])
+tensor([24.0, 24.0, 24.0, 24.0])
+tensor([13.0, 13.0, 13.0, 13.0])
+tensor([42.0, 42.0, 42.0, 42.0])
+tensor([7.0, 7.0, 7.0, 7.0])
+tensor([8.0, 8.0, 8.0, 8.0])
+tensor([9.0, 9.0, 9.0, 9.0])
+tensor([[10.0, 10.0], [10.0, 10.0]])
+tensor([11.0, 11.0, 11.0, 11.0])
+tensor([15.0, 15.0, 15.0, 15.0])
+tensor([16.0, 16.0, 16.0, 16.0])
+tensor([3.0, 3.0, 3.0, 3.0])
+tensor([4.0, 4.0, 4.0, 4.0])
+tensor([5.0, 5.0, 5.0, 5.0])
+tensor([6.0, 6.0, 6.0, 6.0])
+tensor([6.0, 6.0, 6.0, 6.0])
+tensor([6.0, 6.0, 6.0, 6.0])
+tensor([7.0, 7.0, 7.0, 7.0])
+tensor([26.0, 26.0, 26.0, 26.0])
+tensor([14.0, 14.0, 14.0, 14.0])
+tensor([45.0, 45.0, 45.0, 45.0])
+tensor([8.0, 8.0, 8.0, 8.0])
+tensor([9.0, 9.0, 9.0, 9.0])
+tensor([10.0, 10.0, 10.0, 10.0])
+tensor([[11.0, 11.0], [11.0, 11.0]])
+tensor([12.0, 12.0, 12.0, 12.0])
+tensor([16.0, 16.0, 16.0, 16.0])
+tensor([17.0, 17.0, 17.0, 17.0])
+1917120"#,
+    );
+}
+
 const CHURN: &str = r#"fn churn() -> float:
     let s = 0.0
     for i in range(8):
@@ -858,15 +1084,21 @@ model G:
     fn pair(self, c: Tensor) -> (Tensor, Tensor):
         return (c * 1.0, tensor_cat([c, self.w], 0))
 "#;
-    let wrappers = r#"from helpers import grow
+    // `again` passes on that its result is new, not that `c` is only read: a
+    // library compile has no body for another's function. It has one for
+    // another's method, so `by_method` passes on both.
+    let wrappers = r#"from helpers import G, grow
 
 fn again(c: Tensor) -> Tensor:
     return grow(c)
+
+fn by_method(g: G, c: Tensor) -> Tensor:
+    return g.grow(c)
 "#;
     runs_in_150_mb(
         &[("helpers", helpers), ("wrappers", wrappers)],
         r#"from helpers import G, grow
-from wrappers import again
+from wrappers import again, by_method
 
 let g = G()
 
@@ -896,6 +1128,12 @@ fn through_a_second_module(n: int) -> int:
         ks[0] = again(x)
     return ks[0].shape[0]
 
+fn through_a_wrapped_method(g: G, n: int) -> int:
+    let ks = [zeros([1])]
+    for i in range(n):
+        ks[0] = by_method(g, ks[0])
+    return ks[0].shape[0]
+
 fn temporary(n: int) -> int:
     let total = 0
     for i in range(n):
@@ -908,7 +1146,8 @@ print(slot_of_a_method(g, 400))
 print(slot_of_a_tuple(g, 400))
 print(through_a_second_module(700))
 print(temporary(700))
+print(through_a_wrapped_method(g, 400))
 "#,
-        "400001\n400001\n400001\n101000\n70700000",
+        "400001\n400001\n400001\n101000\n70700000\n400001",
     );
 }
