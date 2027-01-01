@@ -975,6 +975,12 @@ pub fn compile_module_with_imports_best_effort_plans(
     // Dev Tools Phase 2, Task 6: write the profile manifest before finalize.
     if pre_finalize.is_ok() {
         write_manifest_if_needed(&mut compiler, options);
+        if let Some(slot) = &options.imported_model.facts_out {
+            let proved = compiler.ownership_facts(&ast.stmts);
+            let mut facts = slot.lock().unwrap_or_else(|e| e.into_inner());
+            facts.only_reads.extend(proved.only_reads);
+            facts.new_returns.extend(proved.new_returns);
+        }
     }
     let result = pre_finalize.and_then(|()| compiler.finalize());
     (result, plan, cfie_plan)

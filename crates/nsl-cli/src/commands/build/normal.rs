@@ -335,6 +335,11 @@ fn run_build_multi(
         entry_data,
     );
 
+    // What each library's compile proves of its functions, for the modules
+    // compiled after it.
+    let facts = std::sync::Arc::<std::sync::Mutex<nsl_codegen::OwnershipFacts>>::default();
+    let proved = || facts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
     // Compile each module in dependency order
     for path in &graph.dep_order {
         let mod_data = &graph.modules[path];
@@ -513,6 +518,7 @@ fn run_build_multi(
                 imported_tensor_fields_without_dims;
             entry_options.imported_model.field_values = imported_model_field_values;
             entry_options.imported_model.functions = graph.imported_functions(&interner, &graph.entry);
+            entry_options.imported_model.functions.facts = proved();
             entry_options.export.model_symbols = graph.lends_models(&graph.entry);
             let entry_options = &entry_options;
 
@@ -545,6 +551,8 @@ fn run_build_multi(
                 // Its bodies are read with what the program declares.
                 lib_options.imported_model.functions = graph.imported_functions(&interner, path);
             }
+            lib_options.imported_model.functions.facts = proved();
+            lib_options.imported_model.facts_out = Some(facts.clone());
             match nsl_codegen::compile_module_with_imports(
                 &mod_data.ast,
                 &interner,

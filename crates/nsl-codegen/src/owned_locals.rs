@@ -1266,7 +1266,9 @@ impl Compiler<'_> {
             is_user_function: &|name| self.registry.functions.contains_key(name),
             returns_new_closure: &|name| self.registry.new_closure_fns.contains(name),
             reads_argument: &|name, i| self.escape.param_is_captive(name, i),
-            reads_slot_argument: &|name, i| self.escape.param_only_reads(name, i),
+            reads_slot_argument: &|name, i| {
+                self.escape.param_only_reads(name, i) && self.library_reads(name, i)
+            },
             is_plain_function: &|name| self.plain_functions.contains(name),
             new_value: &|expr, rests| self.with_values(|values| values.is_new(expr, rests)),
             new_returns: &self.new_returns,
