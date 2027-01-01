@@ -2379,6 +2379,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - `multinomial` refuses a negative or non-finite weight instead of reading a negative one as 0: logits passed by mistake gave plausible output.
 - `argmax(x, dim)` over more than 2^24 elements refuses as `x.argmax()` does, and `topk` refuses to return an index above 2^24, instead of rounding it to a neighbouring one (f64 inputs are unaffected).
 
+<!-- dict-read-and-store-by-name -->
+- **`d.k` of a dict reads and stores what `d["k"]` does.** A float read by name came back as the bits of the number. `d.lr` printed `4602678819172646912` for 0.5, `d.lr == 0.5` was false, and a `grad` block got a gradient that large. A nested read (`d.a.b`) did the same. A bool, `int32` or `f32` value read by name failed to compile or came back wrong. `d.k = v`, `d.k += v` and the other compound updates were refused. They now store into the dict. Under `--source-ad`, a `grad` block that computed with an `f32` read by name crashed. It now uses the tape.
+
 <!-- views-and-safetensors-data -->
 - **Transposed and expanded tensors are saved, checked and decoded as what they are.** `save_safetensors`, `assert_close` and `tokenizer_decode` read a tensor's storage in order, so on a transposed or stepped view they saved the wrong values, passed an assert on unequal tensors and decoded the wrong text, and on an expanded one they read past the allocation. All three now read the elements in row-major order. `save_safetensors` also writes each tensor in its own dtype: fp16 and bf16 (as F16 and BF16) no longer abort it, and an f64 tensor is written as F64 where it was narrowed to F32. `tokenizer_decode` takes ids of any dtype.
 - The dicts `load_safetensors` and `load_quantized_safetensors` return iterate in name order; the order differed from run to run.

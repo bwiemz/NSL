@@ -318,7 +318,12 @@ impl Compiler<'_> {
                             && matches!(obj_type, Type::Dict(_, _));
                         return self.take_stored_tensor(builder, state, value, lend);
                     }
-                    return Ok(value);
+                    // A float's slot holds its bits, and an int's or a bool's
+                    // is wider than the value: read as `d["k"]` does.
+                    return Ok(match &obj_type {
+                        Type::Dict(_, value_ty) => self.read_slot(builder, value, value_ty),
+                        _ => value,
+                    });
                 }
             }
         }
