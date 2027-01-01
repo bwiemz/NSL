@@ -215,14 +215,17 @@ impl Compiler<'_> {
     }
 
     /// The name of the builtin `callee` calls: none where the program has a
-    /// variable, a function or a kernel of that name.
+    /// variable, a function or a kernel of that name, or where the call is
+    /// refused because the module binds the name above it.
     fn builtin_called(&self, state: &FuncState, callee: &Expr) -> Option<&str> {
         let ExprKind::Ident(sym) = &callee.kind else { return None };
         let name = self.resolve_sym(*sym);
         let hidden = state.variables.contains_key(sym)
             || self.registry.functions.contains_key(name)
             || self.registry.nested_fns.contains(name)
-            || self.kernels.kernel_ptx_data.contains_key(name);
+            || self.kernels.kernel_ptx_data.contains_key(name)
+            // A loop that does not compile the call must not run the builtin.
+            || self.refuse_hidden_module_binding(state, callee).is_err();
         (!hidden).then_some(name)
     }
 

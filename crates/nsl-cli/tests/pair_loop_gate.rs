@@ -413,6 +413,30 @@ main()
 }
 
 #[test]
+fn a_module_let_named_zip_or_enumerate_is_refused_as_any_call_of_it_is() {
+    // The checker types the call by the `let`, which a function does not see:
+    // a loop must not run the builtin in its place.
+    let lets = "let zip = |a: list<int>, b: list<int>| [(100, 200)]\nlet enumerate = |a: list<int>| [(7, 8)]\n";
+    for (name, body) in [
+        ("zip", "fn go(a: list<int>):\n    for (x, y) in zip(a, a):\n        print(x, y)\ngo([5, 6])\n"),
+        ("zip", "fn go(a: list<int>):\n    print([x + y for (x, y) in zip(a, a)])\ngo([5, 6])\n"),
+        ("enumerate", "fn go(a: list<int>):\n    for (i, x) in enumerate(a):\n        print(i, x)\ngo([5, 6])\n"),
+        ("enumerate", "model M:\n    fn go(self, a: list<int>):\n        for (i, x) in enumerate(a):\n            print(i, x)\nM().go([5, 6])\n"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = nsl(dir.path(), &format!("{lets}{body}"), &["run"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let refusal = format!("'{name}' is bound at the module's top level");
+        assert!(!out.status.success() && stderr.contains(&refusal), "{body}\n{stderr}");
+    }
+    // At the top level the `let` is seen and called.
+    prints(
+        &format!("{lets}for (x, y) in zip([5], [6]):\n    print(x, y)\nfor (i, x) in enumerate([5]):\n    print(i, x)\n"),
+        "100 200\n7 8",
+    );
+}
+
+#[test]
 fn what_a_pair_loop_walked_stays_readable() {
     // Walked names rebound, containers that held a walked list given another,
     // elements kept after their lists are freed, and elements replaced while
