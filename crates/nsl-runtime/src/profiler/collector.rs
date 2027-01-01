@@ -98,6 +98,7 @@ impl Collector {
     pub fn flush_to(&mut self, path: &Path) -> std::io::Result<()> {
         let report = ActualReport { aggregates: self.snapshot() };
         let s = serde_json::to_string_pretty(&report)?;
+        crate::mapped_files::detach(path);
         std::fs::write(path, s)
     }
 }

@@ -2819,3 +2819,55 @@ fn an_underscore_dimension_matches_any_size() {
     let diags = check_source(src);
     assert!(diags.is_empty(), "{diags:?}");
 }
+
+// -----------------------------------------------------------------------
+// Weights files
+// -----------------------------------------------------------------------
+
+/// The runtime read every value of a saved dict as a tensor: a float, an int
+/// or a struct in one was a segfault or an abort.
+#[test]
+fn saving_what_is_not_a_dict_of_tensors_is_refused() {
+    let values = "`save_safetensors` writes tensors, and this dict's values are";
+    let argument = "`save_safetensors` takes a dict of tensors, and this is";
+    for (arg, want) in [
+        ("{\"b\": 1.5}", format!("{values} float")),
+        ("{\"b\": 100000}", format!("{values} int")),
+        ("{\"b\": true}", format!("{values} bool")),
+        ("{\"b\": \"text\"}", format!("{values} str")),
+        ("{\"b\": [zeros([2])]}", format!("{values} list<")),
+        ("{\"b\": P(1)}", format!("{values} P")),
+        ("1.5", format!("{argument} float")),
+        ("zeros([2])", format!("{argument} Tensor")),
+        ("[zeros([2])]", format!("{argument} list<")),
+    ] {
+        for call in [format!("save_safetensors({arg}, \"w\")"), format!("{arg} |> save_safetensors(\"w\")")] {
+            let errs = error_messages(&format!("struct P:\n    x: int\n\n{call}\n"));
+            assert!(errs.len() == 1 && errs[0].contains(&want), "{call}: {errs:?}");
+        }
+    }
+    // What is learnt from the first store, and an annotation.
+    for src in [
+        "let d = {}\nd[\"a\"] = 1.5\nsave_safetensors(d, \"w\")\n",
+        "fn f(d: dict<str, float>):\n    save_safetensors(d, \"w\")\n",
+    ] {
+        let errs = error_messages(src);
+        assert!(errs.len() == 1 && errs[0].contains(values), "{src}: {errs:?}");
+    }
+}
+
+#[test]
+fn saving_a_dict_of_tensors_is_accepted() {
+    for src in [
+        "save_safetensors({\"a\": zeros([2])}, \"w\")\n",
+        "let d = {}\nsave_safetensors(d, \"w\")\n",
+        "fn f(d: dict<str, Tensor>):\n    save_safetensors(d, \"w\")\n",
+        "fn f(d: dict<str, QuantizedTensor>):\n    nsl_save_quantized_safetensors(d, \"w\")\n",
+        "fn f(d: Optional<dict<str, Tensor>>):\n    save_safetensors(d, \"w\")\n",
+        // The program's own function of that name takes what it declares.
+        "fn save_safetensors(x: float, p: str):\n    print(x, p)\n\nsave_safetensors(1.5, \"w\")\n",
+    ] {
+        let errs = error_messages(src);
+        assert!(errs.is_empty(), "{src}: {errs:?}");
+    }
+}

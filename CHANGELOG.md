@@ -2571,6 +2571,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - **Behaviour change:** a model method that returns a value must declare its return type, as a function must. Without one, a value of unknown type printed as its address.
   - A bare `return` works in a model method with no return type, and is a compile error where a value is declared. Both were verifier errors.
 
+<!-- Saving a value that is not a tensor (2027-01-01). -->
+- **Fixed: `save_safetensors` crashed on a value that is not a tensor.** A float or an int in the dict was a segfault. The compiler now refuses a dict whose values it knows are not tensors, and a first argument that is not a dict. Where it does not know the type, the program stops and names the key. That holds on Linux and macOS. On Windows such a value can still crash the program. `model_save` checks its parameters the same way.
+
+<!-- Saving over a mapped file (2027-01-01). -->
+- **Fixed: saving over a file that the program had mapped made the next read a bus error.** That is a file `load_mmap` reads, a `-w` weights file, or the weights file of a standalone build. The save cut the file short under the map. Before a runtime writer truncates such a file, it now copies the file's bytes and maps the copy where the file was. The tensor keeps its values, and the file is written as before.
+  - A symlink, a hard link or another spelling of the path is covered. `append_file`, `model_save` and `train` checkpoints did not truncate, and are unchanged.
+  - Weights bound with `-w` keep the values read at start, even after the program saves over the file. Loading a state dict in PyTorch does the same.
+  - **Behaviour change:** a tensor from `load_mmap` no longer shows new bytes that the same program writes over its file. Before, it did where the new file was long enough.
+  - **Behaviour change:** saving over a mapped file needs room for a copy of it. The copy is in memory on Linux, and in the temporary directory on macOS. It is kept until the program exits. Where it cannot be made, the program stops with a message and the file is not touched.
+  - A loop that loads with `load_mmap` and then writes over the same file keeps one copy per round. Loading a file again without writing it maps it once.
+  - Only this process's writes are covered. A mapped file that another process cuts short still crashes the program.
+  - Windows is unchanged. It refuses to truncate a mapped file, so the save fails.
+
 <!-- topk with NaN (2026-12-28). -->
 - **Fixed: `topk` returned the wrong elements for a tensor with NaN.** `topk([1, NaN, 2, 4], 2)` gave `[1.0, NaN]`, and some such inputs aborted the program inside the sort. NaN now ranks above every number, as in PyTorch; equal values still come lowest index first, and -0.0 equals 0.0.
 - **Fixed: the function `argmax(x)` aborted on an integer (i32 or u16) operand in the runtime.**

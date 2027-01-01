@@ -1893,7 +1893,7 @@ static TENSOR_PAGES: [AtomicUsize; 64] = [const { AtomicUsize::new(0) }; 64];
 /// fault: a value of unknown type may be an integer, and any large multiple
 /// of 8 looks like an address.
 #[cfg(unix)]
-fn guarded_magic(ptr: i64) -> Option<u32> {
+pub(crate) fn guarded_magic(ptr: i64) -> Option<u32> {
     let page = (ptr as usize) >> 12;
     let seen = &TENSOR_PAGES[(page ^ (page >> 6)) % TENSOR_PAGES.len()];
     if seen.load(Ordering::Relaxed) == page {
@@ -1908,7 +1908,7 @@ fn guarded_magic(ptr: i64) -> Option<u32> {
 }
 
 #[cfg(not(unix))]
-fn guarded_magic(ptr: i64) -> Option<u32> {
+pub(crate) fn guarded_magic(ptr: i64) -> Option<u32> {
     // SAFETY: not checked here; `ptr` is a tensor or an integer below 0x10000.
     Some(unsafe { (ptr as *const u32).read() })
 }
@@ -1971,6 +1971,24 @@ fn is_live_tensor(ptr: i64) -> bool {
             guarded_magic(ptr),
             Some(TENSOR_MAGIC) | Some(crate::quantize::QTENSOR_MAGIC)
         )
+}
+
+/// Whether a value of unknown type, such as a dict's, is a tensor or quantized
+/// tensor handle, without faulting on an integer or a float's bits. A freed one
+/// counts, for the handle's reader to report; a str that begins with a tensor's
+/// magic does not.
+pub(crate) fn is_tensor_handle(value: i64) -> bool {
+    if !crate::value::is_address(value) || !(value as usize).is_multiple_of(8) {
+        return false;
+    }
+    match guarded_magic(value) {
+        // SAFETY: the second half of the aligned word whose first was just read.
+        Some(TENSOR_MAGIC | TENSOR_FREED) => unsafe {
+            *(value as *const u32).add(1) == TENSOR_GUARD
+        },
+        Some(crate::quantize::QTENSOR_MAGIC | crate::quantize::QTENSOR_FREED) => true,
+        _ => false,
+    }
 }
 
 /// Take a reference to a value of unknown type, if it is a tensor.

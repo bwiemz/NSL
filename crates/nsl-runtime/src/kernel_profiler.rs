@@ -330,6 +330,7 @@ pub(crate) fn flush_traces_cpu_fallback(path: &str) {
         total_launches,
     );
 
+    crate::mapped_files::detach(path);
     if let Ok(mut f) = std::fs::File::create(path) {
         let _ = f.write_all(json.as_bytes());
     }
@@ -422,6 +423,7 @@ pub(crate) fn flush_traces_gpu(path: &str) {
         timing_failures,
     );
 
+    crate::mapped_files::detach(path);
     if let Ok(mut f) = std::fs::File::create(path) {
         let _ = f.write_all(json.as_bytes());
     }

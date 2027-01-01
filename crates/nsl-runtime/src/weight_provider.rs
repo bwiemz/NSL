@@ -272,7 +272,12 @@ pub extern "C" fn nsl_standalone_init_sidecar(compiled_path_ptr: i64, compiled_p
     }
 
     let provider = build_provider(WeightData::Mmap(mmap), metas);
-    let _ = WEIGHT_PROVIDER.set(provider);
+    // One that is not set is unmapped here, so only the one in use is recorded.
+    if WEIGHT_PROVIDER.set(provider).is_ok()
+        && let Some(WeightProvider { data: WeightData::Mmap(map), .. }) = WEIGHT_PROVIDER.get()
+    {
+        crate::mapped_files::record(file, map);
+    }
 }
 
 // ── Internal helpers ─────────────────────────────────────────────────────────

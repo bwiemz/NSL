@@ -327,6 +327,16 @@ fn key_of(key: i64) -> &'static CStr {
     unsafe { CStr::from_ptr(key as *const c_char) }
 }
 
+/// Whether `value`, of unknown type, is a dict, without faulting on an integer
+/// or a float's bits.
+#[cfg(any(feature = "interop", test))]
+pub(crate) fn is_dict(value: i64) -> bool {
+    crate::value::is_address(value)
+        && (value as usize).is_multiple_of(8)
+        && crate::tensor::guarded_magic(value) == Some(DICT_MAGIC as u32)
+        && crate::value::magic_of(value) == Some(DICT_MAGIC)
+}
+
 /// `ptr` as a dict, for what compiled code calls on a value it may not have
 /// known the type of: anything else stops with a message.
 fn checked(ptr: i64, what: &str) -> &'static mut NslDict {
@@ -818,6 +828,28 @@ mod tests {
         }
         crate::tensor::nsl_tensor_free(tensor);
         crate::list::nsl_list_free(list);
+        nsl_dict_free(dict);
+    }
+
+    /// What the writers of weights files ask of a value whose type the
+    /// compiler did not know. Neither an int, a float's bits nor a str passes
+    /// for a handle, and nothing is read where nothing is mapped.
+    #[test]
+    fn only_a_handle_passes_for_a_tensor_or_a_dict() {
+        use crate::tensor::is_tensor_handle;
+        let text: Box<[u64]> = Box::new([u64::from_le_bytes(*b"TLSNabc\0")]);
+        // The last two look like addresses: only unix reads them safely.
+        let unmapped: &[i64] = if cfg!(unix) { &[100_000, 0x7000_0000_0000] } else { &[] };
+        let not_handles = [0, 1, -8, 1.5f64.to_bits() as i64, text.as_ptr() as i64];
+        for &value in not_handles.iter().chain(unmapped) {
+            assert!(!is_tensor_handle(value), "{value:#x}");
+            assert!(!is_dict(value), "{value:#x}");
+        }
+        let tensor = crate::tensor::ad_ops::nsl_tensor_scalar(1.0, 0);
+        let dict = nsl_dict_new();
+        assert!(is_tensor_handle(tensor) && !is_dict(tensor));
+        assert!(is_dict(dict) && !is_tensor_handle(dict));
+        crate::tensor::nsl_tensor_free(tensor);
         nsl_dict_free(dict);
     }
 }

@@ -94,6 +94,24 @@ pub extern "C" fn nsl_model_save(
         );
         std::process::abort();
     }
+    // Every parameter is looked at before one is read or a file is opened.
+    for i in 0..tensors.len as usize {
+        let tensor_ptr = tensors.peek(i);
+        // `none` is reported by the read below.
+        if tensor_ptr != 0 && !crate::tensor::is_tensor_handle(tensor_ptr) {
+            let name = unsafe {
+                std::ffi::CStr::from_ptr(names.peek(i) as *const std::os::raw::c_char)
+            };
+            crate::fatal::die(
+                crate::fatal::Fatal::Unsupported,
+                &format!(
+                    "nsl: model_save: parameter `{}` is not a tensor. The compiler did not know \
+                     the type of what was assigned to it",
+                    name.to_string_lossy()
+                ),
+            );
+        }
+    }
 
     // Build JSON header
     let mut params_json = Vec::new();

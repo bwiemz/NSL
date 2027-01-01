@@ -255,6 +255,7 @@ pub extern "C" fn nsl_tokenizer_save(handle: i64, path_ptr: i64) {
             std::process::abort();
         }
         TokenizerKind::HuggingFace(tok) => {
+            crate::mapped_files::detach(path);
             if let Err(e) = tok.save(path, false) {
                 crate::nsl_log!(ERROR, "nsl", "nsl: failed to save tokenizer to '{path}': {e}");
                 std::process::abort();

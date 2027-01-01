@@ -34,6 +34,7 @@ pub extern "C" fn nsl_read_file(path: i64) -> i64 {
 pub extern "C" fn nsl_write_file(path: i64, content: i64) {
     let path_str = unsafe { as_cstr(path) }.to_str().unwrap_or("");
     let content_str = unsafe { as_cstr(content) }.to_str().unwrap_or("");
+    crate::mapped_files::detach(path_str);
     if std::fs::write(path_str, content_str).is_err() {
         crate::nsl_log!(ERROR, "nsl", "nsl: could not open file '{}' for writing", path_str);
         std::process::abort();

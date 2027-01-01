@@ -314,6 +314,7 @@ fn write_safetensors(path: &str, entries: Entries, metadata: Option<HashMap<Stri
         }
         file.flush()
     };
+    crate::mapped_files::detach(path);
     write().map_err(|e| format!("write error for '{path}': {e}"))
 }
 
@@ -478,7 +479,7 @@ pub extern "C" fn nsl_safetensors_save(dict_ptr: i64, path_ptr: i64, path_len: i
             std::process::abort();
         })
     };
-    save_dict_safetensors_impl(dict_ptr, path);
+    save_dict_safetensors_impl(dict_ptr, path, "save_safetensors");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -496,7 +497,33 @@ struct QuantEntryMeta {
     has_awq_scales: bool,
 }
 
-fn save_dict_safetensors_impl(dict_ptr: i64, path: &str) {
+/// Stop where `value`, which `what` was given under `name`, is not a tensor.
+/// The compiler refuses the types it knows; this is a value it did not know.
+fn require_tensor(value: i64, what: &str, name: &str) {
+    if crate::tensor::is_tensor_handle(value) {
+        return;
+    }
+    let why = if value == 0 {
+        "is `none` or zero, not a tensor"
+    } else {
+        "is not a tensor. The compiler did not know its type; annotate where it comes from"
+    };
+    crate::fatal::die(
+        crate::fatal::Fatal::Unsupported,
+        &format!("nsl: {what}: the value under `{name}` {why}"),
+    );
+}
+
+fn save_dict_safetensors_impl(dict_ptr: i64, path: &str, what: &str) {
+    if !crate::dict::is_dict(dict_ptr) {
+        crate::fatal::die(
+            crate::fatal::Fatal::Unsupported,
+            &format!(
+                "nsl: {what}: the first argument is not a dict of tensors. The compiler did not \
+                 know its type; annotate where it comes from"
+            ),
+        );
+    }
     let mut entries = Entries::new();
     let mut quant_schema: BTreeMap<String, QuantEntryMeta> = BTreeMap::new();
 
@@ -509,6 +536,7 @@ fn save_dict_safetensors_impl(dict_ptr: i64, path: &str) {
         };
         // Nothing of the value is kept, so the dict goes on releasing it.
         let handle_ptr = nsl_dict_peek_str(dict_ptr, key_i64);
+        require_tensor(handle_ptr, what, &name);
 
         if is_qtensor(handle_ptr) {
             let qt_orig = QuantizedTensor::from_ptr_ref(handle_ptr);
@@ -624,7 +652,7 @@ pub extern "C" fn nsl_save_quantized_safetensors(dict_ptr: i64, path_ptr: i64) {
                 std::process::abort();
             })
     };
-    save_dict_safetensors_impl(dict_ptr, path);
+    save_dict_safetensors_impl(dict_ptr, path, "save_quantized_safetensors");
 }
 
 /// Load a `.safetensors` file (including `nsl_quant_v1` packed `QuantizedTensor`
