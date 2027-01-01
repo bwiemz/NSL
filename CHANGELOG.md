@@ -2839,6 +2839,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - A `for` over a `DataLoader` after its train block ran zero times; it now starts from the first batch.
 - A loop inside `on_step` (with `break`, or over a loader) freed the step's loss twice: `invalid tensor handle`.
 - `let v = d.x` on a dict, inside a loop, kept one copy of the entry per iteration.
+<!-- Operator results of unknown type are kept by what holds them (2027-01-01). -->
+- **An operator's result that has no type is no longer freed while something still holds it.** In `let f = |z| z + y`, the checker does not know the type of `f(y)`, or of `f(y) - y`. The program could stop with `invalid tensor handle`, or read freed memory. The same happened with untyped parameters.
+  - It happened when the value went into a tuple, list, dict or struct, or was appended or stored in one.
+  - It also happened to a second name (`let q = z`, `q = z`) or a closure that kept a name's value, after the name was bound again.
+  - Each of these now takes a reference of its own. A closure gives its reference up when it is freed, unless it may hand the value back.
+  - What a container or a second name keeps this way may not be freed until the program ends. In a loop that stores one each time, memory then grows.
 <!-- Daily audit (2026-12-25): the checked shape of a reduction. -->
 - **`sum`, `mean`, `reduce_max` and `gather` no longer have the checked shape of their input.**
   - `b * sum(w)` was refused as a shape mismatch between `b` and `w`, and a reduced axis was still checked at its old size: `sum(w, 1, false) + v` was refused for the right `v` and accepted for a wrong one, which then stopped at run time.

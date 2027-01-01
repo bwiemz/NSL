@@ -851,10 +851,21 @@ impl Compiler<'_> {
                         }
                     }
                 }
+                // `q = z` of unknown type: as `let q = z`, both names release
+                // what they hold.
+                if matches!(op, AssignOp::Assign)
+                    && builder.func.dfg.value_type(final_val) == cl_types::I64
+                    && self.node_type(value.id).is_indeterminate()
+                    && Self::names_releasing_local(state, value)
+                {
+                    self.retain_unknown(builder, final_val)?;
+                    took_reference = true;
+                }
                 // ELTLS §6.5: release the old value before overwriting it --
                 // after the new one has its reference, since they may be one
-                // tensor. A value of unknown type gets no reference, so
-                // where it is the old one, that keeps its own.
+                // tensor. A value of unknown type that no name releases gets
+                // no reference, so where it is the old one, that keeps its
+                // own.
                 took_reference |= self.hands_its_own_reference(value);
                 if took_reference || !same_value {
                     let incoming = (!took_reference && self.may_hand_back_unknown(value))

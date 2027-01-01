@@ -307,6 +307,7 @@ impl Compiler<'_> {
             return Handed::Nothing;
         }
         if !(tensor || optional) || builder.func.dfg.value_type(val) != cl_types::I64 {
+            self.retain_kept_unknown(builder, state, expr, val);
             return Handed::Nothing;
         }
         if tensor
@@ -346,6 +347,7 @@ impl Compiler<'_> {
             return Handed::Nothing;
         }
         if !self.node_type(expr.id).is_tensor() || builder.func.dfg.value_type(val) != cl_types::I64 {
+            self.retain_kept_unknown(builder, state, expr, val);
             return Handed::Nothing;
         }
         let ownership = self.get_ownership(state, val);
@@ -358,6 +360,37 @@ impl Compiler<'_> {
             self.note_unknown_fallback(state, val);
         }
         Handed::Retained
+    }
+
+    /// A value of unknown type may be a tensor (`f(y) - y`) that this
+    /// function releases, with the statement or with the name that holds it,
+    /// while the container it goes in still has it. Take a reference for the
+    /// container if it is a tensor. No container releases it, so at worst it
+    /// is never freed.
+    fn retain_kept_unknown(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &FuncState,
+        expr: &Expr,
+        val: Value,
+    ) {
+        if builder.func.dfg.value_type(val) != cl_types::I64
+            || !self.node_type(expr.id).is_indeterminate()
+        {
+            return;
+        }
+        let released_here = state.cleanup.tensor_temporaries.contains(&val)
+            || match &unparen(expr).kind {
+                // A parameter is the caller's to release. One that is
+                // assigned to is no longer counted as a parameter.
+                ExprKind::Ident(name) => !state.param_symbols.contains(name),
+                // An element or a field is its container's.
+                ExprKind::Subscript { .. } | ExprKind::MemberAccess { .. } => false,
+                _ => true,
+            };
+        if released_here {
+            let _ = self.compile_call_by_name(builder, "nsl_value_retain", &[val]);
+        }
     }
 
     /// A value of unknown type that a lambda or a nested function was lent,
