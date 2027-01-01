@@ -977,9 +977,7 @@ pub fn compile_module_with_imports_best_effort_plans(
         write_manifest_if_needed(&mut compiler, options);
         if let Some(slot) = &options.imported_model.facts_out {
             let proved = compiler.ownership_facts(&ast.stmts);
-            let mut facts = slot.lock().unwrap_or_else(|e| e.into_inner());
-            facts.only_reads.extend(proved.only_reads);
-            facts.new_returns.extend(proved.new_returns);
+            slot.lock().unwrap_or_else(|e| e.into_inner()).merge(proved);
         }
     }
     let result = pre_finalize.and_then(|()| compiler.finalize());

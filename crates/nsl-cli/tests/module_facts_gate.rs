@@ -1084,13 +1084,18 @@ model G:
     fn pair(self, c: Tensor) -> (Tensor, Tensor):
         return (c * 1.0, tensor_cat([c, self.w], 0))
 "#;
-    // `again` passes on that its result is new, not that `c` is only read: a
-    // library compile has no body for another's function. It has one for
-    // another's method, so `by_method` passes on both.
+    // `again` and `by_method` pass on what `helpers` proved, that the result
+    // is new and `c` only read, and `looped` uses it in a library's own slot.
     let wrappers = r#"from helpers import G, grow
 
 fn again(c: Tensor) -> Tensor:
     return grow(c)
+
+fn looped(n: int) -> int:
+    let ks = [zeros([1])]
+    for i in range(n):
+        ks[0] = grow(ks[0])
+    return ks[0].shape[0]
 
 fn by_method(g: G, c: Tensor) -> Tensor:
     return g.grow(c)
@@ -1098,7 +1103,7 @@ fn by_method(g: G, c: Tensor) -> Tensor:
     runs_in_150_mb(
         &[("helpers", helpers), ("wrappers", wrappers)],
         r#"from helpers import G, grow
-from wrappers import again, by_method
+from wrappers import again, by_method, looped
 
 let g = G()
 
@@ -1134,6 +1139,12 @@ fn through_a_wrapped_method(g: G, n: int) -> int:
         ks[0] = by_method(g, ks[0])
     return ks[0].shape[0]
 
+fn slot_of_a_wrapper(n: int) -> int:
+    let ks = [zeros([1])]
+    for i in range(n):
+        ks[0] = again(ks[0])
+    return ks[0].shape[0]
+
 fn temporary(n: int) -> int:
     let total = 0
     for i in range(n):
@@ -1147,7 +1158,9 @@ print(slot_of_a_tuple(g, 400))
 print(through_a_second_module(700))
 print(temporary(700))
 print(through_a_wrapped_method(g, 400))
+print(slot_of_a_wrapper(400))
+print(looped(400))
 "#,
-        "400001\n400001\n400001\n101000\n70700000\n400001",
+        "400001\n400001\n400001\n101000\n70700000\n400001\n400001\n400001",
     );
 }

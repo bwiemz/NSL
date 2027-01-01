@@ -2369,6 +2369,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - `d[k]` copies a tensor as before. A value read by name (`d.k`, a `grad` target, a dict with mixed value types) stays alive for good.
   - Still kept, as before: a value taken from a parameter, field or list, a value unpacked from a returned tuple (`let (out, k) = step(...)` then `d["k"] = k`; a list releases these), a value returned by an imported function, a value stored from a name that was first passed to a function of yours, a quantized weight, anything stored inside a `grad`, `train` or `distill` block, and everything under `--source-ad` or `--linear-types`.
   - While a `grad` block or train step is open, also in a `@no_grad` function it calls, a release waits until the block ends.
+<!-- Loops over split and over a str free its strs (2027-01-01). -->
+- **A `for` or comprehension over `split` or over a str frees the strs it walks.**
+  - `for w in line.split():`, `for c in word:` and `[len(w) for w in s.split(",")]` freed the list when the loop ended but kept every str in it until the program exited.
+  - They are now freed with the list, at the loop's end, `break` or `return`, where the loop's name is only read: compared, printed, measured, converted to a number, indexed or sliced, joined into a new str, looked up as a dict key, tested with `in`, walked, or used as a str method's receiver or argument.
+  - Kept, as before: a name that is stored, returned, captured, given a second name, passed to a function or method other than `print`, `len`, `int`, `float` and a str's own, tested on its own (`if w:`), or used as `str(w)` or `f"{w}"` alone; a name bound twice in its function, or used outside its loop; a name a `grad`, `train` or `distill` block mentions; and everything under `--linear-types` or `--source-ad`.
+  - Loops of 1,000,000 passes that each walked one of these peaked at 127 to 409 MB and now peak at 13 MB. wordfreq went from 319 to 118 MB and vocab_encode from 479 to 351 MB, each with about 10% less CPU time. clean_text, bpe_encode and metrics_csv changed by 6 MB or less.
+  - Not covered: a split list that `sorted`, `reversed`, `enumerate`, `zip`, `map`, `min` or `max` walks, and one a name holds (`let parts = s.split()`).
+
+<!-- Temporary lists for len, join and in are freed (2027-01-01). -->
+- **A list made only for `len`, `join` or `in` is freed once read.**
+  - `len(s.split())`, `" ".join(line.split())`, `c in s.split(",")`, `"".join([w.upper() for w in words])` and `x in ["a", "b"]` each kept their list until the program exited.
+  - The parts of a `split`, and the new strs a comprehension makes, are freed with the list. A list literal or a comprehension of names and numbers is freed without what it holds.
+  - Only lists of numbers, bools and strs. Not freed: a slice, `sorted`, `reversed` or `zip`, a function's result, and a list a name holds. Not under `--linear-types` or `--source-ad`, or in a `grad` block.
+  - Loops that each did one of these 1,000,000 times peaked at 143 to 299 MB and now peak at 13 MB. clean_text went from 298 to 105 MB. The other text benchmarks did not change.
+
+<!-- Strs made for one use are freed (2027-01-01). -->
+- **A str made only to be read is freed once it has been read.**
+  - Each of these kept the str until the program exited: a comparison (`if w.lower() == "the"`), `in`, a dict key (`d[w.lower()]`, `d[k.upper()] = v`, a dict literal), `len`, `int` and `float`, a str method's receiver or argument, an index, slice or `*`, and the path and text given to `read_file`, `write_file`, `append_file` and `file_exists`.
+  - Only a str the expression itself makes is freed: a `+` or `*`, an f-string that builds one, `str()` of what is not a str, `upper`, `lower`, `strip`, `replace`, `join`, an index or slice of a str, and `read_file`. A str from a name, a field, a list, a dict, a function of your own, `if` or `match` is left alone.
+  - A name bound to `read_file(..)` now frees the file's text when it is bound again or its function ends, unless something else holds it.
+  - A nested function of yours named `read_file` or `str` is not the builtin. What it returns is not freed. In a module that declares one, what the builtin of that name returns is not freed either.
+  - `read_file` allocates up to the file's first zero byte, where the str ends anyway.
+  - Loops that each did one of these peaked at 65 to 258 MB and now peak at 13 MB. On the text benchmarks clean_text went from 316 to 298 MB and vocab_encode from 496 to 480 MB. wordfreq, bpe_encode and metrics_csv did not change, and no run time changed by more than the noise.
+  - Not covered: a str held by a name, and a str your own function returns. The lists `split` makes, and their strs, are in the two entries above.
+
 <!-- Exactness and leaks the PyTorch benchmarks found (2026-12-29). -->
 - **Division by a number, `fn main`, reads of call results, integer batches and `arange` past 2^24.**
   - `tensor / number` is IEEE division, as in NumPy and PyTorch. It multiplied by the rounded reciprocal, so `full([1], 49.0) / 49.0` was not 1. A power-of-two divisor still multiplies (same bits).
@@ -2396,6 +2421,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - CUDA: a unary op that ran out of GPU memory and fell back to the CPU computed another function there. `relu` and `sign` gave 0 for a NaN, and `sin`, `cos`, `silu` and `gelu` returned their input unchanged. The fallback now runs the CPU op.
 - `multinomial` refuses a negative or non-finite weight instead of reading a negative one as 0: logits passed by mistake gave plausible output.
 - `argmax(x, dim)` over more than 2^24 elements refuses as `x.argmax()` does, and `topk` refuses to return an index above 2^24, instead of rounding it to a neighbouring one (f64 inputs are unaffected).
+
+<!-- dict-read-and-store-by-name -->
+- **`d.k` of a dict reads and stores what `d["k"]` does.** A float read by name came back as the bits of the number. `d.lr` printed `4602678819172646912` for 0.5, `d.lr == 0.5` was false, and a `grad` block got a gradient that large. A nested read (`d.a.b`) did the same. A bool, `int32` or `f32` value read by name failed to compile or came back wrong. `d.k = v`, `d.k += v` and the other compound updates were refused. They now store into the dict, and say what an untyped dict holds as `d["k"] = v` does, so a dict built by name can be returned or passed where its type is written. A tensor read by name stayed allocated once its entry was stored over, so a loop that did both grew by one tensor an iteration. It is now freed, as one read by key is. Under `--source-ad`, a `grad` block that computed with an `f32` read by name crashed. It now uses the tape. Through a `&Dict` parameter neither spelling is typed yet, and `d.k` there still reads a float as its bits. A float read by name where an `int` is needed (`manual_seed(cfg.seed)`) used to pass the bits of the number and now fails to build, as `cfg["seed"]` already did.
+- A list or str slice bound or step, or a str index, of a narrow integer type (`int32`, `int16`, `int8` or `uint8`, as in `xs[d["n"]:]` or `s[i]`) failed to compile. It is widened now, a `uint8` as unsigned.
 
 <!-- views-and-safetensors-data -->
 - **Transposed and expanded tensors are saved, checked and decoded as what they are.** `save_safetensors`, `assert_close` and `tokenizer_decode` read a tensor's storage in order, so on a transposed or stepped view they saved the wrong values, passed an assert on unequal tensors and decoded the wrong text, and on an expanded one they read past the allocation. All three now read the elements in row-major order. `save_safetensors` also writes each tensor in its own dtype: fp16 and bf16 (as F16 and BF16) no longer abort it, and an f64 tensor is written as F64 where it was narrowed to F32. `tokenizer_decode` takes ids of any dtype.
@@ -2508,6 +2537,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - `for ch in s` no longer counts as a use that might keep `s`, so a string built up and then walked is still freed.
   - A loop running 300,000 times over such lists peaked at 414 MB and now peaks at 13 MB. What the list held is not freed by this: 100,000 walks of a 57-character string went from 235 MB to 179 MB, a million walks of `line.split(" ")` from 566 MB to 383 MB, and a million loops over the keys of a fresh dict from 444 MB to 307 MB.
 
+<!-- A loop that takes apart `zip` or `enumerate` counts, and builds no pairs (2027-01-01). -->
+- **`for x, y in zip(a, b)` and `for i, v in enumerate(xs)` no longer build a list of pairs.**
+  - Each pair was a list of its own, about 140 bytes, and none of them was ever freed. A `for` or a comprehension that takes the pair apart now counts, and reads element `i` of each list. A list made for the call, as in `zip(xs[1:], xs)` or `zip(sorted(a), b)`, is now freed when the loop ends.
+  - The loop still reads what the lists held when it started, as it did from the pairs: a list not made for the call is copied first, 8 to 16 bytes an element, and the copy is freed with the loop. A write or an append while the loop runs is not seen by it, where `for x in b` sees a write and CPython sees both.
+  - Peaks and times, before and after: encoding a corpus with a vocabulary went from 496 MB to 214 MB and from 1.05 s to 0.86 s, byte-pair encoding from 335 MB to 126 MB and 0.91 s to 0.77 s, classification metrics over a million labels from 338 MB to 198 MB and 1.34 s to 1.26 s, and ten passes of batched evaluation from 318 MB to 178 MB. Five loops over `zip` of a million elements went from 721 MB and 0.59 s to 26 MB and 0.07 s.
+  - Still builds pairs, which are still never freed: `for p in zip(..)`, a `*rest` pattern, a `zip` or `enumerate` of anything not typed as a list, and one whose result is stored, passed on or given to another function, as in `sorted(zip(a, b))`.
+
+<!-- A comprehension over `range` no longer keeps what only its bounds read (2027-01-01). -->
+- **A function with `[.. for i in range(x.shape[0])]` no longer keeps its caller from freeing `x`.**
+  - A parameter named in the iterable of a comprehension counted as kept, so a tensor made for the call, such as the slice in `predict(data, x[start:end])`, was never freed. A `range` there whose bounds only read (numbers, names, fields, elements, arithmetic and `len`) now counts for nothing, as in a `for` loop, where the function keeps nothing of the parameter in any other place.
+  - "Any other place" is judged by the stricter analysis that list slots already use. The one for temporaries does not look at comprehension conditions, assignment targets or called expressions, and the name in the bound was sometimes all that kept what one of those stored.
+  - Measured: 512 KB slices handed to such a function 960 times peaked at 502 MB and now at 13 MB. Batched evaluation went on from 178 MB to 52 MB at ten passes (318 MB before both changes) and is at 95 MB for thirty (892 MB before), in 0.49 s and 1.38 s where it took 0.67 s and 1.92 s.
+  - Still kept: a bound that calls anything else, as in `range(n_rows(x))`, a parameter the stricter analysis finds kept, and every such parameter in a program with a nested function named like a builtin. A list passed to `zip` still counts as kept by the function that made it, so the predictions that loop walks are not freed (about 0.8 MB a pass).
+
 <!-- A function that returns a name frees what else it owns (2026-12-28). -->
 - **A function that returns its accumulator no longer keeps what it built along the way.**
   - `return s` counted as a use that might keep the string, so none of the values `s` had held were freed. A function that built a 2000-character string and returned it, called 20 times, peaked at 41 MB; it now peaks at 13 MB.
@@ -2610,15 +2653,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **A tensor made for one call is freed when the function it goes to only reads it through a method whose name two models share.** `f(m, ones([1, 100000]))`, where `f` calls `m.l1.forward(x)`, kept every such tensor: `Linear`, `Embedding` and `MLP` all declare `forward`, so `f` was taken to keep its argument.
   - A tensor temporary is now also freed when the rules that already free list slots prove that the callee only reads it.
   - Measured: 400 such calls went from 157 MB to 9 MB, and `serve_classify` at 20,000 requests from 70 MB to 44 MB, with the same output.
-  - The new rule covers a function or method called as written: no decorator but `@no_grad` in the program's own file, and an imported one that the next entry's facts list. A temporary passed straight to an imported one that calls a shared name on anything but `self` is still kept, and so are `str`, list and dict temporaries.
+  - The new rule covers a function or method called as written: no decorator but `@no_grad` in the program's own file, and an imported one that the next entry's facts list. A temporary passed straight to an imported one that calls a shared name is kept by this rule; the proofs two entries down free it. `str`, list and dict temporaries are still kept.
 
 <!-- What a module's compile proves about its functions, passed to the modules compiled after it (module tensors, slice 2a). -->
 - **A list slot fed by an imported function or method frees the tensor it replaces.** `ks[0] = grow(ks[0])`, `ks[0] = g.grow(ks[0])` and `let (y, k) = g.pair(ks[0])` kept every replaced tensor when `grow` or `pair` came from another module.
   - Each module's compile now records which of its functions and methods only read each argument, and which return new tensors. The modules compiled after it use that.
   - Measured at 400 steps: 309 MB, 309 MB and 613 MB went to about 10 MB, with the same output. A temporary passed to an imported function that only concatenates it is freed too (156 MB to 9 MB).
-  - A library that wraps another module's function passes on that the result is new, but not that the argument is only read, because its compile does not see that function's body. `ks[0] = again(ks[0])`, where `again` returns `grow(c)`, still keeps every tensor (308 MB, as before). So does a list slot in a library's own loop that another module's function feeds. A wrapper of another module's model method passes both on.
-  - Not covered: the caller still judges an imported body without its types when asking what it reads. So a method that calls `self.attn.forward_cached(...)`, as `DecoderBlock` does, is taken to keep its arguments, and a KV cache decoded through `nsl.nn.decoder` is still kept (2108 MB at 1000 tokens, unchanged).
   - A decorated or adapted function, and a function whose name a variable or parameter of the calling module also has, get no facts. Neither does anything under `--source-ad` or `--linear-types`.
+
+<!-- A module's proof that an argument is only read stands for the modules compiled after it (module tensors, slice 2b). -->
+- **The KV caches of an imported decoder are freed.** A cached decode through `nsl.nn.decoder` kept every K and V tensor it replaced. The caller judged `DecoderBlock` without its types, could not tell which model's `forward_cached` it calls, and took the arguments to be kept.
+  - Each module's compile now proves, with its types, which arguments its functions and methods only read. It follows only calls that name their callee exactly: no call through a function value, on a value without a type, or by a method's name alone. Every module compiled after it takes that proof, libraries included.
+  - Measured on a 4-block decoder at 250, 500 and 1000 tokens: peak memory went from 181, 580 and 2108 MB to 33, 33 and 38 MB, with the same output. With `--weights` at 1000 tokens it went from 2127 MB to 57 MB; PyTorch prints the same tokens on those weights and peaks at 627 MB.
+  - A 500-step decode over one imported `DecoderBlock` went from 251 MB to 9 MB, with the loop in the program, in a library, in a library that steps through a helper from a third one, behind a wrapper of the program's own, and through a user's model around the block.
+  - A function that wraps another module's now passes on that the argument is only read, and so does a list slot in a library's own loop (both 308 MB to 9 MB). A temporary passed to an imported function that calls a layer is freed too (156 MB to 9 MB).
+  - Not covered: `return block.forward_cached(...)` still keeps every tensor (251 MB at 500 steps), in one file too, because a returned call passes on no tuple positions. The functions that get no facts get no proof either.
 
 <!-- Function values and the tensors they keep (2026-12-28). -->
 - **A function called through a value no longer hands back freed tensors.**

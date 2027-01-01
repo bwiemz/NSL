@@ -766,8 +766,14 @@ impl TypeChecker<'_> {
 
     /// `[]` and `{}` have no element type until something is stored. The
     /// first value stored through a name decides it; later ones must fit.
+    /// `d.k = v` on a dict stores as `d["k"] = v` does.
     pub(crate) fn learn_element_type(&mut self, target: &Expr, value: &Type) {
-        let ExprKind::Subscript { object, .. } = &target.kind else { return };
+        let object = match &target.kind {
+            ExprKind::Subscript { object, .. } => object,
+            ExprKind::MemberAccess { object, .. }
+                if matches!(self.type_map.get(&object.id), Some(Type::Dict(..))) => object,
+            _ => return,
+        };
         self.learn_container_type(object, value);
     }
 

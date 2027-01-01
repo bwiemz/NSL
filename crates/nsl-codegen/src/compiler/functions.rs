@@ -268,8 +268,10 @@ impl Compiler<'_> {
                 _ => Receiver::Other,
             }
         };
-        self.escape =
-            crate::escape::EscapeAnalysis::analyze_typed(&defs, &modules, &receiver, &resolve);
+        let proofs = self.proofs(stmts, &modules, &local_defs, &local_models);
+        self.escape = crate::escape::EscapeAnalysis::analyze_with_proofs(
+            &defs, &modules, &proofs, &receiver, &resolve,
+        );
         // After it: what a loop body keeps of the loop's names asks it.
         let nested = nested_function_names(stmts);
         self.registry.nested_fns = nested
@@ -291,7 +293,129 @@ impl Compiler<'_> {
                     info.arg_offset, info.param_escapes
                 );
             }
+            for (k, reads) in &proofs.imported {
+                nsl_log::nsl_log!(INFO, "escape", "[escape]   {k}: proven by its module {reads:?}");
+            }
+            for k in &proofs.export {
+                if let Some(reads) = self.escape.proven_for_export(k) {
+                    nsl_log::nsl_log!(INFO, "escape", "[escape]   {k}: proven for export {reads:?}");
+                }
+            }
         }
+    }
+
+    /// The functions and methods of `stmts` whose [`crate::OwnershipFacts`]
+    /// later modules get, by their keys: called as written and not decorated.
+    /// Call after `build_new_returns`.
+    fn listed_defs<'s>(&self, stmts: &'s [Stmt]) -> Vec<(String, &'s nsl_ast::decl::FnDef)> {
+        let mut listed = Vec::new();
+        let mut list = |key: String, def: &'s nsl_ast::decl::FnDef| {
+            if self.plain_functions.contains(&key) {
+                listed.push((key, def));
+            }
+        };
+        // A decorated function, model or method is left out.
+        for stmt in stmts {
+            match &stmt.kind {
+                StmtKind::FnDef(def) => list(self.resolve_sym(def.name).to_string(), def),
+                StmtKind::ModelDef(md) => {
+                    let model = self.resolve_sym(md.name);
+                    for member in &md.members {
+                        if let nsl_ast::decl::ModelMember::Method(def, decorators) = member
+                            && decorators.is_empty()
+                        {
+                            let method = self.resolve_sym(def.name);
+                            list(crate::escape::method_key(model, method), def);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        listed
+    }
+
+    /// An adapter rewrites the body of the model it targets.
+    fn adapts(&self, model: &str) -> bool {
+        self.bus
+            .adapter_sites()
+            .iter()
+            .any(|site| site.target_model == model)
+    }
+
+    /// What the escape analysis takes from the compiles of earlier modules,
+    /// and which keys it is to prove for later ones; see
+    /// [`crate::escape::Proofs`]. A function this module declares, an adapted
+    /// model, and a name a variable of this module may shadow take nothing
+    /// (`plain_functions` leaves them out).
+    fn proofs(
+        &self,
+        stmts: &[Stmt],
+        modules: &crate::escape::Modules,
+        local_defs: &std::collections::HashMap<String, nsl_ast::decl::FnDef>,
+        local_models: &std::collections::HashSet<String>,
+    ) -> crate::escape::Proofs {
+        let mut proofs = crate::escape::Proofs::default();
+        if !self.facts_apply() {
+            return proofs;
+        }
+        let imported = &self.compile_options.imported_model.functions;
+        let facts = &imported.facts;
+        proofs.own.extend(local_defs.keys().cloned());
+        // The facts of `name`, which this compile reaches by `key`, where its
+        // def takes `count` arguments.
+        let mut take = |key: String, name: &str, count: Option<usize>| {
+            if let Some(reads) = facts.proven.get(name)
+                && count.is_none_or(|count| reads.len() == count)
+            {
+                proofs.imported.insert(key.clone(), reads.clone());
+            }
+            if let Some(reads) = facts.only_reads.get(name) {
+                proofs.refuted.insert(key, reads.clone());
+            }
+        };
+        let resolve = |sym: nsl_ast::Symbol| self.resolve_sym(sym).to_string();
+        let mut own_methods = Vec::new();
+        for (model, methods) in &self.models.model_method_bodies {
+            for (method, def) in methods {
+                let key = crate::escape::method_key(model, method);
+                if local_models.contains(model) {
+                    own_methods.push(key);
+                } else if !self.adapts(model) && self.plain_functions.contains(&key) {
+                    let receiver = crate::escape::has_self_param(&key, def, &resolve);
+                    let count = def.params.len() - usize::from(receiver);
+                    take(key.clone(), &key, Some(count));
+                }
+            }
+        }
+        for (module, fns) in &imported.by_module {
+            for (name, def) in fns {
+                if self.plain_functions.contains(name) && !local_defs.contains_key(name) {
+                    let key = crate::escape::imported_key(module, name);
+                    take(key, name, Some(def.params.len()));
+                }
+            }
+        }
+        // The bare name a call written here reaches the function by, with a
+        // body of it or without: only where codegen calls that function.
+        for name in facts.only_reads.keys().filter(|key| !key.contains("::")) {
+            if self.registry.functions.contains_key(name)
+                && !local_defs.contains_key(name)
+                && !self.types.struct_layouts.contains_key(name)
+                && modules.imported.get(name) != Some(&None)
+                && self.plain_functions.contains(name)
+            {
+                take(name.clone(), name, None);
+            }
+        }
+        proofs.own.extend(own_methods);
+        // None from a module whose bodies an adapter rewrites.
+        if self.compile_options.imported_model.facts_out.is_some()
+            && self.bus.adapter_sites().is_empty()
+        {
+            proofs.export = self.listed_defs(stmts).into_iter().map(|(key, _)| key).collect();
+        }
+        proofs
     }
 
     /// Which functions and methods hand back only new tensors; see
@@ -413,6 +537,10 @@ impl Compiler<'_> {
                     }
             };
             as_written.extend(facts.only_reads.keys().filter(|key| usable(key)).cloned());
+            // Of what they list, also where they found the result not new.
+            for key in facts.only_reads.keys().filter(|key| usable(key)) {
+                bodies.remove(key);
+            }
             for key in facts.new_returns.iter().filter(|key| usable(key)) {
                 bodies.insert(key.clone(), Some(Vec::new()));
             }
@@ -455,31 +583,19 @@ impl Compiler<'_> {
         if !self.facts_apply() || self.escape.judges_nested_fns() {
             return facts;
         }
-        let mut list = |key: String, def: &nsl_ast::decl::FnDef| {
-            if self.plain_functions.contains(&key) {
-                let reads = (0..def.params.len())
-                    .map(|i| self.escape.param_only_reads(&key, i))
-                    .collect();
-                facts.only_reads.insert(key, reads);
+        for (key, def) in self.listed_defs(stmts) {
+            let proven = self.escape.proven_for_export(&key);
+            // What is proven for export is read by the rules for slots too.
+            let reads = (0..def.params.len())
+                .map(|i| {
+                    self.escape.param_only_reads(&key, i)
+                        || proven.and_then(|proven| proven.get(i)) == Some(&true)
+                })
+                .collect();
+            if let Some(proven) = proven {
+                facts.proven.insert(key.clone(), proven.to_vec());
             }
-        };
-        // A decorated function or method is left out.
-        for stmt in stmts {
-            match &stmt.kind {
-                StmtKind::FnDef(def) => list(self.resolve_sym(def.name).to_string(), def),
-                StmtKind::ModelDef(md) => {
-                    let model = self.resolve_sym(md.name);
-                    for member in &md.members {
-                        if let nsl_ast::decl::ModelMember::Method(def, decorators) = member
-                            && decorators.is_empty()
-                        {
-                            let method = self.resolve_sym(def.name);
-                            list(crate::escape::method_key(model, method), def);
-                        }
-                    }
-                }
-                _ => {}
-            }
+            facts.only_reads.insert(key, reads);
         }
         facts.new_returns = self
             .new_returns
@@ -1667,7 +1783,8 @@ fn decorated(x: Tensor) -> Tensor:
             .map(|d| &d.message)
             .collect();
         assert!(errors.is_empty(), "{errors:?}");
-        let options = crate::CompileOptions::default();
+        let mut options = crate::CompileOptions::default();
+        options.imported_model.facts_out = Some(Default::default());
         let mut compiler = Compiler::new(&interner, &analysis.type_map, &options).unwrap();
         let stmts = &parsed.module.stmts;
         compiler.collect_structs(stmts).unwrap();
@@ -1686,5 +1803,40 @@ fn decorated(x: Tensor) -> Tensor:
         let mut new: Vec<&str> = facts.new_returns.iter().map(String::as_str).collect();
         new.sort_unstable();
         assert_eq!(new, ["M::doubled", "M::keeps", "M::pair#0"]);
+        // One flag per call argument, without the receiver.
+        let proven = |key: &str| facts.proven.get(key).cloned();
+        assert_eq!(proven("M::doubled"), Some(vec![true]));
+        assert_eq!(proven("M::keeps"), Some(vec![false]));
+        assert_eq!(proven("M::pair"), Some(vec![false]));
+        assert_eq!(proven("hands_back"), Some(vec![false]));
+        assert_eq!(proven("M::quiet"), None);
+        assert_eq!(proven("decorated"), None);
+        // Nothing is proven where the facts of another module would not apply.
+        let mut linear = options.clone();
+        linear.linear_types_enabled = true;
+        let mut compiler = Compiler::new(&interner, &analysis.type_map, &linear).unwrap();
+        compiler.collect_structs(stmts).unwrap();
+        compiler.collect_models(stmts).unwrap();
+        compiler.declare_runtime_functions().unwrap();
+        compiler.declare_user_functions(stmts).unwrap();
+        compiler.build_escape_analysis(stmts);
+        assert!(compiler.ownership_facts(stmts).proven.is_empty());
+    }
+
+    #[test]
+    fn a_name_two_compiles_claim_loses_its_proof() {
+        let facts = |reads: &[bool], new: &[&str]| crate::OwnershipFacts {
+            only_reads: [("f".to_string(), reads.to_vec())].into_iter().collect(),
+            new_returns: new.iter().map(|k| k.to_string()).collect(),
+            proven: [("f".to_string(), reads.to_vec())].into_iter().collect(),
+        };
+        let mut merged = crate::OwnershipFacts::default();
+        merged.merge(facts(&[true, true], &["f", "f#0"]));
+        assert_eq!(merged.proven.len(), 1);
+        merged.merge(facts(&[true, false], &["f#0"]));
+        assert_eq!(merged.proven.len(), 0);
+        assert_eq!(merged.only_reads["f"], [true, false]);
+        let new: Vec<&str> = merged.new_returns.iter().map(String::as_str).collect();
+        assert_eq!(new, ["f#0"]);
     }
 }
