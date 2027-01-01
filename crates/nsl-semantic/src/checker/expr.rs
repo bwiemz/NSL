@@ -160,6 +160,12 @@ impl<'a> TypeChecker<'a> {
                 // `d.key` reads an entry, where it is not a method or a store.
                 if self.callee != Some(expr.id) && self.store_target != Some(expr.id) {
                     self.note_element_read(object);
+                    // Generated code takes a float entry's bits for the number
+                    // here, typed or not.
+                    let object_ty = self.type_map.get(&object.id).map(Type::strip_borrow);
+                    if is_float_scalar(&ty) && matches!(object_ty, Some(Type::Dict(..))) {
+                        self.float_member_reads += 1;
+                    }
                 }
                 // A module exports the models it declares, never instances.
                 if matches!(ty, Type::Model { .. })

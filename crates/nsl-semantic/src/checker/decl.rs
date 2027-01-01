@@ -52,7 +52,7 @@ impl<'a> TypeChecker<'a> {
                 self.note_element_read(value);
             }
         } else if ann_ty.is_none() && value.is_some_and(super::containers::is_empty_container) {
-            self.untyped_reads.insert(pattern.span, None);
+            self.untyped_reads.insert(pattern.span, Vec::new());
         }
     }
 

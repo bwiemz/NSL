@@ -142,6 +142,16 @@ pub(super) fn is_empty_container(expr: &Expr) -> bool {
     }
 }
 
+/// Whether a `match` arm's pattern compares its subject with strs alone.
+pub(super) fn matches_strs_only(pattern: &Pattern) -> bool {
+    match &pattern.kind {
+        PatternKind::Wildcard => true,
+        PatternKind::Literal(literal) => matches!(literal.kind, ExprKind::StringLiteral(_)),
+        PatternKind::Or(alternatives) => alternatives.iter().all(matches_strs_only),
+        _ => false,
+    }
+}
+
 /// `ty` as a `let` can annotate it, if it is made of numbers, bools, strs,
 /// lists and dicts alone. Tensors are left out: annotating a dict of them
 /// changes whether a write through a read reaches the dict.
@@ -154,6 +164,10 @@ fn annotation(ty: &Type) -> Option<String> {
         _ => return None,
     })
 }
+
+/// A read of a `[]` or `{}` that has no element type yet: where it is, and the
+/// element types generated code gets right there all the same.
+pub(crate) type UntypedRead = (Span, fn(&Type) -> bool);
 
 /// A warning to annotate a `[]` or `{}`, given only if the module still
 /// checks with the annotation: see [`TypeChecker::note_element_read`].
@@ -765,6 +779,10 @@ impl TypeChecker<'_> {
     /// literal of ints makes a container of floats if that is the target;
     /// a container that already exists cannot change what it holds.
     pub(crate) fn adapt_literal(&mut self, expr: &Expr, ty: Type, target: &Type) -> Type {
+        // A str, list or dict of no known type is handed on as it is.
+        if matches!(target.strip_borrow(), Type::Str | Type::List(_) | Type::Dict(..)) {
+            self.excuse_element_read(expr, |_| true);
+        }
         let mut fits_as = |parts: Vec<(&Expr, &Type)>| {
             parts.into_iter().all(|(part, target)| {
                 let ty = self.type_map.get(&part.id).cloned().unwrap_or(Type::Unknown);
@@ -821,28 +839,64 @@ impl TypeChecker<'_> {
         self.note_late_type(*name, def, ty);
     }
 
-    /// An element of `container` is read. Where its type is not known yet,
+    /// What `container` holds is read. Where its type is not known yet,
     /// generated code takes it for an int.
     pub(crate) fn note_element_read(&mut self, container: &Expr) {
+        self.note_read(container, |_| false);
+    }
+
+    /// [`Self::note_element_read`], for a read that comes out right all the
+    /// same for the element types `right` accepts.
+    pub(crate) fn note_read(&mut self, container: &Expr, right: fn(&Type) -> bool) {
         match &container.kind {
-            ExprKind::Paren(inner) => self.note_element_read(inner),
+            ExprKind::Paren(inner) => self.note_read(inner, right),
+            // Printing or walking a literal reads what is nested in it.
+            ExprKind::ListLiteral(items) | ExprKind::TupleLiteral(items) => {
+                items.iter().for_each(|item| self.note_read(item, right));
+            }
+            ExprKind::DictLiteral(entries) => {
+                entries.iter().for_each(|(_, value)| self.note_read(value, right));
+            }
             ExprKind::Ident(name) => {
-                if let Some((_, info)) = self.scopes.lookup(self.current_scope, *name)
-                    && let Some(first) = self.untyped_reads.get_mut(&info.def_span)
-                {
-                    first.get_or_insert(container.span);
+                if let Some(reads) = self.untyped_reads_of(*name) {
+                    reads.push((container.span, right));
                 }
             }
             _ => {}
         }
     }
 
+    /// `expr`, if it reads an element (`xs[0]`, `d.key`), comes out right
+    /// without a type for the element types `right` accepts.
+    pub(crate) fn excuse_element_read(&mut self, expr: &Expr, right: fn(&Type) -> bool) {
+        let mut container = match &expr.kind {
+            ExprKind::Paren(inner) => return self.excuse_element_read(inner, right),
+            ExprKind::Subscript { object, .. } | ExprKind::MemberAccess { object, .. } => object,
+            _ => return,
+        };
+        while let ExprKind::Paren(inner) = &container.kind {
+            container = inner;
+        }
+        let ExprKind::Ident(name) = container.kind else { return };
+        let Some(reads) = self.untyped_reads_of(name) else { return };
+        if let Some(read) = reads.iter_mut().rev().find(|read| read.0 == container.span) {
+            read.1 = right;
+        }
+    }
+
+    /// The reads of `name`, if it is a `[]` or `{}` whose type is yet to come.
+    fn untyped_reads_of(&mut self, name: Symbol) -> Option<&mut Vec<UntypedRead>> {
+        let (_, info) = self.scopes.lookup(self.current_scope, name)?;
+        self.untyped_reads.get_mut(&info.def_span)
+    }
+
     /// The `[]` or `{}` that `name` was declared as at `def` is now a `ty`.
     /// That deserves a warning if it was read before and holds something an
     /// int is the wrong reading of.
     fn note_late_type(&mut self, name: Symbol, def: Span, ty: Type) {
-        let Some(Some(read)) = self.untyped_reads.remove(&def) else { return };
+        let Some(reads) = self.untyped_reads.remove(&def) else { return };
         let (Type::List(elem) | Type::Dict(_, elem)) = &ty else { return };
+        let Some(&(read, _)) = reads.iter().find(|(_, right)| !right(elem)) else { return };
         let misread = is_float_scalar(elem)
             || matches!(**elem, Type::Str | Type::List(_) | Type::Dict(..));
         let Some(annotation) = annotation(&ty).filter(|_| misread) else { return };

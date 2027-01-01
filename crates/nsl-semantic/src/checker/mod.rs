@@ -92,11 +92,13 @@ pub struct TypeChecker<'a> {
     /// The target of the `=` being checked, which is written and not read.
     store_target: Option<NodeId>,
     /// Each `let x = []` or `{}` without a type whose element type no store
-    /// has given yet, by the name's span, with where it was first read.
-    untyped_reads: HashMap<Span, Option<Span>>,
+    /// has given yet, by the name's span, with the reads of it so far.
+    untyped_reads: HashMap<Span, Vec<containers::UntypedRead>>,
     pub(crate) late_types: Vec<containers::LateType>,
     /// Types to check these `let`s with, as if annotated, by the name's span.
     pub(crate) assumed_types: HashMap<Span, Type>,
+    /// How many `.key` reads gave a float. Each prints the float's bits.
+    pub(crate) float_member_reads: usize,
     /// The callees of the calls that never come back (`exit(..)`,
     /// `assert(false)`): a path through one needs no `return`.
     diverging_calls: HashSet<NodeId>,
@@ -202,6 +204,7 @@ impl<'a> TypeChecker<'a> {
             untyped_reads: HashMap::new(),
             late_types: Vec::new(),
             assumed_types: HashMap::new(),
+            float_member_reads: 0,
             diverging_calls: HashSet::new(),
             enum_variants: Vec::new(),
             tape_scopes: Vec::new(),

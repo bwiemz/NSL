@@ -119,6 +119,10 @@ impl<'a> TypeChecker<'a> {
             }
             StmtKind::Match { subject, arms } => {
                 let subject_ty = self.check_expr(subject);
+                // A str pattern compares a subject of no type as a str.
+                if arms.iter().all(|arm| super::containers::matches_strs_only(&arm.pattern)) {
+                    self.excuse_element_read(subject, |_| true);
+                }
                 for arm in arms {
                     let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Block);
                     let prev = self.current_scope;

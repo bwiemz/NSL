@@ -30,8 +30,17 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn check_binary_op(&mut self, left: &Expr, op: BinOp, right: &Expr, span: Span) -> Type {
         let lty = self.check_expr(left);
         let rty = self.check_expr(right);
-        if op == BinOp::In && matches!(rty, Type::List(_)) {
+        // A float is looked for by its bits, which is right.
+        if op == BinOp::In && matches!(rty, Type::List(_)) && !is_float_scalar(&lty) {
             self.note_element_read(right);
+        }
+        // `==` compares as the left operand's type says: with none, floats
+        // alone come out right. A str there makes it a comparison of strs.
+        if matches!(op, BinOp::Eq | BinOp::NotEq) && !super::containers::is_empty_container(right) {
+            self.note_read(left, is_float_scalar);
+        }
+        if op.is_comparison() && lty == Type::Str {
+            self.excuse_element_read(right, |_| true);
         }
 
         if lty.is_indeterminate() || rty.is_indeterminate() {
@@ -771,6 +780,10 @@ impl<'a> TypeChecker<'a> {
                 | "zip" | "map" | "filter"
         ) {
             args.iter().for_each(|a| self.note_element_read(&a.value));
+        }
+        // The length of a value with no type is taken as a list's.
+        if builtin == "len" && let [arg] = args {
+            self.excuse_element_read(&arg.value, |elem| matches!(elem, Type::List(_)));
         }
         self.note_diverging_call(callee.id, &builtin, args);
         self.check_named_argument_order(callee, args);

@@ -1154,7 +1154,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - A `let` of an empty list or dict with no type takes its element type from the first store in the file. A read above that store has no type, and compiled code takes the value for an int.
   - A float, str, list or dict element read that way printed as a large number, aborted or segfaulted.
   - The warning is at the first such read. It names the variable and the type to write, such as `d: Dict<str, float>`.
-  - There is no warning for int, bool, tensor, tuple, struct or enum elements. There is none where the annotation would stop the program from type-checking.
+  - There is no warning for int, bool, tensor, tuple, struct or enum elements.
+  - There is none for a read that comes out right without the type, such as `0.5 in xs` on a list of floats.
+  - There is none where the annotation would stop the program from type-checking.
+  - There is none for a float read as `d.key`. That read prints the float's bits with the annotation too.
   - Types, generated code and errors are unchanged.
 
 - **The sparse matrix-vector kernels are built by
