@@ -189,6 +189,8 @@ macro_rules! for_each_runtime_fn {
             [collections] nsl_list_contains(i64, i64, i64) -> i8 = value::nsl_list_contains;
             [collections] nsl_list_free(i64) -> () = list::nsl_list_free;
             [collections] nsl_list_release(i64) -> () = list::nsl_list_release;
+            // A list of strs that nothing else holds, freed with them
+            [collections] nsl_list_free_strs(i64) -> () = list::nsl_list_free_strs;
             // A list of tensors that holds a reference to each element
             [collections] nsl_list_release_tensors(i64) -> () = list::nsl_list_release_tensors;
             [collections] nsl_list_replace_tensor(i64, i64, i64) -> () = list::nsl_list_replace_tensor;
@@ -1497,7 +1499,8 @@ mod tests {
         // 690: the copy of a container's tensor that keeps `none`.
         // 694: the four for lists whose slots hold a reference to a list.
         // 695: the stored tensor an operator is lent instead of a copy.
-        // 696: the copy of a list that a pair loop walks.
-        assert_eq!(RUNTIME_ABI.len(), 696);
+        // 696: a temporary list of strs freed with them.
+        // 697: the copy of a list that a pair loop walks.
+        assert_eq!(RUNTIME_ABI.len(), 697);
     }
 }

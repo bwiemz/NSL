@@ -503,6 +503,8 @@ impl Compiler<'_> {
                 "nsl_dict_set_str"
             };
             self.compile_call_by_name(builder, set, &[dict_ptr, key_val, slot])?;
+            // The dict copied it.
+            self.free_consumed_str(builder, state, key_expr, key_val)?;
         }
         Ok(dict_ptr)
     }
@@ -618,34 +620,94 @@ impl Compiler<'_> {
     }
 
     /// True when `expr` always evaluates to a new string that nothing but
-    /// its consumer can reach: a concatenation, an f-string that builds one,
-    /// or `str()` of something that is not a string already. A consumer that
-    /// only reads it (a further concatenation, `print`) frees it afterwards.
+    /// its consumer can reach (see `makes_new_str`). A consumer that only
+    /// reads it (a further concatenation, `print`, a comparison) frees it
+    /// afterwards.
     pub(crate) fn string_expr_is_fresh(&self, state: &FuncState, expr: &Expr) -> bool {
-        // Converting a value that is not a string makes a new one; a string
-        // is passed through as it is.
-        let converted = |value: &Expr| {
-            *self.node_type(value.id).strip_borrow() != Type::Str
-                || self.string_expr_is_fresh(state, value)
+        crate::owned_locals::makes_new_str(
+            expr,
+            &|id| self.node_type(id).clone(),
+            &|sym| self.resolve_sym(sym).to_string(),
+            &|sym, name| self.calls_builtin_here(state, sym, name),
+        )
+    }
+
+    /// The call that frees the list `expr` makes once the one thing that reads
+    /// it, `len`, `join` or `in`, is done. A list of `split`'s parts, or of
+    /// strs a comprehension makes, takes them with it; any other literal or
+    /// comprehension of numbers and strs leaves its elements, which may be
+    /// held elsewhere. None for anything else, whose list somebody may hold.
+    fn temporary_list_free(&self, state: &FuncState, expr: &Expr) -> Option<&'static str> {
+        let plain = |value: &Expr| {
+            let ty = self.node_type(value.id).strip_borrow();
+            is_int_type(ty) || is_float_type(ty) || matches!(ty, Type::Bool | Type::Str)
         };
-        match &expr.kind {
-            ExprKind::Paren(inner) => self.string_expr_is_fresh(state, inner),
-            ExprKind::FString(parts) => match parts.as_slice() {
-                [FStringPart::Expr(value)] => converted(value),
-                _ => parts.len() >= 2,
-            },
-            ExprKind::BinaryOp { left, op: nsl_ast::operator::BinOp::Add, right } => {
-                self.node_type(left.id) == &Type::Str || self.node_type(right.id) == &Type::Str
-            }
-            ExprKind::Call { callee, args } => {
-                // The builtin `str`, not a local or a function of that name.
-                matches!(&callee.kind, ExprKind::Ident(sym)
-                    if self.resolve_sym(*sym) == "str" && !state.variables.contains_key(sym))
-                    && !self.registry.functions.contains_key("str")
-                    && matches!(args.as_slice(), [arg] if converted(&arg.value))
-            }
-            _ => false,
+        if !self.containers_release_here(state) {
+            return None;
         }
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.temporary_list_free(state, inner),
+            ExprKind::Call { callee, .. } => match &callee.kind {
+                ExprKind::MemberAccess { object, member }
+                    if *self.node_type(object.id) == Type::Str
+                        && self.resolve_sym(*member) == "split" =>
+                {
+                    Some("nsl_list_free_strs")
+                }
+                _ => None,
+            },
+            ExprKind::ListComp { element, .. } if self.string_expr_is_fresh(state, element) => {
+                Some("nsl_list_free_strs")
+            }
+            ExprKind::ListComp { element, .. } => plain(element).then_some("nsl_list_free"),
+            ExprKind::ListLiteral(items) => items.iter().all(plain).then_some("nsl_list_free"),
+            _ => None,
+        }
+    }
+
+    /// Free `list`, the value of `expr`, once a consumer that only read it is
+    /// done with it, when `expr` made it for that consumer.
+    pub(crate) fn free_consumed_list(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &FuncState,
+        expr: &Expr,
+        list: Value,
+    ) -> Result<(), CodegenError> {
+        if let Some(free) = self.temporary_list_free(state, expr) {
+            self.compile_call_by_name(builder, free, &[list])?;
+        }
+        Ok(())
+    }
+
+    /// Whether the program has something to call by the name `name`: a function
+    /// or constructor, a nested function anywhere in the module, or a kernel.
+    /// A nested function leaves `registry.functions` once its body is compiled.
+    pub(crate) fn defines_callable(&self, name: &str) -> bool {
+        self.registry.functions.contains_key(name)
+            || self.registry.nested_fns.contains(name)
+            || self.kernels.kernel_ptx_data.contains_key(name)
+    }
+
+    /// Whether a call of `sym` is the builtin `name`: not a local, a function
+    /// or a kernel of the program's that is so called.
+    fn calls_builtin_here(&self, state: &FuncState, sym: nsl_ast::Symbol, name: &str) -> bool {
+        self.resolve_sym(sym) == name
+            && !state.variables.contains_key(&sym)
+            && !self.defines_callable(name)
+    }
+
+    /// Free `text`, the value of `expr`, once a consumer that only read it is
+    /// done with it, when `expr` made it for that consumer.
+    pub(crate) fn free_consumed_str(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &FuncState,
+        expr: &Expr,
+        text: Value,
+    ) -> Result<(), CodegenError> {
+        let fresh = self.string_expr_is_fresh(state, expr);
+        self.free_string_if(builder, text, fresh)
     }
 
     /// Free `text` when `fresh` says this expression alone owns it.

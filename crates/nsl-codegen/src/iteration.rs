@@ -12,7 +12,9 @@
 //! reads what the pairs would have held.
 //!
 //! A list made for the loop is freed when it ends, or by a `return` out of
-//! it. Only the list itself: what was read from it may be kept.
+//! it. Only the list itself, as what was read from it may be kept, but for
+//! the strs of a split or of a str's characters where nothing keeps the
+//! loop's name (see `owned_locals`).
 
 use std::collections::HashSet;
 
@@ -44,6 +46,8 @@ pub(crate) struct Iteration {
     elem: Type,
     /// The lists in `source` that nothing but this iteration can reach.
     made: [Option<Value>; 2],
+    /// The strs in `made` are freed with it: only a walk of one list sets it.
+    strs: bool,
 }
 
 /// What the cursor indexes.
@@ -292,7 +296,7 @@ impl Compiler<'_> {
             let list = self.compile_expr(builder, state, &arg.value)?;
             if self.makes_its_list(state, &arg.value) {
                 *made = Some(list);
-                state.cleanup.loop_containers.push(list);
+                state.cleanup.loop_containers.push((list, false));
             }
             lists.push(list);
         }
@@ -311,7 +315,7 @@ impl Compiler<'_> {
             if made.is_none() {
                 *list = self.compile_call_by_name(builder, "nsl_list_snapshot", &[*list, stop])?;
                 *made = Some(*list);
-                state.cleanup.loop_containers.push(*list);
+                state.cleanup.loop_containers.push((*list, false));
             }
         }
         let source = match lists[..] {
@@ -326,7 +330,7 @@ impl Compiler<'_> {
             Type::List(elem) => elem.as_ref().clone(),
             _ => Type::Unknown,
         };
-        Ok(Iteration { cursor, stop, step, source, elem, made })
+        Ok(Iteration { cursor, stop, step, source, elem, made, strs: false })
     }
 
     /// Evaluate `iterable` and stand before its first element.
@@ -340,8 +344,9 @@ impl Compiler<'_> {
         if let Some((start, stop, step)) = self.compile_range_bounds(builder, state, iterable)? {
             builder.def_var(cursor, start);
             let source = Source::Range;
+            let elem = Type::Int;
             let made = [None; 2];
-            return Ok(Iteration { cursor, stop, step, source, elem: Type::Int, made });
+            return Ok(Iteration { cursor, stop, step, source, elem, made, strs: false });
         }
         let start = builder.ins().iconst(cl_types::I64, 0);
         builder.def_var(cursor, start);
@@ -359,7 +364,7 @@ impl Compiler<'_> {
             }
             let stop = self.compile_call_by_name(builder, "nsl_tensor_shape_dim", &[tensor, start])?;
             let source = Source::Rows(tensor);
-            return Ok(Iteration { cursor, stop, step, source, elem, made: [None; 2] });
+            return Ok(Iteration { cursor, stop, step, source, elem, made: [None; 2], strs: false });
         }
         let value = self.compile_expr(builder, state, iterable)?;
         // A `[Tensor; N]` field: `value` is the address of its N inline slots.
@@ -367,13 +372,13 @@ impl Compiler<'_> {
             let stop = builder.ins().iconst(cl_types::I64, *size);
             let source = Source::Slots(value);
             let elem = element.as_ref().clone();
-            return Ok(Iteration { cursor, stop, step, source, elem, made: [None; 2] });
+            return Ok(Iteration { cursor, stop, step, source, elem, made: [None; 2], strs: false });
         }
         if ty.is_indeterminate() {
             let stop = self.compile_call_by_name(builder, "nsl_value_len", &[value])?;
             let source = Source::Untyped(value);
             let elem = Type::Unknown;
-            return Ok(Iteration { cursor, stop, step, source, elem, made: [None; 2] });
+            return Ok(Iteration { cursor, stop, step, source, elem, made: [None; 2], strs: false });
         }
         let made = match ty {
             // The characters and the keys are listed for this loop.
@@ -381,6 +386,11 @@ impl Compiler<'_> {
             Type::List(_) => self.makes_its_list(state, iterable),
             _ => false,
         };
+        // A dict's keys are interned and shared.
+        let strs = made
+            && !matches!(ty, Type::Dict(..))
+            && state.owned.walks_strs(iterable.id)
+            && self.containers_release_here(state);
         let (list, elem) = match ty {
             Type::Str => {
                 let whole = self.compile_string_literal(builder, "")?;
@@ -396,8 +406,8 @@ impl Compiler<'_> {
         };
         let stop = self.compile_call_by_name(builder, "nsl_list_len", &[list])?;
         let made = [made.then_some(list), None];
-        state.cleanup.loop_containers.extend(made[0]);
-        Ok(Iteration { cursor, stop, step, source: Source::List(list), elem, made })
+        state.cleanup.loop_containers.extend(made[0].map(|list| (list, strs)));
+        Ok(Iteration { cursor, stop, step, source: Source::List(list), elem, made, strs })
     }
 
     /// Stand before the first element of `list`, already compiled, whose
@@ -414,7 +424,7 @@ impl Compiler<'_> {
         let stop = self.compile_call_by_name(builder, "nsl_list_len", &[list])?;
         let step = Step::Constant(1);
         // Its caller made the list or borrowed it, and frees it if it made it.
-        Ok(Iteration { cursor, stop, step, source: Source::List(list), elem, made: [None; 2] })
+        Ok(Iteration { cursor, stop, step, source: Source::List(list), elem, made: [None; 2], strs: false })
     }
 
     /// Let go of what `begin_iteration` took, after the loop's last block.
@@ -439,9 +449,21 @@ impl Compiler<'_> {
         it: &Iteration,
     ) -> Result<(), CodegenError> {
         for list in it.made.into_iter().flatten() {
-            state.cleanup.loop_containers.retain(|&v| v != list);
-            self.compile_call_by_name(builder, "nsl_list_free", &[list])?;
+            state.cleanup.loop_containers.retain(|&(v, _)| v != list);
+            self.free_loop_list(builder, list, it.strs)?;
         }
+        Ok(())
+    }
+
+    /// Free a list made for a loop, with its strs where `strs`.
+    pub(crate) fn free_loop_list(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        list: Value,
+        strs: bool,
+    ) -> Result<(), CodegenError> {
+        let free = if strs { "nsl_list_free_strs" } else { "nsl_list_free" };
+        self.compile_call_by_name(builder, free, &[list])?;
         Ok(())
     }
 
