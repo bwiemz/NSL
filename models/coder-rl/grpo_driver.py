@@ -123,6 +123,51 @@ def make_encoder(tokenizer_path: Path):
         return simple_byte_fallback_encode
 
 
+def seed_grpo_checkpoints(
+    ckpt_dir: Path,
+    init_checkpoint: Path | None = None,
+) -> tuple[Path | None, Path | None]:
+    """Ensure `policy_in.nslm` and `ref_policy.nslm` are seeded before GRPO rounds.
+
+    Precedence:
+      - If `init_checkpoint` is given, validate it exists (raises FileNotFoundError
+        if missing) and copy it into both `policy_in.nslm` and `ref_policy.nslm`.
+      - Otherwise, when `policy_in.nslm` or `ref_policy.nslm` is absent, fall back
+        deterministically to `sft_final.nslm` -> `sft_state.nslm` (and for
+        `ref_policy.nslm`, finally `policy_in.nslm` if already present).
+    """
+    policy_in = ckpt_dir / "policy_in.nslm"
+    ref_policy = ckpt_dir / "ref_policy.nslm"
+
+    if init_checkpoint is not None:
+        if not init_checkpoint.is_file():
+            raise FileNotFoundError(f"--init-checkpoint not found: {init_checkpoint}")
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        src_resolved = init_checkpoint.resolve()
+        for dst in (policy_in, ref_policy):
+            if not (dst.exists() and dst.resolve() == src_resolved):
+                shutil.copy2(init_checkpoint, dst)
+        return policy_in, ref_policy
+
+    fallback = next(
+        (p for p in (ckpt_dir / "sft_final.nslm", ckpt_dir / "sft_state.nslm") if p.is_file()),
+        None,
+    )
+    if not policy_in.is_file() and fallback is not None:
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(fallback, policy_in)
+    if not ref_policy.is_file():
+        ref_src = fallback if fallback is not None else (policy_in if policy_in.is_file() else None)
+        if ref_src is not None:
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ref_src, ref_policy)
+
+    return (
+        policy_in if policy_in.is_file() else None,
+        ref_policy if ref_policy.is_file() else None,
+    )
+
+
 def evaluate_group(
     task: dict,
     completions: list[str],
@@ -150,9 +195,25 @@ def main() -> int:
     ap.add_argument("--timeout", type=float, default=15.0)
     ap.add_argument("--candidates-jsonl", type=Path, default=None,
                     help="JSONL of {task_id, completions: [str], old_logprobs?: [[float]]}")
+    ap.add_argument("--init-checkpoint", type=Path, default=None,
+                    help="Explicit initial .nslm checkpoint to seed policy_in.nslm and ref_policy.nslm")
     ap.add_argument("--dry-run", action="store_true",
                     help="score & pack rollouts without invoking `nsl run train_grpo.nsl`")
     args = ap.parse_args()
+
+    if args.init_checkpoint is not None and not args.init_checkpoint.is_file():
+        print(f"error: --init-checkpoint not found: {args.init_checkpoint}", file=sys.stderr)
+        return 1
+
+    if not args.dry_run:
+        seeded_policy, seeded_ref = seed_grpo_checkpoints(
+            CODER_RL_DIR / "checkpoints", args.init_checkpoint
+        )
+        print(
+            f"[ckpt] policy_in={seeded_policy or 'none (random)'} "
+            f"ref_policy={seeded_ref or 'none (random)'}",
+            flush=True,
+        )
 
     nsl_bin = find_nsl_binary(args.nsl)
     tasks = load_tasks(args.tasks)

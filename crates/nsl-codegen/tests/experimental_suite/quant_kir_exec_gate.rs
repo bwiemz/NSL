@@ -468,10 +468,19 @@ fn kv_cache_kir_ptx_post_rope_write_and_paged_decode_attn_match_reference() {
         run_grid(&prog_rd, [n_heads as u32, 1], KV_ATTN_THREADS, &args_rd, &mut segs_rd, Order::WarpsDescending);
         let got = from_f32_bytes(&segs_rd[6].bytes);
         let want_f64 = kv_cache::reference::decode_attn_f64(&q, &k_seq_rot, &v_seq_orig, n_heads, n_kv_heads, head_dim);
+        // `f32::max` returns the non-NaN operand; refuse non-finite entries before folding.
+        assert!(
+            got.iter().all(|v| v.is_finite()) && want_f64.iter().all(|v| v.is_finite()),
+            "kv_cache {dt:?} vs f64: non-finite entry in output or reference"
+        );
         let max_err_f64 = got.iter().zip(&want_f64).map(|(g, w)| (g - w).abs()).fold(0.0f32, f32::max);
         assert!(max_err_f64 < f64_tol, "kv_cache {dt:?} vs f64: max_err={max_err_f64} >= tol={f64_tol}");
         if !matches!(dt, KvKernelDtype::Fp16) {
             let want_q = kv_cache::reference::decode_attn_f64(&q, &k_seq_q, &v_seq_q, n_heads, n_kv_heads, head_dim);
+            assert!(
+                want_q.iter().all(|v| v.is_finite()),
+                "kv_cache {dt:?} vs exact quantized ref: non-finite reference entry"
+            );
             let max_err_q = got.iter().zip(&want_q).map(|(g, w)| (g - w).abs()).fold(0.0f32, f32::max);
             assert!(max_err_q < 1e-4, "kv_cache {dt:?} vs exact quantized ref: max_err={max_err_q}");
         }
@@ -606,6 +615,11 @@ fn cfie_decode_attn_and_persistent_block_fp8_int8_verify_and_execute() {
         ]);
         run_grid(&prog, [nh, 1], 128, &args, &mut segs, Order::WarpsDescending);
         let got = from_f32_bytes(&segs[2].bytes);
+        // `f32::max` returns the non-NaN operand; refuse non-finite entries before folding.
+        assert!(
+            got.iter().all(|v| v.is_finite()) && ref_out.iter().all(|v| v.is_finite()),
+            "cfie_decode_attn {storage:?}: non-finite entry in output or reference"
+        );
         let max_err = got.iter().zip(&ref_out).map(|(g, w)| (g - w).abs()).fold(0.0f32, f32::max);
         assert!(max_err < tol, "cfie_decode_attn {storage:?}: max_err={max_err} >= tol={tol}");
     }

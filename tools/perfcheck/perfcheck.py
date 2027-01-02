@@ -208,34 +208,37 @@ class Shape:
         return 6.0 * self.matmul_params() + attn
 
 
-SIZE_DIR = {"50m": "coder50m", "500m": "coder500m", "1b": "coder1b"}
+SIZE_DIR = {"50m": "coder50m", "500m": "coder500m", "1b": "coder1b", "7b": "coder7b"}
 
 
 def read_shape(size: str, micro_batch: int | None, seq: int | None, accum: int | None) -> Shape:
     directory = SIZE_DIR[size]
     src = (REPO / "models" / directory / "config.nsl").read_text()
 
-    def const(name: str) -> int:
-        m = re.search(rf"^const {name} = (\d+)", src, flags=re.MULTILINE)
-        if m is None:
-            raise ValueError(f"models/{directory}/config.nsl: no `const {name}`")
-        return int(m.group(1))
+    def const_any(*names: str) -> int:
+        for name in names:
+            m = re.search(rf"^const {name} = (\d+)", src, flags=re.MULTILINE)
+            if m is not None:
+                return int(m.group(1))
+        joined = "` or `const ".join(names)
+        raise ValueError(f"models/{directory}/config.nsl: no `const {joined}`")
 
     # The recipe's step: `config.nsl` must agree with `pretrain_prod.nsl`
-    # (crates/nsl-cli/tests/pretrain_prod_agreement_gate.rs), and every recipe trains
-    # at MAX_SEQ_LEN.
-    mb = const("PRETRAIN_BATCH_SIZE")
-    sq = const("MAX_SEQ_LEN")
-    ac = const("PRETRAIN_GRAD_ACCUMULATION")
+    # (crates/nsl-cli/tests/experimental_suite/pretrain_prod_agreement_gate.rs).
+    # v3 configs separate `PRETRAIN_SEQ_LEN` from `MAX_SEQ_LEN` and name the
+    # accumulation constant `PRETRAIN_GRAD_ACCUM`; fall back to v2 names if absent.
+    mb = const_any("PRETRAIN_BATCH_SIZE")
+    sq = const_any("PRETRAIN_SEQ_LEN", "MAX_SEQ_LEN")
+    ac = const_any("PRETRAIN_GRAD_ACCUM", "PRETRAIN_GRAD_ACCUMULATION")
     return Shape(
         directory=directory,
-        vocab=const("VOCAB_SIZE"),
-        d_model=const("D_MODEL"),
-        n_layers=const("N_LAYERS"),
-        n_heads=const("N_HEADS"),
-        n_kv_heads=const("N_KV_HEADS"),
-        head_dim=const("HEAD_DIM"),
-        d_ff=const("D_FF"),
+        vocab=const_any("VOCAB_SIZE"),
+        d_model=const_any("D_MODEL"),
+        n_layers=const_any("N_LAYERS"),
+        n_heads=const_any("N_HEADS"),
+        n_kv_heads=const_any("N_KV_HEADS"),
+        head_dim=const_any("HEAD_DIM"),
+        d_ff=const_any("D_FF"),
         micro_batch=micro_batch or mb,
         seq=seq or sq,
         accum=accum or ac,
@@ -320,6 +323,107 @@ def params_converted(err: str, mode: str) -> int:
         r"\[param-storage\] (\d+) parameters stored " + re.escape(mode) + r"(?![a-z0-9-])", err
     )
     return 0 if m is None else int(m.group(1))
+
+
+_MX_REQUIRED_KEYS = (
+    "fwd",
+    "dgrad",
+    "dgrad-acc",
+    "wgrad",
+    "declined",
+    "lt-issued",
+    "lt-declined",
+)
+
+
+def mx_counts(err: str) -> dict[str, int] | None:
+    """Parse the runtime exit `[mxfp8] fwd=...` counter line (`NSL_BF16_LT_COUNTER=1`).
+
+    Returns None when no valid runtime counter line is present (compile-time
+    `[mxfp8] N parameter GEMM(s)...` lines and the startup `MX_BANNER` do not match).
+    """
+    line = next((ln.strip() for ln in err.splitlines() if ln.strip().startswith("[mxfp8] fwd=")), None)
+    if line is None:
+        return None
+    out: dict[str, int] = {}
+    prefix = ""
+    for tok in line.removeprefix("[mxfp8] ").split():
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            if not v.isdigit():
+                return None
+            out[f"{prefix}{k}"] = int(v)
+        elif tok == "weight-images":
+            prefix = "img-"
+        elif tok == "lt":
+            prefix = "lt-"
+        else:
+            return None
+    if any(k not in out for k in _MX_REQUIRED_KEYS):
+        return None
+    return out
+
+
+def check_runtime_witnesses(a: Arm, err: str) -> str | None:
+    """Verify startup banners AND runtime execution counters in `err`.
+
+    Returns an error description if the run violated its arm's declared arithmetic
+    posture (including an MXFP8 arm with missing counters, zero actual launches, or
+    any runtime declines), or None when all witnesses agree.
+    """
+    if a.precision == "bf16" and BF16_BANNER not in err:
+        return "bf16 arm: the runtime did not print its BF16 math-mode banner"
+    if a.train_args.startswith(PRECISION_BF16) and ACT_BF16_BANNER not in err:
+        return 'precision="bf16" arm: the runtime did not print its activation-storage banner'
+    if not a.train_args.startswith(PRECISION_BF16) and ACT_BF16_BANNER in err:
+        return "an f32-storage arm printed the bf16 activation-storage banner"
+    if (want := param_banner(a.train_args)) is not None:
+        if want not in err:
+            return f"param_dtype arm: the runtime did not print `{want}`"
+        if params_converted(err, want[len(PARAM_BANNER) :]) == 0:
+            return (
+                "param_dtype arm: no parameter was stored (no `[param-storage] N parameters "
+                "stored` line): the banner says what main declared, not what the step did"
+            )
+    elif PARAM_BANNER in err:
+        return "an f32-parameter arm printed the parameter-storage banner"
+    if declares_mxfp8(a):
+        if MX_BANNER not in err:
+            return f"MXFP8 arm: the runtime did not print `{MX_BANNER}`"
+        counts = mx_counts(err)
+        if counts is None:
+            return (
+                "MXFP8 arm: no runtime `[mxfp8] fwd=...` counter line "
+                "(NSL_BF16_LT_COUNTER=1): the banner says what main declared, not what the step ran"
+            )
+        fwd = counts["fwd"]
+        dgrad = counts["dgrad"] + counts["dgrad-acc"]
+        wgrad = counts["wgrad"]
+        lt_issued = counts["lt-issued"]
+        if fwd <= 0 or dgrad <= 0 or wgrad <= 0 or lt_issued <= 0:
+            return (
+                "MXFP8 arm: zero actual MXFP8 launches "
+                f"(fwd={fwd}, dgrad+dgrad-acc={dgrad}, wgrad={wgrad}, lt-issued={lt_issued})"
+            )
+        if counts["declined"] > 0 or counts["lt-declined"] > 0:
+            return (
+                "MXFP8 arm: GEMMs declined to bf16 "
+                f"(declined={counts['declined']}, lt-declined={counts['lt-declined']})"
+            )
+    else:
+        if MX_BANNER in err:
+            return "a bf16-GEMM arm printed the MXFP8 banner"
+        counts = mx_counts(err)
+        if counts is not None:
+            total = counts["fwd"] + counts["dgrad"] + counts["dgrad-acc"] + counts["wgrad"]
+            if total > 0 or counts["lt-issued"] > 0:
+                return (
+                    "a non-MXFP8 arm executed MXFP8 GEMMs "
+                    f"(total={total}, lt-issued={counts['lt-issued']})"
+                )
+    if a.precision == "tf32" and TF32_BANNER not in err:
+        return "tf32 arm: the runtime did not print its TF32 math-mode banner"
+    return None
 
 
 def arm(name: str) -> Arm:
@@ -542,14 +646,21 @@ def program_text(
 def with_dropout(src: str, p: str) -> str:
     """A `models/<dir>/model.nsl` text with its dropout probability set to `p`: the
     `DROPOUT` constant and the block constructor's literal argument list (the sixth
-    argument is `dropout_p`; `tools/refcheck/ref.py` rewrites the same two places)."""
+    argument is `dropout_p`; `tools/refcheck/ref.py` rewrites the same two places).
+    Supports both v3 `DecoderBlock(...)` and legacy `TransformerBlock(...)`."""
     src, n = re.subn(r"^const DROPOUT = [0-9.]+", f"const DROPOUT = {p}", src, flags=re.MULTILINE)
-    block = re.search(r"TransformerBlock\((\d+(?:, [0-9.]+)*)\)", src)
+    block = re.search(r"(DecoderBlock|TransformerBlock)\((\d+(?:, [0-9.]+)*)\)", src)
     if n != 1 or block is None:
-        raise SystemExit("model.nsl: no `const DROPOUT` or no TransformerBlock(...) literal list")
-    args = block.group(1).split(", ")
+        raise SystemExit(
+            "model.nsl: no `const DROPOUT` or no DecoderBlock(...)/TransformerBlock(...) "
+            "literal list"
+        )
+    block_name, raw_args = block.group(1), block.group(2)
+    args = raw_args.split(", ")
+    if len(args) <= 5:
+        raise SystemExit(f"model.nsl: {block_name}(...) has fewer than 6 arguments")
     args[5] = p
-    return src.replace(block.group(0), f"TransformerBlock({', '.join(args)})")
+    return src.replace(block.group(0), f"{block_name}({', '.join(args)})")
 
 
 def size_dir(out: Path, size: str, shape: Shape) -> Path:
@@ -570,8 +681,15 @@ def tokens_file(work: Path, shape: Shape, updates: int) -> Path:
 def nsl_env() -> dict[str, str]:
     env = dict(os.environ)
     env.setdefault("NSL_STDLIB_PATH", str(REPO / "stdlib"))
-    # The arm decides the math mode; an inherited value must not decide it.
-    for k in ("NSL_MATMUL_BF16", "NSL_MATMUL_BF16_ROUND", "NSL_PHASE_TIMING", "NSL_SKIP_GPU_DRAIN"):
+    # The arm decides the math mode and counter posture; inherited values must not decide them.
+    for k in (
+        "NSL_MATMUL_BF16",
+        "NSL_MATMUL_BF16_ROUND",
+        "NSL_MXFP8_GEMMS",
+        "NSL_BF16_LT_COUNTER",
+        "NSL_PHASE_TIMING",
+        "NSL_SKIP_GPU_DRAIN",
+    ):
         env.pop(k, None)
     return env
 
@@ -802,6 +920,7 @@ def run_nsl_arm(
     env.update(dict(a.build_env))  # as `export NSL_MATMUL_BF16=1; nsl run` would have it
     env.update(dict(a.env))
     env["NSL_MEMSTATS"] = "1"  # printed at exit only; costs nothing during the run
+    env["NSL_BF16_LT_COUNTER"] = "1"  # printed at exit only; proves MXFP8 launches actually ran
     tag = "phase" if phase else f"r{rnd}"
     log = work / "logs" / f"{a.name}_{tag}.stderr"
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -825,40 +944,13 @@ def run_nsl_arm(
         "driver_peak_mib": driver,
         "status": "ok",
     }
-    if a.precision == "bf16" and BF16_BANNER not in err:
+    mx = mx_counts(err)
+    if mx is not None:
+        row["mxfp8_counts"] = mx
+    witness_err = check_runtime_witnesses(a, err)
+    if witness_err is not None:
         row["status"] = "error"
-        row["error"] = "bf16 arm: the runtime did not print its BF16 math-mode banner"
-    elif a.train_args.startswith(PRECISION_BF16) and ACT_BF16_BANNER not in err:
-        row["status"] = "error"
-        row["error"] = (
-            'precision="bf16" arm: the runtime did not print its activation-storage banner'
-        )
-    elif not a.train_args.startswith(PRECISION_BF16) and ACT_BF16_BANNER in err:
-        row["status"] = "error"
-        row["error"] = "an f32-storage arm printed the bf16 activation-storage banner"
-    elif (want := param_banner(a.train_args)) is not None and want not in err:
-        row["status"] = "error"
-        row["error"] = f"param_dtype arm: the runtime did not print `{want}`"
-    elif (want := param_banner(a.train_args)) is not None and params_converted(
-        err, want[len(PARAM_BANNER) :]
-    ) == 0:
-        row["status"] = "error"
-        row["error"] = (
-            "param_dtype arm: no parameter was stored (no `[param-storage] N parameters "
-            "stored` line): the banner says what main declared, not what the step did"
-        )
-    elif param_banner(a.train_args) is None and PARAM_BANNER in err:
-        row["status"] = "error"
-        row["error"] = "an f32-parameter arm printed the parameter-storage banner"
-    elif declares_mxfp8(a) and MX_BANNER not in err:
-        row["status"] = "error"
-        row["error"] = f"MXFP8 arm: the runtime did not print `{MX_BANNER}`"
-    elif not declares_mxfp8(a) and MX_BANNER in err:
-        row["status"] = "error"
-        row["error"] = "a bf16-GEMM arm printed the MXFP8 banner"
-    elif a.precision == "tf32" and TF32_BANNER not in err:
-        row["status"] = "error"
-        row["error"] = "tf32 arm: the runtime did not print its TF32 math-mode banner"
+        row["error"] = witness_err
     if rc != 0:
         row["status"] = "oom" if any(m in err for m in OOM_MARKERS) else "error"
         row["error"] = err[-2500:]

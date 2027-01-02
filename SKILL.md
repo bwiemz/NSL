@@ -24,7 +24,7 @@ description: NeuralScript (NSL) canonical language, compiler CLI, effect/error m
 
 ## Canonical Training, Data Loading & Autodiff
 
-- `load_mmap(path, dtype_tag)`: memory-map binary shard (`0` = `f32`, `1` = `i32` tokens), `needs { Fs }`.
+- `load_mmap(path, dtype_tag)`: memory-map binary shard (`0` = `f64`, `1` = `f32`, `2` = `i32`, `3` = `u16` tokens), `needs { Fs }`.
 - `DataLoader(tokens, batch_size=..., seq_len=..., shuffle=false, drop_last=true)`: batch iterator (`for batch in loader:`).
 - Stdlib losses (`from nsl.nn.losses import cross_entropy, mse_loss, l1_loss, bce_loss`) and pure layers (`from nsl.nn.norms import RMSNorm, LayerNorm`, `from nsl.nn.linear import Linear`) are `Pure` (`fn main()` may omit `needs` for ambient host capabilities, or declare exact `needs { Io }`).
 - `train(...)` sections: `optimizer: AdamW(...)` (header or indented; no stdlib import needed), optional `scheduler: warmup_cosine(warmup_steps=..., total_steps=..., min_lr=...)` / `cosine_anneal(...)` / `constant_lr()` (omit `scheduler:` for fixed base LR), `step(batch): return loss`, `callbacks: on_step(step, loss):`.
@@ -127,7 +127,7 @@ fn step_grad(x: Tensor<[2, 4], f32>, w: Tensor<[4, 4], f32>) -> Tensor<[4, 4], f
 | `model_load` | `fn model_load(model: Model, path: str) -> void needs { Fs, Mutation } fails { IoError }` | `Fs, Mutation` | Load model weights from `path` into `model` in place. |
 | `save_safetensors` | `fn save_safetensors(weights: dict<str, Tensor>, path: str) -> void needs { Fs } fails { IoError }` | `Fs` | Save tensor dictionary to a `.safetensors` file at `path`. |
 | `load_safetensors` | `fn load_safetensors(path: str, device: int = 0) -> dict<str, Tensor> needs { Fs } fails { IoError }` | `Fs` | Load tensor dictionary from a `.safetensors` file (`0` = CPU, `1` = CUDA). |
-| `load_mmap` | `fn load_mmap(path: str, dtype: int) -> Tensor needs { Fs } fails { IoError }` | `Fs` | Memory-map a flat binary token/tensor shard (`0` = f32, `1` = i32/tokens). |
+| `load_mmap` | `fn load_mmap(path: str, dtype: int) -> Tensor needs { Fs } fails { IoError }` | `Fs` | Memory-map a flat binary token/tensor shard (`0` = f64, `1` = f32, `2` = i32, `3` = u16 tokens). |
 | `DataLoader` | `fn DataLoader(data: Tensor, batch_size: int = 32, seq_len: int = 128, shuffle: bool = false, drop_last: bool = true) -> list<dict<str, Tensor>>` | `Pure` | Create streaming batch iterator over tokenized/packed tensor data. |
 | `len` | `fn len(x: _) -> int` | `Pure` | Length of list, dict, or string (use `x.shape` for tensors). |
 | `range` | `fn range(start: int, stop: int) -> list<int>` | `Pure` | Integer sequence. |

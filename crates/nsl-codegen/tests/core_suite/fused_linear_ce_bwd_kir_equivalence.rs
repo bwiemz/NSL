@@ -365,7 +365,13 @@ fn the_shared_answer_is_the_gradient() {
 fn worst_bias_gradient_error(ptx: &str, c: &Case, input: &Inputs) -> f64 {
     let mem = run(ptx, c, input, Order::Ascending);
     let (_, _, dbias) = reference(c, input);
-    f32s(&mem[DBIAS]).iter().zip(&dbias).map(|(g, w)| (*g as f64 - w).abs() / w.abs()).fold(0.0, f64::max)
+    let got = f32s(&mem[DBIAS]);
+    // `f64::max` returns the non-NaN operand; refuse non-finite gradients before folding.
+    assert!(
+        got.iter().all(|v| v.is_finite()) && dbias.iter().all(|v| v.is_finite()),
+        "{c:?}: non-finite bias gradient in comparison"
+    );
+    got.iter().zip(&dbias).map(|(g, w)| (*g as f64 - w).abs() / w.abs()).fold(0.0, f64::max)
 }
 
 /// The defect the 16-bit backward had, shown on the frozen hand kernels:

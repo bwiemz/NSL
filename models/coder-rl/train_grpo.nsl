@@ -26,20 +26,41 @@ fn ref_token_log_probs(ref_m: NSLCoderRL, input_ids: Tensor, flat_labels: Tensor
     return token_log_probs(logits.reshape([ls[0] * ls[1], ls[2]]), flat_labels)
 
 let policy = NSLCoderRL()
+let policy_ckpt = ""
 if file_exists("checkpoints/policy_in.nslm"):
-    model_load(policy, "checkpoints/policy_in.nslm")
-    print("Loaded policy from checkpoints/policy_in.nslm")
+    policy_ckpt = "checkpoints/policy_in.nslm"
+elif file_exists("checkpoints/sft_final.nslm"):
+    policy_ckpt = "checkpoints/sft_final.nslm"
+elif file_exists("checkpoints/sft_state.nslm"):
+    policy_ckpt = "checkpoints/sft_state.nslm"
+if policy_ckpt != "":
+    model_load(policy, policy_ckpt)
+    print("Loaded policy from " + policy_ckpt)
+else:
+    print("WARNING: No policy checkpoint found in checkpoints/ (checked policy_in.nslm, sft_final.nslm, sft_state.nslm) — starting policy from random weights.")
 
 let ref_policy = NSLCoderRL()
+let ref_ckpt = ""
 if file_exists("checkpoints/ref_policy.nslm"):
-    model_load(ref_policy, "checkpoints/ref_policy.nslm")
-    print("Loaded frozen reference policy from checkpoints/ref_policy.nslm")
+    ref_ckpt = "checkpoints/ref_policy.nslm"
+elif file_exists("checkpoints/sft_final.nslm"):
+    ref_ckpt = "checkpoints/sft_final.nslm"
+elif file_exists("checkpoints/sft_state.nslm"):
+    ref_ckpt = "checkpoints/sft_state.nslm"
+elif file_exists("checkpoints/policy_in.nslm"):
+    ref_ckpt = "checkpoints/policy_in.nslm"
+if ref_ckpt != "":
+    model_load(ref_policy, ref_ckpt)
+    print("Loaded frozen reference policy from " + ref_ckpt)
+else:
+    print("WARNING: No reference policy checkpoint found in checkpoints/ (checked ref_policy.nslm, sft_final.nslm, sft_state.nslm, policy_in.nslm) — using random reference weights.")
 
 # Load rollout tensors emitted by grpo_driver.py (flat buffers, reshaped to [N_ROLLOUTS, SEQ]).
+# `load_mmap` dtype tags: 0=f64, 1=f32, 2=i32 (-> f64, cast to f32 to match model/loss), 3=u16.
 let ids_raw = load_mmap("rollouts/input_ids.bin", 3)
-let labels_raw = load_mmap("rollouts/labels.bin", 2)
-let adv_raw = load_mmap("rollouts/advantages.bin", 0)
-let old_lp_raw = load_mmap("rollouts/old_logprobs.bin", 0)
+let labels_raw = load_mmap("rollouts/labels.bin", 2).to(f32)
+let adv_raw = load_mmap("rollouts/advantages.bin", 1)
+let old_lp_raw = load_mmap("rollouts/old_logprobs.bin", 1)
 
 let total_elems = ids_raw.shape[0]
 let seq_len = 256

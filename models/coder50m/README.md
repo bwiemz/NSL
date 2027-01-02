@@ -42,14 +42,19 @@ nsl run --source-ad --checkpoint-blocks --checkpoint-selective \
         --fuse-rmsnorm-backward --fuse-wgrad-accum pretrain_prod.nsl
 
 # 2. LoRA SFT fine-tuning (loads pretrained checkpoint directly — no nslm_splice.py needed)
+#    Auto-selects: pretrain_prod_final.nslm -> pretrain_bf16_final.nslm -> pretrain_prod_state.nslm -> pretrain_bf16_state.nslm
+#    Override explicitly with `-- checkpoints/<file>.nslm`.
 nsl run --source-ad finetune_lora.nsl
+# nsl run --source-ad finetune_lora.nsl -- checkpoints/pretrain_bf16_final.nslm
 
-# 3. KV-cached generation & FIM completion
+# 3. KV-cached generation & FIM completion (same checkpoint priority & `-- <path>` override)
 nsl run generate.nsl
+# nsl run generate.nsl -- checkpoints/pretrain_prod_final.nslm
 
-# 4. Packed W4A16 / FP8 quantization & safetensors / ONNX QDQ export
+# 4. Packed W4A16 / FP8 quantization & safetensors / ONNX QDQ export (same priority & `-- <path>` override)
 nsl run quantize_export.nsl
 
-# 5. Build CFIE serving binary with FP8 KV-cache
+# 5. Export safetensors for CFIE serving & build serving binary with FP8 KV-cache
+nsl convert checkpoints/pretrain_prod_final.nslm checkpoints/coder50m.safetensors
 nsl build serve.nsl
 ```

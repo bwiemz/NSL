@@ -37,7 +37,7 @@ pub(crate) fn render_skill_md(cli: &Command, stdlib_root: &Path) -> Result<Strin
     writeln!(&mut out).unwrap();
 
     writeln!(&mut out, "## Canonical Training, Data Loading & Autodiff\n").unwrap();
-    writeln!(&mut out, "- `load_mmap(path, dtype_tag)`: memory-map binary shard (`0` = `f32`, `1` = `i32` tokens), `needs {{ Fs }}`.").unwrap();
+    writeln!(&mut out, "- `load_mmap(path, dtype_tag)`: memory-map binary shard (`0` = `f64`, `1` = `f32`, `2` = `i32`, `3` = `u16` tokens), `needs {{ Fs }}`.").unwrap();
     writeln!(&mut out, "- `DataLoader(tokens, batch_size=..., seq_len=..., shuffle=false, drop_last=true)`: batch iterator (`for batch in loader:`).").unwrap();
     writeln!(&mut out, "- Stdlib losses (`from nsl.nn.losses import cross_entropy, mse_loss, l1_loss, bce_loss`) and pure layers (`from nsl.nn.norms import RMSNorm, LayerNorm`, `from nsl.nn.linear import Linear`) are `Pure` (`fn main()` may omit `needs` for ambient host capabilities, or declare exact `needs {{ Io }}`).").unwrap();
     writeln!(&mut out, "- `train(...)` sections: `optimizer: AdamW(...)` (header or indented; no stdlib import needed), optional `scheduler: warmup_cosine(warmup_steps=..., total_steps=..., min_lr=...)` / `cosine_anneal(...)` / `constant_lr()` (omit `scheduler:` for fixed base LR), `step(batch): return loss`, `callbacks: on_step(step, loss):`.").unwrap();

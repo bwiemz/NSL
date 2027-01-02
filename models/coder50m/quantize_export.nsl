@@ -12,6 +12,13 @@
 #
 # RUN (from models/coder50m/):
 #   nsl run quantize_export.nsl
+#   nsl run quantize_export.nsl -- checkpoints/pretrain_prod_final.nslm
+#
+# Checkpoint selection order (when no CLI path is passed):
+#   1. checkpoints/pretrain_prod_final.nslm
+#   2. checkpoints/pretrain_bf16_final.nslm
+#   3. checkpoints/pretrain_prod_state.nslm
+#   4. checkpoints/pretrain_bf16_state.nslm
 
 from model import NSLCoder
 from nsl.quant.ops import quantize, qtensor_memory_bytes, save_quantized_safetensors
@@ -23,11 +30,27 @@ model QuantWrapper:
         return self.coder.forward(input_ids)
 
 let m = QuantWrapper()
-if file_exists("checkpoints/pretrain_prod_state.nslm"):
-    model_load(m.coder, "checkpoints/pretrain_prod_state.nslm")
-    print("Loaded checkpoints/pretrain_prod_state.nslm")
+let cli_args = args()
+let ckpt_path = ""
+if len(cli_args) > 1:
+    ckpt_path = cli_args[1]
+    if not file_exists(ckpt_path):
+        print("ERROR: checkpoint not found: " + ckpt_path)
+        exit(1)
+elif file_exists("checkpoints/pretrain_prod_final.nslm"):
+    ckpt_path = "checkpoints/pretrain_prod_final.nslm"
+elif file_exists("checkpoints/pretrain_bf16_final.nslm"):
+    ckpt_path = "checkpoints/pretrain_bf16_final.nslm"
+elif file_exists("checkpoints/pretrain_prod_state.nslm"):
+    ckpt_path = "checkpoints/pretrain_prod_state.nslm"
+elif file_exists("checkpoints/pretrain_bf16_state.nslm"):
+    ckpt_path = "checkpoints/pretrain_bf16_state.nslm"
+
+if ckpt_path != "":
+    model_load(m.coder, ckpt_path)
+    print("Loaded checkpoint: " + ckpt_path)
 else:
-    print("No checkpoint found — quantizing initialized weights (smoke mode).")
+    print("WARNING: No checkpoint found in checkpoints/ (checked pretrain_prod_final.nslm, pretrain_bf16_final.nslm, pretrain_prod_state.nslm, pretrain_bf16_state.nslm) — quantizing initialized weights (smoke mode).")
 
 let probe_ids = tensor([[1.0, 2.0, 3.0, 4.0]])
 let y_ref = m.forward(probe_ids)

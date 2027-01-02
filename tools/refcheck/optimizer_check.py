@@ -26,6 +26,7 @@ Two measurements, both from the same weights and batches on each side:
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
@@ -147,6 +148,35 @@ def nsl_run(a: argparse.Namespace, cfg: Cfg, seq: int, optimizer: str, micro: in
     run_nsl(a.nsl, a.workdir, program, a.nsl_flags)
 
 
+def applied_lr_ok(
+    got_lrs: list[float],
+    expected_lrs: list[float],
+    base_lr: float,
+    residual: float,
+    tol: float = 0.02,
+) -> tuple[bool, float]:
+    """Check recovered per-micro-batch learning rates, rejecting any NaN/Inf.
+
+    Python's `max(0.0, nan)` returns `0.0`, which would silently accept all-NaN
+    recovered rates without explicit finiteness checks.
+    """
+    if (
+        not got_lrs
+        or len(got_lrs) != len(expected_lrs)
+        or not math.isfinite(base_lr)
+        or base_lr <= 0.0
+        or not math.isfinite(residual)
+    ):
+        return False, float("nan")
+    diffs: list[float] = []
+    for got, want in zip(got_lrs, expected_lrs):
+        if not (math.isfinite(got) and math.isfinite(want)):
+            return False, float("nan")
+        diffs.append(abs(got - want) / base_lr)
+    worst = max(diffs)
+    return math.isfinite(worst) and worst < tol, worst
+
+
 def applied_lr(
     a: argparse.Namespace, cfg: Cfg, seq: int, tokens: np.ndarray, micro: int
 ) -> int:
@@ -179,19 +209,23 @@ def applied_lr(
     )
     basis = np.stack(grads, axis=1)
     coeffs, *_ = np.linalg.lstsq(basis, delta, rcond=None)
-    residual = float(np.linalg.norm(basis @ coeffs - delta) / np.linalg.norm(delta))
+    delta_norm = float(np.linalg.norm(delta))
+    residual = (
+        float(np.linalg.norm(basis @ coeffs - delta) / delta_norm)
+        if math.isfinite(delta_norm) and delta_norm > 0.0
+        else float("nan")
+    )
     expected = [
         eval_schedule(
             sched_kind, a.lr, schedule_step(a, k), WARMUP, TOTAL, a.decay_steps, MIN_LR
         )
         for k in range(micro)
     ]
+    got_lrs = [float(x) for x in (coeffs * a.accum)]
     print(f"{'micro':>5s} {'applied lr':>12s} {'schedule':>12s}")
-    worst = 0.0
-    for k, (got, want) in enumerate(zip(coeffs * a.accum, expected)):
+    for k, (got, want) in enumerate(zip(got_lrs, expected)):
         print(f"{k:5d} {got:12.4e} {want:12.4e}")
-        worst = max(worst, abs(got - want) / a.lr)
-    ok = worst < 0.02
+    ok, worst = applied_lr_ok(got_lrs, expected, a.lr, residual, tol=0.02)
     print(
         f"{'ok' if ok else 'FAIL'}: largest |applied - schedule| is {worst:.1%} of the base rate (fit residual {residual:.1e})"
     )
@@ -212,7 +246,11 @@ def update_parity(
         for name in d_ref
     }
     rel_b = relative_errors(d_nsl, d_ref)
-    rels = sorted(((r, k) for k, r in rel_b.items()), reverse=True)
+    rels = sorted(
+        ((r, k) for k, r in rel_b.items()),
+        key=lambda item: (math.isnan(item[0]), item[0]),
+        reverse=True,
+    )
     for rel, name in rels[:5]:
         print(f"{name:32s} update relative error {rel:.2e}")
     b = Spread.of(rel_b)
@@ -229,7 +267,7 @@ def update_parity(
         ok, line = bf16_criterion([b], [sa])
         print(line)
         return 0 if ok else 1
-    ok = b.worst <= a.tol
+    ok = math.isfinite(b.median) and math.isfinite(b.worst) and b.worst <= a.tol
     print(
         f"{'ok' if ok else 'FAIL'}: median {b.median:.2e}, worst {b.worst:.2e} over {len(rels)} parameters (tolerance {a.tol:.0e})"
     )

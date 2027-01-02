@@ -62,6 +62,7 @@ import gpu_guard
 
 import argparse
 import json
+import math
 import os
 import re
 import statistics
@@ -742,10 +743,25 @@ def attribution_run(binary: Path, arm: Arm, timeout: int) -> dict:
 
 
 def loss_divergence(a: list[float], b: list[float]) -> dict | None:
-    """Max relative divergence between two loss streams over their overlap."""
+    """Max relative divergence between two loss streams over their overlap.
+
+    Non-finite values on either side are reported as `max_rel = nan` with
+    `all_finite = False` rather than silently skipped by `rel > worst`.
+    """
     n = min(len(a), len(b))
     if n == 0:
         return None
+    for i in range(n):
+        if not (math.isfinite(a[i]) and math.isfinite(b[i])):
+            return {
+                "steps_compared": n,
+                "max_rel": float("nan"),
+                "at_step": i,
+                "all_finite": False,
+                "bit_identical": False,
+                "first": [a[0], b[0]],
+                "last": [a[n - 1], b[n - 1]],
+            }
     worst, at = 0.0, -1
     for i in range(n):
         denom = max(abs(a[i]), 1e-12)
@@ -756,6 +772,7 @@ def loss_divergence(a: list[float], b: list[float]) -> dict | None:
         "steps_compared": n,
         "max_rel": worst,
         "at_step": at,
+        "all_finite": True,
         "bit_identical": all(a[i] == b[i] for i in range(n)),
         "first": [a[0], b[0]],
         "last": [a[n - 1], b[n - 1]],

@@ -118,15 +118,31 @@ class PerfModel(RefModel):
             )
             for i in range(cfg.n_layers)
         ]
+        self.qk_norms: list[tuple[torch.Tensor, torch.Tensor] | None] = [
+            (
+                self.p(f"blocks[{i}].attn.q_norm.weight"),
+                self.p(f"blocks[{i}].attn.k_norm.weight"),
+            )
+            if cfg.qk_norm
+            else None
+            for i in range(cfg.n_layers)
+        ]
 
     def block(self, i: int, x: torch.Tensor) -> torch.Tensor:
         c = self.cfg
         an, wq, wk, wv, wo, fn, wg, wu, wd = self.blocks[i]
         batch, seq, _ = x.shape
         h = rmsnorm(x, an, c.eps)
-        q = (h @ wq).view(batch, seq, c.n_heads, c.head_dim).transpose(1, 2)
-        k = (h @ wk).view(batch, seq, c.n_kv_heads, c.head_dim).transpose(1, 2)
-        v = (h @ wv).view(batch, seq, c.n_kv_heads, c.head_dim).transpose(1, 2)
+        q = (h @ wq).view(batch, seq, c.n_heads, c.head_dim)
+        k = (h @ wk).view(batch, seq, c.n_kv_heads, c.head_dim)
+        v = (h @ wv).view(batch, seq, c.n_kv_heads, c.head_dim)
+        qk = self.qk_norms[i]
+        if qk is not None:
+            q = rmsnorm(q, qk[0], c.eps)
+            k = rmsnorm(k, qk[1], c.eps)
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
         cos = self.cos[:seq][None, None].to(q.dtype)
         sin = self.sin[:seq][None, None].to(q.dtype)
         q = q * cos + rotate_half(q) * sin
@@ -142,7 +158,14 @@ class PerfModel(RefModel):
         f = (F.silu(h @ wg) * (h @ wu)) @ wd
         return x + F.dropout(f, c.dropout, self.training)
 
-    def hidden(self, ids: torch.Tensor) -> torch.Tensor:
+    def hidden(
+        self,
+        ids: torch.Tensor,
+        segment_ids: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if segment_ids is not None or position_ids is not None:
+            return super().hidden(ids, segment_ids=segment_ids, position_ids=position_ids)
         x = self.p("embed")[ids]
         for i in range(self.cfg.n_layers):
             fn = partial(self.block, i)
@@ -264,7 +287,12 @@ def main() -> int:
         torch.backends.cuda.matmul.allow_tf32 = True  # NSL's default; bf16 arm unaffected
         torch.backends.cudnn.allow_tf32 = True
         res.device = torch.cuda.get_device_name(0)
-        res.cublas_version = importlib.metadata.version("nvidia-cublas-cu12")
+        for dist_name in ("nvidia-cublas-cu12", "nvidia-cublas-cu13", "nvidia-cublas"):
+            try:
+                res.cublas_version = importlib.metadata.version(dist_name)
+                break
+            except importlib.metadata.PackageNotFoundError:
+                continue
         bf16 = a.precision == "bf16"
         model = PerfModel(cfg, a.ckpt, None if bf16 else torch.bfloat16)
         model.train()

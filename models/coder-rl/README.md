@@ -29,9 +29,12 @@ python3 models/coder-rl/reward_runner.py --check-references --nsl target/debug/n
 # Run the coder-rl harness unit + live compiler test suite
 python3 -m unittest models/coder-rl/test_coder_rl.py -v
 
-# Phase 1 SFT warm-start (from models/coder-rl/)
+# Phase 1 SFT warm-start (from models/coder-rl/; writes checkpoints/sft_state.nslm & checkpoints/sft_final.nslm)
 nsl run --source-ad train_sft.nsl
 
 # Phase 2/3 GRPO dry-run or live RL rounds
-python3 models/coder-rl/grpo_driver.py --nsl target/debug/nsl --rounds 3 --group-size 8
+# Automatically seeds checkpoints/policy_in.nslm and checkpoints/ref_policy.nslm from
+# checkpoints/sft_final.nslm -> checkpoints/sft_state.nslm when absent (or pass --init-checkpoint).
+python3 models/coder-rl/grpo_driver.py --nsl target/debug/nsl --rounds 3
+# python3 models/coder-rl/grpo_driver.py --nsl target/debug/nsl --rounds 3 --init-checkpoint models/coder-rl/checkpoints/sft_final.nslm
 ```

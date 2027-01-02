@@ -487,3 +487,253 @@ fn a_truncated_sidecar_is_refused_before_anything_is_restored() {
     assert!(r.stderr.contains("truncated or padded sidecar"), "{}", r.stderr);
     let _ = std::fs::remove_dir_all(tmp);
 }
+
+#[test]
+fn checkpoint_save_and_model_save_create_missing_parent_dirs_end_to_end() {
+    let tmp = fresh_dir("mkdir_parents");
+    let src = r#"from nsl.nn.losses import mse_loss
+
+model Tiny:
+    w: Tensor = ones([2, 2])
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return x @ self.w
+
+let m = Tiny()
+let x = full([2, 2], 2.0)
+let y = zeros([2, 2])
+train(model = m, epochs = 2, checkpoint_save = "nested/train_ckpts/state.nslm", checkpoint_every = 2):
+    optimizer: AdamW(lr = 0.01)
+    step(batch):
+        let pred = m.forward(x)
+        let loss = mse_loss(pred, y)
+    callbacks:
+        on_step(step, loss):
+            print(step)
+
+model_save(m, "nested/final_ckpts/final.nslm")
+print("MKDIR_SAVE_OK")
+"#;
+    let r = run_in(&tmp, "mkdir_save.nsl", src);
+    assert!(r.ok, "saving into missing parent dirs failed:\nstdout:\n{}\nstderr:\n{}", r.stdout, r.stderr);
+    assert!(r.stdout.contains("MKDIR_SAVE_OK"));
+    assert!(tmp.join("nested/train_ckpts/state.nslm").is_file());
+    assert!(tmp.join("nested/train_ckpts/state.nslm.optim").is_file());
+    assert!(tmp.join("nested/final_ckpts/final.nslm").is_file());
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn model_scripts_select_final_before_bf16_before_state_and_support_cli_override() {
+    let root = repo_root();
+    let scripts = [
+        "models/coder50m/generate.nsl",
+        "models/coder500m/generate.nsl",
+        "models/coder1b/generate.nsl",
+        "models/coder7b/generate.nsl",
+        "models/coder50m/finetune_lora.nsl",
+        "models/coder500m/finetune_lora.nsl",
+        "models/coder1b/finetune_lora.nsl",
+        "models/coder7b/finetune_lora.nsl",
+        "models/coder50m/quantize_export.nsl",
+        "models/coder1b/quantize_export.nsl",
+    ];
+    let order = [
+        "checkpoints/pretrain_prod_final.nslm",
+        "checkpoints/pretrain_bf16_final.nslm",
+        "checkpoints/pretrain_prod_state.nslm",
+        "checkpoints/pretrain_bf16_state.nslm",
+    ];
+
+    for rel in scripts {
+        let path = root.join(rel);
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read {rel}: {e}"));
+        assert!(src.contains("args()"), "{rel}: must read CLI override via args()");
+        assert!(src.contains("exit(1)"), "{rel}: must fail non-zero on missing explicit CLI checkpoint");
+
+        // Locate the active fallback chain (after `let cli_args = args()`).
+        let body = src
+            .split("let cli_args = args()")
+            .nth(1)
+            .unwrap_or_else(|| panic!("{rel}: missing `let cli_args = args()` block"));
+        let mut prev = 0usize;
+        for cand in order {
+            let needle = format!("file_exists(\"{cand}\")");
+            let pos = body
+                .find(&needle)
+                .unwrap_or_else(|| panic!("{rel}: missing `{needle}` in checkpoint fallback chain"));
+            assert!(
+                pos >= prev,
+                "{rel}: checkpoint candidate `{cand}` is out of priority order"
+            );
+            prev = pos;
+        }
+
+        let chk = Command::new(env!("CARGO_BIN_EXE_nsl"))
+            .args(["check"])
+            .arg(&path)
+            .current_dir(path.parent().unwrap())
+            .env("NSL_STDLIB_PATH", root.join("stdlib"))
+            .output()
+            .expect("spawn nsl check");
+        assert!(
+            chk.status.success(),
+            "{rel}: `nsl check` failed:\n{}",
+            String::from_utf8_lossy(&chk.stderr)
+        );
+    }
+
+    // Also verify coder-rl/train_grpo.nsl SFT fallback and checkpoints/.gitkeep presence.
+    let grpo_path = root.join("models/coder-rl/train_grpo.nsl");
+    let grpo_src = std::fs::read_to_string(&grpo_path).unwrap();
+    for needle in [
+        "file_exists(\"checkpoints/policy_in.nslm\")",
+        "file_exists(\"checkpoints/ref_policy.nslm\")",
+        "file_exists(\"checkpoints/sft_final.nslm\")",
+        "file_exists(\"checkpoints/sft_state.nslm\")",
+    ] {
+        assert!(grpo_src.contains(needle), "train_grpo.nsl missing `{needle}`");
+    }
+    let chk_grpo = Command::new(env!("CARGO_BIN_EXE_nsl"))
+        .args(["check"])
+        .arg(&grpo_path)
+        .current_dir(grpo_path.parent().unwrap())
+        .env("NSL_STDLIB_PATH", root.join("stdlib"))
+        .output()
+        .expect("spawn nsl check train_grpo.nsl");
+    assert!(
+        chk_grpo.status.success(),
+        "train_grpo.nsl `nsl check` failed:\n{}",
+        String::from_utf8_lossy(&chk_grpo.stderr)
+    );
+    assert!(root.join("models/coder7b/checkpoints/.gitkeep").is_file());
+    assert!(root.join("models/coder-rl/checkpoints/.gitkeep").is_file());
+}
+
+#[test]
+fn checkpoint_selection_priority_and_cli_override_live_runtime() {
+    let root = repo_root();
+    let tmp = fresh_dir("ckpt_priority_live");
+
+    // 1. Create 5 distinct checkpoints in a fresh checkpoints/ dir (exercising mkdir too).
+    let writer_src = r#"model Tagged(v: float):
+    param w: Tensor = full([2], v)
+    fn forward(self, x: Tensor) -> Tensor:
+        return x + self.w
+
+let m1 = Tagged(11.0)
+model_save(m1, "checkpoints/pretrain_prod_final.nslm")
+let m2 = Tagged(22.0)
+model_save(m2, "checkpoints/pretrain_bf16_final.nslm")
+let m3 = Tagged(33.0)
+model_save(m3, "checkpoints/pretrain_prod_state.nslm")
+let m4 = Tagged(44.0)
+model_save(m4, "checkpoints/pretrain_bf16_state.nslm")
+let m5 = Tagged(55.0)
+model_save(m5, "checkpoints/custom.nslm")
+print("WROTE_5")
+"#;
+    let w = run_in(&tmp, "write_ckpts.nsl", writer_src);
+    assert!(w.ok, "writer failed:\nstdout:\n{}\nstderr:\n{}", w.stdout, w.stderr);
+    assert!(w.stdout.contains("WROTE_5"));
+
+    // 2. Compile once and run the exact selector pattern used by generate/finetune_lora/quantize_export.
+    let loader_src = r#"model Tagged(v: float):
+    param w: Tensor = full([2], v)
+    fn forward(self, x: Tensor) -> Tensor:
+        return x + self.w
+
+let m = Tagged(1.0)
+let cli_args = args()
+let ckpt_path = ""
+if len(cli_args) > 1:
+    ckpt_path = cli_args[1]
+    if not file_exists(ckpt_path):
+        print("ERROR: checkpoint not found: " + ckpt_path)
+        exit(1)
+elif file_exists("checkpoints/pretrain_prod_final.nslm"):
+    ckpt_path = "checkpoints/pretrain_prod_final.nslm"
+elif file_exists("checkpoints/pretrain_bf16_final.nslm"):
+    ckpt_path = "checkpoints/pretrain_bf16_final.nslm"
+elif file_exists("checkpoints/pretrain_prod_state.nslm"):
+    ckpt_path = "checkpoints/pretrain_prod_state.nslm"
+elif file_exists("checkpoints/pretrain_bf16_state.nslm"):
+    ckpt_path = "checkpoints/pretrain_bf16_state.nslm"
+
+if ckpt_path != "":
+    model_load(m, ckpt_path)
+    print("SELECTED=" + ckpt_path)
+else:
+    print("SELECTED=NONE")
+print(m.w.mean().item())
+"#;
+    let loader_path = tmp.join("select_ckpt.nsl");
+    std::fs::write(&loader_path, loader_src).unwrap();
+    let bin_path = tmp.join("select_ckpt_bin");
+    let build = Command::new(env!("CARGO_BIN_EXE_nsl"))
+        .args(["build", "-o"])
+        .arg(&bin_path)
+        .arg(&loader_path)
+        .current_dir(&tmp)
+        .env("NSL_STDLIB_PATH", root.join("stdlib"))
+        .output()
+        .expect("build selector binary");
+    assert!(
+        build.status.success(),
+        "failed to build selector binary:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let run_bin = |extra: &[&str]| -> (bool, String) {
+        let out = Command::new(&bin_path)
+            .args(extra)
+            .current_dir(&tmp)
+            .output()
+            .expect("run selector binary");
+        (
+            out.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    };
+
+    // Case 1: explicit CLI override wins over all defaults.
+    let (ok, out) = run_bin(&["checkpoints/custom.nslm"]);
+    assert!(ok, "explicit CLI override failed:\n{out}");
+    assert!(out.contains("SELECTED=checkpoints/custom.nslm") && out.contains("55"), "{out}");
+
+    // Case 2: missing explicit CLI override exits non-zero.
+    let (ok, out) = run_bin(&["checkpoints/does_not_exist.nslm"]);
+    assert!(!ok, "missing CLI checkpoint must fail non-zero:\n{out}");
+    assert!(out.contains("ERROR: checkpoint not found: checkpoints/does_not_exist.nslm"), "{out}");
+
+    // Case 3: pretrain_prod_final wins first.
+    let (ok, out) = run_bin(&[]);
+    assert!(ok && out.contains("SELECTED=checkpoints/pretrain_prod_final.nslm") && out.contains("11"), "{out}");
+
+    // Case 4: without pretrain_prod_final, pretrain_bf16_final beats pretrain_prod_state.
+    std::fs::remove_file(tmp.join("checkpoints/pretrain_prod_final.nslm")).unwrap();
+    let (ok, out) = run_bin(&[]);
+    assert!(ok && out.contains("SELECTED=checkpoints/pretrain_bf16_final.nslm") && out.contains("22"), "{out}");
+
+    // Case 5: without *_final, pretrain_prod_state beats pretrain_bf16_state.
+    std::fs::remove_file(tmp.join("checkpoints/pretrain_bf16_final.nslm")).unwrap();
+    let (ok, out) = run_bin(&[]);
+    assert!(ok && out.contains("SELECTED=checkpoints/pretrain_prod_state.nslm") && out.contains("33"), "{out}");
+
+    // Case 6: only pretrain_bf16_state left.
+    std::fs::remove_file(tmp.join("checkpoints/pretrain_prod_state.nslm")).unwrap();
+    let (ok, out) = run_bin(&[]);
+    assert!(ok && out.contains("SELECTED=checkpoints/pretrain_bf16_state.nslm") && out.contains("44"), "{out}");
+
+    // Case 7: none left -> falls back cleanly with smoke/random warning.
+    std::fs::remove_file(tmp.join("checkpoints/pretrain_bf16_state.nslm")).unwrap();
+    let (ok, out) = run_bin(&[]);
+    assert!(ok && out.contains("SELECTED=NONE") && out.contains("1"), "{out}");
+
+    let _ = std::fs::remove_dir_all(tmp);
+}

@@ -121,13 +121,23 @@ def run_nsl_200(
         stamps: list[float] = []
         losses: list[float] = []
         raw_stdout: list[str] = []
+        in_epilogue = False
         assert proc.stdout is not None
         for line in proc.stdout:
             s = line.rstrip("\n")
             raw_stdout.append(s)
-            m = re.fullmatch(r"\s*(?:tensor\(\[)?\s*([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)\s*(?:\]\))?\s*", s)
-            if m and len(losses) < steps:
-                losses.append(float(m.group(1)))
+            if s.strip() == "PEAK_BYTES":
+                in_epilogue = True
+                continue
+            if in_epilogue or len(losses) >= steps:
+                continue
+            m = re.fullmatch(r"\s*(?:tensor\(\[)?\s*([^\]\s]+)\s*(?:\]\))?\s*", s)
+            if m:
+                try:
+                    val = float(m.group(1))
+                except ValueError:
+                    continue
+                losses.append(val)
                 stamps.append(time.monotonic())
 
         rc = proc.wait()
@@ -194,14 +204,35 @@ def compare_against_pt(
 ) -> dict[str, Any]:
     steps = nsl_run["steps"]
     losses = nsl_run["losses"]
-    abs_diffs = [abs(a - b) for a, b in zip(losses[:steps], pt_losses[:steps])]
-    rel_diffs = [abs(a - b) / max(abs(b), 1e-8) for a, b in zip(losses[:steps], pt_losses[:steps])]
-    max_abs_diff = max(abs_diffs)
-    max_rel_diff = max(rel_diffs)
-    loss_parity_ok = max_abs_diff <= 0.005 or max_rel_diff <= 0.005
+    if steps <= 0 or len(losses) < steps or len(pt_losses) < steps:
+        raise ValueError(
+            f"{ref_arm}: insufficient losses for {steps} steps "
+            f"(nsl={len(losses)}, pt={len(pt_losses)})"
+        )
+    nsl_slice = losses[:steps]
+    pt_slice = pt_losses[:steps]
+    # Check finiteness on BOTH arms before calling Python's `max()`, which
+    # silently drops NaN whenever index 0 is finite.
+    all_finite = all(math.isfinite(x) for x in nsl_slice) and all(
+        math.isfinite(x) for x in pt_slice
+    )
+    if not all_finite:
+        max_abs_diff = float("nan")
+        max_rel_diff = float("nan")
+        loss_parity_ok = False
+    else:
+        abs_diffs = [abs(a - b) for a, b in zip(nsl_slice, pt_slice)]
+        rel_diffs = [abs(a - b) / max(abs(b), 1e-8) for a, b in zip(nsl_slice, pt_slice)]
+        max_abs_diff = max(abs_diffs)
+        max_rel_diff = max(rel_diffs)
+        loss_parity_ok = (
+            math.isfinite(max_abs_diff)
+            and math.isfinite(max_rel_diff)
+            and (max_abs_diff <= 0.005 or max_rel_diff <= 0.005)
+        )
 
     speedup = nsl_run["nsl_tok_s"] / pt_res["tok_s"]
-    speed_ok = speedup >= speedup_target
+    speed_ok = math.isfinite(speedup) and speedup >= speedup_target
 
     vram_ok = True
     if nsl_run["nsl_driver_peak_mib"] is not None:

@@ -25,7 +25,6 @@ docs/plans/
 models/coder-rl/data/sft_tokens.bin
 models/coder-rl/data/sft_labels.bin
 models/coder-rl/data/tokenizer/
-models/coder-rl/checkpoints/
 
 # Coder-50m generated data
 models/coder50m/data/*.bin
@@ -48,6 +47,10 @@ models/coder500m/checkpoints/*
 !models/coder500m/checkpoints/.gitkeep
 models/coder1b/checkpoints/*
 !models/coder1b/checkpoints/.gitkeep
+models/coder7b/checkpoints/*
+!models/coder7b/checkpoints/.gitkeep
+models/coder-rl/checkpoints/*
+!models/coder-rl/checkpoints/.gitkeep
 
 # Compiled NSL build artifacts (regenerated from .nsl sources)
 *.exp

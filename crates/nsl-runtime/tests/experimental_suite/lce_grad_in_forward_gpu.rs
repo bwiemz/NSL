@@ -176,6 +176,15 @@ fn call(x: i64, w: i64, tgt: i64, dw0: &[f32], with_dx: bool) -> (Vec<f64>, Vec<
 
 fn check(route: &str, got: (Vec<f64>, Vec<f64>, Vec<f64>), want: &Reference, dw0: &[f32]) {
     let (loss, dx, acc) = got;
+    // `f64::max` returns the non-NaN operand, so refuse non-finite losses/grads first.
+    assert!(
+        loss.iter().all(|v| v.is_finite()) && want.loss.iter().all(|v| v.is_finite()),
+        "{route}: non-finite loss in forward comparison"
+    );
+    assert!(
+        dx.iter().all(|v| v.is_finite()) && acc.iter().all(|v| v.is_finite()),
+        "{route}: non-finite gradient in backward comparison"
+    );
     let worst = loss
         .iter()
         .zip(&want.loss)

@@ -431,6 +431,11 @@ fn bf16_mma_cpasync_forward_and_backward_match_f64_reference() {
             reference_attn_f64(sh, &q, &k, &v, &dout, None, scale as f64);
 
         let eo = rel_frob(&o, &o_ref);
+        // `f64::max` returns the non-NaN operand; refuse non-finite LSE before folding.
+        assert!(
+            lse.iter().all(|v| v.is_finite()) && lse_ref.iter().all(|v| v.is_finite()),
+            "{sh:?}: non-finite LSE value"
+        );
         let else_max = lse
             .iter()
             .zip(&lse_ref)
@@ -482,6 +487,10 @@ fn packed_segment_ids_forward_and_backward_isolate_documents_and_match_f64() {
             reference_attn_f64(sh, &q, &k, &v, &dout, Some(&seg_ids), scale as f64);
 
         let eo = rel_frob(&o1, &o_ref);
+        assert!(
+            lse1.iter().all(|v| v.is_finite()) && lse_ref.iter().all(|v| v.is_finite()),
+            "packed {sh:?}: non-finite LSE value"
+        );
         let else_max = lse1.iter().zip(&lse_ref).map(|(&g, &w)| (g as f64 - w).abs()).fold(0.0f64, f64::max);
         let edq = rel_frob(&dq1, &dq_ref);
         let edk = rel_frob(&dk1, &dk_ref);

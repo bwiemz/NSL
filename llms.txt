@@ -85,7 +85,7 @@
 - `fn model_load(model: Model, path: str) -> void needs { Fs, Mutation } fails { IoError }` [Fs, Mutation] — Load model weights from `path` into `model` in place.
 - `fn save_safetensors(weights: dict<str, Tensor>, path: str) -> void needs { Fs } fails { IoError }` [Fs] — Save tensor dictionary to a `.safetensors` file at `path`.
 - `fn load_safetensors(path: str, device: int = 0) -> dict<str, Tensor> needs { Fs } fails { IoError }` [Fs] — Load tensor dictionary from a `.safetensors` file (`0` = CPU, `1` = CUDA).
-- `fn load_mmap(path: str, dtype: int) -> Tensor needs { Fs } fails { IoError }` [Fs] — Memory-map a flat binary token/tensor shard (`0` = f32, `1` = i32/tokens).
+- `fn load_mmap(path: str, dtype: int) -> Tensor needs { Fs } fails { IoError }` [Fs] — Memory-map a flat binary token/tensor shard (`0` = f64, `1` = f32, `2` = i32, `3` = u16 tokens).
 - `fn DataLoader(data: Tensor, batch_size: int = 32, seq_len: int = 128, shuffle: bool = false, drop_last: bool = true) -> list<dict<str, Tensor>>` [Pure] — Create streaming batch iterator over tokenized/packed tensor data.
 - `fn len(x: _) -> int` [Pure] — Length of list, dict, or string (use `x.shape` for tensors).
 - `fn range(start: int, stop: int) -> list<int>` [Pure] — Integer sequence.

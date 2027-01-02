@@ -16,10 +16,13 @@ resumable.
 `--doc-sep-token` puts one end-of-document id between documents.
 
 `--emit-sft-labels` emits a sibling little-endian i32 label stream
-(`<out_stem>_labels.bin`, or `--sft-labels-out`) aligned 1:1 with the u16
-token stream: `-100` on system/user/tool/tool_result turns and ChatML headers,
-and real token IDs on assistant completion tokens (including `<|think|>`,
-`</think>`, `<|tool_call|>`, and the closing `<|im_end|>`).
+(`<out_stem>_labels.bin`, or `--sft-labels-out`) pre-shifted by +1 for
+next-token prediction (`labels[t] = tokens[t + 1]` at supervised positions,
+matching NSL's verbatim `DataLoader(tokens, labels=...)` contract): `-100`
+where the next token belongs to system/user/tool/tool_result turns or ChatML
+headers (and at the final stream index `n - 1`), and real next-token IDs
+starting from the final token of `<|im_start|>assistant\n` through predicting
+the closing `<|im_end|>` (including `<|think|>`, `</think>`, `<|tool_call|>`).
 
 Usage (from the repo root):
     python3 tools/hfcorpus/pretokenize.py \
@@ -98,15 +101,23 @@ def build_sft_labels(
     tool_result_id: int | None = None,
     ignore_index: int = IGNORE_INDEX,
 ) -> np.ndarray:
-    """Build assistant-only SFT labels aligned 1:1 with `tokens`.
+    """Build pre-shifted assistant-only SFT next-token labels for `tokens`.
 
-    Every position in system, user, and tool/tool_result turns — as well as
-    ChatML headers (`<|im_start|>role\\n`), inter-turn whitespace, and document
-    separators — receives `ignore_index` (`-100`). Assistant turn completion
-    tokens (starting right after `<|im_start|>assistant\\n` up to and including
-    the closing `<|im_end|>`) receive their token IDs. If `tool_result_id`
-    appears inside an assistant turn, masking resumes from that token onward
-    until the turn closes.
+    NSL's `DataLoader(tokens, labels=sft_labels)` copies explicit `labels`
+    verbatim position-for-position (without adding a +1 shift), so position `t`
+    in the returned array carries the target token `tokens[t + 1]` to predict
+    from `tokens[0..=t]`, or `ignore_index` (`-100`) when masked.
+
+    Every position whose next token falls in system, user, or tool/tool_result
+    turns — as well as ChatML headers (`<|im_start|>role\\n`), inter-turn
+    whitespace, document separators, and the final stream position `n - 1` —
+    receives `ignore_index` (`-100`). Positions predicting assistant completion
+    tokens (starting at the final token of `<|im_start|>assistant\\n` predicting
+    the first assistant token, up through the last content token predicting the
+    closing `<|im_end|>`) receive `tokens[t + 1]`. If `tool_result_id` appears
+    inside an assistant turn, masking begins on `tool_result_id` itself (so the
+    preceding position receives `ignore_index`) and continues until the turn
+    closes.
     """
     n = int(tokens.size)
     labels = np.full(n, ignore_index, dtype="<i4")
@@ -138,19 +149,21 @@ def build_sft_labels(
         role = "".join(header_chunks).split("\n", 1)[0].strip()
 
         # Scan body through closing `<|im_end|>`.
+        # Position `k - 1` predicts next token `tokens[k]`, matching
+        # `DataLoader(..., labels=...)` verbatim alignment.
         k = j
         masked_by_tool_result = False
         while k < n and tok_list[k] != im_start_id:
             tid = tok_list[k]
             if tid == im_end_id:
-                if role == "assistant" and not masked_by_tool_result:
-                    labels[k] = tid
+                if role == "assistant" and not masked_by_tool_result and k > 0:
+                    labels[k - 1] = tid
                 k += 1
                 break
             if tool_result_id is not None and tid == tool_result_id:
                 masked_by_tool_result = True
-            if role == "assistant" and not masked_by_tool_result:
-                labels[k] = tid
+            if role == "assistant" and not masked_by_tool_result and k > 0:
+                labels[k - 1] = tid
             k += 1
         i = k
 

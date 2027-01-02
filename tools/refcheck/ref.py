@@ -463,11 +463,18 @@ def autocast(mode: str | None) -> contextlib.AbstractContextManager[object]:
 def relative_errors(
     got: dict[str, np.ndarray], ref: dict[str, np.ndarray]
 ) -> dict[str, float]:
-    """Per tensor, ||got - ref|| / ||ref|| (f64)."""
-    return {
-        name: float(np.linalg.norm(got[name] - r) / (np.linalg.norm(r) + 1e-300))
-        for name, r in ref.items()
-    }
+    """Per tensor, ||got - ref|| / ||ref|| (f64). Non-finite elements on either
+    side produce `nan` rather than cancelling (e.g. inf - inf) or hiding."""
+    out: dict[str, float] = {}
+    for name, r in ref.items():
+        g = got[name]
+        if not (np.all(np.isfinite(g)) and np.all(np.isfinite(r))):
+            out[name] = float("nan")
+        else:
+            out[name] = float(
+                np.linalg.norm(g - r) / (np.linalg.norm(r) + 1e-300)
+            )
+    return out
 
 
 @dataclass(frozen=True)
@@ -480,6 +487,11 @@ class Spread:
     @staticmethod
     def of(errors: dict[str, float]) -> Spread:
         values = list(errors.values())
+        # Python's built-in `max()` silently drops `nan` after any finite element
+        # because `nan > best` is False. Propagate `nan` explicitly and refuse
+        # empty error sets.
+        if not values or any(math.isnan(v) for v in values):
+            return Spread(float("nan"), float("nan"))
         return Spread(float(np.median(values)), max(values))
 
 
@@ -488,11 +500,37 @@ def bf16_criterion(nsl: list[Spread], autocast_: list[Spread]) -> tuple[bool, st
     any run: for EVERY batch, NSL's median and worst per-tensor error against
     PyTorch f32 are no larger than the LARGEST corresponding value PyTorch
     autocast shows against PyTorch f32 over the batches."""
+    if not nsl or not autocast_ or len(nsl) != len(autocast_):
+        return (
+            False,
+            (
+                f"FAIL bf16 criterion: mismatched or empty batch counts "
+                f"(nsl={len(nsl)}, autocast={len(autocast_)})"
+            ),
+        )
+    if not all(
+        math.isfinite(s.median) and math.isfinite(s.worst) for s in autocast_
+    ):
+        return (
+            False,
+            (
+                "FAIL bf16 criterion: non-finite autocast reference spread "
+                f"({', '.join(f'{s.median:.2e}/{s.worst:.2e}' for s in autocast_)})"
+            ),
+        )
     med = max(s.median for s in autocast_)
     worst = max(s.worst for s in autocast_)
-    # Written as "not within" so a NaN (which compares false both ways)
-    # fails rather than passes.
-    bad = [i for i, s in enumerate(nsl) if not (s.median <= med and s.worst <= worst)]
+    # Explicitly require finite values on NSL too so neither NaN nor Inf passes.
+    bad = [
+        i
+        for i, s in enumerate(nsl)
+        if not (
+            math.isfinite(s.median)
+            and math.isfinite(s.worst)
+            and s.median <= med
+            and s.worst <= worst
+        )
+    ]
     verdict = (
         f"bf16 criterion: NSL median/worst per batch "
         f"{', '.join(f'{s.median:.2e}/{s.worst:.2e}' for s in nsl)} against autocast's "
