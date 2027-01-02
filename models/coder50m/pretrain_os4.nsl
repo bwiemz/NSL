@@ -1,0 +1,91 @@
+# models/coder50m/pretrain_os4.nsl
+# NSL-Coder-50M — Blackwell sm_120a OS4-RHT4-PrecondQMC-v14 Pretraining Recipe
+#
+# Sub-4-bit full-stack master-weight-free training:
+#   - 4.50 EBPP OS4_B32_16 (1x32 FP16 scales) non-exempt linears
+#   - 8.25 EBPP INT8/blk64 `l0_core_v` sensitive linears + TiedInt8 embedding
+#   - Path B (`gemm_dtype="mxfp8"`): CTA-cooperative `QMMA.SF.16832` + RHT-16
+#   - 0-byte Stateless Reflected Antithetic SR `RHT-64 + INT8/64` transient grads
+#   - 4-bit PrecondQMCAdamWv14 zero-master optimizer (`~1.8 B/param` static VRAM)
+#   - 16 KB LSE `ChunkedInt8CrossEntropy` + `FP8SavedRMSNorm`
+#
+# RUN (from models/coder50m/):
+#   nsl run --source-ad --checkpoint-blocks --checkpoint-selective \
+#           --fuse-rmsnorm-backward --fuse-wgrad-accum pretrain_os4.nsl
+
+from model import NSLCoder
+from nsl.nn.losses import cross_entropy
+
+@no_grad
+fn eval_val_split(m: NSLCoder, val_tokens: Tensor, max_batches: int) -> float:
+    let val_loader = DataLoader(val_tokens, batch_size=4, seq_len=2048, shuffle=false, drop_last=true)
+    let total = 0.0
+    let count = 0
+    for batch in val_loader:
+        if count >= max_batches:
+            break
+        let logits = m.forward_train(batch.input_ids, false)
+        let ls = logits.shape
+        let loss = cross_entropy(logits.reshape([ls[0] * ls[1], ls[2]]), batch.labels.reshape([ls[0] * ls[1]]))
+        total = total + loss.item()
+        count = count + 1
+    if count == 0:
+        return 0.0
+    return total / float(count)
+
+let m = NSLCoder()
+m.to(cuda)
+
+let train_tokens = load_mmap("../../data/tokens/v3/pretrain_train.bin", 3)
+let loader = DataLoader(
+    train_tokens,
+    batch_size=4,
+    seq_len=2048,
+    shuffle=true,
+    drop_last=true,
+    packing=true,
+    pack_separator=32752
+)
+
+@fused_lm_ce(enabled=true, vocab_size=32768, hidden_size=512, batch_size=4, seq_len=2048)
+train(
+    model=m,
+    epochs=1,
+    grad_accumulation=4,
+    schedule_unit="optimizer_step",
+    grad_clip=1.0,
+    precision="bf16",
+    param_dtype="os4",
+    gemm_dtype="mxfp8"
+):
+    optimizer: AdamW(lr=0.0006, weight_decay=0.1, beta1=0.9, beta2=0.95, eps=1e-8, no_decay=["vector"])
+    scheduler: warmup_stable_decay(warmup_steps=500, total_steps=30517, decay_steps=6103, min_lr=0.00006)
+    step(batch):
+        let logits = m.forward_train_packed(batch.input_ids, batch.segment_ids, batch.position_ids, true)
+        let loss = cross_entropy(logits.reshape([8192, 32768]), batch.labels.reshape([8192]))
+    callbacks:
+        on_step(step, loss):
+            if step % 100 == 0:
+                print(step)
+                print(loss)
+
+print("PEAK_BYTES")
+print(gpu_peak_bytes())
+print("PEAK_WEIGHTS")
+print(gpu_surface_at_peak_bytes(1))
+print("PEAK_OPTIM_M")
+print(gpu_surface_at_peak_bytes(2))
+print("PEAK_OPTIM_V")
+print(gpu_surface_at_peak_bytes(3))
+print("PEAK_M_PARTIAL")
+print(gpu_surface_at_peak_bytes(4))
+print("PEAK_ACTIVATIONS")
+print(gpu_surface_at_peak_bytes(6))
+
+let stack_val_tokens = load_mmap("../../data/tokens/v3/stack_val.bin", 3)
+let web_val_tokens = load_mmap("../../data/tokens/v3/web_val.bin", 3)
+print("VAL_LOSS_STACK")
+print(eval_val_split(m, stack_val_tokens, 64))
+print("VAL_LOSS_WEB")
+print(eval_val_split(m, web_val_tokens, 64))
+model_save(m, "checkpoints/pretrain_os4_final.nslm")

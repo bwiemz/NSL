@@ -1866,6 +1866,7 @@ impl Compiler<'_> {
                         param_paths: &param_paths,
                         primal_vars: &primal_vars,
                         accum_list,
+                        param_list,
                         accum_scale: fase_plan.recipe.accum_scale,
                         fase_hook_active,
                         csla_active,
@@ -2042,11 +2043,30 @@ impl Compiler<'_> {
                         self.compile_call_by_name(builder, "nsl_list_push", &[idx_list, iv])?;
                     }
                     let mode = builder.ins().iconst(cl_types::I64, code);
-                    self.compile_call_by_name(
-                        builder,
-                        "nsl_param_store_bf16",
-                        &[param_list, idx_list, mode],
-                    )?;
+                    if pd == nsl_semantic::train_config::ParamDtype::Os4 {
+                        let names_list = self.compile_call_by_name(builder, "nsl_list_new", &[])?;
+                        for name in &param_paths {
+                            self.intern_string(name)?;
+                            let name_ptr = self.compile_string_literal(builder, name)?;
+                            self.compile_call_by_name(
+                                builder,
+                                "nsl_list_push",
+                                &[names_list, name_ptr],
+                            )?;
+                        }
+                        self.compile_call_by_name(
+                            builder,
+                            "nsl_param_store_os4",
+                            &[param_list, names_list, idx_list, mode],
+                        )?;
+                        self.compile_call_by_name(builder, "nsl_list_free", &[names_list])?;
+                    } else {
+                        self.compile_call_by_name(
+                            builder,
+                            "nsl_param_store_bf16",
+                            &[param_list, idx_list, mode],
+                        )?;
+                    }
                     self.compile_call_by_name(builder, "nsl_list_free", &[idx_list])?;
                 }
 
@@ -2904,7 +2924,11 @@ impl Compiler<'_> {
         // A tied weight's gradient parts, each accumulated under its own
         // name by the FASE hook, go to the one slot the tape would use. (The
         // CSLA window updates layer by layer inside its backward, above.)
-        if fase_hook_active && !csla_active && let Some(accum) = accum_list {
+        if fase_hook_active
+            && !csla_active
+            && self.param_storage != Some(nsl_semantic::train_config::ParamDtype::Os4)
+            && let Some(accum) = accum_list
+        {
             self.compile_call_by_name(builder, "nsl_train_fold_tied_grads", &[param_list, accum])?;
         }
 

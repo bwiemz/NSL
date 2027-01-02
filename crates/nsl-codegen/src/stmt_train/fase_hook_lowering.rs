@@ -92,10 +92,36 @@ impl Compiler<'_> {
             // Fast path: use the compile-time accum_idx directly.
             // accum_list[accum_idx] == the m_partial for this param
             // (both are param_paths-ordered).
-            let _ = entry.primal_val; // present for future alias detection
             let idx_val = b.ins().iconst(cranelift_codegen::ir::types::I64, entry.accum_idx);
             let _ = num_params; // captured for guard assertions if needed
             let _ = plist;
+            if c.param_storage == Some(nsl_semantic::train_config::ParamDtype::Os4) {
+                let scale_val = b.ins().f64const(accum_scale);
+                match grad_src {
+                    crate::wengert_lower::ParamGradSource::FusedWgrad { x, g, .. } => {
+                        c.compile_call_by_name(
+                            b,
+                            "nsl_os4_wgrad_accum",
+                            &[entry.primal_val, x, g, scale_val],
+                        )?;
+                        return Ok(());
+                    }
+                    crate::wengert_lower::ParamGradSource::AccumulatedInPlace => {
+                        return Ok(());
+                    }
+                    crate::wengert_lower::ParamGradSource::Materialized(grad_ptr) => {
+                        c.compile_call_by_name(
+                            b,
+                            "nsl_os4_grad_accum",
+                            &[entry.primal_val, grad_ptr, scale_val],
+                        )?;
+                        if !still_needed {
+                            c.compile_call_by_name(b, "nsl_tensor_free", &[grad_ptr])?;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
             let m_partial =
                 c.compile_call_by_name(b, "nsl_list_get", &[accum_val, idx_val])?;
             let off = c.compile_options.train.optim_state_offload;
@@ -229,9 +255,15 @@ impl Compiler<'_> {
         // The accumulation buffers, for gradients added in where they are
         // computed (`crate::tied_embed_fusion`). Device-resident only: under
         // optimizer-state offload `m_partial` lives on the host.
+        let inplace_list =
+            if self.param_storage == Some(nsl_semantic::train_config::ParamDtype::Os4) {
+                param_list
+            } else {
+                accum_val
+            };
         self.fase_inplace = (!self.compile_options.train.optim_state_offload).then(|| {
             crate::wengert_lower::FaseInplaceAccum {
-                accum_list: accum_val,
+                accum_list: inplace_list,
                 idx_of: adj_vid_to_hook_entry
                     .iter()
                     .map(|(&v, e)| (v, e.accum_idx))

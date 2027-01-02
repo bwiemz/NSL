@@ -52,6 +52,12 @@ pub(crate) mod fp8_route;
 pub(crate) mod nvfp4_route;
 
 #[cfg(feature = "cuda")]
+pub mod os4_ffi;
+
+#[cfg(feature = "cuda")]
+pub mod os4_route;
+
+#[cfg(feature = "cuda")]
 pub(crate) mod quant_kernels;
 
 #[cfg(feature = "cuda")]

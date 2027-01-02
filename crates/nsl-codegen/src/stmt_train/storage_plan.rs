@@ -1184,7 +1184,11 @@ impl Compiler<'_> {
                 );
             }
         }
-        let mut indices: Vec<usize> = selected.iter().map(|&(_, i)| i).collect();
+        let mut indices: Vec<usize> = if param_dtype == Some(nsl_semantic::train_config::ParamDtype::Os4) {
+            (0..param_paths.len()).collect()
+        } else {
+            selected.iter().map(|&(_, i)| i).collect()
+        };
         indices.sort_unstable();
         indices.dedup();
         if let Some(pd) = param_dtype {
@@ -1358,6 +1362,12 @@ impl Compiler<'_> {
                 )));
             }
             self.param_storage = Some(pd);
+            if pd == ParamDtype::Os4 {
+                // NormBf16 stores 1D RMSNorm gamma as BF16, so auto-enable fused
+                // RMSNorm backward (`FP8SavedRMSNorm`) even when the caller omits
+                // `--fuse-rmsnorm-backward`.
+                self.compile_options.fusion.rmsnorm_backward = true;
+            }
         }
         // `gemm_dtype=` (or `NSL_MXFP8_GEMMS=1`) is arithmetic and is
         // declared to the runtime by `main`: decided per program, like the
@@ -1370,7 +1380,24 @@ impl Compiler<'_> {
         let mut gemm_mx = Vec::with_capacity(configs.len());
         for (c, &p) in configs.iter().zip(&precisions) {
             let Some(c) = c else { continue };
-            let key = c.gemm_dtype;
+            if c.param_dtype == Some(ParamDtype::Os4)
+                && let Some(
+                    bad @ (nsl_semantic::train_config::GemmDtype::Bf16
+                    | nsl_semantic::train_config::GemmDtype::Fp8),
+                ) = c.gemm_dtype
+            {
+                return Err(crate::CodegenError::new(format!(
+                    "param_dtype=\"os4\" supports gemm_dtype=\"mxfp8\" (default, Path B QMMA.SF) \
+                     or \"nvfp4\" (Path C OMMA.SF) only; gemm_dtype=\"{}\" is not supported with \
+                     param_dtype=\"os4\". Drop gemm_dtype= or use \"mxfp8\"/\"nvfp4\"",
+                    bad.as_str()
+                )));
+            }
+            let key = if c.gemm_dtype.is_none() && c.param_dtype == Some(ParamDtype::Os4) {
+                Some(nsl_semantic::train_config::GemmDtype::Mxfp8)
+            } else {
+                c.gemm_dtype
+            };
             let mx = block_gemm_mxfp8(key, env_mx).map_err(crate::CodegenError::new)?;
             if (key.is_some() || mx) && p != Precision::Bf16 {
                 return Err(crate::CodegenError::new(gemm_dtype_needs_bf16(key)));

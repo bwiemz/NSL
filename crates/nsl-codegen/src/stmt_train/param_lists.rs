@@ -244,7 +244,9 @@ impl Compiler<'_> {
             // instead of 4·P bytes. (All accumulation happens inside the
             // window region under csla — the per-micro-batch ga_body loop is
             // hook-skipped — so a NULL slot is never read between windows.)
-            let zeros = if csla_active {
+            let zeros = if csla_active
+                || self.param_storage == Some(nsl_semantic::train_config::ParamDtype::Os4)
+            {
                 builder.ins().iconst(cl_types::I64, 0)
             } else if self.compile_options.train.optim_state_offload {
                 self.compile_call_by_name(builder, "nsl_tensor_zeros_like_host_f32", &[p])?

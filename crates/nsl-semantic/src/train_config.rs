@@ -77,6 +77,7 @@ pub enum ParamDtype {
     F32,
     Bf16Split,
     Bf16Sr,
+    Os4,
     Bf16Master,
     Bf16MasterTz,
 }
@@ -88,6 +89,7 @@ impl ParamDtype {
             ParamDtype::F32 => "f32",
             ParamDtype::Bf16Split => "bf16-split",
             ParamDtype::Bf16Sr => "bf16-sr",
+            ParamDtype::Os4 => "os4",
             ParamDtype::Bf16Master => "bf16-master",
             ParamDtype::Bf16MasterTz => "bf16-master-tz",
         }
@@ -465,14 +467,15 @@ pub fn resolve_train_config(
                 ExprKind::StringLiteral(s) if arena.str(s) == "f32" => param_dtype = Some(ParamDtype::F32),
                 ExprKind::StringLiteral(s) if arena.str(s) == "bf16-split" => param_dtype = Some(ParamDtype::Bf16Split),
                 ExprKind::StringLiteral(s) if arena.str(s) == "bf16-sr" => param_dtype = Some(ParamDtype::Bf16Sr),
+                ExprKind::StringLiteral(s) if arena.str(s) == "os4" => param_dtype = Some(ParamDtype::Os4),
                 ExprKind::StringLiteral(s) if arena.str(s) == "bf16-master" => param_dtype = Some(ParamDtype::Bf16Master),
                 ExprKind::StringLiteral(s) if arena.str(s) == "bf16-master-tz" => param_dtype = Some(ParamDtype::Bf16MasterTz),
                 _ => diags.push(
                     Diagnostic::error(
-                        "train 'param_dtype' must be \"f32\", \"bf16-split\", or \"bf16-sr\" (a string literal): how the \
+                        "train 'param_dtype' must be \"f32\", \"bf16-split\", \"bf16-sr\", or \"os4\" (a string literal): how the \
                          train step stores the weight matrices its GEMMs read",
                     )
-                    .with_label(arg.span, "expected \"f32\", \"bf16-split\", or \"bf16-sr\""),
+                    .with_label(arg.span, "expected \"f32\", \"bf16-split\", \"bf16-sr\", or \"os4\""),
                 ),
             },
             "gemm_dtype" => match *arena.expr_kind(arg.value) {
@@ -613,5 +616,7 @@ mod tests {
         ] {
             assert_eq!(want.as_str(), lit);
         }
+        assert_eq!(ParamDtype::Os4.as_str(), "os4");
+        assert!(!ParamDtype::Os4.is_test_only());
     }
 }

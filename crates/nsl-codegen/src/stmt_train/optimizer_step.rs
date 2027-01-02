@@ -278,6 +278,7 @@ impl Compiler<'_> {
         if grad_accumulation_steps > 1
             && !fase_plan.two_phase_clip
             && grad_clip < f64::MAX
+            && self.param_storage != Some(nsl_semantic::train_config::ParamDtype::Os4)
             && let Some(accum) = accum_list
         {
             let max_norm_val = builder.ins().f64const(grad_clip);
@@ -286,11 +287,90 @@ impl Compiler<'_> {
 
         // `param_dtype=`: the bf16 parameters are stepped only by the fused
         // multi-tensor AdamW launch (the runtime routes each stored
-        // parameter to the kernel of its storage); every other optimizer arm
-        // reads and writes f32 parameters.
+        // parameter to the kernel of its storage); `param_dtype="os4"` steps
+        // through its own zero-master PrecondQMCAdamW / PrecondQMCMuonHybrid
+        // entry point (`nsl_os4_opt_step`).
         let param_storage = self
             .param_storage
             .filter(|p| *p != nsl_semantic::train_config::ParamDtype::F32);
+        if param_storage == Some(nsl_semantic::train_config::ParamDtype::Os4) {
+            if mode_table_base.is_some()
+                || csla_active
+                || zero_enabled
+                || !matches!(optimizer_name.as_str(), "adamw" | "adam" | "muon")
+            {
+                return Err(CodegenError::new(format!(
+                    "param_dtype=\"os4\" supports AdamW, Adam, or Muon on a single GPU without \
+                     sharded, layerwise, or per-layer WGGO optimizer overrides (got optimizer \
+                     '{optimizer_name}')"
+                )));
+            }
+            let is_muon = optimizer_name == "muon";
+            let ns_steps_i64 = if is_muon {
+                let n = ns_steps_value.round() as i64;
+                if n < 1 {
+                    return Err(CodegenError::new(format!(
+                        "param_dtype=\"os4\" with Muon requires ns_steps >= 1 (got {ns_steps_value})"
+                    )));
+                }
+                n
+            } else {
+                5
+            };
+            let opt_kind_v = builder.ins().iconst(cl_types::I64, i64::from(is_muon));
+            let (lr_adamw, lr_muon_v) = if is_muon {
+                let ratio = adamw_lr_value.map(|a| a / lr_value).unwrap_or(1.0);
+                let ratio_c = builder.ins().f64const(ratio);
+                let adamw_lr = builder.ins().fmul(lr, ratio_c);
+                (adamw_lr, lr)
+            } else {
+                (lr, builder.ins().f64const(-1.0))
+            };
+            let wd_eff = if optimizer_name == "adam" {
+                builder.ins().f64const(0.0)
+            } else {
+                weight_decay_const
+            };
+            let grad_clip_v = builder.ins().f64const(grad_clip);
+            let null_zero = builder.ins().iconst(cl_types::I64, 0);
+            let exempt_v = decay_exempt_list.unwrap_or(null_zero);
+            let ns_steps_v = builder.ins().iconst(cl_types::I64, ns_steps_i64);
+            let exempt_nr2_v = builder.ins().iconst(
+                cl_types::I64,
+                i64::from(no_decay_scope.exempt_non_rank2),
+            );
+            self.compile_call_by_name(
+                builder,
+                "nsl_os4_opt_step",
+                &[
+                    param_list,
+                    null_zero,
+                    lr_adamw,
+                    beta1_const,
+                    beta2_const,
+                    eps_const,
+                    wd_eff,
+                    grad_clip_v,
+                    lr_muon_v,
+                    opt_kind_v,
+                    exempt_v,
+                    momentum_const,
+                    ns_steps_v,
+                    exempt_nr2_v,
+                ],
+            )?;
+            if let Some(t0) = phase_opt_t0 {
+                self.compile_call_by_name(builder, "nsl_cuda_device_synchronize", &[])?;
+                let t3 = self.compile_call_by_name(builder, "nsl_clock", &[])?;
+                let opt = builder.ins().fsub(t3, t0);
+                self.compile_call_by_name(builder, "nsl_phase_optim_report", &[opt])?;
+            }
+            builder.ins().jump(post_optimizer_block, &[]);
+            builder.switch_to_block(post_optimizer_block);
+            builder.seal_block(post_optimizer_block);
+            state.current_block = Some(post_optimizer_block);
+            return Ok(());
+        }
         if let Some(pd) = param_storage
             && (mode_table_base.is_some() || !fase_deferred || csla_active || accum_list.is_none())
         {

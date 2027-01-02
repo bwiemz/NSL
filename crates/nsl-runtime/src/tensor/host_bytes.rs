@@ -10,12 +10,17 @@
 use std::borrow::Cow;
 
 use super::strided_copy::{copy_strided, layout, row_major_strides};
-use super::{DTYPE_CUSTOM_START, DTYPE_INT8_BLOCKWISE, NslTensor, for_each_element_offset};
+use super::{
+    DTYPE_CUSTOM_START, DTYPE_INT8_BLOCKWISE, DTYPE_INT8_FP16_BLK64, DTYPE_OS4_B32, NslTensor,
+    for_each_element_offset,
+};
 
 /// Whether the buffer is not one value per element: blockwise int8 keeps its
 /// scales behind the values, and a custom block format packs several to a block.
 fn is_block_packed(t: &NslTensor) -> bool {
     t.dtype == DTYPE_INT8_BLOCKWISE
+        || t.dtype == DTYPE_OS4_B32
+        || t.dtype == DTYPE_INT8_FP16_BLK64
         || (t.dtype >= DTYPE_CUSTOM_START
             && t.data_byte_size() != t.len as usize * t.element_size())
 }
@@ -72,10 +77,12 @@ fn download(t: &NslTensor, n: usize) -> Result<Vec<u8>, String> {
     if t.dtype == super::DTYPE_F64 {
         return Err("is a GPU tensor tagged f64, whose element width is unknown".into());
     }
-    if crate::param_storage::is_stored_data(t.data as u64) {
+    if crate::param_storage::is_stored_data(t.data as u64)
+        || crate::os4_storage::is_os4_data(t.data as u64)
+    {
         return Err(
-            "is a weight matrix stored bf16 by param_dtype= inside its train block, where its f32 \
-                    value lives in optimizer state; access it after the train block"
+            "is a weight matrix stored compressed by param_dtype= inside its train block; \
+                    save via model_save or access it after the train block"
                 .into(),
         );
     }

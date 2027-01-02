@@ -170,6 +170,13 @@ impl Compiler<'_> {
                      represent",
                 ));
             }
+            if self.param_storage == Some(nsl_semantic::train_config::ParamDtype::Os4) {
+                return Err(CodegenError::new(
+                    "checkpoint_save/checkpoint_load (.optim f32 moment sidecars) do not compose \
+                     with param_dtype=\"os4\" (4-bit PrecondQMC optimizer state lives inside \
+                     os4_storage); use model_save() for standard f32 .nslm weight checkpoints",
+                ));
+            }
             if cpdt_precision_dtypes.is_some() {
                 return Err(CodegenError::new(
                     "checkpoint_save/checkpoint_load do not compose with CPDT \
@@ -278,7 +285,8 @@ impl Compiler<'_> {
             // `zero_enabled` (stages 1/2) keeps its own arm below and is
             // recomputed locally: the outer binding is introduced far below
             // (near the optimizer loop), out of scope here.
-            let zero3_defer = zero3_defer_moments;
+            let zero3_defer = zero3_defer_moments
+                || self.param_storage == Some(nsl_semantic::train_config::ParamDtype::Os4);
             let zero_enabled = self
                 .features
                 .zero_stage

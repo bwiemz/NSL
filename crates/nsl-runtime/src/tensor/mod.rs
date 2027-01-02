@@ -244,8 +244,8 @@ const _: () = assert!(NSL_TENSOR_DATA_OFFSET == nsl_abi::wire::tensor::DATA_OFFS
 // ---------------------------------------------------------------------------
 pub use nsl_abi::wire::dtype::{
     DTYPE_BF16, DTYPE_CUSTOM_START, DTYPE_F32, DTYPE_F64, DTYPE_FP16, DTYPE_FP8E4M3,
-    DTYPE_FP8E5M2, DTYPE_I32, DTYPE_INT8, DTYPE_INT8_BLOCKWISE, DTYPE_U16_SEGMENT,
-    DTYPE_U16_TOKEN,
+    DTYPE_FP8E5M2, DTYPE_I32, DTYPE_INT8, DTYPE_INT8_BLOCKWISE, DTYPE_INT8_FP16_BLK64,
+    DTYPE_OS4_B32, DTYPE_U16_SEGMENT, DTYPE_U16_TOKEN,
 };
 
 /// Refuse a binary op on two tensors of different dtypes (C5 step 4). Called
@@ -361,7 +361,12 @@ pub(crate) fn dtype_element_size(dtype: u16) -> usize {
         DTYPE_F64 => std::mem::size_of::<f64>(),
         DTYPE_F32 => std::mem::size_of::<f32>(),
         DTYPE_FP16 | DTYPE_BF16 | DTYPE_U16_TOKEN | DTYPE_U16_SEGMENT => std::mem::size_of::<u16>(),
-        DTYPE_INT8 | DTYPE_FP8E4M3 | DTYPE_FP8E5M2 | DTYPE_INT8_BLOCKWISE => std::mem::size_of::<i8>(),
+        DTYPE_INT8
+        | DTYPE_FP8E4M3
+        | DTYPE_FP8E5M2
+        | DTYPE_INT8_BLOCKWISE
+        | DTYPE_OS4_B32
+        | DTYPE_INT8_FP16_BLK64 => std::mem::size_of::<i8>(),
         DTYPE_I32 => std::mem::size_of::<i32>(),  // i32 token IDs
         _ => custom_dtype_element_size(dtype),
     }
@@ -774,6 +779,12 @@ impl NslTensor {
         // deallocation: alloc has size 36 ... but gave size 32").
         if self.dtype == DTYPE_INT8_BLOCKWISE {
             return int8_blockwise::int8_blockwise_byte_size(self.len as usize);
+        }
+        if self.dtype == DTYPE_OS4_B32 {
+            return (self.len as usize).div_ceil(2);
+        }
+        if self.dtype == DTYPE_INT8_FP16_BLK64 {
+            return self.len as usize;
         }
         if self.dtype >= DTYPE_CUSTOM_START
             && let Some(info) = get_registry().get(&self.dtype)
@@ -3325,6 +3336,10 @@ pub extern "C" fn nsl_tensor_embedding_lookup(weight_ptr: i64, indices_ptr: i64)
     if crate::quantize::is_qtensor(weight_ptr) {
         return crate::quantize::qtensor_embedding_lookup(weight_ptr, indices_ptr);
     }
+    #[cfg(feature = "cuda")]
+    if let Some(out) = crate::cuda::os4_route::tied_int8_embed_fwd(weight_ptr, indices_ptr) {
+        return out;
+    }
     let weight = NslTensor::from_ptr(weight_ptr);
     let indices = NslTensor::from_ptr(indices_ptr);
 
@@ -3930,6 +3945,10 @@ pub extern "C" fn nsl_tensor_layernorm(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_rmsnorm(input_ptr: i64, weight_ptr: i64, eps: f64) -> i64 {
+    #[cfg(feature = "cuda")]
+    if let Some(out) = crate::cuda::os4_route::rmsnorm_fwd(input_ptr, weight_ptr, eps as f32, DTYPE_F32) {
+        return out;
+    }
     require_norm_operands("rmsnorm", "nsl_tensor_rmsnorm", input_ptr, [("weight", weight_ptr)]);
     // GPU path: native fused RMSNorm kernel.
     {
@@ -4103,6 +4122,17 @@ pub extern "C" fn nsl_rmsnorm_dgamma_backward(
         };
     }
     require_backward_operands(dy_ptr, x_ptr, gamma_ptr);
+    #[cfg(feature = "cuda")]
+    if let Some((dx, dg)) = crate::cuda::os4_route::rmsnorm_bwd(
+        dy_ptr,
+        x_ptr,
+        gamma_ptr,
+        eps as f32,
+        NslTensor::from_ptr_ref(x_ptr).dtype,
+    ) {
+        nsl_tensor_free(dx);
+        return dg;
+    }
     // Read only by the cuda device-dispatch below; the CPU arm re-binds `x`
     // from its contiguous copy.
     #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
@@ -4226,6 +4256,27 @@ pub extern "C" fn nsl_rmsnorm_backward_fused(
         list
     };
     #[cfg(feature = "cuda")]
+    if let Some((mut dx, dg)) = crate::cuda::os4_route::rmsnorm_bwd(
+        dy_ptr,
+        x_ptr,
+        gamma_ptr,
+        eps as f32,
+        NslTensor::from_ptr_ref(x_ptr).dtype,
+    ) {
+        if res_ptr != 0 {
+            let r_dt = NslTensor::from_ptr_ref(res_ptr).dtype;
+            let sum = crate::storage_dt::nsl_tensor_binary_dt(
+                nsl_abi::wire::dt_op::ADD,
+                dx,
+                res_ptr,
+                i64::from(r_dt),
+            );
+            nsl_tensor_free(dx);
+            dx = sum;
+        }
+        return pair(dx, dg);
+    }
+    #[cfg(feature = "cuda")]
     if let x = NslTensor::from_ptr(x_ptr)
         && x.device > 0
         && x.dtype == DTYPE_F32
@@ -4296,6 +4347,25 @@ pub extern "C" fn nsl_rmsnorm_dx_backward_add(
         });
     }
     require_backward_operands(dy_ptr, x_ptr, gamma_ptr);
+    #[cfg(feature = "cuda")]
+    if let Some((dx, dg)) = crate::cuda::os4_route::rmsnorm_bwd(
+        dy_ptr,
+        x_ptr,
+        gamma_ptr,
+        eps as f32,
+        NslTensor::from_ptr_ref(x_ptr).dtype,
+    ) {
+        nsl_tensor_free(dg);
+        let r_dt = NslTensor::from_ptr_ref(res_ptr).dtype;
+        let out = crate::storage_dt::nsl_tensor_binary_dt(
+            nsl_abi::wire::dt_op::ADD,
+            dx,
+            res_ptr,
+            i64::from(r_dt),
+        );
+        nsl_tensor_free(dx);
+        return out;
+    }
     let x = NslTensor::from_ptr(x_ptr);
     let r = NslTensor::from_ptr(res_ptr);
     // Fallback for any shape/device/dtype mismatch: the exact decomposed
@@ -4345,6 +4415,17 @@ pub extern "C" fn nsl_rmsnorm_dx_backward(
         });
     }
     require_backward_operands(dy_ptr, x_ptr, gamma_ptr);
+    #[cfg(feature = "cuda")]
+    if let Some((dx, dg)) = crate::cuda::os4_route::rmsnorm_bwd(
+        dy_ptr,
+        x_ptr,
+        gamma_ptr,
+        eps as f32,
+        NslTensor::from_ptr_ref(x_ptr).dtype,
+    ) {
+        nsl_tensor_free(dg);
+        return dx;
+    }
     let x = NslTensor::from_ptr(x_ptr);
 
     #[cfg(feature = "cuda")]
@@ -6720,6 +6801,8 @@ mod tests {
         assert_eq!(DTYPE_U16_SEGMENT, 8);
         assert_eq!(DTYPE_I32, 9);
         assert_eq!(DTYPE_INT8_BLOCKWISE, 10);
+        assert_eq!(DTYPE_OS4_B32, 11);
+        assert_eq!(DTYPE_INT8_FP16_BLK64, 12);
         assert_eq!(DTYPE_CUSTOM_START, 256);
 
         // Byte widths. Tag 4 (int8) is 1 byte — the historical tag-4-as-i32
@@ -6732,6 +6815,8 @@ mod tests {
         assert_eq!(dtype_element_size(DTYPE_U16_SEGMENT), 2);
         assert_eq!(dtype_element_size(DTYPE_INT8), 1);
         assert_eq!(dtype_element_size(DTYPE_INT8_BLOCKWISE), 1);
+        assert_eq!(dtype_element_size(DTYPE_OS4_B32), 1);
+        assert_eq!(dtype_element_size(DTYPE_INT8_FP16_BLK64), 1);
         assert_eq!(dtype_element_size(DTYPE_I32), 4);
 
         // The C API uses the canonical tag space verbatim up to int32: the
@@ -6741,6 +6826,8 @@ mod tests {
         // carrying it is refused (C5 step 6).
         use crate::c_api::{capi_dtype_to_nsl, nsl_dtype_to_capi};
         assert_eq!(capi_dtype_to_nsl(DTYPE_INT8_BLOCKWISE as i32), None);
+        assert_eq!(capi_dtype_to_nsl(DTYPE_OS4_B32 as i32), None);
+        assert_eq!(capi_dtype_to_nsl(DTYPE_INT8_FP16_BLK64 as i32), None);
         for tag in [
             DTYPE_F64, DTYPE_F32, DTYPE_FP16, DTYPE_BF16, DTYPE_INT8,
             DTYPE_FP8E4M3, DTYPE_FP8E5M2, DTYPE_U16_TOKEN, DTYPE_U16_SEGMENT,
@@ -7825,6 +7912,11 @@ fn tensor_l2_norm(t: &NslTensor) -> f64 {
     // norms inside the step): its value is the exact f32 master, not the
     // bf16 image the GEMMs read.
     if let Some(f) = crate::param_storage::exact_f32(t as *const NslTensor as i64) {
+        let norm = tensor_l2_norm(NslTensor::from_ptr_ref(f));
+        nsl_tensor_free(f);
+        return norm;
+    }
+    if let Some(f) = crate::os4_storage::exact_f32(t as *const NslTensor as i64) {
         let norm = tensor_l2_norm(NslTensor::from_ptr_ref(f));
         nsl_tensor_free(f);
         return norm;

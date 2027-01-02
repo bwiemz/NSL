@@ -4,8 +4,8 @@ use crate::list::NslList;
 use crate::tensor::host_bytes::{check_write, packed_bytes, write_packed};
 use crate::tensor::{
     DTYPE_BF16, DTYPE_CUSTOM_START, DTYPE_F32, DTYPE_F64, DTYPE_FP16, DTYPE_FP8E4M3,
-    DTYPE_FP8E5M2, DTYPE_I32, DTYPE_INT8, DTYPE_INT8_BLOCKWISE, DTYPE_U16_SEGMENT,
-    DTYPE_U16_TOKEN, NslTensor,
+    DTYPE_FP8E5M2, DTYPE_I32, DTYPE_INT8, DTYPE_INT8_BLOCKWISE, DTYPE_INT8_FP16_BLK64,
+    DTYPE_OS4_B32, DTYPE_U16_SEGMENT, DTYPE_U16_TOKEN, NslTensor,
 };
 use std::io::Write;
 
@@ -45,6 +45,8 @@ pub(crate) fn checkpoint_dtype_name(dtype: u16) -> String {
         DTYPE_U16_SEGMENT => "u16_segment",
         DTYPE_I32 => "i32",
         DTYPE_INT8_BLOCKWISE => "int8_blockwise",
+        DTYPE_OS4_B32 => "os4_b32",
+        DTYPE_INT8_FP16_BLK64 => "int8_fp16_blk64",
         id if id >= DTYPE_CUSTOM_START => return format!("custom{id}"),
         id => return format!("tag{id}"),
     };
@@ -80,6 +82,11 @@ pub extern "C" fn nsl_model_save(
     if let Some((view, temps)) = crate::param_storage::save_view(param_tensors_ptr) {
         nsl_model_save(path_ptr, path_len, param_names_ptr, view);
         crate::param_storage::release_save_view(view, temps);
+        return;
+    }
+    if let Some((view, temps)) = crate::os4_storage::save_view(param_tensors_ptr) {
+        nsl_model_save(path_ptr, path_len, param_names_ptr, view);
+        crate::os4_storage::release_save_view(view, temps);
         return;
     }
     let path = unsafe {

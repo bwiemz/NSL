@@ -62,6 +62,16 @@ pub mod dtype {
     /// `DTYPE_INT8`). No C-API / DLPack representation: exporting one is
     /// refused like any other unsupported dtype.
     pub const DTYPE_INT8_BLOCKWISE: u16 = 10;
+    /// Packed `OS4_B32_16` sub-4-bit linear weights (`param_dtype="os4"`):
+    /// 2 nibbles/byte (`len / 2` bytes in `NslTensor.data`, stored transposed
+    /// `[O, I]` with `1x32 FP16` scales + 4-bit PrecondQMC state tracked in
+    /// `nsl_runtime::os4_storage`). Internal-only (no C-API / DLPack export).
+    pub const DTYPE_OS4_B32: u16 = 11;
+    /// Packed `INT8` weights with `1x64 FP16` block scales (`param_dtype="os4"`
+    /// exempt sensitive linears and tied embeddings): `len` bytes in
+    /// `NslTensor.data` with scales/state tracked in `nsl_runtime::os4_storage`.
+    /// Internal-only (no C-API / DLPack export).
+    pub const DTYPE_INT8_FP16_BLK64: u16 = 12;
     /// First user-defined dtype tag.
     pub const DTYPE_CUSTOM_START: u16 = 256;
 }
@@ -154,6 +164,10 @@ pub mod param_storage {
     /// `bf16-sr`: θ is stored directly in bf16 and updated with Philox stochastic
     /// rounding (no f32 master copy).
     pub const SR: i64 = 4;
+    /// `os4`: master-weight-free `OS4-RHT4-PrecondQMC-v14` sub-4-bit training
+    /// format (`OS4_B32_16` + `l0_core_v` `ExemptInt8` + `TiedInt8` embed +
+    /// `NormBf16` + PrecondQMC 4-bit AdamW/Muon, `sm_120a`).
+    pub const OS4: i64 = 5;
 }
 
 /// The argument of `nsl_set_gemm_dtype`: the operand format of the
@@ -368,9 +382,9 @@ mod tests {
             [
                 DTYPE_F64, DTYPE_F32, DTYPE_FP16, DTYPE_BF16, DTYPE_INT8, DTYPE_FP8E4M3,
                 DTYPE_FP8E5M2, DTYPE_U16_TOKEN, DTYPE_U16_SEGMENT, DTYPE_I32,
-                DTYPE_INT8_BLOCKWISE,
+                DTYPE_INT8_BLOCKWISE, DTYPE_OS4_B32, DTYPE_INT8_FP16_BLK64,
             ],
-            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
         assert_eq!(DTYPE_CUSTOM_START, 256);
     }

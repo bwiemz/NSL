@@ -67,6 +67,7 @@ pub(crate) enum Mode {
     MasterTz,
     Split,
     Sr,
+    Os4,
 }
 
 impl Mode {
@@ -76,6 +77,7 @@ impl Mode {
             wire::MASTER_TZ => Some(Mode::MasterTz),
             wire::SPLIT => Some(Mode::Split),
             wire::SR => Some(Mode::Sr),
+            wire::OS4 => Some(Mode::Os4),
             _ => None,
         }
     }
@@ -88,6 +90,7 @@ impl Mode {
             Mode::MasterTz => Theta::Bf16Master(Image::HalfTowardTruncation),
             Mode::Split => Theta::Bf16Split,
             Mode::Sr => Theta::Bf16Sr,
+            Mode::Os4 => die("Mode::Os4 steps via nsl_os4_opt_step, not bf16 AdamW"),
         }
     }
 
@@ -98,6 +101,7 @@ impl Mode {
             Mode::MasterTz => "bf16-master-tz",
             Mode::Split => "bf16-split",
             Mode::Sr => "bf16-sr",
+            Mode::Os4 => "os4",
         }
     }
 
@@ -109,6 +113,7 @@ impl Mode {
             Mode::MasterTz => 2,
             Mode::Split => 3,
             Mode::Sr => 4,
+            Mode::Os4 => 5,
         }
     }
 
@@ -121,6 +126,7 @@ impl Mode {
             2 => Some(Mode::MasterTz),
             3 => Some(Mode::Split),
             4 => Some(Mode::Sr),
+            5 => Some(Mode::Os4),
             _ => None,
         }
     }
@@ -130,6 +136,7 @@ impl Mode {
         match self {
             Mode::Master | Mode::Sr => half::bf16::from_f32(x).to_bits(),
             Mode::MasterTz | Mode::Split => split_hi(x.to_bits()),
+            Mode::Os4 => die("Mode::Os4 uses os4_storage, not bf16 image"),
         }
     }
 }
@@ -159,7 +166,7 @@ impl Stored {
         match self.mode {
             Mode::Split => self.lo,
             Mode::Master | Mode::MasterTz => NslTensor::from_ptr_ref(self.master).data as u64,
-            Mode::Sr => 0,
+            Mode::Sr | Mode::Os4 => 0,
         }
     }
 }
@@ -242,6 +249,9 @@ pub extern "C" fn nsl_set_param_storage(mode: i64) {
         }
         Mode::Sr => {
             "stored directly in bf16 with stochastic rounding on every optimizer step (no f32 master)"
+        }
+        Mode::Os4 => {
+            "OS4-RHT4-PrecondQMC-v14 zero-master 4.50 EBPP linears + INT8/64 sensitive/tied weights + 4-bit PrecondQMC optimizer state"
         }
         Mode::Master | Mode::MasterTz => "the f32 master kept whole in optimizer state (test mode)",
     };
@@ -406,6 +416,7 @@ fn convert_gpu(t: &mut NslTensor, mode: Mode) -> Stored {
             let ctr = NEXT_SR_CTR.fetch_add(len as u64, Ordering::Relaxed);
             (0, 0, ctr)
         }
+        Mode::Os4 => die("nsl_param_store_bf16: Mode::Os4 must use nsl_param_store_os4"),
     };
     t.data = hi as *mut c_void;
     t.dtype = DTYPE_BF16;
@@ -456,6 +467,7 @@ fn convert_cpu(t: &mut NslTensor, mode: Mode) -> Stored {
             let ctr = NEXT_SR_CTR.fetch_add(len as u64, Ordering::Relaxed);
             (0, 0, ctr)
         }
+        Mode::Os4 => die("nsl_param_store_bf16: Mode::Os4 must use nsl_param_store_os4"),
     };
     t.data = hi as *mut c_void;
     t.dtype = DTYPE_BF16;
@@ -488,6 +500,7 @@ pub(crate) fn exact_f32(t_ptr: i64) -> Option<i64> {
         }
         Mode::Split => f32_tensor_like(t, joined(&s), 1),
         Mode::Sr => f32_tensor_like(t, widened_bf16(&s), 1),
+        Mode::Os4 => die("param_storage::exact_f32: Mode::Os4 lives in os4_storage"),
     })
 }
 
@@ -644,6 +657,7 @@ pub(crate) fn step_unbatched(
                 *h = crate::sr_bf16::sr_bf16_round(xv, dither);
             }
         }
+        Mode::Os4 => die("step_unbatched: Mode::Os4 steps via nsl_os4_opt_step"),
     }
     crate::tensor::nsl_tensor_free(f);
     note_stepped(1);
@@ -703,6 +717,7 @@ pub extern "C" fn nsl_param_store_f32(param_list: i64) -> i64 {
                 });
                 widened_bf16(&s)
             }
+            Mode::Os4 => die("nsl_param_store_f32: Mode::Os4 lives in os4_storage"),
         };
         free_halfwords(s.data, s.len, s.device);
         t.data = f32_data;
@@ -710,6 +725,7 @@ pub extern "C" fn nsl_param_store_f32(param_list: i64) -> i64 {
         widened += 1;
         mode = Some(s.mode);
     }
+    let os4_widened = crate::os4_storage::restore_f32(param_list);
     if let Some(mode) = mode {
         crate::nsl_log!(
             INFO,
@@ -722,7 +738,7 @@ pub extern "C" fn nsl_param_store_f32(param_list: i64) -> i64 {
             crate::storage_dt::PDT_F32.load(Ordering::Relaxed)
         );
     }
-    widened as i64
+    widened as i64 + os4_widened
 }
 
 /// Free a buffer of `len` 16-bit words this module allocated.

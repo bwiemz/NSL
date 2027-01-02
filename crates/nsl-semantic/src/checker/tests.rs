@@ -1955,11 +1955,11 @@ fn train_valid_full_header_produces_no_config_errors() {
     );
 }
 
-/// `param_dtype=`: "f32", "bf16-split", and "bf16-sr" are accepted; anything
-/// else is refused with the accepted values.
+/// `param_dtype=`: "f32", "bf16-split", "bf16-sr", and "os4" are accepted;
+/// anything else is refused with the accepted values.
 #[test]
 fn train_param_dtype_accepts_split_and_sr_and_refuses_unknown() {
-    for ok in ["f32", "bf16-split", "bf16-sr"] {
+    for ok in ["f32", "bf16-split", "bf16-sr", "os4"] {
         let errs = train_config_errors(&format!(
             r#"train(model = m, precision = "bf16", param_dtype = "{ok}"):"#
         ));
@@ -1971,7 +1971,7 @@ fn train_param_dtype_accepts_split_and_sr_and_refuses_unknown() {
     let bad = train_config_errors(r#"train(model = m, param_dtype = "bf16"):"#);
     assert!(
         bad.iter()
-            .any(|m| m.contains("train 'param_dtype' must be \"f32\", \"bf16-split\", or \"bf16-sr\"")),
+            .any(|m| m.contains("train 'param_dtype' must be \"f32\", \"bf16-split\", \"bf16-sr\", or \"os4\"")),
         "{bad:?}"
     );
 }

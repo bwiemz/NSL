@@ -589,6 +589,8 @@ extern "C" fn nsl_bf16_lt_atexit() {
     let (mx_img_hits, mx_img_quants) = crate::cuda::bf16_cast_cache::mx_stats();
     let mx_img_paired = crate::cuda::bf16_cast_cache::mx_paired();
     let (mx_issued, mx_tuned, mx_lt_declined) = crate::cuda::lt_matmul::mx_stats();
+    let [os4_fwd, os4_dgrad, os4_dgrad_acc, os4_wgrad, os4_opt, os4_exempt, os4_tied_emb, os4_declined] =
+        crate::os4_storage::counts();
     let report = format!(
         "[bf16-lt] issued={issued} tuned={tuned} fallbacks={fallbacks}\n\
          [tf32-lt] issued={t_issued} tuned={t_tuned} fallbacks={t_fallbacks}\n\
@@ -597,7 +599,9 @@ extern "C" fn nsl_bf16_lt_atexit() {
          [mxfp8] fwd={mx_fwd} dgrad={mx_dgrad} dgrad-acc={mx_dgrad_acc} wgrad={mx_wgrad} \
          declined={mx_declined} shared-made={mx_sh_made} shared-used={mx_sh_used} \
          shared-missed={mx_sh_missed} weight-images quantized={mx_img_quants} reused={mx_img_hits} paired={mx_img_paired} \
-         lt issued={mx_issued} tuned={mx_tuned} declined={mx_lt_declined}\n"
+         lt issued={mx_issued} tuned={mx_tuned} declined={mx_lt_declined}\n\
+         [os4] fwd={os4_fwd} dgrad={os4_dgrad} dgrad-acc={os4_dgrad_acc} wgrad={os4_wgrad} \
+         opt={os4_opt} exempt={os4_exempt} tied_emb={os4_tied_emb} declined={os4_declined}\n"
     );
     use std::io::Write;
     let _ = std::io::stderr().lock().write_all(report.as_bytes());
