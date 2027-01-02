@@ -354,6 +354,13 @@ fn gap(ctl: &Run, run: &Run, from: usize) -> Gap {
         if !trainable(k) {
             continue;
         }
+        // `f64::max` returns the non-NaN operand, so refuse non-finite weights before folding.
+        assert!(
+            v0.iter().all(|v| v.is_finite())
+                && ec.iter().all(|v| v.is_finite())
+                && er.iter().all(|v| v.is_finite()),
+            "{k}: non-finite parameter value in checkpoint resume comparison"
+        );
         let scale = v0.iter().zip(ec).fold(0.0f64, |m, (x, y)| m.max((*y - *x).abs() as f64));
         assert!(scale > 0.0, "{k}: the control never updated it");
         let d = ec.iter().zip(er).fold(0.0f64, |m, (x, y)| m.max((*y - *x).abs() as f64));

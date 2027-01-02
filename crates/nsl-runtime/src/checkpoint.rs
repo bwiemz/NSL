@@ -4,8 +4,8 @@ use crate::list::NslList;
 use crate::tensor::host_bytes::{check_write, packed_bytes, write_packed};
 use crate::tensor::{
     DTYPE_BF16, DTYPE_CUSTOM_START, DTYPE_F32, DTYPE_F64, DTYPE_FP16, DTYPE_FP8E4M3,
-    DTYPE_FP8E5M2, DTYPE_I32, DTYPE_INT8, DTYPE_INT8_BLOCKWISE, DTYPE_U16_SEGMENT,
-    DTYPE_U16_TOKEN, NslTensor,
+    DTYPE_FP8E5M2, DTYPE_I32, DTYPE_INT8, DTYPE_INT8_BLOCKWISE, DTYPE_INT8_FP16_BLK64,
+    DTYPE_OS4_B32, DTYPE_U16_SEGMENT, DTYPE_U16_TOKEN, NslTensor,
 };
 use std::io::Write;
 
@@ -45,6 +45,8 @@ pub(crate) fn checkpoint_dtype_name(dtype: u16) -> String {
         DTYPE_U16_SEGMENT => "u16_segment",
         DTYPE_I32 => "i32",
         DTYPE_INT8_BLOCKWISE => "int8_blockwise",
+        DTYPE_OS4_B32 => "os4_b32",
+        DTYPE_INT8_FP16_BLK64 => "int8_fp16_blk64",
         id if id >= DTYPE_CUSTOM_START => return format!("custom{id}"),
         id => return format!("tag{id}"),
     };
@@ -80,6 +82,11 @@ pub extern "C" fn nsl_model_save(
     if let Some((view, temps)) = crate::param_storage::save_view(param_tensors_ptr) {
         nsl_model_save(path_ptr, path_len, param_names_ptr, view);
         crate::param_storage::release_save_view(view, temps);
+        return;
+    }
+    if let Some((view, temps)) = crate::os4_storage::save_view(param_tensors_ptr) {
+        nsl_model_save(path_ptr, path_len, param_names_ptr, view);
+        crate::os4_storage::release_save_view(view, temps);
         return;
     }
     let path = unsafe {
@@ -147,6 +154,8 @@ pub extern "C" fn nsl_model_save(
         params_json.join(",")
     );
     let header_bytes = header.as_bytes();
+
+    ensure_parent_dir(path, "model_save");
 
     static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -240,6 +249,23 @@ pub extern "C" fn nsl_model_save(
     sync_or_abort(&file, &tmp);
     drop(file);
     commit_rename(&tmp, path, "model_save");
+}
+
+/// Create any missing parent directories for `path` before opening a
+/// temporary checkpoint file beside it.
+fn ensure_parent_dir(path: &str, op: &str) {
+    if let Some(parent) = std::path::Path::new(path).parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        crate::nsl_log!(
+            ERROR,
+            "nsl",
+            "nsl: {op}: cannot create parent directory '{}': {e}",
+            parent.display()
+        );
+        std::process::abort();
+    }
 }
 
 /// fsync `file`: its bytes are on the device before a rename publishes it.
@@ -1256,6 +1282,8 @@ pub extern "C" fn nsl_train_checkpoint_save(
     // the model signature echoed into the sidecar header: a stale pair
     // fails the loader's pairing check instead of silently resuming θ@N
     // with moments@N−k.
+    ensure_parent_dir(path, "train_checkpoint_save");
+
     let model_tmp = format!("{path}.tmp");
     nsl_model_save(
         model_tmp.as_ptr() as i64,
@@ -2536,5 +2564,85 @@ mod layout_tests {
             nsl_list_free(l);
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn model_save_and_train_checkpoint_save_create_missing_parent_directories() {
+        use crate::list::{nsl_list_free, nsl_list_new, nsl_list_push};
+        use crate::tensor::nsl_tensor_free;
+        use std::ffi::CString;
+
+        let base = std::env::temp_dir().join(format!(
+            "nsl_ckpt_mkdir_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let make_f32 = |val: f32| -> i64 {
+            let p = crate::cpu::create_tensor_with_shape_rs_dtype(&[2], DTYPE_F32);
+            let t = NslTensor::from_ptr(p);
+            unsafe {
+                *t.data_f32() = val;
+                *t.data_f32().add(1) = val + 1.0;
+            }
+            p
+        };
+
+        let cname = CString::new("w").unwrap();
+        let names = nsl_list_new();
+        nsl_list_push(names, cname.as_ptr() as i64);
+
+        let w = make_f32(3.5);
+        let m_buf = make_f32(0.1);
+        let v_buf = make_f32(0.2);
+
+        let params = nsl_list_new();
+        nsl_list_push(params, w);
+        let m_list = nsl_list_new();
+        nsl_list_push(m_list, m_buf);
+        let v_list = nsl_list_new();
+        nsl_list_push(v_list, v_buf);
+
+        // 1. nsl_model_save into a non-existent nested directory must create parents and succeed.
+        let model_out = base.join("a/b/checkpoints/model_final.nslm");
+        assert!(!model_out.parent().unwrap().exists());
+        let model_out_s = model_out.to_str().unwrap();
+        nsl_model_save(
+            model_out_s.as_ptr() as i64,
+            model_out_s.len() as i64,
+            names,
+            params,
+        );
+        assert!(model_out.is_file(), "model_save must create parent dirs and write file");
+
+        // 2. nsl_train_checkpoint_save into a non-existent nested directory must create parents
+        //    and write both .nslm and .nslm.optim.
+        let train_out = base.join("c/d/checkpoints/train_state.nslm");
+        assert!(!train_out.parent().unwrap().exists());
+        let train_out_s = train_out.to_str().unwrap();
+        nsl_train_checkpoint_save(
+            train_out_s.as_ptr() as i64,
+            train_out_s.len() as i64,
+            names,
+            params,
+            m_list,
+            v_list,
+            10,
+            0,
+            1,
+        );
+        assert!(train_out.is_file(), "train_checkpoint_save must create parent dirs and write .nslm");
+        assert!(
+            base.join("c/d/checkpoints/train_state.nslm.optim").is_file(),
+            "train_checkpoint_save must write .nslm.optim sidecar"
+        );
+
+        for t in [w, m_buf, v_buf] {
+            nsl_tensor_free(t);
+        }
+        for l in [names, params, m_list, v_list] {
+            nsl_list_free(l);
+        }
+        let _ = std::fs::remove_dir_all(base);
     }
 }

@@ -389,6 +389,10 @@ pub extern "C" fn nsl_tensor_rmsnorm_dt(x: i64, gamma: i64, eps: f64, out_dtype:
     refuse_tape(NAME);
     let tag = out_tag(NAME, out_dtype);
     let tx = check_operand(NAME, x);
+    #[cfg(feature = "cuda")]
+    if let Some(out) = crate::cuda::os4_route::rmsnorm_fwd(x, gamma, eps as f32, tag) {
+        return out;
+    }
     let tg = NslTensor::from_ptr_ref(gamma);
     let cols = if tx.ndim == 0 { 0 } else { unsafe { *tx.shape.add(tx.ndim as usize - 1) } };
     #[cfg(feature = "cuda")]
@@ -424,6 +428,10 @@ pub extern "C" fn nsl_tensor_matmul_dt(a: i64, b: i64, out_dtype: i64) -> i64 {
     refuse_tape(NAME);
     let tag = out_tag(NAME, out_dtype);
     check_operand(NAME, a);
+    #[cfg(feature = "cuda")]
+    if let Some(c) = crate::cuda::os4_route::matmul(a, b, tag, None) {
+        return c;
+    }
     check_operand(NAME, b);
     #[cfg(feature = "cuda")]
     if let Some(c) = crate::cuda::storage_gemm::matmul(a, b, tag) {
@@ -450,6 +458,10 @@ pub extern "C" fn nsl_tensor_matmul_mx(a: i64, b: i64, out_dtype: i64) -> i64 {
     refuse_tape(NAME);
     let tag = out_tag(NAME, out_dtype);
     check_operand(NAME, a);
+    #[cfg(feature = "cuda")]
+    if let Some(c) = crate::cuda::os4_route::matmul(a, b, tag, None) {
+        return c;
+    }
     check_operand(NAME, b);
     #[cfg(feature = "cuda")]
     if let Some(c) = crate::cuda::mx_route::matmul(a, b, tag, 0) {
@@ -497,6 +509,10 @@ pub extern "C" fn nsl_tensor_matmul_mx_h(a: i64, b: i64, out_dtype: i64, h: i64)
     refuse_tape(NAME);
     let tag = out_tag(NAME, out_dtype);
     check_operand(NAME, a);
+    #[cfg(feature = "cuda")]
+    if let Some(c) = crate::cuda::os4_route::matmul(a, b, tag, None) {
+        return c;
+    }
     check_operand(NAME, b);
     #[cfg(feature = "cuda")]
     if let Some(c) = crate::cuda::mx_route::matmul(a, b, tag, h) {
@@ -514,6 +530,11 @@ pub extern "C" fn nsl_tensor_matmul_acc_mx_h(a: i64, b: i64, c: i64, h: i64) -> 
     const NAME: &str = "nsl_tensor_matmul_acc_mx_h";
     refuse_tape(NAME);
     check_operand(NAME, a);
+    #[cfg(feature = "cuda")]
+    if let Some(d) = crate::cuda::os4_route::matmul(a, b, NslTensor::from_ptr_ref(c).dtype, Some(c)) {
+        ACC_FUSED.fetch_add(1, Ordering::Relaxed);
+        return d;
+    }
     check_operand(NAME, b);
     #[cfg(feature = "cuda")]
     if let Some(d) = crate::cuda::mx_route::matmul_acc(a, b, c, h) {
@@ -547,7 +568,12 @@ pub(crate) static PDT_F32: AtomicU64 = AtomicU64::new(0);
 pub extern "C" fn nsl_tensor_matmul_pdt(a: i64, b: i64) -> i64 {
     const NAME: &str = "nsl_tensor_matmul_pdt";
     refuse_tape(NAME);
-    let (ta, tb) = (check_operand(NAME, a), check_operand(NAME, b));
+    let ta = check_operand(NAME, a);
+    #[cfg(feature = "cuda")]
+    if let Some(c) = crate::cuda::os4_route::matmul(a, b, DTYPE_F32, None) {
+        return c;
+    }
+    let tb = check_operand(NAME, b);
     #[cfg(feature = "cuda")]
     if pdt_takes_bf16(ta, tb)
         && let Some(c) = crate::cuda::storage_gemm::matmul(a, b, DTYPE_F32)
@@ -565,7 +591,9 @@ pub extern "C" fn nsl_tensor_matmul_pdt(a: i64, b: i64) -> i64 {
     // widening its bf16 image would silently drop the master's low bits:
     // refuse instead.
     let exact = |x: i64, t: &NslTensor| {
-        crate::param_storage::exact_f32(x).unwrap_or_else(|| {
+        crate::param_storage::exact_f32(x)
+            .or_else(|| crate::os4_storage::exact_f32(x))
+            .unwrap_or_else(|| {
             if t.dtype == DTYPE_BF16 {
                 crate::fatal::die(
                     crate::fatal::Fatal::UnsupportedDtype,
@@ -650,6 +678,14 @@ pub extern "C" fn nsl_tensor_matmul_acc(a: i64, b: i64, c: i64, route: i64) -> i
             crate::fatal::Fatal::Unsupported,
             &format!("{NAME}: unknown GEMM route {route}"),
         );
+    }
+    #[cfg(feature = "cuda")]
+    {
+        let c_tag = NslTensor::from_ptr_ref(c).dtype;
+        if let Some(d) = crate::cuda::os4_route::matmul(a, b, c_tag, Some(c)) {
+            ACC_FUSED.fetch_add(1, Ordering::Relaxed);
+            return d;
+        }
     }
     // Route 4: route 1 as an MXFP8 GEMM (`nsl_tensor_matmul_mx`), route 1 when
     // the shape is outside the MXFP8 contract.

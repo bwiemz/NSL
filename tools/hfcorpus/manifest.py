@@ -95,6 +95,26 @@ DATASETS = {
 }
 
 
+MANIFEST_STATUS_SCHEMA_ONLY = "schema-only"
+MANIFEST_STATUS_POPULATED = "populated"
+REQUIRED_CLEAN_SPLITS_V3 = [
+    "stack-train",
+    "sft-train",
+    "val-stack",
+    "val-web",
+    "val-sft",
+]
+DROP_CONTAMINATED_DEFAULT_V3 = ["stack", "distill"]
+
+
+def _is_hex(value: object, length: int) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == length
+        and all(c in "0123456789abcdefABCDEF" for c in value)
+    )
+
+
 def sha256_file(path: Path, chunk: int = 1 << 22) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -125,7 +145,11 @@ def hf_revision(dataset_dir: Path) -> str | None:
     return revs.pop()
 
 
-def build_v3_committed_dict(bins: dict | None = None, decontamination: dict | None = None) -> dict:
+def build_v3_committed_dict(
+    bins: dict | None = None,
+    decontamination: dict | None = None,
+    manifest_status: str | None = None,
+) -> dict:
     """Assemble the v3 corpus manifest dictionary from committed tokenizer artifacts."""
     from train_tokenizer import verify_tokenizer_hygiene
 
@@ -166,18 +190,30 @@ def build_v3_committed_dict(bins: dict | None = None, decontamination: dict | No
 
         decontamination = {
             "method": METHOD,
-            "drop_contaminated_default_for": ["stack", "distill"],
-            "required_clean_splits": [
-                "stack-train",
-                "sft-train",
-                "val-stack",
-                "val-web",
-                "val-sft",
-            ],
+            "drop_contaminated_default_for": list(DROP_CONTAMINATED_DEFAULT_V3),
+            "required_clean_splits": list(REQUIRED_CLEAN_SPLITS_V3),
             "benchmarks": {"humaneval": 1981, "mbpp": 5288},
             "status": "schema-committed; run tools/hfcorpus/decontaminate.py and manifest.py build --version 3 after full v3 extraction",
             "sets": {},
         }
+    else:
+        decon_copy = dict(decontamination)
+        decon_copy.setdefault(
+            "drop_contaminated_default_for", list(DROP_CONTAMINATED_DEFAULT_V3)
+        )
+        decon_copy.setdefault(
+            "required_clean_splits", list(REQUIRED_CLEAN_SPLITS_V3)
+        )
+        if decon_copy.get("sets"):
+            decon_copy.setdefault("status", "verified")
+        decontamination = decon_copy
+
+    if manifest_status is None:
+        manifest_status = (
+            MANIFEST_STATUS_POPULATED
+            if (bins and decontamination.get("sets"))
+            else MANIFEST_STATUS_SCHEMA_ONLY
+        )
 
     return {
         "_comment": (
@@ -190,6 +226,7 @@ def build_v3_committed_dict(bins: dict | None = None, decontamination: dict | No
             "`python3 tools/hfcorpus/manifest.py check --version 3`."
         ),
         "version": 3,
+        "manifest_status": manifest_status,
         "format": (
             "little-endian u16 token ids, no header (load_mmap(path, 3)); "
             "optional parallel SFT labels as little-endian i32 (-100 masked)"
@@ -250,15 +287,26 @@ def build_v3_committed_dict(bins: dict | None = None, decontamination: dict | No
     }
 
 
-def build(version: int = 3, committed_only: bool = False) -> int:
-    out_path = manifest_path(version)
-    mix_dir = MIX_V3 if version >= 3 else MIX_V2
+def build(
+    version: int = 3,
+    committed_only: bool = False,
+    *,
+    out_path_override: Path | None = None,
+    mix_dir_override: Path | None = None,
+    decon_path_override: Path | None = None,
+) -> int:
+    out_path = out_path_override if out_path_override is not None else manifest_path(version)
+    mix_dir = mix_dir_override if mix_dir_override is not None else (MIX_V3 if version >= 3 else MIX_V2)
 
     if version >= 3 and committed_only:
-        man = build_v3_committed_dict()
+        man = build_v3_committed_dict(manifest_status=MANIFEST_STATUS_SCHEMA_ONLY)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(man, indent=2, ensure_ascii=False) + "\n")
-        print(f"wrote {out_path.relative_to(REPO)} (committed-only v3 schema + tokenizer pins)")
+        try:
+            shown = str(out_path.relative_to(REPO))
+        except ValueError:
+            shown = str(out_path)
+        print(f"wrote {shown} (committed-only v3 schema + tokenizer pins)")
         return 0
 
     bin_list = BINS_V3 if version >= 3 else BINS_V2
@@ -296,7 +344,7 @@ def build(version: int = 3, committed_only: bool = False) -> int:
         print(f"build: unexpected bins in {mix_dir}: {unexpected}", file=sys.stderr)
         return 1
 
-    decon_path = REPO / "data/text/decontamination.json"
+    decon_path = decon_path_override if decon_path_override is not None else (REPO / "data/text/decontamination.json")
     if not decon_path.exists():
         print(
             f"build: no decontamination report at {decon_path} — "
@@ -333,7 +381,36 @@ def build(version: int = 3, committed_only: bool = False) -> int:
     }
 
     if version >= 3:
-        man = build_v3_committed_dict(bins=bins, decontamination=decontamination)
+        for split in REQUIRED_CLEAN_SPLITS_V3:
+            entry = decontamination["sets"].get(split)
+            if entry is None:
+                print(
+                    f"build: v3 decontamination report missing required clean split '{split}'",
+                    file=sys.stderr,
+                )
+                return 1
+            if entry.get("contaminated_documents", 0) != 0:
+                print(
+                    f"build: v3 required clean split '{split}' has "
+                    f"{entry['contaminated_documents']} contaminated document(s)",
+                    file=sys.stderr,
+                )
+                return 1
+        decontamination = {
+            "method": decontamination["method"],
+            "drop_contaminated_default_for": list(DROP_CONTAMINATED_DEFAULT_V3),
+            "required_clean_splits": list(REQUIRED_CLEAN_SPLITS_V3),
+            "benchmarks": decontamination["benchmarks"],
+            "benchmark_line_count": decontamination["benchmark_line_count"],
+            **({"coverage": decontamination["coverage"]} if "coverage" in decontamination else {}),
+            "status": "verified",
+            "sets": decontamination["sets"],
+        }
+        man = build_v3_committed_dict(
+            bins=bins,
+            decontamination=decontamination,
+            manifest_status=MANIFEST_STATUS_POPULATED,
+        )
     else:
         tokenizers = {}
         for name in (
@@ -375,8 +452,12 @@ def build(version: int = 3, committed_only: bool = False) -> int:
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(man, indent=2, ensure_ascii=False) + "\n")
+    try:
+        shown = str(out_path.relative_to(REPO))
+    except ValueError:
+        shown = str(out_path)
     print(
-        f"wrote {out_path.relative_to(REPO)}: {len(bins)} bins, "
+        f"wrote {shown}: {len(bins)} bins, "
         f"{len(man['tokenizers_sha256'])} tokenizer hashes, {len(man['sources'])} sources"
     )
     return 0
@@ -387,8 +468,165 @@ def fail(msgs: list[str], msg: str) -> None:
     msgs.append(msg)
 
 
-def check(hash_bins: bool, version: int = 3) -> int:
-    mpath = manifest_path(version)
+def _resolve_sft_labels_path(label_output: str, mix_dir: Path, mix_dir_overridden: bool) -> Path:
+    p = Path(label_output)
+    if p.is_absolute():
+        return p
+    if mix_dir_overridden:
+        cand = mix_dir / p.name
+        if cand.exists():
+            return cand
+    repo_cand = REPO / p
+    if repo_cand.exists():
+        return repo_cand
+    return mix_dir / p.name
+
+
+def _validate_populated_records(
+    man: dict,
+    version: int,
+    bad: list[str],
+    *,
+    hash_bins: bool,
+    mix_dir: Path,
+    mix_dir_overridden: bool,
+) -> None:
+    expected_bins = BINS_V3 if version >= 3 else BINS_V2
+    if version >= 3:
+        status = man.get("manifest_status")
+        if status != MANIFEST_STATUS_POPULATED:
+            fail(
+                bad,
+                f"v3 manifest_status is {status!r} (expected {MANIFEST_STATUS_POPULATED!r}); "
+                "run full v3 corpus build + `manifest.py build --version 3`",
+            )
+
+    bins = man.get("bins")
+    if not isinstance(bins, dict) or not bins:
+        fail(
+            bad,
+            f"bins is empty — expected all {len(expected_bins)} v{version} dataset bins with sha256 hashes",
+        )
+        bins = {}
+    else:
+        missing_bins = [b for b in expected_bins if b not in bins]
+        if missing_bins:
+            fail(bad, f"bins missing required v{version} entries: {', '.join(missing_bins)}")
+
+    for b, entry in bins.items():
+        if not isinstance(entry, dict):
+            fail(bad, f"{b}: bin entry is not an object")
+            continue
+        sha = entry.get("sha256")
+        if not _is_hex(sha, 64):
+            fail(bad, f"{b}: sha256 missing or malformed ({sha!r})")
+        tokens = entry.get("tokens")
+        if not isinstance(tokens, int) or tokens <= 0:
+            fail(bad, f"{b}: token count missing or non-positive ({tokens!r})")
+
+        sft_labels = entry.get("sft_labels")
+        if version >= 3 and b == "sft_train.bin" and not isinstance(sft_labels, dict):
+            fail(bad, "sft_train.bin: v3 manifest missing sft_labels metadata/sha256")
+        if sft_labels is not None:
+            if not isinstance(sft_labels, dict):
+                fail(bad, f"{b}: sft_labels is not an object")
+            else:
+                lbl_sha = sft_labels.get("sha256")
+                lbl_out = sft_labels.get("output")
+                if not _is_hex(lbl_sha, 64):
+                    fail(bad, f"{b}: sft_labels.sha256 missing or malformed ({lbl_sha!r})")
+                if not isinstance(lbl_out, str) or not lbl_out:
+                    fail(bad, f"{b}: sft_labels.output missing")
+
+        if hash_bins:
+            p = mix_dir / b
+            if not p.exists():
+                fail(bad, f"{b}: bin missing locally ({p})")
+            elif _is_hex(sha, 64):
+                got = sha256_file(p)
+                if got != sha:
+                    fail(bad, f"{b}: sha256 {got[:12]}… != manifest {sha[:12]}…")
+                else:
+                    print(f"  PASS  {b} ({tokens:,} tokens)")
+
+            if isinstance(sft_labels, dict) and isinstance(sft_labels.get("output"), str) and _is_hex(sft_labels.get("sha256"), 64):
+                lp = _resolve_sft_labels_path(sft_labels["output"], mix_dir, mix_dir_overridden)
+                if not lp.exists():
+                    fail(bad, f"{b}: sft_labels file missing locally ({lp})")
+                else:
+                    got_lbl = sha256_file(lp)
+                    if got_lbl != sft_labels["sha256"]:
+                        fail(
+                            bad,
+                            f"{b}: sft_labels sha256 {got_lbl[:12]}… != manifest {sft_labels['sha256'][:12]}…",
+                        )
+                    else:
+                        print(f"  PASS  {lp.name} (sft_labels hash)")
+
+    sources = man.get("sources")
+    if not isinstance(sources, dict) or not sources:
+        fail(bad, "sources missing or empty")
+    else:
+        for name, src in sources.items():
+            if not isinstance(src, dict):
+                fail(bad, f"sources.{name}: not an object")
+                continue
+            repo = src.get("repo", "")
+            if isinstance(repo, str) and repo.startswith("local:"):
+                continue
+            rev = src.get("revision")
+            if not _is_hex(rev, 40):
+                fail(bad, f"sources.{name}: HF revision missing or not 40-char hex ({rev!r})")
+            files = src.get("files")
+            if not isinstance(files, list) or not files:
+                fail(bad, f"sources.{name}: files list missing or empty")
+        stack_files = set(sources.get("stack", {}).get("files") or [])
+        val_files = set(sources.get("stack-val", {}).get("files") or [])
+        overlap = sorted(stack_files & val_files)
+        if overlap:
+            fail(bad, f"sources.stack and stack-val share files: {overlap}")
+
+    decon = man.get("decontamination")
+    if not isinstance(decon, dict):
+        fail(bad, "decontamination record missing")
+    else:
+        sets = decon.get("sets")
+        if not isinstance(sets, dict) or not sets:
+            fail(bad, "decontamination.sets is empty — run tools/hfcorpus/decontaminate.py")
+            sets = {}
+        required_clean = (
+            decon.get("required_clean_splits") or REQUIRED_CLEAN_SPLITS_V3
+            if version >= 3
+            else ("val-stack", "val-web", "val-sft")
+        )
+        for split in required_clean:
+            entry = sets.get(split)
+            if not isinstance(entry, dict):
+                fail(bad, f"decontamination.sets missing required clean split '{split}'")
+                continue
+            docs = entry.get("documents", 0)
+            if not isinstance(docs, int) or docs <= 0:
+                fail(bad, f"decontamination.sets.{split}: documents must be > 0 (got {docs!r})")
+            if entry.get("contaminated_documents") != 0:
+                fail(
+                    bad,
+                    f"decontamination.sets.{split}: contaminated_documents={entry.get('contaminated_documents')!r} (expected 0)",
+                )
+        if version < 3:
+            for train_split in ("stack-train", "web-train", "sft-train"):
+                if train_split not in sets:
+                    fail(bad, f"decontamination.sets missing train split '{train_split}'")
+
+
+def check(
+    hash_bins: bool,
+    version: int = 3,
+    *,
+    require_populated: bool = False,
+    manifest_override: Path | None = None,
+    mix_dir_override: Path | None = None,
+) -> int:
+    mpath = manifest_override if manifest_override is not None else manifest_path(version)
     if not mpath.exists():
         print(f"check: {mpath} missing — run build first", file=sys.stderr)
         return 1
@@ -444,18 +682,46 @@ def check(hash_bins: bool, version: int = 3) -> int:
         except ValueError as exc:
             fail(bad, str(exc))
 
-    if hash_bins:
-        mix_dir = MIX_V3 if version >= 3 else MIX_V2
-        for b, entry in man.get("bins", {}).items():
-            p = mix_dir / b
-            if not p.exists():
-                fail(bad, f"{b}: bin missing locally")
-                continue
-            got = sha256_file(p)
-            if got != entry["sha256"]:
-                fail(bad, f"{b}: sha256 {got[:12]}… != manifest {entry['sha256'][:12]}…")
-            else:
-                print(f"  PASS  {b} ({entry['tokens']:,} tokens)")
+        status = man.get("manifest_status")
+        if status not in (MANIFEST_STATUS_SCHEMA_ONLY, MANIFEST_STATUS_POPULATED):
+            fail(
+                bad,
+                f"v3 manifest_status must be {MANIFEST_STATUS_SCHEMA_ONLY!r} or "
+                f"{MANIFEST_STATUS_POPULATED!r} (got {status!r})",
+            )
+        elif status == MANIFEST_STATUS_SCHEMA_ONLY and (
+            man.get("bins") or man.get("decontamination", {}).get("sets")
+        ):
+            fail(
+                bad,
+                "v3 manifest_status is 'schema-only' but bins or decontamination.sets is non-empty",
+            )
+
+    mix_dir = (
+        mix_dir_override
+        if mix_dir_override is not None
+        else (MIX_V3 if version >= 3 else MIX_V2)
+    )
+    should_check_populated = (
+        hash_bins
+        or require_populated
+        or (
+            version >= 3
+            and (
+                man.get("manifest_status") == MANIFEST_STATUS_POPULATED
+                or bool(man.get("bins"))
+            )
+        )
+    )
+    if should_check_populated:
+        _validate_populated_records(
+            man,
+            version,
+            bad,
+            hash_bins=hash_bins,
+            mix_dir=mix_dir,
+            mix_dir_overridden=mix_dir_override is not None,
+        )
 
     print(f"check: {'FAIL — ' + str(len(bad)) + ' problem(s)' if bad else 'OK'}")
     return 1 if bad else 0
@@ -473,12 +739,17 @@ def main() -> int:
     ap.add_argument(
         "--hash-bins",
         action="store_true",
-        help="also re-hash local bins (check only)",
+        help="also re-hash local bins and require populated dataset hashes (check only)",
+    )
+    ap.add_argument(
+        "--require-populated",
+        action="store_true",
+        help="require populated bin hashes, HF source revisions/files, and decontamination sets (check only)",
     )
     args = ap.parse_args()
     if args.mode == "build":
         return build(version=args.version, committed_only=args.committed_only)
-    return check(args.hash_bins, version=args.version)
+    return check(args.hash_bins, version=args.version, require_populated=args.require_populated)
 
 
 if __name__ == "__main__":

@@ -1029,6 +1029,14 @@ macro_rules! for_each_runtime_fn {
             [optimizer] nsl_param_store_bf16(i64, i64, i64) -> i64 = param_storage::nsl_param_store_bf16;
             [optimizer] nsl_param_store_f32(i64) -> i64 = param_storage::nsl_param_store_f32;
             [optimizer] nsl_param_store_converted() -> i64 = param_storage::nsl_param_store_converted;
+            // Master-weight-free OS4-RHT4-PrecondQMC-v14 (sm_120a) storage,
+            // compressed transient RHT-64/INT8-64 gradient accumulation, and
+            // multi-tensor PrecondQMCAdamW / PrecondQMCMuonHybrid step.
+            [optimizer] nsl_param_store_os4(i64, i64, i64, i64) -> i64 = os4_storage::nsl_param_store_os4;
+            [optimizer] nsl_os4_wgrad_accum(i64, i64, i64, f64) -> () = os4_storage::nsl_os4_wgrad_accum;
+            [optimizer] nsl_os4_grad_accum(i64, i64, f64) -> () = os4_storage::nsl_os4_grad_accum;
+            [optimizer] nsl_os4_opt_step(i64, i64, f64, f64, f64, f64, f64, f64, f64, i64, i64, f64, i64, i64) -> () = os4_storage::nsl_os4_opt_step;
+            [optimizer] nsl_os4_stats_launched() -> i64 = os4_storage::nsl_os4_stats_launched;
             // Item 8, CSLA half: subset variant — same contract with an extra NslList
             // of i64 param indices (arg 5) selecting which parameters to step. The
             // CSLA layerwise window emits one call per layer group. Same lockstep
@@ -1538,6 +1546,7 @@ mod tests {
         // 702: the five runtime error-slot helpers for fail/catch/try-propagate.
         // 703: nsl_tensor_squeeze.
         // 708: five Phase 3 GPU runtime FFI entries.
-        assert_eq!(RUNTIME_ABI.len(), 708);
+        // 713: five OS4-RHT4-PrecondQMC-v14 (sm_120a) storage/wgrad/optimizer FFI entries.
+        assert_eq!(RUNTIME_ABI.len(), 713);
     }
 }

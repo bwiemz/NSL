@@ -769,6 +769,17 @@ pub extern "C" fn nsl_embedding_backward_accum(
     indices_ptr: i64,
     scale: f64,
 ) {
+    // OS4 TiedInt8 sparse CUB radix-sort scatter-accum directly into the
+    // transient INT8/64 embed gradient buffer (0 f32 [V, D] allocation!).
+    #[cfg(feature = "cuda")]
+    if crate::cuda::os4_route::tied_int8_embed_sparse_accum(
+        acc_ptr,
+        indices_ptr,
+        grad_ptr,
+        scale as f32,
+    ) {
+        return;
+    }
     // The scatter adds rows into the accumulator: a fresh one
     // (`crate::accum_fresh`) is zeroed first.
     crate::accum_fresh::materialize(acc_ptr);

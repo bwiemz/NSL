@@ -20,6 +20,7 @@ criterion under `--autocast bf16`).
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
@@ -74,6 +75,27 @@ def reference_grads(
     del model
     torch.cuda.empty_cache()
     return value, grads
+
+
+def find_moved_non_params(
+    init: dict[str, np.ndarray],
+    after: dict[str, np.ndarray],
+    g_ref: dict[str, np.ndarray],
+) -> list[str]:
+    """Non-parameter tensors that changed or became non-finite during the step."""
+    moved: list[str] = []
+    for k, a0 in init.items():
+        if k in g_ref:
+            continue
+        if k not in after or a0.shape != after[k].shape:
+            moved.append(k)
+            continue
+        a1 = after[k]
+        if not (np.all(np.isfinite(a0)) and np.all(np.isfinite(a1))) or (
+            a0.size > 0 and float(np.abs(a0 - a1).max()) > 0.0
+        ):
+            moved.append(k)
+    return moved
 
 
 def main() -> int:
@@ -186,8 +208,15 @@ def main() -> int:
             for name in g_ref
         }
         print(f"batch {i}: loss nsl {nsl_loss:.6f}  torch {loss:.6f}")
+        if not (math.isfinite(nsl_loss) and math.isfinite(loss)):
+            print(f"FAIL: non-finite loss on batch {i} (nsl={nsl_loss}, torch={loss})")
+            failed = True
         rel_b = relative_errors(g_nsl, g_ref)
-        rows = sorted(((rel_b[k], k) for k in g_ref), reverse=True)
+        rows = sorted(
+            ((rel_b[k], k) for k in g_ref),
+            key=lambda item: (math.isnan(item[0]), item[0]),
+            reverse=True,
+        )
         print(
             f"{'parameter':32s} {'|g| torch':>11s} {'|g| nsl':>11s} {'cosine':>9s} {'rel err':>9s}"
         )
@@ -196,10 +225,8 @@ def main() -> int:
             n_ref, n_nsl = float(np.linalg.norm(r)), float(np.linalg.norm(x))
             cos = float((r * x).sum() / (n_ref * n_nsl + 1e-300))
             print(f"{name:32s} {n_ref:11.4e} {n_nsl:11.4e} {cos:9.6f} {rel:9.2e}")
-        # A tensor the reference does not train must not have moved.
-        moved = [
-            k for k in init if k not in g_ref and np.abs(init[k] - after[k]).max() > 0
-        ]
+        # A tensor the reference does not train must not have moved (or become non-finite).
+        moved = find_moved_non_params(init, after, g_ref)
         if moved:
             print(
                 f"FAIL: NSL updated tensors that are not parameters of the reference: {moved[:8]}"
@@ -218,6 +245,9 @@ def main() -> int:
                 packing=a.packing,
                 pack_separator=a.pack_separator,
             )
+            if not math.isfinite(loss_ac):
+                print(f"FAIL: non-finite torch autocast loss on batch {i}: {loss_ac}")
+                failed = True
             spreads["a"].append(Spread.of(relative_errors(g_ac, g_ref)))
             spreads["c"].append(Spread.of(relative_errors(g_nsl, g_ac)))
             print(f"batch {i}: torch autocast loss {loss_ac:.6f}")
@@ -231,7 +261,12 @@ def main() -> int:
                     f"batch {i}: {label}  median {sp.median:.2e}  worst {sp.worst:.2e}"
                 )
         else:
-            verdict = "ok" if b.worst <= a.tol else "FAIL"
+            ok = (
+                math.isfinite(b.median)
+                and math.isfinite(b.worst)
+                and b.worst <= a.tol
+            )
+            verdict = "ok" if ok else "FAIL"
             failed |= verdict == "FAIL"
             print(
                 f"{verdict}: {len(rel_b)} parameters, median relative error {b.median:.2e}, worst {b.worst:.2e} (tolerance {a.tol:.0e})"

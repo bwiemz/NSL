@@ -374,6 +374,12 @@ pub const EXEC_MARKERS: &[ExecMarker] = &[
          run, declines, and weight images quantized against reused",
     ),
     m(
+        "[os4]",
+        &["crates/nsl-runtime/src/args.rs"],
+        "OS4-RHT4-PrecondQMC-v14 sub-4-bit training counts at exit (NSL_BF16_LT_COUNTER=1): \
+         fwd, dgrad, dgrad-acc, wgrad, opt, exempt, tied_emb, and declined",
+    ),
+    m(
         "[nsl-matmul]",
         &[
             "crates/nsl-runtime/src/storage_dt.rs",

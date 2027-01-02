@@ -1195,6 +1195,22 @@ pub extern "C" fn nsl_tensor_matmul(a_ptr: i64, b_ptr: i64, flags: u8) -> i64 {
         }
         return out;
     }
+    #[cfg(feature = "cuda")]
+    {
+        let tb_dt = NslTensor::from_ptr_ref(b_ptr).dtype;
+        if tb_dt == super::DTYPE_OS4_B32 || tb_dt == super::DTYPE_INT8_FP16_BLK64 {
+            let a_dt = NslTensor::from_ptr_ref(a_ptr).dtype;
+            let eff_tag = if a_dt == super::DTYPE_BF16 {
+                super::DTYPE_BF16
+            } else {
+                super::DTYPE_F32
+            };
+            if let Some(res) = crate::cuda::os4_route::matmul(a_ptr, b_ptr, eff_tag, None) {
+                release_relinquished(a_ptr, b_ptr, flags);
+                return res;
+            }
+        }
+    }
     super::require_same_dtype("nsl_tensor_matmul", a_ptr, b_ptr);
     use crate::tensor::fbip_flags::{relinquish_a, relinquish_b};
     let relinq_a = relinquish_a(flags);

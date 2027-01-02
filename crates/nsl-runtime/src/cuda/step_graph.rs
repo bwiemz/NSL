@@ -550,6 +550,7 @@ pub extern "C" fn nsl_step_graph_begin(
                     assert_eq!(rc, CUresult::CUDA_SUCCESS, "step_graph ctrl H2D failed");
                 }
             }
+            super::super::os4_route::refresh_graph_hparams(lr);
             let rc = unsafe { cuGraphLaunch(exec as CUgraphExec, stream) };
             assert_eq!(rc, CUresult::CUDA_SUCCESS, "step_graph cuGraphLaunch failed: {rc:?}");
             if slot_ev != 0 {
@@ -683,6 +684,7 @@ pub extern "C" fn nsl_step_graph_end(loss_ptr: i64) -> i64 {
             );
         }
     }
+    super::super::os4_route::refresh_graph_hparams(lr);
     let rc_launch = unsafe { cuGraphLaunch(exec, stream) };
     assert_eq!(rc_launch, CUresult::CUDA_SUCCESS, "step_graph initial launch failed: {rc_launch:?}");
     if slot_ev != 0 {

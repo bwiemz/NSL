@@ -1275,6 +1275,24 @@ pub static REGISTRY: &[EnvVar] = &[
         "Test harness only: marks the re-exec'd child that drives the ONNX block-packed-dtype refusal, so the parent can assert its exit code."
     ),
     var!(
+        "NSL_OS4_EXEMPT_SET",
+        Enum,
+        "l0_core_v | all_kv | l0_full_v | none",
+        "l0_core_v",
+        Behavior,
+        Runtime,
+        "Selects which sensitive projections param_dtype=\"os4\" keeps in INT8/blk64 (8.25 EBPP) instead of OS4_B32 (4.50 EBPP)."
+    ),
+    var!(
+        "NSL_OS4_LIB_PATH",
+        Path,
+        "filesystem path to libnsl_os4_sm120.so",
+        "unset (auto-probes beside exe, target/os4_sm120/, and standard library paths)",
+        Platform,
+        Runtime,
+        "Explicit path to the standalone sm_120a OS4 kernel library (libnsl_os4_sm120.so) loaded by param_dtype=\"os4\"."
+    ),
+    var!(
         "NSL_PARAM_DTYPE_TEST_MODES",
         Bool,
         "1 only (exact match)",

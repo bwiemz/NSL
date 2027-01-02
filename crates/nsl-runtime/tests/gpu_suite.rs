@@ -72,6 +72,9 @@ mod mx_quant_gpu;
 #[cfg(all(feature = "cuda", feature = "test-hooks"))]
 #[path = "gpu_suite/mx_route_gpu.rs"]
 mod mx_route_gpu;
+#[cfg(all(feature = "cuda", feature = "test-hooks"))]
+#[path = "gpu_suite/os4_kernel_parity_gpu.rs"]
+mod os4_kernel_parity_gpu;
 #[path = "gpu_suite/precision_cast_gpu_dispatch.rs"]
 mod precision_cast_gpu_dispatch;
 #[path = "gpu_suite/quantize_gpu_device.rs"]

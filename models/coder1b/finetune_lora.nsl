@@ -3,6 +3,13 @@
 #
 # Run (from models/coder1b/):
 #   nsl run --source-ad --checkpoint-blocks --checkpoint-selective --fuse-rmsnorm-backward finetune_lora.nsl
+#   nsl run --source-ad --checkpoint-blocks --checkpoint-selective --fuse-rmsnorm-backward finetune_lora.nsl -- checkpoints/pretrain_prod_final.nslm
+#
+# Base checkpoint selection order (when no CLI path is passed):
+#   1. checkpoints/pretrain_prod_final.nslm
+#   2. checkpoints/pretrain_bf16_final.nslm
+#   3. checkpoints/pretrain_prod_state.nslm
+#   4. checkpoints/pretrain_bf16_state.nslm
 
 from model import NSLCoder
 from nsl.nn.losses import cross_entropy
@@ -11,14 +18,35 @@ from nsl.nn.losses import cross_entropy
 @adapter(type=lora, target=["GQAttention.wq", "GQAttention.wk", "GQAttention.wv", "GQAttention.wo", "SwiGLUFFN.w_gate", "SwiGLUFFN.w_up", "SwiGLUFFN.w_down"], rank=16, alpha=32)
 let m = NSLCoder()
 
-if file_exists("checkpoints/pretrain_prod_state.nslm"):
-    model_load(m, "checkpoints/pretrain_prod_state.nslm")
-    print("Loaded pretrained base weights for LoRA SFT.")
+let cli_args = args()
+let ckpt_path = ""
+if len(cli_args) > 1:
+    ckpt_path = cli_args[1]
+    if not file_exists(ckpt_path):
+        print("ERROR: checkpoint not found: " + ckpt_path)
+        exit(1)
+elif file_exists("checkpoints/pretrain_prod_final.nslm"):
+    ckpt_path = "checkpoints/pretrain_prod_final.nslm"
+elif file_exists("checkpoints/pretrain_bf16_final.nslm"):
+    ckpt_path = "checkpoints/pretrain_bf16_final.nslm"
+elif file_exists("checkpoints/pretrain_prod_state.nslm"):
+    ckpt_path = "checkpoints/pretrain_prod_state.nslm"
+elif file_exists("checkpoints/pretrain_bf16_state.nslm"):
+    ckpt_path = "checkpoints/pretrain_bf16_state.nslm"
+
+if ckpt_path != "":
+    model_load(m, ckpt_path)
+    print("Loaded pretrained base weights for LoRA SFT: " + ckpt_path)
+else:
+    print("WARNING: No pretrained checkpoint found in checkpoints/ (checked pretrain_prod_final.nslm, pretrain_bf16_final.nslm, pretrain_prod_state.nslm, pretrain_bf16_state.nslm) — LoRA fine-tuning random base weights.")
 
 m.to(cuda)
 
 let sft_tokens = load_mmap("../../data/tokens/v3/sft_train.bin", 3)
-let sft_labels = load_mmap("../../data/tokens/v3/sft_labels.bin", 2)
+let sft_labels_path = "../../data/tokens/v3/sft_train_labels.bin"
+if not file_exists(sft_labels_path):
+    sft_labels_path = "../../data/tokens/v3/sft_labels.bin"
+let sft_labels = load_mmap(sft_labels_path, 2)
 let loader = DataLoader(
     sft_tokens,
     labels=sft_labels,

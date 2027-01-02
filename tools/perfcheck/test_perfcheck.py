@@ -47,57 +47,93 @@ def import_twin() -> Any:
 class FlopsPerToken(unittest.TestCase):
     def test_coder_1b_by_hand(self) -> None:
         s = pc.read_shape("1b", None, None, None)
-        # Per layer: q 2048x2048, k and v 2048x512 each, o 2048x2048, SwiGLU 3 x 2048x8192.
-        per_layer = 2048 * 2048 + 2 * 2048 * 512 + 2048 * 2048 + 3 * 2048 * 8192
-        self.assertEqual(per_layer, 60_817_408)
-        matmul = 16 * per_layer + 2048 * 49152  # + tied LM head
+        # v3 Coder-1B: d 1536, 24 query / 4 KV heads of 64, d_ff 6144, 28 layers, vocab 32768, seq 2048.
+        per_layer = 1536 * 1536 + 2 * 1536 * 256 + 1536 * 1536 + 3 * 1536 * 6144
+        self.assertEqual(per_layer, 33_816_576)
+        matmul = 28 * per_layer + 1536 * 32768  # + tied LM head
+        self.assertEqual(matmul, 997_195_776)
         self.assertEqual(s.matmul_params(), matmul)
-        attn = 6 * 16 * 32 * 64 * 2048  # causal score + value matmuls, fwd + bwd
+        attn = 6 * 28 * 24 * 64 * 2048  # causal score + value matmuls, fwd + bwd
         self.assertEqual(s.flops_per_token(), 6 * matmul + attn)
-        self.assertEqual(matmul, 2**30)  # 1,073,741,824: Coder-1B is exactly 2^30 of them
-        self.assertEqual(s.flops_per_token(), 6_845_104_128)
+        self.assertEqual(s.flops_per_token(), 6_511_656_960)
 
     def test_coder_500m_by_hand(self) -> None:
         s = pc.read_shape("500m", None, None, None)
-        # d 1280, 20 query heads and 10 KV heads of 64, d_ff 3520, 24 layers, seq 1024.
-        q = o = 1280 * 1280  # 1,638,400 each
-        kv = 2 * 1280 * 640  # 1,638,400
-        ffn = 3 * 1280 * 3520  # 13,516,800
+        # v3 Coder-500M: d 1024, 16 query / 4 KV heads of 64, d_ff 3840, 32 layers, vocab 32768, seq 2048.
+        q = o = 1024 * 1024  # 1,048,576 each
+        kv = 2 * 1024 * 256  # 524,288
+        ffn = 3 * 1024 * 3840  # 11,796,480
         per_layer = q + kv + o + ffn
-        self.assertEqual(per_layer, 18_432_000)
-        head = 1280 * 49152  # 62,914,560
-        matmul = 24 * per_layer + head
-        self.assertEqual(matmul, 505_282_560)
+        self.assertEqual(per_layer, 14_417_920)
+        head = 1024 * 32768  # 33,554,432
+        matmul = 32 * per_layer + head
+        self.assertEqual(matmul, 494_927_872)
         self.assertEqual(s.matmul_params(), matmul)
-        attn = 6 * 24 * 20 * 64 * 1024  # 188,743,680
+        attn = 6 * 32 * 16 * 64 * 2048  # 402,653,184
         self.assertEqual(s.flops_per_token(), 6 * matmul + attn)
-        self.assertEqual(s.flops_per_token(), 3_220_439_040)
+        self.assertEqual(s.flops_per_token(), 3_372_220_416)
+
+    def test_coder_7b_by_hand(self) -> None:
+        s = pc.read_shape("7b", None, None, None)
+        # v3 Coder-7B: d 4096, 32 query / 8 KV heads of 128, d_ff 14336, 32 layers, vocab 32768, seq 4096.
+        per_layer = 4096 * 4096 + 2 * 4096 * 1024 + 4096 * 4096 + 3 * 4096 * 14336
+        self.assertEqual(per_layer, 218_103_808)
+        matmul = 32 * per_layer + 4096 * 32768  # + untied LM head (embed gather excluded)
+        self.assertEqual(matmul, 7_113_539_584)
+        self.assertEqual(s.matmul_params(), matmul)
+        attn = 6 * 32 * 32 * 128 * 4096
+        self.assertEqual(s.flops_per_token(), 6 * matmul + attn)
+        self.assertEqual(s.flops_per_token(), 45_902_462_976)
 
 
 class RecipeShapes(unittest.TestCase):
     def test_step_matches_the_recipe_literals(self) -> None:
         # The harness reads config.nsl; the recipe states its step as literals in its
-        # DataLoader and train() calls. Two sources, one answer.
-        for size in ("50m", "500m", "1b"):
+        # (possibly multi-line) DataLoader and train() calls. Two sources, one answer.
+        for size in ("50m", "500m", "1b", "7b"):
             s = pc.read_shape(size, None, None, None)
             src = (pc.REPO / "models" / s.directory / "pretrain_prod.nsl").read_text()
-            dl = re.search(r"^let loader = DataLoader\(.*?batch_size=(\d+), seq_len=(\d+)", src,
-                           re.MULTILINE)  # fmt: skip
-            tr = re.search(r"^train\(.*?grad_accumulation=(\d+)", src, re.MULTILINE)
+            dl = re.search(
+                r"^let loader = DataLoader\(([^)]*)\)", src, re.MULTILINE | re.DOTALL
+            )
+            tr = re.search(r"^train\(([^)]*)\):", src, re.MULTILINE | re.DOTALL)
             assert dl is not None and tr is not None, size
+            mb = re.search(r"\bbatch_size=(\d+)", dl.group(1))
+            sq = re.search(r"\bseq_len=(\d+)", dl.group(1))
+            ac = re.search(r"\bgrad_accumulation=(\d+)", tr.group(1))
+            assert mb is not None and sq is not None and ac is not None, size
             self.assertEqual(
                 (s.micro_batch, s.seq, s.accum),
-                (int(dl.group(1)), int(dl.group(2)), int(tr.group(1))),
+                (int(mb.group(1)), int(sq.group(1)), int(ac.group(1))),
                 size,
             )
-        for size in ("500m", "1b"):
-            self.assertEqual(pc.read_shape(size, None, None, None).tokens_per_update, 16384)
+        for size in ("50m", "500m", "1b"):
+            self.assertEqual(pc.read_shape(size, None, None, None).tokens_per_update, 32768, size)
+        self.assertEqual(pc.read_shape("7b", None, None, None).tokens_per_update, 65536)
+
+    def test_with_dropout_rewrites_v3_decoder_block_and_legacy_transformer_block(self) -> None:
+        for size in ("50m", "500m", "1b", "7b"):
+            s = pc.read_shape(size, None, None, None)
+            src = (pc.REPO / "models" / s.directory / "model.nsl").read_text()
+            rewritten = pc.with_dropout(src, "0.1")
+            self.assertIn("const DROPOUT = 0.1\n", rewritten, size)
+            m = re.search(r"DecoderBlock\(([^)]+)\)", rewritten)
+            assert m is not None, size
+            self.assertEqual(m.group(1).split(", ")[5], "0.1", size)
+        legacy = (
+            "const DROPOUT = 0.0\n"
+            "    param blocks: [TransformerBlock; 8] = "
+            "TransformerBlock(512, 8, 4, 64, 1408, 0.0, 1024, 10000.0, 8)\n"
+        )
+        rewritten_legacy = pc.with_dropout(legacy, "0.1")
+        self.assertIn("const DROPOUT = 0.1\n", rewritten_legacy)
+        self.assertIn("TransformerBlock(512, 8, 4, 64, 1408, 0.1, 1024, 10000.0, 8)", rewritten_legacy)
 
     def test_the_twin_builds_the_same_model(self) -> None:
         # ref.py's SIZES and config.nsl are written independently; the harness reads
         # the latter for NSL, the PyTorch arms build the former.
         ref = import_twin()
-        for size in ("500m", "1b"):
+        for size in ("50m", "500m", "1b", "7b"):
             s = pc.read_shape(size, None, None, None)
             c = ref.SIZES[size][1]
             cfg = (pc.REPO / "models" / s.directory / "config.nsl").read_text()
@@ -114,6 +150,61 @@ class RecipeShapes(unittest.TestCase):
             self.assertEqual(const("ROPE_THETA"), c.theta, size)
             self.assertEqual(int(const("MAX_SEQ_LEN")), c.max_seq, size)
             self.assertGreaterEqual(c.max_seq, s.seq, "the twin's RoPE table covers the step")
+
+    def test_perf_model_applies_qk_norm_matching_ref_model(self) -> None:
+        import contextlib
+        from unittest import mock
+
+        ref = import_twin()
+        import torch
+
+        import torch_arm as ta
+
+        cfg = ref.Cfg(
+            vocab=64,
+            d_model=32,
+            n_layers=2,
+            n_heads=4,
+            n_kv_heads=2,
+            head_dim=8,
+            d_ff=48,
+            max_seq=16,
+            qk_norm=True,
+            tied_head=True,
+        )
+        ref_model = ref.RefModel(cfg, None, device="cpu")
+        # Perturb q_norm / k_norm away from ones so omitting QK-Norm changes outputs measurably.
+        with torch.no_grad():
+            for i in range(cfg.n_layers):
+                ref_model.p(f"blocks[{i}].attn.q_norm.weight").fill_(1.7)
+                ref_model.p(f"blocks[{i}].attn.k_norm.weight").fill_(0.6)
+        weights = {k: v.detach().cpu().numpy() for k, v in ref_model.named().items()}
+
+        # Build PerfModel on CPU by patching RefModel.__init__ device arg and sdpa_kernel.
+        orig_init = ref.RefModel.__init__
+
+        def cpu_super_init(self_m: Any, c: Any, w: Any, _dev: str = "cuda") -> None:
+            orig_init(self_m, c, weights, "cpu")
+
+        with (
+            mock.patch.object(ref.RefModel, "__init__", cpu_super_init),
+            mock.patch.object(ta, "sdpa_kernel", lambda *_a, **_kw: contextlib.nullcontext()),
+        ):
+            perf_model = ta.PerfModel(cfg, ckpt="none", attn_cast=None)
+            ids = torch.tensor([[1, 2, 3, 4, 5, 6]], dtype=torch.long)
+            labels = torch.tensor([[2, 3, 4, 5, 6, -100]], dtype=torch.long)
+            ref_loss = ref_model.loss(ids, labels)
+            perf_loss = perf_model.loss(ids, labels)
+            self.assertAlmostEqual(perf_loss.item(), ref_loss.item(), places=5)
+            perf_loss.backward()
+            for i in range(cfg.n_layers):
+                qg = perf_model.p(f"blocks[{i}].attn.q_norm.weight").grad
+                kg = perf_model.p(f"blocks[{i}].attn.k_norm.weight").grad
+                self.assertIsNotNone(qg, f"layer {i} q_norm received no grad")
+                self.assertIsNotNone(kg, f"layer {i} k_norm received no grad")
+                assert qg is not None and kg is not None
+                self.assertGreater(qg.abs().max().item(), 0.0)
+                self.assertGreater(kg.abs().max().item(), 0.0)
 
 
 class Steady(unittest.TestCase):
@@ -211,6 +302,116 @@ class ParamStorage(unittest.TestCase):
         # The compile-time plan line is not the run's conversion either.
         plan = "[param-storage] 112 of 146 parameters stored bf16-split (32 of the GEMMs ...)"
         self.assertEqual(pc.params_converted(plan, "bf16-split"), 0)
+
+
+class Mxfp8Witnesses(unittest.TestCase):
+    BASE_BF16S = (
+        "cuBLAS math mode: BF16\n"
+        "[nsl-matmul] activation storage: bf16 (train precision=\"bf16\": ...)\n"
+    )
+    BASE_MX = (
+        BASE_BF16S
+        + '[nsl-matmul] projection GEMMs: MXFP8 (train gemm_dtype="mxfp8": ...)\n'
+    )
+    MX_OK_LINE = (
+        "[mxfp8] fwd=196 dgrad=84 dgrad-acc=112 wgrad=196 declined=0 "
+        "shared-made=56 shared-used=140 shared-missed=0 "
+        "weight-images quantized=196 reused=196 paired=98 "
+        "lt issued=588 tuned=14 declined=0\n"
+    )
+
+    def test_mx_counts_parses_runtime_line_and_ignores_compile_lines(self) -> None:
+        self.assertIsNone(pc.mx_counts(self.BASE_MX))
+        self.assertIsNone(
+            pc.mx_counts(
+                "[mxfp8] 448 parameter GEMM(s) and every fused weight gradient lowered MXFP8\n"
+            )
+        )
+        c = pc.mx_counts(self.BASE_MX + self.MX_OK_LINE)
+        assert c is not None
+        self.assertEqual(c["fwd"], 196)
+        self.assertEqual(c["dgrad"], 84)
+        self.assertEqual(c["dgrad-acc"], 112)
+        self.assertEqual(c["wgrad"], 196)
+        self.assertEqual(c["declined"], 0)
+        self.assertEqual(c["img-quantized"], 196)
+        self.assertEqual(c["img-reused"], 196)
+        self.assertEqual(c["img-paired"], 98)
+        self.assertEqual(c["lt-issued"], 588)
+        self.assertEqual(c["lt-tuned"], 14)
+        self.assertEqual(c["lt-declined"], 0)
+
+    def test_mxfp8_arm_rejects_banner_only_zero_launches_and_declines(self) -> None:
+        for arm_name in ("nsl_mxm1", "nsl_bf16s_mx", "nsl_bf16s_mx_plain"):
+            a = pc.arm(arm_name)
+            # Positive launches and zero declines pass.
+            self.assertIsNone(pc.check_runtime_witnesses(a, self.BASE_MX + self.MX_OK_LINE))
+            # Banner alone (no runtime [mxfp8] counter line) must be rejected.
+            err_missing = pc.check_runtime_witnesses(a, self.BASE_MX)
+            self.assertIsNotNone(err_missing, arm_name)
+            assert err_missing is not None
+            self.assertIn("[mxfp8]", err_missing)
+            # Zero actual launches must be rejected (both all-zero and any single zero phase).
+            zero_cases = [
+                (
+                    "[mxfp8] fwd=0 dgrad=0 dgrad-acc=0 wgrad=0 declined=0 "
+                    "shared-made=0 shared-used=0 shared-missed=0 "
+                    "weight-images quantized=0 reused=0 paired=0 "
+                    "lt issued=0 tuned=0 declined=0\n"
+                ),
+                (
+                    "[mxfp8] fwd=0 dgrad=0 dgrad-acc=0 wgrad=0 declined=448 "
+                    "shared-made=0 shared-used=0 shared-missed=0 "
+                    "weight-images quantized=0 reused=0 paired=0 "
+                    "lt issued=0 tuned=0 declined=448\n"
+                ),
+                (
+                    "[mxfp8] fwd=196 dgrad=0 dgrad-acc=0 wgrad=196 declined=0 "
+                    "shared-made=0 shared-used=0 shared-missed=0 "
+                    "weight-images quantized=196 reused=0 paired=0 "
+                    "lt issued=392 tuned=10 declined=0\n"
+                ),
+                (
+                    "[mxfp8] fwd=196 dgrad=84 dgrad-acc=112 wgrad=0 declined=0 "
+                    "shared-made=0 shared-used=0 shared-missed=0 "
+                    "weight-images quantized=196 reused=0 paired=0 "
+                    "lt issued=392 tuned=10 declined=0\n"
+                ),
+                (
+                    "[mxfp8] fwd=196 dgrad=84 dgrad-acc=112 wgrad=196 declined=0 "
+                    "shared-made=0 shared-used=0 shared-missed=0 "
+                    "weight-images quantized=196 reused=0 paired=0 "
+                    "lt issued=0 tuned=0 declined=0\n"
+                ),
+            ]
+            for line in zero_cases:
+                msg = pc.check_runtime_witnesses(a, self.BASE_MX + line)
+                self.assertIsNotNone(msg, f"{arm_name} accepted zero-launch log: {line}")
+                assert msg is not None
+                self.assertIn("zero actual MXFP8 launches", msg)
+            # Non-zero declines (route-level or cublasLt-level) must be rejected.
+            for line in (
+                self.MX_OK_LINE.replace("declined=0 shared-made", "declined=2 shared-made"),
+                self.MX_OK_LINE.replace("lt issued=588 tuned=14 declined=0", "lt issued=588 tuned=14 declined=1"),
+            ):
+                msg = pc.check_runtime_witnesses(a, self.BASE_MX + line)
+                self.assertIsNotNone(msg, f"{arm_name} accepted declined log: {line}")
+                assert msg is not None
+                self.assertIn("declined", msg)
+
+    def test_non_mxfp8_arm_accepts_zero_and_rejects_nonzero_mxfp8_launches(self) -> None:
+        bf16s = pc.arm("nsl_bf16s")
+        zero_line = (
+            "[mxfp8] fwd=0 dgrad=0 dgrad-acc=0 wgrad=0 declined=0 "
+            "shared-made=0 shared-used=0 shared-missed=0 "
+            "weight-images quantized=0 reused=0 paired=0 "
+            "lt issued=0 tuned=0 declined=0\n"
+        )
+        self.assertIsNone(pc.check_runtime_witnesses(bf16s, self.BASE_BF16S + zero_line))
+        msg = pc.check_runtime_witnesses(bf16s, self.BASE_BF16S + self.MX_OK_LINE)
+        self.assertIsNotNone(msg)
+        assert msg is not None
+        self.assertIn("non-MXFP8 arm executed MXFP8 GEMMs", msg)
 
 
 class Arms(unittest.TestCase):
@@ -359,9 +560,13 @@ class MemoryArms(unittest.TestCase):
 
     def test_clip_is_part_of_the_build(self) -> None:
         shape = pc.read_shape("1b", None, None, None)
+        self.assertEqual(shape.accum, 8)
         on = pc.program_text(shape, 24, Path("/t.bin"), grad_clip=True)
         off = pc.program_text(shape, 24, Path("/t.bin"), grad_clip=False)
-        train = 'train(model=m, epochs=1, grad_accumulation=4, schedule_unit="optimizer_step"'
+        train = (
+            f'train(model=m, epochs=1, grad_accumulation={shape.accum}, '
+            'schedule_unit="optimizer_step"'
+        )
         self.assertIn(train + ", grad_clip=1.0):\n", on)
         self.assertIn(train + "):\n", off)
         self.assertNotIn("grad_clip=", off)

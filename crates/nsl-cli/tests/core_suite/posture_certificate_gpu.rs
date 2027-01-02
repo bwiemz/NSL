@@ -323,6 +323,15 @@ fn compare_arms(arm: Arm, steps: usize, clip: Option<f64>, tag: &str, env: &[(&s
     for k in names {
         let d_cpu: Vec<f64> = cpu.init[k].iter().zip(&cpu.end[k]).map(|(a, b)| (*b - *a) as f64).collect();
         let d_gpu: Vec<f64> = gpu.init[k].iter().zip(&gpu.end[k]).map(|(a, b)| (*b - *a) as f64).collect();
+        // `f64::max` returns the non-NaN operand, so refuse non-finite updates before folding.
+        assert!(
+            d_cpu.iter().all(|v| v.is_finite()),
+            "{tag}: CPU parameter {k} has non-finite update"
+        );
+        assert!(
+            d_gpu.iter().all(|v| v.is_finite()),
+            "{tag}: GPU parameter {k} has non-finite update"
+        );
         let scale = d_cpu.iter().fold(0.0f64, |m, v| m.max(v.abs()));
         if !trainable(k) {
             // Configuration scalars and RoPE tables: neither arm may move them.
@@ -483,6 +492,11 @@ fn posture_accumulation_identity() {
             }
             let dw: Vec<f64> = v0.iter().zip(&whole.end[k]).map(|(a, b)| (*b - *a) as f64).collect();
             let ds: Vec<f64> = split.init[k].iter().zip(&split.end[k]).map(|(a, b)| (*b - *a) as f64).collect();
+            // `f64::max` returns the non-NaN operand, so refuse non-finite updates before folding.
+            assert!(
+                dw.iter().all(|v| v.is_finite()) && ds.iter().all(|v| v.is_finite()),
+                "{tag}: parameter {k} has non-finite update"
+            );
             let scale = dw.iter().fold(0.0f64, |m, v| m.max(v.abs()));
             assert!(scale > 0.0, "{tag}: {k} never updated");
             worst = worst.max(dw.iter().zip(&ds).fold(0.0f64, |m, (a, b)| m.max((a - b).abs())) / scale);

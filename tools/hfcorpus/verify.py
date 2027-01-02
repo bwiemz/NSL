@@ -104,11 +104,21 @@ def verify_sft_labels(
     labels: np.ndarray,
     ignore_index: int = IGNORE_INDEX,
 ) -> tuple[bool, str]:
-    """Verify an aligned i32 SFT label stream against its u16 token stream."""
+    """Verify a pre-shifted i32 SFT next-token label stream against its u16 token stream.
+
+    Position `t` in `labels` must either be `ignore_index` (-100) or equal
+    `tokens[t + 1]` (matching `DataLoader(..., labels=...)` verbatim alignment).
+    The final position `labels[-1]` has no next token and must be `ignore_index`.
+    """
     if tokens.size != labels.size:
         return False, f"length mismatch: {tokens.size} tokens vs {labels.size} labels"
     if tokens.size == 0:
         return False, "empty stream"
+    if int(labels[-1]) != ignore_index:
+        return (
+            False,
+            f"final label position must be {ignore_index} (no next token), got {int(labels[-1])}",
+        )
     supervised_mask = labels != ignore_index
     supervised = int(supervised_mask.sum())
     masked = int(labels.size) - supervised
@@ -116,9 +126,15 @@ def verify_sft_labels(
         return False, "zero supervised tokens (all -100)"
     if masked == 0:
         return False, "zero masked tokens (prompt turns were not masked)"
-    mismatches = int((labels[supervised_mask] != tokens[supervised_mask].astype(np.int32)).sum())
+    sup_prefix = supervised_mask[:-1]
+    mismatches = int(
+        (labels[:-1][sup_prefix] != tokens[1:][sup_prefix].astype(np.int32)).sum()
+    )
     if mismatches > 0:
-        return False, f"{mismatches} supervised label(s) disagree with token stream"
+        return (
+            False,
+            f"{mismatches} supervised label(s) disagree with next-token stream tokens[t+1]",
+        )
     return True, f"{supervised:,} supervised / {masked:,} masked ({100.0 * supervised / labels.size:.1f}%)"
 
 

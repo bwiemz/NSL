@@ -181,8 +181,28 @@ impl Compiler<'_> {
         precision_bf16: bool,
         param_dtype: Option<nsl_semantic::train_config::ParamDtype>,
     ) -> Result<bool, CodegenError> {
+        if param_dtype == Some(nsl_semantic::train_config::ParamDtype::Os4)
+            && let Some(
+                bad @ (nsl_semantic::train_config::GemmDtype::Bf16
+                | nsl_semantic::train_config::GemmDtype::Fp8),
+            ) = key
+        {
+            return Err(CodegenError::new(format!(
+                "param_dtype=\"os4\" supports gemm_dtype=\"mxfp8\" (default, Path B QMMA.SF) or \
+                 \"nvfp4\" (Path C OMMA.SF) only; gemm_dtype=\"{}\" is not supported with \
+                 param_dtype=\"os4\". Drop gemm_dtype= or use \"mxfp8\"/\"nvfp4\"",
+                bad.as_str()
+            )));
+        }
+        let effective_key = if key.is_none()
+            && param_dtype == Some(nsl_semantic::train_config::ParamDtype::Os4)
+        {
+            Some(nsl_semantic::train_config::GemmDtype::Mxfp8)
+        } else {
+            key
+        };
         let mx = crate::stmt_train::storage_plan::block_gemm_mxfp8(
-            key,
+            effective_key,
             crate::stmt_train::storage_plan::mxfp8_env(),
         )
         .map_err(CodegenError::new)?;
@@ -193,18 +213,17 @@ impl Compiler<'_> {
                  precision=\"bf16\", gemm_dtype=\"mxfp8\" on this block, or drop gemm_dtype= from the program",
             ));
         }
-        if key.is_none() && !mx {
+        if effective_key.is_none() && !mx {
             return Ok(false);
         }
         if !precision_bf16 {
             return Err(CodegenError::new(
-                crate::stmt_train::storage_plan::gemm_dtype_needs_bf16(key),
+                crate::stmt_train::storage_plan::gemm_dtype_needs_bf16(effective_key),
             ));
         }
         if !mx {
             return Ok(false);
         }
-        let _ = param_dtype;
         if !self.gemm_mxfp8 {
             return Err(CodegenError::new(
                 "gemm_dtype=\"mxfp8\" is supported on a top-level train block only: the program's execution \
@@ -269,9 +288,15 @@ impl Compiler<'_> {
             ),
         ];
         if let Some((_, flag)) = refused.iter().find(|(on, _)| *on) {
+            let reason = if pd == nsl_semantic::train_config::ParamDtype::Os4 {
+                "OS4-RHT4-PrecondQMC-v14 stores zero-master compressed weights and 4-bit \
+                 PrecondQMC optimizer state resident on a single Blackwell GPU"
+            } else {
+                "the bf16 parameters are stepped only by the fused multi-tensor AdamW launch, \
+                 on one device, with the optimizer state resident"
+            };
             return Err(CodegenError::new(format!(
-                "param_dtype=\"{name}\" does not compose with {flag}: the bf16 parameters are stepped only by the \
-                 fused multi-tensor AdamW launch, on one device, with the optimizer state resident, and {flag} \
+                "param_dtype=\"{name}\" does not compose with {flag}: {reason}, and {flag} \
                  takes another path. Drop {flag}, or drop param_dtype="
             )));
         }
@@ -342,6 +367,7 @@ pub(crate) fn param_storage_fingerprint(
         ParamDtype::Bf16Sr => Some(",pdt=bf16sr"),
         ParamDtype::Bf16Master => Some(",pdt=bf16master"),
         ParamDtype::Bf16MasterTz => Some(",pdt=bf16mastertz"),
+        ParamDtype::Os4 => Some(",pdt=os4"),
     }
 }
 
@@ -356,6 +382,7 @@ pub(crate) fn param_storage_wire(pd: nsl_semantic::train_config::ParamDtype) -> 
         ParamDtype::Bf16Sr => Some(wire::SR),
         ParamDtype::Bf16Master => Some(wire::MASTER),
         ParamDtype::Bf16MasterTz => Some(wire::MASTER_TZ),
+        ParamDtype::Os4 => Some(wire::OS4),
     }
 }
 

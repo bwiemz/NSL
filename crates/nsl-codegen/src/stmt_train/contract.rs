@@ -635,7 +635,35 @@ impl Compiler<'_> {
         // on single-step GPU BF16).
         let first_moment_bf16 = optim_cfg.optimizer.first_moment_dtype
             == nsl_semantic::optim_config::MomentDtype::Bf16;
-        let (fase_plan, fase_deferred) = if grad_accumulation_steps == 1
+        let os4_storage =
+            self.param_storage == Some(nsl_semantic::train_config::ParamDtype::Os4);
+        let (fase_plan, fase_deferred) = if os4_storage
+            && self.activation_bf16
+            && matches!(optimizer_name.as_str(), "adamw" | "adam" | "muon")
+            && !self.compile_options.diagnostics.training_reference
+            && !self.compile_options.train.layerwise_accum
+            && !self.compile_options.train.optim_state_offload
+            && self.features.zero_stage.is_none()
+            && !self.bus.has_wggo_overrides()
+        {
+            let mut p = fase_plan;
+            p.mode = crate::fase::FaseMode::Deferred;
+            p.two_phase_clip = grad_clip < f64::MAX;
+            #[cfg(feature = "experimental-fase")]
+            {
+                p.backward_phases = vec![if p.two_phase_clip {
+                    crate::fase::BackwardPhase::FinalTwoPhase
+                } else {
+                    crate::fase::BackwardPhase::FinalFused
+                }];
+            }
+            #[cfg(not(feature = "experimental-fase"))]
+            {
+                p.backward_phases = vec![crate::fase::BackwardPhase];
+            }
+            p.rationale = format!("{optimizer_name} (OS4 zero-master FASE compressed-grad path)");
+            (p, true)
+        } else if grad_accumulation_steps == 1
             && self.cuda_sm().is_some()
             && self.activation_bf16
             && matches!(optimizer_name.as_str(), "adamw" | "adam")

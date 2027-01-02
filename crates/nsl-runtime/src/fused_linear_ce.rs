@@ -1296,6 +1296,20 @@ pub extern "C" fn nsl_fused_linear_ce_forward_gemm(
     #[cfg(feature = "cuda")]
     {
         let rows = (b * s) as u64;
+        if let Some(rc) = crate::cuda::os4_route::fused_lce_forward_gemm_os4(
+            x_ptr as u64,
+            w_ptr as u64,
+            targets_ptr as u64,
+            loss_out_ptr as u64,
+            lse_out_ptr as u64,
+            rows as usize,
+            v as usize,
+            h as usize,
+            has_bias != 0,
+        ) {
+            FUSED_LCE_LAUNCH_COUNTS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return rc;
+        }
         let rc = crate::cuda::fused_ce_kernels::gemm_forward(
             x_ptr as u64,
             w_ptr as u64,
@@ -1401,6 +1415,28 @@ pub extern "C" fn nsl_fused_linear_ce_backward_gemm_acc(
     dw_alpha_bits: i64,
 ) -> i64 {
     let acc = crate::tensor::NslTensor::from_ptr_ref(dw_acc);
+    #[cfg(feature = "cuda")]
+    if acc.dtype == crate::tensor::DTYPE_INT8_FP16_BLK64 && acc.device > 0 {
+        if let Some(rc) = crate::cuda::os4_route::fused_lce_backward_gemm_os4(
+            f32::from_bits(grad_output_bits as u32),
+            x_ptr as u64,
+            w_ptr as u64,
+            targets_ptr as u64,
+            lse_ptr as u64,
+            dx_out_ptr as u64,
+            0,
+            (b * s) as usize,
+            v as usize,
+            h as usize,
+            num_valid,
+            has_bias != 0,
+            f32::from_bits(dw_alpha_bits as u32),
+            true,
+        ) {
+            FUSED_LCE_LAUNCH_COUNTS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return rc;
+        }
+    }
     if acc.dtype != 1 || acc.device == 0 || !acc.is_contiguous() || acc.len != v * h {
         crate::fatal::die(
             crate::fatal::Fatal::ShapeMismatch,
@@ -1481,6 +1517,29 @@ pub extern "C" fn nsl_fused_linear_ce_forward_gemm_grad(
     dw_alpha_bits: i64,
 ) -> i64 {
     let acc = crate::tensor::NslTensor::from_ptr_ref(dw_acc);
+    let grad = f32::from_bits(grad_bits as u32);
+    let dw_alpha = f32::from_bits(dw_alpha_bits as u32);
+    #[cfg(feature = "cuda")]
+    if acc.dtype == crate::tensor::DTYPE_INT8_FP16_BLK64 && acc.device > 0 {
+        if let Some(rc) = crate::cuda::os4_route::fused_lce_forward_gemm_grad_os4(
+            x_ptr as u64,
+            w_ptr as u64,
+            targets_ptr as u64,
+            loss_out_ptr as u64,
+            dx_out_ptr as u64,
+            (b * s) as usize,
+            v as usize,
+            h as usize,
+            num_valid,
+            grad,
+            dw_alpha,
+        ) {
+            use std::sync::atomic::Ordering::Relaxed;
+            FUSED_LCE_LAUNCH_COUNTS[5].fetch_add(1, Relaxed);
+            FUSED_LCE_LAUNCH_COUNTS[7].fetch_add(1, Relaxed);
+            return rc;
+        }
+    }
     if acc.dtype != 1 || acc.device == 0 || !acc.is_contiguous() || acc.len != v * h {
         crate::fatal::die(
             crate::fatal::Fatal::ShapeMismatch,
@@ -1491,8 +1550,6 @@ pub extern "C" fn nsl_fused_linear_ce_forward_gemm_grad(
             ),
         );
     }
-    let grad = f32::from_bits(grad_bits as u32);
-    let dw_alpha = f32::from_bits(dw_alpha_bits as u32);
     #[cfg(feature = "cuda")]
     {
         let rows = (b * s) as u64;
@@ -1604,6 +1661,25 @@ fn backward_gemm(
     #[cfg(feature = "cuda")]
     {
         let rows = (b * s) as u64;
+        if let Some(rc) = crate::cuda::os4_route::fused_lce_backward_gemm_os4(
+            grad_output,
+            x_ptr as u64,
+            w_ptr as u64,
+            targets_ptr as u64,
+            lse_ptr as u64,
+            dx_out_ptr as u64,
+            dw_out_ptr as u64,
+            rows as usize,
+            v as usize,
+            h as usize,
+            num_valid,
+            has_bias != 0,
+            dw_alpha,
+            false,
+        ) {
+            FUSED_LCE_LAUNCH_COUNTS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return rc;
+        }
         // Same convention as the v1 backward kernel (emit_bwd_kernel):
         // scale = grad_output / num_valid, num_valid >= 1 guaranteed by the
         // caller (an all-ignore batch short-circuits upstream).

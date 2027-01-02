@@ -488,17 +488,18 @@ class SftAssistantLabelMasking(unittest.TestCase):
         seq = [
             im_start, 1, 5, 10, im_end, 5,                                     # system (masked)
             im_start, 2, 5, 11, im_end, 5,                                     # user (masked)
-            im_start, 3, 5, think_s, 12, think_e, tool_call, 13, im_end, 5,    # assistant #1 (supervised content + im_end)
+            im_start, 3, 5, think_s, 12, think_e, tool_call, 13, im_end, 5,    # assistant #1 (next-token supervised from '\n' through predicting im_end)
             im_start, 4, 5, tool_result, 14, im_end, 5,                        # tool (masked)
-            im_start, 3, 5, 15, im_end, 5,                                     # assistant #2 (supervised content + im_end)
+            im_start, 3, 5, 15, im_end, 5,                                     # assistant #2 (next-token supervised from '\n' through predicting im_end)
             eos,                                                                # doc sep (masked)
         ]
+        # Pre-shifted by +1: labels[t] == seq[t + 1] at supervised positions, -100 elsewhere.
         expected = [
             -100, -100, -100, -100, -100, -100,
             -100, -100, -100, -100, -100, -100,
-            -100, -100, -100, think_s, 12, think_e, tool_call, 13, im_end, -100,
+            -100, -100, think_s, 12, think_e, tool_call, 13, im_end, -100, -100,
             -100, -100, -100, -100, -100, -100, -100,
-            -100, -100, -100, 15, im_end, -100,
+            -100, -100, 15, im_end, -100, -100,
             -100,
         ]
         toks = np.asarray(seq, dtype="<u2")
@@ -511,20 +512,29 @@ class SftAssistantLabelMasking(unittest.TestCase):
         )
         self.assertEqual(got.dtype, np.dtype("<i4"))
         self.assertEqual(got.tolist(), expected)
+        # Verify every supervised position predicts the NEXT token (not copying current token).
+        for idx, lbl in enumerate(got.tolist()):
+            if lbl != -100:
+                self.assertEqual(lbl, seq[idx + 1], f"position {idx} must predict seq[{idx + 1}]")
+        self.assertEqual(got[-1], -100)
 
         ok, _ = verify.verify_sft_labels(toks, got)
         self.assertTrue(ok)
 
-        # Inline tool_result inside an assistant turn must also mask remaining tokens.
+        # Inline tool_result inside an assistant turn must mask tool_result itself
+        # (so the token immediately before tool_result gets -100) and all remaining tokens.
         inline_seq = [im_start, 3, 5, 15, tool_result, 14, im_end]
+        inline_toks = np.asarray(inline_seq, dtype="<u2")
         inline_got = pretokenize.build_sft_labels(
-            np.asarray(inline_seq, dtype="<u2"),
+            inline_toks,
             id_to_text,
             im_start_id=im_start,
             im_end_id=im_end,
             tool_result_id=tool_result,
         )
-        self.assertEqual(inline_got.tolist(), [-100, -100, -100, 15, -100, -100, -100])
+        self.assertEqual(inline_got.tolist(), [-100, -100, 15, -100, -100, -100, -100])
+        ok_inline, _ = verify.verify_sft_labels(inline_toks, inline_got)
+        self.assertTrue(ok_inline)
 
         # Negative verify_sft_labels checks.
         bad_len, _ = verify.verify_sft_labels(toks, got[:-1])
@@ -532,9 +542,28 @@ class SftAssistantLabelMasking(unittest.TestCase):
         bad_all_masked, _ = verify.verify_sft_labels(toks, np.full_like(got, -100))
         self.assertFalse(bad_all_masked)
         bad_mismatch = got.copy()
-        bad_mismatch[16] = 999
+        bad_mismatch[15] = 999
         ok_mis, _ = verify.verify_sft_labels(toks, bad_mismatch)
         self.assertFalse(ok_mis)
+        # Unshifted labels (old copy-current-token bug: labels[t] == tokens[t]) must be rejected!
+        unshifted = np.asarray(
+            [
+                -100, -100, -100, -100, -100, -100,
+                -100, -100, -100, -100, -100, -100,
+                -100, -100, -100, think_s, 12, think_e, tool_call, 13, im_end, -100,
+                -100, -100, -100, -100, -100, -100, -100,
+                -100, -100, -100, 15, im_end, -100,
+                -100,
+            ],
+            dtype="<i4",
+        )
+        ok_unshifted, _ = verify.verify_sft_labels(toks, unshifted)
+        self.assertFalse(ok_unshifted)
+        # Non-masked final position (no next token exists at n - 1) must be rejected!
+        bad_last = got.copy()
+        bad_last[-1] = eos
+        ok_last, _ = verify.verify_sft_labels(toks, bad_last)
+        self.assertFalse(ok_last)
 
 
 class TokenizerV3AndManifest(unittest.TestCase):
@@ -597,6 +626,253 @@ class TokenizerV3AndManifest(unittest.TestCase):
 
         self.assertEqual(manifest.check(hash_bins=False, version=3), 0)
         self.assertEqual(manifest.check(hash_bins=False, version=2), 0)
+
+        # Anti-vacuity: committed v3 manifest is currently `schema-only` (`bins: {}`),
+        # so `--hash-bins` and `--require-populated` MUST FAIL instead of silently passing.
+        man3 = json.loads(manifest.MANIFEST_V3.read_text(encoding="utf-8"))
+        self.assertEqual(man3.get("manifest_status"), "schema-only")
+        self.assertEqual(man3.get("bins"), {})
+        self.assertNotEqual(manifest.check(hash_bins=True, version=3), 0)
+        self.assertNotEqual(
+            manifest.check(hash_bins=False, version=3, require_populated=True), 0
+        )
+
+    def _make_populated_v3_fixture(self, root: Path) -> tuple[Path, Path, dict]:
+        """Build a valid synthetic populated v3 manifest + matching on-disk bins."""
+        mix_dir = root / "v3_bins"
+        mix_dir.mkdir(parents=True, exist_ok=True)
+        man = manifest.build_v3_committed_dict(manifest_status="populated")
+
+        bins: dict[str, dict] = {}
+        for idx, bname in enumerate(manifest.BINS_V3):
+            payload = np.asarray([100 + idx, 200 + idx, 32752], dtype="<u2").tobytes()
+            bp = mix_dir / bname
+            bp.write_bytes(payload)
+            entry: dict = {
+                "sha256": manifest.sha256_file(bp),
+                "tokens": 3,
+                "max_token_id": 32752,
+            }
+            if bname == "sft_train.bin":
+                lbl_payload = np.asarray([-100, 32752, -100], dtype="<i4").tobytes()
+                lp = mix_dir / "sft_train_labels.bin"
+                lp.write_bytes(lbl_payload)
+                entry["sft_labels"] = {
+                    "output": "data/tokens/v3/sft_train_labels.bin",
+                    "dtype": "i32",
+                    "ignore_index": -100,
+                    "tokens": 3,
+                    "supervised_tokens": 1,
+                    "masked_tokens": 2,
+                    "sha256": manifest.sha256_file(lp),
+                }
+            bins[bname] = entry
+        man["bins"] = bins
+
+        for idx, (sname, src) in enumerate(man["sources"].items()):
+            if src["repo"].startswith("local:"):
+                continue
+            src["revision"] = f"{idx:040x}"
+            src["files"] = [f"{sname}/part-0000{idx}.parquet"]
+
+        man["decontamination"] = {
+            "method": decontaminate.METHOD,
+            "drop_contaminated_default_for": ["stack", "distill"],
+            "required_clean_splits": list(manifest.REQUIRED_CLEAN_SPLITS_V3),
+            "benchmarks": {"humaneval": 1981, "mbpp": 5288},
+            "benchmark_line_count": 7269,
+            "status": "verified",
+            "sets": {
+                split: {"documents": 250, "contaminated_documents": 0}
+                for split in manifest.REQUIRED_CLEAN_SPLITS_V3
+            },
+        }
+        mpath = root / "CORPUS_MANIFEST_v3.json"
+        mpath.write_text(json.dumps(man, indent=2) + "\n", encoding="utf-8")
+        return mpath, mix_dir, man
+
+    def test_v3_manifest_check_hash_bins_enforces_populated_bins_labels_sources_and_decon(self) -> None:
+        v3_tok = train_tokenizer.REPO / "models/tokenizers/nsl_code_v3_v32768.json"
+        if not v3_tok.exists():
+            self.skipTest("v3 tokenizer not yet generated")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mpath, mix_dir, base_man = self._make_populated_v3_fixture(root)
+
+            # 1. Fully populated valid v3 manifest passes both --hash-bins and --require-populated.
+            self.assertEqual(
+                manifest.check(
+                    hash_bins=True,
+                    version=3,
+                    manifest_override=mpath,
+                    mix_dir_override=mix_dir,
+                ),
+                0,
+            )
+            self.assertEqual(
+                manifest.check(
+                    hash_bins=False,
+                    version=3,
+                    require_populated=True,
+                    manifest_override=mpath,
+                    mix_dir_override=mix_dir,
+                ),
+                0,
+            )
+
+            def write_mutated(mutator) -> int:
+                m = json.loads(json.dumps(base_man))
+                mutator(m)
+                p = root / "mutated.json"
+                p.write_text(json.dumps(m, indent=2) + "\n", encoding="utf-8")
+                return manifest.check(
+                    hash_bins=True,
+                    version=3,
+                    manifest_override=p,
+                    mix_dir_override=mix_dir,
+                )
+
+            # 2. Empty bins must fail.
+            self.assertNotEqual(write_mutated(lambda m: m.update({"bins": {}})), 0)
+            # 3. Missing required BINS_V3 entry must fail.
+            self.assertNotEqual(
+                write_mutated(lambda m: m["bins"].pop("anneal_train.bin")), 0
+            )
+            # 4. Missing or mismatched sft_labels.sha256 must fail.
+            self.assertNotEqual(
+                write_mutated(lambda m: m["bins"]["sft_train.bin"].pop("sft_labels")), 0
+            )
+            self.assertNotEqual(
+                write_mutated(
+                    lambda m: m["bins"]["sft_train.bin"]["sft_labels"].update(
+                        {"sha256": "0" * 64}
+                    )
+                ),
+                0,
+            )
+            # 5. Missing HF source revision or overlapping stack/stack-val files must fail.
+            self.assertNotEqual(
+                write_mutated(lambda m: m["sources"]["stack"].pop("revision")), 0
+            )
+            self.assertNotEqual(
+                write_mutated(
+                    lambda m: m["sources"]["stack-val"].update(
+                        {"files": list(m["sources"]["stack"]["files"])}
+                    )
+                ),
+                0,
+            )
+            # 6. Contaminated or missing decontamination split must fail.
+            self.assertNotEqual(
+                write_mutated(
+                    lambda m: m["decontamination"]["sets"]["stack-train"].update(
+                        {"contaminated_documents": 1}
+                    )
+                ),
+                0,
+            )
+            self.assertNotEqual(
+                write_mutated(
+                    lambda m: m["decontamination"]["sets"].pop("val-sft")
+                ),
+                0,
+            )
+            # 7. schema-only status must fail under --hash-bins.
+            self.assertNotEqual(
+                write_mutated(lambda m: m.update({"manifest_status": "schema-only"})),
+                0,
+            )
+
+    def test_v3_build_preserves_decontamination_policy_fields_and_populated_status(self) -> None:
+        v3_tok = train_tokenizer.REPO / "models/tokenizers/nsl_code_v3_v32768.json"
+        if not v3_tok.exists():
+            self.skipTest("v3 tokenizer not yet generated")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mix_dir = root / "data/tokens/v3"
+            mix_dir.mkdir(parents=True)
+            out_manifest = root / "CORPUS_MANIFEST_v3.json"
+            decon_path = root / "data/text/decontamination.json"
+            decon_path.parent.mkdir(parents=True)
+
+            for idx, bname in enumerate(manifest.BINS_V3):
+                bp = mix_dir / bname
+                bp.write_bytes(np.asarray([100 + idx, 32752], dtype="<u2").tobytes())
+                mf: dict = {
+                    "sha256": manifest.sha256_file(bp),
+                    "tokens": 2,
+                    "max_token_id": 32752,
+                }
+                if bname == "sft_train.bin":
+                    lp = mix_dir / "sft_train_labels.bin"
+                    lp.write_bytes(np.asarray([32752, -100], dtype="<i4").tobytes())
+                    mf["sft_labels"] = {
+                        "output": str(lp),
+                        "dtype": "i32",
+                        "ignore_index": -100,
+                        "tokens": 2,
+                        "supervised_tokens": 1,
+                        "masked_tokens": 1,
+                        "sha256": manifest.sha256_file(lp),
+                    }
+                (mix_dir / f"{Path(bname).stem}.manifest.json").write_text(
+                    json.dumps(mf), encoding="utf-8"
+                )
+
+            decon_path.write_text(
+                json.dumps(
+                    {
+                        "method": decontaminate.METHOD,
+                        "benchmarks": {"humaneval": 1981, "mbpp": 5288},
+                        "benchmark_line_count": 7269,
+                        "sets": {
+                            split: {"documents": 100, "contaminated_documents": 0}
+                            for split in manifest.REQUIRED_CLEAN_SPLITS_V3
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Exercise manifest.build(version=3, committed_only=False) end-to-end.
+            rc = manifest.build(
+                version=3,
+                committed_only=False,
+                out_path_override=out_manifest,
+                mix_dir_override=mix_dir,
+                decon_path_override=decon_path,
+            )
+            self.assertEqual(rc, 0)
+            built = json.loads(out_manifest.read_text(encoding="utf-8"))
+            self.assertEqual(built["manifest_status"], "populated")
+            self.assertEqual(set(built["bins"].keys()), set(manifest.BINS_V3))
+            self.assertEqual(
+                built["decontamination"]["drop_contaminated_default_for"],
+                ["stack", "distill"],
+            )
+            self.assertEqual(
+                built["decontamination"]["required_clean_splits"],
+                manifest.REQUIRED_CLEAN_SPLITS_V3,
+            )
+            self.assertEqual(built["decontamination"]["status"], "verified")
+
+            # Contaminated required split must be refused by build(version=3).
+            dirty_decon = json.loads(decon_path.read_text(encoding="utf-8"))
+            dirty_decon["sets"]["stack-train"]["contaminated_documents"] = 2
+            dirty_path = root / "data/text/decontamination_dirty.json"
+            dirty_path.write_text(json.dumps(dirty_decon), encoding="utf-8")
+            self.assertNotEqual(
+                manifest.build(
+                    version=3,
+                    committed_only=False,
+                    out_path_override=root / "CORPUS_MANIFEST_v3_dirty.json",
+                    mix_dir_override=mix_dir,
+                    decon_path_override=dirty_path,
+                ),
+                0,
+            )
 
 
 if __name__ == "__main__":

@@ -164,6 +164,17 @@ pub use cuda::{test_kernel_launch_census_arm, test_kernel_launch_count};
 // gradient at a caller-chosen chunking (bit-identity gates, timing).
 #[cfg(all(feature = "cuda", feature = "test-hooks"))]
 pub use cuda::{test_rmsnorm_backward_fused_chunked, test_rmsnorm_dgamma_chunked};
+#[cfg(all(feature = "cuda", feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod test_os4 {
+    pub use crate::cuda::os4_ffi::{
+        self, Int8OptDescFinal, MuonMatDescFinal, NormDescFinal, NormGradDescFinal,
+        OptHParamsFinal, Os4OptDescFinal,
+    };
+    pub use crate::cuda::os4_route::{
+        chunked_int8_ce_bwd, chunked_int8_ce_fwd, stash_dw_f32_rht64_int8,
+    };
+}
 
 // Compile-time GPU-database lookup key for nsl-codegen (None on GPU-less
 // machines / non-cuda builds — non-panicking by design).
@@ -218,6 +229,8 @@ pub mod muon_prof;
 pub mod sr_bf16;
 // bf16 parameter storage on the normal schedule (`param_dtype=`).
 pub mod param_storage;
+// Zero-master OS4-RHT4-PrecondQMC-v14 sub-4-bit parameter storage (`param_dtype="os4"`).
+pub mod os4_storage;
 pub mod rope;
 pub mod storage_dt;
 // Fused SwiGLU (source AD's `swiglu` op and its adjoint).

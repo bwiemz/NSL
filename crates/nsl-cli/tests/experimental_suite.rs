@@ -102,6 +102,8 @@ mod m34_v1_context_parallel_single_node;
 mod monitor_fase_gate;
 #[path = "experimental_suite/mxfp8_gemm_gate.rs"]
 mod mxfp8_gemm_gate;
+#[path = "experimental_suite/os4_training_gate.rs"]
+mod os4_training_gate;
 #[path = "experimental_suite/onnx_export_gate.rs"]
 mod onnx_export_gate;
 #[path = "experimental_suite/param_coverage_gate.rs"]

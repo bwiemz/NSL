@@ -118,19 +118,25 @@ def main() -> int:
         idx = args.stack_val_shard
         pat = f"data/part-{idx:05d}-{STACK_SUFFIX}"
         # Refuse against what was ACTUALLY fetched for training (the
-        # committed manifest's file list), not a stride formula that goes
-        # stale the moment --stack-shards changes (review finding).
-        manifest_path = REPO / "models/datasets/CORPUS_MANIFEST_v2.json"
-        if manifest_path.exists():
+        # committed manifest's file list — check v3 first, falling back to v2
+        # while v3 is schema-only), not a stride formula that goes stale the
+        # moment --stack-shards changes (review finding).
+        train_files: set[str] = set()
+        for manifest_name in ("CORPUS_MANIFEST_v3.json", "CORPUS_MANIFEST_v2.json"):
+            manifest_path = REPO / "models/datasets" / manifest_name
+            if not manifest_path.exists():
+                continue
             recorded = json.loads(manifest_path.read_text())
-            train_files = set(
-                recorded.get("sources", {}).get("stack", {}).get("files", []))
-            if pat in train_files:
-                print(f"refusing --stack-val-shard {idx}: {pat} is in the "
-                      f"manifest's stack TRAIN file list — the val shard "
-                      f"must be repo-disjoint from every train shard",
-                      file=sys.stderr)
-                return 1
+            files = recorded.get("sources", {}).get("stack", {}).get("files", [])
+            if files:
+                train_files.update(files)
+                break
+        if pat in train_files:
+            print(f"refusing --stack-val-shard {idx}: {pat} is in the "
+                  f"manifest's stack TRAIN file list — the val shard "
+                  f"must be repo-disjoint from every train shard",
+                  file=sys.stderr)
+            return 1
         print(f"[fetch] stack-val: shard {idx} ({pat})", flush=True)
         fetch(STACK_REPO, [pat], DEST / "stack-val", args.workers)
     if args.only == "benchmarks":

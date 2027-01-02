@@ -1,6 +1,7 @@
 {
   "_comment": "Committed identity and schema of the v3 pretraining & SFT corpus (Tokenizer v3: 32,768 vocab, 16 contiguous tail-reserved specials 32752..32767, code pretokenizer, max_token_bytes=16, document-level PSM/SPM FIM, default train+val decontamination, assistant-only SFT loss masking). Regenerate after full local corpus build with `python3 tools/hfcorpus/manifest.py build --version 3`; verify with `python3 tools/hfcorpus/manifest.py check --version 3`.",
   "version": 3,
+  "manifest_status": "schema-only",
   "format": "little-endian u16 token ids, no header (load_mmap(path, 3)); optional parallel SFT labels as little-endian i32 (-100 masked)",
   "tokenizer_of_record": "models/tokenizers/nsl_code_v3_v32768.json",
   "special_tokens_file": "models/tokenizers/special_tokens_v3.json",

@@ -33,6 +33,8 @@ pub(crate) struct LceGifInputs<'a> {
     pub(crate) primal_vars: &'a crate::wengert_lower::VarMap,
     /// The FASE accumulation buffer list.
     pub(crate) accum_list: Option<cranelift_codegen::ir::Value>,
+    /// The model parameter list (used as the in-place target under `param_dtype="os4"`).
+    pub(crate) param_list: cranelift_codegen::ir::Value,
     /// `1 / grad_accumulation`.
     pub(crate) accum_scale: f64,
     pub(crate) fase_hook_active: bool,
@@ -56,6 +58,7 @@ impl Compiler<'_> {
             param_paths,
             primal_vars,
             accum_list,
+            param_list,
             accum_scale,
             fase_hook_active,
             csla_active,
@@ -178,9 +181,15 @@ impl Compiler<'_> {
             return None;
         }
         gif::rewrite_adjoint(adjoint, &plan);
+        let effective_accum =
+            if self.param_storage == Some(nsl_semantic::train_config::ParamDtype::Os4) {
+                param_list
+            } else {
+                accum_list.expect("checked above")
+            };
         Some(LceGifLowering {
             plan,
-            accum_list: accum_list.expect("checked above"),
+            accum_list: effective_accum,
             idx_of,
             scale: accum_scale,
             forwards: HashSet::new(),

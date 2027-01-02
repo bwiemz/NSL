@@ -73,12 +73,17 @@ and `--backend auto` (selecting `tokbench`'s fast byte-domain encoder for line-s
 tokenizers and HF reference encoder for word-bounded pre-tokenizers like v3 `code`).
 
 Pass `--emit-sft-labels` when encoding SFT shards to emit a parallel little-endian
-`i32` label stream (`<out_stem>_labels.bin`):
+`i32` label stream (`<out_stem>_labels.bin`) pre-shifted by +1 for next-token
+prediction (`labels[t] = tokens[t + 1]`, matching `DataLoader(tokens, labels=...)`'s
+verbatim label contract):
 
-* `-100` on `system`, `user`, and `tool` / `<|tool_result|>` turns, ChatML turn
-  headers (`<|im_start|>role\n`), inter-turn whitespace, and `<|endoftext|>` separators.
-* Actual token IDs on `assistant` completion tokens (including `<|think|>...</think>`,
-  `<|tool_call|>`, and the closing `<|im_end|>`).
+* `-100` whenever the next token belongs to `system`, `user`, or `tool` /
+  `<|tool_result|>` turns, ChatML turn headers (`<|im_start|>role\n`),
+  inter-turn whitespace, `<|endoftext|>` separators, or at the final stream index.
+* Actual next-token IDs (`tokens[t + 1]`) for positions predicting `assistant`
+  completion tokens (starting at the `\n` ending `<|im_start|>assistant\n`
+  through the last content token predicting the closing `<|im_end|>`, including
+  `<|think|>...</think>` and `<|tool_call|>`).
 
 ## Mixture Curriculum Presets (`make_mix.py`)
 

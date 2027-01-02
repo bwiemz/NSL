@@ -13,8 +13,8 @@ model Tiny:
 
 fn run_training(tokens_path: str) -> void needs { Fs, Io, Random, Mutation, Grad } fails { IoError }:
     let m = Tiny()
-    # load_mmap(path, dtype_tag): 0 = f32, 1 = i32 tokens
-    let tokens = load_mmap(tokens_path, 1)
+    # load_mmap(path, dtype_tag): 0 = f64, 1 = f32, 2 = i32, 3 = u16 tokens
+    let tokens = load_mmap(tokens_path, 3)
     let loader = DataLoader(tokens, batch_size = 8, seq_len = 16, shuffle = false, drop_last = true)
     let x = ones([2, 4])
     let y = zeros([2, 4])
